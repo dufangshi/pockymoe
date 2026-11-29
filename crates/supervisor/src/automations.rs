@@ -15,6 +15,16 @@ pub struct CreateInput {
     pub definition: AutomationDefinition,
     pub client_request_id: Option<String>,
 }
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RunNowInput {
+    pub client_request_id: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceListQuery {
+    pub include_cancelled: Option<bool>,
+}
 #[derive(Deserialize)]
 pub struct RunsQuery {
     pub limit: Option<u64>,
@@ -100,6 +110,33 @@ pub async fn runs(
             .map_err(map_err)?,
     ))
 }
+/// Owner only (`grants::owner_only`): every thread's automations on the device.
+pub async fn list_device(
+    State(s): State<Arc<Supervisor>>,
+    Query(q): Query<DeviceListQuery>,
+) -> Result<Json<Value>, ApiErr> {
+    Ok(Json(
+        s.automation_list_device(q.include_cancelled.unwrap_or(false))
+            .map_err(map_err)?,
+    ))
+}
+pub async fn run_now(
+    State(s): State<Arc<Supervisor>>,
+    Path((thread, id)): Path<(String, String)>,
+    principal: Option<axum::Extension<crate::owner_trust::BrowserPrincipal>>,
+    relay_actor: Option<axum::Extension<crate::message_sender::RelayActor>>,
+    body: Option<Json<RunNowInput>>,
+) -> Result<Json<Value>, ApiErr> {
+    let a = s.automation_show(&thread, &id).map_err(map_err)?;
+    let definition: AutomationDefinition =
+        serde_json::from_value(a["definition"].clone()).map_err(|e| map_err(e.into()))?;
+    refuse_recipient_script(&s, principal, relay_actor, &definition)?;
+    let input = body.map(|Json(v)| v).unwrap_or_default();
+    Ok(Json(
+        s.automation_run_now(&thread, &id, input.client_request_id.as_deref())
+            .map_err(map_err)?,
+    ))
+}
 pub async fn command_run(
     State(s): State<Arc<Supervisor>>,
     Path(id): Path<String>,
@@ -144,6 +181,7 @@ pub async fn cli(
         "automationPause" => s.automation_control(thread, id, "pause")?,
         "automationResume" => s.automation_control(thread, id, "resume")?,
         "automationCancel" => s.automation_control(thread, id, "cancel")?,
+        "automationRun" => s.automation_run_now(thread, id, v["clientRequestId"].as_str())?,
         "commandRun" => {
             let mut input = v["input"].clone();
             if let Some(id) = input

@@ -48,6 +48,11 @@ pub enum AutomationTrigger {
     At {
         at: String,
     },
+    /// Five-field cron in an IANA zone (`docs/unified-hooks.md`, "Cron").
+    Cron {
+        expression: String,
+        time_zone: String,
+    },
     /// Every subsequent complete turn of this source; historical replay is rejected.
     ThreadEnded {
         source_thread_id: String,

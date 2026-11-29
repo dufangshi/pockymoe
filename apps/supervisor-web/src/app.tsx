@@ -54,6 +54,7 @@ import { TourProvider } from './components/onboarding/TourProvider';
 import { ThreadMapProvider } from './components/ThreadMapHost';
 import { LoginPage } from './pages/LoginPage';
 import { RelayAccountPage } from './pages/RelayAccountPage';
+import { SchedulesPage } from './pages/SchedulesPage';
 import { SharePendingPage } from './pages/SharePendingPage';
 import { onSharePending, SHARE_PENDING_PATH, sharePendingHref } from './lib/sharePending';
 import { DevicesEntryRoute } from './pages/DevicesEntryRoute';
@@ -181,6 +182,9 @@ function routeDocumentTitle(pathname: string) {
   }
   if (pathname === '/relay-account') {
     return translate("workbench.account");
+  }
+  if (pathname === '/schedules') {
+    return translate('schedules.title');
   }
   if (pathname === '/relay-devices' || pathname.startsWith('/desktop/devices')) {
     return translate("desktopDevices.devices");
@@ -326,7 +330,7 @@ function AppShell({
     media.addEventListener('change', update);
     return () => media.removeEventListener('change', update);
   }, []);
-  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (location.pathname.startsWith('/desktop/devices') || location.pathname === '/relay-account' || isThreadWorkspaceRoute || isWorkspacesRoute || isPullRequestsRoute);
+  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (location.pathname.startsWith('/desktop/devices') || location.pathname === '/relay-account' || location.pathname === '/schedules' || isThreadWorkspaceRoute || isWorkspacesRoute || isPullRequestsRoute);
   const isNativeApp =
     new URLSearchParams(location.search).get('nativeApp') === '1';
 
@@ -699,6 +703,7 @@ function SupervisorRoutes({
         <Route path="/workspaces/new" element={<WorkspaceNewPage />} />
         <Route path="/pull-requests" element={<Suspense fallback={null}><PullRequestsPage /></Suspense>} />
         <Route path="/relay-account" element={<RelayAccountPage />} />
+        <Route path="/schedules" element={<SchedulesPage />} />
         <Route path="/relay-devices" element={<DevicesEntryRoute />} />
         <Route path={SHARE_PENDING_PATH} element={<SharePendingPage />} />
         <Route path="/relay-settings" element={<RelaySettingsPage />} />

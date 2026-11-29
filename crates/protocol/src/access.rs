@@ -353,7 +353,7 @@ pub fn shared_thread_path_allowed(
             | ("GET", ["automations", _, "runs"]) => true,
             ("POST", ["automations"])
             | ("POST", ["automations", "preview"])
-            | ("POST", ["automations", _, "pause" | "resume" | "cancel"]) => control,
+            | ("POST", ["automations", _, "pause" | "resume" | "cancel" | "run"]) => control,
             _ => false,
         };
     }

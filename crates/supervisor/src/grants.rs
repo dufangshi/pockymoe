@@ -313,6 +313,8 @@ pub(crate) fn owner_only(path: &str) -> bool {
         || path.starts_with("/api/context-inspection")
         // Activity across every thread on the device, not one a grant names.
         || path.starts_with("/api/thread-activity")
+        // Every automation on the device (the account Schedules view).
+        || path.starts_with("/api/automations")
         || path.starts_with("/api/stats")
         || path.starts_with("/api/e2e")
 }

@@ -421,6 +421,11 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             "/api/threads/{id}/automations/{automationId}/runs",
             get(crate::automations::runs),
         )
+        .route("/api/automations", get(crate::automations::list_device))
+        .route(
+            "/api/threads/{id}/automations/{automationId}/run",
+            post(crate::automations::run_now),
+        )
         .route(
             "/api/threads/{id}/automations/{automationId}/{operation}",
             post(crate::automations::control),

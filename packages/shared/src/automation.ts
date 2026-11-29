@@ -2,6 +2,8 @@
 export type AutomationTrigger =
   | { kind: 'interval'; everySeconds: number; anchorAt?: string | null }
   | { kind: 'at'; at: string }
+  /** Five-field cron (or @hourly/@daily/@weekly/@monthly/@yearly) in an IANA zone. */
+  | { kind: 'cron'; expression: string; timeZone: string }
   | { kind: 'threadEnded'; sourceThreadId: string }
   | { kind: 'turnEnded'; sourceThreadId: string; turnId: string }
   | { kind: 'taskEnded'; rootThreadId: string; taskNumber: number }
@@ -59,6 +61,36 @@ export interface AutomationDto {
   pendingCount: number;
   missedCount: number;
   error: string | null;
+}
+/** `GET /api/automations` (owner only): every automation on one device. */
+export interface DeviceAutomationDto extends AutomationDto {
+  /** Null when the target thread no longer exists on the device. */
+  thread: {
+    id: string;
+    title: string | null;
+    workspaceId: string | null;
+    workspaceLabel: string | null;
+    closed: boolean;
+  } | null;
+  lastRun: AutomationRunDto | null;
+  /** The next three run times of an enabled time rule, UTC. */
+  upcomingRuns: string[];
+}
+export interface DeviceAutomationListDto {
+  automations: DeviceAutomationDto[];
+}
+/** `POST /api/threads/:id/automations/:aid/run`. */
+export interface AutomationRunNowDto {
+  automation: AutomationDto;
+  run: AutomationRunDto;
+  /** An occurrence was already due or queued; that one is returned. */
+  alreadyPending: boolean;
+}
+/** `POST /api/threads/:id/automations/preview`. */
+export interface AutomationPreviewDto {
+  definition: AutomationDefinition;
+  nextRunAt: string | null;
+  nextRuns: string[];
 }
 export interface AutomationRunDto {
   id: string;

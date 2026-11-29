@@ -5,13 +5,15 @@ Durable hooks: schedules, completion triggers and scripts.
 ## Durable device hooks (explicitly registered automations)
 
 Use `pockymoe automation` (aliases `hooks` / `hook`) for an authorized
-interval/at prompt, other-thread completion, precise turn/task reminder, or script action.
+interval/at/cron prompt, other-thread completion, precise turn/task reminder, or script action.
 Definitions use typed JSON; use `automation create --file hook.json` or `--json`.
 Run `automation --help`, `automation create --help` and `command run --help` for
 current flags. The registry is shared with the Web Automations panel and REST.
 
 ```bash
 pockymoe automation create --thread self --request-id hourly-check --json '{"name":"Hourly check","trigger":{"kind":"interval","everySeconds":3600},"action":{"kind":"prompt","text":"Check the authorized project."}}'
+# Cron: five fields in an IANA zone, DST-correct.
+pockymoe automation create --thread self --request-id standup --json '{"name":"Standup","trigger":{"kind":"cron","expression":"30 9 * * MON-FRI","timeZone":"Europe/Berlin"},"action":{"kind":"prompt","text":"Summarise yesterday."}}'
 # Set SOURCE_THREAD_ID to the other local Pockymoe thread UUID; no turn ID needed.
 pockymoe automation create --thread self --request-id source-results --json "{\"name\":\"Other thread results\",\"trigger\":{\"kind\":\"threadEnded\",\"sourceThreadId\":\"$SOURCE_THREAD_ID\"},\"action\":{\"kind\":\"notifyInbox\",\"subject\":\"Source finished\",\"text\":\"Source turn ended.\",\"includeClosingMessage\":true}}"
 pockymoe automation list --thread self
@@ -19,6 +21,7 @@ pockymoe automation runs --thread self AUTOMATION_ID
 pockymoe automation pause --thread self AUTOMATION_ID
 pockymoe automation resume --thread self AUTOMATION_ID
 pockymoe automation cancel --thread self AUTOMATION_ID
+pockymoe automation run --thread self AUTOMATION_ID   # interval/at/cron: once now
 pockymoe command run --thread self --command-key build --cwd . --timeout-seconds 120 -- cargo check -p pockymoe-runtime
 ```
 

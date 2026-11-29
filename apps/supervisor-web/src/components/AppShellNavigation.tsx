@@ -2,7 +2,7 @@ import { devicesHref } from '../lib/devicesRoute';
 import { HostFeatureGate, useHostScope } from '../lib/hostCapabilities';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useEffect, useRef } from 'react';
-import { CircleHelp, MonitorSmartphone, Menu, Settings, X } from 'lucide-react';
+import { CalendarClock, CircleHelp, MonitorSmartphone, Menu, Settings, X } from 'lucide-react';
 import { useLocation, useNavigate } from 'react-router-dom';
 
 import { useAppShellNav } from './AppShellNavContext';
@@ -140,6 +140,16 @@ export function AppShellNavigationMenu({
             <MonitorSmartphone data-icon="devices" aria-hidden="true" className="h-4 w-4" />
             {translate("files.deviceManagement")}</button></HostFeatureGate>
         )}
+        <button
+          type="button"
+          onClick={() => {
+            shellNav.closeNav();
+            navigate('/schedules');
+          }}
+          className={menuItemClassName(location.pathname === '/schedules')}
+        >
+          <CalendarClock data-icon="schedules" aria-hidden="true" className="h-4 w-4" />
+          {translate('schedules.title')}</button>
         <button
           type="button"
           onClick={() => {

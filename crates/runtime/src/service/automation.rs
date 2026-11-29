@@ -1,6 +1,7 @@
 //! One device-owned ledger. SQLite owns trigger cursors and action acceptance;
 //! the existing continuation executor owns prompt execution. Commands are never
 //! retried after spawn: a lost completion is explicitly uncertain.
+use super::automation_cron;
 use super::*;
 use anyhow::{ensure, Context};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
@@ -279,9 +280,53 @@ fn next_time(t: &Trigger, now: DateTime<Utc>, future: bool) -> Result<Option<Str
             };
             Some(stamp(anchor + ChronoDuration::seconds(n * step)))
         }
+        // Always the first occurrence after now: a cron rule has no anchor.
+        Trigger::Cron {
+            expression,
+            time_zone,
+        } => Some(stamp(
+            automation_cron::parse(expression, time_zone)?.next_after(now)?,
+        )),
         _ => None,
     })
 }
+/// The next `n` run times starting at `next` (the saved or previewed nextRunAt).
+fn upcoming_times(t: &Trigger, next: &str, n: usize) -> Result<Vec<String>> {
+    let first = date(next)?;
+    let mut times = vec![stamp(first)];
+    match t {
+        Trigger::Interval { every_seconds, .. } => {
+            for k in 1..n {
+                times.push(stamp(
+                    first + ChronoDuration::seconds((k as u64 * every_seconds) as i64),
+                ));
+            }
+        }
+        Trigger::Cron {
+            expression,
+            time_zone,
+        } => {
+            let rule = automation_cron::rule(expression, time_zone)?;
+            times.extend(
+                rule.upcoming(first, n.saturating_sub(1))
+                    .into_iter()
+                    .map(stamp),
+            );
+        }
+        _ => {}
+    }
+    times.truncate(n);
+    Ok(times)
+}
+/// Time rules: interval, at and cron wait on `nextRunAt`.
+fn time_trigger(t: &Trigger) -> bool {
+    matches!(
+        t,
+        Trigger::At { .. } | Trigger::Interval { .. } | Trigger::Cron { .. }
+    )
+}
+/// Saturates `missedCount` after a very long downtime of a frequent cron rule.
+const CRON_MISSED_CAP: i64 = 10_000;
 /// Set by the Supervisor for every command; a definition may not override them.
 const RESERVED_COMMAND_ENV: &[&str] = &["POCKYMOE_COMMAND_ID", "REMOTE_CODEX_COMMAND_ID"];
 
@@ -515,17 +560,10 @@ impl Supervisor {
         }
         let now = Utc::now();
         let next = next_time(&definition.trigger, now, false)?;
-        let mut times = vec![];
-        if let Some(next) = &next {
-            times.push(next.clone());
-            if let Trigger::Interval { every_seconds, .. } = definition.trigger {
-                for n in 1..5 {
-                    times.push(stamp(
-                        date(next)? + ChronoDuration::seconds((n * every_seconds) as i64),
-                    ));
-                }
-            }
-        }
+        let times = match &next {
+            Some(next) => upcoming_times(&definition.trigger, next, 5)?,
+            None => vec![],
+        };
         Ok(
             json!({"definition":definition,"nextRunAt":next,"nextRuns":times,"busyPolicy":"coalesce","commandObservability":"supervisorWrapperOnly"}),
         )
@@ -641,6 +679,145 @@ impl Supervisor {
         })?;
         self.automation_show(thread, id)
     }
+    /// Run a time rule's action now as one extra occurrence of the ledger. A
+    /// rule keeps at most one unexecuted occurrence, so with one already due or
+    /// queued this returns that run (`alreadyPending`). `clientRequestId`
+    /// makes a retried request return its original run. nextRunAt is unchanged.
+    pub fn automation_run_now(
+        &self,
+        thread: &str,
+        id: &str,
+        request: Option<&str>,
+    ) -> Result<Value> {
+        ensure!(
+            request.is_none_or(|s| !s.is_empty() && s.len() <= 128),
+            "invalid clientRequestId"
+        );
+        let a = self.automation_show(thread, id)?;
+        let d = definition(&a["definition"].to_string())?;
+        let key = request.map(|r| format!("manual:{r}"));
+        let existing = |c: &Connection, key: &str| -> Result<Option<Value>> {
+            Ok(c.query_row(
+                &format!("{RUN_SELECT} WHERE automation_id=?1 AND occurrence_key=?2"),
+                params![id, key],
+                run_value,
+            )
+            .optional()?)
+        };
+        if let Some(key) = &key {
+            if let Some(run) = self.db.with(|c| existing(c, key))? {
+                return Ok(json!({"automation":a,"run":run,"alreadyPending":false}));
+            }
+        }
+        ensure!(
+            time_trigger(&d.trigger),
+            "manualRunUnsupported: only interval, at and cron automations can run now"
+        );
+        ensure!(
+            a["state"] == "enabled",
+            "conflict: automation is {}; resume it before running it now",
+            a["state"].as_str().unwrap_or("unavailable")
+        );
+        // The same target and action checks as creating or resuming it.
+        self.automation_preview(thread, d.clone())?;
+        let now = now_rfc3339();
+        let key = key.unwrap_or_else(|| format!("manual:{}", Uuid::new_v4()));
+        let (run, pending) = self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let state: String = tx.query_row(
+                "SELECT state FROM automations WHERE id=?1 AND thread_id=?2",
+                params![id, thread],
+                |r| r.get(0),
+            )?;
+            ensure!(state == "enabled", "conflict: automation is {state}");
+            let pending = tx
+                .query_row(
+                    &format!("{RUN_SELECT} WHERE automation_id=?1 AND state IN ('due','queued') ORDER BY rowid LIMIT 1"),
+                    [id],
+                    run_value,
+                )
+                .optional()?;
+            if let Some(run) = pending {
+                tx.commit()?;
+                return Ok((run, true));
+            }
+            let workspace: String = tx.query_row(
+                "SELECT workspace_id FROM threads WHERE id=?1",
+                [thread],
+                |r| r.get(0),
+            )?;
+            let e = json!({"kind":"manual","workspaceId":workspace,"ancestry":[]});
+            create_run(&tx, id, &d, &key, &now, &now, &e, 0)?;
+            let run = existing(&tx, &key)?.context("manual run was not recorded")?;
+            tx.commit()?;
+            Ok((run, false))
+        })?;
+        Ok(
+            json!({"automation":self.automation_show(thread, id)?,"run":run,"alreadyPending":pending}),
+        )
+    }
+    /// Every automation on this device with its target thread, for the
+    /// owner's account-wide Schedules view. Cancelled rules are history and
+    /// stay out unless asked for.
+    pub fn automation_list_device(&self, include_cancelled: bool) -> Result<Value> {
+        let items = self.db.with(|c| {
+            let rows = {
+                let mut q = c.prepare(
+                    "SELECT a.id,a.thread_id,t.title,t.workspace_id,w.label,t.closed_at,t.id IS NOT NULL
+                       FROM automations a
+                       LEFT JOIN threads t ON t.id=a.thread_id
+                       LEFT JOIN workspaces w ON w.id=t.workspace_id
+                      WHERE ?1 OR a.state!='cancelled'
+                      ORDER BY a.created_at DESC",
+                )?;
+                let v = q
+                    .query_map([include_cancelled], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                            r.get::<_, bool>(6)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                v
+            };
+            let mut items = Vec::with_capacity(rows.len());
+            for (id, thread, title, workspace, label, closed, exists) in rows {
+                let mut item = auto_value(c, &id, &thread)?;
+                item["thread"] = if exists {
+                    json!({"id":thread,"title":title,"workspaceId":workspace,"workspaceLabel":label,"closed":closed.is_some()})
+                } else {
+                    Value::Null
+                };
+                item["lastRun"] = c
+                    .query_row(
+                        &format!("{RUN_SELECT} WHERE automation_id=?1 ORDER BY observed_at DESC,rowid DESC LIMIT 1"),
+                        [&id],
+                        run_value,
+                    )
+                    .optional()?
+                    .unwrap_or(Value::Null);
+                let upcoming = match (
+                    item["state"].as_str(),
+                    item["nextRunAt"].as_str(),
+                    definition(&item["definition"].to_string()),
+                ) {
+                    (Some("enabled"), Some(next), Ok(d)) => {
+                        upcoming_times(&d.trigger, next, 3).unwrap_or_default()
+                    }
+                    _ => vec![],
+                };
+                item["upcomingRuns"] = json!(upcoming);
+                items.push(item);
+            }
+            Ok(items)
+        })?;
+        Ok(json!({"automations": items}))
+    }
     pub(crate) fn pause_thread_prompt_automations(&self, thread: &str, reason: &str) -> Result<()> {
         self.db.with(|c|{let tx=c.unchecked_transaction()?;let ids={let mut q=tx.prepare("SELECT id FROM automations WHERE thread_id=?1 AND state='enabled' AND json_extract(definition_json,'$.action.kind')='prompt'")?;let v=q.query_map([thread],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;v};let now=now_rfc3339();for id in ids {cancelled_pending(&tx,&id,&now)?;tx.execute("UPDATE automations SET state='paused',next_run_at=NULL,error=?2,updated_at=?3 WHERE id=?1",params![id,reason,now])?;}tx.commit()?;Ok(())})
     }
@@ -723,7 +900,7 @@ impl Supervisor {
 
 /// Trigger kinds by queue. Time rules wait on `next_run_at`; event rules wait
 /// for the event log to pass their cursor (indexes in automation_queues.sql).
-const TIME_KINDS: &str = "('at','interval')";
+const TIME_KINDS: &str = "('at','interval','cron')";
 const EVENT_KINDS: &str = "('threadEnded','turnEnded','taskEnded','commandEnded')";
 /// Thread close/delete wakes the availability sweep through `automation_wake`;
 /// this slow fallback also covers a change made outside those triggers.
@@ -930,14 +1107,14 @@ fn prepare_runs(
         if !still_available(c, &id, &thread, &d, now)? {
             continue;
         }
-        if matches!(d.trigger, Trigger::At { .. } | Trigger::Interval { .. }) {
+        if time_trigger(&d.trigger) {
             if let Some(next) = next {
                 let due = date(&next)?;
                 if due > now_dt {
                     continue;
                 }
-                let (latest, count, following) =
-                    if let Trigger::Interval { every_seconds, .. } = &d.trigger {
+                let (latest, count, following) = match &d.trigger {
+                    Trigger::Interval { every_seconds, .. } => {
                         let step = *every_seconds as i64;
                         let n = (now_dt - due).num_seconds() / step;
                         let latest = due + ChronoDuration::seconds(n * step);
@@ -946,9 +1123,30 @@ fn prepare_runs(
                             n + 1,
                             Some(stamp(latest + ChronoDuration::seconds(step))),
                         )
-                    } else {
-                        (due, 1, None)
-                    };
+                    }
+                    Trigger::Cron {
+                        expression,
+                        time_zone,
+                    } => {
+                        // Creation validated the rule; a zone dropped from a
+                        // later tz database pauses this rule, not the tick.
+                        let Ok(rule) = automation_cron::rule(expression, time_zone) else {
+                            cancelled_pending(c, &id, now)?;
+                            c.execute("UPDATE automations SET state='paused',error='invalidTrigger',next_run_at=NULL,updated_at=?2 WHERE id=?1",params![id,now])?;
+                            continue;
+                        };
+                        let latest = rule
+                            .latest_at_or_before(now_dt)
+                            .filter(|l| *l >= due)
+                            .unwrap_or(due);
+                        (
+                            latest,
+                            1 + rule.count_after(due, latest, CRON_MISSED_CAP),
+                            rule.next_after(now_dt).ok().map(stamp),
+                        )
+                    }
+                    _ => (due, 1, None),
+                };
                 c.execute(
                     "UPDATE automations SET next_run_at=?2,updated_at=?3 WHERE id=?1",
                     params![id, following, now],

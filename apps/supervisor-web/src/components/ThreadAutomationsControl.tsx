@@ -31,6 +31,7 @@ import type {
   ThreadDto,
 } from '@pockymoe/shared';
 import { request } from '../lib/api';
+import { describeTrigger } from '../lib/schedules/model';
 import {
   NativeWatchCard,
   isCurrentWatch,
@@ -374,6 +375,8 @@ function AutomationCard({
                   : v.everySeconds,
           },
         )
+      : v.kind === 'cron'
+        ? describeTrigger(v)
       : v.kind === 'at'
         ? short(v.at)
         : v.kind === 'threadEnded'

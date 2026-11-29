@@ -3,7 +3,7 @@ import { devicesHref } from '../lib/devicesRoute';
 import { useAccountShareAttention } from './sharedAccess/useAccountShareAttention';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ErrorMark, useMenuKeyboard } from '@pockymoe/thread-ui';
-import { CircleHelp, LogOut, Settings, UserRound, MonitorSmartphone } from 'lucide-react';
+import { CalendarClock, CircleHelp, LogOut, Settings, UserRound, MonitorSmartphone } from 'lucide-react';
 import {
   useEffect,
   useId,
@@ -285,6 +285,10 @@ export function RelayUserMenu({
           <Link to={devicesHref()} role="menuitem" onClick={() => closeMenu()}
             className="flex h-11 items-center gap-2 rounded-md px-3 text-sm text-[var(--theme-fg)] hover:bg-[var(--theme-hover)] focus-visible:bg-[var(--theme-hover)]">
             <MonitorSmartphone aria-hidden="true" className="h-4 w-4" />{translate('files.deviceManagement')}{attention.size ? <span className="ml-auto devices-page-tab-review">{attention.size}</span> : null}
+          </Link>
+          <Link to="/schedules" role="menuitem" onClick={() => closeMenu()}
+            className="flex h-11 items-center gap-2 rounded-md px-3 text-sm text-[var(--theme-fg)] hover:bg-[var(--theme-hover)] focus-visible:bg-[var(--theme-hover)]">
+            <CalendarClock aria-hidden="true" className="h-4 w-4" />{translate('schedules.title')}
           </Link>
           {tour && <button type="button" role="menuitem"
             className="flex h-11 w-full items-center gap-2 rounded-md px-3 text-left text-sm text-[var(--theme-fg)] hover:bg-[var(--theme-hover)] focus-visible:bg-[var(--theme-hover)]"
