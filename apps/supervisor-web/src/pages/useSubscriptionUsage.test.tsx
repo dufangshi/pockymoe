@@ -139,4 +139,45 @@ describe('subscription usage caching', () => {
     await act(async () => { resolve({ usage: usage() }); });
     expect(result.current).toBeNull();
   });
+
+  it('caches and refreshes Antigravity under its ACP agentId separately from Codex', async () => {
+    const deviceId = `device-${++deviceNumber}`;
+    const antigravityUsage: AgentSubscriptionUsageDto = {
+      provider: 'antigravity',
+      authKind: 'subscription',
+      observedAt: new Date().toISOString(),
+      stale: false,
+      groups: [
+        { id: 'gemini', label: 'Gemini Models', models: ['Gemini 4 Neon'] },
+        { id: '3p', label: 'Claude and GPT models', models: ['Claude Opus 5.5'] },
+      ],
+      windows: [
+        { id: 'gemini-5h', label: '5h', durationMinutes: 300, usedPercent: 1.2, resetsAt: new Date(Date.now() + 3_600_000).toISOString(), group: 'gemini', groupLabel: 'Gemini Models' },
+        { id: '3p-5h', label: '5h', durationMinutes: 300, usedPercent: 0, resetsAt: null, group: '3p', groupLabel: 'Claude and GPT models' },
+      ],
+    };
+    vi.mocked(fetchAgentSubscriptionUsage).mockResolvedValue({ usage: antigravityUsage });
+    const { result } = renderHook(useSubscriptionUsage, {
+      initialProps: { deviceId, threadId: 'agy-1', provider: 'acp' as AgentBackendIdDto, agentId: 'antigravity' },
+    });
+    await settle();
+    expect(fetchAgentSubscriptionUsage).toHaveBeenCalledWith('acp', 'antigravity');
+    expect(result.current?.provider).toBe('antigravity');
+    expect(result.current?.groups).toHaveLength(2);
+
+    // Codex refresh does not wake Antigravity; Antigravity refresh does.
+    const updated: AgentSubscriptionUsageDto = {
+      ...antigravityUsage,
+      windows: [{ ...antigravityUsage.windows[0]!, usedPercent: 12 }, antigravityUsage.windows[1]!],
+    };
+    vi.mocked(fetchAgentSubscriptionUsage).mockResolvedValue({ usage: updated });
+    refreshSubscriptionUsage(deviceId, 'codex');
+    await act(() => vi.advanceTimersByTimeAsync(10_000));
+    expect(fetchAgentSubscriptionUsage).toHaveBeenCalledTimes(1);
+
+    refreshSubscriptionUsage(deviceId, 'antigravity');
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(fetchAgentSubscriptionUsage).toHaveBeenCalledTimes(2);
+    expect(result.current?.windows[0]?.usedPercent).toBe(12);
+  });
 });

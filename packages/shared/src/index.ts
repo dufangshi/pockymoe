@@ -499,14 +499,23 @@ export interface AgentSubscriptionUsageWindowDto {
   label: string;
   usedPercent: number;
   resetsAt: string | null;
+  group?: string;
+  groupLabel?: string;
+}
+
+export interface AgentSubscriptionUsageGroupDto {
+  id: string;
+  label: string;
+  models: string[];
 }
 
 export interface AgentSubscriptionUsageDto {
-  provider: 'codex' | 'claude' | 'grok';
+  provider: 'codex' | 'claude' | 'grok' | 'antigravity';
   authKind: 'subscription' | 'apiKey' | 'unknown';
   observedAt: string;
   stale: boolean;
   windows: AgentSubscriptionUsageWindowDto[];
+  groups?: AgentSubscriptionUsageGroupDto[];
 }
 
 export interface AgentProviderCapabilitiesDto {
