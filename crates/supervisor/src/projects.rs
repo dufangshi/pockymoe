@@ -33,8 +33,6 @@ use std::{
 pub(crate) const MAX_ATTACHMENTS: u64 = 64;
 /// Stored membership certificates per org.
 pub(crate) const MAX_MEMBERSHIPS: u64 = 1024;
-/// Stored org revocations (tombstones) per org.
-pub(crate) const MAX_REVOCATIONS: u64 = 4096;
 /// Owner approvals per attachment.
 pub(crate) const MAX_APPROVALS: u64 = 1024;
 /// Channels per org.
@@ -43,6 +41,11 @@ pub(crate) const MAX_CHANNELS: u64 = 256;
 pub(crate) const MAX_PUSH_ITEMS: usize = 4096;
 /// Refusals reported back for one push (the rest are only logged).
 const MAX_REPORTED_REFUSALS: usize = 64;
+/// Signatures one push may fail before the rest of it is refused unverified.
+pub(crate) const MAX_BAD_SIGNATURES: u32 = 32;
+/// How far ahead of this device's clock a revocation may be dated: a later
+/// membership revocation would also end certificates not issued yet.
+pub(crate) const MAX_CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 
 // ---------------------------------------------------------------------------
 // Wire shapes
@@ -188,7 +191,7 @@ fn load_org(c: &Connection, org_id: &str) -> Result<Option<StoredOrg>> {
         );
         return Ok(None);
     };
-    let Ok(mut chain) = VerifiedChain::verify(&records, None) else {
+    let Some(mut chain) = verified_chain(c, org_id, &rows, &records) else {
         tracing::warn!(
             org_id,
             "stored roster chain does not verify; the org gives no access"
@@ -225,6 +228,50 @@ fn load_org(c: &Connection, org_id: &str) -> Result<Option<StoredOrg>> {
     }))
 }
 
+type ChainCache = Mutex<HashMap<(String, String), (String, VerifiedChain)>>;
+static CHAINS: OnceLock<ChainCache> = OnceLock::new();
+
+/// Verify a stored chain once per content: keyed by the database, the org and a
+/// hash of the stored JSON, so only a changed chain is verified again.
+fn verified_chain(
+    c: &Connection,
+    org_id: &str,
+    rows: &[String],
+    records: &[Roster],
+) -> Option<VerifiedChain> {
+    let digest = org::sha256_b64(&rows.join("\n"));
+    let key = (c.path().unwrap_or_default().to_string(), org_id.to_string());
+    let cache = CHAINS.get_or_init(Mutex::default);
+    if let Some((stored, chain)) = cache.lock().unwrap().get(&key) {
+        if *stored == digest {
+            return Some(chain.clone());
+        }
+    }
+    let chain = VerifiedChain::verify(records, None).ok()?;
+    cache.lock().unwrap().insert(key, (digest, chain.clone()));
+    Some(chain)
+}
+
+impl StoredOrg {
+    fn fork_roster(&self) -> Option<Roster> {
+        self.fork
+            .as_ref()
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+}
+
+/// On a frozen org only records whose signer is an admin of the last revision
+/// both branches share and of both revisions at the fork count: nothing that
+/// only one branch's admins signed grants until the owner chooses a branch.
+fn fork_safe(chain: &VerifiedChain, fork: Option<&Roster>, signer: &str) -> bool {
+    let Some(at) = chain.forked_at() else {
+        return true;
+    };
+    let admin =
+        |r: Option<&Roster>| r.is_some_and(|r| r.admins.iter().any(|a| a.account_key_id == signer));
+    admin(chain.roster_at(at - 1)) && admin(chain.roster_at(at)) && admin(fork)
+}
+
 fn store_roster(c: &Connection, r: &Roster) -> Result<()> {
     c.execute(
         "INSERT INTO org_rosters(org_id,revision,roster_hash,roster_json) VALUES(?1,?2,?3,?4) ON CONFLICT(org_id,revision) DO UPDATE SET roster_hash=excluded.roster_hash,roster_json=excluded.roster_json",
@@ -241,15 +288,27 @@ fn ensure_state_row(c: &Connection, org_id: &str, now: i64) -> Result<()> {
     Ok(())
 }
 
-/// Remember the lowest fork and the other revision that proves it.
-fn store_fork(c: &Connection, r: &Roster, revision: u64, now: i64) -> Result<()> {
+/// Remember the lowest fork and the other revision that proves it. A fork the
+/// device already holds (at this revision or lower) writes nothing.
+fn store_fork(c: &Connection, r: &Roster, revision: u64, now: i64) -> Result<bool> {
+    let held: Option<u64> = c
+        .query_row(
+            "SELECT forked_at FROM org_trust_state WHERE org_id=?1",
+            [&r.org_id],
+            |row| row.get(0),
+        )
+        .optional()?
+        .flatten();
+    if held.is_some_and(|at| at <= revision) {
+        return Ok(false);
+    }
     ensure_state_row(c, &r.org_id, now)?;
     c.execute(
         "UPDATE org_trust_state SET fork_json=CASE WHEN forked_at IS NULL OR ?2<forked_at THEN ?3 ELSE fork_json END, forked_at=CASE WHEN forked_at IS NULL OR ?2<forked_at THEN ?2 ELSE forked_at END, updated_at=?4 WHERE org_id=?1",
         params![r.org_id, revision, serde_json::to_string(r)?, now],
     )?;
     tracing::warn!(org_id = %r.org_id, revision, "org roster fork: org frozen on this device");
-    Ok(())
+    Ok(true)
 }
 
 fn store_owner_pin(
@@ -356,9 +415,14 @@ fn offer_roster(
     r: &Roster,
     report: &mut IngestReport,
     honour_owner_pin: bool,
+    budget: &mut Budget,
     now: i64,
 ) -> Result<()> {
     let org_id = stored.chain.org_id().to_string();
+    if budget.exhausted() {
+        report.refuse("roster", Some(&org_id), "org_state_budget");
+        return Ok(());
+    }
     if honour_owner_pin {
         if let Some(pin) = &stored.owner_pin {
             if r.revision <= pin.revision
@@ -379,18 +443,19 @@ fn offer_roster(
         }
         Ok(ChainUpdate::Unchanged) => report.unchanged += 1,
         Err(OrgError::RosterFork { revision }) => {
-            let first = stored.fork.is_none();
-            store_fork(c, r, revision, now)?;
-            if first {
+            if store_fork(c, r, revision, now)? {
                 stored.fork = serde_json::to_value(r).ok();
-            }
-            report.changed = true;
-            if !report.frozen.contains(&org_id) {
-                report.frozen.push(org_id.clone());
+                report.changed = true;
+                if !report.frozen.contains(&org_id) {
+                    report.frozen.push(org_id.clone());
+                }
             }
             report.refuse("roster", Some(&org_id), "org_fork");
         }
-        Err(e) => report.refuse("roster", Some(&org_id), e.code()),
+        Err(e) => {
+            budget.note(&e);
+            report.refuse("roster", Some(&org_id), e.code())
+        }
     }
     Ok(())
 }
@@ -430,6 +495,114 @@ impl OrgStateInput {
     }
 }
 
+/// Failed signature checks in one push. A legitimate push has none; after
+/// `MAX_BAD_SIGNATURES` the rest is refused without verifying it.
+#[derive(Default)]
+pub(crate) struct Budget {
+    bad: u32,
+}
+
+impl Budget {
+    fn exhausted(&self) -> bool {
+        self.bad >= MAX_BAD_SIGNATURES
+    }
+    fn note(&mut self, e: &OrgError) {
+        if matches!(e, OrgError::BadSignature | OrgError::WrongOwner) {
+            self.bad += 1;
+        }
+    }
+}
+
+/// Parse the records of one kind, dropping exact duplicates (counted as
+/// unchanged) before any signature is checked.
+fn records<T: OrgRecord>(
+    values: &[Value],
+    kind: &'static str,
+    report: &mut IngestReport,
+) -> Vec<T> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for value in values {
+        let text = value.to_string();
+        if !seen.insert(text.clone()) {
+            report.unchanged += 1;
+            continue;
+        }
+        match org::parse::<T>(&text) {
+            Ok(r) => out.push(r),
+            Err(e) => report.refuse(kind, None, e.code()),
+        }
+    }
+    out
+}
+
+fn known_orgs(c: &Connection) -> Result<BTreeMap<String, StoredOrg>> {
+    let known: Vec<String> = c
+        .prepare("SELECT DISTINCT org_id FROM project_attachments")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut orgs = BTreeMap::new();
+    for id in known {
+        if let Some(stored) = load_org(c, &id)? {
+            orgs.insert(id, stored);
+        }
+    }
+    Ok(orgs)
+}
+
+fn exists(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<bool> {
+    Ok(c.query_row(sql, params, |r| r.get(0))?)
+}
+
+/// Whether a revocation ends something this device holds or is receiving in
+/// the same push. Others are dropped, so nobody can fill the tombstone table
+/// with subjects that never mattered here.
+fn revocation_relevant(
+    c: &Connection,
+    r: &OrgRevocation,
+    incoming_members: &std::collections::HashSet<(String, String)>,
+    incoming_channels: &std::collections::HashSet<String>,
+) -> Result<bool> {
+    let attached_project = |project: &str| {
+        exists(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM project_attachments WHERE org_id=?1 AND project_id=?2)",
+            params![r.org_id, project],
+        )
+    };
+    Ok(match r.kind {
+        RevocationKind::Project => attached_project(&r.subject_id)?,
+        RevocationKind::Attachment => exists(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM project_attachments WHERE org_id=?1 AND attachment_id=?2)",
+            params![r.org_id, r.subject_id],
+        )?,
+        RevocationKind::Membership => {
+            r.subject_id.split_once('/').is_some_and(|(project, key)| {
+                incoming_members.contains(&(project.to_string(), key.to_string()))
+            }) || exists(
+                c,
+                "SELECT EXISTS(SELECT 1 FROM project_memberships WHERE org_id=?1 AND project_id||'/'||account_key_id=?2)",
+                params![r.org_id, r.subject_id],
+            )?
+        }
+        RevocationKind::Channel => {
+            incoming_channels.contains(&r.subject_id)
+                || exists(
+                    c,
+                    "SELECT EXISTS(SELECT 1 FROM project_channels WHERE org_id=?1 AND channel_id=?2)",
+                    params![r.org_id, r.subject_id],
+                )?
+        }
+    })
+}
+
+/// Verify and store org state. Idempotent; records may arrive in any order and
+/// in separate pushes (a certificate whose roster revision is not held yet is
+/// refused and accepted when it comes again). Rosters and revocations are
+/// committed first and on their own, so nothing later in a push (a full table,
+/// a bad record) can keep a revocation from taking effect. A record over a
+/// stored limit is refused alone.
 pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<IngestReport> {
     if input.orgs.len() > MAX_PUSH_ITEMS {
         return owner_trust::reject(429, "org_state_limit");
@@ -446,54 +619,44 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
     if sizes.iter().any(|n| *n > MAX_PUSH_ITEMS) {
         return owner_trust::reject(429, "org_state_limit");
     }
-    let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
     let mut report = IngestReport::default();
-    let Some(owner) = owner_key(&tx)? else {
+    let mut budget = Budget::default();
+    let mut rosters: Vec<Roster> = records(&input.rosters, "roster", &mut report);
+    rosters.extend(records::<Roster>(&input.forks, "roster", &mut report));
+    rosters.sort_by_key(|r| r.revision);
+    let revocations: Vec<OrgRevocation> = records(&input.revocations, "revocation", &mut report);
+    let memberships: Vec<MembershipCertificate> =
+        records(&input.memberships, "membership", &mut report);
+    let approvals: Vec<OwnerApproval> = records(&input.approvals, "approval", &mut report);
+    let channels: Vec<ProjectChannel> = records(&input.channels, "channel", &mut report);
+    let incoming_members: std::collections::HashSet<(String, String)> = memberships
+        .iter()
+        .map(|m| (m.project_id.clone(), m.member.account_key_id.clone()))
+        .collect();
+    let incoming_channels: std::collections::HashSet<String> =
+        channels.iter().map(|c| c.channel_id.clone()).collect();
+
+    // Phase 1: rosters (so the rest sees the new head) and revocations.
+    let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    if owner_key(&tx)?.is_none() {
         report.ignored = true;
         return Ok(report);
-    };
-    let known: Vec<String> = tx
-        .prepare("SELECT DISTINCT org_id FROM project_attachments")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-    let mut orgs: BTreeMap<String, StoredOrg> = BTreeMap::new();
-    for id in known {
-        if let Some(stored) = load_org(&tx, &id)? {
-            orgs.insert(id, stored);
-        }
     }
-
-    // Rosters first, in revision order, so the other records see the new head.
-    let mut rosters = Vec::new();
-    for value in input.rosters.iter().chain(&input.forks) {
-        match record::<Roster>(value) {
-            Ok(r) => rosters.push(r),
-            Err(e) => report.refuse("roster", None, e.code()),
-        }
-    }
-    rosters.sort_by_key(|r| r.revision);
+    let mut orgs = known_orgs(&tx)?;
     for r in &rosters {
         match orgs.get_mut(&r.org_id) {
-            Some(stored) => offer_roster(&tx, stored, r, &mut report, true, now)?,
+            Some(stored) => offer_roster(&tx, stored, r, &mut report, true, &mut budget, now)?,
             None => report.refuse("roster", Some(&r.org_id), "org_unknown"),
         }
     }
-
-    // Revocations before memberships, so a push cannot add what it also ends.
-    for value in &input.revocations {
-        let r = match record::<OrgRevocation>(value) {
-            Ok(r) => r,
-            Err(e) => {
-                report.refuse("revocation", None, e.code());
-                continue;
-            }
-        };
+    for r in &revocations {
         let Some(stored) = orgs.get(&r.org_id) else {
             report.refuse("revocation", Some(&r.org_id), "org_unknown");
             continue;
         };
-        if let Err(e) = org::verify_revocation(&stored.chain, &r) {
-            report.refuse("revocation", Some(&r.org_id), e.code());
+        if !revocation_relevant(&tx, r, &incoming_members, &incoming_channels)? {
+            // Nothing here to end: not an error, and nothing is stored.
+            report.unchanged += 1;
             continue;
         }
         let existing: Option<i64> = tx
@@ -503,27 +666,40 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
                 |row| row.get(0),
             )
             .optional()?;
-        match existing {
-            // A later membership revocation ends more certificates; keep it.
-            Some(at) if at >= r.revoked_at => {
-                report.unchanged += 1;
-                continue;
-            }
-            Some(_) => {}
-            None => {
-                if count(
-                    &tx,
-                    "SELECT count(*) FROM org_revocations WHERE org_id=?1",
-                    &r.org_id,
-                )? >= MAX_REVOCATIONS
-                {
-                    return owner_trust::reject(429, "org_state_limit");
-                }
-            }
+        // A later membership revocation ends more certificates; keep it.
+        if existing.is_some_and(|at| at >= r.revoked_at) {
+            report.unchanged += 1;
+            continue;
+        }
+        if r.revoked_at > now + MAX_CLOCK_SKEW_MS {
+            report.refuse("revocation", Some(&r.org_id), "org_revocation_future");
+            continue;
+        }
+        // A new revocation needs an admin of the head (or of the other fork
+        // revision); stored ones stay valid after their signer leaves.
+        let fork = stored.fork_roster();
+        let current = stored.chain.is_admin(&r.signer_account_key_id)
+            || fork.as_ref().is_some_and(|f| {
+                f.admins
+                    .iter()
+                    .any(|a| a.account_key_id == r.signer_account_key_id)
+            });
+        if !current {
+            report.refuse("revocation", Some(&r.org_id), "org_signer_not_admin");
+            continue;
+        }
+        if budget.exhausted() {
+            report.refuse("revocation", Some(&r.org_id), "org_state_budget");
+            continue;
+        }
+        if let Err(e) = org::verify_revocation(&stored.chain, r) {
+            budget.note(&e);
+            report.refuse("revocation", Some(&r.org_id), e.code());
+            continue;
         }
         tx.execute(
             "INSERT INTO org_revocations(org_id,kind,subject_id,revoked_at,revocation_json) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(org_id,kind,subject_id) DO UPDATE SET revoked_at=excluded.revoked_at,revocation_json=excluded.revocation_json",
-            params![r.org_id, r.kind.as_str(), r.subject_id, r.revoked_at, serde_json::to_string(&r)?],
+            params![r.org_id, r.kind.as_str(), r.subject_id, r.revoked_at, serde_json::to_string(r)?],
         )?;
         if r.kind == RevocationKind::Membership {
             if let Some((project, key)) = r.subject_id.split_once('/') {
@@ -535,32 +711,58 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
         }
         report.accept();
     }
+    if report.changed {
+        crate::grants::revoke_orphans(&tx, now)?;
+    }
+    tx.commit()?;
 
+    // Phase 2: grants (certificates, approvals, channels).
+    let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    let Some(owner) = owner_key(&tx)? else {
+        return Ok(report);
+    };
+    let orgs = known_orgs(&tx)?;
+    let mut changed = false;
+    let attached = |org_id: &str, project: &str| {
+        exists(
+            &tx,
+            "SELECT EXISTS(SELECT 1 FROM project_attachments WHERE org_id=?1 AND project_id=?2)",
+            params![org_id, project],
+        )
+    };
     let mut revoked: HashMap<String, Revocations> = HashMap::new();
-    for value in &input.memberships {
-        let m = match record::<MembershipCertificate>(value) {
-            Ok(m) => m,
-            Err(e) => {
-                report.refuse("membership", None, e.code());
-                continue;
-            }
-        };
+    for m in &memberships {
         let Some(stored) = orgs.get(&m.org_id) else {
             report.refuse("membership", Some(&m.org_id), "org_unknown");
             continue;
         };
-        let hash = org::membership_hash(&m);
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM project_memberships WHERE org_id=?1 AND project_id=?2 AND account_key_id=?3 AND certificate_hash=?4)",
-            params![m.org_id, m.project_id, m.member.account_key_id, hash],
-            |r| r.get(0),
-        )?;
-        if exists {
+        if !attached(&m.org_id, &m.project_id)? {
+            report.refuse("membership", Some(&m.org_id), "project_not_attached");
+            continue;
+        }
+        let hash = org::membership_hash(m);
+        let newest: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT certificate_hash,issued_at FROM project_memberships WHERE org_id=?1 AND project_id=?2 AND account_key_id=?3 ORDER BY issued_at DESC LIMIT 1",
+                params![m.org_id, m.project_id, m.member.account_key_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        // Held, or superseded by a newer certificate for the same member.
+        if newest
+            .as_ref()
+            .is_some_and(|(held, at)| *held == hash || *at >= m.issued_at)
+        {
             report.unchanged += 1;
             continue;
         }
+        if budget.exhausted() {
+            report.refuse("membership", Some(&m.org_id), "org_state_budget");
+            continue;
+        }
         // A frozen org accepts no new certificates (`Admission::New`).
-        if let Err(e) = org::verify_membership(&stored.chain, &m, Admission::New) {
+        if let Err(e) = org::verify_membership(&stored.chain, m, Admission::New) {
+            budget.note(&e);
             report.refuse("membership", Some(&m.org_id), e.code());
             continue;
         }
@@ -568,67 +770,76 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
             let all = revocations_of(&tx, &m.org_id)?;
             revoked.insert(m.org_id.clone(), Revocations::verified(&stored.chain, &all));
         }
-        if revoked[&m.org_id].membership_revoked(&m) {
+        if revoked[&m.org_id].membership_revoked(m) {
             report.refuse("membership", Some(&m.org_id), "org_revoked");
             continue;
         }
-        if count(
-            &tx,
-            "SELECT count(*) FROM project_memberships WHERE org_id=?1",
-            &m.org_id,
-        )? >= MAX_MEMBERSHIPS
+        if newest.is_none()
+            && count(
+                &tx,
+                "SELECT count(*) FROM project_memberships WHERE org_id=?1",
+                &m.org_id,
+            )? >= MAX_MEMBERSHIPS
         {
-            return owner_trust::reject(429, "org_state_limit");
+            report.refuse("membership", Some(&m.org_id), "org_state_limit");
+            continue;
         }
+        // The newer certificate replaces the older ones of that member.
+        tx.execute(
+            "DELETE FROM project_approvals WHERE certificate_hash IN (SELECT certificate_hash FROM project_memberships WHERE org_id=?1 AND project_id=?2 AND account_key_id=?3)",
+            params![m.org_id, m.project_id, m.member.account_key_id],
+        )?;
+        tx.execute(
+            "DELETE FROM project_memberships WHERE org_id=?1 AND project_id=?2 AND account_key_id=?3",
+            params![m.org_id, m.project_id, m.member.account_key_id],
+        )?;
         tx.execute(
             "INSERT INTO project_memberships(org_id,project_id,account_key_id,certificate_hash,certificate_json,issued_at) VALUES(?1,?2,?3,?4,?5,?6)",
-            params![m.org_id, m.project_id, m.member.account_key_id, hash, serde_json::to_string(&m)?, m.issued_at],
+            params![m.org_id, m.project_id, m.member.account_key_id, hash, serde_json::to_string(m)?, m.issued_at],
         )?;
         report.accept();
+        changed = true;
     }
 
-    for value in &input.approvals {
-        let p = match record::<OwnerApproval>(value) {
-            Ok(p) => p,
-            Err(e) => {
-                report.refuse("approval", None, e.code());
-                continue;
-            }
-        };
+    for p in &approvals {
         if p.version != 1 || p.owner_account_key_id != owner.account_key_id {
             report.refuse("approval", Some(&p.org_id), "attachment_wrong_owner");
             continue;
         }
-        let attached: Option<(String, String)> = tx
+        let held: Option<(String, String)> = tx
             .query_row(
                 "SELECT org_id,project_id FROM project_attachments WHERE attachment_id=?1",
                 [&p.attachment_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if attached != Some((p.org_id.clone(), p.project_id.clone())) {
+        if held != Some((p.org_id.clone(), p.project_id.clone())) {
             report.refuse("approval", Some(&p.org_id), "attachment_unknown");
+            continue;
+        }
+        if exists(
+            &tx,
+            "SELECT EXISTS(SELECT 1 FROM project_approvals WHERE attachment_id=?1 AND certificate_hash=?2)",
+            params![p.attachment_id, p.certificate_hash],
+        )? {
+            report.unchanged += 1;
+            continue;
+        }
+        if budget.exhausted() {
+            report.refuse("approval", Some(&p.org_id), "org_state_budget");
             continue;
         }
         // The certificate it names may arrive later; `project_access` checks the
         // hash against it. Only the owner's signature is checked here.
         if owner_trust::verify_signature(
             &owner.account_public_key,
-            &org::approval_signing_input(&p),
+            &org::approval_signing_input(p),
             &p.signature,
         )
         .is_err()
         {
+            budget.note(&OrgError::BadSignature);
             report.refuse("approval", Some(&p.org_id), "org_bad_signature");
-            continue;
-        }
-        let exists: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM project_approvals WHERE attachment_id=?1 AND certificate_hash=?2)",
-            params![p.attachment_id, p.certificate_hash],
-            |r| r.get(0),
-        )?;
-        if exists {
-            report.unchanged += 1;
             continue;
         }
         if count(
@@ -637,28 +848,27 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
             &p.attachment_id,
         )? >= MAX_APPROVALS
         {
-            return owner_trust::reject(429, "org_state_limit");
+            report.refuse("approval", Some(&p.org_id), "org_state_limit");
+            continue;
         }
         tx.execute(
             "INSERT INTO project_approvals(attachment_id,certificate_hash,approval_json) VALUES(?1,?2,?3)",
-            params![p.attachment_id, p.certificate_hash, serde_json::to_string(&p)?],
+            params![p.attachment_id, p.certificate_hash, serde_json::to_string(p)?],
         )?;
         report.accept();
+        changed = true;
     }
 
-    for value in &input.channels {
-        let ch = match record::<ProjectChannel>(value) {
-            Ok(ch) => ch,
-            Err(e) => {
-                report.refuse("channel", None, e.code());
-                continue;
-            }
-        };
+    for ch in &channels {
         let Some(stored) = orgs.get(&ch.org_id) else {
             report.refuse("channel", Some(&ch.org_id), "org_unknown");
             continue;
         };
-        let json = serde_json::to_string(&ch)?;
+        if !attached(&ch.org_id, &ch.project_a)? && !attached(&ch.org_id, &ch.project_b)? {
+            report.refuse("channel", Some(&ch.org_id), "project_not_attached");
+            continue;
+        }
+        let json = serde_json::to_string(ch)?;
         let existing: Option<String> = tx
             .query_row(
                 "SELECT record_json FROM project_channels WHERE channel_id=?1",
@@ -674,7 +884,12 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
             }
             continue;
         }
-        if let Err(e) = org::verify_channel(&stored.chain, &ch, Admission::New) {
+        if budget.exhausted() {
+            report.refuse("channel", Some(&ch.org_id), "org_state_budget");
+            continue;
+        }
+        if let Err(e) = org::verify_channel(&stored.chain, ch, Admission::New) {
+            budget.note(&e);
             report.refuse("channel", Some(&ch.org_id), e.code());
             continue;
         }
@@ -684,16 +899,19 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
             &ch.org_id,
         )? >= MAX_CHANNELS
         {
-            return owner_trust::reject(429, "org_state_limit");
+            report.refuse("channel", Some(&ch.org_id), "org_state_limit");
+            continue;
         }
         tx.execute(
             "INSERT INTO project_channels(channel_id,org_id,record_json) VALUES(?1,?2,?3)",
             params![ch.channel_id, ch.org_id, json],
         )?;
         report.accept();
+        changed = true;
     }
 
-    if report.changed {
+    if changed {
+        // A replaced certificate may narrow (a lower role, a missing approval).
         crate::grants::revoke_orphans(&tx, now)?;
     }
     tx.commit()?;
@@ -742,6 +960,17 @@ fn attachment_status(
         Ok(()) if revocations.is_some_and(|r| r.attachment_revoked(a)) => "revoked",
         Ok(()) => "live",
     }
+}
+
+/// `new` gives no one more than `old` did: same place, a ceiling no higher.
+fn narrows(old: &Attachment, new: &Attachment) -> bool {
+    old.org_id == new.org_id
+        && old.project_id == new.project_id
+        && old.scope == new.scope
+        && old.workspace_id == new.workspace_id
+        && new.ceiling.thread_access <= old.ceiling.thread_access
+        && new.ceiling.workspace_access <= old.ceiling.workspace_access
+        && (old.ceiling.can_create_threads || !new.ceiling.can_create_threads)
 }
 
 fn install(
@@ -826,13 +1055,21 @@ fn install(
         }
         Some(mut stored) => {
             let mut report = IngestReport::default();
+            let mut budget = Budget::default();
             for r in rosters.iter().filter(|r| r.org_id == a.org_id) {
-                offer_roster(&tx, &mut stored, r, &mut report, !input.resolve_fork, now)?;
+                offer_roster(
+                    &tx,
+                    &mut stored,
+                    r,
+                    &mut report,
+                    !input.resolve_fork,
+                    &mut budget,
+                    now,
+                )?;
             }
             match stored.chain.forked_at() {
                 Some(fork) if input.resolve_fork => {
                     if a.roster_pin.revision < fork {
-                        tx.commit()?;
                         return org_reject(OrgError::RosterFork { revision: fork });
                     }
                     let chain =
@@ -852,8 +1089,8 @@ fn install(
                 fork => {
                     if let Err(e) = stored.chain.check_pin(&a.roster_pin) {
                         if let Some(revision) = fork {
-                            // Keep the fork just proven; the owner must choose a branch.
-                            tx.commit()?;
+                            // Nothing is stored: the owner must choose a branch
+                            // (a fork proof still freezes when pushed as org state).
                             return org_reject(OrgError::RosterFork { revision });
                         }
                         return org_reject(e);
@@ -878,6 +1115,20 @@ fn install(
     }
     if Revocations::verified(&chain, &revocations_of(&tx, &a.org_id)?).attachment_revoked(&a) {
         return org_reject(OrgError::Revoked);
+    }
+    // Approvals name the attachment ID, not its ceiling: an owner who widens an
+    // attachment under the same ID approves its members again.
+    let previous: Option<String> = tx
+        .query_row(
+            "SELECT record_json FROM project_attachments WHERE attachment_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(old) = previous.and_then(|s| serde_json::from_str::<Attachment>(&s).ok()) {
+        if !narrows(&old, &a) {
+            tx.execute("DELETE FROM project_approvals WHERE attachment_id=?1", [id])?;
+        }
     }
     tx.execute(
         "INSERT INTO project_attachments(attachment_id,org_id,project_id,record_json,created_at,created_by) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(attachment_id) DO UPDATE SET org_id=excluded.org_id,project_id=excluded.project_id,record_json=excluded.record_json",
@@ -988,9 +1239,16 @@ fn snapshot(c: &Connection, now: i64) -> Result<Arc<Snapshot>> {
     let mut orgs = Vec::new();
     for id in org_ids {
         if let Some(stored) = load_org(c, id)? {
+            // A frozen org fails closed: only certificates every branch's
+            // admins stand behind still count.
+            let fork = stored.fork_roster();
+            let memberships = memberships_of(c, id)?
+                .into_iter()
+                .filter(|m| fork_safe(&stored.chain, fork.as_ref(), &m.signer_account_key_id))
+                .collect();
             orgs.push(LoadedOrg {
                 chain: stored.chain,
-                memberships: memberships_of(c, id)?,
+                memberships,
                 approvals: approvals_of(c, id)?,
                 revocations: revocations_of(c, id)?,
             });
@@ -1216,6 +1474,10 @@ pub(crate) async fn put_endpoint(
     let result = state
         .db
         .with(|c| install(c, &id, &input, &p, owner_trust::now()));
+    if result.is_ok() {
+        // A replaced attachment may narrow: close what lost access, as a detach does.
+        crate::ports::close_unauthorized(&state);
+    }
     crate::secure_transport::invalidate_unauthorized_channels(&state);
     owner_trust::response(result)
 }
