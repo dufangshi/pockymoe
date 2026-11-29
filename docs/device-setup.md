@@ -160,7 +160,11 @@ Update use its `latest` tag, which is currently a release candidate. Updates
 preserve the detected installation owner, and a global npm installation of
 `@deepseek-ai/dsh` updates in place. Custom executables still need an externally
 managed installation. npm installs use Node `^22.19 || >=24`; without one, the
-Supervisor installs a private Node 22.
+Supervisor installs a private Node 22. Harness inventory (`GET /api/management/harnesses`)
+caches CLI `--version` output in process memory by resolved executable path,
+modification time and file size so repeated opens do not re-run every binary;
+replacing or updating a binary changes the key automatically, and failed or
+timed-out probes are suppressed briefly rather than cached as a version.
 
 Settings → VS Code installs Microsoft's VS Code CLI from Microsoft once the owner
 accepts Microsoft's licence terms, signs it in to GitHub or Microsoft, and runs
