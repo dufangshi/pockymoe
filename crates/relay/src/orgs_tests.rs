@@ -222,6 +222,7 @@ impl Fixture {
                 axum::routing::any(crate::device_api),
             )
             .route("/supervisor/tunnel", get(crate::supervisor_tunnel))
+            .route("/relay/devices/{device_id}/ws", get(crate::client_ws))
             .with_state(state.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {

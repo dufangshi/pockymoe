@@ -973,12 +973,19 @@ pub(crate) struct StateView<'a> {
     pub(crate) owner: Option<&'a str>,
     /// Approvals of this device's attachments.
     pub(crate) device: Option<&'a str>,
+    /// Membership revocations of these projects (and of the member's own
+    /// key); revocations of other kinds name no member and are always
+    /// included. `all` includes every one.
+    pub(crate) revocation_projects: Vec<String>,
 }
 
 /// The org state browsers verify, pin and push to devices, and the relay sends
 /// in `relay.org-state`: the roster chain, fork evidence, revocations, the
-/// certificates and owner approvals `view` selects. Every record is the stored
-/// signed JSON, verbatim.
+/// certificates, revocations and owner approvals `view` selects. Every record
+/// is the stored signed JSON, verbatim, and only what a device accepts is
+/// included: certificates whose signer still counts
+/// (`org_access::Signers::certificate_counts`) and revocations a device takes
+/// (`revocation_counts`).
 pub(crate) fn state_value(
     conn: &Connection,
     org: &Org,
@@ -1003,12 +1010,21 @@ pub(crate) fn state_value(
         "SELECT roster_json FROM relay_org_roster_forks WHERE org_id=?1 ORDER BY revision, roster_hash",
         &[&org.id],
     )?;
-    let revocations = texts(
-        "SELECT revocation_json FROM relay_org_revocations WHERE org_id=?1 ORDER BY kind, subject_id",
-        &[&org.id],
-    )?;
     let member = view.member.map(|(user, _)| user);
     let member_key = view.member.and_then(|(_, key)| key);
+    let mut signers = crate::org_access::Signers::default();
+    let revocations: Vec<Value> = stored_revocations(conn, &org.id)?
+        .into_iter()
+        .filter(|r| {
+            view.all
+                || r.kind != RevocationKind::Membership
+                || r.subject_id.split_once('/').is_some_and(|(project, key)| {
+                    view.revocation_projects.iter().any(|p| p == project) || member_key == Some(key)
+                })
+        })
+        .filter(|r| signers.revocation_counts(conn, r))
+        .filter_map(|r| serde_json::to_value(&r).ok())
+        .collect();
     let projects = serde_json::to_string(&view.projects).map_err(internal)?;
     let memberships = texts(
         "SELECT pm.certificate_json FROM relay_project_members pm JOIN relay_projects p ON p.id=pm.project_id
@@ -1016,7 +1032,13 @@ pub(crate) fn state_value(
            AND (?2 OR pm.user_id=?3 OR pm.project_id IN (SELECT value FROM json_each(?4)))
          ORDER BY pm.project_id, pm.user_id",
         &[&org.id, &view.all, &member, &projects],
-    )?;
+    )?
+    .into_iter()
+    .filter(|value| {
+        serde_json::from_value::<MembershipCertificate>(value.clone())
+            .is_ok_and(|c| signers.certificate_counts(conn, &c))
+    })
+    .collect::<Vec<_>>();
     let approvals = texts(
         "SELECT ap.approval_json FROM relay_project_approvals ap
          JOIN relay_project_attachments a ON a.id=ap.attachment_id
@@ -1038,11 +1060,13 @@ pub(crate) fn state_value(
 }
 
 /// What browsers verify, pin and push to devices: the roster chain, fork
-/// evidence, revocations and certificates (all of them for admins, a member's
-/// own otherwise). The owner of a device attached to one of the org's projects
-/// may read it too, to review who the admins let in: they get the
-/// certificates of the projects their devices are attached to and the
-/// approvals of their attachments, without being a member.
+/// evidence, revocations and certificates. Admins get all of them. A member
+/// gets their own certificates and the membership revocations of their own
+/// projects; as the owner of an attached device also every certificate and
+/// membership revocation of the projects their devices are attached to, and
+/// their attachments' approvals. Revocations of other kinds name no member
+/// and go to everyone. An owner who left the org gets only their attachments,
+/// to detach them.
 async fn org_state(
     Path(org_id): Path<String>,
     headers: HeaderMap,
@@ -1052,18 +1076,39 @@ async fn org_state(
     let caller = caller(&conn, &state, &headers)?;
     let org = load_org(&conn, &org_id).ok_or_else(|| not_found("Organization"))?;
     let member = membership(&conn, &org.id, &caller.user.id).filter(|m| !m.removed);
-    let projects = crate::org_access::owner_projects(&conn, &org.id, &caller.user.id)?;
-    if member.is_none() && projects.is_empty() {
-        return Err(not_found("Organization"));
-    }
+    let attached = crate::org_access::owner_projects(&conn, &org.id, &caller.user.id)?;
+    let Some(member) = member else {
+        // An owner no longer in the org reads only what detaching needs.
+        if attached.is_empty() {
+            return Err(not_found("Organization"));
+        }
+        return ok(json!({
+            "orgId": org.id,
+            "state": org.state(),
+            "frozenAtRevision": org.forked_at,
+            "rosters": [], "forks": [], "revocations": [], "memberships": [], "approvals": [],
+            "attachments": crate::org_access::owner_attachments(&conn, &org.id, &caller.user.id)?,
+        }));
+    };
+    let mine: Vec<String> = conn
+        .prepare(
+            "SELECT pm.project_id FROM relay_project_members pm JOIN relay_projects p ON p.id=pm.project_id
+             WHERE p.org_id=?1 AND pm.user_id=?2 AND pm.removed_at IS NULL",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(params![org.id, caller.user.id], |row| row.get(0))?
+                .collect()
+        })
+        .map_err(sql)?;
+    let mut revocation_projects = attached.clone();
+    revocation_projects.extend(mine);
     let view = StateView {
-        all: member.as_ref().is_some_and(|m| m.role == "admin"),
-        member: member
-            .as_ref()
-            .map(|m| (caller.user.id.as_str(), m.key.as_deref())),
-        projects,
+        all: member.role == "admin",
+        member: Some((caller.user.id.as_str(), member.key.as_deref())),
+        projects: attached,
         owner: Some(caller.user.id.as_str()),
         device: None,
+        revocation_projects,
     };
     ok(state_value(&conn, &org, &view)?)
 }
@@ -2343,6 +2388,18 @@ async fn project_members(
             .collect()
         })
         .map_err(sql)?;
+    // Whether each certificate still grants: a demoted admin's or an old
+    // key's need an admin to sign them again.
+    let mut members = members;
+    if admin {
+        let mut signers = crate::org_access::Signers::default();
+        for member in &mut members {
+            let current =
+                serde_json::from_value::<MembershipCertificate>(member["certificate"].clone())
+                    .is_ok_and(|c| signers.certificate_counts(&conn, &c));
+            member["signerCurrent"] = json!(current);
+        }
+    }
     ok(json!({"projectId": project.id, "name": project.name, "members": members}))
 }
 

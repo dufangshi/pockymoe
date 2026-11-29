@@ -7,8 +7,8 @@ use crate::orgs::tests::{
 };
 use futures_util::{SinkExt, StreamExt};
 use pockymoe_protocol::org::{
-    approval_signing_input, attachment_signing_input, AttachmentScope, OrgRevocation, Roster,
-    RosterPin,
+    approval_signing_input, attachment_signing_input, AttachmentScope, OrgAccount, OrgRevocation,
+    Roster, RosterPin,
 };
 use reqwest::Method;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -1208,7 +1208,7 @@ async fn attached_device_owners_read_the_org_state_and_are_told_who_was_added() 
         .unwrap()
         .contains(&v(&added)));
     assert_eq!(state["memberships"].as_array().unwrap().len(), 3);
-    // Even after leaving the org, while the attachment stays.
+    // After leaving the org, only what detaching needs.
     f.ok(
         Method::POST,
         &format!("/relay/orgs/{}/leave", w.org),
@@ -1224,7 +1224,8 @@ async fn attached_device_owners_read_the_org_state_and_are_told_who_was_added() 
             None,
         )
         .await;
-    assert_eq!(state["memberships"].as_array().unwrap().len(), 2);
+    assert_eq!(state["memberships"], json!([]));
+    assert_eq!(state["attachments"][0]["id"], a.attachment_id.as_str());
     // A member reads their own certificate only.
     let theirs = f
         .ok(
@@ -1270,5 +1271,579 @@ async fn attached_device_owners_read_the_org_state_and_are_told_who_was_added() 
     assert_eq!(
         (status, code_of(&body)),
         (StatusCode::FORBIDDEN, Some("project_member_required"))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Security review (#203): signer rules, key rotation, removed owners,
+// information limits, expiry and cutting off live sessions.
+
+/// A fresh account key, as after "Start over", stored as `who`'s vault key.
+async fn rotate(w: &World, who: &str, seed: u8) -> (p256::ecdsa::SigningKey, OrgAccount) {
+    use p256::pkcs8::EncodePublicKey;
+    let key = p256::ecdsa::SigningKey::from_slice(&[seed; 32]).unwrap();
+    let public = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(key.verifying_key().to_public_key_der().unwrap().as_bytes());
+    let mut account = crate::orgs::tests::account(who);
+    account.account_key_id = records::account_key_id(&public).unwrap();
+    account.account_public_key = public;
+    w.f.state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE relay_account_vaults SET account_key_id=?2,account_public_key=?3 WHERE user_id=?1",
+            params![uid(who), account.account_key_id, account.account_public_key],
+        )
+        .unwrap();
+    (key, account)
+}
+
+fn sign_with(key: &p256::ecdsa::SigningKey, input: &str) -> String {
+    use p256::ecdsa::{signature::Signer, Signature};
+    let signature: Signature = key.sign(input.as_bytes());
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes())
+}
+
+fn roster_of(
+    org: &str,
+    revision: u64,
+    prev: &Roster,
+    mut admins: Vec<OrgAccount>,
+    signer: &str,
+) -> Roster {
+    admins.sort_by(|a, b| a.account_key_id.cmp(&b.account_key_id));
+    let mut r = Roster {
+        version: 1,
+        org_id: org.into(),
+        revision,
+        prev_hash: Some(records::roster_hash(prev)),
+        admins,
+        closed: false,
+        created_at: prev.created_at.max(tick()),
+        signer_account_key_id: kid(signer),
+        signature: String::new(),
+    };
+    r.signature = sign(signer, &pockymoe_protocol::org::roster_signing_input(&r));
+    r
+}
+
+impl World {
+    async fn submit_roster(&self, who: &str, r: &Roster) -> (StatusCode, Value) {
+        self.f
+            .call(
+                Method::POST,
+                &format!("/relay/orgs/{}/rosters", self.org),
+                who,
+                Some(json!({"roster": v(r)})),
+            )
+            .await
+    }
+
+    /// `signer` (an admin) adds `who` to the project at roster `revision`.
+    async fn add_by(
+        &self,
+        signer: &str,
+        who: &str,
+        role: ProjectRole,
+        revision: u64,
+    ) -> MembershipCertificate {
+        let c = certificate(
+            &self.org,
+            &self.project,
+            who,
+            role,
+            signer,
+            revision,
+            tick(),
+        );
+        self.f
+            .ok(
+                Method::PUT,
+                &format!("/relay/projects/{}/members/{}", self.project, uid(who)),
+                signer,
+                Some(json!({"role": role.as_str(), "certificate": v(&c)})),
+            )
+            .await;
+        c
+    }
+
+    /// Roster revision 2: founder and admin2 are admins.
+    async fn promote_admin2(&self) -> Roster {
+        let r2 = roster(
+            &self.org,
+            2,
+            Some(&self.genesis),
+            &["founder", "admin2"],
+            "founder",
+        );
+        assert_eq!(self.submit_roster("founder", &r2).await.0, StatusCode::OK);
+        r2
+    }
+
+    async fn state(&self, who: &str) -> Value {
+        self.f
+            .ok(
+                Method::GET,
+                &format!("/relay/orgs/{}/state", self.org),
+                who,
+                None,
+            )
+            .await
+    }
+}
+
+#[tokio::test]
+async fn a_demoted_admins_certificates_stop_granting_until_an_admin_signs_them_again() {
+    let w = World::new("review-demotion", true).await;
+    let r2 = w.promote_admin2().await;
+    let a = w.record(1, None, ("control", "write", true));
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    let own = w
+        .add_by("admin2", "admin2", ProjectRole::Contributor, 2)
+        .await;
+    let theirs = w
+        .add_by("admin2", "member", ProjectRole::Contributor, 2)
+        .await;
+    assert_eq!(w.access("admin2", "").await.1["threadAccess"], "control");
+    assert_eq!(w.access("member", "").await.1["threadAccess"], "control");
+    // Two revocations admin2 signs while an admin: one dated now, one dated
+    // after the revision that removes them.
+    let timely = revocation(
+        &w.org,
+        RevocationKind::Attachment,
+        &attachment_id(200),
+        tick(),
+        "admin2",
+        2,
+    );
+    let late = revocation(
+        &w.org,
+        RevocationKind::Attachment,
+        &attachment_id(201),
+        now_ms() + 120_000,
+        "admin2",
+        2,
+    );
+    w.f.ok(
+        Method::POST,
+        &format!("/relay/orgs/{}/revocations", w.org),
+        "admin2",
+        Some(json!({"revocations": [v(&timely), v(&late)]})),
+    )
+    .await;
+    // The founder demotes admin2.
+    let r3 = roster(&w.org, 3, Some(&r2), &["founder"], "founder");
+    assert_eq!(w.submit_roster("founder", &r3).await.0, StatusCode::OK);
+    // Like a device: the head's admins no longer include their signer.
+    assert_eq!(w.access("admin2", "").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.access("member", "").await.0, StatusCode::FORBIDDEN);
+    let state = w.state("founder").await;
+    for c in [&own, &theirs] {
+        assert!(!state["memberships"].as_array().unwrap().contains(&v(c)));
+    }
+    let revocations = state["revocations"].as_array().unwrap();
+    assert!(revocations.contains(&v(&timely)));
+    assert!(
+        !revocations.contains(&v(&late)),
+        "a removed admin's late revocation"
+    );
+    let members =
+        w.f.ok(
+            Method::GET,
+            &format!("/relay/projects/{}/members", w.project),
+            "founder",
+            None,
+        )
+        .await;
+    let listed = members["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["username"] == "member")
+        .unwrap()
+        .clone();
+    assert_eq!(listed["signerCurrent"], false);
+    // Re-signing keeps the member: the newer certificate replaces the old one.
+    let kept = certificate(
+        &w.org,
+        &w.project,
+        "member",
+        ProjectRole::Contributor,
+        "founder",
+        3,
+        tick(),
+    );
+    w.f.ok(
+        Method::PUT,
+        &format!("/relay/projects/{}/members/{}", w.project, uid("member")),
+        "founder",
+        Some(json!({"role": "contributor", "certificate": v(&kept)})),
+    )
+    .await;
+    assert_eq!(w.access("member", "").await.1["threadAccess"], "control");
+    assert!(w.state("founder").await["memberships"]
+        .as_array()
+        .unwrap()
+        .contains(&v(&kept)));
+}
+
+#[tokio::test]
+async fn rotated_admin_member_and_owner_keys_end_what_the_old_keys_signed() {
+    let w = World::new("review-rotation", true).await;
+    let r2 = w.promote_admin2().await;
+    let a = w.record(1, None, ("control", "write", true));
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    w.add_by("admin2", "member", ProjectRole::Contributor, 2)
+        .await;
+    assert_eq!(w.access("member", "").await.0, StatusCode::OK);
+    // admin2 starts over; the founder confirms the new key and signs it into
+    // the roster: what the old key signed stops counting.
+    let (_, admin2) = rotate(&w, "admin2", 7).await;
+    w.f.ok(
+        Method::POST,
+        &format!("/relay/orgs/{}/members/{}/confirm", w.org, uid("admin2")),
+        "founder",
+        Some(json!({"safetyCode": share_verification::safety_code(&admin2.account_key_id)})),
+    )
+    .await;
+    let r3 = roster_of(
+        &w.org,
+        3,
+        &r2,
+        vec![crate::orgs::tests::account("founder"), admin2],
+        "founder",
+    );
+    let (status, body) = w.submit_roster("founder", &r3).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(w.access("member", "").await.0, StatusCode::FORBIDDEN);
+    w.add_by("founder", "member", ProjectRole::Contributor, 3)
+        .await;
+    assert_eq!(w.access("member", "").await.0, StatusCode::OK);
+    // The member starts over: their certificate names the old key.
+    rotate(&w, "member", 8).await;
+    assert_eq!(w.access("member", "").await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn approvals_go_when_the_owner_key_changes_or_the_attachment_widens() {
+    let w = World::new("review-approvals", true).await;
+    let f = &w.f;
+    let c = w.add("member", ProjectRole::Contributor).await;
+    let mut a = attachment(
+        &w.org,
+        &w.project,
+        "outsider",
+        1,
+        None,
+        ("read", "read", false),
+        true,
+        &w.genesis,
+    );
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    let approve = format!("/relay/attachments/{}/approvals", a.attachment_id);
+    f.ok(
+        Method::PUT,
+        &approve,
+        "outsider",
+        Some(json!({"approvals": [v(&approval(&a, &c, "outsider"))]})),
+    )
+    .await;
+    assert_eq!(w.access("member", "").await.0, StatusCode::OK);
+    // The owner starts over: nothing their old key signed counts.
+    let (key, owner) = rotate(&w, "outsider", 9).await;
+    assert_eq!(w.access("member", "").await.0, StatusCode::FORBIDDEN);
+    let resign = |a: &mut Attachment| {
+        a.owner_account_key_id = owner.account_key_id.clone();
+        a.created_at = tick();
+        a.signature = sign_with(&key, &attachment_signing_input(a));
+    };
+    let patch = format!("/relay/attachments/{}", a.attachment_id);
+    resign(&mut a);
+    f.ok(
+        Method::PATCH,
+        &patch,
+        "outsider",
+        Some(json!({"attachment": v(&a)})),
+    )
+    .await;
+    // The old key's approval went with it.
+    assert_eq!(
+        code_of(&w.access("member", "").await.1),
+        Some("owner_approval_pending")
+    );
+    let mut p = approval(&a, &c, "outsider");
+    p.owner_account_key_id = owner.account_key_id.clone();
+    p.signature = sign_with(&key, &approval_signing_input(&p));
+    f.ok(
+        Method::PUT,
+        &approve,
+        "outsider",
+        Some(json!({"approvals": [v(&p)]})),
+    )
+    .await;
+    assert_eq!(w.access("member", "").await.0, StatusCode::OK);
+    // Narrowing keeps approvals; widening drops them.
+    a.ceiling.workspace_access = WorkspaceAccess::None;
+    resign(&mut a);
+    f.ok(
+        Method::PATCH,
+        &patch,
+        "outsider",
+        Some(json!({"attachment": v(&a)})),
+    )
+    .await;
+    assert_eq!(w.access("member", "").await.0, StatusCode::OK);
+    a.ceiling.thread_access = ThreadAccess::Control;
+    resign(&mut a);
+    f.ok(
+        Method::PATCH,
+        &patch,
+        "outsider",
+        Some(json!({"attachment": v(&a)})),
+    )
+    .await;
+    assert_eq!(
+        code_of(&w.access("member", "").await.1),
+        Some("owner_approval_pending")
+    );
+}
+
+#[tokio::test]
+async fn a_frozen_org_counts_only_certificates_both_branches_admins_signed() {
+    let w = World::new("review-frozen", true).await;
+    let r2 = w.promote_admin2().await;
+    let a = w.record(1, None, ("control", "write", true));
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    w.add_by("founder", "member", ProjectRole::Contributor, 2)
+        .await;
+    w.add_by("admin2", "admin2", ProjectRole::Contributor, 2)
+        .await;
+    // founder signs revision 3 with both admins, admin2 another revision 3
+    // without the founder: a fork.
+    let ours = roster(&w.org, 3, Some(&r2), &["founder", "admin2"], "founder");
+    assert_eq!(w.submit_roster("founder", &ours).await.0, StatusCode::OK);
+    let theirs = roster(&w.org, 3, Some(&r2), &["admin2"], "admin2");
+    let (status, body) = w.submit_roster("admin2", &theirs).await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::CONFLICT, Some("org_fork"))
+    );
+    // The founder is not an admin of the other branch: their certificate no
+    // longer counts; admin2 is an admin of both.
+    assert_eq!(w.access("member", "").await.0, StatusCode::FORBIDDEN);
+    assert_eq!(w.access("admin2", "").await.0, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_owner_removed_from_the_org_stops_serving_it_and_can_still_detach() {
+    let w = World::new("review-removed-owner", true).await;
+    let f = &w.f;
+    w.add("member", ProjectRole::Contributor).await;
+    let a = w.record(1, None, ("read", "read", false));
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    assert_eq!(w.access("member", "").await.0, StatusCode::OK);
+    f.ok(
+        Method::DELETE,
+        &format!("/relay/orgs/{}/members/{}", w.org, uid("outsider")),
+        "founder",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(w.access("member", "").await.0, StatusCode::FORBIDDEN);
+    // What they read is only what detaching needs.
+    let state = w.state("outsider").await;
+    for key in [
+        "rosters",
+        "forks",
+        "revocations",
+        "memberships",
+        "approvals",
+    ] {
+        assert_eq!(state[key], json!([]), "{key}");
+    }
+    assert_eq!(state["attachments"][0]["id"], a.attachment_id.as_str());
+    let review = f
+        .ok(
+            Method::GET,
+            &format!("/relay/devices/{DEVICE}/attachments"),
+            "outsider",
+            None,
+        )
+        .await;
+    assert_eq!(review["attachments"][0]["members"], json!([]));
+    f.ok(
+        Method::DELETE,
+        &format!("/relay/attachments/{}", a.attachment_id),
+        "outsider",
+        None,
+    )
+    .await;
+    assert_eq!(
+        f.call(
+            Method::GET,
+            &format!("/relay/orgs/{}/state", w.org),
+            "outsider",
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn members_see_only_their_projects_revocations_and_no_device_before_approval() {
+    let w = World::new("review-visibility", true).await;
+    let f = &w.f;
+    w.add("member", ProjectRole::Viewer).await;
+    let other = f.project(&w.org, "Other").await;
+    w.add_to(&other, "admin2", ProjectRole::Viewer, None).await;
+    let elsewhere = membership_revocation(&w.org, &other, "admin2", tick(), "founder", 1);
+    f.ok(
+        Method::DELETE,
+        &format!("/relay/projects/{other}/members/{}", uid("admin2")),
+        "founder",
+        Some(json!({"revocation": v(&elsewhere)})),
+    )
+    .await;
+    let here = membership_revocation(&w.org, &w.project, "outsider", tick(), "founder", 1);
+    let cut = revocation(
+        &w.org,
+        RevocationKind::Attachment,
+        &attachment_id(99),
+        tick(),
+        "founder",
+        1,
+    );
+    f.ok(
+        Method::POST,
+        &format!("/relay/orgs/{}/revocations", w.org),
+        "founder",
+        Some(json!({"revocations": [v(&here), v(&cut)]})),
+    )
+    .await;
+    let mine = w.state("member").await["revocations"].clone();
+    let mine = mine.as_array().unwrap();
+    assert!(mine.contains(&v(&here)) && mine.contains(&v(&cut)));
+    assert!(
+        !mine.contains(&v(&elsewhere)),
+        "another project's member key"
+    );
+    assert!(w.state("founder").await["revocations"]
+        .as_array()
+        .unwrap()
+        .contains(&v(&elsewhere)));
+    // The owner attaching gets the device's install body with every org
+    // revocation the device should hold.
+    let a = attachment(
+        &w.org,
+        &w.project,
+        "outsider",
+        1,
+        None,
+        ("read", "read", false),
+        true,
+        &w.genesis,
+    );
+    let (status, body) = w.attach(&a).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let install = &body["deviceInstall"];
+    assert_eq!(install["attachment"], v(&a));
+    assert_eq!(install["rosters"], json!([v(&w.genesis)]));
+    for r in [&here, &cut, &elsewhere] {
+        assert!(install["revocations"].as_array().unwrap().contains(&v(r)));
+    }
+    // Waiting for approval: the member learns that, not which device.
+    let listed = f.ok(Method::GET, "/relay/devices", "member", None).await;
+    let item = &listed["projectDevices"][0];
+    assert_eq!(item["approvalPending"], true);
+    assert_eq!(item["via"]["projectName"], "Web");
+    for key in [
+        "deviceId",
+        "deviceName",
+        "ownerUserId",
+        "ownerUsername",
+        "workspaceLabel",
+    ] {
+        assert!(item.get(key).is_none(), "{key} shown before approval");
+    }
+}
+
+#[tokio::test]
+async fn an_expired_attachment_stops_granting() {
+    let w = World::new("review-expiry", true).await;
+    w.add("member", ProjectRole::Viewer).await;
+    let mut a = w.record(1, None, ("read", "read", false));
+    a.expires_at = Some(now_ms() + 400);
+    a.signature = sign("outsider", &attachment_signing_input(&a));
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    assert_eq!(w.access("member", "").await.0, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(w.access("member", "").await.0, StatusCode::FORBIDDEN);
+    let review =
+        w.f.ok(
+            Method::GET,
+            &format!("/relay/devices/{DEVICE}/attachments"),
+            "outsider",
+            None,
+        )
+        .await;
+    assert_eq!(review["attachments"][0]["status"], "expired");
+}
+
+#[tokio::test]
+async fn a_revocation_cuts_off_a_live_websocket_and_preview() {
+    let w = World::new("review-live", true).await;
+    let mut frames = w.fake_device().await;
+    w.add("member", ProjectRole::Contributor).await;
+    let a = w.record(1, None, ("control", "write", true));
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    next_frame(&mut frames).await;
+    let url = format!(
+        "{}/relay/devices/{DEVICE}/ws?token={}&threadId=thread-1",
+        w.f.base.replacen("http", "ws", 1),
+        w.f.tokens["member"]
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    let ping = || WsMessage::Text(json!({"type": "supervisor.ping"}).to_string().into());
+    socket.send(ping()).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), socket.next())
+            .await
+            .is_err(),
+        "closed before the revocation"
+    );
+    // A port preview of the thread, still open to the member.
+    let mapping = "a".repeat(32);
+    preview::update(
+        &w.f.state,
+        DEVICE,
+        Uuid::new_v4(),
+        &json!([{"id": mapping, "port": 3000, "threadId": "thread-1"}]),
+        None,
+    );
+    assert!(
+        preview::session_keeps_mapping(&w.f.state, &mapping, DEVICE, &w.f.tokens["member"]).await
+    );
+    let removal = membership_revocation(&w.org, &w.project, "member", tick(), "founder", 1);
+    w.f.ok(
+        Method::DELETE,
+        &format!("/relay/projects/{}/members/{}", w.project, uid("member")),
+        "founder",
+        Some(json!({"revocation": v(&removal)})),
+    )
+    .await;
+    assert!(
+        !preview::session_keeps_mapping(&w.f.state, &mapping, DEVICE, &w.f.tokens["member"]).await
+    );
+    let _ = socket.send(ping()).await;
+    let ended = tokio::time::timeout(Duration::from_secs(3), socket.next())
+        .await
+        .expect("socket still open");
+    assert!(
+        matches!(ended, None | Some(Err(_)) | Some(Ok(WsMessage::Close(_)))),
+        "{ended:?}"
     );
 }

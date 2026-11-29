@@ -17,7 +17,8 @@ use crate::orgs::{
 use axum::routing::put;
 use pockymoe_protocol::org::{
     self as records, AccountKey, Attachment, AttachmentContext, Ceiling, MembershipCertificate,
-    OrgError, OwnerApproval, ProjectRole, RevocationKind, ThreadAccess, WorkspaceAccess,
+    OrgError, OrgRevocation, OwnerApproval, ProjectRole, RevocationKind, Roster, ThreadAccess,
+    WorkspaceAccess,
 };
 
 /// What a device reports in its first heartbeat when it verifies project
@@ -291,6 +292,137 @@ fn row_access(
 }
 
 // ---------------------------------------------------------------------------
+// Signer rules
+
+/// The org's stored rosters, read as needed and kept for one lookup pass. They
+/// were verified as a chain when they were accepted, so they are only parsed
+/// here.
+/// An org's head revision, its fork revision and the other revisions at it.
+type OrgHeads = (u64, Option<u64>, Vec<Roster>);
+
+#[derive(Default)]
+pub(crate) struct Signers {
+    rosters: HashMap<(String, u64), Option<Roster>>,
+    /// Per org: the head revision, the fork revision and the other revisions
+    /// at it (fork evidence).
+    orgs: HashMap<String, Option<OrgHeads>>,
+}
+
+fn lists(roster: Option<&Roster>, key: &str) -> bool {
+    roster.is_some_and(|r| r.admins.iter().any(|a| a.account_key_id == key))
+}
+
+impl Signers {
+    fn org(&mut self, conn: &Connection, org: &str) -> Option<OrgHeads> {
+        self.orgs
+            .entry(org.to_string())
+            .or_insert_with(|| {
+                let (head, fork): (i64, Option<i64>) = conn
+                    .query_row(
+                        "SELECT roster_revision,forked_at_revision FROM relay_orgs WHERE id=?1",
+                        [org],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .ok()?;
+                let forks = fork
+                    .map(|at| {
+                        conn.prepare(
+                            "SELECT roster_json FROM relay_org_roster_forks WHERE org_id=?1 AND revision=?2",
+                        )
+                        .and_then(|mut stmt| {
+                            stmt.query_map(params![org, at], |row| row.get::<_, String>(0))?
+                                .collect::<rusqlite::Result<Vec<_>>>()
+                        })
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|json| records::parse::<Roster>(json).ok())
+                        .collect()
+                    })
+                    .unwrap_or_default();
+                (head > 0).then_some((head as u64, fork.map(|at| at as u64), forks))
+            })
+            .clone()
+    }
+
+    fn roster(&mut self, conn: &Connection, org: &str, revision: u64) -> Option<Roster> {
+        self.rosters
+            .entry((org.to_string(), revision))
+            .or_insert_with(|| {
+                conn.query_row(
+                    "SELECT roster_json FROM relay_org_rosters WHERE org_id=?1 AND revision=?2",
+                    params![org, revision as i64],
+                    |row| row.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|json| records::parse::<Roster>(&json).ok())
+            })
+            .clone()
+    }
+
+    /// Whether a stored certificate grants, by the device's rule
+    /// (`verify_membership` with `Admission::Stored`): its signer is an admin of
+    /// the revision it names and of the head, so a demoted admin's or an old
+    /// key's certificates stop counting until an admin signs them again. While
+    /// the org is frozen, the signer must also be an admin of the revision
+    /// before the fork and of every revision at it, so nothing only one
+    /// branch's admins signed grants. A certificate dated more than five
+    /// minutes ahead never counts.
+    pub(crate) fn certificate_counts(
+        &mut self,
+        conn: &Connection,
+        c: &MembershipCertificate,
+    ) -> bool {
+        if c.issued_at > now_ms() + orgs::CLOCK_SKEW_MS {
+            return false;
+        }
+        let Some((head, fork, forks)) = self.org(conn, &c.org_id) else {
+            return false;
+        };
+        let key = c.signer_account_key_id.as_str();
+        if !lists(
+            self.roster(conn, &c.org_id, c.roster_revision).as_ref(),
+            key,
+        ) || !lists(self.roster(conn, &c.org_id, head).as_ref(), key)
+        {
+            return false;
+        }
+        match fork {
+            None => true,
+            Some(at) => {
+                at > 1
+                    && lists(self.roster(conn, &c.org_id, at - 1).as_ref(), key)
+                    && lists(self.roster(conn, &c.org_id, at).as_ref(), key)
+                    && !forks.is_empty()
+                    && forks.iter().all(|f| lists(Some(f), key))
+            }
+        }
+    }
+
+    /// Whether a device accepts a stored revocation from the relay: one by an
+    /// admin of the head (or of a fork revision), or by a removed admin when it
+    /// is dated no later than the revision that removed them. Access on the
+    /// relay honours every stored revocation; this only decides what is sent.
+    pub(crate) fn revocation_counts(&mut self, conn: &Connection, r: &OrgRevocation) -> bool {
+        let Some((head, _, forks)) = self.org(conn, &r.org_id) else {
+            return false;
+        };
+        let key = r.signer_account_key_id.as_str();
+        if lists(self.roster(conn, &r.org_id, head).as_ref(), key)
+            || forks.iter().any(|f| lists(Some(f), key))
+        {
+            return true;
+        }
+        for revision in r.roster_revision + 1..=head {
+            let roster = self.roster(conn, &r.org_id, revision);
+            if !lists(roster.as_ref(), key) {
+                return roster.is_some_and(|removing| r.revoked_at <= removing.created_at);
+            }
+        }
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Access rows
 
 /// Where project access comes from, for `/relay/access` and device lists.
@@ -323,7 +455,17 @@ impl ProjectRow {
             "attachmentId": self.attachment_id,
         })
     }
+    /// A member still waiting for the owner's approval learns only that: not
+    /// which device, whose, or which workspace.
     fn device_json(&self) -> Value {
+        if !self.approved {
+            return json!({
+                "attachmentId": self.attachment_id,
+                "role": self.role.as_str(),
+                "approvalPending": true,
+                "via": self.via(),
+            });
+        }
         json!({
             "attachmentId": self.attachment_id,
             "deviceId": self.device_id,
@@ -348,9 +490,10 @@ impl ProjectRow {
 /// attachment is neither detached, revoked nor expired, was signed by the
 /// owner's current account key on a device they still own, its project is
 /// open, its org has a genesis and is neither closed nor disabled by the
-/// relay operator, the user is still in the org, their certificate names
-/// their current key and no stored revocation ends it. The device owner's own
-/// rows are left out: owners have owner access.
+/// relay operator, the owner and the user are still in the org, the user's
+/// certificate names their current key, its signer still counts
+/// (`Signers::certificate_counts`) and no stored revocation ends it. The
+/// device owner's own rows are left out: owners have owner access.
 pub(crate) fn project_rows(conn: &Connection, user: &str, device: Option<&str>) -> Vec<ProjectRow> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT a.id,a.org_id,o.name,a.project_id,p.name,a.device_id,d.name,a.owner_user_id,ou.username,
@@ -364,6 +507,8 @@ pub(crate) fn project_rows(conn: &Connection, user: &str, device: Option<&str>) 
          JOIN relay_orgs o ON o.id=a.org_id AND o.closed_at IS NULL AND o.disabled_at IS NULL
            AND o.roster_revision>0
          JOIN relay_org_members om ON om.org_id=a.org_id AND om.user_id=?1 AND om.removed_at IS NULL
+         JOIN relay_org_members oom ON oom.org_id=a.org_id AND oom.user_id=a.owner_user_id
+           AND oom.removed_at IS NULL
          JOIN relay_project_members pm ON pm.project_id=a.project_id AND pm.user_id=?1
            AND pm.removed_at IS NULL AND pm.certificate_json IS NOT NULL
          JOIN relay_account_vaults mv ON mv.user_id=?1 AND mv.account_key_id=pm.account_key_id
@@ -407,7 +552,12 @@ pub(crate) fn project_rows(conn: &Connection, user: &str, device: Option<&str>) 
     let Ok(rows) = rows else {
         return Vec::new();
     };
+    let mut signers = Signers::default();
     rows.flatten()
+        .filter(|row| {
+            records::parse::<MembershipCertificate>(&row.6)
+                .is_ok_and(|c| signers.certificate_counts(conn, &c))
+        })
         .map(
             |(text, workspace_id, workspace_label, limits, require, role, certificate)| {
                 let [attachment_id, org_id, org_name, project_id, project_name, device_id, device_name, owner_user_id, owner_username, scope] =
@@ -521,6 +671,22 @@ pub(crate) fn owner_projects(
     .map_err(sql)
 }
 
+/// The user's live attachments in an org, for an owner who left it.
+pub(crate) fn owner_attachments(
+    conn: &Connection,
+    org: &str,
+    user: &str,
+) -> std::result::Result<Vec<Value>, Fail> {
+    let rows: Vec<Stored> = conn
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM relay_project_attachments a
+             WHERE a.org_id=?1 AND a.owner_user_id=?2 AND a.revoked_at IS NULL ORDER BY a.created_at"
+        ))
+        .and_then(|mut stmt| stmt.query_map(params![org, user], stored_row)?.collect())
+        .map_err(sql)?;
+    Ok(rows.iter().map(|stored| stored.json(false)).collect())
+}
+
 /// Devices reached through projects, for the device switcher: listed under
 /// their project (`via`), not as "shared with me".
 pub(crate) fn project_devices(conn: &Connection, user: &str) -> Vec<Value> {
@@ -582,6 +748,7 @@ pub(crate) fn device_frame(
             })
             .map_err(sql)?;
         let view = StateView {
+            revocation_projects: projects.clone(),
             projects,
             device: Some(device),
             ..Default::default()
@@ -884,6 +1051,38 @@ fn verify(
     Ok(())
 }
 
+/// The new record gives no member more than the old one: same org, project,
+/// scope and workspace, and a ceiling no higher in any field (the device's rule).
+fn narrows(old: &Attachment, new: &Attachment) -> bool {
+    old.org_id == new.org_id
+        && old.project_id == new.project_id
+        && old.scope == new.scope
+        && old.workspace_id == new.workspace_id
+        && new.ceiling.thread_access <= old.ceiling.thread_access
+        && new.ceiling.workspace_access <= old.ceiling.workspace_access
+        && (old.ceiling.can_create_threads || !new.ceiling.can_create_threads)
+}
+
+/// The body of the device's `PUT /api/transport/project-attachments/{id}`:
+/// the record, the org's roster chain and every revocation of the org the
+/// device should hold (filtered by org only, then by what a device accepts).
+fn device_install(
+    conn: &Connection,
+    org: &orgs::Org,
+    record_json: &str,
+) -> std::result::Result<Value, Fail> {
+    let view = StateView {
+        all: true,
+        ..Default::default()
+    };
+    let state = orgs::state_value(conn, org, &view)?;
+    Ok(json!({
+        "attachment": serde_json::from_str::<Value>(record_json).map_err(internal)?,
+        "rosters": state["rosters"],
+        "revocations": state["revocations"],
+    }))
+}
+
 fn writable_project(project: &Project) -> std::result::Result<(), Fail> {
     project.org.writable()?;
     if project.closed {
@@ -998,7 +1197,9 @@ async fn attach(
     tx.commit().map_err(sql)?;
     schedule_device_push(&state, &attachment.device_id);
     let stored = load(&conn, &attachment.attachment_id)?.ok_or_else(|| internal("lost"))?;
-    Ok((StatusCode::CREATED, Json(stored.json(true))).into_response())
+    let mut value = stored.json(true);
+    value["deviceInstall"] = device_install(&conn, &project.org, &stored.record_json)?;
+    Ok((StatusCode::CREATED, Json(value)).into_response())
 }
 
 /// The live attachment the caller owns, on a device they still own.
@@ -1051,6 +1252,19 @@ async fn replace(
     };
     verify(&conn, &caller, &project, &attachment)?;
     let tx = conn.unchecked_transaction().map_err(sql)?;
+    // Approvals name the attachment, not its key or ceiling: like the device,
+    // a record under another owner key or one that widens anything needs the
+    // members approved again.
+    let keeps_approvals = records::parse::<Attachment>(&stored.record_json).is_ok_and(|old| {
+        old.owner_account_key_id == attachment.owner_account_key_id && narrows(&old, &attachment)
+    });
+    if !keeps_approvals {
+        tx.execute(
+            "DELETE FROM relay_project_approvals WHERE attachment_id=?1",
+            [&stored.id],
+        )
+        .map_err(sql)?;
+    }
     tx.execute(
         "UPDATE relay_project_attachments SET owner_account_key_id=?2,scope=?3,workspace_id=?4,workspace_label=?5,
            thread_access=?6,workspace_access=?7,can_create_threads=?8,require_approval=?9,record_json=?10,
@@ -1082,7 +1296,9 @@ async fn replace(
     tx.commit().map_err(sql)?;
     schedule_device_push(&state, &stored.device_id);
     let stored = load(&conn, &stored.id)?.ok_or_else(|| internal("lost"))?;
-    ok(stored.json(true))
+    let mut value = stored.json(true);
+    value["deviceInstall"] = device_install(&conn, &project.org, &stored.record_json)?;
+    ok(value)
 }
 
 #[derive(Deserialize, Default)]
@@ -1326,12 +1542,17 @@ fn attachment_members(
             .collect()
         })
         .map_err(sql)?;
+    let mut signers = Signers::default();
     Ok(rows
         .into_iter()
         .map(
             |(user, username, role, certificate, added_at, added_by, current)| {
                 let parsed = records::parse::<MembershipCertificate>(&certificate).ok();
                 let hash = parsed.as_ref().map(records::membership_hash);
+                let signer_current = parsed
+                    .as_ref()
+                    .is_some_and(|c| signers.certificate_counts(conn, c));
+                let current = current && signer_current;
                 let is_approved = !stored.require_approval || approved(conn, &stored.id, &certificate);
                 let access = records::clamp(role_of(&role), &ceiling);
                 json!({
@@ -1346,6 +1567,7 @@ fn attachment_members(
                     "certificate": serde_json::from_str::<Value>(&certificate).unwrap_or(Value::Null),
                     "certificateHash": hash,
                     "approved": is_approved,
+                    "signerCurrent": signer_current,
                     "live": live && current && is_approved && user != stored.owner_user_id,
                 })
             },
@@ -1379,7 +1601,15 @@ async fn device_attachments(
         value["status"] = json!(status);
         value["projectName"] = json!(project.as_ref().map(|p| p.name.clone()));
         value["orgName"] = json!(project.as_ref().map(|p| p.org.name.clone()));
-        value["members"] = json!(attachment_members(&conn, stored, status == "live")?);
+        // An owner no longer in the org sees what detaching needs, not who
+        // the org's admins let in.
+        let in_org =
+            orgs::membership(&conn, &stored.org_id, &caller.user.id).is_some_and(|m| !m.removed);
+        value["members"] = if in_org {
+            json!(attachment_members(&conn, stored, status == "live")?)
+        } else {
+            json!([])
+        };
         attachments.push(value);
     }
     let capabilities = capabilities(&conn, &device_id);

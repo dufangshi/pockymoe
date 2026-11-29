@@ -335,9 +335,17 @@ usual device route. The relay accepts it only:
   repeating a live attachment of the same device or workspace to the same
   project (`already_attached`), and up to 64 live attachments per device.
 
+Its answer, like that of the `PATCH` below, carries `deviceInstall`
+`{attachment, rosters, revocations}`: the device's attach body with the org's
+roster chain and every revocation of the org a device accepts, so the
+browser can forward it as is.
+
 `PATCH /relay/attachments/{id} {attachment, workspaceLabel?}` replaces the
 record under the same ID, device, org and project (another ceiling, scope or
-approval setting), as the device does. `DELETE /relay/attachments/{id}`
+approval setting), as the device does. Like the device, it drops the
+attachment's owner approvals when the record is signed by another owner key
+or widens anything (scope, workspace or any ceiling field); a narrower record
+under the same key keeps them. `DELETE /relay/attachments/{id}`
 detaches: the owner with no body, an org admin with `{revocation}`, their
 signed `attachment` revocation, which is stored and reaches devices. A
 revocation in `POST /relay/orgs/{orgId}/revocations` detaches the same way.
@@ -368,9 +376,20 @@ A member's project access on a device comes from each live attachment of a
 project they are in. Live means: not detached, revoked or expired; signed by
 the owner's current account key on a device they still own; the project open;
 the org with a genesis and neither closed nor disabled by the relay operator;
-the member still in the org, with a certificate naming their current account
-key that no stored membership, attachment or project revocation ends; and, for
-an attachment with `requireApproval`, an owner approval of that certificate.
+the owner and the member still in the org; the member's certificate naming
+their current account key, no stored membership, attachment or project
+revocation ending it, and its signer still counting; and, for an attachment
+with `requireApproval`, an owner approval of that certificate.
+
+A certificate's signer counts by the device's rule: an admin of the revision
+the certificate names and of the head. A demoted admin's certificates, and
+those an admin's old account key signed before a roster revision replaced
+it, therefore stop granting at once; an admin keeps such a member by signing
+a new certificate, which replaces the old one. While the org is frozen, the
+signer must also be an admin of the revision before the fork and of both
+revisions at it, so nothing only one branch's admins signed grants. A
+certificate dated more than five minutes ahead never counts. Admins see
+`signerCurrent` per member in `GET /relay/projects/{id}/members`.
 The member's role is clamped to the ceiling (the table in
 [Effective access](#effective-access)), as a device row with
 `workspaceScope: "all"` or one workspace row.
@@ -392,6 +411,8 @@ device's owner keeps owner access.
   attachment the caller reaches, with the device, owner, scope, the member's
   role and clamped access, `approvalPending`, `deviceConnected` and `via`.
   Devices reached only through a project are listed there, not as shared.
+  While the owner's approval is pending, an entry names only the project and
+  role, not the device, its owner or the workspace.
 - Browser registration (`POST /api/transport/browser`, which may carry
   `memberships`), revocation pushes and the encrypted
   `PUT /api/transport/org-state` are forwarded for a member with live project
@@ -416,7 +437,11 @@ stored, attachments created, replaced or detached and approvals stored. Each
 roster chain, fork evidence, every revocation, the certificates of the
 projects the device is attached to and the approvals of its attachments, in
 full every time (devices drop what they do not hold, so a push never relies
-on an earlier one). Every record was verified when it was submitted. An org
+on an earlier one). Every record was verified when it was submitted, and only
+what a device accepts is sent: certificates whose signer still counts, and
+revocations signed by an admin of the head (or of a revision at a fork) or by
+a removed admin when dated no later than the revision that removed them. The
+relay itself honours every stored revocation, which only narrows. An org
 whose attachments on the device were all detached by the owner is no longer
 sent; one an admin detached still is, so the revocation arrives. Orgs the
 device has no attachment of are never sent.
@@ -437,9 +462,9 @@ and the person added are not told about their own devices.
 
 | Who | Sees |
 | --- | --- |
-| Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, revocations and their own certificates (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role), and those projects' attached devices |
+| Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, their own certificates and the revocations that name no member or are about their own projects or key (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role), and those projects' attached devices |
 | Org admin | Also members' confirmed account keys, invitations, closed projects and member counts, every certificate and owner approval, attachment records, and the audit |
-| Owner of an attached device | The org state (`GET /relay/orgs/{orgId}/state`) with every certificate of the projects their devices are attached to and the approvals of their attachments, also when they are not, or no longer, a member; their devices' attachments and members |
+| Owner of an attached device | As a member, also every certificate and membership revocation of the projects their devices are attached to and the approvals of their attachments; their devices' attachments and members. An owner who left the org gets only their live attachments (in the org state's `attachments`, everything else empty, and without members in the device's attachment list) to detach them; their attachments give nobody access any more |
 | Anyone else | Nothing: org and project routes answer `404` |
 
 Every org route needs a full session of an account with an account key. Admin
