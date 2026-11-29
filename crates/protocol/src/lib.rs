@@ -1,5 +1,6 @@
 pub mod access;
 pub mod environments;
+pub mod org;
 pub use environments::*;
 mod notifications;
 pub mod pricing;

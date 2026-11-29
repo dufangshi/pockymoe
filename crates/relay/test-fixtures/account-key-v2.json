@@ -171,5 +171,318 @@
     },
     "enrollmentMacWrongIdentity": "g4Ic1s-jbkavLcU7EPb2eoXGU6CpK5Ryk4YxzuPWxIE",
     "vaultBodyWrongRevisionAad": "pockymoe-vault-body-v1\nuser-123\nbbNZDxMlJqPBsWsFLvOi-pnS-vAKzGgs9HevaG1vOgY\n4"
+  },
+  "org": {
+    "approval": {
+      "record": {
+        "approvedAt": 1760000005000,
+        "attachmentId": "BwcHBwcHBwcHBwcHBwcHBw",
+        "certificateHash": "26Z1gYUF-RJelMaTrfKgUoNoKYVj2zzU_nQ33KIKYAs",
+        "memberAccountKeyId": "sYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA",
+        "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+        "ownerAccountKeyId": "bbNZDxMlJqPBsWsFLvOi-pnS-vAKzGgs9HevaG1vOgY",
+        "projectId": "3c9d2e14-8a7b-4c6d-a5e4-f30112233445",
+        "signature": "lBsu6rbv4Bo7OJ9qd3KWejCHtXMfu5WwmHOohwAQNCK6ToKM-YmnVnhMcvY5EatbO2I_8d4AuXcfwL0mJy6tDQ",
+        "version": 1
+      },
+      "signingInput": "pockymoe-project-approve-v1\nbbNZDxMlJqPBsWsFLvOi-pnS-vAKzGgs9HevaG1vOgY\nBwcHBwcHBwcHBwcHBwcHBw\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\nsYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA\n26Z1gYUF-RJelMaTrfKgUoNoKYVj2zzU_nQ33KIKYAs\n1760000005000"
+    },
+    "attachment": {
+      "record": {
+        "attachmentId": "BwcHBwcHBwcHBwcHBwcHBw",
+        "ceiling": {
+          "canCreateThreads": true,
+          "threadAccess": "control",
+          "workspaceAccess": "read"
+        },
+        "createdAt": 1760000004000,
+        "deviceId": "device-1",
+        "expiresAt": null,
+        "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+        "ownerAccountKeyId": "bbNZDxMlJqPBsWsFLvOi-pnS-vAKzGgs9HevaG1vOgY",
+        "projectId": "3c9d2e14-8a7b-4c6d-a5e4-f30112233445",
+        "requireApproval": true,
+        "rosterPin": {
+          "revision": 3,
+          "rosterHash": "swvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w"
+        },
+        "scope": "workspace",
+        "signature": "CAkfGtBMnQewIL5UItdLRLgLGBidhMO0uvhBKj60gQfETsrgxXyJq3JHD9aloym7-1tC6ZwTC3InKFxgOIN8xA",
+        "version": 1,
+        "workspaceId": "workspace-api"
+      },
+      "signingInput": "pockymoe-project-attach-v1\nBwcHBwcHBwcHBwcHBwcHBw\ndevice-1\nbbNZDxMlJqPBsWsFLvOi-pnS-vAKzGgs9HevaG1vOgY\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nworkspace\nworkspace-api\ncontrol\nread\ntrue\ntrue\n1760000004000\n-"
+    },
+    "channel": {
+      "record": {
+        "channelId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+        "createdAt": 1760000007000,
+        "direction": "both",
+        "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+        "projectA": "3c9d2e14-8a7b-4c6d-a5e4-f30112233445",
+        "projectB": "7e1f0a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b",
+        "rosterRevision": 3,
+        "signature": "lqwTDkKGzfCdYPYQ1uueoxSXB3slPyZzUVqkTbye_r3xDCqij1pdtUWsVRHWkjlWEO36-G5lH6CEOv5uip27HQ",
+        "signerAccountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
+        "version": 1
+      },
+      "signingInput": "pockymoe-org-channel-v1\na1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\n7e1f0a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b\nboth\n1760000007000\n3\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
+    },
+    "conventions": "See docs/orgs-and-projects.md. The device owner is `account`; the device is `deviceCertificate.certificate.deviceId`. Signatures are RFC 6979 deterministic (Rust p256), so Rust reproduces them byte for byte; WebCrypto signatures differ but verify.",
+    "effectiveAccess": {
+      "canCreateThreads": true,
+      "scope": "workspace",
+      "threadAccess": "control",
+      "workspaceAccess": "read",
+      "workspaceId": "workspace-api"
+    },
+    "fork": {
+      "record": {
+        "admins": [
+          {
+            "accountKeyId": "GtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk",
+            "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEy9hudshpMoylGujVU5gcq8UFpvHS8M9aqq_ePrfMczRF5yd3AGU0gqy8uYn6oC0JUgrcWD-2qaN0MfBq0c68Zw",
+            "label": "founder",
+            "userId": "user-founder"
+          },
+          {
+            "accountKeyId": "sWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE",
+            "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnamVC5X76SxQ0JoVQThkOD3CM_o4mcmMk4krUcAcu1Sgq2hg83RaaXNNeu4cNmGHByRyrH13YLwnjPFSfTk1OQ",
+            "label": "outsider",
+            "userId": "user-outsider"
+          }
+        ],
+        "closed": false,
+        "createdAt": 1760000002500,
+        "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+        "prevHash": "wfs5_B32eGiQAXb3KbhyoBNZQAUW8Eov7nobiru3FUI",
+        "revision": 3,
+        "signature": "8ic-UASUxQrd8d-ArJv9plFtfjPeP1HptY-Pfhh7wQjAgXSfeTCU-d-ISchsNqKw56J2Gb-z_yRrL_PSvAjX9w",
+        "signerAccountKeyId": "GtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk",
+        "version": 1
+      },
+      "rosterHash": "1vdtXPb_HGvMzXtTyI3HbvNTp4ZBzI2piQ5Hs3YPJss",
+      "signingInput": "pockymoe-org-roster-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\n3\nwfs5_B32eGiQAXb3KbhyoBNZQAUW8Eov7nobiru3FUI\nfalse\n1760000002500\nGtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk\n2\nGtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEy9hudshpMoylGujVU5gcq8UFpvHS8M9aqq_ePrfMczRF5yd3AGU0gqy8uYn6oC0JUgrcWD-2qaN0MfBq0c68Zw\nuser-founder\nfounder\nsWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnamVC5X76SxQ0JoVQThkOD3CM_o4mcmMk4krUcAcu1Sgq2hg83RaaXNNeu4cNmGHByRyrH13YLwnjPFSfTk1OQ\nuser-outsider\noutsider"
+    },
+    "keys": {
+      "admin2": {
+        "accountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
+        "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwdl5b4bmo1lU0lFQFpXyLmKH3S5uV_KZaS66QGqcdnhrnG0kVuM1UcfYs-w0XJLhygeIkhQ1M_9oyEtktkx2Kg",
+        "label": "admin2",
+        "privateKeyPkcs8": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgtTpGR2KZVJyqsZVmjhUHYjCqI7cgoAk6-yB3-Er4cqGhRANCAATB2XlvhuajWVTSUVAWlfIuYofdLm5X8plpLrpAapx2eGucbSRW4zVRx9iz7DRckuHKB4iSFDUz_2jIS2S2THYq",
+        "userId": "user-admin2"
+      },
+      "founder": {
+        "accountKeyId": "GtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk",
+        "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEy9hudshpMoylGujVU5gcq8UFpvHS8M9aqq_ePrfMczRF5yd3AGU0gqy8uYn6oC0JUgrcWD-2qaN0MfBq0c68Zw",
+        "label": "founder",
+        "privateKeyPkcs8": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg-DvNffq_i0KFmMof04FXIDLe7fCuzbb5qhjW3wBw-oOhRANCAATL2G52yGkyjKUa6NVTmByrxQWm8dLwz1qqr94-t8xzNEXnJ3cAZTSCrLy5ifqgLQlSCtxYP7apo3Qx8GrRzrxn",
+        "userId": "user-founder"
+      },
+      "member": {
+        "accountKeyId": "sYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA",
+        "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETo-rm6vqDYbfH8dEFYZJWUQNZ-UDgwc6j6bkQVT2uVP9AL4YxHhVO-KtQdf04pm-OPmpVKrSDq2gE58yFC5sVA",
+        "label": "member",
+        "privateKeyPkcs8": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgaEVKt2wt-Haq3BrGTKTKZE_6xFrvM4J6ynWnnjiUj--hRANCAAROj6ubq-oNht8fx0QVhklZRA1n5QODBzqPpuRBVPa5U_0AvhjEeFU74q1B1_Timb44-alUqtIOraATnzIULmxU",
+        "userId": "user-member"
+      },
+      "outsider": {
+        "accountKeyId": "sWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE",
+        "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnamVC5X76SxQ0JoVQThkOD3CM_o4mcmMk4krUcAcu1Sgq2hg83RaaXNNeu4cNmGHByRyrH13YLwnjPFSfTk1OQ",
+        "label": "outsider",
+        "privateKeyPkcs8": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgYlot1c5Sr1P8PQxJko6fySJIsaCmFIqsEP6T0B6ZG6ehRANCAASdqZULlfvpLFDQmhVBOGQ4PcIz-jiZyYyTiStRwBy7VKCraGDzdFppc0167hw2YYcHJHKsfXdgvCeM8VJ9OTU5",
+        "userId": "user-outsider"
+      }
+    },
+    "membership": {
+      "certificateHash": "26Z1gYUF-RJelMaTrfKgUoNoKYVj2zzU_nQ33KIKYAs",
+      "record": {
+        "issuedAt": 1760000003000,
+        "member": {
+          "accountKeyId": "sYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA",
+          "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETo-rm6vqDYbfH8dEFYZJWUQNZ-UDgwc6j6bkQVT2uVP9AL4YxHhVO-KtQdf04pm-OPmpVKrSDq2gE58yFC5sVA",
+          "label": "member",
+          "userId": "user-member"
+        },
+        "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+        "projectId": "3c9d2e14-8a7b-4c6d-a5e4-f30112233445",
+        "role": "contributor",
+        "rosterRevision": 3,
+        "signature": "2CO8oBiXKComoFdCZJ56DQaxgsejzMkZ3KEnMAv6cY29DhPtgwlJQZdplxAcJPzTCLmctxGmkET7u71aw7lu_g",
+        "signerAccountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
+        "version": 1
+      },
+      "signingInput": "pockymoe-project-member-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\nuser-member\nmember\nsYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETo-rm6vqDYbfH8dEFYZJWUQNZ-UDgwc6j6bkQVT2uVP9AL4YxHhVO-KtQdf04pm-OPmpVKrSDq2gE58yFC5sVA\ncontributor\n1760000003000\n3\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
+    },
+    "negative": {
+      "membershipSignedByNonAdmin": {
+        "issuedAt": 1760000003000,
+        "member": {
+          "accountKeyId": "sYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA",
+          "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETo-rm6vqDYbfH8dEFYZJWUQNZ-UDgwc6j6bkQVT2uVP9AL4YxHhVO-KtQdf04pm-OPmpVKrSDq2gE58yFC5sVA",
+          "label": "member",
+          "userId": "user-member"
+        },
+        "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+        "projectId": "3c9d2e14-8a7b-4c6d-a5e4-f30112233445",
+        "role": "contributor",
+        "rosterRevision": 3,
+        "signature": "ZAS8m8sg6tliG_lsdAptLm9hfCsmvML-s6tdk1f0ci5lFN5oMoVNEy14sgQCMVjRNX5gwqdFRQE4lFY_ncTXNw",
+        "signerAccountKeyId": "sWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE",
+        "version": 1
+      },
+      "rosterSignedByRemovedAdmin": {
+        "admins": [
+          {
+            "accountKeyId": "GtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk",
+            "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEy9hudshpMoylGujVU5gcq8UFpvHS8M9aqq_ePrfMczRF5yd3AGU0gqy8uYn6oC0JUgrcWD-2qaN0MfBq0c68Zw",
+            "label": "founder",
+            "userId": "user-founder"
+          },
+          {
+            "accountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
+            "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwdl5b4bmo1lU0lFQFpXyLmKH3S5uV_KZaS66QGqcdnhrnG0kVuM1UcfYs-w0XJLhygeIkhQ1M_9oyEtktkx2Kg",
+            "label": "admin2",
+            "userId": "user-admin2"
+          }
+        ],
+        "closed": false,
+        "createdAt": 1760000008000,
+        "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+        "prevHash": "swvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w",
+        "revision": 4,
+        "signature": "kdWbAhlTTb7LNEaDeFzSr1LoSrQar1wMy7s0yZWwrNKd4mmLMgbw6Q4k7S4y1JJG5MLhFVDYgqv9y5cPjHwtBA",
+        "signerAccountKeyId": "GtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk",
+        "version": 1
+      }
+    },
+    "revocations": {
+      "attachment": {
+        "record": {
+          "kind": "attachment",
+          "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+          "revokedAt": 1760000006000,
+          "rosterRevision": 3,
+          "signature": "bFKIZ2lXaUX_uiH5CLjkgsNhnMcyXEh7AtJpcWTUVuCm4cLfps2clj1AQZKIWkVOToa9viugxmYmoe-m6MjIag",
+          "signerAccountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
+          "subjectId": "BwcHBwcHBwcHBwcHBwcHBw",
+          "version": 1
+        },
+        "signingInput": "pockymoe-org-revoke-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nattachment\nBwcHBwcHBwcHBwcHBwcHBw\n1760000006000\n3\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
+      },
+      "channel": {
+        "record": {
+          "kind": "channel",
+          "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+          "revokedAt": 1760000006000,
+          "rosterRevision": 3,
+          "signature": "NRjS6D4q0ZOJjfGfBbnA_HMslNjddrgfDwGr6Sp38cKDZLyBn1rVithJPsTSVRl1gYSDX7fmBDTRBYZB5jRvow",
+          "signerAccountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
+          "subjectId": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+          "version": 1
+        },
+        "signingInput": "pockymoe-org-revoke-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nchannel\na1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d\n1760000006000\n3\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
+      },
+      "membership": {
+        "record": {
+          "kind": "membership",
+          "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+          "revokedAt": 1760000006000,
+          "rosterRevision": 3,
+          "signature": "LCfF9rXXDMzMArR1RRAntcWs_SD9jzLv-aRFh-XSP1zwEEVZGuK4olT7Tcaz694tT3qOF_A4vjEwPzRa-4oGNg",
+          "signerAccountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
+          "subjectId": "3c9d2e14-8a7b-4c6d-a5e4-f30112233445/sYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA",
+          "version": 1
+        },
+        "signingInput": "pockymoe-org-revoke-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nmembership\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445/sYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA\n1760000006000\n3\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
+      },
+      "project": {
+        "record": {
+          "kind": "project",
+          "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+          "revokedAt": 1760000006000,
+          "rosterRevision": 3,
+          "signature": "AQYFlItlbZoosjMKEtrVH4ZCwCkjW_GC-98CrLfX15c_vyMles0LI9dr0liFBHKEdkg2qFLAzWAdg3Bdf3wkEw",
+          "signerAccountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
+          "subjectId": "7e1f0a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b",
+          "version": 1
+        },
+        "signingInput": "pockymoe-org-revoke-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nproject\n7e1f0a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b\n1760000006000\n3\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
+      }
+    },
+    "rosters": [
+      {
+        "record": {
+          "admins": [
+            {
+              "accountKeyId": "GtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk",
+              "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEy9hudshpMoylGujVU5gcq8UFpvHS8M9aqq_ePrfMczRF5yd3AGU0gqy8uYn6oC0JUgrcWD-2qaN0MfBq0c68Zw",
+              "label": "founder",
+              "userId": "user-founder"
+            }
+          ],
+          "closed": false,
+          "createdAt": 1760000000000,
+          "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+          "prevHash": null,
+          "revision": 1,
+          "signature": "3dVGqXR7M0QuvcmzS9BRICbxpccS3MgmVVNfct15gcDK7uuiN_M7PcKzzXClepJ4IgcM82RQRilIwW5-97sGbQ",
+          "signerAccountKeyId": "GtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk",
+          "version": 1
+        },
+        "rosterHash": "-7EGWlFwaKKVoCuMFnVRJ8mbVszFi1UVfKq-VQ-90pE",
+        "signingInput": "pockymoe-org-roster-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\n1\n-\nfalse\n1760000000000\nGtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk\n1\nGtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEy9hudshpMoylGujVU5gcq8UFpvHS8M9aqq_ePrfMczRF5yd3AGU0gqy8uYn6oC0JUgrcWD-2qaN0MfBq0c68Zw\nuser-founder\nfounder"
+      },
+      {
+        "record": {
+          "admins": [
+            {
+              "accountKeyId": "GtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk",
+              "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEy9hudshpMoylGujVU5gcq8UFpvHS8M9aqq_ePrfMczRF5yd3AGU0gqy8uYn6oC0JUgrcWD-2qaN0MfBq0c68Zw",
+              "label": "founder",
+              "userId": "user-founder"
+            },
+            {
+              "accountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
+              "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwdl5b4bmo1lU0lFQFpXyLmKH3S5uV_KZaS66QGqcdnhrnG0kVuM1UcfYs-w0XJLhygeIkhQ1M_9oyEtktkx2Kg",
+              "label": "admin2",
+              "userId": "user-admin2"
+            }
+          ],
+          "closed": false,
+          "createdAt": 1760000001000,
+          "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+          "prevHash": "-7EGWlFwaKKVoCuMFnVRJ8mbVszFi1UVfKq-VQ-90pE",
+          "revision": 2,
+          "signature": "mP2tU8wtsMexN13bwE0Apb-U6xsLU7HK0XfKnqmeJkFhTuu4hMEJk3lINEhu8K1oKipJzaN0-WAbj636eWI8Lw",
+          "signerAccountKeyId": "GtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk",
+          "version": 1
+        },
+        "rosterHash": "wfs5_B32eGiQAXb3KbhyoBNZQAUW8Eov7nobiru3FUI",
+        "signingInput": "pockymoe-org-roster-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\n2\n-7EGWlFwaKKVoCuMFnVRJ8mbVszFi1UVfKq-VQ-90pE\nfalse\n1760000001000\nGtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk\n2\nGtHLgiLQxnyhZjMiqAvHfad51TDEiD9ATMk-AOZWTbk\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEy9hudshpMoylGujVU5gcq8UFpvHS8M9aqq_ePrfMczRF5yd3AGU0gqy8uYn6oC0JUgrcWD-2qaN0MfBq0c68Zw\nuser-founder\nfounder\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwdl5b4bmo1lU0lFQFpXyLmKH3S5uV_KZaS66QGqcdnhrnG0kVuM1UcfYs-w0XJLhygeIkhQ1M_9oyEtktkx2Kg\nuser-admin2\nadmin2"
+      },
+      {
+        "record": {
+          "admins": [
+            {
+              "accountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
+              "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwdl5b4bmo1lU0lFQFpXyLmKH3S5uV_KZaS66QGqcdnhrnG0kVuM1UcfYs-w0XJLhygeIkhQ1M_9oyEtktkx2Kg",
+              "label": "admin2",
+              "userId": "user-admin2"
+            }
+          ],
+          "closed": false,
+          "createdAt": 1760000002000,
+          "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+          "prevHash": "wfs5_B32eGiQAXb3KbhyoBNZQAUW8Eov7nobiru3FUI",
+          "revision": 3,
+          "signature": "kXsgABV-9os_ZcXLhBST5nDU9fRlsZ7g0H8PlOQ8jvxL16IYURwv_9wbhKevBBNw6dR5bNc532TrSlcMwF2oPg",
+          "signerAccountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
+          "version": 1
+        },
+        "rosterHash": "swvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w",
+        "signingInput": "pockymoe-org-roster-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\n3\nwfs5_B32eGiQAXb3KbhyoBNZQAUW8Eov7nobiru3FUI\nfalse\n1760000002000\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes\n1\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwdl5b4bmo1lU0lFQFpXyLmKH3S5uV_KZaS66QGqcdnhrnG0kVuM1UcfYs-w0XJLhygeIkhQ1M_9oyEtktkx2Kg\nuser-admin2\nadmin2"
+      }
+    ]
   }
 }
