@@ -25,7 +25,8 @@ and `lib.rs` (API-only mode); Web `apps/supervisor-web/src/lib/account*.ts`,
 `.github/workflows/pages-deploy.yml`. Shared interop vectors:
 `crates/relay/test-fixtures/account-key-v2.json`,
 `crates/supervisor/tests/fixtures/account-key-v2.json` and
-`apps/supervisor-web/src/lib/fixtures/accountKeyVectors.json`.
+`apps/supervisor-web/src/lib/fixtures/accountKeyVectors.json`. Their `org`
+section holds the [org and project record](orgs-and-projects.md) vectors.
 
 ## Threat model
 

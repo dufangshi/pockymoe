@@ -2509,9 +2509,12 @@ dependencies = [
 name = "pockymoe-protocol"
 version = "0.14.5"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
+ "p256",
  "serde",
  "serde_json",
+ "sha2",
  "uuid",
 ]
 

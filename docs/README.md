@@ -34,6 +34,7 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [Relay account security and encrypted transport](relay-security-operations.zh.md)
 - [Relay admin console](relay-admin.md): sections, server health and thresholds, admin actions, recorded statistics, retention and privacy, reads at scale, the admin API
 - [Account key trust](account-key-trust.md): device binding, strict mode, signed sharing, static Web hosting, migration
+- [Orgs and projects](orgs-and-projects.md): signed admin roster chain, attachments, memberships, revocations, channels and project access
 - [Device web previews through the relay](port-previews.md)
 
 **Features and interfaces**
