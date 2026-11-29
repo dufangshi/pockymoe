@@ -558,6 +558,7 @@ fn state_install(
         attachment: serde_json::to_value(a).unwrap(),
         rosters: values(rosters),
         resolve_fork: false,
+        revocations: Vec::new(),
     };
     env.state
         .db
@@ -1330,7 +1331,11 @@ async fn removed_admins_irrelevant_subjects_and_future_dates_cannot_fill_or_misu
         })
         .collect();
     let report = ingest_now(&env, revocations(&flood));
-    assert_eq!((report.accepted, report.refused_count), (0, 0));
+    assert_eq!(report.accepted, 0);
+    assert_eq!(report.refused_count, MAX_PUSH_ITEMS as u64);
+    assert!(refused_codes(&report)
+        .iter()
+        .all(|c| *c == "org_signer_not_admin"));
     let irrelevant = [
         revocation(
             RevocationKind::Membership,
@@ -1355,8 +1360,9 @@ async fn removed_admins_irrelevant_subjects_and_future_dates_cannot_fill_or_misu
             3,
         ),
     ];
-    assert_eq!(ingest_now(&env, revocations(&irrelevant)).accepted, 0);
-    assert_eq!(tombstones(&env), 0);
+    // A current admin may end what this device does not hold yet: kept.
+    assert_eq!(ingest_now(&env, revocations(&irrelevant)).accepted, 4);
+    assert_eq!(tombstones(&env), 4);
     // A revocation dated after now would also end certificates not issued yet.
     let future = revocation(
         RevocationKind::Membership,
@@ -1380,7 +1386,7 @@ async fn removed_admins_irrelevant_subjects_and_future_dates_cannot_fill_or_misu
     );
     assert_eq!(ingest_now(&env, revocations(&[real])).accepted, 1);
     assert!(access(&env, "member").is_empty());
-    assert_eq!(tombstones(&env), 1);
+    assert_eq!(tombstones(&env), 5);
 }
 
 #[tokio::test]
@@ -1648,4 +1654,314 @@ async fn replayed_fork_evidence_and_refused_attaches_write_nothing() {
     let replay = ingest_now(&env, push_fork());
     assert!(!replay.changed && replay.frozen.is_empty());
     assert_eq!(generation(&env), frozen);
+}
+
+// ---------------------------------------------------------------------------
+// Second review (#202)
+
+fn bad_signature(mut r: OrgRevocation) -> OrgRevocation {
+    r.signature = sign("outsider", &org::revocation_signing_input(&r));
+    r
+}
+
+#[tokio::test]
+async fn a_member_removed_before_this_device_saw_them_cannot_come_back() {
+    let env = env().await;
+    assert_eq!(
+        attach(&env, &attachment_with(|_| {}), &chain_records(), false)
+            .await
+            .0,
+        200
+    );
+    let old = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    // The revocation arrives before the certificate it ends.
+    let removal = revocation(
+        RevocationKind::Membership,
+        &membership_subject("member"),
+        T0 + 6000,
+        "admin2",
+        3,
+    );
+    assert_eq!(ingest_now(&env, revocations(&[removal])).accepted, 1);
+    let (cert, _) = member_browser("member");
+    assert_eq!(
+        register(&env, &cert, std::slice::from_ref(&old)).await.0,
+        403
+    );
+    assert_eq!(
+        refused_codes(&ingest_now(&env, memberships(&[old]))),
+        ["org_revoked"]
+    );
+    assert!(access(&env, "member").is_empty());
+}
+
+#[tokio::test]
+async fn a_project_closed_or_a_member_removed_before_attaching_is_never_honoured() {
+    let env = env().await;
+    let chain = chain_records();
+    assert_eq!(
+        attach(&env, &attachment_with(|_| {}), &chain, false)
+            .await
+            .0,
+        200
+    );
+    // Another project of the same org, closed before the owner attached it.
+    let closed = revocation(RevocationKind::Project, PROJECT_B, T0 + 6000, "admin2", 3);
+    assert_eq!(ingest_now(&env, revocations(&[closed])).accepted, 1);
+    let b = attachment_with(|b| {
+        b.attachment_id = B64.encode([9u8; 16]);
+        b.project_id = PROJECT_B.into();
+    });
+    let (status, body) = attach(&env, &b, &chain, false).await;
+    assert_eq!((status, body["code"].as_str()), (409, Some("org_revoked")));
+
+    // A device that never knew the org: the attach request carries the org's
+    // revocations, applied before anyone can register.
+    let fresh = env_without_attachment().await;
+    let a = attachment_with(|_| {});
+    let close = revocation(RevocationKind::Project, PROJECT, T0 + 6000, "admin2", 3);
+    let (status, body) = owner_call(
+        &fresh,
+        "PUT",
+        &format!("/api/transport/project-attachments/{}", a.attachment_id),
+        json!({"attachment":a,"rosters":chain,"revocations":[close]}),
+    )
+    .await;
+    assert_eq!((status, body["code"].as_str()), (409, Some("org_revoked")));
+    let removal = revocation(
+        RevocationKind::Membership,
+        &membership_subject("member"),
+        T0 + 6000,
+        "admin2",
+        3,
+    );
+    let (status, _) = owner_call(
+        &fresh,
+        "PUT",
+        &format!("/api/transport/project-attachments/{}", a.attachment_id),
+        json!({"attachment":a,"rosters":chain,"revocations":[removal]}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let old = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    let (cert, _) = member_browser("member");
+    assert_eq!(register(&fresh, &cert, &[old]).await.0, 403);
+}
+
+async fn env_without_attachment() -> Env {
+    self::env().await
+}
+
+#[tokio::test]
+async fn a_revocation_signed_in_office_survives_its_signers_removal() {
+    let chain = chain_records();
+    let r4 = roster(
+        ORG,
+        4,
+        Some(&chain[2]),
+        &["admin2", "admin3"],
+        "admin2",
+        T0 + 7000,
+    );
+    let r5 = roster(ORG, 5, Some(&r4), &["admin3"], "admin3", T0 + 9000);
+    let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    let revoke_at = |at| {
+        revocation(
+            RevocationKind::Membership,
+            &membership_subject("member"),
+            at,
+            "admin2",
+            3,
+        )
+    };
+    // The removal and the revocation arrive in the same push.
+    let env = env().await;
+    assert_eq!(
+        attach(&env, &attachment_with(|_| {}), &chain, false)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        ingest_now(&env, memberships(std::slice::from_ref(&m))).accepted,
+        1
+    );
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            rosters: values(&[r4.clone(), r5.clone()]),
+            revocations: values(&[revoke_at(T0 + 8000)]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.accepted, 3, "{:?}", report.refused);
+    assert!(access(&env, "member").is_empty());
+    // The device learnt of the removal first; the revocation comes later.
+    let env = self::env().await;
+    assert_eq!(
+        attach(&env, &attachment_with(|_| {}), &chain, false)
+            .await
+            .0,
+        200
+    );
+    let re = membership("member", ProjectRole::Contributor, "admin3", 4, T0 + 7500);
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            rosters: values(&[r4, r5]),
+            memberships: values(&[re]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.accepted, 3, "{:?}", report.refused);
+    assert_eq!(access(&env, "member").len(), 1);
+    // Dated after the removal: no longer admin2's to sign.
+    assert_eq!(
+        refused_codes(&ingest_now(&env, revocations(&[revoke_at(T0 + 9500)]))),
+        ["org_signer_not_admin"]
+    );
+    assert_eq!(access(&env, "member").len(), 1);
+    assert_eq!(
+        ingest_now(&env, revocations(&[revoke_at(T0 + 8000)])).accepted,
+        1
+    );
+    assert!(access(&env, "member").is_empty());
+}
+
+#[tokio::test]
+async fn future_dated_certificates_and_channels_are_refused_and_revocations_win() {
+    let env = env().await;
+    assert_eq!(
+        attach(&env, &attachment_with(|_| {}), &chain_records(), false)
+            .await
+            .0,
+        200
+    );
+    let now = owner_trust::now();
+    let far = membership(
+        "member",
+        ProjectRole::Contributor,
+        "admin2",
+        3,
+        now + 3600 * 1000,
+    );
+    assert_eq!(
+        refused_codes(&ingest_now(&env, memberships(&[far]))),
+        ["org_record_future"]
+    );
+    let mut ch = ProjectChannel {
+        version: 1,
+        channel_id: "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d".into(),
+        org_id: ORG.into(),
+        project_a: PROJECT.into(),
+        project_b: PROJECT_B.into(),
+        direction: pockymoe_protocol::org::ChannelDirection::Both,
+        created_at: now + 3600 * 1000,
+        roster_revision: 3,
+        signer_account_key_id: kid("admin2"),
+        signature: String::new(),
+    };
+    ch.signature = sign("admin2", &org::channel_signing_input(&ch));
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            channels: values(&[ch]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(refused_codes(&report), ["org_record_future"]);
+    // Within the clock skew a certificate is taken, and a revocation dated
+    // after it ends it.
+    let near = membership(
+        "member",
+        ProjectRole::Contributor,
+        "admin2",
+        3,
+        now + 60 * 1000,
+    );
+    assert_eq!(ingest_now(&env, memberships(&[near])).accepted, 1);
+    assert_eq!(access(&env, "member").len(), 1);
+    let removal = revocation(
+        RevocationKind::Membership,
+        &membership_subject("member"),
+        now + 120 * 1000,
+        "admin2",
+        3,
+    );
+    assert_eq!(ingest_now(&env, revocations(&[removal])).accepted, 1);
+    assert!(access(&env, "member").is_empty());
+}
+
+#[tokio::test]
+async fn forged_records_cannot_starve_a_revocation_or_fill_the_tombstones() {
+    let env = env().await;
+    assert_eq!(
+        attach(&env, &attachment_with(|_| {}), &chain_records(), false)
+            .await
+            .0,
+        200
+    );
+    let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    assert_eq!(ingest_now(&env, memberships(&[m])).accepted, 1);
+    let subject = membership_subject("member");
+    let mut push: Vec<_> = (0..2 * MAX_BAD_SIGNATURES as i64)
+        .map(|n| {
+            bad_signature(revocation(
+                RevocationKind::Membership,
+                &subject,
+                T0 + 7000 + n,
+                "admin2",
+                3,
+            ))
+        })
+        .collect();
+    push.push(revocation(
+        RevocationKind::Membership,
+        &subject,
+        T0 + 6000,
+        "admin2",
+        3,
+    ));
+    let report = ingest_now(&env, revocations(&push));
+    assert_eq!(report.accepted, 1, "{:?}", refused_codes(&report));
+    assert!(access(&env, "member").is_empty());
+    // Subjects not held here are capped per org and refused one by one; a
+    // revocation of something held is still stored.
+    let env = self::env().await;
+    assert_eq!(
+        attach(&env, &attachment_with(|_| {}), &chain_records(), false)
+            .await
+            .0,
+        200
+    );
+    let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    assert_eq!(ingest_now(&env, memberships(&[m])).accepted, 1);
+    env.state
+        .db
+        .with(|c| {
+            for n in 0..MAX_REVOCATIONS {
+                c.execute(
+                    "INSERT INTO org_revocations VALUES(?1,'channel',?2,1,'{}')",
+                    params![ORG, format!("seed-{n}")],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let report = ingest_now(
+        &env,
+        revocations(&[
+            revocation(
+                RevocationKind::Membership,
+                &membership_subject("stranger"),
+                T0 + 6000,
+                "admin2",
+                3,
+            ),
+            revocation(RevocationKind::Membership, &subject, T0 + 6000, "admin2", 3),
+        ]),
+    );
+    assert_eq!(report.accepted, 1);
+    assert_eq!(refused_codes(&report), ["org_state_limit"]);
+    assert!(access(&env, "member").is_empty());
 }

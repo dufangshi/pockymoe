@@ -548,8 +548,8 @@ access; tests in `projects_tests.rs`), the project rows in
 Limits: 64 attachments; per org 1024 certificates and 256 channels; 1024
 approvals per attachment. A record that would go over one is refused alone
 (`org_state_limit` in `refused`); the rest of the push still applies.
-Revocations have no count limit: only those that end something the device
-holds are stored (below), so their number is bounded by what it holds. A push
+Revocations of something the device holds are never refused for space; other
+revocations are capped at 4096 per org and refused one by one beyond that. A push
 with more than 4096 records of one kind is refused as a whole
 (`429 org_state_limit`).
 
@@ -565,12 +565,14 @@ The owner's browser signs the attachment and sends it in an owner-signed
 `PUT /api/transport/project-attachments/{attachmentId}`:
 
 ```json
-{"attachment": {…}, "rosters": [revision 1, …], "resolveFork": false}
+{"attachment": {…}, "rosters": [revision 1, …], "resolveFork": false, "revocations": […]}
 ```
 
 `rosters` is the org's chain from revision 1 at least up to the attachment's
 `rosterPin`; the relay's `GET /relay/orgs/{orgId}/state` `rosters` list fits as
-is. The device checks, in this order:
+is. `revocations` (optional, the same list from that state) is applied in the
+same step, so a project closed or a member removed before the device knew the
+org is never honoured, not even until the next org-state push. The device checks, in this order:
 
 1. The request comes from a registered owner browser (`owner_required` for a
    recipient, `browser_registration_required` without one).
@@ -641,34 +643,41 @@ optionally with `approvals` (owner approvals) and `channels`. The device ignores
   broken links and forgeries are refused.
 - **Revocations**, committed with the rosters before anything else in the
   push, so nothing later in it (a full table, a bad record) keeps them from
-  taking effect. A revocation is stored only if it ends something the device
-  holds or receives in the same push: an attached project, a stored
-  attachment, a certificate or a channel; any other is dropped as irrelevant
-  (counted as `unchanged`). A new one must be signed by an admin of the head
-  (or of the other revision of a fork; `org_signer_not_admin`), while one
-  already stored stays valid after its signer leaves. It may be dated at most
-  five minutes after the device's clock (`org_revocation_future`), since a
-  membership revocation ends every certificate issued before it. A membership
-  revocation also deletes the certificates it ends.
+  taking effect. Any current admin's revocation for an attached org is stored,
+  held subject or not, so a member removed or a project closed before this
+  device saw them stays ended when the certificate or the attachment arrives
+  later (registration, push or attach). A current admin is an admin of the head
+  or of the other revision of a fork. An admin removed since may still revoke
+  what the device holds if the revocation names a revision where they were an
+  admin and is dated no later than the revision that removed them; one dated
+  after is refused (`org_signer_not_admin`). Stored revocations stay valid
+  after their signer leaves. A revocation may be dated at most five minutes
+  after the device's clock (`org_revocation_future`), since a membership
+  revocation ends every certificate issued before it. A membership revocation
+  also deletes the certificates it ends.
 - **Membership certificates** only for projects attached here
   (`project_not_attached`). They need an admin of the stored head and of the
-  revision they name; a frozen or closed org takes none, and one already ended
-  by a revocation is not stored. Per member and project only the newest is
+  revision they name, and may be dated at most five minutes after the device's
+  clock (`org_record_future`), so a revocation dated now ends them; a frozen
+  or closed org takes none, and one already ended by a revocation is not
+  stored. Per member and project only the newest is
   kept: an older one is ignored (`unchanged`) and a newer one replaces it and
   the approvals of the one it replaces. A certificate naming a revision the
   device does not hold yet is refused and accepted when it comes again with
   that revision.
 - **Owner approvals** need the pinned key's signature and a stored attachment
   with the same org and project. The certificate they name may arrive later.
-- **Channels** like certificates, and only if one of their projects is
-  attached here; a different record under a stored channel ID is refused
+- **Channels** like certificates (`createdAt` bounded the same way), and only
+  if one of their projects is attached here; a different record under a stored channel ID is refused
   (`channel_conflict`).
 
 Cost is bounded before any signature is checked: exact duplicates in a push are
-dropped, and records of unknown orgs, unattached projects, irrelevant
-revocations and records already held are sorted out by lookups. After 32
-failed signature checks the rest of the push is refused unverified
-(`org_state_budget`); a legitimate push has none. The stored roster chain is
+dropped, and records of unknown orgs, unattached projects, signers who are not
+admins and records already held are sorted out by lookups. After 32 failed
+signature checks the rest of the push is refused unverified
+(`org_state_budget`); a legitimate push has none. A revocation of something the
+device holds is always verified and does not count toward that budget, so
+forged records cannot starve it. The stored roster chain is
 verified once per content and then reused.
 
 Records of orgs the device has no attachment for are refused (`org_unknown`).

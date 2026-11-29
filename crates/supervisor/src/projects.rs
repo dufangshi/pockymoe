@@ -41,6 +41,8 @@ pub(crate) const MAX_CHANNELS: u64 = 256;
 pub(crate) const MAX_PUSH_ITEMS: usize = 4096;
 /// Refusals reported back for one push (the rest are only logged).
 const MAX_REPORTED_REFUSALS: usize = 64;
+/// Stored org revocations of subjects this device does not hold, per org.
+pub(crate) const MAX_REVOCATIONS: u64 = 4096;
 /// Signatures one push may fail before the rest of it is refused unverified.
 pub(crate) const MAX_BAD_SIGNATURES: u32 = 32;
 /// How far ahead of this device's clock a revocation may be dated: a later
@@ -88,6 +90,11 @@ pub(crate) struct AttachInput {
     /// org is no longer frozen. The pin must be at or above the fork.
     #[serde(default)]
     pub resolve_fork: bool,
+    /// The org's revocations (as in its state), applied with the attachment, so
+    /// a project closed or a member removed before this device knew the org is
+    /// never honoured, not even until the next org-state push.
+    #[serde(default)]
+    pub revocations: Vec<Value>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -550,14 +557,28 @@ fn known_orgs(c: &Connection) -> Result<BTreeMap<String, StoredOrg>> {
     Ok(orgs)
 }
 
+/// The signer was an admin of the revision the revocation names and dated it no
+/// later than the revision that removed them.
+fn signed_in_office(chain: &VerifiedChain, r: &OrgRevocation) -> bool {
+    let signer = r.signer_account_key_id.as_str();
+    let admin = |rev: &Roster| rev.admins.iter().any(|a| a.account_key_id == signer);
+    if !chain.roster_at(r.roster_revision).is_some_and(admin) {
+        return false;
+    }
+    (r.roster_revision + 1..=chain.head().revision)
+        .filter_map(|n| chain.roster_at(n))
+        .find(|rev| !admin(rev))
+        .is_some_and(|removal| r.revoked_at <= removal.created_at)
+}
+
 fn exists(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<bool> {
     Ok(c.query_row(sql, params, |r| r.get(0))?)
 }
 
 /// Whether a revocation ends something this device holds or is receiving in
-/// the same push. Others are dropped, so nobody can fill the tombstone table
+/// the same push.
 /// with subjects that never mattered here.
-fn revocation_relevant(
+fn revocation_held(
     c: &Connection,
     r: &OrgRevocation,
     incoming_members: &std::collections::HashSet<(String, String)>,
@@ -654,11 +675,6 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
             report.refuse("revocation", Some(&r.org_id), "org_unknown");
             continue;
         };
-        if !revocation_relevant(&tx, r, &incoming_members, &incoming_channels)? {
-            // Nothing here to end: not an error, and nothing is stored.
-            report.unchanged += 1;
-            continue;
-        }
         let existing: Option<i64> = tx
             .query_row(
                 "SELECT revoked_at FROM org_revocations WHERE org_id=?1 AND kind=?2 AND subject_id=?3",
@@ -675,8 +691,11 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
             report.refuse("revocation", Some(&r.org_id), "org_revocation_future");
             continue;
         }
-        // A new revocation needs an admin of the head (or of the other fork
-        // revision); stored ones stay valid after their signer leaves.
+        let held = revocation_held(&tx, r, &incoming_members, &incoming_channels)?;
+        // An admin of the head (or of the other fork revision) may revoke
+        // anything of the org, so a member removed before this device saw them
+        // stays removed. One removed since may still have revoked what this
+        // device holds, dated while they were an admin.
         let fork = stored.fork_roster();
         let current = stored.chain.is_admin(&r.signer_account_key_id)
             || fork.as_ref().is_some_and(|f| {
@@ -684,16 +703,37 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
                     .iter()
                     .any(|a| a.account_key_id == r.signer_account_key_id)
             });
-        if !current {
+        if !current && !signed_in_office(&stored.chain, r) {
             report.refuse("revocation", Some(&r.org_id), "org_signer_not_admin");
             continue;
         }
-        if budget.exhausted() {
+        if !current && !held {
+            report.unchanged += 1;
+            continue;
+        }
+        // Tombstones of subjects the device holds are never refused for space;
+        // the others are capped per org.
+        if !held
+            && existing.is_none()
+            && count(
+                &tx,
+                "SELECT count(*) FROM org_revocations WHERE org_id=?1",
+                &r.org_id,
+            )? >= MAX_REVOCATIONS
+        {
+            report.refuse("revocation", Some(&r.org_id), "org_state_limit");
+            continue;
+        }
+        // A revocation that ends something held is always verified; only the
+        // others share the push's failure budget.
+        if !held && budget.exhausted() {
             report.refuse("revocation", Some(&r.org_id), "org_state_budget");
             continue;
         }
         if let Err(e) = org::verify_revocation(&stored.chain, r) {
-            budget.note(&e);
+            if !held {
+                budget.note(&e);
+            }
             report.refuse("revocation", Some(&r.org_id), e.code());
             continue;
         }
@@ -738,6 +778,11 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
         };
         if !attached(&m.org_id, &m.project_id)? {
             report.refuse("membership", Some(&m.org_id), "project_not_attached");
+            continue;
+        }
+        // A certificate from the future could outlive any revocation dated now.
+        if m.issued_at > now + MAX_CLOCK_SKEW_MS {
+            report.refuse("membership", Some(&m.org_id), "org_record_future");
             continue;
         }
         let hash = org::membership_hash(m);
@@ -866,6 +911,10 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
         };
         if !attached(&ch.org_id, &ch.project_a)? && !attached(&ch.org_id, &ch.project_b)? {
             report.refuse("channel", Some(&ch.org_id), "project_not_attached");
+            continue;
+        }
+        if ch.created_at > now + MAX_CLOCK_SKEW_MS {
+            report.refuse("channel", Some(&ch.org_id), "org_record_future");
             continue;
         }
         let json = serde_json::to_string(ch)?;
@@ -1113,7 +1162,14 @@ fn install(
     if let Err(e) = org::verify_attachment(&chain, &a, &ctx) {
         return org_reject(e);
     }
-    if Revocations::verified(&chain, &revocations_of(&tx, &a.org_id)?).attachment_revoked(&a) {
+    let mut known = revocations_of(&tx, &a.org_id)?;
+    known.extend(
+        input
+            .revocations
+            .iter()
+            .filter_map(|v| record::<OrgRevocation>(v).ok()),
+    );
+    if Revocations::verified(&chain, &known).attachment_revoked(&a) {
         return org_reject(OrgError::Revoked);
     }
     // Approvals name the attachment ID, not its ceiling: an owner who widens an
@@ -1471,9 +1527,20 @@ pub(crate) async fn put_endpoint(
     let Ok(Json(input)) = input else {
         return owner_trust::response(owner_trust::reject(400, "org_record_malformed"));
     };
-    let result = state
-        .db
-        .with(|c| install(c, &id, &input, &p, owner_trust::now()));
+    // One database turn: no request runs between the attachment and its
+    // revocations.
+    let result = state.db.with(|c| {
+        let now = owner_trust::now();
+        let installed = install(c, &id, &input, &p, now)?;
+        if !input.revocations.is_empty() {
+            let revocations = OrgStateInput {
+                revocations: input.revocations.clone(),
+                ..Default::default()
+            };
+            ingest(c, &revocations, now)?;
+        }
+        Ok(installed)
+    });
     if result.is_ok() {
         // A replaced attachment may narrow: close what lost access, as a detach does.
         crate::ports::close_unauthorized(&state);

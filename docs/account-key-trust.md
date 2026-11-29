@@ -102,9 +102,10 @@ Limits:
   the attach review shows its admins, and members confirm an admin's safety
   code. A validly signed fork of the roster freezes the org on the device until
   the owner chooses a branch, and while frozen the device honours only what
-  admins of both branches signed. A removed admin cannot store revocations, and
-  revocations of subjects the device does not hold are not stored, so nobody
-  can fill its tombstones.
+  admins of both branches signed. Only current admins store revocations of
+  subjects the device does not hold (capped per org); a removed admin's
+  revocations count only for what the device holds and only if dated while
+  they were an admin.
 - **Unbound devices** remain fully controlled by the relay, which can also bind
   them to a key of its choice.
 - **Port previews** are not end-to-end encrypted. The relay terminates preview
@@ -1432,7 +1433,7 @@ senders).
 | `PUT /api/transport/grants/{grantId}` | Owner | Grant → `{grant}` (with `createdAt`, `createdBy`) |
 | `DELETE /api/transport/grants/{grantId}` | Owner | → `{}` |
 | `GET /api/transport/project-attachments` | Owner | → `{attachments, orgs, memberships, revocations, channels}` ([orgs and projects](orgs-and-projects.md#attaching)) |
-| `PUT /api/transport/project-attachments/{attachmentId}` | Owner | `{attachment, rosters, resolveFork?}` → `{attachment, createdAt, createdBy, status}`; 409 `device_in_other_org`, `org_fork`, `org_revoked`, `attachment_limit` |
+| `PUT /api/transport/project-attachments/{attachmentId}` | Owner | `{attachment, rosters, resolveFork?, revocations?}` → `{attachment, createdAt, createdBy, status}`; 409 `device_in_other_org`, `org_fork`, `org_revoked`, `attachment_limit` |
 | `DELETE /api/transport/project-attachments/{attachmentId}` | Owner | → `{}` |
 | `PUT /api/transport/org-state` | Encrypted | The relay's org state object or `{orgs: [...]}` → `{accepted, unchanged, refused, refusedCount, frozen}`; 429 `org_state_limit` for more than 4096 records of one kind (a record over a stored limit is only listed in `refused`) |
 | `POST /api/port-mappings/{id}/lease` | Owner | → `{leaseId, expiresAt}`; 404 `mapping_not_found`, 403 `owner_required` |
