@@ -1141,11 +1141,16 @@ async fn list_members(
     let caller = caller(&conn, &state, &headers)?;
     let (org, m) = member_org(&conn, &caller, &org_id)?;
     let admin = m.role == "admin";
-    // Members see who is in the org and their role; admins also see keys.
+    // Members see who is in the org and their role; admins also see the
+    // confirmed key and the key the member's vault holds now, with its public
+    // key, which admins' browsers put in the certificates and roster revisions
+    // they sign (after checking it hashes to the confirmed key).
     let members: Vec<Value> = conn
         .prepare(
-            "SELECT m.user_id,u.username,m.role,m.account_key_id,m.joined_at FROM relay_org_members m
+            "SELECT m.user_id,u.username,m.role,m.account_key_id,m.joined_at,v.account_key_id,v.account_public_key
+             FROM relay_org_members m
              JOIN relay_users u ON u.id=m.user_id
+             LEFT JOIN relay_account_vaults v ON v.user_id=m.user_id
              WHERE m.org_id=?1 AND m.removed_at IS NULL ORDER BY u.username COLLATE NOCASE",
         )
         .and_then(|mut stmt| {
@@ -1158,6 +1163,8 @@ async fn list_members(
                 if admin {
                     value["accountKeyId"] = json!(row.get::<_, Option<String>>(3)?);
                     value["joinedAt"] = json!(row.get::<_, String>(4)?);
+                    value["currentAccountKeyId"] = json!(row.get::<_, Option<String>>(5)?);
+                    value["accountPublicKey"] = json!(row.get::<_, Option<String>>(6)?);
                 }
                 Ok(value)
             })?

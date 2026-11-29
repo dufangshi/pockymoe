@@ -16,8 +16,10 @@ trusting the relay; whoever delivers them can only withhold, never forge.
 
 Code: `crates/protocol/src/org.rs` (records, signing inputs, chain, fork and
 access rules; tests in `org_tests.rs`) and
-`apps/supervisor-web/src/lib/orgProtocol.ts` (signing inputs, hashes and
-signature checks). Interop vectors are the `org` section of the three shared
+`apps/supervisor-web/src/lib/orgProtocol.ts` (the same signing inputs, hashes,
+chain with pins and forks, admin-signed record rules, revocation state and
+clamp, which the browser applies to everything it shows or signs; tests in
+`orgProtocol.test.ts`). Interop vectors are the `org` section of the three shared
 fixture files listed in [account key trust](account-key-trust.md).
 
 ## Conventions
@@ -490,7 +492,7 @@ and the person added are not told about their own devices.
 | Who | Sees |
 | --- | --- |
 | Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, their own certificates and the revocations that name no member or are about their own projects or key (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role), and those projects' attached devices |
-| Org admin | Also members' confirmed account keys, invitations, closed projects and member counts, every certificate and owner approval, attachment records, and the audit |
+| Org admin | Also members' confirmed account keys and the key each member's vault holds now with its public key (`GET /relay/orgs/{orgId}/members`: `accountKeyId`, `currentAccountKeyId`, `accountPublicKey`), which admins' browsers sign into certificates and roster revisions after checking it hashes to the confirmed key; invitations, closed projects and member counts, every certificate and owner approval, attachment records, and the audit |
 | Owner of an attached device | As a member, also every certificate and membership revocation of the projects their devices are attached to and the approvals of their attachments; their devices' attachments and members. An owner who left the org gets only their live attachments (in the org state's `attachments`, everything else empty, and without members in the device's attachment list) to detach them; their attachments give nobody access any more |
 | Anyone else | Nothing: org and project routes answer `404` |
 
