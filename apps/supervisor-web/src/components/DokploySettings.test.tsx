@@ -83,3 +83,20 @@ it('validates budget reserves and reports the actual lifecycle after explicit de
   act(() => setLocale('zh-CN', false));
   expect(env.getByText('已销毁')).toBeVisible();
 });
+
+it('shows a skeleton on first load and renders cached environments immediately on remount', async () => {
+  let resolveRefresh!: (value: ReturnType<typeof environmentsFixture>) => void;
+  vi.mocked(api.fetchEnvironments)
+    .mockResolvedValueOnce(environmentsFixture())
+    .mockImplementationOnce(() => new Promise(resolve => { resolveRefresh = resolve; }));
+
+  const first = render(<MemoryRouter><SettingsDialog open onOpenChange={() => {}} sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]} /></MemoryRouter>);
+  expect(screen.getByTestId('settings-skeleton')).toBeVisible();
+  expect(await screen.findByRole('article', { name: 'Local Dokploy' })).toBeVisible();
+  first.unmount();
+
+  render(<MemoryRouter><SettingsDialog open onOpenChange={() => {}} sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]} /></MemoryRouter>);
+  expect(screen.queryByTestId('settings-skeleton')).toBeNull();
+  expect(screen.getByRole('article', { name: 'Local Dokploy' })).toBeVisible();
+  await act(async () => { resolveRefresh(environmentsFixture()); });
+});

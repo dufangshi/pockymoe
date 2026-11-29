@@ -138,3 +138,22 @@ it('keeps a failed subscription read quiet without silently subscribing, and rol
   await waitFor(() => expect(screen.getByRole('button', { name: '结束时通知你' })).toBeEnabled());
   expect(subscriptions.get('relay/account/notifications/turns/two/thread/turn')).toBe(true);
 });
+
+it('shows a skeleton on first load and renders cached notification preferences immediately on remount', async () => {
+  let calls = 0;
+  vi.mocked(request).mockImplementation((path) => {
+    if (String(path).endsWith('/preferences')) {
+      calls += 1;
+      return calls === 1 ? Promise.resolve({ scope: 'all', devices: [], workspaces: [] }) : new Promise(() => {});
+    }
+    return Promise.resolve({});
+  });
+  const first = render(<NotificationSettings />);
+  expect(screen.getByTestId('settings-skeleton')).toBeVisible();
+  await waitFor(() => expect(screen.getByRole('radio', { name: /所有轮次/ })).toBeChecked());
+  first.unmount();
+
+  render(<NotificationSettings />);
+  expect(screen.queryByTestId('settings-skeleton')).toBeNull();
+  expect(screen.getByRole('radio', { name: /所有轮次/ })).toBeChecked();
+});

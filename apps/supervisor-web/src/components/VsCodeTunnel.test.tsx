@@ -120,3 +120,19 @@ it('Settings offers GitHub and Microsoft sign-in when signed out, and Stop with 
   expect(screen.getByRole('link', { name: 'Open vscode.dev' })).toHaveAttribute('href', 'https://vscode.dev/tunnel/mac-1a2b3c');
   expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled();
 });
+
+it('shows a skeleton on first load and renders cached status immediately on remount', async () => {
+  let calls = 0;
+  api.request.mockImplementation(() => {
+    calls += 1;
+    return calls === 1 ? Promise.resolve(running) : new Promise(() => {});
+  });
+  const first = render(<MemoryRouter><VsCodeTunnelSettings deviceId="dev-1" /></MemoryRouter>);
+  expect(screen.getByTestId('settings-skeleton')).toBeVisible();
+  expect(await screen.findByText('Running as mac-1a2b3c')).toBeVisible();
+  first.unmount();
+
+  render(<MemoryRouter><VsCodeTunnelSettings deviceId="dev-1" /></MemoryRouter>);
+  expect(screen.queryByTestId('settings-skeleton')).toBeNull();
+  expect(screen.getByText('Running as mac-1a2b3c')).toBeVisible();
+});
