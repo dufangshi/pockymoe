@@ -76,11 +76,21 @@ fn live_rows(c: &Connection, time: i64) -> Result<Vec<StoredGrant>> {
         })
         .collect())
 }
+/// A recipient account with live access here: a grant recipient (the owner
+/// signed it), else a project member whose access the device verified
+/// (`projects::live_member`). Registration, principals and revocation pushes
+/// all use this union.
 pub(crate) fn live_account(
     c: &Connection,
     id: &str,
     time: i64,
 ) -> Result<Option<(PinnedAccount, String)>> {
+    if let Some(found) = live_grantee(c, id, time)? {
+        return Ok(Some(found));
+    }
+    crate::projects::live_member(c, id, time)
+}
+fn live_grantee(c: &Connection, id: &str, time: i64) -> Result<Option<(PinnedAccount, String)>> {
     for row in live_rows(c, time)? {
         let g = row.grant.grantee;
         if g.account_key_id == id {
@@ -95,19 +105,25 @@ pub(crate) fn live_account(
     }
     Ok(None)
 }
-/// The account name the owner signed for a grantee, from its newest grant.
+/// The account name the owner signed for a grantee, from its newest grant, or
+/// else the one an admin certified for a project member.
 pub(crate) fn grantee_label(state: &Supervisor, user_id: &str) -> Option<String> {
+    let usable = |label: &String| !label.trim().is_empty();
     state
         .db
         .with(|c| {
-            Ok(rows(c)?
+            let granted = rows(c)?
                 .into_iter()
                 .find(|row| row.grant.grantee.user_id == user_id)
-                .map(|row| row.grant.grantee.label))
+                .map(|row| row.grant.grantee.label)
+                .filter(usable);
+            match granted {
+                Some(label) => Ok(Some(label)),
+                None => Ok(crate::projects::member_label(c, user_id)?.filter(usable)),
+            }
         })
         .ok()
         .flatten()
-        .filter(|label| !label.trim().is_empty())
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 256 && !id.contains(['\n', '\r', '/', '?', '#', '%', '\\'])
@@ -167,7 +183,7 @@ fn validate(c: &Connection, id: &str, g: &Grant) -> Result<()> {
     }
     Ok(())
 }
-fn revoke_orphans(c: &Connection, time: i64) -> Result<()> {
+pub(crate) fn revoke_orphans(c: &Connection, time: i64) -> Result<()> {
     let registrations = c
         .prepare(
             "SELECT browser_id,account_key_id,user_id FROM browser_registrations WHERE role='grantee'",
@@ -228,6 +244,7 @@ fn row_access(g: &Grant) -> EffectiveAccess {
         thread_access: g.thread_access.clone(),
         workspace_access: g.workspace_access.clone(),
         can_create_threads: g.can_create_threads,
+        project_id: None,
     }
 }
 fn lineage(c: &Connection, target: Option<&str>) -> Result<Vec<String>> {
@@ -280,11 +297,21 @@ pub(crate) fn effective_access(
             .filter(|r| r.grant.relay_ref.kind == "share")
             .map(|r| row_access(&r.grant))
             .collect();
-        let grants: Vec<_> = rows
+        let mut grants: Vec<_> = rows
             .iter()
             .filter(|r| r.grant.relay_ref.kind == "grant")
             .map(|r| row_access(&r.grant))
             .collect();
+        // Verified project rows join the grants: a union, highest wins
+        // (docs/orgs-and-projects.md, "Effective access").
+        if let Some(user) = &principal.grantee_user_id {
+            grants.extend(crate::projects::member_access(
+                c,
+                user,
+                &principal.account_key_id,
+                owner_trust::now(),
+            )?);
+        }
         Ok(access::effective_access_from_rows_in(
             false,
             &shares,
@@ -304,6 +331,7 @@ pub(crate) fn owner_only(path: &str) -> bool {
         || path.starts_with("/api/transport/trust")
         || path.starts_with("/api/transport/device-certificate")
         || path.starts_with("/api/transport/grants")
+        || path.starts_with("/api/transport/project-attachments")
         || path.starts_with("/api/ports")
         || path.starts_with("/api/port-mappings")
         || path.starts_with("/api/config")
@@ -347,10 +375,19 @@ pub(crate) fn authorize_path(
 }
 fn has_live_grant(state: &Supervisor, p: &BrowserPrincipal) -> Result<bool> {
     state.db.with(|c| {
-        Ok(live_rows(c, owner_trust::now())?.into_iter().any(|r| {
+        let now = owner_trust::now();
+        if live_rows(c, now)?.into_iter().any(|r| {
             Some(&r.grant.grantee.user_id) == p.grantee_user_id.as_ref()
                 && r.grant.grantee.account_key_id == p.account_key_id
-        }))
+        }) {
+            return Ok(true);
+        }
+        Ok(match &p.grantee_user_id {
+            Some(user) => {
+                !crate::projects::member_access(c, user, &p.account_key_id, now)?.is_empty()
+            }
+            None => false,
+        })
     })
 }
 pub(crate) fn websocket_message_allowed(

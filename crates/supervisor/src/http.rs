@@ -106,6 +106,18 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             "/api/transport/grants/{grantId}",
             put(crate::grants::put_endpoint).delete(crate::grants::delete_endpoint),
         )
+        .route(
+            "/api/transport/project-attachments",
+            get(crate::projects::list_endpoint),
+        )
+        .route(
+            "/api/transport/project-attachments/{attachmentId}",
+            put(crate::projects::put_endpoint).delete(crate::projects::delete_endpoint),
+        )
+        .route(
+            "/api/transport/org-state",
+            put(crate::projects::org_state_endpoint),
+        )
         .route("/api/cli", post(crate::interaction::command))
         .route(
             "/api/agent-models/{connection}/{*path}",

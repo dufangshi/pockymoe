@@ -95,7 +95,7 @@ pub(crate) fn revocation_signing_input(r: &Revocation) -> String {
         r.account_key_id, r.kind, r.subject_id, r.revoked_at
     )
 }
-fn verify_signature(public: &str, input: &str, signature: &str) -> Result<()> {
+pub(crate) fn verify_signature(public: &str, input: &str, signature: &str) -> Result<()> {
     VerifyingKey::from_public_key_der(&B64.decode(public)?)?.verify(
         input.as_bytes(),
         &Signature::from_slice(&B64.decode(signature)?)?,
@@ -178,7 +178,7 @@ pub(crate) fn strict(state: &Supervisor) -> bool {
         .unwrap_or(true)
 }
 pub(crate) fn hint(state: &Supervisor) -> Result<Value> {
-    state.db.with(|c| { let pin=pinned_in(c)?; Ok(json!({"bound":pin.is_some(),"strict":c.query_row("SELECT strict FROM device_owner_trust WHERE singleton=1",[],|r|r.get::<_,bool>(0))?,"accountKeyId":pin.map(|p|p.account_key_id),"capabilities":["remote-bind"]})) })
+    state.db.with(|c| { let pin=pinned_in(c)?; Ok(json!({"bound":pin.is_some(),"strict":c.query_row("SELECT strict FROM device_owner_trust WHERE singleton=1",[],|r|r.get::<_,bool>(0))?,"accountKeyId":pin.map(|p|p.account_key_id),"capabilities":["remote-bind","projects"]})) })
 }
 pub(crate) fn device_id(c: &Connection) -> Result<String> {
     c.query_row(
@@ -562,7 +562,7 @@ fn trust(state: &Supervisor, current: &str) -> Result<Value> {
         let pin=pinned_in(c)?;
         let browsers=c.prepare("SELECT browser_id,role,user_id,registered_at,last_seen_at FROM browser_registrations ORDER BY registered_at,browser_id")?.query_map([],|r|{let id:String=r.get(0)?;Ok(json!({"browserId":id,"role":r.get::<_,String>(1)?,"userId":r.get::<_,Option<String>>(2)?,"registeredAt":r.get::<_,i64>(3)?,"lastSeenAt":r.get::<_,i64>(4)?,"current":id==current}))})?.collect::<rusqlite::Result<Vec<_>>>()?;
         let cert:Option<String>=c.query_row("SELECT certificate_json FROM device_certificates WHERE singleton=1",[],|r|r.get(0)).optional()?;
-        Ok(json!({"deviceId":device_id(c)?,"bound":pin.is_some(),"strict":c.query_row("SELECT strict FROM device_owner_trust WHERE singleton=1",[],|r|r.get::<_,bool>(0))?,"accountKeyId":pin.map(|p|p.account_key_id),"certificate":cert.map(|s|serde_json::from_str::<Value>(&s)).transpose()?,"browsers":browsers,"revocations":c.query_row("SELECT count(*) FROM account_revocations",[],|r|r.get::<_,u64>(0))?}))
+        Ok(json!({"deviceId":device_id(c)?,"bound":pin.is_some(),"strict":c.query_row("SELECT strict FROM device_owner_trust WHERE singleton=1",[],|r|r.get::<_,bool>(0))?,"accountKeyId":pin.map(|p|p.account_key_id),"certificate":cert.map(|s|serde_json::from_str::<Value>(&s)).transpose()?,"browsers":browsers,"revocations":c.query_row("SELECT count(*) FROM account_revocations",[],|r|r.get::<_,u64>(0))?,"projects":crate::projects::summary(c,now())?}))
     })
 }
 pub(crate) fn bootstrap(method: &str, path: &str) -> bool {
@@ -572,7 +572,17 @@ pub(crate) fn bootstrap(method: &str, path: &str) -> bool {
             | ("POST", "/api/transport/browser")
             | ("GET", "/api/transport/enrollment")
             | ("PUT", "/api/transport/revocations")
+            | ("PUT", "/api/transport/org-state")
     )
+}
+/// Trust endpoints that only a signed owner browser reaches (strict or not).
+pub(crate) fn owner_endpoint(path: &str) -> bool {
+    path == "/api/transport/trust"
+        || path == "/api/transport/device-certificate"
+        || path == "/api/transport/grants"
+        || path.starts_with("/api/transport/grants/")
+        || path == "/api/transport/project-attachments"
+        || path.starts_with("/api/transport/project-attachments/")
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -622,11 +632,25 @@ pub(crate) async fn bind_endpoint(
 pub(crate) async fn browser_endpoint(
     State(state): State<Arc<Supervisor>>,
     Extension(_): Extension<EncryptedOwnerRequest>,
-    input: Result<Json<BrowserCertificate>, axum::extract::rejection::JsonRejection>,
+    input: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     let result = input
         .map_err(|_| anyhow::anyhow!("Invalid certificate"))
-        .and_then(|Json(c)| register(&state.db, &c));
+        .and_then(|Json(body)| {
+            let certificate: BrowserCertificate = serde_json::from_value(body.clone())?;
+            // A project member's browser may bring its membership certificates;
+            // they verify like any org state, then registration looks for them.
+            if let Some(memberships) = body["memberships"].as_array().filter(|m| !m.is_empty()) {
+                let input = crate::projects::OrgStateInput {
+                    memberships: memberships.clone(),
+                    ..Default::default()
+                };
+                if let Err(error) = crate::projects::apply(&state, &input) {
+                    tracing::info!(%error, "memberships sent with a browser registration were refused");
+                }
+            }
+            register(&state.db, &certificate)
+        });
     if result.is_ok() {
         crate::secure_transport::invalidate_unauthorized_channels(&state);
     }
@@ -817,6 +841,10 @@ pub fn binding_status(database: &Path) -> Result<Value> {
     if let Some(relay) = relay {
         status["relayStatus"] = serde_json::from_str(&relay)?;
     }
+    let has_projects: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='project_attachments')", [], |r| r.get(0))?;
+    if has_projects && status["bound"] == true {
+        status["projects"] = crate::projects::summary(&c, now())?;
+    }
     Ok(status)
 }
 pub fn reset_account_trust(database: &Path) -> Result<()> {
@@ -850,6 +878,8 @@ fn reset_in(tx: &Connection) -> Result<()> {
         )?;
     }
     tx.execute_batch("DELETE FROM preview_leases WHERE browser_id IS NOT NULL; DELETE FROM browser_registrations; DELETE FROM device_certificates; DELETE FROM device_grants; DELETE FROM peer_certificates; DELETE FROM owner_port_mappings; DELETE FROM kv WHERE key='relayTrustStatus'; UPDATE device_owner_trust SET account_key_id=NULL,account_public_key=NULL,enroll_secret=NULL,bound_at=NULL,web_origin=NULL,strict=0 WHERE singleton=1;")?;
+    // Attachments were signed by the old key; org tombstones stay.
+    crate::projects::reset_in(tx)?;
     Ok(())
 }
 

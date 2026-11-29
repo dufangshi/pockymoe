@@ -1,0 +1,1251 @@
+use super::*;
+use crate::owner_trust::tests::{
+    account_key, browser_certificate, decoded, encrypted, live_owner_for_device, session_key,
+    vectors,
+};
+use crate::owner_trust::BrowserCertificate;
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
+use p256::{
+    ecdsa::{signature::Signer, Signature, SigningKey},
+    pkcs8::EncodePublicKey,
+};
+use pockymoe_protocol::org::{
+    AttachmentScope, Ceiling, OrgAccount, ProjectRole, ThreadAccess, WorkspaceAccess,
+};
+use rand::rngs::OsRng;
+use sha2::{Digest, Sha256};
+
+// The ids, keys and times of the protocol vectors (`org` in the fixture files).
+pub(crate) const ORG: &str = "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70";
+const OTHER_ORG: &str = "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a";
+pub(crate) const PROJECT: &str = "3c9d2e14-8a7b-4c6d-a5e4-f30112233445";
+const PROJECT_B: &str = "7e1f0a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b";
+pub(crate) const DEVICE: &str = "device-1";
+pub(crate) const WORKSPACE: &str = "workspace-api";
+const OTHER_WORKSPACE: &str = "workspace-private";
+const T0: i64 = 1_760_000_000_000;
+
+/// The device owner is the fixture account; everyone else has the protocol
+/// tests' deterministic key.
+pub(crate) fn key(name: &str) -> SigningKey {
+    if name == "owner" {
+        return account_key();
+    }
+    let seed = Sha256::digest(format!("pockymoe-org-test-key\n{name}").as_bytes());
+    SigningKey::from_bytes(&seed).unwrap()
+}
+fn public(k: &SigningKey) -> String {
+    B64.encode(k.verifying_key().to_public_key_der().unwrap().as_bytes())
+}
+pub(crate) fn account(name: &str) -> OrgAccount {
+    let public = public(&key(name));
+    OrgAccount {
+        user_id: format!("user-{name}"),
+        label: name.to_string(),
+        account_key_id: org::account_key_id(&public).unwrap(),
+        account_public_key: public,
+    }
+}
+fn kid(name: &str) -> String {
+    account(name).account_key_id
+}
+fn sign(name: &str, input: &str) -> String {
+    let signature: Signature = key(name).sign(input.as_bytes());
+    B64.encode(signature.to_bytes())
+}
+fn roster(
+    org_id: &str,
+    revision: u64,
+    prev: Option<&Roster>,
+    admins: &[&str],
+    signer: &str,
+    created_at: i64,
+) -> Roster {
+    let mut admins: Vec<_> = admins.iter().map(|a| account(a)).collect();
+    admins.sort_by(|a, b| a.account_key_id.cmp(&b.account_key_id));
+    let mut r = Roster {
+        version: 1,
+        org_id: org_id.into(),
+        revision,
+        prev_hash: prev.map(org::roster_hash),
+        admins,
+        closed: false,
+        created_at,
+        signer_account_key_id: kid(signer),
+        signature: String::new(),
+    };
+    r.signature = sign(signer, &org::roster_signing_input(&r));
+    r
+}
+/// r1 founder; r2 founder adds admin2; r3 admin2 removes founder (the vectors).
+pub(crate) fn chain_records() -> Vec<Roster> {
+    let r1 = roster(ORG, 1, None, &["founder"], "founder", T0);
+    let r2 = roster(
+        ORG,
+        2,
+        Some(&r1),
+        &["founder", "admin2"],
+        "founder",
+        T0 + 1000,
+    );
+    let r3 = roster(ORG, 3, Some(&r2), &["admin2"], "admin2", T0 + 2000);
+    vec![r1, r2, r3]
+}
+fn pin(r: &Roster) -> RosterPin {
+    RosterPin {
+        revision: r.revision,
+        roster_hash: org::roster_hash(r),
+    }
+}
+pub(crate) fn membership(
+    member: &str,
+    role: ProjectRole,
+    signer: &str,
+    revision: u64,
+    issued_at: i64,
+) -> MembershipCertificate {
+    let mut c = MembershipCertificate {
+        version: 1,
+        org_id: ORG.into(),
+        project_id: PROJECT.into(),
+        member: account(member),
+        role,
+        issued_at,
+        roster_revision: revision,
+        signer_account_key_id: kid(signer),
+        signature: String::new(),
+    };
+    c.signature = sign(signer, &org::membership_signing_input(&c));
+    c
+}
+/// A workspace attachment of `PROJECT` with a contributor ceiling, pinned at r3.
+pub(crate) fn attachment_with(edit: impl FnOnce(&mut Attachment)) -> Attachment {
+    let mut a = Attachment {
+        version: 1,
+        attachment_id: B64.encode([7u8; 16]),
+        device_id: DEVICE.into(),
+        owner_account_key_id: kid("owner"),
+        org_id: ORG.into(),
+        project_id: PROJECT.into(),
+        roster_pin: pin(&chain_records()[2]),
+        scope: AttachmentScope::Workspace,
+        workspace_id: Some(WORKSPACE.into()),
+        ceiling: Ceiling {
+            thread_access: ThreadAccess::Control,
+            workspace_access: WorkspaceAccess::Write,
+            can_create_threads: true,
+        },
+        require_approval: false,
+        created_at: T0 + 4000,
+        expires_at: None,
+        signature: String::new(),
+    };
+    edit(&mut a);
+    a.signature = sign("owner", &org::attachment_signing_input(&a));
+    a
+}
+fn approval(a: &Attachment, c: &MembershipCertificate) -> OwnerApproval {
+    let mut p = OwnerApproval {
+        version: 1,
+        attachment_id: a.attachment_id.clone(),
+        org_id: a.org_id.clone(),
+        project_id: a.project_id.clone(),
+        member_account_key_id: c.member.account_key_id.clone(),
+        certificate_hash: org::membership_hash(c),
+        approved_at: T0 + 5000,
+        owner_account_key_id: kid("owner"),
+        signature: String::new(),
+    };
+    p.signature = sign("owner", &org::approval_signing_input(&p));
+    p
+}
+pub(crate) fn revocation(
+    kind: RevocationKind,
+    subject: &str,
+    revoked_at: i64,
+    signer: &str,
+    revision: u64,
+) -> OrgRevocation {
+    let mut r = OrgRevocation {
+        version: 1,
+        org_id: ORG.into(),
+        kind,
+        subject_id: subject.into(),
+        revoked_at,
+        roster_revision: revision,
+        signer_account_key_id: kid(signer),
+        signature: String::new(),
+    };
+    r.signature = sign(signer, &org::revocation_signing_input(&r));
+    r
+}
+pub(crate) fn membership_subject(member: &str) -> String {
+    org::membership_subject(PROJECT, &kid(member))
+}
+fn values<T: Serialize>(items: &[T]) -> Vec<Value> {
+    items
+        .iter()
+        .map(|i| serde_json::to_value(i).unwrap())
+        .collect()
+}
+
+pub(crate) struct Env {
+    pub _dir: tempfile::TempDir,
+    pub state: Arc<Supervisor>,
+    pub owner: BrowserPrincipal,
+}
+/// A bound device `device-1` with the attachment's workspace and another one,
+/// each holding one conversation.
+pub(crate) async fn env() -> Env {
+    let (dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
+    let owner = live_owner_for_device(&state, DEVICE);
+    for (workspace, thread) in [(WORKSPACE, "in-project"), (OTHER_WORKSPACE, "outside")] {
+        let path = state.config.workspace_root.join(workspace);
+        std::fs::create_dir_all(&path).unwrap();
+        state.db.with(|c| {
+            c.execute("INSERT INTO workspaces(id,host_id,label,abs_path,created_at) VALUES(?1,?2,?1,?3,'now')", params![workspace, state.db.host_id, path.to_string_lossy()])?;
+            c.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at) VALUES(?1,?2,'codex','Project','web','idle','now','now')", params![thread, workspace])?;
+            Ok(())
+        }).unwrap();
+    }
+    Env {
+        _dir: dir,
+        state,
+        owner,
+    }
+}
+pub(crate) async fn owner_call(env: &Env, method: &str, path: &str, body: Value) -> (u64, Value) {
+    crate::grants::tests::request(
+        &env.state,
+        Some(&env.owner),
+        &session_key(),
+        method,
+        path,
+        body,
+    )
+    .await
+}
+pub(crate) async fn attach(
+    env: &Env,
+    a: &Attachment,
+    rosters: &[Roster],
+    resolve_fork: bool,
+) -> (u64, Value) {
+    owner_call(
+        env,
+        "PUT",
+        &format!("/api/transport/project-attachments/{}", a.attachment_id),
+        json!({"attachment":a,"rosters":rosters,"resolveFork":resolve_fork}),
+    )
+    .await
+}
+/// An encrypted, unsigned push, as the relay forwards it for anyone.
+pub(crate) async fn push(env: &Env, body: Value) -> (u64, Value) {
+    let (request, key, aad) = encrypted(&env.state, "PUT", "/api/transport/org-state", body, None);
+    decoded(
+        crate::tunnel::forward_local(&env.state, request, None).await,
+        &key,
+        &aad,
+    )
+}
+pub(crate) fn member_browser(name: &str) -> (BrowserCertificate, SigningKey) {
+    let browser = SigningKey::random(&mut OsRng);
+    (browser_certificate(&key(name), &browser), browser)
+}
+pub(crate) async fn register(
+    env: &Env,
+    cert: &BrowserCertificate,
+    memberships: &[MembershipCertificate],
+) -> (u64, Value) {
+    let mut body = serde_json::to_value(cert).unwrap();
+    if !memberships.is_empty() {
+        body["memberships"] = json!(memberships);
+    }
+    let (request, key, aad) = encrypted(&env.state, "POST", "/api/transport/browser", body, None);
+    decoded(
+        crate::tunnel::forward_local(&env.state, request, None).await,
+        &key,
+        &aad,
+    )
+}
+pub(crate) fn principal(name: &str, cert: &BrowserCertificate) -> BrowserPrincipal {
+    BrowserPrincipal {
+        browser_id: cert.browser_id.clone(),
+        account_key_id: kid(name),
+        grantee_user_id: Some(format!("user-{name}")),
+    }
+}
+async fn member_call(
+    env: &Env,
+    p: &BrowserPrincipal,
+    browser: &SigningKey,
+    method: &str,
+    path: &str,
+) -> u64 {
+    crate::grants::tests::request(&env.state, Some(p), browser, method, path, json!({}))
+        .await
+        .0
+}
+fn access(env: &Env, name: &str) -> Vec<EffectiveAccess> {
+    env.state
+        .db
+        .with(|c| member_access(c, &format!("user-{name}"), &kid(name), owner_trust::now()))
+        .unwrap()
+}
+fn ingest_now(env: &Env, input: OrgStateInput) -> IngestReport {
+    env.state
+        .db
+        .with(|c| ingest(c, &input, owner_trust::now()))
+        .unwrap()
+}
+fn memberships(items: &[MembershipCertificate]) -> OrgStateInput {
+    OrgStateInput {
+        memberships: values(items),
+        ..Default::default()
+    }
+}
+fn refused_codes(report: &IngestReport) -> Vec<&'static str> {
+    report.refused.iter().map(|r| r.code).collect()
+}
+
+#[test]
+fn test_records_reproduce_the_protocol_vectors() {
+    let org = &vectors()["org"];
+    for (record, vector) in chain_records()
+        .iter()
+        .zip(org["rosters"].as_array().unwrap())
+    {
+        assert_eq!(serde_json::to_value(record).unwrap(), vector["record"]);
+    }
+    assert_eq!(org["keys"]["member"]["accountKeyId"], kid("member"));
+    assert_eq!(
+        org["attachment"]["record"]["ownerAccountKeyId"],
+        kid("owner")
+    );
+}
+
+#[tokio::test]
+async fn protocol_vectors_give_a_member_project_access_end_to_end() {
+    let env = env().await;
+    let org = &vectors()["org"];
+    let attachment: Attachment =
+        serde_json::from_value(org["attachment"]["record"].clone()).unwrap();
+    let rosters: Vec<Roster> = org["rosters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_value(r["record"].clone()).unwrap())
+        .collect();
+    let certificate: MembershipCertificate =
+        serde_json::from_value(org["membership"]["record"].clone()).unwrap();
+    let (cert, browser) = member_browser("member");
+
+    // Nothing is attached: the certificate names an org this device does not serve.
+    assert_eq!(
+        register(&env, &cert, std::slice::from_ref(&certificate))
+            .await
+            .0,
+        403
+    );
+    let (status, body) = attach(&env, &attachment, &rosters, false).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "live");
+    // "New members need my approval": the certificate alone admits nobody.
+    let (status, body) = register(&env, &cert, std::slice::from_ref(&certificate)).await;
+    assert_eq!((status, &body["code"]), (403, &json!("account_mismatch")));
+    let (status, report) = push(&env, json!({"approvals":[org["approval"]["record"]]})).await;
+    assert_eq!((status, &report["accepted"]), (200, &json!(1)), "{report}");
+    let (status, body) = register(&env, &cert, &[]).await;
+    assert_eq!((status, &body["role"]), (200, &json!("grantee")), "{body}");
+    let p = principal("member", &cert);
+    assert!(p.valid(&env.state));
+    assert_eq!(p.actor(), "grantee:user-member");
+
+    // The vector's effective access, attributed to the project.
+    let row = crate::grants::effective_access(&env.state, &p, Some("in-project"), None)
+        .unwrap()
+        .unwrap();
+    let expected = &org["effectiveAccess"];
+    assert_eq!(row.thread_access, expected["threadAccess"]);
+    assert_eq!(row.workspace_access, expected["workspaceAccess"]);
+    assert_eq!(row.can_create_threads, expected["canCreateThreads"]);
+    assert_eq!(row.project_id.as_deref(), Some(PROJECT));
+    assert!(
+        crate::grants::effective_access(&env.state, &p, Some("outside"), None)
+            .unwrap()
+            .is_none()
+    );
+
+    assert_eq!(
+        member_call(&env, &p, &browser, "GET", "/api/threads/in-project").await,
+        200
+    );
+    for (method, path) in [
+        ("GET", "/api/threads/outside"),
+        ("POST", "/api/threads/in-project/shell"),
+        ("GET", "/api/transport/trust"),
+        ("GET", "/api/transport/project-attachments"),
+        (
+            "DELETE",
+            "/api/transport/project-attachments/BwcHBwcHBwcHBwcHBwcHBw",
+        ),
+        ("GET", "/api/transport/grants"),
+    ] {
+        assert_eq!(
+            member_call(&env, &p, &browser, method, path).await,
+            403,
+            "{method} {path}"
+        );
+    }
+
+    // The owner sees what the device will honour, independent of the relay.
+    let (status, list) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(list["attachments"][0]["status"], "live");
+    assert_eq!(list["orgs"][0]["revision"], 3);
+    assert_eq!(list["orgs"][0]["frozen"], false);
+    assert_eq!(list["memberships"][0]["live"], true);
+    let (_, trust) = owner_call(&env, "GET", "/api/transport/trust", Value::Null).await;
+    assert_eq!(
+        trust["projects"]["attachments"][0]["attachment"]["projectId"],
+        PROJECT
+    );
+    let status = owner_trust::binding_status(&env.state.config.database_url).unwrap();
+    assert_eq!(status["projects"]["attachments"][0]["status"], "live");
+    assert_eq!(status["projects"]["orgs"][0]["orgId"], ORG);
+    assert!(owner_trust::hint(&env.state).unwrap()["capabilities"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("projects")));
+    // The prompt sender's name comes from the certificate.
+    assert_eq!(
+        crate::grants::grantee_label(&env.state, "user-member").as_deref(),
+        Some("member")
+    );
+}
+
+#[tokio::test]
+async fn attachments_need_the_pinned_owner_this_device_and_a_chain_to_their_pin() {
+    let env = env().await;
+    let chain = chain_records();
+    let forged = {
+        let mut a = attachment_with(|_| {});
+        a.signature = sign("outsider", &org::attachment_signing_input(&a));
+        a
+    };
+    let cases = [
+        (forged, chain.clone(), 400, "attachment_wrong_owner"),
+        (
+            {
+                let mut a = attachment_with(|a| a.owner_account_key_id = kid("outsider"));
+                a.signature = sign("outsider", &org::attachment_signing_input(&a));
+                a
+            },
+            chain.clone(),
+            400,
+            "attachment_wrong_owner",
+        ),
+        (
+            attachment_with(|a| a.device_id = "another-device".into()),
+            chain.clone(),
+            400,
+            "attachment_wrong_device",
+        ),
+        (
+            attachment_with(|a| a.roster_pin.roster_hash = B64.encode([3u8; 32])),
+            chain.clone(),
+            409,
+            "roster_pin_mismatch",
+        ),
+        (
+            attachment_with(|_| {}),
+            chain[..2].to_vec(),
+            409,
+            "roster_below_pin",
+        ),
+        (attachment_with(|_| {}), Vec::new(), 400, "roster_gap"),
+        (
+            attachment_with(|a| a.expires_at = Some(T0 + 4001)),
+            chain.clone(),
+            400,
+            "attachment_expired",
+        ),
+    ];
+    for (a, rosters, status, code) in cases {
+        let (got, body) = attach(&env, &a, &rosters, false).await;
+        assert_eq!((got, body["code"].as_str()), (status, Some(code)), "{code}");
+    }
+    // Unsigned and non-owner requests never reach the store.
+    let a = attachment_with(|_| {});
+    let (request, key, aad) = encrypted(
+        &env.state,
+        "PUT",
+        &format!("/api/transport/project-attachments/{}", a.attachment_id),
+        json!({"attachment":a,"rosters":chain}),
+        None,
+    );
+    assert_eq!(
+        decoded(
+            crate::tunnel::forward_local(&env.state, request, None).await,
+            &key,
+            &aad
+        )
+        .0,
+        401
+    );
+    let member = principal("member", &member_browser("member").0);
+    assert_eq!(
+        state_install(&env, &a, &chain, &member),
+        Err((403, "owner_required"))
+    );
+    let (_, list) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(list["attachments"], json!([]));
+    assert_eq!(list["orgs"], json!([]));
+    // The path names the record it carries.
+    let (status, body) = owner_call(
+        &env,
+        "PUT",
+        &format!(
+            "/api/transport/project-attachments/{}",
+            B64.encode([1u8; 16])
+        ),
+        json!({"attachment":a,"rosters":chain}),
+    )
+    .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("org_record_invalid"))
+    );
+    assert_eq!(attach(&env, &a, &chain, false).await.0, 200);
+    // Re-sending is idempotent and keeps the creation time.
+    let (_, first) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(attach(&env, &a, &chain, false).await.0, 200);
+    let (_, second) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(first["attachments"], second["attachments"]);
+}
+
+fn state_install(
+    env: &Env,
+    a: &Attachment,
+    rosters: &[Roster],
+    p: &BrowserPrincipal,
+) -> std::result::Result<(), (u16, &'static str)> {
+    let input = AttachInput {
+        attachment: serde_json::to_value(a).unwrap(),
+        rosters: values(rosters),
+        resolve_fork: false,
+    };
+    env.state
+        .db
+        .with(|c| install(c, &a.attachment_id, &input, p, owner_trust::now()))
+        .map(|_| ())
+        .map_err(|e| owner_trust::rejection_code(&e))
+}
+
+#[tokio::test]
+async fn a_device_serves_one_org_and_a_dead_attachment_gives_way() {
+    let env = env().await;
+    let chain = chain_records();
+    let a = attachment_with(|_| {});
+    let b = attachment_with(|b| {
+        b.attachment_id = B64.encode([9u8; 16]);
+        b.project_id = PROJECT_B.into();
+    });
+    assert_eq!(attach(&env, &a, &chain, false).await.0, 200);
+    assert_eq!(attach(&env, &b, &chain, false).await.0, 200);
+    let other_chain = vec![roster(
+        OTHER_ORG,
+        1,
+        None,
+        &["other-founder"],
+        "other-founder",
+        T0,
+    )];
+    let other = attachment_with(|o| {
+        o.attachment_id = B64.encode([8u8; 16]);
+        o.org_id = OTHER_ORG.into();
+        o.roster_pin = pin(&other_chain[0]);
+    });
+    let (status, body) = attach(&env, &other, &other_chain, false).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("device_in_other_org"))
+    );
+    // An admin detaches both: the device may then join another org.
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            revocations: values(&[
+                revocation(
+                    RevocationKind::Attachment,
+                    &a.attachment_id,
+                    T0 + 6000,
+                    "admin2",
+                    3,
+                ),
+                revocation(
+                    RevocationKind::Attachment,
+                    &b.attachment_id,
+                    T0 + 6000,
+                    "admin2",
+                    3,
+                ),
+            ]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.accepted, 2, "{:?}", report.refused);
+    let (_, list) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(list["attachments"][0]["status"], "revoked");
+    // A detached attachment cannot simply be signed again under the same ID.
+    let (status, body) = attach(&env, &a, &chain, false).await;
+    assert_eq!((status, body["code"].as_str()), (409, Some("org_revoked")));
+    assert_eq!(attach(&env, &other, &other_chain, false).await.0, 200);
+    let (_, list) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(list["attachments"].as_array().unwrap().len(), 1);
+    assert_eq!(list["orgs"][0]["orgId"], OTHER_ORG);
+    // The old org's tombstones stay.
+    assert_eq!(list["revocations"], 2);
+}
+
+#[tokio::test]
+async fn certificates_from_non_admins_stale_or_removed_admins_give_nothing() {
+    let env = env().await;
+    let chain = chain_records();
+    assert_eq!(
+        attach(&env, &attachment_with(|_| {}), &chain, false)
+            .await
+            .0,
+        200
+    );
+    let mut tampered = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    tampered.role = ProjectRole::Viewer;
+    let r4 = roster(
+        ORG,
+        4,
+        Some(&chain[2]),
+        &["admin2", "admin3"],
+        "admin2",
+        T0 + 7000,
+    );
+    let later = membership("member", ProjectRole::Contributor, "admin2", 4, T0 + 8000);
+    let report = ingest_now(
+        &env,
+        memberships(&[
+            membership("member", ProjectRole::Contributor, "outsider", 3, T0 + 3000),
+            // The founder was an admin at r2 but was removed in r3.
+            membership("member", ProjectRole::Contributor, "founder", 2, T0 + 3000),
+            tampered,
+            // r4 is not held yet.
+            later.clone(),
+        ]),
+    );
+    assert_eq!(report.accepted, 0);
+    assert_eq!(
+        refused_codes(&report),
+        [
+            "org_signer_not_admin",
+            "org_signer_not_admin",
+            "org_bad_signature",
+            "roster_revision_unknown"
+        ]
+    );
+    assert!(access(&env, "member").is_empty());
+    let (cert, _) = member_browser("member");
+    assert_eq!(register(&env, &cert, &[]).await.0, 403);
+    // Out of order: the same certificate is accepted once its revision arrives.
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            rosters: values(&[chain[0].clone(), r4.clone()]),
+            memberships: values(std::slice::from_ref(&later)),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        (report.accepted, report.unchanged),
+        (2, 1),
+        "{:?}",
+        report.refused
+    );
+    assert_eq!(
+        ingest_now(&env, memberships(std::slice::from_ref(&later))).unchanged,
+        1
+    );
+    assert_eq!(register(&env, &cert, &[]).await.0, 200);
+    let p = principal("member", &cert);
+    assert!(p.valid(&env.state));
+    // admin3 removes admin2: what admin2 signed stops verifying (re-signing keeps it).
+    let r5 = roster(ORG, 5, Some(&r4), &["admin3"], "admin3", T0 + 9000);
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            rosters: values(&[r5]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.accepted, 1);
+    assert!(access(&env, "member").is_empty());
+    assert!(!p.valid(&env.state));
+    let resigned = membership("member", ProjectRole::Contributor, "admin3", 5, T0 + 9500);
+    assert_eq!(ingest_now(&env, memberships(&[resigned])).accepted, 1);
+    assert_eq!(access(&env, "member").len(), 1);
+}
+
+#[tokio::test]
+async fn new_members_need_the_owners_approval_of_their_exact_certificate() {
+    let env = env().await;
+    let a = attachment_with(|a| a.require_approval = true);
+    assert_eq!(attach(&env, &a, &chain_records(), false).await.0, 200);
+    let contributor = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    let viewer = membership("member", ProjectRole::Viewer, "admin2", 3, T0 + 3500);
+    assert_eq!(
+        ingest_now(&env, memberships(std::slice::from_ref(&contributor))).accepted,
+        1
+    );
+    assert!(access(&env, "member").is_empty());
+    let (cert, _) = member_browser("member");
+    assert_eq!(register(&env, &cert, &[]).await.0, 403);
+    // An approval of another certificate does not count; a forged one is refused.
+    let unsent = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3200);
+    let mut forged = approval(&a, &contributor);
+    forged.signature = sign("admin2", &org::approval_signing_input(&forged));
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            approvals: values(&[approval(&a, &unsent), forged]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(refused_codes(&report), ["org_bad_signature"]);
+    assert!(access(&env, "member").is_empty());
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            approvals: values(&[approval(&a, &contributor)]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.accepted, 1);
+    assert_eq!(access(&env, "member")[0].thread_access, "control");
+    // A role change is a new certificate: it needs its own approval, and the
+    // revocation dated at its issue time keeps the old one from coming back.
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            memberships: values(std::slice::from_ref(&viewer)),
+            revocations: values(&[revocation(
+                RevocationKind::Membership,
+                &membership_subject("member"),
+                viewer.issued_at,
+                "admin2",
+                3,
+            )]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.accepted, 2, "{:?}", report.refused);
+    assert!(access(&env, "member").is_empty());
+    assert_eq!(register(&env, &cert, &[]).await.0, 403);
+    let approve_viewer = OrgStateInput {
+        approvals: values(&[approval(&a, &viewer)]),
+        ..Default::default()
+    };
+    assert_eq!(ingest_now(&env, approve_viewer.clone()).accepted, 1);
+    assert_eq!(ingest_now(&env, approve_viewer).unchanged, 1);
+    assert_eq!(access(&env, "member")[0].thread_access, "read");
+    // Out of order for a second member: approval first, certificate later.
+    let second = membership("member2", ProjectRole::Contributor, "admin2", 3, T0 + 3600);
+    assert_eq!(
+        ingest_now(
+            &env,
+            OrgStateInput {
+                approvals: values(&[approval(&a, &second)]),
+                ..Default::default()
+            }
+        )
+        .accepted,
+        1
+    );
+    assert!(access(&env, "member2").is_empty());
+    assert_eq!(ingest_now(&env, memberships(&[second])).accepted, 1);
+    assert_eq!(access(&env, "member2").len(), 1);
+}
+
+#[tokio::test]
+async fn viewer_approval_admits_read_access_only() {
+    let env = env().await;
+    let a = attachment_with(|a| a.require_approval = true);
+    assert_eq!(attach(&env, &a, &chain_records(), false).await.0, 200);
+    let viewer = membership("member", ProjectRole::Viewer, "admin2", 3, T0 + 3500);
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            memberships: values(std::slice::from_ref(&viewer)),
+            approvals: values(&[approval(&a, &viewer)]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.accepted, 2);
+    let (cert, browser) = member_browser("member");
+    assert_eq!(register(&env, &cert, &[]).await.0, 200);
+    let p = principal("member", &cert);
+    let row = crate::grants::effective_access(&env.state, &p, Some("in-project"), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (row.thread_access.as_str(), row.workspace_access.as_str()),
+        ("read", "read")
+    );
+    assert!(!row.can_create_threads);
+    assert_eq!(
+        member_call(&env, &p, &browser, "GET", "/api/threads/in-project").await,
+        200
+    );
+    assert_eq!(
+        member_call(&env, &p, &browser, "POST", "/api/threads/in-project/prompt").await,
+        403
+    );
+}
+
+#[tokio::test]
+async fn revocations_end_access_and_registrations_at_once() {
+    let env = env().await;
+    let a = attachment_with(|_| {});
+    assert_eq!(attach(&env, &a, &chain_records(), false).await.0, 200);
+    let first = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    let (cert, browser) = member_browser("member");
+    assert_eq!(
+        register(&env, &cert, std::slice::from_ref(&first)).await.0,
+        200
+    );
+    let p = principal("member", &cert);
+    assert_eq!(
+        member_call(&env, &p, &browser, "GET", "/api/threads/in-project").await,
+        200
+    );
+    let removal = revocation(
+        RevocationKind::Membership,
+        &membership_subject("member"),
+        T0 + 6000,
+        "admin2",
+        3,
+    );
+    let (status, report) = push(&env, json!({"revocations":[removal]})).await;
+    assert_eq!((status, &report["accepted"]), (200, &json!(1)));
+    assert!(!p.valid(&env.state));
+    assert_eq!(
+        member_call(&env, &p, &browser, "GET", "/api/threads/in-project").await,
+        401
+    );
+    // The revoked certificate cannot be replayed, and the push is idempotent.
+    let report = ingest_now(&env, memberships(&[first]));
+    assert_eq!(refused_codes(&report), ["org_revoked"]);
+    let (_, again) = push(&env, json!({"revocations":[removal]})).await;
+    assert_eq!(
+        (&again["accepted"], &again["unchanged"]),
+        (&json!(0), &json!(1))
+    );
+    assert_eq!(register(&env, &cert, &[]).await.0, 403);
+    // A new invitation (a later certificate) brings the member back.
+    let back = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 7000);
+    assert_eq!(register(&env, &cert, &[back]).await.0, 200);
+    assert!(p.valid(&env.state));
+    // Closing the project ends every attachment and membership of it.
+    let close = revocation(RevocationKind::Project, PROJECT, T0 + 8000, "admin2", 3);
+    assert_eq!(
+        push(&env, json!({"revocations":[close]})).await.1["accepted"],
+        1
+    );
+    assert!(!p.valid(&env.state));
+    assert!(access(&env, "member").is_empty());
+    let (_, list) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(list["attachments"][0]["status"], "revoked");
+}
+
+#[tokio::test]
+async fn the_owner_detaching_ends_access_and_forgets_the_org() {
+    let env = env().await;
+    let a = attachment_with(|_| {});
+    assert_eq!(attach(&env, &a, &chain_records(), false).await.0, 200);
+    let (cert, _) = member_browser("member");
+    let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    assert_eq!(register(&env, &cert, &[m]).await.0, 200);
+    let p = principal("member", &cert);
+    let (status, _) = owner_call(
+        &env,
+        "DELETE",
+        &format!("/api/transport/project-attachments/{}", a.attachment_id),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!p.valid(&env.state));
+    let (_, list) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        (
+            list["attachments"].clone(),
+            list["orgs"].clone(),
+            list["memberships"].clone()
+        ),
+        (json!([]), json!([]), json!([]))
+    );
+}
+
+#[tokio::test]
+async fn a_fork_freezes_the_org_until_the_owner_signs_a_branch() {
+    let env = env().await;
+    let chain = chain_records();
+    // Attached at r2: r3 is not owner-attested, so a second r3 is a fork.
+    let a = attachment_with(|a| a.roster_pin = pin(&chain[1]));
+    assert_eq!(attach(&env, &a, &chain, false).await.0, 200);
+    let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    assert_eq!(ingest_now(&env, memberships(&[m])).accepted, 1);
+    assert_eq!(access(&env, "member").len(), 1);
+    // The founder, removed in r3, signs another r3 from r2.
+    let fork = roster(
+        ORG,
+        3,
+        Some(&chain[1]),
+        &["founder", "outsider"],
+        "founder",
+        T0 + 2500,
+    );
+    // An unsigned alternative freezes nothing.
+    let mut forged = fork.clone();
+    forged.signature = sign("outsider", &org::roster_signing_input(&forged));
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            rosters: values(&[forged]),
+            ..Default::default()
+        },
+    );
+    assert!(report.frozen.is_empty());
+    let (status, report) = push(&env, json!({"rosters":[fork]})).await;
+    assert_eq!(
+        (status, &report["frozen"]),
+        (200, &json!([ORG])),
+        "{report}"
+    );
+    let (_, list) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        (&list["orgs"][0]["frozen"], &list["orgs"][0]["forkedAt"]),
+        (&json!(true), &json!(3))
+    );
+    assert_eq!(
+        list["orgs"][0]["fork"]["signerAccountKeyId"],
+        kid("founder")
+    );
+    // Frozen: existing access stays, nothing new is accepted.
+    assert_eq!(access(&env, "member").len(), 1);
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            rosters: values(&[roster(
+                ORG,
+                4,
+                Some(&chain[2]),
+                &["admin2"],
+                "admin2",
+                T0 + 7000,
+            )]),
+            memberships: values(&[membership(
+                "member2",
+                ProjectRole::Viewer,
+                "admin2",
+                3,
+                T0 + 3100,
+            )]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(refused_codes(&report), ["org_frozen", "org_frozen"]);
+    // Signing an attachment on the other branch needs an explicit choice.
+    let on_fork = attachment_with(|b| {
+        b.attachment_id = B64.encode([9u8; 16]);
+        b.roster_pin = pin(&fork);
+    });
+    let fork_chain = vec![chain[0].clone(), chain[1].clone(), fork.clone()];
+    let (status, body) = attach(&env, &on_fork, &fork_chain, false).await;
+    assert_eq!((status, body["code"].as_str()), (409, Some("org_fork")));
+    // Choosing a pin below the fork resolves nothing.
+    let low = attachment_with(|b| {
+        b.attachment_id = B64.encode([10u8; 16]);
+        b.roster_pin = pin(&chain[0]);
+    });
+    let (status, body) = attach(&env, &low, &fork_chain, true).await;
+    assert_eq!((status, body["code"].as_str()), (409, Some("org_fork")));
+    // The owner re-attaches with a pin on the branch they choose.
+    let (status, body) = attach(&env, &on_fork, &fork_chain, true).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, list) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(list["orgs"][0]["frozen"], false);
+    assert_eq!(list["orgs"][0]["rosterHash"], org::roster_hash(&fork));
+    assert_eq!(list["orgs"][0]["ownerPin"]["revision"], 3);
+    // admin2 is no admin on the chosen branch: what admin2 signed gives nothing.
+    assert!(access(&env, "member").is_empty());
+    // Replaying the other branch at or below the owner's pin does not freeze again.
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            rosters: values(&[chain[2].clone()]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(refused_codes(&report), ["roster_not_owner_branch"]);
+    assert!(report.frozen.is_empty());
+    let resigned = membership("member", ProjectRole::Contributor, "outsider", 3, T0 + 9000);
+    assert_eq!(ingest_now(&env, memberships(&[resigned])).accepted, 1);
+    // Both attachments (pins r2 and r3') hold on the chosen branch.
+    assert_eq!(access(&env, "member").len(), 2);
+}
+
+#[tokio::test]
+async fn an_unbound_device_stores_nothing_and_the_relay_decides() {
+    let (_dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
+    owner_trust::remember_device(&state, DEVICE).unwrap();
+    let chain = chain_records();
+    let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    let report = state
+        .db
+        .with(|c| {
+            ingest(
+                c,
+                &OrgStateInput {
+                    rosters: values(&chain),
+                    memberships: values(&[m]),
+                    ..Default::default()
+                },
+                owner_trust::now(),
+            )
+        })
+        .unwrap();
+    assert!(report.ignored && !report.changed);
+    let a = attachment_with(|_| {});
+    let (request, key, aad) = encrypted(
+        &state,
+        "PUT",
+        &format!("/api/transport/project-attachments/{}", a.attachment_id),
+        json!({"attachment":a,"rosters":chain}),
+        None,
+    );
+    let (status, body) = decoded(
+        crate::tunnel::forward_local(&state, request, None).await,
+        &key,
+        &aad,
+    );
+    assert_eq!(
+        (status, &body["code"]),
+        (401, &json!("browser_registration_required"))
+    );
+    state
+        .db
+        .with(|c| {
+            for table in ["org_rosters", "project_attachments", "project_memberships"] {
+                assert_eq!(
+                    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, u64>(0))?,
+                    0
+                );
+            }
+            assert_eq!(summary(c, owner_trust::now())?["attachments"], json!([]));
+            Ok(())
+        })
+        .unwrap();
+    assert!(owner_trust::binding_status(&state.config.database_url)
+        .unwrap()
+        .get("projects")
+        .is_none());
+}
+
+#[tokio::test]
+async fn bind_reset_forgets_attachments_but_keeps_org_tombstones() {
+    let env = env().await;
+    let a = attachment_with(|_| {});
+    assert_eq!(attach(&env, &a, &chain_records(), false).await.0, 200);
+    let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    let (cert, _) = member_browser("member");
+    assert_eq!(register(&env, &cert, &[m]).await.0, 200);
+    let other = revocation(
+        RevocationKind::Membership,
+        &membership_subject("member2"),
+        T0 + 6000,
+        "admin2",
+        3,
+    );
+    assert_eq!(
+        ingest_now(
+            &env,
+            OrgStateInput {
+                revocations: values(&[other]),
+                ..Default::default()
+            }
+        )
+        .accepted,
+        1
+    );
+    owner_trust::reset_account_trust(&env.state.config.database_url).unwrap();
+    env.state
+        .db
+        .with(|c| {
+            for table in [
+                "org_rosters",
+                "org_trust_state",
+                "project_attachments",
+                "project_memberships",
+                "project_approvals",
+                "browser_registrations",
+            ] {
+                assert_eq!(
+                    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, u64>(0))?,
+                    0,
+                    "{table}"
+                );
+            }
+            assert_eq!(
+                c.query_row("SELECT count(*) FROM org_revocations", [], |r| r
+                    .get::<_, u64>(0))?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert!(access(&env, "member").is_empty());
+}
+
+#[tokio::test]
+async fn org_state_pushes_are_bounded_and_unknown_orgs_refused() {
+    let env = env().await;
+    let too_many = vec![json!({}); MAX_PUSH_ITEMS + 1];
+    let (status, body) = push(&env, json!({"revocations":too_many})).await;
+    assert_eq!((status, &body["code"]), (429, &json!("org_state_limit")));
+    let (status, body) = push(&env, json!({"memberships":[membership("member", ProjectRole::Viewer, "admin2", 3, T0)], "rosters":[{"bad":true}]})).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["refused"][0]["code"], "org_record_malformed");
+    assert_eq!(body["refused"][1]["code"], "org_unknown");
+    // Stored limits refuse the whole push.
+    assert_eq!(
+        attach(&env, &attachment_with(|_| {}), &chain_records(), false)
+            .await
+            .0,
+        200
+    );
+    env.state
+        .db
+        .with(|c| {
+            for n in 0..MAX_REVOCATIONS {
+                c.execute(
+                    "INSERT INTO org_revocations VALUES(?1,'channel',?2,1,'{}')",
+                    params![ORG, format!("seed-{n}")],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let r = revocation(
+        RevocationKind::Membership,
+        &membership_subject("member"),
+        T0 + 6000,
+        "admin2",
+        3,
+    );
+    let m = membership("member2", ProjectRole::Viewer, "admin2", 3, T0 + 3000);
+    let (status, body) = push(&env, json!({"memberships":[m],"revocations":[r]})).await;
+    assert_eq!((status, &body["code"]), (429, &json!("org_state_limit")));
+    assert!(access(&env, "member2").is_empty());
+}
+
+#[tokio::test]
+async fn the_relays_org_state_object_is_accepted_as_is() {
+    let env = env().await;
+    let chain = chain_records();
+    let a = attachment_with(|a| a.roster_pin = pin(&chain[1]));
+    assert_eq!(attach(&env, &a, &chain, false).await.0, 200);
+    let fork = roster(
+        ORG,
+        3,
+        Some(&chain[1]),
+        &["founder", "outsider"],
+        "founder",
+        T0 + 2500,
+    );
+    let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    // `GET /relay/orgs/{orgId}/state`, verbatim, in the frame's `orgs` list.
+    let state = json!({
+        "orgId": ORG, "state": "frozen", "frozenAtRevision": 3,
+        "rosters": chain, "forks": [fork], "revocations": [], "memberships": [m],
+    });
+    let report = ingest_now(
+        &env,
+        serde_json::from_value(json!({"type":"relay.org-state","orgs":[state.clone()]})).unwrap(),
+    );
+    // The certificate is offered after the fork froze the org, so it is refused.
+    assert_eq!(report.frozen, [ORG]);
+    assert_eq!(refused_codes(&report), ["org_fork", "org_frozen"]);
+    // The same object also works flat, as the body of `PUT /api/transport/org-state`.
+    let (status, again) = push(&env, state).await;
+    assert_eq!(status, 200, "{again}");
+    assert_eq!(again["refusedCount"], 2);
+}

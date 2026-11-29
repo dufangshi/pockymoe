@@ -2312,6 +2312,7 @@ fn access_detail(
                     workspace_scope: Some("selected".to_string()),
                     workspace_ids: Vec::new(),
                     can_create_threads: false,
+                    project_id: None,
                 })
             },
         )
@@ -2340,6 +2341,7 @@ fn access_detail(
                     workspace_scope: Some("selected".to_string()),
                     workspace_ids: Vec::new(),
                     can_create_threads: false,
+                    project_id: None,
                 })
             },
         )
@@ -2406,6 +2408,7 @@ fn access_detail(
             workspace_scope: Some(workspace_scope),
             workspace_ids: selected,
             can_create_threads: can_create_threads == 1,
+            project_id: None,
         };
         // Database lookup supplies lineage evidence; the matching rule is shared.
         let lineage = grant
@@ -2521,6 +2524,7 @@ fn registration_access(conn: &Connection, user: &str, device: &str) -> Option<Ef
                     workspace_scope: None,
                     workspace_ids: Vec::new(),
                     can_create_threads: false,
+                    project_id: None,
                 })
             },
         )

@@ -31,6 +31,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bind_status_lists_attached_projects_and_a_frozen_org() {
+        let projects = serde_json::json!({
+            "orgs":[{"orgId":"org-1","verified":true,"revision":3,"closed":false,"frozen":true,"forkedAt":3}],
+            "attachments":[{"status":"live","attachment":{"projectId":"p-1","scope":"workspace","workspaceId":"api","requireApproval":true,"ceiling":{"threadAccess":"control","workspaceAccess":"read","canCreateThreads":true}}}]
+        });
+        assert_eq!(
+            project_status_lines(&projects),
+            [
+                "Org org-1: roster revision 3, frozen: two signed roster revisions 3. Members keep their access; the owner must attach again on the right branch.",
+                "Project p-1 (workspace api): up to control conversations, read files, new conversations, new members need your approval. live.",
+            ]
+        );
+        assert!(project_status_lines(&serde_json::Value::Null).is_empty());
+    }
+
+    #[test]
     fn host_mode_flag_parses_for_all_startup_commands() {
         for args in [
             vec!["supervisor", "--host-mode", "hosted"],
@@ -749,6 +765,61 @@ fn require_database_account_binding(database: &std::path::Path) -> Result<()> {
     pockymoe_runtime::host_mode::require_feature(enabled, "accountBinding")
 }
 
+/// `pockymoe bind --status` lines for the projects this device serves: what it
+/// will honour from its own verified records, not what the relay lists.
+fn project_status_lines(projects: &serde_json::Value) -> Vec<String> {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or("?").to_string();
+    let mut lines = Vec::new();
+    for org in projects["orgs"].as_array().into_iter().flatten() {
+        if org["verified"] != true {
+            lines.push(format!(
+                "Org {}: its stored roster does not verify, so it gives no access.",
+                text(&org["orgId"])
+            ));
+            continue;
+        }
+        let mut line = format!(
+            "Org {}: roster revision {}",
+            text(&org["orgId"]),
+            org["revision"]
+        );
+        if org["closed"] == true {
+            line.push_str(", closed");
+        }
+        if org["frozen"] == true {
+            line.push_str(&format!(
+                ", frozen: two signed roster revisions {}. Members keep their access; the owner must attach again on the right branch",
+                org["forkedAt"]
+            ));
+        }
+        lines.push(format!("{line}."));
+    }
+    for item in projects["attachments"].as_array().into_iter().flatten() {
+        let a = &item["attachment"];
+        let scope = if a["scope"] == "workspace" {
+            format!("workspace {}", text(&a["workspaceId"]))
+        } else {
+            "whole device".to_string()
+        };
+        let ceiling = &a["ceiling"];
+        let mut line = format!(
+            "Project {} ({scope}): up to {} conversations, {} files",
+            text(&a["projectId"]),
+            text(&ceiling["threadAccess"]),
+            text(&ceiling["workspaceAccess"])
+        );
+        if ceiling["canCreateThreads"] == true {
+            line.push_str(", new conversations");
+        }
+        if a["requireApproval"] == true {
+            line.push_str(", new members need your approval");
+        }
+        line.push_str(&format!(". {}.", text(&item["status"])));
+        lines.push(line);
+    }
+    lines
+}
+
 fn device_identity_fingerprint(database: &std::path::Path) -> Result<String> {
     Ok(format!(
         "SHA-256 {}",
@@ -1120,6 +1191,9 @@ async fn run() -> Result<()> {
                     );
                 } else {
                     println!("Not bound. Strict mode: off.");
+                }
+                for line in project_status_lines(&result["projects"]) {
+                    println!("{line}");
                 }
             }
         }

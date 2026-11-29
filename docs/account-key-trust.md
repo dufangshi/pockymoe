@@ -45,6 +45,10 @@ Against a bound device, a compromised relay cannot:
   device's identity key;
 - create, widen or keep shared access: the device holds its own grants, which
   only owner browsers can change;
+- add a project member, raise a role, attach a device, widen a ceiling or
+  replace an org's admins: the device honours project access only from records
+  signed by the owner (attachments, approvals) or by admins of the roster chain
+  the owner's attachment pinned ([orgs and projects](orgs-and-projects.md#on-a-device));
 - open a port preview on its own: a bound device serves a preview connection only
   under a lease that an owner browser or the device's local user created.
 
@@ -88,7 +92,16 @@ Limits:
   version for its admin console ([recorded statistics](relay-admin.md#recorded-statistics)).
 - **Availability.** The relay can drop, delay or refuse requests, hide devices and
   withhold revocation frames (browsers also deliver revocations, see
-  [Revocations](#revocations)).
+  [Revocations](#revocations)). It can also withhold org revocations and newer
+  roster revisions, so a removed project member or admin keeps device access
+  until an admin's or member's browser delivers them
+  (`PUT /api/transport/org-state`).
+- **Projects.** An owner who attaches a device to a project trusts that org's
+  admins to choose its members, up to the ceiling the owner signed, including
+  admins adding themselves. The roster the owner pins comes from the relay;
+  the attach review shows its admins, and members confirm an admin's safety
+  code. A validly signed fork of the roster freezes the org on the device until
+  the owner chooses a branch.
 - **Unbound devices** remain fully controlled by the relay, which can also bind
   them to a key of its choice.
 - **Port previews** are not end-to-end encrypted. The relay terminates preview
@@ -342,7 +355,7 @@ no running service. A running Supervisor applies the change at once.
 | `--account-key KEY` with `POCKYMOE_ENROLL_SECRET` or `--enroll-stdin` | Bind and turn on strict mode. Bound to the same key: stores the new secret, unless the device already holds a valid certificate for its current identity, in which case enrollment stays complete; a stored certificate for another identity is deleted. Bound to another key: refuses ("use pockymoe bind --reset to replace it"). Also deletes the device's live links that have no encryption key ([public links](#public-links)). Standard input is read up to 1024 bytes. |
 | `--web-origin URL` | With `--account-key`. Stored with the binding. HTTPS origin without path, query, fragment or credentials (HTTP only for `localhost`, `127.0.0.1`, `[::1]`). Defaults to env `POCKYMOE_WEB_ORIGIN`. |
 | `--status` | Prints the device identity fingerprint (`SHA-256 <B64 of SHA-256 of the identity key>`), then `Web origin (installation hint): <origin>` when one is stored, a notice when the relay assigned a different device ID, and `Bound to account <fingerprint>. Strict mode: on.` or `Not bound. Strict mode: off.` |
-| `--reset` | Asks for confirmation, then deletes the pinned key, enrollment secret, device certificate, stored Web origin, browser registrations and their preview leases, grants, peer registrations, port mappings created by browsers and the device-ID mismatch status, and turns strict mode off. Revocation tombstones, threads, local port mappings and their leases, the identity key and the relay device ID remain. Combine with `--account-key` to rebind to another key in one step. |
+| `--reset` | Asks for confirmation, then deletes the pinned key, enrollment secret, device certificate, stored Web origin, browser registrations and their preview leases, grants, project attachments and the org records they trusted (roster chains, certificates, approvals, channels), peer registrations, port mappings created by browsers and the device-ID mismatch status, and turns strict mode off. Revocation tombstones (account and org), threads, local port mappings and their leases, the identity key and the relay device ID remain. Combine with `--account-key` to rebind to another key in one step. |
 | `--yes` | With `--reset`, skips the prompt. |
 | `--database PATH` | Supervisor database (env `POCKYMOE_DATABASE_PATH`, default `~/.remote-codex/relay-supervisor.sqlite`). |
 
@@ -566,22 +579,25 @@ signature:
 - `GET` of a key descriptor (any path ending in `/transport/key`; a `challenge`
   must be 8 to 128 characters of `[A-Za-z0-9_-]`);
 - `GET /api/publications/{token}` ([public links](#public-links));
-- encrypted `POST /api/transport/browser`, `GET /api/transport/enrollment` and
-  `PUT /api/transport/revocations` (refused in plaintext on every device);
+- encrypted `POST /api/transport/browser`, `GET /api/transport/enrollment`,
+  `PUT /api/transport/revocations` and `PUT /api/transport/org-state` (refused
+  in plaintext on every device);
 - encrypted `POST /api/transport/bind`, which a bound device answers only with
   409 `already_bound` or 403 `owner_required`;
 - encrypted `POST /api/peer/transport/certificate` from a relay-identified peer.
 
 Everything else needs an encrypted request signed by a registered owner or
-grantee browser, or a verified peer. WebSocket clients must use a secure channel
+grantee browser, or a verified peer. A grantee is a recipient of a live grant
+or a project member whose access the device verified
+([orgs and projects](orgs-and-projects.md#members)). WebSocket clients must use a secure channel
 created by a signed request; others are closed. The device rechecks channels at
-every relay heartbeat (3 seconds) and immediately after revocations and grant
-changes, and closes those whose browser, grant or peer registration is no longer
+every relay heartbeat (3 seconds) and immediately after revocations, org-state changes and grant
+changes, and closes those whose browser, grant, project access or peer registration is no longer
 valid. File saves are attributed to `owner:<browserId>` or `grantee:<userId>`,
 never to the relay's `x-rcd-file-actor` header.
 
 Owner-only paths: `/api/transport/trust`, `/api/transport/device-certificate`,
-`/api/transport/grants`, `/api/ports`, `/api/port-mappings`, `/api/config`,
+`/api/transport/grants`, `/api/transport/project-attachments`, `/api/ports`, `/api/port-mappings`, `/api/config`,
 `/api/management`, `/api/settings`, `/api/thread-activity`. Direct local access (CLI, local mode, server
 mode) is not subject to strict mode; the trust and bootstrap endpoints answer
 only encrypted tunnel requests.
@@ -591,7 +607,7 @@ only encrypted tunnel requests.
 | `device_strict_mode` | 403 | Plaintext request to a strict device outside the exceptions; `/api/peer/*` without a relay peer identity; a plaintext bootstrap or trust endpoint request on any device |
 | `browser_registration_required` | 401 | Encrypted request without `x-rcd-session`, from an unregistered browser, with an invalid signature or a registration that is no longer valid; trust endpoints on an unbound device |
 | `browser_revoked` | 401 | The browser is revoked by the pinned key or by the key of a recipient in a live grant (request or registration) |
-| `account_mismatch` | 403 | The certificate's account key is neither the pinned key nor a recipient key in a live grant, or the browser ID is registered for another account or user (an owner certificate replaces a recipient registration with the same browser ID) |
+| `account_mismatch` | 403 | The certificate's account key is neither the pinned key, a recipient key in a live grant nor a project member's key with live project access, or the browser ID is registered for another account or user (an owner certificate replaces a recipient registration with the same browser ID) |
 | `browser_limit` | 429 | No longer sent by the device: a new recipient browser beyond 32 replaces the least recently seen one |
 | `revocation_limit` | 429 | A revocation push that would store more than 1024 tombstones for one recipient key; the whole push is refused |
 | `owner_required` | 403 | Recipient request to an owner-only path, a preview lease for a browser that is not a registered owner, or a bind request from a peer or recipient |
@@ -611,7 +627,11 @@ only encrypted tunnel requests.
 
 Owner endpoint `GET /api/transport/trust` returns `{deviceId, bound, strict,
 accountKeyId, certificate, browsers: [{browserId, role, userId, registeredAt,
-lastSeenAt, current}], revocations}` (`revocations` is a count).
+lastSeenAt, current}], revocations, projects}` (`revocations` is a count;
+`projects` is the answer of `GET /api/transport/project-attachments`,
+[orgs and projects](orgs-and-projects.md#attaching)). Project codes
+(`device_in_other_org`, `org_fork`, `org_state_limit` and the record checks)
+are listed there.
 
 ## Revocations
 
@@ -1398,9 +1418,9 @@ senders).
 
 | Endpoint | Auth | Body → response |
 | --- | --- | --- |
-| `GET …/transport/key?challenge=` | None | Key descriptor plus `trust: {bound, strict, accountKeyId, capabilities}` (`capabilities: ["remote-bind"]` when the next endpoint exists) and `certificate` (or `null`); `challenge` is 8 to 128 characters of `[A-Za-z0-9_-]` |
+| `GET …/transport/key?challenge=` | None | Key descriptor plus `trust: {bound, strict, accountKeyId, capabilities}` (`capabilities: ["remote-bind", "projects"]`: `remote-bind` when the next endpoint exists, `projects` when the project endpoints below exist) and `certificate` (or `null`); `challenge` is 8 to 128 characters of `[A-Za-z0-9_-]` |
 | `POST /api/transport/bind` | Encrypted, relay-forwarded owner | `{accountPublicKey, enrollSecret, webOrigin?}` → `{bound: true, accountKeyId, deviceId}`; 409 `already_bound`, 400 `invalid_bind`, 403 `owner_required` or `device_strict_mode` |
-| `POST /api/transport/browser` | Encrypted | Browser certificate → `{browserId, role: "owner" \| "grantee"}` |
+| `POST /api/transport/browser` | Encrypted | Browser certificate, optionally with `memberships: [...]` → `{browserId, role: "owner" \| "grantee"}` |
 | `GET /api/transport/enrollment` | Encrypted | → `{deviceId, identityKey, accountKeyId, mac}` |
 | `PUT /api/transport/device-certificate` | Owner | Device certificate → `{certificate}` |
 | `PUT /api/transport/revocations` | Encrypted | `{revocations: [...]}` (at most 4096) → `{}`; 429 `revocation_limit` |
@@ -1408,6 +1428,10 @@ senders).
 | `GET /api/transport/grants` | Owner | → `{grants: [grant + createdAt, createdBy]}` |
 | `PUT /api/transport/grants/{grantId}` | Owner | Grant → `{grant}` (with `createdAt`, `createdBy`) |
 | `DELETE /api/transport/grants/{grantId}` | Owner | → `{}` |
+| `GET /api/transport/project-attachments` | Owner | → `{attachments, orgs, memberships, revocations, channels}` ([orgs and projects](orgs-and-projects.md#attaching)) |
+| `PUT /api/transport/project-attachments/{attachmentId}` | Owner | `{attachment, rosters, resolveFork?}` → `{attachment, createdAt, createdBy, status}`; 409 `device_in_other_org`, `org_fork`, `org_revoked`, `attachment_limit` |
+| `DELETE /api/transport/project-attachments/{attachmentId}` | Owner | → `{}` |
+| `PUT /api/transport/org-state` | Encrypted | The relay's org state object or `{orgs: [...]}` → `{accepted, unchanged, refused, refusedCount, frozen}`; 429 `org_state_limit` |
 | `POST /api/port-mappings/{id}/lease` | Owner | → `{leaseId, expiresAt}`; 404 `mapping_not_found`, 403 `owner_required` |
 | `POST /api/peer/transport/certificate` | Peer | Caller's device certificate → `{}` |
 | `GET /healthz` | None | Includes `relayStatus`: `null`, `{code: "device_id_mismatch", retryAt}` or `{code: "unauthorized", retryAt: null}` |

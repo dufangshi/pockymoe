@@ -274,7 +274,10 @@ async fn remote_bind_capability_is_present_in_device_and_peer_descriptors() {
             crate::tunnel::forward_local(&state, json!({"method":"GET","path":path}), caller).await;
         assert_eq!(response["statusCode"], 200);
         let descriptor: Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
-        assert_eq!(descriptor["trust"]["capabilities"], json!(["remote-bind"]));
+        assert_eq!(
+            descriptor["trust"]["capabilities"],
+            json!(["remote-bind", "projects"])
+        );
     }
 }
 #[tokio::test]
@@ -1241,7 +1244,7 @@ fn bind_prepares_version_13_before_setup_restarts_its_runtime() {
             |r| r.get::<_, u32>(0)
         )?))
         .unwrap(),
-        32
+        33
     );
 }
 
