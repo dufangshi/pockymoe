@@ -87,6 +87,7 @@ struct ToolEntry {
 }
 
 struct Tracker {
+    started_at: i64,
     at: i64,
     llm_ms: i64,
     /// Parent session's confirmed output tokens (sub-agents excluded).
@@ -95,6 +96,10 @@ struct Tracker {
     subagent_output: u64,
     /// Parent session's uncached input tokens so far (invariant bound for prefill).
     parent_uncached_input: u64,
+    /// Exact count of parent API requests when the usage source supplies per-request records.
+    reported_parent_requests: Option<u32>,
+    /// Last seen UTF-8 byte length per streaming text/reasoning item (for incremental deltas).
+    item_bytes: HashMap<String, usize>,
     /// Active parent tool calls blocking the model.
     tools: HashMap<String, ToolEntry>,
     /// Active non-model waits blocking the model (permissions, sleep, background waits),
@@ -135,6 +140,10 @@ struct Tracker {
 /// reply delivered at once land tens of milliseconds apart, while a fast local
 /// model's short answer still streams for a few hundred.
 const MIN_STREAM_MS: i64 = 300;
+/// Window from the first visible chunk of a stream used to detect server-side
+/// buffered bursts (where hundreds of tokens flush immediately and only a short
+/// tail streams at real speed).
+const INITIAL_BURST_MS: i64 = 300;
 
 /// Whether a usage report's `last` field describes a single parent request or
 /// a whole turn/prompt aggregate.
@@ -158,6 +167,7 @@ struct UsageUpdate {
     parent_output: u64,
     subagent_output: u64,
     parent_uncached_input: Option<u64>,
+    parent_requests: Option<u32>,
     report: Option<Report>,
     scope: Option<ReportScope>,
     request_id: Option<String>,
@@ -211,6 +221,14 @@ struct Request {
     answer: Option<(i64, i64)>,
     /// When its streamed thinking started, and its latest chunk.
     thought: Option<(i64, i64)>,
+    /// Visibly streamed UTF-8 bytes of answer (text + tool input_json_delta).
+    answer_bytes: u64,
+    /// Answer bytes arriving within `INITIAL_BURST_MS` of `answer.start`.
+    answer_initial_bytes: u64,
+    /// Visibly streamed UTF-8 bytes of reasoning/thought blocks.
+    thought_bytes: u64,
+    /// Any output bytes arriving within `INITIAL_BURST_MS` of `first`.
+    stream_initial_bytes: u64,
     /// Its own usage report, when one arrived while it ran.
     report: Option<Report>,
     /// Native ID of the attached report, so an updated snapshot updates in place.
@@ -240,29 +258,80 @@ impl Request {
         };
         if let Some(report) = self.report {
             let wait = (first - sent).max(0);
+            let has_bytes = self.answer_bytes > 0 || self.thought_bytes > 0;
+            // Thinking that streams raw (as local models' does) is decoded in view:
+            // it is timed and counted with the answer. Summarized thinking (a short
+            // synopsis of hidden reasoning) has far fewer bytes than reasoning tokens
+            // and must not pull hidden reasoning tokens into decode.
+            let thought = self.thought.is_some_and(|(start, end)| {
+                end - start >= MIN_STREAM_MS
+                    && if !has_bytes {
+                        true
+                    } else if report.reasoning > 0 {
+                        self.thought_bytes >= report.reasoning
+                    } else {
+                        self.thought_bytes >= 256
+                            && self.thought_bytes.saturating_add(self.answer_bytes) >= report.output
+                    }
+            });
+            let (window, decode_tokens, streamed_bytes, initial_bytes) = if thought {
+                (
+                    Some((first, last)),
+                    report.output,
+                    self.thought_bytes.saturating_add(self.answer_bytes),
+                    self.stream_initial_bytes,
+                )
+            } else {
+                (
+                    self.answer,
+                    report.output.saturating_sub(report.reasoning),
+                    self.answer_bytes,
+                    self.answer_initial_bytes,
+                )
+            };
+            // Detect server-buffered replies where an upstream gateway holds back
+            // hundreds of tokens during `first_token_ms`, then flushes them in an
+            // initial burst. Neither first-token/prefill nor decode is valid there.
+            if has_bytes {
+                if let Some((start, end)) =
+                    window.filter(|(start, end)| end - start >= MIN_STREAM_MS)
+                {
+                    let duration = (end - start) as u64;
+                    let tail_bytes = streamed_bytes.saturating_sub(initial_bytes);
+                    let tail_ms = (end - start - INITIAL_BURST_MS).max(0) as u64;
+                    let front_loaded_tail = initial_bytes >= 600
+                        && tail_ms >= 100
+                        && initial_bytes.saturating_mul(tail_ms)
+                            > tail_bytes
+                                .saturating_mul(INITIAL_BURST_MS as u64)
+                                .saturating_mul(4);
+                    let whole_burst_dump = initial_bytes >= 600
+                        && tail_ms < 250
+                        && streamed_bytes >= 1200
+                        && wait >= 2000
+                        && streamed_bytes.saturating_mul(1000) >= duration.saturating_mul(2500);
+                    if front_loaded_tail || whole_burst_dump {
+                        return Split {
+                            requests: 1,
+                            burst_requests: done.into(),
+                            ..Split::default()
+                        };
+                    }
+                }
+            }
             split.first_token_ms = wait;
             split.first_token_requests = 1;
             split.prefill_ms = wait;
             split.prefill_tokens = report.input.saturating_sub(report.cached);
             split.prefill_cached_tokens = report.cached.min(report.input);
-            // Thinking that streams (as local models' does) is decoded in view:
-            // it is timed and counted with the answer. Hidden thinking is written
-            // before the first output, so only the answer is.
-            let thought = self
-                .thought
-                .is_some_and(|(start, end)| end - start >= MIN_STREAM_MS);
-            let window = if thought {
-                Some((first, last))
-            } else {
-                self.answer
-            };
             if let Some((start, end)) = window.filter(|(start, end)| end - start >= MIN_STREAM_MS) {
-                split.decode_tokens = if thought {
-                    report.output
-                } else {
-                    report.output.saturating_sub(report.reasoning)
-                };
-                split.decode_ms = end - start;
+                // Only count decode when visibly streamed bytes plausibly cover the
+                // claimed decode tokens (>= 1 UTF-8 byte/token); otherwise hidden
+                // reasoning or unstreamed tool JSON dominates the token count.
+                if decode_tokens > 0 && (!has_bytes || streamed_bytes >= decode_tokens) {
+                    split.decode_tokens = decode_tokens;
+                    split.decode_ms = end - start;
+                }
             }
         }
         split
@@ -272,11 +341,14 @@ impl Request {
 impl Tracker {
     fn new(at: i64) -> Self {
         Self {
+            started_at: at,
             at,
             llm_ms: 0,
             output: 0,
             subagent_output: 0,
             parent_uncached_input: 0,
+            reported_parent_requests: None,
+            item_bytes: HashMap::new(),
             tools: HashMap::new(),
             waits: HashMap::new(),
             seen_completed_tools: HashSet::new(),
@@ -311,6 +383,10 @@ impl Tracker {
     /// is evicted so a backgrounded or abandoned tool never freezes the clock,
     /// while a delayed coalesced delta from before a tool started cannot evict it.
     fn output(&mut self, at: i64, answer: bool) {
+        self.output_bytes(at, answer, 0);
+    }
+
+    fn output_bytes(&mut self, at: i64, answer: bool, bytes: u64) {
         self.advance(at);
         let was_paused = self.paused();
         self.waits
@@ -330,17 +406,17 @@ impl Tracker {
         if was_paused && !self.paused() {
             self.begin_request(at);
         }
-        self.record_output(at, answer);
+        self.record_output(at, answer, bytes);
     }
 
     /// A committed tool call started; counts as output of the current request
     /// without evicting sibling parallel tools of the same response.
     fn output_from_tool_start(&mut self, at: i64) {
         self.advance(at);
-        self.record_output(at, true);
+        self.record_output(at, true, 0);
     }
 
-    fn record_output(&mut self, at: i64, answer: bool) {
+    fn record_output(&mut self, at: i64, answer: bool, bytes: u64) {
         if self.paused() || self.request.sent.is_none() {
             return;
         }
@@ -353,14 +429,29 @@ impl Tracker {
             }
             self.split = self.split.add(previous.split(true));
         }
-        self.request.first.get_or_insert(at);
+        let first = *self.request.first.get_or_insert(at);
         self.request.last = Some(at);
-        let window = if answer {
-            &mut self.request.answer
+        if bytes > 0 && at - first <= INITIAL_BURST_MS {
+            self.request.stream_initial_bytes =
+                self.request.stream_initial_bytes.saturating_add(bytes);
+        }
+        if answer {
+            let start = self.request.answer.map_or(at, |(start, _)| start);
+            self.request.answer = Some((start, at));
+            if bytes > 0 {
+                self.request.answer_bytes = self.request.answer_bytes.saturating_add(bytes);
+                if at - start <= INITIAL_BURST_MS {
+                    self.request.answer_initial_bytes =
+                        self.request.answer_initial_bytes.saturating_add(bytes);
+                }
+            }
         } else {
-            &mut self.request.thought
-        };
-        *window = Some((window.map_or(at, |(start, _)| start), at));
+            let start = self.request.thought.map_or(at, |(start, _)| start);
+            self.request.thought = Some((start, at));
+            if bytes > 0 {
+                self.request.thought_bytes = self.request.thought_bytes.saturating_add(bytes);
+            }
+        }
     }
 
     fn begin_request(&mut self, at: i64) {
@@ -469,6 +560,10 @@ impl Tracker {
         self.subagent_output = self.subagent_output.max(update.subagent_output);
         if let Some(uncached) = update.parent_uncached_input {
             self.parent_uncached_input = self.parent_uncached_input.max(uncached);
+        }
+        if let Some(reqs) = update.parent_requests {
+            self.reported_parent_requests =
+                Some(self.reported_parent_requests.unwrap_or(0).max(reqs));
         }
         if let Some(scope) = update.scope {
             if scope == ReportScope::Request || self.usage_scope.is_none() {
@@ -626,19 +721,37 @@ impl Tracker {
             )
             .add(self.request.split(!active));
         // Enforce hard invariants so mismatched pairs can never be emitted.
-        let output_ms = self.output_ms.min(self.llm_ms);
-        split.decode_ms = split.decode_ms.min(self.llm_ms);
+        let wall_ms = (self.at - self.started_at).max(0);
+        let llm_ms = self.llm_ms.min(wall_ms);
+        let output_ms = self.output_ms.min(llm_ms);
+        split.decode_ms = split.decode_ms.min(llm_ms);
         split.decode_tokens = split.decode_tokens.min(self.output);
+        if split.decode_tokens == 0 {
+            split.decode_ms = 0;
+        }
         if self.parent_uncached_input > 0 {
             split.prefill_tokens = split.prefill_tokens.min(self.parent_uncached_input);
         }
+        let llm_requests = if let Some(reported) = self.reported_parent_requests {
+            reported.saturating_add(u32::from(
+                active && self.request.first.is_some() && self.request.report.is_none(),
+            ))
+        } else {
+            split
+                .requests
+                .max(self.usage_epoch.min(u32::MAX as u64) as u32)
+        };
+        let first_token_requests = split.first_token_requests.min(llm_requests);
+        let burst_requests = split
+            .burst_requests
+            .min(llm_requests.saturating_sub(first_token_requests));
         let usage_scope = match self.usage_scope {
             Some(ReportScope::Request) => json!("request"),
             Some(ReportScope::Turn) => json!("turn"),
             None => Value::Null,
         };
-        json!({"outputTokens":self.output,"subagentOutputTokens":self.subagent_output,"llmTimeMs":self.llm_ms,
-            "averageTokensPerSecond":(self.llm_ms > 0 && self.output > 0).then(||self.output as f64 * 1000.0 / self.llm_ms as f64),
+        json!({"outputTokens":self.output,"subagentOutputTokens":self.subagent_output,"llmTimeMs":llm_ms,
+            "averageTokensPerSecond":(llm_ms > 0 && self.output > 0).then(||self.output as f64 * 1000.0 / llm_ms as f64),
             "recentTokensPerSecond":(recent_ms > 0 && recent_tokens > 0.0).then(||recent_tokens * 1000.0 / recent_ms as f64),
             "windowSeconds":60,"active":active,"state":if !self.paused() {"llm"} else {"tool"},
             "measurement":"usageIntervals","updatedAt":chrono::DateTime::from_timestamp_millis(self.at).map(|at|at.to_rfc3339()),
@@ -649,10 +762,10 @@ impl Tracker {
             "latestOutputMeasuredAt":self.latest_at.and_then(chrono::DateTime::from_timestamp_millis).map(|at|at.to_rfc3339()),
             "splitMethod":"parentStreamedRequests",
             "usageScope":usage_scope,
-            "llmRequests":split.requests,
-            "firstTokenMs":(split.first_token_requests > 0).then(||split.first_token_ms as f64 / split.first_token_requests as f64),
-            "firstTokenRequests":split.first_token_requests,
-            "burstRequests":split.burst_requests,
+            "llmRequests":llm_requests,
+            "firstTokenMs":(first_token_requests > 0).then(||split.first_token_ms as f64 / first_token_requests as f64),
+            "firstTokenRequests":first_token_requests,
+            "burstRequests":burst_requests,
             "prefillTokens":split.prefill_tokens,
             "prefillCachedTokens":split.prefill_cached_tokens,
             "prefillTokensPerSecond":(split.prefill_ms > 0 && split.prefill_tokens > 0).then(||split.prefill_tokens as f64 * 1000.0 / split.prefill_ms as f64),
@@ -712,6 +825,7 @@ fn log_timing_event(
             "parentOutput": u.parent_output,
             "subagentOutput": u.subagent_output,
             "parentUncachedInput": u.parent_uncached_input,
+            "parentRequests": u.parent_requests,
             "scope": u.scope.map(|s| match s { ReportScope::Request => "request", ReportScope::Turn => "turn" }),
             "requestId": u.request_id,
             "report": u.report.map(|r| json!({
@@ -787,6 +901,7 @@ impl Supervisor {
                             COALESCE(json_extract(token_usage_json,'$.subagentOutputTokens'),0),
                             COALESCE(json_extract(token_usage_json,'$.parentUncachedInputTokens'),
                                 MAX(0, COALESCE(json_extract(token_usage_json,'$.total.inputTokens'),0) - COALESCE(json_extract(token_usage_json,'$.total.cachedInputTokens'),0))),
+                            json_extract(token_usage_json,'$.parentRequests'),
                             json_extract(token_usage_json,'$.last.inputTokens'),
                             json_extract(token_usage_json,'$.last.cachedInputTokens'),
                             json_extract(token_usage_json,'$.last.outputTokens'),
@@ -802,14 +917,15 @@ impl Supervisor {
                                 row.get::<_, Option<u64>>(0)?,
                                 row.get::<_, Option<u64>>(1)?,
                                 row.get::<_, Option<u64>>(2)?,
-                                row.get::<_, Option<u64>>(3)?,
+                                row.get::<_, Option<u32>>(3)?,
                                 row.get::<_, Option<u64>>(4)?,
                                 row.get::<_, Option<u64>>(5)?,
                                 row.get::<_, Option<u64>>(6)?,
                                 row.get::<_, Option<u64>>(7)?,
-                                row.get::<_, Option<String>>(8)?,
+                                row.get::<_, Option<u64>>(8)?,
                                 row.get::<_, Option<String>>(9)?,
                                 row.get::<_, Option<String>>(10)?,
+                                row.get::<_, Option<String>>(11)?,
                             ))
                         },
                     )
@@ -820,6 +936,7 @@ impl Supervisor {
                     parent_output,
                     subagent_output,
                     parent_uncached_input,
+                    parent_requests,
                     input,
                     cached,
                     last_output,
@@ -846,6 +963,7 @@ impl Supervisor {
                         parent_output,
                         subagent_output: subagent_output.unwrap_or(0),
                         parent_uncached_input,
+                        parent_requests,
                         report,
                         scope,
                         request_id: last_request_id,
@@ -879,7 +997,8 @@ impl Supervisor {
                 }
                 "runtime.timing.updated" => match event.payload["kind"].as_str() {
                     Some("answerDelta") => {
-                        tracker.output(at, true);
+                        let bytes = event.payload["bytes"].as_u64().unwrap_or(0);
+                        tracker.output_bytes(at, true, bytes);
                         return Ok(());
                     }
                     Some("wait") => {
@@ -894,7 +1013,8 @@ impl Supervisor {
                 // Streamed text and thoughts only mark the request's output; they
                 // are too frequent to store a snapshot each.
                 "thread.output.delta" => {
-                    tracker.output(at, true);
+                    let bytes = event.payload["delta"].as_str().map_or(0, str::len) as u64;
+                    tracker.output_bytes(at, true, bytes);
                     return Ok(());
                 }
                 "thread.item.started"
@@ -906,11 +1026,18 @@ impl Supervisor {
                     // A message or thought opened before its first token carries no
                     // output yet; counting it put the first token at the turn start.
                     let item = &event.payload["item"];
-                    if item["text"]
-                        .as_str()
-                        .is_some_and(|text| !text.trim().is_empty())
+                    if let Some(text) = item["text"].as_str().filter(|text| !text.trim().is_empty())
                     {
-                        tracker.output(at, item["kind"] == "agentMessage");
+                        let delta_bytes = if let Some(id) = item["id"].as_str() {
+                            let prev = tracker
+                                .item_bytes
+                                .insert(id.into(), text.len())
+                                .unwrap_or(0);
+                            text.len().saturating_sub(prev) as u64
+                        } else {
+                            text.len() as u64
+                        };
+                        tracker.output_bytes(at, item["kind"] == "agentMessage", delta_bytes);
                     }
                     return Ok(());
                 }
@@ -1422,6 +1549,7 @@ mod tests {
                 report: report(10000, 8000, 400, 0),
                 scope: Some(ReportScope::Request),
                 request_id: Some("msg_1".into()),
+                ..UsageUpdate::default()
             },
         );
         assert!(first.is_some());
@@ -1436,6 +1564,7 @@ mod tests {
                 report: report(10000, 8000, 400, 0),
                 scope: Some(ReportScope::Request),
                 request_id: Some("msg_1".into()),
+                ..UsageUpdate::default()
             },
         );
         assert!(
@@ -1454,6 +1583,7 @@ mod tests {
                 report: report(12000, 11000, 400, 0),
                 scope: Some(ReportScope::Request),
                 request_id: Some("msg_2".into()),
+                ..UsageUpdate::default()
             },
         );
         assert!(second.is_some());
@@ -1478,6 +1608,7 @@ mod tests {
                 report: report(5000, 4000, 1, 0),
                 scope: Some(ReportScope::Request),
                 request_id: Some("msg_1".into()),
+                ..UsageUpdate::default()
             },
         );
         assert!(preliminary.is_some());
@@ -1493,6 +1624,7 @@ mod tests {
                 report: report(5000, 4000, 400, 0),
                 scope: Some(ReportScope::Request),
                 request_id: Some("msg_1".into()),
+                ..UsageUpdate::default()
             },
         );
         assert!(
@@ -1667,5 +1799,224 @@ mod tests {
         assert_eq!(s["decodeMs"], 4000);
         assert_eq!(s["decodeTokens"], 400);
         assert_eq!(s["decodeTokensPerSecond"], 100.0);
+    }
+
+    #[test]
+    fn exact_parent_request_count_overrides_tool_boundary_undercount_and_overcount() {
+        // Case 1 (undercount): 5 silent/code-mode parent API calls, only 2 tool boundaries.
+        let mut under = Tracker::new(0);
+        under.output_bytes(1000, true, 400);
+        under.output_bytes(2000, true, 400);
+        under.usage_update(
+            2000,
+            UsageUpdate {
+                parent_output: 1200,
+                parent_uncached_input: Some(5000),
+                parent_requests: Some(5),
+                report: report(10000, 8000, 200, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("req_5".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        let s_under = under.snapshot(2000, false);
+        assert_eq!(s_under["llmRequests"], 5);
+        assert_eq!(s_under["firstTokenRequests"], 1);
+        assert!(
+            s_under["firstTokenRequests"].as_u64().unwrap()
+                + s_under["burstRequests"].as_u64().unwrap()
+                <= s_under["llmRequests"].as_u64().unwrap()
+        );
+
+        // Case 2 (overcount): 1 API request spawns 3 sequential sandbox sub-commands.
+        let mut over = Tracker::new(0);
+        for i in 0..3i64 {
+            let base = i * 2000;
+            over.output_from_tool_start(base + 100);
+            over.tool(base + 100, &format!("cmd_{i}"), true);
+            over.tool(base + 1000, &format!("cmd_{i}"), false);
+        }
+        over.usage_update(
+            6100,
+            UsageUpdate {
+                parent_output: 300,
+                parent_uncached_input: Some(1000),
+                parent_requests: Some(1),
+                report: report(5000, 4000, 300, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("req_1".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        let s_over = over.snapshot(6100, false);
+        assert_eq!(s_over["llmRequests"], 1);
+        assert!(
+            s_over["firstTokenRequests"].as_u64().unwrap()
+                + s_over["burstRequests"].as_u64().unwrap()
+                <= 1
+        );
+    }
+
+    #[test]
+    fn summarized_thinking_does_not_count_hidden_reasoning_in_decode() {
+        // Summarized thinking (81 bytes over 558ms for 458 reasoning tokens) followed
+        // by a smooth 100 tok/s answer (1200 tokens, 3600 bytes over 12s).
+        let mut t = Tracker::new(0);
+        t.output_bytes(1000, false, 40);
+        t.output_bytes(1558, false, 41);
+        for step in 0..=120 {
+            t.output_bytes(2000 + step * 100, true, 30);
+        }
+        t.usage_update(
+            14100,
+            UsageUpdate {
+                parent_output: 1658,
+                parent_uncached_input: Some(2000),
+                parent_requests: Some(1),
+                report: report(10000, 8000, 1658, 458),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_1".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        let s = t.snapshot(14100, false);
+        assert_eq!(s["decodeTokens"], 1200);
+        assert_eq!(s["decodeMs"], 12000);
+        assert_eq!(s["decodeTokensPerSecond"], 100.0);
+
+        // Contrast: raw local-model thinking (480 bytes for 120 reasoning tokens) IS timed with decode.
+        let mut local = Tracker::new(0);
+        for step in 0..=12 {
+            local.output_bytes(500 + step * 100, false, 40);
+        }
+        for step in 0..=12 {
+            local.output_bytes(1800 + step * 100, true, 40);
+        }
+        local.usage_update(
+            3100,
+            UsageUpdate {
+                parent_output: 240,
+                parent_uncached_input: Some(2000),
+                parent_requests: Some(1),
+                report: report(2000, 0, 240, 120),
+                scope: Some(ReportScope::Request),
+                request_id: Some("local_1".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        let sl = local.snapshot(3100, false);
+        assert_eq!(sl["decodeTokens"], 240);
+        assert_eq!(sl["decodeMs"], 2500);
+    }
+
+    #[test]
+    fn server_buffered_front_loaded_reply_is_classified_as_burst() {
+        // Case 1: Server holds 800 tokens for 9s, flushes 2000 bytes in 100ms, then
+        // streams 600 tail bytes over 2.2s (reproduces Claude buffered turns).
+        let mut buffered = Tracker::new(0);
+        buffered.output_bytes(9000, true, 1000);
+        buffered.output_bytes(9100, true, 1000);
+        for step in 1..=22 {
+            buffered.output_bytes(9100 + step * 100, true, 28);
+        }
+        buffered.usage_update(
+            11400,
+            UsageUpdate {
+                parent_output: 1092,
+                parent_uncached_input: Some(2000),
+                parent_requests: Some(1),
+                report: report(50000, 48000, 1092, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("buf_1".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        let sb = buffered.snapshot(11400, false);
+        assert_eq!(sb["burstRequests"], 1);
+        assert_eq!(sb["firstTokenRequests"], 0);
+        assert_eq!(sb["decodeTokens"], 0);
+        assert_eq!(sb["decodeTokensPerSecond"], Value::Null);
+        assert_eq!(sb["prefillTokensPerSecond"], Value::Null);
+
+        // Case 2: Entire buffered dump arrives over 398ms after 8.4s wait (reproduces 3efe7fa5).
+        let mut dump = Tracker::new(0);
+        dump.output_bytes(8405, true, 1500);
+        dump.output_bytes(8803, true, 633);
+        dump.usage_update(
+            8900,
+            UsageUpdate {
+                parent_output: 912,
+                parent_uncached_input: Some(2000),
+                parent_requests: Some(1),
+                report: report(50000, 48000, 912, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("dump_1".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        let sd = dump.snapshot(8900, false);
+        assert_eq!(sd["burstRequests"], 1);
+        assert_eq!(sd["decodeTokens"], 0);
+
+        // Case 3: Genuine smooth 1000 tok/s fast stream (2800 bytes in 800ms) is NOT a burst.
+        let mut fast = Tracker::new(0);
+        for step in 0..=8 {
+            fast.output_bytes(300 + step * 100, true, 350);
+        }
+        fast.usage_update(
+            1200,
+            UsageUpdate {
+                parent_output: 800,
+                parent_uncached_input: Some(2000),
+                parent_requests: Some(1),
+                report: report(2000, 0, 800, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("fast_1".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        let sf = fast.snapshot(1200, false);
+        assert_eq!(sf["burstRequests"], 0);
+        assert_eq!(sf["firstTokenRequests"], 1);
+        assert_eq!(sf["decodeTokens"], 800);
+        assert_eq!(sf["decodeMs"], 800);
+        assert_eq!(sf["decodeTokensPerSecond"], 1000.0);
+    }
+
+    #[test]
+    fn unstreamed_output_mismatch_omits_decode_and_invariants_always_hold() {
+        // 100 bytes of visible text streamed over 1s, while report claims 900 output
+        // tokens (e.g. unstreamed ACP tool JSON or redacted hidden thinking).
+        let mut t = Tracker::new(0);
+        t.output_bytes(1000, true, 50);
+        t.output_bytes(2000, true, 50);
+        t.usage_update(
+            2100,
+            UsageUpdate {
+                parent_output: 900,
+                parent_uncached_input: Some(1500),
+                parent_requests: Some(1),
+                report: report(10000, 8000, 900, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("hidden_1".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        let s = t.snapshot(2100, false);
+        assert_eq!(s["firstTokenRequests"], 1);
+        assert_eq!(s["decodeTokens"], 0);
+        assert_eq!(s["decodeMs"], 0);
+        assert_eq!(s["decodeTokensPerSecond"], Value::Null);
+        // Hard invariants:
+        let llm_ms = s["llmTimeMs"].as_i64().unwrap();
+        let output_ms = s["outputTimeMs"].as_i64().unwrap();
+        let decode_ms = s["decodeMs"].as_i64().unwrap();
+        let decode_tokens = s["decodeTokens"].as_u64().unwrap();
+        let parent_output = s["outputTokens"].as_u64().unwrap();
+        let prefill_tokens = s["prefillTokens"].as_u64().unwrap();
+        assert!(output_ms <= llm_ms && llm_ms <= 2100);
+        assert!(decode_ms <= llm_ms);
+        assert!(decode_tokens <= parent_output);
+        assert!(prefill_tokens <= 1500);
     }
 }
