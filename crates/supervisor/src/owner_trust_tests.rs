@@ -408,7 +408,7 @@ pub(crate) fn live_owner_for_device(state: &Supervisor, device: &str) -> Browser
     remember_device(state, device).unwrap();
     let c: BrowserCertificate =
         serde_json::from_value(v["browserCertificate"]["certificate"].clone()).unwrap();
-    register(&state.db, &c).unwrap();
+    register(&state.db, &c, &[]).unwrap();
     BrowserPrincipal {
         browser_id: c.browser_id,
         account_key_id: c.account_key_id,
@@ -1049,7 +1049,8 @@ async fn revocations_verified_entry_by_entry_permanent_and_close_live_channels()
             &register(
                 &state.db,
                 &serde_json::from_value(vectors()["browserCertificate"]["certificate"].clone())
-                    .unwrap()
+                    .unwrap(),
+                &[]
             )
             .unwrap_err()
         )
@@ -1068,7 +1069,7 @@ async fn revocations_verified_entry_by_entry_permanent_and_close_live_channels()
     .unwrap();
     let cert = serde_json::from_value(v["browserCertificate"]["certificate"].clone()).unwrap();
     assert_eq!(
-        rejection_code(&register(&state.db, &cert).unwrap_err()).1,
+        rejection_code(&register(&state.db, &cert, &[]).unwrap_err()).1,
         "browser_revoked"
     );
 }
@@ -1469,7 +1470,7 @@ fn reset_preserves_tombstones_scoped_to_the_account_key() {
     .unwrap();
     let c = browser_certificate(&account_key(), &session_key());
     assert_eq!(
-        rejection_code(&register(&state.db, &c).unwrap_err()).1,
+        rejection_code(&register(&state.db, &c, &[]).unwrap_err()).1,
         "browser_revoked"
     );
     reset_account_trust(&state.config.database_url).unwrap();
@@ -1482,7 +1483,7 @@ fn reset_preserves_tombstones_scoped_to_the_account_key() {
         None,
     )
     .unwrap();
-    assert!(register(&state.db, &browser_certificate(&other, &session_key())).is_ok());
+    assert!(register(&state.db, &browser_certificate(&other, &session_key()), &[]).is_ok());
 }
 
 #[tokio::test]

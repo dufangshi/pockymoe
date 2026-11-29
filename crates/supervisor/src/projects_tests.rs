@@ -352,7 +352,10 @@ async fn protocol_vectors_give_a_member_project_access_end_to_end() {
     assert_eq!(body["status"], "live");
     // "New members need my approval": the certificate alone admits nobody.
     let (status, body) = register(&env, &cert, std::slice::from_ref(&certificate)).await;
-    assert_eq!((status, &body["code"]), (403, &json!("account_mismatch")));
+    assert_eq!(
+        (status, &body["code"]),
+        (403, &json!("membership_not_valid"))
+    );
     let (status, report) = push(&env, json!({"approvals":[org["approval"]["record"]]})).await;
     assert_eq!((status, &report["accepted"]), (200, &json!(1)), "{report}");
     let (status, body) = register(&env, &cert, &[]).await;
@@ -428,6 +431,31 @@ async fn protocol_vectors_give_a_member_project_access_end_to_end() {
         crate::grants::grantee_label(&env.state, "user-member").as_deref(),
         Some("member")
     );
+}
+
+#[tokio::test]
+async fn an_installed_attachment_asks_the_relay_for_its_orgs_state() {
+    let env = env().await;
+    let (tx, mut frames) = crate::bounded_channel::channel::<Value>();
+    let tunnel = crate::peer_link::TunnelConnection::new(&env.state, tx);
+    tunnel.connected(None);
+    // A refused install asks for nothing.
+    let refused = attachment_with(|a| a.device_id = "another-device".into());
+    assert_eq!(attach(&env, &refused, &chain_records(), false).await.0, 400);
+    assert_eq!(frames.try_recv(), None);
+    // An installed one asks for its org; so does a replacement under the same ID.
+    let a = attachment_with(|_| {});
+    let (status, body) = attach(&env, &a, &chain_records(), false).await;
+    assert_eq!(status, 200, "{body}");
+    let request = json!({"type": "relay.org-state.request", "orgId": ORG});
+    assert_eq!(frames.try_recv(), Some(request.clone()));
+    let replaced = attachment_with(|a| a.require_approval = true);
+    assert_eq!(
+        attach(&env, &replaced, &chain_records(), false).await.0,
+        200
+    );
+    assert_eq!(frames.try_recv(), Some(request));
+    assert_eq!(frames.try_recv(), None);
 }
 
 #[tokio::test]
@@ -741,8 +769,25 @@ async fn new_members_need_the_owners_approval_of_their_exact_certificate() {
         1
     );
     assert!(access(&env, "member").is_empty());
-    let (cert, _) = member_browser("member");
-    assert_eq!(register(&env, &cert, &[]).await.0, 403);
+    let (cert, browser) = member_browser("member");
+    // The member is told their membership does not count here yet; a browser
+    // that only claims their key, and an account the device has no
+    // certificate for, are not.
+    assert_eq!(
+        register(&env, &cert, &[]).await,
+        (403, json!({"code": "membership_not_valid"}))
+    );
+    let mut claimed = browser_certificate(&key("outsider"), &browser);
+    claimed.account_key_id = kid("member");
+    assert_eq!(
+        register(&env, &claimed, &[]).await,
+        (403, json!({"code": "account_mismatch"}))
+    );
+    let (unknown, _) = member_browser("outsider");
+    assert_eq!(
+        register(&env, &unknown, &[]).await,
+        (403, json!({"code": "account_mismatch"}))
+    );
     // An approval of another certificate does not count; a forged one is refused.
     let unsent = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3200);
     let mut forged = approval(&a, &contributor);

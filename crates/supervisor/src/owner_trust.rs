@@ -411,12 +411,23 @@ pub(crate) fn authorize(
         Ok(principal)
     })
 }
-fn register(db: &Database, certificate: &BrowserCertificate) -> Result<Value> {
+/// `memberships` are the certificates the registration brought (already
+/// ingested); they only make a refusal precise.
+fn register(
+    db: &Database,
+    certificate: &BrowserCertificate,
+    memberships: &[Value],
+) -> Result<Value> {
     db.with(|c| {
         let tx=Transaction::new_unchecked(c,TransactionBehavior::Immediate)?;
         let owner=pinned_in(&tx)?.context("Device is not bound")?;
         let (account,user)=if owner.account_key_id==certificate.account_key_id {(owner,None)} else {
-            let Some((account,user))=crate::grants::live_account(&tx,&certificate.account_key_id,now())? else{return reject(403,"account_mismatch")};
+            let Some((account,user))=crate::grants::live_account(&tx,&certificate.account_key_id,now())? else{
+                // A project member whose certificate does not count here (revoked,
+                // its signer no longer an admin, approval pending, no live attachment).
+                let member=crate::projects::member_keys(&tx,&certificate.account_key_id,memberships)?.iter().any(|key|verify_browser_certificate(key,certificate).is_ok());
+                return reject(403,if member {"membership_not_valid"} else {"account_mismatch"})
+            };
             (account,Some(user))
         };
         if revoked(&tx,&account.account_key_id,"browser",&certificate.browser_id)? {return reject(401,"browser_revoked")}
@@ -638,18 +649,19 @@ pub(crate) async fn browser_endpoint(
         .map_err(|_| anyhow::anyhow!("Invalid certificate"))
         .and_then(|Json(body)| {
             let certificate: BrowserCertificate = serde_json::from_value(body.clone())?;
+            let brought = body["memberships"].as_array().cloned().unwrap_or_default();
             // A project member's browser may bring its membership certificates;
             // they verify like any org state, then registration looks for them.
-            if let Some(memberships) = body["memberships"].as_array().filter(|m| !m.is_empty()) {
+            if !brought.is_empty() {
                 let input = crate::projects::OrgStateInput {
-                    memberships: memberships.clone(),
+                    memberships: brought.clone(),
                     ..Default::default()
                 };
                 if let Err(error) = crate::projects::apply(&state, &input) {
                     tracing::info!(%error, "memberships sent with a browser registration were refused");
                 }
             }
-            register(&state.db, &certificate)
+            register(&state.db, &certificate, &brought)
         });
     if result.is_ok() {
         crate::secure_transport::invalidate_unauthorized_channels(&state);
