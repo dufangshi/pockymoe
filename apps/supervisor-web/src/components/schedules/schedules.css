@@ -1,0 +1,73 @@
+/* The account Schedules view (pages/SchedulesPage.tsx). Theme tokens only. */
+.schedule-state { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.schedule-state-mark { flex: none; width: 12px; height: 12px; }
+.schedule-state.is-enabled { color: var(--status-success-fg); }
+.schedule-state.is-paused { color: var(--theme-fg-muted); }
+.schedule-state.is-pausedWithReason { color: var(--status-warning-fg); }
+.schedule-state.is-unavailable { color: var(--theme-fg-muted); opacity: 0.85; }
+.schedule-state > span { overflow-wrap: anywhere; }
+
+.schedules-page { display: flex; flex-direction: column; gap: 20px; }
+.schedules-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.schedules-toolbar-note { margin-right: auto; font-size: 12px; color: var(--theme-fg-muted); }
+.schedules-section { display: flex; flex-direction: column; gap: 6px; }
+.schedules-section-head { display: flex; align-items: center; gap: 8px; min-height: 32px; font-size: 13px; font-weight: 600; color: var(--theme-fg); }
+.schedules-section-head .schedules-count { font-weight: 400; color: var(--theme-fg-muted); }
+.schedules-section-head .admin-device-state { font-weight: 400; font-size: 12px; color: var(--theme-fg-muted); }
+.schedules-section-note { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--theme-fg-muted); }
+.schedules-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; border: 1px solid var(--theme-border); border-radius: 10px; background: var(--theme-panel); overflow: hidden; }
+.schedule-row { display: flex; align-items: flex-start; gap: 10px; min-height: 52px; padding: 10px 8px 10px 12px; border-top: 1px solid var(--theme-border); }
+.schedule-row:first-child { border-top: 0; }
+.schedule-row[data-stale] .schedule-row-main { opacity: 0.72; }
+.schedule-row-main { display: flex; flex: 1; flex-direction: column; gap: 3px; min-width: 0; }
+.schedule-row-title { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 14px; font-weight: 600; color: var(--theme-fg); }
+.schedule-row-title > .schedule-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.schedule-row-line { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 12px; color: var(--theme-fg-muted); }
+.schedule-row-line .schedule-row-trigger { color: var(--theme-fg-soft); }
+.schedule-row-line a { color: var(--theme-fg-soft); text-decoration: underline; text-decoration-color: var(--theme-border-strong); text-underline-offset: 2px; overflow-wrap: anywhere; }
+@media (hover: hover) { .schedule-row-line a:hover { color: var(--theme-fg); } }
+.schedule-row-line a:focus-visible { outline: 2px solid var(--theme-accent-ring, var(--theme-accent)); outline-offset: 2px; }
+.schedule-row-line .is-failed { color: var(--status-danger-fg); }
+.schedule-row-actions { display: flex; flex: none; align-items: center; gap: 4px; }
+.schedule-icon-button { position: relative; display: inline-grid; place-items: center; width: 32px; height: 32px; border-radius: 8px; color: var(--theme-fg-muted); background: transparent; }
+.schedule-icon-button::after { content: ''; position: absolute; left: 50%; top: 50%; width: 40px; height: 40px; transform: translate(-50%, -50%); }
+@media (hover: hover) { .schedule-icon-button:hover:not(:disabled) { background: var(--theme-hover); color: var(--theme-fg); } }
+.schedule-icon-button:active:not(:disabled) { background: var(--theme-hover); }
+.schedule-icon-button:focus-visible { outline: 2px solid var(--theme-accent-ring, var(--theme-accent)); outline-offset: 1px; }
+.schedule-icon-button[aria-pressed='true'] { color: var(--theme-accent-strong, var(--theme-accent)); }
+.schedule-icon-button:disabled { opacity: 0.45; cursor: not-allowed; }
+.schedule-icon-button > svg { width: 16px; height: 16px; }
+.schedule-row .managed-menu-trigger { width: 32px; height: 32px; border-radius: 8px; color: var(--theme-fg-muted); }
+@media (hover: hover) { .schedule-row .managed-menu-trigger:hover { background: var(--theme-hover); color: var(--theme-fg); } }
+.schedule-row-placeholder { font-size: 13px; color: var(--theme-fg-muted); }
+.schedules-empty { padding: 28px 16px; border: 1px dashed var(--theme-border); border-radius: 10px; text-align: center; color: var(--theme-fg-muted); font-size: 13px; }
+.schedules-empty strong { display: block; margin-bottom: 4px; font-size: 14px; color: var(--theme-fg); }
+.schedule-toast { font-size: 12px; color: var(--status-success-fg); }
+
+/* The New schedule window. */
+.schedule-form { display: flex; flex-direction: column; gap: 14px; }
+.schedule-form label, .schedule-form fieldset { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; font-size: 13px; color: var(--theme-fg-soft); }
+.schedule-form legend { margin-bottom: 6px; padding: 0; font-size: 13px; color: var(--theme-fg-soft); }
+.schedule-form .schedule-form-row { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; }
+.schedule-form .schedule-form-row > label { flex: 1 1 8rem; }
+.schedule-form .schedule-hint { font-size: 12px; color: var(--theme-fg-muted); }
+.schedule-form .relay-input { min-height: 40px; width: 100%; }
+.schedule-form textarea.relay-input { min-height: 5rem; resize: vertical; }
+.schedule-form .schedule-mono { font-family: var(--font-mono, ui-monospace, monospace); }
+.schedule-next-runs { margin: 0; padding: 10px 12px; border: 1px solid var(--theme-border); border-radius: 8px; background: var(--theme-surface); font-size: 12px; color: var(--theme-fg-soft); }
+.schedule-next-runs ol { margin: 6px 0 0; padding-left: 18px; font-variant-numeric: tabular-nums; }
+.schedule-next-runs .schedule-next-title { display: flex; align-items: center; gap: 6px; font-weight: 600; color: var(--theme-fg); }
+.schedule-form .schedule-check { flex-direction: row; align-items: center; gap: 8px; }
+@media (max-width: 639px) {
+  .schedule-row { padding-right: 4px; }
+  .schedule-icon-button { width: 40px; height: 40px; }
+  .schedule-row .managed-menu-trigger { width: 40px; height: 40px; }
+  .schedules-toolbar > button { min-height: 44px; }
+}
+/* ⋯ and an unset pin appear on hover or keyboard focus on desktop, always on touch (ui-principles §3). */
+@media (hover: hover) and (pointer: fine) {
+  .schedule-row .managed-menu-trigger, .schedule-row .schedule-icon-button[aria-pressed='false'] { opacity: 0; }
+  .schedule-row:hover .managed-menu-trigger, .schedule-row:hover .schedule-icon-button,
+  .schedule-row:has(:focus-visible) .managed-menu-trigger, .schedule-row:has(:focus-visible) .schedule-icon-button,
+  .schedule-row .managed-menu-trigger[aria-expanded='true'] { opacity: 1; }
+}

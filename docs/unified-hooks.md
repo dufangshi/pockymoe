@@ -279,6 +279,44 @@ Definitions, event journal and execution history are retained in the database;
 automatic history retention/pruning and editable definition revisions are future
 work. Create a replacement definition explicitly when changing a hook.
 
+## Schedules view
+
+The Web page **Schedules** (`/schedules`) lists every automation of the
+signed-in account: in relay mode across all of the account's own devices
+(devices shared with you are left out: their schedules belong to their owner),
+in local mode those of this device. It is in the account menu, on the desktop
+rail after Devices, and in local mode's navigation menu.
+
+- Data path: the browser asks each online device for `GET /api/automations`
+  through the relay, like other per-device pages; the relay stores nothing about
+  automations. Pause, resume, cancel, run now, preview and create are the
+  device's existing thread routes. A device answers within 12 seconds or counts
+  as failing for now; the page reads again every 30 seconds and on focus, and a
+  background read that fails keeps the previous answer.
+- Each row shows the name, state (enabled; paused with its reason: thread closed
+  or deleted, source unavailable, stopped in the thread, rule no longer valid),
+  the trigger in words (cron with its zone), the next run and the two after it,
+  the bound thread as a link, and the last run's result. Cron times are shown
+  in the rule's zone, others in the browser's.
+- An offline, failing or too old device keeps its own section saying so. When
+  this browser saw its list before, those rows are shown greyed with the time
+  they were seen and cannot be acted on; the cached copy keeps names, triggers
+  and states, never prompt or script text.
+- Pins put rows first, in pin order, across devices. They are
+  `pinnedSchedules` in `/relay/account/preferences` (`{deviceId,
+  automationId}`), so they follow the account to every browser; in local mode
+  or with a relay too old to store them they stay in this browser, and the page
+  says which. Cancelling unpins; a pin whose automation its device no longer
+  lists (cancelled elsewhere) is dropped. A pinned row of an unreachable device
+  without a cached copy stays as a placeholder that can be unpinned.
+- **New schedule** asks for the device (online ones), an open thread on it, the
+  action (wake the thread with a prompt, or an inbox notice), and the trigger:
+  repeat every N minutes/hours/days, once at a local date and time, or cron with
+  a time zone that defaults to the browser's. The device's preview shows the
+  next five runs (or why the rule is invalid) before **Create**. Creation uses
+  the thread's create API with a request ID kept across retries of the same
+  definition. Closing a filled form asks first.
+
 ## HTTP
 
 All public DTO fields are camelCase. Existing device/relay control permissions apply.

@@ -3,7 +3,7 @@
 :is([data-desktop-surface], [data-navigation-shell]) .matter-rail > :is(button, a) { flex-shrink: 0; order: 6; }
 :is([data-desktop-surface], [data-navigation-shell]) .matter-rail > .matter-brand { order: 0; }
 :is([data-desktop-surface], [data-navigation-shell]) .matter-rail > [data-desktop-map-link] { order: 1; }
-:is([data-desktop-surface], [data-navigation-shell]) .matter-rail > button:has([data-icon=devices]) { order: 2; }
+:is([data-desktop-surface], [data-navigation-shell]) .matter-rail > button:is(:has([data-icon=devices]), :has([data-icon=schedules])) { order: 2; }
 :is([data-desktop-surface], [data-navigation-shell]) .matter-rail > button:has([data-icon=chat]) { order: 3; }
 :is([data-desktop-surface], [data-navigation-shell]) .matter-rail > button:has([data-icon=explorer]) { order: 4; }
 :is([data-desktop-surface], [data-navigation-shell]) .matter-rail > button:has([data-icon=terminal]) { order: 5; }
