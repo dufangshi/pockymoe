@@ -13,6 +13,7 @@ Web 与共享 thread UI 的统一规则。新增或修改界面时先对照这�
 - 例外：Relay 的手机登录同意页在 API origin 以无脚本 HTML 显示，沿用 Classic 登录卡片和系统浅色/深色，不读取另一 Web origin 的主题包。原因：第三方认证的系统浏览器可能没有 Web 页的存储和运行时；安全警告与「继续／取消」必须在独立 API 部署下直接可用，不能依赖远端 JS 或跨 origin 主题状态（`crates/relay/src/mobile_consent.html`）。
 
 - 账号级的页面（账号设置、Devices、定时任务）从头像菜单进入，桌面另有 rail 入口；本地模式没有账号，定时任务在导航菜单里（`AppShellNavigationMenu`）。定时任务页的每一行是一个有操作的对象，用 `ManagedObjectMenu`（⋯、右键、长按），置顶是行上常显的图钉开关，取消用共享确认窗口（[定时任务视图](unified-hooks.md#schedules-view)）。
+- 例外：「组织」（`/desktop/orgs`）也是账号级页面，但只从头像菜单进入，桌面 rail 不加入口，而且只对在某个组织里、被指定为第一位管理员或收到邀请的账号显示；菜单项上的数字和头像上的点表示等你处理的邀请和待签名的管理员名单。原因：大多数账号不在任何组织里，常驻的 rail 入口会给所有人一个空页面，并改变 rail 固定的顺序（`RelayUserMenu.tsx`，[orgs and projects](orgs-and-projects.md#where-it-appears)）。组织页沿用设备页的标签写法（地址里的 `?tab=`）、`ManagedObjectMenu`、共享确认窗口和分享的安全码核对（`SafetyCodeEntry`）。
 - 例外：有左侧 rail 的 Relay 页面在底部用 32px 账号头像（40px 点击区域）代替设置齿轮，账号菜单向上打开；手机普通模式把头像放在顶栏通知铃铛之后，菜单向下并右对齐，单手模式头像位于底部，菜单按锚点空间向上打开；本地模式没有账号，保留齿轮。原因：账号与设置共用固定入口，手机顶栏和底部 dock 各自保持不拥挤，菜单始终留在安全区内。
 
 ## 2. 复制

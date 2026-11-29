@@ -7,6 +7,8 @@ const actions = vi.hoisted(() => ({ settings: vi.fn(), tour: vi.fn(), attention:
 vi.mock('./sharedAccess/useAccountShareAttention', () => ({ useAccountShareAttention: () => ({ attention: new Map(Array.from({ length: actions.attention }, (_, i) => [String(i), 'pending'])) }) }));
 vi.mock('./AppShellNavContext', () => ({ useAppShellNav: () => ({ openSettings: actions.settings }) }));
 vi.mock('./onboarding/TourProvider', () => ({ useTour: () => ({ openHub: actions.tour }) }));
+const orgs = vi.hoisted(() => ({ list: vi.fn(async () => ({ orgs: [] as unknown[], invitations: [] as unknown[] })) }));
+vi.mock('../lib/orgApi', () => ({ orgApi: { list: orgs.list }, orgErrorText: () => 'failed', ORGS_CHANGED: 'pockymoe-orgs-changed' }));
 vi.mock('../lib/api', () => ({
   ApiError: class extends Error {},
   relayModeActive: () => true,
@@ -116,4 +118,18 @@ it('opens a phone bottom avatar upward and stays inside the viewport', async () 
   expect(menu.style.left).toBe('8px');
   expect(Number.parseFloat(menu.style.top)).toBeGreaterThanOrEqual(8);
   expect(Number.parseFloat(menu.style.top) + 320).toBeLessThanOrEqual(836);
+});
+
+it('offers Organizations only to accounts in an org or invited to one, with what waits for them', async () => {
+  await openMenu();
+  await waitFor(() => expect(orgs.list).toHaveBeenCalled());
+  expect(screen.queryByRole('menuitem', { name: /Organizations/ })).toBeNull();
+  fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
+  orgs.list.mockResolvedValue({ orgs: [{ id: 'o', name: 'Acme', awaitingGenesis: false }], invitations: [{ id: 'i', status: 'sent' }] });
+  const trigger = screen.getByRole('button', { name: /Relay account menu for demo/ });
+  fireEvent.click(trigger);
+  const entry = await screen.findByRole('menuitem', { name: /Organizations/ });
+  expect(entry).toHaveAttribute('href', '/desktop/orgs');
+  expect(entry).toHaveTextContent('1');
+  await waitFor(() => expect(trigger).toHaveAccessibleName(/Organizations: 1 waiting for you/));
 });
