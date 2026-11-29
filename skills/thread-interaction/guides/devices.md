@@ -21,6 +21,11 @@ Workspaces pages; do not work around it.
 A device shared with people who can control its agents (`sharedControl: true` in
 `device list`) cannot reach other devices (`peer_source_shared`); report it, do not work around it.
 
+If your workspace is in a project, its members can read or work in your
+conversations within the owner's ceiling. `pockymoe device projects` and
+`pockymoe project list` / `project show ID` (read-only JSON) show those projects
+and their members' labels and roles; changes are made in the Web.
+
 ```bash
 pockymoe device list
 pockymoe device access                    # inspect; managed threads can view

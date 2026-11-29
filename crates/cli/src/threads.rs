@@ -464,6 +464,13 @@ pub enum DeviceCommand {
     },
     /// Workspaces available on another device.
     Workspaces { device: String },
+    /// Projects this device is attached to, from its own verified records.
+    /// A thread sees only those covering its own workspace.
+    #[command(
+        after_long_help = r#"Read-only; attaching and members are managed in the Web.
+More: pockymoe guide devices"#
+    )]
+    Projects,
 }
 
 #[derive(Subcommand)]
@@ -912,6 +919,7 @@ impl Client {
             DeviceCommand::Workspaces { device } => {
                 json!({"operation":"workspaces","deviceId":device})
             }
+            DeviceCommand::Projects => return self.device_projects().await,
         };
         self.request(input).await
     }

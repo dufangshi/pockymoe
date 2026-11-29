@@ -7,6 +7,7 @@ mod legacy_env;
 mod mcp;
 mod models;
 mod plugins;
+mod projects;
 mod source_control;
 mod threads;
 mod worktrees;
@@ -602,6 +603,19 @@ Details: pockymoe guide delegate | messaging"#
         #[command(subcommand)]
         command: threads::DeviceCommand,
     },
+    /// Read-only: the projects this device is attached to and their members.
+    #[command(
+        after_long_help = r#"From this device's own verified records, never the relay's.
+The machine credential sees every attachment and member; a thread sees only
+projects that cover its own workspace, and of their members labels and roles.
+Attaching, members and approvals are managed in the Web.
+
+More: pockymoe guide devices"#
+    )]
+    Project {
+        #[command(subcommand)]
+        command: projects::ProjectCommand,
+    },
     /// Read workspace files on another device.
     Fs {
         #[command(subcommand)]
@@ -1060,6 +1074,12 @@ async fn run() -> Result<()> {
         Commands::Device { command } => {
             let value = threads::Client::new(cli.connection)?
                 .device(command)
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&value)?);
+        }
+        Commands::Project { command } => {
+            let value = threads::Client::new(cli.connection)?
+                .project(command)
                 .await?;
             println!("{}", serde_json::to_string_pretty(&value)?);
         }

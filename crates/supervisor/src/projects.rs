@@ -1760,6 +1760,9 @@ pub(crate) async fn org_state_endpoint(
     )
 }
 
+#[path = "projects_cli.rs"]
+pub(crate) mod cli;
+
 #[cfg(test)]
 #[path = "projects_tests.rs"]
 pub(crate) mod tests;
