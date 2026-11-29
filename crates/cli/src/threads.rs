@@ -81,6 +81,8 @@ pub enum PreviewCommand {
   - The app receives `Origin: http://127.0.0.1:<port>` by default. If it checks its
     public origin (CSRF, Origin allowlist), use `--origin preserve` and allow the
     returned origin.
+  - `--embed` lets only the Pockymoe Web show the app in a frame, replacing the
+    app's own X-Frame-Options/frame-ancestors. Ordinary previews do not need it.
 
 More: pockymoe guide preview"#)]
     Create {
@@ -95,6 +97,14 @@ More: pockymoe guide preview"#)]
         /// an existing mapping keeps its mode.
         #[arg(long, value_parser = ["loopback", "preserve"])]
         origin: Option<String>,
+        /// Let the Pockymoe Web show the app in a frame (and nobody else): the
+        /// app's own X-Frame-Options and CSP frame-ancestors are replaced.
+        /// Omitted, an existing mapping keeps its setting.
+        #[arg(long, conflicts_with = "no_embed")]
+        embed: bool,
+        /// Turn `--embed` off again: the app's own framing rules apply.
+        #[arg(long)]
+        no_embed: bool,
     },
     /// Show enabled mappings, exact allowlist hostnames and browser entry URLs.
     List,
@@ -875,25 +885,7 @@ impl Client {
         Ok(value)
     }
     pub async fn preview(&self, command: PreviewCommand) -> Result<Value> {
-        let input = match command {
-            PreviewCommand::Create {
-                port,
-                label,
-                path,
-                origin,
-            } => {
-                json!({"operation":"previewCreate","port":port,"label":label,"path":path,"originMode":origin})
-            }
-            PreviewCommand::List => json!({"operation":"previewList"}),
-            PreviewCommand::Check {
-                target,
-                path,
-                websocket_path,
-            } => {
-                json!({"operation":"previewCheck","target":target,"path":path,"websocketPath":websocket_path})
-            }
-            PreviewCommand::Stop { target } => json!({"operation":"previewStop","target":target}),
-        };
+        let input = preview_input(command);
         // Only a Supervisor without the operation needs updating; every other
         // refusal already says what is wrong.
         self.request(input).await.map_err(|error| {
@@ -1251,12 +1243,66 @@ impl Client {
     }
 }
 
+fn preview_input(command: PreviewCommand) -> Value {
+    match command {
+        PreviewCommand::Create {
+            port,
+            label,
+            path,
+            origin,
+            embed,
+            no_embed,
+        } => {
+            // Absent keeps the mapping's setting.
+            let embed = (embed || no_embed).then_some(embed);
+            json!({"operation":"previewCreate","port":port,"label":label,"path":path,"originMode":origin,"embed":embed})
+        }
+        PreviewCommand::List => json!({"operation":"previewList"}),
+        PreviewCommand::Check {
+            target,
+            path,
+            websocket_path,
+        } => {
+            json!({"operation":"previewCheck","target":target,"path":path,"websocketPath":websocket_path})
+        }
+        PreviewCommand::Stop { target } => json!({"operation":"previewStop","target":target}),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     const THREAD: &str = "00000000-0000-0000-0000-000000000001";
     const RELAY_DEVICE: &str = "00000000-0000-0000-0000-000000000002";
     const HOST: &str = "00000000-0000-0000-0000-000000000003";
+
+    #[test]
+    fn preview_create_embed_is_set_cleared_or_left_to_the_mapping() {
+        use clap::Parser;
+        let input = |extra: &[&str]| {
+            let mut args = vec!["pockymoe", "preview", "create", "--port", "4013"];
+            args.extend_from_slice(extra);
+            let crate::Commands::Preview { command } =
+                crate::Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("preview expected")
+            };
+            preview_input(command)
+        };
+        assert_eq!(input(&[])["embed"], Value::Null);
+        assert_eq!(input(&["--embed"])["embed"], true);
+        assert_eq!(input(&["--no-embed"])["embed"], false);
+        assert!(crate::Cli::try_parse_from([
+            "pockymoe",
+            "preview",
+            "create",
+            "--port",
+            "4013",
+            "--embed",
+            "--no-embed"
+        ])
+        .is_err());
+    }
 
     #[test]
     fn peer_cli_parses_qualified_ids_urls_and_local_names() {

@@ -39,6 +39,20 @@ pub(crate) struct Mapping {
     /// CLI (`--origin preserve`); other approvals keep it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_origin: bool,
+    /// The Pockymoe Web may show the mapping in a frame: the Relay replaces
+    /// the application's own X-Frame-Options and frame-ancestors with a policy
+    /// that lets only the Web frame it. Set from the CLI (`--embed`) or by
+    /// the system for a panel it embeds; other approvals keep it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub embed: bool,
+}
+
+/// Mapping settings a local caller chooses. `None` keeps an existing mapping's
+/// setting (a new mapping starts with it off).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MappingOptions {
+    pub preserve_origin: Option<bool>,
+    pub embed: Option<bool>,
 }
 
 /// Concurrent preview streams one mapping accepts. Reported to the Relay in
@@ -237,26 +251,19 @@ pub(crate) fn create_local_mapping(
     label: &str,
     thread: Option<&str>,
 ) -> Result<Mapping> {
-    create_local_mapping_with_origin(state, port, label, thread, None)
+    create_local_mapping_with(state, port, label, thread, MappingOptions::default())
 }
 
-/// `preserve_origin` of `None` keeps an existing mapping's Origin mode.
-pub(crate) fn create_local_mapping_with_origin(
+/// As `create_local_mapping`, also choosing the mapping's settings.
+pub(crate) fn create_local_mapping_with(
     state: &Supervisor,
     port: u16,
     label: &str,
     thread: Option<&str>,
-    preserve_origin: Option<bool>,
+    options: MappingOptions,
 ) -> Result<Mapping> {
     pockymoe_runtime::host_mode::require_feature(state.host_capabilities.previews, "previews")?;
-    let mapping = create_mapping(
-        state,
-        port,
-        label,
-        MappingAuthority::Local,
-        thread,
-        preserve_origin,
-    )?;
+    let mapping = create_mapping(state, port, label, MappingAuthority::Local, thread, options)?;
     create_lease(state, &mapping.id, MappingAuthority::Local)?;
     Ok(mapping)
 }
@@ -267,7 +274,14 @@ fn create_authorized_mapping(
     authority: MappingAuthority<'_>,
     thread: Option<&str>,
 ) -> Result<Mapping> {
-    create_mapping(state, port, label, authority, thread, None)
+    create_mapping(
+        state,
+        port,
+        label,
+        authority,
+        thread,
+        MappingOptions::default(),
+    )
 }
 fn create_mapping(
     state: &Supervisor,
@@ -275,7 +289,7 @@ fn create_mapping(
     label: &str,
     authority: MappingAuthority<'_>,
     thread: Option<&str>,
-    preserve_origin: Option<bool>,
+    options: MappingOptions,
 ) -> Result<Mapping> {
     pockymoe_runtime::host_mode::require_feature(state.host_capabilities.previews, "previews")?;
     if port == 0 || port == state.config.port || label.len() > 120 {
@@ -319,8 +333,11 @@ fn create_mapping(
             if let Some(thread) = thread {
                 existing.thread_id = Some(thread.to_owned());
             }
-            if let Some(preserve) = preserve_origin {
+            if let Some(preserve) = options.preserve_origin {
                 existing.preserve_origin = preserve;
+            }
+            if let Some(embed) = options.embed {
+                existing.embed = embed;
             }
             existing.clone()
         } else {
@@ -329,7 +346,8 @@ fn create_mapping(
                 id: Uuid::new_v4().simple().to_string(), port,environment_id:environment_id.clone(),environment_generation,
                 label: label.trim().to_string(), created_at: pockymoe_protocol::now_rfc3339(),
                 thread_id: thread.map(str::to_owned),
-                preserve_origin: preserve_origin.unwrap_or(false),
+                preserve_origin: options.preserve_origin.unwrap_or(false),
+                embed: options.embed.unwrap_or(false),
             };
             mappings.push(mapping.clone());
             mapping
@@ -920,6 +938,7 @@ mod owner_mapping_tests {
             environment_id: None,
             environment_generation: None,
             preserve_origin: false,
+            embed: false,
         };
         assert!(validate_mapping_environment(&mapping, None).is_ok());
         assert!(validate_mapping_environment(&mapping, Some(("environment", 1))).is_err());
@@ -946,6 +965,7 @@ mod owner_mapping_tests {
             environment_id: Some("environment".into()),
             environment_generation: Some(1),
             preserve_origin: false,
+            embed: false,
         };
         assert!(
             connect_mapping(&state, &mapping, &Uuid::new_v4().to_string())

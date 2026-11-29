@@ -393,8 +393,10 @@ Browsers ignore `X-Frame-Options` once a policy has `frame-ancestors`, so an
 application's `DENY` or `SAMEORIGIN` without a `frame-ancestors` of its own is also
 restated as `frame-ancestors 'none'` or `'self'`.
 
-An **embeddable** mapping (`embed`) is one the Web shows in a frame. The device
-stores the flag with the mapping and reports it in its heartbeat. For such a mapping
+An **embeddable** mapping (`embed`) is one the Web shows in a frame. It is set with
+`pockymoe preview create --embed` (`--no-embed` clears it; omitted, an existing
+mapping keeps it) or by the device for a panel it embeds. The device stores the flag
+with the mapping, reports it in its heartbeat and in the CLI's `embed` field. For such a mapping
 the gateway removes the application's `X-Frame-Options` and the `frame-ancestors`
 directives of its CSP, keeps the CSP's other directives, and adds its own policy: the
 Web may frame it, nobody else.
@@ -453,7 +455,8 @@ create the mapping with `pockymoe preview create --origin preserve`: the browser
 Origin and Referer (already checked to be the preview origin) are forwarded
 unchanged, and the app should allow the returned `origin`. The mode is stored with
 the mapping and reported to the Relay; renewing without `--origin` keeps it, and
-`--origin loopback` restores the default. Ordinary Vite dev servers allow
+`--origin loopback` restores the default. `--embed` works the same way for
+[framing](#framing-and-embedding). Ordinary Vite dev servers allow
 IP addresses by default, so a preview hostname does not normally need adding to
 `server.allowedHosts`. This is separate from listening on an accessible address:
 the service must still accept connections from the Supervisor's loopback.

@@ -99,6 +99,7 @@ fn describe(
         "access":if mapping.thread_id.is_some() { "thread" } else { "deviceOwner" },
         "threadId":mapping.thread_id,
         "originMode":if mapping.preserve_origin { "preserve" } else { "loopback" },
+        "embed":mapping.embed,
         "nextSteps":["This reserves an address; it does not start the service. Bind an HTTP service to this port on loopback.",
             "If the framework requires an allowlist, add only hostname (or origin for origin-based settings); never allow all hosts.",
             open_step]}),
@@ -140,6 +141,7 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 created_at: String::new(),
                 thread_id: None,
                 preserve_origin: false,
+                embed: false,
             };
             let preserve_origin = match input["originMode"].as_str() {
                 None => None,
@@ -147,13 +149,21 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 Some("preserve") => Some(true),
                 Some(_) => bail!("Origin mode must be loopback or preserve"),
             };
+            let embed = match &input["embed"] {
+                Value::Null => None,
+                Value::Bool(embed) => Some(*embed),
+                _ => bail!("embed must be true or false"),
+            };
             describe(state, &placeholder, requested_path)?;
-            let mapping = crate::ports::create_local_mapping_with_origin(
+            let mapping = crate::ports::create_local_mapping_with(
                 state,
                 port,
                 input["label"].as_str().unwrap_or(""),
                 caller,
-                preserve_origin,
+                crate::ports::MappingOptions {
+                    preserve_origin,
+                    embed,
+                },
             )?;
             describe(state, &mapping, requested_path)
         }
@@ -602,6 +612,48 @@ mod tests {
         );
         assert!(wire().get("preserveOrigin").is_none());
         assert!(run(&state, &create(Some("other")), None).await.is_err());
+    }
+    #[tokio::test]
+    async fn embed_is_chosen_at_create_kept_when_omitted_and_reported_to_the_relay() {
+        let (_dir, state) =
+            crate::tunnel::tests::state_with_relay_url("https://remote.example.test");
+        let (connection, _outbound) = crate::peer_link::tests::connected(&state, "device");
+        connection.connected(Some(crate::peer_link::RelayIdentity {
+            device_id: "device".into(),
+            device_name: "Device".into(),
+            port_preview_base_url: Some("https://example.test".into()),
+            public_base_url: Some("https://remote.example.test".into()),
+        }));
+        state.relay_connected.store(true, Ordering::SeqCst);
+        let create = |embed: Value| json!({"operation":"previewCreate","port":4021,"embed":embed});
+        let wire = || serde_json::to_value(crate::ports::snapshot(&state)).unwrap()[0].clone();
+        let plain = run(&state, &create(Value::Null), None).await.unwrap();
+        assert_eq!(plain["embed"], false);
+        assert!(wire().get("embed").is_none());
+        let embedded = run(&state, &create(json!(true)), None).await.unwrap();
+        assert_eq!(embedded["id"], plain["id"]);
+        assert_eq!(embedded["embed"], true);
+        // The heartbeat carries `portMappings` as this snapshot.
+        assert_eq!(wire()["embed"], true);
+        // Renewing without the flag keeps it; an explicit false turns it off.
+        assert_eq!(
+            run(&state, &create(Value::Null), None).await.unwrap()["embed"],
+            true
+        );
+        assert_eq!(
+            run(&state, &create(json!(false)), None).await.unwrap()["embed"],
+            false
+        );
+        assert!(wire().get("embed").is_none());
+        assert!(run(&state, &create(json!("yes")), None).await.is_err());
+        // The Origin mode is independent of it.
+        run(&state, &create(json!(true)), None).await.unwrap();
+        let origin = json!({"operation":"previewCreate","port":4021,"originMode":"preserve"});
+        let both = run(&state, &origin, None).await.unwrap();
+        assert_eq!(
+            (both["embed"].clone(), both["originMode"].clone()),
+            (json!(true), json!("preserve"))
+        );
     }
     #[tokio::test]
     async fn reserves_stable_address_before_starting_service_without_account_secrets() {
