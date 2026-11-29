@@ -23,13 +23,31 @@ impl Caller {
     }
 }
 
+/// The project attachments that let someone other than the owner drive agents:
+/// a live attachment with a `control` ceiling (which `canCreateThreads` needs
+/// too) to an open project of an org that is not closed, with a live
+/// contributor other than the owner. It errs on the closed side: an org the
+/// operator disabled and members still waiting for the owner's approval count,
+/// since a protected device may still honour what it verified.
+const PROJECT_CONTROL: &str = "FROM relay_project_attachments a
+           JOIN relay_devices d ON d.id=a.device_id AND d.owner_user_id=a.owner_user_id
+           JOIN relay_projects p ON p.id=a.project_id AND p.closed_at IS NULL
+           JOIN relay_orgs o ON o.id=a.org_id AND o.closed_at IS NULL
+           JOIN relay_project_members pm ON pm.project_id=a.project_id AND pm.removed_at IS NULL
+             AND pm.role='contributor' AND pm.user_id<>a.owner_user_id
+           JOIN relay_users u ON u.id=pm.user_id
+           WHERE a.device_id=?1 AND a.revoked_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>?3)
+             AND a.thread_access='control'";
+
 /// Whether someone other than the owner can drive agents on the device: an active
-/// share or access grant with thread control or permission to create threads.
-/// Read-only shares and grants do not count. Such a device cannot reach the
-/// owner's other devices (docs/cross-device-peer.zh.md §5).
+/// share or access grant with thread control or permission to create threads,
+/// or a project attachment that gives a contributor control. Read-only shares,
+/// grants and attachments do not count. Such a device cannot reach the owner's
+/// other devices (docs/cross-device-peer.zh.md §5).
 pub(super) fn device_shared_for_control(conn: &Connection, device_id: &str) -> bool {
     conn.query_row(
-        "SELECT EXISTS(
+        &format!(
+            "SELECT EXISTS(
            SELECT 1 FROM relay_shares s JOIN relay_devices d ON d.id=s.device_id
            WHERE s.device_id=?1 AND s.target_user_id<>d.owner_user_id
              AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>?2)
@@ -38,48 +56,73 @@ pub(super) fn device_shared_for_control(conn: &Connection, device_id: &str) -> b
            SELECT 1 FROM relay_access_grants g JOIN relay_devices d ON d.id=g.device_id
            WHERE g.device_id=?1 AND g.target_user_id<>d.owner_user_id
              AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?2)
-             AND g.pending=0 AND (g.thread_access='control' OR g.can_create_threads=1))",
-        params![device_id, now_rfc3339()],
+             AND g.pending=0 AND (g.thread_access='control' OR g.can_create_threads=1)
+           UNION ALL
+           SELECT 1 {PROJECT_CONTROL})"
+        ),
+        params![
+            device_id,
+            now_rfc3339(),
+            chrono::Utc::now().timestamp_millis()
+        ],
         |row| row.get(0),
     )
     // Fail closed: an unreadable answer must not open the owner's other devices.
     .unwrap_or(true)
 }
 
-/// The shares and grants that make `device_shared_for_control` true, for the
-/// refusal: scope, what is shared, with whom and how. Only the device's own
-/// Supervisor receives them; it decides what its agents may read.
+/// The shares, grants and project attachments that make
+/// `device_shared_for_control` true, for the refusal: scope, what is shared,
+/// with whom and how (a project's rows name the project and one member each).
+/// Only the device's own Supervisor receives them; it decides what its agents
+/// may read.
 pub(super) fn control_shares(conn: &Connection, device_id: &str) -> Vec<Value> {
-    let Ok(mut stmt) = conn.prepare(
+    let Ok(mut stmt) = conn.prepare(&format!(
         "SELECT 'share','thread',s.thread_id,s.thread_title,s.workspace_id,s.workspace_label,
-                s.target_username,s.thread_access,0,s.created_at
+                s.target_username,s.thread_access,0,s.created_at,NULL,NULL
          FROM relay_shares s JOIN relay_devices d ON d.id=s.device_id
          WHERE s.device_id=?1 AND s.target_user_id<>d.owner_user_id
            AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>?2)
            AND s.pending=0 AND s.thread_access='control'
          UNION ALL
          SELECT 'grant',g.scope,g.thread_id,g.thread_title,g.workspace_id,g.workspace_label,
-                g.target_username,g.thread_access,g.can_create_threads,g.created_at
+                g.target_username,g.thread_access,g.can_create_threads,g.created_at,NULL,NULL
          FROM relay_access_grants g JOIN relay_devices d ON d.id=g.device_id
          WHERE g.device_id=?1 AND g.target_user_id<>d.owner_user_id
            AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?2)
            AND g.pending=0 AND (g.thread_access='control' OR g.can_create_threads=1)
-         ORDER BY 10",
-    ) else {
+         UNION ALL
+         SELECT 'project',a.scope,NULL,NULL,a.workspace_id,a.workspace_label,
+                u.username,'control',a.can_create_threads,a.created_at,a.project_id,p.name
+         {PROJECT_CONTROL}
+         ORDER BY 10"
+    )) else {
         return Vec::new();
     };
-    stmt.query_map(params![device_id, now_rfc3339()], |row| {
-        Ok(json!({
-            "scope": row.get::<_, String>(1)?,
-            "threadId": row.get::<_, Option<String>>(2)?,
-            "threadTitle": row.get::<_, Option<String>>(3)?,
-            "workspaceId": row.get::<_, Option<String>>(4)?,
-            "workspaceLabel": row.get::<_, Option<String>>(5)?,
-            "recipient": row.get::<_, Option<String>>(6)?,
-            "threadAccess": row.get::<_, String>(7)?,
-            "canCreateThreads": row.get::<_, i64>(8)? == 1,
-        }))
-    })
+    stmt.query_map(
+        params![
+            device_id,
+            now_rfc3339(),
+            chrono::Utc::now().timestamp_millis()
+        ],
+        |row| {
+            let mut value = json!({
+                "scope": row.get::<_, String>(1)?,
+                "threadId": row.get::<_, Option<String>>(2)?,
+                "threadTitle": row.get::<_, Option<String>>(3)?,
+                "workspaceId": row.get::<_, Option<String>>(4)?,
+                "workspaceLabel": row.get::<_, Option<String>>(5)?,
+                "recipient": row.get::<_, Option<String>>(6)?,
+                "threadAccess": row.get::<_, String>(7)?,
+                "canCreateThreads": row.get::<_, i64>(8)? == 1,
+            });
+            if row.get::<_, String>(0)? == "project" {
+                value["projectId"] = json!(row.get::<_, Option<String>>(10)?);
+                value["projectName"] = json!(row.get::<_, Option<String>>(11)?);
+            }
+            Ok(value)
+        },
+    )
     .map(|rows| rows.flatten().collect())
     .unwrap_or_default()
 }

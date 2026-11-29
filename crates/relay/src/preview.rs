@@ -1344,6 +1344,25 @@ pub(super) async fn middleware(
     })
 }
 
+/// Whether a preview session of `mapping` still passes the recheck long
+/// connections run every 15 seconds.
+#[cfg(test)]
+pub(crate) async fn session_keeps_mapping(
+    state: &AppState,
+    mapping: &str,
+    device: &str,
+    session: &str,
+) -> bool {
+    let grant = Grant {
+        mapping: mapping.into(),
+        device: device.into(),
+        session: session.into(),
+        lease: None,
+        expires: std::time::Instant::now() + Duration::from_secs(60),
+    };
+    valid_grant(state, &grant).await
+}
+
 async fn valid_grant(state: &AppState, grant: &Grant) -> bool {
     // Use the thread the device reports now, so moving the mapping to another
     // thread or revoking a share ends a recipient's access at the next check.

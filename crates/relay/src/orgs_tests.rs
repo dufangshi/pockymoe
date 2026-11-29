@@ -9,13 +9,13 @@ use pockymoe_protocol::org::{
     membership_signing_input, revocation_signing_input, roster_signing_input, OrgAccount,
 };
 
-fn vectors() -> Value {
+pub(crate) fn vectors() -> Value {
     let all: Value =
         serde_json::from_str(include_str!("../test-fixtures/account-key-v2.json")).unwrap();
     all["org"].clone()
 }
 
-fn key(name: &str) -> SigningKey {
+pub(crate) fn key(name: &str) -> SigningKey {
     let pkcs8 = vectors()["keys"][name]["privateKeyPkcs8"]
         .as_str()
         .unwrap()
@@ -28,7 +28,7 @@ fn key(name: &str) -> SigningKey {
     .unwrap()
 }
 
-fn account(name: &str) -> OrgAccount {
+pub(crate) fn account(name: &str) -> OrgAccount {
     serde_json::from_value(json!({
         "userId": vectors()["keys"][name]["userId"],
         "label": vectors()["keys"][name]["label"],
@@ -38,20 +38,20 @@ fn account(name: &str) -> OrgAccount {
     .unwrap()
 }
 
-fn uid(name: &str) -> String {
+pub(crate) fn uid(name: &str) -> String {
     account(name).user_id
 }
 
-fn kid(name: &str) -> String {
+pub(crate) fn kid(name: &str) -> String {
     account(name).account_key_id
 }
 
-fn sign(name: &str, input: &str) -> String {
+pub(crate) fn sign(name: &str, input: &str) -> String {
     let signature: Signature = key(name).sign(input.as_bytes());
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature.to_bytes())
 }
 
-fn roster(
+pub(crate) fn roster(
     org: &str,
     revision: u64,
     prev: Option<&Roster>,
@@ -76,7 +76,7 @@ fn roster(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn certificate(
+pub(crate) fn certificate(
     org: &str,
     project: &str,
     member: &str,
@@ -100,7 +100,7 @@ fn certificate(
     c
 }
 
-fn revocation(
+pub(crate) fn revocation(
     org: &str,
     kind: RevocationKind,
     subject: &str,
@@ -122,7 +122,7 @@ fn revocation(
     r
 }
 
-fn membership_revocation(
+pub(crate) fn membership_revocation(
     org: &str,
     project: &str,
     member: &str,
@@ -140,21 +140,21 @@ fn membership_revocation(
     )
 }
 
-fn v<T: Serialize>(record: &T) -> Value {
+pub(crate) fn v<T: Serialize>(record: &T) -> Value {
     serde_json::to_value(record).unwrap()
 }
 
-fn code(name: &str) -> String {
+pub(crate) fn code(name: &str) -> String {
     share_verification::safety_code(&kid(name))
 }
 
-const PEOPLE: [&str; 4] = ["founder", "admin2", "member", "outsider"];
+pub(crate) const PEOPLE: [&str; 4] = ["founder", "admin2", "member", "outsider"];
 
-struct Fixture {
-    base: String,
-    client: reqwest::Client,
-    state: Arc<AppState>,
-    tokens: HashMap<&'static str, String>,
+pub(crate) struct Fixture {
+    pub(crate) base: String,
+    pub(crate) client: reqwest::Client,
+    pub(crate) state: Arc<AppState>,
+    pub(crate) tokens: HashMap<&'static str, String>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -165,7 +165,7 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    async fn new(name: &str) -> Self {
+    pub(crate) async fn new(name: &str) -> Self {
         let (state, _dir) = crate::tests::test_app_state(name);
         let mut tokens = HashMap::new();
         {
@@ -207,9 +207,22 @@ impl Fixture {
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
+        // Attachments and the access they give (org_access_tests) use the same
+        // people and records.
         let app = Router::new()
             .merge(routes())
+            .merge(crate::org_access::routes())
             .merge(crate::admin::routes())
+            .merge(crate::workbench::routes())
+            .route("/relay/access", get(crate::relay_access))
+            .route("/relay/portal", get(crate::portal))
+            .route("/relay/devices", get(crate::list_devices))
+            .route(
+                "/relay/devices/{device_id}/api/{*rest}",
+                axum::routing::any(crate::device_api),
+            )
+            .route("/supervisor/tunnel", get(crate::supervisor_tunnel))
+            .route("/relay/devices/{device_id}/ws", get(crate::client_ws))
             .with_state(state.clone());
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
@@ -221,7 +234,7 @@ impl Fixture {
         }
     }
 
-    async fn call(
+    pub(crate) async fn call(
         &self,
         method: Method,
         path: &str,
@@ -240,13 +253,19 @@ impl Fixture {
         (status, response.json().await.unwrap_or(Value::Null))
     }
 
-    async fn ok(&self, method: Method, path: &str, who: &str, body: Option<Value>) -> Value {
+    pub(crate) async fn ok(
+        &self,
+        method: Method,
+        path: &str,
+        who: &str,
+        body: Option<Value>,
+    ) -> Value {
         let (status, value) = self.call(method, path, who, body).await;
         assert!(status.is_success(), "{path} as {who}: {status} {value}");
         value
     }
 
-    async fn sql<T: rusqlite::types::FromSql>(&self, query: &str) -> T {
+    pub(crate) async fn sql<T: rusqlite::types::FromSql>(&self, query: &str) -> T {
         self.state
             .store
             .conn
@@ -257,7 +276,7 @@ impl Fixture {
     }
 
     /// An org named "Acme" with the founder as its first admin, after genesis.
-    async fn org(&self) -> (String, Roster) {
+    pub(crate) async fn org(&self) -> (String, Roster) {
         let org = self
             .ok(
                 Method::POST,
@@ -280,7 +299,7 @@ impl Fixture {
 
     /// The founder invites `who`, who accepts with the founder's code, and the
     /// founder approves with theirs.
-    async fn join(&self, org: &str, who: &str) {
+    pub(crate) async fn join(&self, org: &str, who: &str) {
         self.ok(
             Method::POST,
             &format!("/relay/orgs/{org}/invitations"),
@@ -306,7 +325,7 @@ impl Fixture {
         .await;
     }
 
-    async fn project(&self, org: &str, name: &str) -> String {
+    pub(crate) async fn project(&self, org: &str, name: &str) -> String {
         let project = self
             .ok(
                 Method::POST,
@@ -319,7 +338,7 @@ impl Fixture {
     }
 }
 
-fn code_of(body: &Value) -> Option<&str> {
+pub(crate) fn code_of(body: &Value) -> Option<&str> {
     body["code"].as_str()
 }
 
@@ -2083,7 +2102,9 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
         let store = RelayStore::open(path.clone(), "secret".into()).unwrap();
         let conn = store.conn.try_lock().unwrap();
         conn.execute_batch(
-            "DROP TABLE relay_org_audit; DROP TABLE relay_org_revocations; DROP TABLE relay_project_members;
+            "DROP TABLE relay_device_capabilities; DROP TABLE relay_project_approvals;
+             DROP TABLE relay_project_attachments;
+             DROP TABLE relay_org_audit; DROP TABLE relay_org_revocations; DROP TABLE relay_project_members;
              DROP TABLE relay_projects; DROP TABLE relay_org_invitations; DROP TABLE relay_org_members;
              DROP TABLE relay_org_roster_forks; DROP TABLE relay_org_rosters; DROP TABLE relay_orgs;
              INSERT INTO relay_users VALUES ('owner','o@t','owner','user',1,NULL,'now','s','h');
@@ -2099,7 +2120,11 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
         let store = RelayStore::open(path.clone(), "secret".into()).unwrap();
         let conn = store.conn.try_lock().unwrap();
         ensure_schema(&conn).unwrap();
+        crate::org_access::ensure_schema(&conn).unwrap();
         for table in [
+            "relay_project_attachments",
+            "relay_project_approvals",
+            "relay_device_capabilities",
             "relay_orgs",
             "relay_org_rosters",
             "relay_org_roster_forks",
@@ -2129,7 +2154,13 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
                VALUES ('p','guest','viewer','guest','now');
              INSERT OR IGNORE INTO relay_org_invitations(id,org_id,invited_login,invited_user_id,invited_by_user_id,role,status,created_at,expires_at)
                VALUES ('i','org','owner','owner','guest','member','sent','now','later');
-             INSERT INTO relay_org_audit(org_id,actor_user_id,event,created_at) VALUES ('org','guest','x',1);",
+             INSERT INTO relay_org_audit(org_id,actor_user_id,event,created_at) VALUES ('org','guest','x',1);
+             INSERT OR IGNORE INTO relay_project_attachments(id,org_id,project_id,device_id,owner_user_id,
+               owner_account_key_id,scope,thread_access,workspace_access,record_json,created_at,updated_at,
+               revoked_by_user_id)
+               VALUES ('att','org','p','dev','owner','k','device','read','read','{}','now','now','guest');
+             INSERT OR IGNORE INTO relay_project_approvals VALUES ('att','k','h','{}',1,'now');
+             INSERT OR IGNORE INTO relay_device_capabilities VALUES ('dev','[\"projects\"]','now');",
         )
         .unwrap();
     }
@@ -2160,4 +2191,14 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
         .query_row("SELECT COUNT(*) FROM relay_projects", [], |row| row.get(0))
         .unwrap();
     assert_eq!(projects, 1);
+    // The owner's attachments, approvals and capabilities go with the device.
+    let attachments: i64 = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM relay_project_attachments)+(SELECT COUNT(*) FROM relay_project_approvals)
+                    +(SELECT COUNT(*) FROM relay_device_capabilities)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attachments, 0);
 }
