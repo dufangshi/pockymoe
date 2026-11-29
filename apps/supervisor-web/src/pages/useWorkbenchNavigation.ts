@@ -4,7 +4,7 @@ import { NOTIFICATION_CHANGE } from '../lib/notificationSettings';
 import { useBrowserStateKey } from '../lib/browserStateScope';
 import { narrationQuery } from '../lib/transcriptPreferences';
 import { useHostScope } from '../lib/hostCapabilities';
-import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
+import { getLocale, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useCallback, useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { ThreadDetailDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
 import type {
@@ -662,6 +662,8 @@ export function useWorkbenchNavigation(
   }, [notificationKey, notificationsOpened, relay]);
   // A notification from an agent thread is shown inside its conversation.
   const notifications = rawNotifications.map(n => {
+    // Someone joined a project a device is attached to: worded here, in the reader's language.
+    if ((n as { kind?: string }).kind === 'projectMember') return { ...n, kind: 'projectMember' as const, title: projectMemberTitle(n as ProjectMemberNotification) };
     const match = n.href.match(/^\/devices\/([^/]+)\/threads\/([^/?#]+)$/) ?? n.href.match(/^\/threads\/([^/?#]+)$/);
     const [device, id] = match?.length === 3 ? [match[1]!, match[2]!] : [deviceId ?? 'local', match?.[1]];
     const pool = device === (deviceId ?? 'local') ? threads : deviceLists[device] ?? families[`${device}:${id}`] ?? [];
@@ -1002,4 +1004,18 @@ export function useWorkbenchNavigation(
       .length,
     onReadNotifications: () => { setReadAt(Date.now()); setNotificationsOpened(value => value + 1); },
   };
+}
+
+/** The relay's project-member entry: its parts, when the relay sends them, and its English sentence. */
+interface ProjectMemberNotification extends WorkbenchNotification {
+  projectName?: string; actorUsername?: string; memberUsername?: string; role?: string; approvalRequired?: boolean; deviceNames?: string[];
+}
+export function projectMemberTitle(n: ProjectMemberNotification) {
+  if (!n.projectName || !n.actorUsername || !n.memberUsername || !Array.isArray(n.deviceNames)) return n.title;
+  const role = translate(n.role === 'contributor' ? 'orgs.contributor' : 'orgs.viewer');
+  const devices = new Intl.ListFormat(getLocale(), { style: 'long', type: 'conjunction' }).format(n.deviceNames);
+  const who = n.actorUsername === n.memberUsername
+    ? translate('projects.notifySelf', { actor: n.actorUsername, project: n.projectName, role, devices })
+    : translate('projects.notifyAdded', { actor: n.actorUsername, member: n.memberUsername, project: n.projectName, role, devices });
+  return n.approvalRequired ? `${who} ${translate('projects.notifyApproval')}` : who;
 }
