@@ -1,9 +1,11 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { MemoryRouter } from 'react-router-dom';
+import { useRef, useState } from 'react';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
-import { PluginProvider, SettingsDialog } from '@pockymoe/thread-ui';
-import { appSettingsSections, deviceSettingsSections } from './AppShellSettingsDialog';
+import { AppShellNavContext, PluginProvider, SettingsDialog } from '@pockymoe/thread-ui';
+import { AppShellSettingsDialog, appSettingsSections, DEVICE_SETTINGS_SECTIONS, deviceSettingsSections } from './AppShellSettingsDialog';
+import { DeviceSettingsDialog } from './DeviceSettingsDialog';
 import { fetchRelayPortal } from '../lib/api';
 import { chooseSettingsDevice } from '../lib/settingsDevice';
 import { encryptedBrowserFetch } from '../lib/relayTransport';
@@ -149,4 +151,219 @@ it('shows no device bar for a local Supervisor', async () => {
   expect(await screen.findByLabelText('Dev home')).toBeVisible();
   expect(screen.queryByRole('group', { name: 'Device these settings apply to' })).toBeNull();
   expect(deviceRequests).toEqual([]);
+});
+
+function ShellHarness({ initialPath, initialSettingsOpen = false }: { initialPath: string; initialSettingsOpen?: boolean }) {
+  const [settingsOpen, setSettingsOpen] = useState(initialSettingsOpen);
+  const [settingsSection, setSettingsSection] = useState<string | null>(null);
+  const [deviceSettings, setDeviceSettings] = useState<{ open: boolean; deviceId: string | null; section: string | null; token: number }>({
+    open: false, deviceId: null, section: null, token: 0,
+  });
+  const closeParentRef = useRef<(() => void) | null>(null);
+  const nav = {
+    navOpen: false,
+    openNav: () => {},
+    toggleNav: () => {},
+    closeNav: () => {},
+    settingsOpen,
+    settingsSection,
+    openSettings: () => { setSettingsSection(null); setSettingsOpen(true); },
+    openSettingsSection: (sectionId: string, deviceId?: string | null) => {
+      if (DEVICE_SETTINGS_SECTIONS.has(sectionId)) {
+        closeParentRef.current = null;
+        setDeviceSettings(current => ({ open: true, deviceId: deviceId ?? null, section: sectionId, token: current.token + 1 }));
+        return;
+      }
+      setSettingsSection(sectionId);
+      setSettingsOpen(true);
+    },
+    closeSettings: () => setSettingsOpen(false),
+    deviceSettingsOpen: deviceSettings.open,
+    deviceSettingsDeviceId: deviceSettings.deviceId,
+    deviceSettingsSection: deviceSettings.section,
+    deviceSettingsToken: deviceSettings.token,
+    openDeviceSettings: (deviceId?: string | null, section?: string, options?: { closeParent?: () => void }) => {
+      closeParentRef.current = options?.closeParent ?? null;
+      setDeviceSettings(current => ({ open: true, deviceId: deviceId ?? null, section: section ?? null, token: current.token + 1 }));
+    },
+    closeDeviceSettings: () => {
+      closeParentRef.current = null;
+      setDeviceSettings(current => ({ ...current, open: false }));
+    },
+    closeAllSettings: () => {
+      const closeParent = closeParentRef.current;
+      closeParentRef.current = null;
+      setDeviceSettings(current => ({ ...current, open: false }));
+      setSettingsOpen(false);
+      closeParent?.();
+    },
+    themeMode: 'dark' as const,
+    setThemeMode: () => {},
+    effectiveTheme: 'dark' as const,
+    defaultBackend: 'acp' as const,
+    setDefaultBackend: () => {},
+  };
+  function PathDisplay() {
+    const loc = useLocation();
+    return <span data-testid="current-path">{loc.pathname}{loc.search}</span>;
+  }
+  return (
+    <MemoryRouter initialEntries={[initialPath]}>
+      <AppShellNavContext.Provider value={nav}>
+        <PluginProvider adapter={{ fetchPlugins: () => [] }} builtinPlugins={[]}>
+          <PathDisplay />
+          <button type="button" onClick={() => nav.openSettingsSection('workspace')}>Open workspace settings</button>
+          <AppShellSettingsDialog />
+          <DeviceSettingsDialog />
+        </PluginProvider>
+      </AppShellNavContext.Provider>
+    </MemoryRouter>
+  );
+}
+
+it('opens the device settings window stacked over Settings, switches devices and restores focus on Escape', async () => {
+  render(<ShellHarness initialPath="/devices/device-0/threads/t-1" initialSettingsOpen />);
+  const settings = screen.getByTestId('settingsDialog');
+  const row = await within(settings).findByTestId('settings-device-link');
+  expect(row.tagName).toBe('BUTTON');
+  expect(row).toHaveTextContent('Device settings · MacBook Pro');
+
+  fireEvent.click(row);
+  const deviceDialog = await screen.findByTestId('deviceSettingsDialog');
+  // Stacks above Settings without changing the page URL.
+  expect(screen.getByTestId('settingsDialog')).toBeInTheDocument();
+  expect(screen.getByTestId('current-path')).toHaveTextContent('/devices/device-0/threads/t-1');
+  expect(within(deviceDialog).getByRole('heading', { name: 'Device settings · MacBook Pro' })).toBeVisible();
+  expect(within(deviceDialog).getByText('Online')).toBeVisible();
+
+  // Switch to the Workspace tab, then switch devices in the header Select.
+  fireEvent.click(within(deviceDialog).getByRole('tab', { name: 'Workspace' }));
+  const devHome = await within(deviceDialog).findByLabelText('Dev home');
+  await waitFor(() => expect(devHome).toHaveValue('/dev-of-device-0'));
+
+  const select = within(deviceDialog).getByRole('combobox');
+  fireEvent.click(select);
+  fireEvent.click(await screen.findByRole('option', { name: 'Windows Studio' }));
+  expect(within(deviceDialog).getByRole('heading', { name: 'Device settings · Windows Studio' })).toBeVisible();
+  expect(within(deviceDialog).getByText('Offline')).toBeVisible();
+  const nextDevHome = await within(deviceDialog).findByLabelText('Dev home');
+  await waitFor(() => expect(nextDevHome).toHaveValue('/dev-of-device-1'));
+
+  // Escape closes only the device settings window and returns focus to the row button.
+  fireEvent.keyDown(deviceDialog, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByTestId('deviceSettingsDialog')).toBeNull());
+  expect(screen.getByTestId('settingsDialog')).toBeVisible();
+  await waitFor(() => expect(row).toHaveFocus());
+});
+
+it('opens device-level sections directly in the device settings window and closes both on Open device page', async () => {
+  render(<ShellHarness initialPath="/devices/device-0/threads/t-1" />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open workspace settings' }));
+  const deviceDialog = await screen.findByTestId('deviceSettingsDialog');
+  // Account settings window was not opened underneath.
+  expect(screen.queryByTestId('settingsDialog')).toBeNull();
+  expect(within(deviceDialog).getByRole('tab', { name: 'Workspace' })).toHaveAttribute('aria-selected', 'true');
+  const devHome = await within(deviceDialog).findByLabelText('Dev home');
+  await waitFor(() => expect(devHome).toHaveValue('/dev-of-device-0'));
+  expect(screen.getByTestId('current-path')).toHaveTextContent('/devices/device-0/threads/t-1');
+
+  fireEvent.click(within(deviceDialog).getByTestId('device-settings-open-page'));
+  await waitFor(() => expect(screen.queryByTestId('deviceSettingsDialog')).toBeNull());
+  expect(screen.getByTestId('current-path')).toHaveTextContent('/desktop/devices/device-0?tab=settings&section=workspace');
+});
+
+it('skips a shared device page and shows an add-device notice when the account owns no devices', async () => {
+  vi.mocked(fetchRelayPortal).mockImplementation(async () => ({
+    user: { id: 'u', username: 'alex' },
+    devices: [devices[0]!],
+    sharedDevicesWithMe: [{ deviceId: 'shared-9', deviceName: 'Peer Box', deviceConnected: true }],
+    sharedWithMe: [],
+    sharedByMe: [],
+  }) as never);
+  const first = render(<ShellHarness initialPath="/devices/shared-9/threads/t-1" />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open workspace settings' }));
+  const dialog = await screen.findByTestId('deviceSettingsDialog');
+  expect(await within(dialog).findByRole('heading', { name: 'Device settings · MacBook Pro' })).toBeVisible();
+  // Only one owned device: no Select needed.
+  expect(within(dialog).queryByRole('combobox')).toBeNull();
+  expect(devicesAsked()).not.toContain('shared-9');
+  first.unmount();
+
+  portalDevices = [];
+  vi.mocked(fetchRelayPortal).mockImplementation(async () => ({
+    user: { id: 'u', username: 'alex' }, devices: [], sharedWithMe: [], sharedByMe: [],
+  }) as never);
+  const { clearDeviceResourceCache } = await import('../lib/useDeviceResource');
+  clearDeviceResourceCache();
+  render(<ShellHarness initialPath="/desktop/devices" />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open workspace settings' }));
+  const emptyDialog = await screen.findByTestId('deviceSettingsDialog');
+  expect(await within(emptyDialog).findByRole('link', { name: 'Add device' })).toBeVisible();
+});
+
+it('renders cached workspace defaults on remount without overwriting unsaved edits during background refresh', async () => {
+  let resolveSecond!: (value: Response) => void;
+  let workspaceReads = 0;
+  vi.mocked(encryptedBrowserFetch).mockImplementation(async (url, init) => {
+    const { pathname } = new URL(String(url), 'http://relay.test');
+    const [, device = '', path = ''] = /\/relay\/devices\/([^/]+)\/(.*)$/.exec(pathname) ?? [];
+    if (path === 'api/config/workspace-settings') {
+      workspaceReads += 1;
+      if (workspaceReads === 2) {
+        return new Promise<Response>(resolve => { resolveSecond = resolve; });
+      }
+      return Response.json({ workspaceRoot: `/root-of-${device}`, devHome: '/initial-dev' });
+    }
+    return Response.json(answer(path, init, device));
+  });
+
+  const first = devicePage('/desktop/devices/device-0', 'workspace');
+  expect(screen.getByTestId('settings-skeleton')).toBeVisible();
+  const field = await screen.findByLabelText('Dev home');
+  expect(field).toHaveValue('/initial-dev');
+  first.unmount();
+
+  devicePage('/desktop/devices/device-0', 'workspace');
+  expect(screen.queryByTestId('settings-skeleton')).toBeNull();
+  const reopened = screen.getByLabelText('Dev home');
+  expect(reopened).toHaveValue('/initial-dev');
+  fireEvent.change(reopened, { target: { value: '/unsaved-draft' } });
+
+  await act(async () => {
+    resolveSecond(Response.json({ workspaceRoot: '/root-of-device-0', devHome: '/remote-changed' }));
+  });
+  // Unsaved draft is preserved while background refresh lands.
+  expect(screen.getByLabelText('Dev home')).toHaveValue('/unsaved-draft');
+});
+
+it('renders cached device plugins immediately on remount instead of a loading skeleton', async () => {
+  let pluginReads = 0;
+  const reported = [{
+    id: 'example.cached',
+    name: 'Cached Plugin',
+    version: '1.0.0',
+    description: 'Cached description',
+    remoteCodex: '>=0.13.0',
+    enabled: true,
+    available: true,
+    capabilities: { artifactTypes: [], timelineRenderers: [], threadPanels: [], actions: [] },
+  }];
+  vi.mocked(encryptedBrowserFetch).mockImplementation(async (url, init) => {
+    const { pathname } = new URL(String(url), 'http://relay.test');
+    const [, device = '', path = ''] = /\/relay\/devices\/([^/]+)\/(.*)$/.exec(pathname) ?? [];
+    if (path === 'api/plugins') {
+      pluginReads += 1;
+      if (pluginReads === 2) return new Promise<Response>(() => {});
+      return Response.json(reported);
+    }
+    return Response.json(answer(path, init, device));
+  });
+
+  const first = open('/desktop/devices/device-0', 'plugins');
+  expect(await screen.findByText('Cached Plugin')).toBeVisible();
+  first.unmount();
+
+  open('/desktop/devices/device-0', 'plugins');
+  expect(screen.queryByTestId('settings-skeleton')).toBeNull();
+  expect(screen.getByText('Cached Plugin')).toBeVisible();
 });
