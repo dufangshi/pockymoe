@@ -403,7 +403,8 @@ Web may frame it, nobody else.
 
 The Web's own CSP allows the frames. A Relay that serves the Web adds
 `<scheme>://*.<preview base host>[:port]` from `POCKYMOE_PORT_PREVIEW_BASE_URL` to
-`frame-src`; the static Web build reads the same variable when it is built. CSP
+`frame-src`; the static Web build reads the same variable when it is built (the
+Pages workflow takes it from the optional repository secret of that name). CSP
 host sources cannot express `p-*`, so this covers every subdomain of the preview
 base. That is acceptable because `frame-src` only says what the Web may load into
 its frames, and the Web frames only launch addresses from the Relay; what protects a
@@ -423,6 +424,12 @@ page, `x-pockymoe-gateway: sign-in-required`, instead of the sign-in redirect.
 In a frame, every gateway page sends its code to the parent page with
 `postMessage({type: 'pockymoe-preview-gateway', code})`. The message carries only
 the code, and `frame-ancestors` limits the parent to the preview or the Web.
+The Web's `EmbeddedPreview` component (`apps/supervisor-web/src/components/`)
+does all of this: it opens the frame through the open request, shows the gateway's
+pages in it, and opens the preview again, at most every 30 seconds, when its frame
+reports `sign-in-required` or `lease-required` (asking the device for a new lease
+in the second case). Other answers, such as `service-not-running`, stay on screen
+with their **Try again** link.
 
 ## Compatibility and limits
 

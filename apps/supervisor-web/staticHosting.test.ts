@@ -32,6 +32,22 @@ describe('static host WebAssembly policy', () => {
     expect(assets.find(asset => asset.fileName === 'CNAME')!.source).toBe('web.example.test\n');
     expect(assets.find(asset => asset.fileName === '_headers')!.source).not.toContain('Service-Worker-Allowed');
   });
+  it('frames the preview base subdomains only when the preview base is configured', () => {
+    const headers = (previewBase?: string) => {
+      const assets: Array<{ fileName: string; source: string }> = [];
+      (staticHosting('https://relay.example.test', 'web.example.test', previewBase).generateBundle as Function)
+        .call({ emitFile: (asset: { fileName: string; source: string }) => assets.push(asset) });
+      return assets.find(asset => asset.fileName === '_headers')!.source;
+    };
+    expect(headers()).toContain("frame-src 'self' blob:;");
+    expect(headers('https://example.test')).toContain("frame-src 'self' blob: https://*.example.test;");
+    expect(headers('http://preview.localhost:19991')).toContain("frame-src 'self' blob: http://*.preview.localhost:19991;");
+    // The Web itself is still never framed.
+    expect(headers('https://example.test')).toContain("frame-ancestors 'none'");
+  });
+  it.each(['*', 'example.test', 'http://example.test', 'https://example.test/path', 'https://127.0.0.1', 'https://*.example.test', "https://example.test; script-src *"])('rejects an invalid preview base (%s)', base => {
+    expect(() => staticHosting('https://relay.example.test', 'web.example.test', base)).toThrow('POCKYMOE_PORT_PREVIEW_BASE_URL');
+  });
   it.each(['', 'https://web.example.test', 'web.example.test/path', 'web.example.test\nother.test', '../web', '-bad.example.test'])('rejects invalid CNAME configuration (%s)', domain => {
     expect(() => staticHosting('https://relay.example.test', domain)).toThrow('POCKYMOE_WEB_DOMAIN');
   });
