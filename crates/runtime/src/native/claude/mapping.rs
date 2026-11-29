@@ -139,6 +139,22 @@ impl Mapper {
         }
     }
 
+    fn context_usage_update(&self) -> MappedUpdate {
+        let Some(size) = self.window else {
+            return MappedUpdate::default();
+        };
+        let last = self
+            .last_parent
+            .as_ref()
+            .and_then(|id| self.requests.get(id))
+            .and_then(|r| crate::usage::Tokens::parse(&r.usage))
+            .unwrap_or_default();
+        MappedUpdate {
+            usage: Some(json!({"used": last.total_tokens, "size": size})),
+            ..Default::default()
+        }
+    }
+
     fn usage_update(&self) -> MappedUpdate {
         let tokens = |r: &Request| crate::usage::Tokens::parse(&r.usage);
         let last = self
@@ -148,13 +164,29 @@ impl Mapper {
             .and_then(tokens)
             .unwrap_or_default();
         let usage = if self.bills {
-            let total = self
-                .requests
-                .values()
-                .filter_map(tokens)
-                .fold(crate::usage::Tokens::default(), |sum, t| sum.add(&t));
+            let mut parent_total = crate::usage::Tokens::default();
+            let mut child_total = crate::usage::Tokens::default();
+            let mut parent_requests = 0u32;
+            for r in self.requests.values() {
+                if let Some(t) = tokens(r) {
+                    if r.parent {
+                        parent_total = parent_total.add(&t);
+                        if r.model.as_str() != Some("<synthetic>") {
+                            parent_requests = parent_requests.saturating_add(1);
+                        }
+                    } else {
+                        child_total = child_total.add(&t);
+                    }
+                }
+            }
+            let total = parent_total.add(&child_total);
             json!({
                 "source":"claude-native","model":self.parent_model,"total":total,"last":last,
+                "lastScope":"request","lastRequestId":self.last_parent,
+                "parentOutputTokens":parent_total.output_tokens,
+                "parentUncachedInputTokens":parent_total.input_tokens.saturating_sub(parent_total.cached_input_tokens),
+                "subagentOutputTokens":child_total.output_tokens,
+                "parentRequests":parent_requests,
                 "cumulative":false,"modelContextWindow":self.window,
                 "observedAt":pockymoe_protocol::now_rfc3339(),
                 "requests":self.requests.iter().filter_map(|(id,r)| Some(json!({
@@ -261,7 +293,10 @@ impl Mapper {
                     true,
                 );
                 self.streaming.insert(key, id);
-                updates.push(self.usage_update());
+                // message_start carries only preliminary output counts; emit
+                // live context occupancy here and wait for message_delta for
+                // the request's billed output tokens.
+                updates.push(self.context_usage_update());
             }
             Some("message_delta") => {
                 if let Some(id) = self.streaming.get(&key).cloned() {

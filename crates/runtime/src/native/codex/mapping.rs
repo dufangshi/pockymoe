@@ -127,6 +127,7 @@ pub fn apply(mapper: &mut TurnMapper, event: &Value) -> Vec<MappedUpdate> {
         "thread/tokenUsage/updated" => {
             let mut p = p.clone();
             p["tokenUsage"]["cumulative"] = json!(true);
+            p["tokenUsage"]["lastScope"] = json!("request");
             json!({"sessionUpdate":"usage_update","used":p["tokenUsage"]["last"]["totalTokens"],"size":p["tokenUsage"]["modelContextWindow"],"tokenUsage":p["tokenUsage"]})
         }
         "item/started" | "item/completed" => {

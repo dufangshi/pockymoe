@@ -73,8 +73,12 @@ pub(crate) struct ClaudeUsageReader {
     started: chrono::DateTime<chrono::Utc>,
     next_lookup: Instant,
     messages: HashMap<String, Value>,
+    parent_total: Tokens,
+    child_total: Tokens,
+    parent_requests: u32,
     child_offsets: HashMap<PathBuf, u64>,
     last_parent_usage: Option<Tokens>,
+    last_parent_id: Option<String>,
     parent_model: Option<String>,
     completion: super::claude_completion::ClaudeCompletion,
     background: super::claude_background::ClaudeBackgroundAgents,
@@ -114,8 +118,12 @@ impl ClaudeUsageReader {
             started: chrono::Utc::now(),
             next_lookup: Instant::now(),
             messages: HashMap::new(),
+            parent_total: Tokens::default(),
+            child_total: Tokens::default(),
+            parent_requests: 0,
             child_offsets: HashMap::new(),
             last_parent_usage: None,
+            last_parent_id: None,
             parent_model: None,
             completion: Default::default(),
             background: Default::default(),
@@ -295,20 +303,39 @@ impl ClaudeUsageReader {
         }
         let id = message["id"].as_str()?.to_owned();
         let tokens = Tokens::parse(&message["usage"])?;
+        let previous_entry = self.messages.get(&id);
+        let previous_tokens = previous_entry.and_then(|v| Tokens::parse(&v["total"]));
         // One API response may produce multiple JSONL content records with the
         // same message ID. They are snapshots, never additive usage deltas.
-        if self
-            .messages
-            .get(&id)
-            .and_then(|v| Tokens::parse(&v["total"]))
-            .is_some_and(|previous| {
-                previous == tokens || previous.output_tokens > tokens.output_tokens
-            })
-        {
+        if previous_tokens.as_ref().is_some_and(|previous| {
+            *previous == tokens || previous.output_tokens > tokens.output_tokens
+        }) {
             return None;
         }
+        let synthetic = message["model"].as_str() == Some("<synthetic>");
+        if let Some(prev) = previous_entry {
+            let prev_parent = prev["parent"].as_bool().unwrap_or(false);
+            if let Some(prev_tok) = previous_tokens {
+                if prev_parent {
+                    self.parent_total = self.parent_total.subtract(&prev_tok);
+                } else {
+                    self.child_total = self.child_total.subtract(&prev_tok);
+                }
+            }
+            let prev_counted = prev_parent && prev["model"].as_str() != Some("<synthetic>");
+            let next_counted = parent && !synthetic;
+            if next_counted && !prev_counted {
+                self.parent_requests = self.parent_requests.saturating_add(1);
+            } else if prev_counted && !next_counted {
+                self.parent_requests = self.parent_requests.saturating_sub(1);
+            }
+        } else if parent && !synthetic {
+            self.parent_requests = self.parent_requests.saturating_add(1);
+        }
         if parent {
+            self.parent_total = self.parent_total.add(&tokens);
             self.last_parent_usage = Some(tokens.clone());
+            self.last_parent_id = Some(id.clone());
             // Claude writes its API errors as replies from a "<synthetic>" model;
             // the turn keeps the model that actually ran.
             self.parent_model = message["model"]
@@ -316,24 +343,32 @@ impl ClaudeUsageReader {
                 .filter(|model| *model != "<synthetic>")
                 .map(str::to_owned)
                 .or(self.parent_model.take());
+        } else {
+            self.child_total = self.child_total.add(&tokens);
         }
         self.messages.insert(
             id.clone(),
             json!({"messageId":id,"total":tokens,"last":tokens,
             "model":message["model"],"parent":parent,"observedAt":at}),
         );
-        let total = self
-            .messages
-            .values()
-            .filter_map(|v| Tokens::parse(&v["total"]))
-            .fold(Tokens::default(), |sum, tokens| sum.add(&tokens));
+        let total = self.parent_total.add(&self.child_total);
         let mut requests: Vec<_> = self.messages.values().cloned().collect();
         requests.sort_by(|a, b| a["messageId"].as_str().cmp(&b["messageId"].as_str()));
-        Some(
-            json!({"total":total,"last":self.last_parent_usage.clone().unwrap_or_default(),
-            "requests":requests,"cumulative":false,"source":"claudeRollout",
-            "model":self.parent_model,"observedAt":at}),
-        )
+        Some(json!({
+            "total": total,
+            "last": self.last_parent_usage.clone().unwrap_or_default(),
+            "lastScope": "request",
+            "lastRequestId": self.last_parent_id,
+            "parentOutputTokens": self.parent_total.output_tokens,
+            "parentUncachedInputTokens": self.parent_total.input_tokens.saturating_sub(self.parent_total.cached_input_tokens),
+            "subagentOutputTokens": self.child_total.output_tokens,
+            "parentRequests": self.parent_requests,
+            "requests": requests,
+            "cumulative": false,
+            "source": "claudeRollout",
+            "model": self.parent_model,
+            "observedAt": at,
+        }))
     }
 
     fn child_paths(&self) -> Vec<PathBuf> {
@@ -458,6 +493,11 @@ mod tests {
         assert_eq!(report["total"]["inputTokens"], 260);
         assert_eq!(report["total"]["cacheWriteOneHourInputTokens"], 40);
         assert_eq!(report["last"]["outputTokens"], 30);
+        assert_eq!(report["lastScope"], "request");
+        assert_eq!(report["lastRequestId"], "parent");
+        assert_eq!(report["parentOutputTokens"], 30);
+        assert_eq!(report["subagentOutputTokens"], 40);
+        assert_eq!(report["parentRequests"], 1);
         assert_eq!(report["model"], "claude-opus-5-5");
         assert_eq!(report["requests"].as_array().unwrap().len(), 2);
         assert!(!reader.completion.confirms_final_reply("child done"));

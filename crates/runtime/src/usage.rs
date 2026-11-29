@@ -214,27 +214,49 @@ pub(crate) fn normalize_usage(raw: &Value) -> Option<Value> {
         .get("total")
         .or_else(|| value.get("total_token_usage"));
     let last = value.get("last").or_else(|| value.get("last_token_usage"));
-    let (total, last) = match (total, last) {
-        (Some(total), last) => {
+    let explicit_last = last.and_then(Tokens::parse);
+    let (total, last, inferred_scope) = match (total, explicit_last) {
+        (Some(total), Some(last)) => (Tokens::parse(total)?, last, "request"),
+        (Some(total), None) => {
             let total = Tokens::parse(total)?;
-            let last = last
-                .and_then(Tokens::parse)
-                .unwrap_or_else(|| total.clone());
-            (total, last)
+            (total.clone(), total, "turn")
         }
-        _ => {
+        (None, _) => {
             let tokens = Tokens::parse(value)?;
-            (tokens.clone(), tokens)
+            (tokens.clone(), tokens, "turn")
         }
     };
-    Some(json!({
+    let last_scope = value
+        .get("lastScope")
+        .or_else(|| raw.get("lastScope"))
+        .and_then(Value::as_str)
+        .filter(|scope| matches!(*scope, "request" | "turn"))
+        .unwrap_or(inferred_scope);
+    let mut normalized = json!({
         "total": total, "last": last,
+        "lastScope": last_scope,
         "modelContextWindow": number(value, &["modelContextWindow", "model_context_window"])
             .or_else(|| number(raw, &["size"])),
         "cumulative": value.get("cumulative").and_then(Value::as_bool).unwrap_or(value.get("total_token_usage").is_some()),
         "baselineTotal": value.get("baselineTotal"),
         "requests": value.get("requests").filter(|v| v.is_array()),
-    }))
+    });
+    for key in [
+        "lastRequestId",
+        "parentOutputTokens",
+        "parentUncachedInputTokens",
+        "subagentOutputTokens",
+        "parentRequests",
+    ] {
+        if let Some(field) = value
+            .get(key)
+            .or_else(|| raw.get(key))
+            .filter(|v| !v.is_null())
+        {
+            normalized[key] = field.clone();
+        }
+    }
+    Some(normalized)
 }
 
 /// Context occupancy is the latest request, not the cumulative billing total.
@@ -605,6 +627,18 @@ mod tests {
         );
         let single = json!({"total":{"inputTokens":1,"outputTokens":1},"last":{"inputTokens":1,"outputTokens":1}});
         assert!(public_usage(&single).unwrap().get("models").is_none());
+    }
+
+    #[test]
+    fn normalize_usage_marks_flat_and_total_only_reports_as_turn_scope() {
+        let flat = json!({"inputTokens": 13849, "outputTokens": 611, "cachedReadTokens": 14716, "thoughtTokens": 472});
+        let norm = normalize_usage(&flat).unwrap();
+        assert_eq!(norm["lastScope"], "turn");
+        assert_eq!(norm["last"]["outputTokens"], 611);
+        let explicit = json!({"total":{"inputTokens":500,"outputTokens":100},"last":{"inputTokens":200,"outputTokens":40}});
+        assert_eq!(normalize_usage(&explicit).unwrap()["lastScope"], "request");
+        let forced_turn = json!({"total":{"inputTokens":500,"outputTokens":100},"last":{"inputTokens":500,"outputTokens":100},"lastScope":"turn"});
+        assert_eq!(normalize_usage(&forced_turn).unwrap()["lastScope"], "turn");
     }
 
     #[test]

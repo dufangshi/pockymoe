@@ -75,7 +75,12 @@ struct Span {
 struct Tracker {
     at: i64,
     llm_ms: i64,
+    /// Parent session's confirmed output tokens (sub-agents excluded).
     output: u64,
+    /// Sub-agents' output tokens billed to this turn, shown separately.
+    subagent_output: u64,
+    /// Parent session's uncached input tokens so far (invariant bound for prefill).
+    parent_uncached_input: u64,
     tools: HashSet<String>,
     pending: Vec<Span>,
     samples: VecDeque<Span>,
@@ -91,6 +96,10 @@ struct Tracker {
     split: Split,
     /// The latest per-request usage report, to tell a new one from a repeat.
     report: Option<Report>,
+    /// The latest parent request ID when the harness supplies one.
+    last_report_id: Option<String>,
+    /// Whether usage reports cover one request or a whole turn/prompt.
+    usage_scope: Option<ReportScope>,
     /// When the step before was recorded (the turn's start for the first), and
     /// the model time accumulated by then.
     step_at: i64,
@@ -102,6 +111,14 @@ struct Tracker {
 /// model's short answer still streams for a few hundred.
 const MIN_STREAM_MS: i64 = 300;
 
+/// Whether a usage report's `last` field describes a single parent request or
+/// a whole turn/prompt aggregate.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ReportScope {
+    Request,
+    Turn,
+}
+
 /// One response's own usage: what the model read and wrote for this request.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct Report {
@@ -109,6 +126,16 @@ pub(super) struct Report {
     pub cached: u64,
     pub output: u64,
     pub reasoning: u64,
+}
+
+#[derive(Default)]
+struct UsageUpdate {
+    parent_output: u64,
+    subagent_output: u64,
+    parent_uncached_input: Option<u64>,
+    report: Option<Report>,
+    scope: Option<ReportScope>,
+    request_id: Option<String>,
 }
 
 /// The time a model request took since the step before it: the model's own,
@@ -161,11 +188,16 @@ struct Request {
     thought: Option<(i64, i64)>,
     /// Its own usage report, when one arrived while it ran.
     report: Option<Report>,
+    /// Native ID of the attached report, so an updated snapshot updates in place.
+    report_id: Option<String>,
+    /// True when `report` came from a turn-scope total on a so-far single-request turn.
+    report_is_turn_total: bool,
 }
 
 impl Request {
     /// The request's share of the split; nothing until it has output. A burst is
-    /// only known once the request is over.
+    /// only known once the request is over. First-token, prefill and decode come
+    /// only from requests that have their own report and visibly streamed.
     fn split(&self, done: bool) -> Split {
         let (Some(sent), Some(first), Some(last)) = (self.sent, self.first, self.last) else {
             return Split::default();
@@ -179,12 +211,13 @@ impl Request {
         }
         let mut split = Split {
             requests: 1,
-            first_token_ms: first - sent,
-            first_token_requests: 1,
             ..Split::default()
         };
         if let Some(report) = self.report {
-            split.prefill_ms = first - sent;
+            let wait = (first - sent).max(0);
+            split.first_token_ms = wait;
+            split.first_token_requests = 1;
+            split.prefill_ms = wait;
             split.prefill_tokens = report.input.saturating_sub(report.cached);
             split.prefill_cached_tokens = report.cached.min(report.input);
             // Thinking that streams (as local models' does) is decoded in view:
@@ -217,6 +250,8 @@ impl Tracker {
             at,
             llm_ms: 0,
             output: 0,
+            subagent_output: 0,
+            parent_uncached_input: 0,
             tools: HashSet::new(),
             pending: vec![],
             samples: VecDeque::new(),
@@ -231,6 +266,8 @@ impl Tracker {
             previous: None,
             split: Split::default(),
             report: None,
+            last_report_id: None,
+            usage_scope: None,
             step_at: at,
             step_llm_ms: 0,
         }
@@ -242,7 +279,13 @@ impl Tracker {
         if !self.tools.is_empty() || self.request.sent.is_none() {
             return;
         }
-        if let Some(previous) = self.previous.take() {
+        if let Some(mut previous) = self.previous.take() {
+            // A second request producing output proves any earlier turn-total
+            // report was not for a single-request turn.
+            if previous.report_is_turn_total {
+                previous.report = None;
+                previous.report_is_turn_total = false;
+            }
             self.split = self.split.add(previous.split(true));
         }
         self.request.first.get_or_insert(at);
@@ -263,7 +306,11 @@ impl Tracker {
                 ..Request::default()
             },
         );
-        if let Some(previous) = self.previous.replace(request) {
+        if let Some(mut previous) = self.previous.replace(request) {
+            if previous.report_is_turn_total {
+                previous.report = None;
+                previous.report_is_turn_total = false;
+            }
             self.split = self.split.add(previous.split(true));
         }
     }
@@ -302,29 +349,120 @@ impl Tracker {
         }
     }
 
-    /// `output` is the turn's output so far; `report` the latest response's own
-    /// usage, when the harness reports one.
-    /// Returns the step's timing when `report` is a new request's.
+    /// `output` is the parent's output so far; `report` the latest parent
+    /// response's own usage, when the harness reports per-request usage.
+    #[cfg(test)]
     fn usage(&mut self, at: i64, output: u64, report: Option<Report>) -> Option<StepTiming> {
+        self.usage_update(
+            at,
+            UsageUpdate {
+                parent_output: output,
+                report,
+                scope: report.map(|_| ReportScope::Request),
+                ..UsageUpdate::default()
+            },
+        )
+    }
+
+    /// Apply a usage update carrying parent-only totals, optional sub-agent
+    /// totals, and an optional `last` report tagged with its scope.
+    /// Returns the step's timing when `report` describes a single parent request.
+    fn usage_update(&mut self, at: i64, update: UsageUpdate) -> Option<StepTiming> {
         self.advance(at);
-        let mut step = None;
-        // A new report belongs to the request with output: this one, or the one
-        // before while this one has none yet.
-        if report.is_some() && report != self.report {
-            self.report = report;
-            if self.request.first.is_some() {
-                self.request.report = report;
-            } else if let Some(previous) = self.previous.as_mut() {
-                previous.report = report;
-            }
-            let model_ms = self.llm_ms - self.step_llm_ms;
-            step = Some(StepTiming {
-                model_ms,
-                tool_ms: (self.at - self.step_at - model_ms).max(0),
-            });
-            self.step_at = self.at;
-            self.step_llm_ms = self.llm_ms;
+        self.subagent_output = self.subagent_output.max(update.subagent_output);
+        if let Some(uncached) = update.parent_uncached_input {
+            self.parent_uncached_input = self.parent_uncached_input.max(uncached);
         }
+        if let Some(scope) = update.scope {
+            if scope == ReportScope::Request || self.usage_scope.is_none() {
+                self.usage_scope = Some(scope);
+            }
+        }
+        let mut step = None;
+        let report = update
+            .report
+            .filter(|r| r.input > 0 || r.output > 0 || r.cached > 0);
+        let scope = update.scope.unwrap_or(ReportScope::Request);
+        if let Some(rep) = report {
+            match scope {
+                ReportScope::Request => {
+                    let is_same_id =
+                        update.request_id.is_some() && update.request_id == self.last_report_id;
+                    if is_same_id {
+                        // A newer snapshot of the same parent request (e.g. Claude
+                        // message_delta after message_start or JSONL block updates):
+                        // update in place without creating a duplicate context step.
+                        if Some(rep) != self.report {
+                            self.report = Some(rep);
+                            if self.request.report_id == update.request_id {
+                                self.request.report = Some(rep);
+                            } else if let Some(prev) = self
+                                .previous
+                                .as_mut()
+                                .filter(|p| p.report_id == update.request_id)
+                            {
+                                prev.report = Some(rep);
+                            } else if self.request.first.is_some()
+                                && self.request.report_id.is_none()
+                            {
+                                self.request.report = Some(rep);
+                                self.request.report_id = update.request_id.clone();
+                                self.request.report_is_turn_total = false;
+                            }
+                        }
+                    } else if update.request_id.is_some() || Some(rep) != self.report {
+                        self.report = Some(rep);
+                        if update.request_id.is_some() {
+                            self.last_report_id = update.request_id.clone();
+                        }
+                        // A new report belongs to the request with output: this one, or
+                        // the one before while this one has none yet.
+                        if self.request.first.is_some()
+                            && (update.request_id.is_none() || self.request.report_id.is_none())
+                        {
+                            self.request.report = Some(rep);
+                            self.request.report_id = update.request_id.clone();
+                            self.request.report_is_turn_total = false;
+                        } else if let Some(previous) = self
+                            .previous
+                            .as_mut()
+                            .filter(|p| update.request_id.is_none() || p.report_id.is_none())
+                        {
+                            previous.report = Some(rep);
+                            previous.report_id = update.request_id.clone();
+                            previous.report_is_turn_total = false;
+                        }
+                        let model_ms = self.llm_ms - self.step_llm_ms;
+                        step = Some(StepTiming {
+                            model_ms,
+                            tool_ms: (self.at - self.step_at - model_ms).max(0),
+                        });
+                        self.step_at = self.at;
+                        self.step_llm_ms = self.llm_ms;
+                    }
+                }
+                ReportScope::Turn => {
+                    // A turn-scope total can only represent a single request's
+                    // usage when the turn has had at most one model request.
+                    let single_request = self.split.requests == 0 && self.previous.is_none();
+                    if single_request && Some(rep) != self.report {
+                        self.report = Some(rep);
+                        if self.request.first.is_some() {
+                            self.request.report = Some(rep);
+                            self.request.report_is_turn_total = true;
+                        }
+                        let model_ms = self.llm_ms - self.step_llm_ms;
+                        step = Some(StepTiming {
+                            model_ms,
+                            tool_ms: (self.at - self.step_at - model_ms).max(0),
+                        });
+                        self.step_at = self.at;
+                        self.step_llm_ms = self.llm_ms;
+                    }
+                }
+            }
+        }
+        let output = update.parent_output;
         if output <= self.output {
             return step;
         }
@@ -363,7 +501,7 @@ impl Tracker {
             recent_ms += ms;
             recent_tokens += span.tokens * ms as f64 / (span.end - span.start) as f64;
         }
-        let split = self
+        let mut split = self
             .split
             .add(
                 self.previous
@@ -372,17 +510,30 @@ impl Tracker {
                     .unwrap_or_default(),
             )
             .add(self.request.split(!active));
-        json!({"outputTokens":self.output,"llmTimeMs":self.llm_ms,
+        // Enforce hard invariants so mismatched pairs can never be emitted.
+        let output_ms = self.output_ms.min(self.llm_ms);
+        split.decode_ms = split.decode_ms.min(self.llm_ms);
+        split.decode_tokens = split.decode_tokens.min(self.output);
+        if self.parent_uncached_input > 0 {
+            split.prefill_tokens = split.prefill_tokens.min(self.parent_uncached_input);
+        }
+        let usage_scope = match self.usage_scope {
+            Some(ReportScope::Request) => json!("request"),
+            Some(ReportScope::Turn) => json!("turn"),
+            None => Value::Null,
+        };
+        json!({"outputTokens":self.output,"subagentOutputTokens":self.subagent_output,"llmTimeMs":self.llm_ms,
             "averageTokensPerSecond":(self.llm_ms > 0 && self.output > 0).then(||self.output as f64 * 1000.0 / self.llm_ms as f64),
             "recentTokensPerSecond":(recent_ms > 0 && recent_tokens > 0.0).then(||recent_tokens * 1000.0 / recent_ms as f64),
             "windowSeconds":60,"active":active,"state":if self.tools.is_empty() {"llm"} else {"tool"},
             "measurement":"usageIntervals","updatedAt":chrono::DateTime::from_timestamp_millis(self.at).map(|at|at.to_rfc3339()),
-            "outputTimeMs":self.output_ms,
-            "averageOutputTokensPerSecond":(self.output_ms > 0 && self.output > 0).then(||self.output as f64 * 1000.0 / self.output_ms as f64),
+            "outputTimeMs":output_ms,
+            "averageOutputTokensPerSecond":(output_ms > 0 && self.output > 0).then(||self.output as f64 * 1000.0 / output_ms as f64),
             "latestOutputTokensPerSecond":self.latest_rate,
             "latestOutputTimeMs":self.latest_ms,
             "latestOutputMeasuredAt":self.latest_at.and_then(chrono::DateTime::from_timestamp_millis).map(|at|at.to_rfc3339()),
-            "splitMethod":"streamedRequests",
+            "splitMethod":"parentStreamedRequests",
+            "usageScope":usage_scope,
             "llmRequests":split.requests,
             "firstTokenMs":(split.first_token_requests > 0).then(||split.first_token_ms as f64 / split.first_token_requests as f64),
             "firstTokenRequests":split.first_token_requests,
@@ -448,21 +599,84 @@ impl Supervisor {
             return Ok(());
         }
         let mut step_extra: (u64, Option<String>) = (0, None);
-        let (output, report) = if event.event_type == "runtime.usage.updated" {
-            let row = self.db.with(|conn| Ok(conn.query_row("SELECT json_extract(token_usage_json,'$.total.outputTokens'),json_extract(token_usage_json,'$.last.inputTokens'),json_extract(token_usage_json,'$.last.cachedInputTokens'),json_extract(token_usage_json,'$.last.outputTokens'),json_extract(token_usage_json,'$.last.reasoningOutputTokens'),json_extract(token_usage_json,'$.last.cacheWriteInputTokens'),model FROM thread_turns WHERE thread_id=?1 AND id=?2", params![event.thread_id,turn], |row| Ok((row.get::<_,Option<u64>>(0)?,row.get::<_,Option<u64>>(1)?,row.get::<_,Option<u64>>(2)?,row.get::<_,Option<u64>>(3)?,row.get::<_,Option<u64>>(4)?,row.get::<_,Option<u64>>(5)?,row.get::<_,Option<String>>(6)?))).optional()?))?;
-            let (output, input, cached, last_output, reasoning, cache_write, model) =
-                row.unwrap_or_default();
-            step_extra = (cache_write.unwrap_or(0), model);
-            let report = input.zip(last_output).map(|(input, output)| Report {
-                input,
-                cached: cached.unwrap_or(0),
-                output,
-                reasoning: reasoning.unwrap_or(0),
-            });
-            (output, report)
+        let usage_update = if event.event_type == "runtime.usage.updated" {
+            let row = self.db.with(|conn| {
+                Ok(conn
+                    .query_row(
+                        "SELECT
+                            COALESCE(json_extract(token_usage_json,'$.parentOutputTokens'),json_extract(token_usage_json,'$.total.outputTokens')),
+                            COALESCE(json_extract(token_usage_json,'$.subagentOutputTokens'),0),
+                            COALESCE(json_extract(token_usage_json,'$.parentUncachedInputTokens'),
+                                MAX(0, COALESCE(json_extract(token_usage_json,'$.total.inputTokens'),0) - COALESCE(json_extract(token_usage_json,'$.total.cachedInputTokens'),0))),
+                            json_extract(token_usage_json,'$.last.inputTokens'),
+                            json_extract(token_usage_json,'$.last.cachedInputTokens'),
+                            json_extract(token_usage_json,'$.last.outputTokens'),
+                            json_extract(token_usage_json,'$.last.reasoningOutputTokens'),
+                            json_extract(token_usage_json,'$.last.cacheWriteInputTokens'),
+                            json_extract(token_usage_json,'$.lastScope'),
+                            json_extract(token_usage_json,'$.lastRequestId'),
+                            model
+                         FROM thread_turns WHERE thread_id=?1 AND id=?2",
+                        params![event.thread_id, turn],
+                        |row| {
+                            Ok((
+                                row.get::<_, Option<u64>>(0)?,
+                                row.get::<_, Option<u64>>(1)?,
+                                row.get::<_, Option<u64>>(2)?,
+                                row.get::<_, Option<u64>>(3)?,
+                                row.get::<_, Option<u64>>(4)?,
+                                row.get::<_, Option<u64>>(5)?,
+                                row.get::<_, Option<u64>>(6)?,
+                                row.get::<_, Option<u64>>(7)?,
+                                row.get::<_, Option<String>>(8)?,
+                                row.get::<_, Option<String>>(9)?,
+                                row.get::<_, Option<String>>(10)?,
+                            ))
+                        },
+                    )
+                    .optional()?)
+            })?;
+            row.and_then(
+                |(
+                    parent_output,
+                    subagent_output,
+                    parent_uncached_input,
+                    input,
+                    cached,
+                    last_output,
+                    reasoning,
+                    cache_write,
+                    last_scope,
+                    last_request_id,
+                    model,
+                )| {
+                    step_extra = (cache_write.unwrap_or(0), model);
+                    let parent_output = parent_output?;
+                    let report = input.zip(last_output).map(|(input, output)| Report {
+                        input,
+                        cached: cached.unwrap_or(0),
+                        output,
+                        reasoning: reasoning.unwrap_or(0),
+                    });
+                    let scope = match last_scope.as_deref() {
+                        Some("turn") => Some(ReportScope::Turn),
+                        Some("request") => Some(ReportScope::Request),
+                        _ => report.map(|_| ReportScope::Request),
+                    };
+                    Some(UsageUpdate {
+                        parent_output,
+                        subagent_output: subagent_output.unwrap_or(0),
+                        parent_uncached_input,
+                        report,
+                        scope,
+                        request_id: last_request_id,
+                    })
+                },
+            )
         } else {
-            (None, None)
+            None
         };
+        let step_report = usage_update.as_ref().and_then(|u| u.report);
         let mut step = None;
         let speed = {
             let mut cache = self.generation.0.lock().unwrap();
@@ -536,8 +750,8 @@ impl Supervisor {
                     tracker.tool(at, id, running);
                 }
                 "runtime.usage.updated" => {
-                    if let Some(output) = output {
-                        step = tracker.usage(at, output, report);
+                    if let Some(update) = usage_update {
+                        step = tracker.usage_update(at, update);
                     }
                 }
                 "thread.turn.completed" => {
@@ -550,8 +764,8 @@ impl Supervisor {
             }
             tracker.snapshot(at, true)
         };
-        // Each model request of the turn is one step of the thread's context record.
-        if let (Some(timing), Some(report)) = (step, report) {
+        // Each single parent model request of the turn is one step of the thread's context record.
+        if let (Some(timing), Some(report)) = (step, step_report) {
             let _ = self.context_steps.record_step(
                 &event.thread_id,
                 &turn,
@@ -595,7 +809,8 @@ impl Supervisor {
                         THEN (julianday(completed_at)-julianday(started_at))*86400000.0 END),
                     SUM(json_extract(token_usage_json,'$.generationSpeed.outputTimeMs')),
                     SUM(CASE WHEN json_extract(token_usage_json,'$.generationSpeed.outputTimeMs') > 0
-                        THEN json_extract(token_usage_json,'$.total.outputTokens') END)
+                        THEN COALESCE(json_extract(token_usage_json,'$.generationSpeed.outputTokens'),
+                                      json_extract(token_usage_json,'$.total.outputTokens')) END)
                  FROM all_turn_accounting WHERE thread_id=?1 AND history_copy_of IS NULL",
                 [thread_id],
                 |row| {
@@ -881,11 +1096,190 @@ mod tests {
         t.output(13000, true);
         t.usage(13100, 1300, report(30000, 28000, 450, 150));
         let s = t.snapshot(13100, false);
-        assert_eq!(s["firstTokenRequests"], 2);
+        // Only request 2 has its own report, so first-token, prefill and decode
+        // all measure that same reported request.
+        assert_eq!(s["firstTokenRequests"], 1);
         assert_eq!(s["prefillTokens"], 2000);
         assert_eq!(s["decodeTokens"], 300);
         assert_eq!(s["decodeMs"], 3000);
         assert_eq!(s["decodeTokensPerSecond"], 100.0);
+    }
+
+    #[test]
+    fn turn_scope_total_is_not_attributed_to_one_request_in_multi_request_turn() {
+        // Reproduces the Antigravity screenshot bug: 3 model calls in one turn,
+        // then one whole-turn PromptResponse.usage at the end (lastScope="turn").
+        let mut t = Tracker::new(0);
+        t.output(1000, true);
+        t.output(3000, true);
+        t.tool(3000, "t1", true);
+        t.tool(5000, "t1", false);
+        t.output(6000, true);
+        t.output(8000, true);
+        t.tool(8000, "t2", true);
+        t.tool(10000, "t2", false);
+        t.output(11000, true);
+        t.output(14000, true);
+        let step = t.usage_update(
+            14100,
+            UsageUpdate {
+                parent_output: 2400,
+                parent_uncached_input: Some(156000),
+                report: report(200000, 44000, 2400, 0),
+                scope: Some(ReportScope::Turn),
+                ..UsageUpdate::default()
+            },
+        );
+        assert!(
+            step.is_none(),
+            "multi-request turn total must not record a fake single-request context step"
+        );
+        let s = t.snapshot(14100, false);
+        assert_eq!(s["splitMethod"], "parentStreamedRequests");
+        assert_eq!(s["usageScope"], "turn");
+        assert_eq!(s["llmRequests"], 3);
+        assert_eq!(s["outputTokens"], 2400);
+        assert_eq!(s["llmTimeMs"], 10100);
+        assert_eq!(s["firstTokenRequests"], 0);
+        assert_eq!(s["firstTokenMs"], Value::Null);
+        assert_eq!(s["prefillTokens"], 0);
+        assert_eq!(s["prefillTokensPerSecond"], Value::Null);
+        assert_eq!(s["decodeTokens"], 0);
+        assert_eq!(s["decodeMs"], 0);
+        assert_eq!(s["decodeTokensPerSecond"], Value::Null);
+    }
+
+    #[test]
+    fn turn_scope_total_splits_only_when_the_turn_had_one_request() {
+        let mut t = Tracker::new(0);
+        t.output(2000, true);
+        t.output(6000, true);
+        let step = t.usage_update(
+            6100,
+            UsageUpdate {
+                parent_output: 400,
+                parent_uncached_input: Some(2000),
+                report: report(10000, 8000, 400, 0),
+                scope: Some(ReportScope::Turn),
+                ..UsageUpdate::default()
+            },
+        );
+        assert!(step.is_some());
+        let one = t.snapshot(6100, false);
+        assert_eq!(one["firstTokenRequests"], 1);
+        assert_eq!(one["prefillTokens"], 2000);
+        assert_eq!(one["decodeTokens"], 400);
+        assert_eq!(one["decodeTokensPerSecond"], 100.0);
+
+        // If a continuation adds a second request, the earlier turn-total report
+        // can no longer represent request 1 alone.
+        t.tool(6100, "t1", true);
+        t.tool(8100, "t1", false);
+        t.output(9000, true);
+        t.output(11000, true);
+        let two = t.snapshot(11100, false);
+        assert_eq!(two["firstTokenRequests"], 0);
+        assert_eq!(two["decodeTokens"], 0);
+        assert_eq!(two["prefillTokens"], 0);
+    }
+
+    #[test]
+    fn subagent_output_is_excluded_from_parent_speed_and_reported_separately() {
+        let mut t = Tracker::new(0);
+        t.output(1000, true);
+        t.output(5000, true);
+        let first = t.usage_update(
+            5000,
+            UsageUpdate {
+                parent_output: 400,
+                subagent_output: 0,
+                parent_uncached_input: Some(2000),
+                report: report(10000, 8000, 400, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_1".into()),
+            },
+        );
+        assert!(first.is_some());
+        // Agent tool runs for 60s while sub-agent generates 30,000 tokens.
+        t.tool(5000, "agent", true);
+        let child_only = t.usage_update(
+            35000,
+            UsageUpdate {
+                parent_output: 400,
+                subagent_output: 30000,
+                parent_uncached_input: Some(2000),
+                report: report(10000, 8000, 400, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_1".into()),
+            },
+        );
+        assert!(
+            child_only.is_none(),
+            "child-only update must not create a parent context step"
+        );
+        t.tool(65000, "agent", false);
+        t.output(66000, true);
+        t.output(70000, true);
+        let second = t.usage_update(
+            70000,
+            UsageUpdate {
+                parent_output: 800,
+                subagent_output: 30000,
+                parent_uncached_input: Some(3000),
+                report: report(12000, 11000, 400, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_2".into()),
+            },
+        );
+        assert!(second.is_some());
+        let s = t.snapshot(70000, false);
+        assert_eq!(s["outputTokens"], 800);
+        assert_eq!(s["subagentOutputTokens"], 30000);
+        assert_eq!(s["llmTimeMs"], 10000);
+        assert_eq!(s["averageOutputTokensPerSecond"], 80.0);
+        assert_eq!(s["decodeTokens"], 800);
+    }
+
+    #[test]
+    fn early_partial_report_updates_in_place_when_final_report_arrives() {
+        let mut t = Tracker::new(0);
+        // Preliminary report arrives before any output chunks (e.g. early block).
+        let preliminary = t.usage_update(
+            500,
+            UsageUpdate {
+                parent_output: 1,
+                subagent_output: 0,
+                parent_uncached_input: Some(1000),
+                report: report(5000, 4000, 1, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_1".into()),
+            },
+        );
+        assert!(preliminary.is_some());
+        t.output(1000, true);
+        t.output(5000, true);
+        // Final report for the same request arrives after streaming completes.
+        let final_step = t.usage_update(
+            5000,
+            UsageUpdate {
+                parent_output: 400,
+                subagent_output: 0,
+                parent_uncached_input: Some(1000),
+                report: report(5000, 4000, 400, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_1".into()),
+            },
+        );
+        assert!(
+            final_step.is_none(),
+            "same request_id must not create a second context step"
+        );
+        let s = t.snapshot(5000, false);
+        assert_eq!(s["outputTokens"], 400);
+        assert_eq!(s["decodeTokens"], 400);
+        assert_eq!(s["decodeMs"], 4000);
+        assert_eq!(s["prefillTokens"], 1000);
+        assert_eq!(s["firstTokenRequests"], 1);
     }
 
     #[test]

@@ -16,7 +16,12 @@ use crate::usage::Tokens;
 #[derive(Default)]
 pub(super) struct AdapterUsageAccumulator {
     total: Tokens,
+    parent_total: Tokens,
+    subagent_output: u64,
     last: Option<Tokens>,
+    last_request_id: Option<String>,
+    parent_requests: u32,
+    has_request_delta: bool,
     final_received: bool,
     reports: std::collections::HashSet<String>,
 }
@@ -28,25 +33,98 @@ impl AdapterUsageAccumulator {
             if self.final_received {
                 return None;
             }
-            if let Some(id) = report["reportId"].as_str() {
-                if !self.reports.insert(id.to_string()) {
+            let report_id = report["reportId"].as_str().map(str::to_string);
+            if let Some(id) = &report_id {
+                if !self.reports.insert(id.clone()) {
                     return None;
                 }
             }
+            let parent = report
+                .get("parent")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             self.total = self.total.add(&tokens);
-            self.last = Some(tokens);
+            if parent {
+                self.parent_total = self.parent_total.add(&tokens);
+                self.last = Some(tokens);
+                self.last_request_id = report_id;
+                self.parent_requests = self.parent_requests.saturating_add(1);
+                self.has_request_delta = true;
+            } else {
+                self.subagent_output = self.subagent_output.saturating_add(tokens.output_tokens);
+            }
         } else {
             self.final_received = true;
             self.total = tokens;
+            if !self.has_request_delta {
+                self.parent_total = self.total.clone();
+            }
         }
+        let scope = if self.has_request_delta {
+            "request"
+        } else {
+            "turn"
+        };
         report["total"] = json!(self.total);
         report["last"] = json!(self.last.as_ref().unwrap_or(&self.total));
+        report["lastScope"] = json!(scope);
+        if let Some(id) = &self.last_request_id {
+            report["lastRequestId"] = json!(id);
+        }
+        report["parentOutputTokens"] = json!(self.parent_total.output_tokens);
+        report["parentUncachedInputTokens"] = json!(self
+            .parent_total
+            .input_tokens
+            .saturating_sub(self.parent_total.cached_input_tokens));
+        report["subagentOutputTokens"] = json!(self.subagent_output);
+        if self.has_request_delta {
+            report["parentRequests"] = json!(self.parent_requests);
+        }
         report["cumulative"] = json!(false);
         if let Some(object) = report.as_object_mut() {
             object.remove("reportId");
             object.remove("reportKind");
+            object.remove("parent");
         }
         Some(report)
+    }
+}
+
+/// Accumulates per-prompt `PromptResponse.usage` totals for plain ACP harnesses
+/// (such as Antigravity) whose `usage` covers one `session/prompt`, not a single
+/// model call or the whole session. Multiple prompts in one turn (steer or
+/// continuation) add up without double-counting repeated reports.
+#[derive(Default)]
+pub(super) struct PromptUsageAccumulator {
+    total: Tokens,
+    seen: std::collections::HashSet<u64>,
+}
+
+impl PromptUsageAccumulator {
+    pub fn apply(&mut self, prompt_seq: u64, raw: &Value) -> Option<Value> {
+        let tokens = Tokens::parse(raw)?;
+        if !self.seen.insert(prompt_seq) {
+            return None;
+        }
+        self.total = self.total.add(&tokens);
+        let mut out = json!({
+            "total": self.total,
+            "last": tokens,
+            "lastScope": "turn",
+            "parentOutputTokens": self.total.output_tokens,
+            "parentUncachedInputTokens": self.total.input_tokens.saturating_sub(self.total.cached_input_tokens),
+            "subagentOutputTokens": 0,
+            "cumulative": false,
+        });
+        if let Some(window) = raw
+            .get("modelContextWindow")
+            .or_else(|| raw.get("model_context_window"))
+            .or_else(|| raw.get("size"))
+            .filter(|v| v.is_number())
+        {
+            out["modelContextWindow"] = window.clone();
+        }
+        Some(out)
     }
 }
 
@@ -191,8 +269,11 @@ pub(crate) struct CodexUsageReader {
     /// The parent first, then sub-agents in the order they were started.
     sessions: Vec<SessionTail>,
     requests: Vec<Value>,
+    parent_total: Tokens,
+    child_total: Tokens,
     /// The parent's latest request: what its context holds now.
     last: Option<Tokens>,
+    last_parent_id: Option<String>,
     context_window: Option<Value>,
     latest: Option<Value>,
     /// The newest account allowance Codex recorded during this turn.
@@ -221,7 +302,10 @@ impl CodexUsageReader {
             start_time,
             sessions: vec![parent],
             requests: Vec::new(),
+            parent_total: Tokens::default(),
+            child_total: Tokens::default(),
             last: None,
+            last_parent_id: None,
             context_window: None,
             latest: None,
             rate_limits: None,
@@ -287,13 +371,25 @@ impl CodexUsageReader {
         if self.requests.len() == before {
             return Vec::new();
         }
-        let total = self
-            .requests
-            .iter()
-            .filter_map(|request| Tokens::parse(&request["total"]))
-            .fold(Tokens::default(), |sum, tokens| sum.add(&tokens));
+        let total = self.parent_total.add(&self.child_total);
         let parent = &self.sessions[0];
-        let update = json!({"total":total,"last":self.last.clone().unwrap_or_default(),"modelContextWindow":self.context_window,"cumulative":false,"requests":self.requests,"source":"codexRollout","model":parent.model,"reasoningEffort":parent.effort,"pricingTierKey":parent.tier});
+        let update = json!({
+            "total": total,
+            "last": self.last.clone().unwrap_or_default(),
+            "lastScope": "request",
+            "lastRequestId": self.last_parent_id,
+            "parentOutputTokens": self.parent_total.output_tokens,
+            "parentUncachedInputTokens": self.parent_total.input_tokens.saturating_sub(self.parent_total.cached_input_tokens),
+            "subagentOutputTokens": self.child_total.output_tokens,
+            "parentRequests": parent.requests,
+            "modelContextWindow": self.context_window,
+            "cumulative": false,
+            "requests": self.requests,
+            "source": "codexRollout",
+            "model": parent.model,
+            "reasoningEffort": parent.effort,
+            "pricingTierKey": parent.tier,
+        });
         if self.latest.as_ref() == Some(&update) {
             return Vec::new();
         }
@@ -395,11 +491,15 @@ impl CodexUsageReader {
                 continue;
             }
             session.requests += 1;
-            let mut request = json!({"requestId":format!("{}:{}",session.id,session.requests),"model":session.model,"total":used,"last":used,"observedAt":entry.get("timestamp")});
+            let request_id = format!("{}:{}", session.id, session.requests);
+            let mut request = json!({"requestId":request_id,"model":session.model,"total":used,"last":used,"observedAt":entry.get("timestamp")});
             if session.parent {
                 request["parent"] = json!(true);
+                self.parent_total = self.parent_total.add(&used);
+                self.last_parent_id = Some(request_id);
             } else {
                 request["subagentId"] = json!(session.id);
+                self.child_total = self.child_total.add(&used);
             }
             self.requests.push(request);
         }
@@ -535,8 +635,13 @@ mod tests {
         let update = reader.poll().pop().expect("usage of the turn");
         assert_eq!(update["source"], "codexRollout");
         assert_eq!(update["cumulative"], false);
+        assert_eq!(update["lastScope"], "request");
+        assert_eq!(update["lastRequestId"], format!("{PARENT}:1"));
+        assert_eq!(update["parentRequests"], 1);
         // Parent 2000+50, child 700+30 and 900+40, grandchild 300+20.
         assert_eq!(tokens(&update["total"]), (3900, 140));
+        assert_eq!(update["parentOutputTokens"], 50);
+        assert_eq!(update["subagentOutputTokens"], 90);
         // The context meter follows the parent's own latest request.
         assert_eq!(tokens(&update["last"]), (2000, 50));
         let requests = update["requests"].as_array().unwrap();
@@ -591,5 +696,66 @@ mod tests {
         assert_eq!(update["modelContextWindow"], 258400);
         assert_eq!(update["model"], "gpt-6.1-sol");
         assert_eq!(update["reasoningEffort"], "ultra");
+        assert_eq!(update["parentRequests"], 2);
+        assert_eq!(update["parentOutputTokens"], 90);
+        assert_eq!(update["subagentOutputTokens"], 0);
+    }
+
+    #[test]
+    fn plain_acp_prompts_accumulate_within_a_turn_without_double_counting() {
+        let mut acc = PromptUsageAccumulator::default();
+        let first = acc
+            .apply(
+                1,
+                &json!({"inputTokens": 1000, "cachedReadTokens": 400, "outputTokens": 120, "thoughtTokens": 30}),
+            )
+            .unwrap();
+        assert_eq!(first["lastScope"], "turn");
+        assert_eq!(first["total"]["outputTokens"], 120);
+        assert_eq!(first["total"]["inputTokens"], 1400);
+        assert_eq!(first["parentOutputTokens"], 120);
+        // Repeating the same prompt sequence must not double count.
+        assert!(acc
+            .apply(1, &json!({"inputTokens": 1000, "outputTokens": 120}))
+            .is_none());
+        let second = acc
+            .apply(
+                2,
+                &json!({"inputTokens": 500, "cachedReadTokens": 1000, "outputTokens": 80}),
+            )
+            .unwrap();
+        assert_eq!(second["lastScope"], "turn");
+        assert_eq!(second["total"]["outputTokens"], 200);
+        assert_eq!(second["total"]["inputTokens"], 2900);
+        assert_eq!(second["last"]["outputTokens"], 80);
+    }
+
+    #[test]
+    fn adapter_accumulator_separates_parent_and_subagent_deltas_and_turn_summaries() {
+        let mut acc = AdapterUsageAccumulator::default();
+        let p1 = acc
+            .apply(json!({"reportKind":"delta","reportId":"r1","parent":true,"total":{"inputTokens":1000,"outputTokens":100}}))
+            .unwrap();
+        assert_eq!(p1["lastScope"], "request");
+        assert_eq!(p1["lastRequestId"], "r1");
+        assert_eq!(p1["parentOutputTokens"], 100);
+        assert_eq!(p1["subagentOutputTokens"], 0);
+        assert_eq!(p1["parentRequests"], 1);
+        let c1 = acc
+            .apply(json!({"reportKind":"delta","reportId":"r2","parent":false,"total":{"inputTokens":2000,"outputTokens":500}}))
+            .unwrap();
+        assert_eq!(c1["total"]["outputTokens"], 600);
+        assert_eq!(c1["parentOutputTokens"], 100);
+        assert_eq!(c1["subagentOutputTokens"], 500);
+        assert_eq!(c1["parentRequests"], 1);
+        assert_eq!(c1["last"]["outputTokens"], 100);
+        assert_eq!(c1["lastRequestId"], "r1");
+        // Final-only summary with no request deltas has lastScope = "turn".
+        let mut turn_only = AdapterUsageAccumulator::default();
+        let summary = turn_only
+            .apply(json!({"total":{"inputTokens":5000,"outputTokens":400}}))
+            .unwrap();
+        assert_eq!(summary["lastScope"], "turn");
+        assert!(summary.get("parentRequests").is_none());
     }
 }

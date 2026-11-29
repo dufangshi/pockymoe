@@ -341,8 +341,12 @@ fn usage_report(message: &Value) -> Option<Value> {
     if let Some(sum) = number("totalTokens") {
         total["totalTokens"] = json!(sum);
     }
-    let mut report =
-        json!({"total": total, "reportKind": "delta", "reportId": message["reportId"]});
+    let mut report = json!({
+        "total": total,
+        "reportKind": "delta",
+        "reportId": message["reportId"],
+        "parent": message["parent"].as_bool().unwrap_or(true),
+    });
     if let Some(model) = message["model"].as_str() {
         report["model"] = json!(model);
     }
