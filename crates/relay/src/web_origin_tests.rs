@@ -16,6 +16,9 @@ impl Drop for WebFixture {
 }
 impl WebFixture {
     async fn new(separate: bool) -> Self {
+        Self::with_previews(separate, None).await
+    }
+    async fn with_previews(separate: bool, preview_base: Option<&str>) -> Self {
         let (mut state, dir) = tests::test_app_state("web-origin");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -36,6 +39,7 @@ impl WebFixture {
         .unwrap();
         std::fs::write(dist.join("assets/relayServiceWorker-test.js"), "// worker").unwrap();
         mutable.web_dist = Some(dist);
+        mutable.preview.base = preview_base.map(|base| preview::parse_base(base).unwrap());
         let cookie = {
             let conn = state.store.conn.lock().await;
             conn.execute("INSERT INTO relay_users (id,email,username,role,enabled,created_at,password_salt,password_hash) VALUES ('owner','owner@example.test','owner','user',1,'now','salt','hash')", []).unwrap();
@@ -431,4 +435,27 @@ async fn security_revision_same_origin_csp_allows_only_wasm_evaluation() {
     assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval' 'sha256-"));
     assert!(!csp.contains("'unsafe-eval'"));
     assert!(csp.contains("connect-src 'self';"));
+}
+
+#[tokio::test]
+async fn web_csp_frames_preview_subdomains_only_when_previews_are_configured() {
+    let csp = |f: WebFixture| async move {
+        let response = f.request(Method::GET, "/").send().await.unwrap();
+        response.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap()
+            .to_owned()
+    };
+    let without = csp(WebFixture::new(false).await).await;
+    assert!(without.contains("frame-src 'self' blob:;"), "{without}");
+    let with = csp(WebFixture::with_previews(false, Some("https://example.test")).await).await;
+    assert!(
+        with.contains("frame-src 'self' blob: https://*.example.test;"),
+        "{with}"
+    );
+    // The Web itself is never framed.
+    assert!(with.contains("frame-ancestors 'none'"));
+    let local =
+        csp(WebFixture::with_previews(false, Some("http://preview.localhost:19991")).await).await;
+    assert!(local.contains("frame-src 'self' blob: http://*.preview.localhost:19991;"));
 }

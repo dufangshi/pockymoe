@@ -23,6 +23,9 @@ struct Mapping {
     /// Forward the browser's own Origin instead of the loopback upstream. For
     /// applications that check their public origin (CSRF or Origin allowlists).
     preserve_origin: bool,
+    /// The Pockymoe Web may frame this mapping: the gateway replaces the
+    /// application's own X-Frame-Options and frame-ancestors with its own.
+    embed: bool,
     /// Concurrent streams the device accepts for this mapping. Supervisors
     /// that do not report a limit accept `LEGACY_MAPPING_STREAMS`.
     stream_limit: usize,
@@ -42,6 +45,10 @@ enum Refusal {
     /// The Relay itself has no such mapping: the preview was stopped, or its
     /// device is offline or no longer reports it. The port is not known here.
     NotMapped,
+    /// The Relay's own: a frame navigated to the preview without a preview
+    /// session. A top-level page enters the sign-in handoff instead, which a
+    /// frame cannot use; the embedding page opens the preview again.
+    SignInRequired,
 }
 impl Refusal {
     fn parse(reason: &str) -> Self {
@@ -66,6 +73,7 @@ impl Refusal {
             Self::PreviewsDisabled => "previews-disabled",
             Self::Unanswered => "device-unavailable",
             Self::NotMapped => "not-mapped",
+            Self::SignInRequired => "sign-in-required",
         }
     }
     /// Never 502 or 504: a CDN in front of the Relay (Cloudflare by default)
@@ -74,6 +82,7 @@ impl Refusal {
     fn status(self) -> StatusCode {
         match self {
             Self::LeaseRequired => StatusCode::FORBIDDEN,
+            Self::SignInRequired => StatusCode::UNAUTHORIZED,
             Self::MappingStopped | Self::PreviewsDisabled | Self::NotMapped => {
                 StatusCode::NOT_FOUND
             }
@@ -90,6 +99,7 @@ impl Refusal {
             Self::PreviewsDisabled => "Previews are turned off on this device",
             Self::Unanswered => "The device did not answer",
             Self::NotMapped => "This preview is not available",
+            Self::SignInRequired => "Open this preview again",
         }
     }
     fn explanation(self, port: u16) -> String {
@@ -122,6 +132,10 @@ impl Refusal {
                  is offline. Check the device in Pockymoe, and open the port again from there or have the agent \
                  run `pockymoe preview create` for a fresh link. A stopped preview gets a new address."
                 .into(),
+            Self::SignInRequired => format!(
+                "This embedded preview of port {port} has no signed-in session here: it expired, the Relay \
+                 restarted, or the frame was given a copied address. Open it again from Pockymoe."
+            ),
         }
     }
     /// A page for a browser navigation; one line for scripts, assets and tools.
@@ -134,14 +148,15 @@ impl Refusal {
                     .replace('>', "&gt;")
             };
             let body = format!(
-                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+                "<!doctype html><html lang=\"en\" data-pockymoe-gateway=\"{code}\"><head><meta charset=\"utf-8\">\
                  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
                  <meta name=\"color-scheme\" content=\"light dark\"><title>{title}</title>\
                  <style>body{{font:16px/1.5 system-ui,sans-serif;margin:0;padding:12vh 24px;display:flex;justify-content:center}}\
                  main{{max-width:34rem}}h1{{font-size:1.25rem;margin:0 0 .75rem}}p{{margin:0 0 1rem}}\
                  small{{opacity:.7}}a{{color:inherit}}</style></head><body><main>\
                  <h1>{title}</h1><p>{explanation}</p><p><a href=\"\">Try again</a></p>\
-                 <small>Pockymoe preview gateway{port} · {code}</small></main></body></html>",
+                 <small>Pockymoe preview gateway{port} · {code}</small></main>\
+                 <script>{GATEWAY_PAGE_SCRIPT}</script></body></html>",
                 title = escape(title),
                 explanation = escape(&explanation),
                 port = port.map(|port| format!(" · port {port}")).unwrap_or_default(),
@@ -153,7 +168,7 @@ impl Refusal {
                     (header::CONTENT_TYPE, "text/html; charset=utf-8"),
                     (
                         header::CONTENT_SECURITY_POLICY,
-                        "default-src 'none'; style-src 'unsafe-inline'",
+                        gateway_page_policy().as_str(),
                     ),
                 ],
                 body,
@@ -171,6 +186,19 @@ impl Refusal {
         }
         response
     }
+}
+/// In a frame, the explanation page tells its parent which answer it shows,
+/// so an embedding Pockymoe page can open the preview again by itself
+/// (`EmbeddedPreview`). Only the code is sent; every gateway response carries
+/// `frame-ancestors`, so the parent is this preview or the Pockymoe Web.
+const GATEWAY_PAGE_SCRIPT: &str = "if(parent!==window)parent.postMessage({type:'pockymoe-preview-gateway',code:document.documentElement.dataset.pockymoeGateway},'*')";
+fn gateway_page_policy() -> &'static String {
+    static POLICY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    POLICY.get_or_init(|| {
+        let hash = base64::engine::general_purpose::STANDARD
+            .encode(Sha256::digest(GATEWAY_PAGE_SCRIPT.as_bytes()));
+        format!("default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{hash}'")
+    })
 }
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -592,6 +620,15 @@ impl Hub {
             ..Self::default()
         })
     }
+    /// `scheme://*.base-host[:port]`: the CSP source that lets the Web frame
+    /// previews. CSP host sources cannot say `p-*`, so it covers every
+    /// subdomain of the preview base; each preview's `frame-ancestors`, not
+    /// this, decides who may frame it.
+    pub(super) fn frame_source(&self) -> Option<String> {
+        let base = self.base.as_ref()?;
+        let port = base.port().map(|p| format!(":{p}")).unwrap_or_default();
+        Some(format!("{}://*.{}{port}", base.scheme(), base.host_str()?))
+    }
     fn origin(&self, id: &str) -> Option<url::Url> {
         let mut url = self.base.clone()?;
         url.set_host(Some(&format!("p-{id}.{}", url.host_str()?)))
@@ -650,7 +687,7 @@ impl Hub {
     }
 }
 
-fn parse_base(value: &str) -> Result<url::Url> {
+pub(super) fn parse_base(value: &str) -> Result<url::Url> {
     let url = url::Url::parse(value.trim())?;
     if !matches!(url.scheme(), "http" | "https")
         || !matches!(url.host(), Some(url::Host::Domain(_)))
@@ -1021,6 +1058,7 @@ pub(super) fn update(
                     .filter(|thread| valid_thread_id(thread))
                     .map(Into::into),
                 preserve_origin: item["preserveOrigin"].as_bool().unwrap_or(false),
+                embed: item["embed"].as_bool().unwrap_or(false),
                 stream_limit,
             },
         );
@@ -1052,6 +1090,14 @@ fn navigation(request: &Request) -> bool {
             .get(header::ACCEPT)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("text/html"))
+}
+
+/// A navigation of an iframe (or a legacy frame), not of a tab.
+fn framed(request: &Request) -> bool {
+    request
+        .headers()
+        .get("sec-fetch-dest")
+        .is_some_and(|v| v == "iframe" || v == "frame")
 }
 
 /// `preview.refused` from a device: the waiting request gets the reason now
@@ -1134,6 +1180,12 @@ fn browser_entry(state: &AppState, request: &Request, mapping: &Mapping) -> Opti
 }
 
 fn require_browser_login(state: &AppState, request: &Request, mapping: &Mapping) -> Response {
+    // The sign-in handoff is for top-level pages; the Web refuses to be
+    // framed. A frame gets a page saying so, which an embedding Pockymoe page
+    // answers by opening the preview again.
+    if navigation(request) && framed(request) {
+        return Refusal::SignInRequired.response(Some(mapping.port), true);
+    }
     // Only HTML navigations enter login. API/assets/WS retain 401.
     if let Some(destination) = browser_entry(state, request, mapping) {
         return Response::builder()
@@ -1171,7 +1223,7 @@ fn app_query(query: &str) -> String {
 // CSP and websocket Origin, and must never be served on the control-plane origin.
 pub(super) async fn middleware(
     State(state): State<Arc<AppState>>,
-    mut request: Request,
+    request: Request,
     next: axum::middleware::Next,
 ) -> Response {
     let host = request
@@ -1182,10 +1234,100 @@ pub(super) async fn middleware(
     let Some(id) = state.preview.id_for_host(host) else {
         return next.run(request).await;
     };
+    let ancestors = frame_ancestors(&state);
     let Some(mapping) = state.preview.mappings.lock().unwrap().get(&id).cloned() else {
         // Stopped or offline: still say so, in the gateway's words.
-        return Refusal::NotMapped.response(None, navigation(&request));
+        let mut response = Refusal::NotMapped.response(None, navigation(&request));
+        apply_framing(response.headers_mut(), &ancestors, false);
+        return response;
     };
+    let embed = mapping.embed;
+    let mut response = gateway(state, request, id, mapping).await;
+    apply_framing(response.headers_mut(), &ancestors, embed);
+    response
+}
+
+/// Who may frame a preview: the preview itself and the Pockymoe Web origin
+/// (`POCKYMOE_WEB_ORIGIN`, else the Relay's own). The preview session cookie is
+/// SameSite=Lax, so without this any same-site page, another preview
+/// included, could frame a signed-in preview (clickjacking).
+fn frame_ancestors(state: &AppState) -> String {
+    match state.oauth.browser_origin() {
+        Some(web) => format!("frame-ancestors 'self' {web}"),
+        None => "frame-ancestors 'self'".into(),
+    }
+}
+
+/// Adds the gateway's `frame-ancestors` policy to a preview response. Browsers
+/// enforce every policy they receive, so the application's own CSP, a
+/// `frame-ancestors` in it included, still applies. A CSP `frame-ancestors`
+/// makes browsers ignore X-Frame-Options, so for an ordinary mapping the
+/// application's X-Frame-Options is kept and also stated as a policy.
+/// For an embeddable mapping the application's X-Frame-Options and
+/// `frame-ancestors` are removed: the Pockymoe Web may frame it, nobody else.
+fn apply_framing(headers: &mut HeaderMap, ancestors: &str, embed: bool) {
+    let directive = |d: &str| d.trim().to_ascii_lowercase().starts_with("frame-ancestors");
+    if embed {
+        headers.remove(header::X_FRAME_OPTIONS);
+        let policies = headers
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|list| list.split(','))
+            .map(|policy| {
+                policy
+                    .split(';')
+                    .filter(|d| !directive(d))
+                    .collect::<Vec<_>>()
+                    .join(";")
+                    .trim()
+                    .to_owned()
+            })
+            .filter(|policy| !policy.trim_matches(';').trim().is_empty())
+            .filter_map(|policy| header::HeaderValue::from_str(&policy).ok())
+            .collect::<Vec<_>>();
+        headers.remove(header::CONTENT_SECURITY_POLICY);
+        for policy in policies {
+            headers.append(header::CONTENT_SECURITY_POLICY, policy);
+        }
+    } else if !headers
+        .get_all(header::CONTENT_SECURITY_POLICY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|list| list.split([',', ';']).any(directive))
+    {
+        // The application relies on X-Frame-Options alone.
+        let stated = headers
+            .get_all(header::X_FRAME_OPTIONS)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(|value| value.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>();
+        let policy = if stated.iter().any(|v| v == "deny") {
+            Some("frame-ancestors 'none'")
+        } else if stated.iter().any(|v| v == "sameorigin") {
+            Some("frame-ancestors 'self'")
+        } else {
+            None
+        };
+        if let Some(policy) = policy {
+            headers.append(
+                header::CONTENT_SECURITY_POLICY,
+                header::HeaderValue::from_static(policy),
+            );
+        }
+    }
+    if let Ok(value) = header::HeaderValue::from_str(ancestors) {
+        headers.append(header::CONTENT_SECURITY_POLICY, value);
+    }
+}
+
+async fn gateway(
+    state: Arc<AppState>,
+    mut request: Request,
+    id: String,
+    mapping: Mapping,
+) -> Response {
     let Some(origin) = state.preview.origin(&id) else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -1997,9 +2139,22 @@ mod tests {
         tokio::sync::mpsc::Receiver<String>,
         String,
     ) {
+        lease_fixture_with(name, None).await
+    }
+    async fn lease_fixture_with(
+        name: &str,
+        web_origin: Option<&str>,
+    ) -> (
+        Arc<AppState>,
+        PathBuf,
+        HeaderMap,
+        tokio::sync::mpsc::Receiver<String>,
+        String,
+    ) {
         let (mut state, dir) = crate::tests::test_app_state(name);
-        Arc::get_mut(&mut state).unwrap().preview.base =
-            Some(parse_base("https://preview.example.test").unwrap());
+        let mutable = Arc::get_mut(&mut state).unwrap();
+        mutable.preview.base = Some(parse_base("https://preview.example.test").unwrap());
+        mutable.oauth.web_origin = web_origin.map(str::to_owned);
         let token = {
             let conn = state.store.conn.lock().await;
             conn.execute("INSERT INTO relay_users (id,email,username,role,enabled,created_at,password_salt,password_hash) VALUES ('owner','owner@example.test','owner','user',1,'now','','')",[]).unwrap();
@@ -2428,6 +2583,7 @@ mod tests {
             port: 4013,
             thread: None,
             preserve_origin: false,
+            embed: false,
             stream_limit: LEGACY_MAPPING_STREAMS,
         };
         let request = Request::builder()
@@ -2488,7 +2644,19 @@ mod tests {
         F: Fn(hyper::Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = Result<Response, std::io::Error>> + Send,
     {
-        let (state, dir, headers, mut rx, mapping) = lease_fixture(name).await;
+        http_fixture_with(name, None, delay, service).await
+    }
+    async fn http_fixture_with<F, Fut>(
+        name: &str,
+        web_origin: Option<&str>,
+        delay: Duration,
+        service: F,
+    ) -> HttpFixture
+    where
+        F: Fn(hyper::Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Response, std::io::Error>> + Send,
+    {
+        let (state, dir, headers, mut rx, mapping) = lease_fixture_with(name, web_origin).await;
         state.preview.sessions.lock().unwrap().insert(
             "test-cookie".into(),
             Grant {
@@ -4170,7 +4338,9 @@ mod tests {
         let body = page.text().await.unwrap();
         assert!(body.contains("Nothing is running on this port"), "{body}");
         assert!(body.contains("127.0.0.1:4013"), "{body}");
-        assert!(!body.contains("<script"), "{body}");
+        // Its only script is the fixed notice to an embedding page.
+        assert_eq!(body.matches("<script").count(), 1, "{body}");
+        assert!(body.contains(&format!("<script>{GATEWAY_PAGE_SCRIPT}</script>")));
         // A script or asset request gets the same status and one line of text.
         let asset = request("/app.js").send().await.unwrap();
         assert_eq!(asset.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -4246,6 +4416,7 @@ mod tests {
             Refusal::PreviewsDisabled,
             Refusal::Unanswered,
             Refusal::NotMapped,
+            Refusal::SignInRequired,
         ] {
             assert!(!matches!(refusal.status().as_u16(), 502 | 504), "{refusal}");
             assert!(!refusal.explanation(4013).contains('<'), "{refusal}");
@@ -4257,6 +4428,173 @@ mod tests {
         assert_eq!(
             Refusal::Busy.response(Some(4013), false).headers()[header::RETRY_AFTER],
             "1"
+        );
+    }
+
+    fn policies(headers: &HeaderMap) -> Vec<String> {
+        headers
+            .get_all(header::CONTENT_SECURITY_POLICY)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn framing_policy_is_added_to_the_apps_own_and_replaces_it_only_when_embeddable() {
+        const WEB: &str = "frame-ancestors 'self' https://app.example.test";
+        let app = |xfo: Option<&str>, csp: &[&str]| {
+            let mut h = HeaderMap::new();
+            if let Some(xfo) = xfo {
+                h.insert(header::X_FRAME_OPTIONS, xfo.parse().unwrap());
+            }
+            for policy in csp {
+                h.append(header::CONTENT_SECURITY_POLICY, policy.parse().unwrap());
+            }
+            h
+        };
+        // An app without framing rules: the gateway's policy alone.
+        let mut plain = app(None, &[]);
+        apply_framing(&mut plain, WEB, false);
+        assert_eq!(policies(&plain), [WEB]);
+        // An ordinary mapping keeps the app's CSP and X-Frame-Options; since a
+        // CSP frame-ancestors overrides X-Frame-Options, that is restated.
+        let mut deny = app(Some("DENY"), &["default-src 'self'"]);
+        apply_framing(&mut deny, WEB, false);
+        assert_eq!(deny[header::X_FRAME_OPTIONS], "DENY");
+        assert_eq!(
+            policies(&deny),
+            ["default-src 'self'", "frame-ancestors 'none'", WEB]
+        );
+        let mut same = app(Some("sameorigin"), &[]);
+        apply_framing(&mut same, WEB, false);
+        assert_eq!(policies(&same), ["frame-ancestors 'self'", WEB]);
+        // An app's own frame-ancestors already outranks its X-Frame-Options.
+        let mut own = app(
+            Some("DENY"),
+            &["default-src 'self'; frame-ancestors https://x.test"],
+        );
+        apply_framing(&mut own, WEB, false);
+        assert_eq!(
+            policies(&own),
+            ["default-src 'self'; frame-ancestors https://x.test", WEB]
+        );
+        // Embeddable: the app's framing rules go, its other directives stay.
+        let mut embedded = app(
+            Some("SAMEORIGIN"),
+            &[
+                "default-src 'self'; frame-ancestors 'self'; frame-src 'self'",
+                "frame-ancestors 'none'",
+                "script-src 'self', Frame-Ancestors 'none'",
+            ],
+        );
+        apply_framing(&mut embedded, WEB, true);
+        assert!(embedded.get(header::X_FRAME_OPTIONS).is_none());
+        assert_eq!(
+            policies(&embedded),
+            [
+                "default-src 'self'; frame-src 'self'",
+                "script-src 'self'",
+                WEB
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn every_preview_response_names_its_framers_and_embeddable_mappings_drop_the_apps_own() {
+        const WEB: &str = "frame-ancestors 'self' https://app.example.test";
+        let fixture = http_fixture_with(
+            "preview-framing",
+            Some("https://app.example.test"),
+            Duration::ZERO,
+            |_request| async move {
+                Ok(Response::builder()
+                    .header(header::X_FRAME_OPTIONS, "SAMEORIGIN")
+                    .header(header::CONTENT_SECURITY_POLICY, "default-src 'self'")
+                    .body(Body::from("app"))
+                    .unwrap())
+            },
+        )
+        .await;
+        // A sibling such as https://p-other.preview.example.test or
+        // https://evil.example.test is not named, so it cannot frame this.
+        let ordinary = fixture.request(Method::GET, "/").send().await.unwrap();
+        assert_eq!(ordinary.headers()[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+        assert_eq!(
+            policies(ordinary.headers()),
+            ["default-src 'self'", "frame-ancestors 'self'", WEB]
+        );
+        let connection =
+            fixture.state.preview.mappings.lock().unwrap()[&fixture.mapping].connection;
+        update(
+            &fixture.state,
+            "device",
+            connection,
+            &json!([{"id":fixture.mapping,"port":4013,"embed":true}]),
+            None,
+        );
+        assert!(fixture.state.preview.mappings.lock().unwrap()[&fixture.mapping].embed);
+        let embedded = fixture.request(Method::GET, "/").send().await.unwrap();
+        assert_eq!(embedded.status(), StatusCode::OK);
+        assert!(embedded.headers().get(header::X_FRAME_OPTIONS).is_none());
+        assert_eq!(policies(embedded.headers()), ["default-src 'self'", WEB]);
+
+        // A frame without a preview session gets the gateway's page, which
+        // tells the embedding page why; a tab still enters the sign-in handoff.
+        let navigate = |dest: &str| {
+            fixture
+                .browser
+                .get(format!("{}/", fixture.base))
+                .header(
+                    header::HOST,
+                    format!("p-{}.preview.example.test", fixture.mapping),
+                )
+                .header("sec-fetch-mode", "navigate")
+                .header("sec-fetch-dest", dest)
+                .header(header::ACCEPT, "text/html")
+        };
+        let framed = navigate("iframe").send().await.unwrap();
+        assert_eq!(framed.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(framed.headers()["x-pockymoe-gateway"], "sign-in-required");
+        let framed_policies = policies(framed.headers());
+        assert_eq!(framed_policies.last().unwrap(), WEB);
+        let hash = base64::engine::general_purpose::STANDARD
+            .encode(Sha256::digest(GATEWAY_PAGE_SCRIPT.as_bytes()));
+        assert!(framed_policies[0].contains(&format!("script-src 'sha256-{hash}'")));
+        let page = framed.text().await.unwrap();
+        assert!(page.contains(&format!("<script>{GATEWAY_PAGE_SCRIPT}</script>")));
+        assert!(page.contains("data-pockymoe-gateway=\"sign-in-required\""));
+        let tab = navigate("document").send().await.unwrap();
+        assert_ne!(
+            tab.headers()
+                .get("x-pockymoe-gateway")
+                .map(|v| v.to_str().unwrap()),
+            Some("sign-in-required")
+        );
+
+        let stopped = fixture
+            .browser
+            .get(format!("{}/", fixture.base))
+            .header(
+                header::HOST,
+                format!("p-{}.preview.example.test", "d".repeat(32)),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stopped.headers()["x-pockymoe-gateway"], "not-mapped");
+        assert_eq!(policies(stopped.headers()).last().unwrap(), WEB);
+    }
+
+    #[test]
+    fn web_frame_source_covers_the_preview_base_subdomains() {
+        let mut hub = Hub::default();
+        assert_eq!(hub.frame_source(), None);
+        hub.base = Some(parse_base("https://example.test").unwrap());
+        assert_eq!(hub.frame_source().unwrap(), "https://*.example.test");
+        hub.base = Some(parse_base("http://preview.localhost:19991").unwrap());
+        assert_eq!(
+            hub.frame_source().unwrap(),
+            "http://*.preview.localhost:19991"
         );
     }
 }
