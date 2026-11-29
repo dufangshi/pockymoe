@@ -52,7 +52,9 @@ export type UnlockReason =
   | 'certify-device'
   | 'revoke'
   | 'change-password'
-  | 'recovery-code';
+  | 'recovery-code'
+  | 'org-sign'
+  | 'org-join';
 
 /** The account key while an unlock window is open (at most 10 minutes). */
 export interface UnlockedAccount extends AccountKeyInfo {
@@ -64,4 +66,4 @@ export interface UnlockedAccount extends AccountKeyInfo {
 
 export { inputs as signingInput } from './accountCrypto';
 export { currentAccount, currentBrowser, boundDevices, boundDeviceIdentities, confirmBoundDeviceIdentity, accountRevocations, requireUnlock,
-  verifyDeviceCertificate, safetyCode } from './accountVaultState';
+  verifyDeviceCertificate, safetyCode, orgRosterPins, pinOrgRoster } from './accountVaultState';

@@ -16,8 +16,10 @@ trusting the relay; whoever delivers them can only withhold, never forge.
 
 Code: `crates/protocol/src/org.rs` (records, signing inputs, chain, fork and
 access rules; tests in `org_tests.rs`) and
-`apps/supervisor-web/src/lib/orgProtocol.ts` (signing inputs, hashes and
-signature checks). Interop vectors are the `org` section of the three shared
+`apps/supervisor-web/src/lib/orgProtocol.ts` (the same signing inputs, hashes,
+chain with pins and forks, admin-signed record rules, revocation state and
+clamp, which the browser applies to everything it shows or signs; tests in
+`orgProtocol.test.ts`). Interop vectors are the `org` section of the three shared
 fixture files listed in [account key trust](account-key-trust.md).
 
 ## Conventions
@@ -124,7 +126,8 @@ current head ([on a device](#org-state-delivery)): a revocation's `revokedAt` is
 chosen by its signer and proves nothing about when they held office. So the
 removing admin also re-signs, in the same step, the removed admin's revocations
 that devices may not have yet (the relay's stored list for the org), just as
-they re-sign the certificates to keep.
+they re-sign the certificates to keep; the Web does both
+([removing an admin](#removing-an-admin)).
 A grant is refused once the org is closed.
 
 **Attachments.** The signature must verify under the device's pinned owner key,
@@ -490,7 +493,7 @@ and the person added are not told about their own devices.
 | Who | Sees |
 | --- | --- |
 | Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, their own certificates and the revocations that name no member or are about their own projects or key (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role), and those projects' attached devices |
-| Org admin | Also members' confirmed account keys, invitations, closed projects and member counts, every certificate and owner approval, attachment records, and the audit |
+| Org admin | Also members' confirmed account keys and the key each member's vault holds now with its public key (`GET /relay/orgs/{orgId}/members`: `accountKeyId`, `currentAccountKeyId`, `accountPublicKey`), which admins' browsers sign into certificates and roster revisions after checking it hashes to the confirmed key; invitations, closed projects and member counts, every certificate and owner approval, attachment records, and the audit |
 | Owner of an attached device | As a member, also every certificate and membership revocation of the projects their devices are attached to and the approvals of their attachments; their devices' attachments and members. An owner who left the org gets only their live attachments (in the org state's `attachments`, everything else empty, and without members in the device's attachment list) to detach them; their attachments give nobody access any more |
 | Anyone else | Nothing: org and project routes answer `404` |
 
@@ -790,18 +793,18 @@ answer `not_bound: …`, since it keeps no records (the relay alone decides ther
 and an older Supervisor without the `projects` capability is reported as such.
 Code: `crates/supervisor/src/projects_cli.rs`, `crates/cli/src/projects.rs`.
 
-### Known gaps
+### Pending revocations of removed admins
 
-Until the Web's admin-removal step re-signs pending revocations
-([verification rules](#verification-rules)):
-
-- A revocation still in flight when its signer is removed is lost on devices
-  that had not stored it, since only current admins add revocations. The
-  remaining admins must re-sign it.
-- Under very heavy revocation volume, eviction can drop an unheld tombstone that
-  still matters (a member whose certificate the device has not seen yet). It
-  evicts only tombstones of subjects with no live certificate here, a former
-  admin's first.
+Only current admins add revocations on a device, so a revocation signed by an
+admin who has since been removed would be lost on devices that had not stored
+it yet, and under heavy revocation volume a former admin's unheld tombstones go
+first. The Web closes both: when an admin is removed (or steps down, or leaves
+and another admin follows up), the removing admin's browser signs again every
+stored revocation whose signer is no longer an admin, with a later `revokedAt`
+([removing an admin](#removing-an-admin)). Each re-signed revocation replaces
+the stored one, comes from a current admin and is pushed to devices like any
+other. Admins also see such revocations in the org page ("signed by former
+admins") and can sign them again at any time.
 
 ### Forks
 
@@ -827,3 +830,114 @@ and ask the owner. Afterwards, attachments pinned on the other branch and
 certificates from admins who are not admins of the chosen head give nothing
 until they are signed again. Detaching every attachment of the org also
 forgets the fork.
+
+## The Web
+
+The org pages, the operator's Organizations section and every record an admin
+or member signs are in the browser; the relay only stores and forwards them.
+Code: `apps/supervisor-web/src/lib/orgActions.ts` (verification against the
+pin, signing and sending, the admin-removal plan; tests in
+`orgActions.test.ts`), `lib/orgApi.ts` (the relay calls) and `pages/orgs/`
+(the pages; tests in `OrgsPage.test.tsx`), with the E2E run in
+`e2e/orgs-web.spec.ts`.
+
+### Where it appears
+
+The account menu has **Organizations** (`/desktop/orgs`) only for an account
+that is in an org, was named the first admin of one, or has an invitation; for
+everyone else nothing changes. A number on the entry and the avatar's dot count
+what waits for the reader: invitations to answer and a first admin list to
+sign. Invitations are listed there, not in the notification bell: a relay
+notification belongs to a device, and an invitation has none.
+
+`/desktop/orgs/{orgId}` has the tabs **Projects**, **Members** and, for
+admins, **Activity** (the audit), in the URL as `?tab=`. Admin controls appear
+only when the reader's account key is an admin of the roster head the browser
+verified, not because the relay says so.
+
+### Pins in the vault
+
+Every page verifies the org state from revision 1 (`VerifiedChain`), offers the
+fork evidence to it and compares it with the pin in the reader's vault body
+(`orgPins`, [vault format](account-key-trust.md#vault-format)), which the relay
+cannot change or roll back. The pin is set when the first admin signs the
+genesis, when an invitee accepts, and whenever the reader signs a roster
+revision; it only moves forward. A chain that ends below the pin, holds another
+revision at it or does not verify shows a warning ("Do not sign anything for
+this organization") and the browser signs nothing for that org.
+
+### Genesis and invitations
+
+The first admin the operator named sees "Acme is waiting for its first admin
+list" and **Sign as first admin**: the browser signs revision 1 listing only
+them with their account key, checks that the relay's answer names that
+revision, and pins it.
+
+An admin invites by username or email and a role (Member or Admin). The invitee
+sees the invitation with one admin's safety code (a choice when there are
+several), computed in their browser from the key the relay sent, and compares
+it with that admin through a channel they trust (the sharing check, with the
+same "They match, confirm" and "They do not match" choices). Confirming accepts
+with that admin's key, the code and the roster pin shown; the browser verifies
+the chain the answer carries, checks that it ends at that pin and lists that
+admin, and pins it. The invitee then shows their own code. The admin sees the
+accepted invitation with the invitee's code, compares it, and approves; an
+invitation as Admin then also signs the roster revision that promotes them.
+
+### Admin actions
+
+All of these are signed in the admin's browser with their account key, after
+the chain verified against their pin; the unlock prompt says "sign a change to
+an organization".
+
+- Projects: create, rename (relay metadata) and close (a signed `project`
+  revocation, after a confirmation).
+- Project members: add a member as viewer or contributor and change the role
+  (a membership certificate naming the member's confirmed key; lowering a role
+  also signs a revocation dated at the new certificate), and remove them (a
+  revocation). The member's public key comes from the admin's member list and is
+  used only if it hashes to the confirmed key.
+- Admins: **Make admin** signs the next revision with the member added.
+- Members whose account key changed are marked, with their new safety code to
+  compare before they can be added to projects.
+- A member who left the org keeps a certificate devices still count
+  (`revocationPending`): the row says so and offers **Revoke**. A certificate
+  whose signer no longer counts (`signerCurrent: false`, for example signed by
+  a removed admin) offers **Sign again**, which signs the same membership with
+  the reader's key.
+
+### Removing an admin
+
+**Remove as admin…** (and **Remove from organization…** for an admin) asks what
+happens to the project memberships the admin signed, as the owner decided:
+**Keep them** (the default) or **Also revoke what they added**. The browser then,
+in this order, with one time `T` later than every record it follows:
+
+1. with "keep", signs again each live certificate the removed admin signed, at
+   `T`, naming the current revision; with "revoke", signs a membership
+   revocation at `T` for each, including those of members who left;
+2. signs again, at `T`, every stored revocation whose signer will not be an
+   admin of the new revision (the removed admin's, and any earlier former
+   admin's), and signs again at `T` any live certificate such a re-signed
+   membership revocation would otherwise end;
+3. signs the next roster revision without the admin (for a removal from the
+   org, sent with the revocations of the admin's own memberships).
+
+Certificates and revocations go first, so nothing kept is ever without a
+counting signer; if a step fails, nothing after it is sent. An admin cannot
+remove the last admin, and the last admin cannot leave or step down.
+
+### A frozen org
+
+A frozen org shows a banner: two admin lists were signed for revision n; nobody
+can be added to a project, promoted or demoted; removals, closing projects and
+other revocations still work; devices keep only memberships both lists' admins
+signed; and each device owner chooses which list to follow when they attach the
+device again (`resolveFork`, which the attach dialog will offer), with a link to
+[forks](#forks). Controls that would need a new grant or roster revision are
+greyed with that reason.
+
+### The relay operator
+
+The admin console's Organizations section lists orgs, creates one naming its
+first admin and disables or enables one ([relay admin](relay-admin.md#organizations)).

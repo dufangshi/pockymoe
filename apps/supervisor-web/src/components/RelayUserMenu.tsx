@@ -3,7 +3,8 @@ import { devicesHref } from '../lib/devicesRoute';
 import { useAccountShareAttention } from './sharedAccess/useAccountShareAttention';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ErrorMark, useMenuKeyboard } from '@pockymoe/thread-ui';
-import { CalendarClock, CircleHelp, LogOut, Settings, UserRound, MonitorSmartphone } from 'lucide-react';
+import { Building2, CalendarClock, CircleHelp, LogOut, Settings, UserRound, MonitorSmartphone } from 'lucide-react';
+import { orgAttention, useOrgList } from '../pages/orgs/useOrgs';
 import {
   useEffect,
   useId,
@@ -56,6 +57,11 @@ export function RelayUserMenu({
   useI18n();
   const shellNav = useAppShellNav();
   const { attention } = useAccountShareAttention();
+  // Organizations appear only for accounts in one or invited to one, and only
+  // here, not on the rail: most accounts are in no org (ui-principles §1 exception).
+  const { data: orgList, reload: reloadOrgs } = useOrgList();
+  const showOrgs = Boolean(orgList && (orgList.orgs.length || orgList.invitations.length));
+  const orgsWaiting = orgAttention(orgList);
   const tour = useTour();
   const navigate = useNavigate();
   const location = useLocation();
@@ -228,13 +234,14 @@ export function RelayUserMenu({
         aria-controls={open ? menuId : undefined}
         aria-expanded={open}
         aria-haspopup="menu"
-        aria-label={[translate("auth.relayAccountMenuFor", { value1: user.username }), attention.size ? `${translate("sharing.tabSharing")}: ${translate("sharing.toReview", { count: attention.size })}` : null].filter(Boolean).join(" · ")}
+        aria-label={[translate("auth.relayAccountMenuFor", { value1: user.username }), attention.size ? `${translate("sharing.tabSharing")}: ${translate("sharing.toReview", { count: attention.size })}` : null, orgsWaiting ? `${translate('orgs.title')}: ${translate('orgs.waitingCount', { count: orgsWaiting })}` : null].filter(Boolean).join(" · ")}
         data-account-rail={rail || undefined}
         className={`${rail ? "relay-rail-avatar" : ""} relative inline-flex h-11 w-11 items-center justify-center rounded-full border border-[var(--theme-border)] bg-[var(--theme-surface-strong)] text-sm font-semibold text-[var(--theme-fg)] transition hover:bg-[var(--theme-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent-ring)]`}
         onClick={() => {
           initialFocusRef.current = 'first';
           setLogoutError(null);
           openingAnchor.current = triggerRef.current?.getBoundingClientRect();
+          if (!open) reloadOrgs();
           setOpen((current) => !current);
         }}
         onKeyDown={(event) => {
@@ -250,7 +257,7 @@ export function RelayUserMenu({
         type="button"
       >
         <span className={rail ? "relay-rail-avatar-image" : "contents"}>{user.avatarUrl ? <img src={user.avatarUrl} alt="" className="h-full w-full rounded-full object-cover" /> : label}</span>
-        {attention.size ? <span className="relay-account-attention" aria-hidden="true" /> : null}
+        {attention.size || orgsWaiting ? <span className="relay-account-attention" aria-hidden="true" /> : null}
       </button>
       {/* Keep the whole menu's hit area outside the fixed, backdrop-filtered topbar. */}
       {open ? createPortal(
@@ -286,6 +293,10 @@ export function RelayUserMenu({
             className="flex h-11 items-center gap-2 rounded-md px-3 text-sm text-[var(--theme-fg)] hover:bg-[var(--theme-hover)] focus-visible:bg-[var(--theme-hover)]">
             <MonitorSmartphone aria-hidden="true" className="h-4 w-4" />{translate('files.deviceManagement')}{attention.size ? <span className="ml-auto devices-page-tab-review">{attention.size}</span> : null}
           </Link>
+          {showOrgs ? <Link to="/desktop/orgs" role="menuitem" onClick={() => closeMenu()}
+            className="flex h-11 items-center gap-2 rounded-md px-3 text-sm text-[var(--theme-fg)] hover:bg-[var(--theme-hover)] focus-visible:bg-[var(--theme-hover)]">
+            <Building2 aria-hidden="true" className="h-4 w-4" />{translate('orgs.title')}{orgsWaiting ? <span className="ml-auto devices-page-tab-review" aria-label={translate('orgs.waitingCount', { count: orgsWaiting })}>{orgsWaiting}</span> : null}
+          </Link> : null}
           <Link to="/schedules" role="menuitem" onClick={() => closeMenu()}
             className="flex h-11 items-center gap-2 rounded-md px-3 text-sm text-[var(--theme-fg)] hover:bg-[var(--theme-hover)] focus-visible:bg-[var(--theme-hover)]">
             <CalendarClock aria-hidden="true" className="h-4 w-4" />{translate('schedules.title')}

@@ -18,6 +18,8 @@ const ACTION = {
   revoke: 'auth.unlockAction.revoke',
   'change-password': 'auth.unlockAction.changePassword',
   'recovery-code': 'auth.unlockAction.recoveryCode',
+  'org-sign': 'auth.unlockAction.orgSign',
+  'org-join': 'auth.unlockAction.orgJoin',
 } as const;
 
 /** Device names the account can see: its own and those shared with it. */
