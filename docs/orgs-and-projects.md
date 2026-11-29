@@ -119,6 +119,12 @@ verifying on the next roster revision; to keep the memberships they certified,
 the removing admin re-signs them in the same step, and "also revoke what they
 added" simply skips that. Revocations only narrow access, so they stay valid
 after their signer is removed, and a frozen or closed org still accepts them.
+A bound device, though, newly accepts a revocation only from an admin of the
+current head ([on a device](#org-state-delivery)): a revocation's `revokedAt` is
+chosen by its signer and proves nothing about when they held office. So the
+removing admin also re-signs, in the same step, the removed admin's revocations
+that devices may not have yet (the relay's stored list for the org), just as
+they re-sign the certificates to keep.
 A grant is refused once the org is closed.
 
 **Attachments.** The signature must verify under the device's pinned owner key,
@@ -548,8 +554,11 @@ access; tests in `projects_tests.rs`), the project rows in
 Limits: 64 attachments; per org 1024 certificates and 256 channels; 1024
 approvals per attachment. A record that would go over one is refused alone
 (`org_state_limit` in `refused`); the rest of the push still applies.
-Revocations of something the device holds are never refused for space; other
-revocations are capped at 4096 per org and refused one by one beyond that. A push
+Revocations of something the device holds are never refused for space. Others
+are capped at 4096 per org, shared equally among the current admins and refused
+one by one past a signer's share; when the org's table is full, tombstones of
+subjects not held whose signer is no longer an admin give way, oldest first, so
+a current admin is never refused because of a former admin's tombstones. A push
 with more than 4096 records of one kind is refused as a whole
 (`429 org_state_limit`).
 
@@ -572,7 +581,11 @@ The owner's browser signs the attachment and sends it in an owner-signed
 `rosterPin`; the relay's `GET /relay/orgs/{orgId}/state` `rosters` list fits as
 is. `revocations` (optional, the same list from that state) is applied in the
 same step, so a project closed or a member removed before the device knew the
-org is never honoured, not even until the next org-state push. The device checks, in this order:
+org is never honoured, not even until the next org-state push. Each one is
+checked like pushed revocations before anything is stored; one that fails
+refuses the whole request with its code (for example `org_bad_signature`,
+`org_signer_not_admin`, `org_revocation_future`), and more than 4096 answer
+`429 org_state_limit`; a refused request leaves the device unchanged. The device checks, in this order:
 
 1. The request comes from a registered owner browser (`owner_required` for a
    recipient, `browser_registration_required` without one).
@@ -646,12 +659,12 @@ optionally with `approvals` (owner approvals) and `channels`. The device ignores
   taking effect. Any current admin's revocation for an attached org is stored,
   held subject or not, so a member removed or a project closed before this
   device saw them stays ended when the certificate or the attachment arrives
-  later (registration, push or attach). A current admin is an admin of the head
-  or of the other revision of a fork. An admin removed since may still revoke
-  what the device holds if the revocation names a revision where they were an
-  admin and is dated no later than the revision that removed them; one dated
-  after is refused (`org_signer_not_admin`). Stored revocations stay valid
-  after their signer leaves. A revocation may be dated at most five minutes
+  later (registration, push or attach). Only a current admin adds one: an
+  admin of the head, or of the other revision while the org is frozen; any
+  other signer is refused (`org_signer_not_admin`), whatever the revocation's
+  date says. Stored revocations stay valid after their signer leaves, and the
+  removing admin re-signs those still pending
+  ([verification rules](#verification-rules)). A revocation may be dated at most five minutes
   after the device's clock (`org_revocation_future`), since a membership
   revocation ends every certificate issued before it. A membership revocation
   also deletes the certificates it ends.
@@ -676,8 +689,10 @@ dropped, and records of unknown orgs, unattached projects, signers who are not
 admins and records already held are sorted out by lookups. After 32 failed
 signature checks the rest of the push is refused unverified
 (`org_state_budget`); a legitimate push has none. A revocation of something the
-device holds is always verified and does not count toward that budget, so
-forged records cannot starve it. The stored roster chain is
+device holds does not count toward that budget; instead at most four
+revocations per subject are checked in one push, newest first, and only the
+newest valid one counts. Forgeries can therefore hold back a revocation only in
+the push that carries them, which is no more than a deliverer withholding it. The stored roster chain is
 verified once per content and then reused.
 
 Records of orgs the device has no attachment for are refused (`org_unknown`).

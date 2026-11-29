@@ -557,18 +557,99 @@ fn known_orgs(c: &Connection) -> Result<BTreeMap<String, StoredOrg>> {
     Ok(orgs)
 }
 
-/// The signer was an admin of the revision the revocation names and dated it no
-/// later than the revision that removed them.
-fn signed_in_office(chain: &VerifiedChain, r: &OrgRevocation) -> bool {
-    let signer = r.signer_account_key_id.as_str();
-    let admin = |rev: &Roster| rev.admins.iter().any(|a| a.account_key_id == signer);
-    if !chain.roster_at(r.roster_revision).is_some_and(admin) {
-        return false;
+/// Records verified per `(kind, subject)` in one push; only the newest valid
+/// one counts, so a held subject cannot be used to spend unbounded checks.
+const MAX_ATTEMPTS_PER_SUBJECT: usize = 4;
+
+/// Admins whose new revocations the device accepts: those of the head, and of
+/// the other revision while the org is frozen. A revocation's own `revokedAt`
+/// is never evidence of office, since its signer chooses it.
+fn current_admins(stored: &StoredOrg) -> Vec<String> {
+    admins_of(&stored.chain, stored.fork_roster().as_ref())
+}
+
+fn admins_of(chain: &VerifiedChain, fork: Option<&Roster>) -> Vec<String> {
+    let mut admins: Vec<String> = chain
+        .head()
+        .admins
+        .iter()
+        .map(|a| a.account_key_id.clone())
+        .collect();
+    if let Some(fork) = fork {
+        admins.extend(fork.admins.iter().map(|a| a.account_key_id.clone()));
     }
-    (r.roster_revision + 1..=chain.head().revision)
-        .filter_map(|n| chain.roster_at(n))
-        .find(|rev| !admin(rev))
-        .is_some_and(|removal| r.revoked_at <= removal.created_at)
+    admins.sort_unstable();
+    admins.dedup();
+    admins
+}
+
+/// Shape, date, signer and signature of a revocation that is new here.
+fn admit_revocation(
+    chain: &VerifiedChain,
+    admins: &[String],
+    r: &OrgRevocation,
+    now: i64,
+) -> std::result::Result<(), OrgError> {
+    if r.revoked_at > now + MAX_CLOCK_SKEW_MS {
+        return Err(OrgError::InvalidField("revokedAt"));
+    }
+    if !admins.contains(&r.signer_account_key_id) {
+        return Err(OrgError::SignerNotAdmin);
+    }
+    org::verify_revocation(chain, r)
+}
+
+fn revocation_code(e: &OrgError) -> &'static str {
+    match e {
+        OrgError::InvalidField("revokedAt") => "org_revocation_future",
+        e => e.code(),
+    }
+}
+
+/// Make room for an unheld tombstone of `signer`. Each current admin has an
+/// equal share of the cap; past the cap, unheld tombstones of signers who are
+/// no longer admins go first, oldest first. Returns false to refuse.
+fn room_for_unheld(c: &Connection, org_id: &str, signer: &str, admins: &[String]) -> Result<bool> {
+    let share = MAX_REVOCATIONS / admins.len().max(1) as u64;
+    let own: u64 = c.query_row(
+        "SELECT count(*) FROM org_revocations WHERE org_id=?1 AND json_extract(revocation_json,'$.signerAccountKeyId')=?2",
+        params![org_id, signer],
+        |r| r.get(0),
+    )?;
+    if own >= share {
+        return Ok(false);
+    }
+    if count(
+        c,
+        "SELECT count(*) FROM org_revocations WHERE org_id=?1",
+        org_id,
+    )? < MAX_REVOCATIONS
+    {
+        return Ok(true);
+    }
+    let candidates: Vec<(i64, String)> = c
+        .prepare(
+            "SELECT rowid,revocation_json FROM org_revocations WHERE org_id=?1 ORDER BY rowid",
+        )?
+        .query_map([org_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let no_members = std::collections::HashSet::new();
+    let no_channels = std::collections::HashSet::new();
+    for (rowid, json) in candidates {
+        // Unreadable rows hold nothing and are the first to go.
+        let evict = match serde_json::from_str::<OrgRevocation>(&json) {
+            Ok(old) => {
+                !admins.contains(&old.signer_account_key_id)
+                    && !revocation_held(c, &old, &no_members, &no_channels)?
+            }
+            Err(_) => true,
+        };
+        if evict {
+            c.execute("DELETE FROM org_revocations WHERE rowid=?1", [rowid])?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn exists(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<bool> {
@@ -670,11 +751,35 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
             None => report.refuse("roster", Some(&r.org_id), "org_unknown"),
         }
     }
+    // Newest first per subject: the first valid one is the one that counts.
+    let mut revocations = revocations;
+    revocations.sort_by(|a, b| {
+        (
+            &a.org_id,
+            a.kind.as_str(),
+            &a.subject_id,
+            std::cmp::Reverse(a.revoked_at),
+        )
+            .cmp(&(
+                &b.org_id,
+                b.kind.as_str(),
+                &b.subject_id,
+                std::cmp::Reverse(b.revoked_at),
+            ))
+    });
+    let mut attempts: HashMap<(String, &'static str, String), usize> = HashMap::new();
+    let mut settled: std::collections::HashSet<(String, &'static str, String)> =
+        std::collections::HashSet::new();
     for r in &revocations {
         let Some(stored) = orgs.get(&r.org_id) else {
             report.refuse("revocation", Some(&r.org_id), "org_unknown");
             continue;
         };
+        let subject = (r.org_id.clone(), r.kind.as_str(), r.subject_id.clone());
+        if settled.contains(&subject) {
+            report.unchanged += 1;
+            continue;
+        }
         let existing: Option<i64> = tx
             .query_row(
                 "SELECT revoked_at FROM org_revocations WHERE org_id=?1 AND kind=?2 AND subject_id=?3",
@@ -687,56 +792,43 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
             report.unchanged += 1;
             continue;
         }
-        if r.revoked_at > now + MAX_CLOCK_SKEW_MS {
-            report.refuse("revocation", Some(&r.org_id), "org_revocation_future");
-            continue;
-        }
-        let held = revocation_held(&tx, r, &incoming_members, &incoming_channels)?;
-        // An admin of the head (or of the other fork revision) may revoke
-        // anything of the org, so a member removed before this device saw them
-        // stays removed. One removed since may still have revoked what this
-        // device holds, dated while they were an admin.
-        let fork = stored.fork_roster();
-        let current = stored.chain.is_admin(&r.signer_account_key_id)
-            || fork.as_ref().is_some_and(|f| {
-                f.admins
-                    .iter()
-                    .any(|a| a.account_key_id == r.signer_account_key_id)
-            });
-        if !current && !signed_in_office(&stored.chain, r) {
-            report.refuse("revocation", Some(&r.org_id), "org_signer_not_admin");
-            continue;
-        }
-        if !current && !held {
+        let tried = attempts.entry(subject.clone()).or_default();
+        if *tried >= MAX_ATTEMPTS_PER_SUBJECT {
             report.unchanged += 1;
             continue;
         }
-        // Tombstones of subjects the device holds are never refused for space;
-        // the others are capped per org.
-        if !held
-            && existing.is_none()
-            && count(
-                &tx,
-                "SELECT count(*) FROM org_revocations WHERE org_id=?1",
-                &r.org_id,
-            )? >= MAX_REVOCATIONS
-        {
-            report.refuse("revocation", Some(&r.org_id), "org_state_limit");
+        let held = revocation_held(&tx, r, &incoming_members, &incoming_channels)?;
+        // Only a current admin adds a revocation, for any subject of an
+        // attached org, so a member removed or a project closed before this
+        // device saw them stays ended. Stored ones outlive their signer.
+        let admins = current_admins(stored);
+        if !admins.contains(&r.signer_account_key_id) {
+            report.refuse("revocation", Some(&r.org_id), "org_signer_not_admin");
             continue;
         }
-        // A revocation that ends something held is always verified; only the
-        // others share the push's failure budget.
+        // A revocation that ends something held is always verified (a few per
+        // subject); the others share the push's failure budget.
         if !held && budget.exhausted() {
             report.refuse("revocation", Some(&r.org_id), "org_state_budget");
             continue;
         }
-        if let Err(e) = org::verify_revocation(&stored.chain, r) {
+        *tried += 1;
+        if let Err(e) = admit_revocation(&stored.chain, &admins, r, now) {
             if !held {
                 budget.note(&e);
             }
-            report.refuse("revocation", Some(&r.org_id), e.code());
+            report.refuse("revocation", Some(&r.org_id), revocation_code(&e));
             continue;
         }
+        // Tombstones of subjects the device holds are never refused for space.
+        if !held
+            && existing.is_none()
+            && !room_for_unheld(&tx, &r.org_id, &r.signer_account_key_id, &admins)?
+        {
+            report.refuse("revocation", Some(&r.org_id), "org_state_limit");
+            continue;
+        }
+        settled.insert(subject);
         tx.execute(
             "INSERT INTO org_revocations(org_id,kind,subject_id,revoked_at,revocation_json) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(org_id,kind,subject_id) DO UPDATE SET revoked_at=excluded.revoked_at,revocation_json=excluded.revocation_json",
             params![r.org_id, r.kind.as_str(), r.subject_id, r.revoked_at, serde_json::to_string(r)?],
@@ -1040,6 +1132,17 @@ fn install(
         return owner_trust::reject(400, "roster_too_long");
     }
     let rosters = parse_rosters(&input.rosters).or_else(org_reject)?;
+    // The revocations sent with the attachment are checked in full before
+    // anything is stored, so a refusal leaves the device unchanged.
+    if input.revocations.len() > MAX_PUSH_ITEMS {
+        return owner_trust::reject(429, "org_state_limit");
+    }
+    let sent = input
+        .revocations
+        .iter()
+        .map(record::<OrgRevocation>)
+        .collect::<org::OrgResult<Vec<_>>>()
+        .or_else(org_reject)?;
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
     let Some(owner) = owner_key(&tx)? else {
         return owner_trust::reject(409, "device_not_bound");
@@ -1162,13 +1265,26 @@ fn install(
     if let Err(e) = org::verify_attachment(&chain, &a, &ctx) {
         return org_reject(e);
     }
+    let fork: Option<Roster> = tx
+        .query_row(
+            "SELECT fork_json FROM org_trust_state WHERE org_id=?1 AND forked_at IS NOT NULL",
+            [&a.org_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let admins = admins_of(&chain, fork.as_ref());
+    for r in &sent {
+        if r.org_id != a.org_id {
+            return org_reject(OrgError::OrgMismatch);
+        }
+        if let Err(e) = admit_revocation(&chain, &admins, r, now) {
+            return owner_trust::reject(status_of(&e), revocation_code(&e));
+        }
+    }
     let mut known = revocations_of(&tx, &a.org_id)?;
-    known.extend(
-        input
-            .revocations
-            .iter()
-            .filter_map(|v| record::<OrgRevocation>(v).ok()),
-    );
+    known.extend(sent);
     if Revocations::verified(&chain, &known).attachment_revoked(&a) {
         return org_reject(OrgError::Revoked);
     }

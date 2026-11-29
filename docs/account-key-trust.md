@@ -102,10 +102,10 @@ Limits:
   the attach review shows its admins, and members confirm an admin's safety
   code. A validly signed fork of the roster freezes the org on the device until
   the owner chooses a branch, and while frozen the device honours only what
-  admins of both branches signed. Only current admins store revocations of
-  subjects the device does not hold (capped per org); a removed admin's
-  revocations count only for what the device holds and only if dated while
-  they were an admin.
+  admins of both branches signed. Only current admins add revocations (those of
+  subjects the device does not hold are capped, shared per admin); a removed
+  admin's new revocations are refused whatever date they carry, and the
+  removing admin re-signs those still pending.
 - **Unbound devices** remain fully controlled by the relay, which can also bind
   them to a key of its choice.
 - **Port previews** are not end-to-end encrypted. The relay terminates preview

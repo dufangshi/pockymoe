@@ -1753,7 +1753,8 @@ async fn env_without_attachment() -> Env {
 }
 
 #[tokio::test]
-async fn a_revocation_signed_in_office_survives_its_signers_removal() {
+async fn a_former_admins_revocation_is_refused_and_the_remaining_admins_resign_it() {
+    let env = env().await;
     let chain = chain_records();
     let r4 = roster(
         ORG,
@@ -1764,68 +1765,233 @@ async fn a_revocation_signed_in_office_survives_its_signers_removal() {
         T0 + 7000,
     );
     let r5 = roster(ORG, 5, Some(&r4), &["admin3"], "admin3", T0 + 9000);
-    let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
-    let revoke_at = |at| {
-        revocation(
-            RevocationKind::Membership,
-            &membership_subject("member"),
-            at,
-            "admin2",
-            3,
-        )
-    };
-    // The removal and the revocation arrive in the same push.
-    let env = env().await;
     assert_eq!(
         attach(&env, &attachment_with(|_| {}), &chain, false)
             .await
             .0,
         200
     );
-    assert_eq!(
-        ingest_now(&env, memberships(std::slice::from_ref(&m))).accepted,
-        1
+    let m = membership("member", ProjectRole::Contributor, "admin3", 4, T0 + 7500);
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            rosters: values(&[r4]),
+            memberships: values(&[m]),
+            ..Default::default()
+        },
+    );
+    assert_eq!(report.accepted, 2, "{:?}", report.refused);
+    // admin2 is removed in the same push; its revocation is dated before that,
+    // but its own date is no evidence: refused.
+    let by_admin2 = revocation(
+        RevocationKind::Membership,
+        &membership_subject("member"),
+        T0 + 8000,
+        "admin2",
+        4,
     );
     let report = ingest_now(
         &env,
         OrgStateInput {
-            rosters: values(&[r4.clone(), r5.clone()]),
-            revocations: values(&[revoke_at(T0 + 8000)]),
+            rosters: values(&[r5]),
+            revocations: values(std::slice::from_ref(&by_admin2)),
             ..Default::default()
         },
     );
-    assert_eq!(report.accepted, 3, "{:?}", report.refused);
-    assert!(access(&env, "member").is_empty());
-    // The device learnt of the removal first; the revocation comes later.
-    let env = self::env().await;
-    assert_eq!(
-        attach(&env, &attachment_with(|_| {}), &chain, false)
-            .await
-            .0,
-        200
-    );
-    let re = membership("member", ProjectRole::Contributor, "admin3", 4, T0 + 7500);
-    let report = ingest_now(
-        &env,
-        OrgStateInput {
-            rosters: values(&[r4, r5]),
-            memberships: values(&[re]),
-            ..Default::default()
-        },
-    );
-    assert_eq!(report.accepted, 3, "{:?}", report.refused);
+    assert_eq!(refused_codes(&report), ["org_signer_not_admin"]);
     assert_eq!(access(&env, "member").len(), 1);
-    // Dated after the removal: no longer admin2's to sign.
+    // The device already had the removal: still refused.
     assert_eq!(
-        refused_codes(&ingest_now(&env, revocations(&[revoke_at(T0 + 9500)]))),
+        refused_codes(&ingest_now(&env, revocations(&[by_admin2]))),
         ["org_signer_not_admin"]
     );
-    assert_eq!(access(&env, "member").len(), 1);
+    // The remaining admin re-signs it.
+    let resigned = revocation(
+        RevocationKind::Membership,
+        &membership_subject("member"),
+        T0 + 9500,
+        "admin3",
+        5,
+    );
+    assert_eq!(ingest_now(&env, revocations(&[resigned])).accepted, 1);
+    assert!(access(&env, "member").is_empty());
+}
+
+#[tokio::test]
+async fn a_former_admin_cannot_backdate_a_project_closure() {
+    let env = env().await;
+    let a = attachment_with(|_| {});
+    assert_eq!(attach(&env, &a, &chain_records(), false).await.0, 200);
+    let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    assert_eq!(ingest_now(&env, memberships(&[m])).accepted, 1);
+    // The founder was an admin at r2 (removed at r3, T0 + 2000) and dates the
+    // closure before the removal.
+    let closure = revocation(RevocationKind::Project, PROJECT, T0 + 1500, "founder", 2);
     assert_eq!(
-        ingest_now(&env, revocations(&[revoke_at(T0 + 8000)])).accepted,
+        refused_codes(&ingest_now(&env, revocations(&[closure]))),
+        ["org_signer_not_admin"]
+    );
+    assert_eq!(tombstones(&env), 0);
+    assert_eq!(access(&env, "member").len(), 1);
+    let (_, list) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(list["attachments"][0]["status"], "live");
+}
+
+#[tokio::test]
+async fn a_removed_admins_unheld_tombstones_never_crowd_out_a_current_admin() {
+    let env = env().await;
+    let chain = chain_records();
+    let r4 = roster(
+        ORG,
+        4,
+        Some(&chain[2]),
+        &["admin2", "admin3"],
+        "admin2",
+        T0 + 7000,
+    );
+    let r5 = roster(ORG, 5, Some(&r4), &["admin3"], "admin3", T0 + 9000);
+    assert_eq!(
+        attach(&env, &attachment_with(|_| {}), &chain, false)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        ingest_now(
+            &env,
+            OrgStateInput {
+                rosters: values(&[r4]),
+                ..Default::default()
+            }
+        )
+        .accepted,
         1
     );
-    assert!(access(&env, "member").is_empty());
+    let unheld = |n: usize, signer: &str, revision: u64| {
+        let key = B64.encode(Sha256::digest(format!("unseen-{signer}-{n}").as_bytes()));
+        revocation(
+            RevocationKind::Membership,
+            &org::membership_subject(PROJECT, &key),
+            T0 + 8000,
+            signer,
+            revision,
+        )
+    };
+    let seed = |env: &Env, from: usize, to: usize| {
+        let template = serde_json::to_value(unheld(0, "admin2", 4)).unwrap();
+        env.state
+            .db
+            .with(|c| {
+                for n in from..to {
+                    let mut r = template.clone();
+                    let subject = format!("{PROJECT}/seed-{n}");
+                    r["subjectId"] = json!(subject);
+                    c.execute(
+                        "INSERT INTO org_revocations VALUES(?1,'membership',?2,?3,?4)",
+                        params![ORG, subject, T0 + 8000, r.to_string()],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    };
+    // Two admins: each has half of the cap for subjects this device does not hold.
+    seed(&env, 0, (MAX_REVOCATIONS / 2) as usize);
+    assert_eq!(
+        refused_codes(&ingest_now(&env, revocations(&[unheld(1, "admin2", 4)]))),
+        ["org_state_limit"]
+    );
+    assert_eq!(
+        ingest_now(&env, revocations(&[unheld(1, "admin3", 4)])).accepted,
+        1
+    );
+    // The table full of a removed admin's tombstones: theirs give way.
+    seed(
+        &env,
+        (MAX_REVOCATIONS / 2) as usize,
+        MAX_REVOCATIONS as usize - 1,
+    );
+    assert_eq!(tombstones(&env), MAX_REVOCATIONS);
+    assert_eq!(
+        ingest_now(
+            &env,
+            OrgStateInput {
+                rosters: values(&[r5]),
+                ..Default::default()
+            }
+        )
+        .accepted,
+        1
+    );
+    let unseen = membership("member", ProjectRole::Contributor, "admin3", 5, T0 + 3000);
+    let removal = revocation(
+        RevocationKind::Membership,
+        &membership_subject("member"),
+        T0 + 9500,
+        "admin3",
+        5,
+    );
+    assert_eq!(ingest_now(&env, revocations(&[removal])).accepted, 1);
+    assert_eq!(tombstones(&env), MAX_REVOCATIONS);
+    // The member removed before this device saw them stays out.
+    assert_eq!(
+        refused_codes(&ingest_now(&env, memberships(&[unseen]))),
+        ["org_revoked"]
+    );
+}
+
+#[tokio::test]
+async fn an_attach_with_an_invalid_revocation_list_stores_nothing() {
+    let env = env().await;
+    let a = attachment_with(|_| {});
+    let chain = chain_records();
+    let before = generation(&env);
+    let path = format!("/api/transport/project-attachments/{}", a.attachment_id);
+    let put = |body: Value| owner_call(&env, "PUT", &path, body);
+    let forged = bad_signature(revocation(
+        RevocationKind::Project,
+        PROJECT_B,
+        T0 + 6000,
+        "admin2",
+        3,
+    ));
+    let (status, body) = put(json!({"attachment":a,"rosters":chain,"revocations":[forged]})).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("org_bad_signature"))
+    );
+    let stale = revocation(RevocationKind::Project, PROJECT_B, T0 + 6000, "founder", 2);
+    let (status, body) = put(json!({"attachment":a,"rosters":chain,"revocations":[stale]})).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("org_signer_not_admin"))
+    );
+    let (status, body) = put(
+        json!({"attachment":a,"rosters":chain,"revocations":vec![json!({}); MAX_PUSH_ITEMS + 1]}),
+    )
+    .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (429, Some("org_state_limit"))
+    );
+    let (status, _) =
+        put(json!({"attachment":a,"rosters":chain,"revocations":[{"bad":true}]})).await;
+    assert_eq!(status, 400);
+    assert_eq!(generation(&env), before);
+    let (_, list) = owner_call(
+        &env,
+        "GET",
+        "/api/transport/project-attachments",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(list["attachments"], json!([]));
 }
 
 #[tokio::test]
@@ -1893,7 +2059,7 @@ async fn future_dated_certificates_and_channels_are_refused_and_revocations_win(
 }
 
 #[tokio::test]
-async fn forged_records_cannot_starve_a_revocation_or_fill_the_tombstones() {
+async fn forged_records_cost_a_few_checks_per_subject_and_never_the_shared_budget() {
     let env = env().await;
     assert_eq!(
         attach(&env, &attachment_with(|_| {}), &chain_records(), false)
@@ -1904,7 +2070,10 @@ async fn forged_records_cannot_starve_a_revocation_or_fill_the_tombstones() {
     let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
     assert_eq!(ingest_now(&env, memberships(&[m])).accepted, 1);
     let subject = membership_subject("member");
-    let mut push: Vec<_> = (0..2 * MAX_BAD_SIGNATURES as i64)
+    // More than the shared budget of forgeries on a held subject, plus a
+    // forged certificate: only a few per subject are checked, and the
+    // certificate is still verified (the budget is untouched).
+    let forged: Vec<_> = (0..2 * MAX_BAD_SIGNATURES as i64)
         .map(|n| {
             bad_signature(revocation(
                 RevocationKind::Membership,
@@ -1915,19 +2084,33 @@ async fn forged_records_cannot_starve_a_revocation_or_fill_the_tombstones() {
             ))
         })
         .collect();
-    push.push(revocation(
-        RevocationKind::Membership,
-        &subject,
-        T0 + 6000,
-        "admin2",
-        3,
-    ));
-    let report = ingest_now(&env, revocations(&push));
-    assert_eq!(report.accepted, 1, "{:?}", refused_codes(&report));
+    let mut cert = membership("member2", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    cert.signature = sign("outsider", &org::membership_signing_input(&cert));
+    let report = ingest_now(
+        &env,
+        OrgStateInput {
+            revocations: values(&forged),
+            memberships: values(&[cert]),
+            ..Default::default()
+        },
+    );
+    let codes = refused_codes(&report);
+    assert_eq!(
+        codes.iter().filter(|c| **c == "org_bad_signature").count(),
+        5,
+        "{codes:?}"
+    );
+    assert_eq!(report.unchanged, forged.len() as u64 - 4);
+    assert_eq!(access(&env, "member").len(), 1);
+    // The real revocation, from another delivery, is not held back.
+    let real = revocation(RevocationKind::Membership, &subject, T0 + 6000, "admin2", 3);
+    assert_eq!(ingest_now(&env, revocations(&[real])).accepted, 1);
     assert!(access(&env, "member").is_empty());
-    // Subjects not held here are capped per org and refused one by one; a
-    // revocation of something held is still stored.
-    let env = self::env().await;
+}
+
+#[tokio::test]
+async fn unheld_revocations_are_capped_but_held_ones_always_land() {
+    let env = env().await;
     assert_eq!(
         attach(&env, &attachment_with(|_| {}), &chain_records(), false)
             .await
@@ -1936,18 +2119,28 @@ async fn forged_records_cannot_starve_a_revocation_or_fill_the_tombstones() {
     );
     let m = membership("member", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
     assert_eq!(ingest_now(&env, memberships(&[m])).accepted, 1);
+    // A current admin's own unheld tombstones fill the cap.
+    let template = serde_json::to_value(revocation(
+        RevocationKind::Channel,
+        PROJECT_B,
+        1,
+        "admin2",
+        3,
+    ))
+    .unwrap();
     env.state
         .db
         .with(|c| {
             for n in 0..MAX_REVOCATIONS {
                 c.execute(
-                    "INSERT INTO org_revocations VALUES(?1,'channel',?2,1,'{}')",
-                    params![ORG, format!("seed-{n}")],
+                    "INSERT INTO org_revocations VALUES(?1,'channel',?2,1,?3)",
+                    params![ORG, format!("seed-{n}"), template.to_string()],
                 )?;
             }
             Ok(())
         })
         .unwrap();
+    let subject = membership_subject("member");
     let report = ingest_now(
         &env,
         revocations(&[
