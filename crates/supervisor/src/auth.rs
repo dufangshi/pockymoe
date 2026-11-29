@@ -145,10 +145,7 @@ pub async fn require_auth(
         return next.run(request).await;
     }
     let bootstrap = crate::owner_trust::bootstrap(request.method().as_str(), path);
-    let owner_endpoint = path == "/api/transport/trust"
-        || path == "/api/transport/device-certificate"
-        || path == "/api/transport/grants"
-        || path.starts_with("/api/transport/grants/");
+    let owner_endpoint = crate::owner_trust::owner_endpoint(path);
     if bootstrap || owner_endpoint {
         if request
             .extensions()

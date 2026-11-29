@@ -200,8 +200,10 @@ async fn run_connected_tunnel_with_deadline(
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut activity = state.bus.subscribe();
 
+    // `capabilities` tells the relay this device verifies project records
+    // itself and accepts `relay.org-state` (docs/orgs-and-projects.md).
     outgoing
-        .send(json!({ "type": "relay.heartbeat", "timestamp": now_rfc3339(), "threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state), "portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state) }))
+        .send(json!({ "type": "relay.heartbeat", "timestamp": now_rfc3339(), "capabilities":["projects"], "threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state), "portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state) }))
         .map_err(|_| anyhow!("relay tunnel writer closed"))?;
     // Consume the interval's immediate first tick because the initial heartbeat
     // was queued explicitly above.
@@ -461,19 +463,20 @@ fn handle_relay_message(
             {
                 if crate::owner_trust::apply_revocation_values(&state, &entries.revocations).is_ok()
                 {
-                    clients.retain(|id, client| {
-                        if channel_authorized(
-                            &state,
-                            client.crypto.as_ref().map(|(_, s)| s.as_ref()),
-                        ) {
-                            true
-                        } else {
-                            let _ =
-                                outgoing.send(json!({"type":"relay.client.close","clientId":id}));
-                            false
-                        }
-                    });
-                    let _ = outgoing.send(json!({"type":"relay.heartbeat","portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state)}));
+                    close_unauthorized_clients(&state, clients, outgoing);
+                }
+            }
+        }
+        // Self-verifying org state for this device's attachments; a revocation
+        // in it ends the member's connections at once, like `relay.revocations`.
+        Some("relay.org-state") => {
+            if let Ok(input) = serde_json::from_value::<crate::projects::OrgStateInput>(message) {
+                match crate::projects::apply(&state, &input) {
+                    Ok(report) if report.changed => {
+                        close_unauthorized_clients(&state, clients, outgoing)
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::info!(%error, "relay org state refused"),
                 }
             }
         }
@@ -725,6 +728,22 @@ fn connect_relay_client(
     );
 }
 
+fn close_unauthorized_clients(
+    state: &Supervisor,
+    clients: &mut HashMap<String, RelayClientSession>,
+    outgoing: &mpsc::Sender<Value>,
+) {
+    clients.retain(|id, client| {
+        if channel_authorized(state, client.crypto.as_ref().map(|(_, s)| s.as_ref())) {
+            true
+        } else {
+            let _ = outgoing.send(json!({"type":"relay.client.close","clientId":id}));
+            false
+        }
+    });
+    let _ = outgoing.send(json!({"type":"relay.heartbeat","portMappings":crate::ports::snapshot(state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(state)}));
+}
+
 fn channel_authorized(
     state: &Supervisor,
     channel: Option<&crate::secure_transport::Session>,
@@ -941,10 +960,7 @@ pub(crate) async fn forward_local(
             .as_ref()
             .and_then(|r| r.as_ref().ok())
             .cloned();
-        let owner_endpoint = path == "/api/transport/trust"
-            || path == "/api/transport/device-certificate"
-            || path == "/api/transport/grants"
-            || path.starts_with("/api/transport/grants/");
+        let owner_endpoint = crate::owner_trust::owner_endpoint(path);
         let signature_supplied = payload["headers"]["x-rcd-session"].is_string()
             || payload["headers"]["x-rcd-signature"].is_string();
         if peer.is_none()
@@ -1746,6 +1762,92 @@ pub(crate) mod tests {
 mod owner_channel_tests {
     use super::*;
     use crate::owner_trust::tests::{decoded, encrypted, live_owner};
+    #[tokio::test]
+    async fn relay_org_state_revocation_closes_a_project_members_channels() {
+        use crate::projects::tests as project;
+        use pockymoe_protocol::org::{ProjectRole, RevocationKind};
+        let env = project::env().await;
+        let state = env.state.clone();
+        let chain = project::chain_records();
+        let attachment = project::attachment_with(|_| {});
+        assert_eq!(
+            project::attach(&env, &attachment, &chain, false).await.0,
+            200
+        );
+        let membership = project::membership(
+            "member",
+            ProjectRole::Contributor,
+            "admin2",
+            3,
+            1_760_000_003_000,
+        );
+        let (certificate, browser) = project::member_browser("member");
+        assert_eq!(
+            project::register(&env, &certificate, &[membership]).await.0,
+            200
+        );
+        let member = project::principal("member", &certificate);
+        let (r, key, aad) = crate::owner_trust::tests::encrypted_with_key(
+            &state,
+            "POST",
+            "/api/threads/in-project/transport/session",
+            Value::Null,
+            Some(&member),
+            &browser,
+        );
+        let (status, body) = decoded(forward_local(&state, r, None).await, &key, &aad);
+        assert_eq!(status, 200, "{body}");
+        let channel = crate::secure_transport::transport(&state)
+            .unwrap()
+            .session(body["channelId"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            channel.principal.as_ref().unwrap().actor(),
+            "grantee:user-member"
+        );
+        assert!(channel_authorized(&state, Some(&channel)));
+        let (outgoing, mut output) = mpsc::channel();
+        let mut clients = HashMap::new();
+        connect_relay_client(
+            state.clone(),
+            &mut clients,
+            &outgoing,
+            "member".into(),
+            Some(channel.id()),
+        );
+        assert!(clients.contains_key("member"));
+        // Known state changes nothing.
+        handle_relay_message(
+            state.clone(),
+            &mut clients,
+            &outgoing,
+            json!({"type":"relay.org-state","rosters":chain}),
+        );
+        assert!(clients.contains_key("member") && channel.alive());
+        let removal = project::revocation(
+            RevocationKind::Membership,
+            &project::membership_subject("member"),
+            1_760_000_006_000,
+            "admin2",
+            3,
+        );
+        handle_relay_message(
+            state.clone(),
+            &mut clients,
+            &outgoing,
+            json!({"type":"relay.org-state","revocations":[removal]}),
+        );
+        assert!(!clients.contains_key("member"));
+        assert!(!channel.alive());
+        assert!(!channel_authorized(&state, Some(&channel)));
+        let mut closed = false;
+        while let Ok(Some(value)) =
+            tokio::time::timeout(Duration::from_millis(10), output.recv()).await
+        {
+            closed |= value["type"] == "relay.client.close" && value["clientId"] == "member";
+        }
+        assert!(closed);
+    }
     #[tokio::test]
     async fn relay_device_revocation_drops_peer_registrations_on_every_bound_device() {
         use crate::owner_trust::{

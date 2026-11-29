@@ -14,6 +14,10 @@ pub struct EffectiveAccess {
     pub workspace_scope: Option<String>,
     pub workspace_ids: Vec<String>,
     pub can_create_threads: bool,
+    /// The project whose attachment gave this access (`org::project_access`);
+    /// after a merge, a project among the rows that matched. `None` for the
+    /// owner, shares and grants.
+    pub project_id: Option<String>,
 }
 
 /// The values a share or grant stores. The relay refuses anything else when a
@@ -74,6 +78,7 @@ pub fn owner_access() -> EffectiveAccess {
         workspace_scope: None,
         workspace_ids: Vec::new(),
         can_create_threads: true,
+        project_id: None,
     }
 }
 
@@ -560,6 +565,7 @@ pub fn merge_access(
         None
     };
     merged.can_create_threads = matching.iter().any(|grant| grant.can_create_threads);
+    merged.project_id = matching.iter().find_map(|grant| grant.project_id.clone());
     Some(merged)
 }
 
@@ -721,6 +727,7 @@ mod tests {
             grant_id: Some("grant".into()),
             share_id: None,
             can_create_threads: false,
+            project_id: None,
         }
     }
     fn workspace_grant(thread_access: &str, workspace_access: &str) -> EffectiveAccess {

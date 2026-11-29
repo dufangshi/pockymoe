@@ -37,6 +37,7 @@ mod peer_send;
 mod peer_shared;
 mod plugins;
 mod ports;
+mod projects;
 mod secure_transport;
 mod shells;
 mod sign_in_shell;

@@ -288,6 +288,7 @@ mod tests {
             workspace_scope: Some("selected".to_string()),
             workspace_ids: Vec::new(),
             can_create_threads: false,
+            project_id: None,
         };
         assert!(!access_allows(&access, &Method::GET, "/api/transport/key"));
         let mut device_access = access.clone();

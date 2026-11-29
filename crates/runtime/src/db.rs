@@ -381,6 +381,16 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    Migration {
+        version: 33,
+        name: "device_org_trust",
+        // Additive only: existing trust rows, grants and registrations stay
+        // (docs/orgs-and-projects.md, "On a device").
+        apply: |conn| {
+            conn.execute_batch(include_str!("device_org_trust.sql"))?;
+            Ok(())
+        },
+    },
 ];
 
 /// The Node Supervisor's migrations, in the order its migrator applied them

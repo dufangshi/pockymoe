@@ -922,6 +922,10 @@ fn role_is_clamped_to_the_ceiling() {
     );
     let viewer = attachment_access(&a, ProjectRole::Viewer);
     assert!(!viewer.can_create_threads && viewer.thread_access == "read");
+    // The row names its project, and a merge keeps the attribution.
+    assert_eq!(row.project_id.as_deref(), Some(PROJECT));
+    let merged = crate::access::merge_access(false, None, &[row], None, Some(WORKSPACE)).unwrap();
+    assert_eq!(merged.project_id.as_deref(), Some(PROJECT));
 }
 
 #[test]

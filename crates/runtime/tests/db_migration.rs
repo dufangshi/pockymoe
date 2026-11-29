@@ -521,7 +521,7 @@ async fn migrates_node_0030_history_and_policies_idempotently() {
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )?;
-            assert_eq!(runtime_migration_count, 32);
+            assert_eq!(runtime_migration_count, 33);
             assert_eq!(legacy_metadata_count, 2);
             assert_eq!(
                 migrated_metadata.0,
@@ -546,7 +546,7 @@ async fn migrates_node_0030_history_and_policies_idempotently() {
                 |row| row.get(0),
             )?;
             assert_eq!(turns, 3);
-            assert_eq!(migrations, 32);
+            assert_eq!(migrations, 33);
             Ok(())
         })
         .unwrap();
@@ -858,6 +858,86 @@ fn second_review_existing_trust_schema_gains_subject_index_without_losing_tombst
         assert_eq!(c.query_row("SELECT count(*) FROM account_revocations",[],|r|r.get::<_,u64>(0))?,1);
         Ok(())
     }).unwrap();
+}
+#[test]
+fn bound_device_database_gains_org_trust_tables_and_keeps_its_trust_rows() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("org.sqlite");
+    let db = Database::open(&path).unwrap();
+    // A device bound and sharing before the org tables existed (version 32).
+    db.with(|c| {
+        c.execute_batch("DROP TABLE project_attachments; DROP TABLE org_rosters; DROP TABLE org_trust_state; DROP TABLE project_memberships; DROP TABLE project_approvals; DROP TABLE org_revocations; DROP TABLE project_channels; DROP TABLE org_trust_generation; DELETE FROM __remote_codex_runtime_migrations WHERE version>=33;")?;
+        c.execute("UPDATE device_owner_trust SET relay_device_id='relay-device',strict=1,account_key_id='account',account_public_key='spki'",[])?;
+        c.execute("INSERT INTO browser_registrations VALUES('browser','public-key','grantee','account-2','user-2',42,43)",[])?;
+        c.execute("INSERT INTO device_grants VALUES('grant','{}',1,'owner:browser')",[])?;
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let db = Database::open(&path).unwrap();
+        db.with(|c| {
+            assert_eq!(
+                c.query_row(
+                    "SELECT name FROM __remote_codex_runtime_migrations WHERE version=33",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "device_org_trust"
+            );
+            assert_eq!(
+                c.query_row("SELECT count(*) FROM device_grants", [], |r| r
+                    .get::<_, u64>(0))?,
+                1
+            );
+            assert_eq!(
+                c.query_row("SELECT role FROM browser_registrations", [], |r| r
+                    .get::<_, String>(0))?,
+                "grantee"
+            );
+            assert_eq!(
+                c.query_row("SELECT strict FROM device_owner_trust", [], |r| r
+                    .get::<_, bool>(0))?,
+                true
+            );
+            for table in [
+                "org_rosters",
+                "org_trust_state",
+                "project_attachments",
+                "project_memberships",
+                "project_approvals",
+                "org_revocations",
+                "project_channels",
+            ] {
+                assert_eq!(
+                    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                        .get::<_, u64>(0))?,
+                    0,
+                    "{table}"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    // Every write to the org tables moves the generation that invalidates cached access.
+    let db = Database::open(&path).unwrap();
+    db.with(|c| {
+        let generation = |c: &rusqlite::Connection| {
+            c.query_row("SELECT generation FROM org_trust_generation", [], |r| {
+                r.get::<_, i64>(0)
+            })
+        };
+        let before = generation(c)?;
+        c.execute(
+            "INSERT INTO org_revocations VALUES('org','project','p',1,'{}')",
+            [],
+        )?;
+        c.execute("DELETE FROM org_revocations", [])?;
+        assert_eq!(generation(c)?, before + 2);
+        Ok(())
+    })
+    .unwrap();
 }
 #[cfg(unix)]
 #[test]

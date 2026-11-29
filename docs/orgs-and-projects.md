@@ -119,6 +119,12 @@ verifying on the next roster revision; to keep the memberships they certified,
 the removing admin re-signs them in the same step, and "also revoke what they
 added" simply skips that. Revocations only narrow access, so they stay valid
 after their signer is removed, and a frozen or closed org still accepts them.
+A bound device, though, newly accepts a revocation only from an admin of the
+current head ([on a device](#org-state-delivery)): a revocation's `revokedAt` is
+chosen by its signer and proves nothing about when they held office. So the
+removing admin also re-signs, in the same step, the removed admin's revocations
+that devices may not have yet (the relay's stored list for the org), just as
+they re-sign the certificates to keep.
 A grant is refused once the org is closed.
 
 **Attachments.** The signature must verify under the device's pinned owner key,
@@ -517,3 +523,257 @@ security audit as an `org.*` event that names only the org's ID.
 They are created when missing and change no existing table. User and device
 references cascade or are set to null, so deleting an account or a device
 never fails because of an org.
+
+## On a device
+
+A device bound to an account key ([account key trust](account-key-trust.md))
+honours project access only from records it verified itself. The relay, an
+admin's browser and a member's browser only deliver them. An unbound device
+stores nothing here: the relay alone decides who gets in, as for shares, and
+the device's trust view says it is not protected.
+
+Code: `crates/supervisor/src/projects.rs` (storage, endpoints, ingestion and
+access; tests in `projects_tests.rs`), the project rows in
+`grants::effective_access` and `grants::live_account`, and the
+`relay.org-state` frame in `tunnel.rs`. Tables:
+`crates/runtime/src/device_org_trust.sql` (runtime migration 33).
+
+### Tables
+
+| Table | Holds |
+| --- | --- |
+| `org_rosters` | Every verified roster revision of an attached org, from revision 1, verbatim with its hash |
+| `org_trust_state` | Per org: the fork revision and the other revision that proves it (frozen), and the highest roster pin the owner signed |
+| `project_attachments` | Owner-signed attachments, verbatim, with when and by which owner browser they were installed |
+| `project_memberships` | Admin-signed membership certificates, verbatim, keyed by certificate hash |
+| `project_approvals` | Owner approvals, verbatim, per attachment and certificate hash |
+| `org_revocations` | Admin-signed revocations, verbatim, newest `revokedAt` per subject |
+| `project_channels` | Admin-signed channels, verbatim |
+| `org_trust_generation` | A counter that triggers move on every change to the tables above; cached access is computed again when it moves |
+
+Limits: 64 attachments; per org 1024 certificates and 256 channels; 1024
+approvals per attachment. A record that would go over one is refused alone
+(`org_state_limit` in `refused`); the rest of the push still applies.
+Revocations of something the device holds are never refused for space or
+evicted. Others ("unheld": no attached project or attachment, stored
+certificate or channel they end) are capped at 4096 per org. Each current admin
+has an equal share, counting only their unheld tombstones; past it, their own
+oldest unheld tombstone gives way. When the org's table is full, unheld
+tombstones of signers who are no longer admins go first, oldest first, then the
+signer's own. A record is refused (`org_state_limit`) only if none of these can
+give way. A push
+with more than 4096 records of one kind is refused as a whole
+(`429 org_state_limit`).
+
+The tables are only added, so a device's existing binding, grants and browser
+registrations are untouched by the migration. `pockymoe bind --reset` deletes
+everything here except `org_revocations`, which stay like account revocations;
+the owner's last detach from an org deletes that org's records except its
+revocations.
+
+### Attaching
+
+The owner's browser signs the attachment and sends it in an owner-signed
+`PUT /api/transport/project-attachments/{attachmentId}`:
+
+```json
+{"attachment": {…}, "rosters": [revision 1, …], "resolveFork": false, "revocations": […]}
+```
+
+`rosters` is the org's chain from revision 1 at least up to the attachment's
+`rosterPin`; the relay's `GET /relay/orgs/{orgId}/state` `rosters` list fits as
+is. `revocations` (optional, the same list from that state) is applied in the
+same step, so a project closed or a member removed before the device knew the
+org is never honoured, not even until the next org-state push. Each one is
+checked like pushed revocations before anything is stored; one that fails
+refuses the whole request with its code (for example `org_bad_signature`,
+`org_revocation_future`, `org_mismatch`), and more than 4096 answer
+`429 org_state_limit`; a refused request leaves the device unchanged. A revocation from a signer
+who is no longer an admin is skipped (not stored), not refused, since an org's
+history may hold them. The device checks, in this order:
+
+1. The request comes from a registered owner browser (`owner_required` for a
+   recipient, `browser_registration_required` without one).
+2. One org per device: a live attachment of another org refuses the new one
+   (`409 device_in_other_org`). Attachments of another org that are revoked,
+   expired or closed give way: that org's records go, its revocations stay.
+3. The roster chain. Without a stored chain for the org, `rosters` must verify
+   from revision 1 and contain the pin. With one, each revision is offered to
+   the stored chain as below, and the stored chain must contain the pin
+   (`roster_pin_mismatch`, `roster_below_pin`). A pin on another branch
+   answers `409 org_fork` and stores nothing; the same proof pushed as org state
+   freezes the org.
+4. The attachment: signed by the pinned account key for this device's relay
+   device ID, not expired, the org not closed and the attachment not ended by
+   a stored revocation (`attachment_wrong_owner`, `attachment_wrong_device`,
+   `attachment_expired`, `org_closed`, `org_revoked`; a detached attachment needs
+   a new ID).
+
+The answer is `{attachment, createdAt, createdBy, status: "live"}`. Sending the
+same attachment again is harmless and keeps `createdAt`; a new record with the
+same ID (another ceiling, scope or approval setting) replaces it, and members
+who lose all access lose their registration and previews at once. Owner
+approvals name the attachment ID, not its ceiling, so a record that widens
+anything (a higher ceiling, another scope or workspace) deletes the
+attachment's approvals: the owner approves its members again. Extending or
+removing `expiresAt` is not widening and keeps them, as on the relay. A refused
+request stores nothing. An owner-signed
+`DELETE /api/transport/project-attachments/{attachmentId}` removes it.
+`GET /api/transport/project-attachments` (owner) answers what the device will
+honour:
+
+```json
+{"attachments": [{"attachment", "createdAt", "createdBy",
+                  "status": "live" | "revoked" | "expired" | "closed" | "invalid"}],
+ "orgs": [{"orgId", "verified", "revision", "rosterHash", "admins": [{"userId", "label", "accountKeyId"}],
+           "closed", "frozen", "forkedAt", "fork", "ownerPin": {"revision", "rosterHash"}}],
+ "memberships": [{"orgId", "projectId", "userId", "label", "accountKeyId", "role", "issuedAt", "live"}],
+ "revocations": 0, "channels": 0}
+```
+
+The same object is `projects` in `GET /api/transport/trust`, and
+`pockymoe bind --status` prints the orgs (revision, closed, frozen) and the
+attachments (scope, ceiling, approval setting, status).
+
+### Org state delivery
+
+Org state reaches the device in two ways, with one body:
+
+- the relay's frame `{"type": "relay.org-state", "orgs": [state, …]}`, pushed
+  for the orgs of the device's attachments when the tunnel connects and
+  whenever their state changes;
+- an encrypted `PUT /api/transport/org-state` with `state` or
+  `{"orgs": [state, …]}`, from anyone (it needs no browser signature, like
+  `PUT /api/transport/revocations`). Admin and member browsers use it, and the
+  owner's browser after attaching. The relay forwards it like a browser
+  registration (`access::grantee_registration_allowed`), for callers with
+  access to the device.
+
+`state` is exactly the relay's `GET /relay/orgs/{orgId}/state` object
+`{orgId, state, frozenAtRevision, rosters, forks, revocations, memberships}`,
+optionally with `approvals` (owner approvals) and `channels`. The device ignores
+`orgId`, `state` and `frozenAtRevision` and verifies every record on its own:
+
+- **Rosters and forks**, in revision order. The next revision extends the chain;
+  a held one is unchanged; a different, validly signed revision above the
+  owner's pin freezes the org (the other revision is kept as `fork`). One at or
+  below the owner's pin is refused (`roster_not_owner_branch`) without
+  freezing, since the owner already signed which revision holds there. Gaps,
+  broken links and forgeries are refused.
+- **Revocations**, committed with the rosters before anything else in the
+  push, so nothing later in it (a full table, a bad record) keeps them from
+  taking effect. Any current admin's revocation for an attached org is stored,
+  held subject or not, so a member removed or a project closed before this
+  device saw them stays ended when the certificate or the attachment arrives
+  later (registration, push or attach). Only a current admin adds one: an
+  admin of the head, or of the other revision while the org is frozen; any
+  other signer is refused (`org_signer_not_admin`), whatever the revocation's
+  date says. Stored revocations stay valid after their signer leaves, and the
+  removing admin re-signs those still pending
+  ([verification rules](#verification-rules)); per subject the device keeps
+  the newest `revokedAt`, so a re-signed revocation with a later `revokedAt`
+  replaces the stored one. These are the relay's rules too. A revocation may be dated at most five minutes
+  after the device's clock (`org_revocation_future`), since a membership
+  revocation ends every certificate issued before it. A membership revocation
+  also deletes the certificates it ends.
+- **Membership certificates** only for projects attached here
+  (`project_not_attached`). They need an admin of the stored head and of the
+  revision they name, and may be dated at most five minutes after the device's
+  clock (`org_record_future`), so a revocation dated now ends them; a frozen
+  or closed org takes none, and one already ended by a revocation is not
+  stored. Per member and project only the newest is
+  kept: an older one is ignored (`unchanged`) and a newer one replaces it and
+  the approvals of the one it replaces. A certificate naming a revision the
+  device does not hold yet is refused and accepted when it comes again with
+  that revision.
+- **Owner approvals** need the pinned key's signature and a stored attachment
+  with the same org and project. The certificate they name may arrive later.
+- **Channels** like certificates (`createdAt` bounded the same way), and only
+  if one of their projects is attached here; a different record under a stored channel ID is refused
+  (`channel_conflict`).
+
+Cost is bounded before any signature is checked: exact duplicates in a push are
+dropped, and records of unknown orgs, unattached projects, signers who are not
+admins and records already held are sorted out by lookups. After 32 failed
+signature checks the rest of the push is refused unverified
+(`org_state_budget`); a legitimate push has none. A revocation of something the
+device holds does not count toward that budget; instead at most four
+revocations per subject are checked in one push, newest first, and only the
+newest valid one counts. Forgeries can therefore hold back a revocation only in
+the push that carries them, which is no more than a deliverer withholding it. The stored roster chain is
+verified once per content and then reused.
+
+Records of orgs the device has no attachment for are refused (`org_unknown`).
+The answer is `{accepted, unchanged, refused: [{kind, orgId, code}],
+refusedCount, frozen: [orgId]}` (at most 64 refusals listed; all are logged);
+on an unbound device `{ignored: true, …}`. The device announces support with
+`capabilities: ["projects"]` in its first `relay.heartbeat` after connecting and
+in the key descriptor's `trust.capabilities`; older devices ignore the frame
+and have no attachment route, so a browser or relay must not attach them.
+
+### Members
+
+A member's browser registers with `POST /api/transport/browser`, its browser
+certificate signed by the member's account key, optionally with
+`memberships: [certificate, …]`, which are ingested first. The registration is
+accepted, with the existing `grantee` role and the member's `userId`, when the
+account key is a grant recipient or the `member.accountKeyId` of a certificate
+that gives project access here now: an attachment that verifies and is live,
+the newest certificate for that project and key that verifies and is not
+revoked, and for an attachment with `requireApproval` an owner approval of that
+exact certificate. The user ID is the one the certificate names. Being an admin
+gives nothing.
+
+For each request the member's rows (`org::project_access`, one per live
+attachment of a project they belong to, their role clamped to the ceiling,
+carrying `projectId`) join the grant rows in `effective_access_from_rows_in`.
+Access is the union of shares, grants and projects; `access_allows`,
+`owner_only` and the terminal rule apply unchanged, so the project and trust
+endpoints stay the owner's. A request's access names the project it came from
+(`EffectiveAccess.project_id`, kept by `merge_access`). The member's label in
+the certificate names the sender of their prompts when no grant names them.
+
+The registration, every request, every WebSocket message and every secure
+channel recheck this. When pushed state, a detach or a new attachment record
+takes a member's last access away, the device deletes their browser
+registrations in the same transaction, invalidates their secure channels, and
+the tunnel closes their relay clients at once (the `relay.org-state` frame,
+like `relay.revocations`) or at the next heartbeat (the endpoint).
+
+### Known gaps
+
+Until the Web's admin-removal step re-signs pending revocations
+([verification rules](#verification-rules)):
+
+- A revocation still in flight when its signer is removed is lost on devices
+  that had not stored it, since only current admins add revocations. The
+  remaining admins must re-sign it.
+- Under very heavy revocation volume, eviction can drop an unheld tombstone that
+  still matters (a member whose certificate the device has not seen yet). It
+  evicts only tombstones of subjects with no live certificate here, a former
+  admin's first.
+
+### Forks
+
+A frozen org fails closed. It accepts no roster extension, certificate or
+channel, and of what it holds it honours only certificates (and channels)
+whose signer is an admin of the last revision both branches share and of both
+revisions at the fork; members certified only by one branch's admins lose
+their access, registrations and channels as soon as the fork is known, which
+branch the device saw first. Revocations still apply. (The protocol rule keeps
+earlier grants; a device is stricter, because the branch it saw first may be
+the one a removed admin signed.) The owner
+sees `frozen`, `forkedAt` and the other revision in the trust view. Nothing the
+relay or an admin sends unfreezes it.
+
+The owner ends a fork by attaching again with `resolveFork: true` and a
+`rosterPin` at or above the fork revision on the branch they choose, with that
+branch's chain in `rosters`. The device then replaces the stored chain with the
+one sent, clears the fork and makes that pin the owner's pin, so the other
+branch's revisions are refused from then on and do not freeze it again. A pin
+below the fork answers `409 org_fork`, and without `resolveFork` a pin on the
+other branch does too: the browser must show both revisions and their admins
+and ask the owner. Afterwards, attachments pinned on the other branch and
+certificates from admins who are not admins of the chosen head give nothing
+until they are signed again. Detaching every attachment of the org also
+forgets the fork.
