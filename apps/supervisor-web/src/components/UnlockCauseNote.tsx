@@ -20,6 +20,7 @@ const ACTION = {
   'recovery-code': 'auth.unlockAction.recoveryCode',
   'org-sign': 'auth.unlockAction.orgSign',
   'org-join': 'auth.unlockAction.orgJoin',
+  'project-attach': 'auth.unlockAction.projectAttach',
 } as const;
 
 /** Device names the account can see: its own and those shared with it. */

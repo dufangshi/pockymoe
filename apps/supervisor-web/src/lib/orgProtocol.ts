@@ -367,3 +367,27 @@ export async function nextRoster(chain: VerifiedChain, signer: OrgSigner, admins
   return signRoster(signer, { orgId: chain.orgId, revision: chain.head.revision + 1, prevHash: chain.headHash, admins, closed,
     createdAt: Math.max(now, chain.head.createdAt) });
 }
+
+/** The device owner's records: an attachment and an approval, signed with the owner's account key. */
+export async function signAttachment(signer: OrgSigner, fields: Omit<Unsigned<Attachment>, 'ownerAccountKeyId'>): Promise<Attachment> {
+  const a: Unsigned<Attachment> = { ...fields, ownerAccountKeyId: signer.accountKeyId };
+  return { version: 1, ...a, signature: await signer.sign(orgInputs.attachment(a)) };
+}
+export async function signApproval(signer: OrgSigner, fields: Omit<Unsigned<OwnerApproval>, 'ownerAccountKeyId'>): Promise<OwnerApproval> {
+  const a: Unsigned<OwnerApproval> = { ...fields, ownerAccountKeyId: signer.accountKeyId };
+  return { version: 1, ...a, signature: await signer.sign(orgInputs.approval(a)) };
+}
+/** A new attachment ID: B64 of 16 random bytes (a detached ID is never reused). */
+export const newAttachmentId = () => encode64(crypto.getRandomValues(new Uint8Array(16)));
+
+/**
+ * Whether `next` gives no member more than `old` (the relay's and the device's
+ * rule): same org, project, scope and workspace and no ceiling field higher.
+ * A record that widens drops the attachment's owner approvals.
+ */
+export function narrows(old: Pick<Attachment, 'orgId' | 'projectId' | 'scope' | 'workspaceId' | 'ceiling'>, next: Pick<Attachment, 'orgId' | 'projectId' | 'scope' | 'workspaceId' | 'ceiling'>) {
+  return old.orgId === next.orgId && old.projectId === next.projectId && old.scope === next.scope && old.workspaceId === next.workspaceId
+    && THREAD.indexOf(next.ceiling.threadAccess) <= THREAD.indexOf(old.ceiling.threadAccess)
+    && FILES.indexOf(next.ceiling.workspaceAccess) <= FILES.indexOf(old.ceiling.workspaceAccess)
+    && (old.ceiling.canCreateThreads || !next.ceiling.canCreateThreads);
+}

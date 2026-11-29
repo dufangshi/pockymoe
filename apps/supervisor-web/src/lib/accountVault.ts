@@ -54,7 +54,8 @@ export type UnlockReason =
   | 'change-password'
   | 'recovery-code'
   | 'org-sign'
-  | 'org-join';
+  | 'org-join'
+  | 'project-attach';
 
 /** The account key while an unlock window is open (at most 10 minutes). */
 export interface UnlockedAccount extends AccountKeyInfo {
