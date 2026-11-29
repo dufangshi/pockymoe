@@ -5,6 +5,14 @@ use serde_json::Value;
 
 use crate::actor::GoalState;
 
+/// Internal timing signal for generation speed tracking (not persisted or
+/// broadcast as a transcript row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TimingSignal {
+    AnswerDelta { bytes: u64 },
+    Wait { id: String, running: bool },
+}
+
 #[derive(Debug, Default)]
 pub struct MappedUpdate {
     pub deltas: Vec<(String, String, i64)>,
@@ -14,6 +22,7 @@ pub struct MappedUpdate {
     pub goal: Option<Option<GoalState>>,
     pub plan: Option<Vec<(String, String)>>,
     pub active_subagents: Option<Vec<ThreadSubagentDto>>,
+    pub timing: Vec<TimingSignal>,
 }
 
 pub struct TurnMapper {
@@ -890,6 +899,20 @@ fn merge_tool_payload(previous: Option<&Value>, patch: &Value) -> Value {
             Value::String(format!("{previous_output}{delta}")),
         );
     }
+    // Preserve sub-agent ownership even when a later tool_call_update omits _meta.
+    let parent_id = patch
+        .get("parentToolCallId")
+        .or_else(|| patch.get("parent_tool_call_id"))
+        .or_else(|| patch.pointer("/_meta/claudeCode/parentToolUseId"))
+        .or_else(|| previous.and_then(|v| v.get("parentToolCallId")))
+        .or_else(|| previous.and_then(|v| v.get("parent_tool_call_id")))
+        .or_else(|| previous.and_then(|v| v.pointer("/_meta/claudeCode/parentToolUseId")))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(parent_id) = parent_id {
+        merged.insert("parentToolCallId".into(), Value::String(parent_id));
+    }
     Value::Object(merged)
 }
 
@@ -987,6 +1010,27 @@ fn tool_item(turn_id: &str, body: &Value) -> ThreadHistoryItemDto {
         mapped
             .extra
             .insert("workingLocations".into(), Value::Array(locations));
+    }
+    if let Some(parent_id) = body
+        .get("parentToolCallId")
+        .or_else(|| body.get("parent_tool_call_id"))
+        .or_else(|| body.pointer("/_meta/claudeCode/parentToolUseId"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        mapped
+            .extra
+            .insert("parentToolCallId".into(), Value::String(parent_id.into()));
+    }
+    if status == Some("running")
+        && body
+            .pointer("/_meta/claudeCode/inputStreaming")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        mapped
+            .extra
+            .insert("inputStreaming".into(), Value::Bool(true));
     }
     if mapped.kind == ThreadItemKind::FileChange {
         apply_file_changes(&mut mapped, body);

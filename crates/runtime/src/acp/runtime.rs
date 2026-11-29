@@ -5505,6 +5505,22 @@ pub(crate) fn emit_mapped(
     if let Some(usage) = mapped.usage {
         emit_usage(bus, thread_id, turn_id, usage, hidden);
     }
+    for signal in mapped.timing {
+        let payload = match signal {
+            crate::acp::mapper::TimingSignal::AnswerDelta { bytes } => {
+                json!({ "turnId": turn_id, "kind": "answerDelta", "bytes": bytes })
+            }
+            crate::acp::mapper::TimingSignal::Wait { id, running } => {
+                json!({ "turnId": turn_id, "kind": "wait", "id": id, "running": running })
+            }
+        };
+        bus.emit(ThreadEventEnvelope {
+            event_type: pockymoe_protocol::ThreadEventType::RuntimeTimingUpdated,
+            thread_id: thread_id.into(),
+            timestamp: now_rfc3339(),
+            payload,
+        });
+    }
     if let Some(active_subagents) = mapped.active_subagents {
         bus.emit(ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadSubagentsUpdated,

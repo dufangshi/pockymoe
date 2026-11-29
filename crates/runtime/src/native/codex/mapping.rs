@@ -1,5 +1,8 @@
 //! Translate app-server notifications into the established transcript vocabulary.
-use crate::acp::{mapper::MappedUpdate, TurnMapper};
+use crate::acp::{
+    mapper::{MappedUpdate, TimingSignal},
+    TurnMapper,
+};
 use serde_json::{json, Value};
 pub fn apply(mapper: &mut TurnMapper, event: &Value) -> Vec<MappedUpdate> {
     let p = &event["params"];
@@ -133,6 +136,16 @@ pub fn apply(mapper: &mut TurnMapper, event: &Value) -> Vec<MappedUpdate> {
         "item/started" | "item/completed" => {
             let item = &p["item"];
             let kind = item["type"].as_str().unwrap_or("");
+            if kind == "sleep" {
+                let id = item["id"].as_str().unwrap_or("sleep");
+                return vec![MappedUpdate {
+                    timing: vec![TimingSignal::Wait {
+                        id: format!("sleep:{id}"),
+                        running: !method.ends_with("completed"),
+                    }],
+                    ..Default::default()
+                }];
+            }
             // Text arrives through deltas; completed snapshots would duplicate it.
             // Bookkeeping items have no transcript row in codex-acp either.
             if matches!(
@@ -140,7 +153,6 @@ pub fn apply(mapper: &mut TurnMapper, event: &Value) -> Vec<MappedUpdate> {
                 "agentMessage"
                     | "reasoning"
                     | "userMessage"
-                    | "sleep"
                     | "functionCallOutput"
                     | "hookPrompt"
                     | "enteredReviewMode"
@@ -780,5 +792,37 @@ mod tests {
             !all.contains("hidden") && !all.contains("PostToolUse"),
             "{all}"
         );
+    }
+
+    #[test]
+    fn sleep_emits_timing_wait_without_transcript_item() {
+        let mut m = TurnMapper::new("t");
+        let started = apply(
+            &mut m,
+            &json!({"method":"item/started","params":{"item":{"id":"slp_1","type":"sleep","durationMs":30000}}}),
+        );
+        assert_eq!(started.len(), 1);
+        assert!(started[0].items.is_empty());
+        assert_eq!(
+            started[0].timing,
+            vec![TimingSignal::Wait {
+                id: "sleep:slp_1".into(),
+                running: true
+            }]
+        );
+        let completed = apply(
+            &mut m,
+            &json!({"method":"item/completed","params":{"item":{"id":"slp_1","type":"sleep","durationMs":30000}}}),
+        );
+        assert_eq!(completed.len(), 1);
+        assert!(completed[0].items.is_empty());
+        assert_eq!(
+            completed[0].timing,
+            vec![TimingSignal::Wait {
+                id: "sleep:slp_1".into(),
+                running: false
+            }]
+        );
+        assert!(m.finish(false).iter().all(|i| i.text == "(no output)"));
     }
 }

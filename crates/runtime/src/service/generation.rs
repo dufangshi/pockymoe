@@ -16,6 +16,8 @@
 //! tokens of earlier requests reported late.
 use super::*;
 use std::collections::VecDeque;
+use std::io::Write;
+use std::sync::OnceLock;
 
 #[derive(Default)]
 pub(super) struct GenerationCache(
@@ -72,6 +74,18 @@ struct Span {
     tokens: f64,
 }
 
+#[derive(Clone, Copy)]
+struct ToolEntry {
+    /// Timestamp when this tool started blocking the model, so a delayed
+    /// coalesced stream delta from earlier cannot evict a tool that started later.
+    started_at: i64,
+    /// Highest `usage_epoch` still attributable to the request that launched
+    /// this tool (plus any earlier unreported request). A parent usage report
+    /// advancing `usage_epoch` past this proves a later model request ran
+    /// without blocking on this tool.
+    expected_epoch: u64,
+}
+
 struct Tracker {
     at: i64,
     llm_ms: i64,
@@ -81,7 +95,18 @@ struct Tracker {
     subagent_output: u64,
     /// Parent session's uncached input tokens so far (invariant bound for prefill).
     parent_uncached_input: u64,
-    tools: HashSet<String>,
+    /// Active parent tool calls blocking the model.
+    tools: HashMap<String, ToolEntry>,
+    /// Active non-model waits blocking the model (permissions, sleep, background waits),
+    /// mapped to the timestamp each wait started.
+    waits: HashMap<String, i64>,
+    /// Tool IDs already observed in a terminal state (ignores end-of-turn replays).
+    seen_completed_tools: HashSet<String>,
+    /// Tool IDs evicted because the model resumed without waiting for them
+    /// (backgrounded or abandoned streaming tools); late output deltas must not re-pause.
+    evicted_tools: HashSet<String>,
+    /// Monotonic counter incremented on each new parent request usage report.
+    usage_epoch: u64,
     pending: Vec<Span>,
     samples: VecDeque<Span>,
     output_ms: i64,
@@ -252,7 +277,11 @@ impl Tracker {
             output: 0,
             subagent_output: 0,
             parent_uncached_input: 0,
-            tools: HashSet::new(),
+            tools: HashMap::new(),
+            waits: HashMap::new(),
+            seen_completed_tools: HashSet::new(),
+            evicted_tools: HashSet::new(),
+            usage_epoch: 0,
             pending: vec![],
             samples: VecDeque::new(),
             output_ms: 0,
@@ -273,10 +302,46 @@ impl Tracker {
         }
     }
 
-    /// The model streamed something: answer text or a tool call, or a thought.
+    fn paused(&self) -> bool {
+        !self.tools.is_empty() || !self.waits.is_empty()
+    }
+
+    /// The model streamed output (text, thought, or streaming tool input).
+    /// Any parent tool or background wait still marked active from before `at`
+    /// is evicted so a backgrounded or abandoned tool never freezes the clock,
+    /// while a delayed coalesced delta from before a tool started cannot evict it.
     fn output(&mut self, at: i64, answer: bool) {
         self.advance(at);
-        if !self.tools.is_empty() || self.request.sent.is_none() {
+        let was_paused = self.paused();
+        self.waits
+            .retain(|w, started_at| !(w.starts_with("native-wait:") && *started_at < at));
+        if !self.tools.is_empty() && self.waits.is_empty() {
+            let stale: Vec<String> = self
+                .tools
+                .iter()
+                .filter(|(_, entry)| entry.started_at < at)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in stale {
+                self.tools.remove(&id);
+                self.evicted_tools.insert(id);
+            }
+        }
+        if was_paused && !self.paused() {
+            self.begin_request(at);
+        }
+        self.record_output(at, answer);
+    }
+
+    /// A committed tool call started; counts as output of the current request
+    /// without evicting sibling parallel tools of the same response.
+    fn output_from_tool_start(&mut self, at: i64) {
+        self.advance(at);
+        self.record_output(at, true);
+    }
+
+    fn record_output(&mut self, at: i64, answer: bool) {
+        if self.paused() || self.request.sent.is_none() {
             return;
         }
         if let Some(mut previous) = self.previous.take() {
@@ -317,7 +382,7 @@ impl Tracker {
 
     fn advance(&mut self, at: i64) {
         let at = at.max(self.at);
-        if self.tools.is_empty() && at > self.at {
+        if !self.paused() && at > self.at {
             self.llm_ms += at - self.at;
             if let Some(last) = self.pending.last_mut().filter(|s| s.end == self.at) {
                 last.end = at;
@@ -335,16 +400,48 @@ impl Tracker {
         }
     }
 
+    fn wait(&mut self, at: i64, id: &str, running: bool) {
+        self.advance(at);
+        let was_paused = self.paused();
+        if running {
+            self.waits.entry(id.into()).or_insert(at);
+        } else {
+            self.waits.remove(id);
+        }
+        if was_paused && !self.paused() {
+            self.begin_request(at);
+        }
+    }
+
     fn tool(&mut self, at: i64, id: &str, running: bool) {
         self.advance(at);
-        let busy = !self.tools.is_empty();
+        let was_paused = self.paused();
         if running {
-            self.tools.insert(id.into());
+            if self.seen_completed_tools.contains(id) || self.evicted_tools.contains(id) {
+                return;
+            }
+            if !self.tools.contains_key(id) {
+                let pending_reports = u64::from(self.request.report.is_none())
+                    + u64::from(
+                        self.previous
+                            .as_ref()
+                            .is_some_and(|prev| prev.first.is_some() && prev.report.is_none()),
+                    );
+                self.tools.insert(
+                    id.into(),
+                    ToolEntry {
+                        started_at: at,
+                        expected_epoch: self.usage_epoch + pending_reports,
+                    },
+                );
+            }
         } else {
+            self.seen_completed_tools.insert(id.into());
+            self.evicted_tools.remove(id);
             self.tools.remove(id);
         }
-        // Once every tool has returned, the model is asked again.
-        if busy && self.tools.is_empty() {
+        // Once every tool and wait has returned, the model is asked again.
+        if was_paused && !self.paused() {
             self.begin_request(at);
         }
     }
@@ -411,6 +508,7 @@ impl Tracker {
                             }
                         }
                     } else if update.request_id.is_some() || Some(rep) != self.report {
+                        self.usage_epoch += 1;
                         self.report = Some(rep);
                         if update.request_id.is_some() {
                             self.last_report_id = update.request_id.clone();
@@ -431,6 +529,23 @@ impl Tracker {
                             previous.report = Some(rep);
                             previous.report_id = update.request_id.clone();
                             previous.report_is_turn_total = false;
+                        }
+                        // A new parent request report advancing past a tool's expected
+                        // epoch proves the model ran again without blocking on it.
+                        let was_paused = self.paused();
+                        let epoch = self.usage_epoch;
+                        let stale: Vec<String> = self
+                            .tools
+                            .iter()
+                            .filter(|(_, entry)| entry.expected_epoch < epoch)
+                            .map(|(id, _)| id.clone())
+                            .collect();
+                        for id in stale {
+                            self.tools.remove(&id);
+                            self.evicted_tools.insert(id);
+                        }
+                        if was_paused && !self.paused() {
+                            self.begin_request(at);
                         }
                         let model_ms = self.llm_ms - self.step_llm_ms;
                         step = Some(StepTiming {
@@ -525,7 +640,7 @@ impl Tracker {
         json!({"outputTokens":self.output,"subagentOutputTokens":self.subagent_output,"llmTimeMs":self.llm_ms,
             "averageTokensPerSecond":(self.llm_ms > 0 && self.output > 0).then(||self.output as f64 * 1000.0 / self.llm_ms as f64),
             "recentTokensPerSecond":(recent_ms > 0 && recent_tokens > 0.0).then(||recent_tokens * 1000.0 / recent_ms as f64),
-            "windowSeconds":60,"active":active,"state":if self.tools.is_empty() {"llm"} else {"tool"},
+            "windowSeconds":60,"active":active,"state":if !self.paused() {"llm"} else {"tool"},
             "measurement":"usageIntervals","updatedAt":chrono::DateTime::from_timestamp_millis(self.at).map(|at|at.to_rfc3339()),
             "outputTimeMs":output_ms,
             "averageOutputTokensPerSecond":(output_ms > 0 && self.output > 0).then(||self.output as f64 * 1000.0 / output_ms as f64),
@@ -551,6 +666,69 @@ fn millis(at: &str) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(at)
         .ok()
         .map(|at| at.timestamp_millis())
+}
+
+fn timing_log_path() -> Option<&'static std::path::PathBuf> {
+    static PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        std::env::var_os("POCKYMOE_TIMING_EVENT_LOG")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    })
+    .as_ref()
+}
+
+fn log_timing_event(
+    event: &pockymoe_protocol::ThreadEventEnvelope,
+    at: i64,
+    turn: &str,
+    usage: Option<&UsageUpdate>,
+) {
+    let Some(path) = timing_log_path() else {
+        return;
+    };
+    let item = event.payload.get("item");
+    let record = json!({
+        "ts": at,
+        "threadId": event.thread_id,
+        "turnId": turn,
+        "eventType": event.event_type,
+        "kind": event.payload.get("kind").or_else(|| item.and_then(|i| i.get("kind"))),
+        "itemId": event.payload.get("id")
+            .or_else(|| event.payload.get("itemId"))
+            .or_else(|| event.payload.get("requestId"))
+            .or_else(|| event.payload.pointer("/request/id"))
+            .or_else(|| item.and_then(|i| i.get("id"))),
+        "status": item.and_then(|i| i.get("status")),
+        "origin": item.and_then(|i| i.get("origin")),
+        "parentToolCallId": item.and_then(|i| i.get("parentToolCallId")),
+        "inputStreaming": item.and_then(|i| i.get("inputStreaming")),
+        "running": event.payload.get("running"),
+        "bytes": event.payload.get("bytes")
+            .and_then(Value::as_u64)
+            .or_else(|| event.payload.get("delta").and_then(Value::as_str).map(|s| s.len() as u64))
+            .or_else(|| item.and_then(|i| i.get("text")).and_then(Value::as_str).map(|s| s.len() as u64)),
+        "usage": usage.map(|u| json!({
+            "parentOutput": u.parent_output,
+            "subagentOutput": u.subagent_output,
+            "parentUncachedInput": u.parent_uncached_input,
+            "scope": u.scope.map(|s| match s { ReportScope::Request => "request", ReportScope::Turn => "turn" }),
+            "requestId": u.request_id,
+            "report": u.report.map(|r| json!({
+                "input": r.input,
+                "cached": r.cached,
+                "output": r.output,
+                "reasoning": r.reasoning,
+            })),
+        })),
+    });
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{record}");
+    }
 }
 
 impl Supervisor {
@@ -581,7 +759,7 @@ impl Supervisor {
                     .unwrap()
                     .iter()
                     .find(|(key, tracker)| {
-                        key.0 == event.thread_id && tracker.tools.contains(&request)
+                        key.0 == event.thread_id && tracker.waits.contains_key(&request)
                     })
                     .map(|(key, _)| key.1.clone())
             });
@@ -590,6 +768,7 @@ impl Supervisor {
         };
         let key = (event.thread_id.clone(), turn.clone());
         if event.event_type == "thread.turn.started" {
+            log_timing_event(event, at, &turn, None);
             self.generation
                 .0
                 .lock()
@@ -677,6 +856,7 @@ impl Supervisor {
             None
         };
         let step_report = usage_update.as_ref().and_then(|u| u.report);
+        log_timing_event(event, at, &turn, usage_update.as_ref());
         let mut step = None;
         let speed = {
             let mut cache = self.generation.0.lock().unwrap();
@@ -689,14 +869,28 @@ impl Supervisor {
                     else {
                         return Ok(());
                     };
-                    tracker.tool(at, &format!("request:{id}"), true);
+                    tracker.wait(at, &format!("request:{id}"), true);
                 }
                 "thread.request.resolved" => {
                     let Some(id) = event.payload["requestId"].as_str() else {
                         return Ok(());
                     };
-                    tracker.tool(at, &format!("request:{id}"), false);
+                    tracker.wait(at, &format!("request:{id}"), false);
                 }
+                "runtime.timing.updated" => match event.payload["kind"].as_str() {
+                    Some("answerDelta") => {
+                        tracker.output(at, true);
+                        return Ok(());
+                    }
+                    Some("wait") => {
+                        let Some(id) = event.payload["id"].as_str() else {
+                            return Ok(());
+                        };
+                        let running = event.payload["running"].as_bool().unwrap_or(false);
+                        tracker.wait(at, id, running);
+                    }
+                    _ => return Ok(()),
+                },
                 // Streamed text and thoughts only mark the request's output; they
                 // are too frequent to store a snapshot each.
                 "thread.output.delta" => {
@@ -720,6 +914,20 @@ impl Supervisor {
                     }
                     return Ok(());
                 }
+                "thread.item.started" | "thread.item.completed"
+                    if event.payload["item"]["kind"].as_str() == Some("generic")
+                        && matches!(
+                            event.payload["item"]["origin"].as_str(),
+                            Some("nativeBackgroundWait" | "nativeTaskNotification")
+                        ) =>
+                {
+                    let item = &event.payload["item"];
+                    let Some(id) = item["id"].as_str() else {
+                        return Ok(());
+                    };
+                    let waiting = item["status"].as_str() == Some("waiting");
+                    tracker.wait(at, &format!("native-wait:{id}"), waiting);
+                }
                 "thread.item.started" | "thread.item.completed" => {
                     let item = &event.payload["item"];
                     if !matches!(
@@ -736,6 +944,13 @@ impl Supervisor {
                     ) {
                         return Ok(());
                     }
+                    // Sub-agent tool calls never pause or advance the parent clock.
+                    if item["parentToolCallId"]
+                        .as_str()
+                        .is_some_and(|id| !id.is_empty())
+                    {
+                        return Ok(());
+                    }
                     let Some(id) = item["id"].as_str() else {
                         return Ok(());
                     };
@@ -743,9 +958,19 @@ impl Supervisor {
                         item["status"].as_str(),
                         Some("completed" | "failed" | "interrupted")
                     );
-                    // The model writing a tool call is output of its request.
-                    if running && !tracker.tools.contains(id) {
+                    if running && item["inputStreaming"].as_bool() == Some(true) {
+                        // Tool input is still streaming from the model; keep the
+                        // model clock running until the committed tool call arrives.
                         tracker.output(at, true);
+                        return Ok(());
+                    }
+                    // The model writing a tool call is output of its request.
+                    if running
+                        && !tracker.tools.contains_key(id)
+                        && !tracker.seen_completed_tools.contains(id)
+                        && !tracker.evicted_tools.contains(id)
+                    {
+                        tracker.output_from_tool_start(at);
                     }
                     tracker.tool(at, id, running);
                 }
@@ -1318,5 +1543,129 @@ mod tests {
                 .abs()
                 < 1e-8
         );
+    }
+
+    #[test]
+    fn backgrounded_or_abandoned_tool_is_evicted_without_breaking_parallel_tools() {
+        let mut t = Tracker::new(0);
+        // Request 1 streams 1s..3s, then launches parallel tools A and B.
+        t.output(1000, true);
+        t.output(3000, true);
+        t.output_from_tool_start(3000);
+        t.tool(3000, "a", true);
+        t.output_from_tool_start(3010);
+        t.tool(3010, "b", true);
+        // Response 1's own report arrives while parallel tools A and B are running:
+        // neither A nor B may be evicted.
+        t.usage_update(
+            3050,
+            UsageUpdate {
+                parent_output: 200,
+                report: report(5000, 4000, 200, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_1".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        assert_eq!(t.snapshot(10000, true)["state"], "tool");
+        assert_eq!(t.snapshot(10000, true)["llmTimeMs"], 3000);
+
+        // Tool A completes at 10s, tool B was backgrounded and never completes.
+        t.tool(10000, "a", false);
+        // Model starts Request 2 and streams text at 12s: stale tool B is evicted!
+        t.output(12000, true);
+        // Late stdout delta from backgrounded tool B must NOT re-pause the clock.
+        t.tool(13000, "b", true);
+        assert_eq!(t.snapshot(14000, true)["state"], "llm");
+        t.output(16000, true);
+        t.usage_update(
+            16000,
+            UsageUpdate {
+                parent_output: 600,
+                report: report(6000, 5000, 400, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_2".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        let s = t.snapshot(16000, false);
+        // 3s (Req 1) + 4s (Req 2 from 12s..16s) = 7s; 9s tool interval excluded.
+        assert_eq!(s["llmTimeMs"], 7000);
+        assert_eq!(s["outputTokens"], 600);
+        assert_eq!(s["decodeTokens"], 600);
+        assert_eq!(s["decodeMs"], 6000);
+    }
+
+    #[test]
+    fn new_parent_report_evicts_stuck_tool_even_without_streamed_text() {
+        let mut t = Tracker::new(0);
+        t.output(1000, true);
+        t.output(2000, true);
+        t.usage_update(
+            2000,
+            UsageUpdate {
+                parent_output: 100,
+                report: report(5000, 4000, 100, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_1".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        t.tool(2000, "bg", true);
+        // Silent Request 2 finishes with a new parent report while "bg" is still open.
+        t.usage_update(
+            5000,
+            UsageUpdate {
+                parent_output: 250,
+                report: report(6000, 5000, 150, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_2".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        // Clock is unfrozen for Request 3!
+        assert_eq!(t.snapshot(7000, true)["state"], "llm");
+        assert_eq!(t.snapshot(7000, true)["llmTimeMs"], 4000);
+    }
+
+    #[test]
+    fn non_model_waits_exclude_sleep_and_background_wait_from_model_time() {
+        let mut t = Tracker::new(0);
+        // Request 1: 1s prefill, 2s stream.
+        t.output(1000, true);
+        t.output(3000, true);
+        t.usage_update(
+            3000,
+            UsageUpdate {
+                parent_output: 200,
+                report: report(4000, 3000, 200, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_1".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        // 30-minute Codex sleep or Claude nativeBackgroundWait.
+        t.wait(3000, "sleep:s1", true);
+        t.wait(1_803_000, "sleep:s1", false);
+        t.wait(1_803_000, "native-wait:w1", true);
+        t.wait(2_403_000, "native-wait:w1", false);
+        // Request 2: 1s prefill, 2s stream.
+        t.output(2_404_000, true);
+        t.output(2_406_000, true);
+        t.usage_update(
+            2_406_000,
+            UsageUpdate {
+                parent_output: 400,
+                report: report(5000, 4000, 200, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_2".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        let s = t.snapshot(2_406_000, false);
+        assert_eq!(s["llmTimeMs"], 6000);
+        assert_eq!(s["decodeMs"], 4000);
+        assert_eq!(s["decodeTokens"], 400);
+        assert_eq!(s["decodeTokensPerSecond"], 100.0);
     }
 }

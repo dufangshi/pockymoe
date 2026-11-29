@@ -7,10 +7,18 @@
 //! results, API retry and model fallback notices, permission denials with their
 //! reason, background subagents from SDK task frames, and per-request usage from
 //! the final `message_delta` counts.
-use crate::acp::mapper::{MappedUpdate, TurnMapper};
+use crate::acp::mapper::{MappedUpdate, TimingSignal, TurnMapper};
 use pockymoe_protocol::ThreadSubagentDto;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+const STREAM_TIMING_INTERVAL: Duration = Duration::from_millis(80);
+
+struct StreamingToolBlock {
+    bytes_since_emit: u64,
+    last_emit: Option<Instant>,
+}
 
 /// Tools that update the plan instead of rendering a tool row (as on ACP).
 const PLAN_TOOLS: [&str; 5] = [
@@ -49,6 +57,8 @@ pub(super) struct Mapper {
     compacted: bool,
     /// A stop is in progress: the refused tool results are interruptions.
     stopping: bool,
+    /// Active parent `tool_use` content blocks still streaming `input_json_delta`.
+    streaming_tool_blocks: HashMap<u64, StreamingToolBlock>,
 }
 
 impl Mapper {
@@ -75,6 +85,7 @@ impl Mapper {
             compaction: None,
             compacted: false,
             stopping: false,
+            streaming_tool_blocks: HashMap::new(),
         }
     }
 
@@ -269,6 +280,9 @@ impl Mapper {
                     if update["status"] != "completed" && update["status"] != "failed" {
                         update["sessionUpdate"] = json!("tool_call_update");
                         update["status"] = json!("in_progress");
+                        if let Some(meta) = update["_meta"]["claudeCode"].as_object_mut() {
+                            meta.remove("inputStreaming");
+                        }
                         updates.push(self.inner.apply(&update));
                     }
                 }
@@ -285,6 +299,9 @@ impl Mapper {
         match event["type"].as_str() {
             Some("message_start") => {
                 let id = event["message"]["id"].as_str().unwrap_or("").to_owned();
+                if parent.is_none() {
+                    self.streaming_tool_blocks.clear();
+                }
                 self.record_usage(
                     &id,
                     &event["message"]["model"],
@@ -299,6 +316,9 @@ impl Mapper {
                 updates.push(self.context_usage_update());
             }
             Some("message_delta") => {
+                if parent.is_none() {
+                    self.streaming_tool_blocks.clear();
+                }
                 if let Some(id) = self.streaming.get(&key).cloned() {
                     // Final counts: null fields keep the message_start values.
                     self.record_usage(&id, &Value::Null, &event["usage"], parent.is_none(), true);
@@ -308,21 +328,69 @@ impl Mapper {
             Some("content_block_start") if parent.is_none() => {
                 let block = &event["content_block"];
                 let name = block["name"].as_str().unwrap_or("");
-                if block["type"] == "tool_use" && !PLAN_TOOLS.contains(&name) {
-                    if let Some(id) = block["id"]
-                        .as_str()
-                        .filter(|id| !self.tools.contains_key(*id))
-                    {
-                        // The call is visible as soon as Claude starts writing it.
-                        let update = tool_call(name, id, &json!({}));
-                        self.tools.insert(id.into(), update.clone());
-                        updates.push(self.inner.apply(&update));
+                if block["type"] == "tool_use" {
+                    let index = event["index"].as_u64().unwrap_or(0);
+                    self.streaming_tool_blocks.insert(
+                        index,
+                        StreamingToolBlock {
+                            bytes_since_emit: 0,
+                            last_emit: None,
+                        },
+                    );
+                    let start_signal = TimingSignal::AnswerDelta {
+                        bytes: name.len() as u64,
+                    };
+                    if !PLAN_TOOLS.contains(&name) {
+                        if let Some(id) = block["id"]
+                            .as_str()
+                            .filter(|id| !self.tools.contains_key(*id))
+                        {
+                            // The call is visible as soon as Claude starts writing it,
+                            // but tagged as inputStreaming until the committed tool_use
+                            // arrives so the model clock keeps running during input_json_delta.
+                            let mut update = tool_call(name, id, &json!({}));
+                            update["_meta"]["claudeCode"]["inputStreaming"] = json!(true);
+                            self.tools.insert(id.into(), update.clone());
+                            let mut mapped = self.inner.apply(&update);
+                            mapped.timing.push(start_signal);
+                            updates.push(mapped);
+                        }
+                    } else {
+                        updates.push(MappedUpdate {
+                            timing: vec![start_signal],
+                            ..Default::default()
+                        });
                     }
                 }
             }
             Some("content_block_delta") if parent.is_none() => {
                 let current = self.streaming.get(&key).cloned().unwrap_or_default();
                 let delta = &event["delta"];
+                if delta["type"] == "input_json_delta" {
+                    let index = event["index"].as_u64().unwrap_or(0);
+                    let bytes = delta["partial_json"].as_str().map_or(0, str::len) as u64;
+                    let block =
+                        self.streaming_tool_blocks
+                            .entry(index)
+                            .or_insert(StreamingToolBlock {
+                                bytes_since_emit: 0,
+                                last_emit: None,
+                            });
+                    block.bytes_since_emit = block.bytes_since_emit.saturating_add(bytes);
+                    let now = Instant::now();
+                    let due = block
+                        .last_emit
+                        .is_none_or(|last| now.duration_since(last) >= STREAM_TIMING_INTERVAL);
+                    if due && block.bytes_since_emit > 0 {
+                        let emit_bytes = std::mem::take(&mut block.bytes_since_emit);
+                        block.last_emit = Some(now);
+                        updates.push(MappedUpdate {
+                            timing: vec![TimingSignal::AnswerDelta { bytes: emit_bytes }],
+                            ..Default::default()
+                        });
+                    }
+                    return;
+                }
                 let (kind, text) = match delta["type"].as_str() {
                     Some("text_delta") => ("agent_message_chunk", delta["text"].as_str()),
                     Some("thinking_delta") => ("agent_thought_chunk", delta["thinking"].as_str()),
@@ -331,6 +399,17 @@ impl Mapper {
                 if let Some(text) = text.filter(|t| !t.is_empty()) {
                     self.streamed.insert((current.clone(), kind.into()));
                     updates.push(self.inner.apply(&json!({"sessionUpdate":kind,"messageId":current,"content":{"type":"text","text":text}})));
+                }
+            }
+            Some("content_block_stop") if parent.is_none() => {
+                let index = event["index"].as_u64().unwrap_or(0);
+                if let Some(block) = self.streaming_tool_blocks.remove(&index) {
+                    updates.push(MappedUpdate {
+                        timing: vec![TimingSignal::AnswerDelta {
+                            bytes: block.bytes_since_emit,
+                        }],
+                        ..Default::default()
+                    });
                 }
             }
             _ => {}
@@ -1148,5 +1227,77 @@ mod tests {
         );
         assert_eq!(failed["status"], "failed");
         assert_eq!(failed["rawOutput"]["exit_code"], 2);
+    }
+
+    #[test]
+    fn streaming_tool_use_marks_input_streaming_and_emits_timing_deltas() {
+        let mut mapper = Mapper::new("turn-1");
+        let start = mapper.apply(&json!({
+            "type": "stream_event",
+            "parent_tool_use_id": null,
+            "event": {
+                "type": "content_block_start",
+                "index": 1,
+                "content_block": {"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {}}
+            }
+        }));
+        assert_eq!(start.len(), 1);
+        assert_eq!(
+            start[0].items[0].extra.get("inputStreaming"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            start[0].timing,
+            vec![TimingSignal::AnswerDelta { bytes: 4 }]
+        );
+
+        let delta = mapper.apply(&json!({
+            "type": "stream_event",
+            "parent_tool_use_id": null,
+            "event": {
+                "type": "content_block_delta",
+                "index": 1,
+                "delta": {"type": "input_json_delta", "partial_json": "{\"command\":\"echo hi\"}"}
+            }
+        }));
+        assert_eq!(
+            delta[0].timing,
+            vec![TimingSignal::AnswerDelta { bytes: 21 }]
+        );
+
+        let stop = mapper.apply(&json!({
+            "type": "stream_event",
+            "parent_tool_use_id": null,
+            "event": {"type": "content_block_stop", "index": 1}
+        }));
+        assert_eq!(stop[0].timing, vec![TimingSignal::AnswerDelta { bytes: 0 }]);
+
+        // Committed assistant tool_use clears inputStreaming so execution pauses the clock.
+        let committed = mapper.apply(&json!({
+            "type": "assistant",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_1",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "echo hi"}}]
+            }
+        }));
+        assert_eq!(committed[0].items[0].extra.get("inputStreaming"), None);
+        assert_eq!(committed[0].items[0].extra.get("parentToolCallId"), None);
+
+        // Sub-agent tool calls carry parentToolCallId so the parent tracker ignores them.
+        let child = mapper.apply(&json!({
+            "type": "assistant",
+            "parent_tool_use_id": "agent_1",
+            "message": {
+                "id": "msg_child",
+                "model": "claude-haiku-5-5",
+                "content": [{"type": "tool_use", "id": "tu_child", "name": "Read", "input": {"file_path": "a.rs"}}]
+            }
+        }));
+        assert_eq!(
+            child[0].items[0].extra.get("parentToolCallId"),
+            Some(&json!("agent_1"))
+        );
     }
 }
