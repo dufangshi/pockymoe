@@ -28,6 +28,9 @@ pub(crate) fn require_command(state: &Supervisor, input: &Value) -> anyhow::Resu
     {
         require_feature(caps.device_peer, "devicePeer")?;
     }
+    if crate::projects::cli::OPERATIONS.contains(&operation) {
+        require_feature(caps.account_binding, "accountBinding")?;
+    }
     if matches!(
         operation,
         "previewCreate" | "previewList" | "previewCheck" | "previewStop"
@@ -159,6 +162,9 @@ mod tests {
             "previewList",
             "previewCheck",
             "previewStop",
+            "deviceProjects",
+            "projectList",
+            "projectShow",
         ] {
             let (status, body) = request(
                 &state,

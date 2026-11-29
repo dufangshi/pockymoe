@@ -757,6 +757,39 @@ registrations in the same transaction, invalidates their secure channels, and
 the tunnel closes their relay clients at once (the `relay.org-state` frame,
 like `relay.revocations`) or at the next heartbeat (the endpoint).
 
+### Command line
+
+The account key lives only in browsers, so the command line cannot sign
+anything and has no write commands for orgs or projects. Three read-only
+commands show what this device verified itself (`summary` above), never what
+the relay lists, as JSON:
+
+| Command | Answers |
+| --- | --- |
+| `pockymoe device projects` | `{attachments: [{orgId, projectId, scope, workspaceId, workspaceName, ceiling, requireApproval, expiresAt, status, frozen}]}`; with the machine credential also each row's `attachmentId` and `createdAt`, and `orgs: [{orgId, verified, closed, frozen, revision, forkedAt, admins: [{userId, label}]}]` |
+| `pockymoe project list` | `{projects: [{projectId, orgId, status, frozen, attachments, members}]}`: `status` is `live` when any attachment here is live, `attachments` and `members` are counts (members with access now); the machine credential also gets `membersWithoutAccess` (for example waiting for approval) |
+| `pockymoe project show ID` | One project's row from the list, with `org`, its `attachments` and `members` |
+
+Who sees what:
+
+- The **machine credential** (the owner) sees every attachment, whatever its
+  status, every org's admins, and every stored member as `{userId, label, role,
+  issuedAt, live}`.
+- A **thread credential** sees only live attachments that cover its own
+  workspace (the whole device, or that workspace): the people in them can read
+  or work in its conversations. Of the members it sees `{label, role}` of those
+  with access now, as a project member sees the member list; of the org only
+  `verified`, `closed` and `frozen`. Projects of other workspaces answer like
+  unknown ones (`project not found on this device`).
+- Neither sees account keys, signatures or records, and a peer device's
+  request is refused.
+
+Names of projects and orgs are relay metadata the device does not hold, so
+the commands show IDs; the Web shows names. On an unbound device the commands
+answer `not_bound: …`, since it keeps no records (the relay alone decides there),
+and an older Supervisor without the `projects` capability is reported as such.
+Code: `crates/supervisor/src/projects_cli.rs`, `crates/cli/src/projects.rs`.
+
 ### Known gaps
 
 Until the Web's admin-removal step re-signs pending revocations

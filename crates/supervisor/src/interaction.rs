@@ -252,6 +252,11 @@ async fn run_as(
         "modelList" | "modelAccess" | "modelComplete" => {
             crate::model_proxy::cli(state, &input, requester).await
         }
+        // Read-only, from this device's verified records; a thread sees only
+        // the projects its own workspace is in.
+        "deviceProjects" | "projectList" | "projectShow" => {
+            crate::projects::cli::run(state, &input, caller.as_deref(), peer)
+        }
         "info" => {
             let identity = crate::peer_link::relay_identity(state);
             Ok(
