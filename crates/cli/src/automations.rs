@@ -57,6 +57,14 @@ pub enum AutomationCommand {
     Resume(Target),
     /// Permanently cancel future triggers and unexecuted actions; running work finishes.
     Cancel(Target),
+    /// Run an interval/at/cron hook's action once now; nextRunAt is unchanged.
+    /// With an occurrence already pending, returns that one instead.
+    Run {
+        #[command(flatten)]
+        target: Target,
+        #[arg(long)]
+        request_id: Option<String>,
+    },
     Runs {
         #[arg(long, default_value = "self")]
         thread: String,
@@ -113,6 +121,11 @@ impl crate::threads::Client {
             AutomationCommand::Pause(t) => self.automation_target("automationPause", t).await?,
             AutomationCommand::Resume(t) => self.automation_target("automationResume", t).await?,
             AutomationCommand::Cancel(t) => self.automation_target("automationCancel", t).await?,
+            AutomationCommand::Run { target, request_id } => {
+                let mut v = self.automation_target("automationRun", target).await?;
+                v["clientRequestId"] = json!(request_id);
+                v
+            }
         };
         v["fromThreadId"] = json!(self.from);
         self.request(v).await

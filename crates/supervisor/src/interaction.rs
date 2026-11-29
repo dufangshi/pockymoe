@@ -192,7 +192,9 @@ async fn run_as(
         }
         "automationCreate" | "automationPreview" | "automationList" | "automationShow"
         | "automationRuns" | "automationPause" | "automationResume" | "automationCancel"
-        | "commandRun" | "commandShow" => crate::automations::cli(state, &input, requester).await,
+        | "automationRun" | "commandRun" | "commandShow" => {
+            crate::automations::cli(state, &input, requester).await
+        }
         "sourceControl" => {
             anyhow::ensure!(
                 !peer,

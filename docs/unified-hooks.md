@@ -36,6 +36,13 @@ pockymoe hooks create --thread self --json '{
   "action":{"kind":"notifyInbox","subject":"Reminder","text":"Review the report.","messageKind":"status"}
 }'
 
+# Weekdays at 09:30 Berlin time, DST-correct (5-field cron in an IANA zone).
+pockymoe automation create --thread self --request-id standup --json '{
+  "name":"Standup notes",
+  "trigger":{"kind":"cron","expression":"30 9 * * MON-FRI","timeZone":"Europe/Berlin"},
+  "action":{"kind":"prompt","text":"Summarise yesterday's commits for the standup."}
+}'
+
 # Listen to another local thread, without knowing its current or future turn IDs.
 # Set SOURCE_THREAD_ID to its Pockymoe thread UUID first.
 pockymoe hooks create --thread self --request-id source-thread-results --json "{
@@ -116,6 +123,8 @@ pockymoe automation runs --thread self AUTOMATION_ID --limit 20
 pockymoe automation pause --thread self AUTOMATION_ID
 pockymoe automation resume --thread self AUTOMATION_ID
 pockymoe automation cancel --thread self AUTOMATION_ID
+# Interval, at and cron hooks: one extra occurrence now; nextRunAt is unchanged.
+pockymoe automation run --thread self AUTOMATION_ID --request-id run-1
 pockymoe inbox list --kind result --kind status
 ```
 
@@ -150,11 +159,55 @@ and releases the slot once the guardian proves they stopped.
 
 ## Definition and reliability
 
-Triggers: `interval {everySeconds, anchorAt?}`, `at {at}`, `threadEnded {sourceThreadId}`, `turnEnded
+Triggers: `interval {everySeconds, anchorAt?}`, `at {at}`, `cron {expression,
+timeZone}`, `threadEnded {sourceThreadId}`, `turnEnded
 {sourceThreadId, turnId}`, `taskEnded {rootThreadId, taskNumber}`, `commandEnded
 {sourceThreadId, commandId?, commandKey?}`. UTC interval anchors do not drift with
-execution duration or DST. Dates require RFC3339 with an offset. There is no cron,
-DST wall-clock scheduler, cross-device schedule or arbitrary PTY command observer.
+execution duration or DST. Dates require RFC3339 with an offset. A schedule runs on
+the device that holds its target thread; there is no cross-device schedule or
+arbitrary PTY command observer.
+
+### Cron
+
+`cron` computes `nextRunAt` from a cron expression in an IANA time zone
+(`Europe/Berlin`, `America/New_York`, `UTC`); everything after that is the same
+as for interval and at rules: the `nextRunAt` queue, `missedRunPolicy`,
+`maxLatenessSeconds`, busy queueing and pause/resume.
+
+- `expression` has exactly five fields, minute hour day-of-month month
+  day-of-week, with numbers, `*`, lists (`1,15`), ranges (`MON-FRI`), steps
+  (`*/15`, `9-17/2`) and English month and day names (`JAN`, `SUN`; 0 and 7 are
+  Sunday). Aliases `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly` and
+  `@annually` are accepted. There is no seconds or year field, and no `L`, `W`,
+  `#`, `?` or `@reboot`. When both day fields are restricted, either one matches
+  (Vixie cron).
+- `timeZone` is required. The Web form defaults it to the browser's zone.
+- DST: a rule whose minute and hour fields are fixed values or lists (`30 2 * * *`,
+  `0 9,17 * * *`) runs once at the first valid time after a skipped local time
+  (02:30 on a spring-forward night runs at 03:00), and once when its local time
+  happens twice (the first pass). A wildcard or stepped rule (`*/15 * * * *`,
+  `0 * * * *`) keeps its real-time rhythm: nothing runs inside the gap and both
+  passes of a repeated hour run.
+- Creation, preview and resume reject an invalid expression with
+  `invalidCron: …`, an unknown zone with `invalidTimeZone: …`, and an expression
+  that never matches a date (`0 0 30 2 *`) with `invalidCron: … never matches`.
+- Preview returns the next five run times; the device-wide list returns the next
+  three. All times are UTC instants; show them in the rule's zone.
+- After a downtime the latest missed occurrence runs once (`coalesceLatest`) and
+  the others count into `missedCount` (capped at 10,000), or all are skipped
+  (`skip`), unless `maxLatenessSeconds` has passed. The parser is the `croner`
+  crate (MIT) with chrono-tz zone data compiled into the binary, so a device's
+  system zone database does not matter.
+
+### Run now
+
+`POST …/automations/{automationId}/run` (body `{"clientRequestId":"…"}`,
+optional; CLI `automation run`) adds one occurrence `manual:<id>` for an enabled
+interval, at or cron rule and leaves `nextRunAt` alone. It follows the ledger: the
+rule keeps at most one unexecuted occurrence, so with one already due or queued
+the response returns that run with `alreadyPending: true`; a retried request ID
+returns its original run. Event rules answer `manualRunUnsupported`, paused rules
+`conflict`. A script action needs the device owner, as when creating it.
 
 Typed conditions: `all/any {conditions}`, `not {condition}`, `statusIn {values}`,
 `exitCodeEquals {value}`, `workspaceId {value}`, `commandId {value}`,
@@ -231,14 +284,22 @@ work. Create a replacement definition explicitly when changing a hook.
 All public DTO fields are camelCase. Existing device/relay control permissions apply.
 
 ```text
+GET      /api/automations?includeCancelled=false     (device owner only)
 GET/POST /api/threads/{threadId}/automations
 POST     /api/threads/{threadId}/automations/preview
 GET      /api/threads/{threadId}/automations/{automationId}
-POST     /api/threads/{threadId}/automations/{automationId}/pause|resume|cancel
+POST     /api/threads/{threadId}/automations/{automationId}/pause|resume|cancel|run
 GET      /api/threads/{threadId}/automations/{automationId}/runs?limit=20
 POST     /api/threads/{threadId}/commands
 GET      /api/threads/{threadId}/commands/{commandId}
 ```
+
+`GET /api/automations` lists every automation on the device, newest first and
+without cancelled ones unless `includeCancelled=true`. Each item is the thread
+list's item plus `thread` (`id`, `title`, `workspaceId`, `workspaceLabel`,
+`closed`; null when the thread was deleted), `lastRun` (the latest run or null) and
+`upcomingRuns` (the next three times of an enabled time rule). It is owner only,
+like `/api/thread-activity`: a share or grant never sees other threads' rules.
 
 Create body: `{ "definition": { ... }, "clientRequestId": "stable-key" }`.
 Preview body: the definition directly. Command body: `{ "argv": ["..."],

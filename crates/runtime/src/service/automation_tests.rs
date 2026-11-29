@@ -1163,3 +1163,233 @@ async fn closing_a_target_pauses_its_rule_before_the_rule_is_due() {
     assert_eq!(current["state"], "paused");
     assert_eq!(current["error"], "targetUnavailable");
 }
+
+fn cron(expression: &str, zone: &str, action: Value) -> Definition {
+    def(
+        json!({"kind":"cron","expression":expression,"timeZone":zone}),
+        action,
+    )
+}
+/// Creation computes nextRunAt from the real clock; tests move it to a fixed date.
+fn set_next(s: &Supervisor, id: &str, at: &str) {
+    s.db.with(|c| {
+        c.execute(
+            "UPDATE automations SET next_run_at=?2 WHERE id=?1",
+            params![id, at],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cron_rule_runs_through_the_scheduler_and_follows_the_zone_across_dst() {
+    let (_dir, s, t) = setup().await;
+    let a = s
+        .automation_create(&t, cron("30 2 * * *", "America/New_York", notice()), None)
+        .unwrap();
+    let id = a["id"].as_str().unwrap();
+    assert_eq!(a["definition"]["trigger"]["kind"], "cron");
+    assert!(a["nextRunAt"].is_string());
+    // 02:30 does not exist on 2030-03-10 in New York: it runs once at 03:00 EDT.
+    set_next(&s, id, "2030-03-10T07:00:00.000Z");
+    s.automation_tick("2030-03-10T06:59:59Z").await.unwrap();
+    assert_eq!(mail(&s, &t), 0);
+    s.automation_tick("2030-03-10T07:00:00Z").await.unwrap();
+    assert_eq!(mail(&s, &t), 1);
+    let r = runs(&s, &t, id);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0]["state"], "completed");
+    assert_eq!(r[0]["scheduledAt"], "2030-03-10T07:00:00.000Z");
+    assert_eq!(
+        s.automation_show(&t, id).unwrap()["nextRunAt"],
+        "2030-03-11T06:30:00.000Z"
+    );
+    // A repeat of the same tick does not run it again.
+    s.automation_tick("2030-03-10T07:00:01Z").await.unwrap();
+    assert_eq!(mail(&s, &t), 1);
+}
+
+#[tokio::test]
+async fn cron_downtime_coalesces_into_one_occurrence_or_skips() {
+    let (dir, s, t) = setup().await;
+    let a = s
+        .automation_create(&t, cron("*/15 * * * *", "UTC", prompt()), Some("cron"))
+        .unwrap();
+    let id = a["id"].as_str().unwrap().to_owned();
+    set_next(&s, &id, "2030-01-01T00:15:00.000Z");
+    // Restart, then wake up after five missed quarter hours while busy.
+    drop(s);
+    let s = supervisor(dir.path());
+    turn(&s, &t, "busy", "inProgress");
+    s.automation_tick("2030-01-01T01:07:00Z").await.unwrap();
+    s.drain_steers(&t).await.unwrap();
+    let r = runs(&s, &t, &id);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0]["state"], "queued");
+    assert_eq!(r[0]["scheduledAt"], "2030-01-01T01:00:00.000Z");
+    assert_eq!(r[0]["missedCount"], 3);
+    assert_eq!(pending(&s, &t), 1);
+    assert_eq!(
+        s.automation_show(&t, &id).unwrap()["nextRunAt"],
+        "2030-01-01T01:15:00.000Z"
+    );
+    // Still busy: the next tick merges into the same pending occurrence.
+    s.automation_tick("2030-01-01T01:15:00Z").await.unwrap();
+    let r = runs(&s, &t, &id);
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0]["missedCount"], 4);
+
+    let mut d = cron("*/15 * * * *", "UTC", notice());
+    d.missed_run_policy = MissedRunPolicy::Skip;
+    let skip = s.automation_create(&t, d, None).unwrap();
+    let skip = skip["id"].as_str().unwrap();
+    set_next(&s, skip, "2030-01-01T00:15:00.000Z");
+    let before = mail(&s, &t);
+    s.automation_tick("2030-01-01T01:16:00Z").await.unwrap();
+    assert_eq!(runs(&s, &t, skip)[0]["state"], "skipped");
+    assert_eq!(mail(&s, &t), before);
+    // maxLatenessSeconds applies to cron like to interval rules.
+    let mut d = cron("0 9 * * *", "Europe/Berlin", notice());
+    d.max_lateness_seconds = 60;
+    let late = s.automation_create(&t, d, None).unwrap();
+    let late = late["id"].as_str().unwrap();
+    set_next(&s, late, "2030-01-01T08:00:00.000Z");
+    s.automation_tick("2030-01-01T08:05:00Z").await.unwrap();
+    assert_eq!(runs(&s, &t, late)[0]["state"], "skipped");
+    assert_eq!(
+        s.automation_show(&t, late).unwrap()["nextRunAt"],
+        "2030-01-02T08:00:00.000Z"
+    );
+}
+
+#[tokio::test]
+async fn cron_definitions_are_validated_and_previewed_in_their_zone() {
+    let (_dir, s, t) = setup().await;
+    for (expression, zone, needle) in [
+        ("* * *", "UTC", "invalidCron: expected 5 fields"),
+        ("0 0 30 2 *", "UTC", "never matches"),
+        ("0 9 * * *", "Not/AZone", "invalidTimeZone"),
+    ] {
+        let error = s
+            .automation_create(&t, cron(expression, zone, notice()), None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(needle), "{error}");
+    }
+    let preview = s
+        .automation_preview(&t, cron("0 9 * * MON-FRI", "Asia/Tokyo", notice()))
+        .unwrap();
+    let runs = preview["nextRuns"].as_array().unwrap();
+    assert_eq!(runs.len(), 5);
+    for run in runs {
+        // 09:00 in Tokyo is always 00:00 UTC.
+        assert!(run.as_str().unwrap().ends_with("T00:00:00.000Z"), "{run}");
+    }
+    // Pause/resume keeps the rule and recomputes from the future.
+    let a = s
+        .automation_create(&t, cron("@hourly", "UTC", notice()), None)
+        .unwrap();
+    let id = a["id"].as_str().unwrap();
+    assert!(s.automation_control(&t, id, "pause").unwrap()["nextRunAt"].is_null());
+    let resumed = s.automation_control(&t, id, "resume").unwrap();
+    assert!(resumed["nextRunAt"]
+        .as_str()
+        .unwrap()
+        .ends_with(":00:00.000Z"));
+}
+
+#[tokio::test]
+async fn run_now_adds_one_ledger_occurrence_and_keeps_the_schedule() {
+    let (_dir, s, t) = setup().await;
+    let a = s
+        .automation_create(&t, cron("0 9 * * *", "UTC", notice()), None)
+        .unwrap();
+    let id = a["id"].as_str().unwrap();
+    let next = a["nextRunAt"].clone();
+    let first = s.automation_run_now(&t, id, Some("now-1")).unwrap();
+    assert_eq!(first["alreadyPending"], false);
+    assert_eq!(first["run"]["state"], "due");
+    assert!(first["run"]["occurrenceKey"]
+        .as_str()
+        .unwrap()
+        .starts_with("manual:"));
+    // A second request while one is unexecuted returns that one.
+    let again = s.automation_run_now(&t, id, None).unwrap();
+    assert_eq!(again["alreadyPending"], true);
+    assert_eq!(again["run"]["id"], first["run"]["id"]);
+    s.automation_tick(&now_rfc3339()).await.unwrap();
+    assert_eq!(mail(&s, &t), 1);
+    // A retried request (lost response) returns its original run.
+    let retry = s.automation_run_now(&t, id, Some("now-1")).unwrap();
+    assert_eq!(retry["run"]["id"], first["run"]["id"]);
+    assert_eq!(retry["run"]["state"], "completed");
+    assert_eq!(runs(&s, &t, id).len(), 1);
+    assert_eq!(s.automation_show(&t, id).unwrap()["nextRunAt"], next);
+
+    s.automation_control(&t, id, "pause").unwrap();
+    let error = s.automation_run_now(&t, id, None).unwrap_err().to_string();
+    assert!(
+        error.starts_with("conflict: automation is paused"),
+        "{error}"
+    );
+    turn(&s, &t, "source-turn", "inProgress");
+    let event = s
+        .automation_create(
+            &t,
+            def(json!({"kind":"threadEnded","sourceThreadId":t}), notice()),
+            None,
+        )
+        .unwrap();
+    let error = s
+        .automation_run_now(&t, event["id"].as_str().unwrap(), None)
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with("manualRunUnsupported"), "{error}");
+}
+
+#[tokio::test]
+async fn device_list_covers_every_thread_with_context_and_upcoming_runs() {
+    let (_dir, s, t) = setup().await;
+    let other = child(&s, &t).await;
+    let a = s
+        .automation_create(&t, cron("*/30 * * * *", "UTC", notice()), None)
+        .unwrap();
+    let b = s.automation_create(&other, hourly(notice()), None).unwrap();
+    let gone = s.automation_create(&other, hourly(notice()), None).unwrap();
+    s.automation_control(&other, gone["id"].as_str().unwrap(), "cancel")
+        .unwrap();
+    s.automation_run_now(&t, a["id"].as_str().unwrap(), None)
+        .unwrap();
+    s.automation_tick(&now_rfc3339()).await.unwrap();
+    let list = s.automation_list_device(false).unwrap();
+    let items = list["automations"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let by = |id: &Value| items.iter().find(|i| i["id"] == *id).unwrap().clone();
+    let cron_item = by(&a["id"]);
+    assert_eq!(cron_item["thread"]["id"], t.as_str());
+    assert_eq!(cron_item["thread"]["closed"], false);
+    assert!(cron_item["thread"]["workspaceLabel"].is_string());
+    assert_eq!(cron_item["lastRun"]["state"], "completed");
+    let upcoming = cron_item["upcomingRuns"].as_array().unwrap();
+    assert_eq!(upcoming.len(), 3);
+    assert_eq!(upcoming[0], cron_item["nextRunAt"]);
+    let interval = by(&b["id"]);
+    assert_eq!(interval["threadId"], other.as_str());
+    assert_eq!(
+        interval["upcomingRuns"],
+        json!([
+            "2030-01-01T01:00:00.000Z",
+            "2030-01-01T02:00:00.000Z",
+            "2030-01-01T03:00:00.000Z"
+        ])
+    );
+    assert!(interval["lastRun"].is_null());
+    assert_eq!(
+        s.automation_list_device(true).unwrap()["automations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}

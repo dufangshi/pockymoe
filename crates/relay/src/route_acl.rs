@@ -501,6 +501,7 @@ mod automation_acl_tests {
             "/automations/hook/pause",
             "/automations/hook/resume",
             "/automations/hook/cancel",
+            "/automations/hook/run",
         ] {
             let path = format!("/api/threads/t{suffix}");
             assert!(!shared_thread_path_allowed("POST", &path, "t", false));
