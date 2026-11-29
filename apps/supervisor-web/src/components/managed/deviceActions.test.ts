@@ -5,6 +5,8 @@ import { deviceActions } from './deviceActions';
 import { workspaceActions } from './workspaceActions';
 
 describe('device management stays in the client', () => {
+  // Management navigates in the client. The one external destination is "Open in
+  // VS Code" (vscode.dev, docs/vscode.md), through `openVsCodeTunnel` only.
   it('management components cannot call an external browser', () => {
     for (const file of ['../../desktop/devices/DeviceCard.tsx', '../../desktop/devices/index.tsx', '../../desktop/MapPage.tsx', '../DeviceManagement.tsx', './ManagedObjectMenu.tsx', './deviceActions.tsx', './workspaceActions.tsx', '../../pages/WorkspacesPage.tsx', '../../pages/RelayAccountPage.tsx', '../AccountSecurityPanel.tsx', '../SharingSettingsPanel.tsx', '../RelaySecurity.tsx']) {
       expect(readFileSync(new URL(file, import.meta.url), 'utf8'), file).not.toMatch(/\b(?:openExternal|window\.open)\s*\(/);

@@ -1,7 +1,8 @@
 //! Sign in to a harness from the Web: a terminal on this device that runs the
 //! harness's catalog sign-in command (`codex login --device-auth`). The reader
 //! completes the flow there; when the command ends, or the window closes and
-//! terminates it, the harness is checked again.
+//! terminates it, the harness is checked again. The VS Code tunnel signs in
+//! the same way (`agentId: "vscode-tunnel"` with a `provider`, docs/vscode.md).
 use axum::{extract::State, http::StatusCode, Json};
 use pockymoe_runtime::acp::AcpAgentDef;
 use serde::Deserialize;
@@ -15,6 +16,8 @@ use crate::http::{err, map_err, ApiErr, AppState};
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct SignInShellBody {
     agent_id: String,
+    /// The VS Code tunnel's account: `github` or `microsoft`.
+    provider: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
 }
@@ -42,11 +45,86 @@ pub(crate) async fn create(
             "This device has no Web terminal.",
         ));
     }
+    if body.agent_id == pockymoe_runtime::vscode_tunnel::JOB {
+        return start_vscode_tunnel(&state, body.provider.as_deref(), body.cols, body.rows)
+            .map(Json);
+    }
+    if body.provider.is_some() {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Only the VS Code tunnel signs in with a provider.",
+        ));
+    }
     let def = pockymoe_runtime::acp::builtin_agents(state.config.acp_command.as_deref())
         .into_iter()
         .find(|def| def.id == body.agent_id)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "Unknown harness."))?;
     start(&state, &def, body.cols, body.rows).map(Json)
+}
+
+/// The VS Code tunnel's device-code sign-in: `code tunnel user login
+/// --provider <github|microsoft>` with the tunnel's own CLI data directory.
+/// When it ends, the device checks the sign-in and starts a tunnel the owner
+/// had turned on.
+pub(crate) fn start_vscode_tunnel(
+    state: &AppState,
+    provider: Option<&str>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<Value, ApiErr> {
+    use pockymoe_runtime::vscode_tunnel;
+    let provider = provider.and_then(vscode_tunnel::provider).ok_or_else(|| {
+        err(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Choose GitHub or Microsoft.",
+        )
+    })?;
+    let (program, args) = vscode_tunnel::sign_in_program(state, provider)
+        .map_err(|error| err(StatusCode::CONFLICT, "not_installed", format!("{error:#}")))?;
+    let (cols, rows) = size(cols, rows)?;
+    // What the window names: the CLI's own words, without the data directory.
+    let command = format!("code {}", args[..5].join(" "));
+    let runtime = tokio::runtime::Handle::current();
+    let checker = state.clone();
+    let on_exit = Box::new(move || {
+        vscode_tunnel::begin_sign_in_check(&checker);
+        runtime.spawn(vscode_tunnel::after_sign_in(checker));
+    });
+    let home = pockymoe_runtime::config::home_dir();
+    let (_, shell) = crate::shells::hub()
+        .create_sign_in(
+            crate::shells::ShellProgram {
+                program,
+                args,
+                env: vec![],
+                sign_in: vscode_tunnel::JOB.into(),
+            },
+            &home.to_string_lossy(),
+            cols,
+            rows,
+            on_exit,
+        )
+        .map_err(map_err)?;
+    Ok(json!({
+        "agentId": vscode_tunnel::JOB,
+        "command": command,
+        "shell": shell,
+    }))
+}
+
+fn size(cols: Option<u16>, rows: Option<u16>) -> Result<(u16, u16), ApiErr> {
+    let cols = cols.unwrap_or(80);
+    let rows = rows.unwrap_or(24);
+    if cols == 0 || rows == 0 {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+            "Shell rows and columns must be positive.",
+        ));
+    }
+    Ok((cols, rows))
 }
 
 /// Start `def`'s sign-in terminal with the program its ACP launch would
@@ -72,15 +150,7 @@ pub(crate) fn start(
                 format!("{} has no sign-in command.", def.display_name),
             )
         })?;
-    let cols = cols.unwrap_or(80);
-    let rows = rows.unwrap_or(24);
-    if cols == 0 || rows == 0 {
-        return Err(err(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "Shell rows and columns must be positive.",
-        ));
-    }
+    let (cols, rows) = size(cols, rows)?;
     let runtime = tokio::runtime::Handle::current();
     let checker = state.clone();
     let id = def.id.clone();
@@ -256,6 +326,98 @@ mod tests {
         assert_eq!(job["action"], "signIn", "{job}");
         // The fake Codex runtime answers the model probe: signed in.
         assert_eq!(job["state"], "completed", "{job}");
+        assert_eq!(job["signedIn"], true, "{job}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_vscode_tunnel_signs_in_with_a_device_code_in_its_own_data_dir() {
+        use pockymoe_runtime::vscode_tunnel;
+        let (_dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
+        // Not installed yet; and only GitHub or Microsoft.
+        let (status, body) = post(
+            &state,
+            json!({"agentId": "vscode-tunnel", "provider": "github"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "not_installed");
+        let (status, _) = post(
+            &state,
+            json!({"agentId": "vscode-tunnel", "provider": "gitlab"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = post(&state, json!({"agentId": "vscode-tunnel"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // A harness takes no provider.
+        let (status, _) = post(&state, json!({"agentId": "codex", "provider": "github"})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let paths = vscode_tunnel::Paths::for_supervisor(&state);
+        let marker = paths.root.join("signed-in");
+        std::fs::create_dir_all(paths.executable().parent().unwrap()).unwrap();
+        std::fs::write(
+            paths.executable(),
+            format!(
+                "#!/bin/sh\nif [ \"$2 $3\" = \"user show\" ]; then [ -f {m} ] && echo 'Logged in with provider github' && exit 0; exit 1; fi\nprintf 'login:%s\\n' \"$*\"\nread code\ntouch {m}\n",
+                m = marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            paths.executable(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::write(
+            paths.root.join("state.json"),
+            serde_json::to_vec(&vscode_tunnel::Stored {
+                license_accepted_at: Some("2026-11-29T00:00:00Z".into()),
+                installed: Some(vscode_tunnel::Installed {
+                    version: "1.148.0".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (status, started) = post(
+            &state,
+            json!({"agentId": "vscode-tunnel", "provider": "microsoft"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        assert_eq!(
+            started["command"],
+            "code tunnel user login --provider microsoft"
+        );
+        assert_eq!(started["shell"]["signIn"], "vscode-tunnel");
+        let id = started["shell"]["id"].as_str().unwrap().to_string();
+        let hub = crate::shells::hub();
+        let output = wait(|| {
+            let (replay, _) = hub.replay(&id).ok()?;
+            replay.contains("login:").then_some(replay)
+        });
+        assert!(
+            output.contains(&format!(
+                "login:tunnel user login --provider microsoft --cli-data-dir {}",
+                paths.cli_data().display()
+            )),
+            "{output:?}"
+        );
+        hub.write(&id, "done\r").unwrap();
+        let job = wait(|| {
+            let job = state
+                .management_jobs
+                .lock()
+                .unwrap()
+                .get("vscode-tunnel")
+                .cloned()?;
+            (job["state"] != "running").then_some(job)
+        });
+        assert_eq!(job["action"], "signIn", "{job}");
         assert_eq!(job["signedIn"], true, "{job}");
     }
 

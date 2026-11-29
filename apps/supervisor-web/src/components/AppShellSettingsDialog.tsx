@@ -31,9 +31,10 @@ import { themeOptions } from './appShellNavigationModel';
 import { PluginsSettings } from './PluginsSettings';
 import { DeviceSettingsLink, SettingsDeviceBar } from './SettingsDeviceBar';
 import { WorkspaceDefaultsSettings } from './WorkspaceDefaultsSettings';
+import { VsCodeTunnelSettings } from './VsCodeTunnelSettings';
 
 /** The tabs that administer one device; the others belong to this browser or the account. */
-const DEVICE_SECTIONS = new Set(['harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'device', 'workspace', 'outside-agents', 'plugins']);
+const DEVICE_SECTIONS = new Set(['harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'device', 'workspace', 'outside-agents', 'plugins', 'vscode']);
 
 export function AppShellSettingsDialog({
   embedded = false,
@@ -236,6 +237,7 @@ export function AppShellSettingsDialog({
           {section === 'environments' && !target.missing && <DokploySettings deviceId={target.deviceId} />}
           {section === 'device' && !hostScope && <LocalPasscodeSettings />}
           {section === 'outside-agents' && !hostScope && !target.missing && <OutsideAgentsSettings deviceId={target.deviceId ?? null} />}
+          {section === 'vscode' && !hostScope && !target.missing && <VsCodeTunnelSettings deviceId={target.deviceId ?? null} />}
           {(section === 'device' || section === 'harnesses') && !target.missing && (
             <RuntimeManagement deviceId={target.deviceId} view={section === 'device' && hostScope ? 'supervisor' : section} />
           )}
@@ -271,7 +273,7 @@ export function AppShellSettingsDialog({
 
 /** The tabs that administer one device and, in Relay mode, live on that device's
  * own page (its Settings tab, issue #115), not in the settings window. */
-const DEVICE_PAGE_SECTIONS = ['device', 'harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'workspace', 'outside-agents'];
+const DEVICE_PAGE_SECTIONS = ['device', 'harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'workspace', 'outside-agents', 'vscode'];
 
 /** Plugin settings open from the gear on their row in Plugins, not as top-level tabs.
  * A host scope (Treer Agent UI) gets Preferences and Device, which there holds only
@@ -295,7 +297,7 @@ export function deviceSettingsSections(deviceId: string, general: ReactNode): Se
     { id: 'general', label: translate('devices.settingsGeneral'), description: translate('devices.settingsGeneralDescription'), content: general },
     // "Supervisor" here: on a device's page the device is already named.
     { ...byId('device'), label: 'Supervisor', content: <AppShellSettingsDialog embedded section="device" deviceId={deviceId} /> },
-    ...['harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'workspace', 'outside-agents'].map(id => ({ ...byId(id), content: <AppShellSettingsDialog embedded section={id} deviceId={deviceId} /> })),
+    ...['harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'workspace', 'outside-agents', 'vscode'].map(id => ({ ...byId(id), content: <AppShellSettingsDialog embedded section={id} deviceId={deviceId} /> })),
   ];
 }
 
@@ -352,6 +354,11 @@ function settingsSectionList({ scoped }: { scoped: boolean }): Omit<SettingsSect
       id: 'outside-agents',
       label: environmentText('outsideAgents'),
       description: environmentText('outsideAgentsDescription'),
+    },
+    {
+      id: 'vscode',
+      label: translate('vscode.tab'),
+      description: translate('vscode.tabDescription'),
     },
     {
       id: 'plugins',

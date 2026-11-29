@@ -50,6 +50,7 @@ import { useModelPickerSource } from './useModelPickerSource';
 import { composerAgentLabel } from './threadAgentLabel';
 import { ThreadSubagentsControl } from '../components/ThreadSubagentsControl';
 import { PortMappingsControl } from '../components/PortMappingsControl';
+import { VsCodeOpenLink } from '../components/VsCodeOpenLink';
 import { startTransition, useCallback, useContext, useEffect, useMemo, useRef, useState, type SetStateAction } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { Download, Link2, MonitorSmartphone, Network, Puzzle, Users } from 'lucide-react';
@@ -3760,6 +3761,8 @@ export function ThreadDetailPage() {
       ? <button aria-label={translate("workbench.sharingPermissions")} title={translate("workbench.sharingPermissions")} onClick={() => { setActionMode('share'); setExportDialogOpen(true); }}><Users data-icon="sharing" /></button>
       : <span className="matter-thread-tools-unavailable"><button aria-label={translate("workbench.sharingPermissions")} disabled><Users data-icon="sharing" /></button><ErrorMark kind="unavailable" message={translate('workbench.sharingNeedsRelay')} /></span>)}
     <button aria-label={translate("workbench.downloadTranscript")} title={translate("workbench.downloadTranscript")} disabled={!detail} onClick={() => { setActionMode('html'); setExportDialogOpen(true); }}><Download data-icon="download" /></button>
+    {/* The owner's Remote Tunnel, at the thread's checkout (docs/vscode.md). */}
+    {!hostScope && <VsCodeOpenLink deviceId={relayRouteDeviceId ?? null} folder={detail?.thread.worktreePath ?? detail?.workspace.absPath} owner={relayThreadIsOwner} />}
   </div>;
   const mobileSessionConnectionButton = useMemo(
     () => (

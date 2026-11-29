@@ -1,0 +1,240 @@
+import { useCallback, useEffect, useState } from 'react';
+import { Download, ExternalLink, LogIn, LogOut, Play, RefreshCw, Square, Trash2 } from 'lucide-react';
+import { confirmAsync, CopyButton, ErrorMark } from '@pockymoe/thread-ui';
+import { formatDate, translate, useI18n } from '@pockymoe/thread-ui/i18n';
+import { ApiError } from '../lib/api';
+import { useSettingsDevice } from '../lib/settingsDevice';
+import {
+  fetchVsCodeTunnel,
+  forgetVsCodeTunnel,
+  vsCodeTunnelAction,
+  type VsCodeTunnelStatus,
+} from '../lib/vscodeTunnel';
+import { HarnessSignInDialog } from './HarnessSignInDialog';
+
+const button =
+  'host-secondary-button inline-flex min-h-9 items-center justify-center gap-1.5 rounded-md border px-2.5 text-xs disabled:opacity-50 max-sm:min-h-10';
+
+/** `deviceId` names the device (null: this Supervisor); without it, the page's device or the one chosen in the settings window. */
+export function VsCodeTunnelSettings({ deviceId: explicitDeviceId }: { deviceId?: string | null } = {}) {
+  useI18n();
+  const { deviceId, missing } = useSettingsDevice(explicitDeviceId);
+  if (missing) return null;
+  return <DeviceVsCodeTunnel key={deviceId ?? 'local'} deviceId={deviceId ?? null} />;
+}
+
+/** What the state reads as, in words (no mark: the tunnel is not a thread, device or environment). */
+export function tunnelStateText(status: Pick<VsCodeTunnelStatus, 'state' | 'name'>) {
+  switch (status.state) {
+    case 'notInstalled': return translate('vscode.stateNotInstalled');
+    case 'signedOut': return translate('vscode.stateSignedOut');
+    case 'stopped': return translate('vscode.stateStopped');
+    case 'starting': return translate('vscode.stateStarting');
+    case 'running': return translate('vscode.stateRunning', { value1: status.name ?? '' });
+    default: return translate('vscode.stateError');
+  }
+}
+
+function DeviceVsCodeTunnel({ deviceId }: { deviceId: string | null }) {
+  useI18n();
+  const [status, setStatus] = useState<VsCodeTunnelStatus | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
+  const [accepted, setAccepted] = useState(false);
+  const [busy, setBusy] = useState(false);
+  // A failure shows by the control the reader used ('load' by the heading).
+  const [error, setError] = useState<{ at: string; message: string } | null>(null);
+  const [signIn, setSignIn] = useState<'github' | 'microsoft' | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const value = await fetchVsCodeTunnel(deviceId);
+      setStatus(value);
+      setUnavailable(false);
+    } catch (failure) {
+      // An older device serves its page (SyntaxError) or no route (404).
+      if (failure instanceof SyntaxError || (failure instanceof ApiError && failure.statusCode === 404)) {
+        setUnavailable(true);
+        return;
+      }
+      setError({ at: 'load', message: failure instanceof Error ? failure.message : String(failure) });
+    }
+  }, [deviceId]);
+  useEffect(() => { void load(); }, [load]);
+
+  const pending = status?.job?.state === 'running' || status?.state === 'starting';
+  useEffect(() => {
+    if (!pending) return;
+    // Background refreshes keep the last reading on failure (§11).
+    const timer = window.setInterval(() => { void fetchVsCodeTunnel(deviceId).then(setStatus, () => undefined); }, 2000);
+    return () => window.clearInterval(timer);
+  }, [pending, deviceId]);
+
+  async function act(action: 'install' | 'start' | 'stop' | 'signOut' | 'uninstall') {
+    setBusy(true);
+    setError(null);
+    try {
+      const value = await vsCodeTunnelAction(deviceId, action, accepted);
+      forgetVsCodeTunnel(deviceId);
+      if ('installed' in value) setStatus(value);
+      else await load();
+    } catch (failure) {
+      setError({ at: action, message: failure instanceof Error ? failure.message : String(failure) });
+      await load();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function remove() {
+    const confirmed = await confirmAsync({
+      title: translate('vscode.removeTitle'),
+      description: translate('vscode.removeDescription'),
+      confirmLabel: translate('vscode.removeConfirm'),
+    });
+    if (confirmed) await act('uninstall');
+  }
+
+  const mark = (at: string) => error?.at === at ? <ErrorMark message={error.message} /> : null;
+  const job = status?.job;
+  const installing = job?.state === 'running' && job.action === 'install';
+  const installFailed = job?.state === 'failed' && job.action === 'install' ? job.error ?? '' : null;
+
+  return (
+    <section className="vscode-tunnel-settings py-5" aria-labelledby="vscode-tunnel-title" data-testid="vscode-tunnel-settings">
+      <div className="flex items-center justify-between gap-3">
+        <h3 id="vscode-tunnel-title" className="flex items-center gap-1 text-[13px] font-semibold">
+          {translate('vscode.title')}{mark('load')}
+        </h3>
+        <button type="button" className={`${button} !w-9 !px-0 max-sm:!w-10`} aria-label={translate('files.refresh')} title={translate('files.refresh')} disabled={busy} onClick={() => { setError(null); void load(); }}>
+          <RefreshCw data-icon="refresh" aria-hidden="true" className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {/* A security statement, not help: theme packs may restyle it but not hide it. */}
+      <p className="settings-note mt-2 text-xs leading-5 text-[var(--theme-fg-muted)]">{translate('vscode.securityNote')}</p>
+
+      {unavailable ? <p className="mt-3 text-xs text-[var(--theme-fg-muted)]">{translate('vscode.olderDevice')}</p> : null}
+      {status && !status.supported ? <p className="mt-3 text-xs text-[var(--theme-fg-muted)]">{translate('vscode.unsupported')}</p> : null}
+
+      {status?.supported ? (
+        <>
+          <p role="status" className="mt-3 flex items-center gap-1 text-sm" data-testid="vscode-tunnel-state" data-state={status.state}>
+            {tunnelStateText(status)}
+            {status.state === 'error' && status.error ? <ErrorMark message={status.error} onRetry={() => void act('start')} /> : null}
+          </p>
+
+          {!status.installed ? (
+            <div className="mt-3 space-y-3">
+              <p className="text-xs leading-5">
+                {translate('vscode.licenseIntro')}{' '}
+                <a className="underline" href={status.licenseUrl} target="_blank" rel="noopener noreferrer">{translate('vscode.licenseTerms')}</a>
+                {' · '}
+                <a className="underline" href={status.privacyUrl} target="_blank" rel="noopener noreferrer">{translate('vscode.privacyStatement')}</a>
+              </p>
+              {status.licenseAcceptedAt ? (
+                <p className="text-xs text-[var(--theme-fg-muted)]">{translate('vscode.licenseAccepted', { value1: formatDate(status.licenseAcceptedAt) })}</p>
+              ) : (
+                <label className="flex min-h-11 items-center gap-3 text-xs">
+                  <input type="checkbox" checked={accepted} onChange={event => setAccepted(event.currentTarget.checked)} data-testid="vscode-accept-license" />
+                  <span>{translate('vscode.acceptLicense')}</span>
+                </label>
+              )}
+              <span className="flex items-center gap-2">
+                <button type="button" className={button} disabled={busy || installing || (!accepted && !status.licenseAcceptedAt)} onClick={() => void act('install')}>
+                  <Download size={13} />{installing ? translate('vscode.installing') : translate('vscode.install')}
+                </button>
+                {mark('install')}
+                {installFailed !== null && !installing ? <ErrorMark message={`${translate('vscode.installFailed')}: ${installFailed}`} /> : null}
+              </span>
+            </div>
+          ) : (
+            <>
+              <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-1 text-xs">
+                <dt className="text-[var(--theme-fg-muted)]">{translate('vscode.version')}</dt>
+                <dd>{status.installed.version}</dd>
+                <dt className="text-[var(--theme-fg-muted)]">{translate('vscode.checksum')}</dt>
+                <dd className="flex min-w-0 items-center gap-1" title={translate('vscode.checksumNote')}>
+                  {/* The whole value, wrapped: a checksum is compared, never read in part (§14). */}
+                  <code className="min-w-0 break-all font-mono">{status.installed.sha256}</code>
+                  <CopyButton value={status.installed.sha256} label={translate('vscode.checksumCopy')} />
+                </dd>
+              </dl>
+              {status.licenseAcceptedAt ? (
+                <p className="mt-1 text-xs text-[var(--theme-fg-muted)]">
+                  {translate('vscode.licenseAccepted', { value1: formatDate(status.licenseAcceptedAt) })}{' · '}
+                  <a className="underline" href={status.licenseUrl} target="_blank" rel="noopener noreferrer">{translate('vscode.licenseTerms')}</a>
+                </p>
+              ) : null}
+
+              {status.state === 'signedOut' ? (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {(['github', 'microsoft'] as const).map(provider => (
+                    <button key={provider} type="button" className={button} disabled={busy || !status.signInAvailable} onClick={() => setSignIn(provider)}>
+                      <LogIn size={13} />{translate(provider === 'github' ? 'vscode.signInGithub' : 'vscode.signInMicrosoft')}
+                    </button>
+                  ))}
+                  {!status.signInAvailable ? (
+                    <ErrorMark kind="unavailable" message={translate('vscode.signInNoTerminal', { value1: `code tunnel user login --cli-data-dir "${status.cliDataDir}"` })} />
+                  ) : null}
+                </div>
+              ) : (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  {status.state === 'running' && status.url ? (
+                    <a className={button} href={status.url} target="_blank" rel="noopener noreferrer" data-testid="vscode-open-tunnel">
+                      <ExternalLink size={13} />{translate('vscode.openTunnel')}
+                    </a>
+                  ) : null}
+                  {status.state === 'running' || status.state === 'starting' ? (
+                    <button type="button" className={button} disabled={busy} onClick={() => void act('stop')}>
+                      <Square size={13} />{translate('vscode.stop')}
+                    </button>
+                  ) : (
+                    <button type="button" className={button} disabled={busy} onClick={() => void act('start')}>
+                      <Play size={13} />{translate('vscode.start')}
+                    </button>
+                  )}
+                  {mark('start')}{mark('stop')}
+                  <button type="button" className={button} disabled={busy} onClick={() => void act('signOut')}>
+                    <LogOut size={13} />{translate('vscode.signOut')}
+                  </button>
+                  {mark('signOut')}
+                </div>
+              )}
+              {status.account ? (
+                <p className="mt-2 text-xs text-[var(--theme-fg-muted)]">{translate('vscode.signedInWith', { value1: status.account === 'github' ? 'GitHub' : 'Microsoft' })}</p>
+              ) : null}
+              {status.enabled && status.state !== 'signedOut' ? (
+                <p className="settings-hint mt-1 text-xs text-[var(--theme-fg-muted)]">{translate('vscode.startsWithSupervisor')}</p>
+              ) : null}
+
+              <div className="mt-4 flex flex-wrap items-center gap-2 border-t border-[var(--theme-border)] pt-3">
+                <button type="button" className={button} disabled={busy || installing} onClick={() => void act('install')}>
+                  <Download size={13} />{installing ? translate('vscode.installing') : translate('vscode.update')}
+                </button>
+                {mark('install')}
+                {installFailed !== null && !installing ? <ErrorMark message={`${translate('vscode.installFailed')}: ${installFailed}`} /> : null}
+                <button type="button" className={`${button} !border-[var(--status-danger-border,var(--status-danger-fg))] !text-[var(--status-danger-fg)]`} disabled={busy || installing} onClick={() => void remove()}>
+                  <Trash2 size={13} />{translate('vscode.remove')}
+                </button>
+                {mark('uninstall')}
+              </div>
+            </>
+          )}
+        </>
+      ) : null}
+
+      {signIn && (
+        <HarnessSignInDialog
+          deviceId={deviceId}
+          agentId="vscode-tunnel"
+          provider={signIn}
+          name={translate('vscode.signInName')}
+          onClose={() => {
+            setSignIn(null);
+            forgetVsCodeTunnel(deviceId);
+            void load();
+          }}
+        />
+      )}
+    </section>
+  );
+}

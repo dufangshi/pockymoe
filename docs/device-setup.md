@@ -162,6 +162,10 @@ preserve the detected installation owner, and a global npm installation of
 managed installation. npm installs use Node `^22.19 || >=24`; without one, the
 Supervisor installs a private Node 22.
 
+Settings → VS Code installs Microsoft's VS Code CLI from Microsoft once the owner
+accepts Microsoft's licence terms, signs it in to GitHub or Microsoft, and runs
+its Remote Tunnel as a child of the Supervisor; see [VS Code](vscode.md).
+
 ### Signing in to a harness
 
 **Sign in** on a harness in Settings → Harnesses opens a window with a terminal
@@ -202,6 +206,10 @@ with a prompt-free ACP session and records the result as the harness's `signIn`
 job (`signedIn`, or the "Sign-in required: …" message), which Settings shows on
 the harness and the window shows before it closes. A completed login of a real
 account is not covered by automated tests.
+
+The VS Code tunnel signs in through the same window and endpoint, with
+`{agentId: "vscode-tunnel", provider: "github" | "microsoft"}`, running
+`code tunnel user login --provider <provider>` ([VS Code](vscode.md)).
 
 When an agent answers a new or resumed session with ACP's `auth_required` error
 (code -32000, "Authentication required"), starting a thread or listing its models
@@ -325,7 +333,7 @@ relay display name only and does not restart or reconnect a device.
 ## Settings navigation
 
 Settings contains Preferences, Notifications, Harness, Upstreams, Resources,
-Device, Workspace and Plugins. There are no Session or Advanced sections; stale
+Device, Workspace, VS Code ([Remote Tunnels](vscode.md)) and Plugins. There are no Session or Advanced sections; stale
 section links fall back to the first section. The composer's model key selects
 model and effort. Model menu → Harness settings retains harness plugins and the
 DSH panel, including on Treer scoped surfaces. Access levels are not shown or
