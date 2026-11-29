@@ -150,6 +150,11 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             "/api/threads/{thread}/plugins/{plugin}/actions/{action}",
             post(crate::plugins::action),
         )
+        // Owner only (`pockymoe_protocol::access`): a panel can be a shell.
+        .route(
+            "/api/threads/{thread}/plugins/{plugin}/panels/{panel}/open",
+            post(crate::web_panels::open),
+        )
         // Other devices of the same owner, through the relay (docs/cross-device-peer.zh.md).
         .route(
             "/api/peer/transport/certificate",
@@ -3493,6 +3498,12 @@ async fn update_plugin(
 ) -> Result<Json<Value>, ApiErr> {
     if let Some(enabled) = input.enabled {
         state.set_plugin_enabled(&id, enabled).map_err(map_err)?;
+        if !enabled {
+            crate::web_panels::stop_plugin(&state, &id).await;
+        }
+        if let Ok(module) = state.plugin_module(&id) {
+            module.enabled_changed(&state, enabled).await;
+        }
     }
     if let Some(enabled) = input.default_enabled {
         state

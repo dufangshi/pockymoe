@@ -19,6 +19,7 @@ croner = { version = "5", default-features = false, features = ["std", "chrono"]
 futures-util.workspace = true
 hostname.workspace = true
 hex.workspace = true
+percent-encoding = "2"
 sha2.workspace = true
 pockymoe-protocol.workspace = true
 rusqlite.workspace = true

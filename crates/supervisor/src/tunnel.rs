@@ -1290,6 +1290,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn state_with_relay_url(relay_url: &str) -> (TempDir, Arc<Supervisor>) {
+        state_with_plugins(relay_url, Vec::new())
+    }
+
+    pub(crate) fn state_with_plugins(
+        relay_url: &str,
+        plugins: Vec<Arc<dyn pockymoe_runtime::plugins::BuiltinPlugin>>,
+    ) -> (TempDir, Arc<Supervisor>) {
         quick_owner_probes();
         let directory = tempfile::tempdir().unwrap();
         let config = RuntimeConfig {
@@ -1321,7 +1328,11 @@ pub(crate) mod tests {
         let runtime = Arc::new(FakeRuntime::new(Provider::Codex)) as SharedRuntime;
         (
             directory,
-            Arc::new(Supervisor::new(config, database, vec![runtime])),
+            Arc::new(
+                Supervisor::new(config, database, vec![runtime])
+                    .with_builtin_plugins(plugins)
+                    .unwrap(),
+            ),
         )
     }
 

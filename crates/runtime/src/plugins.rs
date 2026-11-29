@@ -13,6 +13,7 @@ use crate::Supervisor;
 
 pub mod content_quality;
 pub mod external;
+pub mod vscode;
 
 pub const TERMINAL_PLUGIN_ID: &str = "remote-codex.terminal";
 pub const DSH_PLUGIN_ID: &str = "remote-codex.deepseek-harness";
@@ -105,6 +106,25 @@ fn validate_settings(plugin: &dyn BuiltinPlugin, values: &Value) -> Result<()> {
     plugin.validate_settings(values)
 }
 
+/// A page a plugin serves from a local web service, shown in a thread's dock
+/// (`capabilities.webPanels`). `icon` names one of the Web's panel icons.
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebPanel {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub icon: &'static str,
+}
+
+/// A panel's running service on the device's loopback.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WebPanelService {
+    pub port: u16,
+    /// A cookie the device adds to every request it forwards to the service,
+    /// and sets in a browser that does not send it yet (see `docs/vscode.md`).
+    pub upstream_cookie: Option<(String, String)>,
+}
+
 /// One accepted hook invocation. Settings are snapshotted before execution.
 pub struct PluginActionContext {
     pub supervisor: Arc<Supervisor>,
@@ -152,6 +172,45 @@ pub trait BuiltinPlugin: Send + Sync {
     async fn invoke(&self, _action: &str, _context: PluginActionContext) -> Result<Value> {
         bail!("plugin action not found")
     }
+    /// Web panels this plugin contributes to a thread's dock.
+    fn web_panels(&self) -> &'static [WebPanel] {
+        &[]
+    }
+    /// Start the panel's service, or return the one already running (one per
+    /// device). `settings` are the device's values.
+    async fn start_web_panel(
+        &self,
+        _supervisor: &Arc<Supervisor>,
+        _panel: &str,
+        _settings: &Value,
+    ) -> Result<WebPanelService> {
+        bail!("plugin has no web panel")
+    }
+    async fn stop_web_panel(&self, _panel: &str) {}
+    /// The application path (with query) a thread opens; `folder` is its
+    /// working directory or worktree.
+    fn web_panel_path(&self, _panel: &str, _folder: Option<&str>) -> String {
+        "/".into()
+    }
+    /// How long a panel's service keeps running after its last use.
+    fn web_panel_idle(&self, _settings: &Value) -> std::time::Duration {
+        std::time::Duration::from_secs(15 * 60)
+    }
+    /// Device-scope actions of a built-in plugin
+    /// (`POST /api/plugins/{id}/actions/{action}`, owner only).
+    fn device_actions(&self) -> &'static [&'static str] {
+        &[]
+    }
+    async fn device_action(
+        &self,
+        _supervisor: &Arc<Supervisor>,
+        _action: &str,
+        _input: Value,
+    ) -> Result<Value> {
+        bail!("plugin action not found")
+    }
+    /// After the device switch changed.
+    async fn enabled_changed(&self, _supervisor: &Arc<Supervisor>, _enabled: bool) {}
 }
 
 pub(crate) struct PluginHost {
@@ -166,6 +225,7 @@ impl Default for PluginHost {
                 Arc::new(TerminalPlugin),
                 Arc::new(DeepSeekPlugin),
                 Arc::new(content_quality::ContentQualityPlugin),
+                Arc::new(vscode::VsCodePlugin::default()),
             ]),
         }
     }
@@ -497,8 +557,42 @@ impl Supervisor {
         if let Some(caps) = dto.capabilities.as_object_mut() {
             caps.insert("actions".into(), json!(plugin.actions()));
             caps.insert("scopes".into(), json!(["device", "thread"]));
+            if !plugin.web_panels().is_empty() {
+                caps.insert("webPanels".into(), json!(plugin.web_panels()));
+            }
+            if !plugin.device_actions().is_empty() {
+                caps.insert("deviceActions".into(), json!(plugin.device_actions()));
+            }
         }
         dto
+    }
+
+    /// The registered module, for hosts of its contributions (web panels).
+    pub fn plugin_module(&self, id: &str) -> Result<Arc<dyn BuiltinPlugin>> {
+        self.plugins.get(id)
+    }
+
+    /// Run a built-in plugin's device-scope action (owner only).
+    pub async fn run_builtin_device_action(
+        self: &Arc<Self>,
+        id: &str,
+        action: &str,
+        input: Value,
+    ) -> Result<Value> {
+        let plugin = self.plugins.get(id)?;
+        ensure!(
+            plugin.device_actions().contains(&action),
+            "plugin action not found"
+        );
+        ensure!(
+            self.get_plugin(id)?.available != Some(false),
+            "plugin is unavailable"
+        );
+        ensure!(
+            serde_json::to_vec(&input)?.len() <= 65536,
+            "plugin input exceeds 64 KiB"
+        );
+        plugin.device_action(self, action, input).await
     }
 
     pub fn get_plugin(&self, id: &str) -> Result<PluginDto> {

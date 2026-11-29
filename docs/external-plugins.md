@@ -148,7 +148,8 @@ A plugin without permissions only receives its request and directories.
 
 ## Not yet supported
 
-- Plugin-provided Web UI. Settings → Plugins shows an installed plugin's
+- Plugin-provided Web UI, including [web panels](builtin-plugins.md#web-panels),
+  which only built-in plugins declare for now. Settings → Plugins shows an installed plugin's
   permissions, install record and recent runs, plus the output of its `status`
   action when it declares one: `{"summary": "…", "sections": [{"title": "…",
   "items": [{"label", "status", "statusText", "detail"}]}]}` with `status` one of

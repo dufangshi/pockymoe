@@ -141,14 +141,32 @@ pub async fn device_action(
     Path((id, action)): Path<(String, String)>,
     Json(input): Json<DeviceActionInput>,
 ) -> Result<impl axum::response::IntoResponse, ApiErr> {
-    let output = state
-        .run_external_plugin_action(&id, &action, input.input, "manual")
+    let output = run_device_action(&state, &id, &action, input.input)
         .await
         .map_err(map_err)?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(serde_json::json!({ "output": output })),
     ))
+}
+
+/// A device-scope action: a built-in plugin's own, or an installed plugin's process.
+async fn run_device_action(
+    state: &std::sync::Arc<pockymoe_runtime::Supervisor>,
+    id: &str,
+    action: &str,
+    input: serde_json::Value,
+) -> anyhow::Result<serde_json::Value> {
+    if state.get_plugin(id)?.source.as_deref() == Some("builtin") {
+        // Removing a plugin's software ends its panels first.
+        if action == "remove" {
+            crate::web_panels::stop_plugin(state, id).await;
+        }
+        return state.run_builtin_device_action(id, action, input).await;
+    }
+    state
+        .run_external_plugin_action(id, action, input, "manual")
+        .await
 }
 
 pub async fn runs(
@@ -188,13 +206,18 @@ pub(crate) async fn cli(
             let enabled = input["enabled"].as_bool().context("enabled required")?;
             state.get_plugin(id()?)?;
             state.set_plugin_enabled(id()?, enabled)?;
+            if !enabled {
+                crate::web_panels::stop_plugin(state, id()?).await;
+            }
+            state
+                .plugin_module(id()?)?
+                .enabled_changed(state, enabled)
+                .await;
             Ok(json!(state.get_plugin(id()?)?))
         }
         "pluginRun" => {
             let action = input["action"].as_str().context("action required")?;
-            let output = state
-                .run_external_plugin_action(id()?, action, input["input"].clone(), "manual")
-                .await?;
+            let output = run_device_action(state, id()?, action, input["input"].clone()).await?;
             Ok(json!({ "output": output }))
         }
         "pluginRuns" => state.external_plugin_runs(id()?),

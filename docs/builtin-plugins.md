@@ -1,8 +1,8 @@
 # Built-in feature plugins
 
 Built-in feature plugins are trusted modules compiled into the Rust runtime and
-the shared Web UI. They ship with the application. Terminal, DeepSeek Harness
-and [Content Quality](content-quality.md) use this registry. Third-party
+the shared Web UI. They ship with the application. Terminal, DeepSeek Harness,
+[Content Quality](content-quality.md) and [VS Code](vscode.md) use this registry. Third-party
 plugins installed from git share the same registry, settings and enablement;
 see [Installed plugins](external-plugins.md).
 
@@ -143,6 +143,50 @@ hooks; disabling automatic behavior cancels their pending work. Explicitly
 paused or cancelled hooks are not silently resumed. Hook registration and the
 turn-end event share the terminal-state transaction. Plugin configuration errors
 are logged without undoing the agent's completed turn.
+
+## Web panels
+
+A plugin can contribute a **web panel**: a page served by a local web service
+the plugin provides, shown in a thread's right dock (`ui-principles.md` §4).
+VS Code ([openvscode-server](vscode.md)) is the first one.
+
+The plugin declares the panel with `BuiltinPlugin::web_panels` (`id`, `label`,
+and an `icon` the Web knows, such as `code`); the descriptor lists it under
+`capabilities.webPanels`. It provides the service through `start_web_panel`
+(idempotent: one service per device, started on the first open, returning its
+loopback port and optionally a cookie the device adds to every request),
+`stop_web_panel`, `web_panel_path` (the path a thread opens, such as its
+folder) and `web_panel_idle` (how long an unused service keeps running, usually
+from its settings).
+
+```text
+POST /api/threads/{thread}/plugins/{plugin}/panels/{panel}/open
+     → {mappingId, path, leaseId?, expiresAt?}
+```
+
+Opening starts the service and maps its port as an embeddable
+([`embed`](port-previews.md#framing-and-embedding)) preview that records no
+thread, so only the device's owner can open it. The Web shows it with
+`EmbeddedPreview`. The route is owner-only whatever a share or grant allows
+(`terminal_route`): a panel serves a local application that can be a shell.
+It answers 409 with a code when the panel cannot open: `panel_disabled` (the
+plugin is off for the thread), `panel_environment` (the thread runs in an
+isolated environment; panel services run on the device), `panel_needs_relay`
+(no Relay preview gateway), `panel_not_installed`, `panel_installing`.
+
+Panels follow the same resolved state as everything else here: the device
+switch and the thread's override. The Supervisor stops a service whose mapping
+has had no preview connection and no open request for the idle period, removes
+its mapping, and on start removes panel mappings an earlier process left. The
+Web offers panels on desktop widths only and to the owner only
+(`visibleWebPanels`); it does not reopen one after a reload, because opening
+starts a service. Turning the plugin off stops its services.
+
+Built-in plugins can also declare device-scope actions (`device_actions`,
+`device_action`), run through the same owner-only route as installed plugins'
+actions (`POST /api/plugins/{id}/actions/{action}`, `pockymoe plugin run`), and
+react to the device switch (`enabled_changed`). VS Code uses them for `status`,
+`install` and `remove`.
 
 ## Frontend settings
 
