@@ -226,6 +226,18 @@ impl World {
         frames
     }
 
+    /// What the device does once it installed an attachment: ask for the
+    /// org's state. The answer goes to the device's socket, as the tunnel
+    /// sends it.
+    async fn installed(&self) {
+        let request = json!({"type": "relay.org-state.request", "orgId": self.org});
+        let frame = org_state_request(&self.f.state, DEVICE, &request)
+            .await
+            .expect("no org state for the request");
+        let tx = self.f.state.sockets.read().await[DEVICE].tx.clone();
+        tx.send(frame).await.unwrap();
+    }
+
     /// A request through the relay to the device, encrypted like a browser's
     /// (`x-rcd-*` headers) when `encrypted`.
     async fn device(&self, who: &str, method: Method, path: &str, encrypted: bool) -> StatusCode {
@@ -967,6 +979,23 @@ async fn org_state_is_pushed_on_connect_and_on_change_to_attached_devices_only()
     let first = w.add("member", ProjectRole::Contributor).await;
     let a = w.record(1, None, ("read", "read", false));
     assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    // Nothing yet: the owner's browser has not installed the record on the
+    // device, which would refuse the org.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), socket.next())
+            .await
+            .is_err(),
+        "pushed before the device installed the attachment"
+    );
+    // Once installed, the device asks; the relay answers on the tunnel.
+    let request = |org: &str| {
+        WsMessage::Text(
+            json!({"type": "relay.org-state.request", "orgId": org})
+                .to_string()
+                .into(),
+        )
+    };
+    socket.send(request(&w.org)).await.unwrap();
     let pushed = read(next(&mut socket).await);
     assert_eq!(pushed["type"], "relay.org-state");
     let state = &pushed["orgs"][0];
@@ -1047,6 +1076,15 @@ async fn org_state_is_pushed_on_connect_and_on_change_to_attached_devices_only()
             .is_err(),
         "another org's change reached the device"
     );
+    // Nor does asking for it, or for an org that does not exist.
+    socket.send(request(&beta)).await.unwrap();
+    socket.send(request("not-an-org")).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), socket.next())
+            .await
+            .is_err(),
+        "a request for another org was answered"
+    );
     socket.close(None).await.unwrap();
 
     // On every connect the device gets the state of its attachments; a first
@@ -1079,6 +1117,7 @@ async fn an_admin_detach_still_reaches_the_device_and_an_owner_detach_ends_pushe
     let mut frames = w.fake_device().await;
     let a = w.record(1, None, ("read", "read", false));
     assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    w.installed().await;
     assert_eq!(next_frame(&mut frames).await["type"], "relay.org-state");
     let cut = revocation(
         &w.org,
@@ -1102,9 +1141,11 @@ async fn an_admin_detach_still_reaches_the_device_and_an_owner_detach_ends_pushe
     let b = w.record(2, None, ("read", "read", false));
     let (status, body) = w.attach(&b).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
+    w.installed().await;
     next_frame(&mut frames).await;
     let c = w.record(3, Some("ws"), ("read", "read", false));
     assert_eq!(w.attach(&c).await.0, StatusCode::CREATED);
+    w.installed().await;
     next_frame(&mut frames).await;
     {
         // Forget the admin-detached one, so only owner detaches remain.
@@ -1886,6 +1927,7 @@ async fn a_revocation_cuts_off_a_live_websocket_and_preview() {
     w.add("member", ProjectRole::Contributor).await;
     let a = w.record(1, None, ("control", "write", true));
     assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    w.installed().await;
     next_frame(&mut frames).await;
     let url = format!(
         "{}/relay/devices/{DEVICE}/ws?token={}&threadId=thread-1",
@@ -1942,6 +1984,7 @@ async fn a_removed_owners_device_gets_no_member_data_and_the_owner_no_notices() 
     w.add("member", ProjectRole::Contributor).await;
     let a = w.record(1, None, ("read", "read", false));
     assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    w.installed().await;
     let pushed = next_frame(&mut frames).await;
     assert_eq!(
         pushed["orgs"][0]["memberships"].as_array().unwrap().len(),
@@ -1987,4 +2030,91 @@ async fn a_removed_owners_device_gets_no_member_data_and_the_owner_no_notices() 
         )
         .await;
     assert_eq!(listed["attachments"], json!([]));
+}
+
+#[tokio::test]
+async fn an_org_state_request_is_answered_only_for_a_live_attachment_and_is_rate_limited() {
+    let w = World::new("org-state-request", true).await;
+    let ask = |org: &str| json!({"type": "relay.org-state.request", "orgId": org});
+    // No attachment yet, a malformed request and an unknown org: nothing.
+    assert!(org_state_request(&w.f.state, DEVICE, &ask(&w.org))
+        .await
+        .is_none());
+    assert!(org_state_request(
+        &w.f.state,
+        DEVICE,
+        &json!({"type": "relay.org-state.request"})
+    )
+    .await
+    .is_none());
+    let member = w.add("member", ProjectRole::Contributor).await;
+    let a = w.record(1, None, ("read", "read", false));
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    assert!(org_state_request(&w.f.state, DEVICE, &ask("other-org"))
+        .await
+        .is_none());
+    assert!(
+        org_state_request(&w.f.state, "another-device", &ask(&w.org))
+            .await
+            .is_none()
+    );
+    // A live attachment: that org's state, with the project's certificates.
+    let frame: Value = serde_json::from_str(
+        &org_state_request(&w.f.state, DEVICE, &ask(&w.org))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(frame["type"], "relay.org-state");
+    assert_eq!(frame["orgs"].as_array().unwrap().len(), 1);
+    assert_eq!(frame["orgs"][0]["orgId"], w.org.as_str());
+    assert_eq!(frame["orgs"][0]["memberships"], json!([v(&member)]));
+    // Detached: the regular push still carries an admin's revocation, but a
+    // request is no longer answered.
+    let cut = revocation(
+        &w.org,
+        RevocationKind::Attachment,
+        &a.attachment_id,
+        tick(),
+        "founder",
+        1,
+    );
+    w.f.ok(
+        Method::DELETE,
+        &format!("/relay/attachments/{}", a.attachment_id),
+        "founder",
+        Some(json!({"revocation": v(&cut)})),
+    )
+    .await;
+    assert!(org_state_request(&w.f.state, DEVICE, &ask(&w.org))
+        .await
+        .is_none());
+    // Every request counts toward the device's limit, answered or not.
+    let b = w.record(2, None, ("read", "read", false));
+    assert_eq!(w.attach(&b).await.0, StatusCode::CREATED);
+    let mut answered = 0;
+    for _ in 0..ORG_STATE_REQUESTS_PER_MINUTE {
+        answered += usize::from(
+            org_state_request(&w.f.state, DEVICE, &ask(&w.org))
+                .await
+                .is_some(),
+        );
+    }
+    assert!(answered > 0 && answered < ORG_STATE_REQUESTS_PER_MINUTE as usize);
+    assert!(org_state_request(&w.f.state, DEVICE, &ask(&w.org))
+        .await
+        .is_none());
+}
+
+#[tokio::test]
+async fn an_expired_attachment_answers_no_org_state_request() {
+    let w = World::new("org-state-request-expired", true).await;
+    let mut a = w.record(1, None, ("read", "read", false));
+    a.expires_at = Some(now_ms() + 400);
+    a.signature = sign("outsider", &attachment_signing_input(&a));
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    let ask = json!({"type": "relay.org-state.request", "orgId": w.org});
+    assert!(org_state_request(&w.f.state, DEVICE, &ask).await.is_some());
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(org_state_request(&w.f.state, DEVICE, &ask).await.is_none());
 }

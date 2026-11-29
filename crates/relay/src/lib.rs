@@ -4583,6 +4583,12 @@ async fn handle_supervisor_with_timeout(
                                         }
                                     }
                                 }
+                                Some("relay.org-state.request") => {
+                                    // A device that installed an attachment asks for its org's state.
+                                    if let (Some(frame), Some(tx)) = (org_access::org_state_request(&state, &device_id, &msg).await, ack.upgrade()) {
+                                        let _ = tx.try_send(frame);
+                                    }
+                                }
                                 Some("preview.refused") => {
                                     preview::refused(&state, &device_id, connection_id, &msg);
                                 }

@@ -1547,6 +1547,42 @@ pub(crate) fn live_member(
     Ok(None)
 }
 
+/// The member keys a certificate names for this account key, whether it gives
+/// access or not: those this device holds and those `brought` with the
+/// registration. A registration that verifies under one of them but gets no
+/// access is refused as `membership_not_valid` rather than as an unknown
+/// account. Checking the browser certificate under the key first keeps this
+/// from telling anyone else which keys the device knows.
+pub(crate) fn member_keys(
+    c: &Connection,
+    account_key_id: &str,
+    brought: &[Value],
+) -> Result<Vec<PinnedAccount>> {
+    let mut keys: Vec<String> = c
+        .prepare(
+            "SELECT DISTINCT json_extract(certificate_json,'$.member.accountPublicKey')
+             FROM project_memberships WHERE account_key_id=?1 LIMIT 16",
+        )?
+        .query_map([account_key_id], |r| r.get::<_, Option<String>>(0))?
+        .filter_map(|key| key.transpose())
+        .collect::<rusqlite::Result<_>>()?;
+    keys.extend(
+        brought
+            .iter()
+            .filter(|m| m["member"]["accountKeyId"] == account_key_id)
+            .filter_map(|m| m["member"]["accountPublicKey"].as_str().map(str::to_owned))
+            .take(16),
+    );
+    keys.dedup();
+    Ok(keys
+        .into_iter()
+        .map(|account_public_key| PinnedAccount {
+            account_key_id: account_key_id.to_owned(),
+            account_public_key,
+        })
+        .collect())
+}
+
 /// The label an admin certified for a member, from the newest certificate.
 pub(crate) fn member_label(c: &Connection, user_id: &str) -> Result<Option<String>> {
     Ok(c.query_row(
@@ -1671,9 +1707,24 @@ pub(crate) async fn put_endpoint(
     if result.is_ok() {
         // A replaced attachment may narrow: close what lost access, as a detach does.
         crate::ports::close_unauthorized(&state);
+        if let Some(org) = input.attachment["orgId"].as_str() {
+            request_org_state(&state, org);
+        }
     }
     crate::secure_transport::invalidate_unauthorized_channels(&state);
     owner_trust::response(result)
+}
+
+/// Asks the relay for the org's state once this device holds an attachment of
+/// it: the relay cannot know when the owner's browser installs the record, and
+/// whatever it pushed before refused here (`org_unknown`). The relay answers
+/// with `relay.org-state`; an older relay ignores the frame and nothing waits
+/// for it, so members then get in with the certificates their browsers bring.
+fn request_org_state(state: &Supervisor, org: &str) {
+    crate::peer_link::send_to_relay(
+        state,
+        json!({"type": "relay.org-state.request", "orgId": org}),
+    );
 }
 
 pub(crate) async fn delete_endpoint(

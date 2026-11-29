@@ -446,10 +446,19 @@ device's owner keeps owner access.
 ### Org state for devices
 
 The relay sends a device `{"type": "relay.org-state", "orgs": [state, …]}`
-when its tunnel connects (after `relay.revocations`) and whenever the org
-state of an org it is attached to changes: roster revisions and forks,
+when its tunnel connects (after `relay.revocations`), whenever the org
+state of an org it is attached to changes (roster revisions and forks,
 certificates added or changed, members removed, projects closed, revocations
-stored, attachments created, replaced or detached and approvals stored. Each
+stored, attachments replaced or detached and approvals stored) and when the
+device asks for it. Creating an attachment pushes nothing: the device holds it
+only once the owner's browser has installed it, after the relay's answer, and
+would refuse the org (`org_unknown`). Instead the device sends
+`{"type": "relay.org-state.request", "orgId"}` after every install or
+replacement it accepted, and the relay answers with `relay.org-state` for that
+org alone, if the device has a live attachment in it (not detached or expired,
+its project and org open and enabled); any other request is ignored. A device
+may send 30 requests a minute; past that they are ignored too. Older relays
+ignore the frame, and nothing on the device waits for an answer. Each
 `state` is the `GET /relay/orgs/{orgId}/state` object for the device: the
 roster chain, fork evidence, the membership revocations of the projects it is
 attached to and every other revocation, the certificates of those projects
@@ -609,7 +618,10 @@ history may hold them. The device checks, in this order:
    `attachment_expired`, `org_closed`, `org_revoked`; a detached attachment needs
    a new ID).
 
-The answer is `{attachment, createdAt, createdBy, status: "live"}`. Sending the
+The answer is `{attachment, createdAt, createdBy, status: "live"}`, and the
+device then asks the relay for the org's state (`relay.org-state.request`,
+[org state for devices](#org-state-for-devices)), so its members'
+certificates arrive without a later org change. Sending the
 same attachment again is harmless and keeps `createdAt`; a new record with the
 same ID (another ceiling, scope or approval setting) replaces it, and members
 who lose all access lose their registration and previews at once. Owner
@@ -641,7 +653,8 @@ Org state reaches the device in two ways, with one body:
 
 - the relay's frame `{"type": "relay.org-state", "orgs": [state, …]}`, pushed
   for the orgs of the device's attachments when the tunnel connects and
-  whenever their state changes;
+  whenever their state changes, and for one org after the device installed or
+  replaced an attachment of it and asked with `relay.org-state.request`;
 - an encrypted `PUT /api/transport/org-state` with `state` or
   `{"orgs": [state, …]}`, from anyone (it needs no browser signature, like
   `PUT /api/transport/revocations`). Admin and member browsers use it, and the
@@ -722,7 +735,11 @@ that gives project access here now: an attachment that verifies and is live,
 the newest certificate for that project and key that verifies and is not
 revoked, and for an attachment with `requireApproval` an owner approval of that
 exact certificate. The user ID is the one the certificate names. Being an admin
-gives nothing.
+gives nothing. A member whose browser certificate verifies under the key of a
+certificate the device holds or the registration brought, but whose
+certificate gives no access now (revoked, its signer no longer counting,
+waiting for approval, no live attachment), is refused with
+`403 membership_not_valid`; any other unknown key gets `403 account_mismatch`.
 
 For each request the member's rows (`org::project_access`, one per live
 attachment of a project they belong to, their role clamped to the ceiling,

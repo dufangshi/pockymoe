@@ -28,6 +28,10 @@ const MAX_DEVICE_ATTACHMENTS: i64 = 64;
 /// Owner approvals per attachment, as a device holds at most.
 const MAX_APPROVALS: i64 = 1024;
 const MAX_LABEL_CHARS: usize = 200;
+/// `relay.org-state.request` frames a device may send per minute. Each answer
+/// builds one org's state, so a device cannot make the relay do unbounded work;
+/// an owner attaching many workspaces at once stays well below it.
+const ORG_STATE_REQUESTS_PER_MINUTE: u32 = 30;
 
 pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
     // User and device references cascade or are set to null, never RESTRICT.
@@ -705,8 +709,20 @@ pub(crate) fn device_frame(
     conn: &Connection,
     device: &str,
 ) -> std::result::Result<Option<String>, Fail> {
+    org_frame(conn, device, None)
+}
+
+/// [`device_frame`], limited to one org when `only` names it.
+fn org_frame(
+    conn: &Connection,
+    device: &str,
+    only: Option<&str>,
+) -> std::result::Result<Option<String>, Fail> {
     let mut states = Vec::new();
     for org_id in device_orgs(conn, device)? {
+        if only.is_some_and(|only| only != org_id) {
+            continue;
+        }
         let Some(org) = orgs::load_org(conn, &org_id) else {
             continue;
         };
@@ -746,6 +762,66 @@ pub(crate) fn device_frame(
         (!states.is_empty())
             .then(|| json!({"type": "relay.org-state", "orgs": states}).to_string()),
     )
+}
+
+/// `{"type": "relay.org-state.request", "orgId"}`: a device that has just
+/// installed or replaced an attachment asks for that org's state, since the
+/// relay cannot know when the owner's browser installs the record there. The
+/// answer is the `relay.org-state` frame for that org alone, or `None` when the
+/// device has no live attachment in the org, or asked more often than
+/// [`ORG_STATE_REQUESTS_PER_MINUTE`].
+pub(crate) async fn org_state_request(
+    state: &AppState,
+    device: &str,
+    message: &Value,
+) -> Option<String> {
+    let org = message.get("orgId").and_then(Value::as_str)?;
+    if !state.admission.allow(
+        format!("org-state-request:{device}"),
+        ORG_STATE_REQUESTS_PER_MINUTE,
+        60,
+    ) {
+        tracing::info!(%device, "Org state request over the limit");
+        return None;
+    }
+    let conn = state.store.conn.lock().await;
+    let live = live_attachment_in(&conn, device, org)
+        .inspect_err(|_| tracing::warn!(%device, "Org state request could not be checked"))
+        .ok()?;
+    if !live {
+        return None;
+    }
+    org_frame(&conn, device, Some(org))
+        .inspect_err(|_| tracing::warn!(%device, "Org state for a device could not be built"))
+        .ok()
+        .flatten()
+}
+
+/// Whether the device has a live attachment (not detached or expired, its
+/// project and org open and enabled) in the org.
+fn live_attachment_in(
+    conn: &Connection,
+    device: &str,
+    org: &str,
+) -> std::result::Result<bool, Fail> {
+    let ids: Vec<String> = conn
+        .prepare(
+            "SELECT id FROM relay_project_attachments
+             WHERE device_id=?1 AND org_id=?2 AND revoked_at IS NULL LIMIT 64",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(params![device, org], |row| row.get(0))?
+                .collect()
+        })
+        .map_err(sql)?;
+    for id in ids {
+        if let Some(stored) = load(conn, &id)? {
+            if status(conn, &stored) == "live" {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Push the org state to every connected device attached to the org, after
@@ -1186,7 +1262,10 @@ async fn attach(
         audit_detail(&attachment),
     );
     tx.commit().map_err(sql)?;
-    schedule_device_push(&state, &attachment.device_id);
+    // No push here: the device does not hold the attachment until the owner's
+    // browser installs it, after this answer, so it would refuse the org
+    // (`org_unknown`). The device asks with `relay.org-state.request` once
+    // the install succeeded.
     let stored = load(&conn, &attachment.attachment_id)?.ok_or_else(|| internal("lost"))?;
     let mut value = stored.json(true);
     value["deviceInstall"] = device_install(&conn, &project, &stored.record_json)?;

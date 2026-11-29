@@ -541,11 +541,17 @@ pub(crate) async fn upstream_directory(state: &Supervisor) -> Result<Vec<Value>>
         .ok_or_else(|| anyhow!("Upstream catalog unavailable"))
 }
 pub(crate) fn announce_upstreams(state: &Supervisor, rows: Value) {
+    send_to_relay(
+        state,
+        json!({"type":"relay.heartbeat","upstreamConnections":rows}),
+    );
+}
+/// Sends a frame on the current relay tunnel, if one is connected. Nothing
+/// waits for an answer.
+pub(crate) fn send_to_relay(state: &Supervisor, frame: Value) {
     let l = link(state);
     let guard = l.state.lock().unwrap();
     if let Some(c) = &guard.connection {
-        let _ = c
-            .outgoing
-            .send(json!({"type":"relay.heartbeat","upstreamConnections":rows}));
+        let _ = c.outgoing.send(frame);
     }
 }
