@@ -960,6 +960,11 @@ pub(crate) fn notify_member_added(
             "actorUserId": actor,
             "role": role.as_str(),
             "approvalRequired": require,
+            // For the Web to word the entry in the reader's language.
+            "projectName": project.name,
+            "actorUsername": actor_name,
+            "memberUsername": member_name,
+            "deviceNames": names,
             "occurredAt": now,
         });
         if conn.execute(

@@ -485,7 +485,10 @@ subscribed browsers and apps and an entry in their notifications
 (`GET /relay/account/workbench`), for example "alice (admin) joined project
 Web as a contributor. The project can use mac." The entry links to
 `/desktop/projects/{projectId}`, says when new members need the owner's
-approval, and is not muted by turn preferences. The person who made the change
+approval, and is not muted by turn preferences. Besides its English `title` it
+carries its parts (`projectId`, `projectName`, `actorUsername`,
+`memberUsername`, `role`, `approvalRequired`, `deviceNames`), so the Web words
+it in the reader's language. The person who made the change
 and the person added are not told about their own devices.
 
 ### What each person sees

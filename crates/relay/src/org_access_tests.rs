@@ -1229,6 +1229,19 @@ async fn attached_device_owners_read_the_org_state_and_are_told_who_was_added() 
         mine["notifications"][0]["href"],
         format!("/desktop/projects/{}", w.project)
     );
+    // The parts, for the Web to word the entry in the reader's language.
+    let entry = mine["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["memberUsername"] == "member")
+        .unwrap();
+    assert_eq!(entry["kind"], "projectMember");
+    assert_eq!(entry["projectName"], "Web");
+    assert_eq!(entry["actorUsername"], "founder");
+    assert_eq!(entry["role"], "contributor");
+    assert_eq!(entry["deviceNames"], json!(["mac"]));
+    assert_eq!(entry["approvalRequired"], false);
     let theirs = f
         .ok(Method::GET, "/relay/account/workbench", "member", None)
         .await;
