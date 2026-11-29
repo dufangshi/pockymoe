@@ -34,7 +34,7 @@ export function gatewayCode(event: MessageEvent, frame: Window | null | undefine
  * framing, and the Web and the preview base must be on the same site: browsers
  * do not keep the SameSite=Lax preview cookie in a cross-site frame.
  */
-export function EmbeddedPreview({ deviceId, mappingId, title, path = '/', lease, className }: {
+export function EmbeddedPreview({ deviceId, mappingId, title, path = '/', lease, className, onGatewayCode }: {
   deviceId: string;
   mappingId: string;
   /** The frame's accessible name. */
@@ -44,11 +44,16 @@ export function EmbeddedPreview({ deviceId, mappingId, title, path = '/', lease,
   /** A lease already held, such as a CLI link's; otherwise the device is asked. */
   lease?: PreviewLease;
   className?: string;
+  /** Every gateway answer the frame reports, for answers its owner resolves
+      (a panel whose service stopped is opened again by its host). */
+  onGatewayCode?: (code: string) => void;
 }) {
   useI18n();
   const frame = useRef<HTMLIFrameElement>(null);
   const supplied = useRef(lease);
   const reopened = useRef(0);
+  const report = useRef(onGatewayCode);
+  report.current = onGatewayCode;
   const [src, setSrc] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
@@ -66,6 +71,7 @@ export function EmbeddedPreview({ deviceId, mappingId, title, path = '/', lease,
   useEffect(() => {
     const listen = (event: MessageEvent) => {
       const code = gatewayCode(event, frame.current?.contentWindow, src);
+      if (code) report.current?.(code);
       if (!code || !REOPEN.has(code) || Date.now() - reopened.current < REOPEN_INTERVAL_MS) return;
       reopened.current = Date.now();
       // The device no longer accepts that lease: ask for a new one.

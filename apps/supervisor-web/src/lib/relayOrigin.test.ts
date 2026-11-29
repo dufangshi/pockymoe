@@ -23,6 +23,10 @@ describe('relay network origin', () => {
     expect(relayUrl('/relay/portal', 'http://localhost:4188')).toBe('http://localhost:4189/relay/portal');
     expect(relaySocketUrl('/relay/ws', 'http://localhost:4188')).toBe('ws://localhost:4189/relay/ws');
   });
+  it('accepts HTTP on loopback names under localhost, as the worker is told the page origin', () => {
+    expect(relayOrigin('http://remote.pm.localhost:19991', 'http://remote.pm.localhost:19991')).toBe('http://remote.pm.localhost:19991');
+    expect(() => relayOrigin('http://web.example.test', 'http://localhost.example.test')).toThrow();
+  });
   it('includes cookies on relay fetches while preserving unrelated request options', () => {
     vi.stubEnv('VITE_POCKYMOE_RELAY_ORIGIN', 'https://relay.example.test');
     expect(relayFetchInit('https://relay.example.test/relay/portal', { method: 'POST' })).toEqual({ method: 'POST', credentials: 'include' });

@@ -12,7 +12,9 @@ export function configuredRelayOrigin() {
 }
 function validateRelayOrigin(configured: string): string {
   const url = new URL(configured);
-  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  // `*.localhost` is loopback too (RFC 6761); browsers treat it as secure. The
+  // same-site preview tests serve the Web on such a name.
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || url.hostname.endsWith('.localhost');
   if (!(url.protocol === 'https:' || (url.protocol === 'http:' && local)) ||
       url.username || url.password || url.pathname !== '/' || url.search || url.hash)
     throw new Error('Relay must be an HTTPS origin (HTTP is allowed for localhost)');
