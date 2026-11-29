@@ -501,6 +501,16 @@ the share. It also opens a link whose service was stopped and expects the
 gateway's page at once. `ports::tests` and `preview::tests` cover each refusal
 reason and its status; `port_listeners` and `harness_release` tests cover
 finding a thread's listening processes.
+`e2e/preview-embed.spec.ts` (with `-c playwright.account-key.config.ts`) frames
+previews in the Relay-served Web on a same-site topology (`remote.pm.localhost` and
+`p-*.pm.localhost`): an embeddable mapping opens in a frame through the open
+request and its cookie is set there, an ordinary mapping keeps the app's refusal, a
+frame without a session gets `sign-in-required` and its message, a foreign
+same-site page is refused although the browser sends it the cookie, and a
+cross-site page does not get the cookie. With `E2E_OPENVSCODE_SERVER` set to an
+openvscode-server directory it also edits and saves a file and runs a terminal
+command in the embedded editor. openvscode-server needs no launch step of its
+own: the ordinary 303 from the launch address works in a frame.
 
 ## References
 
