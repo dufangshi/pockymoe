@@ -36,7 +36,7 @@ def validate(env, relay_host=False):
 
 def mask_values(env):
     values = set()
-    for name in ['POCKYMOE_RELAY_ORIGIN', 'POCKYMOE_LEGACY_RELAY_ORIGIN', 'POCKYMOE_WEB_DOMAIN']:
+    for name in ['POCKYMOE_RELAY_ORIGIN', 'POCKYMOE_LEGACY_RELAY_ORIGIN', 'POCKYMOE_WEB_DOMAIN', 'POCKYMOE_PORT_PREVIEW_BASE_URL']:
         value = env.get(name, '')
         if value:
             values.add(value)

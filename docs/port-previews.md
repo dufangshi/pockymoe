@@ -376,6 +376,61 @@ default, and passing the origin's page through is an Enterprise setting), which
 hid the explanation and read as a broken Relay. A Relay that does not know
 `preview.refused` ignores the frame and keeps its 10-second deadline.
 
+## Framing and embedding
+
+Every response from a preview origin, the application's and the gateway's own
+pages alike, carries an added
+`Content-Security-Policy: frame-ancestors 'self' <Web origin>`. The Web origin is
+`POCKYMOE_WEB_ORIGIN`, or else the origin of `POCKYMOE_PUBLIC_BASE_URL`. Only the
+Pockymoe Web and the preview itself can frame a preview. Without it, any page on
+the same site, another preview included, could frame a signed-in preview, because
+the preview cookie is `SameSite=Lax` (clickjacking).
+
+Browsers enforce every policy they receive, so this policy is added to the
+application's own instead of replacing it. An ordinary mapping keeps the
+application's CSP, its `frame-ancestors` included, and its `X-Frame-Options`.
+Browsers ignore `X-Frame-Options` once a policy has `frame-ancestors`, so an
+application's `DENY` or `SAMEORIGIN` without a `frame-ancestors` of its own is also
+restated as `frame-ancestors 'none'` or `'self'`.
+
+An **embeddable** mapping (`embed`) is one the Web shows in a frame. It is set with
+`pockymoe preview create --embed` (`--no-embed` clears it; omitted, an existing
+mapping keeps it) or by the device for a panel it embeds. The device stores the flag
+with the mapping, reports it in its heartbeat and in the CLI's `embed` field. For such a mapping
+the gateway removes the application's `X-Frame-Options` and the `frame-ancestors`
+directives of its CSP, keeps the CSP's other directives, and adds its own policy: the
+Web may frame it, nobody else.
+
+The Web's own CSP allows the frames. A Relay that serves the Web adds
+`<scheme>://*.<preview base host>[:port]` from `POCKYMOE_PORT_PREVIEW_BASE_URL` to
+`frame-src`; the static Web build reads the same variable when it is built (the
+Pages workflow takes it from the optional repository secret of that name). CSP
+host sources cannot express `p-*`, so this covers every subdomain of the preview
+base. That is acceptable because `frame-src` only says what the Web may load into
+its frames, and the Web frames only launch addresses from the Relay; what protects a
+preview from being framed is its `frame-ancestors`. A dedicated preview domain
+narrows the wildcard.
+
+A frame cannot use the top-level sign-in handoff
+([opening](#opening-and-latency)). The Web opens a frame like **Open**: it posts
+`POST .../port-mappings/{mappingId}/open` and sets the frame's address to the
+one-time launch address, which sets the preview cookie inside the frame. This works
+only when the Web and the preview base are on the same site, such as
+`app.example.com` and `p-….example.com`: browsers neither set nor send
+`SameSite=Lax` cookies in a cross-site frame, so a Web on another site opens
+previews in a tab. A frame that loads a preview without a preview session gets a 401
+page, `x-pockymoe-gateway: sign-in-required`, instead of the sign-in redirect.
+
+In a frame, every gateway page sends its code to the parent page with
+`postMessage({type: 'pockymoe-preview-gateway', code})`. The message carries only
+the code, and `frame-ancestors` limits the parent to the preview or the Web.
+The Web's `EmbeddedPreview` component (`apps/supervisor-web/src/components/`)
+does all of this: it opens the frame through the open request, shows the gateway's
+pages in it, and opens the preview again, at most every 30 seconds, when its frame
+reports `sign-in-required` or `lease-required` (asking the device for a new lease
+in the second case). Other answers, such as `service-not-running`, stay on screen
+with their **Try again** link.
+
 ## Compatibility and limits
 
 The same Rust loopback transport works on macOS, Windows and Linux. On WSL or
@@ -387,12 +442,14 @@ The local upstream must use **HTTP**, not a self-signed HTTPS server or arbitrar
 TCP service. Browser-to-Relay and Supervisor-to-Relay use TLS in a public setup.
 Absolute localhost HTTP redirects are rewritten to the preview origin, and
 application cookie Domain attributes are removed so cookies belong to that
-mapping. Application CSP and frame restrictions are preserved.
+mapping. The application's CSP is kept; the gateway adds a policy of its own that
+limits who may frame a preview ([framing](#framing-and-embedding)).
 
 A web application that hardcodes localhost in JavaScript, checks its public
 origin, or uses a second port for hot reload may need application configuration.
 Use same-origin WebSocket URLs or explicitly configure the app’s public HMR URL.
-Do not disable its host/origin checks globally. Previews open in new tabs.
+Do not disable its host/origin checks globally. Previews open in new tabs, except
+embeddable ones that the Web shows in a frame.
 
 The gateway authenticates the preview account and validates the browser Origin
 before forwarding. It then sends `Host: 127.0.0.1:<port>` and, if an Origin was
@@ -405,7 +462,8 @@ create the mapping with `pockymoe preview create --origin preserve`: the browser
 Origin and Referer (already checked to be the preview origin) are forwarded
 unchanged, and the app should allow the returned `origin`. The mode is stored with
 the mapping and reported to the Relay; renewing without `--origin` keeps it, and
-`--origin loopback` restores the default. Ordinary Vite dev servers allow
+`--origin loopback` restores the default. `--embed` works the same way for
+[framing](#framing-and-embedding). Ordinary Vite dev servers allow
 IP addresses by default, so a preview hostname does not normally need adding to
 `server.allowedHosts`. This is separate from listening on an accessible address:
 the service must still accept connections from the Supervisor's loopback.
@@ -433,7 +491,7 @@ chat-localhost links. It still registers accounts with a password and has not
 run since registration moved to account keys; until it is ported to
 `e2e/helpers/account-key.ts`, the preview-lease case below is the maintained
 browser coverage. `preview::tests` covers origin/config validation, header
-rewrites, reconnect cancellation, failed-upgrade resource cleanup and which
+rewrites, framing policies, reconnect cancellation, failed-upgrade resource cleanup and which
 recipients open a thread's mapping until their access ends. Web unit tests
 cover local link parsing, confirmation and unavailable configuration.
 `e2e/account-key-trust.spec.ts` (preview leases) opens Web and CLI links on a
@@ -443,6 +501,16 @@ the share. It also opens a link whose service was stopped and expects the
 gateway's page at once. `ports::tests` and `preview::tests` cover each refusal
 reason and its status; `port_listeners` and `harness_release` tests cover
 finding a thread's listening processes.
+`e2e/preview-embed.spec.ts` (with `-c playwright.account-key.config.ts`) frames
+previews in the Relay-served Web on a same-site topology (`remote.pm.localhost` and
+`p-*.pm.localhost`): an embeddable mapping opens in a frame through the open
+request and its cookie is set there, an ordinary mapping keeps the app's refusal, a
+frame without a session gets `sign-in-required` and its message, a foreign
+same-site page is refused although the browser sends it the cookie, and a
+cross-site page does not get the cookie. With `E2E_OPENVSCODE_SERVER` set to an
+openvscode-server directory it also edits and saves a file and runs a terminal
+command in the embedded editor. openvscode-server needs no launch step of its
+own: the ordinary 303 from the launch address works in a frame.
 
 ## References
 

@@ -158,6 +158,7 @@ secrets used by the deployment workflows are:
 | `POCKYMOE_RELAY_ORIGIN` | Existing Relay HTTPS origin, also fed into the Pages Web build | `https://relay.example.com` |
 | `POCKYMOE_WEB_DOMAIN` | Pages CNAME, asset carry-forward host, and Relay redirect/preflight target | `app.example.com` |
 | `POCKYMOE_LEGACY_RELAY_ORIGIN` | Former Relay origin whose isolation the deployment checks | `https://legacy-relay.example.com` |
+| `POCKYMOE_PORT_PREVIEW_BASE_URL` | Optional: the Relay's preview base; the Pages Web CSP then frames its subdomains ([framing](port-previews.md#framing-and-embedding)) | `https://example.com` |
 
 Relay deployment also requires the following repository secrets (available to
 its `relay-rust-canary` job):

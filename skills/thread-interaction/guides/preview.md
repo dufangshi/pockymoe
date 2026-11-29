@@ -50,6 +50,11 @@ pockymoe preview stop 4013
   redirect checks) then rejects POSTs or WebSockets that work on localhost:
   create the mapping with `--origin preserve` and allow the returned `origin`.
   A 403 the gateway itself returns carries `x-pockymoe-gateway`.
+- Previews open in a tab; the app's own X-Frame-Options and CSP still apply, and
+  only the Pockymoe Web may frame any preview. `--embed` is for an app the
+  Pockymoe Web shows in a frame: the gateway then replaces the app's own
+  framing rules, so only the Web can frame it. Do not add it to make an app
+  framable elsewhere; `--no-embed` turns it off.
 - When the service is down, the user's browser shows the gateway's own page
   ("Nothing is running on this port", header `x-pockymoe-gateway`), not the
   application. That is a stopped service, not a Relay fault: start it again.

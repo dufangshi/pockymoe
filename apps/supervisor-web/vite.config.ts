@@ -150,6 +150,7 @@ export default defineConfig(({ mode }) => {
       ...(staticWeb ? [staticHosting(
         env.VITE_POCKYMOE_RELAY_ORIGIN ?? process.env.VITE_POCKYMOE_RELAY_ORIGIN ?? '',
         process.env.POCKYMOE_WEB_DOMAIN ?? '',
+        process.env.POCKYMOE_PORT_PREVIEW_BASE_URL ?? '',
       )] : []),
       react(),
       tailwindcss(),

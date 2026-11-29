@@ -287,7 +287,10 @@ VITE_POCKYMOE_RELAY_ORIGIN=https://relay.example.com POCKYMOE_WEB_DOMAIN=app.exa
 node scripts/check-static-web.mjs   # with the same two variables set
 ```
 
-`POCKYMOE_WEB_DOMAIN` is the Web host name and is required. The build selects
+`POCKYMOE_WEB_DOMAIN` is the Web host name and is required. Set
+`POCKYMOE_PORT_PREVIEW_BASE_URL` to the Relay's value as well so that the Web may
+show embeddable port previews in frames: its CSP `frame-src` then allows the preview
+base's subdomains ([framing](port-previews.md#framing-and-embedding)). The build selects
 relay mode at compile time, so it needs no inline script. Add
 `VITE_POCKYMOE_LEGACY_UPGRADE=0` to leave out the security upgrade (**Continue
 with this password**). Besides the app, `apps/supervisor-web/dist/` contains:

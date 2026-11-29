@@ -2,8 +2,25 @@ import type { Plugin } from 'vite';
 import path from 'node:path';
 import { copyFileSync } from 'node:fs';
 
+/**
+ * The CSP source for frames of port previews, from the Relay's preview base
+ * (`POCKYMOE_PORT_PREVIEW_BASE_URL`, such as `https://example.com`). CSP cannot
+ * say `p-*`, so this allows every subdomain of the base; each preview's own
+ * frame-ancestors decides who may frame it (docs/port-previews.md).
+ */
+export function previewFrameSource(base: string): string {
+  if (!base.trim()) return '';
+  let url: URL;
+  try { url = new URL(base.trim()); } catch { throw new Error('POCKYMOE_PORT_PREVIEW_BASE_URL must be an HTTP(S) domain origin'); }
+  const local = url.hostname === 'localhost' || url.hostname.endsWith('.localhost');
+  if (!(url.protocol === 'https:' || (url.protocol === 'http:' && local)) || !/^[a-z0-9.-]+$/.test(url.hostname) ||
+      /^[\d.]+$/.test(url.hostname) || url.pathname !== '/' || url.username || url.password || url.search || url.hash)
+    throw new Error('POCKYMOE_PORT_PREVIEW_BASE_URL must be an HTTP(S) domain origin');
+  return `${url.protocol}//*.${url.host}`;
+}
+
 // Header/rewrite files consumed by static hosts (for example Cloudflare Pages).
-export function staticHosting(relay: string, domain: string): Plugin {
+export function staticHosting(relay: string, domain: string, previewBase = ''): Plugin {
   if (domain.length > 253 || !domain.includes('.') ||
       !domain.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)))
     throw new Error('POCKYMOE_WEB_DOMAIN must be a DNS hostname');
@@ -17,7 +34,8 @@ export function staticHosting(relay: string, domain: string): Plugin {
     origin = url.origin;
     websocket = `${url.protocol === 'https:' ? 'wss:' : 'ws:'}//${url.host}`;
   }
-  const csp = `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: ${origin}; media-src 'self' blob: ${origin}; font-src 'self' data:; connect-src 'self' ${origin} ${websocket}; worker-src 'self' blob:; frame-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' ${origin}`;
+  const previews = previewFrameSource(previewBase);
+  const csp = `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: ${origin}; media-src 'self' blob: ${origin}; font-src 'self' data:; connect-src 'self' ${origin} ${websocket}; worker-src 'self' blob:; frame-src 'self' blob:${previews ? ` ${previews}` : ''}; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' ${origin}`;
   return {
     name: 'static-host-security',
     apply: 'build',

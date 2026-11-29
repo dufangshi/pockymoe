@@ -177,7 +177,7 @@ VITE_POCKYMOE_RELAY_ORIGIN=https://relay.example.com POCKYMOE_WEB_DOMAIN=app.exa
 node scripts/check-static-web.mjs   # 设置同样的两个变量
 ```
 
-`POCKYMOE_WEB_DOMAIN` 是网页的主机名，必须设置。这个构建在编译时选定 relay 模式，不需要内联脚本。加上 `VITE_POCKYMOE_LEGACY_UPGRADE=0` 可去掉安全升级（「Continue with this password」）。`apps/supervisor-web/dist/` 中除了网页本身还有：
+`POCKYMOE_WEB_DOMAIN` 是网页的主机名，必须设置。把 `POCKYMOE_PORT_PREVIEW_BASE_URL` 也设为 Relay 上的同一值，网页才能在框架里显示可嵌入的端口预览：CSP 的 `frame-src` 会允许预览基础域名的子域（见 [framing](port-previews.md#framing-and-embedding)）。这个构建在编译时选定 relay 模式，不需要内联脚本。加上 `VITE_POCKYMOE_LEGACY_UPGRADE=0` 可去掉安全升级（「Continue with this password」）。`apps/supervisor-web/dist/` 中除了网页本身还有：
 
 - `index.html` 里以 `<meta http-equiv>` 标签写入的内容安全策略（CSP），包含响应头版本中除 `frame-ancestors` 以外的全部指令，以及 `no-referrer` 的 referrer 策略；
 - `404.html`：`index.html` 的副本，在 GitHub Pages 等托管服务上作为 SPA 回退；

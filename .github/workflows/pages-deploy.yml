@@ -53,6 +53,8 @@ jobs:
       VITE_POCKYMOE_RELAY_ORIGIN: ${{ secrets.POCKYMOE_RELAY_ORIGIN }}
       VITE_POCKYMOE_LEGACY_UPGRADE: ${{ vars.POCKYMOE_LEGACY_UPGRADE || '1' }}
       POCKYMOE_WEB_DOMAIN: ${{ secrets.POCKYMOE_WEB_DOMAIN }}
+      # Optional: the Relay's preview base; the Web may then frame previews.
+      POCKYMOE_PORT_PREVIEW_BASE_URL: ${{ secrets.POCKYMOE_PORT_PREVIEW_BASE_URL }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
