@@ -34,6 +34,7 @@ pub mod restart;
 pub mod service;
 pub mod thread_images;
 pub mod upstreams;
+pub mod vscode_tunnel;
 pub mod worktrees;
 
 pub use actor::{EventBus, SharedRuntime};

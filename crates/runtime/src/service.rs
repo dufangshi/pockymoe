@@ -377,6 +377,8 @@ pub struct Supervisor {
     update_recovering: std::sync::Mutex<HashSet<String>>,
     pub maintenance_gate: Arc<tokio::sync::RwLock<()>>,
     pub management_jobs: std::sync::Mutex<HashMap<String, Value>>,
+    /// The owner's VS Code Remote Tunnel (`vscode_tunnel`).
+    pub vscode_tunnel: crate::vscode_tunnel::Manager,
     pub(crate) storage: storage::StorageState,
     steer_locks: Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     pub(crate) local_session_homes: LocalSessionHomes,
@@ -528,6 +530,7 @@ impl Supervisor {
             live: Mutex::new(HashMap::new()),
             harness_gates: Default::default(),
             management_jobs: Default::default(),
+            vscode_tunnel: Default::default(),
             storage: Default::default(),
             maintenance_gate: Default::default(),
             update_lock: Default::default(),

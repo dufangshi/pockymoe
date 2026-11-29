@@ -218,6 +218,10 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             get(crate::management::harnesses),
         )
         .route("/api/management/jobs", get(crate::management::jobs))
+        .route(
+            "/api/management/vscode-tunnel",
+            get(crate::vscode_tunnel::status).post(crate::vscode_tunnel::action),
+        )
         .merge(
             axum::Router::new()
                 .route(

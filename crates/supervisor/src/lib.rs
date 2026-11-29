@@ -46,6 +46,7 @@ mod thread_uploads;
 mod treer;
 mod tunnel;
 mod upstreams;
+mod vscode_tunnel;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -95,6 +96,8 @@ pub async fn serve(state: Arc<Supervisor>) -> Result<()> {
         });
     }
     thread_uploads::spawn_sweeper(state.clone());
+    // A tunnel the owner left on starts again with the Supervisor (docs/vscode.md).
+    pockymoe_runtime::vscode_tunnel::spawn_autostart(state.clone());
     distribution::spawn_disk_cleanup(state.clone());
     let hub = treer::Hub::new(state.clone(), listener.local_addr()?.port())?;
     // A restart with no active turns still needs its startup outcome recorded.

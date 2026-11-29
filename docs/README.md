@@ -43,6 +43,7 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [Thread interaction CLI](thread-interaction.md) and [cross-device peers](cross-device-peer.zh.md)
 - [Source control hosts, pull requests and issues](source-control.md)
 - [Git](git.md): turn checkpoints, restore, rewind, diffs and Git writes
+- [VS Code through Remote Tunnels](vscode.md): the owner's official VS Code on vscode.dev, install, sign-in, running, privacy
 - [Worktree management](worktrees.md): thread working copies, actual cwd and controlled execution
 - [Agent isolation](agent-isolation.md): keep agents outside a device or workspace out of it
 - [Dokploy execution environments](environments.md): same-storage mounts, lifecycle, limits and worker isolation

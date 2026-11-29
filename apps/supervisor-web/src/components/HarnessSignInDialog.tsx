@@ -28,16 +28,20 @@ function effectiveTheme(): 'light' | 'dark' {
  * the device that runs the harness's own sign-in command from the device's
  * catalog. The device checks the harness again when the command ends; closing
  * the window ends a sign-in still running. `onClose` runs after either, so the
- * opener reloads the harness's state.
+ * opener reloads the harness's state. The VS Code tunnel signs in through
+ * the same window: `agentId` "vscode-tunnel" with the account's `provider`.
  */
 export function HarnessSignInDialog({
   deviceId,
   agentId,
+  provider,
   name,
   onClose,
 }: {
   deviceId: string | null;
   agentId: string;
+  /** The VS Code tunnel's account: `github` or `microsoft`. */
+  provider?: 'github' | 'microsoft';
   name: string;
   onClose: () => void;
 }) {
@@ -58,7 +62,7 @@ export function HarnessSignInDialog({
     mounted.current = true;
     started.current ??= request<Started>(`${apiRoot}/shells/sign-in`, {
       method: 'POST',
-      body: JSON.stringify({ agentId }),
+      body: JSON.stringify(provider ? { agentId, provider } : { agentId }),
     });
     let active = true;
     started.current.then(({ shell, command }) => {
@@ -79,7 +83,7 @@ export function HarnessSignInDialog({
         void pending.then(({ shell }) => terminate(shell.id), () => undefined);
       }, 0);
     };
-  }, [apiRoot, agentId]);
+  }, [apiRoot, agentId, provider]);
 
   // The device records the check as the harness's `signIn` job.
   useEffect(() => {

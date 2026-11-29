@@ -57,6 +57,7 @@ import {
   relayDeviceIdFromPath,
 } from '../lib/relayRoutes';
 import { isTourDevice, onTourRoute } from '../lib/tourSandbox/tourDevice';
+import { useVsCodeTunnelName, vsCodeTunnelUrl } from '../lib/vscodeTunnel';
 
 function sortWorkspaces(left: WorkspaceDto, right: WorkspaceDto) {
   if (left.isFavorite !== right.isFavorite) {
@@ -139,6 +140,10 @@ export function WorkspacesPage() {
   const [deleteError, setDeleteError] = useState<string | null>(null);
   // A recipient of workspace shares sees those workspaces only, without the owner's actions.
   const [sharedOnly, setSharedOnly] = useState(false);
+  // The owner's Remote Tunnel, while it runs (docs/vscode.md): the device's
+  // owner through the relay, or this Supervisor's own page in local mode.
+  const vsCodeOwner = !sharedOnly && !isTourDevice(deviceId) && (deviceId ? Boolean(shareDeviceId) : !relayModeActive());
+  const vsCodeName = useVsCodeTunnelName(deviceId, vsCodeOwner);
 
   useEffect(() => {
     let cancelled = false;
@@ -411,6 +416,7 @@ export function WorkspacesPage() {
                   openHref: currentThreadsHref(workspace.id),
                   newThreadHref: currentNewThreadHref(workspace.id),
                   canShare: Boolean(shareDeviceId),
+                  vsCodeHref: vsCodeName ? vsCodeTunnelUrl(vsCodeName, workspace.absPath) : null,
                   manage: (action) => {
                     if (action === 'rename') beginRename(workspace);
                     else if (action === 'share') setSharingWorkspace(workspace);
