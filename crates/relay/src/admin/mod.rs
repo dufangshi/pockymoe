@@ -2,7 +2,8 @@
 //! relay admin session. Reads cover the overview, users, devices, shares,
 //! sessions and security events, and the system; mutations are registration
 //! review and settings, user enable/reset/delete and sessions, disconnecting a
-//! device tunnel and revoking a share. Admin views never carry thread titles
+//! device tunnel, revoking a share, and creating, disabling and enabling
+//! organizations. Admin views never carry thread titles
 //! or conversation content.
 use super::*;
 
@@ -11,6 +12,7 @@ mod common;
 mod devices;
 #[cfg(test)]
 mod load_tests;
+mod orgs;
 mod overview;
 mod server;
 mod shares;
@@ -23,6 +25,12 @@ mod users;
 pub(crate) use common::{
     compare_versions, day_of, rfc3339_from_ms, DAY_MS, HOUR_MS, MINUTE_MS, RELAY_VERSION,
 };
+
+/// The security-event category the console shows an event in.
+#[cfg(test)]
+pub(crate) fn event_category_for_tests(event: &str) -> &'static str {
+    audit::event_category(event)
+}
 
 /// In-memory state of the admin console: when this process started and the
 /// slow system checks it caches.
@@ -86,6 +94,8 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         )
         .route("/relay/admin/shares", get(shares::list))
         .route("/relay/admin/shares/{kind}/{id}", delete(shares::revoke))
+        .route("/relay/admin/orgs", get(orgs::list).post(orgs::create))
+        .route("/relay/admin/orgs/{id}/{action}", post(orgs::set_disabled))
         .route("/relay/admin/public-links", get(shares::public_links))
         .route("/relay/admin/previews", get(shares::previews))
         .route("/relay/admin/security", get(audit::summary))

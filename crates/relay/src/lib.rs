@@ -17,6 +17,7 @@ mod notifications;
 mod oauth;
 #[cfg(test)]
 mod oauth_invite_tests;
+mod orgs;
 mod peer;
 mod preferences;
 mod preview;
@@ -298,6 +299,7 @@ pub async fn serve() -> Result<()> {
         )
         .route("/relay/grants/{grant_id}/leave", post(leave_grant))
         .merge(share_verification::routes())
+        .merge(orgs::routes())
         .route("/relay/devices/{device_id}/api/{*rest}", any(device_api))
         .route("/relay/api/{*rest}", any(relay_api_compat))
         .route("/relay/devices/{device_id}/healthz", get(device_healthz))
