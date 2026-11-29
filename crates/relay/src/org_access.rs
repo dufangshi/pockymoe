@@ -17,8 +17,7 @@ use crate::orgs::{
 use axum::routing::put;
 use pockymoe_protocol::org::{
     self as records, AccountKey, Attachment, AttachmentContext, Ceiling, MembershipCertificate,
-    OrgError, OrgRevocation, OwnerApproval, ProjectRole, RevocationKind, Roster, ThreadAccess,
-    WorkspaceAccess,
+    OrgError, OwnerApproval, ProjectRole, RevocationKind, Roster, ThreadAccess, WorkspaceAccess,
 };
 
 /// What a device reports in its first heartbeat when it verifies project
@@ -397,29 +396,6 @@ impl Signers {
             }
         }
     }
-
-    /// Whether a device accepts a stored revocation from the relay: one by an
-    /// admin of the head (or of a fork revision), or by a removed admin when it
-    /// is dated no later than the revision that removed them. Access on the
-    /// relay honours every stored revocation; this only decides what is sent.
-    pub(crate) fn revocation_counts(&mut self, conn: &Connection, r: &OrgRevocation) -> bool {
-        let Some((head, _, forks)) = self.org(conn, &r.org_id) else {
-            return false;
-        };
-        let key = r.signer_account_key_id.as_str();
-        if lists(self.roster(conn, &r.org_id, head).as_ref(), key)
-            || forks.iter().any(|f| lists(Some(f), key))
-        {
-            return true;
-        }
-        for revision in r.roster_revision + 1..=head {
-            let roster = self.roster(conn, &r.org_id, revision);
-            if !lists(roster.as_ref(), key) {
-                return roster.is_some_and(|removing| r.revoked_at <= removing.created_at);
-            }
-        }
-        false
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -747,10 +723,21 @@ pub(crate) fn device_frame(
                     .collect()
             })
             .map_err(sql)?;
+        // An owner no longer in the org: the device still gets the rosters and
+        // revocations it needs to process a detach, but no certificates or
+        // approvals.
+        let owner_in_org: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM relay_devices d JOIN relay_org_members m
+                   ON m.org_id=?2 AND m.user_id=d.owner_user_id AND m.removed_at IS NULL WHERE d.id=?1)",
+                params![device, org.id],
+                |row| row.get(0),
+            )
+            .map_err(sql)?;
         let view = StateView {
             revocation_projects: projects.clone(),
-            projects,
-            device: Some(device),
+            projects: if owner_in_org { projects } else { Vec::new() },
+            device: owner_in_org.then_some(device),
             ..Default::default()
         };
         states.push(orgs::state_value(conn, &org, &view)?);
@@ -831,6 +818,7 @@ pub(crate) fn notify_member_added(
         .prepare(
             "SELECT a.owner_user_id,a.device_id,d.name,a.require_approval FROM relay_project_attachments a
              JOIN relay_devices d ON d.id=a.device_id AND d.owner_user_id=a.owner_user_id
+             JOIN relay_org_members m ON m.org_id=a.org_id AND m.user_id=a.owner_user_id AND m.removed_at IS NULL
              WHERE a.project_id=?1 AND a.revoked_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>?2)
                AND a.owner_user_id<>?3 AND a.owner_user_id<>?4
              ORDER BY a.owner_user_id, d.name, a.device_id",
@@ -1064,17 +1052,20 @@ fn narrows(old: &Attachment, new: &Attachment) -> bool {
 }
 
 /// The body of the device's `PUT /api/transport/project-attachments/{id}`:
-/// the record, the org's roster chain and every revocation of the org the
-/// device should hold (filtered by org only, then by what a device accepts).
+/// the record, the org's roster chain and the org's revocations the device
+/// should hold: those of the attached project and those naming no member.
 fn device_install(
     conn: &Connection,
-    org: &orgs::Org,
+    project: &Project,
     record_json: &str,
 ) -> std::result::Result<Value, Fail> {
+    // The attached project's membership revocations and those naming no
+    // member, as `device_frame` sends: not other projects' member keys.
     let view = StateView {
-        all: true,
+        revocation_projects: vec![project.id.clone()],
         ..Default::default()
     };
+    let org = &project.org;
     let state = orgs::state_value(conn, org, &view)?;
     Ok(json!({
         "attachment": serde_json::from_str::<Value>(record_json).map_err(internal)?,
@@ -1198,7 +1189,7 @@ async fn attach(
     schedule_device_push(&state, &attachment.device_id);
     let stored = load(&conn, &attachment.attachment_id)?.ok_or_else(|| internal("lost"))?;
     let mut value = stored.json(true);
-    value["deviceInstall"] = device_install(&conn, &project.org, &stored.record_json)?;
+    value["deviceInstall"] = device_install(&conn, &project, &stored.record_json)?;
     Ok((StatusCode::CREATED, Json(value)).into_response())
 }
 
@@ -1297,7 +1288,7 @@ async fn replace(
     schedule_device_push(&state, &stored.device_id);
     let stored = load(&conn, &stored.id)?.ok_or_else(|| internal("lost"))?;
     let mut value = stored.json(true);
-    value["deviceInstall"] = device_install(&conn, &project.org, &stored.record_json)?;
+    value["deviceInstall"] = device_install(&conn, &project, &stored.record_json)?;
     ok(value)
 }
 
@@ -1652,6 +1643,7 @@ async fn project_attachments(
             .prepare(&format!(
                 "SELECT {COLUMNS},d.name,u.username FROM relay_project_attachments a
                  JOIN relay_devices d ON d.id=a.device_id JOIN relay_users u ON u.id=a.owner_user_id
+                 JOIN relay_org_members m ON m.org_id=a.org_id AND m.user_id=a.owner_user_id AND m.removed_at IS NULL
                  WHERE a.project_id=?1 AND a.revoked_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>?2)
                  ORDER BY d.name COLLATE NOCASE, a.created_at"
             ))
@@ -1662,7 +1654,23 @@ async fn project_attachments(
                 .collect()
             })
             .map_err(sql)?;
+        // A member waiting for the owner's approval sees no device of it.
+        let approved: Vec<String> = if admin {
+            Vec::new()
+        } else {
+            project_rows(&conn, &caller.user.id, None)
+                .into_iter()
+                .filter(|row| row.approved)
+                .map(|row| row.attachment_id)
+                .collect()
+        };
         rows.into_iter()
+            .filter(|(stored, _, _)| {
+                admin
+                    || stored.owner_user_id == caller.user.id
+                    || !stored.require_approval
+                    || approved.contains(&stored.id)
+            })
             .map(|(stored, device_name, owner_username)| {
                 let mut value = stored.json(admin);
                 value["deviceName"] = json!(device_name);

@@ -982,10 +982,10 @@ pub(crate) struct StateView<'a> {
 /// The org state browsers verify, pin and push to devices, and the relay sends
 /// in `relay.org-state`: the roster chain, fork evidence, revocations, the
 /// certificates, revocations and owner approvals `view` selects. Every record
-/// is the stored signed JSON, verbatim, and only what a device accepts is
-/// included: certificates whose signer still counts
-/// (`org_access::Signers::certificate_counts`) and revocations a device takes
-/// (`revocation_counts`).
+/// is the stored signed JSON, verbatim (revocations in `kind`, `subjectId`
+/// order). Certificates are left out once their signer no longer counts
+/// (`org_access::Signers::certificate_counts`); stored revocations are all
+/// kept, whoever signed them.
 pub(crate) fn state_value(
     conn: &Connection,
     org: &Org,
@@ -1013,17 +1013,33 @@ pub(crate) fn state_value(
     let member = view.member.map(|(user, _)| user);
     let member_key = view.member.and_then(|(_, key)| key);
     let mut signers = crate::org_access::Signers::default();
-    let revocations: Vec<Value> = stored_revocations(conn, &org.id)?
+    // Stored revocations stay valid whoever signed them (they only narrow);
+    // membership ones name a member's key, so others see only their projects'.
+    let revocations: Vec<Value> = conn
+        .prepare(
+            "SELECT kind,subject_id,revocation_json FROM relay_org_revocations WHERE org_id=?1
+             ORDER BY kind, subject_id",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([&org.id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })
+        .map_err(sql)?
         .into_iter()
-        .filter(|r| {
+        .filter(|(kind, subject, _)| {
             view.all
-                || r.kind != RevocationKind::Membership
-                || r.subject_id.split_once('/').is_some_and(|(project, key)| {
+                || kind != "membership"
+                || subject.split_once('/').is_some_and(|(project, key)| {
                     view.revocation_projects.iter().any(|p| p == project) || member_key == Some(key)
                 })
         })
-        .filter(|r| signers.revocation_counts(conn, r))
-        .filter_map(|r| serde_json::to_value(&r).ok())
+        .filter_map(|(_, _, json)| serde_json::from_str(&json).ok())
         .collect();
     let projects = serde_json::to_string(&view.projects).map_err(internal)?;
     let memberships = texts(
@@ -1194,6 +1210,12 @@ pub(crate) fn verified_revocation(
         ));
     }
     records::verify_revocation(chain, &revocation).map_err(org_error)?;
+    // A new revocation needs an admin of the head, like on a device; stored
+    // ones stay valid after their signer leaves, and the removing admin
+    // re-signs pending ones (the newest per subject is kept).
+    if !chain.is_admin(&revocation.signer_account_key_id) {
+        return Err(org_error(OrgError::SignerNotAdmin));
+    }
     if revocation.revoked_at > now_ms() + CLOCK_SKEW_MS {
         return Err(org_error(OrgError::InvalidField("revokedAt")));
     }

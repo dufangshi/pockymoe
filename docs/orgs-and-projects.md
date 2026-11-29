@@ -309,6 +309,13 @@ attachment revocations detach the attachment (as below), and channel
 revocations are kept for devices. Per subject the newest
 `revokedAt` is kept; an org holds at most 4096.
 
+A new revocation, on any route, must be signed by an admin of the roster head,
+as on devices. Stored revocations stay valid after their signer is removed
+and are still sent to devices. When an admin is removed, the removing admin
+re-signs the revocations the removed admin signed that devices may not hold
+yet: a re-signed revocation for the same subject with a later `revokedAt`
+replaces the stored one and is pushed like any other.
+
 ### Attachments
 
 The owner's browser signs the attachment record, sends it to the relay with
@@ -337,15 +344,17 @@ usual device route. The relay accepts it only:
 
 Its answer, like that of the `PATCH` below, carries `deviceInstall`
 `{attachment, rosters, revocations}`: the device's attach body with the org's
-roster chain and every revocation of the org a device accepts, so the
-browser can forward it as is.
+roster chain and the revocations the device should hold (those of the
+attached project and those naming no member), so the browser can forward it
+as is.
 
 `PATCH /relay/attachments/{id} {attachment, workspaceLabel?}` replaces the
 record under the same ID, device, org and project (another ceiling, scope or
 approval setting), as the device does. Like the device, it drops the
 attachment's owner approvals when the record is signed by another owner key
 or widens anything (scope, workspace or any ceiling field); a narrower record
-under the same key keeps them. `DELETE /relay/attachments/{id}`
+under the same key keeps them. Extending or removing `expiresAt` does not
+count as widening, so it keeps approvals on both sides. `DELETE /relay/attachments/{id}`
 detaches: the owner with no body, an org admin with `{revocation}`, their
 signed `attachment` revocation, which is stored and reaches devices. A
 revocation in `POST /relay/orgs/{orgId}/revocations` detaches the same way.
@@ -368,7 +377,9 @@ get in now. It also says whether the device reported the capability and which
 org it serves. `GET /relay/projects/{projectId}/attachments` lists a project's
 live attachments with device name, owner and whether the device is online, for
 the project's members and the org's admins (`project_member_required` for other
-members); admins also get the records.
+members); admins also get the records. Members do not see an attachment that
+waits for the owner's approval of them, nor the attachments of an owner who is
+no longer in the org.
 
 ### Project access
 
@@ -434,14 +445,14 @@ state of an org it is attached to changes: roster revisions and forks,
 certificates added or changed, members removed, projects closed, revocations
 stored, attachments created, replaced or detached and approvals stored. Each
 `state` is the `GET /relay/orgs/{orgId}/state` object for the device: the
-roster chain, fork evidence, every revocation, the certificates of the
-projects the device is attached to and the approvals of its attachments, in
-full every time (devices drop what they do not hold, so a push never relies
-on an earlier one). Every record was verified when it was submitted, and only
-what a device accepts is sent: certificates whose signer still counts, and
-revocations signed by an admin of the head (or of a revision at a fork) or by
-a removed admin when dated no later than the revision that removed them. The
-relay itself honours every stored revocation, which only narrows. An org
+roster chain, fork evidence, the membership revocations of the projects it is
+attached to and every other revocation, the certificates of those projects
+and the approvals of its attachments, in full every time (devices drop what
+they do not hold, so a push never relies on an earlier one). Every record was
+verified when it was submitted; certificates whose signer no longer counts
+are left out. When the device's owner is no longer in the org, the device gets
+only the rosters, fork evidence and revocations, to process detaches, and no
+certificates or approvals. An org
 whose attachments on the device were all detached by the owner is no longer
 sent; one an admin detached still is, so the revocation arrives. Orgs the
 device has no attachment of are never sent.
@@ -449,7 +460,8 @@ device has no attachment of are never sent.
 ### Notifying device owners
 
 When an admin adds someone to a project, or raises them to contributor,
-including an admin adding themselves, the owner of every device attached to
+including an admin adding themselves, the owner (still in the org) of every
+device attached to
 the project is told through the relay's notification outbox: a push to their
 subscribed browsers and apps and an entry in their notifications
 (`GET /relay/account/workbench`), for example "alice (admin) joined project

@@ -1208,24 +1208,6 @@ async fn attached_device_owners_read_the_org_state_and_are_told_who_was_added() 
         .unwrap()
         .contains(&v(&added)));
     assert_eq!(state["memberships"].as_array().unwrap().len(), 3);
-    // After leaving the org, only what detaching needs.
-    f.ok(
-        Method::POST,
-        &format!("/relay/orgs/{}/leave", w.org),
-        "outsider",
-        Some(json!({})),
-    )
-    .await;
-    let state = f
-        .ok(
-            Method::GET,
-            &format!("/relay/orgs/{}/state", w.org),
-            "outsider",
-            None,
-        )
-        .await;
-    assert_eq!(state["memberships"], json!([]));
-    assert_eq!(state["attachments"][0]["id"], a.attachment_id.as_str());
     // A member reads their own certificate only.
     let theirs = f
         .ok(
@@ -1272,6 +1254,33 @@ async fn attached_device_owners_read_the_org_state_and_are_told_who_was_added() 
         (status, code_of(&body)),
         (StatusCode::FORBIDDEN, Some("project_member_required"))
     );
+    // After leaving the org, only what detaching needs.
+    f.ok(
+        Method::POST,
+        &format!("/relay/orgs/{}/leave", w.org),
+        "outsider",
+        Some(json!({})),
+    )
+    .await;
+    let state = f
+        .ok(
+            Method::GET,
+            &format!("/relay/orgs/{}/state", w.org),
+            "outsider",
+            None,
+        )
+        .await;
+    assert_eq!(state["memberships"], json!([]));
+    assert_eq!(state["attachments"][0]["id"], a.attachment_id.as_str());
+    let listed = f
+        .ok(
+            Method::GET,
+            &format!("/relay/projects/{}/attachments", w.project),
+            "member",
+            None,
+        )
+        .await;
+    assert_eq!(listed["attachments"], json!([]));
 }
 
 // ---------------------------------------------------------------------------
@@ -1443,12 +1452,67 @@ async fn a_demoted_admins_certificates_stop_granting_until_an_admin_signs_them_a
     for c in [&own, &theirs] {
         assert!(!state["memberships"].as_array().unwrap().contains(&v(c)));
     }
+    // Stored revocations stay valid and are still sent, whoever signed them,
+    // in a fixed order.
     let revocations = state["revocations"].as_array().unwrap();
-    assert!(revocations.contains(&v(&timely)));
-    assert!(
-        !revocations.contains(&v(&late)),
-        "a removed admin's late revocation"
+    assert!(revocations.contains(&v(&timely)) && revocations.contains(&v(&late)));
+    let order: Vec<(String, String)> = revocations
+        .iter()
+        .map(|r| {
+            (
+                r["kind"].as_str().unwrap().into(),
+                r["subjectId"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    let mut sorted = order.clone();
+    sorted.sort();
+    assert_eq!(order, sorted);
+    // A new revocation needs an admin of the head: admin2's old revision no
+    // longer lets them sign one.
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        let org = orgs::load_org(&conn, &w.org).unwrap();
+        let chain = orgs::chain(&conn, &org).unwrap();
+        let admin2 = Caller {
+            user: load_user_by_id(&conn, &uid("admin2")).unwrap(),
+            key_id: kid("admin2"),
+        };
+        let stale = revocation(
+            &w.org,
+            RevocationKind::Attachment,
+            &attachment_id(202),
+            tick(),
+            "admin2",
+            2,
+        );
+        let (status, body) = orgs::verified_revocation(&chain, &admin2, &v(&stale)).unwrap_err();
+        assert_eq!(
+            (status, code_of(&body.0)),
+            (StatusCode::FORBIDDEN, Some("org_signer_not_admin"))
+        );
+    }
+    // The removing admin re-signs admin2's pending revocation: the newer one
+    // for the same subject replaces it, and reaches devices.
+    let mut frames = w.fake_device().await;
+    let resigned = revocation(
+        &w.org,
+        RevocationKind::Attachment,
+        &attachment_id(201),
+        now_ms() + 180_000,
+        "founder",
+        3,
     );
+    w.f.ok(
+        Method::POST,
+        &format!("/relay/orgs/{}/revocations", w.org),
+        "founder",
+        Some(json!({"revocations": [v(&resigned)]})),
+    )
+    .await;
+    let pushed = next_frame(&mut frames).await;
+    let sent = pushed["orgs"][0]["revocations"].as_array().unwrap();
+    assert!(sent.contains(&v(&resigned)) && !sent.contains(&v(&late)));
     let members =
         w.f.ok(
             Method::GET,
@@ -1752,9 +1816,31 @@ async fn members_see_only_their_projects_revocations_and_no_device_before_approv
     let install = &body["deviceInstall"];
     assert_eq!(install["attachment"], v(&a));
     assert_eq!(install["rosters"], json!([v(&w.genesis)]));
-    for r in [&here, &cut, &elsewhere] {
-        assert!(install["revocations"].as_array().unwrap().contains(&v(r)));
-    }
+    let sent = install["revocations"].as_array().unwrap();
+    assert!(sent.contains(&v(&here)) && sent.contains(&v(&cut)));
+    assert!(
+        !sent.contains(&v(&elsewhere)),
+        "another project's member key"
+    );
+    // Nor do they see it among the project's devices; admins do.
+    let listed = f
+        .ok(
+            Method::GET,
+            &format!("/relay/projects/{}/attachments", w.project),
+            "member",
+            None,
+        )
+        .await;
+    assert_eq!(listed["attachments"], json!([]));
+    let listed = f
+        .ok(
+            Method::GET,
+            &format!("/relay/projects/{}/attachments", w.project),
+            "founder",
+            None,
+        )
+        .await;
+    assert_eq!(listed["attachments"].as_array().unwrap().len(), 1);
     // Waiting for approval: the member learns that, not which device.
     let listed = f.ok(Method::GET, "/relay/devices", "member", None).await;
     let item = &listed["projectDevices"][0];
@@ -1846,4 +1932,59 @@ async fn a_revocation_cuts_off_a_live_websocket_and_preview() {
         matches!(ended, None | Some(Err(_)) | Some(Ok(WsMessage::Close(_)))),
         "{ended:?}"
     );
+}
+
+#[tokio::test]
+async fn a_removed_owners_device_gets_no_member_data_and_the_owner_no_notices() {
+    let w = World::new("review-removed-owner-push", true).await;
+    let f = &w.f;
+    let mut frames = w.fake_device().await;
+    w.add("member", ProjectRole::Contributor).await;
+    let a = w.record(1, None, ("read", "read", false));
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    let pushed = next_frame(&mut frames).await;
+    assert_eq!(
+        pushed["orgs"][0]["memberships"].as_array().unwrap().len(),
+        1
+    );
+    let notices = || async {
+        f.sql::<i64>(&format!(
+            "SELECT COUNT(*) FROM relay_push_events WHERE user_id='{}'",
+            uid("outsider")
+        ))
+        .await
+    };
+    w.add("admin2", ProjectRole::Viewer).await;
+    next_frame(&mut frames).await;
+    assert_eq!(notices().await, 1);
+    f.ok(
+        Method::DELETE,
+        &format!("/relay/orgs/{}/members/{}", w.org, uid("outsider")),
+        "founder",
+        Some(json!({})),
+    )
+    .await;
+    // The device still gets rosters and revocations to process a detach, but
+    // no certificates or approvals.
+    let pushed = next_frame(&mut frames).await;
+    let state = &pushed["orgs"][0];
+    assert_eq!(state["memberships"], json!([]));
+    assert_eq!(state["approvals"], json!([]));
+    assert_eq!(state["rosters"].as_array().unwrap().len(), 1);
+    w.add("founder", ProjectRole::Viewer).await;
+    assert_eq!(
+        next_frame(&mut frames).await["orgs"][0]["memberships"],
+        json!([])
+    );
+    assert_eq!(notices().await, 1, "a removed owner was notified");
+    // Members no longer see the device among the project's.
+    let listed = f
+        .ok(
+            Method::GET,
+            &format!("/relay/projects/{}/attachments", w.project),
+            "member",
+            None,
+        )
+        .await;
+    assert_eq!(listed["attachments"], json!([]));
 }
