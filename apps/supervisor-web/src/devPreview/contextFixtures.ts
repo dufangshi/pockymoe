@@ -1,4 +1,9 @@
-import type { ContextInspectionSnapshotDto, ThreadContextInspectionDto, ThreadContextUsageDto } from '../../../../packages/shared/src/index';
+import type {
+  AgentSubscriptionUsageDto,
+  ContextInspectionSnapshotDto,
+  ThreadContextInspectionDto,
+  ThreadContextUsageDto,
+} from '../../../../packages/shared/src/index';
 
 /** Recorded from real sessions: Claude CLI 2.1.316 at 32.9k of 1M (paths anonymized)
     and Codex 0.165.0 at 57.2k of 828.4k. Each scenario's title says what is recorded
@@ -205,6 +210,7 @@ export interface ContextPreviewScenario {
   title: string;
   model: { id: string; name: string; agent: string };
   usage: ThreadContextUsageDto | null;
+  subscriptionUsage?: AgentSubscriptionUsageDto | null;
   /** What GET /context answers, by `detail`; `pending` never answers, `error` is a 500. */
   summary: ThreadContextInspectionDto | 'pending' | 'error';
   full?: ThreadContextInspectionDto | 'error';
@@ -213,7 +219,33 @@ export interface ContextPreviewScenario {
 
 const claudeModel = { id: 'claude-opus-5-5', name: 'Opus 5.5', agent: 'claude' };
 const codexModel = { id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', agent: 'codex' };
+const antigravitySubscription: AgentSubscriptionUsageDto = {
+  provider: 'antigravity',
+  authKind: 'subscription',
+  observedAt: ago(15),
+  stale: false,
+  groups: [
+    {
+      id: 'gemini',
+      label: 'Gemini Models',
+      models: ['Gemini 4 Neon', 'Gemini 4 Carbon', 'Gemini 4 Argon', 'Gemini 4 Hydrogen', 'Orchestrator (Neon)', 'Orchestrator (Carbon)', 'Orchestrator (Argon)', 'Gemini 3.8 Flash'],
+    },
+    {
+      id: '3p',
+      label: 'Claude and GPT models',
+      models: ['Claude Opus 5.5', 'Claude Sonnet 5.5', 'GPT-OSS 120B'],
+    },
+  ],
+  windows: [
+    { id: 'gemini-5h', durationMinutes: 300, label: '5h', usedPercent: 18, resetsAt: new Date(Date.now() + (4 * 60 + 46) * 60_000).toISOString(), group: 'gemini', groupLabel: 'Gemini Models' },
+    { id: 'gemini-weekly', durationMinutes: 10080, label: '7d', usedPercent: 3, resetsAt: new Date(Date.now() + (6 * 24 + 23) * 3_600_000).toISOString(), group: 'gemini', groupLabel: 'Gemini Models' },
+    { id: '3p-5h', durationMinutes: 300, label: '5h', usedPercent: 0, resetsAt: null, group: '3p', groupLabel: 'Claude and GPT models' },
+    { id: '3p-weekly', durationMinutes: 10080, label: '7d', usedPercent: 0, resetsAt: null, group: '3p', groupLabel: 'Claude and GPT models' },
+  ],
+};
 export const contextPreviewScenarios: ContextPreviewScenario[] = [
+  { id: 'antigravity', title: 'Antigravity · Grouped subscription usage (Gemini active)', model: { id: 'gemini-4-neon', name: 'Gemini 4 Neon', agent: 'antigravity' }, usage: usage(42_000, 1_000_000, 6), subscriptionUsage: antigravitySubscription, summary: answer(null), settingsEnabled: true },
+  { id: 'antigravity-3p', title: 'Antigravity · Grouped subscription usage (Claude and GPT active)', model: { id: 'claude-opus-5-5', name: 'Claude Opus 5.5', agent: 'antigravity' }, usage: usage(42_000, 1_000_000, 6), subscriptionUsage: antigravitySubscription, summary: answer(null), settingsEnabled: true },
   { id: 'codex-media', title: 'Regression demo · Codex media bytes excluded, native occupancy 62.8%', model: codexModel, usage: usage(520_300, 828_400, 3, codexMedia), summary: answer(codexMedia), settingsEnabled: true },
   { id: 'codex-mismatch', title: 'Regression demo · Codex tokenizer mismatch kept separate', model: codexModel, usage: usage(520_300, 828_400, 3, codexMismatch), summary: answer(codexMismatch), settingsEnabled: true },
   { id: 'dsh', title: 'Recorded · DSH native composition and projected occupancy (scripted provider)', model: { id: '["context-research","research"]', name: 'DSH · Research', agent: 'deepseek' }, usage: usage(dsh.usedTokens, dsh.windowTokens, 2, dsh), summary: answer(dsh), settingsEnabled: true },

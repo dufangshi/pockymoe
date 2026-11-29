@@ -64,6 +64,15 @@ function Preview() {
     openSettings: () => document.querySelector('[data-testid="context-inspection-setting"]')?.scrollIntoView({ block: 'center' }),
   }), []);
   useEffect(() => {
+    if (query.get('openUsage') === '1') {
+      const timer = window.setInterval(() => {
+        const badge = document.querySelector<HTMLButtonElement>('.thread-subscription-usage');
+        if (!badge) return;
+        window.clearInterval(timer);
+        badge.click();
+      }, 80);
+      return () => window.clearInterval(timer);
+    }
     if (query.get('open') !== '1') return;
     // Editing unfolds the composer; then the same tap a reader would make.
     const timer = window.setInterval(() => {
@@ -123,6 +132,7 @@ function Preview() {
           modelOptions={[{ id: scenario.model.id, model: scenario.model.id, displayName: scenario.model.name, description: '', isDefault: true, hidden: false, defaultReasoningEffort: 'high', supportedReasoningEfforts: [{ reasoningEffort: 'medium', description: '' }, { reasoningEffort: 'high', description: '' }] }]}
           contextUsage={scenario.usage}
           contextInspector={inspector}
+          subscriptionUsage={scenario.subscriptionUsage ?? null}
           capabilities={{ controls: {}, turns: { compact: compactAvailable }, branching: {}, management: {} } as never}
           toolboxItems={compactAvailable ? [{ action: 'compact', command: '/compact', label: 'Compact' }] : []}
           threadConnected
