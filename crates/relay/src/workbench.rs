@@ -196,6 +196,15 @@ fn snapshot(conn: &Connection, user: &str) -> Result<Value> {
             if !notification_scope::allowed(conn, user, &device, &event).ok()? {
                 return None;
             }
+            // An org admin let someone onto one of the user's devices: only
+            // the device owner gets it, and it names no thread.
+            if event["kind"] == "projectMember" {
+                return Some(
+                    json!({"id":id,"title":event["body"].as_str()?,"href":event["url"].as_str()?,
+                    "kind":"projectMember",
+                    "occurredAt":chrono::DateTime::from_timestamp_millis(at)?.to_rfc3339()}),
+                );
+            }
             let href = event["url"].as_str()?;
             let thread = href.rsplit('/').next()?;
             let reference = threads

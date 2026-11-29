@@ -598,6 +598,7 @@ impl RelayStore {
         share_activity::ensure_schema(&conn)?;
         share_verification::ensure_schema(&conn)?;
         crate::orgs::ensure_schema(&conn)?;
+        crate::org_access::ensure_schema(&conn)?;
         share_input::ensure_schema(&conn)?;
         notifications::ensure_schema(&conn)?;
         mobile_auth::ensure_schema(&conn)?;

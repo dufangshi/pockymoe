@@ -154,6 +154,11 @@ async fn subscribe(
 }
 
 pub(super) fn allowed(conn: &Connection, user: &str, device: &str, event: &Value) -> Result<bool> {
+    // Who an org admin let onto the owner's device is not a turn: the owner's
+    // turn preferences never mute it (org_access::notify_member_added).
+    if event["kind"] == "projectMember" {
+        return Ok(event["userId"].as_str() == Some(user));
+    }
     // A delayed request must not outlive its terminal turn or re-activate an
     // ended exact-turn subscription. This also retracts it from workbench reads.
     if event["status"] == "awaiting_input" {

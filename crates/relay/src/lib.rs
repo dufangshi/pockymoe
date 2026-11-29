@@ -17,6 +17,7 @@ mod notifications;
 mod oauth;
 #[cfg(test)]
 mod oauth_invite_tests;
+mod org_access;
 mod orgs;
 mod peer;
 mod preferences;
@@ -300,6 +301,7 @@ pub async fn serve() -> Result<()> {
         .route("/relay/grants/{grant_id}/leave", post(leave_grant))
         .merge(share_verification::routes())
         .merge(orgs::routes())
+        .merge(org_access::routes())
         .route("/relay/devices/{device_id}/api/{*rest}", any(device_api))
         .route("/relay/api/{*rest}", any(relay_api_compat))
         .route("/relay/devices/{device_id}/healthz", get(device_healthz))
@@ -2152,6 +2154,14 @@ async fn list_user_devices(state: &AppState, user_id: &str) -> Vec<Value> {
     .unwrap_or_default()
 }
 
+/// Devices the user reaches through projects, with whether each is online.
+async fn project_devices(state: &AppState, user_id: &str) -> Vec<Value> {
+    let mut rows = org_access::project_devices(&*state.store.conn.lock().await, user_id);
+    let sockets = state.sockets.read().await;
+    share_presence::mark_connected(|device| sockets.contains_key(device), &mut rows);
+    rows
+}
+
 async fn list_devices(
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
@@ -2164,7 +2174,9 @@ async fn list_devices(
     let Some(user) = user else {
         return unauthorized();
     };
-    Json(json!({ "devices": list_user_devices(&state, &user.id).await })).into_response()
+    let devices = list_user_devices(&state, &user.id).await;
+    let project_devices = project_devices(&state, &user.id).await;
+    Json(json!({ "devices": devices, "projectDevices": project_devices })).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -2237,6 +2249,25 @@ fn access_rows(
     workspace_id: Option<&str>,
     pending: bool,
 ) -> Option<EffectiveAccess> {
+    access_detail(conn, user_id, device_id, thread_id, workspace_id, pending)
+        .map(|(access, _)| access)
+}
+
+/// Owner, then a thread share, then grants and project rows merged by highest
+/// scope and access (`merge_access`): access from shares, grants and projects
+/// is a union, and neither narrows another. Project rows are the member's role
+/// clamped to each live attachment's ceiling (`org_access::project_rows`); they
+/// never wait for a safety code, so `pending` lookups leave them out. The
+/// second value is the project row the answer's representative came from, if
+/// any, else the first project row that matched.
+fn access_detail(
+    conn: &Connection,
+    user_id: &str,
+    device_id: &str,
+    thread_id: Option<&str>,
+    workspace_id: Option<&str>,
+    pending: bool,
+) -> Option<(EffectiveAccess, Option<org_access::ProjectRow>)> {
     if !load_user_by_id(conn, user_id).is_some_and(|user| user.enabled == 1) {
         return None;
     }
@@ -2252,7 +2283,7 @@ fn access_rows(
             .flatten()
             .is_some();
     if owned {
-        return Some(owner_access());
+        return Some((owner_access(), None));
     }
 
     let now = now_rfc3339();
@@ -2349,7 +2380,7 @@ fn access_rows(
     let thread_workspaces = thread_id
         .map(|thread| thread_groups::workspaces(conn, device_id, thread))
         .unwrap_or_default();
-    let mut matching = Vec::new();
+    let mut matching: Vec<(EffectiveAccess, Option<org_access::ProjectRow>)> = Vec::new();
     for row in rows.flatten() {
         let (
             id,
@@ -2393,10 +2424,54 @@ fn access_rows(
             &lineage,
             &thread_workspaces,
         ) {
-            matching.push(grant);
+            matching.push((grant, None));
         }
     }
-    pockymoe_protocol::access::merge_access(false, share, &matching, thread_id, workspace_id)
+    if !pending {
+        for row in org_access::project_rows(conn, user_id, Some(device_id)) {
+            if row.approved
+                && pockymoe_protocol::access::grant_matches_in(
+                    &row.access,
+                    thread_id,
+                    workspace_id,
+                    &[],
+                    &thread_workspaces,
+                )
+            {
+                matching.push((row.access.clone(), Some(row)));
+            }
+        }
+        // Grants come first within a scope (the sort is stable), so the
+        // representative row stays the one it was before projects existed.
+        matching.sort_by_key(|(row, _)| {
+            std::cmp::Reverse(match row.scope.as_str() {
+                "device" => 3,
+                "workspace" => 2,
+                _ => 1,
+            })
+        });
+    }
+    let via = matching
+        .first()
+        .and_then(|(_, via)| via.clone())
+        .or_else(|| matching.iter().find_map(|(_, via)| via.clone()));
+    let rows: Vec<EffectiveAccess> = matching.into_iter().map(|(row, _)| row).collect();
+    pockymoe_protocol::access::merge_access(false, share, &rows, thread_id, workspace_id)
+        .map(|access| (access, via))
+}
+
+/// Where an answer of `access_detail` comes from: `owner`, `share`, `grant`
+/// or `project`.
+fn access_source(access: &EffectiveAccess, via: Option<&org_access::ProjectRow>) -> &'static str {
+    if access.kind == "owner" {
+        "owner"
+    } else if access.share_id.is_some() {
+        "share"
+    } else if access.grant_id.is_some() || via.is_none() {
+        "grant"
+    } else {
+        "project"
+    }
 }
 
 fn grantee_registration_request(method: &Method, path: &str, headers: &HeaderMap) -> bool {
@@ -2412,13 +2487,15 @@ fn grantee_registration_request(method: &Method, path: &str, headers: &HeaderMap
 }
 
 /// Registration has no resource id: any live row lets the device decide whether
-/// the assertion belongs to one of its grants. Never use this for ordinary routes.
+/// the assertion belongs to one of its grants or project memberships. Never use
+/// this for ordinary routes.
 fn registration_access(conn: &Connection, user: &str, device: &str) -> Option<EffectiveAccess> {
     if !load_user_by_id(conn, user).is_some_and(|user| user.enabled == 1) {
         return None;
     }
-    conn.query_row(
-        "SELECT id,'share', 'thread',thread_id,workspace_id,thread_access,workspace_access
+    let shared = conn
+        .query_row(
+            "SELECT id,'share', 'thread',thread_id,workspace_id,thread_access,workspace_access
          FROM relay_shares WHERE target_user_id=?1 AND device_id=?2
            AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3) AND pending=0
          UNION ALL
@@ -2428,28 +2505,37 @@ fn registration_access(conn: &Connection, user: &str, device: &str) -> Option<Ef
            -- access::supported_grant_shape: a device grant covers all workspaces.
            AND (scope<>'device' OR workspace_scope='all')
          LIMIT 1",
-        params![user, device, now_rfc3339()],
-        |row| {
-            let id: String = row.get(0)?;
-            let share = row.get::<_, String>(1)? == "share";
-            Ok(EffectiveAccess {
-                kind: "shared",
-                share_id: share.then(|| id.clone()),
-                grant_id: (!share).then_some(id),
-                scope: row.get(2)?,
-                thread_id: row.get(3)?,
-                workspace_id: row.get(4)?,
-                thread_access: row.get(5)?,
-                workspace_access: row.get(6)?,
-                workspace_scope: None,
-                workspace_ids: Vec::new(),
-                can_create_threads: false,
-            })
-        },
-    )
-    .optional()
-    .ok()
-    .flatten()
+            params![user, device, now_rfc3339()],
+            |row| {
+                let id: String = row.get(0)?;
+                let share = row.get::<_, String>(1)? == "share";
+                Ok(EffectiveAccess {
+                    kind: "shared",
+                    share_id: share.then(|| id.clone()),
+                    grant_id: (!share).then_some(id),
+                    scope: row.get(2)?,
+                    thread_id: row.get(3)?,
+                    workspace_id: row.get(4)?,
+                    thread_access: row.get(5)?,
+                    workspace_access: row.get(6)?,
+                    workspace_scope: None,
+                    workspace_ids: Vec::new(),
+                    can_create_threads: false,
+                })
+            },
+        )
+        .optional()
+        .ok()
+        .flatten();
+    shared.or_else(|| org_access::registration_row(conn, user, device))
+}
+
+/// The self-verifying org-state push, which org admins may deliver to a device
+/// attached to their org even without project access there.
+fn org_state_push_request(method: &Method, path: &str, headers: &HeaderMap) -> bool {
+    method == Method::PUT
+        && path.split('?').next() == Some("/api/transport/org-state")
+        && grantee_registration_request(method, path, headers)
 }
 
 fn device_request_access(
@@ -2479,6 +2565,12 @@ fn device_request_access(
         .then(|| registration_access(conn, user, device))
         .flatten()
     })
+    .or_else(|| {
+        (org_state_push_request(method, path, headers)
+            && load_user_by_id(conn, user).is_some_and(|user| user.enabled == 1))
+        .then(|| org_access::org_state_pusher(conn, user, device))
+        .flatten()
+    })
 }
 
 async fn relay_access(
@@ -2506,14 +2598,21 @@ async fn relay_access(
             .into_response();
     };
     let conn = state.store.conn.lock().await;
-    if let Some(access) = effective_access(
+    if let Some((access, via)) = access_detail(
         &conn,
         &user.id,
         &device_id,
         query.thread_id.as_deref(),
         query.workspace_id.as_deref(),
+        false,
     ) {
-        return Json(access_json(&access)).into_response();
+        let mut value = access_json(&access);
+        value["source"] = json!(access_source(&access, via.as_ref()));
+        value["projectId"] = json!(via.as_ref().map(|row| row.project_id.clone()));
+        value["via"] = via
+            .as_ref()
+            .map_or(Value::Null, org_access::ProjectRow::via);
+        return Json(value).into_response();
     }
     if let Some(refusal) = share_verification::refusal(
         &conn,
@@ -2523,6 +2622,19 @@ async fn relay_access(
         query.workspace_id.as_deref(),
     ) {
         return refusal;
+    }
+    if org_access::project_rows(&conn, &user.id, Some(&device_id))
+        .iter()
+        .any(|row| !row.approved)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "code": "owner_approval_pending",
+                "message": "The device owner has not approved your project membership yet."
+            })),
+        )
+            .into_response();
     }
     (
         StatusCode::FORBIDDEN,
@@ -2673,6 +2785,7 @@ async fn portal(
     Json(json!({
         "user": user_json(&user),
         "devices": list_user_devices(&state, &user.id).await,
+        "projectDevices": project_devices(&state, &user.id).await,
         "sharedWithMe": shared_with_me,
         "sharedByMe": shared_by_me,
         "sharedDevicesWithMe": shared_devices_with_me,
@@ -4360,6 +4473,31 @@ async fn handle_supervisor_with_timeout(
         remove_supervisor_connection(&state, &device_id, connection_id).await;
         return;
     }
+    // The org state of the device's attachments, self-verifying; a device
+    // without the `projects` capability ignores the frame.
+    let org_state = org_access::device_frame(&*state.store.conn.lock().await, &device_id)
+        .unwrap_or_else(|_| {
+            tracing::warn!(%device_id, "Org state for a connecting device could not be built");
+            None
+        });
+    if let Some(frame) = org_state {
+        if !matches!(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                sink.send(Message::Text(frame.into()))
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
+            state
+                .metrics
+                .disconnected(connection_id, metrics::EndReason::SendFailed);
+            remove_supervisor_connection(&state, &device_id, connection_id).await;
+            return;
+        }
+    }
+    // A device reports `capabilities` in the first heartbeat of a connection.
+    let mut capabilities_recorded = false;
     let mut last_received = tokio::time::Instant::now();
     // Why the connection ended. Removal by someone else (replaced, deleted,
     // token changed, admin) is recorded where it happens; recording another
@@ -4425,6 +4563,10 @@ async fn handle_supervisor_with_timeout(
                                     upstream_catalog::directory(&state,&device_id,connection_id,msg).await;
                                 }
                                 Some("relay.heartbeat") => {
+                                    if !capabilities_recorded {
+                                        capabilities_recorded = true;
+                                        org_access::record_capabilities(&state, &device_id, &msg["capabilities"]).await;
+                                    }
                                     state.store.persist_heartbeat(&device_id, &msg).await;
                                     preview::update(&state, &device_id, connection_id, &msg["portMappings"], msg["previewStreamLimit"].as_u64());
                                     // Display relay receipt time; a sleeping or clock-skewed

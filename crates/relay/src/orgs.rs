@@ -9,8 +9,7 @@
 //! revocations) is verified here with `pockymoe_protocol::org` before it is
 //! stored, and stored verbatim so devices can verify it again.
 //!
-//! Membership in this module gives no access to any device yet: attachments and
-//! project-derived access come later.
+//! Attachments and the device access projects give are in `org_access`.
 use super::*;
 use axum::routing::put;
 use pockymoe_protocol::org::{
@@ -26,12 +25,12 @@ const MAX_PROJECTS: i64 = 256;
 /// Stored org revocations per org, as devices hold at most.
 const MAX_REVOCATIONS: i64 = 4096;
 /// Records in one request.
-const MAX_BATCH: usize = 64;
+pub(crate) const MAX_BATCH: usize = 64;
 /// Projects an invitation may name.
 const MAX_INVITATION_PROJECTS: usize = 32;
 const INVITATION_DAYS: i64 = 14;
 /// How far ahead of the relay's clock a signed time may be.
-const CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
+pub(crate) const CLOCK_SKEW_MS: i64 = 5 * 60 * 1000;
 const MAX_NAME_CHARS: usize = 80;
 
 pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
@@ -197,10 +196,10 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 // Responses
 
 /// Small enough to return everywhere; `ApiError`'s shape (`code`, `message`).
-type Fail = (StatusCode, Json<Value>);
-type Api = std::result::Result<Response, Fail>;
+pub(crate) type Fail = (StatusCode, Json<Value>);
+pub(crate) type Api = std::result::Result<Response, Fail>;
 
-fn fail(status: StatusCode, code: &str, message: &str) -> Fail {
+pub(crate) fn fail(status: StatusCode, code: &str, message: &str) -> Fail {
     (status, Json(json!({"code": code, "message": message})))
 }
 
@@ -208,11 +207,11 @@ fn signed_out() -> Fail {
     fail(StatusCode::UNAUTHORIZED, "unauthorized", "login required")
 }
 
-fn ok(value: Value) -> Api {
+pub(crate) fn ok(value: Value) -> Api {
     Ok(Json(value).into_response())
 }
 
-fn internal(error: impl std::fmt::Display) -> Fail {
+pub(crate) fn internal(error: impl std::fmt::Display) -> Fail {
     tracing::warn!(%error, "Org operation failed");
     fail(
         StatusCode::INTERNAL_SERVER_ERROR,
@@ -221,7 +220,7 @@ fn internal(error: impl std::fmt::Display) -> Fail {
     )
 }
 
-fn not_found(what: &str) -> Fail {
+pub(crate) fn not_found(what: &str) -> Fail {
     fail(
         StatusCode::NOT_FOUND,
         "not_found",
@@ -229,12 +228,12 @@ fn not_found(what: &str) -> Fail {
     )
 }
 
-fn bad_request(message: &str) -> Fail {
+pub(crate) fn bad_request(message: &str) -> Fail {
     fail(StatusCode::BAD_REQUEST, "bad_request", message)
 }
 
 /// A record the protocol refuses, with its stable code.
-fn org_error(error: OrgError) -> Fail {
+pub(crate) fn org_error(error: OrgError) -> Fail {
     use OrgError::*;
     let status = match error {
         TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
@@ -254,11 +253,11 @@ fn org_error(error: OrgError) -> Fail {
     fail(status, error.code(), &error.to_string())
 }
 
-fn sql(error: rusqlite::Error) -> Fail {
+pub(crate) fn sql(error: rusqlite::Error) -> Fail {
     internal(error)
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
@@ -268,7 +267,7 @@ fn rfc3339_in_days(days: i64) -> String {
 }
 
 /// The request body as `T`; an empty body reads as `{}`.
-fn body<T: DeserializeOwned>(bytes: &Bytes) -> std::result::Result<T, Fail> {
+pub(crate) fn body<T: DeserializeOwned>(bytes: &Bytes) -> std::result::Result<T, Fail> {
     let text = if bytes.is_empty() {
         &b"{}"[..]
     } else {
@@ -279,7 +278,7 @@ fn body<T: DeserializeOwned>(bytes: &Bytes) -> std::result::Result<T, Fail> {
 
 /// A signed record from the body, parsed and size-checked, with the JSON that
 /// is stored verbatim.
-fn record<T: OrgRecord>(value: &Value) -> std::result::Result<(T, String), Fail> {
+pub(crate) fn record<T: OrgRecord>(value: &Value) -> std::result::Result<(T, String), Fail> {
     let json = value.to_string();
     let parsed = records::parse::<T>(&json).map_err(org_error)?;
     Ok((parsed, json))
@@ -304,7 +303,7 @@ pub(crate) struct Caller {
     pub(crate) key_id: String,
 }
 
-fn caller(
+pub(crate) fn caller(
     conn: &Connection,
     state: &AppState,
     headers: &HeaderMap,
@@ -397,7 +396,7 @@ impl Org {
         }
     }
     /// Admin writes need a genesis, an enabled and an open org.
-    fn writable(&self) -> std::result::Result<(), Fail> {
+    pub(crate) fn writable(&self) -> std::result::Result<(), Fail> {
         if self.disabled_at.is_some() {
             return Err(fail(
                 StatusCode::FORBIDDEN,
@@ -424,13 +423,13 @@ impl Org {
 }
 
 #[derive(Clone)]
-struct Membership {
-    role: String,
-    key: Option<String>,
-    removed: bool,
+pub(crate) struct Membership {
+    pub(crate) role: String,
+    pub(crate) key: Option<String>,
+    pub(crate) removed: bool,
 }
 
-fn membership(conn: &Connection, org: &str, user: &str) -> Option<Membership> {
+pub(crate) fn membership(conn: &Connection, org: &str, user: &str) -> Option<Membership> {
     conn.query_row(
         "SELECT role,account_key_id,removed_at IS NOT NULL FROM relay_org_members WHERE org_id=?1 AND user_id=?2",
         params![org, user],
@@ -493,7 +492,7 @@ fn load_chain(conn: &Connection, org: &Org) -> std::result::Result<Option<Verifi
     Ok(Some(chain))
 }
 
-fn chain(conn: &Connection, org: &Org) -> std::result::Result<VerifiedChain, Fail> {
+pub(crate) fn chain(conn: &Connection, org: &Org) -> std::result::Result<VerifiedChain, Fail> {
     load_chain(conn, org)?.ok_or_else(|| {
         fail(
             StatusCode::CONFLICT,
@@ -549,6 +548,7 @@ pub(crate) fn audit(
         "invitation" => "org.invitation",
         "member" => "org.member",
         "project" => "org.project",
+        "attachment" => "org.attachment",
         _ => "org.revocation",
     };
     security::audit(conn, actor, category, Some(org));
@@ -802,6 +802,7 @@ async fn submit_roster(
     let (roster, applied) = apply_roster(&tx, &org, &caller, &input.roster, None)?;
     let fork = audit_roster(&tx, &org, &caller, &roster, &applied);
     tx.commit().map_err(sql)?;
+    crate::org_access::schedule_org_push(&state, &org.id);
     if let Some(revision) = fork {
         return Err(fork_response(revision));
     }
@@ -958,18 +959,31 @@ async fn update_org(
     ok(org_json(&conn, &org, Some("admin")))
 }
 
-/// What browsers verify, pin and push to devices: the roster chain, fork
-/// evidence, revocations and certificates (all of them for admins, a member's
-/// own otherwise).
-async fn org_state(
-    Path(org_id): Path<String>,
-    headers: HeaderMap,
-    State(state): State<Arc<AppState>>,
-) -> Api {
-    let conn = state.store.conn.lock().await;
-    let caller = caller(&conn, &state, &headers)?;
-    let (org, m) = member_org(&conn, &caller, &org_id)?;
-    let admin = m.role == "admin";
+/// Which certificates and owner approvals an org state carries.
+#[derive(Default)]
+pub(crate) struct StateView<'a> {
+    /// Every certificate and approval (admins).
+    pub(crate) all: bool,
+    /// This user's own certificates, and approvals naming their key.
+    pub(crate) member: Option<(&'a str, Option<&'a str>)>,
+    /// Every certificate of these projects (those a device, or a device
+    /// owner's devices, are attached to).
+    pub(crate) projects: Vec<String>,
+    /// Approvals of this owner's attachments.
+    pub(crate) owner: Option<&'a str>,
+    /// Approvals of this device's attachments.
+    pub(crate) device: Option<&'a str>,
+}
+
+/// The org state browsers verify, pin and push to devices, and the relay sends
+/// in `relay.org-state`: the roster chain, fork evidence, revocations, the
+/// certificates and owner approvals `view` selects. Every record is the stored
+/// signed JSON, verbatim.
+pub(crate) fn state_value(
+    conn: &Connection,
+    org: &Org,
+    view: &StateView,
+) -> std::result::Result<Value, Fail> {
     let texts =
         |query: &str, args: &[&dyn rusqlite::ToSql]| -> std::result::Result<Vec<Value>, Fail> {
             let rows: Vec<String> = conn
@@ -993,15 +1007,25 @@ async fn org_state(
         "SELECT revocation_json FROM relay_org_revocations WHERE org_id=?1 ORDER BY kind, subject_id",
         &[&org.id],
     )?;
-    let only: Option<&str> = (!admin).then_some(caller.user.id.as_str());
+    let member = view.member.map(|(user, _)| user);
+    let member_key = view.member.and_then(|(_, key)| key);
+    let projects = serde_json::to_string(&view.projects).map_err(internal)?;
     let memberships = texts(
         "SELECT pm.certificate_json FROM relay_project_members pm JOIN relay_projects p ON p.id=pm.project_id
          WHERE p.org_id=?1 AND pm.removed_at IS NULL AND pm.certificate_json IS NOT NULL
-           AND (?2 IS NULL OR pm.user_id=?2)
+           AND (?2 OR pm.user_id=?3 OR pm.project_id IN (SELECT value FROM json_each(?4)))
          ORDER BY pm.project_id, pm.user_id",
-        &[&org.id, &only],
+        &[&org.id, &view.all, &member, &projects],
     )?;
-    ok(json!({
+    let approvals = texts(
+        "SELECT ap.approval_json FROM relay_project_approvals ap
+         JOIN relay_project_attachments a ON a.id=ap.attachment_id
+         WHERE a.org_id=?1 AND a.revoked_at IS NULL
+           AND (?2 OR a.owner_user_id=?3 OR a.device_id=?4 OR ap.member_account_key_id=?5)
+         ORDER BY ap.attachment_id, ap.certificate_hash",
+        &[&org.id, &view.all, &view.owner, &view.device, &member_key],
+    )?;
+    Ok(json!({
         "orgId": org.id,
         "state": org.state(),
         "frozenAtRevision": org.forked_at,
@@ -1009,7 +1033,39 @@ async fn org_state(
         "forks": forks,
         "revocations": revocations,
         "memberships": memberships,
+        "approvals": approvals,
     }))
+}
+
+/// What browsers verify, pin and push to devices: the roster chain, fork
+/// evidence, revocations and certificates (all of them for admins, a member's
+/// own otherwise). The owner of a device attached to one of the org's projects
+/// may read it too, to review who the admins let in: they get the
+/// certificates of the projects their devices are attached to and the
+/// approvals of their attachments, without being a member.
+async fn org_state(
+    Path(org_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Api {
+    let conn = state.store.conn.lock().await;
+    let caller = caller(&conn, &state, &headers)?;
+    let org = load_org(&conn, &org_id).ok_or_else(|| not_found("Organization"))?;
+    let member = membership(&conn, &org.id, &caller.user.id).filter(|m| !m.removed);
+    let projects = crate::org_access::owner_projects(&conn, &org.id, &caller.user.id)?;
+    if member.is_none() && projects.is_empty() {
+        return Err(not_found("Organization"));
+    }
+    let view = StateView {
+        all: member.as_ref().is_some_and(|m| m.role == "admin"),
+        member: member
+            .as_ref()
+            .map(|m| (caller.user.id.as_str(), m.key.as_deref())),
+        projects,
+        owner: Some(caller.user.id.as_str()),
+        device: None,
+    };
+    ok(state_value(&conn, &org, &view)?)
 }
 
 // ---------------------------------------------------------------------------
@@ -1079,7 +1135,7 @@ fn certified_memberships(
 }
 
 /// Verify an admin-signed revocation from `caller` against the stored chain.
-fn verified_revocation(
+pub(crate) fn verified_revocation(
     chain: &VerifiedChain,
     caller: &Caller,
     value: &Value,
@@ -1101,7 +1157,7 @@ fn verified_revocation(
 
 /// Store a revocation. Per subject the newest `revokedAt` is kept: a later
 /// membership revocation ends everything an earlier one ended.
-fn store_revocation(
+pub(crate) fn store_revocation(
     conn: &Connection,
     revocation: &OrgRevocation,
     json: &str,
@@ -1269,6 +1325,7 @@ async fn remove_member(
     let tx = conn.unchecked_transaction().map_err(sql)?;
     if let Some(fork) = drop_admin(&tx, &org, &caller, &user_id, input.roster.as_ref())? {
         tx.commit().map_err(sql)?;
+        crate::org_access::schedule_org_push(&state, &org.id);
         return Err(fork_response(fork));
     }
     let revoked = revoke_memberships(&tx, &org, &caller, &user_id, &input.revocations)?;
@@ -1282,6 +1339,7 @@ async fn remove_member(
         json!({"revocations": revoked}),
     );
     tx.commit().map_err(sql)?;
+    crate::org_access::schedule_org_push(&state, &org.id);
     ok(json!({"ok": true}))
 }
 
@@ -1310,6 +1368,7 @@ async fn leave_org(
         if let Some(fork) = drop_admin(&tx, &org, &caller, &caller.user.id, input.roster.as_ref())?
         {
             tx.commit().map_err(sql)?;
+            crate::org_access::schedule_org_push(&state, &org.id);
             return Err(fork_response(fork));
         }
     }
@@ -1323,6 +1382,7 @@ async fn leave_org(
         Value::Null,
     );
     tx.commit().map_err(sql)?;
+    crate::org_access::schedule_org_push(&state, &org.id);
     ok(json!({"ok": true}))
 }
 
@@ -1977,14 +2037,14 @@ async fn approve_invitation(
 // ---------------------------------------------------------------------------
 // Projects
 
-struct Project {
-    id: String,
-    org: Org,
-    name: String,
-    closed: bool,
+pub(crate) struct Project {
+    pub(crate) id: String,
+    pub(crate) org: Org,
+    pub(crate) name: String,
+    pub(crate) closed: bool,
 }
 
-fn load_project(conn: &Connection, id: &str) -> Option<Project> {
+pub(crate) fn load_project(conn: &Connection, id: &str) -> Option<Project> {
     let (org_id, name, closed): (String, String, bool) = conn
         .query_row(
             "SELECT org_id,name,closed_at IS NOT NULL FROM relay_projects WHERE id=?1",
@@ -2003,7 +2063,7 @@ fn load_project(conn: &Connection, id: &str) -> Option<Project> {
 }
 
 /// The project and the caller's org role, for live org members only.
-fn member_project(
+pub(crate) fn member_project(
     conn: &Connection,
     caller: &Caller,
     id: &str,
@@ -2215,6 +2275,7 @@ async fn close_project(
         Value::Null,
     );
     tx.commit().map_err(sql)?;
+    crate::org_access::schedule_org_push(&state, &project.org.id);
     ok(json!({"id": project.id, "closed": true}))
 }
 
@@ -2447,7 +2508,23 @@ async fn put_project_member(
         Some(&project.id),
         json!({"userId": user_id, "role": certificate.role.as_str(), "previousRole": live_before, "self": user_id == caller.user.id}),
     );
+    // The owners of devices attached to the project learn who the admins let
+    // in, including an admin who added themselves.
+    let raised = live_before.as_deref() != Some(certificate.role.as_str())
+        && (live_before.is_none() || certificate.role == ProjectRole::Contributor);
+    if raised {
+        crate::org_access::notify_member_added(
+            &tx,
+            &project,
+            &caller.user.id,
+            &user_id,
+            certificate.role,
+            certificate.issued_at,
+        )
+        .map_err(sql)?;
+    }
     tx.commit().map_err(sql)?;
+    crate::org_access::schedule_org_push(&state, &org.id);
     ok(
         json!({"projectId": project.id, "userId": user_id, "role": certificate.role.as_str(), "certificate": serde_json::from_str::<Value>(&json).unwrap_or(Value::Null)}),
     )
@@ -2508,6 +2585,7 @@ async fn remove_project_member(
         json!({"userId": user_id}),
     );
     tx.commit().map_err(sql)?;
+    crate::org_access::schedule_org_push(&state, &project.org.id);
     ok(json!({"ok": true}))
 }
 
@@ -2523,7 +2601,8 @@ struct RevocationsInput {
 /// A batch of admin-signed revocations, all verified before any is stored.
 /// They only narrow, so a frozen or closed org still takes them. Membership
 /// revocations end the relay's matching memberships; project revocations
-/// close the project; attachment and channel revocations are kept for devices.
+/// close the project; attachment revocations detach the attachment (the relay
+/// stops forwarding for it at once); channel revocations are kept for devices.
 async fn submit_revocations(
     Path(org_id): Path<String>,
     headers: HeaderMap,
@@ -2585,7 +2664,16 @@ async fn submit_revocations(
                 )
                 .map_err(sql)?;
             }
-            RevocationKind::Attachment | RevocationKind::Channel => {}
+            RevocationKind::Attachment => {
+                tx.execute(
+                    "UPDATE relay_project_attachments SET revoked_at=COALESCE(revoked_at,?3),
+                       revoked_by_user_id=COALESCE(revoked_by_user_id,?4)
+                     WHERE id=?1 AND org_id=?2",
+                    params![revocation.subject_id, org.id, now, caller.user.id],
+                )
+                .map_err(sql)?;
+            }
+            RevocationKind::Channel => {}
         }
         audit(
             &tx,
@@ -2597,6 +2685,7 @@ async fn submit_revocations(
         );
     }
     tx.commit().map_err(sql)?;
+    crate::org_access::schedule_org_push(&state, &org.id);
     ok(json!({"stored": verified.len()}))
 }
 
@@ -2647,4 +2736,4 @@ async fn read_audit(
 
 #[cfg(test)]
 #[path = "orgs_tests.rs"]
-mod tests;
+pub(crate) mod tests;

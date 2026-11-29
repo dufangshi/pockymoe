@@ -180,12 +180,15 @@ org gives nothing.
 
 The relay keeps orgs, members, invitations and projects, and stores every
 signed record verbatim after verifying it with the same rules
-(`pockymoe_protocol::org`), so browsers and devices can verify it again.
-Membership gives no access to any device yet: attachments and the access they
-give are not part of the relay so far.
+(`pockymoe_protocol::org`), so browsers and devices can verify it again. It
+forwards a project member's requests to an attached device within the owner's
+ceiling, and sends attached devices the org state they verify themselves.
 
-Code: `crates/relay/src/orgs.rs` (tables and routes; tests in `orgs_tests.rs`)
-and `crates/relay/src/admin/orgs.rs` (the operator's routes).
+Code: `crates/relay/src/orgs.rs` (orgs, members, invitations and projects;
+tests in `orgs_tests.rs`), `crates/relay/src/org_access.rs` (attachments,
+project access, org-state pushes and owner notifications; tests in
+`org_access_tests.rs`) and `crates/relay/src/admin/orgs.rs` (the operator's
+routes).
 
 ### Creating an org
 
@@ -302,15 +305,141 @@ themselves; every change is in the audit.
 `POST /relay/orgs/{orgId}/revocations {revocations}` stores up to 64 signed
 revocations at once, after verifying all of them. Membership revocations end
 the matching relay memberships, project revocations close the project, and
-attachment and channel revocations are kept for devices. Per subject the newest
+attachment revocations detach the attachment (as below), and channel
+revocations are kept for devices. Per subject the newest
 `revokedAt` is kept; an org holds at most 4096.
+
+### Attachments
+
+The owner's browser signs the attachment record, sends it to the relay with
+`POST /relay/projects/{projectId}/attachments {attachment, workspaceLabel?}`
+and installs the same record on the device with an owner-signed
+`PUT /api/transport/project-attachments/{attachmentId}` through the owner's
+usual device route. The relay accepts it only:
+
+- from the device's owner, who is a member of the project's org, for an open
+  project of an enabled, open org with a genesis (`404` otherwise,
+  `project_closed`, `org_disabled`, …);
+- signed by the owner's current account key for this device, naming this org
+  and project, with a `rosterPin` the stored chain holds
+  (`attachment_wrong_owner`, `roster_pin_mismatch`, `org_mismatch`, and the
+  other codes of the protocol checks);
+- when the device reported the `projects` capability in the first heartbeat
+  of its latest connection (`409 device_update_required`). An older
+  Supervisor cannot verify project records, protected or not, so it has to be
+  updated first;
+- when the device's other live attachments are of the same org
+  (`409 device_in_other_org`). Detached, revoked or expired attachments and
+  those of closed projects or orgs give way;
+- under a new ID (`attachment_exists`; a detached ID is never reused), not
+  repeating a live attachment of the same device or workspace to the same
+  project (`already_attached`), and up to 64 live attachments per device.
+
+`PATCH /relay/attachments/{id} {attachment, workspaceLabel?}` replaces the
+record under the same ID, device, org and project (another ceiling, scope or
+approval setting), as the device does. `DELETE /relay/attachments/{id}`
+detaches: the owner with no body, an org admin with `{revocation}`, their
+signed `attachment` revocation, which is stored and reaches devices. A
+revocation in `POST /relay/orgs/{orgId}/revocations` detaches the same way.
+The relay stops forwarding for a detached attachment at once; the owner's
+browser removes it from the device with an owner-signed `DELETE`.
+
+For an attachment with `requireApproval`, the owner sends their signed
+approvals with `PUT /relay/attachments/{id}/approvals {approvals}` (1 to 64,
+at most 1024 per attachment). Each must verify under the owner's key for this
+attachment and name the member's current certificate on the relay
+(`certificate_unknown`, `owner_approval_mismatch`); a role change is a new
+certificate and needs a new approval.
+
+`GET /relay/devices/{deviceId}/attachments` (the device's owner only) lists
+the device's attachments with their status (`live`, `revoked`, `expired`,
+`closed`, `disabled`), project and org names, signed records and members: each
+member's role, the access the ceiling leaves them, their current certificate
+and its hash (what an approval signs), whether it is approved and whether they
+get in now. It also says whether the device reported the capability and which
+org it serves. `GET /relay/projects/{projectId}/attachments` lists a project's
+live attachments with device name, owner and whether the device is online, for
+the project's members and the org's admins (`project_member_required` for other
+members); admins also get the records.
+
+### Project access
+
+A member's project access on a device comes from each live attachment of a
+project they are in. Live means: not detached, revoked or expired; signed by
+the owner's current account key on a device they still own; the project open;
+the org with a genesis and neither closed nor disabled by the relay operator;
+the member still in the org, with a certificate naming their current account
+key that no stored membership, attachment or project revocation ends; and, for
+an attachment with `requireApproval`, an owner approval of that certificate.
+The member's role is clamped to the ceiling (the table in
+[Effective access](#effective-access)), as a device row with
+`workspaceScope: "all"` or one workspace row.
+
+These rows join the grant rows in the relay's access derivation, so access is
+the union of shares, grants and projects and none narrows another; the route
+rules apply unchanged (no terminal; owner-only routes stay the owner's, among
+them `/api/transport/project-attachments`). Every request, WebSocket message
+and preview is checked again, so a removed member, a detach, a closed project
+or a disabled org stops forwarding at once; the device also enforces it when
+the org state arrives. Being an org admin gives nothing by itself, and the
+device's owner keeps owner access.
+
+- `GET /relay/access` also answers `source` (`owner`, `share`, `grant` or
+  `project`), `projectId` and `via {orgId, orgName, projectId, projectName,
+  attachmentId}` when a project row matched. A member waiting for the owner's
+  approval gets `403 owner_approval_pending`.
+- `GET /relay/devices` and `GET /relay/portal` add `projectDevices`: each
+  attachment the caller reaches, with the device, owner, scope, the member's
+  role and clamped access, `approvalPending`, `deviceConnected` and `via`.
+  Devices reached only through a project are listed there, not as shared.
+- Browser registration (`POST /api/transport/browser`, which may carry
+  `memberships`), revocation pushes and the encrypted
+  `PUT /api/transport/org-state` are forwarded for a member with live project
+  access, like for share recipients (`access::grantee_registration_allowed`).
+  An admin of an org with a live attachment on the device may also send
+  `PUT /api/transport/org-state`, and nothing else there.
+- A device is shared for control (it cannot reach its owner's other devices,
+  [cross-device peer](cross-device-peer.zh.md) §3) also when a live
+  attachment with a `control` ceiling to an open project of an org that is not
+  closed has a contributor other than the owner. Members waiting for approval
+  and disabled orgs count, to stay on the safe side. The refusal lists each
+  such member with `projectId` and `projectName`.
+
+### Org state for devices
+
+The relay sends a device `{"type": "relay.org-state", "orgs": [state, …]}`
+when its tunnel connects (after `relay.revocations`) and whenever the org
+state of an org it is attached to changes: roster revisions and forks,
+certificates added or changed, members removed, projects closed, revocations
+stored, attachments created, replaced or detached and approvals stored. Each
+`state` is the `GET /relay/orgs/{orgId}/state` object for the device: the
+roster chain, fork evidence, every revocation, the certificates of the
+projects the device is attached to and the approvals of its attachments, in
+full every time (devices drop what they do not hold, so a push never relies
+on an earlier one). Every record was verified when it was submitted. An org
+whose attachments on the device were all detached by the owner is no longer
+sent; one an admin detached still is, so the revocation arrives. Orgs the
+device has no attachment of are never sent.
+
+### Notifying device owners
+
+When an admin adds someone to a project, or raises them to contributor,
+including an admin adding themselves, the owner of every device attached to
+the project is told through the relay's notification outbox: a push to their
+subscribed browsers and apps and an entry in their notifications
+(`GET /relay/account/workbench`), for example "alice (admin) joined project
+Web as a contributor. The project can use mac." The entry links to
+`/desktop/projects/{projectId}`, says when new members need the owner's
+approval, and is not muted by turn preferences. The person who made the change
+and the person added are not told about their own devices.
 
 ### What each person sees
 
 | Who | Sees |
 | --- | --- |
-| Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, revocations and their own certificates (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role) |
-| Org admin | Also members' confirmed account keys, invitations, closed projects and member counts, every certificate, and the audit |
+| Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, revocations and their own certificates (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role), and those projects' attached devices |
+| Org admin | Also members' confirmed account keys, invitations, closed projects and member counts, every certificate and owner approval, attachment records, and the audit |
+| Owner of an attached device | The org state (`GET /relay/orgs/{orgId}/state`) with every certificate of the projects their devices are attached to and the approvals of their attachments, also when they are not, or no longer, a member; their devices' attachments and members |
 | Anyone else | Nothing: org and project routes answer `404` |
 
 Every org route needs a full session of an account with an account key. Admin
@@ -326,7 +455,8 @@ accepted (and whether the invitee checked a code), declined, cancelled and
 approved (and whether the admin checked a code); members added, removed, leaving
 and confirmed; projects created, renamed and closed; project members added,
 changed and removed (and whether an admin added themselves); revocations
-stored. Entries hold IDs, roles, revisions and booleans only, never safety
+stored; attachments created, changed, detached (and whether by an admin) and
+approvals stored. Entries hold IDs, roles, revisions and booleans only, never safety
 codes, signatures, keys or email addresses. Each also goes to the relay's
 security audit as an `org.*` event that names only the org's ID.
 
@@ -343,7 +473,10 @@ security audit as an `org.*` event that names only the org's ID.
 | `relay_project_members` | Members' roles and their certificates, verbatim |
 | `relay_org_revocations` | Admin-signed revocations, verbatim, newest per subject |
 | `relay_org_audit` | The org's audit |
+| `relay_project_attachments` | Owner-signed attachments, verbatim, with their scope, ceiling, approval setting, expiry and when and by whom they were detached |
+| `relay_project_approvals` | Owner approvals, verbatim, per attachment and certificate hash |
+| `relay_device_capabilities` | What each device reported in the first heartbeat of its latest connection |
 
-They are created when missing and change no existing table. User references
-cascade or are set to null, so deleting an account never fails because of an
-org.
+They are created when missing and change no existing table. User and device
+references cascade or are set to null, so deleting an account or a device
+never fails because of an org.

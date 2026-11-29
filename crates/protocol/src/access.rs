@@ -99,15 +99,18 @@ pub fn relay_target_allowed(path: &str) -> bool {
     path == "/healthz" || path.starts_with("/api/") || path == "/api"
 }
 
-/// Relay bootstrap exceptions only: browser registration and revocation pushes,
-/// whose certificates and signatures the device verifies itself. Callers must
-/// first establish a live share or grant on the target device.
+/// Relay bootstrap exceptions only: browser registration, revocation pushes and
+/// org-state pushes, whose certificates and signatures the device verifies
+/// itself. Callers must first establish a live share, grant or project
+/// membership on the target device.
 pub fn grantee_registration_allowed(method: &str, path: &str, encrypted: bool) -> bool {
     let path = path.split('?').next();
     encrypted
         && matches!(
             (method, path),
-            ("POST", Some("/api/transport/browser")) | ("PUT", Some("/api/transport/revocations"))
+            ("POST", Some("/api/transport/browser"))
+                | ("PUT", Some("/api/transport/revocations"))
+                | ("PUT", Some("/api/transport/org-state"))
         )
 }
 
@@ -1206,6 +1209,7 @@ mod tests {
         for path in [
             "/api/transport/revocations",
             "/api/transport/revocations?all=1",
+            "/api/transport/org-state",
         ] {
             assert!(grantee_registration_allowed("PUT", path, true));
             assert!(!grantee_registration_allowed("PUT", path, false));
@@ -1217,6 +1221,8 @@ mod tests {
             "/api/transport/browser/",
             "/api/transport/browser/extra",
             "/api/transport/revocations/extra",
+            "/api/transport/org-state/extra",
+            "/api/transport/project-attachments",
             "/api/transport/session",
             "/api/transport/key",
             "/api/transport/trust",
