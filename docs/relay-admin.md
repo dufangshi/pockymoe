@@ -93,6 +93,27 @@ it: a protected device also holds the owner's signed grant, which only the owner
 can delete; the owner's Sharing tab then shows it as still active on the device
 ([account key trust](account-key-trust.md#sharing)).
 
+## Organizations
+
+Only the relay administrator creates organizations
+([orgs and projects](orgs-and-projects.md#the-relay)): it names the org and its
+first admin, an account with an account key. The administrator signs nothing
+and never becomes a member; the named admin signs the org's first roster with
+their own key, and the org stays "awaiting genesis" until they do. The
+administrator sees each org's name, state (awaiting genesis, active, frozen
+after a roster fork, closed, disabled), the first admin, how many admins,
+members, open projects and waiting invitations it has, when it was created and
+when its audit last recorded something. No other member names, no project
+names and no signed records.
+
+Disabling an org refuses its writes on the relay (only revocations still go
+through); enabling it again allows them. Like revoking a share, it cannot
+remove signed records from devices. Creating, disabling and enabling are admin
+actions in the log.
+
+The console has no Organizations section yet; these are API routes
+(`/relay/admin/orgs`, below).
+
 ## Server
 
 The **Server** section answers whether the relay is overloaded. Each figure has
@@ -260,6 +281,9 @@ device carry `deviceId`, `name` (and `deviceName`), `ownerUserId`,
 | `POST /relay/admin/devices/{id}/disconnect` | Drop the device's tunnel and browser sockets |
 | `GET /relay/admin/shares` | Shares and grants (`filter`: `device`, `workspace`, `thread`, `expiring` within 7 days, `unused`; `scope`; `owner` and `recipient` (user IDs); `access`: `control`, `read`, `filesWrite`, `filesRead`, `createThreads`; `expiry`: `expiring`, `set`, `none`; `seen…` (last use), `created…`; `sort`: `scope`, `owner`, `recipient`, `device`, `access`, `lastUsed`, `expires`, `created`) with `summary` and `usage` over the window (7 days by default), rows with `ownerEmail` and `targetEmail` |
 | `DELETE /relay/admin/shares/{share\|grant}/{id}` | Revoke at the relay |
+| `GET /relay/admin/orgs` | Organizations (`q` matches the name or ID; `sort`: `name`, `created`, `members`, `lastActive`), each with `state`, `firstAdminUserId`, `firstAdminUsername`, `rosterRevision`, `frozenAtRevision`, `adminCount`, `memberCount`, `projectCount`, `pendingInvitations`, `createdAt`, `lastActiveAt`, `disabledAt`, `closedAt` |
+| `POST /relay/admin/orgs` | Create one: `{name, firstAdmin}` (user ID, username or email of an enabled account with an account key; `409 account_key_required` otherwise) |
+| `POST /relay/admin/orgs/{id}/disable` · `/enable` | Refuse or allow the org's writes on the relay |
 | `GET /relay/admin/public-links?filter=legacy\|encrypted\|live` | Public links with `summary` (`sort`: `created`, `owner`, `device`, `storage`, `live`, `refreshed`, `size`) |
 | `GET /relay/admin/previews` | Port mappings, sessions and streams per device, busiest first, at most 200 (`devicesTotal`) |
 | `GET /relay/admin/security?range=` | Sign-ins (window), factor coverage, sessions, events per day, session environments, `loginFailures`, `rateLimited`, `retention`, `adminActions` |
