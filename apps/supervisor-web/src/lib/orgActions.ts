@@ -1,0 +1,341 @@
+// What an org member's or admin's browser does: verify the relay's org state
+// against the roster pin in the vault, and build, sign and send every org
+// record only from the reader's choices (docs/orgs-and-projects.md#the-web).
+import { confirmRecipient } from './signedSharing';
+import { currentAccount, orgRosterPins, pinOrgRoster, requireUnlock } from './accountVault';
+import { unlockCause } from './unlockCause';
+import {
+  accountKeyIdOf, certificateSignerCurrent, membershipSubject, nextRoster, OrgError, Revocations, rosterHash,
+  signMembership, signRevocation, signRoster, VerifiedChain,
+  type MembershipCertificate, type OrgAccount, type OrgRevocation, type OrgSigner, type ProjectRole, type RevocationKind, type Roster, type RosterPin,
+} from './orgProtocol';
+import { announceOrgsChanged, orgApi, type MyInvitation, type OrgMember, type OrgProject, type OrgStateRecord, type OrgSummary, type ProjectMember } from './orgApi';
+
+/** How the chain the relay served relates to the pin in my vault. */
+export type PinStatus = 'pinned' | 'ahead' | 'unpinned' | 'rollback' | 'mismatch' | 'invalid';
+
+export interface OrgTrust {
+  chain: VerifiedChain | null;
+  pin: RosterPin | null;
+  pinStatus: PinStatus;
+  /** The lowest revision two validly signed revisions share (the relay's word when the browser holds no proof). */
+  forkedAt: number | null;
+  /** Revocations that verify against the chain. */
+  revocations: OrgRevocation[];
+  /** Of those, the ones signed by someone who is no longer an admin: devices that do not hold them yet refuse them. */
+  pendingRevocations: OrgRevocation[];
+  /** I am an admin of the verified head. */
+  admin: boolean;
+}
+
+export async function verifyOrgState(state: OrgStateRecord, pin: RosterPin | null, myKeyId: string | null): Promise<OrgTrust> {
+  const empty: OrgTrust = { chain: null, pin, pinStatus: 'invalid', forkedAt: state.frozenAtRevision, revocations: [], pendingRevocations: [], admin: false };
+  if (!state.rosters.length) return { ...empty, pinStatus: pin ? 'rollback' : 'unpinned' };
+  let chain: VerifiedChain;
+  try { chain = await VerifiedChain.verify(state.rosters); } catch { return empty; }
+  for (const fork of state.forks ?? []) await chain.offerFork(fork);
+  let pinStatus: PinStatus = 'unpinned';
+  if (pin) {
+    try { chain.checkPin(pin); pinStatus = pin.revision === chain.head.revision ? 'pinned' : 'ahead'; }
+    catch (e) { pinStatus = e instanceof OrgError && e.code === 'roster_below_pin' ? 'rollback' : 'mismatch'; }
+  }
+  const revocations = (await Revocations.verified(chain, state.revocations ?? [])).entries;
+  return {
+    chain, pin, pinStatus, forkedAt: chain.forkedAt ?? state.frozenAtRevision,
+    revocations, pendingRevocations: revocations.filter((r) => !chain.isAdmin(r.signerAccountKeyId)),
+    admin: !!myKeyId && chain.isAdmin(myKeyId),
+  };
+}
+
+export async function loadOrgTrust(orgId: string) {
+  const [state, pins, me] = await Promise.all([orgApi.state(orgId), orgRosterPins(), currentAccount()]);
+  return { state, trust: await verifyOrgState(state, pins[orgId] ?? null, me?.accountKeyId ?? null) };
+}
+
+/** A pin I may sign over: the chain the relay served extends what my vault holds. */
+const trusted = (trust: OrgTrust) => trust.chain && (trust.pinStatus === 'pinned' || trust.pinStatus === 'ahead' || trust.pinStatus === 'unpinned');
+const fail = (code: string) => Object.assign(new Error(code), { code });
+
+/** The account named in a record, from what the relay says about a member, after checking it. */
+export async function memberAccount(member: OrgMember): Promise<OrgAccount> {
+  const key = member.accountPublicKey, confirmed = member.accountKeyId;
+  if (!key || !confirmed) throw fail('member_unconfirmed');
+  if (member.currentAccountKeyId !== confirmed) throw fail('account_key_changed');
+  let id: string;
+  try { id = await accountKeyIdOf(key); } catch { throw fail('key_unverified'); }
+  if (id !== confirmed) throw fail('key_unverified');
+  return { userId: member.userId, label: member.username, accountKeyId: confirmed, accountPublicKey: key };
+}
+
+const signer = () => requireUnlock('org-sign', unlockCause('action', { action: 'org-sign' }));
+
+interface AdminContext { orgId: string; chain: VerifiedChain; trust: OrgTrust; me: OrgSigner; state: OrgStateRecord }
+async function adminContext(orgId: string): Promise<AdminContext> {
+  const me = await signer();
+  const { state, trust } = await loadOrgTrust(orgId);
+  if (!trusted(trust)) throw fail(trust.pinStatus === 'invalid' ? 'chain_invalid' : 'roster_pin_mismatch');
+  if (!trust.chain!.isAdmin(me.accountKeyId)) throw fail('not_admin_here');
+  return { orgId, chain: trust.chain!, trust, me, state };
+}
+/** After a roster change: pin the new head the relay confirmed, if it is the one I signed. */
+async function pinSigned(orgId: string, roster: Roster, answer: RosterPin) {
+  const hash = await rosterHash(roster);
+  if (answer.revision !== roster.revision || answer.rosterHash !== hash) throw fail('chain_invalid');
+  await pinOrgRoster(orgId, answer);
+}
+/** Signed times must be later than every record they follow (`stale_certificate`, revocation order). */
+const after = (...times: (number | undefined | null)[]) => Math.max(Date.now(), ...times.filter((t): t is number => typeof t === 'number').map((t) => t + 1));
+const done = <T>(value: T) => { announceOrgsChanged(); return value; };
+
+// ---------------------------------------------------------------------------
+// Genesis and invitations
+
+/** The named first admin signs revision 1 listing only themselves, and pins it. */
+export async function signGenesis(org: OrgSummary, username: string) {
+  const me = await signer();
+  const account = await currentAccount();
+  if (!account || account.accountKeyId !== me.accountKeyId) throw fail('account_key_changed');
+  const roster = await signRoster(me, { orgId: org.id, revision: 1, prevHash: null, closed: false, createdAt: Date.now(),
+    admins: [{ userId: account.userId, label: username, accountKeyId: account.accountKeyId, accountPublicKey: account.accountPublicKey }] });
+  const answer = await orgApi.submitRoster(org.id, roster);
+  await pinSigned(org.id, roster, answer.rosterPin);
+  return done(answer.org);
+}
+
+/**
+ * The invitee confirmed one admin's safety code with that admin. The relay's
+ * answer carries the roster chain: it must verify from revision 1, extend any
+ * pin I hold, end at the pin I accepted and list the admin I checked.
+ */
+export async function acceptInvitation(invitation: MyInvitation, adminAccountKeyId: string, code: string) {
+  const admin = invitation.admins.find((a) => a.accountKeyId === adminAccountKeyId);
+  if (!admin || await accountKeyIdOf(admin.accountPublicKey) !== admin.accountKeyId) throw fail('key_unverified');
+  await requireUnlock('org-join', unlockCause('action', { action: 'org-join' }));
+  const held = (await orgRosterPins())[invitation.orgId] ?? null;
+  const answer = await orgApi.accept(invitation.id, { adminAccountKeyId, safetyCode: code, rosterPin: invitation.rosterPin });
+  let chain: VerifiedChain;
+  try { chain = await VerifiedChain.verify(answer.rosters, held); } catch { throw fail('chain_invalid'); }
+  const head = chain.headPin;
+  if (head.revision !== invitation.rosterPin.revision || head.rosterHash !== invitation.rosterPin.rosterHash || !chain.isAdmin(adminAccountKeyId)) throw fail('chain_invalid');
+  await pinOrgRoster(invitation.orgId, head, 'org-join');
+  return done(head);
+}
+export const declineInvitation = async (invitation: MyInvitation) => done(await orgApi.decline(invitation.id));
+
+/** An admin confirmed the invitee's code: remember their key here, approve, and promote an invited admin. */
+export async function approveInvitation(orgId: string, invitationId: string, account: { accountKeyId: string; accountPublicKey: string; userId: string }, code: string, promoteAdmin: boolean) {
+  if (await accountKeyIdOf(account.accountPublicKey) !== account.accountKeyId) throw fail('key_unverified');
+  await confirmRecipient({ accountKeyId: account.accountKeyId, accountPublicKey: account.accountPublicKey }, account.userId);
+  const approved = await orgApi.approveInvitation(orgId, invitationId, code);
+  if (approved.accountKeyId !== account.accountKeyId) throw fail('account_key_changed');
+  if (promoteAdmin && approved.invitedRole === 'admin') {
+    const member = (await orgApi.members(orgId)).members.find((m) => m.userId === approved.userId);
+    if (member) await promote(orgId, member);
+  }
+  return done(approved);
+}
+
+// ---------------------------------------------------------------------------
+// Roster revisions
+
+export async function promote(orgId: string, member: OrgMember) {
+  const ctx = await adminContext(orgId);
+  if (ctx.chain.frozen) throw fail('org_frozen');
+  const account = await memberAccount(member);
+  if (ctx.chain.isAdmin(account.accountKeyId)) return;
+  const roster = await nextRoster(ctx.chain, ctx.me, [...ctx.chain.head.admins.filter((a) => a.userId !== account.userId), account]);
+  const answer = await orgApi.submitRoster(orgId, roster);
+  await pinSigned(orgId, roster, answer.rosterPin);
+  return done(answer.org);
+}
+
+/** Every project's member rows, as admins see them (certificates and their state). */
+async function projectRows(orgId: string) {
+  const projects = (await orgApi.projects(orgId)).projects.filter((p) => !p.closedAt);
+  const rows = await Promise.all(projects.map(async (p) => ({ project: p, members: (await orgApi.projectMembers(p.id)).members })));
+  return rows.flatMap(({ project, members }) => members.map((m) => ({ project, member: m })));
+}
+
+export interface CertifiedRow { projectId: string; userId: string; certificate: MembershipCertificate; live: boolean; signerCurrent: boolean }
+export interface RemovalPlan {
+  /** One time for every record of the step, later than each record it follows. */
+  at: number;
+  /** Certificates the removing admin signs again (same member, project and role). */
+  resign: CertifiedRow[];
+  /** Membership subjects ended now (the removed admin's grants with "also revoke", their own memberships when they leave the org). */
+  revoke: string[];
+  /** Of `revoke`, those that go with the member removal itself. */
+  removalRevocations: string[];
+  /** Stored revocations whose signer will not be an admin: signed again so devices that lack them still accept them. */
+  resignRevocations: OrgRevocation[];
+  /** The next revision's admins. */
+  admins: OrgAccount[];
+}
+
+/**
+ * What removing an admin signs (docs/orgs-and-projects.md#removing-an-admin):
+ * with `keep`, the removing admin re-signs the memberships the removed admin
+ * certified (they would stop counting on the next revision); with `revoke` it
+ * signs their revocations instead. Either way it re-signs, with a later
+ * `revokedAt`, every stored revocation whose signer will no longer be an
+ * admin, and re-signs any live certificate such a revocation would end.
+ */
+export function planAdminRemoval(input: {
+  chain: VerifiedChain; removed: { userId: string; accountKeyId: string | null }; mode: 'keep' | 'revoke'; leaveOrg: boolean;
+  rows: CertifiedRow[]; revocations: OrgRevocation[]; now?: number;
+}): RemovalPlan {
+  const { chain, removed, mode, leaveOrg, rows } = input;
+  const admins = chain.head.admins.filter((a) => a.userId !== removed.userId);
+  const adminKeys = new Set(admins.map((a) => a.accountKeyId));
+  const subject = (r: CertifiedRow) => membershipSubject(r.projectId, r.certificate.member.accountKeyId);
+  const own = (r: CertifiedRow) => r.userId === removed.userId;
+  const removalRevocations = leaveOrg ? rows.filter((r) => own(r) && r.live).map(subject) : [];
+  const theirs = rows.filter((r) => removed.accountKeyId && r.certificate.signerAccountKeyId === removed.accountKeyId && r.signerCurrent && !(leaveOrg && own(r)));
+  const revoke = new Set(removalRevocations);
+  const resign = new Map<string, CertifiedRow>();
+  if (mode === 'revoke') for (const r of theirs) revoke.add(subject(r));
+  else for (const r of theirs) if (r.live) resign.set(subject(r), r);
+  const resignRevocations = input.revocations.filter((r) => !adminKeys.has(r.signerAccountKeyId) && !(r.kind === 'membership' && revoke.has(r.subjectId)));
+  // A re-signed membership revocation is dated now and ends every certificate
+  // issued before it: the live ones of that subject are signed again at the same time.
+  for (const r of resignRevocations) {
+    if (r.kind !== 'membership') continue;
+    for (const row of rows) if (row.live && subject(row) === r.subjectId && !revoke.has(r.subjectId)) resign.set(r.subjectId, row);
+  }
+  const at = Math.max(input.now ?? Date.now(), ...rows.map((r) => r.certificate.issuedAt + 1), ...input.revocations.map((r) => r.revokedAt + 1));
+  return { at, resign: [...resign.values()], revoke: [...revoke], removalRevocations, resignRevocations, admins };
+}
+
+async function certifiedRows(orgId: string, chain: VerifiedChain): Promise<CertifiedRow[]> {
+  return (await projectRows(orgId)).filter(({ member }) => member.certificate).map(({ project, member }) => ({
+    projectId: project.id, userId: member.userId, certificate: member.certificate!, live: !member.removedAt,
+    // The relay says whether the signer still counts; the browser checks it against the verified chain too.
+    signerCurrent: member.signerCurrent !== false && certificateSignerCurrent(chain, member.certificate!),
+  }));
+}
+
+async function signPlan(ctx: AdminContext, plan: RemovalPlan) {
+  const revision = ctx.chain.head.revision;
+  for (const row of plan.resign) {
+    const c = row.certificate;
+    const certificate = await signMembership(ctx.me, { orgId: ctx.orgId, projectId: row.projectId, member: c.member, role: c.role, issuedAt: plan.at, rosterRevision: revision });
+    await orgApi.putProjectMember(row.projectId, row.userId, { role: c.role, certificate });
+  }
+  const revocation = (kind: RevocationKind, subjectId: string) => signRevocation(ctx.me, { orgId: ctx.orgId, kind, subjectId, revokedAt: plan.at, rosterRevision: revision });
+  const batch: OrgRevocation[] = [];
+  for (const s of plan.revoke) if (!plan.removalRevocations.includes(s)) batch.push(await revocation('membership', s));
+  for (const r of plan.resignRevocations) batch.push(await revocation(r.kind, r.subjectId));
+  for (let i = 0; i < batch.length; i += 64) await orgApi.revocations(ctx.orgId, batch.slice(i, i + 64));
+  return Promise.all(plan.removalRevocations.map((s) => revocation('membership', s)));
+}
+
+/**
+ * Remove an admin's role (and with `leaveOrg`, the person from the org). The
+ * certificates and revocations are signed and stored first, then the roster
+ * revision without them, so nothing they kept is ever without a counting signer.
+ */
+export async function removeAdmin(orgId: string, member: OrgMember, mode: 'keep' | 'revoke', leaveOrg: boolean) {
+  const ctx = await adminContext(orgId);
+  const removed = ctx.chain.head.admins.find((a) => a.userId === member.userId);
+  if (!removed) throw fail('not_an_admin');
+  if (ctx.chain.frozen) throw fail('org_frozen');
+  const plan = planAdminRemoval({ chain: ctx.chain, removed, mode, leaveOrg, rows: await certifiedRows(orgId, ctx.chain), revocations: ctx.trust.revocations });
+  if (!plan.admins.length) throw fail('last_admin');
+  const removal = await signPlan(ctx, plan);
+  const roster = await nextRoster(ctx.chain, ctx.me, plan.admins, plan.at);
+  if (leaveOrg) {
+    await orgApi.removeMember(orgId, member.userId, { roster, revocations: removal });
+    await pinOrgRoster(orgId, { revision: roster.revision, rosterHash: await rosterHash(roster) });
+  } else {
+    const answer = await orgApi.submitRoster(orgId, roster);
+    await pinSigned(orgId, roster, answer.rosterPin);
+  }
+  return done(plan);
+}
+
+/** Remove a member who is not an admin: a revocation for each certified membership, then the removal. */
+export async function removeMember(orgId: string, member: OrgMember) {
+  const ctx = await adminContext(orgId);
+  if (ctx.chain.head.admins.some((a) => a.userId === member.userId)) return removeAdmin(orgId, member, 'keep', true);
+  const rows = (await certifiedRows(orgId, ctx.chain)).filter((r) => r.userId === member.userId && r.live);
+  const at = after(...rows.map((r) => r.certificate.issuedAt));
+  const revocations = await Promise.all(rows.map((r) => signRevocation(ctx.me, { orgId, kind: 'membership', subjectId: membershipSubject(r.projectId, r.certificate.member.accountKeyId), revokedAt: at, rosterRevision: ctx.chain.head.revision })));
+  await orgApi.removeMember(orgId, member.userId, { revocations });
+  return done(true);
+}
+
+/**
+ * Sign again the stored revocations whose signer is no longer an admin, and
+ * the live certificates they would end (the "Known gaps" this closes).
+ */
+export async function resignPendingRevocations(orgId: string) {
+  const ctx = await adminContext(orgId);
+  const plan = planAdminRemoval({ chain: ctx.chain, removed: { userId: '', accountKeyId: null }, mode: 'keep', leaveOrg: false,
+    rows: await certifiedRows(orgId, ctx.chain), revocations: ctx.trust.revocations });
+  await signPlan(ctx, plan);
+  return done(plan);
+}
+
+/** I leave. An admin signs the revision without themselves; the last admin cannot leave. */
+export async function leaveOrg(orgId: string) {
+  const account = await currentAccount();
+  const { trust } = await loadOrgTrust(orgId);
+  if (account && trust.chain?.isAdmin(account.accountKeyId)) {
+    const ctx = await adminContext(orgId);
+    const admins = ctx.chain.head.admins.filter((a) => a.accountKeyId !== ctx.me.accountKeyId);
+    if (!admins.length) throw fail('last_admin');
+    await orgApi.leave(orgId, await nextRoster(ctx.chain, ctx.me, admins));
+  } else await orgApi.leave(orgId);
+  return done(true);
+}
+
+// ---------------------------------------------------------------------------
+// Projects and memberships
+
+export const createProject = async (orgId: string, name: string) => done(await orgApi.createProject(orgId, name.trim()));
+export const renameProject = async (project: OrgProject, name: string) => done(await orgApi.renameProject(project.id, name.trim()));
+
+export async function closeProject(orgId: string, project: OrgProject) {
+  const ctx = await adminContext(orgId);
+  const revocation = await signRevocation(ctx.me, { orgId, kind: 'project', subjectId: project.id, revokedAt: Date.now(), rosterRevision: ctx.chain.head.revision });
+  return done(await orgApi.closeProject(project.id, revocation));
+}
+
+/**
+ * Add a member to a project or change their role. Lowering contributor to
+ * viewer also signs a revocation dated at the new certificate, so the old one
+ * cannot be replayed.
+ */
+export async function setProjectRole(orgId: string, projectId: string, member: OrgMember, role: ProjectRole, current?: ProjectMember) {
+  const ctx = await adminContext(orgId);
+  if (ctx.chain.frozen) throw fail('org_frozen');
+  const account = await memberAccount(member);
+  const old = current && !current.removedAt ? current.certificate ?? null : null;
+  const at = after(old?.issuedAt);
+  const certificate = await signMembership(ctx.me, { orgId, projectId, member: account, role, issuedAt: at, rosterRevision: ctx.chain.head.revision });
+  const lowering = old?.role === 'contributor' && role === 'viewer';
+  const revocation = lowering ? await signRevocation(ctx.me, { orgId, kind: 'membership', subjectId: membershipSubject(projectId, account.accountKeyId), revokedAt: at, rosterRevision: ctx.chain.head.revision }) : undefined;
+  return done(await orgApi.putProjectMember(projectId, member.userId, { role, certificate, ...(revocation ? { revocation } : {}) }));
+}
+
+/** A member's certificate signed again by me (its signer no longer counts). */
+export async function resignCertificate(orgId: string, projectId: string, row: ProjectMember) {
+  const ctx = await adminContext(orgId);
+  if (ctx.chain.frozen) throw fail('org_frozen');
+  const old = row.certificate;
+  if (!old) throw fail('member_unconfirmed');
+  const certificate = await signMembership(ctx.me, { orgId, projectId, member: old.member, role: old.role, issuedAt: after(old.issuedAt), rosterRevision: ctx.chain.head.revision });
+  return done(await orgApi.putProjectMember(projectId, row.userId, { role: old.role, certificate }));
+}
+
+/** End a member's certificates in a project: removal, or the pending revocation of someone who left. */
+export async function revokeProjectMember(orgId: string, projectId: string, row: ProjectMember) {
+  const ctx = await adminContext(orgId);
+  const key = row.certificate?.member.accountKeyId ?? row.accountKeyId;
+  if (!key) throw fail('member_unconfirmed');
+  const revocation = await signRevocation(ctx.me, { orgId, kind: 'membership', subjectId: membershipSubject(projectId, key), revokedAt: after(row.certificate?.issuedAt), rosterRevision: ctx.chain.head.revision });
+  if (row.removedAt) return done(await orgApi.revocations(orgId, [revocation]));
+  return done(await orgApi.removeProjectMember(projectId, row.userId, revocation));
+}
+
+export const confirmMemberKey = async (orgId: string, member: OrgMember, code: string) => done(await orgApi.confirmMember(orgId, member.userId, code));

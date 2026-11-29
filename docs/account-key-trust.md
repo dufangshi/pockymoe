@@ -189,10 +189,11 @@ work either way, so the answer tells nothing to someone without the password.
 
 The vault (at most 64 KiB, [format](#vault-format)) holds the VDK twice, in a
 password slot and a recovery slot, and a body encrypted with the VDK that contains
-the account private key and the bound devices with their identity keys. After
+the account private key, the bound devices with their identity keys and the
+org roster pins ([orgs and projects](orgs-and-projects.md#pins-in-the-vault)). After
 decrypting, the browser imports the private key as non-extractable and checks that
 it signs for `accountPublicKey` and that `accountKeyId` matches. It caches
-`{userId, accountKeyId, accountPublicKey, revision, boundDevices}` and refuses a
+`{userId, accountKeyId, accountPublicKey, revision, boundDevices, orgPins}` and refuses a
 later vault with a different account key ("The relay served a different account
 key") or a lower revision ("The relay served an older account vault"). Only
 **Start over** clears that cache.
@@ -1550,7 +1551,9 @@ answers 403 `reauthentication_required`.
   (recovery), AAD `pockymoe-vault-slot-v1\n{userId}\n{accountKeyId}\n{slotName}`.
 - Body: AES-256-GCM with the VDK, AAD
   `pockymoe-vault-body-v1\n{userId}\n{accountKeyId}\n{revision}`, plaintext
-  `{"version": 1, "accountPrivateKey": "B64 PKCS8", "boundDevices": [{"deviceId": "…", "identityKey": "…"}, …], "updatedAt": 0}`.
+  `{"version": 1, "accountPrivateKey": "B64 PKCS8", "boundDevices": [{"deviceId": "…", "identityKey": "…"}, …], "updatedAt": 0, "orgPins": {"{orgId}": {"revision": 1, "rosterHash": "B64(32)"}}}`;
+  `orgPins` is optional, and a browser that does not know it keeps it when it
+  saves the body.
 - Key check after decryption: the imported key signs
   `pockymoe-account-key-check-v1` and the signature must verify with
   `accountPublicKey`.
