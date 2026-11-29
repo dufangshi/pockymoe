@@ -293,29 +293,64 @@ rail after Devices, and in local mode's navigation menu.
   device's existing thread routes. A device answers within 12 seconds or counts
   as failing for now; the page reads again every 30 seconds and on focus, and a
   background read that fails keeps the previous answer.
-- Each row shows the name, state (enabled; paused with its reason: thread closed
-  or deleted, source unavailable, stopped in the thread, rule no longer valid),
-  the trigger in words (cron with its zone), the next run and the two after it,
-  the bound thread as a link, and the last run's result. Cron times are shown
-  in the rule's zone, others in the browser's.
+- Overview and filtering: a segmented filter shows counts by state (**All**,
+  **Enabled**, **Paused**, **Needs attention** — paused with a reason, last run
+  failed, or thread gone), omitting any zero-count segment other than **All**.
+  When there are more than five schedules in total, a search field with a clear
+  button filters by name, thread title, workspace label and trigger words.
+- Sections and ordering: pinned rows appear first (in pin order), then one
+  section per device (with device name, `DeviceStateMark` in relay mode, and
+  count). Local mode has only one device and omits the redundant device heading.
+  Within each device, enabled schedules sort by next run ascending, followed by
+  paused, then unavailable.
+- Rows and details: on desktop (≥ 640 px) each list uses a four-column aligned
+  grid (Name, Next run, Last run, Controls) with quiet column headings; on phones
+  each row is a three-line card with ≥ 40 px touch targets. Name shows the title
+  plus a quiet second line of trigger words (monospace expression when a cron
+  rule cannot be worded), thread link (`workspace · title`), and device name when
+  pinned across multiple devices. Next run shows the relative time updated by the
+  shared visible clock above the absolute time in the rule's zone (with the
+  following two runs in the tooltip), or `ScheduleStateMark` when paused /
+  unavailable. Last run shows a status mark and relative time, a failed run in
+  danger colour with `ErrorMark`, and inline "Requested…" feedback after **Run
+  now** until the next refresh. Controls stay always visible (enable switch with
+  optimistic pause/resume and `ErrorMark` on failure/unavailability, pin toggle,
+  and `ManagedObjectMenu` ⋯ / right-click / long-press with **Run now**, **Open
+  thread**, **View details**, **Duplicate as new schedule**, **Pin/Unpin**, and
+  **Cancel schedule…**). Activating a row expands in-place accordion details (one
+  open at a time): the action text in a quoted block with `CopyButton`, the full
+  rule and zone, the next three runs, the last five runs from `…/runs?limit=5`
+  (reusing the per-thread run-history list), created date, and optional lifetime
+  run/action counts.
 - An offline, failing or too old device keeps its own section saying so. When
   this browser saw its list before, those rows are shown greyed with the time
-  they were seen and cannot be acted on; the cached copy keeps names, triggers
-  and states, never prompt or script text.
+  they were seen and cannot be acted on; they still expand to show only what the
+  cache holds (names, triggers and states — never prompt or script text). First
+  load shows skeleton rows; an empty account shows a centred prompt with **New
+  schedule**; an empty filter/search offers **Clear filters**.
 - Pins put rows first, in pin order, across devices. They are
   `pinnedSchedules` in `/relay/account/preferences` (`{deviceId,
   automationId}`), so they follow the account to every browser; in local mode
-  or with a relay too old to store them they stay in this browser, and the page
-  says which. Cancelling unpins; a pin whose automation its device no longer
-  lists (cancelled elsewhere) is dropped. A pinned row of an unreachable device
-  without a cached copy stays as a placeholder that can be unpinned.
-- **New schedule** asks for the device (online ones), an open thread on it, the
-  action (wake the thread with a prompt, or an inbox notice), and the trigger:
-  repeat every N minutes/hours/days, once at a local date and time, or cron with
-  a time zone that defaults to the browser's. The device's preview shows the
-  next five runs (or why the rule is invalid) before **Create**. Creation uses
-  the thread's create API with a request ID kept across retries of the same
-  definition. Closing a filled form asks first.
+  or with a relay too old to store them they stay in this browser, noted on the
+  Pinned heading's quiet info mark. Cancelling unpins; a pin whose automation
+  its device no longer lists (cancelled elsewhere) is dropped. A pinned row of
+  an unreachable device without a cached copy stays as a placeholder that can be
+  unpinned.
+- **New schedule** (and **Duplicate as new schedule**, the stand-in for editing
+  since there is no update endpoint) opens a two-column window on desktop and a
+  single column on phones. The form flows **What** (wake the thread with a
+  prompt, or an inbox notice) → **Where** (device when there is more than one;
+  open threads labelled `workspace · title`, most recently active first, with a
+  filter field when there are more than eight threads) → **When** (**Daily**
+  defaulting to 09:00 with a weekdays-only checkbox, **Weekly** multi-select
+  weekday chips + time, **Interval** every N minutes/hours/days, **Once** at a
+  local date and time, or **Cron**, with a compact time-zone picker defaulting
+  to the browser's under Daily/Weekly/Cron) → optional **Name** → **Pin after
+  creating**. The right summary panel (below the form and above the action
+  buttons on phones) updates live with a one-sentence summary and the device's
+  preview of the next five runs (relative and absolute times) or why the rule is
+  invalid. Creation uses the thread's create API with a request ID kept across
+  retries of the same definition. Closing a changed form asks first.
 
 ## HTTP
 

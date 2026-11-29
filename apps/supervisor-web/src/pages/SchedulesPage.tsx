@@ -1,13 +1,32 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { CalendarPlus, ExternalLink, Pause, Pin, PinOff, Play, RefreshCw, X, Zap } from 'lucide-react';
-import { ErrorMark, confirmAsync } from '@pockymoe/thread-ui';
+import {
+  CalendarClock,
+  CalendarPlus,
+  Check,
+  ChevronRight,
+  Clock,
+  Copy,
+  ExternalLink,
+  Eye,
+  Minus,
+  Pin,
+  PinOff,
+  RefreshCw,
+  Search,
+  X,
+  XCircle,
+  Zap,
+} from 'lucide-react';
+import { ErrorMark, confirmAsync, displayThreadTitle, useVisibleClock } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ProductHeader } from '../components/ProductHeader';
 import { DeviceStateMark } from '../components/DeviceStateMark';
 import { ManagedObjectMenu, useManagedObjectMenu, type ManagedAction } from '../components/managed/ManagedObjectMenu';
 import { ScheduleStateMark, type ScheduleState } from '../components/schedules/ScheduleStateMark';
 import { ScheduleCreateDialog } from '../components/schedules/ScheduleCreateDialog';
+import { ScheduleRowDetails } from '../components/schedules/ScheduleRowDetails';
+import { ScheduleInfoMark } from '../components/schedules/ScheduleInfoMark';
 import { useDesktopWorkspaceLayout, WorkspacesFrame } from '../desktop/WorkspacesFrame';
 import { useDesktopSelector } from '../desktop/data';
 import { devicesHref } from '../lib/devicesRoute';
@@ -16,130 +35,454 @@ import { threadHref } from '../lib/relayRoutes';
 import { controlAutomation, errorText, runAutomationNow, useSchedulePins, useScheduleLoads } from '../lib/schedules/data';
 import {
   buildScheduleView,
+  canDuplicateAutomation,
+  describeCronParts,
   describeTrigger,
   failedRun,
+  filterScheduleView,
   formatInZone,
+  formatNextRunRelative,
+  formatPastRelative,
+  formatShortInZone,
   isMissingPin,
   lastRunWords,
   pauseReason,
+  runStateLabel,
+  scheduleCounts,
   timeTrigger,
   triggerZone,
   type DeviceGroup,
   type MissingPin,
   type ScheduleDevice,
+  type ScheduleFilter,
   type ScheduleRow,
 } from '../lib/schedules/model';
 import '../components/schedules/schedules.css';
 
 type Pins = ReturnType<typeof useSchedulePins>;
 
-function rowState(row: ScheduleRow): { state: ScheduleState; label: string } {
+function pausedRowState(row: ScheduleRow): { state: ScheduleState; label: string } {
   const a = row.automation;
   if (row.stale || !a.thread) return { state: 'unavailable', label: translate('schedules.unavailable') };
-  if (a.state === 'enabled') return { state: 'enabled', label: translate('automation.enabled') };
   const reason = pauseReason(a.error);
-  return reason ? { state: 'pausedWithReason', label: translate('schedules.pausedBecause', { value1: reason }) } : { state: 'paused', label: translate('automation.paused') };
+  return reason
+    ? { state: 'pausedWithReason', label: translate('schedules.pausedBecause', { value1: reason }) }
+    : { state: 'paused', label: translate('automation.paused') };
 }
 
-function threadWords(row: ScheduleRow) {
+function threadLinkLabel(row: ScheduleRow): string {
   const thread = row.automation.thread;
   if (!thread) return translate('schedules.threadDeleted');
-  const title = thread.title?.trim() || translate('schedules.untitledThread');
-  return thread.closed ? translate('schedules.threadClosed', { value1: title }) : title;
+  const title = displayThreadTitle(thread.title?.trim()) || translate('schedules.untitledThread');
+  const titled = thread.closed ? translate('schedules.threadClosed', { value1: title }) : title;
+  const workspace = thread.workspaceLabel?.trim();
+  return workspace ? `${workspace} · ${titled}` : titled;
 }
 
-function ScheduleRowView({ row, showDevice, pins, onChanged }: { row: ScheduleRow; showDevice: boolean; pins: Pins; onChanged: (deviceKey: string) => void }) {
+function TriggerSummary({ row, nowMs }: { row: ScheduleRow; nowMs: number }) {
+  const trigger = row.automation.definition.trigger;
+  if (trigger.kind === 'cron') {
+    const parts = describeCronParts(trigger.expression);
+    return (
+      <span className="schedule-row-trigger">
+        {parts.isRawExpression ? <code className="schedule-mono">{parts.text}</code> : parts.text}
+        {' · '}
+        {trigger.timeZone}
+      </span>
+    );
+  }
+  if (trigger.kind === 'at') {
+    return (
+      <span className="schedule-row-trigger">
+        {translate('schedules.onceShort', { value1: formatShortInZone(trigger.at, undefined, nowMs) })}
+      </span>
+    );
+  }
+  return <span className="schedule-row-trigger">{describeTrigger(trigger)}</span>;
+}
+
+function ScheduleListShell({ children, testId }: { children: ReactNode; testId?: string }) {
+  return (
+    <div className="schedules-list-wrap">
+      <div className="schedules-list-head" aria-hidden="true">
+        <span>{translate('schedules.colName')}</span>
+        <span>{translate('schedules.colNext')}</span>
+        <span>{translate('schedules.colLast')}</span>
+        <span />
+      </div>
+      <ul className="schedules-list" data-testid={testId}>{children}</ul>
+    </div>
+  );
+}
+
+function SkeletonRows({ count = 3 }: { count?: number }) {
+  return (
+    <div className="schedules-list-wrap" role="status" aria-busy="true" data-testid="schedules-skeleton">
+      <span className="sr-only">{translate('schedules.deviceLoading')}</span>
+      <div className="schedules-list-head" aria-hidden="true">
+        <span>{translate('schedules.colName')}</span>
+        <span>{translate('schedules.colNext')}</span>
+        <span>{translate('schedules.colLast')}</span>
+        <span />
+      </div>
+      <ul className="schedules-list" aria-hidden="true">
+        {Array.from({ length: count }, (_, index) => (
+          <li key={index} className="schedule-row is-skeleton">
+            <div className="schedule-row-bar">
+              <div className="schedule-cell-name">
+                <span className="product-skeleton block h-4 w-44 max-w-[70%]" />
+                <span className="product-skeleton block h-3 w-64 max-w-[90%]" />
+              </div>
+              <div className="schedule-cells-status">
+                <div className="schedule-cell-next">
+                  <span className="product-skeleton block h-3.5 w-20" />
+                  <span className="product-skeleton schedule-next-abs block h-3 w-28" />
+                </div>
+                <div className="schedule-cell-last">
+                  <span className="product-skeleton block h-3.5 w-16" />
+                </div>
+              </div>
+              <div className="schedule-cell-controls">
+                <span className="product-skeleton block h-5 w-9 rounded-full" />
+                <span className="product-skeleton block h-7 w-7" />
+                <span className="product-skeleton block h-7 w-7" />
+              </div>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+function ScheduleRowView({
+  row,
+  showDevice,
+  pins,
+  nowMs,
+  refreshTick,
+  expanded,
+  onToggleExpand,
+  onDuplicate,
+  onChanged,
+}: {
+  row: ScheduleRow;
+  showDevice: boolean;
+  pins: Pins;
+  nowMs: number;
+  refreshTick: number;
+  expanded: boolean;
+  onToggleExpand: () => void;
+  onDuplicate: (row: ScheduleRow) => void;
+  onChanged: (deviceKey: string) => Promise<void> | void;
+}) {
   const { locale } = useI18n();
   const a = row.automation;
+  const detailsId = useId();
   const { ref, rowProps } = useManagedObjectMenu();
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [note, setNote] = useState<string | null>(null);
-  const noteTimer = useRef<number | undefined>(undefined);
-  useEffect(() => () => window.clearTimeout(noteTimer.current), []);
+  const [toggling, setToggling] = useState(false);
+  const togglingRef = useRef(false);
+  const [optimisticEnabled, setOptimisticEnabled] = useState<boolean | null>(null);
+  const [error, setError] = useState<{ message: string; retry?: () => void } | null>(null);
+  const [runFeedback, setRunFeedback] = useState<{ text: string; tick: number } | null>(null);
+
+  useEffect(() => {
+    setOptimisticEnabled(null);
+  }, [a.state, a.updatedAt]);
+
+  // Clear inline "Requested…" feedback once the next refresh completes.
+  useEffect(() => {
+    if (runFeedback && refreshTick > runFeedback.tick) setRunFeedback(null);
+  }, [refreshTick, runFeedback]);
+
   const zone = triggerZone(a.definition.trigger);
   const at = (iso: string) => formatInZone(iso, zone);
   const pin = { deviceId: row.device.key, automationId: a.id };
   const actionable = !row.stale && row.device.online && Boolean(a.thread);
   const href = a.thread ? threadHref(a.thread.id, row.device.id) : null;
-  const state = rowState(row);
-  const upcoming = a.state === 'enabled' ? a.upcomingRuns : [];
-  const offlineReason = actionable ? null : translate('schedules.actionUnavailableOffline');
+  const effectiveEnabled = optimisticEnabled ?? (a.state === 'enabled');
+  const upcoming = effectiveEnabled ? a.upcomingRuns : [];
+  const unavailableReason = row.stale || !row.device.online
+    ? translate('schedules.actionUnavailableOffline')
+    : !a.thread
+      ? translate('schedules.actionUnavailableThreadDeleted')
+      : null;
 
-  async function act(work: () => Promise<string | null>) {
-    setBusy(true); setError(null); setNote(null);
+  async function toggleEnabled(targetEnabled: boolean) {
+    if (!actionable || togglingRef.current) return;
+    togglingRef.current = true;
+    setToggling(true);
+    setOptimisticEnabled(targetEnabled);
+    setError(null);
     try {
-      const message = await work();
-      if (message) { setNote(message); window.clearTimeout(noteTimer.current); noteTimer.current = window.setTimeout(() => setNote(null), 3000); }
-      onChanged(row.device.key);
+      await controlAutomation(row.device, a.threadId, a.id, targetEnabled ? 'resume' : 'pause');
+      await onChanged(row.device.key);
+      setOptimisticEnabled(null);
     } catch (caught) {
-      setError(errorText(caught));
+      setOptimisticEnabled(null);
+      setError({ message: errorText(caught), retry: () => void toggleEnabled(targetEnabled) });
+    } finally {
+      togglingRef.current = false;
+      setToggling(false);
+    }
+  }
+
+  async function runNow() {
+    if (!actionable || busy) return;
+    setBusy(true);
+    setError(null);
+    setRunFeedback({ text: translate('schedules.runRequestedInline'), tick: refreshTick });
+    try {
+      const result = await runAutomationNow(row.device, a.threadId, a.id, crypto.randomUUID());
+      setRunFeedback({
+        text: translate(result.alreadyPending ? 'schedules.alreadyPendingInline' : 'schedules.runRequestedInline'),
+        tick: refreshTick,
+      });
+      await onChanged(row.device.key);
+    } catch (caught) {
+      setRunFeedback(null);
+      setError({ message: errorText(caught), retry: () => void runNow() });
     } finally {
       setBusy(false);
     }
   }
-  const runNow = () => act(async () => {
-    const result = await runAutomationNow(row.device, a.threadId, a.id, crypto.randomUUID());
-    return translate(result.alreadyPending ? 'schedules.alreadyPending' : 'schedules.runRequested');
-  });
-  const control = (op: 'pause' | 'resume') => act(async () => { await controlAutomation(row.device, a.threadId, a.id, op); return null; });
-  const cancel = async () => {
+
+  async function cancel() {
+    if (!actionable || busy) return;
     const confirmed = await confirmAsync({
       title: translate('schedules.cancelTitle', { value1: a.definition.name }),
       description: translate('schedules.cancelBody', { value1: row.device.name }),
-      confirmLabel: translate('schedules.cancelConfirm'), cancelLabel: translate('schedules.keep'), tone: 'danger',
+      confirmLabel: translate('schedules.cancelConfirm'),
+      cancelLabel: translate('schedules.keep'),
+      tone: 'danger',
     });
     if (!confirmed) return;
-    await act(async () => {
+    setBusy(true);
+    setError(null);
+    try {
       await controlAutomation(row.device, a.threadId, a.id, 'cancel');
       // A cancelled automation is gone for good: so is its pin.
       await pins.remove([pin]);
-      return null;
-    });
-  };
+      await onChanged(row.device.key);
+    } catch (caught) {
+      setError({ message: errorText(caught) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const disabled = !actionable || busy;
+  const duplicable = !row.stale && row.device.online && canDuplicateAutomation(a);
+  const duplicateReason = row.stale || !row.device.online
+    ? translate('schedules.actionUnavailableOffline')
+    : !canDuplicateAutomation(a)
+      ? translate('schedules.duplicateUnsupported')
+      : undefined;
+
   const items: ManagedAction[] = [
-    { id: 'run', label: translate('schedules.runNow'), icon: <Zap size={16} />, onSelect: () => void runNow(), disabled: disabled || !timeTrigger(a.definition.trigger) || a.state !== 'enabled',
-      ...(offlineReason ? { disabledReason: offlineReason } : !timeTrigger(a.definition.trigger) ? { disabledReason: translate('schedules.runNowUnsupported') } : a.state !== 'enabled' ? { disabledReason: translate('schedules.runNowPaused') } : {}) },
-    a.state === 'enabled'
-      ? { id: 'pause', label: translate('automation.pause'), icon: <Pause size={16} />, onSelect: () => void control('pause'), disabled, ...(offlineReason ? { disabledReason: offlineReason } : {}) }
-      : { id: 'resume', label: translate('automation.resume'), icon: <Play size={16} />, onSelect: () => void control('resume'), disabled, ...(offlineReason ? { disabledReason: offlineReason } : {}) },
-    { id: 'open', label: translate('schedules.openThread'), icon: <ExternalLink size={16} />, onSelect: () => { if (href) navigate(href); }, disabled: !href },
+    {
+      id: 'run',
+      label: translate('schedules.runNow'),
+      icon: <Zap size={16} />,
+      onSelect: () => void runNow(),
+      disabled: disabled || !timeTrigger(a.definition.trigger) || !effectiveEnabled,
+      ...(unavailableReason
+        ? { disabledReason: unavailableReason }
+        : !timeTrigger(a.definition.trigger)
+          ? { disabledReason: translate('schedules.runNowUnsupported') }
+          : !effectiveEnabled
+            ? { disabledReason: translate('schedules.runNowPaused') }
+            : {}),
+    },
+    {
+      id: 'open',
+      label: translate('schedules.openThread'),
+      icon: <ExternalLink size={16} />,
+      onSelect: () => { if (href) navigate(href); },
+      disabled: !href,
+    },
+    {
+      id: 'details',
+      label: translate(expanded ? 'schedules.hideDetails' : 'schedules.viewDetails'),
+      icon: <Eye size={16} />,
+      onSelect: onToggleExpand,
+    },
+    {
+      id: 'duplicate',
+      label: translate('schedules.duplicate'),
+      icon: <Copy size={16} />,
+      onSelect: () => onDuplicate(row),
+      disabled: !duplicable,
+      ...(duplicateReason ? { disabledReason: duplicateReason } : {}),
+    },
     row.pinned
       ? { id: 'unpin', label: translate('schedules.unpin'), icon: <PinOff size={16} />, onSelect: () => void pins.toggle(pin) }
       : { id: 'pin', label: translate('schedules.pin'), icon: <Pin size={16} />, onSelect: () => void pins.toggle(pin) },
-    { id: 'cancel', label: translate('schedules.cancel'), icon: <X size={16} />, onSelect: () => void cancel(), disabled, tone: 'danger', separator: true, ...(offlineReason ? { disabledReason: offlineReason } : {}) },
+    {
+      id: 'cancel',
+      label: translate('schedules.cancel'),
+      icon: <X size={16} />,
+      onSelect: () => void cancel(),
+      disabled,
+      tone: 'danger',
+      separator: true,
+      ...(unavailableReason ? { disabledReason: unavailableReason } : {}),
+    },
   ];
+
+  const nextTooltip = a.nextRunAt
+    ? upcoming.length > 1
+      ? `${translate('schedules.next', { value1: at(a.nextRunAt) })} · ${translate('schedules.then', { value1: upcoming.slice(1, 3).map(at).join(locale === 'zh-CN' ? '、' : ', ') })}`
+      : at(a.nextRunAt)
+    : undefined;
+
+  const pausedState = !effectiveEnabled || row.stale || !a.thread ? pausedRowState(row) : null;
+
+  const lastRunAt = a.lastRun ? (a.lastRun.completedAt ?? a.lastRun.startedAt ?? a.lastRun.scheduledAt) : null;
+  const lastRunFailed = failedRun(a.lastRun);
+  const lastRunActive = Boolean(a.lastRun && ['due', 'queued', 'running'].includes(a.lastRun.state));
+
   return (
-    <li className="schedule-row" data-schedule-id={a.id} data-stale={row.stale || undefined} {...rowProps}>
-      <div className="schedule-row-main">
-        <div className="schedule-row-title"><span className="schedule-row-name" title={a.definition.name}>{a.definition.name}</span></div>
-        <div className="schedule-row-line">
-          <ScheduleStateMark state={state.state} label={state.label} />
-          <span className="schedule-row-trigger">{describeTrigger(a.definition.trigger, at)}</span>
+    <li
+      className="schedule-row"
+      data-schedule-id={a.id}
+      data-stale={row.stale || undefined}
+      data-expanded={expanded || undefined}
+      data-paused={!effectiveEnabled || undefined}
+      {...rowProps}
+    >
+      <div className="schedule-row-bar">
+        <div
+          className="schedule-cell-name"
+          onClick={event => {
+            if ((event.target as HTMLElement).closest('a, button, input')) return;
+            onToggleExpand();
+          }}
+        >
+          <button
+            type="button"
+            className="schedule-row-toggle"
+            aria-expanded={expanded}
+            aria-controls={detailsId}
+            onClick={onToggleExpand}
+          >
+            <ChevronRight size={14} className="schedule-row-chevron" aria-hidden="true" />
+            <span className="schedule-row-name" title={a.definition.name}>{a.definition.name}</span>
+          </button>
+          <div className="schedule-row-sub">
+            <TriggerSummary row={row} nowMs={nowMs} />
+            <span className="schedule-sep" aria-hidden="true">·</span>
+            {href && !row.stale
+              ? <Link to={href} className="schedule-thread-link">{threadLinkLabel(row)}</Link>
+              : <span className="schedule-thread-muted">{threadLinkLabel(row)}</span>}
+            {showDevice ? (
+              <>
+                <span className="schedule-sep" aria-hidden="true">·</span>
+                <span className="schedule-device-tag">{row.device.name}</span>
+              </>
+            ) : null}
+          </div>
         </div>
-        <div className="schedule-row-line" data-testid="schedule-next">
-          {a.state === 'enabled' && a.nextRunAt
-            ? <><span>{translate('schedules.next', { value1: at(a.nextRunAt) })}</span>{upcoming.length > 1 ? <span>{translate('schedules.then', { value1: upcoming.slice(1).map(at).join(locale === 'zh-CN' ? '、' : ', ') })}</span> : null}</>
-            : <span>{translate('schedules.noNext')}</span>}
+
+        <div className="schedule-cells-status">
+          <div className="schedule-cell-next" data-testid="schedule-next" title={nextTooltip}>
+            {pausedState ? (
+              <ScheduleStateMark state={pausedState.state} label={pausedState.label} />
+            ) : a.nextRunAt ? (
+              <>
+                <span className="schedule-next-rel">
+                  <span className="schedule-phone-prefix" aria-hidden="true">{translate('schedules.phoneNext')}</span>
+                  {formatNextRunRelative(a.nextRunAt, nowMs, zone)}
+                </span>
+                <span className="schedule-next-abs">{at(a.nextRunAt)}</span>
+              </>
+            ) : (
+              <span className="schedule-empty-dash" aria-label={translate('schedules.noNext')} title={translate('schedules.noNext')}>—</span>
+            )}
+          </div>
+
+          <span className="schedule-phone-dot" aria-hidden="true">·</span>
+
+          <div className="schedule-cell-last" data-testid="schedule-last">
+            {runFeedback ? (
+              <span className="schedule-lastrun-item is-active" role="status">
+                <Clock size={12} aria-hidden="true" />
+                <span>{runFeedback.text}</span>
+              </span>
+            ) : !a.lastRun || !lastRunAt ? (
+              <span className="schedule-lastrun-never">{translate('schedules.neverRun')}</span>
+            ) : lastRunFailed ? (
+              <span className="schedule-lastrun-item is-failed" title={lastRunWords(a.lastRun, at)}>
+                <XCircle size={12} className="schedule-lastrun-icon" aria-hidden="true" />
+                <span className="schedule-lastrun-text">
+                  <span className="schedule-phone-prefix" aria-hidden="true">{translate('schedules.phoneLast')}</span>
+                  <time dateTime={lastRunAt}>{formatPastRelative(lastRunAt, nowMs, zone)}</time>
+                </span>
+                <ErrorMark announce={false} message={a.lastRun.error || runStateLabel(a.lastRun.state)} />
+              </span>
+            ) : a.lastRun.state === 'completed' ? (
+              <span className="schedule-lastrun-item is-ok" title={lastRunWords(a.lastRun, at)}>
+                <Check size={12} className="schedule-lastrun-icon" aria-hidden="true" />
+                <span className="schedule-lastrun-text">
+                  <span className="schedule-phone-prefix" aria-hidden="true">{translate('schedules.phoneLast')}</span>
+                  <time dateTime={lastRunAt}>{formatPastRelative(lastRunAt, nowMs, zone)}</time>
+                </span>
+                <span className="sr-only">{runStateLabel(a.lastRun.state)}</span>
+              </span>
+            ) : lastRunActive ? (
+              <span className="schedule-lastrun-item is-active" title={lastRunWords(a.lastRun, at)}>
+                <Clock size={12} className="schedule-lastrun-icon" aria-hidden="true" />
+                <span>{runStateLabel(a.lastRun.state)}</span>
+              </span>
+            ) : (
+              <span className="schedule-lastrun-item is-muted" title={lastRunWords(a.lastRun, at)}>
+                <Minus size={12} className="schedule-lastrun-icon" aria-hidden="true" />
+                <span className="schedule-lastrun-text">
+                  <span className="schedule-phone-prefix" aria-hidden="true">{translate('schedules.phoneLast')}</span>
+                  <time dateTime={lastRunAt}>{formatPastRelative(lastRunAt, nowMs, zone)}</time>
+                </span>
+                <span className="sr-only">{runStateLabel(a.lastRun.state)}</span>
+              </span>
+            )}
+          </div>
         </div>
-        <div className="schedule-row-line">
-          {showDevice ? <span>{row.device.name}</span> : null}
-          {href && !row.stale ? <Link to={href}>{threadWords(row)}</Link> : <span>{threadWords(row)}</span>}
-          <span className={failedRun(a.lastRun) ? 'is-failed' : undefined}>{lastRunWords(a.lastRun, at)}</span>
-          {note ? <span className="schedule-toast" role="status">{note}</span> : null}
+
+        <div className="schedule-cell-controls">
+          <span className="schedule-switch-wrap">
+            {error ? <ErrorMark message={error.message} onRetry={error.retry} /> : null}
+            <button
+              type="button"
+              role="switch"
+              className="schedule-switch"
+              aria-checked={effectiveEnabled}
+              aria-label={translate('schedules.enableFor', { value1: a.definition.name })}
+              aria-busy={toggling || undefined}
+              disabled={!actionable}
+              onClick={() => void toggleEnabled(!effectiveEnabled)}
+            >
+              <span aria-hidden="true" />
+            </button>
+            {unavailableReason ? <ErrorMark kind="unavailable" announce={false} message={unavailableReason} /> : null}
+          </span>
+          <span className="schedule-row-icons">
+            <button
+              type="button"
+              className="schedule-icon-button"
+              aria-pressed={row.pinned}
+              aria-label={translate(row.pinned ? 'schedules.unpinFor' : 'schedules.pinFor', { value1: a.definition.name })}
+              title={translate(row.pinned ? 'schedules.unpin' : 'schedules.pin')}
+              onClick={() => void pins.toggle(pin)}
+            >
+              {row.pinned ? <Pin fill="currentColor" aria-hidden="true" /> : <Pin aria-hidden="true" />}
+            </button>
+            <ManagedObjectMenu ref={ref} name={a.definition.name} items={items} />
+          </span>
         </div>
       </div>
-      <div className="schedule-row-actions">
-        <button type="button" className="schedule-icon-button" aria-pressed={row.pinned}
-          aria-label={translate(row.pinned ? 'schedules.unpinFor' : 'schedules.pinFor', { value1: a.definition.name })}
-          title={translate(row.pinned ? 'schedules.unpin' : 'schedules.pin')} onClick={() => void pins.toggle(pin)}>
-          {row.pinned ? <Pin fill="currentColor" aria-hidden /> : <Pin aria-hidden />}
-        </button>
-        <ManagedObjectMenu ref={ref} name={a.definition.name} items={items} />
-        {error ? <ErrorMark message={error} /> : null}
-      </div>
+
+      {expanded ? <ScheduleRowDetails row={row} nowMs={nowMs} id={detailsId} /> : null}
     </li>
   );
 }
@@ -149,12 +492,37 @@ function MissingPinRow({ row, pins }: { row: MissingPin; pins: Pins }) {
   const name = row.device?.name ?? row.pin.deviceId;
   return (
     <li className="schedule-row" data-stale>
-      <div className="schedule-row-main">
-        <div className="schedule-row-title"><span className="schedule-row-name">{translate('schedules.pinnedUnavailable', { value1: name })}</span></div>
-        <div className="schedule-row-line"><ScheduleStateMark state="unavailable" label={translate('schedules.unavailable')} /><span>{translate('schedules.deviceOffline')}</span></div>
-      </div>
-      <div className="schedule-row-actions">
-        <button type="button" className="schedule-icon-button" aria-pressed aria-label={translate('schedules.unpinFor', { value1: name })} title={translate('schedules.unpin')} onClick={() => void pins.toggle(row.pin)}><Pin fill="currentColor" aria-hidden /></button>
+      <div className="schedule-row-bar">
+        <div className="schedule-cell-name">
+          <div className="schedule-row-toggle is-static">
+            <span className="schedule-row-name">{translate('schedules.pinnedUnavailable', { value1: name })}</span>
+          </div>
+          <div className="schedule-row-sub">
+            <span>{translate('schedules.deviceOffline')}</span>
+          </div>
+        </div>
+        <div className="schedule-cells-status">
+          <div className="schedule-cell-next">
+            <ScheduleStateMark state="unavailable" label={translate('schedules.unavailable')} />
+          </div>
+          <div className="schedule-cell-last">
+            <span className="schedule-empty-dash" aria-hidden="true">—</span>
+          </div>
+        </div>
+        <div className="schedule-cell-controls">
+          <span className="schedule-row-icons">
+            <button
+              type="button"
+              className="schedule-icon-button"
+              aria-pressed
+              aria-label={translate('schedules.unpinFor', { value1: name })}
+              title={translate('schedules.unpin')}
+              onClick={() => void pins.toggle(row.pin)}
+            >
+              <Pin fill="currentColor" aria-hidden="true" />
+            </button>
+          </span>
+        </div>
       </div>
     </li>
   );
@@ -173,67 +541,288 @@ function groupNote(group: DeviceGroup) {
 
 export function SchedulesContent() {
   useI18n();
-  const { loads, error, refresh, refreshDevice } = useScheduleLoads();
+  const { loads, error, refresh, refreshDevice, refreshTick } = useScheduleLoads();
   const pins = useSchedulePins();
-  const [creating, setCreating] = useState(false);
+  const nowMs = useVisibleClock(true, 60_000);
+  const [dialog, setDialog] = useState<{ duplicate: ScheduleRow | null } | null>(null);
+  const [filter, setFilter] = useState<ScheduleFilter>('all');
+  const [search, setSearch] = useState('');
+  const [expandedKey, setExpandedKey] = useState<string | null>(null);
+
   const relay = relayModeActive();
   const view = useMemo(() => buildScheduleView(loads ?? [], pins.pins), [loads, pins.pins]);
+  const counts = useMemo(() => scheduleCounts(view), [view]);
+
+  // If the selected filter drops to zero rows (e.g. last paused rule enabled), fall back to All.
+  const activeFilter: ScheduleFilter =
+    filter !== 'all' && counts[filter] === 0 ? 'all' : filter;
+  useEffect(() => {
+    if (filter !== activeFilter) setFilter('all');
+  }, [filter, activeFilter]);
+
+  const filtered = useMemo(
+    () => filterScheduleView(view, activeFilter, search),
+    [view, activeFilter, search],
+  );
+
   // A pin whose automation its device no longer lists was cancelled elsewhere.
   const stale = view.stalePins.map(pin => `${pin.deviceId}:${pin.automationId}`).join();
   useEffect(() => { if (view.stalePins.length) void pins.remove(view.stalePins); }, [stale]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const devices: ScheduleDevice[] = (loads ?? []).map(load => load.device);
   const manyDevices = devices.length > 1;
+  const hasOnlineDevice = devices.some(device => device.online);
+  const initialLoading = loads === null && !error;
+  const allLoadedEmpty = Boolean(loads && loads.length && view.total === 0 && loads.every(load => load.status === 'ok'));
+  const hideSingleLocalHeading = !relay && devices.length <= 1;
+
+  const segments: Array<{ id: ScheduleFilter; label: string; count: number }> = [
+    { id: 'all', label: translate('schedules.filterAll'), count: counts.all },
+    ...(counts.enabled > 0 ? [{ id: 'enabled' as const, label: translate('schedules.filterEnabled'), count: counts.enabled }] : []),
+    ...(counts.paused > 0 ? [{ id: 'paused' as const, label: translate('schedules.filterPaused'), count: counts.paused }] : []),
+    ...(counts.attention > 0 ? [{ id: 'attention' as const, label: translate('schedules.filterAttention'), count: counts.attention }] : []),
+  ];
+
+  const pinScopeText = translate(pins.scope === 'account' ? 'schedules.pinScopeAccount' : 'schedules.pinScopeBrowser');
+  const toggleRow = (key: string) => setExpandedKey(current => (current === key ? null : key));
+
   return (
     <div className="schedules-page" data-testid="schedules-page">
       <div className="schedules-toolbar">
-        <span className="schedules-toolbar-note settings-note">{translate(pins.scope === 'account' ? 'schedules.pinScopeAccount' : 'schedules.pinScopeBrowser')}{pins.error ? <ErrorMark message={pins.error} /> : null}</span>
-        <button type="button" className="schedule-icon-button border border-[var(--theme-border)]" aria-label={translate('schedules.refresh')} title={translate('schedules.refresh')} onClick={() => void refresh()}><RefreshCw aria-hidden /></button>
-        <button type="button" className="relay-button-primary inline-flex min-h-10 items-center gap-2 px-4 text-sm" disabled={!devices.some(device => device.online)} onClick={() => setCreating(true)}>
-          <CalendarPlus aria-hidden className="h-4 w-4" />{translate('schedules.new')}
-        </button>
+        <div className="schedules-toolbar-left">
+          {view.total > 0 ? (
+            <div className="product-segmented is-compact schedules-filter" role="group" aria-label={translate('schedules.filterLabel')}>
+              {segments.map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  className="product-segment"
+                  aria-pressed={activeFilter === item.id}
+                  data-filter={item.id}
+                  onClick={() => setFilter(item.id)}
+                >
+                  <span>{item.label}</span>
+                  <span className={`schedules-filter-count${item.id === 'attention' ? ' is-attention' : ''}`}>{item.count}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+          {view.total > 5 ? (
+            <div className="schedules-search">
+              <Search size={14} className="schedules-search-icon" aria-hidden="true" />
+              <input
+                type="search"
+                className="relay-input schedules-search-input"
+                value={search}
+                aria-label={translate('schedules.searchLabel')}
+                placeholder={translate('schedules.searchPlaceholder')}
+                onChange={event => setSearch(event.target.value)}
+                onKeyDown={event => {
+                  if (event.key === 'Escape' && search) {
+                    event.stopPropagation();
+                    setSearch('');
+                  }
+                }}
+              />
+              {search ? (
+                <button
+                  type="button"
+                  className="schedules-search-clear"
+                  aria-label={translate('schedules.clearSearch')}
+                  title={translate('schedules.clearSearch')}
+                  onClick={() => setSearch('')}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+        <div className="schedules-toolbar-right">
+          {!filtered.pinned.length && pins.error ? <ErrorMark message={pins.error} /> : null}
+          <button
+            type="button"
+            className="schedule-icon-button schedules-refresh-button"
+            aria-label={translate('schedules.refresh')}
+            title={translate('schedules.refresh')}
+            onClick={() => void refresh()}
+          >
+            <RefreshCw aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="relay-button-primary inline-flex min-h-10 items-center gap-2 px-4 text-sm"
+            disabled={!hasOnlineDevice}
+            onClick={() => setDialog({ duplicate: null })}
+          >
+            <CalendarPlus aria-hidden="true" className="h-4 w-4" />
+            {translate('schedules.new')}
+          </button>
+        </div>
       </div>
-      {!loads && error ? <div className="schedules-section-note">{translate('schedules.deviceFailed')}<ErrorMark message={error} onRetry={() => void refresh()} /></div> : null}
-      {loads && !loads.length ? <div className="schedules-empty"><strong>{translate('schedules.noDevices')}</strong></div> : null}
-      {view.pinned.length ? <section className="schedules-section" aria-labelledby="schedules-pinned">
-        <h2 id="schedules-pinned" className="schedules-section-head"><Pin size={14} aria-hidden />{translate('schedules.pinned')}</h2>
-        <ul className="schedules-list" data-testid="schedules-pinned">{view.pinned.map(row => isMissingPin(row)
-          ? <MissingPinRow key={row.key} row={row} pins={pins} />
-          : <ScheduleRowView key={row.key} row={row} showDevice={manyDevices} pins={pins} onChanged={key => void refreshDevice(key)} />)}</ul>
-      </section> : null}
-      {loads && loads.length && view.total === 0 && loads.every(load => load.status === 'ok') ? <div className="schedules-empty"><strong>{translate('schedules.empty')}</strong>{translate('schedules.emptyHint')}</div> : null}
-      {view.groups.map(group => {
+
+      {!loads && error ? (
+        <div className="schedules-section-note">
+          {translate('schedules.deviceFailed')}
+          <ErrorMark message={error} onRetry={() => void refresh()} />
+        </div>
+      ) : null}
+
+      {initialLoading ? <SkeletonRows count={3} /> : null}
+
+      {loads && !loads.length ? (
+        <div className="schedules-empty">
+          <span className="schedules-empty-icon" aria-hidden="true"><CalendarClock size={22} /></span>
+          <strong>{translate('schedules.noDevices')}</strong>
+        </div>
+      ) : null}
+
+      {allLoadedEmpty ? (
+        <div className="schedules-empty" data-testid="schedules-empty">
+          <span className="schedules-empty-icon" aria-hidden="true"><CalendarClock size={22} /></span>
+          <strong>{translate('schedules.empty')}</strong>
+          <p>{translate('schedules.emptyHint')}</p>
+          <button
+            type="button"
+            className="relay-button-primary inline-flex min-h-10 items-center gap-2 px-4 text-sm"
+            disabled={!hasOnlineDevice}
+            onClick={() => setDialog({ duplicate: null })}
+          >
+            <CalendarPlus aria-hidden="true" className="h-4 w-4" />
+            {translate('schedules.new')}
+          </button>
+        </div>
+      ) : null}
+
+      {filtered.filtering && filtered.matchedCount === 0 ? (
+        <div className="schedules-empty" data-testid="schedules-no-match">
+          <span className="schedules-empty-icon" aria-hidden="true"><Search size={20} /></span>
+          <strong>{translate('schedules.noMatch')}</strong>
+          <button
+            type="button"
+            className="relay-button-secondary min-h-9 px-3.5 text-sm"
+            onClick={() => { setFilter('all'); setSearch(''); }}
+          >
+            {translate('schedules.clearFilter')}
+          </button>
+        </div>
+      ) : null}
+
+      {filtered.pinned.length > 0 ? (
+        <section className="schedules-section" aria-labelledby="schedules-pinned">
+          <h2 id="schedules-pinned" className="schedules-section-head">
+            <Pin size={14} aria-hidden="true" />
+            <span>{translate('schedules.pinned')}</span>
+            <ScheduleInfoMark text={pinScopeText} label={translate('schedules.pinScopeInfo')} />
+            {pins.error ? <ErrorMark message={pins.error} /> : null}
+          </h2>
+          <ScheduleListShell testId="schedules-pinned">
+            {filtered.pinned.map(row => isMissingPin(row)
+              ? <MissingPinRow key={row.key} row={row} pins={pins} />
+              : (
+                <ScheduleRowView
+                  key={row.key}
+                  row={row}
+                  showDevice={manyDevices}
+                  pins={pins}
+                  nowMs={nowMs}
+                  refreshTick={refreshTick}
+                  expanded={expandedKey === row.key}
+                  onToggleExpand={() => toggleRow(row.key)}
+                  onDuplicate={target => setDialog({ duplicate: target })}
+                  onChanged={key => refreshDevice(key)}
+                />
+              ))}
+          </ScheduleListShell>
+        </section>
+      ) : null}
+
+      {filtered.groups.map(group => {
         const note = groupNote(group);
         const count = group.rows.length + group.pinnedCount;
         // Every device keeps its section, even with nothing to list (an offline device never disappears).
         if (view.total === 0 && group.load.status === 'ok' && !note) return null;
-        return <section key={group.device.key} className="schedules-section" aria-labelledby={`schedules-device-${group.device.key}`} data-device={group.device.key}>
-          <h2 id={`schedules-device-${group.device.key}`} className="schedules-section-head">
-            <span>{group.device.name}</span>
-            {relay ? <DeviceStateMark state={group.device.online ? 'online' : 'offline'} /> : null}
-            {group.load.status === 'ok' || group.cachedAt ? <span className="schedules-count">{translate('schedules.count', { count })}</span> : null}
-          </h2>
-          {note ? <p className="schedules-section-note">{note}{group.load.status === 'failed' && group.load.error ? <ErrorMark message={group.load.error} onRetry={() => void refreshDevice(group.device.key)} /> : null}</p> : null}
-          {group.rows.length
-            ? <ul className="schedules-list">{group.rows.map(row => <ScheduleRowView key={row.key} row={row} showDevice={false} pins={pins} onChanged={key => void refreshDevice(key)} />)}</ul>
-            : group.load.status === 'ok' && !group.pinnedCount ? <p className="schedules-section-note">{translate('schedules.deviceEmpty')}</p> : null}
-        </section>;
+        // Local mode has one device: omit the redundant "This device · N schedules" heading.
+        const showHeading = !hideSingleLocalHeading;
+        const headingId = `schedules-device-${group.device.key}`;
+        return (
+          <section
+            key={group.device.key}
+            className="schedules-section"
+            aria-labelledby={showHeading ? headingId : undefined}
+            aria-label={showHeading ? undefined : group.device.name}
+            data-device={group.device.key}
+          >
+            {showHeading ? (
+              <h2 id={headingId} className="schedules-section-head">
+                <span>{group.device.name}</span>
+                {relay ? <DeviceStateMark state={group.device.online ? 'online' : 'offline'} /> : null}
+                {group.load.status === 'ok' || group.cachedAt
+                  ? <span className="schedules-count">{translate('schedules.count', { count })}</span>
+                  : null}
+              </h2>
+            ) : null}
+            {note && !(group.load.status === 'loading' && !group.rows.length) ? (
+              <p className="schedules-section-note">
+                {note}
+                {group.load.status === 'failed' && group.load.error
+                  ? <ErrorMark message={group.load.error} onRetry={() => void refreshDevice(group.device.key)} />
+                  : null}
+              </p>
+            ) : null}
+            {group.load.status === 'loading' && !group.rows.length ? (
+              <SkeletonRows count={3} />
+            ) : group.rows.length > 0 ? (
+              <ScheduleListShell>
+                {group.rows.map(row => (
+                  <ScheduleRowView
+                    key={row.key}
+                    row={row}
+                    showDevice={false}
+                    pins={pins}
+                    nowMs={nowMs}
+                    refreshTick={refreshTick}
+                    expanded={expandedKey === row.key}
+                    onToggleExpand={() => toggleRow(row.key)}
+                    onDuplicate={target => setDialog({ duplicate: target })}
+                    onChanged={key => refreshDevice(key)}
+                  />
+                ))}
+              </ScheduleListShell>
+            ) : group.load.status === 'ok' && !group.pinnedCount && !filtered.filtering ? (
+              <p className="schedules-section-note">{translate('schedules.deviceEmpty')}</p>
+            ) : null}
+          </section>
+        );
       })}
-      {creating && <ScheduleCreateDialog devices={devices} onClose={() => setCreating(false)} onCreated={(device, id, pin) => {
-        setCreating(false);
-        // Pin once the device lists it: a pin its device does not list is dropped as cancelled.
-        void refreshDevice(device.key).then(() => { if (pin) void pins.add({ deviceId: device.key, automationId: id }); });
-      }} />}
+
+      {dialog ? (
+        <ScheduleCreateDialog
+          devices={devices}
+          duplicateFrom={dialog.duplicate}
+          onClose={() => setDialog(null)}
+          onCreated={(device, id, pin) => {
+            setDialog(null);
+            // Pin once the device lists it: a pin its device does not list is dropped as cancelled.
+            void refreshDevice(device.key).then(() => { if (pin) void pins.add({ deviceId: device.key, automationId: id }); });
+          }}
+        />
+      ) : null}
     </div>
   );
 }
 
 function DesktopSchedulesPage() {
   const deviceId = useDesktopSelector(index => index.devices.find(device => device.connected)?.id ?? index.devices[0]?.id ?? null);
-  return <WorkspacesFrame deviceId={deviceId} sharedOnly={false}><div className="desktop-workspaces-content" data-page="schedules">
-    <h1 className="text-xl font-semibold">{translate('schedules.title')}</h1>
-    <p className="my-5 text-sm text-[var(--theme-fg-muted)]">{translate('schedules.subtitle')}</p>
-    <SchedulesContent />
-  </div></WorkspacesFrame>;
+  return (
+    <WorkspacesFrame deviceId={deviceId} sharedOnly={false}>
+      <div className="desktop-workspaces-content" data-page="schedules">
+        <h1 className="text-xl font-semibold">{translate('schedules.title')}</h1>
+        <p className="my-5 text-sm text-[var(--theme-fg-muted)]">{translate('schedules.subtitle')}</p>
+        <SchedulesContent />
+      </div>
+    </WorkspacesFrame>
+  );
 }
 
 /** Every automation across the account's devices (issue #192, docs/unified-hooks.md "Schedules view"). */
@@ -242,9 +831,11 @@ export function SchedulesPage() {
   const desktop = useDesktopWorkspaceLayout();
   if (desktop) return <DesktopSchedulesPage />;
   const relay = relayModeActive();
-  return <div className="product-page !max-w-5xl" data-page="schedules">
-    <ProductHeader title={translate('schedules.title')} {...(relay ? { backHref: devicesHref(), backLabel: translate('auth.devices') } : {})} />
-    <p className="my-5 text-sm text-[var(--theme-fg-muted)]">{translate(relay ? 'schedules.subtitle' : 'schedules.subtitleLocal')}</p>
-    <SchedulesContent />
-  </div>;
+  return (
+    <div className="product-page !max-w-5xl" data-page="schedules">
+      <ProductHeader title={translate('schedules.title')} {...(relay ? { backHref: devicesHref(), backLabel: translate('auth.devices') } : {})} />
+      <p className="my-5 text-sm text-[var(--theme-fg-muted)]">{translate(relay ? 'schedules.subtitle' : 'schedules.subtitleLocal')}</p>
+      <SchedulesContent />
+    </div>
+  );
 }
