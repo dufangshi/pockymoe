@@ -615,7 +615,8 @@ same ID (another ceiling, scope or approval setting) replaces it, and members
 who lose all access lose their registration and previews at once. Owner
 approvals name the attachment ID, not its ceiling, so a record that widens
 anything (a higher ceiling, another scope or workspace) deletes the
-attachment's approvals: the owner approves its members again. A refused
+attachment's approvals: the owner approves its members again. Extending or
+removing `expiresAt` is not widening and keeps them, as on the relay. A refused
 request stores nothing. An owner-signed
 `DELETE /api/transport/project-attachments/{attachmentId}` removes it.
 `GET /api/transport/project-attachments` (owner) answers what the device will
@@ -669,7 +670,9 @@ optionally with `approvals` (owner approvals) and `channels`. The device ignores
   other signer is refused (`org_signer_not_admin`), whatever the revocation's
   date says. Stored revocations stay valid after their signer leaves, and the
   removing admin re-signs those still pending
-  ([verification rules](#verification-rules)). A revocation may be dated at most five minutes
+  ([verification rules](#verification-rules)); per subject the device keeps
+  the newest `revokedAt`, so a re-signed revocation with a later `revokedAt`
+  replaces the stored one. These are the relay's rules too. A revocation may be dated at most five minutes
   after the device's clock (`org_revocation_future`), since a membership
   revocation ends every certificate issued before it. A membership revocation
   also deletes the certificates it ends.
