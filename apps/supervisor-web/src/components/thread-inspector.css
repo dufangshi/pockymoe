@@ -20,3 +20,7 @@
   .workbench-inspector > header .inspector-switch button { width: 40px; height: 34px; }
 }
 .workbench-inspector > header > .inspector-switch { flex: none; }
+/* A plugin's web panel fills the dock body; its frame scrolls itself. */
+.workbench-inspector-body > .web-panel-view { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.workbench-inspector-body > .web-panel-view > iframe { flex: 1; min-height: 0; background: var(--theme-panel); }
+.web-panel-message { padding: 16px; font-size: 13px; color: var(--theme-fg-muted); }

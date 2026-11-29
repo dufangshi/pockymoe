@@ -34,8 +34,9 @@ workspace the device reports the thread in, or a device grant. Relay administrat
 open previews. A `fromThreadId` in the request does not set the thread; only the
 credential does.
 
-Mappings created with the machine CLI credential, from the Web or for a DSH
-console record no thread and stay owner-only. For a port that is already
+Mappings created with the machine CLI credential, from the Web, for a DSH
+console or for a plugin's [web panel](builtin-plugins.md#web-panels) record no
+thread and stay owner-only. For a port that is already
 enabled, a `preview create` from another thread moves the mapping to that thread
 and keeps its address; the machine credential and the Web keep the recorded
 thread. The device reports the thread in its heartbeat, and a change restarts
@@ -178,7 +179,10 @@ Browser -- HTTPS --> p-ID.example.com (Relay)
 ```
 
 The implementation is an ordinary HTTPS reverse proxy; preview content is not
-end-to-end encrypted and the Relay can read it. The existing encrypted chat/API
+end-to-end encrypted and the Relay can read it. The device's bridge copies bytes
+between the data channel and the loopback port, except for a web panel whose
+service needs a secret: then it forwards HTTP/1.1 itself and adds the secret as
+a cookie, so it never travels in an address ([VS Code](vscode.md#connection-token)). The existing encrypted chat/API
 transport stays in use for mapping management. The device requires no inbound
 port, and only its explicitly enabled loopback ports can be connected.
 

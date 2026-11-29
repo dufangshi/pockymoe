@@ -144,6 +144,9 @@ pub fn terminal_route(path: &str) -> bool {
         ["api", "workspaces", _, "terminal" | "terminals" | "shell", ..] => true,
         // One-off shell commands (`/bin/sh -c`) and their output.
         ["api", "threads", _, "commands", ..] => true,
+        // A plugin's web panel serves its own local application, such as an
+        // editor with an integrated terminal (docs/vscode.md).
+        ["api", "threads", _, "plugins", _, "panels", ..] => true,
         ["api", "threads", _, "plugins", plugin, ..] | ["api", "plugins", plugin, ..] => {
             plugin_is_terminal(plugin)
         }
@@ -736,6 +739,37 @@ mod tests {
             workspace_id: Some("ws".into()),
             ..shared("workspace", thread_access, workspace_access)
         }
+    }
+
+    #[test]
+    fn web_panels_are_owner_only_whatever_a_share_allows() {
+        let route = "/api/threads/root/plugins/pockymoe.vscode/panels/editor/open";
+        assert!(access_allows(&owner_access(), "POST", route));
+        for access in [
+            shared("thread", "read", "none"),
+            shared("thread", "control", "write"),
+            shared("device", "control", "write"),
+            workspace_grant("control", "write"),
+        ] {
+            assert!(
+                !access_allows(&access, "POST", route),
+                "{} {}",
+                access.scope,
+                access.thread_access
+            );
+        }
+        // Installing or removing the editor is the owner's too.
+        assert!(!access_allows(
+            &shared("device", "control", "write"),
+            "POST",
+            "/api/plugins/pockymoe.vscode/actions/install"
+        ));
+        // Reading which plugins the thread has, for rendering, stays shared.
+        assert!(access_allows(
+            &shared("thread", "read", "none"),
+            "GET",
+            "/api/threads/root/plugins"
+        ));
     }
 
     #[test]

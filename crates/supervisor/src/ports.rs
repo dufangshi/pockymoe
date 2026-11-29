@@ -267,6 +267,65 @@ pub(crate) fn create_local_mapping_with(
     create_lease(state, &mapping.id, MappingAuthority::Local)?;
     Ok(mapping)
 }
+/// A web panel's service (`web_panels`): embeddable and owner-only. Its
+/// provenance follows the request as for the DSH console.
+pub(crate) fn create_panel_mapping(
+    state: &Supervisor,
+    port: u16,
+    label: &str,
+    authority: MappingAuthority<'_>,
+) -> Result<Mapping> {
+    create_mapping(
+        state,
+        port,
+        label,
+        authority,
+        None,
+        MappingOptions {
+            preserve_origin: None,
+            embed: Some(true),
+        },
+    )
+}
+
+type Cookies = Mutex<HashMap<(std::path::PathBuf, String), (String, String)>>;
+fn upstream_cookies() -> &'static Cookies {
+    static COOKIES: OnceLock<Cookies> = OnceLock::new();
+    COOKIES.get_or_init(Default::default)
+}
+/// A cookie the device adds to every request to a mapping's service. Kept in
+/// memory only, never stored with the mapping or reported to the Relay.
+pub(crate) fn set_upstream_cookie(state: &Supervisor, id: &str, cookie: Option<(String, String)>) {
+    let key = (state.config.database_url.clone(), id.to_owned());
+    let mut cookies = upstream_cookies().lock().unwrap();
+    match cookie {
+        Some(cookie) => {
+            cookies.insert(key, cookie);
+        }
+        None => {
+            cookies.remove(&key);
+        }
+    }
+}
+pub(crate) fn upstream_cookie(state: &Supervisor, id: &str) -> Option<(String, String)> {
+    upstream_cookies()
+        .lock()
+        .unwrap()
+        .get(&(state.config.database_url.clone(), id.to_owned()))
+        .cloned()
+}
+
+/// Preview connections a mapping serves now.
+pub(crate) fn active_connections(state: &Supervisor, id: &str) -> usize {
+    let mut active = active().lock().unwrap();
+    active
+        .get_mut(&(state.config.database_url.clone(), id.to_owned()))
+        .map_or(0, |handles| {
+            handles.retain(|h| !h.handle.is_finished());
+            handles.len()
+        })
+}
+
 fn create_authorized_mapping(
     state: &Supervisor,
     port: u16,
@@ -798,14 +857,21 @@ async fn connect_preview_socket(
 trait PreviewIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PreviewIo for T {}
 async fn connect(state: &Supervisor, port: u16, ticket: &str) -> Result<()> {
-    connect_target(state, port, ticket, None).await
+    connect_target(state, port, ticket, None, None).await
 }
 async fn connect_mapping(state: &Supervisor, mapping: &Mapping, ticket: &str) -> Result<()> {
     let context = mapping_execution_context(state, mapping).map_err(|error| {
         tracing::debug!(%error, port = mapping.port, "port preview environment unavailable");
         Refusal::EnvironmentUnavailable
     })?;
-    connect_target(state, mapping.port, ticket, context).await
+    connect_target(
+        state,
+        mapping.port,
+        ticket,
+        context,
+        upstream_cookie(state, &mapping.id),
+    )
+    .await
 }
 
 fn validate_mapping_environment(mapping: &Mapping, bound: Option<(&str, u64)>) -> Result<()> {
@@ -854,9 +920,11 @@ async fn connect_target(
     port: u16,
     ticket: &str,
     context: Option<pockymoe_runtime::execution::ExecutionContext>,
+    cookie: Option<(String, String)>,
 ) -> Result<()> {
     // Before the data channel: a refusal names the reason for the Relay, and a
     // connection that cannot be served never occupies a Relay stream.
+    let mut _bridge = None;
     let upstream: Box<dyn PreviewIo> = if let Some(context) = context {
         Box::new(
             context
@@ -877,7 +945,15 @@ async fn connect_target(
         .map_err(|_| Refusal::ServiceNotRunning)?
         .map_err(|_| Refusal::ServiceNotRunning)?;
         socket.set_nodelay(true)?;
-        Box::new(socket)
+        match cookie {
+            // Panel services: the device adds their secret to each request.
+            Some(cookie) => {
+                let (stream, bridge) = crate::preview_cookie::bridge(socket, port, cookie);
+                _bridge = Some(bridge);
+                Box::new(stream)
+            }
+            None => Box::new(socket),
+        }
     };
     let socket = connect_preview_socket(state, ticket).await?;
     let (mut sink, mut source) = socket.split();

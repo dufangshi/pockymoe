@@ -44,6 +44,7 @@ import { ThreadPublicLinks } from '../components/ThreadPublicLinks';
 import { useThreadShares, type ThreadShareTarget } from '../components/ThreadShareDialog';
 import { ThreadWatchesControl } from '../components/ThreadWatchesControl';
 import { ThreadSourceLinksControl } from '../components/git/pr/ThreadSourceLinksControl';
+import { visibleWebPanels } from '../components/webPanels';
 import { useThreadInspector } from '../components/ThreadInspector';
 import { requestThreadPageCatalog } from './threadPageCatalog';
 import { useModelPickerSource } from './useModelPickerSource';
@@ -1032,6 +1033,7 @@ export function ThreadDetailPage() {
     onReviewQuote: quote => gitQuoteScope.current?.insert(quote) ?? false,
     thread: detail?.thread, deviceId: relayRouteDeviceId, canManage: relayThreadIsOwner,
     gitAvailable: !hostScope && relayThreadReadsLinkedFiles, isolationAvailable: !hostScope,
+    webPanels: visibleWebPanels({ panels: plugins.getWebPanels?.() ?? [], phone: phoneWidth, owner: relayThreadIsOwner, relayDevice: !hostScope && relayDeviceRouteActive }),
     filesOpen: workbenchPresentation.value.mode === 'files',
     closeFiles: () => changePresentation(closeFilesPatch(workbenchPresentation.value)),
   });

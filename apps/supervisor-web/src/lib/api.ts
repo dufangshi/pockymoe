@@ -1160,6 +1160,22 @@ export function postThreadHarnessAction<T>(threadId: string,
   });
 }
 
+/** What the device answers when a thread opens a plugin's web panel. */
+export interface WebPanelOpening {
+  mappingId: string;
+  /** Application path with query, such as the thread's folder. */
+  path: string;
+  leaseId?: string;
+  expiresAt?: number;
+}
+
+/** Start a plugin's web panel service for a thread and map it (owner only). */
+export function openThreadWebPanel(threadId: string, pluginId: string, panelId: string, deviceId?: string | null, signal?: AbortSignal) {
+  return deviceRequest<WebPanelOpening>(deviceId,
+    `api/threads/${encodeURIComponent(threadId)}/plugins/${encodeURIComponent(pluginId)}/panels/${encodeURIComponent(panelId)}/open`,
+    { method: 'POST', body: '{}', ...(signal ? { signal } : {}) });
+}
+
 /** Harness-specific creation options (DSH run modes); null for other harnesses. */
 export function fetchAgentHarnessCatalog<T>(
   provider: AgentBackendIdDto,

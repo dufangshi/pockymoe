@@ -1272,6 +1272,22 @@ export interface PluginRunDto {
   error?: string | null;
 }
 
+export interface PluginWebPanelDto {
+  id: string;
+  label: string;
+  /** One of the Web's panel icons (`code`); others show a generic one. */
+  icon: string;
+}
+
+export type PluginServiceState = 'notInstalled' | 'installing' | 'stopped' | 'running' | 'error';
+
+export interface PluginServiceDto {
+  state: PluginServiceState;
+  error?: string | null;
+  version?: string;
+  installed?: boolean;
+}
+
 export interface PluginCapabilitiesDto {
   actions?: string[];
   artifactTypes: PluginArtifactTypeDto[];
@@ -1284,6 +1300,12 @@ export interface PluginCapabilitiesDto {
   /** Installed plugins: where the code came from. */
   install?: PluginInstallDto | null;
   actionDetails?: { name: string; description?: string; timeoutSeconds?: number }[];
+  /** A plugin's local web pages, shown in a thread's dock (docs/builtin-plugins.md#web-panels). */
+  webPanels?: PluginWebPanelDto[];
+  /** Built-in plugins: device-scope actions (owner only). */
+  deviceActions?: string[];
+  /** A plugin that runs a local service: its install and run state. */
+  service?: PluginServiceDto;
   schedules?: { action: string; everySeconds: number }[];
   frontend?: {
     entry?: string;
