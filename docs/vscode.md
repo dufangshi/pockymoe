@@ -2,9 +2,6 @@
 
 Pockymoe offers VS Code two ways. The **thread dock** embeds the open-source openvscode-server next to a thread (owner only, Linux devices). **Official VS Code** opens a thread's folder in vscode.dev through Microsoft's Remote Tunnels, with the Marketplace and your extensions (owner only, new tab). The official server's licence does not allow embedding it or serving it to others, which is why the dock uses openvscode-server.
 
-Pockymoe has two ways to use VS Code with a thread (issue #179). This page
-keeps one section for each.
-
 ## VS Code in the thread dock (openvscode-server)
 
 The built-in plugin `pockymoe.vscode` shows [openvscode-server](https://github.com/gitpod-io/openvscode-server)
