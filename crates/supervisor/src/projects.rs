@@ -606,18 +606,39 @@ fn revocation_code(e: &OrgError) -> &'static str {
     }
 }
 
-/// Make room for an unheld tombstone of `signer`. Each current admin has an
-/// equal share of the cap; past the cap, unheld tombstones of signers who are
-/// no longer admins go first, oldest first. Returns false to refuse.
+/// Tombstones of `org_revocations r` that end nothing this device holds now:
+/// no attached project or attachment, no stored certificate or channel.
+const UNHELD: &str = "NOT ((r.kind='project' AND EXISTS(SELECT 1 FROM project_attachments a WHERE a.org_id=r.org_id AND a.project_id=r.subject_id)) \
+    OR (r.kind='attachment' AND EXISTS(SELECT 1 FROM project_attachments a WHERE a.org_id=r.org_id AND a.attachment_id=r.subject_id)) \
+    OR (r.kind='membership' AND EXISTS(SELECT 1 FROM project_memberships m WHERE m.org_id=r.org_id AND m.project_id||'/'||m.account_key_id=r.subject_id)) \
+    OR (r.kind='channel' AND EXISTS(SELECT 1 FROM project_channels ch WHERE ch.org_id=r.org_id AND ch.channel_id=r.subject_id)))";
+const SIGNER: &str = "IFNULL(json_extract(r.revocation_json,'$.signerAccountKeyId'),'')";
+
+/// Delete the oldest unheld tombstone matching `who`; whether one went.
+fn evict_unheld(c: &Connection, org_id: &str, who: &str, arg: &str) -> Result<bool> {
+    Ok(c.execute(
+        &format!("DELETE FROM org_revocations WHERE rowid=(SELECT r.rowid FROM org_revocations r WHERE r.org_id=?1 AND {who} AND {UNHELD} ORDER BY r.rowid LIMIT 1)"),
+        params![org_id, arg],
+    )? > 0)
+}
+
+/// Make room for an unheld tombstone of `signer`, a current admin. Each current
+/// admin has an equal share of the cap, counting only their unheld tombstones;
+/// past their share their own oldest unheld one gives way. When the org's table
+/// is full, unheld tombstones of signers who are no longer admins go first,
+/// then the signer's own. Held tombstones are never evicted.
 fn room_for_unheld(c: &Connection, org_id: &str, signer: &str, admins: &[String]) -> Result<bool> {
     let share = MAX_REVOCATIONS / admins.len().max(1) as u64;
-    let own: u64 = c.query_row(
-        "SELECT count(*) FROM org_revocations WHERE org_id=?1 AND json_extract(revocation_json,'$.signerAccountKeyId')=?2",
+    let own_unheld: u64 = c.query_row(
+        &format!(
+            "SELECT count(*) FROM org_revocations r WHERE r.org_id=?1 AND {SIGNER}=?2 AND {UNHELD}"
+        ),
         params![org_id, signer],
         |r| r.get(0),
     )?;
-    if own >= share {
-        return Ok(false);
+    let own = format!("{SIGNER}=?2");
+    if own_unheld >= share {
+        return evict_unheld(c, org_id, &own, signer);
     }
     if count(
         c,
@@ -627,29 +648,11 @@ fn room_for_unheld(c: &Connection, org_id: &str, signer: &str, admins: &[String]
     {
         return Ok(true);
     }
-    let candidates: Vec<(i64, String)> = c
-        .prepare(
-            "SELECT rowid,revocation_json FROM org_revocations WHERE org_id=?1 ORDER BY rowid",
-        )?
-        .query_map([org_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let no_members = std::collections::HashSet::new();
-    let no_channels = std::collections::HashSet::new();
-    for (rowid, json) in candidates {
-        // Unreadable rows hold nothing and are the first to go.
-        let evict = match serde_json::from_str::<OrgRevocation>(&json) {
-            Ok(old) => {
-                !admins.contains(&old.signer_account_key_id)
-                    && !revocation_held(c, &old, &no_members, &no_channels)?
-            }
-            Err(_) => true,
-        };
-        if evict {
-            c.execute("DELETE FROM org_revocations WHERE rowid=?1", [rowid])?;
-            return Ok(true);
-        }
+    let former = format!("{SIGNER} NOT IN (SELECT value FROM json_each(?2))");
+    if evict_unheld(c, org_id, &former, &serde_json::to_string(admins)?)? {
+        return Ok(true);
     }
-    Ok(false)
+    evict_unheld(c, org_id, &own, signer)
 }
 
 fn exists(c: &Connection, sql: &str, params: impl rusqlite::Params) -> Result<bool> {
@@ -1275,14 +1278,22 @@ fn install(
         .flatten()
         .and_then(|s| serde_json::from_str(&s).ok());
     let admins = admins_of(&chain, fork.as_ref());
-    for r in &sent {
+    let mut kept = Vec::new();
+    for r in sent {
         if r.org_id != a.org_id {
             return org_reject(OrgError::OrgMismatch);
         }
-        if let Err(e) = admit_revocation(&chain, &admins, r, now) {
+        // A former admin's revocation in the org's history is not taken (only
+        // current admins add revocations), but it is no reason to refuse.
+        if !admins.contains(&r.signer_account_key_id) {
+            continue;
+        }
+        if let Err(e) = admit_revocation(&chain, &admins, &r, now) {
             return owner_trust::reject(status_of(&e), revocation_code(&e));
         }
+        kept.push(r);
     }
+    let sent = kept;
     let mut known = revocations_of(&tx, &a.org_id)?;
     known.extend(sent);
     if Revocations::verified(&chain, &known).attachment_revoked(&a) {

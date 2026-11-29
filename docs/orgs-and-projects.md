@@ -554,11 +554,14 @@ access; tests in `projects_tests.rs`), the project rows in
 Limits: 64 attachments; per org 1024 certificates and 256 channels; 1024
 approvals per attachment. A record that would go over one is refused alone
 (`org_state_limit` in `refused`); the rest of the push still applies.
-Revocations of something the device holds are never refused for space. Others
-are capped at 4096 per org, shared equally among the current admins and refused
-one by one past a signer's share; when the org's table is full, tombstones of
-subjects not held whose signer is no longer an admin give way, oldest first, so
-a current admin is never refused because of a former admin's tombstones. A push
+Revocations of something the device holds are never refused for space or
+evicted. Others ("unheld": no attached project or attachment, stored
+certificate or channel they end) are capped at 4096 per org. Each current admin
+has an equal share, counting only their unheld tombstones; past it, their own
+oldest unheld tombstone gives way. When the org's table is full, unheld
+tombstones of signers who are no longer admins go first, oldest first, then the
+signer's own. A record is refused (`org_state_limit`) only if none of these can
+give way. A push
 with more than 4096 records of one kind is refused as a whole
 (`429 org_state_limit`).
 
@@ -584,8 +587,10 @@ same step, so a project closed or a member removed before the device knew the
 org is never honoured, not even until the next org-state push. Each one is
 checked like pushed revocations before anything is stored; one that fails
 refuses the whole request with its code (for example `org_bad_signature`,
-`org_signer_not_admin`, `org_revocation_future`), and more than 4096 answer
-`429 org_state_limit`; a refused request leaves the device unchanged. The device checks, in this order:
+`org_revocation_future`, `org_mismatch`), and more than 4096 answer
+`429 org_state_limit`; a refused request leaves the device unchanged. A revocation from a signer
+who is no longer an admin is skipped (not stored), not refused, since an org's
+history may hold them. The device checks, in this order:
 
 1. The request comes from a registered owner browser (`owner_required` for a
    recipient, `browser_registration_required` without one).
@@ -731,6 +736,19 @@ takes a member's last access away, the device deletes their browser
 registrations in the same transaction, invalidates their secure channels, and
 the tunnel closes their relay clients at once (the `relay.org-state` frame,
 like `relay.revocations`) or at the next heartbeat (the endpoint).
+
+### Known gaps
+
+Until the Web's admin-removal step re-signs pending revocations
+([verification rules](#verification-rules)):
+
+- A revocation still in flight when its signer is removed is lost on devices
+  that had not stored it, since only current admins add revocations. The
+  remaining admins must re-sign it.
+- Under very heavy revocation volume, eviction can drop an unheld tombstone that
+  still matters (a member whose certificate the device has not seen yet). It
+  evicts only tombstones of subjects with no live certificate here, a former
+  admin's first.
 
 ### Forks
 
