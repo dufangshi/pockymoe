@@ -513,10 +513,18 @@ for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [f
       await page.screenshot({ path: `${shotsDir}/${tag}-1280-group-model.png` });
     }
 
-    // 2. Thread breakdown expanded + inline detail card + mixed fleet notice naming Legacy Box
+    // 2. Thread breakdown expanded + inline detail card + single top-level mixed fleet notice naming Legacy Box
     const groupBar = page.locator('.pd-breakdown').getByRole('group', { name: '分组', exact: true });
     await groupBar.getByRole('button', { name: '线程', exact: true }).click();
-    await expect(page.locator('.pd-account-usage .pd-fleet-notice')).toContainText('Legacy Box');
+    await expect(page.locator('.pd-fleet-notice')).toHaveCount(1);
+    await expect(page.getByTestId('fleet-old-devices-notice')).toContainText('Legacy Box');
+    // Every thread row keeps its meta + up to 3 model chips on ONE single non-wrapping line (strictly 2 lines tall).
+    const firstRowSubLine = page.locator('.pd-thread-row .pd-thread-sub-line').first();
+    const chipTops = await firstRowSubLine.locator('.pd-model-chip').evaluateAll(els => els.map(el => Math.round(el.getBoundingClientRect().top)));
+    expect(chipTops.length).toBeGreaterThanOrEqual(2);
+    expect(Math.max(...chipTops) - Math.min(...chipTops)).toBeLessThanOrEqual(2);
+    const metaTop = await firstRowSubLine.locator('.pd-thread-meta').evaluate(el => Math.round(el.getBoundingClientRect().top));
+    expect(Math.abs(chipTops[0]! - metaTop)).toBeLessThanOrEqual(3);
     await page.getByRole('button', { name: '展开子线程' }).first().click();
     await expect(page.getByText('usage-stats')).toBeVisible();
     await page.getByRole('rowheader', { name: 'thread ui优化' }).locator('..').locator('td.pd-col-turns').click();

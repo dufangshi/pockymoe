@@ -99,7 +99,7 @@ function formatTtft(ms: number): string {
   return `${(ms / 1000).toFixed(1)} s`;
 }
 
-function FleetNotice({
+function FleetUnavailableNotice({
   supportedCount,
   unsupported,
   allMessage,
@@ -109,16 +109,30 @@ function FleetNotice({
   allMessage: string;
 }) {
   const { t } = useI18n();
-  if (!unsupported.length) return null;
+  if (supportedCount > 0 || !unsupported.length) return null;
   return (
     <div className="pd-fleet-notice" role="status">
-      {supportedCount === 0
-        ? `${allMessage} (${unsupported.join(t('desktopDevices.listSeparator'))})`
-        : t('desktopDevices.mixedFleetNotice', {
-            updated: supportedCount,
-            devices: unsupported.join(t('desktopDevices.listSeparator')),
-          })}
+      {`${allMessage} (${unsupported.join(t('desktopDevices.listSeparator'))})`}
     </div>
+  );
+}
+
+function FleetPartialInfo({
+  supportedCount,
+  unsupported,
+}: {
+  supportedCount: number;
+  unsupported: string[];
+}) {
+  const { t } = useI18n();
+  if (supportedCount === 0 || !unsupported.length) return null;
+  return (
+    <Info
+      message={t('desktopDevices.mixedFleetNotice', {
+        updated: supportedCount,
+        devices: unsupported.join(t('desktopDevices.listSeparator')),
+      })}
+    />
   );
 }
 
@@ -277,6 +291,7 @@ function StackedTrendPanel({
       <header className="pd-trend-panel-head">
         <div className="pd-trend-panel-title">
           <h3>{t(titleKey)}</h3>
+          <FleetPartialInfo supportedCount={supportedCount} unsupported={unsupported} />
           <span className="pd-trend-panel-sub">{t('desktopDevices.stackedBy', { by: stackLabel })}</span>
         </div>
         <div className="pd-trend-panel-actions">
@@ -311,7 +326,7 @@ function StackedTrendPanel({
         </div>
       </header>
 
-      <FleetNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
+      <FleetUnavailableNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
 
       {!buckets.length || maxTotal <= 0 ? (
         <div className="pd-chart-empty">{t('desktopDevices.noRangeUsage')}</div>
@@ -678,6 +693,7 @@ function CacheHitRatePanel({
       <header className="pd-trend-panel-head">
         <div className="pd-trend-panel-title">
           <h3>{t('desktopDevices.cacheHitTrend')}</h3>
+          <FleetPartialInfo supportedCount={supportedCount} unsupported={unsupported} />
           <span className="pd-trend-panel-sub">{t('desktopDevices.cacheHitFormula')}</span>
         </div>
         <div className="pd-trend-panel-actions">
@@ -700,7 +716,7 @@ function CacheHitRatePanel({
         </div>
       </header>
 
-      <FleetNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
+      <FleetUnavailableNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
 
       {!series.length ? (
         <div className="pd-chart-empty">{t('desktopDevices.noRangeUsage')}</div>
@@ -982,6 +998,7 @@ function ActivityHeatmapPanel({
       <header className="pd-trend-panel-head">
         <div className="pd-trend-panel-title">
           <h3>{t('desktopDevices.activeHours')}</h3>
+          <FleetPartialInfo supportedCount={supportedCount} unsupported={unsupported} />
           <span className="pd-trend-panel-sub">{t('desktopDevices.activeHoursSub', { timeZone })}</span>
         </div>
         <button
@@ -994,7 +1011,7 @@ function ActivityHeatmapPanel({
         </button>
       </header>
 
-      <FleetNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
+      <FleetUnavailableNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
 
       {supportedCount === 0 ? null : totalTurns === 0 ? (
         <div className="pd-chart-empty">{t('desktopDevices.noRangeUsage')}</div>
@@ -1109,11 +1126,12 @@ function EfficiencyTablePanel({
       <header className="pd-trend-panel-head">
         <div className="pd-trend-panel-title">
           <h3>{t('desktopDevices.efficiencyByModel')}</h3>
+          <FleetPartialInfo supportedCount={supportedCount} unsupported={unsupported} />
           <span className="pd-trend-panel-sub">{t('desktopDevices.efficiencyNote')}</span>
         </div>
       </header>
 
-      <FleetNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
+      <FleetUnavailableNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
 
       {supportedCount === 0 ? null : !rows.length ? (
         <div className="pd-chart-empty">{t('desktopDevices.noModels')}</div>

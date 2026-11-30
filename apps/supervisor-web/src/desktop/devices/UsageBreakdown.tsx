@@ -23,6 +23,7 @@ import {
   costLabel,
   metricValue,
   modelLabel,
+  shortModelLabel,
   type BreakdownDimension,
   type ThreadTreeNode,
   type UsageMetric,
@@ -74,7 +75,6 @@ export function CompositionLegend({ showHint = true }: { showHint?: boolean }) {
 }
 
 function ThreadModelChips({ models, usageColor }: { models: readonly ThreadModelUsage[]; usageColor: (id: string) => string }) {
-  const { t } = useI18n();
   if (!models.length) return null;
   const totalTok = models.reduce((sum, m) => sum + m.tokens, 0);
   const shown = models.slice(0, 3);
@@ -84,14 +84,17 @@ function ThreadModelChips({ models, usageColor }: { models: readonly ThreadModel
     .join('\n');
   return (
     <span className="pd-thread-models" title={tip}>
-      {shown.map(m => (
-        <span key={m.model} className="pd-model-chip">
-          <i style={{ background: usageColor(m.model) }} />
-          <span>{modelLabel(m.model)}</span>
-        </span>
-      ))}
-      {extra > 0 ? <span className="pd-model-chip is-more">+{extra}</span> : null}
-      {models.length > 1 ? <Info label={t('desktopDevices.modelsUsed')} message={tip} /> : null}
+      {shown.map(m => {
+        const full = modelLabel(m.model);
+        const share = totalTok > 0 ? ` (${formatPercent(m.tokens / totalTok)})` : '';
+        return (
+          <span key={m.model} className="pd-model-chip" title={`${full}: ${compact(m.tokens)}${share}`}>
+            <i style={{ background: usageColor(m.model) }} />
+            <span>{shortModelLabel(m.model)}</span>
+          </span>
+        );
+      })}
+      {extra > 0 ? <span className="pd-model-chip is-more" title={tip}>+{extra}</span> : null}
     </span>
   );
 }
@@ -532,7 +535,7 @@ export function UsageBreakdown({
               </div>
               {(metaParts.length > 0 || node.models.length > 0) ? (
                 <div className="pd-thread-sub-line">
-                  {metaParts.length > 0 ? <span className="pd-thread-meta">{metaParts.join(' · ')}</span> : null}
+                  {metaParts.length > 0 ? <span className="pd-thread-meta" title={metaParts.join(' · ')}>{metaParts.join(' · ')}</span> : null}
                   <ThreadModelChips models={depth > 0 && !hasKids ? node.selfModels : node.models} usageColor={usageColor} />
                 </div>
               ) : null}
@@ -593,6 +596,14 @@ export function UsageBreakdown({
             </button>
           ))}
         </div>
+        {unsupportedNotice.unsupportedDevices.length > 0 && !unsupportedNotice.allUnsupported ? (
+          <Info
+            message={t('desktopDevices.mixedFleetNotice', {
+              updated: unsupportedNotice.supportedCount,
+              devices: unsupportedNotice.unsupportedDevices.join(t('desktopDevices.listSeparator')),
+            })}
+          />
+        ) : null}
         {showMapToggle ? (
           <div className="pd-segment pd-view-segment" role="group" aria-label={t('desktopDevices.viewMode')}>
             <button type="button" aria-pressed={viewMode === 'table'} onClick={() => onViewMode('table')}>{t('desktopDevices.viewTable')}</button>
@@ -616,14 +627,9 @@ export function UsageBreakdown({
         </label>
       </div>
 
-      {unsupportedNotice.unsupportedDevices.length > 0 ? (
+      {unsupportedNotice.allUnsupported && unsupportedNotice.unsupportedDevices.length > 0 ? (
         <div className="pd-fleet-notice" role="status">
-          {unsupportedNotice.allUnsupported
-            ? `${t('desktopDevices.dimensionAllNeedUpdate')} (${unsupportedNotice.unsupportedDevices.join(t('desktopDevices.listSeparator'))})`
-            : t('desktopDevices.mixedFleetNotice', {
-                updated: unsupportedNotice.supportedCount,
-                devices: unsupportedNotice.unsupportedDevices.join(t('desktopDevices.listSeparator')),
-              })}
+          {`${t('desktopDevices.dimensionAllNeedUpdate')} (${unsupportedNotice.unsupportedDevices.join(t('desktopDevices.listSeparator'))})`}
         </div>
       ) : null}
 
@@ -631,7 +637,7 @@ export function UsageBreakdown({
         renderMap({ rows: flatRows, threads: filteredThreads, totalMetric: dimTotalMetric })
       ) : (
         <>
-          <div className="pd-account-models" data-refreshing={refreshing || undefined}>
+          <div className={`pd-account-models${isThreadDim ? ' is-threads' : ''}`} data-refreshing={refreshing || undefined}>
             <div className="pd-donut-wrap">
               {/* UI principles §18 exception: retains the existing overview donut alongside the 5-part composition bars and full numeric table. */}
               <svg className="pd-donut" viewBox="0 0 180 180" role="group" aria-label={t('desktopDevices.models')} onMouseLeave={() => setFocused(null)}>

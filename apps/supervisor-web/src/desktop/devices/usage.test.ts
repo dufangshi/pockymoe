@@ -1,7 +1,7 @@
 import { afterEach, expect, it } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import type { DesktopIndex } from '../data/types';
-import { accountUsage, buildThreadTree, compositionSegments, costLabel, mergeAccountActivity, mergeAccountBreakdowns, mergeAccountEfficiency, mergeAccountKpis, mergeAccountSeries, modelFamily, normalizeModelName } from './usage';
+import { accountUsage, buildThreadTree, compositionSegments, costLabel, mergeAccountActivity, mergeAccountBreakdowns, mergeAccountEfficiency, mergeAccountKpis, mergeAccountSeries, modelFamily, normalizeModelName, shortModelLabel } from './usage';
 import { cacheHitRate, formatDeltaPct, formatDeltaPoints, money, categoryColor, partialSummary, type StatsSummary } from './model';
 const index = { accountId: 'a', devices: [], workspaces: [], threads: [], activity: {}, extras: {}, pulseKeys: [], hydrated: true, refreshing: false, error: null } as DesktopIndex;
 const summary = (): StatsSummary => ({ ...partialSummary(index, 'a', 'today', 'UTC'), totals: { turns: 5, completed: 4, failed: 1, interrupted: 0, inputTokens: 8000, outputTokens: 2000, cachedTokens: 3000, avgDurationMs: 100, p50DurationMs: 100, costUsd: 6, unpricedTokens: 2000 }, byModel: [{ model: 'Fast', turns: 4, tokens: 8000, costUsd: 1 }, { model: 'Premium', turns: 1, tokens: 2000, costUsd: 5, unpricedTokens: 2000 }], byWorkspace: [{ workspaceId: 'same', label: 'Code', turns: 5, tokens: 10000, costUsd: 6, lastActivityAt: '2026-11-01' }] });
@@ -211,4 +211,11 @@ it('merges series (coarsening mixed granularities), activity, efficiency and KPI
   expect(bd.familiesSupported).toBe(1);
   expect(bd.familiesUnsupported).toEqual(['B']);
   expect(bd.agentsSupported).toBe(1);
+});
+
+it('shortModelLabel strips provider prefix, claude- prefix and date suffixes while preserving core ids', () => {
+  expect(shortModelLabel('claude-fable-5-2')).toBe('fable-5-2');
+  expect(shortModelLabel('anthropic/claude-sonnet-4-6-20250929')).toBe('sonnet-4-6');
+  expect(shortModelLabel('gemini-4-neon')).toBe('gemini-4-neon');
+  expect(shortModelLabel('gpt-6.1-sol-2026-11-02')).toBe('gpt-6.1-sol');
 });

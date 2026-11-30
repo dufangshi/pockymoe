@@ -204,9 +204,12 @@ it('renders stacked trends, cache hit curve with zero-input gaps, activity heatm
     </UsageColors>,
   );
 
-  // Mixed-fleet notice names the legacy device.
+  // Mixed-fleet omission inside each trend panel is a compact Info mark (not a repeated banner).
   const trendPanel = screen.getByTestId('trend-stacked-panel');
-  expect(trendPanel).toHaveTextContent('Legacy Box');
+  expect(document.querySelectorAll('.pd-fleet-notice')).toHaveLength(0);
+  const partialInfo = trendPanel.querySelector('header .pd-info') as HTMLButtonElement;
+  expect(partialInfo).not.toBeNull();
+  expect(partialInfo).toHaveAttribute('title', expect.stringContaining('Legacy Box'));
 
   // Legend order matches stack order; switching stack mode to Thread works.
   const legendIds = Array.from(screen.getByTestId('trend-stacked-legend').querySelectorAll('[data-legend-id]')).map(el => el.getAttribute('data-legend-id'));
