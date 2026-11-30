@@ -144,6 +144,23 @@ impl BuiltinPlugin for ContentQualityPlugin {
     fn validate_settings(&self, values: &Value) -> Result<()> {
         Settings::parse(values).map(|_| ())
     }
+    fn check_references(&self, s: &Supervisor, values: &Value) -> Result<()> {
+        let Some(id) = values["connectionId"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        // A missing connection is reported when it is used, as before.
+        if let Ok(c) = crate::upstreams::connections::get(
+            &crate::upstreams::directory(&s.config.database_url),
+            id,
+        ) {
+            ensure!(
+                crate::upstreams::connections::is_model_protocol(&c.protocol),
+                "Content Quality needs a model connection, not a {} connection",
+                c.protocol
+            );
+        }
+        Ok(())
+    }
     fn descriptor(&self, s: &Supervisor) -> PluginDto {
         let mut dto = super::descriptor(
             s,
@@ -259,6 +276,10 @@ impl Upstream {
                 &settings.connection_id,
             )?;
             c.validate()?;
+            ensure!(
+                crate::upstreams::connections::is_model_protocol(&c.protocol),
+                "the selected connection is not a model API; choose a model connection"
+            );
             let model = if settings.model.is_empty() {
                 c.model.clone()
             } else {

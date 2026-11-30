@@ -591,6 +591,15 @@ impl Supervisor {
             for message in mail.iter().take(MAIL_PREVIEWS) {
                 // Another account's mail: no subject, text or names in the
                 // prompt, only what it is and where to read it.
+                // A plugin's mail: neither its subject nor its text, which carry
+                // what other people wrote (a Plane issue), outside its data fence.
+                if let Some(label) = inbox::plugin_mail_label(message) {
+                    lines.push(format!(
+                        "- {label} · message {}",
+                        message["id"].as_str().unwrap_or("")
+                    ));
+                    continue;
+                }
                 if !message["fromProject"].is_null() {
                     lines.push(format!(
                         "- {} project mail from {} · message {}\n  (written by another account; read it with `pockymoe inbox read {}`)",

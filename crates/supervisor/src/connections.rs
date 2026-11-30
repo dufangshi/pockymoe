@@ -171,7 +171,11 @@ pub async fn save(
     };
     // A new or re-pointed connection learns what its upstream declares. An
     // unreachable upstream still saves; its metadata stays absent.
-    if value["catalog"].is_null() {
+    if value["catalog"].is_null()
+        && value["protocol"]
+            .as_str()
+            .is_some_and(saved::is_model_protocol)
+    {
         if let Some(id) = value["id"].as_str() {
             if let Ok(Some(refreshed)) = refresh_catalog(&s, id).await {
                 return Ok(Json(refreshed));
@@ -205,6 +209,12 @@ pub async fn remove(
         .map_err(failure)?;
     if plugin.values["connectionId"] == id {
         return Err(failure("Connection is in use by Content Quality"));
+    }
+    let plane = s
+        .plugin_settings(pockymoe_runtime::plugins::plane::PLANE_PLUGIN_ID)
+        .map_err(failure)?;
+    if plane.values["connectionId"] == id {
+        return Err(failure("Connection is in use by the Plane plugin"));
     }
     saved::remove(&dir(&s), &id).map_err(failure)?;
     announce(&s);
@@ -252,6 +262,14 @@ pub async fn test(
         saved::get(&dir(&s), &id).map_err(failure)?
     };
     let start = std::time::Instant::now();
+    if !saved::is_model_protocol(&c.protocol) {
+        pockymoe_runtime::plugins::plane::probe_connection(&c)
+            .await
+            .map_err(failure)?;
+        return Ok(Json(
+            json!({"ok":true,"latencyMs":start.elapsed().as_millis()}),
+        ));
+    }
     saved::complete(
         &c,
         &input.model,
@@ -333,6 +351,14 @@ pub async fn test_draft(
         saved::prepare(&dir(&s), draft(&s, input)?).map_err(failure)?
     };
     let start = std::time::Instant::now();
+    if !saved::is_model_protocol(&c.protocol) {
+        pockymoe_runtime::plugins::plane::probe_connection(&c)
+            .await
+            .map_err(failure)?;
+        return Ok(Json(
+            json!({"ok":true,"latencyMs":start.elapsed().as_millis()}),
+        ));
+    }
     saved::complete(
         &c,
         "",

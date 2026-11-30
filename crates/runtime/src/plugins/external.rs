@@ -661,6 +661,15 @@ impl Supervisor {
         result
     }
 
+    /// Whether a device-scope run of this installed plugin's action is in flight.
+    pub fn external_action_running(&self, id: &str, action: &str) -> bool {
+        self.external_runs
+            .running
+            .lock()
+            .unwrap()
+            .contains(&run_key(id, action))
+    }
+
     pub fn external_plugin_runs(&self, id: &str) -> Result<Value> {
         self.external_plugin(id)?;
         Ok(self

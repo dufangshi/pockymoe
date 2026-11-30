@@ -57,7 +57,8 @@ synchronized to this device; synchronization never applies them to a harness.
 Only the connection ID and writing preferences are stored in plugin settings;
 the Supervisor resolves credentials locally. A nonempty `connectionId` takes
 precedence over the legacy file setting. A selected missing connection fails
-explicitly rather than falling back to a different credential.
+explicitly rather than falling back to a different credential. A Plane
+connection (`plane_api`, `plane_feed`) is refused when saving and when used.
 
 The settings dialog exposes saved connections only; there is no connection-file
 path field. Existing `connectionFile` values remain a backend compatibility

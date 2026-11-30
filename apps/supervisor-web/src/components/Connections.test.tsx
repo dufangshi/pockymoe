@@ -1179,3 +1179,36 @@ it('lets the owner open a connection to agents from its menu, where the device s
   );
   expect(screen.queryByRole('menuitemcheckbox')).toBeNull();
 });
+
+it('saves a Plane credential without a model or headers and never offers it to agents', async () => {
+  server(({ path, method, body }) => {
+    if (path === 'api/management/connections' && method === 'GET')
+      return catalog([local({ id: 'plane', name: 'Our Plane', protocol: 'plane_api', baseUrl: 'https://plane.test', model: '', agentAccess: false })]);
+    if (path === 'api/management/connections' && method === 'POST')
+      return local({ ...body, id: 'feed', revision: 'r2', hasApiKey: true });
+    throw Error(`unexpected ${method} ${path}`);
+  });
+  const onChange = vi.fn();
+  render(<ConnectionPicker apiRoot="api" connectionId="plane" model="" protocols={['plane_feed']} onChange={onChange} />);
+  const picker = await screen.findByLabelText('Saved connection');
+  // A Plane API credential is not a bridge feed credential; no model field either.
+  await waitFor(() => expect(selectOption(picker, { name: /Our Plane/ })).toBeDisabled());
+  expect(screen.queryByLabelText('Model')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Add connection' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Add connection' });
+  expect(selectOptions(within(dialog).getByLabelText('API format')).map((o) => o.textContent)).toEqual(['Plane bridge feed']);
+  expect(within(dialog).queryByLabelText('Model')).toBeNull();
+  expect(within(dialog).queryByText('Advanced')).toBeNull();
+  fireEvent.change(within(dialog).getByLabelText('Name'), { target: { value: 'Bridge' } });
+  fireEvent.change(within(dialog).getByLabelText('Base URL'), { target: { value: 'https://bridge.test' } });
+  fireEvent.change(within(dialog).getByLabelText('Feed token'), { target: { value: 'secret-token' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save connection' }));
+  await waitFor(() => expect(onChange).toHaveBeenCalledWith({ connectionId: 'feed', model: '' }));
+  expect(calls.find((c) => c.method === 'POST')?.body).toEqual({ name: 'Bridge', protocol: 'plane_feed', baseUrl: 'https://bridge.test', apiKey: 'secret-token', model: '' });
+  cleanup();
+
+  renderPage();
+  const row = await screen.findByRole('listitem', { name: 'Our Plane' });
+  fireEvent.click(within(row).getByRole('button', { name: 'More actions for Our Plane' }));
+  expect(screen.queryByRole('menuitemcheckbox', { name: 'Agents can call it' })).toBeNull();
+});

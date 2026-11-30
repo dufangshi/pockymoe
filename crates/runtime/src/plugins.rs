@@ -13,6 +13,7 @@ use crate::Supervisor;
 
 pub mod content_quality;
 pub mod external;
+pub mod plane;
 pub mod vscode;
 
 pub const TERMINAL_PLUGIN_ID: &str = "remote-codex.terminal";
@@ -211,6 +212,20 @@ pub trait BuiltinPlugin: Send + Sync {
     }
     /// After the device switch changed.
     async fn enabled_changed(&self, _supervisor: &Arc<Supervisor>, _enabled: bool) {}
+    /// Checks of settings against the device (a referenced saved connection's
+    /// kind), run when settings are saved. `validate_settings` stays pure.
+    fn check_references(&self, _supervisor: &Supervisor, _values: &Value) -> Result<()> {
+        Ok(())
+    }
+    /// `capabilities.scopes`. A device-only plugin (`["device"]`) has no
+    /// per-conversation switch or settings.
+    fn scopes(&self) -> &'static [&'static str] {
+        &["device", "thread"]
+    }
+    /// Called about once a second by the Supervisor's worker loop, enabled or
+    /// not, for plugins that keep a background task (Plane's poll loop). Must
+    /// return at once: start or stop the task, never wait on it.
+    fn background(&self, _supervisor: &Arc<Supervisor>) {}
 }
 
 pub(crate) struct PluginHost {
@@ -226,6 +241,7 @@ impl Default for PluginHost {
                 Arc::new(DeepSeekPlugin),
                 Arc::new(content_quality::ContentQualityPlugin),
                 Arc::new(vscode::VsCodePlugin::default()),
+                Arc::new(plane::PlanePlugin::default()),
             ]),
         }
     }
@@ -528,6 +544,15 @@ impl Supervisor {
         })
     }
 
+    /// Let plugins with background work start or stop it (worker loop, ~1/s).
+    pub fn builtin_plugin_background_tick(self: &Arc<Self>) {
+        for plugin in self.plugins.snapshot() {
+            if plugin.source() == "builtin" {
+                plugin.background(self);
+            }
+        }
+    }
+
     /// Register compiled modules before wrapping the Supervisor in Arc or serving it.
     pub fn with_builtin_plugins(self, plugins: Vec<Arc<dyn BuiltinPlugin>>) -> Result<Self> {
         for plugin in plugins {
@@ -556,7 +581,7 @@ impl Supervisor {
         }
         if let Some(caps) = dto.capabilities.as_object_mut() {
             caps.insert("actions".into(), json!(plugin.actions()));
-            caps.insert("scopes".into(), json!(["device", "thread"]));
+            caps.insert("scopes".into(), json!(plugin.scopes()));
             if !plugin.web_panels().is_empty() {
                 caps.insert("webPanels".into(), json!(plugin.web_panels()));
             }
@@ -620,6 +645,7 @@ impl Supervisor {
     ) -> Result<PluginSettings> {
         let plugin = self.plugins.get(id)?;
         validate_settings(plugin.as_ref(), &settings.values)?;
+        plugin.check_references(self, &settings.values)?;
         let available = self.plugins.availability(self);
         self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -678,6 +704,7 @@ impl Supervisor {
         let plugin = self.plugins.get(id)?;
         if let Some(values) = &input.values {
             validate_settings(plugin.as_ref(), values)?;
+            plugin.check_references(self, values)?;
         }
         let available = self.plugins.availability(self);
         self.db.with(|conn| {

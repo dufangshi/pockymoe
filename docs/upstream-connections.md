@@ -19,6 +19,18 @@ saved connection and returns only `{"text","model"}`. It takes `system`, `user` 
 an optional `model`, in any of the connection's protocols, with the same owner-only
 access as the connection test. The desktop pet uses it for spoken summaries.
 
+## Plane connections
+
+Two more kinds hold credentials for the [Plane plugin](plane.md) rather than a
+model API: `plane_api` (a Plane URL and API key, sent as `X-API-Key`) and
+`plane_feed` (the Plane-Slack bridge's origin and its feed token, sent as a bearer
+token). They are saved, listed, edited, synchronized and removed like the others,
+but have no model, custom headers or model metadata, are never offered to a
+harness, Content Quality or agents (the model proxy and `pockymoe model list`
+skip them), and their **Test** checks the credential (`GET /api/v1/users/me/`, or a
+feed probe) instead of asking for a completion. The connection the Plane plugin
+uses cannot be removed until its settings select another.
+
 ## Agent access
 
 An agent on the device can call models through a saved connection without holding
@@ -88,8 +100,8 @@ context windows, and records existing active bindings. It never changes native
 files. Profiles with the same name remain separate connections. Removing a local
 copy does not cause its legacy profile to be imported again automatically.
 
-Supported protocols are `openai_chat`, `openai_responses`, `anthropic`, and
-`gemini`. Protocol describes the wire API, not the model brand. For example,
+Supported model protocols are `openai_chat`, `openai_responses`, `anthropic`, and
+`gemini` (and the two [Plane kinds](#plane-connections)). Protocol describes the wire API, not the model brand. For example,
 Gemini models behind an OpenAI-compatible proxy use `openai_chat`. OAuth sessions
 are not synchronized.
 
@@ -259,8 +271,8 @@ and authorizing the new version. The relay can withhold or misrepresent director
 metadata, but cannot replace certified device identities or authorize an export.
 
 Removing a local copy withdraws that device's advertisement and leaves other
-copies intact. Connections referenced by a harness or Content Quality cannot be
-removed until those references are changed. Removing copies does not revoke a
+copies intact. Connections referenced by a harness, Content Quality or the Plane plugin
+cannot be removed until those references are changed. Removing copies does not revoke a
 provider-issued API key. Local-only operation works without a relay or account;
 only cross-device discovery and synchronization require the relay.
 

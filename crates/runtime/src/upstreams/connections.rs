@@ -60,6 +60,13 @@ impl Catalog {
     }
 }
 pub const PROTOCOLS: [&str; 4] = ["openai_chat", "openai_responses", "anthropic", "gemini"];
+/// Credentials for the Plane plugin (docs/plane.md): the Plane REST API (key in
+/// `X-API-Key`) and the Plane-Slack bridge's event feed (bearer token). They
+/// speak no model format: no harness, model discovery or agent access uses them.
+pub const PLANE_PROTOCOLS: [&str; 2] = ["plane_api", "plane_feed"];
+pub fn is_model_protocol(protocol: &str) -> bool {
+    PROTOCOLS.contains(&protocol)
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Binding {
@@ -119,6 +126,9 @@ impl Connection {
     }
     pub fn validate(&self) -> Result<()> {
         ensure_protocol(&self.protocol)?;
+        if !is_model_protocol(&self.protocol) {
+            return self.validate_plane();
+        }
         if self.name.trim().is_empty()
             || self.name.len() > 120
             || self.name.chars().any(char::is_control)
@@ -190,6 +200,35 @@ impl Connection {
             p.settings_config = cfg.clone();
             provider_config::validate_config(&p)?;
         }
+        Ok(())
+    }
+    fn validate_plane(&self) -> Result<()> {
+        if self.name.trim().is_empty()
+            || self.name.len() > 120
+            || self.name.chars().any(char::is_control)
+        {
+            bail!("A connection name is required (maximum 120 bytes)");
+        }
+        if self.api_key.trim().is_empty()
+            || self.api_key.len() > 4096
+            || self
+                .api_key
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace())
+        {
+            bail!("Provide a valid key: one line, no spaces");
+        }
+        ensure!(
+            self.model.is_empty()
+                && self.headers.is_empty()
+                && self.harness_configs.is_empty()
+                && self.context_windows.is_empty(),
+            "Plane connections have no model or custom headers"
+        );
+        crate::plugins::plane::source::validate_origin(
+            &self.base_url,
+            self.protocol == "plane_api",
+        )?;
         Ok(())
     }
     /// The saved protocol, then the other formats the upstream was seen to serve.
@@ -344,7 +383,7 @@ fn speaks(harness: &str, protocol: &str) -> bool {
     )
 }
 fn ensure_protocol(p: &str) -> Result<()> {
-    if !PROTOCOLS.contains(&p) {
+    if !PROTOCOLS.contains(&p) && !PLANE_PROTOCOLS.contains(&p) {
         bail!("Unsupported connection protocol");
     }
     Ok(())
@@ -415,12 +454,25 @@ pub fn list(dir: &Path) -> Result<Value> {
         json!({"connections":s.connections.iter().map(|c| s.summary(c)).collect::<Vec<_>>(),"bindings":effective_bindings(dir,&s)?}),
     )
 }
+/// The id of the first saved model connection in a `list` result.
+pub fn first_model_connection(list: &Value) -> Option<String> {
+    list["connections"]
+        .as_array()?
+        .iter()
+        .find(|c| c["protocol"].as_str().is_some_and(is_model_protocol))?["id"]
+        .as_str()
+        .map(str::to_owned)
+}
 pub fn metadata(dir: &Path) -> Result<Value> {
     Ok(json!(read(dir)?
         .connections
         .iter()
         .map(Connection::metadata)
         .collect::<Vec<_>>()))
+}
+/// Every saved connection, with its credentials (device-local use only).
+pub fn with_all(dir: &Path) -> Result<Vec<Connection>> {
+    Ok(read(dir)?.connections)
 }
 pub fn get(dir: &Path, id: &str) -> Result<Connection> {
     read(dir)?
@@ -515,6 +567,10 @@ pub fn set_agent_access(dir: &Path, id: &str, enabled: bool) -> Result<Value> {
         .find(|c| c.id == id)
         .cloned()
         .ok_or_else(|| anyhow!("Connection not found"))?;
+    ensure!(
+        !enabled || is_model_protocol(&c.protocol),
+        "This connection is not a model API; agents cannot call it"
+    );
     if enabled {
         s.agent_access.insert(c.id.clone());
     } else {
@@ -523,11 +579,13 @@ pub fn set_agent_access(dir: &Path, id: &str, enabled: bool) -> Result<Value> {
     write(dir, &s)?;
     Ok(s.summary(&c))
 }
-/// Every saved connection with whether agents may call it.
+/// Every saved model connection with whether agents may call it. Plane
+/// connections are not model APIs and never reach the model proxy.
 pub fn with_agent_access(dir: &Path) -> Result<Vec<(Connection, bool)>> {
     let s = read(dir)?;
     Ok(s.connections
         .iter()
+        .filter(|c| is_model_protocol(&c.protocol))
         .map(|c| (c.clone(), s.agent_access.contains(&c.id)))
         .collect())
 }
@@ -954,6 +1012,10 @@ pub async fn probe_protocols(c: &Connection, model: &str) -> Vec<String> {
 /// Gathers what the upstream declares: its models with their facts, and the
 /// wire formats it serves. Never writes anything.
 pub async fn inspect(c: &Connection) -> Result<Catalog> {
+    ensure!(
+        is_model_protocol(&c.protocol),
+        "This connection has no models"
+    );
     let discovered = discover_models(&c.discovery_profile()?).await;
     let (models, truncated) = match &discovered {
         Ok(v) => (

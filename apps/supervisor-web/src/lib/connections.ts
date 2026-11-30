@@ -3,12 +3,22 @@ import type { UpstreamConnectionProtocol } from '@pockymoe/thread-ui';
 import { ApiError, request } from './api';
 
 export type ConnectionProtocol = UpstreamConnectionProtocol;
+/** Model APIs: what harnesses, Content Quality and agents can use. */
 export const connectionProtocols: ConnectionProtocol[] = [
   'openai_chat',
   'openai_responses',
   'anthropic',
   'gemini',
 ];
+/** Credentials for the Plane plugin (docs/plane.md): no models. */
+export const planeProtocols: ConnectionProtocol[] = ['plane_api', 'plane_feed'];
+export const allConnectionProtocols: ConnectionProtocol[] = [
+  ...connectionProtocols,
+  ...planeProtocols,
+];
+export function isPlaneProtocol(protocol: string) {
+  return (planeProtocols as string[]).includes(protocol);
+}
 
 export type ConnectionSource = {
   deviceId: string;
@@ -307,6 +317,8 @@ export function protocolShort(protocol: string) {
       openai_responses: 'Responses',
       anthropic: 'Anthropic',
       gemini: 'Gemini',
+      plane_api: 'Plane API',
+      plane_feed: 'Plane feed',
     }[protocol] ?? protocol
   );
 }
@@ -321,6 +333,10 @@ export function protocolLabel(protocol: string) {
       return translate('settings.connProtocolAnthropic');
     case 'gemini':
       return translate('settings.connProtocolGemini');
+    case 'plane_api':
+      return translate('settings.connProtocolPlaneApi');
+    case 'plane_feed':
+      return translate('settings.connProtocolPlaneFeed');
     default:
       return protocol;
   }

@@ -21,6 +21,7 @@ import {
   connectionErrorMessage,
   connectionState,
   protocolShort,
+  isPlaneProtocol,
   servedProtocols,
   declaredContextWindow,
   tokenCount,
@@ -589,7 +590,8 @@ function ConnectionRow({
               testing={testing}
               onEdit={onEdit}
               onTest={onTest}
-              agentAccess={c.agentAccess}
+              // Plane credentials are not model APIs; agents never call them.
+              agentAccess={isPlaneProtocol(c.protocol) ? undefined : c.agentAccess}
               onAgentAccess={onAgentAccess}
               onDelete={onDelete}
             />

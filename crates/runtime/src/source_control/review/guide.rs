@@ -423,11 +423,7 @@ async fn upstream(s: &Supervisor, prompt: &str, model: &str) -> Result<String> {
         .or_else(|| {
             crate::upstreams::connections::list(&dir)
                 .ok()
-                .and_then(|v| {
-                    v["connections"].as_array()?.first()?["id"]
-                        .as_str()
-                        .map(str::to_owned)
-                })
+                .and_then(|v| crate::upstreams::connections::first_model_connection(&v))
         })
         .context("Install Codex or Claude Code, or save an upstream connection, to write guides")?;
     let connection = crate::upstreams::connections::get(&dir, &id)?;

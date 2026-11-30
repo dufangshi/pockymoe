@@ -1,0 +1,1146 @@
+//! `pockymoe.plane`: sends Plane work items that match the owner's rules to
+//! threads, as inbox mail or queued tasks (docs/plane.md). It replaces the
+//! git-installed `matterlab.plane-issues` plugin and can import its state.
+//!
+//! Events come from an [`EventSource`]: the Plane REST API (default, polled) or
+//! the Plane-Slack bridge's feed (long-polled). Credentials are saved upstream
+//! connections (`plane_api`, `plane_feed`); settings hold only their id. A
+//! background task runs poll cycles while the plugin is enabled.
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use anyhow::{bail, ensure, Context, Result};
+use async_trait::async_trait;
+use pockymoe_protocol::PluginDto;
+use serde_json::{json, Value};
+
+use super::BuiltinPlugin;
+use crate::Supervisor;
+
+pub mod api;
+pub mod bridge;
+pub mod message;
+pub mod poll;
+pub mod rules;
+pub mod source;
+pub mod store;
+
+#[cfg(test)]
+mod tests;
+
+use poll::{Clock, Deliver, DeliverError, Delivery, Generation, Outcome, Poller};
+use source::{ErrorKind, EventSource, SourceError, StartFrom};
+use store::Store;
+
+pub const PLANE_PLUGIN_ID: &str = "pockymoe.plane";
+/// The external plugin this one replaces (docs/plane.md#migration).
+pub const LEGACY_PLUGIN_ID: &str = "matterlab.plane-issues";
+const SETTINGS_KEYS: [&str; 9] = [
+    "source",
+    "connectionId",
+    "workspace",
+    "projects",
+    "apiPollSeconds",
+    "apiRequestsPerMinute",
+    "pollWaitSeconds",
+    "maxAttempts",
+    "rules",
+];
+
+pub fn default_settings() -> Value {
+    json!({
+        "source": "api",
+        "connectionId": "",
+        "workspace": "",
+        "projects": [],
+        "apiPollSeconds": api::DEFAULT_POLL_SECONDS,
+        "apiRequestsPerMinute": api::DEFAULT_REQUESTS_PER_MINUTE,
+        "pollWaitSeconds": poll::DEFAULT_WAIT,
+        "maxAttempts": poll::DEFAULT_MAX_ATTEMPTS,
+        "rules": [],
+    })
+}
+
+fn int_in(values: &Value, key: &str, lo: u64, hi: u64) -> Result<()> {
+    if let Some(v) = values.get(key) {
+        ensure!(
+            v.as_u64().is_some_and(|n| (lo..=hi).contains(&n)),
+            "{key} must be an integer {lo}..{hi}"
+        );
+    }
+    Ok(())
+}
+
+/// Saved settings are complete and valid: every rule parses (the Web form
+/// checks the same rules before saving).
+pub fn validate_settings(values: &Value) -> Result<()> {
+    let object = values.as_object().context("settings must be an object")?;
+    if let Some(key) = object.keys().find(|k| !SETTINGS_KEYS.contains(&k.as_str())) {
+        bail!(
+            "unknown setting {key}; allowed: {}",
+            SETTINGS_KEYS.join(", ")
+        );
+    }
+    if let Some(source) = values.get("source") {
+        ensure!(
+            matches!(source.as_str(), Some("api" | "bridge")),
+            "source must be \"api\" or \"bridge\""
+        );
+    }
+    if let Some(id) = values.get("connectionId") {
+        let id = id.as_str().context("connectionId must be a string")?;
+        ensure!(
+            id.is_empty() || uuid::Uuid::parse_str(id).is_ok(),
+            "connectionId must be a saved connection id"
+        );
+    }
+    if let Some(ws) = values.get("workspace") {
+        let ws = ws.as_str().context("workspace must be a string")?;
+        ensure!(
+            ws.len() <= 100
+                && ws
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "workspace must be a Plane workspace slug"
+        );
+    }
+    if let Some(projects) = values.get("projects") {
+        let projects = projects.as_array().context("projects must be a list")?;
+        ensure!(projects.len() <= 100, "at most 100 projects");
+        ensure!(
+            projects
+                .iter()
+                .all(|p| p.as_str().is_some_and(|p| uuid::Uuid::parse_str(p).is_ok())),
+            "projects must be Plane project ids"
+        );
+    }
+    int_in(values, "apiPollSeconds", 10, 3600)?;
+    int_in(values, "apiRequestsPerMinute", 1, 600)?;
+    int_in(values, "pollWaitSeconds", 0, 50)?;
+    int_in(values, "maxAttempts", 1, 20)?;
+    if let Some(list) = values.get("rules") {
+        ensure!(list.is_array(), "rules must be a list");
+        let set = rules::parse_rules(values);
+        if let Some(bad) = set.invalid.first() {
+            let name = bad["name"]
+                .as_str()
+                .map(|n| format!("rule \"{n}\""))
+                .unwrap_or_else(|| format!("rule #{}", bad["index"]));
+            let errors: Vec<&str> = bad["errors"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            bail!("{name}: {}", errors.join("; "));
+        }
+    }
+    Ok(())
+}
+
+pub fn data_dir(supervisor: &Supervisor) -> std::path::PathBuf {
+    super::external::data_dir(&supervisor.config.database_url, PLANE_PLUGIN_ID)
+}
+
+fn now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+fn connection(
+    supervisor: &Supervisor,
+    id: &str,
+) -> Result<crate::upstreams::connections::Connection> {
+    crate::upstreams::connections::get(
+        &crate::upstreams::directory(&supervisor.config.database_url),
+        id,
+    )
+}
+
+/// Check a saved Plane connection's credential (Settings > Upstreams: Test).
+pub async fn probe_connection(c: &crate::upstreams::connections::Connection) -> Result<()> {
+    let result = match c.protocol.as_str() {
+        "plane_feed" => bridge::BridgeFeed::new(&c.base_url, &c.api_key)?
+            .probe()
+            .await
+            .map(|_| ()),
+        "plane_api" => {
+            let base = source::validate_origin(&c.base_url, true)?;
+            let timeout = Duration::from_secs(20);
+            let response = source::client()
+                .get(format!("{base}/api/v1/users/me/"))
+                .header("X-API-Key", &c.api_key)
+                .timeout(timeout)
+                .send()
+                .await
+                .map_err(|e| source::transport_error(&e, timeout));
+            match response.map(|r| r.status().as_u16()) {
+                Ok(200) => Ok(()),
+                Ok(401 | 403) => Err(SourceError::new(
+                    ErrorKind::Unauthorized,
+                    "Plane rejected the API key",
+                )),
+                Ok(s) => Err(SourceError::invalid(format!("Plane answered HTTP {s}"))),
+                Err(e) => Err(e),
+            }
+        }
+        _ => bail!("not a Plane connection"),
+    };
+    result.map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+struct Built {
+    source: Arc<dyn EventSource>,
+    generation_id: String,
+    source_key: String,
+}
+
+impl Built {
+    fn generation(&self) -> Generation {
+        Generation {
+            id: self.generation_id.clone(),
+            source: self.source_key.clone(),
+        }
+    }
+}
+
+/// The source the settings name, or why there is none.
+fn build_source(supervisor: &Supervisor, settings: &Value, clock: Clock) -> Result<Built> {
+    let kind = settings["source"].as_str().unwrap_or("api");
+    let id = settings["connectionId"].as_str().unwrap_or("");
+    ensure!(
+        !id.is_empty(),
+        "notConfigured: choose a saved Plane connection"
+    );
+    let c = connection(supervisor, id)
+        .map_err(|_| anyhow::anyhow!("notConfigured: the selected connection was removed"))?;
+    let generation_id = format!("{}:{}", c.id, c.revision);
+    match kind {
+        "bridge" => {
+            ensure!(
+                c.protocol == "plane_feed",
+                "notConfigured: the bridge source needs a \"Plane bridge feed\" connection"
+            );
+            let feed = bridge::BridgeFeed::new(&c.base_url, &c.api_key)?;
+            Ok(Built {
+                source: Arc::new(feed),
+                generation_id,
+                source_key: format!("bridge|{}", source::validate_origin(&c.base_url, false)?),
+            })
+        }
+        _ => {
+            ensure!(
+                c.protocol == "plane_api",
+                "notConfigured: the Plane API source needs a \"Plane API\" connection"
+            );
+            let workspace = settings["workspace"].as_str().unwrap_or("");
+            ensure!(
+                !workspace.is_empty(),
+                "notConfigured: enter the Plane workspace slug"
+            );
+            let api = api::PlaneApi::new(
+                api::ApiConfig {
+                    base_url: c.base_url.clone(),
+                    workspace: workspace.into(),
+                    api_key: c.api_key.clone(),
+                    projects: settings["projects"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|p| p.as_str().map(str::to_string))
+                        .collect(),
+                    poll_seconds: settings["apiPollSeconds"]
+                        .as_u64()
+                        .unwrap_or(api::DEFAULT_POLL_SECONDS),
+                    requests_per_minute: settings["apiRequestsPerMinute"]
+                        .as_u64()
+                        .unwrap_or(api::DEFAULT_REQUESTS_PER_MINUTE),
+                    dir: data_dir(supervisor),
+                    max_pages: api::MAX_ITEM_PAGES,
+                },
+                clock,
+            )?;
+            let source_key = api.source_key().to_string();
+            Ok(Built {
+                source: Arc::new(api),
+                generation_id,
+                source_key,
+            })
+        }
+    }
+}
+
+/// Delivery through the Supervisor's own send path, attributed to the plugin.
+pub struct SupervisorDeliver {
+    pub supervisor: Arc<Supervisor>,
+}
+
+fn resolve_thread(supervisor: &Supervisor, thread: &str) -> std::result::Result<String, String> {
+    if let Ok(id) = uuid::Uuid::parse_str(thread) {
+        return Ok(id.to_string());
+    }
+    // A name: the one open thread whose agent name or title it is.
+    let threads = supervisor
+        .list_threads(None, true)
+        .map_err(|e| e.to_string())?;
+    let found: Vec<_> = threads
+        .iter()
+        .filter(|t| {
+            t.closed_at.is_none() && (t.agent_name.as_deref() == Some(thread) || t.title == thread)
+        })
+        .collect();
+    match found.as_slice() {
+        [one] => Ok(one.id.clone()),
+        [] => Err(format!("thread not found: {thread}")),
+        _ => Err(format!("several threads are named {thread}; use its id")),
+    }
+}
+
+#[async_trait]
+impl Deliver for SupervisorDeliver {
+    async fn send(&self, d: &Delivery) -> std::result::Result<Value, DeliverError> {
+        let thread = resolve_thread(&self.supervisor, &d.thread).map_err(DeliverError::Failed)?;
+        let (delivery, accepted) = poll::expected_delivery(&d.mode);
+        let input = crate::interaction::SendInput {
+            text: d.text.clone(),
+            delivery: delivery.into(),
+            notify_delivery: "inbox".into(),
+            from_thread_id: None,
+            notify_on_complete: false,
+            client_request_id: Some(d.request_id.clone()),
+            subject: Some(d.subject.clone()),
+            kind: Some(d.kind.clone()),
+            in_reply_to: None,
+            interrupt_reason: None,
+            topic_key: None,
+            retry_failed: false,
+        };
+        let supervisor = self.supervisor.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            supervisor.send_to_thread_from_plugin(&thread, input, PLANE_PLUGIN_ID)
+        })
+        .await
+        .map_err(|e| DeliverError::Failed(format!("delivery task failed: {e}")))?;
+        let receipt = match result {
+            Ok(receipt) => receipt,
+            Err(e) if e.to_string().contains(poll::REQUEST_ID_REUSED) => {
+                return Err(DeliverError::AlreadyAccepted(e.to_string()))
+            }
+            Err(e) => return Err(DeliverError::Failed(format!("{e:#}"))),
+        };
+        let got = receipt["delivery"].as_str();
+        if got != Some(accepted)
+            || receipt["threadId"].as_str().is_none_or(str::is_empty)
+            || receipt["messageId"].as_str().is_none_or(str::is_empty)
+        {
+            return Err(DeliverError::Failed(format!(
+                "message not accepted: delivery={} (expected '{accepted}')",
+                got.map(|g| format!("'{g}'"))
+                    .unwrap_or_else(|| "None".into())
+            )));
+        }
+        Ok(receipt)
+    }
+}
+
+#[derive(Default)]
+struct Inner {
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Held by a poll cycle and by actions that rewrite state.
+    lock: tokio::sync::Mutex<()>,
+    /// The current source, kept across cycles (its budget and caches).
+    cache: Mutex<Option<(String, Arc<dyn EventSource>)>>,
+    /// What the loop is doing: `{state, until?, error?}`.
+    activity: Mutex<Value>,
+    /// One store for the data directory, so its journal stays parsed.
+    store: Mutex<Option<Arc<Store>>>,
+}
+
+#[derive(Default)]
+pub struct PlanePlugin {
+    inner: Arc<Inner>,
+}
+
+impl Inner {
+    fn store(&self, supervisor: &Supervisor) -> Result<Arc<Store>> {
+        let mut store = self.store.lock().unwrap();
+        let dir = data_dir(supervisor);
+        if let Some(existing) = store.as_ref().filter(|s| s.dir == dir) {
+            return Ok(existing.clone());
+        }
+        let opened = Arc::new(Store::open(&dir)?);
+        *store = Some(opened.clone());
+        Ok(opened)
+    }
+
+    /// The source the loop polls with (and owns): built or reused under
+    /// `lock`. Only the loop calls this, so one instance writes the API state.
+    fn source(
+        &self,
+        supervisor: &Supervisor,
+        settings: &Value,
+    ) -> Result<(Arc<dyn EventSource>, Generation)> {
+        let built = build_source(supervisor, settings, poll::system_clock())?;
+        let fingerprint = json!([
+            built.generation_id,
+            built.source_key,
+            settings["projects"],
+            settings["apiPollSeconds"],
+            settings["apiRequestsPerMinute"]
+        ])
+        .to_string();
+        let mut cache = self.cache.lock().unwrap();
+        if let Some((f, source)) = cache.as_ref() {
+            if *f == fingerprint {
+                return Ok((source.clone(), built.generation()));
+            }
+        }
+        let generation = built.generation();
+        *cache = Some((fingerprint, built.source.clone()));
+        Ok((built.source, generation))
+    }
+
+    /// A source for reading only (the dry run): the loop's own instance when
+    /// it matches, else a new one that is not kept and writes nothing.
+    fn read_source(
+        &self,
+        supervisor: &Supervisor,
+        settings: &Value,
+    ) -> Result<Arc<dyn EventSource>> {
+        let built = build_source(supervisor, settings, poll::system_clock())?;
+        let fingerprint = json!([
+            built.generation_id,
+            built.source_key,
+            settings["projects"],
+            settings["apiPollSeconds"],
+            settings["apiRequestsPerMinute"]
+        ])
+        .to_string();
+        if let Some((f, source)) = self.cache.lock().unwrap().as_ref() {
+            if *f == fingerprint {
+                return Ok(source.clone());
+            }
+        }
+        Ok(built.source)
+    }
+
+    fn set_activity(&self, value: Value) {
+        *self.activity.lock().unwrap() = value;
+    }
+
+    /// Stop the loop and take the state lock; the next tick restarts the loop.
+    async fn pause(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        if let Some(task) = self.task.lock().unwrap().take() {
+            task.abort();
+        }
+        self.lock.lock().await
+    }
+
+    async fn run(self: Arc<Self>, supervisor: Weak<Supervisor>) {
+        let mut failures: u32 = 0;
+        loop {
+            let Some(s) = supervisor.upgrade() else {
+                return;
+            };
+            if !s.plugin_enabled(PLANE_PLUGIN_ID, false) {
+                return;
+            }
+            let started = std::time::Instant::now();
+            // Settings are read and the source chosen under the lock, so connect
+            // and import (which hold it) never race a cycle that started before.
+            let guard = self.lock.lock().await;
+            let settings = s
+                .plugin_settings(PLANE_PLUGIN_ID)
+                .map(|p| p.values)
+                .unwrap_or_else(|_| default_settings());
+            let prepared = self
+                .source(&s, &settings)
+                .and_then(|(source, generation)| Ok((source, generation, self.store(&s)?)));
+            let sleep = match prepared {
+                Err(e) => {
+                    drop(guard);
+                    let message = e.to_string();
+                    let message = message.strip_prefix("notConfigured: ").unwrap_or(&message);
+                    self.set_activity(json!({"state": "notConfigured", "error": message}));
+                    Duration::from_secs(5)
+                }
+                Ok((source, generation, store)) => {
+                    let outcome = {
+                        let sender = SupervisorDeliver {
+                            supervisor: s.clone(),
+                        };
+                        self.set_activity(json!({"state": "polling"}));
+                        let outcome = Poller::new(
+                            &store,
+                            source.as_ref(),
+                            &sender,
+                            &settings,
+                            generation,
+                            poll::system_clock(),
+                        )
+                        .run()
+                        .await;
+                        drop(guard);
+                        outcome
+                    };
+                    match outcome {
+                        Ok(Outcome::Ok(out)) => {
+                            failures = 0;
+                            self.set_activity(json!({"state": "polling", "last": out}));
+                            // A zero long-poll wait must not spin.
+                            if started.elapsed() < Duration::from_secs(1) && out["fetched"] == 0 {
+                                Duration::from_secs(2)
+                            } else {
+                                Duration::ZERO
+                            }
+                        }
+                        Ok(Outcome::NeedsReauth) => {
+                            self.set_activity(json!({"state": "needs_reauth"}));
+                            Duration::from_secs(15)
+                        }
+                        Ok(Outcome::Failed(e)) => {
+                            failures += 1;
+                            let pause = e.retry_after.unwrap_or_else(|| {
+                                Duration::from_secs((5u64 << failures.min(6)).min(300))
+                            });
+                            self.set_activity(json!({
+                                "state": if e.kind == ErrorKind::Unauthorized { "needs_reauth" } else { "backoff" },
+                                "error": e.message,
+                                "until": store::now_iso(now() + pause.as_secs_f64()),
+                            }));
+                            pause
+                        }
+                        Err(e) => {
+                            failures += 1;
+                            self.set_activity(json!({"state": "error", "error": format!("{e:#}")}));
+                            Duration::from_secs(30)
+                        }
+                    }
+                }
+            };
+            drop(s);
+            if !sleep.is_zero() {
+                tokio::time::sleep(sleep).await;
+            }
+        }
+    }
+}
+
+impl PlanePlugin {
+    fn status(&self, s: &Supervisor) -> Result<Value> {
+        let store = self.inner.store(s)?;
+        let mut state = store.state()?;
+        poll::normalize(&mut state);
+        let settings = s.plugin_settings(PLANE_PLUGIN_ID)?.values;
+        let mut warnings = Vec::new();
+        poll::settings_number(
+            &settings,
+            "pollWaitSeconds",
+            poll::DEFAULT_WAIT,
+            0,
+            50,
+            &mut warnings,
+        );
+        poll::settings_number(
+            &settings,
+            "maxAttempts",
+            poll::DEFAULT_MAX_ATTEMPTS,
+            1,
+            20,
+            &mut warnings,
+        );
+        let set = rules::parse_rules(&settings);
+        let pending = state["pending"].as_object().cloned().unwrap_or_default();
+        let rule_rows: Vec<Value> = set
+            .rules
+            .iter()
+            .map(|r| {
+                let stats = &state["rules"][&r.name];
+                let retrying = pending.values().filter(|p| p["rule"].as_str() == Some(r.name.as_str())).count();
+                json!({
+                    "name": r.name, "enabled": r.enabled, "thread": r.thread, "mode": r.mode, "once": r.once,
+                    "matched": stats["matched"].as_u64().unwrap_or(0),
+                    "delivered": stats["delivered"].as_u64().unwrap_or(0),
+                    "failedAttempts": stats["failedAttempts"].as_u64().unwrap_or(0),
+                    "gaveUp": stats["gaveUp"].as_u64().unwrap_or(0),
+                    "onceSkipped": stats["onceSkipped"].as_u64().unwrap_or(0),
+                    "lastError": stats["lastError"], "lastDeliveredAt": stats["lastDeliveredAt"],
+                    "lastMatchAt": stats["lastMatchAt"], "retrying": retrying,
+                })
+            })
+            .collect();
+        let id = settings["connectionId"].as_str().unwrap_or("");
+        let conn = (!id.is_empty())
+            .then(|| connection(s, id).ok())
+            .flatten()
+            .map(|c| {
+                json!({
+                    "id": c.id, "name": c.name, "protocol": c.protocol,
+                    "host": url::Url::parse(&c.base_url).ok().and_then(|u| u.host_str().map(str::to_string)),
+                })
+            });
+        let source_status = self
+            .inner
+            .cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, source)| source.status())
+            .unwrap_or_else(|| json!({}));
+        let legacy = s.plugin_module(LEGACY_PLUGIN_ID).is_ok();
+        let legacy_data = super::external::data_dir(&s.config.database_url, LEGACY_PLUGIN_ID);
+        Ok(json!({
+            "enabled": s.plugin_enabled(PLANE_PLUGIN_ID, false),
+            "source": settings["source"].as_str().unwrap_or("api"),
+            "connection": conn,
+            "connectionMissing": !id.is_empty() && conn.is_none(),
+            "activity": self.inner.activity.lock().unwrap().clone(),
+            "feed": {
+                "status": state["lastFeedStatus"].as_str().unwrap_or("notConfigured"),
+                "error": state["lastFeedError"],
+                "lastPollAt": state["lastPollAt"],
+                "lastPollOk": state["lastPollOk"],
+                "cursor": state["cursor"],
+                "head": state["head"],
+                "lastEventId": state["lastEventId"],
+                "lastEventAt": state["lastEventAt"],
+            },
+            "sourceStatus": source_status,
+            "pending": pending.len(),
+            "rules": rule_rows,
+            "invalidRules": set.invalid,
+            "warnings": warnings,
+            "errors": state["errors"].as_array().map(|e| e.iter().take(10).cloned().collect::<Vec<_>>()).unwrap_or_default(),
+            "migration": {
+                "pluginId": LEGACY_PLUGIN_ID,
+                "installed": legacy,
+                "enabled": legacy && s.plugin_enabled(LEGACY_PLUGIN_ID, false),
+                "dataFound": legacy_data.join("state.json").is_file() || legacy_data.join("journal.jsonl").is_file(),
+                "importedAt": state["importedFrom"]["at"],
+            },
+        }))
+    }
+
+    async fn connect(&self, s: &Arc<Supervisor>, input: &Value) -> Result<Value> {
+        let start = StartFrom::parse(input["startFrom"].as_str())
+            .context("startFrom must be \"now\", \"oldest\" or \"keep\"")?;
+        let settings = s.plugin_settings(PLANE_PLUGIN_ID)?.values;
+        let built = build_source(s, &settings, poll::system_clock()).map_err(|e| {
+            let message = e.to_string();
+            anyhow::anyhow!("{}", message.trim_start_matches("notConfigured: "))
+        })?;
+        let probe = built.source.probe().await.map_err(|e| {
+            if e.kind == ErrorKind::Unauthorized {
+                anyhow::anyhow!("the source rejected the credential; nothing changed")
+            } else {
+                anyhow::anyhow!("could not reach the source: {e}; nothing changed")
+            }
+        })?;
+        let _guard = self.inner.pause().await;
+        *self.inner.cache.lock().unwrap() = None;
+        let store = self.inner.store(s)?;
+        let mut state = store.state()?;
+        poll::normalize(&mut state);
+        let same = state["sourceKey"].as_str() == Some(built.source_key.as_str())
+            && state["cursor"].is_i64();
+        let start = match start {
+            StartFrom::Keep if same => StartFrom::Keep,
+            StartFrom::Keep => StartFrom::Now,
+            other => other,
+        };
+        built
+            .source
+            .restart(start)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let object = state.as_object_mut().unwrap();
+        object.remove("authFailedFor");
+        object.insert("generation".into(), json!(built.generation_id));
+        object.insert("sourceKey".into(), json!(built.source_key));
+        object.remove("start");
+        // The position is fixed now, at the head this probe saw: events that
+        // arrive before the loop's next cycle are delivered.
+        let cursor = match (start, built.source.kind()) {
+            (StartFrom::Keep, _) => None,
+            (StartFrom::Oldest, "bridge") => Some((probe.oldest - 1).max(0)),
+            _ => Some(probe.head),
+        };
+        if let Some(cursor) = cursor {
+            object.insert("cursor".into(), json!(cursor));
+            object.insert("epoch".into(), json!(probe.epoch));
+            object.insert("highWater".into(), Value::Null);
+            object.insert("pending".into(), json!({}));
+        }
+        state["lastFeedStatus"] = json!("ok");
+        state["lastFeedError"] = Value::Null;
+        store.save_state(&state)?;
+        Ok(json!({
+            "connected": true,
+            "source": built.source.kind(),
+            "head": probe.head,
+            "oldest": probe.oldest,
+            "startFrom": match start { StartFrom::Keep => "keep", StartFrom::Now => "now", StartFrom::Oldest => "oldest" },
+            "cursor": state["cursor"],
+        }))
+    }
+
+    async fn dry_run(&self, s: &Arc<Supervisor>, input: &Value) -> Result<Value> {
+        let store = self.inner.store(s)?;
+        let mut settings = s.plugin_settings(PLANE_PLUGIN_ID)?.values;
+        if let Some(rules) = input.get("rules") {
+            settings["rules"] = rules.clone();
+        }
+        let mut source_name = "input";
+        let mut event = input.get("event").cloned().filter(|e| !e.is_null());
+        if event.is_none() {
+            if let Some(ident) = input["identifier"]
+                .as_str()
+                .filter(|i| !i.trim().is_empty())
+            {
+                let ident = ident.trim().to_uppercase();
+                event = store.recent().into_iter().rev().find(|e| {
+                    e["workItem"]["identifier"]
+                        .as_str()
+                        .map(str::to_uppercase)
+                        .as_deref()
+                        == Some(ident.as_str())
+                });
+                source_name = "cache";
+                if event.is_none() {
+                    let source = self.inner.read_source(s, &settings).map_err(|_| {
+                        anyhow::anyhow!(
+                            "{ident} is not in the local cache and the plugin is not connected"
+                        )
+                    })?;
+                    event = source
+                        .latest(&ident)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("could not fetch {ident}: {e}"))?;
+                    ensure!(event.is_some(), "no event found for {ident}");
+                    source_name = source.kind();
+                }
+            }
+        }
+        let Some(mut event) = event.filter(Value::is_object) else {
+            bail!("input must be {{\"event\": {{...}}}} or {{\"identifier\": \"PROJ-12\"}} (optionally with \"rules\": [...])");
+        };
+        if event["key"].as_str().is_none_or(str::is_empty) {
+            use sha2::Digest;
+            let digest = hex::encode(sha2::Sha256::digest(serde_json::to_vec(&event)?));
+            event["key"] = json!(format!("test:{}", &digest[..32]));
+        }
+        let set = rules::parse_rules(&settings);
+        let journal = store.journal();
+        let salt = store.salt()?;
+        let key = event["key"].as_str().unwrap().to_string();
+        let results: Vec<Value> = set
+            .rules
+            .iter()
+            .map(|rule| {
+                let (matched, reason) = rules::explain(rule, &event);
+                let mut item = json!({"rule": rule.name, "enabled": rule.enabled, "matched": matched, "reason": reason});
+                if matched {
+                    let dkey = poll::delivery_key(&rule.name, &key, &rule.thread);
+                    let skip = if !rule.enabled {
+                        Some("rule is disabled".to_string())
+                    } else if let Some(r) = journal.get(&dkey) {
+                        Some(format!("already {} for this event", r["t"].as_str().unwrap_or("handled")))
+                    } else if rule.once
+                        && journal.contains_key(&poll::once_key(&rule.name, &poll::work_item_id(&event), &rule.thread))
+                    {
+                        Some("once: this work item was already sent to this thread by this rule".into())
+                    } else {
+                        None
+                    };
+                    let (subject, text) = message::render(rule, &event, &salt, &dkey);
+                    let (delivery, _) = poll::expected_delivery(&rule.mode);
+                    item["wouldSend"] = json!(skip.is_none());
+                    item["skipReason"] = json!(skip);
+                    item["send"] = json!({"thread": rule.thread, "kind": rule.kind, "delivery": delivery,
+                        "requestId": poll::request_id(&dkey), "subject": subject, "text": text});
+                }
+                item
+            })
+            .collect();
+        Ok(json!({
+            "source": source_name,
+            "event": {"id": event["id"], "key": event["key"], "type": event["type"], "identifier": event["workItem"]["identifier"]},
+            "invalidRules": set.invalid,
+            "results": results,
+            "sent": false,
+        }))
+    }
+
+    async fn projects(&self, s: &Arc<Supervisor>, input: &Value) -> Result<Value> {
+        let settings = s.plugin_settings(PLANE_PLUGIN_ID)?.values;
+        let id = input["connectionId"]
+            .as_str()
+            .or(settings["connectionId"].as_str())
+            .unwrap_or("");
+        let workspace = input["workspace"]
+            .as_str()
+            .or(settings["workspace"].as_str())
+            .unwrap_or("");
+        let c = connection(s, id).context("choose a saved Plane API connection")?;
+        ensure!(
+            c.protocol == "plane_api",
+            "choose a saved Plane API connection"
+        );
+        let api = api::PlaneApi::new(
+            api::ApiConfig {
+                base_url: c.base_url,
+                workspace: workspace.into(),
+                api_key: c.api_key,
+                projects: vec![],
+                poll_seconds: api::DEFAULT_POLL_SECONDS,
+                requests_per_minute: 600,
+                dir: data_dir(s),
+                max_pages: api::MAX_ITEM_PAGES,
+            },
+            poll::system_clock(),
+        )?;
+        let projects = api
+            .list_projects()
+            .await
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(json!({ "projects": projects }))
+    }
+
+    /// Import the external plugin's rules, cursor, `once` records and journal,
+    /// then turn it off (docs/plane.md#migration). Everything is checked before
+    /// anything changes; if a later step fails the external plugin is turned
+    /// back on. A second import needs `{"force": true}`: it would replace rules
+    /// edited since and move the cursor back.
+    async fn import(&self, s: &Arc<Supervisor>, input: &Value) -> Result<Value> {
+        let legacy_dir = super::external::data_dir(&s.config.database_url, LEGACY_PLUGIN_ID);
+        let installed = s.plugin_module(LEGACY_PLUGIN_ID).is_ok();
+        ensure!(
+            installed || legacy_dir.is_dir(),
+            "the Plane issue push plugin ({LEGACY_PLUGIN_ID}) is not installed and left no data"
+        );
+        let store = self.inner.store(s)?;
+        if let Some(at) = store.state()?["importedFrom"]["at"].as_str() {
+            ensure!(
+                input["force"] == true,
+                "already imported at {at}; importing again replaces the rules edited since and moves the position back. Run it with {{\"force\": true}} to do that anyway"
+            );
+        }
+        let read = |name: &str| store::read_json(&legacy_dir.join(name)).ok().flatten();
+        // Its effective settings: `configure` keys replace device settings.
+        let mut legacy_settings =
+            s.db.get_kv(&format!("plugin:{LEGACY_PLUGIN_ID}:settings"))?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .map(|v| v["values"].clone())
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+        if let Some(Value::Object(local)) = read("settings.json") {
+            for key in ["pollWaitSeconds", "maxAttempts", "rules"] {
+                if let Some(v) = local.get(key) {
+                    legacy_settings[key] = v.clone();
+                }
+            }
+        }
+        let mut imported_rules = Vec::new();
+        let mut skipped = Vec::new();
+        let mut names = std::collections::BTreeSet::new();
+        for (index, raw) in legacy_settings["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let (rule, errors) = rules::parse_rule(raw);
+            match rule {
+                Some(_) if imported_rules.len() >= rules::MAX_RULES => skipped.push(
+                    json!({"index": index, "name": raw["name"], "errors": [format!("only the first {} rules are used", rules::MAX_RULES)]}),
+                ),
+                Some(rule) if names.insert(rule.name.to_lowercase()) => {
+                    imported_rules.push(raw.clone())
+                }
+                Some(rule) => skipped.push(
+                    json!({"index": index, "name": rule.name, "errors": ["duplicate rule name"]}),
+                ),
+                None => {
+                    skipped.push(json!({"index": index, "name": raw["name"], "errors": errors}))
+                }
+            }
+        }
+        let feed = read("connection.json").and_then(|conn| {
+            Some((
+                source::validate_origin(conn["feedUrl"].as_str()?, false).ok()?,
+                conn["token"].as_str()?.to_string(),
+            ))
+        });
+        // The settings as they will be saved, checked now (with a stand-in id
+        // for a connection not created yet).
+        let current = s.plugin_settings(PLANE_PLUGIN_ID)?;
+        let mut values = current.values.clone();
+        for key in ["pollWaitSeconds", "maxAttempts"] {
+            let v = &legacy_settings[key];
+            let range = if key == "pollWaitSeconds" {
+                0..=50
+            } else {
+                1..=20
+            };
+            if v.as_u64().is_some_and(|n| range.contains(&n)) {
+                values[key] = v.clone();
+            }
+        }
+        values["rules"] = json!(imported_rules);
+        if feed.is_some() {
+            values["source"] = json!("bridge");
+            values["connectionId"] = json!(uuid::Uuid::nil().to_string());
+        }
+        validate_settings(&values)?;
+
+        let was_enabled = installed && s.plugin_enabled(LEGACY_PLUGIN_ID, false);
+        let set_legacy = |enabled: bool| async move {
+            if s.set_plugin_enabled(LEGACY_PLUGIN_ID, enabled).is_ok() {
+                if let Ok(module) = s.plugin_module(LEGACY_PLUGIN_ID) {
+                    module.enabled_changed(s, enabled).await;
+                }
+            }
+        };
+        // Off first, so no new run starts; a run already polling may finish.
+        if was_enabled {
+            set_legacy(false).await;
+        }
+        for _ in 0..40 {
+            if !s.external_action_running(LEGACY_PLUGIN_ID, "poll") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let result = self
+            .import_apply(s, &store, &legacy_dir, feed, values, current.revision)
+            .await;
+        let (connection_id, journal_lines, cursor) = match result {
+            Ok(done) => done,
+            Err(error) => {
+                if was_enabled {
+                    set_legacy(true).await;
+                }
+                return Err(error);
+            }
+        };
+        let mut state = store.state()?;
+        poll::normalize(&mut state);
+        state["importedFrom"] = json!({"pluginId": LEGACY_PLUGIN_ID, "at": pockymoe_protocol::now_rfc3339(),
+            "rules": imported_rules.len(), "skipped": skipped.len(), "journalLines": journal_lines});
+        store.save_state(&state)?;
+        if was_enabled {
+            s.set_plugin_enabled(PLANE_PLUGIN_ID, true)?;
+        }
+        Ok(json!({
+            "imported": true,
+            "rules": imported_rules.len(),
+            "skippedRules": skipped,
+            "connectionId": connection_id,
+            "cursor": cursor,
+            "journalLines": journal_lines,
+            "legacyDisabled": was_enabled,
+            "enabled": s.plugin_enabled(PLANE_PLUGIN_ID, false),
+        }))
+    }
+
+    /// The changing half of `import`: the connection, the settings (with the
+    /// revision read before, so an edit made meanwhile wins), then the files.
+    async fn import_apply(
+        &self,
+        s: &Arc<Supervisor>,
+        store: &Store,
+        legacy_dir: &std::path::Path,
+        feed: Option<(String, String)>,
+        mut values: Value,
+        revision: u64,
+    ) -> Result<(Option<String>, usize, Value)> {
+        // The credential becomes a saved connection; it never enters settings.
+        let dir = crate::upstreams::directory(&s.config.database_url);
+        let mut created = None;
+        let connection_id = match &feed {
+            None => None,
+            Some((url, token)) => {
+                let existing = crate::upstreams::connections::with_all(&dir)?
+                    .into_iter()
+                    .find(|c| {
+                        c.protocol == "plane_feed"
+                            && c.base_url.trim_end_matches('/') == url
+                            && &c.api_key == token
+                    });
+                Some(match existing {
+                    Some(c) => c.id,
+                    None => {
+                        let saved = crate::upstreams::connections::upsert(
+                            &dir,
+                            serde_json::from_value(json!({
+                                "name": "Plane bridge feed", "protocol": "plane_feed",
+                                "baseUrl": url, "apiKey": token, "authType": "bearer",
+                            }))?,
+                        )?;
+                        let id = saved["id"].as_str().unwrap_or("").to_string();
+                        created = Some(id.clone());
+                        id
+                    }
+                })
+            }
+        };
+        if let Some(id) = &connection_id {
+            values["connectionId"] = json!(id);
+        }
+        let _guard = self.inner.pause().await;
+        *self.inner.cache.lock().unwrap() = None;
+        if let Err(error) =
+            s.save_plugin_settings(PLANE_PLUGIN_ID, super::PluginSettings { revision, values })
+        {
+            if let Some(id) = created {
+                let _ = crate::upstreams::connections::remove(&dir, &id);
+            }
+            return Err(error);
+        }
+        let read = |name: &str| store::read_json(&legacy_dir.join(name)).ok().flatten();
+        let legacy_journal = store::read_lines(&legacy_dir.join("journal.jsonl"));
+        let ours_empty = store.journal().is_empty();
+        store.append_journal(&legacy_journal)?;
+        // The same salt keeps a retried message byte-identical, so the
+        // Supervisor's request-id de-duplication covers the hand-over.
+        if ours_empty {
+            if let Ok(salt) = std::fs::read(legacy_dir.join("salt")) {
+                if salt.len() >= 16 {
+                    store::atomic_write(&store.path("salt"), &salt)?;
+                }
+            }
+        }
+        if store.recent().is_empty() {
+            store.remember(&store::read_lines(&legacy_dir.join("recent.jsonl")))?;
+        }
+        let mut state = store.state()?;
+        poll::normalize(&mut state);
+        if let Some(Value::Object(old)) = read("state.json") {
+            for key in [
+                "cursor",
+                "epoch",
+                "highWater",
+                "head",
+                "rules",
+                "pending",
+                "errors",
+                "lastEventAt",
+                "lastEventId",
+                "lastPollAt",
+            ] {
+                if let Some(v) = old.get(key) {
+                    state[key] = v.clone();
+                }
+            }
+        }
+        poll::normalize(&mut state);
+        if let Some(id) = &connection_id {
+            let c = connection(s, id)?;
+            state["generation"] = json!(format!("{}:{}", c.id, c.revision));
+            state["sourceKey"] = json!(format!(
+                "bridge|{}",
+                source::validate_origin(&c.base_url, false)?
+            ));
+        }
+        let object = state.as_object_mut().unwrap();
+        object.remove("authFailedFor");
+        object.remove("start");
+        store.save_state(&state)?;
+        Ok((connection_id, legacy_journal.len(), state["cursor"].clone()))
+    }
+}
+
+#[async_trait]
+impl BuiltinPlugin for PlanePlugin {
+    fn id(&self) -> &'static str {
+        PLANE_PLUGIN_ID
+    }
+    fn enabled_by_default(&self) -> bool {
+        false
+    }
+    fn scopes(&self) -> &'static [&'static str] {
+        &["device"]
+    }
+    fn descriptor(&self, s: &Supervisor) -> PluginDto {
+        PluginDto {
+            id: PLANE_PLUGIN_ID.into(),
+            name: "Plane".into(),
+            version: s.config.app_version.clone(),
+            description: "Sends Plane work items that match your rules to threads, as inbox mail or queued tasks.".into(),
+            remote_codex: format!(">={}", s.config.app_version),
+            capabilities: json!({"artifactTypes": [], "timelineRenderers": [], "threadPanels": []}),
+            enabled: false,
+            source: Some("builtin".into()),
+            available: Some(true),
+            default_enabled: None,
+            unavailable_reason_code: None,
+            unavailable_reason: None,
+        }
+    }
+    fn default_settings(&self) -> Value {
+        default_settings()
+    }
+    fn validate_settings(&self, values: &Value) -> Result<()> {
+        validate_settings(values)
+    }
+    fn check_references(&self, s: &Supervisor, values: &Value) -> Result<()> {
+        let Some(id) = values["connectionId"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        if let Ok(c) = connection(s, id) {
+            let wanted = if values["source"] == "bridge" {
+                "plane_feed"
+            } else {
+                "plane_api"
+            };
+            ensure!(
+                c.protocol == wanted,
+                "the {} source needs a {wanted} connection, not {}",
+                values["source"].as_str().unwrap_or("api"),
+                c.protocol
+            );
+        }
+        Ok(())
+    }
+    fn device_actions(&self) -> &'static [&'static str] {
+        &["status", "connect", "test", "projects", "import"]
+    }
+    async fn device_action(
+        &self,
+        s: &Arc<Supervisor>,
+        action: &str,
+        input: Value,
+    ) -> Result<Value> {
+        match action {
+            "status" => self.status(s),
+            "connect" => self.connect(s, &input).await,
+            "test" => self.dry_run(s, &input).await,
+            "projects" => self.projects(s, &input).await,
+            "import" => self.import(s, &input).await,
+            _ => bail!("plugin action not found"),
+        }
+    }
+    async fn enabled_changed(&self, s: &Arc<Supervisor>, enabled: bool) {
+        if !enabled {
+            if let Some(task) = self.inner.task.lock().unwrap().take() {
+                task.abort();
+            }
+            self.inner.set_activity(json!({"state": "off"}));
+        } else {
+            self.background(s);
+        }
+    }
+    fn background(&self, s: &Arc<Supervisor>) {
+        let enabled = s.plugin_enabled(PLANE_PLUGIN_ID, false);
+        let mut task = self.inner.task.lock().unwrap();
+        let running = task.as_ref().is_some_and(|t| !t.is_finished());
+        if enabled && !running {
+            let inner = self.inner.clone();
+            *task = Some(tokio::spawn(inner.run(Arc::downgrade(s))));
+        } else if !enabled && running {
+            task.take().unwrap().abort();
+        }
+    }
+}

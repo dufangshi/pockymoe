@@ -124,6 +124,50 @@ pub(crate) fn store(
     conn.execute("INSERT INTO kv(key,value) VALUES(?1,?2)", params![key(thread,id),json!({"id":id,"threadId":thread,"fromThreadId":from,"text":text,"createdAt":now,"acknowledgedAt":null,"readAt":null,"remindAfter":remind_after.to_rfc3339(),"remindedAt":null,"subject":envelope.subject,"kind":envelope.kind,"inReplyTo":envelope.in_reply_to,"topicKey":envelope.topic_key,"supersededBy":superseded_by}).to_string()])?;
     Ok(())
 }
+/// Mail a built-in plugin sent on its own behalf (`fromPlugin`).
+pub(crate) fn mark_from_plugin(
+    conn: &Connection,
+    thread: &str,
+    id: &str,
+    plugin: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE kv SET value=json_set(value,'$.fromPlugin',?1) WHERE key=?2",
+        params![plugin, key(thread, id)],
+    )?;
+    Ok(())
+}
+/// What a prompt may say about mail a built-in plugin sent: never its subject
+/// or text (a Plane subject can hold an issue title, written by other people),
+/// only the plugin and an identifier-shaped token such as `PROJ-12`.
+pub(crate) fn plugin_mail_label(m: &Value) -> Option<String> {
+    let plugin = m["fromPlugin"].as_str()?;
+    let name = match plugin {
+        crate::plugins::plane::PLANE_PLUGIN_ID => "Plane",
+        _ => "a plugin",
+    };
+    let ident = m["subject"].as_str().and_then(|subject| {
+        subject
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .find(|token| {
+                let mut parts = token.splitn(2, '-');
+                let (Some(project), Some(seq)) = (parts.next(), parts.next()) else {
+                    return false;
+                };
+                (1..=12).contains(&project.len())
+                    && project.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && (1..=9).contains(&seq.len())
+                    && seq.bytes().all(|b| b.is_ascii_digit())
+            })
+            .map(str::to_string)
+    });
+    Some(match ident {
+        Some(ident) => format!(
+            "{name} {ident} (plugin mail; subject not shown, read it with `pockymoe inbox`)"
+        ),
+        None => format!("{name} plugin mail (subject not shown; read it with `pockymoe inbox`)"),
+    })
+}
 /// The first line of an automatic turn-completion notification.
 pub(crate) const TURN_NOTIFICATION: &str = "[Pockymoe turn notification]";
 /// A result the same sender mailed this recently is its own report of the turn
@@ -367,6 +411,10 @@ impl Supervisor {
                     if !m["fromProject"].is_null() {
                         return (kind, "project mail (subject not shown; read it with `pockymoe inbox`)".to_string());
                     }
+                    // Nobody is waiting on plugin mail: it never counts as a question.
+                    if let Some(label) = plugin_mail_label(&m) {
+                        return ("plugin".to_string(), label);
+                    }
                     let subject = m["subject"].as_str().map(str::to_owned).unwrap_or_else(|| {
                         // Pre-envelope mail, and senders that skipped --subject.
                         let text = m["text"].as_str().unwrap_or("");
@@ -520,6 +568,7 @@ impl Supervisor {
                         "createdAt": m["createdAt"], "readAt": m["readAt"], "acknowledgedAt": m["acknowledgedAt"],
                         "inReplyTo": m["inReplyTo"], "replyTo": m["replyTo"], "fromThreadId": m["fromThreadId"],
                         "fromDeviceId": m["fromDeviceId"], "fromDeviceName": m["fromDeviceName"], "fromProject": m["fromProject"],
+                        "fromPlugin": m["fromPlugin"],
                     })
                 })
                 .collect();

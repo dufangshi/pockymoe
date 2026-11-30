@@ -48,11 +48,7 @@ impl Supervisor {
                 if matches!(source, "auto" | "upstream") {
                     crate::upstreams::connections::list(&dir)
                         .ok()
-                        .and_then(|v| {
-                            v["connections"].as_array()?.first()?["id"]
-                                .as_str()
-                                .map(str::to_owned)
-                        })
+                        .and_then(|v| crate::upstreams::connections::first_model_connection(&v))
                 } else {
                     None
                 }
