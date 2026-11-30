@@ -546,7 +546,7 @@
 .pd-custom-window-hint { margin: 0; font-size: 11px; color: var(--theme-fg-muted); }
 .pd-custom-window-fields { display: grid; grid-template-columns: minmax(0, 1fr) 110px; gap: 8px; align-items: center; }
 .pd-custom-window-input { width: 100%; height: 30px; padding: 0 8px; border: 1px solid var(--theme-border); border-radius: var(--pd-radius); background: var(--theme-bg); color: var(--theme-fg); font: inherit; font-size: 12px; font-variant-numeric: tabular-nums; }
-.pd-custom-window-fields input:focus { outline: 2px solid var(--theme-accent-solid); outline-offset: -1px; border-color: var(--theme-accent-solid); }
+.pd-custom-window-input:focus { outline: 2px solid var(--theme-accent-solid); outline-offset: -1px; border-color: var(--theme-accent-solid); }
 .pd-custom-window-unit { width: 100%; }
 .pd-custom-window-error { margin: 0; font-size: 11px; color: var(--status-danger-fg); }
 .pd-custom-window-actions { margin-top: 2px; padding-top: 8px; border-top: 1px solid var(--theme-border); }
