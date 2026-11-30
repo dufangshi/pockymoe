@@ -12,6 +12,9 @@ const PROJECT_B: &str = "7e1f0a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b";
 const CHANNEL: &str = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
 const DEVICE: &str = "device-1";
 const WORKSPACE: &str = "workspace-api";
+const PROVISIONER_DEVICE: &str = "device-provisioner";
+const SANDBOX_DEVICE: &str = "device-sandbox";
+const SANDBOX_PROJECT_ATTACHMENT: [u8; 16] = [11u8; 16];
 const T0: i64 = 1_760_000_000_000;
 
 const FIXTURES: [&str; 3] = [
@@ -239,6 +242,88 @@ fn channel(signer: &str, revision: u64) -> ProjectChannel {
     c
 }
 
+fn delegation(signer: &str, revision: u64, created_at: i64) -> ProvisionerDelegation {
+    let mut d = ProvisionerDelegation {
+        version: 1,
+        org_id: ORG.into(),
+        device_id: PROVISIONER_DEVICE.into(),
+        owner_account_key_id: kid(signer),
+        roster_pin: RosterPin {
+            revision,
+            roster_hash: roster_hash(&chain_records()[revision as usize - 1]),
+        },
+        connection_label: "dokploy-main".into(),
+        created_at,
+        signature: String::new(),
+    };
+    d.signature = sign(signer, &provisioner_signing_input(&d));
+    d
+}
+
+fn test_uuid(i: u8) -> String {
+    format!("{i:08x}-0000-4000-8000-{i:012x}")
+}
+
+fn sandbox_id() -> String {
+    B64.encode([9u8; 16])
+}
+
+fn sign_sandbox(mut r: SandboxRecord, signer: &str) -> SandboxRecord {
+    r.signer_account_key_id = kid(signer);
+    r.signature = sign(signer, &sandbox_signing_input(&r));
+    r
+}
+
+/// Revision 1: admin2 assigns the sandbox to the member, attached to PROJECT.
+fn sandbox_with(edit: impl FnOnce(&mut SandboxRecord)) -> SandboxRecord {
+    let mut r = SandboxRecord {
+        version: 1,
+        org_id: ORG.into(),
+        sandbox_id: sandbox_id(),
+        device_id: SANDBOX_DEVICE.into(),
+        provisioner_device_id: Some(PROVISIONER_DEVICE.into()),
+        revision: 1,
+        roster_pin: chain().head_pin(),
+        assignee: account("member"),
+        projects: vec![SandboxProject {
+            attachment_id: B64.encode(SANDBOX_PROJECT_ATTACHMENT),
+            project_id: PROJECT.into(),
+            ceiling: Ceiling {
+                thread_access: ThreadAccess::Control,
+                workspace_access: WorkspaceAccess::Write,
+                can_create_threads: true,
+            },
+            require_approval: false,
+        }],
+        spec: Some(SandboxSpec {
+            preset: SandboxPreset::Small,
+            cpu: 1.5,
+            memory_bytes: 4 << 30,
+            pids: 4096,
+            nofile: 65536,
+            image: "ghcr.io/dufangshi/pockymoe-sandbox:0.14.10".into(),
+        }),
+        issued_at: T0 + 9000,
+        signer_account_key_id: String::new(),
+        signature: String::new(),
+    };
+    edit(&mut r);
+    sign_sandbox(r, "admin2")
+}
+
+fn sandbox() -> SandboxRecord {
+    sandbox_with(|_| {})
+}
+
+/// The next revision with another assignee, signed by `signer`.
+fn hand_off(held: &SandboxRecord, to: &str, signer: &str) -> SandboxRecord {
+    let mut r = held.clone();
+    r.revision += 1;
+    r.assignee = account(to);
+    r.issued_at += 1000;
+    sign_sandbox(r, signer)
+}
+
 fn member() -> Member<'static> {
     // Leaked once per test: the user ID and key ID are fixed strings.
     let a = Box::leak(Box::new(account("member")));
@@ -337,6 +422,43 @@ fn org_vectors() -> Value {
         T0 + 8000,
     );
     let outsider_cert = membership("member", ProjectRole::Contributor, "outsider", 3, T0 + 3000);
+    let d = delegation("admin2", 3, T0 + 8500);
+    let sb1 = sandbox();
+    let sb2 = hand_off(&sb1, "outsider", "member");
+    let mut sb3 = sb2.clone();
+    sb3.revision = 3;
+    sb3.issued_at += 1000;
+    sb3.projects[0].ceiling = Ceiling {
+        thread_access: ThreadAccess::Read,
+        workspace_access: WorkspaceAccess::Read,
+        can_create_threads: false,
+    };
+    sb3.projects[0].require_approval = true;
+    sb3.spec = None;
+    sb3.provisioner_device_id = None;
+    let sb3 = sign_sandbox(sb3, "admin2");
+    let sandbox_entry = |r: &SandboxRecord| {
+        let mut e = entry(r, sandbox_signing_input(r));
+        e["recordHash"] = json!(sandbox_record_hash(r));
+        e
+    };
+    let assignee_revocation = revocation(
+        RevocationKind::Sandbox,
+        &sb2.sandbox_id,
+        T0 + 12_000,
+        "outsider",
+        3,
+    );
+    let admin_sandbox_revocation = revocation(
+        RevocationKind::Sandbox,
+        &sb1.sandbox_id,
+        T0 + 6000,
+        "admin2",
+        3,
+    );
+    let mut widening_hand_off = hand_off(&sb1, "outsider", "member");
+    widening_hand_off.projects.clear();
+    let widening_hand_off = sign_sandbox(widening_hand_off, "member");
     let row = attachment_access(&a, cert.role);
     let mut membership_entry = entry(&cert, membership_signing_input(&cert));
     membership_entry["certificateHash"] = json!(membership_hash(&cert));
@@ -358,6 +480,12 @@ fn org_vectors() -> Value {
             "attachment": entry(&revocations[1], revocation_signing_input(&revocations[1])),
             "project": entry(&revocations[2], revocation_signing_input(&revocations[2])),
             "channel": entry(&revocations[3], revocation_signing_input(&revocations[3])),
+            "sandbox": entry(&admin_sandbox_revocation, revocation_signing_input(&admin_sandbox_revocation)),
+        },
+        "provisioner": entry(&d, provisioner_signing_input(&d)),
+        "sandbox": {
+            "records": [sandbox_entry(&sb1), sandbox_entry(&sb2), sandbox_entry(&sb3)],
+            "assigneeRevocation": entry(&assignee_revocation, revocation_signing_input(&assignee_revocation)),
         },
         "channel": entry(&ch, channel_signing_input(&ch)),
         "effectiveAccess": {
@@ -368,6 +496,7 @@ fn org_vectors() -> Value {
         "negative": {
             "rosterSignedByRemovedAdmin": removed_admin_revision,
             "membershipSignedByNonAdmin": outsider_cert,
+            "sandboxHandOffChangingProjects": widening_hand_off,
         },
     })
 }
@@ -408,6 +537,30 @@ fn vectors_reproduce_in_all_three_fixture_files() {
     }
     let ch: ProjectChannel = parse(&fixture["channel"]["record"].to_string()).unwrap();
     verify_channel(&chain, &ch, Admission::New).unwrap();
+    let d: ProvisionerDelegation = parse(&fixture["provisioner"]["record"].to_string()).unwrap();
+    assert_eq!(
+        verify_provisioner(&chain, &d, Admission::New)
+            .unwrap()
+            .user_id,
+        "user-admin2"
+    );
+    let sandboxes: Vec<SandboxRecord> = fixture["sandbox"]["records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| parse(&e["record"].to_string()).unwrap())
+        .collect();
+    let head = verify_sandbox_history(&chain, &sandboxes, Admission::New).unwrap();
+    assert_eq!(head.revision, 3);
+    let by_assignee: OrgRevocation =
+        parse(&fixture["sandbox"]["assigneeRevocation"]["record"].to_string()).unwrap();
+    verify_sandbox_revocation(&chain, head, &by_assignee).unwrap();
+    let negative: SandboxRecord =
+        parse(&fixture["negative"]["sandboxHandOffChangingProjects"].to_string()).unwrap();
+    assert_eq!(
+        verify_sandbox_update(&chain, &sandboxes[0], &negative, Admission::New),
+        Err(OrgError::HandOff)
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1493,4 +1646,534 @@ fn error_codes_are_stable() {
         OrgError::InvalidField("label").to_string(),
         "org_record_invalid: label"
     );
+    assert_eq!(OrgError::SandboxMismatch.code(), "sandbox_record_mismatch");
+    assert_eq!(OrgError::SandboxStale.code(), "sandbox_record_stale");
+    assert_eq!(OrgError::SandboxConflict.code(), "sandbox_record_conflict");
+    assert_eq!(OrgError::HandOff.code(), "sandbox_handoff_invalid");
+    assert_eq!(RevocationKind::Sandbox.as_str(), "sandbox");
+}
+
+// ---------------------------------------------------------------------------
+// Provisioner delegations and sandbox records
+
+#[test]
+fn provisioner_delegation_needs_a_current_admin_owner_and_the_pin() {
+    let chain = chain();
+    let d = delegation("admin2", 3, T0 + 8500);
+    assert_eq!(
+        verify_provisioner(&chain, &d, Admission::New)
+            .unwrap()
+            .account_key_id,
+        kid("admin2")
+    );
+    // Not an admin, or an admin removed since the pinned revision.
+    assert_eq!(
+        verify_provisioner(&chain, &delegation("member", 3, T0), Admission::New),
+        Err(OrgError::SignerNotAdmin)
+    );
+    assert_eq!(
+        verify_provisioner(&chain, &delegation("founder", 2, T0), Admission::Stored),
+        Err(OrgError::SignerNotAdmin)
+    );
+    // The pin must be in the chain with its hash.
+    let mut wrong_pin = d.clone();
+    wrong_pin.roster_pin.roster_hash = chain.hash_at(2).unwrap().to_string();
+    wrong_pin.signature = sign("admin2", &provisioner_signing_input(&wrong_pin));
+    assert_eq!(
+        verify_provisioner(&chain, &wrong_pin, Admission::New),
+        Err(OrgError::PinMismatch)
+    );
+    // Signed by another key than the owner it names.
+    let mut forged = d.clone();
+    forged.signature = sign("member", &provisioner_signing_input(&forged));
+    assert_eq!(
+        verify_provisioner(&chain, &forged, Admission::New),
+        Err(OrgError::BadSignature)
+    );
+    let mut blank = d.clone();
+    blank.connection_label = String::new();
+    assert_eq!(
+        verify_provisioner(&chain, &blank, Admission::New),
+        Err(OrgError::InvalidField("connectionLabel"))
+    );
+    // A frozen org keeps the stored delegation and takes no new one.
+    let mut frozen = chain.clone();
+    frozen.mark_forked(3);
+    assert_eq!(
+        verify_provisioner(&frozen, &d, Admission::New),
+        Err(OrgError::OrgFrozen)
+    );
+    assert!(verify_provisioner(&frozen, &d, Admission::Stored).is_ok());
+}
+
+#[test]
+fn the_newest_valid_delegation_is_the_provisioner() {
+    let chain = chain();
+    let old = delegation("admin2", 3, T0 + 8500);
+    let mut newer = delegation("admin2", 3, T0 + 9500);
+    newer.device_id = "device-provisioner-2".into();
+    newer.signature = sign("admin2", &provisioner_signing_input(&newer));
+    let removed = delegation("founder", 2, T0 + 99_000);
+    let all = [old.clone(), removed, newer.clone()];
+    assert_eq!(current_provisioner(&chain, &all), Some(&newer));
+    assert_eq!(current_provisioner(&chain, &all[..2]), Some(&old));
+    assert_eq!(current_provisioner(&chain, &all[1..2]), None);
+    // Equal times pick the same one whatever the order.
+    let mut tie = newer.clone();
+    tie.device_id = "device-provisioner-3".into();
+    tie.signature = sign("admin2", &provisioner_signing_input(&tie));
+    assert_eq!(
+        current_provisioner(&chain, &[newer.clone(), tie.clone()]),
+        current_provisioner(&chain, &[tie, newer]),
+    );
+}
+
+#[test]
+fn sandbox_revision_one_is_signed_by_a_current_admin_of_its_pin() {
+    let chain = chain();
+    let r = sandbox();
+    verify_sandbox_record(&chain, &r, Admission::New).unwrap();
+    assert_eq!(
+        verify_sandbox_record(&chain, &sign_sandbox(r.clone(), "member"), Admission::New),
+        Err(OrgError::SignerNotAdmin)
+    );
+    // The founder was an admin at r2 but not of the head.
+    let pinned_r2 = sandbox_with(|r| {
+        r.roster_pin = RosterPin {
+            revision: 2,
+            roster_hash: chain.hash_at(2).unwrap().into(),
+        }
+    });
+    verify_sandbox_record(&chain, &pinned_r2, Admission::New).unwrap();
+    assert_eq!(
+        verify_sandbox_record(
+            &chain,
+            &sign_sandbox(pinned_r2, "founder"),
+            Admission::Stored
+        ),
+        Err(OrgError::SignerNotAdmin)
+    );
+    let bad_pin = sandbox_with(|r| r.roster_pin.roster_hash = B64.encode([0u8; 32]));
+    assert_eq!(
+        verify_sandbox_record(&chain, &bad_pin, Admission::New),
+        Err(OrgError::PinMismatch)
+    );
+    let mut tampered = r.clone();
+    tampered.projects[0].ceiling.workspace_access = WorkspaceAccess::Read;
+    assert_eq!(
+        verify_sandbox_record(&chain, &tampered, Admission::New),
+        Err(OrgError::BadSignature)
+    );
+    let mut other = r.clone();
+    other.org_id = OTHER_ORG.into();
+    assert_eq!(
+        verify_sandbox_record(&chain, &other, Admission::New),
+        Err(OrgError::OrgMismatch)
+    );
+    let mut frozen = chain.clone();
+    frozen.mark_forked(3);
+    assert_eq!(
+        verify_sandbox_record(&frozen, &r, Admission::New),
+        Err(OrgError::OrgFrozen)
+    );
+    verify_sandbox_record(&frozen, &r, Admission::Stored).unwrap();
+}
+
+#[test]
+fn sandbox_record_shapes_are_checked() {
+    let chain = chain();
+    let manual = sandbox_with(|r| {
+        r.provisioner_device_id = None;
+        r.spec = None;
+    });
+    verify_sandbox_record(&chain, &manual, Admission::New).unwrap();
+    let input = sandbox_signing_input(&manual);
+    assert!(input.contains(&format!("\n{SANDBOX_DEVICE}\n-\n1\n")));
+    assert!(input.ends_with(&format!(
+        "\n-\n{}\n{}",
+        manual.issued_at, manual.signer_account_key_id
+    )));
+    let project = |id: &str, attachment: u8| SandboxProject {
+        attachment_id: B64.encode([attachment; 16]),
+        project_id: id.into(),
+        ceiling: Ceiling {
+            thread_access: ThreadAccess::Read,
+            workspace_access: WorkspaceAccess::None,
+            can_create_threads: false,
+        },
+        require_approval: true,
+    };
+    let cases: Vec<(SandboxRecord, &str)> = vec![
+        (sandbox_with(|r| r.spec = None), "provisionerDeviceId"),
+        (
+            sandbox_with(|r| r.provisioner_device_id = None),
+            "provisionerDeviceId",
+        ),
+        (
+            sandbox_with(|r| r.provisioner_device_id = Some("-".into())),
+            "provisionerDeviceId",
+        ),
+        (sandbox_with(|r| r.sandbox_id = PROJECT.into()), "sandboxId"),
+        (sandbox_with(|r| r.revision = 0), "revision"),
+        (
+            sandbox_with(|r| r.projects[0].ceiling.thread_access = ThreadAccess::Read),
+            "ceiling",
+        ),
+        (
+            sandbox_with(|r| r.projects.push(project(PROJECT, 12))),
+            "projects",
+        ),
+        (
+            sandbox_with(|r| r.projects.push(project(PROJECT_B, 11))),
+            "projects",
+        ),
+        (
+            sandbox_with(|r| r.projects[0].project_id = "project".into()),
+            "projectId",
+        ),
+        (
+            sandbox_with(|r| {
+                r.projects = (0..=MAX_SANDBOX_PROJECTS as u8)
+                    .map(|i| project(&test_uuid(i), i))
+                    .collect()
+            }),
+            "projects",
+        ),
+        (sandbox_with(|r| r.spec.as_mut().unwrap().cpu = 0.0), "cpu"),
+        (
+            sandbox_with(|r| r.spec.as_mut().unwrap().cpu = f64::NAN),
+            "cpu",
+        ),
+        (
+            sandbox_with(|r| r.spec.as_mut().unwrap().memory_bytes = 1 << 20),
+            "memoryBytes",
+        ),
+        (sandbox_with(|r| r.spec.as_mut().unwrap().pids = 1), "pids"),
+        (
+            sandbox_with(|r| r.spec.as_mut().unwrap().nofile = 2_000_000),
+            "nofile",
+        ),
+        (
+            sandbox_with(|r| r.spec.as_mut().unwrap().image = "a\nb".into()),
+            "image",
+        ),
+        (sandbox_with(|r| r.assignee.label = String::new()), "label"),
+        (sandbox_with(|r| r.issued_at = -1), "issuedAt"),
+    ];
+    for (r, name) in cases {
+        assert_eq!(
+            verify_sandbox_record(&chain, &r, Admission::New),
+            Err(OrgError::InvalidField(name)),
+            "{name}"
+        );
+    }
+    // The largest record fits in the record limit.
+    let long = "x".repeat(MAX_TOKEN_BYTES);
+    let full = sandbox_with(|r| {
+        r.device_id = long.clone();
+        r.provisioner_device_id = Some(long.clone());
+        r.assignee.user_id = long.clone();
+        r.assignee.label = long.clone();
+        r.spec.as_mut().unwrap().image = long.clone();
+        r.projects = (0..MAX_SANDBOX_PROJECTS as u8)
+            .map(|i| SandboxProject {
+                attachment_id: B64.encode([i; 16]),
+                project_id: test_uuid(i),
+                ceiling: Ceiling {
+                    thread_access: ThreadAccess::Control,
+                    workspace_access: WorkspaceAccess::Write,
+                    can_create_threads: true,
+                },
+                require_approval: false,
+            })
+            .collect();
+    });
+    let json = serde_json::to_string(&full).unwrap();
+    assert!(json.len() <= MAX_RECORD_BYTES, "{}", json.len());
+    assert_eq!(parse::<SandboxRecord>(&json).unwrap(), full);
+    verify_sandbox_record(&chain, &full, Admission::New).unwrap();
+}
+
+#[test]
+fn the_assignee_hands_off_only_the_assignee_to_the_next_revision() {
+    let chain = chain();
+    let r1 = sandbox();
+    let r2 = hand_off(&r1, "outsider", "member");
+    assert_eq!(
+        verify_sandbox_update(&chain, &r1, &r2, Admission::New),
+        Ok(SandboxUpdate::Advanced)
+    );
+    // A hand-off verifies only after its predecessor.
+    assert_eq!(
+        verify_sandbox_record(&chain, &r2, Admission::New),
+        Err(OrgError::SignerNotAdmin)
+    );
+    // Anything else changed, a skipped revision, or a hand-off to oneself.
+    let mut wider = hand_off(&r1, "outsider", "member");
+    wider.projects[0].require_approval = true;
+    let mut resized = r2.clone();
+    resized.spec.as_mut().unwrap().preset = SandboxPreset::Large;
+    let mut repinned = r2.clone();
+    repinned.roster_pin = RosterPin {
+        revision: 2,
+        roster_hash: chain.hash_at(2).unwrap().into(),
+    };
+    let mut skipped = r2.clone();
+    skipped.revision = 3;
+    let mut same = r2.clone();
+    same.assignee = account("member");
+    for r in [wider, resized, repinned, skipped, same] {
+        assert_eq!(
+            verify_sandbox_update(&chain, &r1, &sign_sandbox(r, "member"), Admission::New),
+            Err(OrgError::HandOff)
+        );
+    }
+    // Only the held revision's assignee: not someone else, not the next one.
+    assert_eq!(
+        verify_sandbox_update(
+            &chain,
+            &r1,
+            &hand_off(&r1, "outsider", "outsider"),
+            Admission::New
+        ),
+        Err(OrgError::SignerNotAdmin)
+    );
+    let r3 = hand_off(&r2, "member", "member");
+    assert_eq!(
+        verify_sandbox_update(&chain, &r2, &r3, Admission::New),
+        Err(OrgError::SignerNotAdmin)
+    );
+    assert_eq!(
+        verify_sandbox_update(
+            &chain,
+            &r2,
+            &hand_off(&r2, "member", "outsider"),
+            Admission::New
+        ),
+        Ok(SandboxUpdate::Advanced)
+    );
+    // Forged under the assignee's name.
+    let mut forged = r2.clone();
+    forged.signature = sign("outsider", &sandbox_signing_input(&forged));
+    assert_eq!(
+        verify_sandbox_update(&chain, &r1, &forged, Admission::New),
+        Err(OrgError::BadSignature)
+    );
+    // A closed or frozen org takes no hand-off.
+    let mut frozen = chain.clone();
+    frozen.mark_forked(3);
+    assert_eq!(
+        verify_sandbox_update(&frozen, &r1, &r2, Admission::New),
+        Err(OrgError::OrgFrozen)
+    );
+}
+
+#[test]
+fn sandbox_verifiers_keep_the_highest_revision() {
+    let chain = chain();
+    let r1 = sandbox();
+    let r2 = hand_off(&r1, "outsider", "member");
+    assert_eq!(
+        verify_sandbox_update(&chain, &r1, &r1, Admission::New),
+        Ok(SandboxUpdate::Unchanged)
+    );
+    // Re-signing the same content is the same record.
+    assert_eq!(
+        verify_sandbox_update(
+            &chain,
+            &r1,
+            &sign_sandbox(r1.clone(), "admin2"),
+            Admission::New
+        ),
+        Ok(SandboxUpdate::Unchanged)
+    );
+    assert_eq!(
+        verify_sandbox_update(&chain, &r2, &r1, Admission::New),
+        Err(OrgError::SandboxStale)
+    );
+    let other = sandbox_with(|r| r.assignee = account("outsider"));
+    assert_eq!(
+        verify_sandbox_update(&chain, &r1, &other, Admission::New),
+        Err(OrgError::SandboxConflict)
+    );
+    // An admin may change anything but the identity, and skip revisions.
+    let admin_r5 = sandbox_with(|r| {
+        r.revision = 5;
+        r.issued_at += 5000;
+        r.assignee = account("outsider");
+        r.projects.clear();
+        r.spec.as_mut().unwrap().preset = SandboxPreset::Medium;
+    });
+    assert_eq!(
+        verify_sandbox_update(&chain, &r2, &admin_r5, Admission::New),
+        Ok(SandboxUpdate::Advanced)
+    );
+    for (edit, error) in [
+        (
+            Box::new(|r: &mut SandboxRecord| r.device_id = "device-other".into())
+                as Box<dyn Fn(&mut SandboxRecord)>,
+            OrgError::SandboxMismatch,
+        ),
+        (
+            Box::new(|r: &mut SandboxRecord| r.sandbox_id = B64.encode([8u8; 16])),
+            OrgError::SandboxMismatch,
+        ),
+        (
+            Box::new(|r: &mut SandboxRecord| r.issued_at = T0),
+            OrgError::InvalidField("issuedAt"),
+        ),
+    ] {
+        let next = sandbox_with(|r| {
+            r.revision = 2;
+            r.issued_at += 1000;
+            edit(r);
+        });
+        assert_eq!(
+            verify_sandbox_update(&chain, &r1, &next, Admission::New),
+            Err(error)
+        );
+    }
+}
+
+#[test]
+fn sandbox_history_starts_at_an_admin_signed_revision() {
+    let chain = chain();
+    let r1 = sandbox();
+    let r2 = hand_off(&r1, "outsider", "member");
+    let r3 = hand_off(&r2, "member", "outsider");
+    let records = [r1.clone(), r2.clone(), r3.clone()];
+    assert_eq!(
+        verify_sandbox_history(&chain, &records, Admission::New),
+        Ok(&r3)
+    );
+    assert_eq!(
+        verify_sandbox_history(&chain, &records[1..], Admission::New),
+        Err(OrgError::SignerNotAdmin)
+    );
+    assert_eq!(
+        verify_sandbox_history(&chain, &[r1.clone(), r3.clone()], Admission::New),
+        Err(OrgError::SignerNotAdmin)
+    );
+    assert_eq!(
+        verify_sandbox_history(&chain, &[r1.clone(), r1.clone()], Admission::New),
+        Err(OrgError::InvalidField("revision"))
+    );
+    assert_eq!(
+        verify_sandbox_history(&chain, &[], Admission::New),
+        Err(OrgError::InvalidField("revision"))
+    );
+}
+
+#[test]
+fn sandbox_revocations_come_from_an_admin_or_the_current_assignee() {
+    let chain = chain();
+    let r1 = sandbox();
+    let r2 = hand_off(&r1, "outsider", "member");
+    let id = r1.sandbox_id.clone();
+    let by_admin = revocation(RevocationKind::Sandbox, &id, T0 + 12_000, "admin2", 3);
+    verify_revocation(&chain, &by_admin).unwrap();
+    verify_sandbox_revocation(&chain, &r2, &by_admin).unwrap();
+    assert!(Revocations::verified(&chain, std::slice::from_ref(&by_admin)).sandbox_closed(&id));
+    // The assignee of the held revision; the earlier one no longer.
+    let by_assignee = revocation(RevocationKind::Sandbox, &id, T0 + 12_000, "outsider", 3);
+    let by_former = revocation(RevocationKind::Sandbox, &id, T0 + 12_000, "member", 3);
+    verify_sandbox_revocation(&chain, &r2, &by_assignee).unwrap();
+    verify_sandbox_revocation(&chain, &r1, &by_former).unwrap();
+    assert_eq!(
+        verify_sandbox_revocation(&chain, &r2, &by_former),
+        Err(OrgError::SignerNotAdmin)
+    );
+    // An assignee revocation is not an admin one: `Revocations` drops it.
+    assert!(!Revocations::verified(&chain, std::slice::from_ref(&by_assignee)).sandbox_closed(&id));
+    assert!(sandbox_revoked(
+        &chain,
+        &r2,
+        &[by_former.clone(), by_assignee.clone()]
+    ));
+    assert!(!sandbox_revoked(
+        &chain,
+        &r2,
+        std::slice::from_ref(&by_former)
+    ));
+    // It names this sandbox, a revision in the chain, and verifies.
+    let other = revocation(
+        RevocationKind::Sandbox,
+        &B64.encode([8u8; 16]),
+        T0 + 12_000,
+        "outsider",
+        3,
+    );
+    assert_eq!(
+        verify_sandbox_revocation(&chain, &r2, &other),
+        Err(OrgError::InvalidField("subjectId"))
+    );
+    let attachment_kind = revocation(RevocationKind::Attachment, &id, T0, "outsider", 3);
+    assert_eq!(
+        verify_sandbox_revocation(&chain, &r2, &attachment_kind),
+        Err(OrgError::InvalidField("subjectId"))
+    );
+    let unknown_revision = revocation(RevocationKind::Sandbox, &id, T0, "outsider", 9);
+    assert_eq!(
+        verify_sandbox_revocation(&chain, &r2, &unknown_revision),
+        Err(OrgError::RevisionNotInChain)
+    );
+    let mut forged = by_assignee.clone();
+    forged.revoked_at += 1;
+    assert_eq!(
+        verify_sandbox_revocation(&chain, &r2, &forged),
+        Err(OrgError::BadSignature)
+    );
+    // The subject is a sandbox ID.
+    assert_eq!(
+        verify_revocation(
+            &chain,
+            &revocation(RevocationKind::Sandbox, PROJECT, T0, "admin2", 3)
+        ),
+        Err(OrgError::InvalidField("subjectId"))
+    );
+}
+
+#[test]
+fn sandbox_records_round_trip_as_camel_case_json() {
+    let r = sandbox();
+    let value = serde_json::to_value(&r).unwrap();
+    for name in [
+        "orgId",
+        "sandboxId",
+        "deviceId",
+        "provisionerDeviceId",
+        "rosterPin",
+        "issuedAt",
+        "signerAccountKeyId",
+    ] {
+        assert!(value.get(name).is_some(), "{name}");
+    }
+    assert_eq!(value["assignee"]["accountKeyId"], json!(kid("member")));
+    assert_eq!(
+        value["projects"][0]["attachmentId"],
+        json!(B64.encode(SANDBOX_PROJECT_ATTACHMENT))
+    );
+    assert_eq!(value["projects"][0]["requireApproval"], false);
+    assert_eq!(value["spec"]["preset"], "small");
+    assert_eq!(value["spec"]["memoryBytes"], json!(4u64 << 30));
+    assert_eq!(parse::<SandboxRecord>(&value.to_string()).unwrap(), r);
+    let mut extra = value.clone();
+    extra["spec"]["gpu"] = json!(1);
+    assert!(matches!(
+        parse::<SandboxRecord>(&extra.to_string()),
+        Err(OrgError::Malformed(_))
+    ));
+    let d = serde_json::to_value(delegation("admin2", 3, T0)).unwrap();
+    assert_eq!(d["connectionLabel"], "dokploy-main");
+    assert_eq!(d["ownerAccountKeyId"], json!(kid("admin2")));
+    let rev = serde_json::to_value(revocation(
+        RevocationKind::Sandbox,
+        &r.sandbox_id,
+        T0,
+        "admin2",
+        3,
+    ))
+    .unwrap();
+    assert_eq!(rev["kind"], "sandbox");
+    assert!(sandbox_signing_input(&r).contains("\nsmall\n1.5\n4294967296\n4096\n65536\n"));
 }

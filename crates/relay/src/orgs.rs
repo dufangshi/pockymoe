@@ -1238,6 +1238,11 @@ pub(crate) fn verified_revocation(
             "Sign the revocation with your own account key",
         ));
     }
+    // Sandbox revocations belong to the sandbox routes, which the relay does
+    // not serve yet (docs/sandboxes.md); `relay_org_revocations` refuses the kind.
+    if revocation.kind == RevocationKind::Sandbox {
+        return Err(bad_request("Sandboxes are not available on this relay"));
+    }
     records::verify_revocation(chain, &revocation).map_err(org_error)?;
     // A new revocation needs an admin of the head, like on a device; stored
     // ones stay valid after their signer leaves, and the removing admin
@@ -2734,7 +2739,7 @@ async fn submit_revocations(
                 .split_once('/')
                 .map(|(p, _)| p.to_string()),
             RevocationKind::Project => Some(revocation.subject_id.clone()),
-            RevocationKind::Attachment | RevocationKind::Channel => None,
+            RevocationKind::Attachment | RevocationKind::Channel | RevocationKind::Sandbox => None,
         };
         if let Some(project) = project {
             let ours: bool = conn
@@ -2781,7 +2786,7 @@ async fn submit_revocations(
                 )
                 .map_err(sql)?;
             }
-            RevocationKind::Channel => {}
+            RevocationKind::Channel | RevocationKind::Sandbox => {}
         }
         audit(
             &tx,
