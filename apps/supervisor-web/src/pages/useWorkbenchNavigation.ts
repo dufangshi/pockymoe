@@ -855,8 +855,9 @@ export function useWorkbenchNavigation(
       let next: OpenTab[];
       if (at >= 0) {
         const stored = tabs[at]!;
-        if (stored.title === entry.title && stored.subtitle === entry.subtitle && stored.href === entry.href) return tabs;
-        next = tabs.map((tab, index) => index === at ? entry : tab);
+        const merged = entry.agent || !stored.agent ? entry : { ...entry, agent: stored.agent };
+        if (stored.title === merged.title && stored.subtitle === merged.subtitle && stored.href === merged.href && stored.agent === merged.agent) return tabs;
+        next = tabs.map((tab, index) => index === at ? merged : tab);
       } else {
         const after = tabs.findIndex(tab => tab.key === lastActiveTab.current);
         next = after >= 0 ? [...tabs.slice(0, after + 1), entry, ...tabs.slice(after + 1)] : [...tabs, entry];
@@ -869,7 +870,10 @@ export function useWorkbenchNavigation(
   const storeOpenTabs = (update: (tabs: OpenTab[]) => OpenTab[]) => setOpenTabList(openTabsKey, update);
   // Each tab shows the conversation as known now, with its agent threads.
   const openTabThreads: WorkbenchThread[] = openTabs.flatMap(tab => {
-    const root = known.get(tab.key) ?? { ...tab, favorite: false, status: 'idle' };
+    const live = known.get(tab.key);
+    const root: WorkbenchThread = live
+      ? (live.agent || !tab.agent ? live : { ...live, agent: tab.agent })
+      : { ...tab, favorite: false, status: 'idle' };
     return [root, ...[...known.values()].filter(thread => thread.rootKey === tab.key && thread.key !== tab.key && !removedThreadKeys.has(thread.key))];
   });
   // A conversation deleted elsewhere (another browser, the CLI, an agent) leaves the

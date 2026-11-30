@@ -61,6 +61,15 @@
     },
     "opencode": {
       "avatar": "assets/agents/opencode.svg"
+    },
+    "antigravity": {
+      "avatar": "assets/agents/antigravity.svg"
+    },
+    "qwen": {
+      "avatar": "assets/agents/qwen.svg"
+    },
+    "kimi": {
+      "avatar": "assets/agents/kimi.svg"
     }
   },
   "features": []
