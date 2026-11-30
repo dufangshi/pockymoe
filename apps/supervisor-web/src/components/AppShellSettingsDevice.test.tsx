@@ -263,7 +263,15 @@ it('opens device-level sections directly in the device settings window and close
   const deviceDialog = await screen.findByTestId('deviceSettingsDialog');
   // Account settings window was not opened underneath.
   expect(screen.queryByTestId('settingsDialog')).toBeNull();
-  expect(within(deviceDialog).getByRole('tab', { name: 'Workspace' })).toHaveAttribute('aria-selected', 'true');
+  const workspaceTab = within(deviceDialog).getByRole('tab', { name: 'Workspace' });
+  const generalTab = within(deviceDialog).getByRole('tab', { name: 'General' });
+  // Opening at a section focuses that section's tab and marks only that tab selected.
+  expect(workspaceTab).toHaveAttribute('aria-selected', 'true');
+  expect(workspaceTab).toHaveAttribute('tabindex', '0');
+  expect(generalTab).toHaveAttribute('aria-selected', 'false');
+  expect(generalTab).toHaveAttribute('tabindex', '-1');
+  expect(within(deviceDialog).getAllByRole('tab', { selected: true })).toHaveLength(1);
+  await waitFor(() => expect(workspaceTab).toHaveFocus());
   const devHome = await within(deviceDialog).findByLabelText('Dev home');
   await waitFor(() => expect(devHome).toHaveValue('/dev-of-device-0'));
   expect(screen.getByTestId('current-path')).toHaveTextContent('/devices/device-0/threads/t-1');
@@ -271,6 +279,35 @@ it('opens device-level sections directly in the device settings window and close
   fireEvent.click(within(deviceDialog).getByTestId('device-settings-open-page'));
   await waitFor(() => expect(screen.queryByTestId('deviceSettingsDialog')).toBeNull());
   expect(screen.getByTestId('current-path')).toHaveTextContent('/desktop/devices/device-0?tab=settings&section=workspace');
+});
+
+it('never shows the previous device data even for one frame when switching device via Select', async () => {
+  let resolveDevice1!: (value: Response) => void;
+  vi.mocked(encryptedBrowserFetch).mockImplementation(async (url, init) => {
+    const { pathname } = new URL(String(url), 'http://relay.test');
+    const [, device = '', path = ''] = /\/relay\/devices\/([^/]+)\/(.*)$/.exec(pathname) ?? [];
+    deviceRequests.push(`${init.method ?? 'GET'} ${device} ${path}`);
+    if (device === 'device-1' && path === 'api/config/workspace-settings') {
+      return new Promise<Response>(resolve => { resolveDevice1 = resolve; });
+    }
+    return Response.json(answer(path, init, device));
+  });
+
+  render(<ShellHarness initialPath="/devices/device-0/threads/t-1" />);
+  fireEvent.click(screen.getByRole('button', { name: 'Open workspace settings' }));
+  const deviceDialog = await screen.findByTestId('deviceSettingsDialog');
+  await waitFor(() => expect(within(deviceDialog).getByLabelText('Dev home')).toHaveValue('/dev-of-device-0'));
+
+  // Switch to device-1 while device-1's fetch stays pending: device-0's value is gone immediately.
+  fireEvent.click(within(deviceDialog).getByRole('combobox'));
+  fireEvent.click(await screen.findByRole('option', { name: 'Windows Studio' }));
+  expect(within(deviceDialog).queryByDisplayValue('/dev-of-device-0')).toBeNull();
+  expect(within(deviceDialog).getByTestId('settings-skeleton')).toBeVisible();
+
+  await act(async () => {
+    resolveDevice1(Response.json({ workspaceRoot: '/root-of-device-1', devHome: '/dev-of-device-1' }));
+  });
+  await waitFor(() => expect(within(deviceDialog).getByLabelText('Dev home')).toHaveValue('/dev-of-device-1'));
 });
 
 it('skips a shared device page and shows an add-device notice when the account owns no devices', async () => {

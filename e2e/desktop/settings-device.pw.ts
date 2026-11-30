@@ -221,7 +221,18 @@ test('a device-level openSettingsSection opens the device settings window direct
   await expect(page.getByTestId('settingsDialog')).toHaveCount(0);
   await expect(page.getByTestId('settings-dialog')).toHaveCount(0);
   expect(await where(page)).toBe('/devices/device-0/threads/t-0');
-  await expect(deviceDialog.getByRole('tab', { name: '资源', exact: true })).toHaveAttribute('aria-selected', 'true');
+  const resourcesTab = deviceDialog.getByRole('tab', { name: '资源', exact: true });
+  const generalTab = deviceDialog.getByRole('tab', { name: '通用', exact: true });
+  const supervisorTab = deviceDialog.getByRole('tab', { name: 'Supervisor', exact: true });
+  await expect(resourcesTab).toHaveAttribute('aria-selected', 'true');
+  await expect(resourcesTab).toBeFocused();
+  await expect(deviceDialog.locator('[role="tablist"] [role="tab"][aria-selected="true"]')).toHaveCount(1);
+  await expect(generalTab).toHaveAttribute('aria-selected', 'false');
+  await expect(generalTab).toHaveAttribute('tabindex', '-1');
+  // Visually only the selected tab looks selected: "通用" matches inactive "Supervisor", not active "资源".
+  const tabStyle = (el: HTMLElement) => { const s = getComputedStyle(el); return { bg: s.backgroundColor, color: s.color }; };
+  expect(await generalTab.evaluate(tabStyle)).toEqual(await supervisorTab.evaluate(tabStyle));
+  expect(await resourcesTab.evaluate(tabStyle)).not.toEqual(await generalTab.evaluate(tabStyle));
 
   await page.keyboard.press('Escape');
   await expect(deviceDialog).toHaveCount(0);
@@ -425,6 +436,12 @@ test('device settings window and harness loading screenshots across all themes, 
 
         await deviceDialog.getByRole('tab', { name: 'Harness', exact: true }).click();
         await expect(deviceDialog.getByTestId('settings-skeleton')).toBeVisible();
+        // Only "Harness" is selected and highlighted; "通用" must match an inactive tab's style immediately.
+        await expect(deviceDialog.locator('[role="tablist"] [role="tab"][aria-selected="true"]')).toHaveCount(1);
+        const tabPaint = (el: HTMLElement) => { const s = getComputedStyle(el); return { bg: s.backgroundColor, color: s.color }; };
+        expect(await deviceDialog.getByRole('tab', { name: '通用', exact: true }).evaluate(tabPaint)).toEqual(
+          await deviceDialog.getByRole('tab', { name: 'Supervisor', exact: true }).evaluate(tabPaint),
+        );
         await page.screenshot({ path: `${shots}/harness-skeleton-${tag}-desktop.png` });
 
         releaseHarnesses();

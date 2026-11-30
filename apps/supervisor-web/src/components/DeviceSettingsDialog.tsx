@@ -52,15 +52,32 @@ export function DeviceSettingsDialog() {
 
   const { data: devices, loading, error: loadError, reload } = usePortalDevices(open);
   const owned = useMemo(() => (devices ? sortOwnedDevices(devices) : []), [devices]);
-  const [pickedDeviceId, setPickedDeviceId] = useState<string | null>(null);
-  const [section, setSection] = useState<string>(requestedSection ?? 'general');
-
-  // Reset the in-window device pick and active tab on each open request.
-  useEffect(() => {
-    if (!open) return;
-    setPickedDeviceId(null);
-    setSection(requestedSection ?? 'general');
-  }, [open, openToken, requestedSection]);
+  // Sync picked device and section synchronously with openToken so reopening at
+  // another section never flashes the previous section or focuses tab 0 on frame 1.
+  const [sessionState, setSessionState] = useState<{
+    token: number;
+    pickedDeviceId: string | null;
+    section: string;
+  }>(() => ({
+    token: openToken,
+    pickedDeviceId: null,
+    section: requestedSection ?? 'general',
+  }));
+  if (open && sessionState.token !== openToken) {
+    setSessionState({
+      token: openToken,
+      pickedDeviceId: null,
+      section: requestedSection ?? 'general',
+    });
+  }
+  const pickedDeviceId = sessionState.token === openToken ? sessionState.pickedDeviceId : null;
+  const section = sessionState.token === openToken ? sessionState.section : (requestedSection ?? 'general');
+  const setPickedDeviceId = (nextId: string | null) => {
+    setSessionState(current => ({ ...current, token: openToken, pickedDeviceId: nextId }));
+  };
+  const setSection = (nextSection: string) => {
+    setSessionState(current => ({ ...current, token: openToken, section: nextSection }));
+  };
 
   const pageDeviceId = settingsDeviceId(location.pathname);
   const chosenId = chosenSettingsDevice();
