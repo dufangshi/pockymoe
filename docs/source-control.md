@@ -194,6 +194,53 @@ Owner-only, like every `/api/source-control/` route:
 - Settings: `review` in `/api/source-control/settings` (`removeAgentCredits`,
   `guideSource`, `guideModel`, `guideInstructions`, `guideWorkspaceInstructions`).
 
+## Git identity, keys and sign-in
+
+Device-level git state, for any device (a sandbox shows it on its own page).
+Everything runs as the Supervisor's user in its HOME.
+
+- **Identity.** `PUT /api/source-control/identity {name?, email?}` runs
+  `git config --global user.name|user.email`. An absent field is left alone, an
+  empty one is unset; one line, no `<` or `>`.
+- **GitHub CLI.** The sign-in terminal ([device setup](device-setup.md#signing-in-to-a-harness))
+  takes `{agentId: "github-cli"}` and runs `gh auth login --web --git-protocol https`:
+  the one-time code and URL appear in the terminal, and gh then becomes git's
+  HTTPS credential helper. When it ends, `gh auth status` decides the
+  `github-cli` job (`signedIn` or not).
+- **Pasted token.** `POST /api/source-control/github-token {token, hostname?}`
+  (default `github.com`) pipes the token to `gh auth login --with-token
+  --git-protocol https` on standard input, never as an argument, then runs
+  `gh auth setup-git`. gh keeps it (keyring or its own file); Pockymoe does not
+  store, log or return it, and a refusal's message is scrubbed of it. Through
+  the Relay it is accepted only as an encrypted device request
+  (`encryption_required` otherwise), so the Relay sees only ciphertext. Forgejo
+  tokens still go into the host settings above.
+- **SSH key.** `POST /api/source-control/ssh-key {comment?, replace?}` runs
+  `ssh-keygen -t ed25519 -N ""` and puts the pair at `~/.ssh/id_ed25519`
+  (`~/.ssh` is made `0700`). It returns only the public key, its fingerprint and
+  comment; the private key never leaves the device. An existing key is refused
+  with `ssh_key_exists` unless `replace` is true; the new pair is made aside and
+  moved in, so a failure keeps the old one. The key has no passphrase, so agents
+  can use it; add the public key to the host as a user or deploy key.
+- **State.** `GET /api/source-control/git-state` returns `identity`,
+  `githubCli` (`installed`, `signInAgentId`, accounts with host, login, active,
+  state, git protocol and `tokenSource`: `keyring`, `file` or `environment`),
+  `credentialHelpers` (URL scope and a kind such as `githubCli`, `store`,
+  `cache` or `other`, never the helper's text), `savedTokens` (host and kind of
+  saved host tokens), `sshKeys` (each `~/.ssh/*.pub`: type, comment,
+  fingerprint, public key, `hasPrivateKey`) and `repositories`: each registered
+  workspace and each git checkout directly under the workspace root, once per
+  top level, with branch, upstream, ahead, behind, `dirty` (changed and
+  untracked entries) and `lastCommitAt`, at most 100 (`repositoriesTruncated`).
+- **Admin summary.** `GitStateSummary` (`git_state_summary`) reduces that to
+  `{identity, credentials: ["githubCli","ssh","credentialHelper","savedToken"], repositories}`:
+  kinds and a count, no names, accounts, paths or branches. It is what an org
+  admin may see of a sandbox.
+
+These routes are owner-only like the rest of `/api/source-control/`: no share,
+grant, project member or peer reaches them, a local agent's CLI token opens only
+`/api/cli`, and a scoped agent interface is refused.
+
 ## Repository creation
 
 Settings → Source control can clone a Git URL into the configured development
@@ -234,6 +281,8 @@ associated with them and no thread has their path configured. Removal still goes
 All routes below require the owner; local agents use the restricted CLI bridge.
 
 - `GET/PUT /api/source-control/settings`, `POST /api/source-control/scan`
+- `GET /api/source-control/git-state`, `PUT /api/source-control/identity`,
+  `POST /api/source-control/ssh-key`, `POST /api/source-control/github-token`
 - `POST /api/source-control/clone`, `GET /api/source-control/jobs/{id}`
 - `GET/POST /api/threads/{id}/pull-requests` (links / create)
 - `POST /api/threads/{id}/source-control/{action}` for PR/issue operations,
