@@ -2,7 +2,7 @@ import { playHaptic } from '../desktop/surface';
 import { currentSessionActor, observeSessionActor, sessionRevision } from './sessionActor';
 import { appPathname, appUrl } from './webBase';
 import { readAutoCollapseCompletedTurns } from './transcriptPreferences';
-import { deviceRoute, TransportError } from './relayTransportCrypto';
+import { deviceRoute, exchange, requireEncryption, TransportError } from './relayTransportCrypto';
 import { markOwnedDevices } from './accountTransport';
 import { sharingMutation, type SharingInput } from './signedSharing';
 import { reportSharePendingBody } from './sharePending';
@@ -305,6 +305,25 @@ function buildBrowserMediaUrl(path: string, deviceId?: string | null) {
 // These wrappers keep every operation (including retries/downloads) on the pane's device.
 export function deviceRequest<T>(deviceId: string | null | undefined, input: RequestInfo, init?: RequestInit, threadScope?: string) {
   return request<T>(input, init, { deviceId, threadScope });
+}
+/**
+ * A device request that carries a secret (a pasted GitHub token): it is sent
+ * only inside the encrypted device channel, never as a plain relay or network
+ * request. A device without the encrypted transport, local mode or any
+ * other route fails with `encryption_required` before anything is sent.
+ */
+export async function encryptedDeviceRequest<T>(deviceId: string, path: string, init: RequestInit): Promise<T> {
+  const target = relayUrl(apiPath(path, deviceId));
+  const endpoint = new URL(target, window.location.href);
+  if (!deviceId || deviceId === 'local' || endpoint.origin !== relayOrigin() || !deviceRoute(endpoint))
+    throw new TransportError('encryption_required', translate('sandboxes.error.encryption_required'));
+  const headers = new Headers(init.headers);
+  if (init.body !== undefined && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  const sealedRequest = requireEncryption(new Request(endpoint, relayFetchInit(target, withAuthInit({ ...init, headers }))));
+  const { response } = await exchange(sealedRequest, undefined, async () => { await ensureRelayWorker(); });
+  if (!response.ok) throw new ApiError(response.status, await readApiErrorPayload(response));
+  const text = await response.text();
+  return (text ? JSON.parse(text) : {}) as T;
 }
 function deviceDownload(deviceId: string | null | undefined, input: RequestInfo | URL, init?: RequestInit, onProgress?: DownloadProgress) {
   return downloadFile(input, init, deviceId, onProgress);

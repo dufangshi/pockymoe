@@ -1,0 +1,46 @@
+// A pasted GitHub token travels only inside the encrypted device channel
+// (docs/source-control.md#git-identity-keys-and-sign-in): no code path may send it
+// in plain text, to the relay or anywhere else.
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
+import { exchange, requireEncryption } from './relayTransportCrypto';
+import { encryptedDeviceRequest } from './api';
+
+afterEach(() => { vi.restoreAllMocks(); });
+
+const sources = (dir: string): string[] => readdirSync(dir).flatMap((name) => {
+  const path = join(dir, name);
+  return statSync(path).isDirectory() ? sources(path) : /\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$/.test(name) ? [path] : [];
+});
+
+it('only gitStateApi names the token route, and only through encryptedDeviceRequest', () => {
+  const root = join(__dirname, '..');
+  const users = sources(root).filter((path) => readFileSync(path, 'utf8').includes('github-token'));
+  expect(users.map((p) => p.slice(root.length + 1))).toEqual(['lib/gitStateApi.ts']);
+  const text = readFileSync(join(root, 'lib/gitStateApi.ts'), 'utf8');
+  const call = text.slice(text.indexOf('saveGitHubToken'));
+  expect(call.slice(0, call.indexOf('\n', call.indexOf('github-token')))).toMatch(/encryptedDeviceRequest<[^>]*>\(deviceId, 'api\/source-control\/github-token'/);
+});
+
+it('an encrypted-only request that is not a device route fails before anything is sent', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch');
+  const request = requireEncryption(new Request(new URL('/relay/account/x', window.location.href), { method: 'POST', body: '{"token":"ghp_secret"}' }));
+  await expect(exchange(request)).rejects.toMatchObject({ code: 'encryption_required' });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('an encrypted-only request with its own transport headers is refused too', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch');
+  const request = requireEncryption(new Request(new URL('/relay/devices/dev/api/source-control/github-token', window.location.href),
+    { method: 'POST', headers: { 'x-rcd-key': 'k' }, body: '{"token":"ghp_secret"}' }));
+  await expect(exchange(request)).rejects.toMatchObject({ code: 'encryption_required' });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('local mode has no encrypted channel: the token is not sent at all', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch');
+  await expect(encryptedDeviceRequest('local', 'api/source-control/github-token', { method: 'POST', body: '{"token":"ghp_secret"}' }))
+    .rejects.toMatchObject({ code: 'encryption_required' });
+  expect(fetch).not.toHaveBeenCalled();
+});
