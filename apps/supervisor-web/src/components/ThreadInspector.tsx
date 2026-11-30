@@ -28,11 +28,12 @@ const readView = (): InspectorView | null => {
  * the dock (opening one closes the other) and on a phone the dock is a full
  * view that Back closes (docs/ui-principles.md §4).
  */
-export function useThreadInspector({ thread, deviceId, canManage, gitAvailable, isolationAvailable, webPanels = [], filesOpen, closeFiles, onReviewQuote, onAskAgent }: {
+export function useThreadInspector({ thread, deviceId, canManage, gitAvailable, isolationAvailable, webPanels = [], filesOpen, closeFiles, onReviewQuote, onAskAgent, onOpenFile }: {
   thread: Pick<ThreadDto, 'id' | 'title' | 'status' | 'agentId' | 'provider' | 'providerSessionId' | 'updatedAt' | 'parentThreadId'> | null | undefined;
   deviceId: string | null | undefined;
   onAskAgent?: ((prompt: string) => void) | undefined;
   onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote) => boolean) | undefined;
+  onOpenFile?: ((path: string) => void) | undefined;
   canManage: boolean;
   gitAvailable: boolean;
   isolationAvailable: boolean;
@@ -86,7 +87,7 @@ export function useThreadInspector({ thread, deviceId, canManage, gitAvailable, 
     // Keyed by device and thread: switching threads never shows the previous
     // thread's diff, request or decision target.
     content: shown === 'git'
-      ? <ThreadGitPanel key={`git:${scope}:${turnId ?? ''}:${pullRequest ?? ''}`} initialTurnId={turnId} initialPullRequest={pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onAskAgent={onAskAgent} threadId={thread.id} deviceId={deviceId} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} />
+      ? <ThreadGitPanel key={`git:${scope}:${turnId ?? ''}:${pullRequest ?? ''}`} initialTurnId={turnId} initialPullRequest={pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onAskAgent={onAskAgent} onOpenFile={onOpenFile} threadId={thread.id} deviceId={deviceId} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} />
       : shown === 'isolation' || !panel || !deviceId
         ? <ThreadIsolationPanel key={`isolation:${scope}`} thread={thread} deviceId={deviceId} canManage={canManage} />
         : <WebPanelView key={`${shown}:${scope}`} deviceId={deviceId} threadId={thread.id} panel={panel} />,

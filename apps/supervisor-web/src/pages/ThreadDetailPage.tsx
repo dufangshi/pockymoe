@@ -3,7 +3,8 @@ import { RestoreNotice } from '../components/git/RestoreNotice';
 import { getLocale } from '@pockymoe/thread-ui/i18n';
 import type { QuoteScope } from '@pockymoe/thread-ui';
 import type { RespondThreadActionRequestInput } from '@pockymoe/shared';
-import { fetchCheckpoints, type TurnCheckpoint } from '../lib/gitApi';
+import { fetchCheckpoints, fetchThreadGitDiff, type TurnCheckpoint } from '../lib/gitApi';
+import { buildTurnChangesSource } from '../components/git/turnChanges';
 import { RewindDialog } from '../components/git/RewindDialog';
 import { RelayUserMenu } from '../components/RelayUserMenu';
 import { useRetainedRouteActive } from '../desktop/context';
@@ -1025,18 +1026,22 @@ export function ThreadDetailPage() {
   const gitQuoteScope = useRef<QuoteScope | null>(null);
   const registerGitQuoteScope = useCallback((scope: QuoteScope | null) => { gitQuoteScope.current = scope; }, []);
   const [gitCheckpoints, setGitCheckpoints] = useState<TurnCheckpoint[]>([]);
+  const turnChangesCacheRef = useRef(new Map<string, Promise<import('@pockymoe/thread-ui').TurnChangedFileEntry[]>>());
   const [rewindUndo, setRewindUndo] = useState<{ threadId: string; undoId: string; deviceId?: string | null } | null>(null);
   const [rewindTurnId, setRewindTurnId] = useState<string | null>(null);
   useEffect(() => {
+    turnChangesCacheRef.current.clear();
     if (!detail || !relayThreadReadsLinkedFiles) return;
     const controller = new AbortController();
     void fetchCheckpoints(detail.thread.id, relayRouteDeviceId, controller.signal).then(value => setGitCheckpoints(value.turns)).catch(() => setGitCheckpoints([]));
     return () => controller.abort();
   }, [detail?.thread.id, detail?.thread.updatedAt, relayRouteDeviceId, relayThreadReadsLinkedFiles]);
+  const gitOpenFileRef = useRef<((path: string) => void) | null>(null);
   // Git and isolation dock at the right of the conversation (ThreadInspector).
   const threadInspector = useThreadInspector({
     onAskAgent: prompt => setChatDraft(draft => ({ ...draft, prompt: draft.prompt ? `${draft.prompt}\n\n${prompt}` : prompt })),
     onReviewQuote: quote => gitQuoteScope.current?.insert(quote) ?? false,
+    onOpenFile: path => gitOpenFileRef.current?.(path),
     thread: detail?.thread, deviceId: relayRouteDeviceId, canManage: relayThreadIsOwner,
     gitAvailable: !hostScope && relayThreadReadsLinkedFiles, isolationAvailable: !hostScope,
     webPanels: visibleWebPanels({ panels: plugins.getWebPanels?.() ?? [], phone: phoneWidth, owner: relayThreadIsOwner, relayDevice: !hostScope && relayDeviceRouteActive }),
@@ -4066,6 +4071,7 @@ export function ThreadDetailPage() {
     },
     [toolsUseReference, setFocusedPane],
   );
+  gitOpenFileRef.current = (path: string) => handleOpenWorkspaceFile({ path });
   const openReferenceFile = useCallback((input: {path: string; line?: number}) => {
     if (!referenceController.detail) return;
     if (!toolsUseReference && !confirmWorkspaceDocumentLeave()) return;
@@ -4078,11 +4084,18 @@ export function ThreadDetailPage() {
       openThread,
       onQuoteScope: registerGitQuoteScope,
       ...(relayThreadIsOwner && !['running', 'recovering'].includes(detail?.thread.status ?? '') ? { editTurn: setRewindTurnId } : {}),
-      renderTurnChanges: (turnId: string) => {
-        const turn = gitCheckpoints.find(value => value.turnId === turnId);
-        const totals = turn?.workingCopies.filter(copy => copy.available).reduce((sum, copy) => ({ files: sum.files + copy.files, additions: sum.additions + copy.additions, deletions: sum.deletions + copy.deletions }), { files: 0, additions: 0, deletions: 0 });
-        return totals?.files ? <button className="thread-git-turn-chip" onClick={() => threadInspector.openTurn(turnId)}>{totals.files} {getLocale() === 'zh-CN' ? '个文件' : totals.files === 1 ? 'file' : 'files'} +{totals.additions} −{totals.deletions}</button> : null;
+      turnChanges: (turnId: string) => {
+        if (!detail) return null;
+        const checkpoint = gitCheckpoints.find(value => value.turnId === turnId);
+        return buildTurnChangesSource({
+          checkpoint,
+          loadCopyPatch: (workingCopyId) =>
+            fetchThreadGitDiff(detail.thread.id, workingCopyId, { area: 'turn', turnId }, relayRouteDeviceId).then(diff => diff.patch),
+          openInGit: !hostScope && relayThreadReadsLinkedFiles ? () => threadInspector.openTurn(turnId) : undefined,
+          cache: turnChangesCacheRef.current,
+        });
       },
+      ...(!hostScope && relayThreadReadsLinkedFiles ? { openTurnInGit: (turnId: string) => threadInspector.openTurn(turnId) } : {}),
       getThreadHref,
       describeThread,
       // Only people who may start threads see the way to (a share's own workspace).
@@ -4108,7 +4121,7 @@ export function ThreadDetailPage() {
       ...(terminalAvailable ? { shell: localShellAdapter } : {}),
     }),
     [
-      registerGitQuoteScope, gitCheckpoints, threadInspector.openTurn, detail?.thread.status,
+      registerGitQuoteScope, gitCheckpoints, threadInspector.openTurn, detail, hostScope, relayRouteDeviceId, relayThreadReadsLinkedFiles,
       canForkAtTurn,
       onForkTurn,
       getCurrentThreadImageAssetUrl,
