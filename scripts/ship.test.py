@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+import importlib.util
+import json
+import pathlib
+import unittest
+
+spec = importlib.util.spec_from_file_location("ship", pathlib.Path(__file__).with_name("ship.py"))
+ship = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ship)
+
+
+class VersionTests(unittest.TestCase):
+    def test_next_version_is_the_patch_after_the_published_one(self):
+        self.assertEqual(ship.next_version("0.14.12"), "0.14.13")
+        self.assertEqual(ship.next_version("0.14.9"), "0.14.10")
+        self.assertEqual(ship.next_version("0.14.12", "0.15.0"), "0.15.0")
+        for bad in ("0.14.12", "0.14.3", "0.15", "v0.15.0"):
+            with self.assertRaises(ship.Stop):
+                ship.next_version("0.14.12", bad)
+
+    def test_version_is_written_only_to_the_workspace_s_own_fields(self):
+        package = ship.with_version("package.json", '{\n  "name": "x",\n  "version": "0.1.0",\n  "dependencies": {"a": "0.1.0"}\n}\n', "0.2.0")
+        self.assertEqual(json.loads(package), {"name": "x", "version": "0.2.0", "dependencies": {"a": "0.1.0"}})
+        cargo = '[workspace]\nmembers = []\n\n[workspace.package]\nedition = "2021"\nversion = "0.1.0"\n\n[workspace.dependencies]\nserde = { version = "0.1.0" }\n'
+        self.assertEqual(ship.with_version("Cargo.toml", cargo, "0.2.0"), cargo.replace('\nversion = "0.1.0"\n\n[workspace.dep', '\nversion = "0.2.0"\n\n[workspace.dep'))
+        lock = ('[[package]]\nname = "pockymoe"\nversion = "0.1.0"\n\n[[package]]\nname = "pockymoe-relay"\nversion = "0.1.0"\n\n'
+                '[[package]]\nname = "pockymoelike"\nversion = "0.1.0"\n\n[[package]]\nname = "serde"\nversion = "0.1.0"\n')
+        updated = ship.with_version("Cargo.lock", lock, "0.2.0")
+        self.assertEqual(updated.count('version = "0.2.0"'), 2)
+        self.assertIn('name = "pockymoelike"\nversion = "0.1.0"', updated)
+        self.assertIn('name = "serde"\nversion = "0.1.0"', updated)
+        with self.assertRaises(ship.Stop):
+            ship.with_version("Cargo.lock", '[[package]]\nname = "serde"\nversion = "1.0.0"\n', "0.2.0")
+
+    def test_the_real_files_keep_everything_but_the_version(self):
+        for name in ("package.json", "Cargo.toml", "Cargo.lock"):
+            text = (ship.ROOT / name).read_text()
+            current = json.loads((ship.ROOT / "package.json").read_text())["version"]
+            self.assertEqual(ship.with_version(name, text, current), text, name)
+            self.assertNotEqual(ship.with_version(name, text, "99.0.0"), text, name)
+
+
+class NotesTests(unittest.TestCase):
+    def test_fragments_become_sections_in_order_with_one_headline(self):
+        notes = ship.assemble_notes([
+            "Summary: Schedules move into the dock\nNew: **Dock.** One entry\n  for three views.\nFixed: Checkboxes were invisible.\n",
+            "# a comment\nSummary: environments need only a name.\nFixed: Images load.\nKnown limits: No quotas on overlayfs.\nChanged: Hooks run.\n",
+        ])
+        self.assertEqual(notes, "\n".join([
+            "Schedules move into the dock; environments need only a name.", "",
+            "**New**", "", "- **Dock.** One entry for three views.", "",
+            "**Changed**", "", "- Hooks run.", "",
+            "**Fixed**", "", "- Checkboxes were invisible.", "- Images load.", "",
+            "**Known limits**", "", "- No quotas on overlayfs.", "",
+            ship.CLOSING, ""]))
+        self.assertTrue(ship.assemble_notes(["Fixed: One thing."], "A fix.").startswith("A fix.\n\n**Fixed**"))
+
+    def test_unusable_fragments_stop_the_release(self):
+        for fragments, summary in [(["Fixed: x"], None), (["Summary: nothing else"], None), (["stray text\nFixed: x"], "s"), (["Fixed:\n"], "s")]:
+            with self.assertRaises(ship.Stop):
+                ship.assemble_notes(fragments, summary)
+
+
+class CheckTests(unittest.TestCase):
+    def test_failed_checks_are_named_and_running_ones_are_not(self):
+        rollup = [dict(name="Web unit tests (1/2)", conclusion="FAILURE"), dict(name="Rust check", conclusion="SUCCESS"),
+                  dict(name="Web typecheck", conclusion="", status="IN_PROGRESS"), dict(name="Skipped", conclusion="SKIPPED"),
+                  dict(context="legacy/status", state="ERROR")]
+        self.assertEqual(ship.failed_checks(rollup), ["Web unit tests (1/2)", "legacy/status"])
+        self.assertEqual(ship.failed_checks(None), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -6,3 +6,9 @@ slow-timeout = { period = "10s", terminate-after = 6 }
 # One test per core across all selected test binaries.
 test-threads = "num-cpus"
 failure-output = "immediate-final"
+# A test that fails is run once more before the gate fails. Two of five release
+# rehearsals on 2026-11-30 failed on a different timing-dependent test each
+# (checkpoint_guardian, claude replay steering), each costing a whole run. A
+# test that passes on the retry is listed as FLAKY in the summary: fix it, the
+# retry is not a place to leave it.
+retries = 1

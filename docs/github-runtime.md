@@ -99,14 +99,23 @@ or worker in use there stays untouched; the running ones are kept anyway.
 
 ## Publish
 
-Record the runtime commit, stable version and published shared UI full SHA. Update the
-root/Cargo version with `node scripts/set-version.mjs VERSION`, update Cargo.lock, run
-relevant checks, commit and push. Do not bump historical npm manifests or Device Manager.
+Push the shared UI and pin it in `thread-ui.sha`, describe the change in a
+`changes/<name>.md` fragment, run the relevant checks, then:
+
+```sh
+python3 scripts/ship.py check      # preflight only
+python3 scripts/ship.py release    # version, notes, merge, release, verification
+```
+
+`ship.py` picks the next free version, writes it and the release notes, merges
+through a pull request, dispatches `runtime-release.yml` on the merge commit
+and follows it; the release deploys the relay first when relay code changed
+([CI](ci.md)). Do not bump historical npm manifests or Device Manager. The
+workflow can still be dispatched by hand:
 
 ```sh
 gh workflow run runtime-release.yml --ref main \
-  -f channel=latest -f thread_ui_sha=FULL_PUBLISHED_UI_SHA
-gh run watch RUN_ID --interval 30 --exit-status
+  -f channel=latest -f relay=auto -f thread_ui_sha=FULL_PUBLISHED_UI_SHA
 ```
 
 The release workflow tests the workspace as its release gate, builds all four native
