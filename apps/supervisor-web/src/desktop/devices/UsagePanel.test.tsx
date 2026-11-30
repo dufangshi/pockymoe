@@ -152,3 +152,79 @@ it('switches breakdown dimensions, expands rolled-up thread delegates with model
   fireEvent.change(screen.getByRole('searchbox', { name: 'Filter by name…' }), { target: { value: 'nonexistent' } });
   expect(screen.getByText('No matching items')).toBeVisible();
 });
+
+it('renders KPI cards with neutral deltas and cache savings, and toggles squarified usage map with nested delegates', () => {
+  const src = usageSource('a', 20000);
+  src.summary.totals = {
+    ...src.summary.totals,
+    turns: 10,
+    completed: 9,
+    failed: 1,
+    interrupted: 0,
+    tokens: 20000,
+    inputTokens: 16000,
+    cachedTokens: 12000,
+    outputTokens: 4000,
+    costUsd: 12.5,
+    cacheSavingsUsd: 4.2,
+    avgDurationMs: 120000,
+    p50DurationMs: 65000,
+    durationSamples: 10,
+    speedTurns: 4,
+    speedOutputTokens: 3200,
+    speedOutputTimeMs: 40000,
+  };
+  src.summary.previous = {
+    turns: 5,
+    completed: 5,
+    failed: 0,
+    interrupted: 0,
+    tokens: 10000,
+    inputTokens: 8000,
+    cachedTokens: 4000,
+    cacheWriteTokens: 0,
+    outputTokens: 2000,
+    reasoningTokens: 0,
+    costUsd: 6.25,
+    unpricedTokens: 0,
+    usageTurns: 5,
+    partialUsageTurns: 0,
+    durationSamples: 5,
+    avgDurationMs: 100000,
+    p50DurationMs: 80000,
+    speedTurns: 2,
+    speedOutputTokens: 1000,
+    speedOutputTimeMs: 20000,
+    byFamily: [],
+    byModel: [],
+  };
+  src.summary.byThread = [
+    { threadId: 'root', title: 'Polish lead', workspaceId: 'w1', workspaceLabel: 'remoteCodex', provider: 'claude', agentId: 'claude', parentThreadId: null, rootThreadId: null, lastActivityAt: '2026-11-29T18:00:00Z', turns: 4, tokens: 8000, inputTokens: 6000, cachedTokens: 4500, outputTokens: 2000, costUsd: 6, models: [{ model: 'claude-fable-5-2', tokens: 8000, turns: 4 }], series: [] },
+    { threadId: 'child', title: 'usage-stats', workspaceId: 'w1', workspaceLabel: 'remoteCodex', provider: 'acp', agentId: 'antigravity', parentThreadId: 'root', rootThreadId: 'root', lastActivityAt: '2026-11-29T19:00:00Z', turns: 6, tokens: 12000, inputTokens: 10000, cachedTokens: 7500, outputTokens: 2000, costUsd: 6.5, models: [{ model: 'gemini-4-neon', tokens: 12000, turns: 6 }], series: [] },
+  ];
+  render(panel([src]));
+  const kpis = screen.getByTestId('usage-kpis');
+  expect(kpis).toHaveTextContent('20K');
+  expect(kpis).toHaveTextContent('↑ 100% vs yesterday');
+  expect(kpis).toHaveTextContent('75.0%');
+  expect(kpis).toHaveTextContent('Saved ≈ $4.20');
+  expect(kpis).toHaveTextContent('↑ 25.0 pp vs yesterday');
+  expect(kpis).toHaveTextContent('80 tok/s');
+  expect(kpis).toHaveTextContent('Parent agent, excl. tools');
+
+  // Switch to Thread dimension and Map view.
+  fireEvent.click(screen.getByRole('group', { name: 'Group by' }).querySelectorAll('button')[1]!);
+  fireEvent.click(screen.getByRole('button', { name: 'Map' }));
+  expect(screen.getByTestId('usage-map')).toBeVisible();
+  // Root thread with delegate renders a nested group containing both tiles.
+  expect(screen.getByTestId('usage-map-group')).toBeVisible();
+  expect(screen.getAllByText('usage-stats').length).toBeGreaterThanOrEqual(1);
+  // Hovering a ranked item updates the map readout.
+  const rankedRow = screen.getByLabelText('Top usage').querySelector('.pd-ranked-row')!;
+  fireEvent.mouseEnter(rankedRow);
+  expect(screen.getByTestId('usage-map-readout')).toHaveTextContent('75.0%');
+  // Switching back to Table restores the breakdown table.
+  fireEvent.click(screen.getByRole('button', { name: 'Table' }));
+  expect(screen.queryByTestId('usage-map')).toBeNull();
+  expect(screen.getByRole('rowheader', { name: 'Polish lead' })).toBeVisible();
+});

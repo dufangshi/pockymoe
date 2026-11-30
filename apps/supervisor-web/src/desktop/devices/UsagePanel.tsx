@@ -8,6 +8,7 @@ import { compact, exact, type StatsRange, type TurnOrigin } from './model';
 import {
   costLabel,
   mergeAccountBreakdowns,
+  mergeAccountKpis,
   mergeAccountSeries,
   metricValue,
   type BreakdownDimension,
@@ -16,7 +17,9 @@ import {
   type UsageSource,
 } from './usage';
 import { UsageBreakdown } from './UsageBreakdown';
-import { UsageBreakdownSkeleton, UsageProgressBar, type UsageLoadingInfo } from './UsageSkeleton';
+import { UsageKpis } from './UsageKpis';
+import { UsageMap } from './UsageMap';
+import { UsageBreakdownSkeleton, UsageKpisSkeleton, UsageProgressBar, type UsageLoadingInfo } from './UsageSkeleton';
 import type { DesktopIndex } from '../data/types';
 
 export function Info({ message, label }: { message: string; label?: string | undefined }) {
@@ -36,6 +39,8 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
     ? sources.filter(source => Boolean(source.summary) || Boolean(!source.summary && source.activity && range === 'all' && !origin) || !loading.pendingIds.has(source.deviceId))
     : sources;
   const data = mergeAccountBreakdowns(activeSources, index, range, metric, origin);
+  const kpis = mergeAccountKpis(activeSources, origin);
+  const hasAnySummary = activeSources.some(source => Boolean(source.summary && (!origin || source.summary.origin === origin)));
   const seriesInfo = mergeAccountSeries(activeSources, range, origin);
   const { deviceColor, usageColor } = useUsageColors(index.devices.map(device => device.id).concat(sources.map(source => source.deviceId)), data.models.map(row => row.id));
   const [dimension, setDimension] = useState<BreakdownDimension>('model');
@@ -88,19 +93,20 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
       <div className="pd-usage-filters">{filters}<div className="pd-segment" role="group" aria-label={t('desktopDevices.usageMetric')}><button aria-pressed={metric === 'tokens'} onClick={() => onMetric('tokens')}>{t('desktopDevices.byTokens')}</button><button aria-pressed={metric === 'cost'} onClick={() => onMetric('cost')}>{t('desktopDevices.byCost')}</button></div></div>
     </header>
     {isLoading && loading ? <UsageProgressBar total={loading.total} done={loading.done} /> : null}
-    {showSkeleton ? <UsageBreakdownSkeleton pendingNames={loading?.pendingNames ?? []} /> : isEmptyRange ? <>
+    {showSkeleton ? <><UsageKpisSkeleton /><UsageBreakdownSkeleton pendingNames={loading?.pendingNames ?? []} /></> : isEmptyRange ? <>
       <div className="pd-usage-empty" data-testid="usage-empty">
         <strong>{t('desktopDevices.noUsage')}</strong>
         <p>{t('desktopDevices.emptyRangeHint')}</p>
       </div>
       {missing ? <footer className="pd-usage-footer"><span className="pd-usage-missing">{t('desktopDevices.usageMissingDevices', { count: missing })}<Info message={t('desktopDevices.usageMissingHint')} /></span></footer> : null}
     </> : <>
+    {hasAnySummary ? <UsageKpis kpis={kpis} range={range} refreshing={allShownRefreshing} /> : null}
     <UsageBreakdown
       dimension={dimension}
       onDimension={setDimension}
       viewMode={viewMode}
       onViewMode={setViewMode}
-      showMapToggle={false}
+      showMapToggle
       metric={metric}
       range={range}
       models={data.models}
@@ -118,6 +124,17 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
       bucketKeys={seriesInfo.buckets.map(b => b.key)}
       granularity={seriesInfo.granularity}
       refreshing={allShownRefreshing}
+      renderMap={({ rows, threads, totalMetric }) => (
+        <UsageMap
+          dimension={dimension}
+          metric={metric}
+          rows={rows}
+          threads={threads}
+          totalMetric={totalMetric}
+          multiDevice={sources.length > 1}
+          refreshing={allShownRefreshing}
+        />
+      )}
       {...(onShowAll ? { onShowAll } : {})}
     />
     <section className="pd-device-usage" aria-label={t('desktopDevices.usageByDevice')}><header><h3>{t('desktopDevices.usageByDevice')}</h3>{data.partial ? <Info message={t('desktopDevices.usagePartial')} /> : null}</header>

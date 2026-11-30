@@ -242,7 +242,7 @@ export interface UsageBreakdownProps {
   granularity: SeriesGranularity;
   refreshing?: boolean;
   onShowAll?(): void;
-  mapView?: ReactNode;
+  renderMap?(data: { rows: UsageRow[]; threads: ThreadTreeNode[]; totalMetric: number }): ReactNode;
 }
 
 const DIMENSIONS: readonly BreakdownDimension[] = ['model', 'thread', 'workspace', 'device', 'agent', 'family', 'origin'];
@@ -283,7 +283,7 @@ export function UsageBreakdown({
   granularity,
   refreshing = false,
   onShowAll,
-  mapView,
+  renderMap,
 }: UsageBreakdownProps) {
   const { t, formatNumber } = useI18n();
   const { deviceColor, usageColor, familyColor, originColor, agentColor, workspaceColor } = useUsageColors(
@@ -627,9 +627,9 @@ export function UsageBreakdown({
         </div>
       ) : null}
 
-      {viewMode === 'map' && mapView ? (
-        mapView
-      ) : unsupportedNotice.allUnsupported ? null : (
+      {unsupportedNotice.allUnsupported ? null : viewMode === 'map' && renderMap ? (
+        renderMap({ rows: flatRows, threads: filteredThreads, totalMetric: dimTotalMetric })
+      ) : (
         <>
           <div className="pd-account-models" data-refreshing={refreshing || undefined}>
             <div className="pd-donut-wrap">
