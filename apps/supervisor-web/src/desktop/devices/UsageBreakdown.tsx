@@ -1,0 +1,779 @@
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
+import { ArrowUpRight, ChevronDown, ChevronRight, Search, X } from 'lucide-react';
+import { AgentChip, ErrorMark, MiddleName, themeAgentKey, useAgentArt } from '@pockymoe/thread-ui';
+import { useI18n } from '@pockymoe/thread-ui/i18n';
+import { threadHref } from '../../lib/relayRoutes';
+import {
+  age,
+  cacheHitRate,
+  compact,
+  exact,
+  formatPercent,
+  money,
+  type ModelFamily,
+  type SeriesGranularity,
+  type StatsRange,
+  type ThreadModelUsage,
+  type TurnOrigin,
+  type UsageValues,
+} from './model';
+import {
+  compositionSegments,
+  costLabel,
+  metricValue,
+  modelLabel,
+  type BreakdownDimension,
+  type ThreadTreeNode,
+  type UsageMetric,
+  type UsageRow,
+} from './usage';
+import { useUsageColors } from './UsageColors';
+
+export type SortColumn = 'name' | 'turns' | 'tokens' | 'cost' | 'share' | 'last';
+export type SortDirection = 'asc' | 'desc';
+
+function Info({ message, label }: { message: string; label?: string | undefined }) {
+  return <ErrorMark className="pd-info" kind="unavailable" message={message} label={label ?? message} announce={false} />;
+}
+
+export function CompositionBar({ row, compactBar = false }: { row: UsageValues; compactBar?: boolean }) {
+  const { t } = useI18n();
+  const seg = compositionSegments(row);
+  if (seg.total <= 0) {
+    return <span className={`pd-comp-bar${compactBar ? ' is-compact' : ''}`} aria-label={t('desktopDevices.unknownUsage')} />;
+  }
+  const pct = (v: number) => `${(v / seg.total) * 100}%`;
+  const hit = cacheHitRate(row.cachedTokens, row.inputTokens);
+  const detail = `${t('desktopDevices.compUncachedInput')} ${exact(seg.uncachedInput)} · ${t('desktopDevices.compCacheRead')} ${exact(seg.cacheRead)}${hit != null ? ` (${formatPercent(hit)})` : ''} · ${t('desktopDevices.compCacheWrite')} ${exact(seg.cacheWrite)} · ${t('desktopDevices.compOutput')} ${exact(seg.output)} · ${t('desktopDevices.compReasoning')} ${exact(seg.reasoning)}`;
+  return (
+    <span className="pd-comp-cell" title={detail}>
+      <span className={`pd-comp-bar${compactBar ? ' is-compact' : ''}`} role="img" aria-label={detail}>
+        {seg.uncachedInput > 0 ? <i className="pd-comp-input" style={{ width: pct(seg.uncachedInput) }} /> : null}
+        {seg.cacheRead > 0 ? <i className="pd-comp-cache-read" style={{ width: pct(seg.cacheRead) }} /> : null}
+        {seg.cacheWrite > 0 ? <i className="pd-comp-cache-write" style={{ width: pct(seg.cacheWrite) }} /> : null}
+        {seg.output > 0 ? <i className="pd-comp-output" style={{ width: pct(seg.output) }} /> : null}
+        {seg.reasoning > 0 ? <i className="pd-comp-reasoning" style={{ width: pct(seg.reasoning) }} /> : null}
+      </span>
+    </span>
+  );
+}
+
+export function CompositionLegend({ showHint = true }: { showHint?: boolean }) {
+  const { t } = useI18n();
+  return (
+    <div className="pd-comp-legend">
+      <span><i className="pd-comp-input" />{t('desktopDevices.compUncachedInput')}</span>
+      <span><i className="pd-comp-cache-read" />{t('desktopDevices.compCacheRead')}</span>
+      <span><i className="pd-comp-cache-write" />{t('desktopDevices.compCacheWrite')}</span>
+      <span><i className="pd-comp-output" />{t('desktopDevices.compOutput')}</span>
+      <span><i className="pd-comp-reasoning" />{t('desktopDevices.compReasoning')}</span>
+      {showHint ? <span className="pd-comp-hint">{t('desktopDevices.tableHint')}</span> : null}
+    </div>
+  );
+}
+
+function ThreadModelChips({ models, usageColor }: { models: readonly ThreadModelUsage[]; usageColor: (id: string) => string }) {
+  const { t } = useI18n();
+  if (!models.length) return null;
+  const totalTok = models.reduce((sum, m) => sum + m.tokens, 0);
+  const shown = models.slice(0, 3);
+  const extra = models.length - shown.length;
+  const tip = models
+    .map(m => `${modelLabel(m.model)}: ${compact(m.tokens)}${totalTok > 0 ? ` (${formatPercent(m.tokens / totalTok)})` : ''} · ${exact(m.turns)}`)
+    .join('\n');
+  return (
+    <span className="pd-thread-models" title={tip}>
+      {shown.map(m => (
+        <span key={m.model} className="pd-model-chip">
+          <i style={{ background: usageColor(m.model) }} />
+          <span>{modelLabel(m.model)}</span>
+        </span>
+      ))}
+      {extra > 0 ? <span className="pd-model-chip is-more">+{extra}</span> : null}
+      {models.length > 1 ? <Info label={t('desktopDevices.modelsUsed')} message={tip} /> : null}
+    </span>
+  );
+}
+
+function formatBucketShort(key: string, granularity: SeriesGranularity): string {
+  if (granularity === 'hour') return `${key}:00`;
+  if (granularity === 'month') return key;
+  return key.slice(5).replace('-', '/');
+}
+
+function ThreadDetailCard({
+  node,
+  bucketKeys,
+  granularity,
+  metric,
+  usageColor,
+  onClose,
+}: {
+  node: ThreadTreeNode;
+  bucketKeys: readonly string[];
+  granularity: SeriesGranularity;
+  metric: UsageMetric;
+  usageColor: (id: string) => string;
+  onClose(): void;
+}) {
+  const { t, formatNumber } = useI18n();
+  const seg = compositionSegments(node.total);
+  const hit = cacheHitRate(node.total.cachedTokens, node.total.inputTokens);
+  const seriesByKey = new Map(node.series.map(pt => [pt.key, pt]));
+  const keys = bucketKeys.length ? bucketKeys : node.series.map(pt => pt.key);
+  const values = keys.map(key => {
+    const pt = seriesByKey.get(key);
+    return pt ? (metric === 'tokens' ? pt.tokens : pt.costUsd ?? 0) : 0;
+  });
+  const maxVal = Math.max(1, ...values);
+  const totalModelTokens = node.models.reduce((sum, m) => sum + m.tokens, 0);
+  const exactCost = node.total.costUsd == null
+    ? '—'
+    : `${node.total.unpricedTokens || node.total.partial ? '≥ ' : ''}$${formatNumber(node.total.costUsd, { maximumSignificantDigits: 12 })}`;
+
+  return (
+    <div className="pd-thread-detail" data-testid="thread-detail-card">
+      <header className="pd-thread-detail-head">
+        <div className="pd-thread-detail-title">
+          <strong>{node.title}</strong>
+          {!node.deleted && !node.isOthers ? (
+            <Link className="pd-thread-open-link" to={threadHref(node.threadId, node.deviceId)}>
+              {t('desktopDevices.openThread')}<ArrowUpRight size={12} aria-hidden />
+            </Link>
+          ) : null}
+        </div>
+        <button type="button" className="pd-icon-button" aria-label={t('desktopDevices.closeDetails')} onClick={onClose}>
+          <X size={14} aria-hidden />
+        </button>
+      </header>
+      <div className="pd-thread-detail-metrics">
+        <div><span>{t('desktopDevices.turnsColumn')}</span><b>{exact(node.total.turns)}</b></div>
+        <div><span>{t('desktopDevices.tokens')}</span><b title={exact(node.total.tokens)}>{compact(node.total.tokens)}</b></div>
+        <div><span>{t('desktopDevices.cost')}</span><b title={exactCost}>{costLabel(node.total)}</b></div>
+        <div><span>{t('desktopDevices.cacheHitRate')}</span><b>{formatPercent(hit)}</b></div>
+        <div><span>{t('desktopDevices.compUncachedInput')}</span><b>{compact(seg.uncachedInput)}</b></div>
+        <div><span>{t('desktopDevices.compCacheRead')}</span><b>{compact(seg.cacheRead)}</b></div>
+        <div><span>{t('desktopDevices.compCacheWrite')}</span><b>{compact(seg.cacheWrite)}</b></div>
+        <div><span>{t('desktopDevices.compOutput')}</span><b>{compact(seg.output)}</b></div>
+        {seg.reasoning > 0 ? <div><span>{t('desktopDevices.compReasoning')}</span><b>{compact(seg.reasoning)}</b></div> : null}
+      </div>
+      <div className="pd-thread-detail-grid">
+        {keys.length > 0 ? (
+          <div className="pd-thread-detail-chart">
+            <span className="pd-detail-subhead">{t('desktopDevices.byTimeBucket')}</span>
+            <div className="pd-mini-bars" role="img" aria-label={t('desktopDevices.byTimeBucket')}>
+              {keys.map((key, index) => {
+                const v = values[index]!;
+                const h = v > 0 ? Math.max(8, Math.round((v / maxVal) * 100)) : 0;
+                const label = `${formatBucketShort(key, granularity)}: ${metric === 'tokens' ? exact(v) : money(v)}`;
+                return (
+                  <span key={key} className="pd-mini-bar-col" title={label}>
+                    <i style={{ height: `${h}%` }} />
+                  </span>
+                );
+              })}
+            </div>
+            <div className="pd-mini-bars-axis">
+              <span>{formatBucketShort(keys[0]!, granularity)}</span>
+              {keys.length > 2 ? <span>{formatBucketShort(keys[Math.floor(keys.length / 2)]!, granularity)}</span> : null}
+              {keys.length > 1 ? <span>{formatBucketShort(keys[keys.length - 1]!, granularity)}</span> : null}
+            </div>
+          </div>
+        ) : null}
+        {node.models.length > 0 ? (
+          <div className="pd-thread-detail-models">
+            <span className="pd-detail-subhead">{t('desktopDevices.modelsUsed')}</span>
+            <ul>
+              {node.models.map(m => (
+                <li key={m.model}>
+                  <i style={{ background: usageColor(m.model) }} />
+                  <span className="pd-detail-model-name"><MiddleName name={modelLabel(m.model)} /></span>
+                  <span className="pd-detail-model-meta">{exact(m.turns)} · {compact(m.tokens)} · {totalModelTokens > 0 ? formatPercent(m.tokens / totalModelTokens) : '—'}</span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function RowDetailInline({ row }: { row: UsageRow }) {
+  const { t } = useI18n();
+  const seg = compositionSegments(row);
+  const hit = cacheHitRate(row.cachedTokens, row.inputTokens);
+  return (
+    <div className="pd-row-inline-detail">
+      <span>{t('desktopDevices.turnsColumn')}: <b>{exact(row.turns)}</b></span>
+      <span>{t('desktopDevices.cost')}: <b>{costLabel(row)}</b></span>
+      <span>{t('desktopDevices.cacheHitRate')}: <b>{formatPercent(hit)}</b></span>
+      <span>{t('desktopDevices.compUncachedInput')}: <b>{compact(seg.uncachedInput)}</b></span>
+      <span>{t('desktopDevices.compCacheRead')}: <b>{compact(seg.cacheRead)}</b></span>
+      <span>{t('desktopDevices.compCacheWrite')}: <b>{compact(seg.cacheWrite)}</b></span>
+      <span>{t('desktopDevices.compOutput')}: <b>{compact(seg.output)}</b></span>
+      {row.lastActivityAt ? <span>{t('desktopDevices.lastActivityColumn')}: <b>{age(row.lastActivityAt)}</b></span> : null}
+    </div>
+  );
+}
+
+export interface UsageBreakdownProps {
+  dimension: BreakdownDimension;
+  onDimension(value: BreakdownDimension): void;
+  viewMode: 'table' | 'map';
+  onViewMode(value: 'table' | 'map'): void;
+  showMapToggle?: boolean;
+  metric: UsageMetric;
+  range: StatsRange;
+  models: UsageRow[];
+  threads: ThreadTreeNode[];
+  workspaces: UsageRow[];
+  devices: UsageRow[];
+  agents: UsageRow[];
+  families: UsageRow[];
+  originRows: UsageRow[];
+  total: UsageRow;
+  partial: boolean;
+  origins: Record<TurnOrigin, number>;
+  multiDevice: boolean;
+  unsupportedNotice: { allUnsupported: boolean; supportedCount: number; unsupportedDevices: string[] };
+  bucketKeys: readonly string[];
+  granularity: SeriesGranularity;
+  refreshing?: boolean;
+  onShowAll?(): void;
+  renderMap?(data: { rows: UsageRow[]; threads: ThreadTreeNode[]; totalMetric: number }): ReactNode;
+}
+
+const DIMENSIONS: readonly BreakdownDimension[] = ['model', 'thread', 'workspace', 'device', 'agent', 'family', 'origin'];
+
+function dimensionLabelKey(dim: BreakdownDimension) {
+  switch (dim) {
+    case 'model': return 'desktopDevices.model' as const;
+    case 'thread': return 'desktopDevices.groupThread' as const;
+    case 'workspace': return 'desktopDevices.workspace' as const;
+    case 'device': return 'desktopDevices.device' as const;
+    case 'agent': return 'desktopDevices.groupAgent' as const;
+    case 'family': return 'desktopDevices.groupFamily' as const;
+    case 'origin': return 'desktopDevices.groupOrigin' as const;
+  }
+}
+
+export function UsageBreakdown({
+  dimension,
+  onDimension,
+  viewMode,
+  onViewMode,
+  showMapToggle = true,
+  metric,
+  range,
+  models,
+  threads,
+  workspaces,
+  devices,
+  agents,
+  families,
+  originRows,
+  total,
+  partial,
+  origins,
+  multiDevice,
+  unsupportedNotice,
+  bucketKeys,
+  granularity,
+  refreshing = false,
+  onShowAll,
+  renderMap,
+}: UsageBreakdownProps) {
+  const { t, formatNumber } = useI18n();
+  const { deviceColor, usageColor, familyColor, originColor, agentColor, workspaceColor } = useUsageColors(
+    devices.map(d => d.id),
+    models.map(m => m.id),
+    agents.map(a => a.id),
+    workspaces.map(w => w.id),
+  );
+  const tableRef = useRef<HTMLDivElement | null>(null);
+  const [search, setSearch] = useState('');
+  const [sortCol, setSortCol] = useState<SortColumn | null>(null);
+  const [sortDir, setSortDir] = useState<SortDirection>('desc');
+  const [focused, setFocused] = useState<string | null>(null);
+  const [expandedThreads, setExpandedThreads] = useState<Set<string>>(new Set());
+  const [detailKey, setDetailKey] = useState<string | null>(null);
+  const anchor = useRef<{ element: HTMLElement; top: number } | null>(null);
+
+  useAgentArt(tableRef, [dimension, threads, agents, expandedThreads, search]);
+
+  useLayoutEffect(() => {
+    if (anchor.current) {
+      const { element, top } = anchor.current;
+      let parent = element.parentElement;
+      while (parent && parent.scrollHeight <= parent.clientHeight) parent = parent.parentElement;
+      const delta = element.getBoundingClientRect().top - top;
+      if (delta) {
+        if (parent) parent.scrollTop += delta;
+        else window.scrollBy(0, delta);
+      }
+      anchor.current = null;
+    }
+  }, [expandedThreads]);
+
+  const activeSortCol: SortColumn = sortCol ?? (metric === 'cost' ? 'cost' : 'tokens');
+  const activeSortDir: SortDirection = sortCol ? sortDir : 'desc';
+
+  const toggleSort = (col: SortColumn) => {
+    if (activeSortCol === col && sortCol !== null) {
+      setSortDir(prev => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortCol(col);
+      setSortDir(col === 'name' ? 'asc' : 'desc');
+    }
+  };
+
+  const swatchColor = (dim: BreakdownDimension, id: string, thread?: ThreadTreeNode): string => {
+    if (dim === 'model') return usageColor(id);
+    if (dim === 'family') return familyColor(id as ModelFamily);
+    if (dim === 'device') return deviceColor(id);
+    if (dim === 'origin') return originColor(id as TurnOrigin);
+    if (dim === 'agent') return agentColor(id);
+    if (dim === 'workspace') return workspaceColor(id);
+    if (thread?.models[0]) return usageColor(thread.models[0].model);
+    return 'var(--usage-other)';
+  };
+
+  const query = search.trim().toLowerCase();
+
+  const flatRows: UsageRow[] = useMemo(() => {
+    const raw = dimension === 'model'
+      ? models
+      : dimension === 'workspace'
+        ? workspaces
+        : dimension === 'device'
+          ? devices.filter(d => !d.unknown)
+          : dimension === 'agent'
+            ? agents
+            : dimension === 'family'
+              ? families
+              : dimension === 'origin'
+                ? originRows
+                : [];
+    const filtered = query
+      ? raw.filter(r => r.label.toLowerCase().includes(query) || (r.deviceName?.toLowerCase().includes(query) ?? false) || r.id.toLowerCase().includes(query))
+      : raw;
+    const sorted = [...filtered].sort((a, b) => {
+      let cmp = 0;
+      switch (activeSortCol) {
+        case 'name': cmp = a.label.localeCompare(b.label); break;
+        case 'turns': cmp = a.turns - b.turns; break;
+        case 'tokens': cmp = a.tokens - b.tokens; break;
+        case 'cost': cmp = (a.costUsd ?? -1) - (b.costUsd ?? -1); break;
+        case 'share': cmp = metricValue(a, metric) - metricValue(b, metric); break;
+        case 'last': cmp = (a.lastActivityAt ?? '').localeCompare(b.lastActivityAt ?? ''); break;
+      }
+      return (activeSortDir === 'desc' ? -cmp : cmp) || a.label.localeCompare(b.label);
+    });
+    return sorted;
+  }, [activeSortCol, activeSortDir, agents, devices, dimension, families, metric, models, originRows, query, workspaces]);
+
+  const filteredThreads: ThreadTreeNode[] = useMemo(() => {
+    if (dimension !== 'thread') return [];
+    const matchesNode = (node: ThreadTreeNode): boolean => {
+      if (!query) return true;
+      if (
+        node.title.toLowerCase().includes(query)
+        || node.deviceName.toLowerCase().includes(query)
+        || (node.workspaceLabel?.toLowerCase().includes(query) ?? false)
+        || node.models.some(m => m.model.toLowerCase().includes(query))
+      ) return true;
+      return node.children.some(matchesNode);
+    };
+    const list = threads.filter(matchesNode);
+    return [...list].sort((a, b) => {
+      if (Boolean(a.isOthers) !== Boolean(b.isOthers)) return a.isOthers ? 1 : -1;
+      if (Boolean(a.deleted) !== Boolean(b.deleted)) return a.deleted ? 1 : -1;
+      let cmp = 0;
+      switch (activeSortCol) {
+        case 'name': cmp = a.title.localeCompare(b.title); break;
+        case 'turns': cmp = a.total.turns - b.total.turns; break;
+        case 'tokens': cmp = a.total.tokens - b.total.tokens; break;
+        case 'cost': cmp = (a.total.costUsd ?? -1) - (b.total.costUsd ?? -1); break;
+        case 'share': cmp = metricValue(a.total, metric) - metricValue(b.total, metric); break;
+        case 'last': cmp = (a.lastActivityAt ?? '').localeCompare(b.lastActivityAt ?? ''); break;
+      }
+      return (activeSortDir === 'desc' ? -cmp : cmp) || a.title.localeCompare(b.title);
+    });
+  }, [activeSortCol, activeSortDir, dimension, metric, query, threads]);
+
+  // Donut follows the active dimension.
+  const donutItems = useMemo(() => {
+    if (dimension === 'thread') {
+      return filteredThreads.map(node => ({
+        id: node.key,
+        label: node.title,
+        row: node.total,
+        color: swatchColor('thread', node.key, node),
+      }));
+    }
+    return flatRows.map(row => ({
+      id: row.id,
+      label: row.label,
+      row,
+      color: swatchColor(dimension, row.id),
+    }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dimension, filteredThreads, flatRows]);
+
+  const dimTotalMetric = donutItems.reduce((sum, item) => sum + metricValue(item.row, metric), 0);
+  const focusedItem = donutItems.find(item => item.id === focused);
+  const exactCost = (row: UsageRow) => row.costUsd == null ? '—' : `${row.unpricedTokens || row.partial ? '≥ ' : ''}$${formatNumber(row.costUsd, { maximumSignificantDigits: 12 })}`;
+  const priceInfo = (row: UsageRow) => row.costUsd == null ? t('desktopDevices.priceUnknown') : row.unpricedTokens ? t('desktopDevices.priceCoverage', { tokens: exact(row.unpricedTokens) }) : t('desktopDevices.unpricedUnknown');
+  const breakdownInfo = (row: UsageRow) => row.tokenUnknown && !row.tokens ? t('desktopDevices.unknownUsage') : t('desktopDevices.usageBreakdown', { input: row.inputTokens == null ? '—' : exact(row.inputTokens), read: row.cachedTokens == null ? '—' : exact(row.cachedTokens), write: row.cacheWriteTokens == null ? '—' : exact(row.cacheWriteTokens), output: row.outputTokens == null ? '—' : exact(row.outputTokens), reasoning: row.reasoningTokens == null ? '—' : exact(row.reasoningTokens) });
+  const originHint = t('desktopDevices.turnOrigins', Object.fromEntries(Object.entries(origins).map(([key, count]) => [key, exact(count)])));
+  const totalValueText = total.unknown || (metric === 'tokens' && total.tokenUnknown && !total.tokens) ? '—' : metric === 'tokens' ? compact(total.tokens) : costLabel(total);
+  const emptyDonutNote = dimTotalMetric
+    ? null
+    : metric === 'cost' && total.costUsd == null
+      ? t('desktopDevices.priceUnknown')
+      : total.tokenUnknown
+        ? t('desktopDevices.unknownUsage')
+        : !donutItems.length
+          ? t('desktopDevices.noModels')
+          : null;
+
+  const usageNumber = (content: ReactNode, info?: ReactNode) => (
+    <span className="pd-usage-number"><span>{content}</span><span>{info}</span></span>
+  );
+
+  const sortHeader = (col: SortColumn, label: string, className?: string) => (
+    <th
+      scope="col"
+      className={className}
+      aria-sort={activeSortCol === col ? (activeSortDir === 'desc' ? 'descending' : 'ascending') : 'none'}
+    >
+      <button type="button" className={`pd-sort-btn${activeSortCol === col ? ' is-active' : ''}`} onClick={() => toggleSort(col)}>
+        <span>{label}</span>
+        {activeSortCol === col ? <span className="pd-sort-arrow" aria-hidden>{activeSortDir === 'desc' ? '▾' : '▴'}</span> : null}
+      </button>
+    </th>
+  );
+
+  const renderThreadNode = (node: ThreadTreeNode, depth: number): ReactNode => {
+    const isExpanded = expandedThreads.has(node.key);
+    const hasKids = node.children.length > 0;
+    const rowData = depth === 0 || hasKids ? node.total : node.self;
+    const shareText = dimTotalMetric && (metric !== 'cost' || rowData.costUsd != null)
+      ? `${(metricValue(rowData, metric) / dimTotalMetric * 100).toFixed(1)}%`
+      : '—';
+    const isDetailOpen = detailKey === node.key;
+    const toggleExpand = (event: React.MouseEvent<HTMLButtonElement>) => {
+      event.stopPropagation();
+      anchor.current = { element: event.currentTarget, top: event.currentTarget.getBoundingClientRect().top };
+      setExpandedThreads(prev => {
+        const next = new Set(prev);
+        if (next.has(node.key)) next.delete(node.key);
+        else next.add(node.key);
+        return next;
+      });
+    };
+    const toggleDetail = () => setDetailKey(prev => (prev === node.key ? null : node.key));
+    const agentKey = themeAgentKey(node.agentId || node.provider);
+    const metaParts: string[] = [];
+    if (multiDevice && depth === 0 && !node.deleted && !node.isOthers) metaParts.push(node.deviceName);
+    if (node.workspaceLabel && depth === 0) metaParts.push(node.workspaceLabel);
+
+    return (
+      <Fragment key={node.key}>
+        <tr
+          className={`pd-thread-row${depth > 0 ? ' is-child' : ''}${isDetailOpen ? ' is-selected' : ''}`}
+          data-active={focused === node.key || isDetailOpen || undefined}
+          data-depth={depth}
+          onMouseEnter={() => setFocused(node.key)}
+          onMouseLeave={() => setFocused(null)}
+          onClick={toggleDetail}
+          onKeyDown={event => {
+            if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+              event.preventDefault();
+              toggleDetail();
+            }
+          }}
+          tabIndex={0}
+        >
+          <th scope="row" aria-label={node.title}>
+            <div className="pd-thread-cell" style={depth > 0 ? { paddingLeft: `${depth * 20}px` } : undefined}>
+              <div className="pd-thread-main-line">
+                {hasKids ? (
+                  <button
+                    type="button"
+                    className="pd-tree-chevron"
+                    aria-expanded={isExpanded}
+                    aria-label={isExpanded ? t('desktopDevices.collapseDelegates') : t('desktopDevices.expandDelegates')}
+                    onClick={toggleExpand}
+                  >
+                    {isExpanded ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}
+                  </button>
+                ) : (
+                  <span className="pd-tree-chevron-slot" aria-hidden />
+                )}
+                {agentKey ? <AgentChip agent={agentKey} /> : <i className="pd-swatch-dot" style={{ background: swatchColor('thread', node.key, node) }} />}
+                {!node.deleted && !node.isOthers ? (
+                  <Link
+                    className="pd-thread-title-link"
+                    to={threadHref(node.threadId, node.deviceId)}
+                    onClick={event => event.stopPropagation()}
+                    title={node.title}
+                  >
+                    <span className="pd-thread-title-text">{node.title}</span>
+                  </Link>
+                ) : (
+                  <span className="pd-thread-title-muted">{node.title}</span>
+                )}
+                {node.descendantCount > 0 ? (
+                  <span className="pd-delegate-badge">{t('desktopDevices.inclDelegates', { count: node.descendantCount })}</span>
+                ) : null}
+              </div>
+              {(metaParts.length > 0 || node.models.length > 0) ? (
+                <div className="pd-thread-sub-line">
+                  {metaParts.length > 0 ? <span className="pd-thread-meta">{metaParts.join(' · ')}</span> : null}
+                  <ThreadModelChips models={depth > 0 && !hasKids ? node.selfModels : node.models} usageColor={usageColor} />
+                </div>
+              ) : null}
+            </div>
+          </th>
+          <td className="pd-col-turns" data-label={t('desktopDevices.turnsColumn')}>{compact(rowData.turns)}</td>
+          <td className="pd-col-tokens" data-label={t('desktopDevices.tokens')}>
+            <div className="pd-tok-stack">
+              {usageNumber(<span title={exact(rowData.tokens)}>{rowData.tokenUnknown && !rowData.tokens ? '—' : compact(rowData.tokens)}</span>, <Info message={breakdownInfo(rowData)} />)}
+              {node.descendantCount > 0 && node.self.tokens > 0 ? (
+                <span className="pd-self-sub">{t('desktopDevices.selfUsage', { value: compact(node.self.tokens) })}</span>
+              ) : null}
+            </div>
+          </td>
+          <td className="pd-col-comp" data-label={t('desktopDevices.compositionColumn')}>
+            <CompositionBar row={rowData} />
+          </td>
+          <td className="pd-col-cost" data-label={t('desktopDevices.cost')} title={exactCost(rowData)}>
+            {usageNumber(costLabel(rowData), rowData.costUsd == null || rowData.unpricedTokens || rowData.partial ? <Info message={priceInfo(rowData)} /> : null)}
+          </td>
+          <td className="pd-col-share" data-col="share" data-label={t('desktopDevices.share')}>{shareText}</td>
+          <td className="pd-col-last" data-label={t('desktopDevices.lastActivityColumn')} title={node.lastActivityAt ?? ''}>
+            {node.lastActivityAt ? age(node.lastActivityAt) : '—'}
+          </td>
+        </tr>
+        {isDetailOpen ? (
+          <tr className="pd-detail-row">
+            <td colSpan={7}>
+              <ThreadDetailCard
+                node={node}
+                bucketKeys={bucketKeys}
+                granularity={granularity}
+                metric={metric}
+                usageColor={usageColor}
+                onClose={() => setDetailKey(null)}
+              />
+            </td>
+          </tr>
+        ) : null}
+        {isExpanded ? node.children.map(child => renderThreadNode(child, depth + 1)) : null}
+      </Fragment>
+    );
+  };
+
+  let offset = 0;
+  const colNameLabel = t(dimensionLabelKey(dimension));
+  const isThreadDim = dimension === 'thread';
+  const rowCount = isThreadDim ? filteredThreads.length : flatRows.length;
+
+  return (
+    <div className="pd-breakdown" ref={tableRef}>
+      <div className="pd-breakdown-bar">
+        <span className="pd-bar-label">{t('desktopDevices.groupBy')}</span>
+        <div className="pd-segment pd-group-segment" role="group" aria-label={t('desktopDevices.groupBy')}>
+          {DIMENSIONS.map(dim => (
+            <button key={dim} type="button" aria-pressed={dimension === dim} onClick={() => { onDimension(dim); setFocused(null); setDetailKey(null); }}>
+              {t(dimensionLabelKey(dim))}
+            </button>
+          ))}
+        </div>
+        {showMapToggle ? (
+          <div className="pd-segment pd-view-segment" role="group" aria-label={t('desktopDevices.viewMode')}>
+            <button type="button" aria-pressed={viewMode === 'table'} onClick={() => onViewMode('table')}>{t('desktopDevices.viewTable')}</button>
+            <button type="button" aria-pressed={viewMode === 'map'} onClick={() => onViewMode('map')}>{t('desktopDevices.viewMap')}</button>
+          </div>
+        ) : null}
+        <label className="pd-search-box">
+          <Search size={12} aria-hidden />
+          <input
+            type="search"
+            value={search}
+            onChange={event => setSearch(event.target.value)}
+            placeholder={t('desktopDevices.searchBreakdown')}
+            aria-label={t('desktopDevices.searchBreakdown')}
+          />
+          {search ? (
+            <button type="button" className="pd-search-clear" aria-label={t('desktopDevices.closeDetails')} onClick={() => setSearch('')}>
+              <X size={11} aria-hidden />
+            </button>
+          ) : null}
+        </label>
+      </div>
+
+      {unsupportedNotice.unsupportedDevices.length > 0 ? (
+        <div className="pd-fleet-notice" role="status">
+          {unsupportedNotice.allUnsupported
+            ? `${t('desktopDevices.dimensionAllNeedUpdate')} (${unsupportedNotice.unsupportedDevices.join(t('desktopDevices.listSeparator'))})`
+            : t('desktopDevices.mixedFleetNotice', {
+                updated: unsupportedNotice.supportedCount,
+                devices: unsupportedNotice.unsupportedDevices.join(t('desktopDevices.listSeparator')),
+              })}
+        </div>
+      ) : null}
+
+      {unsupportedNotice.allUnsupported ? null : viewMode === 'map' && renderMap ? (
+        renderMap({ rows: flatRows, threads: filteredThreads, totalMetric: dimTotalMetric })
+      ) : (
+        <>
+          <div className="pd-account-models" data-refreshing={refreshing || undefined}>
+            <div className="pd-donut-wrap">
+              {/* UI principles §18 exception: retains the existing overview donut alongside the 5-part composition bars and full numeric table. */}
+              <svg className="pd-donut" viewBox="0 0 180 180" role="group" aria-label={t('desktopDevices.models')} onMouseLeave={() => setFocused(null)}>
+                <circle cx="90" cy="90" r="64" fill="none" stroke="var(--theme-hover)" strokeWidth="22" />
+                {donutItems.filter(item => metricValue(item.row, metric) > 0).map(item => {
+                  const share = metricValue(item.row, metric) / dimTotalMetric;
+                  const start = offset;
+                  offset += share;
+                  const label = `${item.label} · ${metric === 'tokens' ? exact(item.row.tokens) : exactCost(item.row)} · ${(share * 100).toFixed(1)}%`;
+                  return (
+                    <circle
+                      key={item.id}
+                      cx="90"
+                      cy="90"
+                      r="64"
+                      fill="none"
+                      stroke={item.color}
+                      strokeWidth={focused === item.id ? 26 : 22}
+                      pathLength="1"
+                      strokeDasharray={`${share} ${1 - share}`}
+                      strokeDashoffset={-start}
+                      transform="rotate(-90 90 90)"
+                      tabIndex={0}
+                      aria-label={label}
+                      onFocus={() => setFocused(item.id)}
+                      onBlur={() => setFocused(null)}
+                      onMouseEnter={() => setFocused(item.id)}
+                    >
+                      <title>{label}</title>
+                    </circle>
+                  );
+                })}
+                <text x="90" y="86" textAnchor="middle" className="pd-donut-value" style={{ fontSize: metric === 'cost' ? 17 : 21 }}>{totalValueText}</text>
+                <text x="90" y="105" textAnchor="middle" className="pd-donut-caption">{t(metric === 'tokens' ? 'desktopDevices.tokens' : 'desktopDevices.cost')}</text>
+              </svg>
+              {focusedItem ? (
+                <div role="tooltip" className="pd-donut-tip">
+                  {focusedItem.label} · {metric === 'tokens' ? exact(focusedItem.row.tokens) : exactCost(focusedItem.row)}
+                </div>
+              ) : null}
+              {emptyDonutNote ? <span className="pd-donut-empty">{emptyDonutNote}</span> : null}
+            </div>
+
+            <div className="pd-table-wrap">
+              <table className={`pd-usage-table pd-breakdown-table${isThreadDim ? ' is-threads' : ''}`}>
+                <thead>
+                  <tr>
+                    {sortHeader('name', colNameLabel, 'pd-col-name')}
+                    {sortHeader('turns', t('desktopDevices.turnsColumn'), 'pd-col-turns')}
+                    {sortHeader('tokens', t('desktopDevices.tokens'), 'pd-col-tokens')}
+                    <th scope="col" className="pd-col-comp">{t('desktopDevices.compositionColumn')}</th>
+                    {sortHeader('cost', t('desktopDevices.cost'), 'pd-col-cost')}
+                    {sortHeader('share', t('desktopDevices.share'), 'pd-col-share')}
+                    {sortHeader('last', t('desktopDevices.lastActivityColumn'), 'pd-col-last')}
+                  </tr>
+                </thead>
+                <tbody>
+                  {isThreadDim
+                    ? filteredThreads.map(node => renderThreadNode(node, 0))
+                    : flatRows.map(row => {
+                        const isOpen = detailKey === row.id;
+                        const shareText = dimTotalMetric && (metric !== 'cost' || row.costUsd != null)
+                          ? `${(metricValue(row, metric) / dimTotalMetric * 100).toFixed(1)}%`
+                          : '—';
+                        const agentKey = dimension === 'agent' ? themeAgentKey(row.id) : undefined;
+                        return (
+                          <Fragment key={row.id}>
+                            <tr
+                              data-active={focused === row.id || isOpen || undefined}
+                              className={isOpen ? 'is-selected' : undefined}
+                              onMouseEnter={() => setFocused(row.id)}
+                              onMouseLeave={() => setFocused(null)}
+                              onClick={() => setDetailKey(prev => (prev === row.id ? null : row.id))}
+                            >
+                              <th scope="row" aria-label={row.label}>
+                                <span className="pd-model-name" data-muted={row.id === '<synthetic>' || undefined}>
+                                  {agentKey ? <AgentChip agent={agentKey} /> : <i style={{ background: swatchColor(dimension, row.id) }} />}
+                                  <MiddleName name={row.label || t('desktopDevices.unknownModel')} />
+                                  {dimension === 'workspace' && multiDevice && row.deviceName ? (
+                                    <span className="pd-row-device-tag">{row.deviceName}</span>
+                                  ) : null}
+                                  {dimension === 'model' ? <Info label={t('desktopDevices.fullModelName')} message={row.label} /> : null}
+                                </span>
+                              </th>
+                              <td className="pd-col-turns" data-label={t('desktopDevices.turnsColumn')} title={originHint}>{compact(row.turns)}</td>
+                              <td className="pd-col-tokens" data-label={t('desktopDevices.tokens')}>
+                                {usageNumber(<span title={exact(row.tokens)}>{row.tokenUnknown && !row.tokens ? '—' : compact(row.tokens)}</span>, <Info message={breakdownInfo(row)} />)}
+                              </td>
+                              <td className="pd-col-comp" data-label={t('desktopDevices.compositionColumn')}>
+                                <CompositionBar row={row} />
+                              </td>
+                              <td className="pd-col-cost" data-label={t('desktopDevices.cost')} title={exactCost(row)}>
+                                {usageNumber(costLabel(row), row.costUsd == null || row.unpricedTokens || row.partial ? <Info message={priceInfo(row)} /> : null)}
+                              </td>
+                              <td className="pd-col-share" data-col="share" data-label={t('desktopDevices.share')}>{shareText}</td>
+                              <td className="pd-col-last" data-label={t('desktopDevices.lastActivityColumn')} title={row.lastActivityAt ?? ''}>
+                                {row.lastActivityAt ? age(row.lastActivityAt) : '—'}
+                              </td>
+                            </tr>
+                            {isOpen ? (
+                              <tr className="pd-detail-row">
+                                <td colSpan={7}><RowDetailInline row={row} /></td>
+                              </tr>
+                            ) : null}
+                          </Fragment>
+                        );
+                      })}
+                  {rowCount === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="pd-table-empty">
+                        {query
+                          ? t('desktopDevices.noMatchingRows')
+                          : t(total.unknown ? 'desktopDevices.usageNeedsUpdate' : total.turns ? 'desktopDevices.noModels' : 'desktopDevices.noUsage')}
+                        {!query && partial && !total.unknown ? <Info message={t('desktopDevices.usagePartial')} /> : null}
+                        {!query && total.unknown && range !== 'all' && onShowAll ? (
+                          <button type="button" className="pd-link" onClick={onShowAll}>{t('desktopDevices.usageShowAll')}</button>
+                        ) : null}
+                      </td>
+                    </tr>
+                  ) : null}
+                </tbody>
+                <tfoot>
+                  <tr>
+                    <th scope="row">{t('desktopDevices.total')}</th>
+                    <td className="pd-col-turns" data-label={t('desktopDevices.turnsColumn')} title={originHint}>{total.unknown ? '—' : compact(total.turns)}</td>
+                    <td className="pd-col-tokens" data-label={t('desktopDevices.tokens')} title={exact(total.tokens)}>
+                      {usageNumber(total.unknown || (total.tokenUnknown && !total.tokens) ? '—' : compact(total.tokens))}
+                    </td>
+                    <td className="pd-col-comp">{!total.unknown ? <CompositionBar row={total} /> : null}</td>
+                    <td className="pd-col-cost" data-label={t('desktopDevices.cost')} title={exactCost(total)}>
+                      {usageNumber(costLabel(total), total.unpricedTokens || total.partial || total.costUsd == null ? <Info message={priceInfo(total)} /> : null)}
+                    </td>
+                    <td className="pd-col-share" />
+                    <td className="pd-col-last" />
+                  </tr>
+                </tfoot>
+              </table>
+              <CompositionLegend />
+            </div>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

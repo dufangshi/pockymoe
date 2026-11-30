@@ -4,11 +4,98 @@ import { running, type DesktopIndex } from '../data/types';
 
 export type StatsRange = 'today' | '7d' | '30d' | 'all';
 export type TurnOrigin = 'owner' | 'guest' | 'agent' | 'automation' | 'unknown';
+export type ModelFamily = 'gpt' | 'claude' | 'gemini' | 'deepseek' | 'grok' | 'other';
+export type SeriesGranularity = 'hour' | 'day' | 'week' | 'month';
 export interface UsageValues {
-  turns: number; tokens: number; costUsd: number | null; unpricedTokens?: number; usageTurns?: number; partialUsageTurns?: number; requests?: number | null; knownRequests?: number;
+  turns: number; tokens: number; costUsd: number | null; cacheSavingsUsd?: number | null; unpricedTokens?: number; usageTurns?: number; partialUsageTurns?: number; requests?: number | null; knownRequests?: number;
   inputTokens?: number; cachedTokens?: number; cacheWriteTokens?: number; outputTokens?: number; reasoningTokens?: number;
 }
 export interface HourBucket extends UsageValues { hour: number; failed: number }
+export interface ThreadModelUsage { model: string; tokens: number; turns: number }
+export interface ThreadSeriesPoint { key: string; tokens: number; costUsd: number | null; turns: number }
+export interface ThreadUsageRow extends UsageValues {
+  threadId: string;
+  title: string;
+  workspaceId: string | null;
+  workspaceLabel: string | null;
+  provider: string | null;
+  agentId: string | null;
+  parentThreadId: string | null;
+  rootThreadId: string | null;
+  lastActivityAt: string | null;
+  models: ThreadModelUsage[];
+  series?: ThreadSeriesPoint[];
+  deleted?: boolean;
+  isOthers?: boolean;
+  othersCount?: number;
+}
+export interface ThreadAncestor {
+  threadId: string;
+  title: string;
+  workspaceId: string | null;
+  workspaceLabel: string | null;
+  provider: string | null;
+  agentId: string | null;
+  parentThreadId: string | null;
+  rootThreadId: string | null;
+}
+export interface AgentUsageRow extends UsageValues { agent: string; lastActivityAt?: string | null }
+export interface FamilyUsageRow extends UsageValues { family: ModelFamily; lastActivityAt?: string | null }
+export interface SeriesEntry {
+  turns: number;
+  tokens: number;
+  inputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  costUsd: number | null;
+  unpricedTokens: number;
+}
+export interface SeriesBucket extends SeriesEntry {
+  key: string;
+  byModel: ({ model: string } & SeriesEntry)[];
+  byFamily: ({ family: ModelFamily } & SeriesEntry)[];
+}
+export interface ModelEfficiencyRow {
+  model: string;
+  turns: number;
+  completed: number;
+  failed: number;
+  interrupted: number;
+  durationSamples: number;
+  avgDurationMs: number | null;
+  p50DurationMs: number | null;
+  speedTurns: number;
+  speedOutputTokens: number;
+  speedOutputTimeMs: number;
+  firstTokenMsSum: number;
+  firstTokenRequests: number;
+}
+export interface PreviousSummary {
+  turns: number;
+  completed: number;
+  failed: number;
+  interrupted: number;
+  tokens: number;
+  inputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  costUsd: number | null;
+  cacheSavingsUsd?: number | null;
+  unpricedTokens: number;
+  usageTurns: number;
+  partialUsageTurns: number;
+  durationSamples: number;
+  avgDurationMs: number | null;
+  p50DurationMs: number | null;
+  speedTurns: number;
+  speedOutputTokens: number;
+  speedOutputTimeMs: number;
+  byFamily: { family: ModelFamily; inputTokens: number; cachedTokens: number; tokens: number; costUsd: number | null }[];
+  byModel: { model: string; inputTokens: number; cachedTokens: number; tokens: number; costUsd: number | null }[];
+}
 export interface StatsSummary {
   range: StatsRange;
   generatedAt: string;
@@ -17,14 +104,24 @@ export interface StatsSummary {
   totals: {
     turns: number; completed: number; failed: number; interrupted: number;
     avgDurationMs: number | null; p50DurationMs: number | null; durationSamples?: number | undefined;
-    inputTokens: number; outputTokens: number; cachedTokens: number; costUsd: number | null; unpricedTokens?: number; tokens?: number; usageTurns?: number; partialUsageTurns?: number; cacheWriteTokens?: number; reasoningTokens?: number; knownRequests?: number; requests?: number | null;
+    inputTokens: number; outputTokens: number; cachedTokens: number; costUsd: number | null; cacheSavingsUsd?: number | null; unpricedTokens?: number; tokens?: number; usageTurns?: number; partialUsageTurns?: number; cacheWriteTokens?: number; reasoningTokens?: number; knownRequests?: number; requests?: number | null;
+    speedTurns?: number; speedOutputTokens?: number; speedOutputTimeMs?: number; firstTokenMsSum?: number; firstTokenRequests?: number;
   };
   daily: ({ date: string; failed: number } & UsageValues)[];
   hourly?: HourBucket[];
-  byModel: ({ model: string } & UsageValues)[];
+  byModel: ({ model: string; lastActivityAt?: string | null } & UsageValues)[];
+  byFamily?: FamilyUsageRow[];
+  byAgent?: AgentUsageRow[];
+  byThread?: ThreadUsageRow[];
+  threadAncestors?: ThreadAncestor[];
   byWorkspace: ({ workspaceId: string; label: string; lastActivityAt: string | null } & UsageValues)[];
   longestThreads: { threadId: string; title: string; workspaceId: string; durationMs: number }[];
-  byOrigin?: ({ origin: TurnOrigin } & UsageValues)[];
+  byOrigin?: ({ origin: TurnOrigin; lastActivityAt?: string | null } & UsageValues)[];
+  seriesGranularity?: SeriesGranularity;
+  series?: SeriesBucket[];
+  efficiency?: ModelEfficiencyRow[];
+  activity?: number[][];
+  previous?: PreviousSummary | null;
   activeThreads: number;
   runningTurns: number;
 }
@@ -44,6 +141,28 @@ export const compact = (value: number | null | undefined) => value == null ? '�
 export const exact = (value: number) => formatNumber(value);
 export const money = (value: number | null | undefined) => value == null ? '—' : `$${formatNumber(value, { ...(Math.abs(value) >= 1000 ? { notation: 'compact' as const } : {}), minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 export const turns = (value: number) => translate('desktopDevices.turnCount', { count: value, value: exact(value) });
+/** Cache hit rate = cachedInputTokens / inputTokens; null when input is zero or missing. */
+export function cacheHitRate(cached: number | null | undefined, input: number | null | undefined): number | null {
+  if (input == null || input <= 0 || cached == null || !Number.isFinite(cached) || !Number.isFinite(input)) return null;
+  return Math.min(1, Math.max(0, cached / input));
+}
+export function formatPercent(ratio: number | null | undefined, digits = 1): string {
+  if (ratio == null || !Number.isFinite(ratio)) return '—';
+  return `${(ratio * 100).toFixed(digits)}%`;
+}
+export function formatDeltaPct(current: number | null | undefined, previous: number | null | undefined): { arrow: '↑' | '↓' | '→'; text: string } | null {
+  if (current == null || previous == null || !Number.isFinite(current) || !Number.isFinite(previous) || previous <= 0) return null;
+  const pct = ((current - previous) / previous) * 100;
+  if (Math.abs(pct) < 0.5) return { arrow: '→', text: '0%' };
+  const abs = Math.abs(pct);
+  return { arrow: pct > 0 ? '↑' : '↓', text: `${abs >= 100 ? Math.round(abs) : abs.toFixed(1)}%` };
+}
+export function formatDeltaPoints(currentRatio: number | null | undefined, previousRatio: number | null | undefined): { arrow: '↑' | '↓' | '→'; text: string } | null {
+  if (currentRatio == null || previousRatio == null || !Number.isFinite(currentRatio) || !Number.isFinite(previousRatio)) return null;
+  const pp = (currentRatio - previousRatio) * 100;
+  if (Math.abs(pp) < 0.05) return { arrow: '→', text: '0.0 pp' };
+  return { arrow: pp > 0 ? '↑' : '↓', text: `${Math.abs(pp).toFixed(1)} pp` };
+}
 export function duration(value: number | null | undefined) {
   if (value == null) return '—';
   const seconds = Math.round(value / 1000);
@@ -195,4 +314,45 @@ export function categoryColor(id: string, ids: readonly string[]) {
   const base = `var(--usage-category-${position % 12 + 1})`;
   const cycle = Math.floor(position / 12);
   return cycle ? `color-mix(in oklch, ${base} ${100 / (cycle + 1)}%, var(--theme-fg))` : base;
+}
+
+/** Fixed model-family order; colour follows the family, never its rank. */
+export const FAMILY_ORDER: readonly ModelFamily[] = ['gpt', 'claude', 'gemini', 'deepseek', 'grok', 'other'];
+
+const FAMILY_COLORS: Record<ModelFamily, string> = {
+  gpt: 'var(--usage-category-1)',
+  claude: 'var(--usage-category-3)',
+  gemini: 'var(--usage-category-6)',
+  deepseek: 'var(--usage-category-7)',
+  grok: 'var(--usage-category-5)',
+  other: 'var(--usage-other)',
+};
+
+const ORIGIN_COLORS: Record<TurnOrigin, string> = {
+  owner: 'var(--usage-category-1)',
+  agent: 'var(--usage-category-3)',
+  automation: 'var(--usage-category-5)',
+  guest: 'var(--usage-category-4)',
+  unknown: 'var(--usage-other)',
+};
+
+export const MAX_PALETTE_SLOTS = 12;
+
+export function familyColor(family: ModelFamily): string {
+  return FAMILY_COLORS[family] ?? 'var(--usage-other)';
+}
+
+export function originColor(origin: TurnOrigin): string {
+  return ORIGIN_COLORS[origin] ?? 'var(--usage-other)';
+}
+
+/** Stable non-cycling slot for charts where overflow folds into "Other". */
+export function fixedEntityColor(id: string, inventory: readonly string[]): string {
+  if (id === '__other__' || id === '__others__' || id === '__deleted__' || id === 'other' || id === 'unknown' || id === '<synthetic>') {
+    return 'var(--usage-other)';
+  }
+  const unique = [...new Set(inventory)].filter(item => item !== 'unknown' && item !== '<synthetic>').sort();
+  const position = unique.indexOf(id);
+  if (position < 0 || position >= MAX_PALETTE_SLOTS) return 'var(--usage-other)';
+  return `var(--usage-category-${position + 1})`;
 }
