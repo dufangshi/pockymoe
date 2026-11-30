@@ -6,6 +6,7 @@ export type GitErrorKind =
   | 'offline'
   | 'missing'
   | 'conflict'
+  | 'stashPopConflict'
   | 'rejectedPush'
   | 'diverged'
   | 'overwrite'
@@ -49,7 +50,7 @@ export function isDeviceOfflineError(error: unknown): boolean {
 }
 
 export interface GitErrorContext {
-  action?: 'commit' | 'commitAndPush' | 'generate' | 'push' | 'pull' | 'checkout' | 'abort' | 'read' | undefined;
+  action?: 'commit' | 'commitAndPush' | 'generate' | 'push' | 'pull' | 'stashPop' | 'checkout' | 'abort' | 'read' | undefined;
   commitSucceededOid?: string | null | undefined;
   deviceLabel?: string | undefined;
 }
@@ -126,7 +127,19 @@ export function formatGitError(
     };
   }
 
-  if (/unmerged files|unresolved conflict|fix conflicts and then commit|need to resolve your current index first/i.test(cleaned)) {
+  if (
+    context.action === 'stashPop'
+    || /stash entry is kept in case you need it again/i.test(cleaned)
+  ) {
+    return {
+      kind: 'stashPopConflict',
+      title: gt('stashPopConflictTitle'),
+      body: gt('stashPopConflictBody'),
+      ...(details ? { details } : {}),
+    };
+  }
+
+  if (/unmerged files|unresolved conflict|fix conflicts and then commit|need to resolve your current index first|CONFLICT \(/i.test(cleaned)) {
     return {
       kind: 'conflict',
       title: gt('errConflictsTitle'),

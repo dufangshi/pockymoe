@@ -55,7 +55,11 @@ export function ConfirmDialog({
   }
 
   return <>{marker}{createPortal(
-    <div className="fixed inset-0 z-[95] flex items-center justify-center p-4 sm:p-6">
+    <div
+      data-confirm-dialog="true"
+      className="fixed inset-0 z-[250] pointer-events-auto flex items-center justify-center p-4 sm:p-6"
+      style={{ zIndex: 250, pointerEvents: 'auto' }}
+    >
       <button
         aria-label={translate("workbench.closeConfirmationDialog")}
         className="ui-overlay-scrim absolute inset-0 backdrop-blur-[2px] disabled:cursor-not-allowed"

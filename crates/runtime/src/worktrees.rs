@@ -219,15 +219,13 @@ fn git_options_input_hooks(
     if !status.unwrap().success() {
         let stderr_text = String::from_utf8_lossy(&errors);
         let stdout_text = String::from_utf8_lossy(&bytes);
-        // Hooks often write diagnostic details to stdout as well as stderr.
-        let combined = if allow_hooks && !stdout_text.trim().is_empty() {
-            if stderr_text.trim().is_empty() {
-                stdout_text.into_owned()
-            } else {
-                format!("{stderr_text}\n{stdout_text}")
-            }
-        } else {
-            stderr_text.into_owned()
+        // Many Git commands (stash pop, merge, pull, rebase, hooks) write
+        // conflict or diagnostic details to stdout while stderr is empty.
+        let combined = match (stderr_text.trim().is_empty(), stdout_text.trim().is_empty()) {
+            (true, false) => stdout_text.into_owned(),
+            (false, true) => stderr_text.into_owned(),
+            (false, false) => format!("{stderr_text}\n{stdout_text}"),
+            (true, true) => String::new(),
         };
         bail!("Git operation failed: {combined}");
     }
@@ -956,7 +954,7 @@ impl Supervisor {
         base: Option<&str>,
         path: Option<&str>,
     ) -> Result<Value> {
-        self.worktree_git_diff_options(thread, id, area, base, path, false)
+        self.worktree_git_diff_options(thread, id, area, base, path, None, false)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn worktree_git_diff_options(
@@ -966,11 +964,12 @@ impl Supervisor {
         area: &str,
         base: Option<&str>,
         path: Option<&str>,
+        original_path: Option<&str>,
         ignore_whitespace: bool,
     ) -> Result<Value> {
         let copy = self.selected_copy(thread, id)?;
         let root = Path::new(&copy.path);
-        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-M"];
         let resolved;
         match area {
             "worktree" => {}
@@ -1009,6 +1008,7 @@ impl Supervisor {
                     "--no-ext-diff",
                     "--no-textconv",
                     "--no-color",
+                    "-M",
                     &resolved,
                 ];
             }
@@ -1018,16 +1018,24 @@ impl Supervisor {
             args.push("--ignore-all-space");
         }
         args.push("--");
+        let detected_original;
         if let Some(path) = path {
-            ensure!(
-                !Path::new(path).is_absolute()
-                    && !Path::new(path).components().any(|p| matches!(
-                        p,
-                        std::path::Component::ParentDir | std::path::Component::Prefix(_)
-                    ))
-                    && !path.contains('\0'),
-                "path must be relative to the working copy"
-            );
+            validate_relative_path(path)?;
+            let original = match original_path.filter(|s| !s.is_empty()) {
+                Some(orig) => {
+                    validate_relative_path(orig)?;
+                    Some(orig)
+                }
+                None if area == "index" => {
+                    detected_original = detect_staged_rename_source(root, path);
+                    detected_original.as_deref()
+                }
+                None => None,
+            };
+            if let Some(orig) = original.filter(|orig| *orig != path) {
+                validate_relative_path(orig)?;
+                args.push(orig);
+            }
             args.push(path);
             if area == "worktree" {
                 let names = git(
@@ -1121,6 +1129,40 @@ impl Supervisor {
 mod graph_tests;
 #[cfg(test)]
 mod tests;
+
+fn validate_relative_path(path: &str) -> Result<()> {
+    ensure!(
+        !path.is_empty()
+            && !Path::new(path).is_absolute()
+            && !Path::new(path).components().any(|p| matches!(
+                p,
+                std::path::Component::ParentDir | std::path::Component::Prefix(_)
+            ))
+            && !path.contains('\0'),
+        "path must be relative to the working copy"
+    );
+    Ok(())
+}
+
+fn detect_staged_rename_source(root: &Path, target_path: &str) -> Option<String> {
+    let out = git(root, &["diff", "--cached", "--name-status", "-M", "-z"]).ok()?;
+    let mut parts = out.bytes.split(|&b| b == 0);
+    while let Some(status) = parts.next() {
+        if status.is_empty() {
+            break;
+        }
+        if matches!(status.first(), Some(b'R' | b'C')) {
+            let old = parts.next()?;
+            let new = parts.next()?;
+            if new == target_path.as_bytes() && !old.is_empty() {
+                return Some(String::from_utf8_lossy(old).into_owned());
+            }
+        } else {
+            let _ = parts.next()?;
+        }
+    }
+    None
+}
 
 /// An untracked file as a new-file patch (`--- /dev/null`, `+++ b/path`), cut
 /// to `limit` bytes; the flag says whether it was cut.

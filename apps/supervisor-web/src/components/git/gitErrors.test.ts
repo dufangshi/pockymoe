@@ -40,4 +40,23 @@ describe('gitErrors', () => {
 
     expect(cleanGitStderr('Error: Error: Git operation failed: bad ref')).toBe('bad ref');
   });
+
+  it('G2-03: formats stash pop conflict in plain language while keeping raw stdout in details', () => {
+    const raw = 'Git operation failed: Auto-merging src/app.ts\nCONFLICT (content): Merge conflict in src/app.ts\nOn branch main\nThe stash entry is kept in case you need it again.';
+    setLocale('zh-CN');
+    const zh = formatGitError(new Error(raw), { action: 'stashPop' });
+    expect(zh.kind).toBe('stashPopConflict');
+    expect(zh.title).toContain('拉取已完成');
+    expect(zh.body).toContain('储藏');
+    expect(zh.body).toContain('冲突');
+    expect(zh.details).toContain('CONFLICT (content)');
+    expect(zh.details).toContain('The stash entry is kept');
+
+    setLocale('en');
+    const en = formatGitError(new Error(raw), { action: 'stashPop' });
+    expect(en.kind).toBe('stashPopConflict');
+    expect(en.title).toContain('conflicted');
+    expect(en.body).toContain('safely kept in the stash');
+    expect(en.details).toContain('CONFLICT (content)');
+  });
 });

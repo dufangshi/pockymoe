@@ -9,7 +9,7 @@ it('keeps all Git reads on the selected device and thread scope, encoding paths 
   const signal = new AbortController().signal;
   await fetchThreadWorkingContext('thread/id', 'device-b', signal);
   await fetchThreadGitStatus('thread/id', 'copy&id', 'device-b', signal);
-  await fetchThreadGitDiff('thread/id', 'copy&id', { area: 'branch', base: 'main~2', path: 'dir/a & b.rs' }, 'device-b', signal);
+  await fetchThreadGitDiff('thread/id', 'copy&id', { area: 'branch', base: 'main~2', path: 'dir/a & b.rs', originalPath: 'dir/old & a.rs' }, 'device-b', signal);
   await fetchThreadGitCommits('thread/id', 'copy&id', 30, 'device-b', signal);
   await fetchThreadGitGraph('thread/id', { workingCopyId: 'copy&id', refs: 'all', remotes: true, limit: 200, cursor: 'abc123' }, 'device-b', signal);
   const calls = vi.mocked(deviceRequest).mock.calls;
@@ -21,7 +21,7 @@ it('keeps all Git reads on the selected device and thread scope, encoding paths 
     expect(String(call[1])).toContain('api/threads/thread%2Fid/');
   }
   const diff = new URL(String(calls[2]![1]), 'http://localhost');
-  expect(Object.fromEntries(diff.searchParams)).toEqual({ workingCopyId: 'copy&id', area: 'branch', path: 'dir/a & b.rs', base: 'main~2' });
+  expect(Object.fromEntries(diff.searchParams)).toEqual({ workingCopyId: 'copy&id', area: 'branch', path: 'dir/a & b.rs', originalPath: 'dir/old & a.rs', base: 'main~2' });
   expect(new URL(String(calls[3]![1]), 'http://localhost').searchParams.get('offset')).toBe('30');
   const graph = new URL(String(calls[4]![1]), 'http://localhost');
   expect(graph.pathname).toBe('/api/threads/thread%2Fid/git/graph');

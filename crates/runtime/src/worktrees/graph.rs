@@ -842,14 +842,15 @@ impl Supervisor {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
 
                 let mut obs_q = c.prepare(
-                    "SELECT thread_id, copy_id, agent_id FROM working_copy_observations ORDER BY observed_at DESC",
+                    "SELECT thread_id, copy_id, agent_id, source FROM working_copy_observations ORDER BY observed_at DESC, rowid DESC",
                 )?;
-                let recent_observations: Vec<(String, String, String)> = obs_q
+                let recent_observations: Vec<(String, String, String, String)> = obs_q
                     .query_map([], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
                             r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -897,27 +898,43 @@ impl Supervisor {
 
         // Group each visible thread's newest observations inside this repository.
         // Prefer main-thread observations (agent_id empty) over subagent observations.
-        let mut own_obs_by_thread: HashMap<String, Vec<String>> = HashMap::new();
-        let mut any_obs_by_thread: HashMap<String, Vec<String>> = HashMap::new();
-        for (tid, cid, agent_id) in recent_observations {
+        let mut own_obs_by_thread: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut any_obs_by_thread: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (tid, cid, agent_id, source) in recent_observations {
             if !entries_by_id.contains_key(&cid) || !visible_threads.contains_key(&tid) {
                 continue;
             }
             let any_list = any_obs_by_thread.entry(tid.clone()).or_default();
             if any_list.len() < MAX_OBSERVATIONS_PER_THREAD {
-                any_list.push(cid.clone());
+                any_list.push((cid.clone(), source.clone()));
             }
             if agent_id.is_empty() {
                 let own_list = own_obs_by_thread.entry(tid).or_default();
                 if own_list.len() < MAX_OBSERVATIONS_PER_THREAD {
-                    own_list.push(cid);
+                    own_list.push((cid, source));
                 }
             }
         }
 
+        let is_work_source = |source: &str| {
+            matches!(
+                source,
+                "terminal"
+                    | "command"
+                    | "cwdChanged"
+                    | "commandCwd"
+                    | "controlledCommand"
+                    | "write"
+                    | "edit"
+            )
+        };
+        let primary_repo_id = primary_repo_root.as_ref().map(|(id, _)| id.as_str());
+
         // Per-worktree thread attribution with match tier:
-        //   0 = the thread's real active checkout (explicit worktree_path, dominant
-        //       observed worktree when worktree_path is unset, or workspace root)
+        //   0 = the thread's real active checkout:
+        //       - explicit worktree_path (e.g. `pockymoe worktree use`)
+        //       - dedicated linked-worktree workspace cwd (never hijacked back to main repo by reads)
+        //       - for threads inheriting the main checkout: most recent work/delegate worktree
         //   1 = explicit managed owner or adopted worktree when no tier-0 thread is there
         let mut wc_threads: HashMap<String, HashMap<String, u8>> = HashMap::new();
         for (tid, t) in &visible_threads {
@@ -931,6 +948,19 @@ impl Supervisor {
             let ws_wc = workspace_paths
                 .get(&t.workspace_id)
                 .and_then(|p| resolve_checkout(p));
+
+            // A thread started with its own cwd in a dedicated linked worktree keeps that
+            // worktree even when it reads briefs/docs in the main checkout (G2-02 Beta).
+            if let Some(ref dedicated_wc) = ws_wc {
+                if primary_repo_id != Some(dedicated_wc.as_str()) {
+                    wc_threads
+                        .entry(dedicated_wc.clone())
+                        .or_default()
+                        .insert(tid.clone(), 0);
+                    continue;
+                }
+            }
+
             let obs = own_obs_by_thread
                 .get(tid)
                 .filter(|list| !list.is_empty())
@@ -938,31 +968,62 @@ impl Supervisor {
 
             let mut attributed_wc = ws_wc.clone();
             if let Some(obs_list) = obs {
-                let total = obs_list.len();
-                let mut counts: HashMap<&str, (usize, usize)> = HashMap::new();
-                for (recency_idx, cid) in obs_list.iter().enumerate() {
-                    counts
-                        .entry(cid.as_str())
-                        .and_modify(|(count, _)| *count += 1)
-                        .or_insert((1, recency_idx));
-                }
-                let ws_count = ws_wc
-                    .as_deref()
-                    .and_then(|id| counts.get(id))
-                    .map(|(count, _)| *count)
-                    .unwrap_or(0);
-                // Pick a linked worktree over the workspace root only when observations
-                // clearly show this thread is actually working in that single worktree
-                // (never from incidental reads/reviews across sibling worktrees).
-                if let Some((&best_cid, &(best_count, _))) = counts
+                // 1) Strong execution/write observations (terminal, command, cwdChanged, write/edit):
+                // attribute to where the thread most recently ran commands or edited files.
+                let newest_work = obs_list
                     .iter()
-                    .filter(|(&cid, _)| ws_wc.as_deref() != Some(cid))
-                    .max_by(|(_, (ca, ra)), (_, (cb, rb))| ca.cmp(cb).then_with(|| rb.cmp(ra)))
+                    .find(|(_, src)| is_work_source(src.as_str()));
+                let newest_linked_work = obs_list.iter().find(|(cid, src)| {
+                    ws_wc.as_deref() != Some(cid.as_str()) && is_work_source(src.as_str())
+                });
+
+                if let Some((cid, _)) =
+                    newest_work.filter(|(cid, _)| ws_wc.as_deref() != Some(cid.as_str()))
                 {
-                    let min_obs = if t.parent_thread_id.is_some() { 1 } else { 2 };
-                    if best_count * 2 > total && best_count > ws_count * 2 && best_count >= min_obs
+                    attributed_wc = Some(cid.clone());
+                } else if t.parent_thread_id.is_some() && newest_linked_work.is_some() {
+                    attributed_wc = newest_linked_work.map(|(cid, _)| cid.clone());
+                } else {
+                    let mut linked_counts: HashMap<&str, (usize, usize)> = HashMap::new();
+                    let mut ws_count = 0usize;
+                    for (recency_idx, (cid, _)) in obs_list.iter().enumerate() {
+                        if ws_wc.as_deref() == Some(cid.as_str()) {
+                            ws_count += 1;
+                        } else {
+                            linked_counts
+                                .entry(cid.as_str())
+                                .and_modify(|(count, _)| *count += 1)
+                                .or_insert((1, recency_idx));
+                        }
+                    }
+
+                    if t.parent_thread_id.is_some() && !linked_counts.is_empty() {
+                        // A delegate that inherited the main checkout and works in a linked
+                        // worktree (G2-02 Gamma) stays attributed to that worktree instead of
+                        // being diluted by reads of briefs/specs in the main repo.
+                        if linked_counts.len() == 1 {
+                            attributed_wc =
+                                linked_counts.keys().next().map(|cid| (*cid).to_owned());
+                        } else if let Some((newest_cid, _)) = obs_list
+                            .first()
+                            .filter(|(cid, _)| ws_wc.as_deref() != Some(cid.as_str()))
+                        {
+                            attributed_wc = Some(newest_cid.clone());
+                        } else if let Some((&best_cid, _)) =
+                            linked_counts.iter().max_by(|(_, (ca, ra)), (_, (cb, rb))| {
+                                ca.cmp(cb).then_with(|| rb.cmp(ra))
+                            })
+                        {
+                            attributed_wc = Some(best_cid.to_owned());
+                        }
+                    } else if let Some((&best_cid, &(best_count, _))) = linked_counts
+                        .iter()
+                        .max_by(|(_, (ca, ra)), (_, (cb, rb))| ca.cmp(cb).then_with(|| rb.cmp(ra)))
                     {
-                        attributed_wc = Some(best_cid.to_owned());
+                        let total = obs_list.len();
+                        if best_count * 2 > total && best_count > ws_count * 2 && best_count >= 2 {
+                            attributed_wc = Some(best_cid.to_owned());
+                        }
                     }
                 }
             }

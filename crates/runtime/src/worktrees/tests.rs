@@ -1848,3 +1848,169 @@ async fn checkpoint_restore_single_file_preserves_others_and_preview_lists_later
         "user-later-edit\n"
     );
 }
+
+#[tokio::test]
+async fn stash_pop_conflict_returns_stdout_keeps_stash_and_reports_unmerged_status() {
+    let f = Fixture::new().await;
+    // Dirty tracked.txt, stash it, then commit a conflicting edit to tracked.txt.
+    std::fs::write(f.repo.join("tracked.txt"), "local stashed edit\n").unwrap();
+    f.state
+        .worktree_git_write(&f.thread, "stashPush", &json!({"message": "save local"}))
+        .unwrap();
+    std::fs::write(f.repo.join("tracked.txt"), "remote pulled edit\n").unwrap();
+    run_git(&f.repo, &["add", "tracked.txt"]);
+    run_git(
+        &f.repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "conflicting upstream edit",
+        ],
+    );
+
+    // Popping the stash fails with conflict details printed on Git's stdout.
+    let err = f
+        .state
+        .worktree_git_write(&f.thread, "stashPop", &json!({}))
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("CONFLICT") || msg.contains("Merge conflict"),
+        "expected git stash pop stdout conflict message, got: {msg}"
+    );
+    assert!(
+        msg.contains("stash entry is kept"),
+        "expected git stash pop stderr notice that stash is kept, got: {msg}"
+    );
+
+    // Stash entry is kept AND status truthfully reports tracked.txt as conflicted (UU).
+    let status = f.state.worktree_git_status(&f.thread, None).unwrap();
+    assert_eq!(status["stashCount"], 1);
+    let conflicted: Vec<&str> = status["conflicted"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(conflicted, vec!["tracked.txt"]);
+    assert!(
+        status["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|file| file["path"] == "tracked.txt"
+                && file["indexStatus"] == "U"
+                && file["worktreeStatus"] == "U"),
+        "expected UU file entry in status: {status}"
+    );
+}
+
+#[tokio::test]
+async fn staged_rename_single_file_diff_shows_rename_not_whole_file_addition() {
+    let f = Fixture::new().await;
+    let original_lines: String = (1..=25)
+        .map(|i| format!("export const line{i} = 'value-{i}';\n"))
+        .collect();
+    std::fs::create_dir_all(f.repo.join("src")).unwrap();
+    std::fs::write(f.repo.join("src/old_router.ts"), &original_lines).unwrap();
+    run_git(&f.repo, &["add", "src/old_router.ts"]);
+    run_git(
+        &f.repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "add old_router",
+        ],
+    );
+
+    // Rename src/old_router.ts -> src/router.ts and edit 1 line (+2 / -1), then stage.
+    run_git(&f.repo, &["mv", "src/old_router.ts", "src/router.ts"]);
+    let edited = original_lines.replace(
+        "export const line10 = 'value-10';\n",
+        "export const line10 = 'renamed-10';\nexport const extra = true;\n",
+    );
+    std::fs::write(f.repo.join("src/router.ts"), &edited).unwrap();
+    run_git(&f.repo, &["add", "src/router.ts"]);
+
+    let status = f.state.worktree_git_status(&f.thread, None).unwrap();
+    let renamed_entry = status["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|file| file["path"] == "src/router.ts")
+        .expect("renamed file in git status");
+    assert_eq!(renamed_entry["indexStatus"], "R");
+    assert_eq!(renamed_entry["originalPath"], "src/old_router.ts");
+
+    // 1. Explicit original_path returns a real rename diff (+2 / -1), NOT @@ -0,0 +1,26 @@.
+    let explicit = f
+        .state
+        .worktree_git_diff_options(
+            &f.thread,
+            None,
+            "index",
+            None,
+            Some("src/router.ts"),
+            Some("src/old_router.ts"),
+            false,
+        )
+        .unwrap();
+    let patch = explicit["patch"].as_str().unwrap();
+    assert!(patch.contains("rename from src/old_router.ts"), "{patch}");
+    assert!(patch.contains("rename to src/router.ts"), "{patch}");
+    assert!(
+        patch.contains("-export const line10 = 'value-10';"),
+        "{patch}"
+    );
+    assert!(
+        patch.contains("+export const line10 = 'renamed-10';"),
+        "{patch}"
+    );
+    assert!(patch.contains("+export const extra = true;"), "{patch}");
+    assert!(
+        !patch.contains("@@ -0,0 "),
+        "staged rename must not degrade into a whole-file addition: {patch}"
+    );
+
+    // 2. Auto-detected fallback when original_path is None (e.g. older callers or MCP) ALSO works.
+    let auto = f
+        .state
+        .worktree_git_diff(&f.thread, None, "index", None, Some("src/router.ts"))
+        .unwrap();
+    let auto_patch = auto["patch"].as_str().unwrap();
+    assert!(
+        auto_patch.contains("rename from src/old_router.ts"),
+        "{auto_patch}"
+    );
+    assert!(
+        auto_patch.contains("rename to src/router.ts"),
+        "{auto_patch}"
+    );
+    assert!(!auto_patch.contains("@@ -0,0 "), "{auto_patch}");
+
+    // 3. Rejects invalid traversal in original_path.
+    assert!(f
+        .state
+        .worktree_git_diff_options(
+            &f.thread,
+            None,
+            "index",
+            None,
+            Some("src/router.ts"),
+            Some("../outside.ts"),
+            false,
+        )
+        .is_err());
+}

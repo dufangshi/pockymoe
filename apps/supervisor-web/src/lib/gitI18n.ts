@@ -589,6 +589,11 @@ const messages = {
   fileViewTree: ['目录树', 'Tree view'],
   switchToTreeView: ['切换为目录树视图', 'Switch to tree view'],
   switchToFlatView: ['切换为平铺列表', 'Switch to flat list'],
+
+  // Round 3 — stash pop conflict notice (G2-03)
+  stashPopConflictTitle: ['拉取已完成，恢复储藏改动时发生冲突', 'Pull succeeded, but restoring stashed changes conflicted'],
+  stashPopConflictBody: ['你的改动仍安全保留在储藏列表中，同时也已带冲突标记应用到当前工作目录。请解决下方冲突，或在储藏列表中查看备份。', 'Your changes are safely kept in the stash and are now also applied to the working directory with conflicts. Resolve the conflicts below or open Stashes to view the saved backup.'],
+  openStashesAction: ['查看储藏列表', 'Open stashes'],
 } as const;
 
 export type GitMessage = keyof typeof messages;

@@ -312,6 +312,7 @@ export function ThreadGitPanel({
   const [forcePushSuggested, setForcePushSuggested] = useState(false);
   const [divergedReq, setDivergedReq] = useState(0);
   const [stashPullReq, setStashPullReq] = useState(0);
+  const [stashesReq, setStashesReq] = useState(0);
   const [generating, setGenerating] = useState(false);
   const [generatedBy, setGeneratedBy] = useState<string | null>(null);
   const [commitFailure, setCommitFailure] = useState<CommitFailureState | null>(null);
@@ -365,6 +366,9 @@ export function ThreadGitPanel({
   const loading = !isOffline && (contextLoading || contentLoading);
 
   const refresh = useCallback(() => {
+    // Discard any preloaded post-write status so a refresh (including after a
+    // failed stashPop/pull conflict) always queries fresh repository state (G2-03).
+    justWrittenStatusRef.current = null;
     showFailure.current = true;
     manualRetryRef.current = true;
     setDetectedOffline(false);
@@ -831,10 +835,13 @@ export function ThreadGitPanel({
 
         if (effectiveTarget) {
           const targetArea: GitDiffArea = effectiveTarget.area === 'index' ? 'index' : 'worktree';
+          const originalPath = effectiveTarget.area === 'index'
+            ? nextStaged.find(f => f.path === effectiveTarget.path)?.originalPath ?? undefined
+            : undefined;
           const singleDiff = await fetchThreadGitDiff(
             threadId,
             selected,
-            { area: targetArea, path: effectiveTarget.path, ...ignoreWs },
+            { area: targetArea, path: effectiveTarget.path, ...(originalPath ? { originalPath } : {}), ...ignoreWs },
             deviceId,
             controller.signal,
           );
@@ -905,11 +912,15 @@ export function ThreadGitPanel({
           setReadonlyScopeFiles({ key: readonlyScopeKey, files: [] });
           return;
         }
+        const readonlyOriginalPath = selectedFile?.path && readonlyScopeFiles?.key === readonlyScopeKey
+          ? readonlyScopeFiles.files.find(f => f.path === selectedFile.path)?.oldPath
+          : undefined;
         const diffInput = {
           area: activeReadonlyArea,
           ...ignoreWs,
           ...(activeReadonlyArea === 'turn' ? { turnId: readonlyTurnId } : {}),
           ...(selectedFile?.path ? { path: selectedFile.path } : {}),
+          ...(readonlyOriginalPath && readonlyOriginalPath !== selectedFile?.path ? { originalPath: readonlyOriginalPath } : {}),
           ...(activeReadonlyArea === 'branch' || activeReadonlyArea === 'commit' ? { base: readonlyBase } : {}),
         };
         if (diffOnlyChange) {
@@ -1117,9 +1128,10 @@ export function ThreadGitPanel({
     [status, stagedStats, unstagedStats],
   );
   // Hand over cleanly to the conflict notice when a pull/rebase leaves the repo in conflict state.
+  // Keep git/stashPop errorRecord attached so the conflict notice tells the user their stash is safe (G2-03).
   const inConflictState = grouped.conflicted.length > 0 || Boolean(status?.operation);
   useEffect(() => {
-    if (inConflictState && gitWriteState.error) {
+    if (inConflictState && gitWriteState.error && gitWriteState.errorRecord?.action !== 'git/stashPop') {
       gitWriteState.clearError();
     }
   }, [inConflictState, gitWriteState]);
@@ -1545,6 +1557,9 @@ export function ThreadGitPanel({
     const conflictCount = grouped.conflicted.length;
     const activeOp = status?.operation ?? null;
     if (workingCopy && (conflictCount > 0 || activeOp)) {
+      const stashPopFormatted = !activeOp && gitWriteState.errorRecord?.action === 'git/stashPop'
+        ? formatGitError(gitWriteState.errorRecord.error, { action: 'stashPop' })
+        : null;
       const opLabel = activeOp === 'rebase'
         ? gt('operationRebase')
         : activeOp === 'cherryPick'
@@ -1555,13 +1570,15 @@ export function ThreadGitPanel({
         : activeOp === 'cherryPick'
           ? gt('abortCherryPick')
           : gt('abortMerge');
-      const title = conflictCount > 0
-        ? (activeOp === 'rebase'
-          ? (conflictCount === 1 ? gt('rebaseNoticeTitleOne') : gt('rebaseNoticeTitle', { n: formatNumber(conflictCount) }))
-          : activeOp === 'cherryPick'
-            ? (conflictCount === 1 ? gt('cherryPickNoticeTitleOne') : gt('cherryPickNoticeTitle', { n: formatNumber(conflictCount) }))
-            : (conflictCount === 1 ? gt('conflictsNoticeTitleOne') : gt('conflictsNoticeTitle', { n: formatNumber(conflictCount) })))
-        : gt('operationInProgressTitle', { op: opLabel });
+      const title = stashPopFormatted
+        ? stashPopFormatted.title
+        : conflictCount > 0
+          ? (activeOp === 'rebase'
+            ? (conflictCount === 1 ? gt('rebaseNoticeTitleOne') : gt('rebaseNoticeTitle', { n: formatNumber(conflictCount) }))
+            : activeOp === 'cherryPick'
+              ? (conflictCount === 1 ? gt('cherryPickNoticeTitleOne') : gt('cherryPickNoticeTitle', { n: formatNumber(conflictCount) }))
+              : (conflictCount === 1 ? gt('conflictsNoticeTitleOne') : gt('conflictsNoticeTitle', { n: formatNumber(conflictCount) })))
+          : gt('operationInProgressTitle', { op: opLabel });
       const actions: GitNoticeAction[] = [];
       if (onAskAgent && conflictCount > 0) {
         actions.push({
@@ -1569,6 +1586,14 @@ export function ThreadGitPanel({
           label: gt('resolve'),
           tone: 'primary',
           onClick: () => onAskAgent(`${gt('resolve')}:\n${grouped.conflicted.map(c => c.path).join('\n')}`),
+        });
+      }
+      if (stashPopFormatted && canWriteNow) {
+        actions.push({
+          id: 'open-stashes-conflict',
+          label: gt('openStashesAction'),
+          disabled: busy,
+          onClick: () => setStashesReq(value => value + 1),
         });
       }
       if (canWrite && activeOp) {
@@ -1584,7 +1609,12 @@ export function ThreadGitPanel({
         tone: conflictCount > 0 ? 'danger' : 'warning',
         testId: 'git-notice-conflicts',
         title,
-        body: conflictCount > 0 ? gt('conflictsNoticeBody') : gt('operationReadyBody'),
+        body: stashPopFormatted
+          ? stashPopFormatted.body
+          : conflictCount > 0
+            ? gt('conflictsNoticeBody')
+            : gt('operationReadyBody'),
+        details: stashPopFormatted?.details,
         actions,
       };
     }
@@ -1609,9 +1639,19 @@ export function ThreadGitPanel({
       };
     }
     if (gitWriteState.error) {
-      const formatted = formatGitError(gitWriteState.error);
+      const formatted = formatGitError(gitWriteState.error, {
+        action: gitWriteState.errorRecord?.action === 'git/stashPop' ? 'stashPop' : undefined,
+      });
       const actions: GitNoticeAction[] = [];
-      if (formatted.kind === 'diverged' && canWriteNow) {
+      if (formatted.kind === 'stashPopConflict' && canWriteNow) {
+        actions.push({
+          id: 'open-stashes-error',
+          label: gt('openStashesAction'),
+          tone: 'primary',
+          disabled: busy,
+          onClick: () => setStashesReq(value => value + 1),
+        });
+      } else if (formatted.kind === 'diverged' && canWriteNow) {
         actions.push({
           id: 'choose-combine-strategy',
           label: gt('chooseCombineStrategy'),
@@ -1858,6 +1898,7 @@ export function ThreadGitPanel({
           forcePushSuggested={forcePushSuggested}
           openDivergedRequest={divergedReq}
           stashPullRequest={stashPullReq}
+          openStashesRequest={stashesReq}
           onClearForcePushSuggestion={() => setForcePushSuggested(false)}
           onOpenNewBranch={() => setBranchPickerReq(value => value + 1)}
           onRefresh={refresh}
