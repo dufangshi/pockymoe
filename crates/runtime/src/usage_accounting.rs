@@ -19,18 +19,36 @@ pub(crate) struct ModelUsage {
     pub usage_complete: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum SpeedSampleKind {
+    #[default]
+    Missing,
+    Trusted,
+    TrustedNoOutput,
+    Untrusted,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct TrustedSpeed {
     pub output_tokens: u64,
     pub output_time_ms: u64,
     pub first_token_ms_sum: f64,
     pub first_token_requests: u64,
+    pub llm_requests: u64,
+    pub burst_requests: u64,
+    pub subagent_output_tokens: u64,
+    pub llm_time_ms: u64,
+    pub prefill_tokens: u64,
+    pub prefill_time_ms: f64,
+    pub decode_tokens: u64,
+    pub decode_time_ms: u64,
 }
 
 pub(crate) struct ParsedTurnUsage {
     pub parts: Vec<ModelUsage>,
     pub primary_model: Option<String>,
     pub speed: Option<TrustedSpeed>,
+    pub speed_sample: SpeedSampleKind,
 }
 
 pub(crate) fn components(
@@ -312,12 +330,34 @@ struct LeanSpeed {
     output_time_ms: Option<u64>,
     first_token_ms: Option<f64>,
     first_token_requests: Option<u64>,
+    llm_requests: Option<u64>,
+    burst_requests: Option<u64>,
+    subagent_output_tokens: Option<u64>,
+    llm_time_ms: Option<u64>,
+    prefill_tokens: Option<u64>,
+    prefill_ms: Option<f64>,
+    prefill_tokens_per_second: Option<f64>,
+    decode_tokens: Option<u64>,
+    decode_ms: Option<u64>,
+}
+
+fn prefill_duration_ms(tokens: u64, direct_ms: Option<f64>, rate: Option<f64>) -> f64 {
+    if tokens == 0 {
+        return 0.0;
+    }
+    if let Some(ms) = direct_ms.filter(|v| v.is_finite() && *v > 0.0) {
+        return ms;
+    }
+    if let Some(tps) = rate.filter(|v| v.is_finite() && *v > 0.0) {
+        return tokens as f64 * 1000.0 / tps;
+    }
+    0.0
 }
 
 impl LeanSpeed {
-    fn into_trusted(self) -> Option<TrustedSpeed> {
+    fn into_trusted_classified(self) -> (Option<TrustedSpeed>, SpeedSampleKind) {
         if self.split_method.as_deref() != Some("parentStreamedRequests") {
-            return None;
+            return (None, SpeedSampleKind::Untrusted);
         }
         let output_tokens = self.output_tokens.unwrap_or(0);
         let output_time_ms = self.output_time_ms.unwrap_or(0);
@@ -326,14 +366,49 @@ impl LeanSpeed {
             (Some(avg), n) if n > 0 && avg.is_finite() && avg >= 0.0 => avg * n as f64,
             _ => 0.0,
         };
+        let llm_requests = self.llm_requests.unwrap_or(0);
+        let burst_requests = self.burst_requests.unwrap_or(0);
+        let subagent_output_tokens = self.subagent_output_tokens.unwrap_or(0);
+        let llm_time_ms = self.llm_time_ms.unwrap_or(0);
+        let prefill_tokens_raw = self.prefill_tokens.unwrap_or(0);
+        let prefill_time_ms = prefill_duration_ms(
+            prefill_tokens_raw,
+            self.prefill_ms,
+            self.prefill_tokens_per_second,
+        );
+        let has_prefill = prefill_tokens_raw > 0 && prefill_time_ms > 0.0;
+        let decode_tokens_raw = self.decode_tokens.unwrap_or(0);
+        let decode_time_ms_raw = self.decode_ms.unwrap_or(0);
+        let has_decode = decode_tokens_raw > 0 && decode_time_ms_raw > 0;
         let has_speed = output_tokens > 0 && output_time_ms > 0;
         let has_ttft = first_token_requests > 0 && first_token_ms_sum > 0.0;
-        (has_speed || has_ttft).then_some(TrustedSpeed {
+        let has_any = has_speed
+            || has_ttft
+            || has_prefill
+            || has_decode
+            || llm_requests > 0
+            || burst_requests > 0
+            || subagent_output_tokens > 0;
+        let kind = if has_speed {
+            SpeedSampleKind::Trusted
+        } else {
+            SpeedSampleKind::TrustedNoOutput
+        };
+        let speed = has_any.then_some(TrustedSpeed {
             output_tokens: if has_speed { output_tokens } else { 0 },
             output_time_ms: if has_speed { output_time_ms } else { 0 },
             first_token_ms_sum: if has_ttft { first_token_ms_sum } else { 0.0 },
             first_token_requests: if has_ttft { first_token_requests } else { 0 },
-        })
+            llm_requests,
+            burst_requests,
+            subagent_output_tokens,
+            llm_time_ms,
+            prefill_tokens: if has_prefill { prefill_tokens_raw } else { 0 },
+            prefill_time_ms: if has_prefill { prefill_time_ms } else { 0.0 },
+            decode_tokens: if has_decode { decode_tokens_raw } else { 0 },
+            decode_time_ms: if has_decode { decode_time_ms_raw } else { 0 },
+        });
+        (speed, kind)
     }
 }
 
@@ -347,10 +422,15 @@ struct LeanTurnUsage {
     generation_speed: Option<LeanSpeed>,
 }
 
-fn speed_from_value(usage: &Value) -> Option<TrustedSpeed> {
-    let gs = usage.get("generationSpeed")?;
+fn speed_from_value(usage: &Value) -> (Option<TrustedSpeed>, SpeedSampleKind) {
+    let Some(gs) = usage.get("generationSpeed") else {
+        return (None, SpeedSampleKind::Missing);
+    };
+    if gs.is_null() {
+        return (None, SpeedSampleKind::Missing);
+    }
     if gs.get("splitMethod").and_then(Value::as_str) != Some("parentStreamedRequests") {
-        return None;
+        return (None, SpeedSampleKind::Untrusted);
     }
     let output_tokens = gs.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
     let output_time_ms = gs.get("outputTimeMs").and_then(Value::as_u64).unwrap_or(0);
@@ -365,14 +445,52 @@ fn speed_from_value(usage: &Value) -> Option<TrustedSpeed> {
         (Some(avg), n) if n > 0 && avg.is_finite() && avg >= 0.0 => avg * n as f64,
         _ => 0.0,
     };
+    let llm_requests = gs.get("llmRequests").and_then(Value::as_u64).unwrap_or(0);
+    let burst_requests = gs.get("burstRequests").and_then(Value::as_u64).unwrap_or(0);
+    let subagent_output_tokens = gs
+        .get("subagentOutputTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let llm_time_ms = gs.get("llmTimeMs").and_then(Value::as_u64).unwrap_or(0);
+    let prefill_tokens_raw = gs.get("prefillTokens").and_then(Value::as_u64).unwrap_or(0);
+    let prefill_time_ms = prefill_duration_ms(
+        prefill_tokens_raw,
+        gs.get("prefillMs").and_then(Value::as_f64),
+        gs.get("prefillTokensPerSecond").and_then(Value::as_f64),
+    );
+    let has_prefill = prefill_tokens_raw > 0 && prefill_time_ms > 0.0;
+    let decode_tokens_raw = gs.get("decodeTokens").and_then(Value::as_u64).unwrap_or(0);
+    let decode_time_ms_raw = gs.get("decodeMs").and_then(Value::as_u64).unwrap_or(0);
+    let has_decode = decode_tokens_raw > 0 && decode_time_ms_raw > 0;
     let has_speed = output_tokens > 0 && output_time_ms > 0;
     let has_ttft = first_token_requests > 0 && first_token_ms_sum > 0.0;
-    (has_speed || has_ttft).then_some(TrustedSpeed {
+    let has_any = has_speed
+        || has_ttft
+        || has_prefill
+        || has_decode
+        || llm_requests > 0
+        || burst_requests > 0
+        || subagent_output_tokens > 0;
+    let kind = if has_speed {
+        SpeedSampleKind::Trusted
+    } else {
+        SpeedSampleKind::TrustedNoOutput
+    };
+    let speed = has_any.then_some(TrustedSpeed {
         output_tokens: if has_speed { output_tokens } else { 0 },
         output_time_ms: if has_speed { output_time_ms } else { 0 },
         first_token_ms_sum: if has_ttft { first_token_ms_sum } else { 0.0 },
         first_token_requests: if has_ttft { first_token_requests } else { 0 },
-    })
+        llm_requests,
+        burst_requests,
+        subagent_output_tokens,
+        llm_time_ms,
+        prefill_tokens: if has_prefill { prefill_tokens_raw } else { 0 },
+        prefill_time_ms: if has_prefill { prefill_time_ms } else { 0.0 },
+        decode_tokens: if has_decode { decode_tokens_raw } else { 0 },
+        decode_time_ms: if has_decode { decode_time_ms_raw } else { 0 },
+    });
+    (speed, kind)
 }
 
 fn pick_primary_model(
@@ -533,13 +651,17 @@ impl<'a> CatalogPricing<'a> {
                     usage_complete: false,
                 }],
                 speed: None,
+                speed_sample: SpeedSampleKind::Missing,
             };
         };
 
         if let Ok(lean) = serde_json::from_str::<LeanTurnUsage>(raw) {
             let has_requests = lean.requests.as_ref().is_some_and(|r| !r.is_empty());
             if has_requests || lean.total.is_some() {
-                let speed = lean.generation_speed.and_then(LeanSpeed::into_trusted);
+                let (speed, speed_sample) = lean.generation_speed.map_or(
+                    (None, SpeedSampleKind::Missing),
+                    LeanSpeed::into_trusted_classified,
+                );
                 if let Some(requests) = lean.requests.filter(|r| !r.is_empty()) {
                     let is_claude_import = matches!(
                         lean.source.as_deref(),
@@ -618,6 +740,7 @@ impl<'a> CatalogPricing<'a> {
                         parts,
                         primary_model,
                         speed,
+                        speed_sample,
                     };
                 }
                 if let Some(lean_total) = lean.total {
@@ -641,6 +764,7 @@ impl<'a> CatalogPricing<'a> {
                         }],
                         primary_model,
                         speed,
+                        speed_sample,
                     };
                 }
             }
@@ -648,7 +772,9 @@ impl<'a> CatalogPricing<'a> {
 
         // Legacy / non-canonical JSON fallback.
         let usage: Option<Value> = serde_json::from_str(raw).ok();
-        let speed = usage.as_ref().and_then(speed_from_value);
+        let (speed, speed_sample) = usage
+            .as_ref()
+            .map_or((None, SpeedSampleKind::Missing), speed_from_value);
         let parts = components(
             usage.as_ref(),
             fallback_model,
@@ -680,6 +806,7 @@ impl<'a> CatalogPricing<'a> {
             parts,
             primary_model,
             speed,
+            speed_sample,
         }
     }
 }
@@ -923,12 +1050,45 @@ mod tests {
         assert_eq!(sp.output_time_ms, 500);
         assert_eq!(sp.first_token_requests, 2);
         assert!((sp.first_token_ms_sum - 500.0).abs() < 1e-12);
+        assert_eq!(parsed.speed_sample, SpeedSampleKind::Trusted);
 
-        // Legacy splitMethod="streamedRequests" must be ignored.
+        // Prefill, decode, burst and sub-agent exclusions are extracted when present.
+        let mut detailed = usage.clone();
+        detailed["generationSpeed"]["llmRequests"] = json!(5);
+        detailed["generationSpeed"]["burstRequests"] = json!(1);
+        detailed["generationSpeed"]["subagentOutputTokens"] = json!(120);
+        detailed["generationSpeed"]["llmTimeMs"] = json!(800);
+        detailed["generationSpeed"]["prefillTokens"] = json!(2000);
+        detailed["generationSpeed"]["prefillTokensPerSecond"] = json!(1000.0);
+        detailed["generationSpeed"]["decodeTokens"] = json!(25);
+        detailed["generationSpeed"]["decodeMs"] = json!(250);
+        let parsed_detailed =
+            fast.parse_turn_usage(Some(&detailed.to_string()), Some("opus"), None, None);
+        let spd = parsed_detailed.speed.unwrap();
+        assert_eq!(spd.llm_requests, 5);
+        assert_eq!(spd.burst_requests, 1);
+        assert_eq!(spd.subagent_output_tokens, 120);
+        assert_eq!(spd.llm_time_ms, 800);
+        assert_eq!(spd.prefill_tokens, 2000);
+        assert!((spd.prefill_time_ms - 2000.0).abs() < 1e-9);
+        assert_eq!(spd.decode_tokens, 25);
+        assert_eq!(spd.decode_time_ms, 250);
+
+        // Legacy splitMethod="streamedRequests" must be ignored and marked Untrusted.
         let mut legacy = usage.clone();
         legacy["generationSpeed"]["splitMethod"] = json!("streamedRequests");
         let parsed_legacy =
             fast.parse_turn_usage(Some(&legacy.to_string()), Some("opus"), None, None);
         assert!(parsed_legacy.speed.is_none());
+        assert_eq!(parsed_legacy.speed_sample, SpeedSampleKind::Untrusted);
+
+        // Trusted record with zero timed output is classified as TrustedNoOutput.
+        let mut no_out = usage.clone();
+        no_out["generationSpeed"]["outputTokens"] = json!(0);
+        no_out["generationSpeed"]["outputTimeMs"] = json!(0);
+        no_out["generationSpeed"]["firstTokenRequests"] = json!(0);
+        let parsed_no_out =
+            fast.parse_turn_usage(Some(&no_out.to_string()), Some("opus"), None, None);
+        assert_eq!(parsed_no_out.speed_sample, SpeedSampleKind::TrustedNoOutput);
     }
 }

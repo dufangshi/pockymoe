@@ -10,7 +10,9 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::usage_accounting::{CatalogPricing, ModelUsage, TrustedSpeed, UsageSum};
+use crate::usage_accounting::{
+    CatalogPricing, ModelUsage, SpeedSampleKind, TrustedSpeed, UsageSum,
+};
 use crate::Supervisor;
 
 enum Zone {
@@ -732,6 +734,14 @@ struct SpeedAcc {
     output_time_ms: u64,
     first_token_ms_sum: f64,
     first_token_requests: u64,
+    llm_requests: u64,
+    burst_requests: u64,
+    subagent_output_tokens: u64,
+    llm_time_ms: u64,
+    prefill_tokens: u64,
+    prefill_time_ms: f64,
+    decode_tokens: u64,
+    decode_time_ms: u64,
 }
 
 impl SpeedAcc {
@@ -747,6 +757,20 @@ impl SpeedAcc {
                 .first_token_requests
                 .saturating_add(speed.first_token_requests);
         }
+        self.llm_requests = self.llm_requests.saturating_add(speed.llm_requests);
+        self.burst_requests = self.burst_requests.saturating_add(speed.burst_requests);
+        self.subagent_output_tokens = self
+            .subagent_output_tokens
+            .saturating_add(speed.subagent_output_tokens);
+        self.llm_time_ms = self.llm_time_ms.saturating_add(speed.llm_time_ms);
+        if speed.prefill_tokens > 0 && speed.prefill_time_ms > 0.0 {
+            self.prefill_tokens = self.prefill_tokens.saturating_add(speed.prefill_tokens);
+            self.prefill_time_ms += speed.prefill_time_ms;
+        }
+        if speed.decode_tokens > 0 && speed.decode_time_ms > 0 {
+            self.decode_tokens = self.decode_tokens.saturating_add(speed.decode_tokens);
+            self.decode_time_ms = self.decode_time_ms.saturating_add(speed.decode_time_ms);
+        }
     }
 }
 
@@ -758,6 +782,77 @@ struct EfficiencyAcc {
     interrupted: u64,
     durations: Vec<u64>,
     speed: SpeedAcc,
+    excluded_untrusted_turns: u64,
+    excluded_tool_or_empty_turns: u64,
+    excluded_subagent_turns: u64,
+    excluded_no_sample_turns: u64,
+}
+
+impl EfficiencyAcc {
+    fn record_turn(
+        &mut self,
+        status: &str,
+        failed: bool,
+        term_ms: Option<u64>,
+        speed: Option<TrustedSpeed>,
+        speed_sample: SpeedSampleKind,
+        is_subagent_turn: bool,
+    ) {
+        self.turns += 1;
+        self.completed += u64::from(status == "completed");
+        self.failed += u64::from(failed);
+        self.interrupted += u64::from(status == "interrupted");
+        if let Some(ms) = term_ms {
+            self.durations.push(ms);
+        }
+        if let Some(sp) = speed {
+            self.speed.add(sp);
+        }
+        match speed_sample {
+            SpeedSampleKind::Trusted => {}
+            SpeedSampleKind::Untrusted => self.excluded_untrusted_turns += 1,
+            SpeedSampleKind::TrustedNoOutput => self.excluded_tool_or_empty_turns += 1,
+            SpeedSampleKind::Missing => {
+                if is_subagent_turn {
+                    self.excluded_subagent_turns += 1;
+                } else {
+                    self.excluded_no_sample_turns += 1;
+                }
+            }
+        }
+    }
+}
+
+fn efficiency_row_json(model: String, mut eff: EfficiencyAcc) -> Value {
+    let (e_avg, e_p50) = duration_stats(&mut eff.durations);
+    json!({
+        "model": model,
+        "turns": eff.turns,
+        "completed": eff.completed,
+        "failed": eff.failed,
+        "interrupted": eff.interrupted,
+        "durationSamples": eff.durations.len(),
+        "avgDurationMs": e_avg,
+        "p50DurationMs": e_p50,
+        "speedTurns": eff.speed.speed_turns,
+        "speedOutputTokens": eff.speed.output_tokens,
+        "speedOutputTimeMs": eff.speed.output_time_ms,
+        "firstTokenMsSum": eff.speed.first_token_ms_sum,
+        "firstTokenRequests": eff.speed.first_token_requests,
+        "llmRequests": eff.speed.llm_requests,
+        "burstRequests": eff.speed.burst_requests,
+        "subagentOutputTokens": eff.speed.subagent_output_tokens,
+        "llmTimeMs": eff.speed.llm_time_ms,
+        "prefillTokens": eff.speed.prefill_tokens,
+        "prefillTimeMs": eff.speed.prefill_time_ms,
+        "decodeTokens": eff.speed.decode_tokens,
+        "decodeTimeMs": eff.speed.decode_time_ms,
+        "excludedUntrustedTurns": eff.excluded_untrusted_turns,
+        "excludedToolOrEmptyTurns": eff.excluded_tool_or_empty_turns,
+        "excludedSubagentTurns": eff.excluded_subagent_turns,
+        "excludedNoSampleTurns": eff.excluded_no_sample_turns,
+        "method": (eff.speed.speed_turns > 0 || eff.speed.first_token_requests > 0).then_some("parentStreamedRequests"),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1391,17 +1486,15 @@ fn summarize_origin_bounds(
         }
 
         let eff_model = parsed.primary_model.unwrap_or_else(|| "unknown".into());
-        let eff = efficiency_map.entry(eff_model).or_default();
-        eff.turns += 1;
-        eff.completed += u64::from(status == "completed");
-        eff.failed += u64::from(failed);
-        eff.interrupted += u64::from(status == "interrupted");
-        if let Some(ms) = term_ms {
-            eff.durations.push(ms);
-        }
-        if let Some(sp) = parsed.speed {
-            eff.speed.add(sp);
-        }
+        let is_subagent_turn = parent_thread_id.is_some() || turn_origin == "agent";
+        efficiency_map.entry(eff_model).or_default().record_turn(
+            &status,
+            failed,
+            term_ms,
+            parsed.speed,
+            parsed.speed_sample,
+            is_subagent_turn,
+        );
     }
 
     // Determine series granularity and build zero-filled series buckets.
@@ -1770,24 +1863,10 @@ fn summarize_origin_bounds(
         "byWorkspace": by_workspace.into_iter().map(|(id, (label, b, last))| { let mut v = json!(b); v["workspaceId"] = json!(id); v["label"] = json!(label); v["lastActivityAt"] = json!(last); v }).collect::<Vec<_>>(),
         "seriesGranularity": series_granularity,
         "series": series_json,
-        "efficiency": efficiency_rows.into_iter().map(|(model, mut eff)| {
-            let (e_avg, e_p50) = duration_stats(&mut eff.durations);
-            json!({
-                "model": model,
-                "turns": eff.turns,
-                "completed": eff.completed,
-                "failed": eff.failed,
-                "interrupted": eff.interrupted,
-                "durationSamples": eff.durations.len(),
-                "avgDurationMs": e_avg,
-                "p50DurationMs": e_p50,
-                "speedTurns": eff.speed.speed_turns,
-                "speedOutputTokens": eff.speed.output_tokens,
-                "speedOutputTimeMs": eff.speed.output_time_ms,
-                "firstTokenMsSum": eff.speed.first_token_ms_sum,
-                "firstTokenRequests": eff.speed.first_token_requests,
-            })
-        }).collect::<Vec<_>>(),
+        "efficiency": efficiency_rows
+            .into_iter()
+            .map(|(model, eff)| efficiency_row_json(model, eff))
+            .collect::<Vec<_>>(),
         "activity": activity,
         "previous": previous_json,
         "longestThreads": longest.into_iter().take(5).map(|(id, (title, ws, ms, n))| json!({"threadId": id, "title": title, "workspaceId": ws, "durationMs": ms as f64 / n as f64})).collect::<Vec<_>>(),
@@ -2575,6 +2654,8 @@ mod tests {
             assert_eq!(eff["completed"], 2);
             assert_eq!(eff["failed"], 1);
             assert_eq!(eff["speedTurns"], 2);
+            assert_eq!(eff["excludedUntrustedTurns"], 1);
+            assert_eq!(eff["method"], "parentStreamedRequests");
             assert_eq!(eff["speedOutputTokens"], 400);
             assert_eq!(eff["speedOutputTimeMs"], 4000);
             assert_eq!(eff["firstTokenRequests"], 4);
@@ -2599,6 +2680,94 @@ mod tests {
             assert!(all["previous"].is_null());
             assert_eq!(all["seriesGranularity"], "day");
             assert_eq!(all["series"].as_array().unwrap().len(), 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stats_efficiency_reports_prefill_decode_and_exclusion_breakdown() -> Result<()> {
+        let (_dir, db) = db();
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO threads(id,workspace_id,provider,title,created_at,updated_at,status,parent_thread_id,root_thread_id)
+                 VALUES ('child','ws','claude','subagent','now','now','idle','thread','thread')",
+                [],
+            )?;
+            // 1. Measured turn with prefill, decode, burst and subagent output excluded.
+            let measured = json!({
+                "total":{"inputTokens":4000,"cachedInputTokens":2000,"outputTokens":500,"totalTokens":4500},
+                "generationSpeed":{
+                    "splitMethod":"parentStreamedRequests",
+                    "outputTokens":400,"outputTimeMs":5000,"subagentOutputTokens":100,
+                    "llmTimeMs":7000,"llmRequests":4,"firstTokenMs":600.0,"firstTokenRequests":3,"burstRequests":1,
+                    "prefillTokens":2000,"prefillTokensPerSecond":1000.0,
+                    "decodeTokens":360,"decodeMs":4000
+                }
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,token_usage_json)
+                 VALUES ('m1','thread','completed','2026-11-29T10:00:00Z','2026-11-29T10:00:10Z',1,'claude-fable-5-2','claude-fable-5-2',?1)",
+                [measured.to_string()],
+            )?;
+            // 2. Trusted speed record with 0 timed output (tool/empty turn).
+            let tool_only = json!({
+                "total":{"inputTokens":500,"cachedInputTokens":0,"outputTokens":0,"totalTokens":500},
+                "generationSpeed":{"splitMethod":"parentStreamedRequests","outputTokens":0,"outputTimeMs":0,"llmRequests":1}
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,token_usage_json)
+                 VALUES ('m2','thread','completed','2026-11-29T10:05:00Z','2026-11-29T10:05:05Z',2,'claude-fable-5-2','claude-fable-5-2',?1)",
+                [tool_only.to_string()],
+            )?;
+            // 3. Untrusted legacy snapshot.
+            let untrusted = json!({
+                "total":{"inputTokens":500,"cachedInputTokens":0,"outputTokens":100,"totalTokens":600},
+                "generationSpeed":{"splitMethod":"streamedRequests","outputTokens":100,"outputTimeMs":500}
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,token_usage_json)
+                 VALUES ('m3','thread','completed','2026-11-29T10:10:00Z','2026-11-29T10:10:04Z',3,'claude-fable-5-2','claude-fable-5-2',?1)",
+                [untrusted.to_string()],
+            )?;
+            // 4. Sub-agent turn without parent generationSpeed.
+            let subagent = json!({
+                "total":{"inputTokens":300,"cachedInputTokens":0,"outputTokens":80,"totalTokens":380}
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,origin,token_usage_json)
+                 VALUES ('m4','child','completed','2026-11-29T10:15:00Z','2026-11-29T10:15:03Z',1,'claude-fable-5-2','claude-fable-5-2','agent',?1)",
+                [subagent.to_string()],
+            )?;
+            // 5. Parent turn without any generationSpeed sample (imported/interrupted).
+            let missing = json!({
+                "total":{"inputTokens":200,"cachedInputTokens":0,"outputTokens":40,"totalTokens":240}
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,token_usage_json)
+                 VALUES ('m5','thread','interrupted','2026-11-29T10:20:00Z','2026-11-29T10:20:02Z',4,'claude-fable-5-2','claude-fable-5-2',?1)",
+                [missing.to_string()],
+            )?;
+
+            let now: DateTime<Utc> = "2026-11-29T18:00:00Z".parse()?;
+            let res = summarize(c, "today", "UTC", now, crate::usage::pricing())?;
+            let eff = &res["efficiency"][0];
+            assert_eq!(eff["model"], "claude-fable-5");
+            assert_eq!(eff["turns"], 5);
+            assert_eq!(eff["speedTurns"], 1);
+            assert_eq!(eff["excludedToolOrEmptyTurns"], 1);
+            assert_eq!(eff["excludedUntrustedTurns"], 1);
+            assert_eq!(eff["excludedSubagentTurns"], 1);
+            assert_eq!(eff["excludedNoSampleTurns"], 1);
+            assert_eq!(eff["llmRequests"], 5);
+            assert_eq!(eff["firstTokenRequests"], 3);
+            assert_eq!(eff["burstRequests"], 1);
+            assert_eq!(eff["subagentOutputTokens"], 100);
+            assert_eq!(eff["llmTimeMs"], 7000);
+            assert_eq!(eff["prefillTokens"], 2000);
+            assert!((eff["prefillTimeMs"].as_f64().unwrap() - 2000.0).abs() < 1e-9);
+            assert_eq!(eff["decodeTokens"], 360);
+            assert_eq!(eff["decodeTimeMs"], 4000);
+            assert_eq!(eff["method"], "parentStreamedRequests");
             Ok(())
         })
     }
