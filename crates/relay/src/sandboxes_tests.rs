@@ -1368,6 +1368,22 @@ async fn org_state_and_frames_reach_the_provisioner_and_the_sandbox_only() {
         .map(|s| s["sandboxId"].as_str().unwrap())
         .collect();
     assert!(ids.contains(&b64(1).as_str()));
+    // P gets the confirmed members for its hand-off target check: IDs and
+    // keys only.
+    let members = org["members"].as_array().unwrap();
+    assert_eq!(members.len(), 4);
+    let mine = members
+        .iter()
+        .find(|m| m["userId"] == uid("member").as_str())
+        .unwrap();
+    assert_eq!(
+        mine,
+        &json!({
+            "userId": uid("member"),
+            "accountKeyId": kid("member"),
+            "accountPublicKey": account("member").account_public_key,
+        })
+    );
     // A sandbox device gets its own sandbox only; members theirs; admins all.
     {
         let conn = w.f.state.store.conn.lock().await;
@@ -1381,6 +1397,7 @@ async fn org_state_and_frames_reach_the_provisioner_and_the_sandbox_only() {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["history"][0], v(&r1));
         assert_eq!(frame["orgs"][0]["provisioner"]["delegation"]["deviceId"], P);
+        assert_eq!(frame["orgs"][0]["members"].as_array().unwrap().len(), 4);
         let request = json!({"type": "relay.org-state.request", "orgId": w.org});
         drop(conn);
         assert!(
@@ -1408,6 +1425,9 @@ async fn org_state_and_frames_reach_the_provisioner_and_the_sandbox_only() {
             count,
             "{who}"
         );
+        // Members' keys go to admins and devices, not to other members.
+        let keys = state["members"].as_array().unwrap().len();
+        assert_eq!(keys, if who == "founder" { 4 } else { 0 }, "{who}");
     }
 
     // relay.sandbox-state: only from the designated provisioner.
@@ -1457,12 +1477,15 @@ async fn org_state_and_frames_reach_the_provisioner_and_the_sandbox_only() {
         events.contains(&"sandbox.failed") && events.contains(&"sandbox.state"),
         "{events:?}"
     );
+    // An assignee's close: stopped with its volumes kept.
+    state_frame(&w.f.state, P, &json!({"type": "relay.sandbox-state", "sandboxId": b64(1), "state": "closed", "operation": "delete"})).await;
+    assert_eq!(read("member").await["sandbox"]["providerState"], "closed");
 
     // The coarse heartbeat status, from the sandbox only, with known keys only.
     record_status(&w.f.state, &device, &json!({
         "enrolled": true,
         "harnesses": [{"id": "codex", "signIn": "signedIn", "account": "bob@example.com"}, {"id": "claude", "signIn": "weird"}],
-        "git": {"identity": true, "credentials": ["ssh", "token-value", "ssh"], "repositories": 3, "names": ["secret"]},
+        "git": {"identity": true, "credentials": ["savedToken", "ssh", "token-value", "gitlabCli", "ssh", "githubCli", "credentialHelper"], "repositories": 3, "names": ["secret"]},
         "extra": "x",
     })).await;
     let status = &read("member").await["sandbox"]["status"];
@@ -1471,7 +1494,7 @@ async fn org_state_and_frames_reach_the_provisioner_and_the_sandbox_only() {
         &json!({
             "enrolled": true,
             "harnesses": [{"id": "codex", "signIn": "signedIn"}, {"id": "claude", "signIn": "unknown"}],
-            "git": {"identity": true, "credentials": ["ssh"], "repositories": 3},
+            "git": {"identity": true, "credentials": ["githubCli", "ssh", "credentialHelper", "savedToken"], "repositories": 3},
         })
     );
 }

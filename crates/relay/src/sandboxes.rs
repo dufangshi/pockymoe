@@ -31,9 +31,13 @@ const MAX_FORKS: usize = 8;
 const STATE_FRAMES_PER_MINUTE: u32 = 60;
 const MAX_ERROR_CHARS: usize = 500;
 const AUDIT_TAIL: i64 = 50;
-const PROVIDER_STATES: [&str; 6] = [
-    "stopped", "starting", "running", "stopping", "error", "deleted",
+/// `closed`: an assignee's close (container stopped, volumes kept), distinct
+/// from `stopped` and `deleted`.
+const PROVIDER_STATES: [&str; 7] = [
+    "stopped", "starting", "running", "stopping", "error", "closed", "deleted",
 ];
+/// What PR 6's `GitStateSummary` reports, in its order.
+const CREDENTIAL_KINDS: [&str; 4] = ["githubCli", "ssh", "credentialHelper", "savedToken"];
 const OPERATIONS: [&str; 6] = ["create", "start", "stop", "rebuild", "reassign", "delete"];
 
 pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
@@ -875,6 +879,23 @@ pub(crate) fn state_parts(
             json!([])
         },
     );
+    // The verifier's side of `check_hand_off_target`: the members whose key an
+    // admin confirmed, for the provisioner and sandbox devices (and admins).
+    if matches!(scope, Scope::All | Scope::Device(_)) {
+        let members: Vec<Value> = confirmed_members(conn, org)?
+            .into_iter()
+            .map(|m| {
+                json!({
+                    "userId": m.user_id,
+                    "accountKeyId": m.account_key_id,
+                    "accountPublicKey": m.account_public_key,
+                })
+            })
+            .collect();
+        out.insert("members".into(), json!(members));
+    } else {
+        out.insert("members".into(), json!([]));
+    }
     let (all, user, device) = match scope {
         Scope::All => (true, None, None),
         Scope::Assigned(user) => (false, Some(user.as_str()), None),
@@ -2167,23 +2188,14 @@ pub(crate) async fn record_status(state: &AppState, device: &str, value: &Value)
         })
         .unwrap_or_default();
     let git = object.get("git");
-    let mut credentials: Vec<&str> = git
+    let sent: Vec<&str> = git
         .and_then(|g| g["credentials"].as_array())
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|c| {
-                    matches!(
-                        *c,
-                        "githubCli" | "gitlabCli" | "forgejo" | "ssh" | "credentialHelper"
-                    )
-                })
-                .collect()
-        })
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-    credentials.sort_unstable();
-    credentials.dedup();
+    let credentials: Vec<&str> = CREDENTIAL_KINDS
+        .into_iter()
+        .filter(|kind| sent.contains(kind))
+        .collect();
     let status = json!({
         "enrolled": object.get("enrolled").and_then(Value::as_bool).unwrap_or(false),
         "harnesses": harnesses,

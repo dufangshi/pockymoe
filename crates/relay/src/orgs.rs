@@ -1136,7 +1136,7 @@ async fn org_state(
             "state": org.state(),
             "frozenAtRevision": org.forked_at,
             "rosters": [], "forks": [], "revocations": [], "memberships": [], "approvals": [], "channels": [],
-            "provisioner": null, "provisionerRevocations": [], "sandboxRecords": [], "sandboxRevocations": [],
+            "provisioner": null, "provisionerRevocations": [], "sandboxRecords": [], "sandboxRevocations": [], "members": [],
             "attachments": crate::org_access::owner_attachments(&conn, &org.id, &caller.user.id)?,
         }));
     };

@@ -341,7 +341,9 @@ org-managed attachments.
 ```
 
 `state` is one of `stopped`, `starting`, `running`, `stopping`, `error`,
-`deleted` (`SandboxResourceState`); `operation`, optional, one of `create`,
+`closed`, `deleted` (`SandboxResourceState`, plus `closed`: an assignee's
+close, the container stopped and its volumes kept, distinct from `stopped`
+and `deleted`); `operation`, optional, one of `create`,
 `start`, `stop`, `rebuild`, `reassign`, `delete`; `error`, optional, at most
 500 characters without control characters. The relay accepts it only from the
 org's designated provisioner, for a sandbox whose row names that device as its
@@ -387,13 +389,15 @@ A deleted sandbox's delivery is never sent. The org audit gets
 **`relay.heartbeat`** from a sandbox device may carry `sandboxStatus`
 (§7.3 of the design): `{enrolled: bool, harnesses: [{id, signIn:
 "signedIn" | "needed" | "unknown"}], git: {identity: bool, credentials:
-["githubCli" | "gitlabCli" | "forgejo" | "ssh" | "credentialHelper"],
-repositories: number}}`. The relay keeps only these keys (at most 32
-harnesses, IDs up to 64 characters) as the view's `status`; it ignores the
+["githubCli" | "ssh" | "credentialHelper" | "savedToken"],
+repositories: number}}`, the credential kinds being those of
+`GitStateSummary` (`crates/runtime/src/source_control/git_state.rs`). The
+relay keeps only these keys and kinds (at most 32 harnesses, IDs up to 64
+characters; credential kinds in that order, each once) as the view's `status`; it ignores the
 field from any other device.
 
 **`relay.org-state`** (relay → device) and `GET /relay/orgs/{orgId}/state`
-gain four keys in each org's state:
+gain five keys in each org's state:
 
 ```json
 {
@@ -401,22 +405,27 @@ gain four keys in each org's state:
   "provisionerRevocations": [OrgRevocation, …],
   "sandboxRecords": [{"sandboxId": "…", "history": [SandboxRecord, …],
                       "handOffsFrozen": false, "handOffForks": [SandboxRecord, …]}],
-  "sandboxRevocations": [OrgRevocation, …]
+  "sandboxRevocations": [OrgRevocation, …],
+  "members": [{"userId": "…", "accountKeyId": "…", "accountPublicKey": "…"}, …]
 }
 ```
 
 Sandbox and provisioner revocations are never in `revocations`, so devices
 that predate sandboxes are unaffected. `handOffForks` holds the rival
 hand-offs that froze the sandbox; a verifier offers them like any record and
-freezes too. Who gets what:
+freezes too. `members` are the org's live members whose current account key
+is the one an admin confirmed, exactly the list the relay gives
+`check_hand_off_target`, so P can run the same check before it takes a
+hand-off; the public key is there because the check compares it. No names or
+email addresses. Who gets what:
 
-| Receiver | `sandboxRecords` and `sandboxRevocations` | `provisioner`, `provisionerRevocations` |
-| --- | --- | --- |
-| An admin (`GET …/state`) | every sandbox of the org | yes |
-| A member (`GET …/state`) | the sandboxes assigned to them | yes |
-| P, the designated provisioner's device | every sandbox of the org | yes |
-| A sandbox device | its own sandbox | yes |
-| Other devices | none | no |
+| Receiver | `sandboxRecords` and `sandboxRevocations` | `provisioner`, `provisionerRevocations` | `members` |
+| --- | --- | --- | --- |
+| An admin (`GET …/state`) | every sandbox of the org | yes | yes |
+| A member (`GET …/state`) | the sandboxes assigned to them | yes | empty |
+| P, the designated provisioner's device | every sandbox of the org | yes | yes |
+| A sandbox device | its own sandbox | yes | yes |
+| Other devices | none | no | empty |
 
 The relay pushes the frame to P and to the org's sandbox devices whenever the
 org state changes, including after every stored sandbox record, revocation and
