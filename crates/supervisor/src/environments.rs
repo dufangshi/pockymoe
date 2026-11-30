@@ -153,7 +153,7 @@ async fn dokploy_status(
     let docker_host = snapshot
         .connections
         .iter()
-        .find(|c| c.configured)
+        .find(|c| c.configured && c.serves(pockymoe_protocol::ConnectionPurpose::Environments))
         .and_then(|c| c.docker_host.as_deref());
     let candidates = allowed_root_candidates(&state);
     let status = detect::probe_local_dokploy(
@@ -178,7 +178,7 @@ async fn dokploy_connect(
     let docker_host = snapshot
         .connections
         .iter()
-        .find(|c| c.configured)
+        .find(|c| c.configured && c.serves(pockymoe_protocol::ConnectionPurpose::Environments))
         .and_then(|c| c.docker_host.as_deref());
     let candidates = allowed_root_candidates(&state);
     let status = detect::probe_local_dokploy(
@@ -240,7 +240,7 @@ async fn dokploy_update(
     let docker_host = snapshot
         .connections
         .iter()
-        .find(|c| c.configured)
+        .find(|c| c.configured && c.serves(pockymoe_protocol::ConnectionPurpose::Environments))
         .and_then(|c| c.docker_host.clone());
     let candidates = allowed_root_candidates(&state);
     let status = detect::probe_local_dokploy(
@@ -289,13 +289,20 @@ async fn dokploy_pull_image(
     )
     .map_err(map_err)?;
     let snapshot = state.environments.snapshot().await.map_err(map_err)?;
-    let configured = snapshot.connections.iter().find(|c| c.configured);
+    let configured = snapshot
+        .connections
+        .iter()
+        .find(|c| c.configured && c.serves(pockymoe_protocol::ConnectionPurpose::Environments));
     let docker_host = configured.and_then(|c| c.docker_host.clone());
     let image = input
         .and_then(|Json(v)| v.image)
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
-        .or_else(|| configured.map(|c| c.image.clone()))
+        .or_else(|| {
+            configured
+                .map(|c| c.image.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or_else(|| detect::DEFAULT_HARNESS_IMAGE.to_owned());
     let db_key = state.config.database_url.clone();
     let job = begin_dokploy_job(&db_key, "pullImage", format!("docker image pull {image}"))?;

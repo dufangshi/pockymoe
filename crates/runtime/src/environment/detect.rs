@@ -3,7 +3,8 @@ use std::{collections::BTreeSet, path::PathBuf, process::Stdio, time::Duration};
 
 use anyhow::{ensure, Context, Result};
 use pockymoe_protocol::{
-    DokployJobDto, DokployStatusDto, EnvironmentConnectionDto, EnvironmentLimitsDto,
+    ConnectionPurpose, DokployJobDto, DokployStatusDto, EnvironmentConnectionDto,
+    EnvironmentLimitsDto,
 };
 use serde_json::Value;
 
@@ -393,6 +394,23 @@ pub fn dokploy_update_command(service_name: &str, target_version: &str) -> Resul
     ))
 }
 
+pub fn select_connected_environment_connection<'a>(
+    connections: &'a [EnvironmentConnectionDto],
+    local_url: Option<&str>,
+) -> Option<&'a EnvironmentConnectionDto> {
+    let env_conns =
+        |c: &&EnvironmentConnectionDto| c.configured && c.serves(ConnectionPurpose::Environments);
+    connections
+        .iter()
+        .find(|c| {
+            env_conns(c)
+                && local_url.is_some_and(|local| {
+                    c.base_url.trim_end_matches('/') == local.trim_end_matches('/')
+                })
+        })
+        .or_else(|| connections.iter().find(env_conns))
+}
+
 pub async fn probe_local_dokploy(
     docker_host: Option<&str>,
     connections: &[EnvironmentConnectionDto],
@@ -402,7 +420,9 @@ pub async fn probe_local_dokploy(
     let default_roots = default_allowed_roots(allowed_root_candidates);
     let configured_image = connections
         .iter()
-        .find(|c| c.configured)
+        .find(|c| {
+            c.configured && c.serves(ConnectionPurpose::Environments) && !c.image.trim().is_empty()
+        })
         .map(|c| c.image.clone())
         .unwrap_or_else(|| DEFAULT_HARNESS_IMAGE.to_owned());
     let pull_image_command = format!("docker image pull {configured_image}");
@@ -418,6 +438,7 @@ pub async fn probe_local_dokploy(
     }) {
         Ok(value) => value,
         Err(error) => {
+            let connected_conn = select_connected_environment_connection(connections, None);
             return DokployStatusDto {
                 state: "notInstalled".into(),
                 docker_available: false,
@@ -433,11 +454,8 @@ pub async fn probe_local_dokploy(
                 detected_via: "localDocker".into(),
                 local_url: None,
                 service_name: None,
-                connected: connections.iter().any(|c| c.configured),
-                connected_connection_id: connections
-                    .iter()
-                    .find(|c| c.configured)
-                    .map(|c| c.id.clone()),
+                connected: connected_conn.is_some(),
+                connected_connection_id: connected_conn.map(|c| c.id.clone()),
                 default_image: configured_image,
                 default_image_pulled: false,
                 default_allowed_roots: default_roots,
@@ -556,15 +574,8 @@ pub async fn probe_local_dokploy(
     let can_update =
         update_command.is_some() && (update_available || state == "unsupportedVersion");
 
-    let connected_conn = connections
-        .iter()
-        .find(|c| {
-            c.configured
-                && detected.local_url.as_deref().is_some_and(|local| {
-                    c.base_url.trim_end_matches('/') == local.trim_end_matches('/')
-                })
-        })
-        .or_else(|| connections.iter().find(|c| c.configured));
+    let connected_conn =
+        select_connected_environment_connection(connections, detected.local_url.as_deref());
 
     DokployStatusDto {
         state: state.into(),

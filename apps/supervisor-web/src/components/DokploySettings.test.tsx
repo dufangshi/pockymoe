@@ -11,6 +11,7 @@ import {
   environmentConnection,
   environmentsFixture,
   isolatedEnvironment,
+  requestFixture,
   signInOptionsFixture,
 } from '../test/environmentFixtures';
 
@@ -363,4 +364,57 @@ it('shows a skeleton on first load and renders cached environments immediately o
   expect(screen.queryByTestId('settings-skeleton')).toBeNull();
   expect(screen.getByRole('article', { name: 'Feature worktree' })).toBeVisible();
   await act(async () => { resolveRefresh(environmentsFixture()); });
+});
+
+it('excludes sandbox-only connections from Settings and disables thread-environment creation when none serve environments', async () => {
+  const sandboxOnly = {
+    ...environmentConnection,
+    id: 'dokploy-sandbox',
+    name: 'Org Sandboxes',
+    purposes: ['sandboxes'] as api.ConnectionPurpose[],
+  };
+  const shared = {
+    ...environmentConnection,
+    id: 'dokploy-shared',
+    name: 'Shared Dokploy',
+    purposes: ['environments', 'sandboxes'] as api.ConnectionPurpose[],
+  };
+  vi.mocked(api.fetchEnvironments).mockResolvedValueOnce({
+    ...environmentsFixture(),
+    connections: [sandboxOnly],
+    environments: [],
+  });
+  const first = render(<DokploySettings />);
+  await screen.findByTestId('dokploy-status-card');
+  expect(screen.getByRole('button', { name: 'New isolated environment' })).toBeDisabled();
+  fireEvent.click(within(screen.getByTestId('env-advanced-settings')).getByRole('button', { name: /Advanced settings/ }));
+  expect(screen.queryByRole('article', { name: 'Org Sandboxes' })).toBeNull();
+  expect(screen.getByText(/No Dokploy connections yet/i)).toBeVisible();
+  first.unmount();
+  markDeviceResourceCacheStale();
+
+  vi.mocked(api.fetchEnvironments).mockResolvedValueOnce({
+    ...environmentsFixture(),
+    connections: [sandboxOnly, shared],
+    environments: [],
+  });
+  render(<DokploySettings />);
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'New isolated environment' })).toBeEnabled(),
+  );
+  fireEvent.click(within(screen.getByTestId('env-advanced-settings')).getByRole('button', { name: /Advanced settings/ }));
+  expect(screen.getByRole('article', { name: 'Shared Dokploy' })).toBeVisible();
+  expect(screen.queryByRole('article', { name: 'Org Sandboxes' })).toBeNull();
+});
+
+it('keeps pending legacy isolation requests visible and reviewable in Settings', async () => {
+  vi.mocked(api.fetchEnvironmentRequests).mockResolvedValue([requestFixture()]);
+  render(<DokploySettings />);
+  const requests = await screen.findByTestId('environment-requests');
+  const row = within(requests).getByRole('button', { name: /Agent proposal/ });
+  expect(row).toBeVisible();
+  fireEvent.click(row);
+  const dialog = await screen.findByRole('dialog', { name: 'Agent proposal' });
+  expect(within(dialog).getByText('Native file login')).toBeVisible();
+  expect(within(dialog).getByRole('button', { name: 'Approve and migrate when idle' })).toBeEnabled();
 });

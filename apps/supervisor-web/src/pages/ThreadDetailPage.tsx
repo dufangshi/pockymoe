@@ -54,7 +54,7 @@ import { ThreadWatchesControl } from '../components/ThreadWatchesControl';
 import { ThreadSourceLinksControl } from '../components/git/pr/ThreadSourceLinksControl';
 import { visibleWebPanels } from '../components/webPanels';
 import { useThreadInspector } from '../components/ThreadInspector';
-import { requestThreadPageCatalog } from './threadPageCatalog';
+import { requestThreadPageCatalog, seedRoutePageContext } from './threadPageCatalog';
 import { useModelPickerSource } from './useModelPickerSource';
 import { composerAgentLabel } from './threadAgentLabel';
 import { ThreadSubagentsControl } from '../components/ThreadSubagentsControl';
@@ -1928,6 +1928,9 @@ export function ThreadDetailPage() {
           const updated = await operation();
           if (updated.thread.id === activeThreadIdRef.current) {
             applyDetailResponse(updated);
+            if (pageContextProviderRef.current !== updated.thread.provider) {
+              void loadPageContext({ seedThread: updated.thread });
+            }
           }
           return updated;
         } finally {
@@ -1954,7 +1957,7 @@ export function ThreadDetailPage() {
       );
       return scheduled;
     },
-    [applyDetailResponse, loadThreadDetail],
+    [applyDetailResponse, loadPageContext, loadThreadDetail],
   );
 
   useEffect(() => {
@@ -2085,12 +2088,15 @@ export function ThreadDetailPage() {
 
   useEffect(() => {
     if (!routeActive) return;
-    pageContextProviderRef.current = null;
+    const recent = recentThreadDetails.get(routeKey);
+    seedRoutePageContext(pageContextProviderRef, recent?.thread, (seed) => {
+      void loadPageContext(seed);
+    });
     void loadThreadDetail({
-      showLoading: !recentThreadDetails.has(routeKey),
+      showLoading: !recent,
       limit: INITIAL_DETAIL_TURN_PAGE_SIZE,
     });
-  }, [loadThreadDetail, routeActive]);
+  }, [loadThreadDetail, loadPageContext, recentThreadDetails, routeActive, routeKey]);
 
   useEffect(() => {
     if (!routeActive) return;

@@ -1,5 +1,7 @@
 import { deviceRequest } from './api';
 
+export type ConnectionPurpose = 'environments' | 'sandboxes';
+
 // Kept in the Web until the Rust protocol DTOs are exported to @pockymoe/shared.
 // The public connection deliberately has no credential field.
 export interface EnvironmentConnectionDto {
@@ -17,7 +19,13 @@ export interface EnvironmentConnectionDto {
   memoryLimitBytes: number;
   pidsLimit: number;
   nofileLimit: number;
+  purposes?: ConnectionPurpose[];
+  dokployServerId?: string | null;
+  sandboxImageRepositories?: string[];
 }
+/** Older Supervisors omit `purposes`; missing means thread environments only. */
+export const servesEnvironments = (connection: Pick<EnvironmentConnectionDto, 'purposes'>) =>
+  !connection.purposes || connection.purposes.includes('environments');
 export type UpdateEnvironmentConnection = Omit<EnvironmentConnectionDto, 'id' | 'configured'> & { apiKey?: string };
 export interface EnvironmentBudgetDto {
   maxRunning: number;
