@@ -1,11 +1,55 @@
-import { useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, ExternalLink, Minus, Plus, Undo2 } from 'lucide-react';
+import { useMemo, useRef, useState, type CSSProperties } from 'react';
+import { ChevronDown, ChevronRight, ExternalLink, Folder, FolderOpen, FolderTree, List, Minus, Plus, Undo2 } from 'lucide-react';
 import { MiddleName } from '@pockymoe/thread-ui';
 import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ManagedObjectMenu, useManagedObjectMenu, type ManagedAction } from '../managed/ManagedObjectMenu';
 import { gitText as gt } from '../../lib/gitI18n';
 import type { GroupedFileEntry } from './gitModel';
 import type { FileChange, PatchFile } from './patch';
+
+export const FILE_VIEW_STORAGE_KEY = 'pockymoe.git.fileView';
+
+export type FileViewMode = 'flat' | 'tree';
+
+export function readFileViewMode(): FileViewMode {
+  try {
+    return localStorage.getItem(FILE_VIEW_STORAGE_KEY) === 'tree' ? 'tree' : 'flat';
+  } catch {
+    return 'flat';
+  }
+}
+
+export function saveFileViewMode(mode: FileViewMode) {
+  try {
+    localStorage.setItem(FILE_VIEW_STORAGE_KEY, mode);
+  } catch {
+    /* Optional preference. */
+  }
+}
+
+export function FileViewToggle({
+  mode,
+  onChange,
+}: {
+  mode: FileViewMode;
+  onChange: (next: FileViewMode) => void;
+}) {
+  useI18n();
+  const isTree = mode === 'tree';
+  const label = isTree ? gt('switchToFlatView') : gt('switchToTreeView');
+  return (
+    <button
+      type="button"
+      className="thread-git-view-toggle"
+      aria-pressed={isTree}
+      aria-label={label}
+      title={label}
+      onClick={() => onChange(isTree ? 'flat' : 'tree')}
+    >
+      {isTree ? <List size={14} aria-hidden="true" /> : <FolderTree size={14} aria-hidden="true" />}
+    </button>
+  );
+}
 
 export const CHANGE_LETTER: Record<FileChange, string> = {
   untracked: 'U',
@@ -41,11 +85,88 @@ export interface FlatFileEntry {
   stat?: PatchFile | undefined;
 }
 
+export type FileTreeNode<T extends FlatFileEntry = FlatFileEntry> =
+  | { kind: 'dir'; id: string; label: string; fileCount: number; children: FileTreeNode<T>[] }
+  | { kind: 'file'; entry: T };
+
+interface MutableDir<T extends FlatFileEntry> {
+  name: string;
+  path: string;
+  dirs: Map<string, MutableDir<T>>;
+  files: T[];
+}
+
+/**
+ * Group file entries into a sorted directory tree, compacting single-child
+ * directory chains (e.g. `src/components/git`) so readers never click through
+ * redundant empty folder levels (docs/ui-principles.md §5).
+ */
+export function buildFileTree<T extends FlatFileEntry>(entries: readonly T[]): FileTreeNode<T>[] {
+  const root: MutableDir<T> = { name: '', path: '', dirs: new Map(), files: [] };
+  for (const entry of entries) {
+    const normalized = entry.path.replace(/\\/g, '/').replace(/^\/+/, '');
+    const parts = normalized.split('/').filter(Boolean);
+    if (parts.length <= 1) {
+      root.files.push(entry);
+      continue;
+    }
+    let current = root;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const seg = parts[i]!;
+      const nextPath = current.path ? `${current.path}/${seg}` : seg;
+      let child = current.dirs.get(seg);
+      if (!child) {
+        child = { name: seg, path: nextPath, dirs: new Map(), files: [] };
+        current.dirs.set(seg, child);
+      }
+      current = child;
+    }
+    current.files.push(entry);
+  }
+
+  const countFiles = (dir: MutableDir<T>): number => {
+    let total = dir.files.length;
+    for (const sub of dir.dirs.values()) total += countFiles(sub);
+    return total;
+  };
+
+  const toNodes = (dir: MutableDir<T>): FileTreeNode<T>[] => {
+    const dirNodes: FileTreeNode<T>[] = [...dir.dirs.values()]
+      .sort((a, b) => a.name.localeCompare(b.name))
+      .map(raw => {
+        let node = raw;
+        let label = raw.name;
+        while (node.files.length === 0 && node.dirs.size === 1) {
+          const only = node.dirs.values().next().value!;
+          label = `${label}/${only.name}`;
+          node = only;
+        }
+        return {
+          kind: 'dir' as const,
+          id: node.path,
+          label,
+          fileCount: countFiles(node),
+          children: toNodes(node),
+        };
+      });
+
+    const fileNodes: FileTreeNode<T>[] = [...dir.files]
+      .sort((a, b) => baseName(a.path).localeCompare(baseName(b.path)))
+      .map(entry => ({ kind: 'file' as const, entry }));
+
+    return [...dirNodes, ...fileNodes];
+  };
+
+  return toNodes(root);
+}
+
 function FileRow({
   entry,
   selected,
   canWrite,
   busy,
+  hideDir = false,
+  treeDepth,
   onSelect,
   onStage,
   onUnstage,
@@ -57,6 +178,8 @@ function FileRow({
   selected: boolean;
   canWrite: boolean;
   busy: boolean;
+  hideDir?: boolean;
+  treeDepth?: number | undefined;
   onSelect: () => void;
   onStage?: (() => void) | undefined;
   onUnstage?: (() => void) | undefined;
@@ -68,6 +191,7 @@ function FileRow({
   const { ref, rowProps } = useManagedObjectMenu();
   const writableRow = canWrite && entry.area !== 'readonly';
   const canOpen = Boolean(onOpenFile && entry.change !== 'deleted');
+  const dir = hideDir ? '' : dirName(entry.path);
 
   const menuItems: ManagedAction[] = [
     ...(canOpen ? [{ id: 'open', label: gt('openFile'), icon: <ExternalLink size={14} />, onSelect: () => onOpenFile?.() }] : []),
@@ -89,6 +213,8 @@ function FileRow({
         className="thread-git-file"
         data-path={entry.path}
         data-file-key={entry.key}
+        data-tree-depth={treeDepth !== undefined ? treeDepth : undefined}
+        style={treeDepth !== undefined ? ({ '--tree-depth': treeDepth } as CSSProperties) : undefined}
         title={entry.originalPath ? `${entry.originalPath} → ${entry.path}` : entry.path}
         aria-label={translate('workbench.gitViewFile', { path: entry.path })}
         aria-pressed={selected}
@@ -97,9 +223,13 @@ function FileRow({
       >
         <span className="thread-git-letter" data-change={entry.change} aria-hidden="true">{CHANGE_LETTER[entry.change]}</span>
         <MiddleName name={baseName(entry.path)} className="thread-git-file-name" />
-        <span className="thread-git-file-dir">
-          <bdi>{entry.originalPath ? `← ${baseName(entry.originalPath)} ` : ''}{dirName(entry.path)}</bdi>
-        </span>
+        {entry.originalPath ? (
+          <span className="thread-git-file-rename" title={`${entry.originalPath} → ${entry.path}`}>
+            <span className="thread-git-file-rename-arrow" aria-hidden="true">←</span>
+            <MiddleName name={baseName(entry.originalPath)} className="thread-git-file-rename-name" />
+          </span>
+        ) : null}
+        {dir ? <MiddleName name={dir} className="thread-git-file-dir" /> : null}
         {entry.stat?.binary
           ? <span className="thread-git-dim thread-git-file-kind">{gt('binary')}</span>
           : entry.stat && <FileStat file={entry.stat} />}
@@ -164,12 +294,79 @@ function FileRow({
   );
 }
 
+function TreeBranch<T extends FlatFileEntry>({
+  nodes,
+  depth,
+  scopePrefix,
+  collapsedDirs,
+  onToggleDir,
+  renderFile,
+  onMoveFocus,
+}: {
+  nodes: readonly FileTreeNode<T>[];
+  depth: number;
+  scopePrefix: string;
+  collapsedDirs: ReadonlySet<string>;
+  onToggleDir: (key: string) => void;
+  renderFile: (entry: T, depth: number) => React.ReactNode;
+  onMoveFocus: (current: HTMLButtonElement, delta: 1 | -1) => void;
+}) {
+  return (
+    <>
+      {nodes.map(node => {
+        if (node.kind === 'file') {
+          return renderFile(node.entry, depth);
+        }
+        const dirKey = `${scopePrefix}:${node.id}`;
+        const isOpen = !collapsedDirs.has(dirKey);
+        return (
+          <li key={`dir:${dirKey}`} className="thread-git-tree-dir" data-tree-dir={node.id}>
+            <button
+              type="button"
+              className="thread-git-tree-dir-btn"
+              aria-expanded={isOpen}
+              style={{ '--tree-depth': depth } as CSSProperties}
+              title={node.id}
+              onClick={() => onToggleDir(dirKey)}
+              onKeyDown={event => {
+                if (event.key === 'ArrowDown') { event.preventDefault(); onMoveFocus(event.currentTarget, 1); }
+                else if (event.key === 'ArrowUp') { event.preventDefault(); onMoveFocus(event.currentTarget, -1); }
+                else if (event.key === 'ArrowLeft' && isOpen) { event.preventDefault(); onToggleDir(dirKey); }
+                else if (event.key === 'ArrowRight' && !isOpen) { event.preventDefault(); onToggleDir(dirKey); }
+              }}
+            >
+              {isOpen ? <ChevronDown size={13} aria-hidden="true" className="thread-git-tree-dir-icon" /> : <ChevronRight size={13} aria-hidden="true" className="thread-git-tree-dir-icon" />}
+              {isOpen ? <FolderOpen size={13} aria-hidden="true" className="thread-git-tree-dir-icon" /> : <Folder size={13} aria-hidden="true" className="thread-git-tree-dir-icon" />}
+              <MiddleName name={node.label} className="thread-git-tree-dir-name" />
+              <span className="thread-git-tree-dir-count">{formatNumber(node.fileCount)}</span>
+            </button>
+            {isOpen ? (
+              <ul className="thread-git-file-list">
+                <TreeBranch
+                  nodes={node.children}
+                  depth={depth + 1}
+                  scopePrefix={scopePrefix}
+                  collapsedDirs={collapsedDirs}
+                  onToggleDir={onToggleDir}
+                  renderFile={renderFile}
+                  onMoveFocus={onMoveFocus}
+                />
+              </ul>
+            ) : null}
+          </li>
+        );
+      })}
+    </>
+  );
+}
+
 export interface GroupedFileListProps {
   staged: GroupedFileEntry[];
   unstaged: GroupedFileEntry[];
   selectedKey: string;
   canWrite: boolean;
   busy: boolean;
+  viewMode?: FileViewMode | undefined;
   onSelect: (entry: GroupedFileEntry) => void;
   onStage: (paths: string[]) => void;
   onUnstage: (paths: string[]) => void;
@@ -179,8 +376,9 @@ export interface GroupedFileListProps {
 
 /**
  * VS Code-style single list with two collapsible groups: "Staged Changes (n)"
- * and "Changes (n)" (including untracked), each with bulk icon buttons and
- * keyboard navigation (ArrowUp/ArrowDown move, Enter opens, Space stages/unstages).
+ * and "Changes (n)" (including untracked), each supporting flat or tree layout,
+ * bulk icon buttons, and keyboard navigation (ArrowUp/ArrowDown move, Enter
+ * opens, Space stages/unstages).
  */
 export function GroupedFileList({
   staged,
@@ -188,6 +386,7 @@ export function GroupedFileList({
   selectedKey,
   canWrite,
   busy,
+  viewMode = 'flat',
   onSelect,
   onStage,
   onUnstage,
@@ -198,15 +397,34 @@ export function GroupedFileList({
   const rootRef = useRef<HTMLDivElement>(null);
   const [stagedOpen, setStagedOpen] = useState(true);
   const [unstagedOpen, setUnstagedOpen] = useState(true);
+  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
+
+  const stagedTree = useMemo(() => (viewMode === 'tree' ? buildFileTree(staged) : null), [viewMode, staged]);
+  const unstagedTree = useMemo(() => (viewMode === 'tree' ? buildFileTree(unstaged) : null), [viewMode, unstaged]);
+
+  const toggleDir = (key: string) => {
+    setCollapsedDirs(current => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const moveFocus = (current: HTMLButtonElement, delta: 1 | -1) => {
+    const buttons = Array.from(
+      rootRef.current?.querySelectorAll<HTMLButtonElement>('.thread-git-file, .thread-git-tree-dir-btn') ?? [],
+    );
+    const idx = buttons.indexOf(current);
+    if (idx < 0 || !buttons.length) return;
+    const next = buttons[(idx + delta + buttons.length) % buttons.length];
+    next?.focus();
+  };
 
   const handleKeyNavigate = (entry: GroupedFileEntry) => (event: React.KeyboardEvent<HTMLButtonElement>) => {
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
-      const buttons = Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>('.thread-git-file') ?? []);
-      const idx = buttons.indexOf(event.currentTarget);
-      if (idx < 0 || !buttons.length) return;
-      const next = buttons[(idx + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length];
-      next?.focus();
+      moveFocus(event.currentTarget, event.key === 'ArrowDown' ? 1 : -1);
     } else if (event.key === ' ') {
       if (!canWrite || busy) return;
       event.preventDefault();
@@ -216,7 +434,7 @@ export function GroupedFileList({
   };
 
   return (
-    <div ref={rootRef} className="thread-git-groups">
+    <div ref={rootRef} className="thread-git-groups" data-view-mode={viewMode}>
       {staged.length > 0 ? (
         <section className="thread-git-group" data-group="staged">
           <div className="thread-git-group-head">
@@ -247,7 +465,31 @@ export function GroupedFileList({
           </div>
           {stagedOpen ? (
             <ul className="thread-git-file-list">
-              {staged.map(entry => (
+              {stagedTree ? (
+                <TreeBranch
+                  nodes={stagedTree}
+                  depth={0}
+                  scopePrefix="staged"
+                  collapsedDirs={collapsedDirs}
+                  onToggleDir={toggleDir}
+                  onMoveFocus={moveFocus}
+                  renderFile={(entry, depth) => (
+                    <FileRow
+                      key={entry.key}
+                      entry={entry}
+                      selected={selectedKey === entry.key}
+                      canWrite={canWrite}
+                      busy={busy}
+                      hideDir
+                      treeDepth={depth}
+                      onSelect={() => onSelect(entry)}
+                      onUnstage={() => onUnstage([entry.path])}
+                      onOpenFile={onOpenFile ? () => onOpenFile(entry.path) : undefined}
+                      onKeyNavigate={handleKeyNavigate(entry)}
+                    />
+                  )}
+                />
+              ) : staged.map(entry => (
                 <FileRow
                   key={entry.key}
                   entry={entry}
@@ -305,7 +547,32 @@ export function GroupedFileList({
           </div>
           {unstagedOpen ? (
             <ul className="thread-git-file-list">
-              {unstaged.map(entry => (
+              {unstagedTree ? (
+                <TreeBranch
+                  nodes={unstagedTree}
+                  depth={0}
+                  scopePrefix="changes"
+                  collapsedDirs={collapsedDirs}
+                  onToggleDir={toggleDir}
+                  onMoveFocus={moveFocus}
+                  renderFile={(entry, depth) => (
+                    <FileRow
+                      key={entry.key}
+                      entry={entry}
+                      selected={selectedKey === entry.key}
+                      canWrite={canWrite}
+                      busy={busy}
+                      hideDir
+                      treeDepth={depth}
+                      onSelect={() => onSelect(entry)}
+                      onStage={() => onStage([entry.path])}
+                      onDiscard={() => onDiscard([entry.path])}
+                      onOpenFile={onOpenFile ? () => onOpenFile(entry.path) : undefined}
+                      onKeyNavigate={handleKeyNavigate(entry)}
+                    />
+                  )}
+                />
+              ) : unstaged.map(entry => (
                 <FileRow
                   key={entry.key}
                   entry={entry}
@@ -327,32 +594,75 @@ export function GroupedFileList({
   );
 }
 
-/** Flat read-only file list used in Turn, Compare, and History commit scopes. */
+/** Read-only file list used in Turn, Compare, and History commit scopes (supports flat or tree layout). */
 export function ReadOnlyFileList({
   files,
   selectedPath,
+  viewMode = 'flat',
   onSelect,
   onOpenFile,
 }: {
   files: FlatFileEntry[];
   selectedPath: string;
+  viewMode?: FileViewMode | undefined;
   onSelect: (path: string) => void;
   onOpenFile?: ((path: string) => void) | undefined;
 }) {
   const rootRef = useRef<HTMLUListElement>(null);
-  const handleKeyNavigate = () => (event: React.KeyboardEvent<HTMLButtonElement>) => {
-    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
-    event.preventDefault();
-    const buttons = Array.from(rootRef.current?.querySelectorAll<HTMLButtonElement>('.thread-git-file') ?? []);
-    const idx = buttons.indexOf(event.currentTarget);
+  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
+  const tree = useMemo(() => (viewMode === 'tree' ? buildFileTree(files) : null), [viewMode, files]);
+
+  const toggleDir = (key: string) => {
+    setCollapsedDirs(current => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const moveFocus = (current: HTMLButtonElement, delta: 1 | -1) => {
+    const buttons = Array.from(
+      rootRef.current?.querySelectorAll<HTMLButtonElement>('.thread-git-file, .thread-git-tree-dir-btn') ?? [],
+    );
+    const idx = buttons.indexOf(current);
     if (idx < 0 || !buttons.length) return;
-    const next = buttons[(idx + (event.key === 'ArrowDown' ? 1 : -1) + buttons.length) % buttons.length];
+    const next = buttons[(idx + delta + buttons.length) % buttons.length];
     next?.focus();
   };
 
+  const handleKeyNavigate = () => (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+    event.preventDefault();
+    moveFocus(event.currentTarget, event.key === 'ArrowDown' ? 1 : -1);
+  };
+
   return (
-    <ul ref={rootRef} className="thread-git-file-list">
-      {files.map(entry => (
+    <ul ref={rootRef} className="thread-git-file-list" data-view-mode={viewMode}>
+      {tree ? (
+        <TreeBranch
+          nodes={tree}
+          depth={0}
+          scopePrefix="readonly"
+          collapsedDirs={collapsedDirs}
+          onToggleDir={toggleDir}
+          onMoveFocus={moveFocus}
+          renderFile={(entry, depth) => (
+            <FileRow
+              key={entry.key}
+              entry={entry}
+              selected={selectedPath === entry.path}
+              canWrite={false}
+              busy={false}
+              hideDir
+              treeDepth={depth}
+              onSelect={() => onSelect(entry.path)}
+              onOpenFile={onOpenFile ? () => onOpenFile(entry.path) : undefined}
+              onKeyNavigate={handleKeyNavigate()}
+            />
+          )}
+        />
+      ) : files.map(entry => (
         <FileRow
           key={entry.key}
           entry={entry}

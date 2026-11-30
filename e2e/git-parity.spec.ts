@@ -6,18 +6,20 @@ import { mkdir } from 'node:fs/promises';
 const base = `http://127.0.0.1:${process.env.E2E_API_PORT ?? 19110}`;
 const shots = process.env.E2E_GIT_SCREENSHOTS ?? 'test-results/git-parity-shots';
 
-const longLine = `+    const payload = "${'segment_with_very_long_identifier_'.repeat(6)}end";`;
+const longDelLine = `-    const legacyPayload = "${'legacy_segment_with_very_long_identifier_'.repeat(12)}end";`;
+const longAddLine = `+    const payload = "${'segment_with_very_long_identifier_'.repeat(14)}end";`;
 const worktreePatch = [
   'diff --git a/src/main.rs b/src/main.rs',
   'index abc..def 100644',
   '--- a/src/main.rs',
   '+++ b/src/main.rs',
-  '@@ -1,4 +1,5 @@',
+  '@@ -1,5 +1,6 @@',
   ' fn main() {',
   '-    old();',
+  longDelLine,
   '+    let count: usize = 42;',
   '+    new();',
-  longLine,
+  longAddLine,
   ' }',
   'diff --git a/src/panel.ts b/src/panel.ts',
   'index 111..222 100644',
@@ -618,15 +620,50 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(overflow).toBeLessThanOrEqual(1);
 
+  // G1-03 geometry check: split diff with wrap OFF on 480+ character lines must never overlap columns.
+  await dock.getByRole('button', { name: 'Toggle unified / split diff' }).click();
+  const wrapBtn = dock.getByRole('button', { name: 'Wrap long lines' });
+  if ((await wrapBtn.getAttribute('aria-pressed')) === 'true') {
+    await wrapBtn.click();
+  }
+  const unstagedReview = dock.getByTestId('git-all-unstaged-section').locator('.thread-git-review');
+  await expect(unstagedReview).toHaveAttribute('data-split', 'true');
+  await expect(unstagedReview).not.toHaveAttribute('data-wrap', 'true');
+  const splitGeom = await unstagedReview.evaluate(el => {
+    const delLine = Array.from(el.querySelectorAll<HTMLElement>('.thread-git-line[data-kind="del"]'))
+      .find(node => (node.dataset.text ?? '').length >= 480);
+    const addLine = Array.from(el.querySelectorAll<HTMLElement>('.thread-git-line[data-kind="add"]'))
+      .find(node => (node.dataset.text ?? '').length >= 480);
+    if (!delLine || !addLine) return null;
+    const delRow = delLine.closest<HTMLElement>('.thread-git-row')!;
+    const addRow = addLine.closest<HTMLElement>('.thread-git-row')!;
+    return {
+      delLineRect: delLine.getBoundingClientRect().toJSON(),
+      addLineRect: addLine.getBoundingClientRect().toJSON(),
+      delRowRect: delRow.getBoundingClientRect().toJSON(),
+      addRowRect: addRow.getBoundingClientRect().toJSON(),
+      delLen: (delLine.dataset.text ?? '').length,
+      addLen: (addLine.dataset.text ?? '').length,
+    };
+  });
+  expect(splitGeom).not.toBeNull();
+  expect(splitGeom!.delLen).toBeGreaterThanOrEqual(480);
+  expect(splitGeom!.addLen).toBeGreaterThanOrEqual(480);
+  expect(splitGeom!.delRowRect.x + splitGeom!.delRowRect.width).toBeLessThanOrEqual(splitGeom!.addRowRect.x + 1);
+  expect(splitGeom!.delLineRect.x + splitGeom!.delLineRect.width).toBeLessThanOrEqual(splitGeom!.addLineRect.x + 1);
+  // Restore unified + wrap for the remaining assertions
+  await dock.getByRole('button', { name: 'Toggle unified / split diff' }).click();
+  await wrapBtn.click();
+
   // Ctrl+F inside diff opens diff Find (not global thread search), and Esc returns focus inside the dock.
-  const patchBox = dock.locator('.thread-git-patch').first();
+  const patchBox = dock.getByTestId('git-all-unstaged-section').locator('.thread-git-patch');
   await patchBox.focus();
   await page.keyboard.press('Control+f');
   const diffFindInput = dock.getByRole('textbox', { name: 'Find in diff' });
   await expect(diffFindInput).toBeVisible();
   await expect(page.locator('.workbench-search.is-open')).toHaveCount(0);
   await diffFindInput.fill('segment_with_very_long');
-  await expect(dock.getByText('1 / 1')).toBeVisible();
+  await expect(dock.getByText('1 / 2')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(diffFindInput).toHaveCount(0);
   await expect(dock).toBeVisible();
@@ -678,7 +715,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect(restoreDialog.getByText('Affected files (1)')).toBeVisible();
   await restoreDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
 
-  // 3. Review quote from diff lines -> composer quote mark.
+  // 3. Review quote from diff lines -> composer quote mark (G1-18).
   const addedLine = dock.locator('[data-kind="add"]').first();
   await addedLine.evaluate(node => {
     const selection = window.getSelection()!;
@@ -688,12 +725,14 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
     selection.addRange(range);
   });
   await addedLine.dispatchEvent('mouseup');
-  await dock.getByRole('button', { name: 'Comment', exact: true }).click();
+  await dock.getByRole('button', { name: 'Quote in thread', exact: true }).click();
   await page.getByRole('textbox', { name: 'Comment', exact: true }).fill('Review this change');
-  await page.getByRole('button', { name: 'Add comment', exact: true }).click();
+  await page.getByRole('button', { name: 'Add to message', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(dock.getByTestId('git-quote-notice')).toContainText('Added to message');
   await page.getByTestId('workbench-close-inspector').click();
   await expect(page.locator('.composer-quote-mark')).toBeVisible();
+  await expect(page.locator('.composer-quote-mark')).toContainText('main.rs:');
 
   // Reopen Git inspector to test History commit graph: worktree-led horizontal strip with
   // comparison base pill, real thread attribution / No thread, row ⋯ menu, wheel horizontal

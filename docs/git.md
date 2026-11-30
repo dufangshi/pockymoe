@@ -99,8 +99,7 @@ Below the header, a three-way segmented control (`product-segmented`) picks
 between **Changes** (default), **History** and **PR** (only when the PR slot is
 provided). Inside **Changes**, a scope dropdown chooses **Uncommitted
 changes (working copy)**, **Latest turn**, earlier turns (**Turn N**, each with 24-hour time
-and `+a −b`), or **Compare with \<base\>** (showing a base field and Compare
-button). Arriving from a turn's **View in Git** selects that turn.
+and `+a −b`), or **Compare with \<base\>** (defaulting to the repository's default branch — or its upstream when already on it — with a searchable branch/ref picker reusing `/git/branches` and `useMenuKeyboard` that also accepts tags or commit SHAs, and notes that tracked uncommitted changes are included while untracked files are excluded). Arriving from a turn's **View in Git** selects that turn.
 
 In **Uncommitted changes (working copy)**, one file list separates conflicted
 files (`U*`, `*U`, `AA`, `DD`) into a dedicated top **Merge conflicts · resolve
@@ -108,24 +107,27 @@ first** group (never duplicating them into Staged or Changes, with per-file
 **Open file** and **Mark as resolved** via `git/stage`), followed by two
 collapsible groups — **Staged Changes (n)** (with bulk Unstage all) and
 **Changes (n)** (including untracked files, with bulk Stage all and Discard
-all…). While unresolved conflicts exist, committing is disabled with a visible
-reason. Combined conflict diffs (`diff --cc` / `diff --combined`) render as
-structured **Current change (HEAD)** vs **Incoming change** cards
-(`ConflictDiffView`) rather than green additions. When viewing **All diffs**
-with uncommitted changes, the diff pane keeps both staged and unstaged patches
-and renders labelled sections (**Merge conflicts**, **Staged changes · Included
-in the next commit**, and **Unstaged changes · Not included in the next
-commit**) whose counts match the header totals. Each file takes one
-line: status letter, middle-truncated name (`MiddleName`), dimmed folder,
-`+a −d` (or "Binary"), and icon actions (open file, discard, stage/unstage,
-plus `ManagedObjectMenu` `⋯` / context menu) revealed on hover or keyboard
-focus on a computer and always visible on touch. Arrow keys move through rows,
-Enter opens the diff and Space stages or unstages. The commit box is the sole
-commit control and sits with the list outside its scroll, mounted in visual DOM
-order (before the file list at dock widths of 720px or more, and after the diff
-on narrow docks and phones, without CSS `order` reordering). When the working
-tree is clean, it collapses to a single compact bar with a quick **Amend**
-toggle. When open, it shows a self-explanatory message textarea
+all…). A remembered **Flat list / Tree view** toggle (`pockymoe.git.fileView`)
+switches both uncommitted and read-only file lists between a flat list and a
+compacted collapsible folder tree. While unresolved conflicts exist, committing
+is disabled with a visible reason. Combined conflict diffs (`diff --cc` /
+`diff --combined`) render as structured **Current change (HEAD)** vs **Incoming
+change** cards (`ConflictDiffView`) rather than green additions. When viewing
+**All diffs** with uncommitted changes, the diff pane keeps both staged and
+unstaged patches and renders labelled sections (**Merge conflicts**, **Staged
+changes · Included in the next commit**, and **Unstaged changes · Not included
+in the next commit**) whose counts match the header totals. Each file takes one
+line: status letter, middle-truncated name (`MiddleName`), separate rename
+origin (`← old_name`) and middle-truncated directory (`MiddleName`, never
+`direction: rtl`), `+a −d` (or "Binary"), and icon actions (open file, discard,
+stage/unstage, plus `ManagedObjectMenu` `⋯` / context menu) revealed on hover or
+keyboard focus on a computer and always visible on touch. Arrow keys move
+through rows, Enter opens the diff and Space stages or unstages. The commit box
+is the sole commit control and sits with the list outside its scroll, mounted in
+visual DOM order (before the file list at dock widths of 720px or more, and
+after the diff on narrow docks and phones, without CSS `order` reordering). When
+the working tree is clean, it collapses to a single compact bar with a quick
+**Amend** toggle. When open, it shows a self-explanatory message textarea
 ("Commit message — describe these changes; leave blank to generate with ✨")
 with an embedded one-shot **Generate** (`✨`) button whose tooltip and accessible
 name state the resolved generation source from `GET /api/source-control/settings`
@@ -166,7 +168,12 @@ toggle, **Wrap long lines** (default on in narrow docks under 720px), **Find in
 diff** (inline bar with match count and prev/next; `Ctrl/Cmd+F` inside the diff
 opens diff find instead of thread search, and `Esc` returns focus to where it
 was), and a `⚙` menu (`Ignore whitespace`, `Collapse files by default`, `Copy
-patch`, and `Open file`). Diff lines are syntax-highlighted with the shared Shiki
+patch`, and `Open file`). Selecting a file or toggling `Ignore whitespace` keeps
+the previous diff visible until the new diff finishes without sending an extra
+`git/status` request. Diff lines display old/new tabular line numbers in both
+unified and split views (matching the transcript's inline diff), pad the
+`+`/`-`/` ` marker column apart from code text, and are syntax-highlighted with
+the shared Shiki
 highlighter and theme palette (`syntaxThemeFor`, honoring CSS syntax tokens for
 theme packs), inferred from each file's extension and tokenized per hunk across
 old and new sides separately so multi-line constructs keep accurate grammar
@@ -174,20 +181,28 @@ state while added/removed backgrounds stay intact; visible files highlight first
 and oversized file diffs (>800 lines or >80 KB) are skipped with a note. Diff
 preferences stay in `pockymoe.git.diff`. Multi-file diffs
 use a sticky per-file header (collapse chevron labelled for that file's diff,
-status letter, path, `+a −d` or Binary, copy path, open file). Hunk `@@` headers
+status letter, path, `+a −d` or Binary, copy path, open file), and renamed files
+show `old → new` in both multi-file and single-file views. Hunk `@@` headers
 stay quiet with small stage/unstage and discard icon buttons at the right end
 labelled with the file path and hunk number (revealed on hover or keyboard focus
-on desktop, always visible on touch; hidden for whitespace-filtered or truncated
-diffs). With wrap off, long lines scroll
-inside the diff box without horizontal page scroll. Select lines on one side of
-a diff and choose **Comment** to collect file review chips in the normal
-composer (`<pockymoe-quotes>`).
+on desktop, always visible on touch); when `Ignore whitespace` or truncation
+disables hunk writes, a quiet inline bar explains why (with a quick button to
+turn off `Ignore whitespace`) and hunk headers show the short reason. With wrap
+off, unified diffs scroll horizontally inside the diff box and split columns
+contain their own horizontal scrolling without left/right overlap or page
+scroll. Hover or focus a line gutter's `+` button (click for one line, drag or
+Shift+click for a range, long-press on phones, or drag-select code text) to open
+the **Quote in thread** dialog (`file:N` or `file:N–M`) and **Add to message**
+into the normal composer (`<pockymoe-quotes>`), confirming arrival in both the
+diff panel (with a **View message** jump on phones) and the highlighted
+`file:line` composer chip.
 
 **History** renders the multi-branch commit graph (`GitGraph`): a collapsible
 worktree overview (**Working directories (worktrees) · N**, persisted in
 `pockymoe.git.worktreeList.open`, opening as a bottom sheet from **Worktrees
-(N)** on phones under 640px), scope filters, inline find, and virtualised SVG
-lanes. The header bar shows the repository's default branch once as a clickable
+(N)** on phones under 640px), scope filters, inline text search (single clear
+button, labelled match count, switching to a compact lane-free filtered list
+without dangling SVG curves), and virtualised SVG lanes. The header bar shows the repository's default branch once as a clickable
 comparison-base pill (**Base branch \<default\>** with upstream counts) rather
 than mixing worktree-less branches into the worktree strip. Each worktree card
 is led by its directory name and checked-out branch (`MiddleName` with hover/tap
@@ -203,10 +218,14 @@ share `useHorizontalWheelScroll` / `HorizontalScrollStrip`, translating vertical
 mouse-wheel motion into horizontal scroll while passing wheel events through at
 the ends, with theme-token fade edges and `‹ ›` arrow buttons when overflowing.
 Graph ref badges on multi-ref commits stack on a dedicated strip above the
-subject rather than hiding refs behind `+N`, and show full names on hover and
-focus. Clicking a commit opens its files and diff in place with a Back button,
-keeping the graph mounted underneath so its scroll position and selected commit
-highlight return intact. Clicking an uncommitted row or a worktree card's
+subject rather than hiding refs behind `+N`, show full names on hover and focus
+with lane-matched badge colors, and commit detail popovers turn merge parent
+hashes into clickable jump links. On phones (under 640px), commit rows use a
+two-line layout with the full-width subject on the first line and refs, relative
+time, short SHA, and details button on the second. Clicking a commit opens its
+files and diff in place with a Back button (noting `vs first parent <sha>` on
+merge commits), keeping the graph mounted underneath so its scroll position and
+selected commit highlight return intact. Clicking an uncommitted row or a worktree card's
 uncommitted file count opens **Changes → Uncommitted changes** for that working
 copy when it belongs to this thread, or displays a banner naming the other
 working copy with an **Open thread** link. Against older Supervisors that do not
@@ -223,9 +242,10 @@ directory. Whole-directory restore is styled as a dangerous action (warning
 banner, destructive primary button, cancel focused by default) and lists any
 files modified after the turn (`laterEdits`) that restoring would overwrite. A
 turn without a recorded snapshot shows a translated explanation without a load
-error. A turn's file changes are shown in one place — the turn's work
-line in the conversation — where unfolding the file list offers a quiet
-**View in Git** button to jump to that turn here. **Edit from here** under a
+error. A turn's file changes are shown in one place — the turn's work line in
+the conversation — with a disclosure chevron and a quiet **View in Git** button
+right on the summary line (moving to the first expanded file row once unfolded)
+to jump to that turn here. **Edit from here** under a
 user message rewinds the conversation, optionally restoring files, then returns
 the prompt and downloadable attachments to the composer. Replacing an existing
 draft asks first; queued messages require an explicit discard choice. A file
