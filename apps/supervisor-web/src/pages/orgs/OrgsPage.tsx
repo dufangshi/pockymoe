@@ -1,26 +1,30 @@
-// Organizations: the account's orgs and invitations (`/desktop/orgs`) and one
-// org with its Projects, Members and Activity tabs (`/desktop/orgs/:orgId?tab=`).
+// Organizations: the account's orgs and invitations (`/desktop/orgs`), one
+// org with its Projects, Members, Sandboxes and Activity tabs (`/desktop/orgs/:orgId?tab=`),
+// and one of its sandboxes for admins (`/desktop/orgs/:orgId/sandboxes/:sandboxId`).
 // Reached from the account menu, only by accounts in an org or invited to one
 // (docs/orgs-and-projects.md#the-web, docs/ui-principles.md §1).
 import { ErrorMark } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ArrowLeft, ExternalLink } from 'lucide-react';
-import { useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ProductHeader } from '../../components/ProductHeader';
 import { useDesktopWorkspaceLayout, WorkspacesFrame } from '../../desktop/WorkspacesFrame';
 import { useDesktopSelector } from '../../desktop/data';
 import { resignPendingRevocations } from '../../lib/orgActions';
 import { orgErrorText } from '../../lib/orgApi';
+import { sandboxApi } from '../../lib/sandboxApi';
 import { ActivityTab } from './ActivityTab';
 import { MembersTab } from './MembersTab';
 import { GenesisCard, OrgsIndex } from './OrgsIndex';
 import { FORKS_DOC, OrgBanner, OrgRoleChip, OrgStateBadge } from './parts';
 import { ProjectsTab } from './ProjectsTab';
+import { SandboxesTab, useOrgSandboxes } from './SandboxesTab';
+import { SandboxPanel } from '../../components/sandboxes/SandboxPanel';
 import { useOrg, useOrgList, type OrgData } from './useOrgs';
 import './orgs.css';
 
-type OrgTab = 'projects' | 'members' | 'activity';
+type OrgTab = 'projects' | 'members' | 'sandboxes' | 'activity';
 
 function PendingRevocations({ data }: { data: OrgData }) {
   useI18n();
@@ -62,12 +66,15 @@ function OrgDetail({ orgId }: { orgId: string }) {
   const navigate = useNavigate();
   const requested = params.get('tab') as OrgTab | null;
   const admin = data?.trust.admin ?? false;
-  const tabs: OrgTab[] = admin ? ['projects', 'members', 'activity'] : ['projects', 'members'];
+  const sandboxes = useOrgSandboxes(orgId, !!data && !data.org.awaitingGenesis);
+  // Admins always see Sandboxes; a member only while one is assigned to them (design §6).
+  const mine = !!sandboxes.list?.sandboxes.some((s) => !s.deletedAt && s.assignee?.userId === data?.me.userId);
+  const tabs: OrgTab[] = [...(['projects', 'members'] as const), ...(admin || mine ? ['sandboxes' as const] : []), ...(admin ? ['activity' as const] : [])];
   const tab: OrgTab = requested && tabs.includes(requested) ? requested : 'projects';
   const choose = (next: OrgTab) => navigate(next === 'projects' ? `/desktop/orgs/${encodeURIComponent(orgId)}` : `/desktop/orgs/${encodeURIComponent(orgId)}?tab=${next}`);
   const back = <nav className="orgs-breadcrumb"><Link to="/desktop/orgs"><ArrowLeft size={14} aria-hidden />{translate('orgs.allOrgs')}</Link></nav>;
   if (!data) return <>{back}{error ? <p className="orgs-note">{translate('orgs.unavailable')}<ErrorMark message={error} onRetry={reload} /></p> : <div className="product-skeleton h-24 w-full" role="status" aria-busy="true" />}</>;
-  const label = { projects: 'orgs.tabProjects', members: 'orgs.tabMembers', activity: 'orgs.tabActivity' } as const;
+  const label = { projects: 'orgs.tabProjects', members: 'orgs.tabMembers', sandboxes: 'sandboxes.tab', activity: 'orgs.tabActivity' } as const;
   return <div className="orgs-detail" data-org={data.org.name}>
     {back}
     <header className="orgs-header">
@@ -86,16 +93,38 @@ function OrgDetail({ orgId }: { orgId: string }) {
           choose(next); document.getElementById(`org-tab-${next}`)?.focus();
         }}>{translate(label[id])}</button>)}</div>
       <div role="tabpanel" id="org-tab-panel" aria-labelledby={`org-tab-${tab}`}>
-        {tab === 'projects' ? <ProjectsTab data={data} /> : tab === 'members' ? <MembersTab data={data} /> : <ActivityTab data={data} />}
+        {tab === 'projects' ? <ProjectsTab data={data} /> : tab === 'members' ? <MembersTab data={data} />
+          : tab === 'sandboxes' ? <SandboxesTab data={data} list={sandboxes.list} error={sandboxes.error} reload={sandboxes.reload} /> : <ActivityTab data={data} />}
       </div>
     </>}
   </div>;
 }
 
+/** One sandbox of the org, for its admins (the assignee's home for it is the device's page). */
+function OrgSandbox({ orgId, sandboxId }: { orgId: string; sandboxId: string }) {
+  useI18n();
+  return <div className="orgs-detail" data-page="org-sandbox">
+    <nav className="orgs-breadcrumb"><Link to={`/desktop/orgs/${encodeURIComponent(orgId)}?tab=sandboxes`}><ArrowLeft size={14} aria-hidden />{translate('sandboxes.backToSandboxes')}</Link></nav>
+    <SandboxHeading sandboxId={sandboxId} />
+    <SandboxPanel key={sandboxId} sandboxId={sandboxId} context="org" />
+  </div>;
+}
+
+function SandboxHeading({ sandboxId }: { sandboxId: string }) {
+  const [name, setName] = useState<string | null>(null);
+  useEffect(() => {
+    let active = true;
+    sandboxApi.get(sandboxId).then((r) => { if (active) setName(r.sandbox.name); }, () => {});
+    return () => { active = false; };
+  }, [sandboxId]);
+  return <header className="orgs-header"><h1 title={name ?? ''}>{name ?? translate('sandboxes.sandbox')}</h1></header>;
+}
+
 function OrgsContent({ title = true }: { title?: boolean }) {
   useI18n();
-  const { orgId } = useParams();
+  const { orgId, sandboxId } = useParams();
   const { data, error, reload } = useOrgList();
+  if (orgId && sandboxId) return <OrgSandbox key={sandboxId} orgId={orgId} sandboxId={sandboxId} />;
   if (orgId) return <OrgDetail key={orgId} orgId={orgId} />;
   return <>
     {title ? <h1 className="orgs-title">{translate('orgs.title')}</h1> : null}

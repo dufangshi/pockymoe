@@ -49,7 +49,8 @@ function usePanel(device: AttachDevice) {
       }
       for (const a of relay.attachments) {
         const chain = chains[a.orgId];
-        if (chain && a.requireApproval && a.members) ok[a.id] = new Set((await approvable(chain, a, a.members)).map((m) => m.userId));
+        // A sandbox also asks approval for access above read: compute it for those too.
+        if (chain && needsApproval(a, true) && a.members) ok[a.id] = new Set((await approvable(chain, a, a.members)).map((m) => m.userId));
       }
       return { relay, device: deviceView, bound, approvable: ok, chains };
     })().then((next) => { if (active) { setData(next); setError(null); } }).catch((e: unknown) => { if (active) setError(projectErrorText(e)); });
@@ -68,9 +69,9 @@ function deviceState(data: PanelData, a: StoredAttachment): 'same' | 'missing' |
   return held.attachment.signature === a.record?.signature ? 'same' : 'different';
 }
 
-function MemberRow({ member, stored, owner, canApprove, onApprove, busy }: { member: AttachmentMember; stored: StoredAttachment; owner: boolean; canApprove: boolean; onApprove: () => void; busy: boolean }) {
+function MemberRow({ member, stored: _stored, approval, owner, canApprove, onApprove, busy }: { member: AttachmentMember; stored: StoredAttachment; approval: boolean; owner: boolean; canApprove: boolean; onApprove: () => void; busy: boolean }) {
   useI18n();
-  const state = owner ? 'owner' : member.live ? 'live' : !member.signerCurrent ? 'signer' : stored.requireApproval && !member.approved ? 'pending' : 'none';
+  const state = owner ? 'owner' : member.live ? 'live' : !member.signerCurrent ? 'signer' : approval && !member.approved ? 'pending' : 'none';
   return <li className="orgs-member-row" data-testid="attachment-member" data-member={member.username} data-state={state}>
     <div className="orgs-member-main">
       <span className="orgs-member-name">{member.username}</span>
@@ -85,7 +86,11 @@ function MemberRow({ member, stored, owner, canApprove, onApprove, busy }: { mem
   </li>;
 }
 
-function AttachmentCard({ data, stored, device, onChange }: { data: PanelData; stored: StoredAttachment; device: AttachDevice; onChange: (a: StoredAttachment) => void }) {
+/** On a sandbox, control, writes or starting conversations need the assignee's approval of each member. */
+const needsApproval = (stored: StoredAttachment, sandbox: boolean) => stored.requireApproval
+  || (sandbox && (stored.ceiling.threadAccess !== 'read' || stored.ceiling.workspaceAccess === 'write' || stored.ceiling.canCreateThreads));
+
+function AttachmentCard({ data, stored, device, sandbox, onChange }: { data: PanelData; stored: StoredAttachment; device: AttachDevice; sandbox: boolean; onChange: (a: StoredAttachment) => void }) {
   useI18n();
   const navigate = useNavigate();
   const [busy, setBusy] = useState(false);
@@ -94,7 +99,8 @@ function AttachmentCard({ data, stored, device, onChange }: { data: PanelData; s
   const live = stored.status === 'live';
   const members = stored.members ?? [];
   const ok = data.approvable[stored.id] ?? new Set<string>();
-  const waiting = members.filter((m) => stored.requireApproval && !m.approved && m.userId !== stored.ownerUserId && m.signerCurrent);
+  const approval = needsApproval(stored, sandbox);
+  const waiting = members.filter((m) => approval && !m.approved && m.userId !== stored.ownerUserId && m.signerCurrent);
   const held = deviceState(data, stored);
   const detach = () => run(async () => {
     if (!await confirmAsync({ title: translate('projects.detachTitle', { device: device.name, project: stored.projectName ?? '' }), description: translate('projects.detachBody', { project: stored.projectName ?? '' }), confirmLabel: translate('projects.detach') })) return;
@@ -104,7 +110,7 @@ function AttachmentCard({ data, stored, device, onChange }: { data: PanelData; s
   const items: ManagedAction[] = [
     { id: 'open', label: translate('projects.openProject'), icon: <FolderKanban size={15} />, onSelect: () => navigate(`/desktop/projects/${encodeURIComponent(stored.projectId)}`) },
     ...(live ? [
-      { id: 'change', label: translate('projects.changeMenu'), icon: <SlidersHorizontal size={15} />, onSelect: () => onChange(stored) },
+      ...(sandbox ? [] : [{ id: 'change', label: translate('projects.changeMenu'), icon: <SlidersHorizontal size={15} />, onSelect: () => onChange(stored) }]),
       { id: 'detach', label: translate('projects.detachMenu'), icon: <Trash2 size={15} />, tone: 'danger' as const, separator: true, onSelect: detach },
     ] : []),
   ];
@@ -123,7 +129,7 @@ function AttachmentCard({ data, stored, device, onChange }: { data: PanelData; s
       <p className="projects-summary">
         <span>{scopeText(stored)}</span>
         <span>{accessText(stored.ceiling)}</span>
-        {stored.requireApproval ? <span>{translate('projects.approvalRequired')}</span> : null}
+        {approval ? <span>{translate('projects.approvalRequired')}</span> : null}
         {stored.expiresAt ? <span>{translate('projects.endsAt', { date: new Date(stored.expiresAt).toLocaleString(getLocale(), { dateStyle: 'medium', timeStyle: 'short' }) })}</span> : null}
       </p>
       {held === 'missing' || held === 'different' ? <p className="orgs-member-note" data-tone="warn" data-state={`device-${held}`}>{translate(held === 'missing' ? 'projects.deviceMissing' : 'projects.deviceDifferent')}
@@ -131,7 +137,7 @@ function AttachmentCard({ data, stored, device, onChange }: { data: PanelData; s
       {held === 'leftover' ? <p className="orgs-member-note" data-tone="warn" data-state="device-leftover">{translate('projects.deviceLeftover')}
         <button type="button" className="relay-button-secondary min-h-9 px-3 text-xs" disabled={busy || !device.connected} onClick={() => run(() => removeFromDevice(device.id, stored.id))}>{translate('projects.removeFromDevice')}</button></p> : null}
       {live ? members.length ? <>
-        <ul className="orgs-members" aria-label={translate('projects.membersOf', { project: stored.projectName ?? '' })}>{members.map((m) => <MemberRow key={m.userId} member={m} stored={stored} owner={m.userId === stored.ownerUserId} canApprove={ok.has(m.userId)} busy={busy} onApprove={() => run(() => approveMembers(stored, [m]))} />)}</ul>
+        <ul className="orgs-members" aria-label={translate('projects.membersOf', { project: stored.projectName ?? '' })}>{members.map((m) => <MemberRow key={m.userId} member={m} stored={stored} approval={approval} owner={m.userId === stored.ownerUserId} canApprove={ok.has(m.userId)} busy={busy} onApprove={() => run(() => approveMembers(stored, [m]))} />)}</ul>
         {waiting.length > 1 ? <div className="orgs-actions"><button type="button" className="relay-button-secondary min-h-10 px-3 text-sm" disabled={busy || !waiting.some((m) => ok.has(m.userId))} onClick={() => run(() => approveMembers(stored, waiting.filter((m) => ok.has(m.userId))))}>{translate('projects.approveAll', { count: waiting.length })}</button></div> : null}
       </> : <p className="orgs-note">{translate('projects.noMembersYet')}</p> : null}
     </div>
@@ -174,7 +180,12 @@ function ForkChoice({ device, orgId, orgName, deviceFork, attachments }: { devic
 }
 
 /** The device's projects: what it is attached to, who gets in, and the owner's actions. */
-export function DeviceProjectsPanel({ device }: { device: AttachDevice }) {
+/**
+ * `sandbox`: an org sandbox's projects come only from its record (design §4.6). The
+ * assignee cannot add or change them, may detach one, and approves each member
+ * whose access is above read, whatever `requireApproval` says (docs/sandboxes.md#sandbox-mode).
+ */
+export function DeviceProjectsPanel({ device, sandbox = false }: { device: AttachDevice; sandbox?: boolean }) {
   useI18n();
   const { data, error, reload } = usePanel(device);
   const [dialog, setDialog] = useState<{ change?: StoredAttachment } | null>(null);
@@ -190,16 +201,17 @@ export function DeviceProjectsPanel({ device }: { device: AttachDevice }) {
   return <section className="projects-device orgs-section" aria-labelledby="device-projects-title" data-testid="device-projects">
     <header className="orgs-section-head projects-head">
       <h2 id="device-projects-title">{translate('projects.title')}</h2>
-      <button type="button" className="relay-button-secondary min-h-9 px-3 text-sm" onClick={() => setDialog({})}><Plus size={14} aria-hidden />{translate('projects.addToProject')}</button>
+      {sandbox ? null : <button type="button" className="relay-button-secondary min-h-9 px-3 text-sm" onClick={() => setDialog({})}><Plus size={14} aria-hidden />{translate('projects.addToProject')}</button>}
     </header>
     {!data ? error ? <p className="orgs-note">{translate('orgs.unavailable')}<ErrorMark message={error} onRetry={reload} /></p> : <div className="product-skeleton h-16 w-full" role="status" aria-busy="true" />
       : <>
         {!data.relay.projectsSupported && live.length === 0 ? <p className="orgs-muted">{translate('projects.error.device_update_required')}</p> : null}
         {forkOrgs.map((orgId) => <ForkChoice key={orgId} device={device} orgId={orgId} orgName={live.find((a) => a.orgId === orgId)?.orgName ?? ''} deviceFork={frozen.find((o) => o.orgId === orgId)?.fork ?? null} attachments={live.filter((a) => a.orgId === orgId)} />)}
-        {live.length ? <ul className="projects-attachments">{live.map((a) => <AttachmentCard key={a.id} data={data} stored={a} device={device} onChange={(change) => setDialog({ change })} />)}</ul>
+        {sandbox ? <p className="settings-hint">{translate('sandboxes.projectsHint')}</p> : null}
+        {live.length ? <ul className="projects-attachments">{live.map((a) => <AttachmentCard key={a.id} data={data} stored={a} device={device} sandbox={sandbox} onChange={(change) => setDialog({ change })} />)}</ul>
           : <p className="orgs-muted" data-testid="device-projects-empty">{translate('projects.deviceNone')}</p>}
         {ended.length ? <details className="projects-ended"><summary className="settings-summary">{translate('projects.ended', { count: ended.length })}</summary>
-          <ul className="projects-attachments">{ended.map((a) => <AttachmentCard key={a.id} data={data} stored={a} device={device} onChange={() => {}} />)}</ul></details> : null}
+          <ul className="projects-attachments">{ended.map((a) => <AttachmentCard key={a.id} data={data} stored={a} device={device} sandbox={sandbox} onChange={() => {}} />)}</ul></details> : null}
       </>}
     {dialog ? <AttachDialog device={device} {...(dialog.change ? { change: dialog.change } : {})} onClose={(changed) => { setDialog(null); if (changed) reload(); }} /> : null}
   </section>;

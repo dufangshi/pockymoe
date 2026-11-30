@@ -43,6 +43,8 @@ export interface OrgStateRecord {
   revocations: OrgRevocation[]; memberships: MembershipCertificate[]; approvals?: unknown[];
   /** Admin-signed channels between projects: all of them for an admin, those of my projects for a member. */
   channels?: ProjectChannel[];
+  /** Org sandboxes (docs/sandboxes.md#frames): tombstones of provisioner delegations. */
+  provisionerRevocations?: OrgRevocation[];
 }
 export type ChannelStatus = 'live' | 'revoked' | 'closed';
 /**

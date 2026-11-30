@@ -33,9 +33,12 @@ export interface DeviceActionOptions {
  * isolate, then
  * settings, and removal last, behind a separator.
  */
-export function deviceActions(device: { id: string; name: string; connected: boolean }, options: DeviceActionOptions): ManagedAction[] {
+export function deviceActions(device: { id: string; name: string; connected: boolean; sandbox?: unknown }, options: DeviceActionOptions): ManagedAction[] {
   const id = encodeURIComponent(device.id);
   const offline = device.connected ? undefined : translate('devices.manageOffline');
+  // An org sandbox: the relay refuses shares, grants and owner attachments (`409 sandbox_device`),
+  // and it is removed through its sandbox (Close…), not from the account (docs/sandboxes.md).
+  const sandbox = !!device.sandbox;
   const unavailable = (reason?: string) => reason ? { disabled: true, disabledReason: reason } : {};
   return [
     // An offline device still opens: its workspaces page says it is offline.
@@ -44,11 +47,11 @@ export function deviceActions(device: { id: string; name: string; connected: boo
     ...(options.details === false ? [] : [{ id: 'details', label: translate('desktopDevices.deviceDetails'), icon: <ChartColumn />, onSelect: () => options.navigate(devicePageHref(device.id)) }]),
     ...(options.reveal ? [{ id: 'reveal', label: translate('desktopDevices.revealInMap'), icon: <LayoutDashboard />, onSelect: options.reveal }] : []),
     { id: 'rename', label: translate('devices.manageRename'), icon: <Pencil />, onSelect: () => options.manage('rename'), ...unavailable(options.renameSupported === false ? translate('desktopDevices.renameUnsupported') : undefined) },
-    { id: 'share', label: translate('devices.manageShare'), icon: <Share2 />, onSelect: () => options.manage('share') },
-    ...(options.addToProject ? [{ id: 'project', label: translate('projects.addToProject'), icon: <FolderKanban />, onSelect: options.addToProject }] : []),
+    { id: 'share', label: translate('devices.manageShare'), icon: <Share2 />, onSelect: () => options.manage('share'), ...unavailable(sandbox ? translate('sandboxes.noShares') : undefined) },
+    ...(options.addToProject && !sandbox ? [{ id: 'project', label: translate('projects.addToProject'), icon: <FolderKanban />, onSelect: options.addToProject }] : []),
     { id: 'isolate', label: translate('devices.manageIsolate'), icon: <Lock />, onSelect: () => options.manage('isolate') },
     // Settings are the Settings tab of the device's page, its one home (issue #115).
     { id: 'settings', label: translate('devices.manageSettings'), icon: <Settings />, onSelect: () => options.navigate(deviceSettingsHref(device.id)) },
-    { id: 'remove', label: translate('devices.manageRemove'), icon: <Trash2 />, onSelect: () => options.manage('remove'), separator: true, tone: 'danger' },
+    { id: 'remove', label: translate('devices.manageRemove'), icon: <Trash2 />, onSelect: () => options.manage('remove'), separator: true, tone: 'danger', ...unavailable(sandbox ? translate('sandboxes.removeThroughSandbox') : undefined) },
   ];
 }

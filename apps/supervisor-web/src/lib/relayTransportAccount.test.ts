@@ -116,6 +116,24 @@ it('never sends a remote-bind enrollment secret through the legacy plaintext fal
   expect(target).toContain('/transport/key');
   expect(target).not.toContain('test-secret');
 });
+it('never sends a pasted GitHub token through the legacy plaintext fallback', async () => {
+  state.store.clear(); state.identities.clear();
+  state.fetch.mockResolvedValue(new Response(null, { status: 404 }));
+  const body = JSON.stringify({ token: 'ghp_test-secret' });
+  await expect(transport.exchange(transport.requireEncryption(new Request(endpoint('source-control/github-token'), { method: 'POST', body }))))
+    .rejects.toMatchObject({ code: 'encryption_required' });
+  expect(state.fetch).toHaveBeenCalledTimes(1);
+  const target = String(state.fetch.mock.calls[0]![0]);
+  expect(target).toContain('/transport/key');
+  expect(target).not.toContain('ghp_');
+});
+it('sends a pasted GitHub token sealed, like any device request', async () => {
+  const body = JSON.stringify({ token: 'ghp_test-secret' });
+  const { response } = await transport.exchange(transport.requireEncryption(new Request(endpoint('workspaces'), { method: 'POST', body })));
+  expect(response.ok).toBe(true);
+  for (const [, init] of state.fetch.mock.calls) expect(String((init as RequestInit | undefined)?.body ?? '')).not.toContain('ghp_');
+  expect(wires.at(-1)?.headers.get('x-rcd-enc')).toBeTruthy();
+});
 it('service-worker fetch reads the same non-extractable key and signs file requests', async () => {
   expect((await relayWorkerFetch(new Request(endpoint('files/content')), 'https://pockymoe.test/devices/device-1/workspaces')).ok).toBe(true); await verifyWires();
 });

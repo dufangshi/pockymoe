@@ -14,6 +14,7 @@
 | 附件、WS、Origin、会话撤销 | e2e/relay-security.spec.ts | 文件内唯一场景 |
 | 离线禁止降级、真实加密、多分块、防重放、公开快照 | e2e/relay-encryption.spec.ts | 两个场景按风险选择 |
 | Relay 管理控制台：导航、分页、详情抽屉、断开隧道、管理操作日志 | e2e/relay-admin.spec.ts | 文件内唯一场景；用 `-c playwright.account-key.config.ts`，不启动本地 Supervisor/Vite |
+| 组织沙盒：指定供应设备、创建、完成设置（绑定、严格模式）、Git 身份与 SSH 密钥、停止/启动、重新分配（从空白开始）、关闭保留数据、删除数据；浏览器响应中无完整设备令牌 | e2e/sandbox-web.spec.ts | 文件内唯一场景；用 `-c playwright.account-key.config.ts`；fake Dokploy（`e2e/helpers/fake-dokploy.ts`）把沙盒作为本地 `pockymoe container-run` 进程运行，不需要 Docker；先 `cargo build -p pockymoe` 并构建 `apps/supervisor-web/dist` |
 | 端口预览嵌入框架：frame-ancestors、可嵌入映射、iframe 登录、同站/跨站 cookie | e2e/preview-embed.spec.ts | 文件内唯一场景；用 `-c playwright.account-key.config.ts`；设 `E2E_OPENVSCODE_SERVER` 为固定版本 openvscode-server 目录时再验证嵌入编辑器的编辑、保存与终端 |
 
 从项目根目录运行：

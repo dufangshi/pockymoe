@@ -2,6 +2,8 @@ import type { DeviceMetricsDto, RelayProjectDeviceDto, ThreadActionRequestDto, T
 export interface DesktopDevice {
   id: string; name: string; connected: boolean; lastHeartbeatAt: string | null; cachedAt?: string;
   unavailableSince?: string; activityStale?: boolean; missingFromPortal?: boolean;
+  /** An org sandbox assigned to me: labelled "Sandbox · Acme" (docs/ui-principles.md §15). */
+  sandbox?: { sandboxId: string; orgId: string; orgName: string } | null;
 }
 /** A device someone else shared with this account: listed (the device switcher),
  * never indexed. Its owner decides what it reaches (docs/ui-principles.md §3). */

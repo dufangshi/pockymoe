@@ -876,6 +876,8 @@ Project messaging: `pages/orgs/ChannelsSection.tsx` (channels; tests in
 `OrgsPage.test.tsx`), the channel actions in `lib/orgActions.ts` and
 `components/projects/ThreadProjectMail.tsx` (project mail in a thread; tests in
 `ThreadProjectMail.test.tsx`), with the E2E run in `e2e/project-peer-web.spec.ts`.
+Org sandboxes (the Sandboxes tab, the sandbox panel and Finish setup) are in
+[sandboxes](sandboxes.md#web).
 
 ### Where it appears
 

@@ -19,8 +19,10 @@ export interface EnvironmentConnectionDto {
   memoryLimitBytes: number;
   pidsLimit: number;
   nofileLimit: number;
+  /** What the connection serves (docs/environments.md); absent from older Supervisors, meaning environments. */
   purposes?: ConnectionPurpose[];
   dokployServerId?: string | null;
+  /** Image repositories a sandbox provisioner may deploy besides the published sandbox image; owner only. */
   sandboxImageRepositories?: string[];
 }
 /** Older Supervisors omit `purposes`; missing means thread environments only. */
