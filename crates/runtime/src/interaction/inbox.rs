@@ -124,6 +124,19 @@ pub(crate) fn store(
     conn.execute("INSERT INTO kv(key,value) VALUES(?1,?2)", params![key(thread,id),json!({"id":id,"threadId":thread,"fromThreadId":from,"text":text,"createdAt":now,"acknowledgedAt":null,"readAt":null,"remindAfter":remind_after.to_rfc3339(),"remindedAt":null,"subject":envelope.subject,"kind":envelope.kind,"inReplyTo":envelope.in_reply_to,"topicKey":envelope.topic_key,"supersededBy":superseded_by}).to_string()])?;
     Ok(())
 }
+/// Mail a built-in plugin sent on its own behalf (`fromPlugin`).
+pub(crate) fn mark_from_plugin(
+    conn: &Connection,
+    thread: &str,
+    id: &str,
+    plugin: &str,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE kv SET value=json_set(value,'$.fromPlugin',?1) WHERE key=?2",
+        params![plugin, key(thread, id)],
+    )?;
+    Ok(())
+}
 /// The first line of an automatic turn-completion notification.
 pub(crate) const TURN_NOTIFICATION: &str = "[Pockymoe turn notification]";
 /// A result the same sender mailed this recently is its own report of the turn
@@ -520,6 +533,7 @@ impl Supervisor {
                         "createdAt": m["createdAt"], "readAt": m["readAt"], "acknowledgedAt": m["acknowledgedAt"],
                         "inReplyTo": m["inReplyTo"], "replyTo": m["replyTo"], "fromThreadId": m["fromThreadId"],
                         "fromDeviceId": m["fromDeviceId"], "fromDeviceName": m["fromDeviceName"], "fromProject": m["fromProject"],
+                        "fromPlugin": m["fromPlugin"],
                     })
                 })
                 .collect();

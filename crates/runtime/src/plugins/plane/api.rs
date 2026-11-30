@@ -1,0 +1,1062 @@
+//! The direct Plane REST API source (docs/plane.md#plane-api-source). It polls
+//! each project's work items by `updated_at`, turns new activity and comment
+//! rows into the bridge's event model, and appends them to a local log
+//! (`api-log.jsonl`) that the poller reads from a cursor exactly as it reads the
+//! bridge feed. Event keys come from Plane's own row ids, so the journal and the
+//! Supervisor's request ids de-duplicate as they do for the bridge.
+//!
+//! Plane limits each API key (60 requests a minute by default): requests take
+//! from a local budget, a 429 is waited out, and the poll interval grows when a
+//! cycle needed many requests.
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use regex::Regex;
+use serde_json::{json, Value};
+
+use super::poll::Clock;
+use super::source::{
+    client, read_body, retry_after, transport_error, ErrorKind, EventSource, Page, SourceError,
+    StartFrom,
+};
+use super::store::{append_lines, atomic_write, read_json, read_lines};
+
+/// Items changed this long before the watermark are read again, so a write that
+/// committed late is not skipped; their rows are de-duplicated by key.
+pub const OVERLAP_SECONDS: i64 = 120;
+pub const LOG_KEEP: usize = 2000;
+pub const ITEM_PAGE: usize = 50;
+pub const MAX_ITEM_PAGES: usize = 20;
+pub const MAX_ROW_PAGES: usize = 4;
+pub const CACHE_SECONDS: f64 = 600.0;
+pub const DEFAULT_POLL_SECONDS: u64 = 30;
+pub const DEFAULT_REQUESTS_PER_MINUTE: u64 = 30;
+const EXPAND_ITEM: &str = "state,labels,assignees,project,created_by";
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub struct ApiConfig {
+    pub base_url: String,
+    pub workspace: String,
+    pub api_key: String,
+    /// Project ids; empty means every project the key can read.
+    pub projects: Vec<String>,
+    pub poll_seconds: u64,
+    pub requests_per_minute: u64,
+    /// Where `api-log.jsonl` and `api-state.json` live.
+    pub dir: PathBuf,
+}
+
+#[derive(Default)]
+struct Inner {
+    loaded: bool,
+    log: Vec<Value>,
+    state: Value,
+    tokens: f64,
+    refilled: f64,
+    next_poll: f64,
+    interval: f64,
+    backoff_until: f64,
+    used_last_cycle: u64,
+    last_poll_at: Option<f64>,
+    members: Option<(f64, HashMap<String, Value>)>,
+    project_list: Option<(f64, Vec<String>)>,
+}
+
+pub struct PlaneApi {
+    config: ApiConfig,
+    source_key: String,
+    http: reqwest::Client,
+    clock: Clock,
+    inner: tokio::sync::Mutex<Inner>,
+}
+
+fn parse_time(value: Option<&Value>) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value?.as_str()?)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+fn iso(t: DateTime<Utc>) -> String {
+    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+fn results(body: &Value) -> Vec<Value> {
+    match body {
+        Value::Array(items) => items.clone(),
+        other => other["results"].as_array().cloned().unwrap_or_default(),
+    }
+}
+
+static BREAKS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<br\s*/?>|</(p|div|li|h[1-6]|blockquote|pre|tr|ul|ol)\s*>").unwrap()
+});
+static ITEMS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<li[^>]*>").unwrap());
+static IMAGES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<img[^>]*>").unwrap());
+static MENTIONS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<mention-component[^>]*\blabel="([^"]*)"[^>]*>(\s*</mention-component>)?"#)
+        .unwrap()
+});
+static TAGS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").unwrap());
+static ENTITIES: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"&(#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z]+);").unwrap());
+static RUNS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t\u{a0}]+").unwrap());
+static GAPS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n\s*\n+").unwrap());
+
+/// Plane's HTML to plain text, as the bridge does: block elements become
+/// newlines, mentions `@Name`, images `[image]`, whitespace runs collapse.
+pub fn html_to_text(html: &str) -> String {
+    let text = MENTIONS.replace_all(html, "@$1");
+    let text = IMAGES.replace_all(&text, "[image]");
+    let text = ITEMS.replace_all(&text, "- ");
+    let text = BREAKS.replace_all(&text, "\n");
+    let text = TAGS.replace_all(&text, "");
+    let text = ENTITIES.replace_all(&text, |caps: &regex::Captures| {
+        let e = &caps[1];
+        let ch = if let Some(hex) = e.strip_prefix("#x") {
+            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+        } else if let Some(dec) = e.strip_prefix('#') {
+            dec.parse().ok().and_then(char::from_u32)
+        } else {
+            match e {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                "nbsp" => Some(' '),
+                _ => None,
+            }
+        };
+        ch.map(String::from).unwrap_or_else(|| caps[0].to_string())
+    });
+    let text = RUNS.replace_all(&text, " ");
+    let text: Vec<&str> = text.split('\n').map(str::trim).collect();
+    GAPS.replace_all(&text.join("\n"), "\n\n")
+        .trim()
+        .to_string()
+}
+
+fn capped(text: &str, limit: usize) -> (String, bool) {
+    if text.chars().count() <= limit {
+        (text.to_string(), false)
+    } else {
+        (text.chars().take(limit).collect(), true)
+    }
+}
+
+fn person(user: &Value) -> Value {
+    if !user.is_object() {
+        return Value::Null;
+    }
+    let display = user["display_name"].as_str().filter(|s| !s.is_empty());
+    let full = format!(
+        "{} {}",
+        user["first_name"].as_str().unwrap_or(""),
+        user["last_name"].as_str().unwrap_or("")
+    );
+    let name = display
+        .map(str::to_string)
+        .or_else(|| Some(full.trim().to_string()).filter(|s| !s.is_empty()));
+    json!({
+        "id": user["id"],
+        "name": name.map(|n| n.chars().take(100).collect::<String>()),
+        "email": user["email"].as_str().filter(|s| !s.is_empty()),
+    })
+}
+
+impl PlaneApi {
+    pub fn new(config: ApiConfig, clock: Clock) -> anyhow::Result<Self> {
+        let base = super::source::validate_origin(&config.base_url, true)?;
+        anyhow::ensure!(
+            !config.workspace.is_empty()
+                && config.workspace.len() <= 100
+                && config
+                    .workspace
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "the workspace slug is required (letters, digits, - and _)"
+        );
+        let source_key = format!("api|{base}|{}", config.workspace);
+        Ok(Self {
+            config: ApiConfig {
+                base_url: base,
+                ..config
+            },
+            source_key,
+            http: client(),
+            clock,
+            inner: tokio::sync::Mutex::new(Inner::default()),
+        })
+    }
+
+    pub fn source_key(&self) -> &str {
+        &self.source_key
+    }
+
+    fn now(&self) -> f64 {
+        (self.clock)()
+    }
+
+    fn log_path(&self) -> PathBuf {
+        self.config.dir.join("api-log.jsonl")
+    }
+    fn state_path(&self) -> PathBuf {
+        self.config.dir.join("api-state.json")
+    }
+
+    fn load(&self, inner: &mut Inner) {
+        if inner.loaded {
+            return;
+        }
+        inner.loaded = true;
+        inner.log = read_lines(&self.log_path());
+        inner.state = read_json(&self.state_path())
+            .ok()
+            .flatten()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        if inner.state["source"].as_str() != Some(self.source_key.as_str()) {
+            inner.state["source"] = json!(self.source_key);
+            inner.state["projects"] = json!({});
+            inner.state["since"] = Value::Null;
+        }
+        if !inner.state["epoch"].is_string() {
+            inner.state["epoch"] = json!(format!(
+                "{}-{}",
+                iso(Utc::now()),
+                hex::encode(rand::random::<[u8; 3]>())
+            ));
+        }
+        inner.tokens = self.config.requests_per_minute as f64;
+        inner.refilled = self.now();
+        inner.interval = self.config.poll_seconds as f64;
+    }
+
+    fn save_state(&self, inner: &Inner) -> Result<(), SourceError> {
+        atomic_write(
+            &self.state_path(),
+            &serde_json::to_vec(&inner.state).unwrap_or_default(),
+        )
+        .map_err(|e| SourceError::invalid(format!("saving the Plane poll state failed: {e}")))
+    }
+
+    fn bounds(inner: &Inner) -> (i64, i64) {
+        let head = inner.state["nextId"].as_i64().unwrap_or(1) - 1;
+        let oldest = inner
+            .log
+            .first()
+            .and_then(|e| e["id"].as_i64())
+            .unwrap_or(head + 1);
+        (head, oldest)
+    }
+
+    fn page(inner: &Inner, after: i64, limit: usize) -> Page {
+        let (head, oldest) = Self::bounds(inner);
+        let newer: Vec<&Value> = inner
+            .log
+            .iter()
+            .filter(|e| e["id"].as_i64().unwrap_or(0) > after)
+            .collect();
+        let events: Vec<Value> = newer.iter().take(limit).map(|e| (*e).clone()).collect();
+        Page {
+            cursor: events
+                .last()
+                .and_then(|e| e["id"].as_i64())
+                .unwrap_or(after),
+            more: newer.len() > events.len(),
+            events,
+            head,
+            oldest,
+            epoch: inner.state["epoch"].as_str().map(str::to_string),
+        }
+    }
+
+    /// Take one request from the budget, waiting for it when it is spent.
+    async fn take(&self, inner: &mut Inner) {
+        let rate = self.config.requests_per_minute.max(1) as f64 / 60.0;
+        loop {
+            let now = self.now();
+            if inner.backoff_until > now {
+                tokio::time::sleep(Duration::from_secs_f64(inner.backoff_until - now)).await;
+                continue;
+            }
+            inner.tokens = (inner.tokens + (now - inner.refilled) * rate)
+                .min(self.config.requests_per_minute as f64);
+            inner.refilled = now;
+            if inner.tokens >= 1.0 {
+                inner.tokens -= 1.0;
+                inner.used_last_cycle += 1;
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs_f64((1.0 - inner.tokens) / rate)).await;
+        }
+    }
+
+    async fn get(
+        &self,
+        inner: &mut Inner,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Value, SourceError> {
+        self.take(inner).await;
+        let url = format!(
+            "{}/api/v1/workspaces/{}{path}",
+            self.config.base_url, self.config.workspace
+        );
+        let response = self
+            .http
+            .get(url)
+            .query(query)
+            .header("X-API-Key", &self.config.api_key)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .timeout(REQUEST_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| transport_error(&e, REQUEST_TIMEOUT))?;
+        let status = response.status().as_u16();
+        let wait = retry_after(response.headers());
+        let raw = read_body(response).await?;
+        if status == 200 {
+            return serde_json::from_slice(&raw)
+                .map_err(|_| SourceError::invalid("Plane returned malformed JSON"));
+        }
+        let mut error = match status {
+            401 => SourceError::new(ErrorKind::Unauthorized, "Plane rejected the API key (401)"),
+            403 => SourceError::new(
+                ErrorKind::Unauthorized,
+                "Plane refused access (403): check the key's workspace and project membership",
+            ),
+            404 => SourceError::new(ErrorKind::NotFound, "not found in Plane (404)"),
+            429 => {
+                let pause = wait.unwrap_or(Duration::from_secs(60));
+                inner.backoff_until = self.now() + pause.as_secs_f64();
+                let mut e = SourceError::transient(format!(
+                    "Plane's rate limit was reached (429); waiting {} s",
+                    pause.as_secs()
+                ));
+                e.retry_after = Some(pause);
+                e
+            }
+            s if s >= 500 => SourceError::transient(format!("Plane answered HTTP {s}")),
+            s => SourceError::invalid(format!("Plane answered HTTP {s}")),
+        };
+        if error.retry_after.is_none() {
+            error.retry_after = wait;
+        }
+        Err(error)
+    }
+
+    async fn members(&self, inner: &mut Inner) -> Option<HashMap<String, Value>> {
+        let now = self.now();
+        if let Some((at, members)) = &inner.members {
+            if now - at < CACHE_SECONDS {
+                return Some(members.clone());
+            }
+        }
+        let body = self.get(inner, "/members/", &[]).await.ok()?;
+        let members: HashMap<String, Value> = results(&body)
+            .iter()
+            .filter_map(|m| Some((m["id"].as_str()?.to_string(), person(m))))
+            .collect();
+        inner.members = Some((now, members.clone()));
+        Some(members)
+    }
+
+    async fn project_ids(&self, inner: &mut Inner) -> Result<Vec<String>, SourceError> {
+        if !self.config.projects.is_empty() {
+            return Ok(self.config.projects.clone());
+        }
+        let now = self.now();
+        if let Some((at, ids)) = &inner.project_list {
+            if now - at < CACHE_SECONDS {
+                return Ok(ids.clone());
+            }
+        }
+        let ids: Vec<String> = self
+            .list_projects_with(inner)
+            .await?
+            .iter()
+            .filter_map(|p| p["id"].as_str().map(str::to_string))
+            .collect();
+        inner.project_list = Some((now, ids.clone()));
+        Ok(ids)
+    }
+
+    async fn list_projects_with(&self, inner: &mut Inner) -> Result<Vec<Value>, SourceError> {
+        let body = self
+            .get(inner, "/projects/", &[("per_page", "100".into())])
+            .await?;
+        Ok(results(&body)
+            .iter()
+            .map(|p| json!({"id": p["id"], "identifier": p["identifier"], "name": p["name"]}))
+            .collect())
+    }
+
+    /// The workspace's projects, for the settings' allowlist.
+    pub async fn list_projects(&self) -> Result<Vec<Value>, SourceError> {
+        let mut inner = self.inner.lock().await;
+        self.load(&mut inner);
+        self.list_projects_with(&mut inner).await
+    }
+
+    fn work_item(&self, item: &Value) -> Value {
+        let project = &item["project"];
+        let ident = match (project["identifier"].as_str(), item["sequence_id"].as_i64()) {
+            (Some(p), Some(seq)) => Some(format!("{p}-{seq}")),
+            _ => None,
+        };
+        let html = item["description_html"].as_str().unwrap_or("");
+        let (description, truncated) = capped(&html_to_text(html), 4000);
+        let names = |items: &Value, f: &dyn Fn(&Value) -> Value| -> Vec<Value> {
+            items
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v.is_object())
+                .map(f)
+                .collect()
+        };
+        json!({
+            "id": item["id"],
+            "sequenceId": item["sequence_id"],
+            "identifier": ident,
+            "url": ident.as_ref().map(|i| format!("{}/{}/browse/{i}/", self.config.base_url, self.config.workspace)),
+            "title": capped(item["name"].as_str().unwrap_or(""), 300).0,
+            "description": description,
+            "descriptionTruncated": truncated,
+            "priority": item["priority"],
+            "state": if item["state"].is_object() {
+                json!({"id": item["state"]["id"], "name": item["state"]["name"], "group": item["state"]["group"]})
+            } else { Value::Null },
+            "labels": names(&item["labels"], &|l| json!({"id": l["id"], "name": capped(l["name"].as_str().unwrap_or(""), 100).0})),
+            "assignees": names(&item["assignees"], &person),
+            "project": if project.is_object() {
+                json!({"id": project["id"], "identifier": project["identifier"], "name": project["name"]})
+            } else { json!({"id": item["project"], "identifier": null, "name": null}) },
+            "createdBy": person(&item["created_by"]),
+            "createdAt": parse_time(item.get("created_at")).map(iso),
+            "updatedAt": parse_time(item.get("updated_at")).map(iso),
+            "isIntake": false,
+        })
+    }
+
+    /// Rows of an item's activities or comments newer than `since`, newest first.
+    async fn rows(
+        &self,
+        inner: &mut Inner,
+        project: &str,
+        item: &str,
+        kind: &str,
+        since: DateTime<Utc>,
+    ) -> Result<Vec<Value>, SourceError> {
+        let path = format!("/projects/{project}/work-items/{item}/{kind}/");
+        let expand = if kind == "activities" {
+            "actor"
+        } else {
+            "created_by,actor"
+        };
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_ROW_PAGES {
+            let mut query = vec![
+                ("per_page", ITEM_PAGE.to_string()),
+                ("expand", expand.to_string()),
+                ("order_by", "-created_at".to_string()),
+            ];
+            if let Some(c) = &cursor {
+                query.push(("cursor", c.clone()));
+            }
+            let body = self.get(inner, &path, &query).await?;
+            let rows = results(&body);
+            let mut older = false;
+            for row in rows {
+                let created = parse_time(row.get("created_at"));
+                let updated = parse_time(row.get("updated_at"));
+                if created.is_some_and(|c| c >= since) || updated.is_some_and(|u| u >= since) {
+                    out.push(row);
+                } else {
+                    older = true;
+                }
+            }
+            // Comments come newest first regardless of order_by; an edit to an
+            // old comment is found on the first pages only.
+            if older || body["next_page_results"] != json!(true) {
+                break;
+            }
+            cursor = body["next_cursor"].as_str().map(str::to_string);
+        }
+        Ok(out)
+    }
+
+    /// Normalised events for one changed item, oldest first.
+    fn events_for(
+        &self,
+        item: &Value,
+        activities: &[Value],
+        comments: &[Value],
+        since: DateTime<Utc>,
+        members: Option<&HashMap<String, Value>>,
+    ) -> Vec<Value> {
+        let wi = self.work_item(item);
+        let mut events: Vec<(DateTime<Utc>, Value)> = Vec::new();
+        let base = |key: String, kind: &str, at: DateTime<Utc>, actor: Value| {
+            json!({
+                "key": key, "type": kind, "occurredAt": iso(at), "actor": actor,
+                "origin": "plane", "enrichment": "full", "workItem": wi.clone(),
+                "changes": [], "comment": null,
+            })
+        };
+        // One event per request: Plane writes one row per changed field (and per
+        // label or assignee), all with the same actor and `epoch`.
+        let mut groups: BTreeMap<(String, String), Vec<&Value>> = BTreeMap::new();
+        let mut order: Vec<(String, String)> = Vec::new();
+        for row in activities.iter().rev() {
+            let Some(at) = parse_time(row.get("created_at")) else {
+                continue;
+            };
+            if at < since {
+                continue;
+            }
+            let actor_id = match &row["actor"] {
+                Value::Object(a) => a
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                other => other.as_str().unwrap_or("").to_string(),
+            };
+            let group = (
+                actor_id,
+                row["epoch"]
+                    .as_f64()
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| row["id"].to_string()),
+            );
+            if !groups.contains_key(&group) {
+                order.push(group.clone());
+            }
+            groups.entry(group).or_default().push(row);
+        }
+        for group in order {
+            let rows = &groups[&group];
+            let first = rows[0];
+            let at = parse_time(first.get("created_at")).unwrap();
+            let actor = match &first["actor"] {
+                a @ Value::Object(_) => person(a),
+                Value::String(id) => members
+                    .and_then(|m| m.get(id))
+                    .cloned()
+                    .unwrap_or_else(|| json!({"id": id, "name": null, "email": null})),
+                _ => Value::Null,
+            };
+            let key = format!("plane-api:activity:{}", first["id"].as_str().unwrap_or(""));
+            let created = rows.iter().any(|r| {
+                r["verb"].as_str() == Some("created")
+                    && r["field"].as_str().is_none_or(str::is_empty)
+            });
+            if created {
+                events.push((at, base(key, "work_item.created", at, actor)));
+                continue;
+            }
+            let mut changes: BTreeMap<String, Value> = BTreeMap::new();
+            let mut partial = false;
+            for row in rows {
+                let Some(raw) = row["field"].as_str().filter(|f| !f.is_empty()) else {
+                    continue;
+                };
+                let field = match raw {
+                    "name" => "title",
+                    "description_html" => "description",
+                    "cycles" => "cycle",
+                    "sort_order" | "comment" => continue,
+                    other => other,
+                };
+                let entry = changes
+                    .entry(field.to_string())
+                    .or_insert_with(|| json!({"field": field, "old": null, "new": null}));
+                let old = row["old_value"].as_str().filter(|s| !s.is_empty());
+                let new = row["new_value"].as_str().filter(|s| !s.is_empty());
+                match field {
+                    "labels" | "assignees" | "modules" => {
+                        for k in ["added", "removed"] {
+                            if !entry[k].is_array() {
+                                entry[k] = json!([]);
+                            }
+                        }
+                        if let Some(n) = new {
+                            entry["added"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!(capped(n, 100).0));
+                        }
+                        if let Some(o) = old {
+                            entry["removed"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!(capped(o, 100).0));
+                        }
+                        if field == "assignees" {
+                            for (id_key, list) in [
+                                ("new_identifier", "addedEmails"),
+                                ("old_identifier", "removedEmails"),
+                            ] {
+                                if !entry[list].is_array() {
+                                    entry[list] = json!([]);
+                                }
+                                if let Some(id) = row[id_key].as_str() {
+                                    match members
+                                        .and_then(|m| m.get(id))
+                                        .and_then(|p| p["email"].as_str())
+                                    {
+                                        Some(email) => {
+                                            entry[list].as_array_mut().unwrap().push(json!(email))
+                                        }
+                                        None => partial = members.is_none(),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "description" => {}
+                    _ => {
+                        entry["old"] = json!(old.map(|s| capped(s, 300).0));
+                        entry["new"] = json!(new.map(|s| capped(s, 300).0));
+                    }
+                }
+            }
+            if changes.is_empty() {
+                continue;
+            }
+            // Lists hold names; `new` is the item's current labels, `old` that
+            // minus what was added plus what was removed.
+            for (field, list) in [("labels", "labels"), ("assignees", "assignees")] {
+                if let Some(change) = changes.get_mut(field) {
+                    let current: Vec<String> = wi[list]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v["name"].as_str().map(str::to_string))
+                        .collect();
+                    let added: HashSet<String> = change["added"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                    let mut old: Vec<String> = current
+                        .iter()
+                        .filter(|n| !added.contains(*n))
+                        .cloned()
+                        .collect();
+                    old.extend(
+                        change["removed"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|v| v.as_str().map(str::to_string)),
+                    );
+                    change["new"] = if current.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(current)
+                    };
+                    change["old"] = if old.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(old)
+                    };
+                }
+            }
+            let mut event = base(key, "work_item.updated", at, actor);
+            event["changes"] = json!(changes.into_values().collect::<Vec<_>>());
+            if partial {
+                event["enrichment"] = json!("partial");
+                event["enrichmentError"] =
+                    json!("workspace members could not be read; assignee emails are unknown");
+            }
+            events.push((at, event));
+        }
+        for comment in comments {
+            let Some(created) = parse_time(comment.get("created_at")) else {
+                continue;
+            };
+            let updated = parse_time(comment.get("updated_at")).unwrap_or(created);
+            let author = match &comment["created_by"] {
+                a @ Value::Object(_) => person(a),
+                Value::String(id) => members
+                    .and_then(|m| m.get(id))
+                    .cloned()
+                    .unwrap_or_else(|| json!({"id": id, "name": null, "email": null})),
+                _ => match &comment["actor"] {
+                    a @ Value::Object(_) => person(a),
+                    _ => Value::Null,
+                },
+            };
+            let slack = comment["external_source"].as_str() == Some("slack");
+            let html = comment["comment_html"].as_str().unwrap_or("");
+            let (text, truncated) = capped(&html_to_text(html), 4000);
+            let body = json!({
+                "id": comment["id"], "text": text, "textTruncated": truncated,
+                "author": author, "createdAt": iso(created), "viaSlack": slack,
+            });
+            let id = comment["id"].as_str().unwrap_or("");
+            let mut add = |key: String, kind: &str, at: DateTime<Utc>| {
+                let mut event = base(key, kind, at, author.clone());
+                event["comment"] = body.clone();
+                if slack {
+                    event["origin"] = json!("slack");
+                }
+                events.push((at, event));
+            };
+            if created >= since {
+                add(
+                    format!("plane-api:comment:{id}"),
+                    "comment.created",
+                    created,
+                );
+            }
+            if updated >= since && (updated - created).num_seconds() > 2 {
+                add(
+                    format!("plane-api:comment:{id}:{}", updated.timestamp_millis()),
+                    "comment.updated",
+                    updated,
+                );
+            }
+        }
+        events.sort_by_key(|(at, _)| *at);
+        events.into_iter().map(|(_, e)| e).collect()
+    }
+
+    fn append(&self, inner: &mut Inner, events: Vec<Value>) -> Result<(), SourceError> {
+        let known: HashSet<String> = inner
+            .log
+            .iter()
+            .filter_map(|e| e["key"].as_str().map(str::to_string))
+            .collect();
+        let mut next = inner.state["nextId"].as_i64().unwrap_or(1);
+        let mut added = Vec::new();
+        for mut event in events {
+            let key = event["key"].as_str().unwrap_or("").to_string();
+            if key.is_empty()
+                || known.contains(&key)
+                || added.iter().any(|e: &Value| e["key"] == key)
+            {
+                continue;
+            }
+            event["id"] = json!(next);
+            next += 1;
+            added.push(event);
+        }
+        if added.is_empty() {
+            return Ok(());
+        }
+        // Ids are assigned before the write; a torn write only loses events
+        // that are fetched again next cycle (their keys are not in the log).
+        inner.state["nextId"] = json!(next);
+        self.save_state(inner)?;
+        append_lines(&self.log_path(), &added)
+            .map_err(|e| SourceError::invalid(format!("writing the event log failed: {e}")))?;
+        inner.log.extend(added);
+        if inner.log.len() > LOG_KEEP + LOG_KEEP / 4 {
+            let skip = inner.log.len() - LOG_KEEP;
+            inner.log.drain(..skip);
+            let mut data = Vec::new();
+            for e in &inner.log {
+                data.extend(serde_json::to_vec(e).unwrap_or_default());
+                data.push(b'\n');
+            }
+            atomic_write(&self.log_path(), &data)
+                .map_err(|e| SourceError::invalid(format!("writing the event log failed: {e}")))?;
+        }
+        Ok(())
+    }
+
+    /// One pass over every project: new rows become events in the local log.
+    async fn poll_plane(&self, inner: &mut Inner) -> Result<(), SourceError> {
+        inner.used_last_cycle = 0;
+        let started = self.now();
+        let projects = self.project_ids(inner).await?;
+        let mut members: Option<HashMap<String, Value>> = None;
+        let mut members_tried = false;
+        for project in projects {
+            let watermark = parse_time(inner.state["projects"][&project].get("watermark"));
+            let since_all = parse_time(inner.state.get("since"));
+            let threshold = watermark
+                .map(|w| w - chrono::Duration::seconds(OVERLAP_SECONDS))
+                .or(since_all);
+            let mut changed: Vec<Value> = Vec::new();
+            let mut newest: Option<DateTime<Utc>> = None;
+            let mut cursor: Option<String> = None;
+            for _ in 0..MAX_ITEM_PAGES {
+                let mut query = vec![
+                    ("order_by", "-updated_at".to_string()),
+                    ("expand", EXPAND_ITEM.to_string()),
+                    ("per_page", ITEM_PAGE.to_string()),
+                ];
+                if let Some(c) = &cursor {
+                    query.push(("cursor", c.clone()));
+                }
+                let body = match self
+                    .get(inner, &format!("/projects/{project}/work-items/"), &query)
+                    .await
+                {
+                    Ok(body) => body,
+                    // A project removed from Plane must not stop the others.
+                    Err(e) if e.kind == ErrorKind::NotFound => break,
+                    Err(e) => return Err(e),
+                };
+                let items = results(&body);
+                let mut older = false;
+                for item in items {
+                    let Some(updated) = parse_time(item.get("updated_at")) else {
+                        continue;
+                    };
+                    newest = Some(newest.map_or(updated, |n| n.max(updated)));
+                    match threshold {
+                        Some(t) if updated >= t => changed.push(item),
+                        Some(_) => older = true,
+                        // First poll: start at "now", nothing is old news.
+                        None => older = true,
+                    }
+                }
+                if older || body["next_page_results"] != json!(true) {
+                    break;
+                }
+                cursor = body["next_cursor"].as_str().map(str::to_string);
+            }
+            let Some(threshold) = threshold else {
+                let start = newest.unwrap_or_else(Utc::now);
+                inner.state["projects"][&project] = json!({"watermark": start.to_rfc3339()});
+                self.save_state(inner)?;
+                continue;
+            };
+            // Items read again only because of the overlap cost nothing: each
+            // item's last handled `updated_at` inside the window is remembered.
+            let seen = inner.state["projects"][&project]["seen"].clone();
+            changed.retain(|i| {
+                let id = i["id"].as_str().unwrap_or("");
+                seen[id].as_str() != i["updated_at"].as_str()
+            });
+            changed.sort_by_key(|i| parse_time(i.get("updated_at")));
+            let mut mark = watermark;
+            for item in changed {
+                let id = item["id"].as_str().unwrap_or("").to_string();
+                let updated = parse_time(item.get("updated_at")).unwrap();
+                let activities = self
+                    .rows(inner, &project, &id, "activities", threshold)
+                    .await;
+                let comments = self.rows(inner, &project, &id, "comments", threshold).await;
+                let (activities, comments) = match (activities, comments) {
+                    (Ok(a), Ok(c)) => (a, c),
+                    // Deleted since it was listed.
+                    (Err(e), _) | (_, Err(e)) if e.kind == ErrorKind::NotFound => (vec![], vec![]),
+                    (Err(e), _) | (_, Err(e)) => {
+                        // The watermark stays before this item; it is read again.
+                        self.record_watermark(inner, &project, mark)?;
+                        return Err(e);
+                    }
+                };
+                let needs_members = activities
+                    .iter()
+                    .any(|r| r["field"].as_str() == Some("assignees") || r["actor"].is_string());
+                if needs_members && !members_tried {
+                    members_tried = true;
+                    members = self.members(inner).await;
+                }
+                let events =
+                    self.events_for(&item, &activities, &comments, threshold, members.as_ref());
+                self.append(inner, events)?;
+                mark = Some(mark.map_or(updated, |m| m.max(updated)));
+                if !inner.state["projects"][&project].is_object() {
+                    inner.state["projects"][&project] = json!({});
+                }
+                if !inner.state["projects"][&project]["seen"].is_object() {
+                    inner.state["projects"][&project]["seen"] = json!({});
+                }
+                inner.state["projects"][&project]["seen"][&id] = item["updated_at"].clone();
+            }
+            self.record_watermark(inner, &project, mark)?;
+        }
+        inner.state["since"] = Value::Null;
+        self.save_state(inner)?;
+        inner.last_poll_at = Some(started);
+        // Average use stays within the budget: a cycle that needed n requests
+        // waits at least n / (budget per second) before the next one.
+        let need =
+            inner.used_last_cycle as f64 * 60.0 / self.config.requests_per_minute.max(1) as f64;
+        inner.interval = (self.config.poll_seconds as f64).max(need).min(3600.0);
+        Ok(())
+    }
+
+    fn record_watermark(
+        &self,
+        inner: &mut Inner,
+        project: &str,
+        mark: Option<DateTime<Utc>>,
+    ) -> Result<(), SourceError> {
+        if let Some(mark) = mark {
+            let floor = mark - chrono::Duration::seconds(OVERLAP_SECONDS);
+            let mut seen = inner.state["projects"][project]["seen"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default();
+            seen.retain(|_, at| parse_time(Some(at)).is_some_and(|t| t >= floor));
+            inner.state["projects"][project] =
+                json!({"watermark": mark.to_rfc3339(), "seen": seen});
+        }
+        self.save_state(inner)
+    }
+}
+
+#[async_trait]
+impl EventSource for PlaneApi {
+    fn kind(&self) -> &'static str {
+        "api"
+    }
+
+    async fn fetch(&self, after: i64, wait: u64, limit: usize) -> Result<Page, SourceError> {
+        let mut inner = self.inner.lock().await;
+        self.load(&mut inner);
+        let (head, oldest) = Self::bounds(&inner);
+        let bounds = json!({"oldest": oldest, "head": head, "epoch": inner.state["epoch"]});
+        if limit > 0 && after > head {
+            let mut e = SourceError::new(
+                ErrorKind::CursorAhead,
+                "cursor is beyond the local event log",
+            );
+            e.body = bounds;
+            return Err(e);
+        }
+        if limit > 0 && after < oldest - 1 {
+            let mut e = SourceError::new(
+                ErrorKind::CursorExpired,
+                "cursor is older than the local event log's retention",
+            );
+            e.body = bounds;
+            return Err(e);
+        }
+        if limit == 0 {
+            return Ok(Self::page(&inner, after, 0));
+        }
+        let deadline = self.now() + wait as f64;
+        loop {
+            let page = Self::page(&inner, after, limit);
+            if !page.events.is_empty() {
+                return Ok(page);
+            }
+            let now = self.now();
+            if now >= inner.next_poll {
+                let result = self.poll_plane(&mut inner).await;
+                inner.next_poll = self.now() + inner.interval;
+                result?;
+                let page = Self::page(&inner, after, limit);
+                if !page.events.is_empty() || self.now() >= deadline {
+                    return Ok(page);
+                }
+                continue;
+            }
+            let until = inner.next_poll.min(deadline);
+            if until <= now {
+                return Ok(page);
+            }
+            // Others (status, the dry run) may read while this one waits.
+            drop(inner);
+            tokio::time::sleep(Duration::from_secs_f64(until - now)).await;
+            inner = self.inner.lock().await;
+            if self.now() >= deadline && self.now() < inner.next_poll {
+                return Ok(Self::page(&inner, after, limit));
+            }
+        }
+    }
+
+    async fn probe(&self) -> Result<Page, SourceError> {
+        let mut inner = self.inner.lock().await;
+        self.load(&mut inner);
+        self.get(&mut inner, "/projects/", &[("per_page", "1".into())])
+            .await?;
+        Ok(Self::page(&inner, i64::MAX, 0))
+    }
+
+    async fn latest(&self, identifier: &str) -> Result<Option<Value>, SourceError> {
+        let ident = identifier.trim().to_uppercase();
+        if !ident.contains('-') {
+            return Ok(None);
+        }
+        let mut inner = self.inner.lock().await;
+        self.load(&mut inner);
+        let item = match self
+            .get(
+                &mut inner,
+                &format!("/work-items/{ident}/"),
+                &[("expand", EXPAND_ITEM.to_string())],
+            )
+            .await
+        {
+            Ok(item) => item,
+            Err(e) if e.kind == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let project = item["project"]
+            .get("id")
+            .or(Some(&item["project"]))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let id = item["id"].as_str().unwrap_or("").to_string();
+        let epoch = DateTime::<Utc>::MIN_UTC;
+        let activities = self
+            .rows(&mut inner, &project, &id, "activities", epoch)
+            .await?;
+        let comments = self
+            .rows(&mut inner, &project, &id, "comments", epoch)
+            .await?;
+        let members = self.members(&mut inner).await;
+        let mut events = self.events_for(&item, &activities, &comments, epoch, members.as_ref());
+        Ok(events.pop().or_else(|| {
+            let wi = self.work_item(&item);
+            Some(json!({
+                "key": format!("plane-api:item:{id}:created"), "type": "work_item.created",
+                "occurredAt": wi["createdAt"], "actor": wi["createdBy"], "origin": "plane",
+                "enrichment": "full", "workItem": wi, "changes": [], "comment": null,
+            }))
+        }))
+    }
+
+    async fn restart(&self, start: StartFrom) -> Result<(), SourceError> {
+        let mut inner = self.inner.lock().await;
+        self.load(&mut inner);
+        if start == StartFrom::Keep {
+            return Ok(());
+        }
+        inner.state["projects"] = json!({});
+        inner.state["since"] = if start == StartFrom::Oldest {
+            json!((Utc::now() - chrono::Duration::hours(24)).to_rfc3339())
+        } else {
+            Value::Null
+        };
+        inner.next_poll = 0.0;
+        self.save_state(&inner)
+    }
+
+    fn status(&self) -> Value {
+        let Ok(inner) = self.inner.try_lock() else {
+            return json!({"kind": "api", "busy": true});
+        };
+        let at = |t: f64| (t > 0.0).then(|| super::store::now_iso(t));
+        json!({
+            "kind": "api",
+            "requestsPerMinute": self.config.requests_per_minute,
+            "pollSeconds": self.config.poll_seconds,
+            "intervalSeconds": inner.interval.round() as u64,
+            "requestsLastCycle": inner.used_last_cycle,
+            "lastPlanePollAt": inner.last_poll_at.and_then(at),
+            "nextPollAt": at(inner.next_poll),
+            "backoffUntil": (inner.backoff_until > self.now()).then(|| super::store::now_iso(inner.backoff_until)),
+            "projects": if self.config.projects.is_empty() { json!("all") } else { json!(self.config.projects.len()) },
+        })
+    }
+}

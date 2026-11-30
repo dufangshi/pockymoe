@@ -49,7 +49,7 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [Dokploy execution environments](environments.md): same-storage mounts, lifecycle, limits and worker isolation
 - [Thread event and item schema](thread-event-schema.md)
 - [Thread text summary API](thread-summary.md): compact chronological public prose and context filters
-- [Built-in feature plugins](builtin-plugins.md), [installed plugins](external-plugins.md), [content quality](content-quality.md) and [VS Code](vscode.md)
+- [Built-in feature plugins](builtin-plugins.md), [installed plugins](external-plugins.md), [content quality](content-quality.md), [VS Code](vscode.md) and [Plane](plane.md): Plane work items to threads by rules, through the Plane API or the bridge feed
 - [Outside agents over MCP](mcp-outside-agents.md): stdio, HTTP OAuth, grants and call records
 - [Device MCP servers](mcp-servers.md)
 - [Automations and hooks](unified-hooks.md) and [watch summaries](watch-statistics.md)

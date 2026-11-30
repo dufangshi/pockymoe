@@ -2,7 +2,8 @@
 
 Built-in feature plugins are trusted modules compiled into the Rust runtime and
 the shared Web UI. They ship with the application. Terminal, DeepSeek Harness,
-[Content Quality](content-quality.md) and [VS Code](vscode.md) use this registry. Third-party
+[Content Quality](content-quality.md), [VS Code](vscode.md) and [Plane](plane.md)
+use this registry. Third-party
 plugins installed from git share the same registry, settings and enablement;
 see [Installed plugins](external-plugins.md).
 
@@ -37,7 +38,9 @@ routes use existing device owner authorization, not shared-thread access.
 
 ## Thread scope convention
 
-Built-in descriptors advertise `capabilities.scopes: ["device", "thread"]`.
+Built-in descriptors advertise `capabilities.scopes: ["device", "thread"]`
+(`BuiltinPlugin::scopes`). A plugin that works for the whole device, such as
+Plane, returns `["device"]`; the thread Plugins button does not list it.
 The device enabled flag is the master switch. Beside it, each plugin has a
 default for conversations (`defaultEnabled`, on unless the owner turns it off):
 what a conversation that follows the device gets. A thread's enabled override is
@@ -181,6 +184,10 @@ its mapping, and on start removes panel mappings an earlier process left. The
 Web offers panels on desktop widths only and to the owner only
 (`visibleWebPanels`); it does not reopen one after a reload, because opening
 starts a service. Turning the plugin off stops its services.
+
+A plugin with long-running work of its own implements `background`: the
+Supervisor's worker loop calls it about once a second, enabled or not, and it
+starts or stops its task without waiting (Plane's poll loop; see [Plane](plane.md#background-loop)).
 
 Built-in plugins can also declare device-scope actions (`device_actions`,
 `device_action`), run through the same owner-only route as installed plugins'

@@ -279,6 +279,30 @@ impl Supervisor {
         )
     }
 
+    /// A built-in plugin's own message (the Plane plugin's deliveries). It is
+    /// attributed to the plugin, not to a thread, and uses the same request-id
+    /// de-duplication as the owner's sends.
+    pub fn send_to_thread_from_plugin(
+        &self,
+        id: &str,
+        input: SendInput,
+        plugin: &'static str,
+    ) -> Result<Value> {
+        anyhow::ensure!(
+            input.from_thread_id.is_none(),
+            "a plugin sends on its own behalf"
+        );
+        self.send_to_thread_impl(
+            id,
+            input,
+            SendMode {
+                consult_host: true,
+                plugin: Some(plugin),
+                ..Default::default()
+            },
+        )
+    }
+
     /// Delivery already accepted by the host, or generated locally by its inbox worker.
     /// Never routes back through the outbound host transport.
     pub fn send_to_thread_locally(&self, id: &str, input: SendInput) -> Result<Value> {
@@ -313,6 +337,7 @@ impl Supervisor {
             consult_host,
             agent,
             ask,
+            plugin,
         } = mode;
         let host_hook = consult_host
             .then(|| self.interaction.host_messaging.read().unwrap().clone())
@@ -587,6 +612,9 @@ impl Supervisor {
                         &input.text, &now, envelope,
                     )?,
                 }
+                if let Some(plugin) = plugin {
+                    inbox::mark_from_plugin(&tx, id, &pending_id, plugin)?;
+                }
                 if let Some(topic) = &input.topic_key {
                     receipt["topicKey"] = json!(topic);
                     receipt["supersededMessageCount"] = json!(inbox::supersede_status(
@@ -618,6 +646,10 @@ impl Supervisor {
                 }
                 if peer_prompt {
                     tx.execute("INSERT INTO kv(key,value) VALUES(?1,'peer')",
+                        [format!("cli:prompt-origin:{pending_id}")])?;
+                } else if plugin.is_some() {
+                    // Not the owner's own words: the plugin wrote this prompt.
+                    tx.execute("INSERT INTO kv(key,value) VALUES(?1,'automation')",
                         [format!("cli:prompt-origin:{pending_id}")])?;
                 }
                 // The first task from an ancestor carries the delegate contract.
@@ -706,6 +738,7 @@ impl Supervisor {
         tokio::spawn(async move {
             let running = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
             let mut next_inbox_reminder = std::time::Instant::now();
+            let mut next_plugin_background = std::time::Instant::now();
             let mut next_command_cleanup = std::time::Instant::now();
             let cleanup_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
@@ -718,6 +751,11 @@ impl Supervisor {
                 }
                 if let Err(error) = state.external_plugin_tick() {
                     tracing::warn!(%error, "plugin schedule tick failed");
+                }
+                if std::time::Instant::now() >= next_plugin_background {
+                    state.builtin_plugin_background_tick();
+                    next_plugin_background =
+                        std::time::Instant::now() + std::time::Duration::from_secs(1);
                 }
                 if let Err(error) = state.recover_cli_notifications() {
                     tracing::warn!(%error,"CLI notification recovery failed");
@@ -833,6 +871,9 @@ pub(super) struct SendMode {
     agent: bool,
     /// A `thread ask` question: may be delivered promptly to an idle ancestor.
     ask: bool,
+    /// Sent by a built-in plugin on its own behalf (no sender thread): inbox
+    /// mail records it as `fromPlugin`, a queued prompt counts as automation.
+    plugin: Option<&'static str>,
 }
 
 pub(crate) fn enqueue(

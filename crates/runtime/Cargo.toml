@@ -20,6 +20,10 @@ futures-util.workspace = true
 hostname.workspace = true
 hex.workspace = true
 percent-encoding = "2"
+# Plane rules: Python-compatible patterns (lookaround), bounded backtracking.
+fancy-regex = "0.19"
+regex = "1"
+hmac.workspace = true
 sha2.workspace = true
 pockymoe-protocol.workspace = true
 rusqlite.workspace = true
