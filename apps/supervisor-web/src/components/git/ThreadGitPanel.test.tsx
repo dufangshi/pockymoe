@@ -5,15 +5,20 @@ import { ApiError } from '../../lib/api';
 import { ThreadGitPanel } from './ThreadGitPanel';
 import * as git from '../../lib/gitApi';
 
-vi.mock('../../lib/gitApi', () => ({
-  fetchCheckpoints: vi.fn().mockResolvedValue({ turns: [] }),
-  fetchGitBranches: vi.fn(),
-  gitWrite: vi.fn(),
-  fetchThreadWorkingContext: vi.fn(),
-  fetchThreadGitStatus: vi.fn(),
-  fetchThreadGitDiff: vi.fn(),
-  fetchThreadGitCommits: vi.fn(),
-}));
+vi.mock('../../lib/gitApi', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/gitApi')>();
+  return {
+    ...actual,
+    fetchCheckpoints: vi.fn().mockResolvedValue({ turns: [] }),
+    fetchGitBranches: vi.fn(),
+    gitWrite: vi.fn(),
+    fetchThreadWorkingContext: vi.fn(),
+    fetchThreadGitStatus: vi.fn(),
+    fetchThreadGitDiff: vi.fn(),
+    fetchThreadGitCommits: vi.fn(),
+    fetchThreadGitGraph: vi.fn(),
+  };
+});
 
 const context: git.ThreadWorkingContext = {
   configuredCwd: '/repo',
@@ -59,6 +64,29 @@ beforeEach(() => {
   vi.mocked(git.fetchThreadGitCommits).mockResolvedValue({
     commits: [{ oid: 'abc123', subject: 'Fix worktree paths', author: 'Dev', authoredAt: '2026-11-01T12:00:00Z' }],
     hasMore: true,
+  });
+  vi.mocked(git.fetchThreadGitGraph).mockResolvedValue({
+    workingCopyId: 'a',
+    repositoryId: 'repo',
+    defaultBranch: 'main',
+    refsFilter: 'all',
+    includeRemotes: false,
+    commits: [
+      { oid: 'abc1230000000000000000000000000000000000', parents: ['def4560000000000000000000000000000000000'], subject: 'Fix worktree paths', author: 'Dev', authoredAt: '2026-11-01T12:00:00Z' },
+      { oid: 'def4560000000000000000000000000000000000', parents: [], subject: 'Initial commit', author: 'Dev', authoredAt: '2026-11-01T10:00:00Z' },
+    ],
+    refs: [
+      { name: 'HEAD', kind: 'head', oid: 'abc1230000000000000000000000000000000000', current: true, upstream: null, ahead: 0, behind: 0, isDefault: false },
+      { name: 'feature/a', kind: 'local', oid: 'abc1230000000000000000000000000000000000', current: true, upstream: 'origin/feature/a', ahead: 1, behind: 0, aheadOfDefault: 1, behindDefault: 0, isDefault: false, committerDate: '2026-11-01T12:00:00Z' },
+      { name: 'main', kind: 'local', oid: 'def4560000000000000000000000000000000000', current: false, upstream: 'origin/main', ahead: 0, behind: 0, isDefault: true, committerDate: '2026-11-01T10:00:00Z' },
+    ],
+    workingCopies: [
+      { id: 'a', path: '/repo.worktrees/a', branch: 'feature/a', head: 'abc1230000000000000000000000000000000000', dirty: { files: 1, additions: 4, deletions: 1 }, threads: [{ id: 'thread', title: 'Main thread', agentId: 'codex', provider: 'acp', status: 'idle' }] },
+      { id: 'other-wc', path: '/repo.worktrees/other', branch: 'agent/other', head: 'def4560000000000000000000000000000000000', dirty: { files: 2, additions: 9, deletions: 0 }, threads: [{ id: 'thread-other', title: 'Delegate polish', agentId: 'claude', provider: 'claude', status: 'running' }] },
+    ],
+    nextCursor: null,
+    hasMore: false,
+    truncated: false,
   });
   vi.mocked(git.fetchGitBranches).mockResolvedValue({
     current: 'feature/a',
@@ -132,12 +160,14 @@ describe('thread Git inspection', () => {
     await waitFor(() => expect(git.fetchThreadWorkingContext).toHaveBeenCalledTimes(count + 1));
   });
 
-  it('pages history commits on demand and translates the view without changing selection', async () => {
+  it('falls back to paged flat commits when /git/graph is unsupported without an error mark, and translates cleanly', async () => {
+    vi.mocked(git.fetchThreadGitGraph).mockRejectedValue(new ApiError(404, { code: 'not_found', message: 'Not found' }));
     render(<ThreadGitPanel threadId="thread" />);
     await screen.findByText('diff a');
     expect(git.fetchThreadGitCommits).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'History' }));
     await screen.findByText('Fix worktree paths');
+    expect(screen.queryByRole('button', { name: 'Why it failed' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Next page' }));
     await waitFor(() => expect(git.fetchThreadGitCommits).toHaveBeenLastCalledWith('thread', 'a', 30, undefined, expect.any(AbortSignal)));
     act(() => setLocale('zh-CN'));
@@ -146,18 +176,36 @@ describe('thread Git inspection', () => {
     expect(screen.getByRole('note')).toHaveTextContent('最近一次操作在 feature/b');
   });
 
-  it('opens what a commit changed from History, and goes back to the list', async () => {
-    render(<ThreadGitPanel threadId="thread" />);
+  it('shows GitGraph in History, opens a commit diff, returns with selection kept, and routes uncommitted changes', async () => {
+    const onOpenThread = vi.fn();
+    render(<ThreadGitPanel threadId="thread" onOpenThread={onOpenThread} />);
     await screen.findByText('diff a');
     fireEvent.click(screen.getByRole('button', { name: 'History' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'View the changes of commit “Fix worktree paths”' }));
-    await waitFor(() => expect(git.fetchThreadGitDiff).toHaveBeenLastCalledWith('thread', 'a', { area: 'commit', base: 'abc123' }, undefined, expect.any(AbortSignal)));
-    expect(await screen.findByText('abc123')).toBeVisible();
-    expect(screen.getByText('Fix worktree paths')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Copy commit ID' })).toBeVisible();
+    await screen.findByTestId('git-graph');
+    expect(git.fetchThreadGitCommits).not.toHaveBeenCalled();
+
+    // Selecting a commit in the graph opens its commit diff
+    fireEvent.click(await screen.findByRole('option', { name: /Fix worktree paths/ }));
+    await waitFor(() => expect(git.fetchThreadGitDiff).toHaveBeenLastCalledWith('thread', 'a', { area: 'commit', base: 'abc1230000000000000000000000000000000000' }, undefined, expect.any(AbortSignal)));
+    const copyCommitBtn = await screen.findByRole('button', { name: 'Copy commit ID' });
+    expect(copyCommitBtn).toBeVisible();
+    expect(within(copyCommitBtn.closest('.thread-git-commit-bar') as HTMLElement).getByText('abc1230')).toBeVisible();
     expect(screen.getByRole('button', { name: 'History' })).toHaveAttribute('aria-pressed', 'true');
+
+    // Clicking Back returns to GitGraph with the commit still marked selected
     fireEvent.click(screen.getByRole('button', { name: 'Back to history' }));
-    expect(await screen.findByRole('button', { name: 'View the changes of commit “Fix worktree paths”' })).toBeVisible();
+    const returnedRow = await screen.findByRole('option', { name: /Fix worktree paths/ });
+    expect(returnedRow).toHaveAttribute('data-selected', 'true');
+
+    // Clicking another thread's uncommitted changes shows a notice with Open thread
+    fireEvent.click(screen.getByRole('option', { name: /Uncommitted changes, agent\/other/ }));
+    expect(await screen.findByText(/belongs to thread “Delegate polish”/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Open thread' }));
+    expect(onOpenThread).toHaveBeenCalledWith('thread-other');
+
+    // Clicking the current thread's uncommitted row jumps to Changes -> Uncommitted changes
+    fireEvent.click(screen.getByRole('option', { name: /Uncommitted changes, feature\/a/ }));
+    await waitFor(() => expect(within(screen.getByRole('group', { name: 'Git view' })).getByRole('button', { name: /^Changes/ })).toHaveAttribute('aria-pressed', 'true'));
   });
 
   it('has no chooser, source tag or explanation for a single working copy, and no zero counts', async () => {
@@ -363,7 +411,8 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     render(<ThreadGitPanel threadId="thread" canWrite />);
     await screen.findByRole('button', { name: 'View diff for src/app.rs' });
 
-    // Primary split action focuses commit box when dirty and empty
+    // Primary split action focuses commit box when dirty and empty, and shows status hint
+    expect(screen.getByText('1 changed file')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Commit…' }));
     await waitFor(() => expect(screen.getByRole('textbox', { name: 'Commit message' })).toHaveFocus());
 
@@ -395,5 +444,18 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/pull', { workingCopyId: 'a', mode: 'ffOnly', confirmRunning: false }, undefined));
     // Must NOT have called git/push after failed pull
     expect(git.gitWrite).not.toHaveBeenCalledWith('thread', 'git/push', expect.anything(), expect.anything());
+  });
+
+  it('refreshes GitGraph when a header write succeeds (e.g. fetch/push/checkout)', async () => {
+    vi.mocked(git.gitWrite).mockResolvedValue({ ok: true });
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+    await screen.findByText('diff a');
+    fireEvent.click(screen.getByRole('button', { name: 'History' }));
+    await screen.findByTestId('git-graph');
+    const callsBefore = vi.mocked(git.fetchThreadGitGraph).mock.calls.length;
+
+    fireEvent.click(screen.getByRole('button', { name: 'More Git actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Fetch' }));
+    await waitFor(() => expect(vi.mocked(git.fetchThreadGitGraph).mock.calls.length).toBeGreaterThan(callsBefore));
   });
 });

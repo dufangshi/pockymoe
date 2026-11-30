@@ -14,7 +14,7 @@ import {
   GitCommitHorizontal,
   Sparkles,
 } from 'lucide-react';
-import { confirmAsync, ErrorMark, useMenuKeyboard } from '@pockymoe/thread-ui';
+import { confirmAsync, ErrorMark, matchesSendModKey, useMenuKeyboard } from '@pockymoe/thread-ui';
 import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
 import { gitWrite, type GitStatus } from '../../lib/gitApi';
 import { gitText as gt } from '../../lib/gitI18n';
@@ -323,6 +323,31 @@ export function GitSplitAction({
   const buttonText = busy && busyLabel ? busyLabel : successNote ? successNote : primary.label;
   const buttonTone = primary.kind !== 'disabled' && primary.kind !== 'upToDate' && !successNote ? 'primary' : 'quiet';
 
+  // Concise status hint beside the primary split button (file count / upstream / last fetch).
+  const actionHintParts: string[] = [];
+  if (status && !busy && !successNote && primary.kind !== 'disabled') {
+    const dirtyCount = status.files.length;
+    const stagedCount = status.files.filter(f => f.indexStatus !== ' ' && f.indexStatus !== '?').length;
+    if (dirtyCount > 0) {
+      actionHintParts.push(
+        dirtyCount === 1
+          ? gt('hintChangedOne')
+          : gt('hintChangedMany', { n: formatNumber(dirtyCount) }),
+      );
+      if (stagedCount > 0) {
+        actionHintParts.push(gt('hintStagedSuffix', { n: formatNumber(stagedCount) }));
+      }
+    } else if (!status.upstream) {
+      actionHintParts.push(gt('hintNoUpstream'));
+    } else if (primary.kind === 'upToDate' && !lastFetchedAt) {
+      actionHintParts.push(gt('hintUpstreamSynced', { upstream: status.upstream }));
+    }
+    if (lastFetchedAt) {
+      actionHintParts.push(gt('lastFetched', { time: formatGitRelative(lastFetchedAt) }));
+    }
+  }
+  const actionHint = actionHintParts.join(' · ');
+
   return (
     <div className="thread-git-action-line">
       <div ref={splitRef} className="thread-git-split" data-tone={buttonTone} data-success={Boolean(successNote) || undefined}>
@@ -358,9 +383,9 @@ export function GitSplitAction({
         </button>
       </div>
 
-      {primary.kind === 'upToDate' && lastFetchedAt && !busy && !successNote ? (
-        <span className="thread-git-last-fetch" title={lastFetchedAt}>
-          {gt('lastFetched', { time: formatGitRelative(lastFetchedAt) })}
+      {actionHint && !errorHead ? (
+        <span className="thread-git-action-hint" title={lastFetchedAt ? `${actionHint} (${lastFetchedAt})` : actionHint}>
+          {actionHint}
         </span>
       ) : null}
 
@@ -467,7 +492,7 @@ export function CommitBox({
           value={message}
           onChange={event => onMessageChange(event.target.value)}
           onKeyDown={event => {
-            if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !commitState.disabled) {
+            if (matchesSendModKey(event) && event.key === 'Enter' && !event.nativeEvent.isComposing && !commitState.disabled) {
               event.preventDefault();
               void onSubmit();
             }

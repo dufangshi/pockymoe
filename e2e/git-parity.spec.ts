@@ -112,6 +112,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   const id = started.thread?.id ?? started.id;
 
   let scenario: MockScenario = 'dirty';
+  let graphSupported = true;
   const writes: { path: string; body: Record<string, unknown> }[] = [];
 
   await page.route(/\/api\/threads\/[^/]+\/(working-context|git\/|checkpoints)/, async route => {
@@ -167,6 +168,39 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
       const filePath = url.searchParams.get('path');
       const patch = area === 'index' || filePath === 'src/parser.rs' ? indexPatch : worktreePatch;
       return route.fulfill({ json: { workingCopyId: 'main', patch, truncated: false, area } });
+    }
+    if (url.pathname.endsWith('/git/graph')) {
+      if (!graphSupported) {
+        return route.fulfill({ status: 404, json: { code: 'not_found', message: 'Not found' } });
+      }
+      return route.fulfill({
+        json: {
+          workingCopyId: 'main',
+          repositoryId: 'r',
+          defaultBranch: 'main',
+          refsFilter: url.searchParams.get('refs') === 'current' ? 'current' : 'all',
+          includeRemotes: url.searchParams.get('remotes') === '1',
+          commits: [
+            { oid: 'abcdef0123456789abcdef0123456789abcdef01', parents: ['1111111111111111111111111111111111111111', '2222222222222222222222222222222222222222'], subject: 'Merge branch agent/delegate into feature/parser', author: 'Dev', authoredAt: '2026-11-26T05:00:00Z' },
+            { oid: '2222222222222222222222222222222222222222', parents: ['0000000000000000000000000000000000000001'], subject: 'Add delegate helper tests', author: 'Alice', authoredAt: '2026-11-26T04:30:00Z' },
+            { oid: '1111111111111111111111111111111111111111', parents: ['0000000000000000000000000000000000000001'], subject: 'Rename parser module and update main', author: 'Dev', authoredAt: '2026-11-26T04:00:00Z' },
+            { oid: '0000000000000000000000000000000000000001', parents: [], subject: 'Initial commit', author: 'Dev', authoredAt: '2026-11-26T03:00:00Z' },
+          ],
+          refs: [
+            { name: 'HEAD', kind: 'head', oid: 'abcdef0123456789abcdef0123456789abcdef01', current: true, upstream: null, ahead: 0, behind: 0, isDefault: false },
+            { name: 'feature/parser', kind: 'local', oid: 'abcdef0123456789abcdef0123456789abcdef01', current: true, upstream: 'origin/feature/parser', ahead: 2, behind: 1, aheadOfDefault: 3, behindDefault: 0, isDefault: false, committerDate: '2026-11-26T05:00:00Z' },
+            { name: 'agent/delegate', kind: 'local', oid: '2222222222222222222222222222222222222222', current: false, upstream: null, ahead: 0, behind: 0, aheadOfDefault: 1, behindDefault: 0, isDefault: false, committerDate: '2026-11-26T04:30:00Z' },
+            { name: 'main', kind: 'local', oid: '0000000000000000000000000000000000000001', current: false, upstream: 'origin/main', ahead: 0, behind: 0, isDefault: true, committerDate: '2026-11-26T03:00:00Z' },
+          ],
+          workingCopies: [
+            { id: 'main', path: root, branch: 'feature/parser', head: 'abcdef0123456789abcdef0123456789abcdef01', dirty: scenario === 'dirty' ? { files: 3, additions: 3, deletions: 2 } : null, threads: [{ id, title: 'Parser thread', agentId: 'codex', provider: 'acp', status: 'idle' }] },
+            { id: 'delegate-wc', path: `${root}.worktrees/delegate`, branch: 'agent/delegate', head: '2222222222222222222222222222222222222222', dirty: { files: 1, additions: 5, deletions: 0 }, threads: [{ id: 'thread-delegate', title: 'Delegate polish', agentId: 'claude', provider: 'claude', status: 'running' }] },
+          ],
+          nextCursor: null,
+          hasMore: false,
+          truncated: false,
+        },
+      });
     }
     if (url.pathname.endsWith('/git/commits')) {
       return route.fulfill({
@@ -265,10 +299,37 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await page.getByTestId('workbench-close-inspector').click();
   await expect(page.locator('.composer-quote-mark')).toBeVisible();
 
-  // Reopen Git inspector to test History + action states (diverged, noUpstream, upToDate).
+  // Reopen Git inspector to test History commit graph (fork + merge + two worktrees), commit open/back,
+  // uncommitted jump, and 404 fallback to flat commit list without error mark.
   await page.getByRole('button', { name: /^Git/ }).first().click();
   await dock.getByRole('button', { name: 'History', exact: true }).click();
+  const graph = dock.getByTestId('git-graph');
+  await expect(graph).toBeVisible();
+  await expect(graph.getByText('Parser thread')).toBeVisible();
+  await expect(graph.getByText('Delegate polish')).toBeVisible();
+  await expect(graph.getByRole('option', { name: /Merge branch agent\/delegate into feature\/parser/ })).toBeVisible();
+  await expect(graph.getByRole('option', { name: /Add delegate helper tests/ })).toBeVisible();
+
+  // Clicking a commit in the graph opens its diff and Back returns with selection preserved.
+  await graph.getByRole('option', { name: /Rename parser module and update main/ }).click();
+  await expect(dock.locator('.thread-git-commit-bar').getByText('1111111')).toBeVisible();
+  await dock.getByRole('button', { name: 'Back to history' }).click();
+  await expect(graph.getByRole('option', { name: /Rename parser module and update main/ })).toHaveAttribute('data-selected', 'true');
+
+  // Clicking the current working copy's uncommitted row jumps to Changes -> Uncommitted changes.
+  await graph.getByRole('option', { name: /Uncommitted changes, feature\/parser/ }).click();
+  await expect(dock.getByRole('group', { name: 'Git view' }).getByRole('button', { name: /^Changes/ })).toHaveAttribute('aria-pressed', 'true');
+
+  // Older device 404 on /git/graph falls back cleanly to the flat commit list with no error mark.
+  graphSupported = false;
+  await page.reload();
+  const dismissAfterReload = page.getByRole('button', { name: 'Later', exact: true });
+  if (await dismissAfterReload.isVisible().catch(() => false)) await dismissAfterReload.click();
+  await dock.getByRole('button', { name: 'History', exact: true }).click();
   await expect(dock.getByText('Rename parser module and update main')).toBeVisible();
+  await expect(dock.getByTestId('git-graph')).toHaveCount(0);
+  await expect(dock.getByRole('button', { name: 'Why it failed' })).toHaveCount(0);
+  graphSupported = true;
 
   // Diverged: Sync ↓1 ↑2
   scenario = 'diverged';

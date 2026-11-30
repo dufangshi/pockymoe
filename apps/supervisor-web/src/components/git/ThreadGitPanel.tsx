@@ -20,6 +20,7 @@ import {
   Search,
   Settings,
   WrapText,
+  X,
 } from 'lucide-react';
 import { CopyButton, ErrorMark, PathChip, Select, formatShortTimestamp, useMenuKeyboard } from '@pockymoe/thread-ui';
 import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -35,6 +36,8 @@ import {
   type GitCommits,
   type GitDiff,
   type GitDiffArea,
+  type GitGraphCommit,
+  type GitGraphWorkingCopy,
   type GitStatus,
   type ThreadWorkingContext,
   type TurnCheckpoint,
@@ -44,6 +47,7 @@ import { gitText as gt } from '../../lib/gitI18n';
 import { BranchPicker } from './BranchPicker';
 import { CommitBox, GitSplitAction, useGitWrite } from './GitActions';
 import { GroupedFileList, ReadOnlyFileList, type FlatFileEntry } from './GitFileList';
+import { GitGraph } from './GitGraph';
 import {
   formatGitRelative,
   formatTurnScopeLabel,
@@ -66,6 +70,7 @@ export interface ThreadGitPanelProps {
   initialTurnId?: string | undefined;
   onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote) => boolean) | undefined;
   onOpenFile?: ((path: string) => void) | undefined;
+  onOpenThread?: ((threadId: string) => void) | undefined;
   renderPullRequests?: ((props: { threadId: string; workingCopyId?: string; initialUrl?: string | undefined }) => ReactNode) | undefined;
   /** Open the PR view on this pull request (a thread link with `?pr=`). */
   initialPullRequest?: string | undefined;
@@ -193,6 +198,7 @@ export function ThreadGitPanel({
   renderPullRequests,
   onReviewQuote,
   onOpenFile,
+  onOpenThread,
   onAskAgent,
   initialPullRequest,
 }: ThreadGitPanelProps) {
@@ -229,6 +235,10 @@ export function ThreadGitPanel({
   );
   const [baseDraft, setBaseDraft] = useState('HEAD');
   const [commit, setCommit] = useState<GitCommit | null>(null);
+  const [lastCommitOid, setLastCommitOid] = useState<string | null>(null);
+  const [graphUnsupported, setGraphUnsupported] = useState(false);
+  const [otherWcNotice, setOtherWcNotice] = useState<GitGraphWorkingCopy | null>(null);
+  const graphWorkingCopiesRef = useRef<GitGraphWorkingCopy[]>([]);
   const [selectedFile, setSelectedFile] = useState<SelectedFileTarget | null>(null);
   const [opened, setOpened] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
@@ -257,6 +267,20 @@ export function ThreadGitPanel({
   const refresh = useCallback(() => {
     showFailure.current = true;
     setRevision(value => value + 1);
+  }, []);
+
+  useEffect(() => {
+    setGraphUnsupported(false);
+    setOtherWcNotice(null);
+    setLastCommitOid(null);
+  }, [threadId, deviceId]);
+
+  const handleGraphUnsupported = useCallback(() => {
+    setGraphUnsupported(true);
+  }, []);
+
+  const handleGraphWorkingCopies = useCallback((copies: GitGraphWorkingCopy[]) => {
+    graphWorkingCopiesRef.current = copies;
   }, []);
 
   // Measure dock width to decide default line-wrap and narrow/wide interactions.
@@ -365,17 +389,23 @@ export function ThreadGitPanel({
     setError(null);
     const ignoreWs = preferences.whitespace ? { ignoreWhitespace: true } : {};
     const requestKey = JSON.stringify([
-      selected, topView, scope, commit?.oid ?? '', selectedFile?.area ?? '', selectedFile?.path ?? '', offset, preferences.whitespace,
+      selected, topView, scope, commit?.oid ?? '', selectedFile?.area ?? '', selectedFile?.path ?? '', offset, preferences.whitespace, graphUnsupported,
     ]);
     if (requestKey !== loadedScope.current) {
       setDiff(null);
-      if (topView === 'history' && !commit) setCommits(null);
+      if (topView === 'history' && !commit && graphUnsupported) setCommits(null);
       showFailure.current = true;
     }
     loadedScope.current = requestKey;
 
     const run = async () => {
       if (topView === 'history' && !commit) {
+        if (!graphUnsupported) {
+          const nextStatus = await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
+          if (controller.signal.aborted) return;
+          setStatus(nextStatus);
+          return;
+        }
         const [nextStatus, nextCommits] = await Promise.all([
           fetchThreadGitStatus(threadId, selected, deviceId, controller.signal),
           fetchThreadGitCommits(threadId, selected, offset, deviceId, controller.signal),
@@ -489,7 +519,7 @@ export function ThreadGitPanel({
 
     return () => controller.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threadId, deviceId, selected, context, topView, scope, commit, selectedFile, offset, visible, preferences.whitespace, turnSnapshotUnavailable]);
+  }, [threadId, deviceId, selected, context, topView, scope, commit, selectedFile, offset, visible, preferences.whitespace, turnSnapshotUnavailable, graphUnsupported]);
 
   const workingCopy = context?.workingCopies.find(copy => copy.id === selected);
   const manyCopies = (context?.workingCopies.length ?? 0) > 1;
@@ -513,11 +543,33 @@ export function ThreadGitPanel({
   };
   const effectiveWrap = preferences.wrap ?? !isWide;
 
-  const resetFile = () => { setSelectedFile(null); setOpened(false); };
-  const selectCopy = (id: string) => { setSelected(id); setStatus(null); setCommit(null); setOffset(0); resetFile(); };
-  const selectTopView = (next: GitTopView) => { setTopView(next); setCommit(null); resetFile(); };
-  const selectScope = (next: GitChangeScope) => { setTopView('changes'); setScope(next); setCommit(null); resetFile(); };
-  const openCommit = (next: GitCommit) => { setCommit(next); resetFile(); };
+  const resetFile = useCallback(() => { setSelectedFile(null); setOpened(false); }, []);
+  const selectCopy = (id: string) => { setSelected(id); setStatus(null); setCommit(null); setLastCommitOid(null); setOtherWcNotice(null); setOffset(0); resetFile(); };
+  const selectTopView = (next: GitTopView) => { setTopView(next); setCommit(null); setOtherWcNotice(null); resetFile(); };
+  const selectScope = (next: GitChangeScope) => { setTopView('changes'); setScope(next); setCommit(null); setOtherWcNotice(null); resetFile(); };
+  const openCommit = useCallback((next: GitCommit) => {
+    setCommit(next);
+    setLastCommitOid(next.oid);
+    setOtherWcNotice(null);
+    resetFile();
+  }, [resetFile]);
+  const openGraphCommit = useCallback((next: GitGraphCommit) => {
+    openCommit({ oid: next.oid, subject: next.subject, author: next.author, authoredAt: next.authoredAt });
+  }, [openCommit]);
+  const handleOpenGraphChanges = useCallback((targetWcId: string) => {
+    const owned = context?.workingCopies.some(copy => copy.id === targetWcId) ?? false;
+    if (owned || targetWcId === selected) {
+      if (targetWcId !== selected) setSelected(targetWcId);
+      setTopView('changes');
+      setScope({ kind: 'uncommitted' });
+      setCommit(null);
+      setOtherWcNotice(null);
+      resetFile();
+      return;
+    }
+    const found = graphWorkingCopiesRef.current.find(copy => copy.id === targetWcId);
+    if (found) setOtherWcNotice(found);
+  }, [context?.workingCopies, selected, resetFile]);
 
   const grouped = useMemo(
     () => groupWorkingTreeFiles(status, stagedStats, unstagedStats),
@@ -733,6 +785,7 @@ export function ThreadGitPanel({
 
   const showChangesWorkspace = (topView === 'changes') || (topView === 'history' && Boolean(commit));
   const showCommitBox = isUncommitted && canWrite;
+  const graphRefreshKey = `${refreshKey ?? ''}:${revision}`;
   const activeHead = status?.head ?? workingCopy?.head ?? null;
   const activeBranch = status?.branch ?? workingCopy?.branch ?? null;
   const canPushCommit = Boolean(workingCopy && status?.branch && (!status.upstream || (status.behind ?? 0) === 0));
@@ -1073,31 +1126,86 @@ export function ThreadGitPanel({
             </form>
           )}
 
-          {topView === 'history' && commit && (
-            <div className="thread-git-bar thread-git-commit-bar">
-              <button
-                type="button"
-                className="thread-git-icon"
-                onClick={() => { setCommit(null); resetFile(); }}
-                aria-label={gt('backToCommits')}
-                title={gt('backToCommits')}
+          <div className="thread-git-body">
+            {topView === 'history' && !graphUnsupported && (
+              <section
+                className="thread-git-history is-graph"
+                data-covered={Boolean(commit) || undefined}
+                aria-hidden={Boolean(commit) || undefined}
+                inert={Boolean(commit) || undefined}
+                aria-label={translate('workbench.gitCommits')}
               >
-                <ChevronLeft aria-hidden="true" />
-              </button>
-              <span className="thread-git-head">
-                <code>{shortOid(commit.oid)}</code>
-                <CopyButton value={commit.oid} label={translate('workbench.gitCopyCommit')} />
-              </span>
-              <span className="thread-git-commit-bar-subject" title={commit.subject}>{commit.subject}</span>
-            </div>
-          )}
+                {otherWcNotice && (
+                  <div className="thread-git-other-wc" role="status">
+                    <span className="thread-git-other-wc-text">
+                      {otherWcNotice.threads[0]
+                        ? gt('otherWorkingCopyWithThread', {
+                          name: otherWcNotice.branch ?? baseName(otherWcNotice.path),
+                          thread: otherWcNotice.threads[0].title,
+                        })
+                        : gt('otherWorkingCopyNote', {
+                          name: otherWcNotice.branch ?? baseName(otherWcNotice.path),
+                        })}
+                    </span>
+                    {otherWcNotice.threads[0] && onOpenThread ? (
+                      <button
+                        type="button"
+                        className="thread-git-link"
+                        onClick={() => onOpenThread(otherWcNotice.threads[0]!.id)}
+                      >
+                        {gt('openThread')}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="thread-git-icon"
+                      aria-label={gt('closeNotice')}
+                      title={gt('closeNotice')}
+                      onClick={() => setOtherWcNotice(null)}
+                    >
+                      <X aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+                <GitGraph
+                  threadId={threadId}
+                  workingCopyId={selected}
+                  deviceId={deviceId}
+                  refreshKey={graphRefreshKey}
+                  selectedOid={commit?.oid ?? lastCommitOid}
+                  onSelectCommit={openGraphCommit}
+                  onOpenChanges={handleOpenGraphChanges}
+                  onWorkingCopiesChange={handleGraphWorkingCopies}
+                  onUnsupported={handleGraphUnsupported}
+                />
+              </section>
+            )}
 
-          {topView === 'pr' ? (
-            renderPullRequests?.({ threadId, workingCopyId: selected, initialUrl: initialPullRequest })
-          ) : showChangesWorkspace ? (
-            <div
-              ref={changesRef}
-              className="thread-git-changes"
+            {topView === 'history' && commit && (
+              <div className="thread-git-bar thread-git-commit-bar">
+                <button
+                  type="button"
+                  className="thread-git-icon"
+                  onClick={() => { setCommit(null); resetFile(); }}
+                  aria-label={gt('backToCommits')}
+                  title={gt('backToCommits')}
+                >
+                  <ChevronLeft aria-hidden="true" />
+                </button>
+                <span className="thread-git-head">
+                  <code>{shortOid(commit.oid)}</code>
+                  <CopyButton value={commit.oid} label={translate('workbench.gitCopyCommit')} />
+                </span>
+                <span className="thread-git-commit-bar-subject" title={commit.subject}>{commit.subject}</span>
+              </div>
+            )}
+
+            {topView === 'pr' ? (
+              renderPullRequests?.({ threadId, workingCopyId: selected, initialUrl: initialPullRequest })
+            ) : showChangesWorkspace ? (
+              <div
+                ref={changesRef}
+                className="thread-git-changes"
               data-empty={listReady && fileCount === 0 || undefined}
               data-has-commit={showCommitBox || undefined}
               data-list-resized={listResized || undefined}
@@ -1439,62 +1547,63 @@ export function ThreadGitPanel({
                 ))}
               </section>
             </div>
-          ) : (
-            <section className="thread-git-history" aria-label={translate('workbench.gitCommits')}>
-              {commits && !!commits.commits.length && (
-                <ol className="thread-git-commits">
-                  {commits.commits.map(item => (
-                    <li key={item.oid}>
-                      <button
-                        type="button"
-                        className="thread-git-commit"
-                        onClick={() => openCommit(item)}
-                        aria-label={translate('workbench.gitOpenCommit', { subject: item.subject })}
-                      >
-                        <span className="thread-git-commit-main">
-                          <span className="thread-git-commit-subject">{item.subject}</span>
-                          <span className="thread-git-commit-meta">
-                            <code>{shortOid(item.oid)}</code>
-                            <span className="thread-git-commit-author">{item.author}</span>
-                            <RelativeTime value={item.authoredAt} />
+            ) : graphUnsupported ? (
+              <section className="thread-git-history" aria-label={translate('workbench.gitCommits')}>
+                {commits && !!commits.commits.length && (
+                  <ol className="thread-git-commits">
+                    {commits.commits.map(item => (
+                      <li key={item.oid}>
+                        <button
+                          type="button"
+                          className="thread-git-commit"
+                          onClick={() => openCommit(item)}
+                          aria-label={translate('workbench.gitOpenCommit', { subject: item.subject })}
+                        >
+                          <span className="thread-git-commit-main">
+                            <span className="thread-git-commit-subject">{item.subject}</span>
+                            <span className="thread-git-commit-meta">
+                              <code>{shortOid(item.oid)}</code>
+                              <span className="thread-git-commit-author">{item.author}</span>
+                              <RelativeTime value={item.authoredAt} />
+                            </span>
                           </span>
-                        </span>
-                        <ChevronRight aria-hidden="true" className="thread-git-chevron" />
-                      </button>
-                    </li>
-                  ))}
-                </ol>
-              )}
-              {commits && !commits.commits.length && (
-                <p className="thread-git-empty">{translate('workbench.gitNoCommits')}</p>
-              )}
-              {(offset > 0 || commits?.hasMore) && (
-                <div className="thread-git-pagination">
-                  <button
-                    type="button"
-                    className="thread-git-icon"
-                    disabled={loading || offset === 0}
-                    onClick={() => setOffset(value => Math.max(0, value - PAGE))}
-                    aria-label={translate('workbench.gitPrevious')}
-                    title={translate('workbench.gitPrevious')}
-                  >
-                    <ChevronLeft aria-hidden="true" />
-                  </button>
-                  <span className="thread-git-dim">{gt('page', { n: formatNumber(offset / PAGE + 1) })}</span>
-                  <button
-                    type="button"
-                    className="thread-git-icon"
-                    disabled={loading || !commits?.hasMore}
-                    onClick={() => setOffset(value => value + PAGE)}
-                    aria-label={translate('workbench.gitNext')}
-                    title={translate('workbench.gitNext')}
-                  >
-                    <ChevronRight aria-hidden="true" />
-                  </button>
-                </div>
-              )}
-            </section>
-          )}
+                          <ChevronRight aria-hidden="true" className="thread-git-chevron" />
+                        </button>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+                {commits && !commits.commits.length && (
+                  <p className="thread-git-empty">{translate('workbench.gitNoCommits')}</p>
+                )}
+                {(offset > 0 || commits?.hasMore) && (
+                  <div className="thread-git-pagination">
+                    <button
+                      type="button"
+                      className="thread-git-icon"
+                      disabled={loading || offset === 0}
+                      onClick={() => setOffset(value => Math.max(0, value - PAGE))}
+                      aria-label={translate('workbench.gitPrevious')}
+                      title={translate('workbench.gitPrevious')}
+                    >
+                      <ChevronLeft aria-hidden="true" />
+                    </button>
+                    <span className="thread-git-dim">{gt('page', { n: formatNumber(offset / PAGE + 1) })}</span>
+                    <button
+                      type="button"
+                      className="thread-git-icon"
+                      disabled={loading || !commits?.hasMore}
+                      onClick={() => setOffset(value => value + PAGE)}
+                      aria-label={translate('workbench.gitNext')}
+                      title={translate('workbench.gitNext')}
+                    >
+                      <ChevronRight aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+              </section>
+            ) : null}
+          </div>
         </>
       )}
     </div>

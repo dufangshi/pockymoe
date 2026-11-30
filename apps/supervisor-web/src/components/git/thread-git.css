@@ -204,6 +204,7 @@
 .thread-git-split {
   display: inline-flex;
   align-items: stretch;
+  flex: none;
   min-width: 0;
   max-width: 100%;
   border-radius: 7px;
@@ -264,13 +265,15 @@
   color: var(--status-success-fg);
 }
 
-.thread-git-last-fetch {
+.thread-git-action-hint {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--theme-fg-muted);
-  font-size: 11.5px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* Branch picker popover */
@@ -1040,7 +1043,8 @@
 
 .thread-git-file-name {
   flex: 0 1 auto;
-  min-width: 2.5em;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .thread-git-file-dir {
@@ -1058,6 +1062,7 @@
 .thread-git-file-kind {
   flex: none;
   font-size: 11.5px;
+  white-space: nowrap;
 }
 
 .thread-git-stat {
@@ -1588,7 +1593,25 @@
   }
 }
 
-/* History commit list */
+/* Panel body container (hosts History graph + overlaid commit diff or Changes/PR) */
+.thread-git-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.thread-git-body > .thread-git-commit-bar,
+.thread-git-body > .thread-git-changes {
+  position: relative;
+  z-index: 1;
+  background: var(--theme-panel);
+}
+
+/* History commit graph & flat fallback list */
 .thread-git-history {
   flex: 1 1 0;
   display: flex;
@@ -1597,6 +1620,40 @@
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+
+.thread-git-history.is-graph {
+  overflow: hidden;
+}
+
+.thread-git-history.is-graph[data-covered] {
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+  z-index: 0;
+}
+
+.thread-git-other-wc {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+  min-height: 32px;
+  padding: 3px 6px 3px 12px;
+  border-bottom: 1px solid var(--theme-border);
+  background: var(--status-info-bg, var(--theme-surface));
+  color: var(--theme-fg-soft);
+  font-size: 12px;
+}
+
+.thread-git-other-wc-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .thread-git-commits {

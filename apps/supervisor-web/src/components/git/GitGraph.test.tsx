@@ -100,10 +100,14 @@ describe('GitGraph', () => {
     expect(svgWrappers.length).toBeGreaterThanOrEqual(6);
     svgWrappers.forEach(node => expect(node).toHaveAttribute('aria-hidden', 'true'));
 
-    // Clicking the uncommitted row opens Changes for its working copy.
+    // Clicking the uncommitted row or a branch card's dirty count opens Changes for its working copy.
     const uncommittedRow = screen.getByRole('option', { name: /未提交的改动/ });
     fireEvent.click(uncommittedRow);
     expect(onOpenChanges).toHaveBeenCalledWith('wc-main');
+
+    fireEvent.click(within(overview).getByRole('button', { name: '打开 feat/settings-polish 的未提交改动' }));
+    expect(onOpenChanges).toHaveBeenCalledTimes(2);
+    expect(onOpenChanges).toHaveBeenLastCalledWith('wc-main');
 
     // Commit row carries accessible name with subject, branch badge, and relative time, and opens commit diff on click.
     const tipRow = screen.getByRole('option', { name: /E2E: wait for the settings tab transition, feat\/settings-polish,/ });
