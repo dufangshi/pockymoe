@@ -99,6 +99,7 @@ export interface GitGraphQuery {
 export interface GitGraphResponse {
   workingCopyId: string;
   repositoryId: string;
+  repositoryRoot?: string | null | undefined;
   defaultBranch: string | null;
   refsFilter: 'all' | 'current';
   includeRemotes: boolean;

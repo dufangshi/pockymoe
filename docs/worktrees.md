@@ -52,11 +52,12 @@ created by older Supervisors; selecting or adopting a checkout later does not
 grant that ownership.
 
 Git inspection, checkpoints, multi-branch commit graph and writes are described in [Git](git.md).
-The Git panel's commit graph shows a branch overview strip of the repository's
-working copies on the device (with the active thread, agent mark, running state,
-ahead/behind and dirty file count for each checkout) above a topological graph
-across branches; thread visibility in those cards follows the caller's existing
-permission checks.
+The Git panel's commit graph shows a collapsible worktree overview
+(**Working directories (worktrees) · N**) with the default branch shown once in
+the header as the comparison base, and each live worktree led by its directory
+name, checked-out branch, active thread(s) or "No thread", and labelled
+default-branch / upstream / uncommitted figures; thread visibility follows the
+caller's existing permission checks.
 
 ## Location observations
 

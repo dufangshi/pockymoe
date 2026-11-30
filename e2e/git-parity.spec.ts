@@ -177,6 +177,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
         json: {
           workingCopyId: 'main',
           repositoryId: 'r',
+          repositoryRoot: root,
           defaultBranch: 'main',
           refsFilter: url.searchParams.get('refs') === 'current' ? 'current' : 'all',
           includeRemotes: url.searchParams.get('remotes') === '1',
@@ -190,11 +191,15 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
             { name: 'HEAD', kind: 'head', oid: 'abcdef0123456789abcdef0123456789abcdef01', current: true, upstream: null, ahead: 0, behind: 0, isDefault: false },
             { name: 'feature/parser', kind: 'local', oid: 'abcdef0123456789abcdef0123456789abcdef01', current: true, upstream: 'origin/feature/parser', ahead: 2, behind: 1, aheadOfDefault: 3, behindDefault: 0, isDefault: false, committerDate: '2026-11-26T05:00:00Z' },
             { name: 'agent/delegate', kind: 'local', oid: '2222222222222222222222222222222222222222', current: false, upstream: null, ahead: 0, behind: 0, aheadOfDefault: 1, behindDefault: 0, isDefault: false, committerDate: '2026-11-26T04:30:00Z' },
+            { name: 'feat/manual-orphan', kind: 'local', oid: '1111111111111111111111111111111111111111', current: false, upstream: null, ahead: 0, behind: 0, aheadOfDefault: 1, behindDefault: 0, isDefault: false, committerDate: '2026-11-26T04:00:00Z' },
             { name: 'main', kind: 'local', oid: '0000000000000000000000000000000000000001', current: false, upstream: 'origin/main', ahead: 0, behind: 0, isDefault: true, committerDate: '2026-11-26T03:00:00Z' },
+            { name: 'origin/main', kind: 'remote', oid: '0000000000000000000000000000000000000001', current: false, upstream: null, ahead: 0, behind: 0, isDefault: true, committerDate: '2026-11-26T03:00:00Z' },
+            { name: 'agent/extra-tip', kind: 'local', oid: '0000000000000000000000000000000000000001', current: false, upstream: null, ahead: 0, behind: 0, aheadOfDefault: 0, behindDefault: 0, isDefault: false, committerDate: '2026-11-26T02:55:00Z' },
           ],
           workingCopies: [
             { id: 'main', path: root, branch: 'feature/parser', head: 'abcdef0123456789abcdef0123456789abcdef01', dirty: scenario === 'dirty' ? { files: 3, additions: 3, deletions: 2 } : null, threads: [{ id, title: 'Parser thread', agentId: 'codex', provider: 'acp', status: 'idle' }] },
             { id: 'delegate-wc', path: `${root}.worktrees/delegate`, branch: 'agent/delegate', head: '2222222222222222222222222222222222222222', dirty: { files: 1, additions: 5, deletions: 0 }, threads: [{ id: 'thread-delegate', title: 'Delegate polish', agentId: 'claude', provider: 'claude', status: 'running' }] },
+            { id: 'orphan-wc', path: `${root}.worktrees/orphan`, branch: 'feat/manual-orphan', head: '1111111111111111111111111111111111111111', dirty: null, threads: [] },
           ],
           nextCursor: null,
           hasMore: false,
@@ -222,6 +227,9 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
     localStorage.setItem('remote-codex-theme-mode', 'light');
     localStorage.setItem('pockymoe.workbench.inspector', 'git');
     localStorage.setItem('pockymoe.phoneDock', 'off');
+  });
+  await page.addLocatorHandler(page.locator('.pm-tour-welcome'), async () => {
+    await page.locator('.pm-tour-welcome').getByRole('button', { name: /^(Later|稍后)$/ }).click();
   });
   await page.goto(`/threads/${id}`);
 
@@ -299,14 +307,40 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await page.getByTestId('workbench-close-inspector').click();
   await expect(page.locator('.composer-quote-mark')).toBeVisible();
 
-  // Reopen Git inspector to test History commit graph (fork + merge + two worktrees), commit open/back,
-  // uncommitted jump, and 404 fallback to flat commit list without error mark.
+  // Reopen Git inspector to test History commit graph: worktree-led horizontal strip with
+  // comparison base pill, real thread attribution / No thread, row ⋯ menu, wheel horizontal
+  // scroll, stacked ref badges, commit open/back, phone sheet, uncommitted jump, and 404 fallback.
   await page.getByRole('button', { name: /^Git/ }).first().click();
   await dock.getByRole('button', { name: 'History', exact: true }).click();
   const graph = dock.getByTestId('git-graph');
   await expect(graph).toBeVisible();
-  await expect(graph.getByText('Parser thread')).toBeVisible();
-  await expect(graph.getByText('Delegate polish')).toBeVisible();
+  const wtOverview = graph.getByRole('region', { name: 'Working directories (worktrees)' });
+  await expect(wtOverview.getByText('Working directories (worktrees) · 3')).toBeVisible();
+  await expect(wtOverview.getByRole('button', { name: /Base branch main/ })).toBeVisible();
+  const wtCards = wtOverview.getByRole('listitem');
+  await expect(wtCards).toHaveCount(3);
+  await expect(wtCards.nth(0)).toHaveAttribute('data-branch', 'feature/parser');
+  await expect(wtCards.nth(0).getByText('This thread')).toBeVisible();
+  await expect(wtOverview.getByText('Parser thread')).toBeVisible();
+  await expect(wtOverview.getByText('Delegate polish')).toBeVisible();
+  await expect(wtOverview.getByText('No thread').first()).toBeVisible();
+  await expect(wtOverview.getByText(/Uncommitted: files vs that directory/)).toBeVisible();
+
+  // Open ⋯ menu on the delegate worktree card: Copy branch name + Open thread + View changes.
+  await wtCards.nth(1).getByRole('button', { name: 'More actions for delegate' }).click();
+  const wtMenu = page.getByRole('menu', { name: 'More actions for delegate' });
+  await expect(wtMenu.getByRole('menuitem', { name: 'Copy branch name' })).toBeVisible();
+  await expect(wtMenu.getByRole('menuitem', { name: 'Open thread' })).toBeVisible();
+  await expect(wtMenu.getByRole('menuitem', { name: 'View changes in Git' })).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  // Stacked ref badges on Initial commit show all 3 refs without "+N" hiding them.
+  const initialCommitRow = graph.getByRole('option', { name: /Initial commit/ });
+  await expect(initialCommitRow).toHaveAttribute('data-stacked', 'true');
+  await expect(initialCommitRow.locator('.git-graph-ref[title="main"]')).toBeVisible();
+  await expect(initialCommitRow.locator('.git-graph-ref[title="origin/main"]')).toBeVisible();
+  await expect(initialCommitRow.locator('.git-graph-ref[title="agent/extra-tip"]')).toBeVisible();
+
   await expect(graph.getByRole('option', { name: /Merge branch agent\/delegate into feature\/parser/ })).toBeVisible();
   await expect(graph.getByRole('option', { name: /Add delegate helper tests/ })).toBeVisible();
 
@@ -315,6 +349,19 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect(dock.locator('.thread-git-commit-bar').getByText('1111111')).toBeVisible();
   await dock.getByRole('button', { name: 'Back to history' }).click();
   await expect(graph.getByRole('option', { name: /Rename parser module and update main/ })).toHaveAttribute('data-selected', 'true');
+
+  // Phone viewport: History graph collapses the worktree strip behind a "Worktrees (N)" bottom sheet.
+  await page.setViewportSize({ width: 390, height: 844 });
+  const wtBtn = graph.getByRole('button', { name: /^Worktrees \(\d+\)$/ });
+  await expect(wtBtn).toBeVisible();
+  await wtBtn.click();
+  const phoneSheet = page.getByRole('dialog', { name: 'Working directories (worktrees) · 3' });
+  await expect(phoneSheet).toBeVisible();
+  await expect(phoneSheet.getByRole('button', { name: /Base branch main/ })).toBeVisible();
+  await expect(phoneSheet.getByRole('listitem')).toHaveCount(3);
+  await phoneSheet.getByRole('button', { name: 'Close worktree list' }).click();
+  await expect(phoneSheet).toHaveCount(0);
+  await page.setViewportSize({ width: 1440, height: 1000 });
 
   // Clicking the current working copy's uncommitted row jumps to Changes -> Uncommitted changes.
   await graph.getByRole('option', { name: /Uncommitted changes, feature\/parser/ }).click();
