@@ -32,6 +32,8 @@ export interface GitStatus {
   workingCopyId: string;
   branch: string | null;
   head: string | null;
+  headSubject?: string | null | undefined;
+  headMessage?: string | null | undefined;
   files: { path: string; indexStatus: string; worktreeStatus: string; originalPath?: string }[];
   upstream?: string | null;
   ahead?: number;
@@ -156,12 +158,33 @@ export interface TurnCheckpoint {
   turnId: string; turnIndex: number; status: string; startedAt: string; completedAt?: string;
   workingCopies: { workingCopyId: string; available: boolean; reason?: string; files: number; additions: number; deletions: number }[];
 }
-export interface GitBranches { current: string | null; detached: boolean; branches: { name: string; upstream?: string; ahead: number; behind: number; remote: boolean }[] }
+export interface GitBranchWorktree {
+  path: string;
+  directoryName: string;
+  workingCopyId?: string | null | undefined;
+  threadId?: string | null | undefined;
+  threadTitle?: string | null | undefined;
+}
+export interface GitBranchEntry {
+  name: string;
+  upstream?: string | null | undefined;
+  ahead: number;
+  behind: number;
+  lastCommitAt?: string | undefined;
+  remote: boolean;
+  checkedOutIn?: GitBranchWorktree | null | undefined;
+}
+export interface GitBranches { current: string | null; detached: boolean; branches: GitBranchEntry[] }
+export interface GitStash { oid: string; name: string; subject: string; createdAt: string }
+export interface GitStashes { workingCopyId: string; stashes: GitStash[]; truncated: boolean }
 export function fetchCheckpoints(id: string, deviceId?: string | null, signal?: AbortSignal) {
   return deviceRequest<{ turns: TurnCheckpoint[] }>(deviceId, `${threadPath(id)}/checkpoints`, { cache: 'no-store', ...(signal ? { signal } : {}) }, id);
 }
 export function fetchGitBranches(id: string, workingCopyId: string, deviceId?: string | null) {
-  return deviceRequest<GitBranches>(deviceId, `${threadPath(id)}/git/branches?${new URLSearchParams({ workingCopyId })}`, {}, id);
+  return deviceRequest<GitBranches>(deviceId, `${threadPath(id)}/git/branches?${new URLSearchParams({ workingCopyId })}`, { cache: 'no-store' }, id);
+}
+export function fetchGitStashes(id: string, workingCopyId: string, deviceId?: string | null) {
+  return deviceRequest<GitStashes>(deviceId, `${threadPath(id)}/git/stashes?${new URLSearchParams({ workingCopyId })}`, { cache: 'no-store' }, id);
 }
 export function forgetMissingWorkingCopy(id: string, workingCopyId: string, deviceId?: string | null) {
   return deviceRequest<{ removed: boolean; workingCopyId: string }>(

@@ -135,7 +135,7 @@ export function formatGitError(
     };
   }
 
-  if (/pre-commit|commit-msg|pre-push|hook declined|hook failed/i.test(cleaned)) {
+  if (/pre-commit|commit-msg|prepare-commit-msg|pre-push|hook declined|hook failed|husky|lint-staged|lefthook/i.test(cleaned)) {
     return {
       kind: 'hook',
       title: gt('errHookTitle'),

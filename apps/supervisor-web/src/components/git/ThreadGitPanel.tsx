@@ -50,6 +50,7 @@ import { gitText as gt } from '../../lib/gitI18n';
 import { BranchPicker } from './BranchPicker';
 import { ConflictDiffView } from './ConflictDiffView';
 import { CommitBox, GitSplitAction, useGitWrite } from './GitActions';
+import type { CommitBoxMode } from './gitActionsModel';
 import { GroupedFileList, ReadOnlyFileList, type FlatFileEntry } from './GitFileList';
 import { GitGraph } from './GitGraph';
 import { GitNotice, type GitNoticeAction, type GitNoticeProps } from './GitNotice';
@@ -64,7 +65,6 @@ import {
   groupWorkingTreeFiles,
   isConflictedStatus,
   isMissingWorkingCopyError,
-  type CommitMode,
   type ConflictedFileEntry,
   type GitChangeScope,
   type GitTopView,
@@ -284,7 +284,10 @@ export function ThreadGitPanel({
   const [detailsOpen, setDetailsOpen] = useState(false);
 
   const [commitMessage, setCommitMessage] = useState('');
-  const [commitMode, setCommitMode] = useState<CommitMode>('commit');
+  const [commitMode, setCommitMode] = useState<CommitBoxMode>('commit');
+  const [forcePushSuggested, setForcePushSuggested] = useState(false);
+  const [divergedReq, setDivergedReq] = useState(0);
+  const [stashPullReq, setStashPullReq] = useState(0);
   const [generating, setGenerating] = useState(false);
   const [generatedBy, setGeneratedBy] = useState<string | null>(null);
   const [commitFailure, setCommitFailure] = useState<CommitFailureState | null>(null);
@@ -572,6 +575,8 @@ export function ThreadGitPanel({
     offline: isOffline,
     onStatus: applyWriteStatus,
     onAfterWrite: handleAfterWrite,
+    status,
+    unstagedStats,
   });
   clearWriteFeedbackRef.current = gitWriteState.clearFeedback;
   clearWriteErrorRef.current = gitWriteState.clearError;
@@ -1044,6 +1049,13 @@ export function ThreadGitPanel({
     () => groupWorkingTreeFiles(status, stagedStats, unstagedStats),
     [status, stagedStats, unstagedStats],
   );
+  // Hand over cleanly to the conflict notice when a pull/rebase leaves the repo in conflict state.
+  const inConflictState = grouped.conflicted.length > 0 || Boolean(status?.operation);
+  useEffect(() => {
+    if (inConflictState && gitWriteState.error) {
+      gitWriteState.clearError();
+    }
+  }, [inConflictState, gitWriteState]);
   const conflictedPathSet = useMemo(
     () => new Set(grouped.conflicted.map(item => item.path)),
     [grouped.conflicted],
@@ -1149,33 +1161,63 @@ export function ThreadGitPanel({
   }, [opened, selectedFile]);
 
   // Write action callbacks
-  const handleCheckout = async (branchName: string, remote: boolean) => {
+  const handleCheckout = async (branchName: string, remote: boolean, options?: { stashFirst?: boolean }) => {
     const target = remote ? branchName.replace(/^[^/]+\//, '') : branchName;
     setCommitFailure(null);
+    if (options?.stashFirst) {
+      const stashed = await write('git/stashPush', { message: `Before switching to ${target}` }).catch(() => null);
+      if (!stashed) return;
+    }
     const ok = await write('git/checkout', { branch: target }).catch(() => null);
-    if (ok) gitWriteState.setFeedback(gt('doneBranch', { name: target }));
+    if (ok) {
+      setForcePushSuggested(false);
+      gitWriteState.setFeedback(gt('doneBranch', { name: target }));
+    }
   };
 
-  const handleCreateBranch = async (name: string) => {
+  const handleCreateBranch = async (name: string, base?: string) => {
     setCommitFailure(null);
+    if (base) {
+      const created = await write('git/branchCreate', { name, base, checkout: true }).catch(() => null);
+      if (created) {
+        setForcePushSuggested(false);
+        gitWriteState.setFeedback(gt('doneBranch', { name }));
+      }
+      return;
+    }
     const created = await write('git/branchCreate', { name }).catch(() => null);
     if (!created) return;
     const switched = await write('git/checkout', { branch: name }).catch(() => null);
-    if (switched) gitWriteState.setFeedback(gt('doneBranch', { name }));
+    if (switched) {
+      setForcePushSuggested(false);
+      gitWriteState.setFeedback(gt('doneBranch', { name }));
+    }
   };
 
-  const handleRunSync = async () => {
+  const handleForcePushFromNotice = async () => {
+    if (!status?.branch || !status.upstream) return;
+    const confirmed = await confirmAsync({
+      title: gt('forcePushTitle'),
+      description: gt('forcePushConfirm', { branch: status.branch, upstream: status.upstream }),
+      confirmLabel: gt('forcePushAction'),
+      tone: 'danger',
+    });
+    if (!confirmed) return;
     setCommitFailure(null);
+    gitWriteState.clearError();
     try {
-      const pulled = await write('git/pull', { mode: 'ffOnly' }, { silent: true });
-      if (!pulled) return;
+      const ok = await write('git/push', { forceWithLease: true }, { silent: true });
+      if (ok) {
+        setForcePushSuggested(false);
+        gitWriteState.setFeedback(gt('doneForcePush'));
+      }
     } catch (caught) {
-      const msg = caught instanceof Error ? caught.message : String(caught);
-      gitWriteState.setFailed(new Error(`${gt('reasonSyncPullFailed')}\n${msg}`));
-      return;
+      if (isDeviceOfflineError(caught)) {
+        setDetectedOffline(true);
+      } else {
+        setCommitFailure({ error: caught, context: { action: 'push' } });
+      }
     }
-    const pushed = await write('git/push', {}).catch(() => null);
-    if (pushed) gitWriteState.setFeedback(gt('doneSync'));
   };
 
   const handleMarkResolved = async (path: string) => {
@@ -1210,17 +1252,6 @@ export function ThreadGitPanel({
     if (ok) {
       gitWriteState.setFeedback(gt('doneAbort', { op: opLabel }));
     }
-  };
-
-  const handleFocusCommit = () => {
-    setTopView('changes');
-    setScope({ kind: 'uncommitted' });
-    setCommit(null);
-    setOpened(false);
-    setListCollapsed(false);
-    queueMicrotask(() => {
-      commitTextareaRef.current?.focus();
-    });
   };
 
   const handleCommitMessageChange = (next: string) => {
@@ -1269,11 +1300,14 @@ export function ThreadGitPanel({
     }
   };
 
-  const handleCommit = async (overrideMode?: CommitMode) => {
-    const activeMode = overrideMode ?? commitMode;
+  const handleCommit = async (options?: { mode?: CommitBoxMode; pushAfter?: boolean; forceWithLease?: boolean }) => {
+    const activeMode = options?.mode ?? commitMode;
+    const pushAfter = Boolean(options?.pushAfter);
+    const forceWithLease = Boolean(options?.forceWithLease);
     const trimmed = commitMessage.trim();
     if (!trimmed || isOffline || grouped.conflicted.length > 0) return;
     setCommitFailure(null);
+    const wasAmendPushed = activeMode === 'amend' && Boolean(status?.upstream) && (status?.ahead ?? 0) === 0;
     const all = grouped.staged.length === 0 && activeMode !== 'amend';
     let committed: unknown;
     try {
@@ -1293,10 +1327,20 @@ export function ThreadGitPanel({
     const committedSha = committedStatus?.head ?? undefined;
     setCommitMessage('');
     setGeneratedBy(null);
-    if (activeMode === 'commitAndPush') {
+    if (activeMode === 'amend') {
+      setCommitMode('commit');
+      if (wasAmendPushed) setForcePushSuggested(true);
+    }
+    if (pushAfter) {
       try {
-        const pushed = await write('git/push', status?.upstream ? {} : { setUpstream: true }, { silent: true });
-        if (pushed) gitWriteState.setFeedback(gt('doneCommitPush'));
+        const pushInput = forceWithLease
+          ? { forceWithLease: true }
+          : status?.upstream ? {} : { setUpstream: true };
+        const pushed = await write('git/push', pushInput, { silent: true });
+        if (pushed) {
+          setForcePushSuggested(false);
+          gitWriteState.setFeedback(forceWithLease ? gt('doneForcePush') : gt('doneCommitPush'));
+        }
       } catch (caught) {
         if (isDeviceOfflineError(caught)) {
           setDetectedOffline(true);
@@ -1373,18 +1417,6 @@ export function ThreadGitPanel({
   const graphRefreshKey = `${refreshKey ?? ''}:${revision}:${dataRefreshToken}`;
   const activeHead = status?.head ?? workingCopy?.head ?? null;
   const activeBranch = status?.branch ?? workingCopy?.branch ?? null;
-  const canPushCommit = Boolean(workingCopy && !isOffline && grouped.conflicted.length === 0 && status?.branch && (!status.upstream || (status.behind ?? 0) === 0));
-  const pushCommitDisabledReason = !workingCopy
-    ? gt('reasonNoRepo')
-    : isOffline
-      ? gt('offlineReason')
-      : grouped.conflicted.length > 0
-        ? gt('commitBlockedByConflicts', { n: formatNumber(grouped.conflicted.length) })
-        : !status?.branch
-          ? gt('reasonDetached')
-          : (status.upstream && (status.behind ?? 0) > 0)
-            ? gt('reasonBehind')
-            : undefined;
 
   // Single prioritized notice slot under the header (0 px when healthy):
   // 1. Device offline (G1-09)
@@ -1499,7 +1531,29 @@ export function ThreadGitPanel({
     if (gitWriteState.error) {
       const formatted = formatGitError(gitWriteState.error);
       const actions: GitNoticeAction[] = [];
-      if (formatted.kind === 'rejectedPush' && canWrite) {
+      if (formatted.kind === 'diverged' && canWriteNow) {
+        actions.push({
+          id: 'choose-combine-strategy',
+          label: gt('chooseCombineStrategy'),
+          tone: 'primary',
+          disabled: busy,
+          onClick: () => {
+            gitWriteState.clearError();
+            setDivergedReq(value => value + 1);
+          },
+        });
+      } else if (formatted.kind === 'overwrite' && canWriteNow) {
+        actions.push({
+          id: 'stash-pull-restore',
+          label: gt('stashPullRestore'),
+          tone: 'primary',
+          disabled: busy,
+          onClick: () => {
+            gitWriteState.clearError();
+            setStashPullReq(value => value + 1);
+          },
+        });
+      } else if (formatted.kind === 'rejectedPush' && canWriteNow) {
         actions.push({
           id: 'pull-before-push',
           label: gt('pull'),
@@ -1511,6 +1565,15 @@ export function ThreadGitPanel({
             }).catch(() => {});
           },
         });
+        if ((forcePushSuggested || gitWriteState.errorRecord?.justAmended) && status?.upstream && status.branch) {
+          actions.push({
+            id: 'force-push-lease',
+            label: gt('forcePushLease'),
+            tone: 'danger',
+            disabled: busy,
+            onClick: () => { void handleForcePushFromNotice(); },
+          });
+        }
       }
       return {
         tone: 'danger',
@@ -1518,6 +1581,7 @@ export function ThreadGitPanel({
         title: formatted.title,
         body: formatted.body,
         details: formatted.details,
+        defaultDetailsOpen: formatted.kind === 'hook',
         actions,
         onDismiss: () => gitWriteState.clearError(),
       };
@@ -1564,6 +1628,15 @@ export function ThreadGitPanel({
           }).catch(() => {});
         },
       });
+      if (forcePushSuggested && status?.upstream && status.branch) {
+        actions.push({
+          id: 'force-push-after-amend',
+          label: gt('forcePushLease'),
+          tone: 'danger',
+          disabled: busy,
+          onClick: () => { void handleForcePushFromNotice(); },
+        });
+      }
     }
     return (
       <GitNotice
@@ -1573,6 +1646,7 @@ export function ThreadGitPanel({
         title={formatted.title}
         body={formatted.body}
         details={formatted.details}
+        defaultDetailsOpen={formatted.kind === 'hook'}
         actions={actions}
         onDismiss={() => setCommitFailure(null)}
       />
@@ -1631,11 +1705,15 @@ export function ThreadGitPanel({
                   workingCopyId={selected}
                   deviceId={deviceId}
                   branch={activeBranch}
+                  head={activeHead}
+                  dirtyCount={status?.files.length ?? 0}
                   canWrite={canWriteNow}
                   busy={busy}
                   openRequest={branchPickerReq}
                   onCheckout={handleCheckout}
                   onCreateBranch={handleCreateBranch}
+                  onOpenThread={onOpenThread}
+                  onSelectWorkingCopy={selectCopy}
                 />
 
                 {activeHead ? (
@@ -1684,20 +1762,24 @@ export function ThreadGitPanel({
         </div>
       )}
 
-      {/* Header line 2: one context-aware split action button + full actions menu. */}
+      {/* Header line 2: remote sync split button + full actions menu (G1-10, G1-12). */}
       {canWrite && ((workingCopy && !selectedCopyMissing) || (!loading && !error && !isOffline && effectiveContext && !effectiveContext.workingCopies.length)) ? (
         <GitSplitAction
+          threadId={threadId}
+          workingCopyId={selected}
+          deviceId={deviceId}
           hasRepository={Boolean(workingCopy && !selectedCopyMissing)}
           status={status}
-          commitMessage={commitMessage}
           gitWriteState={gitWriteState}
           spinner={<RefreshCw size={14} className="request-spin" aria-hidden="true" />}
           offline={isOffline}
           hideInlineError
-          onFocusCommit={handleFocusCommit}
-          onCommitNow={() => handleCommit()}
+          forcePushSuggested={forcePushSuggested}
+          openDivergedRequest={divergedReq}
+          stashPullRequest={stashPullReq}
+          onClearForcePushSuggestion={() => setForcePushSuggested(false)}
           onOpenNewBranch={() => setBranchPickerReq(value => value + 1)}
-          onRunSync={handleRunSync}
+          onRefresh={refresh}
         />
       ) : null}
 
@@ -1929,6 +2011,8 @@ export function ThreadGitPanel({
               workingCopyId={selected}
               threadId={threadId}
               deviceId={deviceId}
+              selectedFilePath={selectedFile?.path ?? null}
+              selectedOriginalPath={activeFileEntry?.stat?.oldPath ?? null}
               write={write}
               canWrite={canWriteNow}
               busy={busy || running}
@@ -2076,6 +2160,7 @@ export function ThreadGitPanel({
                     unstagedCount={grouped.unstaged.length}
                     conflictedCount={grouped.conflicted.length}
                     offline={isOffline}
+                    status={status}
                     message={commitMessage}
                     onMessageChange={handleCommitMessageChange}
                     mode={commitMode}
@@ -2086,11 +2171,12 @@ export function ThreadGitPanel({
                     generatingLabel={generatingLabel}
                     onCancelGenerate={handleCancelGenerate}
                     commitNotice={commitNoticeNode}
-                    canPush={canPushCommit}
-                    pushDisabledReason={pushCommitDisabledReason}
+                    detachedNoticeShown={headerNotice?.testId === 'git-notice-detached'}
                     generationSourceLabel={generationSourceLabel || undefined}
                     generatedBy={generatedBy}
                     onOpenGenerationSettings={shellNav?.openSettingsSection ? () => shellNav.openSettingsSection!('sourceControl', deviceId) : undefined}
+                    onCreateBranchHere={() => setBranchPickerReq(value => value + 1)}
+                    onForcePushLease={status?.upstream && status.branch ? () => { void handleForcePushFromNotice(); } : undefined}
                     onGenerate={() => { void handleGenerateMessage(); }}
                     onSubmit={handleCommit}
                   />

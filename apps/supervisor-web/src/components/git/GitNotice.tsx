@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from 'react';
+import { useEffect, useId, useState, type ReactNode } from 'react';
 import { AlertCircle, AlertTriangle, ChevronDown, ChevronRight, Info, X } from 'lucide-react';
 import { CopyButton } from '@pockymoe/thread-ui';
 import { useI18n } from '@pockymoe/thread-ui/i18n';
@@ -25,6 +25,7 @@ export interface GitNoticeProps {
   extra?: ReactNode | undefined;
   testId?: string | undefined;
   compact?: boolean | undefined;
+  defaultDetailsOpen?: boolean | undefined;
   className?: string | undefined;
 }
 
@@ -56,12 +57,16 @@ export function GitNotice({
   extra,
   testId,
   compact = false,
+  defaultDetailsOpen = false,
   className,
 }: GitNoticeProps) {
   useI18n();
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(defaultDetailsOpen);
   const detailsId = useId();
   const trimmedDetails = details?.trim() ?? '';
+  useEffect(() => {
+    setDetailsOpen(defaultDetailsOpen);
+  }, [defaultDetailsOpen, title, trimmedDetails]);
   const hasActions = Boolean((actions && actions.length > 0) || trimmedDetails);
 
   return (
