@@ -2,6 +2,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, it, vi } from 'vitest';
 import { UsagePanel } from './UsagePanel';
+import { WindowRangeControl } from './WindowRangeControl';
 import { partialSummary } from './model';
 import type { DesktopIndex } from '../data/types';
 const index = { accountId: 'a', devices: [], workspaces: [], threads: [], activity: {}, extras: {}, pulseKeys: [], hydrated: true, refreshing: false, error: null } as unknown as DesktopIndex;
@@ -229,4 +230,45 @@ it('renders KPI cards with neutral deltas and cache savings, and toggles squarif
   fireEvent.click(screen.getByRole('button', { name: 'Table' }));
   expect(screen.queryByTestId('usage-map')).toBeNull();
   expect(screen.getByRole('rowheader', { name: 'Polish lead' })).toBeVisible();
+});
+
+it('shows one top-level range fallback notice for older devices and validates custom window input', () => {
+  const onChange = vi.fn();
+  const fallbackSummary = {
+    ...partialSummary(index, 'old', 'today', 'UTC'),
+    range: 'today' as const,
+    fallbackFromRange: '24h' as const,
+  };
+  fallbackSummary.totals.turns = 2;
+  fallbackSummary.totals.inputTokens = 1000;
+  fallbackSummary.byModel = [{ model: 'gpt-6.1-sol', turns: 2, tokens: 1000, costUsd: 0.5 }];
+  render(
+    <MemoryRouter>
+      <WindowRangeControl value={{ range: '24h' }} onChange={onChange} />
+      <UsagePanel
+        sources={[{ deviceId: 'old', name: 'Old Box', summary: fallbackSummary }]}
+        index={index}
+        range="24h"
+        windowSpec={{ range: '24h' }}
+        metric="tokens"
+        onMetric={() => {}}
+        origin=""
+      />
+    </MemoryRouter>,
+  );
+
+  // Single top-level notice explains the fallback from Last 24 hours to Today and names Old Box.
+  expect(document.querySelectorAll('.pd-fleet-notice')).toHaveLength(1);
+  expect(screen.getByTestId('fleet-range-fallback-note')).toHaveTextContent('Old Box');
+
+  // Custom window popover validates 5m..365d and applies valid input.
+  fireEvent.click(screen.getByRole('button', { name: 'Custom…' }));
+  const popover = screen.getByTestId('custom-window-popover');
+  const input = popover.querySelector('input[type="number"]') as HTMLInputElement;
+  fireEvent.change(input, { target: { value: '0' } });
+  expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled();
+  fireEvent.change(input, { target: { value: '12' } });
+  expect(screen.getByRole('button', { name: 'Apply' })).not.toBeDisabled();
+  fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+  expect(onChange).toHaveBeenCalledWith({ range: 'custom', custom: { value: 12, unit: 'h' } });
 });

@@ -2,10 +2,20 @@ import type { ThreadActivityResponseDto } from '@pockymoe/shared';
 import { formatNumber, translate } from '@pockymoe/thread-ui/i18n';
 import { running, type DesktopIndex } from '../data/types';
 
-export type StatsRange = 'today' | '7d' | '30d' | 'all';
+export type PresetStatsRange = '1h' | '24h' | '7d' | '30d' | 'all';
+export type StatsRange = PresetStatsRange | 'today' | 'custom';
+export type CustomUnit = 'm' | 'h' | 'd';
+export interface CustomWindow {
+  value: number;
+  unit: CustomUnit;
+}
+export interface StatsWindowSpec {
+  range: StatsRange;
+  custom?: CustomWindow | undefined;
+}
 export type TurnOrigin = 'owner' | 'guest' | 'agent' | 'automation' | 'unknown';
 export type ModelFamily = 'gpt' | 'claude' | 'gemini' | 'deepseek' | 'grok' | 'other';
-export type SeriesGranularity = 'hour' | 'day' | 'week' | 'month';
+export type SeriesGranularity = '5m' | 'hour' | '6h' | 'day' | 'week' | 'month';
 export interface UsageValues {
   turns: number; tokens: number; costUsd: number | null; cacheSavingsUsd?: number | null; unpricedTokens?: number; usageTurns?: number; partialUsageTurns?: number; requests?: number | null; knownRequests?: number;
   inputTokens?: number; cachedTokens?: number; cacheWriteTokens?: number; outputTokens?: number; reasoningTokens?: number;
@@ -53,6 +63,9 @@ export interface SeriesEntry {
 }
 export interface SeriesBucket extends SeriesEntry {
   key: string;
+  start?: string;
+  end?: string;
+  partial?: boolean;
   byModel: ({ model: string } & SeriesEntry)[];
   byFamily: ({ family: ModelFamily } & SeriesEntry)[];
 }
@@ -96,10 +109,21 @@ export interface PreviousSummary {
   byFamily: { family: ModelFamily; inputTokens: number; cachedTokens: number; tokens: number; costUsd: number | null }[];
   byModel: { model: string; inputTokens: number; cachedTokens: number; tokens: number; costUsd: number | null }[];
 }
+export interface StatsWindowMeta {
+  kind: 'rolling' | 'calendar' | 'custom' | 'all';
+  start: string | null;
+  end: string;
+  previousStart: string | null;
+  previousEnd: string | null;
+  timeZone: string;
+}
 export interface StatsSummary {
   range: StatsRange;
   generatedAt: string;
   origin?: TurnOrigin | 'all';
+  window?: StatsWindowMeta;
+  /** Set client-side when an older device rejected a rolling/custom window and fell back to `range`. */
+  fallbackFromRange?: StatsRange;
   coverage?: { missingUsageTurns?: number; partialUsageTurns?: number; undatedTurns?: number; unknownOriginTurns?: number; excludedUndatedTurns?: number; excludedHistoryCopies?: number };
   totals: {
     turns: number; completed: number; failed: number; interrupted: number;
@@ -126,8 +150,8 @@ export interface StatsSummary {
   runningTurns: number;
 }
 export interface DeviceMetrics {
-  summaries: Partial<Record<StatsRange, StatsSummary>>;
-  originSummaries?: Partial<Record<TurnOrigin, Partial<Record<StatsRange, StatsSummary>>>>;
+  summaries: Partial<Record<string, StatsSummary>>;
+  originSummaries?: Partial<Record<TurnOrigin, Partial<Record<string, StatsSummary>>>>;
   partial?: boolean;
   unavailable?: boolean;
   allUnsupported?: boolean;
@@ -181,9 +205,15 @@ export function dateKey(value: Date, timeZone: string) {
   const part = (type: string) => parts.find(p => p.type === type)!.value;
   return `${part('year')}-${part('month')}-${part('day')}`;
 }
-export function calendarDays(range: StatsRange, timeZone: string, now = new Date()) {
+export function calendarDays(range: StatsRange, timeZone: string, now = new Date(), customMs?: number) {
   const today = dateKey(now, timeZone);
-  const count = range === 'today' ? 1 : range === '7d' ? 7 : 30;
+  const count = range === 'today' || range === '1h' || range === '24h'
+    ? 1
+    : range === '7d'
+      ? 7
+      : range === 'custom' && customMs != null
+        ? Math.max(1, Math.min(365, Math.ceil(customMs / 86_400_000)))
+        : 30;
   const end = new Date(`${today}T12:00:00Z`);
   return Array.from({ length: count }, (_, i) => {
     const day = new Date(end); day.setUTCDate(day.getUTCDate() - count + i + 1);
@@ -197,8 +227,25 @@ export function deviceCounts(index: DesktopIndex, deviceId: string) {
     workspaces: index.workspaces.filter(w => w.deviceId === deviceId).length, threads: new Set(threads.map(conversation)).size };
 }
 /** The index only knows the latest turn per thread. Never present it as full history. */
-export function partialSummary(index: DesktopIndex, deviceId: string, range: StatsRange, timeZone: string, now = new Date()): StatsSummary {
-  const dates = range === 'all' ? [...new Set(index.threads.filter(t => t.deviceId === deviceId && t.lastTurnStartedAt && Number.isFinite(Date.parse(t.lastTurnStartedAt))).map(t => dateKey(new Date(t.lastTurnStartedAt!), timeZone)))].sort() : calendarDays(range, timeZone, now);
+export function partialSummary(index: DesktopIndex, deviceId: string, range: StatsRange, timeZone: string, now = new Date(), customMs?: number): StatsSummary {
+  const rollingMs = range === '1h' ? 3_600_000 : range === '24h' ? 86_400_000 : range === '7d' ? 7 * 86_400_000 : range === '30d' ? 30 * 86_400_000 : range === 'custom' && customMs != null ? customMs : null;
+  const rollingStartMs = rollingMs != null ? +now - rollingMs : null;
+  const dates = range === 'all'
+    ? [...new Set(index.threads.filter(t => t.deviceId === deviceId && t.lastTurnStartedAt && Number.isFinite(Date.parse(t.lastTurnStartedAt))).map(t => dateKey(new Date(t.lastTurnStartedAt!), timeZone)))].sort()
+    : rollingStartMs != null
+      ? (() => {
+          const out: string[] = [];
+          const first = dateKey(new Date(rollingStartMs), timeZone);
+          const last = dateKey(now, timeZone);
+          const cursor = new Date(`${first}T12:00:00Z`);
+          const limit = new Date(`${last}T12:00:00Z`);
+          while (cursor <= limit) {
+            out.push(cursor.toISOString().slice(0, 10));
+            cursor.setUTCDate(cursor.getUTCDate() + 1);
+          }
+          return out;
+        })()
+      : calendarDays(range, timeZone, now, customMs);
   const daily = dates.map(date => ({ date, turns: 0, failed: 0, tokens: 0, costUsd: null as number | null }));
   const threads = index.threads.filter(t => t.deviceId === deviceId);
   let completed = 0, failed = 0, interrupted = 0;
@@ -206,6 +253,7 @@ export function partialSummary(index: DesktopIndex, deviceId: string, range: Sta
   for (const thread of threads) {
     const start = thread.lastTurnStartedAt && new Date(thread.lastTurnStartedAt);
     if (!start || !Number.isFinite(+start) || +start > +now) continue;
+    if (rollingStartMs != null && +start < rollingStartMs) continue;
     const day = daily.find(day => day.date === dateKey(start, timeZone));
     if (!day) continue;
     day.turns++;
