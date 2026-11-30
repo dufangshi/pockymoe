@@ -22,7 +22,11 @@ struct HttpFailure {
 
 impl DokployClient {
     pub fn new(connection: &ConnectionRecord) -> Result<Self> {
-        let mut key = HeaderValue::from_str(&connection.api_key)
+        Self::from_url_and_key(&connection.public.base_url, &connection.api_key)
+    }
+
+    pub fn from_url_and_key(base_url: &str, api_key: &str) -> Result<Self> {
+        let mut key = HeaderValue::from_str(api_key)
             .map_err(|_| anyhow::anyhow!("invalid Dokploy API credential"))?;
         key.set_sensitive(true);
         Ok(Self {
@@ -34,7 +38,7 @@ impl DokployClient {
                 .user_agent("pockymoe-environment/1.0")
                 .build()
                 .map_err(|_| anyhow::anyhow!("Dokploy HTTP client could not be initialized"))?,
-            base_url: connection.public.base_url.trim_end_matches('/').to_owned(),
+            base_url: base_url.trim_end_matches('/').to_owned(),
             key,
         })
     }
@@ -84,6 +88,101 @@ impl DokployClient {
 
     pub async fn projects(&self) -> Result<Value> {
         self.request(Method::GET, "project.all", json!({})).await
+    }
+
+    pub async fn create_project(
+        &self,
+        name: &str,
+        description: &str,
+    ) -> Result<(String, Option<String>)> {
+        let value = self
+            .request(
+                Method::POST,
+                "project.create",
+                json!({"name": name, "description": description}),
+            )
+            .await?;
+        let project_id = value["project"]["projectId"]
+            .as_str()
+            .or_else(|| value["projectId"].as_str())
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("Dokploy project.create returned no projectId"))?;
+        let environment_id = value["environment"]["environmentId"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        Ok((project_id, environment_id))
+    }
+
+    pub async fn create_environment(
+        &self,
+        project_id: &str,
+        name: &str,
+        description: &str,
+    ) -> Result<String> {
+        let value = self
+            .request(
+                Method::POST,
+                "environment.create",
+                json!({"projectId": project_id, "name": name, "description": description}),
+            )
+            .await?;
+        value["environmentId"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow::anyhow!("Dokploy environment.create returned no environmentId"))
+    }
+
+    /// Reuse an existing "Pockymoe" project/environment if present; otherwise
+    /// create a dedicated one so owner workloads stay separated.
+    pub async fn find_or_create_pockymoe_environment(&self) -> Result<String> {
+        let projects = self.projects().await?;
+        if let Some(items) = projects.as_array() {
+            if let Some(project) = items.iter().find(|item| {
+                item["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("pockymoe"))
+            }) {
+                if let Some(envs) = project["environments"].as_array() {
+                    if let Some(env_id) = envs
+                        .iter()
+                        .find(|env| env["isDefault"] == true)
+                        .or_else(|| envs.first())
+                        .and_then(|env| env["environmentId"].as_str())
+                        .filter(|id| !id.is_empty())
+                    {
+                        return Ok(env_id.to_owned());
+                    }
+                }
+                if let Some(project_id) = project["projectId"].as_str().filter(|id| !id.is_empty())
+                {
+                    return self
+                        .create_environment(
+                            project_id,
+                            "production",
+                            "Pockymoe isolated execution environments",
+                        )
+                        .await;
+                }
+            }
+        }
+        let (project_id, env_id) = self
+            .create_project(
+                "Pockymoe",
+                "Dedicated project for Pockymoe isolated execution environments",
+            )
+            .await?;
+        if let Some(env_id) = env_id {
+            return Ok(env_id);
+        }
+        self.create_environment(
+            &project_id,
+            "production",
+            "Pockymoe isolated execution environments",
+        )
+        .await
     }
 
     pub async fn compose(&self, id: &str) -> Result<Value> {

@@ -1,6 +1,7 @@
 import { formatNumber } from '@pockymoe/thread-ui/i18n';
 import type { GitBranchEntry, GitStatus } from '../../lib/gitApi';
 import { gitText as gt } from '../../lib/gitI18n';
+import { conflictedPathsFromStatus } from './gitModel';
 import type { PatchFile } from './patch';
 
 export type RemoteSyncActionKind =
@@ -10,6 +11,8 @@ export type RemoteSyncActionKind =
   | 'sync'
   | 'upToDate'
   | 'detached'
+  | 'conflicts'
+  | 'offline'
   | 'disabled';
 
 export interface RemoteSyncAction {
@@ -46,17 +49,31 @@ export interface RemoteSyncMenuEntry {
  * remote status (`Pull ↓n`, `Push ↑n`, `Sync ↓n ↑m`, `Publish branch`) stays visible
  * at all times.
  */
+function conflictBlockedMessage(count: number): string {
+  return count === 1
+    ? gt('commitBlockedByConflictOne')
+    : gt('commitBlockedByConflicts', { n: formatNumber(count) });
+}
+
 export function resolveRemoteSyncAction(input: {
   hasRepository: boolean;
   status: GitStatus | null;
   busy?: boolean | undefined;
+  offline?: boolean | undefined;
 }): RemoteSyncAction {
-  const { hasRepository, status, busy = false } = input;
+  const { hasRepository, status, busy = false, offline = false } = input;
   if (!hasRepository) {
     return { kind: 'disabled', label: gt('upToDate'), disabled: true, reason: gt('reasonNoRepo') };
   }
+  if (offline) {
+    return { kind: 'offline', label: gt('syncOffline'), disabled: true, reason: gt('offlineReason') };
+  }
   if (!status) {
     return { kind: 'disabled', label: gt('upToDate'), disabled: true };
+  }
+  const conflictCount = conflictedPathsFromStatus(status).length;
+  if (conflictCount > 0) {
+    return { kind: 'conflicts', label: gt('syncPausedConflicts'), disabled: true, reason: conflictBlockedMessage(conflictCount) };
   }
   if (!status.branch) {
     return { kind: 'detached', label: gt('detachedHead'), disabled: true, reason: gt('reasonDetached') };
@@ -114,20 +131,31 @@ export function buildRemoteSyncMenuItems(input: {
   hasRepository: boolean;
   status: GitStatus | null;
   busy?: boolean | undefined;
+  offline?: boolean | undefined;
   forcePushSuggested?: boolean | undefined;
 }): RemoteSyncMenuEntry[] {
-  const { hasRepository, status, busy = false, forcePushSuggested = false } = input;
+  const { hasRepository, status, busy = false, offline = false, forcePushSuggested = false } = input;
   const detached = Boolean(status && !status.branch);
   const ahead = status?.ahead ?? 0;
   const behind = status?.behind ?? 0;
   const stashCount = status?.stashCount ?? 0;
+  const conflictCount = conflictedPathsFromStatus(status).length;
+  const conflictReason = conflictCount > 0 ? conflictBlockedMessage(conflictCount) : undefined;
   const dirty = (status?.files.length ?? 0) > 0;
   const hasUpstream = Boolean(status?.upstream);
 
-  const repoOrBusy = !hasRepository ? gt('reasonNoRepo') : busy ? gt('reasonBusy') : undefined;
+  const repoOrBusy = !hasRepository
+    ? gt('reasonNoRepo')
+    : offline
+      ? gt('offlineReason')
+      : busy
+        ? gt('reasonBusy')
+        : undefined;
   const pullDisabledReason = repoOrBusy
+    ?? conflictReason
     ?? (detached ? gt('reasonDetached') : !hasUpstream ? gt('reasonNoUpstream') : undefined);
   const pushDisabledReason = repoOrBusy
+    ?? conflictReason
     ?? (detached
       ? gt('reasonDetached')
       : hasUpstream && behind > 0
@@ -136,6 +164,7 @@ export function buildRemoteSyncMenuItems(input: {
           ? gt('reasonNoLocalCommits')
           : undefined);
   const forcePushDisabledReason = repoOrBusy
+    ?? conflictReason
     ?? (detached
       ? gt('reasonDetached')
       : !hasUpstream
@@ -143,12 +172,13 @@ export function buildRemoteSyncMenuItems(input: {
         : ahead === 0 && !forcePushSuggested
           ? gt('reasonNoLocalCommits')
           : undefined);
-  const stashPushDisabledReason = repoOrBusy ?? (!dirty ? gt('reasonNothingToStash') : undefined);
+  const stashPushDisabledReason = repoOrBusy ?? conflictReason ?? (!dirty ? gt('reasonNothingToStash') : undefined);
   const stashListDisabledReason = repoOrBusy ?? (stashCount <= 0 ? gt('reasonNoStash') : undefined);
-  const newBranchDisabledReason = repoOrBusy;
+  const newBranchDisabledReason = repoOrBusy ?? conflictReason;
 
   const behindDetail = behind > 0 ? `↓${formatNumber(behind)}` : undefined;
-  const showForcePush = hasUpstream && !detached && (forcePushSuggested || (ahead > 0 && behind > 0) || ahead > 0);
+  // Offer --force-with-lease only when history diverged or after amending a pushed commit (never on normal linear ahead).
+  const showForcePush = hasUpstream && !detached && (forcePushSuggested || (ahead > 0 && behind > 0));
 
   const items: RemoteSyncMenuEntry[] = [
     {
@@ -250,6 +280,8 @@ export interface CommitBoxState {
 export function resolveCommitBoxState(input: {
   stagedCount: number;
   unstagedCount: number;
+  conflictedCount?: number | undefined;
+  offline?: boolean | undefined;
   message: string;
   mode: CommitBoxMode;
   busy?: boolean | undefined;
@@ -263,6 +295,8 @@ export function resolveCommitBoxState(input: {
   const {
     stagedCount,
     unstagedCount,
+    conflictedCount = 0,
+    offline = false,
     message,
     mode,
     busy = false,
@@ -275,8 +309,9 @@ export function resolveCommitBoxState(input: {
   } = input;
 
   const hasAnyFiles = stagedCount > 0 || unstagedCount > 0;
-  const isClean = !hasAnyFiles;
-  const collapsed = isClean && mode !== 'amend';
+  const hasConflict = conflictedCount > 0 || hasConflicts;
+  const isClean = !hasAnyFiles && !hasConflict;
+  const collapsed = isClean && !offline && mode !== 'amend';
   const willStageAll = stagedCount === 0 && unstagedCount > 0 && mode !== 'amend';
   const amendAlreadyPushed = mode === 'amend' && hasUpstream && ahead === 0 && hasHead;
   const isDetachedWarning = detached && mode !== 'amend';
@@ -300,9 +335,15 @@ export function resolveCommitBoxState(input: {
 
   let disabled = false;
   let disabledReason: string | undefined;
-  if (busy) {
+  if (offline) {
+    disabled = true;
+    disabledReason = gt('offlineReason');
+  } else if (busy) {
     disabled = true;
     disabledReason = gt('reasonBusy');
+  } else if (conflictedCount > 0) {
+    disabled = true;
+    disabledReason = conflictBlockedMessage(conflictedCount);
   } else if (hasConflicts) {
     disabled = true;
     disabledReason = gt('errorConflictTitle');

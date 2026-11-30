@@ -20,14 +20,16 @@ import {
   ShieldAlert,
   Sparkles,
   Trash2,
-  X,
+  WifiOff,
 } from 'lucide-react';
-import { confirmAsync, CopyButton, ErrorMark, matchesSendModKey, useMenuKeyboard } from '@pockymoe/thread-ui';
+import { confirmAsync, ErrorMark, matchesSendModKey, useMenuKeyboard } from '@pockymoe/thread-ui';
 import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
 import { fetchGitStashes, gitWrite, type GitStash, type GitStatus } from '../../lib/gitApi';
 import { gitText as gt } from '../../lib/gitI18n';
 import { FormDialog } from '../FormDialog';
-import { formatGitRelative } from './gitModel';
+import { GitNotice, type GitNoticeAction } from './GitNotice';
+import { formatGitError } from './gitErrors';
+import { conflictedPathsFromStatus, formatGitRelative } from './gitModel';
 import type { PatchFile } from './patch';
 import {
   buildDiscardConfirmation,
@@ -64,10 +66,19 @@ export interface GitWriteState {
   lastFetchedAt: string | null;
   clearError: () => void;
   clearCommitError: () => void;
+  clearFeedback: () => void;
   setFeedback: (note: string) => void;
   setFailed: (err: unknown, action?: string, justAmended?: boolean) => void;
   setCommitFailed: (err: unknown, action?: string, justAmended?: boolean) => void;
   markFetched: () => void;
+}
+
+export interface UseGitWriteOptions {
+  offline?: boolean | undefined;
+  onStatus?: ((status: GitStatus) => void) | undefined;
+  onAfterWrite?: ((hadStatus: boolean) => void) | undefined;
+  status?: GitStatus | null | undefined;
+  unstagedStats?: ReadonlyMap<string, PatchFile> | undefined;
 }
 
 const FETCH_STORAGE_PREFIX = 'pockymoe.git.lastFetch.';
@@ -96,6 +107,7 @@ function runningLabelFor(action: string, input: Record<string, unknown>): string
     case 'git/stashDrop': return gt('runningStashDrop');
     case 'git/checkout': return gt('runningCheckout');
     case 'git/branchCreate': return gt('runningBranchCreate');
+    case 'git/abort': return gt('runningAbort');
     default: return gt('saved');
   }
 }
@@ -106,10 +118,7 @@ export function useGitWrite(
   deviceId: string | null | undefined,
   running: boolean,
   refresh: () => void,
-  context?: {
-    status?: GitStatus | null | undefined;
-    unstagedStats?: ReadonlyMap<string, PatchFile> | undefined;
-  },
+  hookOptions?: UseGitWriteOptions,
 ): GitWriteState {
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
@@ -120,17 +129,29 @@ export function useGitWrite(
   const busyRef = useRef(false);
   const accepted = useRef(false);
   const timer = useRef<number | null>(null);
-  const contextRef = useRef(context);
-  contextRef.current = context;
+  const optionsRef = useRef(hookOptions);
+  optionsRef.current = hookOptions;
 
-  const currentBranch = context?.status?.branch ?? null;
+  const currentBranch = hookOptions?.status?.branch ?? null;
+
+  const clearFeedback = useCallback(() => {
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+    setSuccessNote(null);
+  }, []);
 
   useEffect(() => {
     accepted.current = false;
     setLastFetchedAt(readLastFetch(workingCopyId));
+  }, [running, threadId, workingCopyId]);
+
+  useEffect(() => {
     setErrorRecord(null);
     setCommitError(null);
-  }, [running, threadId, workingCopyId]);
+    clearFeedback();
+  }, [threadId, workingCopyId, clearFeedback]);
 
   useEffect(() => {
     setErrorRecord(null);
@@ -162,6 +183,11 @@ export function useGitWrite(
 
   const write: Write = async (action, input = {}, options = {}) => {
     if (busyRef.current) return;
+    if (optionsRef.current?.offline) {
+      const offlineErr = new Error(gt('offlineReason'));
+      if (!options.silent) setErrorRecord({ error: offlineErr, action });
+      throw offlineErr;
+    }
     if (running && !accepted.current) {
       if (!await confirmAsync({ title: 'Git', description: gt('runningConfirm'), confirmLabel: gt('continue') })) return;
       accepted.current = true;
@@ -172,8 +198,8 @@ export function useGitWrite(
       const conf = buildDiscardConfirmation({
         paths,
         patch,
-        status: contextRef.current?.status,
-        unstagedStats: contextRef.current?.unstagedStats,
+        status: optionsRef.current?.status,
+        unstagedStats: optionsRef.current?.unstagedStats,
       });
       if (!await confirmAsync(conf)) return;
     }
@@ -182,7 +208,7 @@ export function useGitWrite(
     setBusyLabel(runningLabelFor(action, input));
     if (action === 'git/commit') setCommitError(null);
     else setErrorRecord(null);
-    setSuccessNote(null);
+    clearFeedback();
     try {
       const result = await gitWrite(
         threadId,
@@ -191,7 +217,17 @@ export function useGitWrite(
         deviceId,
       );
       if (action === 'git/fetch' || action === 'git/pull') markFetched();
-      refresh();
+      const nextStatus = result && typeof result === 'object' && 'status' in result
+        ? (result as { status?: GitStatus }).status
+        : undefined;
+      if (nextStatus && optionsRef.current?.onStatus) {
+        optionsRef.current.onStatus(nextStatus);
+      }
+      if (optionsRef.current?.onAfterWrite) {
+        optionsRef.current.onAfterWrite(Boolean(nextStatus));
+      } else {
+        refresh();
+      }
       return result;
     } catch (caught) {
       if (!options.silent) {
@@ -220,121 +256,12 @@ export function useGitWrite(
     lastFetchedAt,
     clearError: useCallback(() => setErrorRecord(null), []),
     clearCommitError: useCallback(() => setCommitError(null), []),
+    clearFeedback,
     setFeedback,
     setFailed,
     setCommitFailed,
     markFetched,
   };
-}
-
-export interface GitInlineErrorProps {
-  record: GitWriteErrorRecord;
-  note?: string | undefined;
-  onDismiss: () => void;
-  onStashPullRestore?: (() => void) | undefined;
-  onChooseStrategy?: (() => void) | undefined;
-  onForcePushLease?: (() => void) | undefined;
-  onPullFirst?: (() => void) | undefined;
-}
-
-/**
- * Plain-language inline error block rendered next to the control that caused it
- * (G1-02, G1-05, G1-14): shows readable hook output directly when a hook blocks
- * commit/push, and tucks raw Git stderr behind a "Details" disclosure otherwise.
- */
-export function GitInlineError({
-  record,
-  note,
-  onDismiss,
-  onStashPullRestore,
-  onChooseStrategy,
-  onForcePushLease,
-  onPullFirst,
-}: GitInlineErrorProps) {
-  useI18n();
-  const formatted = formatGitActionError(record.error, {
-    action: record.action,
-    justAmended: record.justAmended,
-  });
-
-  return (
-    <div className="git-inline-error" role="alert" data-error-kind={formatted.kind}>
-      <div className="git-inline-error-head">
-        <span className="git-inline-error-title">
-          <AlertTriangle size={14} aria-hidden="true" />
-          <span>{note ? `${note} ${formatted.title}` : formatted.title}</span>
-        </span>
-        <button
-          type="button"
-          className="git-inline-error-dismiss"
-          aria-label={gt('dismissError')}
-          title={gt('dismissError')}
-          onClick={onDismiss}
-        >
-          <X size={13} aria-hidden="true" />
-        </button>
-      </div>
-
-      <p className="git-inline-error-hint">{formatted.hint}</p>
-
-      {formatted.hookOutput ? (
-        <div className="git-hook-output-wrap">
-          <div className="git-hook-output-bar">
-            <span>{gt('hookOutputLabel')}</span>
-            <CopyButton value={formatted.hookOutput} label={gt('errorDetailsToggle')} />
-          </div>
-          <pre className="git-hook-output">{formatted.hookOutput}</pre>
-        </div>
-      ) : null}
-
-      {(formatted.recovery === 'stashPullRestore' && onStashPullRestore)
-      || (formatted.recovery === 'chooseStrategy' && onChooseStrategy)
-      || (formatted.recovery === 'forcePushLease' && onForcePushLease)
-      || (formatted.recovery === 'pullFirst' && onPullFirst) ? (
-        <div className="git-inline-error-actions">
-          {formatted.recovery === 'stashPullRestore' && onStashPullRestore ? (
-            <button type="button" className="thread-git-button" onClick={onStashPullRestore}>
-              <ArchiveRestore size={13} aria-hidden="true" />
-              <span>{gt('stashPullRestore')}</span>
-            </button>
-          ) : null}
-          {formatted.recovery === 'chooseStrategy' && onChooseStrategy ? (
-            <button type="button" className="thread-git-button" onClick={onChooseStrategy}>
-              <ArrowUpDown size={13} aria-hidden="true" />
-              <span>{gt('chooseCombineStrategy')}</span>
-            </button>
-          ) : null}
-          {formatted.recovery === 'forcePushLease' && onForcePushLease ? (
-            <button type="button" className="git-stash-btn is-danger" onClick={onForcePushLease}>
-              <ShieldAlert size={13} aria-hidden="true" />
-              <span>{gt('forcePushLease')}</span>
-            </button>
-          ) : null}
-          {formatted.recovery === 'pullFirst' && onPullFirst ? (
-            <button type="button" className="thread-git-button" onClick={onPullFirst}>
-              <ArrowDownToLine size={13} aria-hidden="true" />
-              <span>{gt('pull')}</span>
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-
-      {!formatted.hookOutput && formatted.rawDetail ? (
-        <details className="git-err-details">
-          <summary>{gt('errorDetailsToggle')}</summary>
-          <div className="git-err-details-body">
-            <div className="git-hook-output-wrap">
-              <div className="git-hook-output-bar">
-                <span>Git</span>
-                <CopyButton value={formatted.rawDetail} label={gt('errorDetailsToggle')} />
-              </div>
-              <pre className="git-hook-output">{formatted.rawDetail}</pre>
-            </div>
-          </div>
-        </details>
-      ) : null}
-    </div>
-  );
 }
 
 function primaryIcon(kind: RemoteSyncActionKind) {
@@ -344,7 +271,9 @@ function primaryIcon(kind: RemoteSyncActionKind) {
     case 'push': return <ArrowUpFromLine size={14} aria-hidden="true" />;
     case 'sync': return <ArrowUpDown size={14} aria-hidden="true" />;
     case 'upToDate': return <Check size={14} aria-hidden="true" />;
-    case 'detached': return <AlertTriangle size={14} aria-hidden="true" />;
+    case 'detached':
+    case 'conflicts': return <AlertTriangle size={14} aria-hidden="true" />;
+    case 'offline': return <WifiOff size={14} aria-hidden="true" />;
     default: return <Download size={14} aria-hidden="true" />;
   }
 }
@@ -428,18 +357,25 @@ export interface GitSplitActionProps {
   status: GitStatus | null;
   gitWriteState: GitWriteState;
   spinner: ReactNode;
+  offline?: boolean | undefined;
+  /** Suppress inline error banner when ThreadGitPanel renders errors in its prioritized GitNotice slot. */
+  hideInlineError?: boolean | undefined;
   forcePushSuggested?: boolean | undefined;
+  /** Increment to programmatically open the diverged Merge/Rebase/Fetch strategy dialog (e.g. from GitNotice). */
+  openDivergedRequest?: number | undefined;
+  /** Increment to trigger dirty-tree "Stash, pull, restore" from GitNotice. */
+  stashPullRequest?: number | undefined;
   onClearForcePushSuggestion?: (() => void) | undefined;
   onOpenNewBranch: () => void;
   onRefresh?: (() => void) | undefined;
 }
 
 /**
- * Header line 2 (G1-02, G1-10, G1-12, G1-14, G1-27):
+ * Header line 2 (G1-02, G1-10, G1-12, G1-14, G1-15, G1-27):
  * Remote sync split button ONLY (never duplicates Commit), keeping ahead/behind
- * visible even when the working tree is dirty, with diverged-branch strategy
- * chooser, dirty-tree "stash, pull, restore", force-with-lease confirmation,
- * and stash list management.
+ * visible even when the working tree is dirty, with inline success feedback
+ * beside the button, diverged-branch strategy chooser, dirty-tree "stash, pull,
+ * restore", confirmed force-with-lease, and stash list management.
  */
 export function GitSplitAction({
   threadId,
@@ -449,7 +385,11 @@ export function GitSplitAction({
   status,
   gitWriteState,
   spinner,
+  offline = false,
+  hideInlineError = false,
   forcePushSuggested = false,
+  openDivergedRequest = 0,
+  stashPullRequest = 0,
   onClearForcePushSuggestion,
   onOpenNewBranch,
   onRefresh,
@@ -460,6 +400,7 @@ export function GitSplitAction({
     busy,
     busyLabel,
     successNote,
+    error,
     errorRecord,
     lastFetchedAt,
     clearError,
@@ -487,19 +428,20 @@ export function GitSplitAction({
   }, []);
   const pos = usePortalMenu(menuOpen, triggerRef, menuRef, closeMenu, 'left', splitRef);
 
-  const primary = resolveRemoteSyncAction({ hasRepository, status, busy });
-  const menuItems = buildRemoteSyncMenuItems({ hasRepository, status, busy, forcePushSuggested });
+  const primary = resolveRemoteSyncAction({ hasRepository, status, busy, offline });
+  const menuItems = buildRemoteSyncMenuItems({ hasRepository, status, busy, offline, forcePushSuggested });
   const dirtyCount = status?.files.length ?? 0;
+  const conflictCount = conflictedPathsFromStatus(status).length;
 
   const loadStashes = useCallback(() => {
-    if (!workingCopyId) return;
+    if (!workingCopyId || offline) return;
     setStashesLoading(true);
     setStashesError(null);
     void fetchGitStashes(threadId, workingCopyId, deviceId)
       .then(result => setStashes(result.stashes))
       .catch(caught => setStashesError(caught instanceof Error ? caught.message : String(caught)))
       .finally(() => setStashesLoading(false));
-  }, [threadId, workingCopyId, deviceId]);
+  }, [threadId, workingCopyId, deviceId, offline]);
 
   useEffect(() => {
     if (stashDialogOpen) loadStashes();
@@ -512,7 +454,8 @@ export function GitSplitAction({
       const pulled = await write('git/pull', { mode }, { silent: true });
       if (!pulled) return;
     } catch (caught) {
-      // A pull ending in conflicts leaves the repo in conflict state; refresh so state UI renders it.
+      // A pull ending in conflicts leaves the repo in conflict state; refresh so the
+      // state delegate's conflict notice & Abort action take over immediately.
       onRefresh?.();
       setFailed(caught, 'git/pull');
       return;
@@ -580,6 +523,22 @@ export function GitSplitAction({
     }
     setFeedback(gt('doneStashPullRestore'));
   };
+
+  const prevDivergedReq = useRef(openDivergedRequest);
+  useEffect(() => {
+    if (openDivergedRequest === prevDivergedReq.current) return;
+    prevDivergedReq.current = openDivergedRequest;
+    setDivergedStash(dirtyCount > 0);
+    setDivergedOpen(true);
+  }, [openDivergedRequest, dirtyCount]);
+
+  const prevStashPullReq = useRef(stashPullRequest);
+  useEffect(() => {
+    if (stashPullRequest === prevStashPullReq.current) return;
+    prevStashPullReq.current = stashPullRequest;
+    void executeStashPullRestore(lastPullMode, lastPullPushAfter);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stashPullRequest]);
 
   const startPull = (mode: PullStrategy, pushAfter = false) => {
     if (dirtyCount > 0) {
@@ -668,14 +627,20 @@ export function GitSplitAction({
     }
   };
 
-  const buttonText = busy && busyLabel ? busyLabel : successNote ? successNote : primary.label;
-  const buttonTone = primary.kind !== 'disabled' && primary.kind !== 'upToDate' && primary.kind !== 'detached' && !successNote
+  // Never cover the primary split button with success feedback so the next action
+  // (e.g. Publish branch) remains immediately readable and clickable (G1-15).
+  const buttonText = busy && busyLabel ? busyLabel : primary.label;
+  const buttonTone = primary.kind !== 'disabled'
+    && primary.kind !== 'upToDate'
+    && primary.kind !== 'detached'
+    && primary.kind !== 'conflicts'
+    && primary.kind !== 'offline'
     ? 'primary'
     : 'quiet';
 
   // Status hint beside the remote sync button: always show uncommitted count alongside remote status (G1-12).
   const actionHintParts: string[] = [];
-  if (status && !busy && !successNote && primary.kind !== 'disabled') {
+  if (status && !busy && primary.kind !== 'disabled' && primary.kind !== 'conflicts' && primary.kind !== 'offline') {
     const stagedCount = status.files.filter(f => f.indexStatus !== ' ' && f.indexStatus !== '?').length;
     if (dirtyCount > 0) {
       actionHintParts.push(
@@ -700,10 +665,85 @@ export function GitSplitAction({
   const aheadCount = status?.ahead ?? 0;
   const behindCount = status?.behind ?? 0;
 
+  // Standalone fallback error notice (when ThreadGitPanel is not hosting the unified GitNotice slot).
+  const standaloneErrorNotice = !hideInlineError && errorRecord ? (() => {
+    const formatted = formatGitError(errorRecord.error);
+    const actions: GitNoticeAction[] = [];
+    if (formatted.kind === 'diverged') {
+      actions.push({
+        id: 'choose-strategy',
+        label: gt('chooseCombineStrategy'),
+        tone: 'primary',
+        onClick: () => {
+          clearError();
+          setDivergedStash(dirtyCount > 0);
+          setDivergedOpen(true);
+        },
+      });
+    } else if (formatted.kind === 'overwrite') {
+      actions.push({
+        id: 'stash-pull-restore',
+        label: gt('stashPullRestore'),
+        tone: 'primary',
+        onClick: () => {
+          clearError();
+          void executeStashPullRestore(lastPullMode, lastPullPushAfter);
+        },
+      });
+    } else if (formatted.kind === 'rejectedPush' && status?.upstream && status.branch) {
+      actions.push({
+        id: 'pull-first',
+        label: gt('pull'),
+        tone: 'primary',
+        onClick: () => {
+          clearError();
+          if (aheadCount > 0 && behindCount > 0) {
+            setDivergedStash(dirtyCount > 0);
+            setDivergedOpen(true);
+          } else {
+            startPull('ffOnly', false);
+          }
+        },
+      });
+      if (errorRecord.justAmended || forcePushSuggested) {
+        actions.push({
+          id: 'force-push-lease',
+          label: gt('forcePushLease'),
+          tone: 'danger',
+          onClick: () => {
+            clearError();
+            void runForcePushWithLease();
+          },
+        });
+      }
+    }
+    return (
+      <div className="git-sync-error-slot">
+        <GitNotice
+          compact
+          tone="danger"
+          testId="git-notice-error"
+          title={formatted.title}
+          body={formatted.body}
+          details={formatted.details}
+          defaultDetailsOpen={formatted.kind === 'hook'}
+          actions={actions}
+          onDismiss={clearError}
+        />
+      </div>
+    );
+  })() : null;
+
+  const showUnavailableMark = (primary.kind === 'disabled' || primary.kind === 'detached' || primary.kind === 'conflicts')
+    && Boolean(primary.reason)
+    && !error
+    && !offline
+    && !(hideInlineError && (conflictCount > 0 || primary.kind === 'detached' || primary.kind === 'conflicts'));
+
   return (
     <div className="git-sync-wrap">
       <div className="thread-git-action-line">
-        <div ref={splitRef} className="thread-git-split" data-tone={buttonTone} data-success={Boolean(successNote) || undefined}>
+        <div ref={splitRef} className="thread-git-split" data-tone={buttonTone}>
           <button
             type="button"
             className="thread-git-split-main"
@@ -712,7 +752,7 @@ export function GitSplitAction({
             title={primary.disabled && primary.reason ? primary.reason : undefined}
             onClick={onPrimaryClick}
           >
-            {busy ? spinner : successNote ? <Check size={14} aria-hidden="true" className="thread-git-ok-icon" /> : primaryIcon(primary.kind)}
+            {busy ? spinner : primaryIcon(primary.kind)}
             <span className="thread-git-split-label">{buttonText}</span>
           </button>
           <button
@@ -720,10 +760,10 @@ export function GitSplitAction({
             type="button"
             className="thread-git-split-caret"
             aria-label={gt('moreGitActions')}
-            title={gt('moreGitActions')}
+            title={offline ? gt('offlineReason') : gt('moreGitActions')}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            disabled={!hasRepository || busy}
+            disabled={!hasRepository || busy || offline}
             onClick={() => setMenuOpen(value => !value)}
             onKeyDown={event => {
               if (!menuOpen && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
@@ -736,47 +776,25 @@ export function GitSplitAction({
           </button>
         </div>
 
+        {successNote && !busy ? (
+          <span className="thread-git-action-feedback" role="status" data-testid="git-action-feedback">
+            <Check size={13} aria-hidden="true" className="thread-git-ok-icon" />
+            <span>{successNote}</span>
+          </span>
+        ) : null}
+
         {actionHint ? (
           <span className="thread-git-action-hint" title={lastFetchedAt ? `${actionHint} (${lastFetchedAt})` : actionHint}>
             {actionHint}
           </span>
         ) : null}
 
-        {(primary.kind === 'disabled' || primary.kind === 'detached') && primary.reason && !errorRecord ? (
+        {showUnavailableMark && primary.reason ? (
           <ErrorMark kind="unavailable" announce={false} message={primary.reason} />
         ) : null}
       </div>
 
-      {errorRecord ? (
-        <div className="git-sync-error-slot">
-          <GitInlineError
-            record={errorRecord}
-            onDismiss={clearError}
-            onStashPullRestore={() => {
-              clearError();
-              void executeStashPullRestore(lastPullMode, lastPullPushAfter);
-            }}
-            onChooseStrategy={() => {
-              clearError();
-              setDivergedStash(dirtyCount > 0);
-              setDivergedOpen(true);
-            }}
-            onForcePushLease={status?.upstream && status.branch ? () => {
-              clearError();
-              void runForcePushWithLease();
-            } : undefined}
-            onPullFirst={status?.upstream && status.branch ? () => {
-              clearError();
-              if (aheadCount > 0 && behindCount > 0) {
-                setDivergedStash(dirtyCount > 0);
-                setDivergedOpen(true);
-              } else {
-                startPull('ffOnly', false);
-              }
-            } : undefined}
-          />
-        </div>
-      ) : null}
+      {standaloneErrorNotice}
 
       {menuOpen && pos && createPortal(
         <div
@@ -970,7 +988,7 @@ export function GitSplitAction({
                     <button
                       type="button"
                       className="git-stash-btn"
-                      disabled={busy}
+                      disabled={busy || offline}
                       onClick={() => {
                         void write('git/stashApply', { index: idx }).then(ok => {
                           if (ok) {
@@ -986,7 +1004,7 @@ export function GitSplitAction({
                     <button
                       type="button"
                       className="git-stash-btn"
-                      disabled={busy}
+                      disabled={busy || offline}
                       onClick={() => {
                         void write('git/stashPop', { index: idx }).then(ok => {
                           if (ok) {
@@ -1002,7 +1020,7 @@ export function GitSplitAction({
                     <button
                       type="button"
                       className="git-stash-btn is-danger"
-                      disabled={busy}
+                      disabled={busy || offline}
                       onClick={() => {
                         void confirmAsync({
                           title: gt('stashDropTitle'),
@@ -1043,6 +1061,8 @@ export function GitSplitAction({
 export interface CommitBoxProps {
   stagedCount: number;
   unstagedCount: number;
+  conflictedCount?: number | undefined;
+  offline?: boolean | undefined;
   status: GitStatus | null;
   message: string;
   onMessageChange: (next: string) => void;
@@ -1051,9 +1071,15 @@ export interface CommitBoxProps {
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   busy: boolean;
   generating: boolean;
+  generatingLabel?: string | undefined;
+  onCancelGenerate?: (() => void) | undefined;
+  /** Unified inline GitNotice rendered by ThreadGitPanel (commit, hook, push, or generation errors). */
+  commitNotice?: ReactNode | undefined;
+  /** Standalone fallback error record (used only when commitNotice is not supplied). */
   commitError?: GitWriteErrorRecord | null | undefined;
-  commitErrorNote?: string | undefined;
   onClearCommitError?: (() => void) | undefined;
+  /** True when the panel's prioritized GitNotice slot is already displaying the detached-HEAD notice + CTA. */
+  detachedNoticeShown?: boolean | undefined;
   generationSourceLabel?: string | undefined;
   generatedBy?: string | null | undefined;
   onOpenGenerationSettings?: (() => void) | undefined;
@@ -1066,14 +1092,18 @@ export interface CommitBoxProps {
 /**
  * The single commit control in the Git panel (G1-05, G1-10, G1-11, G1-14):
  * - Collapses to one line when the tree is clean (with quick "Amend last commit" trigger)
- * - Warns on detached HEAD and offers "Create a branch here" first
+ * - Coordinates with the panel's detached-HEAD GitNotice so there is one warning & one CTA,
+ *   while demoting the commit submit button and confirming before committing on detached HEAD
  * - Pre-fills the last commit message on Amend, names the rewritten commit, and warns if already pushed
  * - Clearly separates mode toggles (Commit / Amend) from immediate actions (Commit & push)
- * - Shows hook rejections and commit errors directly beside the commit box
+ * - Blocks cleanly with visible reasons when unresolved conflicts or offline state exist
+ * - Renders hook rejections and commit/generation errors through the unified GitNotice component
  */
 export function CommitBox({
   stagedCount,
   unstagedCount,
+  conflictedCount = 0,
+  offline = false,
   status,
   message,
   onMessageChange,
@@ -1082,9 +1112,12 @@ export function CommitBox({
   textareaRef,
   busy,
   generating,
+  generatingLabel,
+  onCancelGenerate,
+  commitNotice,
   commitError,
-  commitErrorNote,
   onClearCommitError,
+  detachedNoticeShown = false,
   generationSourceLabel,
   generatedBy,
   onOpenGenerationSettings,
@@ -1109,11 +1142,13 @@ export function CommitBox({
   const ahead = status?.ahead ?? 0;
   const behind = status?.behind ?? 0;
   const hasHead = Boolean(status?.head);
-  const hasConflicts = Boolean(status?.conflicted?.length);
+  const resolvedConflictedCount = conflictedCount || conflictedPathsFromStatus(status).length;
 
   const state = resolveCommitBoxState({
     stagedCount,
     unstagedCount,
+    conflictedCount: resolvedConflictedCount,
+    offline,
     message,
     mode,
     busy: busy || generating,
@@ -1122,7 +1157,7 @@ export function CommitBox({
     ahead,
     behind,
     hasHead,
-    hasConflicts,
+    hasConflicts: resolvedConflictedCount > 0,
   });
 
   const enterAmendMode = () => {
@@ -1163,13 +1198,42 @@ export function CommitBox({
 
   const shortHead = status?.head ? status.head.slice(0, 7) : '';
 
+  // Standalone fallback notice via unified GitNotice + formatGitError (when ThreadGitPanel didn't supply commitNotice).
+  const resolvedCommitNotice = commitNotice ?? (commitError && !offline ? (() => {
+    const formatted = formatGitError(commitError.error, {
+      action: commitError.action === 'git/push' ? 'commitAndPush' : 'commit',
+    });
+    const actions: GitNoticeAction[] = [];
+    if (formatted.kind === 'rejectedPush' && onForcePushLease && commitError.justAmended) {
+      actions.push({
+        id: 'force-push-lease',
+        label: gt('forcePushLease'),
+        tone: 'danger',
+        onClick: onForcePushLease,
+      });
+    }
+    return (
+      <GitNotice
+        compact
+        tone="danger"
+        testId="git-commit-notice"
+        title={formatted.title}
+        body={formatted.body}
+        details={formatted.details}
+        defaultDetailsOpen={formatted.kind === 'hook'}
+        actions={actions}
+        onDismiss={onClearCommitError}
+      />
+    );
+  })() : null);
+
   // Clean working tree collapses CommitBox to one line (G1-10).
   if (state.collapsed) {
     if (!status) return null;
     return (
       <div className="git-commit-collapsed-wrap">
-        {detached ? (
-          <div className="git-commit-banner" data-tone="warn" role="status">
+        {detached && !detachedNoticeShown ? (
+          <div className="git-commit-banner" data-tone="warn" role="status" data-testid="git-detached-warning">
             <div className="git-commit-banner-head">
               <span className="git-commit-banner-title">
                 <AlertTriangle size={13} aria-hidden="true" />
@@ -1184,14 +1248,7 @@ export function CommitBox({
             </div>
           </div>
         ) : null}
-        {commitError && onClearCommitError ? (
-          <GitInlineError
-            record={commitError}
-            note={commitErrorNote}
-            onDismiss={onClearCommitError}
-            onForcePushLease={onForcePushLease}
-          />
-        ) : null}
+        {resolvedCommitNotice}
         <div className="git-commit-collapsed" data-testid="git-commit-collapsed">
           <span className="git-commit-collapsed-label">
             <Check size={13} aria-hidden="true" />
@@ -1201,7 +1258,7 @@ export function CommitBox({
             <button
               type="button"
               className="git-commit-collapsed-btn"
-              disabled={busy || generating}
+              disabled={busy || generating || offline}
               onClick={enterAmendMode}
             >
               {gt('amend')}
@@ -1216,8 +1273,10 @@ export function CommitBox({
   const generateLabel = generationSourceLabel
     ? gt('generateMessageWith', { source: generationSourceLabel })
     : gt('generateMessage');
-  const needsMessageHint = state.disabled && !busy && !generating && !message.trim() && (hasAnyFiles || mode === 'amend');
-  const showUnavailableMark = state.disabled && Boolean(state.disabledReason) && !busy && !generating && !needsMessageHint;
+  const blockedVisibleReason = (resolvedConflictedCount > 0 || offline) && Boolean(state.disabledReason);
+  const needsMessageHint = !blockedVisibleReason && state.disabled && !busy && !generating && !message.trim() && (hasAnyFiles || mode === 'amend');
+  const showInlineReason = (blockedVisibleReason || needsMessageHint) && Boolean(state.disabledReason);
+  const showUnavailableMark = state.disabled && Boolean(state.disabledReason) && !busy && !generating && !showInlineReason;
 
   return (
     <form
@@ -1227,8 +1286,8 @@ export function CommitBox({
         if (!state.disabled) void handleSubmit();
       }}
     >
-      {/* Detached HEAD warning + Create a branch here FIRST (G1-11). */}
-      {detached ? (
+      {/* Detached HEAD warning + Create a branch here FIRST when not already shown in the top GitNotice slot (G1-11). */}
+      {detached && !detachedNoticeShown ? (
         <div className="git-commit-banner" data-tone="warn" role="status" data-testid="git-detached-warning">
           <div className="git-commit-banner-head">
             <span className="git-commit-banner-title">
@@ -1273,20 +1332,11 @@ export function CommitBox({
         </div>
       ) : null}
 
-      {/* Inline commit / hook error directly beside the commit box (G1-05). */}
-      {commitError && onClearCommitError ? (
-        <GitInlineError
-          record={commitError}
-          note={commitErrorNote}
-          onDismiss={onClearCommitError}
-          onForcePushLease={onForcePushLease}
-        />
-      ) : null}
-
       <div className="thread-git-commit-field">
         <textarea
           ref={textareaRef}
           rows={2}
+          disabled={offline}
           aria-label={gt('commitMessage')}
           placeholder={gt('commitMessagePlaceholder')}
           value={message}
@@ -1302,8 +1352,12 @@ export function CommitBox({
           type="button"
           className="thread-git-generate-btn"
           aria-label={generateLabel}
-          title={hasAnyFiles ? generateLabel : gt('noChangesToCommit')}
-          disabled={busy || generating || !hasAnyFiles}
+          title={offline
+            ? gt('offlineReason')
+            : resolvedConflictedCount > 0
+              ? (resolvedConflictedCount === 1 ? gt('commitBlockedByConflictOne') : gt('commitBlockedByConflicts', { n: formatNumber(resolvedConflictedCount) }))
+              : hasAnyFiles ? generateLabel : gt('noChangesToCommit')}
+          disabled={busy || generating || offline || resolvedConflictedCount > 0 || !hasAnyFiles}
           aria-busy={generating || undefined}
           onClick={onGenerate}
         >
@@ -1317,7 +1371,7 @@ export function CommitBox({
             type="submit"
             className="thread-git-commit-submit"
             disabled={state.disabled}
-            aria-describedby={needsMessageHint ? reasonId : undefined}
+            aria-describedby={showInlineReason ? reasonId : undefined}
             title={state.disabledReason}
           >
             <span>{state.label}</span>
@@ -1327,10 +1381,10 @@ export function CommitBox({
             type="button"
             className="thread-git-commit-caret"
             aria-label={gt('commitOptions')}
-            title={gt('commitOptions')}
+            title={offline ? gt('offlineReason') : gt('commitOptions')}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            disabled={busy || generating}
+            disabled={busy || generating || offline || resolvedConflictedCount > 0}
             onClick={() => setMenuOpen(value => !value)}
           >
             <ChevronDown size={14} aria-hidden="true" />
@@ -1341,11 +1395,25 @@ export function CommitBox({
         ) : null}
       </div>
 
-      {needsMessageHint && state.disabledReason ? (
+      {showInlineReason && state.disabledReason ? (
         <p id={reasonId} className="thread-git-commit-reason">
           {state.disabledReason}
         </p>
       ) : null}
+
+      {generating ? (
+        <div className="thread-git-commit-generating" role="status">
+          <span>{generatingLabel ?? gt('generatingDefault')}</span>
+          {onCancelGenerate ? (
+            <button type="button" className="thread-git-commit-cancel-link" onClick={onCancelGenerate}>
+              {gt('cancel')}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {/* Inline commit / hook / generation notice via unified GitNotice (G1-05, G1-13). */}
+      {resolvedCommitNotice}
 
       {generatedBy ? (
         <p className="thread-git-commit-meta-line">

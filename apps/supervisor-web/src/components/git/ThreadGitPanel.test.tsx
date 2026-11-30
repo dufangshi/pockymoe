@@ -380,19 +380,31 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     });
     vi.mocked(git.gitWrite).mockImplementation(async (_tid, action) => {
       if (action === 'checkpoints/preview') return { files: ['src/app.rs'] };
+      if (action === 'git/stage') {
+        return {
+          status: {
+            workingCopyId: 'a',
+            branch: 'feature/a',
+            head: 'abc',
+            files: [{ path: 'src/app.rs', indexStatus: 'M', worktreeStatus: ' ' }],
+            truncated: false,
+          },
+        };
+      }
       return { status: { workingCopyId: 'a', branch: 'feature/a', head: 'abc', files: [], truncated: false }, undoId: 'undo-1' };
     });
 
     render(<ThreadGitPanel threadId="thread" canWrite />);
-    const fileRow = await screen.findByRole('button', { name: 'View diff for src/app.rs' });
+    await screen.findByRole('button', { name: 'View diff for src/app.rs' });
 
     // Row stage icon
     fireEvent.click(screen.getByRole('button', { name: 'Stage: src/app.rs' }));
     await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/stage', { workingCopyId: 'a', paths: ['src/app.rs'], confirmRunning: false }, undefined));
 
-    // Keyboard Space also stages the focused row
-    fireEvent.keyDown(fileRow, { key: ' ' });
-    await waitFor(() => expect(git.gitWrite).toHaveBeenCalledTimes(2));
+    // Keyboard Space on the now-staged row unstages it immediately
+    const stagedRow = await screen.findByRole('button', { name: 'View diff for src/app.rs' });
+    fireEvent.keyDown(stagedRow, { key: ' ' });
+    await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/unstage', { workingCopyId: 'a', paths: ['src/app.rs'], confirmRunning: false }, undefined));
 
     // Switch scope to Latest turn (unavailable snapshot -> translated message, never raw English)
     fireEvent.click(screen.getByRole('button', { name: 'Changes scope' }));
@@ -823,5 +835,370 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     fireEvent.click(within(errorBox).getByRole('button', { name: 'Retry' }));
     await screen.findByText('diff b');
     expect(screen.queryByTestId('git-error-state')).toBeNull();
+  });
+});
+
+describe('Round 2: panel state, conflicts, offline, errors, and post-write flow', () => {
+  it('G1-01: groups conflicts at top, blocks commit, renders ConflictDiffView, marks resolved, and aborts via ConfirmDialog', async () => {
+    const onAskAgent = vi.fn();
+    const conflictPatch = [
+      'diff --cc docs/guide.md',
+      'index 1111111,2222222..0000000',
+      '--- a/docs/guide.md',
+      '+++ b/docs/guide.md',
+      '@@@ -1,2 -1,2 +1,6 @@@',
+      '  # Guide',
+      '++<<<<<<< HEAD',
+      '+ current change line',
+      '++=======',
+      ' +incoming change line',
+      '++>>>>>>> feat/incoming',
+    ].join('\n');
+
+    vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({
+      workingCopyId: 'a',
+      branch: 'feature/a',
+      head: 'abc1234',
+      upstream: 'origin/feature/a',
+      ahead: 0,
+      behind: 0,
+      operation: 'merge',
+      conflicted: ['docs/guide.md'],
+      files: [
+        { path: 'docs/guide.md', indexStatus: 'U', worktreeStatus: 'U' },
+        { path: 'src/clean.ts', indexStatus: ' ', worktreeStatus: 'M' },
+      ],
+      truncated: false,
+    });
+    vi.mocked(git.fetchThreadGitDiff).mockImplementation(async (_tid, _wc, input) => {
+      if (input.path === 'docs/guide.md') {
+        return { workingCopyId: 'a', area: 'worktree', patch: conflictPatch, truncated: false };
+      }
+      return {
+        workingCopyId: 'a',
+        area: input.area,
+        patch: `${conflictPatch}\ndiff --git a/src/clean.ts b/src/clean.ts\n--- a/src/clean.ts\n+++ b/src/clean.ts\n@@ -1 +1 @@\n-old\n+new\n`,
+        truncated: false,
+      };
+    });
+    vi.mocked(git.gitWrite).mockImplementation(async (_tid, action) => {
+      if (action === 'git/abort') {
+        return {
+          status: {
+            workingCopyId: 'a',
+            branch: 'feature/a',
+            head: 'abc1234',
+            upstream: 'origin/feature/a',
+            ahead: 0,
+            behind: 0,
+            operation: null,
+            conflicted: [],
+            files: [],
+            truncated: false,
+          },
+        };
+      }
+      return {
+        status: {
+          workingCopyId: 'a',
+          branch: 'feature/a',
+          head: 'abc1234',
+          upstream: 'origin/feature/a',
+          ahead: 0,
+          behind: 0,
+          operation: 'merge',
+          conflicted: [],
+          files: [
+            { path: 'docs/guide.md', indexStatus: 'M', worktreeStatus: ' ' },
+            { path: 'src/clean.ts', indexStatus: ' ', worktreeStatus: 'M' },
+          ],
+          truncated: false,
+        },
+      };
+    });
+
+    render(<ThreadGitPanel threadId="thread" canWrite onAskAgent={onAskAgent} />);
+
+    // Top notice banner for merge conflicts with Ask agent + Abort merge
+    const notice = await screen.findByTestId('git-notice-conflicts');
+    expect(notice).toHaveTextContent('Merge conflict · 1 unresolved file');
+    fireEvent.click(within(notice).getByRole('button', { name: 'Ask agent to resolve' }));
+    expect(onAskAgent).toHaveBeenCalledWith(expect.stringContaining('docs/guide.md'));
+
+    // Conflicts live ONLY in the top conflict group, never duplicated into Staged/Changes
+    const conflictGroup = screen.getByTestId('git-conflict-group');
+    expect(within(conflictGroup).getByRole('button', { name: 'View diff for docs/guide.md' })).toBeVisible();
+    expect(screen.getAllByRole('button', { name: 'View diff for docs/guide.md' })).toHaveLength(1);
+
+    // Commit box and header primary button are both blocked with visible reason
+    expect(screen.getByText('1 conflicted file remains unresolved; resolve it before committing.')).toBeVisible();
+    for (const btn of screen.getAllByRole('button', { name: /^Commit/ })) {
+      expect(btn).toBeDisabled();
+    }
+
+    // Selecting conflicted file shows ConflictDiffView with Current vs Incoming bands (not green additions)
+    fireEvent.click(within(conflictGroup).getByRole('button', { name: 'View diff for docs/guide.md' }));
+    const conflictDiff = await screen.findByTestId('git-conflict-diff');
+    expect(conflictDiff).toHaveTextContent('Current change (HEAD)');
+    expect(conflictDiff).toHaveTextContent('current change line');
+    expect(conflictDiff).toHaveTextContent('Incoming change (feat/incoming)');
+    expect(conflictDiff).toHaveTextContent('incoming change line');
+
+    // Mark as resolved calls git/stage
+    fireEvent.click(within(conflictDiff).getByRole('button', { name: 'Mark docs/guide.md as resolved' }));
+    await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith(
+      'thread',
+      'git/stage',
+      { workingCopyId: 'a', paths: ['docs/guide.md'], confirmRunning: false },
+      undefined,
+    ));
+
+    // Operation is still merge (now ready to commit) -> Abort merge opens ConfirmDialog -> calls git/abort
+    const readyNotice = await screen.findByTestId('git-notice-conflicts');
+    expect(readyNotice).toHaveTextContent('Merge in progress · conflicts resolved');
+    fireEvent.click(within(readyNotice).getByRole('button', { name: 'Abort merge' }));
+    const dialog = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Abort merge' }));
+    await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith(
+      'thread',
+      'git/abort',
+      { workingCopyId: 'a', confirmRunning: false },
+      undefined,
+    ));
+    await waitFor(() => expect(screen.queryByTestId('git-notice-conflicts')).toBeNull());
+  });
+
+  it('G1-04: shows BOTH staged and unstaged labelled sections in All changes with matching totals', async () => {
+    vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({
+      workingCopyId: 'a',
+      branch: 'feature/a',
+      head: 'abc',
+      upstream: 'origin/feature/a',
+      files: [
+        { path: 'src/staged.ts', indexStatus: 'M', worktreeStatus: ' ' },
+        { path: 'src/unstaged.ts', indexStatus: ' ', worktreeStatus: 'M' },
+      ],
+      truncated: false,
+    });
+    vi.mocked(git.fetchThreadGitDiff).mockImplementation(async (_tid, _wc, input) => {
+      if (input.area === 'index') {
+        return {
+          workingCopyId: 'a',
+          area: 'index',
+          patch: 'diff --git a/src/staged.ts b/src/staged.ts\n--- a/src/staged.ts\n+++ b/src/staged.ts\n@@ -1,1 +1,3 @@\n keep\n+staged line one\n+staged line two\n',
+          truncated: false,
+        };
+      }
+      return {
+        workingCopyId: 'a',
+        area: 'worktree',
+        patch: 'diff --git a/src/unstaged.ts b/src/unstaged.ts\n--- a/src/unstaged.ts\n+++ b/src/unstaged.ts\n@@ -1,2 +1,2 @@\n-removed unstaged\n+added unstaged\n keep\n',
+        truncated: false,
+      };
+    });
+
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+
+    const stagedSection = await screen.findByTestId('git-all-staged-section');
+    const unstagedSection = await screen.findByTestId('git-all-unstaged-section');
+    expect(stagedSection).toHaveTextContent('Staged changes (1 file)');
+    expect(stagedSection).toHaveTextContent('Included in the next commit');
+    expect(stagedSection).toHaveTextContent('staged line one');
+    expect(unstagedSection).toHaveTextContent('Unstaged changes (1 file)');
+    expect(unstagedSection).toHaveTextContent('Not included in the next commit');
+    expect(unstagedSection).toHaveTextContent('added unstaged');
+
+    // Header summary totals equal staged (+2 −0) + unstaged (+1 −1) = +3 −1
+    expect(screen.getAllByTitle('3 lines added, 1 removed').length).toBeGreaterThan(0);
+  });
+
+  it('G1-08: shows missing-directory GitNotice for a single deleted working copy and never shows Up to date', async () => {
+    vi.mocked(git.fetchThreadWorkingContext).mockResolvedValue({
+      configuredCwd: '/repo.worktrees/deleted',
+      primaryWorkingCopyId: 'gone',
+      workingCopies: [
+        {
+          id: 'gone',
+          repositoryId: 'repo',
+          repositoryPath: '/repo',
+          repositoryName: 'repo',
+          path: '/repo.worktrees/deleted',
+          branch: null,
+          head: null,
+          managed: true,
+          source: 'configured',
+          lastObservedAt: null,
+          exists: false,
+        },
+      ],
+      observations: [],
+    });
+
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+
+    const missingNotice = await screen.findByTestId('git-missing-state');
+    expect(missingNotice).toHaveTextContent('This working directory no longer exists');
+    expect(screen.queryByRole('button', { name: 'Up to date' })).toBeNull();
+    expect(git.fetchThreadGitStatus).not.toHaveBeenCalled();
+  });
+
+  it('G1-09: shows offline GitNotice, clears loading, disables writes, and auto-recovers when back online', async () => {
+    const { rerender } = render(
+      <ThreadGitPanel threadId="thread" canWrite deviceOffline deviceLabel="MacBook Pro" />,
+    );
+
+    const offlineNotice = await screen.findByTestId('git-notice-offline');
+    expect(offlineNotice).toHaveTextContent('Device “MacBook Pro” is offline');
+    expect(screen.queryByText('Loading Git data')).toBeNull();
+    expect(git.fetchThreadWorkingContext).not.toHaveBeenCalled();
+
+    // Flip online -> auto-recovers and loads fresh context + diff
+    rerender(<ThreadGitPanel threadId="thread" canWrite deviceOffline={false} deviceLabel="MacBook Pro" />);
+    await screen.findByText('diff a');
+    expect(screen.queryByTestId('git-notice-offline')).toBeNull();
+
+    // 503 during a refresh flips into offline notice, disables commit controls, and recovers on online event
+    vi.mocked(git.fetchThreadWorkingContext).mockRejectedValueOnce(new ApiError(503, { code: 'service_unavailable', message: 'Device is offline' }));
+    vi.mocked(git.fetchThreadGitStatus).mockRejectedValueOnce(new ApiError(503, { code: 'service_unavailable', message: 'Device is offline' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh Git status' }));
+    await screen.findByTestId('git-notice-offline');
+    expect(screen.getByRole('textbox', { name: 'Commit message' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'More Git actions' })).toBeDisabled();
+
+    // Browser / reconnect event automatically recovers
+    act(() => { window.dispatchEvent(new Event('online')); });
+    await waitFor(() => expect(screen.queryByTestId('git-notice-offline')).toBeNull());
+    expect(screen.getByRole('textbox', { name: 'Commit message' })).not.toBeDisabled();
+  });
+
+  it('G1-13: shows plain-language errors with collapsible Details, clears on copy switch, and puts CommitBox errors inline', async () => {
+    const openSettingsSection = vi.fn();
+    const navValue = {
+      openSettingsSection,
+    } as unknown as AppShellNavContextValue;
+    vi.mocked(git.gitWrite).mockRejectedValueOnce(new Error('Provider error: missing API key'));
+
+    render(
+      <AppShellNavContext.Provider value={navValue}>
+        <ThreadGitPanel threadId="thread" deviceId="dev-1" canWrite />
+      </AppShellNavContext.Provider>,
+    );
+    await screen.findByText('diff a');
+
+    // Healthy state has zero header notices (0 px slot)
+    expect(screen.queryByTestId('git-notice-error')).toBeNull();
+    expect(screen.queryByTestId('git-notice-offline')).toBeNull();
+    expect(screen.queryByTestId('git-notice-conflicts')).toBeNull();
+    expect(screen.queryByTestId('git-notice-detached')).toBeNull();
+
+    // Generate failure renders inline inside CommitBox with Check settings button
+    fireEvent.click(screen.getByRole('button', { name: 'Generate commit message with Codex' }));
+    const commitNotice = await screen.findByTestId('git-commit-notice');
+    expect(commitNotice).toHaveTextContent('Could not generate commit message');
+    fireEvent.click(within(commitNotice).getByRole('button', { name: 'Check settings' }));
+    expect(openSettingsSection).toHaveBeenCalledWith('sourceControl', 'dev-1');
+
+    // Commit & push partial success (commit succeeds with new SHA, push rejected non-fast-forward)
+    vi.mocked(git.gitWrite)
+      .mockResolvedValueOnce({
+        status: {
+          workingCopyId: 'a',
+          branch: 'feature/a',
+          head: 'deadbeef1234',
+          upstream: 'origin/feature/a',
+          ahead: 1,
+          behind: 0,
+          files: [],
+          truncated: false,
+        },
+      })
+      .mockRejectedValueOnce(new Error('To git@github.com:org/repo.git\n ! [rejected] feature/a -> feature/a (non-fast-forward)'));
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Commit message' }), { target: { value: 'Ship feature' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Commit options' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Commit & push now' }));
+
+    const partialNotice = await screen.findByTestId('git-commit-notice');
+    expect(partialNotice).toHaveTextContent('Local commit succeeded (deadbee), but push was rejected');
+    expect(within(partialNotice).queryByText(/non-fast-forward/)).toBeNull();
+    fireEvent.click(within(partialNotice).getByRole('button', { name: 'Details' }));
+    expect(within(partialNotice).getByText(/non-fast-forward/)).toBeVisible();
+
+    // Header action error clears automatically when switching working copies
+    vi.mocked(git.gitWrite).mockRejectedValueOnce(new Error('fatal: Not possible to fast-forward, aborting.'));
+    fireEvent.click(screen.getByRole('button', { name: 'More Git actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Pull (fast-forward)' }));
+    const headerErr = await screen.findByTestId('git-notice-error');
+    expect(headerErr).toHaveTextContent('Cannot fast-forward pull');
+
+    fireEvent.click(screen.getByTestId('git-working-dir-trigger'));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /feature\/b/ }));
+    await screen.findByText('diff b');
+    expect(screen.queryByTestId('git-notice-error')).toBeNull();
+    expect(screen.queryByTestId('git-commit-notice')).toBeNull();
+  });
+
+  it('G1-15: applies server status immediately after commit without redundant working-context/status race or covering Publish branch', async () => {
+    vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({
+      workingCopyId: 'a',
+      branch: 'feature/a',
+      head: 'oldhead1111',
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      files: [{ path: 'src/app.rs', indexStatus: ' ', worktreeStatus: 'M' }],
+      truncated: false,
+    });
+    vi.mocked(git.gitWrite).mockResolvedValueOnce({
+      status: {
+        workingCopyId: 'a',
+        branch: 'feature/a',
+        head: 'newhead9999',
+        upstream: null,
+        ahead: 0,
+        behind: 0,
+        files: [],
+        truncated: false,
+      },
+    });
+
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+    await screen.findByText('diff a');
+    const contextCallsBefore = vi.mocked(git.fetchThreadWorkingContext).mock.calls.length;
+    const statusCallsBefore = vi.mocked(git.fetchThreadGitStatus).mock.calls.length;
+
+    fireEvent.change(screen.getByRole('textbox', { name: 'Commit message' }), { target: { value: 'Finish work' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Commit all 1 file' }));
+
+    // Immediately shows new HEAD and keeps "Publish branch" visible while "Committed" sits beside it
+    await screen.findByText('newhead');
+    expect(screen.getByRole('button', { name: 'Publish branch' })).toBeEnabled();
+    expect(screen.getByTestId('git-action-feedback')).toHaveTextContent('Committed');
+
+    // No redundant working-context or git/status refetch triggered after write returned status
+    expect(vi.mocked(git.fetchThreadWorkingContext).mock.calls.length).toBe(contextCallsBefore);
+    expect(vi.mocked(git.fetchThreadGitStatus).mock.calls.length).toBe(statusCallsBefore);
+
+    // Manual refresh clears stale feedback
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh Git status' }));
+    await waitFor(() => expect(screen.queryByTestId('git-action-feedback')).toBeNull());
+  });
+
+  it('G1-21 & G1-23: shows truthful owner wording and HEAD copy in Details drawer, keeping view-only text for shares', async () => {
+    const { unmount } = render(<ThreadGitPanel threadId="thread" canWrite />);
+    await screen.findByText('diff a');
+    fireEvent.click(screen.getByRole('button', { name: 'Working copy details' }));
+    const ownerDetails = document.querySelector('.thread-git-details')!;
+    expect(ownerDetails.textContent).toContain('Git views and actions in this panel apply to the selected working directory');
+    expect(ownerDetails.textContent).toContain('HEAD');
+    expect(within(ownerDetails as HTMLElement).getByRole('button', { name: 'Copy HEAD commit ID' })).toBeVisible();
+    unmount();
+
+    // Read-only share still displays view-only explanation
+    render(<ThreadGitPanel threadId="thread" canWrite={false} />);
+    await screen.findByText('diff a');
+    fireEvent.click(screen.getByRole('button', { name: 'Working copy details' }));
+    const shareDetails = document.querySelector('.thread-git-details')!;
+    expect(shareDetails.textContent).toContain('Selecting a working copy here only changes this view.');
   });
 });

@@ -34,6 +34,7 @@ function makeWriteState(overrides: Partial<GitWriteState> = {}): GitWriteState {
     lastFetchedAt: null,
     clearError: vi.fn(),
     clearCommitError: vi.fn(),
+    clearFeedback: vi.fn(),
     setFeedback: vi.fn(),
     setFailed: vi.fn(),
     setCommitFailed: vi.fn(),
@@ -264,8 +265,32 @@ describe('CommitBox (G1-05, G1-10, G1-11, G1-14)', () => {
 
     expect(screen.getByRole('button', { name: 'Commit on detached HEAD' })).toBeVisible();
     const alert = screen.getByRole('alert');
-    expect(alert).toHaveTextContent('Commit blocked by repository hook');
+    expect(alert).toHaveTextContent('Blocked by repository Git hook');
     expect(alert).toHaveTextContent('pre-commit: forbidden console.log');
+  });
+
+  it('suppresses duplicate detached warning when the panel GitNotice slot already displays it', () => {
+    render(
+      <CommitBox
+        stagedCount={0}
+        unstagedCount={1}
+        status={makeStatus({ branch: null, head: 'deadbeef1234' })}
+        message="Detached commit"
+        onMessageChange={vi.fn()}
+        mode="commit"
+        onModeChange={vi.fn()}
+        textareaRef={createRef()}
+        busy={false}
+        generating={false}
+        detachedNoticeShown
+        onCreateBranchHere={vi.fn()}
+        onGenerate={vi.fn()}
+        onSubmit={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+
+    expect(screen.queryByTestId('git-detached-warning')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Commit on detached HEAD' })).toBeVisible();
   });
 
   it('visibly distinguishes Modes (radio) from Actions (immediate submit) in the commit menu', async () => {

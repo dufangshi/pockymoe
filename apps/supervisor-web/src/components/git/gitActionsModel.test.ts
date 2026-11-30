@@ -64,6 +64,25 @@ describe('resolveRemoteSyncAction (G1-10, G1-12)', () => {
     });
   });
 
+  it('never displays "Up to date" when unresolved conflicts or offline state exist', () => {
+    setLocale('en');
+    const conflicted = makeStatus({
+      operation: 'merge',
+      conflicted: ['src/conflict.ts'],
+      files: [{ path: 'src/conflict.ts', indexStatus: 'U', worktreeStatus: 'U' }],
+    });
+    expect(resolveRemoteSyncAction({ hasRepository: true, status: conflicted })).toMatchObject({
+      kind: 'conflicts',
+      label: 'Conflicts',
+      disabled: true,
+    });
+    expect(resolveRemoteSyncAction({ hasRepository: true, status: makeStatus(), offline: true })).toMatchObject({
+      kind: 'offline',
+      label: 'Offline',
+      disabled: true,
+    });
+  });
+
   it('reports detached HEAD as disabled with a reason', () => {
     setLocale('zh-CN');
     const result = resolveRemoteSyncAction({ hasRepository: true, status: makeStatus({ branch: null }) });
