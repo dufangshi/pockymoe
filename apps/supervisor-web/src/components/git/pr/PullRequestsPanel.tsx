@@ -12,6 +12,7 @@ import {
 import { Link } from 'react-router-dom';
 import { relayScopedPath } from '../../../lib/relayRoutes';
 import { fetchGitBranches, type GitBranches } from '../../../lib/gitApi';
+import { gitText } from '../../../lib/gitI18n';
 import { PullRequestList } from './review/PullRequestList';
 import { PullRequestReview } from './review/PullRequestReview';
 import { DEFAULT_QUERY, normalizeQuery } from './review/listModel';
@@ -639,7 +640,7 @@ export function PullRequestsPanel({
             aria-label={t('kind')}
             value={itemKind}
             onValueChange={handleKindChange}
-            options={[{ value: 'pr', label: t('title') }, { value: 'issue', label: t('issues') }]}
+            options={[{ value: 'pr', label: gitText('prView') }, { value: 'issue', label: t('issues') }]}
           />
           <Select
             aria-label={t('stateFilter')}

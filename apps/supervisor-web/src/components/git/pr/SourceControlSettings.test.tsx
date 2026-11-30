@@ -107,7 +107,7 @@ it('explains API vs Git credentials, shows host sign-in state and consequences, 
   expect(screen.getByText('27 / 4,000')).toBeVisible();
 
   // Immediate switches use data-switch
-  const reviewSection = screen.getByRole('region', { name: 'Pull request review' });
+  const reviewSection = screen.getByRole('region', { name: 'PR review' });
   const removeCredits = within(reviewSection).getByRole('checkbox', { name: /Remove agent credits when merging by default/i });
   expect(removeCredits).toBeChecked();
   expect(removeCredits).toHaveAttribute('data-switch');

@@ -192,7 +192,7 @@ describe('ThreadGitPanel Round 2 diff, compare & merge history flows', () => {
     ));
 
     // Open searchable base picker and select origin/release
-    fireEvent.click(screen.getByRole('button', { name: 'Base revision: main' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Base branch: main' }));
     const menu = await screen.findByRole('menu', { name: 'Choose comparison base branch or commit' });
     fireEvent.click(await within(menu).findByRole('menuitemradio', { name: /origin\/release/ }));
     await waitFor(() => expect(git.fetchThreadGitDiff).toHaveBeenLastCalledWith(

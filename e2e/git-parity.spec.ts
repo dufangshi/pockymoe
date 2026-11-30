@@ -611,7 +611,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   expect(coloredTokenCount).toBeGreaterThan(5);
 
   // Self-explanatory commit box: scope text, placeholder, visible empty reason, resolved ✨ tooltip, post-gen attribution + Change link.
-  await expect(dock.getByRole('button', { name: /^Changes scope:/ })).toContainText('Uncommitted changes (working copy)');
+  await expect(dock.getByRole('button', { name: /^Changes scope:/ })).toContainText('Uncommitted changes (working directory)');
   await expect(dock.getByPlaceholder('Commit message — describe these changes; leave blank to generate with ✨')).toBeVisible();
   await expect(dock.getByText('Write a commit message first')).toBeVisible();
   await expect(dock.getByRole('button', { name: 'Generate commit message with Codex' })).toBeVisible();
@@ -703,13 +703,13 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   // 2. Scope dropdown: Latest turn (no snapshot -> translated message), then Turn 1 (Restore… dialog).
   await dock.getByRole('button', { name: /^Changes scope:/ }).click();
   await page.getByRole('menuitemradio', { name: /Latest turn/ }).click();
-  await expect(dock.getByText('No working-copy snapshot was recorded for this turn.')).toBeVisible();
+  await expect(dock.getByText('No working-directory snapshot was recorded for this turn.')).toBeVisible();
   await expect(dock.getByText('Turn statistics unavailable')).toHaveCount(0);
 
   await dock.getByRole('button', { name: /^Changes scope:/ }).click();
   await page.getByRole('menuitemradio', { name: /Turn 1/ }).click();
   await dock.getByRole('button', { name: 'Restore…' }).click();
-  const restoreDialog = page.getByRole('dialog', { name: 'Restore working copy' });
+  const restoreDialog = page.getByRole('dialog', { name: 'Restore working directory' });
   await expect(restoreDialog.getByText('Restore before this turn')).toBeVisible();
   await expect(restoreDialog.getByText('Restore after this turn')).toBeVisible();
   await expect(restoreDialog.getByText('Affected files (1)')).toBeVisible();
@@ -778,16 +778,16 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await dock.getByRole('button', { name: 'Back to history' }).click();
   await expect(graph.getByRole('option', { name: /Rename parser module and update main/ })).toHaveAttribute('data-selected', 'true');
 
-  // Phone viewport: History graph collapses the worktree strip behind a "Worktrees (N)" bottom sheet.
+  // Phone viewport: History graph collapses the worktree strip behind a "Working directories (N)" bottom sheet.
   await page.setViewportSize({ width: 390, height: 844 });
-  const wtBtn = graph.getByRole('button', { name: /^Worktrees \(\d+\)$/ });
+  const wtBtn = graph.getByRole('button', { name: /^Working directories \(\d+\)$/ });
   await expect(wtBtn).toBeVisible();
   await wtBtn.click();
   const phoneSheet = page.getByRole('dialog', { name: 'Working directories (worktrees) · 3' });
   await expect(phoneSheet).toBeVisible();
   await expect(phoneSheet.getByRole('button', { name: /Base branch main/ })).toBeVisible();
   await expect(phoneSheet.getByRole('listitem')).toHaveCount(3);
-  await phoneSheet.getByRole('button', { name: 'Close worktree list' }).click();
+  await phoneSheet.getByRole('button', { name: 'Close working directory list' }).click();
   await expect(phoneSheet).toHaveCount(0);
   await page.setViewportSize({ width: 1440, height: 1000 });
 
@@ -848,16 +848,17 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await page.getByRole('option', { name: 'Merged' }).click();
   expect(await page.evaluate(() => localStorage.getItem('pockymoe.pr.listState'))).toBe('merged');
   await dock.getByRole('button', { name: 'Browse', exact: true }).click();
-  await expect(dock.getByText('Merged · 2 pull requests')).toBeVisible();
+  await expect(dock.getByText('Merged · 2 PRs')).toBeVisible();
   expect(prActions.some(entry => entry.action === 'list' && entry.body.state === 'merged')).toBe(true);
 
-  // Clicking "All pull requests" stays inside the dock (URL stays on /threads/:id) and shows explicit "Open in new page".
-  await dock.getByRole('button', { name: 'All pull requests' }).click();
+  // Clicking "All PRs" stays inside the dock (URL stays on /threads/:id) and shows explicit "Open in new page".
+  await dock.getByRole('button', { name: 'All PRs' }).click();
   const dockAll = dock.getByTestId('pr-dock-all');
   await expect(dockAll).toBeVisible();
   expect(page.url()).toContain(`/threads/${id}`);
   await expect(dockAll.getByRole('link', { name: 'Open in new page' })).toHaveAttribute('href', '/pull-requests');
-  await expect(dockAll.getByText('Open · 1 pull request')).toBeVisible();
+  await expect(dockAll.getByText('Open · 1 PR')).toBeVisible();
+  await expect(dockAll.locator('.pr-pills-strip.git-hscroll')).toBeVisible();
   await dockAll.getByRole('button', { name: 'Back' }).click();
 
   // Open a long PR detail at a compact viewport height -> enters the single unified PullRequestReview directly.
@@ -904,7 +905,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   const phoneBar = dock.getByTestId('pr-phone-bar');
   await expect(phoneBar).toBeVisible();
   expect((await phoneBar.boundingBox())!.height).toBeLessThanOrEqual(48);
-  await phoneBar.getByRole('button', { name: 'Back to pull requests' }).click();
+  await phoneBar.getByRole('button', { name: 'Back to PRs' }).click();
   await expect(dock.locator('.thread-git-where')).toBeVisible();
   await page.setViewportSize({ width: 1280, height: 720 });
 
@@ -987,7 +988,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
         if (vp.width >= 640) {
           await expect(dock.locator('pre[data-highlighted="true"]').first()).toBeVisible({ timeout: 8000 });
         } else {
-          await expect(dock.getByRole('complementary', { name: /更改的文件|Changed files/ })).toBeVisible({ timeout: 8000 });
+          await expect(dock.getByRole('complementary', { name: /改动的文件|Changed files/ })).toBeVisible({ timeout: 8000 });
         }
         const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
         expect(pageOverflow).toBeLessThanOrEqual(1);
@@ -1290,16 +1291,16 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
   await expect(dock.getByTestId('git-all-staged-section')).toBeVisible();
   await expect(dock.getByTestId('git-all-unstaged-section')).toBeVisible();
   await expect(dock.getByTestId('git-all-staged-section')).toContainText('已暂存的改动（1 个文件）');
-  await expect(dock.getByTestId('git-all-unstaged-section')).toContainText('未暂存更改（1 个文件）');
+  await expect(dock.getByTestId('git-all-unstaged-section')).toContainText('未暂存改动（1 个文件）');
   // Healthy state has zero notice banners (0 px slot).
   await expect(dock.locator('.git-notice')).toHaveCount(0);
   await page.screenshot({ path: `${shots}/r2-all-changes-classic-light.png` });
 
   // 2. G1-21: Details drawer shows truthful owner wording & HEAD copy.
-  await dock.getByRole('button', { name: '工作副本详情' }).click();
+  await dock.getByRole('button', { name: '工作目录详情' }).click();
   await expect(dock.locator('.thread-git-details')).toContainText('都会作用于所选工作目录');
   await expect(dock.locator('.thread-git-details')).toContainText('当前提交');
-  await dock.getByRole('button', { name: '工作副本详情' }).click();
+  await dock.getByRole('button', { name: '工作目录详情' }).click();
 
   // 3. G1-13: Failed push renders plain-language GitNotice with collapsible Details.
   pushShouldFail = true;
@@ -1331,8 +1332,8 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
   await expect(conflictNotice).toContainText('合并冲突 · 1 个文件未解决');
   await expect(dock.getByTestId('git-conflict-group')).toBeVisible();
   await expect(dock.getByTestId('git-conflict-diff')).toBeVisible();
-  await expect(dock.getByTestId('git-conflict-diff')).toContainText('当前更改 (HEAD)');
-  await expect(dock.getByTestId('git-conflict-diff')).toContainText('传入更改 (feat/incoming)');
+  await expect(dock.getByTestId('git-conflict-diff')).toContainText('当前改动 (HEAD)');
+  await expect(dock.getByTestId('git-conflict-diff')).toContainText('传入改动 (feat/incoming)');
   await expect(dock.getByTestId('git-conflict-diff').locator('[data-kind="add"]')).toHaveCount(0);
   await expect(dock.getByRole('button', { name: /^提交/ }).first()).toBeDisabled();
 

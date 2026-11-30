@@ -43,7 +43,7 @@ describe('CompareBasePicker (G1-19)', () => {
     );
 
     expect(screen.getByText('Includes committed and tracked uncommitted changes (excludes untracked files)')).toBeVisible();
-    const trigger = screen.getByRole('button', { name: 'Base revision: main' });
+    const trigger = screen.getByRole('button', { name: 'Base branch: main' });
     fireEvent.click(trigger);
 
     const menu = await screen.findByRole('menu', { name: 'Choose comparison base branch or commit' });
@@ -57,9 +57,9 @@ describe('CompareBasePicker (G1-19)', () => {
     expect(onSelectBase).toHaveBeenCalledWith('origin/release');
     expect(screen.queryByRole('menu')).toBeNull();
 
-    // Reopen and enter a custom commit SHA
+    // Reopen and enter a custom commit hash
     fireEvent.click(trigger);
-    const search = await screen.findByRole('textbox', { name: 'Filter branches or paste commit SHA…' });
+    const search = await screen.findByRole('textbox', { name: 'Filter branches or paste commit hash…' });
     fireEvent.change(search, { target: { value: 'a1b2c3d' } });
     const customOption = await screen.findByRole('menuitem', { name: 'Compare with “a1b2c3d”' });
     fireEvent.click(customOption);
@@ -67,7 +67,7 @@ describe('CompareBasePicker (G1-19)', () => {
 
     // Escape closes menu and restores focus to trigger
     fireEvent.click(trigger);
-    const searchAgain = await screen.findByRole('textbox', { name: 'Filter branches or paste commit SHA…' });
+    const searchAgain = await screen.findByRole('textbox', { name: 'Filter branches or paste commit hash…' });
     fireEvent.keyDown(searchAgain, { key: 'Escape' });
     expect(screen.queryByRole('menu')).toBeNull();
     expect(trigger).toHaveFocus();

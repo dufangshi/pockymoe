@@ -125,15 +125,15 @@ describe('thread Git inspection', () => {
     expect(git.fetchThreadGitStatus).toHaveBeenCalledWith('thread', 'a', 'device', expect.any(AbortSignal));
     expect(screen.getAllByText('feature/a')).toHaveLength(1);
     expect(screen.getByText('abc')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Copy HEAD commit ID' })).toBeVisible();
-    expect(screen.queryByText('Primary working copy')).toBeNull();
-    expect(screen.queryByText('Selecting a working copy here only changes this view.')).toBeNull();
-    const details = screen.getByRole('button', { name: 'Working copy details' });
+    expect(screen.getByRole('button', { name: 'Copy HEAD commit hash' })).toBeVisible();
+    expect(screen.queryByText('Primary working directory')).toBeNull();
+    expect(screen.queryByText('Selecting a working directory here only changes this view.')).toBeNull();
+    const details = screen.getByRole('button', { name: 'Working directory details' });
     fireEvent.click(details);
     expect(details).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByText('Primary working copy')).toBeVisible();
+    expect(screen.getByText('Primary working directory')).toBeVisible();
     expect(screen.getByText('Created by Pockymoe')).toBeVisible();
-    expect(screen.getByText('Selecting a working copy here only changes this view.')).toBeVisible();
+    expect(screen.getByText('Selecting a working directory here only changes this view.')).toBeVisible();
     expect(screen.getAllByRole('button', { name: 'Copy absolute path' })).toHaveLength(2);
     expect(screen.getByRole('note')).toHaveTextContent('Latest operation in feature/b');
     fireEvent.click(screen.getByRole('button', { name: 'View diff for src/app.rs' }));
@@ -151,8 +151,8 @@ describe('thread Git inspection', () => {
     await screen.findByText('diff b');
     await act(async () => first.resolve({ workingCopyId: 'a', area: 'worktree', patch: 'stale patch from a', truncated: false }));
     expect(screen.queryByText('stale patch from a')).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Working copy details' }));
-    expect(screen.getByText('Viewing this working copy')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Working directory details' }));
+    expect(screen.getByText('Viewing this working directory')).toBeVisible();
   });
 
   it.each([403, 404])('shows an unavailable explanation when the device returns %s', async code => {
@@ -206,7 +206,7 @@ describe('thread Git inspection', () => {
     // Selecting a commit in the graph opens its commit diff
     fireEvent.click(await screen.findByRole('option', { name: /Fix worktree paths/ }));
     await waitFor(() => expect(git.fetchThreadGitDiff).toHaveBeenLastCalledWith('thread', 'a', { area: 'commit', base: 'abc1230000000000000000000000000000000000' }, undefined, expect.any(AbortSignal)));
-    const copyCommitBtn = await screen.findByRole('button', { name: 'Copy commit ID' });
+    const copyCommitBtn = await screen.findByRole('button', { name: 'Copy commit hash' });
     expect(copyCommitBtn).toBeVisible();
     expect(within(copyCommitBtn.closest('.thread-git-commit-bar') as HTMLElement).getByText('abc1230')).toBeVisible();
     expect(screen.getByRole('button', { name: 'History' })).toHaveAttribute('aria-pressed', 'true');
@@ -240,9 +240,9 @@ describe('thread Git inspection', () => {
     expect(screen.queryByRole('combobox', { name: 'Working copy' })).toBeNull();
     expect(screen.queryByRole('note')).toBeNull();
     expect(screen.getByRole('button', { name: 'Refresh Git status' })).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: 'Working copy details' }));
-    expect(screen.queryByText('Selecting a working copy here only changes this view.')).toBeNull();
-    expect(screen.queryByText('Primary working copy')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Working directory details' }));
+    expect(screen.queryByText('Selecting a working directory here only changes this view.')).toBeNull();
+    expect(screen.queryByText('Primary working directory')).toBeNull();
     expect(screen.getByRole('button', { name: 'Copy absolute path' })).toBeVisible();
     const files = within(screen.getByRole('complementary', { name: 'Changed files' }));
     await waitFor(() => expect(files.getByRole('button', { name: 'View diff for src/app.rs' })).toHaveTextContent('+1'));
@@ -290,10 +290,10 @@ describe('thread Git inspection', () => {
   it('jumps to the working copy of a recent operation without changing the thread', async () => {
     render(<ThreadGitPanel threadId="thread" />);
     await screen.findByText('diff a');
-    fireEvent.click(screen.getByRole('button', { name: 'View that copy' }));
+    fireEvent.click(screen.getByRole('button', { name: 'View that working directory' }));
     await screen.findByText('diff b');
     expect(screen.getByTestId('git-working-dir-trigger')).toHaveTextContent('b');
-    expect(screen.queryByRole('button', { name: 'View that copy' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'View that working directory' })).toBeNull();
     expect(screen.getByRole('note')).toHaveTextContent('Latest operation was here');
     expect(git.fetchThreadGitStatus).toHaveBeenLastCalledWith('thread', 'b', undefined, expect.any(AbortSignal));
   });
@@ -364,7 +364,7 @@ describe('thread Git inspection', () => {
     vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({ workingCopyId: 'a', branch: 'feature/a', head: 'abc', upstream: 'origin/feature/a', ahead: 0, behind: 0, files: [], truncated: false });
     vi.mocked(git.fetchThreadGitDiff).mockImplementation(async (_id, copy, input) => ({ workingCopyId: copy, area: input.area, truncated: false, patch: '' }));
     render(<ThreadGitPanel threadId="thread" canWrite />);
-    expect(await screen.findByText('Working tree clean')).toBeVisible();
+    expect(await screen.findByText('Working directory clean')).toBeVisible();
     expect(screen.queryByRole('button', { name: 'All diffs' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Up to date' })).toBeDisabled();
   });
@@ -409,7 +409,7 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     // Switch scope to Latest turn (unavailable snapshot -> translated message, never raw English)
     fireEvent.click(screen.getByRole('button', { name: /^Changes scope:/ }));
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /Latest turn/ }));
-    expect(await screen.findByText('No working-copy snapshot was recorded for this turn.')).toBeVisible();
+    expect(await screen.findByText('No working-directory snapshot was recorded for this turn.')).toBeVisible();
     expect(screen.queryByText('Turn statistics unavailable')).toBeNull();
 
     // Switch scope to Turn 1 (available snapshot -> Restore… dialog with both choices)
@@ -417,7 +417,7 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /Turn 1/ }));
     await waitFor(() => expect(git.fetchThreadGitDiff).toHaveBeenLastCalledWith('thread', 'a', { area: 'turn', turnId: 'turn-1' }, undefined, expect.any(AbortSignal)));
     fireEvent.click(screen.getByRole('button', { name: 'Restore…' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Restore working copy' });
+    const dialog = await screen.findByRole('dialog', { name: 'Restore working directory' });
     expect(within(dialog).getByText('Restore before this turn')).toBeVisible();
     expect(within(dialog).getByText('Restore after this turn')).toBeVisible();
     expect(await within(dialog).findByText('Affected files (1)')).toBeVisible();
@@ -454,7 +454,7 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     await screen.findByRole('button', { name: 'View diff for src/app.rs' });
 
     // Scope trigger ARIA label includes active scope and file count; commit box has self-explanatory placeholder and visible empty reason
-    expect(screen.getByRole('button', { name: 'Changes scope: Uncommitted changes (working copy), 1 file' })).toHaveTextContent('Uncommitted changes (working copy)');
+    expect(screen.getByRole('button', { name: 'Changes scope: Uncommitted changes (working directory), 1 file' })).toHaveTextContent('Uncommitted changes (working directory)');
     expect(screen.getByPlaceholderText('Commit message — describe these changes; leave blank to generate with ✨')).toBeVisible();
     expect(screen.getByText('Write a commit message first')).toBeVisible();
 
@@ -652,7 +652,7 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     // Switch to t3code: header updates immediately, scope resets to Uncommitted, and skeleton shows while loading.
     fireEvent.click(within(repoMenu).getByRole('menuitemradio', { name: /t3code/ }));
     expect(screen.getByTestId('git-repo-trigger')).toHaveTextContent('t3code');
-    expect(screen.getByRole('button', { name: /^Changes scope: Uncommitted changes/ })).toHaveTextContent('Uncommitted changes (working copy)');
+    expect(screen.getByRole('button', { name: /^Changes scope: Uncommitted changes/ })).toHaveTextContent('Uncommitted changes (working directory)');
     expect(await screen.findByTestId('git-list-skeleton')).toBeVisible();
     expect(screen.getByTestId('git-diff-skeleton')).toBeVisible();
 
@@ -1234,18 +1234,18 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
   it('G1-21 & G1-23: shows truthful owner wording and HEAD copy in Details drawer, keeping view-only text for shares', async () => {
     const { unmount } = render(<ThreadGitPanel threadId="thread" canWrite />);
     await screen.findByText('diff a');
-    fireEvent.click(screen.getByRole('button', { name: 'Working copy details' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Working directory details' }));
     const ownerDetails = document.querySelector('.thread-git-details')!;
     expect(ownerDetails.textContent).toContain('Git views and actions in this panel apply to the selected working directory');
     expect(ownerDetails.textContent).toContain('HEAD');
-    expect(within(ownerDetails as HTMLElement).getByRole('button', { name: 'Copy HEAD commit ID' })).toBeVisible();
+    expect(within(ownerDetails as HTMLElement).getByRole('button', { name: 'Copy HEAD commit hash' })).toBeVisible();
     unmount();
 
     // Read-only share still displays view-only explanation
     render(<ThreadGitPanel threadId="thread" canWrite={false} />);
     await screen.findByText('diff a');
-    fireEvent.click(screen.getByRole('button', { name: 'Working copy details' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Working directory details' }));
     const shareDetails = document.querySelector('.thread-git-details')!;
-    expect(shareDetails.textContent).toContain('Selecting a working copy here only changes this view.');
+    expect(shareDetails.textContent).toContain('Selecting a working directory here only changes this view.');
   });
 });

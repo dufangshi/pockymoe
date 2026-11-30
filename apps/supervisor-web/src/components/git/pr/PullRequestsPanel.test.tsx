@@ -152,7 +152,7 @@ it('opens PullRequestReview directly from a linked PR row (single detail view) a
   // Phone back bar shows repo context and returns to the PR list cleanly.
   const phoneBar = screen.getByTestId('pr-phone-bar');
   expect(within(phoneBar).getByText('a/b · feat/auth')).toBeVisible();
-  fireEvent.click(within(phoneBar).getByRole('button', { name: 'Back to pull requests' }));
+  fireEvent.click(within(phoneBar).getByRole('button', { name: 'Back to PRs' }));
   await screen.findByRole('button', { name: /#42.*Review me/ });
   expect(onDetailOpenChange).toHaveBeenLastCalledWith(false);
 });
@@ -199,8 +199,8 @@ it('shows Create worktree setup failure and output inside the unified review vie
     setup: { completed: false, error: 'Setup command 1 failed', output: ['Installing dependencies', 'Missing local fixture'] },
   });
   fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
-  fireEvent.click(await screen.findByRole('menuitem', { name: 'Create worktree' }));
-  await screen.findByText('Worktree created; setup failed');
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Create working directory' }));
+  await screen.findByText('Working directory created; setup failed');
   expect(screen.getByText(/Installing dependencies/)).toBeTruthy();
   expect(screen.getByText(/Missing local fixture/)).toBeTruthy();
 });
@@ -221,13 +221,13 @@ it('pre-fills New pull request with current branch and default branch, folds Sta
       hasRemote
     />,
   );
-  await screen.findByText('No linked pull requests or issues');
+  await screen.findByText('No linked PRs or issues');
   expect(screen.queryByText('Publish repository')).toBeNull();
   // Cleanup suggestions stays hidden when there are 0 suggestions.
   expect(screen.queryByRole('button', { name: /Cleanup suggestions/ })).toBeNull();
 
-  // Open New pull request: Head branch pre-filled with feat/auth, Base branch pre-filled with main, Stack folded.
-  fireEvent.click(screen.getByRole('button', { name: 'New pull request' }));
+  // Open New PR: Head branch pre-filled with feat/auth, Base branch pre-filled with main, Stack folded.
+  fireEvent.click(screen.getByRole('button', { name: 'New PR' }));
   const form = await screen.findByTestId('pr-create-form');
   expect(within(form).getByLabelText('Head branch')).toHaveValue('feat/auth');
   expect(within(form).getByRole('combobox', { name: 'Base branch' })).toHaveTextContent('main');
@@ -290,13 +290,16 @@ it('remembers the state filter per browser, sends state to host list, and keeps 
   await waitFor(() =>
     expect(action).toHaveBeenCalledWith('thread', 'list', expect.objectContaining({ kind: 'pr', state: 'merged' }), undefined),
   );
-  expect(await screen.findByText('Merged · 1 pull request')).toBeVisible();
+  expect(await screen.findByText('Merged · 1 PR')).toBeVisible();
   expect(screen.getByRole('button', { name: '#99 Merged cleanup' })).toBeVisible();
 
-  // Clicking All pull requests opens the list inside the dock with an explicit Open in new page link
-  fireEvent.click(screen.getByRole('button', { name: 'All pull requests' }));
+  // Clicking All PRs opens the list inside the dock with an explicit Open in new page link and horizontal scroll filter strip
+  fireEvent.click(screen.getByRole('button', { name: 'All PRs' }));
   const dockAll = await screen.findByTestId('pr-dock-all');
   expect(within(dockAll).getByRole('link', { name: 'Open in new page' })).toHaveAttribute('href', '/pull-requests');
-  expect(await within(dockAll).findByText('Open · 1 pull request')).toBeVisible();
+  expect(await within(dockAll).findByText('Open · 1 PR')).toBeVisible();
   expect(within(dockAll).getByText('Review me')).toBeVisible();
+  const filterStrip = dockAll.querySelector('.pr-pills-strip.git-hscroll');
+  expect(filterStrip).not.toBeNull();
+  expect(within(filterStrip as HTMLElement).getByRole('group', { name: 'Filters' })).toHaveClass('pr-pills');
 });
