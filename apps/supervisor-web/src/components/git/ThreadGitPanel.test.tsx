@@ -417,7 +417,7 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     render(<ThreadGitPanel threadId="thread" canWrite />);
     const picker = await screen.findByRole('button', { name: 'Branch: feature/a' });
     fireEvent.click(picker);
-    const search = await screen.findByRole('searchbox', { name: 'Search or create branch…' });
+    const search = await screen.findByRole('combobox', { name: 'Search or create branch…' });
     expect(screen.getByText('current')).toBeVisible();
     expect(screen.getByText('default')).toBeVisible();
     expect(screen.getByText('remote')).toBeVisible();
@@ -446,10 +446,10 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     expect(screen.getByPlaceholderText('Commit message — describe these changes; leave blank to generate with ✨')).toBeVisible();
     expect(screen.getByText('Write a commit message first')).toBeVisible();
 
-    // Primary split action focuses commit box when dirty and empty, and shows status hint
+    // Header stays remote sync only (never a second Commit button), with dirty hint beside it (G1-10, G1-12).
     expect(screen.getByText('1 changed file')).toBeVisible();
-    fireEvent.click(screen.getByRole('button', { name: 'Commit…' }));
-    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Commit message' })).toHaveFocus());
+    expect(screen.queryByRole('button', { name: 'Commit…' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Up to date' })).toBeVisible();
 
     // Generate button names the resolved source and passes all: true because nothing is staged
     const generateBtn = await screen.findByRole('button', { name: 'Generate commit message with Codex' });
@@ -467,7 +467,7 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/commit', { workingCopyId: 'a', message: 'Update app logic', amend: false, all: true, confirmRunning: false }, 'dev-1'));
   });
 
-  it('runs Sync (ffOnly pull then push) and stops before pushing if pull fails', async () => {
+  it('opens the diverged strategy dialog on Sync and stops before pushing if pull fails', async () => {
     vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({
       workingCopyId: 'a',
       branch: 'feature/a',
@@ -479,11 +479,13 @@ describe('owner write controls, branch picker, split action, commit box, and tur
       files: [],
       truncated: false,
     });
-    vi.mocked(git.gitWrite).mockRejectedValueOnce(new Error('Not possible to fast-forward'));
+    vi.mocked(git.gitWrite).mockRejectedValueOnce(new Error('CONFLICT (content): Merge conflict in src/app.rs'));
     render(<ThreadGitPanel threadId="thread" canWrite />);
     const syncBtn = await screen.findByRole('button', { name: 'Sync ↓1 ↑2' });
     fireEvent.click(syncBtn);
-    await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/pull', { workingCopyId: 'a', mode: 'ffOnly', confirmRunning: false }, undefined));
+    const dialog = await screen.findByRole('dialog', { name: 'Branch has diverged' });
+    fireEvent.click(within(dialog).getByRole('button', { name: /Merge remote changes/ }));
+    await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/pull', { workingCopyId: 'a', mode: 'merge', confirmRunning: false }, undefined));
     // Must NOT have called git/push after failed pull
     expect(git.gitWrite).not.toHaveBeenCalledWith('thread', 'git/push', expect.anything(), expect.anything());
   });

@@ -533,12 +533,13 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   const dock = page.getByTestId('thread-git');
   const files = dock.getByRole('complementary', { name: 'Changed files' });
 
-  // 1. Dirty state: grouped Staged + Changes list (rename + modified + binary), Commit… split button, CommitBox visible.
+  // 1. Dirty state: grouped Staged + Changes list (rename + modified + binary), header stays remote Sync ↓1 ↑2 (G1-10, G1-12), CommitBox is the sole commit control.
   await expect(files.getByText('Staged Changes')).toBeVisible();
   await expect(files.getByText('Changes', { exact: true })).toBeVisible();
   await expect(files.getByRole('button', { name: 'View diff for src/parser.rs' })).toBeVisible();
   await expect(files.getByRole('button', { name: 'View diff for assets/icon.png' })).toContainText('Binary');
-  await expect(dock.getByRole('button', { name: 'Commit…', exact: true })).toBeVisible();
+  await expect(dock.getByRole('button', { name: 'Sync ↓1 ↑2', exact: true })).toBeVisible();
+  await expect(dock.getByRole('button', { name: 'Commit…', exact: true })).toHaveCount(0);
   await expect(dock.getByText('+    new();', { exact: false })).toBeVisible();
 
   // Syntax highlighting present in diffs (Shiki tokens with color styles across languages, preserving add/del lines).
@@ -564,16 +565,25 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect(dock.getByText('1 / 1')).toBeVisible();
   await dock.getByRole('button', { name: 'Close find' }).click();
 
-  // Open BranchPicker, verify badges, search and create a branch.
+  // Open BranchPicker, verify combobox semantics, visible "New branch…", badges, search and create a branch.
   await dock.getByRole('button', { name: 'Branch: feature/parser' }).click();
   const branchDialog = page.getByRole('dialog', { name: 'Switch or create branch' });
   await expect(branchDialog.getByText('current')).toBeVisible();
   await expect(branchDialog.getByText('default')).toBeVisible();
   await expect(branchDialog.getByText('remote')).toBeVisible();
-  await branchDialog.getByRole('searchbox', { name: 'Search or create branch…' }).fill('feat/clean-ui');
+  await expect(branchDialog.getByRole('button', { name: 'New branch…' })).toBeVisible();
+  await branchDialog.getByRole('combobox', { name: 'Search or create branch…' }).fill('feat/clean-ui');
   await branchDialog.getByRole('option', { name: 'Create branch “feat/clean-ui”' }).click();
   await expect.poll(() => writes.some(w => w.path.endsWith('/git/branchCreate'))).toBe(true);
   await expect.poll(() => writes.some(w => w.path.endsWith('/git/checkout'))).toBe(true);
+
+  // Clicking Sync ↓1 ↑2 opens the diverged strategy dialog instead of failing on ff-only (G1-02).
+  await dock.getByRole('button', { name: 'Sync ↓1 ↑2', exact: true }).click();
+  const divergedDialog = page.getByRole('dialog', { name: 'Branch has diverged' });
+  await expect(divergedDialog.getByRole('button', { name: /Merge remote changes/ })).toBeVisible();
+  await expect(divergedDialog.getByRole('button', { name: /Rebase onto remote/ })).toBeVisible();
+  await expect(divergedDialog.getByRole('button', { name: /Fetch only/ })).toBeVisible();
+  await divergedDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
 
   // Generate commit message, verify attribution & Change -> Source control settings, then commit staged file.
   await dock.getByRole('button', { name: 'Generate commit message with Codex' }).click();
@@ -620,7 +630,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   // Reopen Git inspector to test History commit graph: worktree-led horizontal strip with
   // comparison base pill, real thread attribution / No thread, row ⋯ menu, wheel horizontal
   // scroll, stacked ref badges, commit open/back, phone sheet, uncommitted jump, and 404 fallback.
-  await page.getByRole('button', { name: /^Git/ }).first().click();
+  await page.getByRole('button', { name: /^Thread panel/ }).first().click();
   await dock.getByRole('button', { name: 'History', exact: true }).click();
   const graph = dock.getByTestId('git-graph');
   await expect(graph).toBeVisible();
@@ -703,11 +713,20 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await dock.getByRole('button', { name: 'Refresh Git status' }).click();
   await expect(dock.getByRole('button', { name: 'Up to date' })).toBeDisabled();
 
-  // Check action menu lists every named action.
+  // Check action menu lists every named action (including pull modes and stash list).
   await dock.getByRole('button', { name: 'More Git actions' }).click();
   const actionMenu = page.getByRole('menu', { name: 'More Git actions' });
-  for (const label of ['Fetch', 'Pull', 'Push', 'Stash changes', 'Pop stash', 'New branch…']) {
-    await expect(actionMenu.getByRole('menuitem', { name: new RegExp(label) })).toBeVisible();
+  for (const label of [
+    'Fetch',
+    'Pull (fast-forward)',
+    'Pull (merge)',
+    'Pull (rebase)',
+    'Push',
+    'Stash changes',
+    'Stashes (0)…',
+    'New branch…',
+  ]) {
+    await expect(actionMenu.getByRole('menuitem', { name: label, exact: true })).toBeVisible();
   }
   await page.keyboard.press('Escape');
 
