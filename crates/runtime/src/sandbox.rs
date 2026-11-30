@@ -266,6 +266,54 @@ impl SandboxManager {
         self.lifecycle(id, Operation::Delete).await
     }
 
+    /// Replace the limits, image and boot record a later start, rebuild or
+    /// reassignment deploys (a new admin-signed sandbox record). Nothing is sent
+    /// to Dokploy; a running sandbox keeps its container until it is rebuilt.
+    /// The connection's caps apply, and a sandbox that holds capacity is
+    /// checked against the budget with its new limits.
+    pub async fn respec(
+        &self,
+        id: &str,
+        limits: &EnvironmentLimitsDto,
+        image: &str,
+        sandbox_record: &str,
+    ) -> Result<SandboxResourceDto> {
+        let _operation = self.lock(id).await?;
+        let record = self.record(id)?;
+        ensure!(
+            record.dto.state != SandboxResourceState::Deleted,
+            "sandbox has been deleted"
+        );
+        let connection = self.environments.connection(&record.dto.connection_id)?;
+        let (_, limits) = resolve_limits(None, Some(limits), &connection)?;
+        validate_worker_image(image)?;
+        if let Some(deployment) = &record.deployment {
+            let mut next = deployment.clone();
+            next.sandbox_record = sandbox_record.into();
+            validate_deployment(&next)?;
+        }
+        self.environments.write(|store| {
+            if store
+                .sandboxes
+                .get(id)
+                .is_some_and(|record| record.resource_active)
+            {
+                ensure_budget(store, Some(id), Some(&limits), &store.sandbox_budget)?;
+            }
+            let record = sandbox_mut(store, id)?;
+            if record.dto.limits != limits || record.dto.image != image {
+                record.dto.size = None;
+            }
+            record.dto.limits = limits;
+            record.dto.image = image.into();
+            if let Some(deployment) = &mut record.deployment {
+                deployment.sandbox_record = sandbox_record.into();
+            }
+            record.dto.updated_at = now();
+            Ok(record.dto.clone())
+        })
+    }
+
     /// The escrowed secret, for the caller to release to the assignee only.
     pub fn enrollment_secret(&self, id: &str) -> Result<Option<String>> {
         Ok(self.record(id)?.enroll_secret)

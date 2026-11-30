@@ -272,6 +272,7 @@ resource is empty and `composeStatus` is `done`; `error` fails the step.
 | Rebuild | Fixed `down --remove-orphans`, optionally a new image, then Start. Volumes stay |
 | Reassign | `down`, fixed `volume rm -f pmsbx-<id>-state` (and `-work` unless `keepWork`), new token, key, record and secret, then Start |
 | Delete | `down`, `volume rm -f` of both volumes, `compose.delete` with `deleteVolumes: true`. The record stays as `deleted` without secrets |
+| Respec | Nothing; replaces the limits, image and boot record that the next start, rebuild or reassignment deploys, within the connection's caps and, for a sandbox that holds capacity, the budget |
 
 Fixed commands run through Dokploy's deployment runner on the resource's
 server; no caller command is accepted. A Supervisor restart during an operation

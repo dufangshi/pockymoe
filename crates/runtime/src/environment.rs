@@ -1708,5 +1708,7 @@ fn persist(directory: &Path, store: &Store) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture;
 #[cfg(test)]
 pub(crate) mod tests;

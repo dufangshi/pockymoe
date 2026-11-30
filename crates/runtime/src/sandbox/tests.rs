@@ -740,3 +740,56 @@ async fn a_busy_sandbox_blocks_neither_environments_nor_other_sandboxes() {
     .is_err());
     drop(held);
 }
+
+#[tokio::test]
+async fn respec_changes_what_the_next_deploy_uses_within_caps_and_budget() {
+    let lab = Lab::new().await;
+    let (_, sandboxes, connection) = lab.provisioner("p").await;
+    sandboxes
+        .create(&create_request("sbx-respec", &connection))
+        .await
+        .unwrap();
+    let medium = SandboxSize::Medium.limits();
+    let image = "ghcr.io/dufangshi/pockymoe-sandbox:0.0.2";
+    let dto = sandboxes
+        .respec("sbx-respec", &medium, image, "eyJyZXZpc2lvbiI6Mn0")
+        .await
+        .unwrap();
+    assert_eq!((dto.limits.clone(), dto.image.as_str()), (medium, image));
+    assert_eq!(dto.size, None);
+    assert!(
+        lab.calls("/api/compose.update").is_empty(),
+        "nothing is sent to Dokploy"
+    );
+    // The connection's cap and an unpinned image are refused.
+    let mut huge = SandboxSize::Large.limits();
+    huge.cpu = 16.0;
+    assert!(sandboxes
+        .respec("sbx-respec", &huge, image, "eyJ9")
+        .await
+        .is_err());
+    assert!(sandboxes
+        .respec(
+            "sbx-respec",
+            &SandboxSize::Small.limits(),
+            "ghcr.io/x/y:latest",
+            "eyJ9"
+        )
+        .await
+        .is_err());
+    // A running sandbox is checked against the budget with its new limits.
+    sandboxes.start("sbx-respec").await.unwrap();
+    assert!(lab.running_env().unwrap()["POCKYMOE_SANDBOX_RECORD"] == "eyJyZXZpc2lvbiI6Mn0");
+    sandboxes
+        .save_budget(&SandboxBudgetDto {
+            max_running: 1,
+            max_cpu: 4.0,
+            max_memory_bytes: 8 * 1024 * 1024 * 1024,
+        })
+        .await
+        .unwrap();
+    assert!(sandboxes
+        .respec("sbx-respec", &SandboxSize::Large.limits(), image, "eyJ9")
+        .await
+        .is_err());
+}
