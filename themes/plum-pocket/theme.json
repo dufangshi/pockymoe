@@ -35,7 +35,10 @@
     "grok": { "avatar": "assets/agents/grok.webp", "peek": "assets/agents/composer-peek-grok.webp" },
     "cursor": { "avatar": "assets/agents/cursor.webp", "peek": "assets/agents/composer-peek-cursor.webp" },
     "copilot": { "avatar": "assets/agents/copilot.webp", "peek": "assets/agents/composer-peek-copilot.webp" },
-    "opencode": { "avatar": "assets/agents/opencode.webp", "peek": "assets/agents/composer-peek-opencode.webp" }
+    "opencode": { "avatar": "assets/agents/opencode.webp", "peek": "assets/agents/composer-peek-opencode.webp" },
+    "antigravity": { "avatar": "assets/agents/antigravity.webp" },
+    "qwen": { "avatar": "assets/agents/qwen.webp" },
+    "kimi": { "avatar": "assets/agents/kimi.webp" }
   },
   "features": [
     "workbench.phoneDrawerTools",

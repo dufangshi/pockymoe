@@ -27,7 +27,8 @@ describe('built-in Plum Pocket pack', () => {
     expect(css).toContain('"plum-pocket--Nunito"');
     expect(css).toContain(':root:root:root[data-theme-preset="plum-pocket"]');
     expect(css).toContain('--theme-agent-avatar: url("/themes/plum-pocket/assets/agents/codex.webp?v=test")');
-    // Unlisted harnesses (antigravity, qwen, kimi) intentionally resolve to Plum Pocket's default mascot.
+    // Antigravity, Qwen and Kimi have their own mascots; a harness the pack does not list keeps the default one.
+    for (const agent of ['antigravity', 'qwen', 'kimi']) expect(css).toContain(`--theme-agent-avatar: url("/themes/plum-pocket/assets/agents/${agent}.webp?v=test")`);
     expect(css).toContain(':root[data-theme-preset="plum-pocket"], :root[data-theme-preset="plum-pocket"] [data-agent] { --theme-agent-avatar: url("/themes/plum-pocket/assets/agents/agent.webp?v=test"); --theme-agent-peek: none; }');
   });
 });

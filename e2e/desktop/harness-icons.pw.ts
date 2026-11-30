@@ -246,9 +246,9 @@ for (const pack of ['classic', 'terminal', 'plum-pocket'] as const) {
         expect(byAgent['custom-bot']).toContain('/themes/terminal/assets/agents/agent.svg');
       } else {
         expect(byAgent.claude).toContain('/themes/plum-pocket/assets/agents/claude.webp');
-        expect(byAgent.antigravity).toContain('/themes/plum-pocket/assets/agents/agent.webp');
-        expect(byAgent.qwen).toContain('/themes/plum-pocket/assets/agents/agent.webp');
-        expect(byAgent.kimi).toContain('/themes/plum-pocket/assets/agents/agent.webp');
+        expect(byAgent.antigravity).toContain('/themes/plum-pocket/assets/agents/antigravity.webp');
+        expect(byAgent.qwen).toContain('/themes/plum-pocket/assets/agents/qwen.webp');
+        expect(byAgent.kimi).toContain('/themes/plum-pocket/assets/agents/kimi.webp');
       }
 
       // Verify narrow truncating tab keeps full avatar width while its title truncates.
