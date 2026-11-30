@@ -1,5 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 
@@ -390,4 +390,69 @@ test('dragging the terminal panel keeps the buffer steady and resizes the shell 
   expect((await panel.boundingBox())!.height).toBeGreaterThan(200);
   await expect(visibleRows(page)).toContainText('drag-marker\n');
   expect(await lines()).toBeLessThanOrEqual(linesBefore);
+});
+
+test('desktop terminal prints pwd/ls/cat output under ~/.config/... and reports PTY vs delivered bytes in Details', async ({ page, request }, testInfo) => {
+  test.skip(testInfo.project.name !== 'desktop-chromium', 'Desktop terminal output and details');
+  await page.addInitScript(() => localStorage.setItem('remote-codex.locale', 'en'));
+  await page.setViewportSize({ width: 1280, height: 860 });
+
+  // Isolated fake HOME inside the test workspace so ~/.config/... never reads the host's real config.
+  const absPath = path.resolve(process.env.E2E_WORKSPACE_ROOT!, `terminal-config-${randomUUID()}`);
+  const fakeHome = path.join(absPath, 'fake-home');
+  const fakeConfigDir = path.join(fakeHome, '.config', 'sample-app');
+  await mkdir(fakeConfigDir, { recursive: true });
+  const fakeValue = 'fake-config-token-0123456789abcdef0123456789abcdef0123456789abcd';
+  await writeFile(path.join(fakeConfigDir, 'sample-api-key'), `${fakeValue}\n`, 'utf8');
+
+  const workspace = await (await request.post(`${base}/api/workspaces`, { data: { absPath, label: 'Terminal config output' } })).json();
+  const started = await request.post(`${base}/api/threads/start`, {
+    data: { workspaceId: workspace.id, title: 'Terminal config check', provider: 'codex', model: 'ios-e2e-stream', approvalMode: 'yolo' },
+  });
+  expect(started.ok()).toBeTruthy();
+  const startedJson = await started.json();
+  const id = startedJson.id ?? startedJson.thread.id;
+
+  await page.goto(`/threads/${id}`);
+  await expect(page.getByTestId('primary-pane').getByRole('textbox', { name: 'Prompt', exact: true })).toBeVisible();
+  await page.getByRole('navigation', { name: 'Workspace tools', exact: true }).getByRole('button', { name: 'Terminal', exact: true }).click();
+  const panel = page.getByTestId('workbench-bottom-panel');
+  const rows = visibleRows(page);
+  await expect(rows).toContainText('$', { timeout: 20_000 });
+
+  await page.keyboard.type(`export HOME=${JSON.stringify(fakeHome)}`);
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('cat ~/.config/sample-app/sample-api-key');
+  await page.keyboard.press('Enter');
+  await expect(rows).toContainText(fakeValue);
+
+  await page.keyboard.type('cd ~/.config/sample-app && pwd');
+  await page.keyboard.press('Enter');
+  const normalizedRows = async () => (await rows.innerText()).replace(/\s+/g, '');
+  await expect.poll(normalizedRows).toContain(fakeConfigDir.replace(/\s+/g, ''));
+
+  await page.keyboard.type('ls');
+  await page.keyboard.press('Enter');
+  await expect(rows).toContainText('sample-api-key');
+
+  // Survives reload and still prints pwd output cleanly.
+  await page.reload();
+  await expect(panel).toBeVisible();
+  await expect(rows).toContainText('sample-api-key', { timeout: 20_000 });
+  await page.locator('.shell-pane-host:visible').click({ position: { x: 50, y: 35 } });
+  await page.keyboard.type('echo after-reload-pwd && pwd');
+  await page.keyboard.press('Enter');
+  await expect(rows).toContainText('after-reload-pwd');
+  await expect.poll(normalizedRows).toContain(fakeConfigDir.replace(/\s+/g, ''));
+
+  // Terminal Details dialog displays non-zero PTY vs delivered byte counts.
+  await panel.getByTestId('terminal-more').click();
+  await page.getByRole('menuitem', { name: 'Details', exact: true }).click();
+  const dialog = page.getByTestId('terminal-details-dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByTestId('terminal-details-pty-bytes')).toContainText(/[1-9][\d,]*\s*B/);
+  await expect(dialog.getByTestId('terminal-details-delivered-bytes')).toContainText(/[1-9][\d,]*\s*B/);
+  await expect(dialog.getByTestId('terminal-details-lagged-chunks')).toContainText('0 chunks');
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog).toBeHidden();
 });

@@ -83,6 +83,15 @@ pub(crate) async fn websocket_loop_scoped(
     drop(session);
 }
 
+async fn recv_shell(
+    rx: &mut Option<tokio::sync::broadcast::Receiver<crate::shells::ShellOutput>>,
+) -> Result<crate::shells::ShellOutput, tokio::sync::broadcast::error::RecvError> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_socket_session(
     state: Arc<Supervisor>,
     mut incoming: mpsc::Receiver<Value>,
@@ -95,7 +104,6 @@ async fn run_socket_session(
     // Dropped with this task, also when a relay client or the tunnel goes away.
     let viewer = state.harness_viewer();
     let mut events = state.bus.subscribe();
-    let mut shells = crate::shells::hub().subscribe_all();
     if output
         .send(
             serde_json::to_value(SupervisorConnectedEnvelope {
@@ -156,7 +164,7 @@ async fn run_socket_session(
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
-            shell = shells.recv() => {
+            shell = recv_shell(&mut client_state.shell_rx), if client_state.shell_rx.is_some() => {
                 match shell {
                     Ok(shell) => {
                         let Some(message) = client_state.shell_message(shell) else {
@@ -169,10 +177,23 @@ async fn run_socket_session(
                             break;
                         }
                     }
+                    // Skipped terminal chunks would leave silent holes on screen.
+                    // Record the lag and close the socket so the pane reconnects
+                    // and replays the current terminal state cleanly.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                        tracing::warn!(skipped, "supervisor socket client lagged terminal output");
+                        if let Some(shell_id) = client_state.attached_shell_id.as_deref() {
+                            crate::shells::hub().record_lag(shell_id, skipped);
+                            tracing::warn!(
+                                shell_id,
+                                skipped,
+                                "supervisor socket client lagged terminal output; closing to resync"
+                            );
+                        }
+                        break;
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        client_state.shell_rx = None;
+                    }
                 }
             }
         }
@@ -219,6 +240,8 @@ struct SocketClientState {
     viewer_id: Option<String>,
     /// Output up to this sequence was already sent as the attach replay.
     replayed_seq: u64,
+    /// Per-shell output receiver, populated only while attached to a terminal.
+    shell_rx: Option<tokio::sync::broadcast::Receiver<crate::shells::ShellOutput>>,
 }
 
 impl SocketClientState {
@@ -231,6 +254,7 @@ impl SocketClientState {
         if shell.exited {
             self.attached_shell_id = None;
             self.viewer_id = None;
+            self.shell_rx = None;
             return Some(json!({
                 "type": "shell.exited",
                 "shellId": shell.shell_id,
@@ -238,7 +262,14 @@ impl SocketClientState {
                 "payload": { "threadId": shell.thread_id, "state": "exited" }
             }));
         }
-        let mut payload = json!({ "data": shell.data });
+        let mut payload = json!({
+            "data": shell.data,
+            "ptyBytesRead": shell.diagnostics.pty_bytes_read,
+            "ptyChunksRead": shell.diagnostics.pty_chunks_read,
+            "replayBytes": shell.diagnostics.replay_bytes,
+            "replayTrimmed": shell.diagnostics.replay_trimmed,
+            "laggedChunks": shell.diagnostics.lagged_chunks,
+        });
         if let Some(running) = crate::shells::hub().command_running(&shell.shell_id) {
             payload["isCommandRunning"] = json!(running);
         }
@@ -275,20 +306,24 @@ fn handle_client_message(message: &Value, state: &mut SocketClientState) -> Vec<
             if let Err(error) = crate::shells::hub().resize(id, cols as u16, rows as u16) {
                 return shell_error(message, "resize_failed", &error.to_string());
             }
-            let (replay, replayed_seq) = match crate::shells::hub().replay(id) {
-                Ok(replay) => replay,
+            let attachment = match crate::shells::hub().attach(id) {
+                Ok(attachment) => attachment,
                 Err(error) => return shell_error(message, "shell_not_found", &error.to_string()),
             };
             let viewer_id = Uuid::new_v4().to_string();
             state.attached_shell_id = Some(id.to_string());
             state.viewer_id = Some(viewer_id.clone());
-            state.replayed_seq = replayed_seq;
+            state.replayed_seq = attachment.seq;
+            state.shell_rx = Some(attachment.receiver);
             let mut messages = vec![
                 json!({
                     "type": "shell.connected",
                     "shellId": id,
                     "timestamp": now_rfc3339(),
-                    "payload": { "viewerId": viewer_id }
+                    "payload": {
+                        "viewerId": viewer_id,
+                        "diagnostics": attachment.diagnostics.to_json()
+                    }
                 }),
                 json!({
                     "type": "shell.status",
@@ -301,13 +336,21 @@ fn handle_client_message(message: &Value, state: &mut SocketClientState) -> Vec<
                     }
                 }),
             ];
-            if !replay.is_empty() {
+            if !attachment.replay.is_empty() {
                 // The browser resets xterm before attaching; replay restores the screen.
                 messages.push(json!({
                     "type": "shell.output",
                     "shellId": id,
                     "timestamp": now_rfc3339(),
-                    "payload": { "data": replay, "replay": true }
+                    "payload": {
+                        "data": attachment.replay,
+                        "replay": true,
+                        "ptyBytesRead": attachment.diagnostics.pty_bytes_read,
+                        "ptyChunksRead": attachment.diagnostics.pty_chunks_read,
+                        "replayBytes": attachment.diagnostics.replay_bytes,
+                        "replayTrimmed": attachment.diagnostics.replay_trimmed,
+                        "laggedChunks": attachment.diagnostics.lagged_chunks,
+                    }
                 }));
             }
             messages
@@ -324,6 +367,7 @@ fn handle_client_message(message: &Value, state: &mut SocketClientState) -> Vec<
             let viewer_id = viewer_id.to_string();
             state.attached_shell_id = None;
             state.viewer_id = None;
+            state.shell_rx = None;
             vec![json!({
                 "type": "shell.detached",
                 "shellId": shell_id,
@@ -428,15 +472,16 @@ mod tests {
         panic!("shell output never contained {needle}");
     }
 
-    fn next_message(
-        state: &mut SocketClientState,
-        output: &mut tokio::sync::broadcast::Receiver<crate::shells::ShellOutput>,
-        until: impl Fn(&Value) -> bool,
-    ) -> Vec<Value> {
+    fn next_message(state: &mut SocketClientState, until: impl Fn(&Value) -> bool) -> Vec<Value> {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut seen = Vec::new();
         while Instant::now() < deadline {
-            match output.try_recv() {
+            let result = state
+                .shell_rx
+                .as_mut()
+                .expect("attached shell receiver")
+                .try_recv();
+            match result {
                 Ok(chunk) => {
                     if let Some(message) = state.shell_message(chunk) {
                         let done = until(&message);
@@ -524,7 +569,6 @@ mod tests {
     fn attach_replays_recent_output_once_and_reports_exit() {
         let cwd = tempfile::tempdir().unwrap();
         let hub = crate::shells::hub();
-        let mut output = hub.subscribe_all();
         let (id, _) = hub
             .create(
                 "thread-replay",
@@ -543,11 +587,22 @@ mod tests {
             &json!({ "type": "shell.attach", "shellId": id, "cols": 100, "rows": 30 }),
             &mut state,
         );
+        let connected = attached
+            .iter()
+            .find(|message| message["type"] == "shell.connected")
+            .expect("attach emits shell.connected");
+        assert!(
+            connected["payload"]["diagnostics"]["ptyBytesRead"]
+                .as_u64()
+                .unwrap_or(0)
+                > 0
+        );
         let replay = attached
             .iter()
             .find(|message| message["type"] == "shell.output")
             .expect("attach replays existing output");
         assert_eq!(replay["payload"]["replay"], true);
+        assert!(replay["payload"]["ptyBytesRead"].as_u64().unwrap_or(0) > 0);
         assert!(replay["payload"]["data"]
             .as_str()
             .unwrap()
@@ -555,7 +610,7 @@ mod tests {
 
         // Output queued before attach is already part of the replay and must not repeat.
         hub.write(&id, "printf 'after-%s\\n' attach\n").unwrap();
-        let live = next_message(&mut state, &mut output, |message| {
+        let live = next_message(&mut state, |message| {
             message["payload"]["data"]
                 .as_str()
                 .unwrap_or_default()
@@ -565,15 +620,92 @@ mod tests {
             .as_str()
             .unwrap_or_default()
             .contains("before-attach")));
+        assert!(
+            live.last().unwrap()["payload"]["ptyBytesRead"]
+                .as_u64()
+                .unwrap_or(0)
+                >= replay["payload"]["ptyBytesRead"].as_u64().unwrap()
+        );
 
         hub.write(&id, "exit\n").unwrap();
-        let exited = next_message(&mut state, &mut output, |message| {
-            message["type"] == "shell.exited"
-        });
+        let exited = next_message(&mut state, |message| message["type"] == "shell.exited");
         let last = exited.last().unwrap();
         assert_eq!(last["payload"]["threadId"], "thread-replay");
         assert_eq!(last["payload"]["state"], "exited");
         assert!(hub.get(&id).is_err(), "an exited shell is no longer listed");
         assert!(hub.list_for_thread("thread-replay").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_client_that_lags_terminal_output_is_disconnected_to_resync_and_counts_lag() {
+        let (_dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
+        let cwd = tempfile::tempdir().unwrap();
+        let hub = crate::shells::hub();
+        let (id, _) = hub
+            .create(
+                "thread-lag",
+                "workspace-lag",
+                cwd.path().to_str().unwrap(),
+                80,
+                24,
+                None,
+            )
+            .unwrap();
+        let (output, mut outgoing) = mpsc::channel();
+        let session = SocketSession::spawn(state.clone(), output);
+        let connected = outgoing.recv().await.expect("connected envelope");
+        assert_eq!(connected["type"], "supervisor.connected");
+        assert!(session.send(json!({
+            "type": "shell.attach",
+            "shellId": id,
+            "cols": 80,
+            "rows": 24
+        })));
+        // Wait until the session task has attached to the shell.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let message = outgoing.recv().await.expect("shell attach message");
+                if message["type"] == "shell.status" && message["payload"]["state"] == "attached" {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("shell attached");
+
+        // Overflow the per-shell broadcast buffer synchronously on the single-threaded
+        // test runtime before the session task can drain it.
+        hub.push_synthetic_output_for_test(&id, 2500).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while outgoing.recv().await.is_some() {}
+        })
+        .await
+        .expect("a lagging terminal socket closes so the viewer reconnects and replays");
+
+        let info = hub.get(&id).unwrap();
+        assert!(
+            info["diagnostics"]["laggedChunks"].as_u64().unwrap() > 0,
+            "expected laggedChunks to be recorded, got {:?}",
+            info["diagnostics"]
+        );
+
+        // Reattaching after disconnect replays the latest chunks without silent holes.
+        let mut reattached = SocketClientState::default();
+        let messages = handle_client_message(
+            &json!({ "type": "shell.attach", "shellId": id, "cols": 80, "rows": 24 }),
+            &mut reattached,
+        );
+        let replay = messages
+            .iter()
+            .find(|message| message["type"] == "shell.output")
+            .expect("reattach replays latest output");
+        assert!(replay["payload"]["data"]
+            .as_str()
+            .unwrap()
+            .contains("synthetic-chunk-2499"));
+        assert!(replay["payload"]["laggedChunks"].as_u64().unwrap() > 0);
+
+        hub.terminate(&id).unwrap();
     }
 }

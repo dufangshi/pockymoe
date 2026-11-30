@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -14,6 +15,38 @@ use uuid::Uuid;
 /// pane) sees the recent screen instead of a blank terminal.
 const REPLAY_LIMIT: usize = 256 * 1024;
 
+/// Per-shell output channel capacity. Isolating each terminal keeps a noisy
+/// shell from lagging or dropping output in another terminal.
+const SHELL_OUTPUT_CAPACITY: usize = 2048;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShellDiagnostics {
+    pub pty_bytes_read: u64,
+    pub pty_chunks_read: u64,
+    pub replay_bytes: usize,
+    pub replay_trimmed: bool,
+    pub lagged_chunks: u64,
+}
+
+impl ShellDiagnostics {
+    pub(crate) fn to_json(self) -> Value {
+        json!({
+            "ptyBytesRead": self.pty_bytes_read,
+            "ptyChunksRead": self.pty_chunks_read,
+            "replayBytes": self.replay_bytes,
+            "replayTrimmed": self.replay_trimmed,
+            "laggedChunks": self.lagged_chunks,
+        })
+    }
+}
+
+#[derive(Default)]
+struct ShellCounters {
+    pty_bytes_read: AtomicU64,
+    pty_chunks_read: AtomicU64,
+    lagged_chunks: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct ShellOutput {
     pub shell_id: String,
@@ -23,6 +56,14 @@ pub struct ShellOutput {
     /// skips broadcast chunks at or below it, so no output is shown twice.
     pub seq: u64,
     pub exited: bool,
+    pub diagnostics: ShellDiagnostics,
+}
+
+pub(crate) struct ShellAttachment {
+    pub replay: String,
+    pub seq: u64,
+    pub diagnostics: ShellDiagnostics,
+    pub receiver: broadcast::Receiver<ShellOutput>,
 }
 
 #[derive(Default)]
@@ -77,39 +118,83 @@ impl ReplayBuffer {
         let text = std::mem::take(&mut self.pending) + chunk;
         let bytes = text.as_bytes();
         let mut i = 0;
-        while let Some(found) = text[i..].find("\x1b[?") {
+        while let Some(found) = bytes[i..].iter().position(|&b| b == 0x1b) {
             let start = i + found;
-            let mut end = start + 3;
-            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b';') {
-                end += 1;
-            }
-            if end == bytes.len() {
-                // Cut across chunks: finish it with the next one (bounded).
-                if end - start <= 64 {
-                    self.pending = text[start..].to_string();
-                }
+            if start + 1 == bytes.len() {
+                self.pending = text[start..].to_string();
                 return;
             }
-            let on = match bytes[end] {
-                b'h' => Some(true),
-                b'l' => Some(false),
-                _ => None,
-            };
-            if let Some(on) = on {
-                for mode in text[start + 3..end]
-                    .split(';')
-                    .filter_map(|m| m.parse::<u16>().ok())
-                {
-                    if !REPLAYED_MODES.contains(&mode) {
-                        continue;
+            match bytes[start + 1] {
+                // RIS (ESC c): full terminal reset clears tracked private modes.
+                b'c' => {
+                    self.modes.clear();
+                    i = start + 2;
+                }
+                b'[' => {
+                    if start + 2 == bytes.len() {
+                        self.pending = text[start..].to_string();
+                        return;
                     }
-                    match self.modes.iter_mut().find(|(m, _)| *m == mode) {
-                        Some(entry) => entry.1 = on,
-                        None => self.modes.push((mode, on)),
+                    match bytes[start + 2] {
+                        // DECSTR (CSI ! p): soft terminal reset clears tracked private modes.
+                        b'!' => {
+                            if start + 3 == bytes.len() {
+                                self.pending = text[start..].to_string();
+                                return;
+                            }
+                            if bytes[start + 3] == b'p' {
+                                self.modes.clear();
+                                i = start + 4;
+                            } else {
+                                i = if bytes[start + 3] == 0x1b {
+                                    start + 3
+                                } else {
+                                    start + 4
+                                };
+                            }
+                        }
+                        b'?' => {
+                            let mut end = start + 3;
+                            while end < bytes.len()
+                                && (bytes[end].is_ascii_digit() || bytes[end] == b';')
+                            {
+                                end += 1;
+                            }
+                            if end == bytes.len() {
+                                // Cut across chunks: finish it with the next one (bounded).
+                                if end - start <= 64 {
+                                    self.pending = text[start..].to_string();
+                                }
+                                return;
+                            }
+                            let on = match bytes[end] {
+                                b'h' => Some(true),
+                                b'l' => Some(false),
+                                _ => None,
+                            };
+                            if let Some(on) = on {
+                                for mode in text[start + 3..end]
+                                    .split(';')
+                                    .filter_map(|m| m.parse::<u16>().ok())
+                                {
+                                    if !REPLAYED_MODES.contains(&mode) {
+                                        continue;
+                                    }
+                                    match self.modes.iter_mut().find(|(m, _)| *m == mode) {
+                                        Some(entry) => entry.1 = on,
+                                        None => self.modes.push((mode, on)),
+                                    }
+                                }
+                            }
+                            i = if bytes[end] == 0x1b { end } else { end + 1 };
+                        }
+                        0x1b => i = start + 2,
+                        _ => i = start + 3,
                     }
                 }
+                0x1b => i = start + 1,
+                _ => i = start + 2,
             }
-            i = end + 1;
         }
     }
 
@@ -133,8 +218,7 @@ struct LiveShell {
     writer: Mutex<Box<dyn Write + Send>>,
     master: Mutex<Box<dyn MasterPty + Send>>,
     child: Mutex<Box<dyn Child + Send + Sync>>,
-    #[allow(dead_code)]
-    events: broadcast::Sender<String>,
+    output: broadcast::Sender<ShellOutput>,
     thread_id: String,
     /// The harness a sign-in terminal signs in; such a terminal belongs to no thread.
     sign_in: Option<String>,
@@ -146,6 +230,7 @@ struct LiveShell {
     created_at: String,
     metadata: Arc<Mutex<ShellMetadata>>,
     replay: Arc<Mutex<ReplayBuffer>>,
+    counters: Arc<ShellCounters>,
 }
 
 struct ShellMetadata {
@@ -156,9 +241,9 @@ struct ShellMetadata {
     last_activity_at: Option<String>,
 }
 
+#[derive(Default)]
 struct HubState {
     shells: HashMap<String, LiveShell>,
-    all: broadcast::Sender<ShellOutput>,
 }
 
 pub struct ShellHub {
@@ -167,12 +252,8 @@ pub struct ShellHub {
 
 impl Default for ShellHub {
     fn default() -> Self {
-        let (all, _) = broadcast::channel(256);
         Self {
-            inner: Arc::new(Mutex::new(HubState {
-                shells: HashMap::new(),
-                all,
-            })),
+            inner: Arc::new(Mutex::new(HubState::default())),
         }
     }
 }
@@ -333,18 +414,16 @@ impl ShellHub {
         }
         let mut reader = pair.master.try_clone_reader()?;
         let writer = pair.master.take_writer()?;
-        let (tx, _) = broadcast::channel(64);
-        let events = tx.clone();
+        let (output_tx, _) = broadcast::channel(SHELL_OUTPUT_CAPACITY);
+        let reader_output = output_tx.clone();
 
-        let all = {
-            let hub = self.inner.lock().unwrap();
-            hub.all.clone()
-        };
         let hub_state = self.inner.clone();
         let output_id = id.clone();
         let output_thread = thread_id.to_string();
         let replay = Arc::new(Mutex::new(ReplayBuffer::default()));
         let output_replay = replay.clone();
+        let counters = Arc::new(ShellCounters::default());
+        let output_counters = counters.clone();
         let now = now_rfc3339();
         let metadata = Arc::new(Mutex::new(ShellMetadata {
             label: label.and_then(|label| {
@@ -371,6 +450,9 @@ impl ShellHub {
                         {
                             break;
                         }
+                        output_counters
+                            .pty_bytes_read
+                            .fetch_add(n as u64, Ordering::Relaxed);
                         // Keep an incomplete UTF-8 sequence for the next read instead
                         // of replacing it, so split CJK/emoji output stays intact.
                         pending.extend_from_slice(&buf[..n]);
@@ -389,17 +471,28 @@ impl ShellHub {
                         metadata.updated_at = activity_at.clone();
                         metadata.last_activity_at = Some(activity_at);
                         drop(metadata);
-                        let _ = events.send(data.clone());
                         // Sequence and broadcast under the replay lock; attach snapshots
-                        // under the same lock, which makes the split exact.
+                        // and subscribes under the same lock, which makes the split exact.
                         let mut replay = output_replay.lock().unwrap();
                         let seq = replay.push(&data);
-                        let _ = all.send(ShellOutput {
+                        let pty_chunks_read = output_counters
+                            .pty_chunks_read
+                            .fetch_add(1, Ordering::Relaxed)
+                            + 1;
+                        let diagnostics = ShellDiagnostics {
+                            pty_bytes_read: output_counters.pty_bytes_read.load(Ordering::Relaxed),
+                            pty_chunks_read,
+                            replay_bytes: replay.data.len(),
+                            replay_trimmed: replay.trimmed,
+                            lagged_chunks: output_counters.lagged_chunks.load(Ordering::Relaxed),
+                        };
+                        let _ = reader_output.send(ShellOutput {
                             shell_id: output_id.clone(),
                             thread_id: output_thread.clone(),
                             data,
                             seq,
                             exited: false,
+                            diagnostics,
                         });
                     }
                 }
@@ -426,13 +519,23 @@ impl ShellHub {
             if let Some(on_exit) = on_exit {
                 on_exit();
             }
-            let seq = output_replay.lock().unwrap().seq + 1;
-            let _ = all.send(ShellOutput {
+            let replay = output_replay.lock().unwrap();
+            let seq = replay.seq + 1;
+            let diagnostics = ShellDiagnostics {
+                pty_bytes_read: output_counters.pty_bytes_read.load(Ordering::Relaxed),
+                pty_chunks_read: output_counters.pty_chunks_read.load(Ordering::Relaxed),
+                replay_bytes: replay.data.len(),
+                replay_trimmed: replay.trimmed,
+                lagged_chunks: output_counters.lagged_chunks.load(Ordering::Relaxed),
+            };
+            drop(replay);
+            let _ = reader_output.send(ShellOutput {
                 shell_id: output_id,
                 thread_id: output_thread,
                 data: String::new(),
                 seq,
                 exited: true,
+                diagnostics,
             });
         };
         self.inner.lock().unwrap().shells.insert(
@@ -441,7 +544,7 @@ impl ShellHub {
                 writer: Mutex::new(writer),
                 master: Mutex::new(pair.master),
                 child: Mutex::new(child),
-                events: tx,
+                output: output_tx,
                 execution,
                 host_receipt,
                 thread_id: thread_id.into(),
@@ -452,6 +555,7 @@ impl ShellHub {
                 created_at: now,
                 metadata,
                 replay,
+                counters,
             },
         );
         // Start reading only once the entry exists, so an immediate exit removes it.
@@ -566,10 +670,6 @@ impl ShellHub {
         anyhow::ensure!(!failed, "thread terminal cleanup could not be confirmed");
         Ok(())
     }
-    pub fn subscribe_all(&self) -> broadcast::Receiver<ShellOutput> {
-        self.inner.lock().unwrap().all.subscribe()
-    }
-
     pub fn list_for_thread(&self, thread_id: &str) -> Vec<Value> {
         let hub = self.inner.lock().unwrap();
         hub.shells
@@ -583,7 +683,46 @@ impl ShellHub {
         self.shell_json(id)
     }
 
+    /// Snapshot recent output and subscribe to live output for this shell under
+    /// the same replay lock so no chunk can fall between replay and streaming.
+    pub(crate) fn attach(&self, id: &str) -> Result<ShellAttachment> {
+        let hub = self.inner.lock().unwrap();
+        let shell = hub
+            .shells
+            .get(id)
+            .ok_or_else(|| anyhow!("shell not found"))?;
+        if let Some(context) = &shell.execution {
+            context.checked()?;
+        }
+        let replay = shell.replay.lock().unwrap();
+        let receiver = shell.output.subscribe();
+        let diagnostics = ShellDiagnostics {
+            pty_bytes_read: shell.counters.pty_bytes_read.load(Ordering::Relaxed),
+            pty_chunks_read: shell.counters.pty_chunks_read.load(Ordering::Relaxed),
+            replay_bytes: replay.data.len(),
+            replay_trimmed: replay.trimmed,
+            lagged_chunks: shell.counters.lagged_chunks.load(Ordering::Relaxed),
+        };
+        Ok(ShellAttachment {
+            replay: replay.snapshot(),
+            seq: replay.seq,
+            diagnostics,
+            receiver,
+        })
+    }
+
+    pub(crate) fn record_lag(&self, id: &str, skipped: u64) {
+        let hub = self.inner.lock().unwrap();
+        if let Some(shell) = hub.shells.get(id) {
+            shell
+                .counters
+                .lagged_chunks
+                .fetch_add(skipped, Ordering::Relaxed);
+        }
+    }
+
     /// Recent output for a new viewer and the last sequence it covers.
+    #[cfg(test)]
     pub(crate) fn replay(&self, id: &str) -> Result<(String, u64)> {
         let hub = self.inner.lock().unwrap();
         let shell = hub
@@ -595,6 +734,47 @@ impl ShellHub {
         }
         let replay = shell.replay.lock().unwrap();
         Ok((replay.snapshot(), replay.seq))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_synthetic_output_for_test(&self, id: &str, count: usize) -> Result<()> {
+        let hub = self.inner.lock().unwrap();
+        let shell = hub
+            .shells
+            .get(id)
+            .ok_or_else(|| anyhow!("shell not found"))?;
+        let mut replay = shell.replay.lock().unwrap();
+        for index in 0..count {
+            let data = format!("synthetic-chunk-{index}\r\n");
+            let bytes = data.len() as u64;
+            let pty_bytes_read = shell
+                .counters
+                .pty_bytes_read
+                .fetch_add(bytes, Ordering::Relaxed)
+                + bytes;
+            let pty_chunks_read = shell
+                .counters
+                .pty_chunks_read
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            let seq = replay.push(&data);
+            let diagnostics = ShellDiagnostics {
+                pty_bytes_read,
+                pty_chunks_read,
+                replay_bytes: replay.data.len(),
+                replay_trimmed: replay.trimmed,
+                lagged_chunks: shell.counters.lagged_chunks.load(Ordering::Relaxed),
+            };
+            let _ = shell.output.send(ShellOutput {
+                shell_id: id.to_string(),
+                thread_id: shell.thread_id.clone(),
+                data,
+                seq,
+                exited: false,
+                diagnostics,
+            });
+        }
+        Ok(())
     }
 
     fn shell_json(&self, id: &str) -> Result<Value> {
@@ -623,6 +803,15 @@ impl ShellHub {
     fn shell_value(shell: &LiveShell, id: &str) -> Value {
         let command_running = shell.command_running();
         let metadata = shell.metadata.lock().unwrap();
+        let replay = shell.replay.lock().unwrap();
+        let diagnostics = ShellDiagnostics {
+            pty_bytes_read: shell.counters.pty_bytes_read.load(Ordering::Relaxed),
+            pty_chunks_read: shell.counters.pty_chunks_read.load(Ordering::Relaxed),
+            replay_bytes: replay.data.len(),
+            replay_trimmed: replay.trimmed,
+            lagged_chunks: shell.counters.lagged_chunks.load(Ordering::Relaxed),
+        };
+        drop(replay);
         json!({
             "id": id,
             // Empty for a sign-in terminal, which belongs to no thread.
@@ -640,7 +829,8 @@ impl ShellHub {
             "lastActivityAt": metadata.last_activity_at,
             "cols": metadata.cols,
             "rows": metadata.rows,
-            "commandRunning": command_running
+            "commandRunning": command_running,
+            "diagnostics": diagnostics.to_json()
         })
     }
 }
@@ -846,5 +1036,99 @@ mod replay_tests {
             &snapshot[..40]
         );
         assert!(!snapshot[..40].contains("1049h"));
+    }
+
+    #[test]
+    fn ris_and_decstr_clear_tracked_modes_even_across_chunk_boundaries() {
+        let mut replay = ReplayBuffer::default();
+        replay.push("\x1b[?2004h\x1b[?1049h\x1b[?1000h");
+        // Full reset (RIS = ESC c) split across two reads.
+        replay.push("before\x1b");
+        replay.push("cafter\r\n");
+        let filler = format!("normal line {}\r\n", "a".repeat(64));
+        for _ in 0..(REPLAY_LIMIT / filler.len() + 20) {
+            replay.push(&filler);
+        }
+        let snapshot = replay.snapshot();
+        assert!(
+            !snapshot.starts_with("\x1b[?"),
+            "RIS should clear prior private modes, got {:?}",
+            &snapshot[..40]
+        );
+
+        // Soft reset (DECSTR = CSI ! p) split across reads.
+        replay.push("\x1b[?1049h\x1b[?1006h\x1b[!");
+        replay.push("pback-to-normal\r\n");
+        for _ in 0..(REPLAY_LIMIT / filler.len() + 20) {
+            replay.push(&filler);
+        }
+        let snapshot = replay.snapshot();
+        assert!(
+            !snapshot.starts_with("\x1b[?"),
+            "DECSTR should clear prior private modes, got {:?}",
+            &snapshot[..40]
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod isolation_and_diagnostics_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use tokio::sync::broadcast::error::TryRecvError;
+
+    #[test]
+    fn noisy_terminal_does_not_lag_or_drop_output_from_another_terminal() {
+        let hub = ShellHub::default();
+        let cwd = std::env::temp_dir();
+        let (quiet_id, _) = hub
+            .create("t-iso", "w-iso", cwd.to_str().unwrap(), 80, 24, None)
+            .unwrap();
+        let (noisy_id, _) = hub
+            .create("t-iso", "w-iso", cwd.to_str().unwrap(), 80, 24, None)
+            .unwrap();
+
+        let mut attached = hub.attach(&quiet_id).unwrap();
+
+        // Flood the second terminal well past the old global 256-slot channel.
+        hub.push_synthetic_output_for_test(&noisy_id, 600).unwrap();
+
+        hub.write(&quiet_id, "printf 'isolated-output-marker\\n'\n")
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut collected = attached.replay;
+        while Instant::now() < deadline && !collected.contains("isolated-output-marker") {
+            match attached.receiver.try_recv() {
+                Ok(chunk) => {
+                    assert_eq!(chunk.shell_id, quiet_id);
+                    if chunk.seq > attached.seq {
+                        collected.push_str(&chunk.data);
+                    }
+                }
+                Err(TryRecvError::Empty) => thread::sleep(Duration::from_millis(20)),
+                Err(TryRecvError::Lagged(skipped)) => {
+                    panic!("quiet terminal receiver lagged by {skipped} chunks because of another terminal");
+                }
+                Err(TryRecvError::Closed) => panic!("quiet terminal channel closed early"),
+            }
+        }
+        assert!(
+            collected.contains("isolated-output-marker"),
+            "quiet terminal output missing; saw {collected:?}"
+        );
+
+        let info = hub.get(&quiet_id).unwrap();
+        let diag = &info["diagnostics"];
+        assert!(
+            diag["ptyBytesRead"].as_u64().unwrap() >= "isolated-output-marker".len() as u64,
+            "expected ptyBytesRead to count output bytes, got {diag:?}"
+        );
+        assert!(diag["ptyChunksRead"].as_u64().unwrap() >= 1);
+        assert!(diag["replayBytes"].as_u64().unwrap() >= "isolated-output-marker".len() as u64);
+        assert_eq!(diag["laggedChunks"].as_u64().unwrap(), 0);
+
+        hub.terminate(&quiet_id).unwrap();
+        hub.terminate(&noisy_id).unwrap();
     }
 }

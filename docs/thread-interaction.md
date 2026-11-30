@@ -1001,10 +1001,19 @@ a vertical drag does the same, one row per row of travel.
 A viewer that opens or reopens a terminal replays its last 256 KiB of output. The
 Supervisor tracks the private modes in effect (alternate screen, mouse tracking and
 encodings, alternate scroll, application cursor keys, bracketed paste, focus
-reports, cursor visibility); once older output has been dropped, the replay starts
-with them, and it starts at a line or an escape sequence, never inside one. Before,
-a long Codex session pushed its startup mode switches out of the replay, so a
-reopened page drew Codex in the normal buffer and the wheel never reached it.
+reports, cursor visibility), clearing them on full or soft terminal resets (`ESC c`
+and `CSI ! p`); once older output has been dropped, the replay starts with them,
+and it starts at a line or an escape sequence, never inside one. Before, a long
+Codex session pushed its startup mode switches out of the replay, so a reopened
+page drew Codex in the normal buffer and the wheel never reached it.
+
+Each terminal streams on its own Supervisor output channel so heavy output in one
+terminal cannot lag another. If an attached viewer falls behind that terminal's
+channel, the Supervisor records the skipped chunk count and closes the socket so
+the pane automatically reconnects and replays instead of leaving silent output
+holes. The terminal's **Details** dialog (in its `⋯` / tab menu) shows per-terminal
+bytes read from the PTY versus bytes delivered to the browser, replay buffer size,
+lagged chunk count and a one-click Reconnect action.
 
 ## Terminal clipboard
 
