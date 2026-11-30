@@ -1168,6 +1168,17 @@ pub(crate) fn attachment_counts(
     )
 }
 
+/// Whether a sandbox project's ceiling gives more than reading: control,
+/// file writes or starting conversations. Such an org-managed attachment
+/// needs the assignee's approval of each member whatever the record's
+/// `requireApproval` says, as the sandbox device enforces too
+/// (docs/sandboxes.md, Org-managed attachments).
+fn above_read(c: &pockymoe_protocol::org::Ceiling) -> bool {
+    c.thread_access == pockymoe_protocol::org::ThreadAccess::Control
+        || c.workspace_access == pockymoe_protocol::org::WorkspaceAccess::Write
+        || c.can_create_threads
+}
+
 /// Make the sandbox's attachment rows match the head's projects: whole-device
 /// rows owned by the assignee, linked in `relay_org_sandbox_attachments`.
 /// Rows of projects no longer listed go; owner approvals go when the owner
@@ -1243,7 +1254,7 @@ fn sync_attachments(
                 p.ceiling.thread_access.as_str(),
                 p.ceiling.workspace_access.as_str(),
                 p.ceiling.can_create_threads,
-                p.require_approval,
+                p.require_approval || above_read(&p.ceiling),
                 json,
                 now
             ],

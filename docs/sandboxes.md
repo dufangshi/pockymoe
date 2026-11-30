@@ -472,7 +472,13 @@ Each project of the stored head's newest admin-signed revision is an attachment
 row on the relay (`relay_project_attachments`, linked to the sandbox in
 `relay_org_sandbox_attachments`) with the record's `attachmentId`, device,
 ceiling and `requireApproval`, the assignee as its owner and the record as its
-`record`. Project access and project messaging use it like any attachment,
+`record`. A ceiling above read (`threadAccess: "control"`,
+`workspaceAccess: "write"` or `canCreateThreads`) needs the assignee's
+approval of each member whatever the record's `requireApproval` says, as on
+the sandbox device: the row is stored with `requireApproval: true`, so project
+access, previews and project messaging through it wait for an owner approval
+(`PUT /relay/attachments/{id}/approvals`, `403 owner_approval_pending` until
+then). A read ceiling needs none unless the record asks for it. Project access and project messaging use it like any attachment,
 while the record's signer still counts (an admin of the pinned revision and of
 the head), the sandbox is not deleted and its assignee's key is the one the
 record names. The assignee may detach it, an admin revokes it with an

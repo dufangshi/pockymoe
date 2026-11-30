@@ -7,8 +7,8 @@ use crate::orgs::tests::{
     account, certificate, code_of, kid, revocation, roster, sign, uid, v, Fixture,
 };
 use pockymoe_protocol::org::{
-    provisioner_signing_input, sandbox_signing_input, Ceiling, ProjectRole, Roster, RosterPin,
-    SandboxPreset, SandboxProject, SandboxSpec, ThreadAccess, WorkspaceAccess,
+    provisioner_signing_input, sandbox_signing_input, Ceiling, MembershipCertificate, ProjectRole,
+    Roster, RosterPin, SandboxPreset, SandboxProject, SandboxSpec, ThreadAccess, WorkspaceAccess,
 };
 use reqwest::Method;
 
@@ -68,6 +68,8 @@ struct World {
     genesis: Roster,
     /// Revision 2: founder and admin2.
     r2: Roster,
+    /// member's contributor certificate of "Web".
+    membership: MembershipCertificate,
     project: String,
 }
 
@@ -129,6 +131,7 @@ impl World {
             genesis,
             r2,
             project,
+            membership: c,
         };
         let d = delegation(&w.org, P, "founder", &w.genesis, now_ms());
         w.f.ok(
@@ -728,6 +731,35 @@ async fn a_record_must_name_the_allocated_device_the_provisioner_and_a_member() 
     assert_eq!(body["reassigned"], true, "outsider instead of member");
     assert!(body.get("deviceToken").is_none());
     assert_eq!(w.put(1, "founder", &r).await.1["update"], "unchanged");
+    // A control ceiling needs the assignee's approval of each member, though
+    // the record does not ask for it.
+    let (status, access) = w.access("member", &device).await;
+    assert_eq!(
+        (status, code_of(&access)),
+        (StatusCode::FORBIDDEN, Some("owner_approval_pending"))
+    );
+    let mut approval = pockymoe_protocol::org::OwnerApproval {
+        version: 1,
+        attachment_id: b64(101),
+        org_id: w.org.clone(),
+        project_id: w.project.clone(),
+        member_account_key_id: kid("member"),
+        certificate_hash: records::membership_hash(&w.membership),
+        approved_at: now_ms(),
+        owner_account_key_id: kid("outsider"),
+        signature: String::new(),
+    };
+    approval.signature = sign(
+        "outsider",
+        &pockymoe_protocol::org::approval_signing_input(&approval),
+    );
+    w.f.ok(
+        Method::PUT,
+        &format!("/relay/attachments/{}/approvals", b64(101)),
+        "outsider",
+        Some(json!({"approvals": [v(&approval)]})),
+    )
+    .await;
     let (status, access) = w.access("member", &device).await;
     assert_eq!(status, StatusCode::OK, "{access}");
     assert_eq!(access["source"], "project");
@@ -2112,4 +2144,54 @@ async fn hand_offs_and_redeliveries_are_rate_limited_and_the_state_is_capped() {
         .await;
     assert_eq!(state["sandboxRecordsTruncated"], true);
     assert!(state["sandboxRecords"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_read_ceiling_needs_no_approval_and_anything_more_does() {
+    let w = World::new("sbx-approval").await;
+    let (device, _) = w.create(1, "outsider").await;
+    let mut r = w.record(1, &device, 1, None, "outsider", "founder");
+    r.projects[0].ceiling = Ceiling {
+        thread_access: ThreadAccess::Read,
+        workspace_access: WorkspaceAccess::Read,
+        can_create_threads: false,
+    };
+    World::resign(&mut r, "founder");
+    assert_eq!(w.put(1, "founder", &r).await.0, StatusCode::OK);
+    assert_eq!(w.access("member", &device).await.1["source"], "project");
+    // File writes alone need approval: the row says so too.
+    for (thread, workspace, create) in [
+        (ThreadAccess::Read, WorkspaceAccess::Write, false),
+        (ThreadAccess::Control, WorkspaceAccess::None, false),
+        (ThreadAccess::Control, WorkspaceAccess::Read, true),
+    ] {
+        let prev = w.put(1, "founder", &r).await.1["sandbox"]["record"].clone();
+        let prev: SandboxRecord = serde_json::from_value(prev).unwrap();
+        let mut next = w.record(
+            1,
+            &device,
+            prev.revision + 1,
+            Some(&prev),
+            "outsider",
+            "founder",
+        );
+        next.projects[0].ceiling = Ceiling {
+            thread_access: thread,
+            workspace_access: workspace,
+            can_create_threads: create,
+        };
+        World::resign(&mut next, "founder");
+        assert_eq!(w.put(1, "founder", &next).await.0, StatusCode::OK);
+        let (status, body) = w.access("member", &device).await;
+        assert_eq!(
+            (status, code_of(&body)),
+            (StatusCode::FORBIDDEN, Some("owner_approval_pending")),
+            "{thread:?} {workspace:?} {create}"
+        );
+        let required: bool =
+            w.f.sql("SELECT require_approval FROM relay_project_attachments")
+                .await;
+        assert!(required);
+        r = next;
+    }
 }
