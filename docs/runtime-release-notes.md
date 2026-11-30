@@ -1,13 +1,10 @@
-Open a thread in official VS Code, previews that only Pockymoe can frame, and the groundwork for organisations and projects.
+Organizations and projects in the Web, and VS Code in the thread dock.
 
 **New**
 
-- **Official VS Code through Remote Tunnels.** A device's VS Code tab installs Microsoft's VS Code command-line tool (downloaded from Microsoft after you accept its licence, checked against Microsoft's checksum), signs it in with GitHub or Microsoft in a terminal in the browser, and keeps a tunnel running. Then "Open in VS Code" on a thread or workspace opens that folder in vscode.dev in a new tab, with the Marketplace and your extensions. Only the device owner sees it. Microsoft carries the tunnel's traffic, and the signed-in account gets full access to the device.
-- **Embeddable previews.** `pockymoe preview create --embed` lets a preview appear inside the Pockymoe Web; the side-panel editor that uses it comes next.
-- **Organisations and projects, groundwork.** Devices now verify signed organisation and project records themselves (rosters, attachments, memberships, revocations), and the Relay stores them. Nothing is visible yet; the pages come in a later release.
-
-**Fixes**
-
-- **Previews can no longer be framed by other sites.** A preview now allows framing only by the Pockymoe Web itself; before, another page on the same domain could frame it.
+- **Organizations and projects.** An organization is a group of accounts with admins; a Relay operator creates it and names its first admin. Admins create projects, invite people (both sides check a safety code), add them to projects as viewers or contributors, and promote or remove admins — every change is signed in the admin's browser with their account key. Find it under Organizations in the account menu.
+- **Devices in projects.** "Add to project…" on a device (or a few of its workspaces) gives that project's members access up to the ceiling you choose, optionally only after you approve each member. A protected device verifies every organization record itself and never trusts the Relay's word for it; removing a member ends their access at once. Devices you reach through a project are grouped in the device switcher, and each project has its own page.
+- **VS Code in the thread dock.** The VS Code plugin (Settings → Plugins, Linux devices) runs the open-source openvscode-server and shows it beside a thread, opened at the thread's folder. Only the device owner gets it, like a terminal. It stops after 15 idle minutes.
+- **`pockymoe device projects`, `project list`, `project show`** show which projects a device belongs to.
 
 Update a device from Settings → Check/Update.
