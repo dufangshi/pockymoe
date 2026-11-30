@@ -1,25 +1,26 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
-import { ChevronLeft, ExternalLink, FileCode2, GitCommitHorizontal, GitMerge, Link2, ListChecks, Map as MapIcon, MessageSquareText, MessagesSquare, MoreHorizontal, RefreshCw, type LucideIcon } from 'lucide-react';
-import { ErrorMark, Select, confirmAsync, copyText, matchesSendModKey } from '@pockymoe/thread-ui';
+import { useCallback, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
+import { ChevronLeft, ExternalLink, Eye, EyeOff, FileCode2, GitBranchPlus, GitCommitHorizontal, GitMerge, Link2, ListChecks, Map as MapIcon, MessageSquareText, MessagesSquare, MoreHorizontal, Pencil, RefreshCw, X, type LucideIcon } from 'lucide-react';
+import { ErrorMark, PathChip, Select, confirmAsync, copyText, matchesSendModKey } from '@pockymoe/thread-ui';
 import { useI18n } from '@pockymoe/thread-ui/i18n';
 import { useNavigate } from 'react-router-dom';
 import { FormDialog } from '../../../FormDialog';
 import { threadHref } from '../../../../lib/relayRoutes';
 import { seedThreadDraft } from '../../../../pages/useThreadDrafts';
-import { reviewAction, type DetailResponse, type Draft, type GuideState, type PullFile, type ReviewEvent } from './reviewApi';
+import { useHorizontalWheelScroll } from '../../useHorizontalWheelScroll';
+import { sourceAction } from '../api';
+import { reviewAction, type DetailResponse, type Draft, type GuideState, type PullDetail, type PullFile, type ReviewEvent } from './reviewApi';
 import { ConversationTab } from './ConversationTab';
 import { StackBar } from './StackBar';
 import { CodeTab } from './CodeTab';
 import { ChecksTab, CommitsTab, GuideTab } from './OtherTabs';
 import { checkCounts } from './listModel';
-import { Ago, ChecksMark, DecisionMark, MenuButton, PullStateMark, type MenuItem } from './parts';
+import { Ago, ChecksMark, DecisionMark, MenuButton, PullStateBadge, normalizeReviewState, type MenuItem } from './parts';
 import { rt, type ReviewMessage } from './reviewText';
 import './review.css';
 
 export type ReviewTab = 'conversation' | 'code' | 'commits' | 'checks' | 'guide';
 const TABS: ReviewTab[] = ['conversation', 'code', 'commits', 'checks', 'guide'];
 const TAB_LABEL: Record<ReviewTab, ReviewMessage> = { conversation: 'conversation', code: 'code', commits: 'commits', checks: 'checksTab', guide: 'guide' };
-// Narrow, tabs are icons (the open one keeps its name) so all five fit a phone.
 const TAB_ICON: Record<ReviewTab, LucideIcon> = { conversation: MessagesSquare, code: FileCode2, commits: GitCommitHorizontal, checks: ListChecks, guide: MapIcon };
 const EVENT_LABEL: Record<ReviewEvent, ReviewMessage> = { comment: 'eventComment', approve: 'eventApprove', requestChanges: 'eventRequestChanges' };
 const METHOD_LABEL: Record<string, ReviewMessage> = { squash: 'squash', merge: 'mergeCommit', rebase: 'rebase' };
@@ -28,14 +29,26 @@ const POLL = 60_000;
 
 const message = (caught: unknown) => caught instanceof Error ? caught.message : String(caught);
 
+interface WorktreeResult {
+  path: string;
+  setupCompleted?: boolean | undefined;
+  setupError?: string | undefined;
+  setupOutput?: string[] | undefined;
+}
+
 export interface PullRequestReviewProps {
   url: string;
   deviceId?: string | null | undefined;
+  threadId?: string | undefined;
+  workingCopyId?: string | undefined;
+  inDock?: boolean | undefined;
   tab?: ReviewTab | undefined;
   onTab?: ((tab: ReviewTab) => void) | undefined;
   onBack?: (() => void) | undefined;
   /** Called after a write that changes the list row (state, merge, review). */
   onChanged?: (() => void) | undefined;
+  /** Called whenever PR detail loads so the dock list can keep row summaries fresh. */
+  onDetailLoaded?: ((detail: PullDetail) => void) | undefined;
   /** Open another PR in place (a stack layer). */
   onOpenPull?: ((url: string) => void) | undefined;
 }
@@ -43,9 +56,10 @@ export interface PullRequestReviewProps {
 /** One pull request under review: the header with the actions the host allows,
     a notice when the head moved, then Conversation, Code, Commits, Checks and
     Guide. Every review and merge carries the head the reader loaded. */
-export function PullRequestReview({ url, deviceId, tab: controlledTab, onTab, onBack, onChanged, onOpenPull }: PullRequestReviewProps) {
+export function PullRequestReview({ url, deviceId, threadId, workingCopyId, inDock, tab: controlledTab, onTab, onBack, onChanged, onDetailLoaded, onOpenPull }: PullRequestReviewProps) {
   useI18n();
   const navigate = useNavigate();
+  const tabsId = useId();
   const [data, setData] = useState<DetailResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -60,13 +74,20 @@ export function PullRequestReview({ url, deviceId, tab: controlledTab, onTab, on
   const [guide, setGuide] = useState<GuideState>({ guide: null, stale: false, run: null });
   const [shownHead, setShownHead] = useState('');
   const [latestHead, setLatestHead] = useState('');
-  const [dialog, setDialog] = useState<null | 'review' | 'merge' | 'ask'>(null);
+  const [dialog, setDialog] = useState<null | 'review' | 'merge' | 'ask' | 'edit'>(null);
   const [ask, setAsk] = useState('');
   const [focusPath, setFocusPath] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [watching, setWatching] = useState(false);
+  const [worktreeResult, setWorktreeResult] = useState<WorktreeResult | null>(null);
   const filesWanted = useRef(false);
+  const { scrollRef: tabsTrackRef } = useHorizontalWheelScroll<HTMLDivElement>([data?.detail.url, Boolean(data?.workspace || guide.guide)]);
+  const tabButtonRefs = useRef<Partial<Record<ReviewTab, HTMLButtonElement | null>>>({});
   // Comments shown inside the diff's <pre> keep the page's (the theme pack's) text font.
   const [bodyFont] = useState(() => typeof document === 'undefined' ? '' : getComputedStyle(document.body).fontFamily);
+
+  const onDetailLoadedRef = useRef(onDetailLoaded);
+  onDetailLoadedRef.current = onDetailLoaded;
 
   const load = useCallback(async (moveHead: boolean) => {
     setLoading(true);
@@ -75,6 +96,7 @@ export function PullRequestReview({ url, deviceId, tab: controlledTab, onTab, on
       setData(next); setDrafts(next.drafts); setGuide(next.guide); setError(null);
       setShownHead(current => !current || moveHead ? next.detail.headSha : current);
       setLatestHead(next.detail.headSha);
+      onDetailLoadedRef.current?.(next.detail);
       return next;
     } catch (caught) { setError(message(caught)); return null; } finally { setLoading(false); }
   }, [deviceId, url]);
@@ -82,11 +104,19 @@ export function PullRequestReview({ url, deviceId, tab: controlledTab, onTab, on
     filesWanted.current = true;
     try { setFiles(await reviewAction(deviceId, 'files', url)); setFilesError(null); } catch (caught) { setFilesError(message(caught)); }
   }, [deviceId, url]);
-  useEffect(() => { setData(null); setFiles(null); setShownHead(''); filesWanted.current = false; void load(true); }, [load]);
+  useEffect(() => { setData(null); setFiles(null); setShownHead(''); setWorktreeResult(null); filesWanted.current = false; void load(true); }, [load]);
   useEffect(() => { if ((tab === 'code' || tab === 'guide') && !filesWanted.current) void loadFiles(); }, [tab, loadFiles]);
+  useEffect(() => {
+    if (!threadId) { setWatching(false); return; }
+    let alive = true;
+    void sourceAction<{ state?: { active?: boolean } }>(threadId, 'watchStatus', { workingCopyId }, deviceId)
+      .then(result => { if (alive) setWatching(Boolean(result?.state?.active)); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [threadId, workingCopyId, deviceId, url]);
   // New commits during a review: poll the head (cheap), and when the page shows again.
   useEffect(() => {
-    if (!data || data.detail.state !== 'open') return;
+    if (!data || normalizeReviewState(data.detail.state) !== 'open') return;
     const check = () => { if (document.visibilityState === 'visible') void reviewAction<{ headSha: string }>(deviceId, 'head', url).then(value => setLatestHead(value.headSha)).catch(() => {}); };
     const timer = window.setInterval(check, POLL);
     document.addEventListener('visibilitychange', check);
@@ -121,6 +151,58 @@ export function PullRequestReview({ url, deviceId, tab: controlledTab, onTab, on
     } finally { setBusy(false); }
   }, [deviceId, url, load, loadFiles, onChanged]);
 
+  const toggleWatch = useCallback(async () => {
+    if (!threadId || !data) return;
+    setBusy(true); setActionError(null);
+    try {
+      const nextAction = watching ? 'unwatch' : 'watch';
+      await sourceAction(threadId, nextAction, { number: data.detail.number, kind: 'pr', url: data.detail.url, workingCopyId }, deviceId);
+      setWatching(!watching);
+    } catch (caught) {
+      setActionError(message(caught));
+    } finally { setBusy(false); }
+  }, [threadId, data, watching, workingCopyId, deviceId]);
+
+  const createWorktree = useCallback(async () => {
+    if (!data) return;
+    if (data.workspace && !threadId) {
+      const result = await act('workOn');
+      const thread = (result as { thread?: { id: string } })?.thread;
+      if (thread) navigate(threadHref(thread.id, deviceId ?? undefined));
+      return;
+    }
+    if (threadId) {
+      setBusy(true); setActionError(null);
+      try {
+        const result = await sourceAction<Record<string, unknown>>(
+          threadId,
+          'workOn',
+          { number: data.detail.number, kind: 'pr', url: data.detail.url, workingCopyId },
+          deviceId,
+        );
+        const thread = result?.thread as { id?: string } | undefined;
+        const copy = result?.workingCopy as { path?: string } | undefined;
+        const setup = result?.setup as { completed?: boolean; error?: string; output?: unknown[] } | undefined;
+        if (copy?.path) {
+          setWorktreeResult({
+            path: copy.path,
+            setupCompleted: setup?.completed,
+            setupError: typeof setup?.error === 'string' ? setup.error : undefined,
+            setupOutput: Array.isArray(setup?.output) ? setup.output.filter((line): line is string => typeof line === 'string') : undefined,
+          });
+        } else if (thread?.id) {
+          navigate(threadHref(thread.id, deviceId ?? undefined));
+        }
+      } catch (caught) {
+        setActionError(message(caught));
+      } finally { setBusy(false); }
+      return;
+    }
+    const result = await act('workOn');
+    const thread = (result as { thread?: { id: string } })?.thread;
+    if (thread) navigate(threadHref(thread.id, deviceId ?? undefined));
+  }, [data, threadId, act, navigate, deviceId, workingCopyId]);
+
   const saveDraft = useCallback(async (input: Partial<Draft> & { kind: Draft['kind'] }) => {
     try { const result = await reviewAction<{ drafts: Draft[] }>(deviceId, 'draftSave', url, input); setDrafts(result.drafts); return true; }
     catch (caught) { setActionError(message(caught)); return false; }
@@ -138,20 +220,27 @@ export function PullRequestReview({ url, deviceId, tab: controlledTab, onTab, on
   const openAsk = (context: string) => { setAsk(context); setDialog('ask'); };
 
   if (!data) return <div className="pr-review" aria-busy={loading}>
-    <div className="pr-review-head">{onBack && <button type="button" className="pr-icon" onClick={onBack} aria-label={rt('back')} title={rt('back')}><ChevronLeft aria-hidden="true" /></button>}</div>
+    <div className="pr-review-head">{onBack && <button type="button" className="pr-icon pr-back" onClick={onBack} aria-label={rt('back')} title={rt('back')}><ChevronLeft aria-hidden="true" /></button>}</div>
     {error ? <p className="pr-empty"><ErrorMark message={error} onRetry={() => { void load(true); }} /></p> : <p className="pr-empty">{rt('loading')}</p>}
   </div>;
   const { detail } = data;
+  const state = normalizeReviewState(detail.state);
   const caps = detail.capabilities;
-  const open = detail.state === 'open';
+  const open = state === 'open';
   const moved = open && !!latestHead && !!shownHead && latestHead !== shownHead;
   const pendingCount = drafts.filter(draft => draft.kind !== 'summary').length;
   const counts = checkCounts(detail.checkRuns);
-  const menu: MenuItem[] = [
+  const visibleTabs = TABS.filter(item => item !== 'guide' || data.workspace || guide.guide);
+  const otherLinkedThreads = data.linkedThreads.filter(thread => !inDock || thread.id !== threadId).slice(0, 5);
+  const canEditDetails = open || caps.close;
+  const rawMenu: MenuItem[] = [
+    ...(canEditDetails ? [{ label: rt('editDetails'), icon: <Pencil aria-hidden="true" />, onSelect: () => setDialog('edit') }] : []),
+    ...(threadId && open ? [{ label: watching ? rt('unwatch') : rt('watch'), icon: watching ? <EyeOff aria-hidden="true" /> : <Eye aria-hidden="true" />, disabled: busy, onSelect: () => { void toggleWatch(); } }] : []),
+    ...(data.workspace || threadId ? [{ label: threadId ? rt('createWorktree') : rt('workOn'), icon: <GitBranchPlus aria-hidden="true" />, disabled: busy, onSelect: () => { void createWorktree(); } }] : []),
+    ...otherLinkedThreads.map(thread => ({ label: `${rt('openBeside')}: ${thread.title}`, onSelect: () => navigate(`${threadHref(thread.id, deviceId ?? undefined)}?${new URLSearchParams({ pr: detail.url })}`) })),
+    { label: '', separator: true },
     { label: rt('openHost'), icon: <ExternalLink aria-hidden="true" />, href: detail.url },
     { label: rt('copyLink'), icon: <Link2 aria-hidden="true" />, onSelect: () => { void copyText(detail.url); } },
-    ...(data.workspace ? [{ label: rt('workOn'), onSelect: () => { void act('workOn').then(result => { const thread = (result as { thread?: { id: string } })?.thread; if (thread) navigate(threadHref(thread.id, deviceId ?? undefined)); }); } }] : []),
-    ...data.linkedThreads.slice(0, 5).map(thread => ({ label: `${rt('openBeside')}: ${thread.title}`, onSelect: () => navigate(`${threadHref(thread.id, deviceId ?? undefined)}?${new URLSearchParams({ pr: detail.url })}`) })),
     { label: '', separator: true },
     ...(open && detail.draft && caps.ready ? [{ label: rt('ready'), onSelect: () => { void act('state', { state: 'ready' }); } }] : []),
     ...(open && !detail.draft && caps.convertToDraft ? [{ label: rt('toDraft'), onSelect: () => { void act('state', { state: 'draft' }); } }] : []),
@@ -159,16 +248,18 @@ export function PullRequestReview({ url, deviceId, tab: controlledTab, onTab, on
     ...(data.workspace ? [{ label: guide.guide ? rt('rewriteGuide') : rt('writeGuide'), disabled: running, onSelect: () => { setTab('guide'); void act('guide'); } }] : []),
     { label: '', separator: true },
     ...(open && caps.close ? [{ label: rt('close'), danger: true, onSelect: () => { void confirmAsync({ title: rt('closeConfirm', { n: detail.number }), description: rt('closeBody'), confirmLabel: rt('close'), tone: 'danger' }).then(ok => { if (ok) void act('state', { state: 'close' }); }); } }] : []),
-    ...(detail.state === 'closed' && caps.reopen ? [{ label: rt('reopen'), onSelect: () => { void act('state', { state: 'reopen' }); } }] : []),
-    ...(detail.state === 'merged' && caps.revert ? [{ label: rt('revert'), danger: true, onSelect: () => { void confirmAsync({ title: rt('revertConfirm', { n: detail.number }), description: rt('revertBody'), confirmLabel: rt('revert'), tone: 'primary' }).then(ok => { if (ok) void act('revert').then(result => { const opened = result as { url?: string }; if (opened?.url) setNotice(`${rt('revertOpened')}: ${opened.url}`); }); }); } }] : []),
-  ].filter((item, index, all) => !(item.separator && (index === 0 || all[index - 1]?.separator || index === all.length - 1)));
-  return <div className="pr-review" data-testid="pr-review" style={{ '--pr-body-font': bodyFont } as CSSProperties}>
+    ...(state === 'closed' && caps.reopen ? [{ label: rt('reopen'), onSelect: () => { void act('state', { state: 'reopen' }); } }] : []),
+    ...(state === 'merged' && caps.revert ? [{ label: rt('revert'), danger: true, onSelect: () => { void confirmAsync({ title: rt('revertConfirm', { n: detail.number }), description: rt('revertBody'), confirmLabel: rt('revert'), tone: 'primary' }).then(ok => { if (ok) void act('revert').then(result => { const opened = result as { url?: string }; if (opened?.url) setNotice(`${rt('revertOpened')}: ${opened.url}`); }); }); } }] : []),
+  ];
+  const menu: MenuItem[] = rawMenu.filter((item, index, all) => !(item.separator && (index === 0 || all[index - 1]?.separator || index === all.length - 1)));
+  return <div className="pr-review" data-testid="pr-review" data-state={state} style={{ '--pr-body-font': bodyFont } as CSSProperties}>
     <header className="pr-review-head">
       {onBack && <button type="button" className="pr-icon pr-back" onClick={onBack} aria-label={rt('back')} title={rt('back')}><ChevronLeft aria-hidden="true" /></button>}
-      <PullStateMark state={detail.state} draft={detail.draft} />
       <div className="pr-review-title">
         <h2><span>{detail.title}</span> <span className="pr-dim">#{detail.number}</span></h2>
         <p className="pr-row-meta">
+          <PullStateBadge state={state} draft={detail.draft} />
+          {watching && open ? <span className="pr-tag">{rt('watching')}</span> : null}
           <span>{detail.repository.owner}/{detail.repository.name}</span>
           {detail.author && <span>{detail.author.login}</span>}
           <span className="pr-branches"><code>{detail.headRef}</code>→<code>{detail.baseRef}</code></span>
@@ -178,7 +269,7 @@ export function PullRequestReview({ url, deviceId, tab: controlledTab, onTab, on
       </div>
       <div className="pr-review-actions">
         <button type="button" className="pr-icon" onClick={() => { void load(false); if (filesWanted.current) void loadFiles(); }} disabled={loading} aria-label={rt('refresh')} title={rt('refresh')}><RefreshCw aria-hidden="true" className={loading ? 'request-spin' : undefined} /></button>
-        {caps.submit.length > 0 && <button type="button" className="pr-button" onClick={() => setDialog('review')}><MessageSquareText aria-hidden="true" />{rt('reviewButton')}{pendingCount > 0 && <span className="pr-badge" aria-label={pendingCount === 1 ? rt('pendingOne') : rt('pendingComments', { n: pendingCount })}>{pendingCount}</span>}</button>}
+        {open && caps.submit.length > 0 && <button type="button" className="pr-button" onClick={() => setDialog('review')}><MessageSquareText aria-hidden="true" />{rt('reviewButton')}{pendingCount > 0 && <span className="pr-badge" aria-label={pendingCount === 1 ? rt('pendingOne') : rt('pendingComments', { n: pendingCount })}>{pendingCount}</span>}</button>}
         {open && (caps.merge || caps.autoMerge) && (detail.autoMerge
           ? <span className="pr-tag" title={rt('autoMergeArmed')}>{rt('autoMerge')}</span>
           : <button type="button" className="pr-button pr-merge" onClick={() => setDialog('merge')}><GitMerge aria-hidden="true" />{rt('merge')}</button>)}
@@ -190,29 +281,73 @@ export function PullRequestReview({ url, deviceId, tab: controlledTab, onTab, on
       onOpen={layer => { if (onOpenPull) onOpenPull(layer.url); else window.open(layer.url, '_blank', 'noreferrer'); }}
       onAct={async (action, input) => { const result = await act(action, input, { files: true }); if (result) setNotice(rt('stackDone')); return result; }} />}
     {(actionError || notice) && <div className="pr-banner" data-tone={actionError ? 'error' : undefined}>{actionError ? <><span>{rt('failed')}</span><ErrorMark message={actionError} /></> : <span>{notice}</span>}</div>}
-    <div className="pr-tabs" role="tablist" aria-label={rt('page')}>
-      {TABS.filter(item => item !== 'guide' || data.workspace || guide.guide).map(item => { const Icon = TAB_ICON[item]; return <button key={item} type="button" role="tab" aria-selected={tab === item} aria-label={rt(TAB_LABEL[item])} title={rt(TAB_LABEL[item])} onClick={() => setTab(item)}>
-        <Icon aria-hidden="true" className="pr-tab-icon" /><span className="pr-tab-label">{rt(TAB_LABEL[item])}</span>
-        {item === 'code' && detail.changedFiles ? <span className="pr-count">{detail.changedFiles}</span> : null}
-        {item === 'commits' && detail.commits.length ? <span className="pr-count">{detail.commits.length}</span> : null}
-        {item === 'checks' && counts.failed ? <span className="pr-count" data-tone="failed">{counts.failed}</span> : null}
-        {item === 'conversation' && detail.threads.some(thread => !thread.resolved) ? <span className="pr-count">{detail.threads.filter(thread => !thread.resolved).length}</span> : null}
-      </button>; })}
+    {worktreeResult && (
+      <div className="pr-worktree-result" role="status">
+        <div className="pr-worktree-result-head">
+          <strong>{worktreeResult.setupCompleted === false ? rt('setupFailed') : rt('setupComplete')}</strong>
+          <button type="button" className="pr-icon" aria-label={rt('closeNotice')} title={rt('closeNotice')} onClick={() => setWorktreeResult(null)}><X aria-hidden="true" /></button>
+        </div>
+        <PathChip path={worktreeResult.path} />
+        {worktreeResult.setupError ? <ErrorMark message={worktreeResult.setupError} /> : null}
+        {worktreeResult.setupOutput?.length ? <pre className="pr-worktree-output">{worktreeResult.setupOutput.join('\n')}</pre> : null}
+      </div>
+    )}
+    <div ref={tabsTrackRef} className="pr-tabs" role="tablist" aria-label={rt('page')}>
+      {visibleTabs.map((item, index) => {
+        const Icon = TAB_ICON[item];
+        const selected = tab === item;
+        return (
+          <button
+            key={item}
+            ref={node => { tabButtonRefs.current[item] = node; }}
+            id={`${tabsId}-tab-${item}`}
+            type="button"
+            role="tab"
+            aria-selected={selected}
+            aria-controls={`${tabsId}-panel`}
+            tabIndex={selected ? 0 : -1}
+            title={rt(TAB_LABEL[item])}
+            onClick={() => setTab(item)}
+            onKeyDown={event => {
+              let nextIndex: number | null = null;
+              if (event.key === 'ArrowRight') nextIndex = (index + 1) % visibleTabs.length;
+              else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + visibleTabs.length) % visibleTabs.length;
+              else if (event.key === 'Home') nextIndex = 0;
+              else if (event.key === 'End') nextIndex = visibleTabs.length - 1;
+              if (nextIndex !== null) {
+                event.preventDefault();
+                const nextTab = visibleTabs[nextIndex]!;
+                tabButtonRefs.current[nextTab]?.focus();
+                setTab(nextTab);
+              }
+            }}
+          >
+            <Icon aria-hidden="true" className="pr-tab-icon" />
+            <span className="pr-tab-label">{rt(TAB_LABEL[item])}</span>
+            {item === 'code' && detail.changedFiles ? <span className="pr-count">{detail.changedFiles}</span> : null}
+            {item === 'commits' && detail.commits.length ? <span className="pr-count">{detail.commits.length}</span> : null}
+            {item === 'checks' && counts.failed ? <span className="pr-count" data-tone="failed">{counts.failed}</span> : null}
+            {item === 'conversation' && detail.threads.some(thread => !thread.resolved) ? <span className="pr-count">{detail.threads.filter(thread => !thread.resolved).length}</span> : null}
+          </button>
+        );
+      })}
     </div>
-    {detail.mergeState && open && MERGE_STATE[detail.mergeState] && tab === 'conversation' && <p className="pr-merge-state" data-state={detail.mergeState}>{rt(MERGE_STATE[detail.mergeState]!)}{detail.checkRuns.length ? ` · ${rt('checksSummary', counts)}` : ''}</p>}
-    <div className="pr-tab-panel" role="tabpanel">
-      {tab === 'conversation' && <ConversationTab data={data} act={act} busy={busy} />}
+    {open && detail.mergeState && MERGE_STATE[detail.mergeState] && tab === 'conversation' && <p className="pr-merge-state" data-state={detail.mergeState}>{rt(MERGE_STATE[detail.mergeState]!)}{detail.checkRuns.length ? ` · ${rt('checksSummary', counts)}` : ''}</p>}
+    <div id={`${tabsId}-panel`} className="pr-tab-panel" role="tabpanel" aria-labelledby={`${tabsId}-tab-${tab}`}>
+      {tab === 'conversation' && <ConversationTab data={data} act={act} busy={busy} onEdit={canEditDetails ? () => setDialog('edit') : undefined} />}
       {tab === 'code' && <CodeTab key={focusPath ?? ''} detail={detail} files={files} filesError={filesError} drafts={drafts} shownHead={shownHead} act={act} busy={busy} saveDraft={saveDraft} deleteDraft={deleteDraft} setViewed={setViewed} onAsk={openAsk} onRetry={() => { void loadFiles(); }} focusPath={focusPath} />}
       {tab === 'commits' && <CommitsTab detail={detail} />}
       {tab === 'checks' && <ChecksTab detail={detail} act={act} busy={busy} />}
       {tab === 'guide' && <GuideTab detail={detail} guide={guide} shownHead={shownHead} act={act} busy={busy} drafts={drafts} saveDraft={saveDraft} onAsk={openAsk} onOpenFile={path => { setFocusPath(path); setTab('code'); }} />}
     </div>
-    {dialog === 'review' && <SubmitDialog drafts={drafts} events={caps.submit} head={shownHead} moved={moved} busy={busy} host={detail.repository.kind}
+    {dialog === 'review' && open && <SubmitDialog drafts={drafts} events={caps.submit} head={shownHead} moved={moved} busy={busy} host={detail.repository.kind}
       onSummary={body => { void saveDraft({ kind: 'summary', body }); }} onDiscardAll={() => { void reviewAction<{ drafts: Draft[] }>(deviceId, 'draftDelete', url, { all: true }).then(result => setDrafts(result.drafts)); }}
       onLoadNew={() => { void loadNew(); }} onClose={() => setDialog(null)}
       onSubmit={async (event, body) => { const ok = await act('submit', { event, body, expectedHead: shownHead }); if (ok) setDialog(null); return !!ok; }} />}
-    {dialog === 'merge' && <MergeDialog data={data} head={shownHead} moved={moved} busy={busy} deviceId={deviceId} onClose={() => setDialog(null)} onLoadNew={() => { void loadNew(); }}
+    {dialog === 'merge' && open && <MergeDialog data={data} head={shownHead} moved={moved} busy={busy} deviceId={deviceId} onClose={() => setDialog(null)} onLoadNew={() => { void loadNew(); }}
       onMerge={async (input, auto) => { const ok = await act(auto ? 'autoMerge' : 'merge', { ...input, expectedHead: shownHead, enable: true }); if (ok) setDialog(null); }} />}
+    {dialog === 'edit' && <EditDetailsDialog title={detail.title} body={detail.body} busy={busy} onClose={() => setDialog(null)}
+      onSave={async (nextTitle, nextBody) => { const ok = await act('update', { title: nextTitle, body: nextBody }); if (ok) setDialog(null); }} />}
     {dialog === 'ask' && <AskDialog context={ask} data={data} onClose={() => setDialog(null)} onSend={(target, prompt) => {
       setDialog(null);
       const key = `${deviceId ?? 'local'}:${target}`;
@@ -299,4 +434,39 @@ function AskDialog({ context, data, onClose, onSend }: { context: string; data: 
       <div className="form-dialog-actions"><button type="button" data-dialog-cancel onClick={onClose}>{rt('cancel')}</button><button type="submit" className="relay-button-primary" disabled={!question.trim() || (target === 'new' && !data.workspace?.id)}>{rt('askSend')}</button></div>
     </form>
   </FormDialog>;
+}
+
+function EditDetailsDialog({ title: initialTitle, body: initialBody, busy, onClose, onSave }: {
+  title: string; body: string; busy: boolean; onClose(): void; onSave(title: string, body: string): Promise<void>;
+}) {
+  const [title, setTitle] = useState(initialTitle);
+  const [body, setBody] = useState(initialBody);
+  return (
+    <FormDialog secondary title={rt('editDetailsTitle')} onClose={onClose} busy={busy}>
+      <form className="pr-review-form" onSubmit={event => { event.preventDefault(); if (title.trim()) void onSave(title.trim(), body); }}>
+        <label>
+          {rt('prTitle')}
+          <input required value={title} autoFocus onChange={event => setTitle(event.target.value)} />
+        </label>
+        <label>
+          {rt('prBody')}
+          <textarea
+            value={body}
+            rows={8}
+            onChange={event => setBody(event.target.value)}
+            onKeyDown={event => {
+              if (matchesSendModKey(event) && event.key === 'Enter' && title.trim() && !busy) {
+                event.preventDefault();
+                event.currentTarget.form?.requestSubmit();
+              }
+            }}
+          />
+        </label>
+        <div className="form-dialog-actions">
+          <button type="button" data-dialog-cancel onClick={onClose}>{rt('cancel')}</button>
+          <button type="submit" className="relay-button-primary" disabled={busy || !title.trim()}>{rt('save')}</button>
+        </div>
+      </form>
+    </FormDialog>
+  );
 }

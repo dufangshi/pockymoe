@@ -217,6 +217,65 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
         },
       });
     }
+    if (url.pathname.endsWith('/source-control/pull-requests/detail')) {
+      return route.fulfill({
+        json: {
+          detail: {
+            url: 'https://github.com/dufangshi/pockymoe/pull/218',
+            number: 218,
+            title: 'Git panel highlighting, commit clarity, and scrollable PR view',
+            body: longPrBody,
+            state: 'open',
+            draft: false,
+            author: { login: 'dev' },
+            repository: { host: 'github.com', owner: 'dufangshi', name: 'pockymoe', kind: 'github' },
+            headRef: 'agent/git-panel3',
+            baseRef: 'main',
+            headSha: 'abc123456789',
+            baseSha: '000000000000',
+            nodeId: 'PR_kwDO218',
+            createdAt: '2026-11-29T10:00:00Z',
+            updatedAt: '2026-11-30T04:00:00Z',
+            checks: 'passed',
+            reviewDecision: 'approved',
+            requestedReviewers: [],
+            additions: 120,
+            deletions: 18,
+            changedFiles: 6,
+            comments: 2,
+            labels: [{ name: 'ui', color: '0e8a16' }],
+            mergeable: true,
+            mergeState: 'clean',
+            autoMerge: null,
+            reviewers: [{ login: 'reviewer', state: 'approved', team: false }],
+            timeline: [
+              { kind: 'comment', id: 'c1', author: { login: 'reviewer' }, body: 'Looks clean — checking scroll at narrow dock width.', createdAt: '2026-11-29T11:00:00Z', url: null, state: null, commit: null },
+            ],
+            threads: [],
+            commits: [{ sha: 'abc123456789', message: 'feat: unify PR review in dock', author: 'Dev', login: 'dev', date: '2026-11-29T10:30:00Z', url: null }],
+            checkRuns: [{ id: 'chk1', name: 'vitest + cargo test', state: 'passed', url: null, description: 'All green', startedAt: null, completedAt: null, rerun: null }],
+            viewer: 'dev',
+            mergeMethods: ['squash', 'merge', 'rebase'],
+            capabilities: {
+              submit: ['comment', 'approve', 'requestChanges'],
+              lineComments: true, fileComments: true, reply: true, resolve: true, viewedNative: true,
+              reviewers: true, convertToDraft: true, ready: true, close: true, reopen: true,
+              autoMerge: true, merge: true, revert: true, rerun: true, removeCredits: true,
+            },
+          },
+          drafts: [],
+          guide: { guide: null, stale: false, run: null },
+          linkedThreads: [],
+          workspace: { id: workspace.id, label: 'pockymoe' },
+          removeAgentCredits: true,
+        },
+      });
+    }
+    if (url.pathname.endsWith('/source-control/pull-requests/comment')) {
+      const body = (route.request().postDataJSON?.() ?? {}) as Record<string, unknown>;
+      prActions.push({ action: 'comment', body });
+      return route.fulfill({ json: { ok: true } });
+    }
     if (url.pathname.endsWith('/source-control/pull-request-views')) {
       return route.fulfill({ json: { views: [] } });
     }
@@ -549,7 +608,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   expect(coloredTokenCount).toBeGreaterThan(5);
 
   // Self-explanatory commit box: scope text, placeholder, visible empty reason, resolved ✨ tooltip, post-gen attribution + Change link.
-  await expect(dock.getByRole('button', { name: 'Changes scope' })).toContainText('Uncommitted changes (working copy)');
+  await expect(dock.getByRole('button', { name: /^Changes scope:/ })).toContainText('Uncommitted changes (working copy)');
   await expect(dock.getByPlaceholder('Commit message — describe these changes; leave blank to generate with ✨')).toBeVisible();
   await expect(dock.getByText('Write a commit message first')).toBeVisible();
   await expect(dock.getByRole('button', { name: 'Generate commit message with Codex' })).toBeVisible();
@@ -558,11 +617,20 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(overflow).toBeLessThanOrEqual(1);
 
-  // Toggle Find in diff toolbar and check match count.
-  await dock.getByRole('button', { name: 'Find in diff' }).click();
-  await dock.getByRole('textbox', { name: 'Find in diff' }).fill('segment_with_very_long');
+  // Ctrl+F inside diff opens diff Find (not global thread search), and Esc returns focus inside the dock.
+  const patchBox = dock.locator('.thread-git-patch').first();
+  await patchBox.focus();
+  await page.keyboard.press('Control+f');
+  const diffFindInput = dock.getByRole('textbox', { name: 'Find in diff' });
+  await expect(diffFindInput).toBeVisible();
+  await expect(page.locator('.workbench-search.is-open')).toHaveCount(0);
+  await diffFindInput.fill('segment_with_very_long');
   await expect(dock.getByText('1 / 1')).toBeVisible();
-  await dock.getByRole('button', { name: 'Close find' }).click();
+  await page.keyboard.press('Escape');
+  await expect(diffFindInput).toHaveCount(0);
+  await expect(dock).toBeVisible();
+  const focusAfterFindEsc = await page.evaluate(() => Boolean(document.activeElement?.closest('[data-testid="thread-git"]')));
+  expect(focusAfterFindEsc).toBe(true);
 
   // Open BranchPicker, verify badges, search and create a branch.
   await dock.getByRole('button', { name: 'Branch: feature/parser' }).click();
@@ -586,12 +654,12 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect.poll(() => writes.some(w => w.path.endsWith('/git/commit'))).toBe(true);
 
   // 2. Scope dropdown: Latest turn (no snapshot -> translated message), then Turn 1 (Restore… dialog).
-  await dock.getByRole('button', { name: 'Changes scope' }).click();
+  await dock.getByRole('button', { name: /^Changes scope:/ }).click();
   await page.getByRole('menuitemradio', { name: /Latest turn/ }).click();
   await expect(dock.getByText('No working-copy snapshot was recorded for this turn.')).toBeVisible();
   await expect(dock.getByText('Turn statistics unavailable')).toHaveCount(0);
 
-  await dock.getByRole('button', { name: 'Changes scope' }).click();
+  await dock.getByRole('button', { name: /^Changes scope:/ }).click();
   await page.getByRole('menuitemradio', { name: /Turn 1/ }).click();
   await dock.getByRole('button', { name: 'Restore…' }).click();
   const restoreDialog = page.getByRole('dialog', { name: 'Restore working copy' });
@@ -620,7 +688,8 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   // Reopen Git inspector to test History commit graph: worktree-led horizontal strip with
   // comparison base pill, real thread attribution / No thread, row ⋯ menu, wheel horizontal
   // scroll, stacked ref badges, commit open/back, phone sheet, uncommitted jump, and 404 fallback.
-  await page.getByRole('button', { name: /^Git/ }).first().click();
+  await page.getByRole('button', { name: 'Thread panel' }).click();
+  await expect(dock).toBeVisible();
   await dock.getByRole('button', { name: 'History', exact: true }).click();
   const graph = dock.getByTestId('git-graph');
   await expect(graph).toBeVisible();
@@ -733,37 +802,53 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect(dockAll.getByText('Open · 1 pull request')).toBeVisible();
   await dockAll.getByRole('button', { name: 'Back' }).click();
 
-  // Open a long PR detail at a compact viewport height and assert the scroll container reaches its very last control.
+  // Open a long PR detail at a compact viewport height -> enters the single unified PullRequestReview directly.
   await page.setViewportSize({ width: 1280, height: 720 });
-  await dock.getByRole('button', { name: 'dufangshi/pockymoe · PR #218' }).click();
-  const detailCard = dock.getByTestId('pr-detail-card');
-  await expect(detailCard.getByRole('heading', { name: /#218 Git panel highlighting/ })).toBeVisible();
-  await expect(detailCard.getByRole('button', { name: /Merge · Squash/ })).toBeVisible();
-  await expect(detailCard.getByRole('button', { name: 'Auto-merge' })).toBeVisible();
-  await expect(detailCard.getByRole('button', { name: 'Edit' })).toBeVisible();
-  await expect(detailCard.getByRole('tab', { name: 'Comments' })).toHaveAttribute('aria-selected', 'true');
+  await dock.getByRole('button', { name: /#218.*Git panel highlighting/ }).click();
+  const review = dock.getByTestId('pr-review');
+  await expect(review.getByRole('heading', { name: /Git panel highlighting/ })).toBeVisible();
+  await expect(dock.getByTestId('pr-detail-card')).toHaveCount(0);
+  await expect(review.getByRole('button', { name: /^Merge$/ })).toBeVisible();
+  await expect(review.getByRole('button', { name: /^Review/ })).toBeVisible();
+  // All five review tabs keep their text labels visible even at narrow dock width.
+  for (const label of ['Conversation', 'Code', 'Commits', 'Checks', 'Guide']) {
+    const tabBtn = review.getByRole('tab', { name: new RegExp(label) });
+    await expect(tabBtn.locator('.pr-tab-label')).toBeVisible();
+  }
 
-  // Switch to Checks tab and back to Comments.
-  await detailCard.getByRole('tab', { name: 'Checks' }).click();
-  await expect(detailCard.getByText('vitest + cargo test')).toBeVisible();
-  await detailCard.getByRole('tab', { name: 'Comments' }).click();
+  // Switch to Checks tab and back to Conversation.
+  await review.getByRole('tab', { name: /Checks/ }).click();
+  await expect(review.getByText('vitest + cargo test')).toBeVisible();
+  await review.getByRole('tab', { name: /Conversation/ }).click();
 
-  // Verify the single scroll container actually overflows and scrolls down to the final Comment submit button.
-  const scrollContainer = dock.getByTestId('pr-dock-scroll');
+  // Verify the single scroll container (.pr-tab-panel) overflows and scrolls down to the final Comment submit button.
+  const scrollContainer = review.locator('.pr-tab-panel');
   const scrollMetrics = await scrollContainer.evaluate(el => ({
     scrollHeight: el.scrollHeight,
     clientHeight: el.clientHeight,
   }));
   expect(scrollMetrics.scrollHeight).toBeGreaterThan(scrollMetrics.clientHeight);
-  const lastSubmit = detailCard.getByRole('button', { name: 'Comment', exact: true });
+  const lastSubmit = review.getByRole('button', { name: 'Comment', exact: true });
   await lastSubmit.scrollIntoViewIfNeeded();
   const reached = await Promise.all([scrollContainer.boundingBox(), lastSubmit.boundingBox()]);
   expect(reached[0]).toBeTruthy();
   expect(reached[1]).toBeTruthy();
   expect(reached[1]!.y + reached[1]!.height).toBeLessThanOrEqual(reached[0]!.y + reached[0]!.height + 2);
-  await detailCard.getByRole('textbox', { name: 'Comment' }).fill('Reached bottom control cleanly');
+  await review.getByRole('textbox', { name: 'Comment' }).fill('Reached bottom control cleanly');
   await lastSubmit.click();
   await expect.poll(() => prActions.some(entry => entry.action === 'comment' && entry.body.body === 'Reached bottom control cleanly')).toBe(true);
+
+  // On a phone, opening a PR collapses the outer Git header to a one-line back bar.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(dock.locator('.thread-git-where')).toBeHidden();
+  await expect(dock.locator('.thread-git-action-line')).toBeHidden();
+  await expect(dock.locator('.thread-git-nav-bar')).toBeHidden();
+  const phoneBar = dock.getByTestId('pr-phone-bar');
+  await expect(phoneBar).toBeVisible();
+  expect((await phoneBar.boundingBox())!.height).toBeLessThanOrEqual(48);
+  await phoneBar.getByRole('button', { name: 'Back to pull requests' }).click();
+  await expect(dock.locator('.thread-git-where')).toBeVisible();
+  await page.setViewportSize({ width: 1280, height: 720 });
 
   // 4b. Repository & Working directory menus: verify separated menus, badges, missing remove, and no endless spinner on switch (including PR view).
   scenario = 'dirty';
@@ -864,12 +949,15 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
 
         if (captureFullMatrix) {
           await dock.getByRole('button', { name: 'PR', exact: true }).click();
-          await dock.getByRole('button', { name: 'dufangshi/pockymoe · PR #218' }).click();
-          await expect(dock.getByTestId('pr-detail-card')).toBeVisible();
+          await dock.getByRole('button', { name: /#218.*Git panel highlighting/ }).click();
+          await expect(dock.getByTestId('pr-review')).toBeVisible();
           const prOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
           expect(prOverflow).toBeLessThanOrEqual(1);
           await page.screenshot({ path: `${shots}/pr-${theme}-${mode}-${vp.tag}.png` });
           // Return to Changes before next viewport
+          if (vp.width < 640) {
+            await dock.getByTestId('pr-phone-bar').getByRole('button').first().click();
+          }
           await dock.getByRole('button', { name: /改动|Changes/ }).first().click();
         }
       }

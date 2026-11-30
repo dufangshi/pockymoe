@@ -69,12 +69,31 @@ function runningLabelFor(action: string, input: Record<string, unknown>): string
   }
 }
 
+function actionDisplayName(action: string, input: Record<string, unknown>): string {
+  switch (action) {
+    case 'git/stage': return gt('stage');
+    case 'git/unstage': return gt('unstage');
+    case 'git/discard': return gt('discard');
+    case 'git/commit': return input.amend ? gt('amend') : gt('commit');
+    case 'git/pull': return gt('pull');
+    case 'git/push': return input.setUpstream ? gt('publishBranch') : gt('push');
+    case 'git/stashPush': return gt('stashPush');
+    case 'git/stashPop': return gt('stashPop');
+    case 'git/checkout': return gt('switchBranch');
+    case 'git/branchCreate': return gt('createBranch');
+    case 'checkpoints/restore': return gt('restoreConfirmAction');
+    case 'checkpoints/undo': return gt('undo');
+    default: return action;
+  }
+}
+
 export function useGitWrite(
   threadId: string,
   workingCopyId: string,
   deviceId: string | null | undefined,
   running: boolean,
   refresh: () => void,
+  workingCopyName?: string,
 ): GitWriteState {
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
@@ -82,11 +101,11 @@ export function useGitWrite(
   const [error, setError] = useState<unknown>(null);
   const [lastFetchedAt, setLastFetchedAt] = useState<string | null>(() => readLastFetch(workingCopyId));
   const busyRef = useRef(false);
-  const accepted = useRef(false);
+  const acceptedKinds = useRef<Set<string>>(new Set());
   const timer = useRef<number | null>(null);
 
   useEffect(() => {
-    accepted.current = false;
+    acceptedKinds.current.clear();
     setLastFetchedAt(readLastFetch(workingCopyId));
   }, [running, threadId, workingCopyId]);
 
@@ -108,9 +127,22 @@ export function useGitWrite(
 
   const write: Write = async (action, input = {}, options = {}) => {
     if (busyRef.current) return;
-    if (running && !accepted.current) {
-      if (!await confirmAsync({ title: 'Git', description: gt('runningConfirm'), confirmLabel: gt('continue') })) return;
-      accepted.current = true;
+    // Fetch only updates remote-tracking refs without touching working-tree files;
+    // working-tree writes prompt per action kind (never caching destructive discards).
+    const skipsRunningConfirm = action === 'git/fetch';
+    const kindKey = action === 'git/commit' && input.amend ? 'git/commit:amend' : action;
+    const cacheable = action !== 'git/discard';
+    if (running && !skipsRunningConfirm && (!cacheable || !acceptedKinds.current.has(kindKey))) {
+      const actionLabel = actionDisplayName(action, input);
+      const dirLabel = workingCopyName || workingCopyId || gt('workingDirLabel');
+      const destructive = action === 'git/discard' || action === 'git/checkout' || action === 'git/pull' || action === 'git/stashPop';
+      if (!await confirmAsync({
+        title: gt('runningConfirmTitle'),
+        description: gt('runningConfirmNamed', { dir: dirLabel, action: actionLabel }),
+        confirmLabel: gt('runningConfirmAction', { action: actionLabel }),
+        ...(destructive ? { tone: 'danger' as const } : {}),
+      })) return;
+      if (cacheable) acceptedKinds.current.add(kindKey);
     }
     if (action === 'git/discard' && !options.skipConfirm) {
       const paths = Array.isArray(input.paths) ? input.paths : null;
@@ -123,7 +155,7 @@ export function useGitWrite(
     setError(null);
     setSuccessNote(null);
     try {
-      const result = await gitWrite(threadId, action, { ...input, workingCopyId, confirmRunning: running && accepted.current }, deviceId);
+      const result = await gitWrite(threadId, action, { ...input, workingCopyId, confirmRunning: running }, deviceId);
       if (action === 'git/fetch' || action === 'git/pull') markFetched();
       refresh();
       return result;

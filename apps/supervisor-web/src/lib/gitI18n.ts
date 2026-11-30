@@ -329,6 +329,18 @@ const messages = {
   graphFocusBranch: ['聚焦分支 {name}', 'Focus branch {name}'],
   graphClearFocus: ['取消聚焦分支 {name}', 'Clear focus on branch {name}'],
   graphOpenChanges: ['打开 {name} 的未提交改动', 'Open uncommitted changes in {name}'],
+
+  // Informative ARIA labels & per-action running-agent write confirmations (G1-22)
+  scopeTriggerLabel: ['查看范围：{scope}', 'Changes scope: {scope}'],
+  scopeTriggerLabelWithMeta: ['查看范围：{scope}，{meta}', 'Changes scope: {scope}, {meta}'],
+  collapseFileDiff: ['收起文件差异', 'Collapse file diff'],
+  expandFileDiff: ['展开文件差异', 'Expand file diff'],
+  stageHunkNamed: ['暂存 {path} 第 {n} 处区块', 'Stage hunk {n} of {path}'],
+  unstageHunkNamed: ['取消暂存 {path} 第 {n} 处区块', 'Unstage hunk {n} of {path}'],
+  discardHunkNamed: ['丢弃 {path} 第 {n} 处区块', 'Discard hunk {n} of {path}'],
+  runningConfirmTitle: ['智能体正在修改工作目录', 'Agent is editing this working directory'],
+  runningConfirmNamed: ['智能体当前正在「{dir}」中运行，现在执行「{action}」可能与智能体的编辑冲突，确认继续？', 'The agent is currently running in “{dir}”. Running “{action}” now may conflict with its edits. Continue?'],
+  runningConfirmAction: ['继续{action}', 'Continue {action}'],
 } as const;
 
 export type GitMessage = keyof typeof messages;

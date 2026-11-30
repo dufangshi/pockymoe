@@ -395,13 +395,13 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     await waitFor(() => expect(git.gitWrite).toHaveBeenCalledTimes(2));
 
     // Switch scope to Latest turn (unavailable snapshot -> translated message, never raw English)
-    fireEvent.click(screen.getByRole('button', { name: 'Changes scope' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Changes scope:/ }));
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /Latest turn/ }));
     expect(await screen.findByText('No working-copy snapshot was recorded for this turn.')).toBeVisible();
     expect(screen.queryByText('Turn statistics unavailable')).toBeNull();
 
     // Switch scope to Turn 1 (available snapshot -> Restore… dialog with both choices)
-    fireEvent.click(screen.getByRole('button', { name: 'Changes scope' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Changes scope:/ }));
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /Turn 1/ }));
     await waitFor(() => expect(git.fetchThreadGitDiff).toHaveBeenLastCalledWith('thread', 'a', { area: 'turn', turnId: 'turn-1' }, undefined, expect.any(AbortSignal)));
     fireEvent.click(screen.getByRole('button', { name: 'Restore…' }));
@@ -441,8 +441,8 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     );
     await screen.findByRole('button', { name: 'View diff for src/app.rs' });
 
-    // Scope trigger names working copy explicitly; commit box has self-explanatory placeholder and visible empty reason
-    expect(screen.getByRole('button', { name: 'Changes scope' })).toHaveTextContent('Uncommitted changes (working copy)');
+    // Scope trigger ARIA label includes active scope and file count; commit box has self-explanatory placeholder and visible empty reason
+    expect(screen.getByRole('button', { name: 'Changes scope: Uncommitted changes (working copy), 1 file' })).toHaveTextContent('Uncommitted changes (working copy)');
     expect(screen.getByPlaceholderText('Commit message — describe these changes; leave blank to generate with ✨')).toBeVisible();
     expect(screen.getByText('Write a commit message first')).toBeVisible();
 
@@ -612,9 +612,9 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     await screen.findByText('diff wc-main-wt');
 
     // Switch scope away from Uncommitted to Compare first, so we verify switching copy resets scope back to Uncommitted.
-    fireEvent.click(screen.getByRole('button', { name: 'Changes scope' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Changes scope:/ }));
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /Compare with base/ }));
-    expect(screen.getByRole('button', { name: 'Changes scope' })).toHaveTextContent('Compare with HEAD');
+    expect(screen.getByRole('button', { name: 'Changes scope: Compare with HEAD' })).toHaveTextContent('Compare with HEAD');
 
     // Open Working directory menu: scoped strictly to remoteCodex (no t3code), with badges and missing entry last.
     fireEvent.click(screen.getByTestId('git-working-dir-trigger'));
@@ -638,7 +638,7 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     // Switch to t3code: header updates immediately, scope resets to Uncommitted, and skeleton shows while loading.
     fireEvent.click(within(repoMenu).getByRole('menuitemradio', { name: /t3code/ }));
     expect(screen.getByTestId('git-repo-trigger')).toHaveTextContent('t3code');
-    expect(screen.getByRole('button', { name: 'Changes scope' })).toHaveTextContent('Uncommitted changes (working copy)');
+    expect(screen.getByRole('button', { name: /^Changes scope: Uncommitted changes/ })).toHaveTextContent('Uncommitted changes (working copy)');
     expect(await screen.findByTestId('git-list-skeleton')).toBeVisible();
     expect(screen.getByTestId('git-diff-skeleton')).toBeVisible();
 
@@ -821,5 +821,52 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     fireEvent.click(within(errorBox).getByRole('button', { name: 'Retry' }));
     await screen.findByText('diff b');
     expect(screen.queryByTestId('git-error-state')).toBeNull();
+  });
+
+  it('keeps narrow DOM order aligned with visual order (files -> diff -> commit box) without CSS order jumps', async () => {
+    const { container } = render(<ThreadGitPanel threadId="thread" canWrite />);
+    await screen.findByRole('button', { name: 'View diff for src/app.rs' });
+    const changes = container.querySelector('.thread-git-changes')!;
+    const childClasses = Array.from(changes.children, node => node.className);
+    const filesIndex = childClasses.findIndex(cls => cls.includes('thread-git-files'));
+    const diffIndex = childClasses.findIndex(cls => cls.includes('thread-git-diff'));
+    const commitIndex = childClasses.findIndex(cls => cls.includes('thread-git-commit-slot'));
+    expect(filesIndex).toBeGreaterThanOrEqual(0);
+    expect(diffIndex).toBeGreaterThan(filesIndex);
+    expect(commitIndex).toBeGreaterThan(diffIndex);
+  });
+
+  it('asks running-agent confirmation per action kind with action and directory names, and skips Fetch', async () => {
+    vi.mocked(git.gitWrite).mockResolvedValue({ ok: true });
+    render(<ThreadGitPanel threadId="thread" canWrite running />);
+    await screen.findByRole('button', { name: 'View diff for src/app.rs' });
+
+    // Fetch does not touch working-tree files -> runs without prompting, still sending confirmRunning: true.
+    fireEvent.click(screen.getByRole('button', { name: 'More Git actions' }));
+    fireEvent.click(await screen.findByRole('menuitem', { name: 'Fetch' }));
+    await waitFor(() =>
+      expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/fetch', { workingCopyId: 'a', confirmRunning: true }, undefined),
+    );
+    expect(screen.queryByRole('dialog')).toBeNull();
+
+    // Stage prompts with title naming running edit, directory name and "Stage" action.
+    fireEvent.click(screen.getByRole('button', { name: 'Stage: src/app.rs' }));
+    const stageDialog = await screen.findByRole('dialog');
+    expect(within(stageDialog).getByText('Agent is editing this working directory')).toBeVisible();
+    expect(within(stageDialog).getByText(/The agent is currently running in “feature\/a”\. Running “Stage”/)).toBeVisible();
+    fireEvent.click(within(stageDialog).getByRole('button', { name: 'Continue Stage' }));
+    await waitFor(() =>
+      expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/stage', { workingCopyId: 'a', paths: ['src/app.rs'], confirmRunning: true }, undefined),
+    );
+
+    // Confirming Stage must NOT cache permission for a different action kind like Commit.
+    fireEvent.change(screen.getByRole('textbox', { name: 'Commit message' }), { target: { value: 'Ship fix' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Commit all 1 file' }));
+    const commitDialog = await screen.findByRole('dialog');
+    expect(within(commitDialog).getByText(/Running “Commit”/)).toBeVisible();
+    fireEvent.click(within(commitDialog).getByRole('button', { name: 'Continue Commit' }));
+    await waitFor(() =>
+      expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/commit', { workingCopyId: 'a', message: 'Ship fix', amend: false, all: true, confirmRunning: true }, undefined),
+    );
   });
 });

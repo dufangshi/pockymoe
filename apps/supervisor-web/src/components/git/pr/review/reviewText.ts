@@ -81,6 +81,20 @@ const messages = {
   rebaseStackTitle: ['把栈变基到 {base}？', 'Rebase the stack onto {base}?'], rebaseStackBody: ['会改写 {n} 个分支的历史并强制推送（带租约），检查会重新开始。不会改动你的本地检出。', 'Rewrites the history of {n} branches and force-pushes them with a lease; checks start again. Your local checkout is not touched.'],
   stackDone: ['栈已更新', 'Stack updated'], stackOn: ['叠在 PR 之上（编号）', 'Stack on PR (number)'], openLayer: ['打开 #{n}', 'Open #{n}'],
   removeCreditsDefault: ['合并时默认去掉智能体署名', 'Remove agent credits when merging by default'],
+  editDetails: ['编辑标题与描述', 'Edit title & description'],
+  editDetailsTitle: ['编辑标题与描述', 'Edit title and description'],
+  prTitle: ['标题', 'Title'],
+  prBody: ['描述', 'Description'],
+  watch: ['关注此 PR', 'Watch PR'],
+  unwatch: ['停止关注', 'Stop watching'],
+  watching: ['正在关注', 'Watching'],
+  createWorktree: ['创建工作副本', 'Create worktree'],
+  setupComplete: ['工作副本初始化完成', 'Worktree setup completed'],
+  setupFailed: ['工作副本已创建，初始化失败', 'Worktree created; setup failed'],
+  backToPullRequests: ['返回拉取请求', 'Back to pull requests'],
+  closeNotice: ['关闭提示', 'Dismiss'],
+  collapseThread: ['收起讨论', 'Collapse thread'],
+  expandThread: ['展开讨论', 'Expand thread'],
 } as const;
 
 export type ReviewMessage = keyof typeof messages;

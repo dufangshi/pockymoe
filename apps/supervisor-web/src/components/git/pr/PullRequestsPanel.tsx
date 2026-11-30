@@ -1,18 +1,9 @@
 import { PublishRepository } from './RepositoryActions';
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Check,
-  ChevronDown,
   ChevronLeft,
   ExternalLink,
-  Eye,
-  EyeOff,
-  GitBranchPlus,
-  GitMerge,
   GitPullRequest,
-  MessageSquareText,
-  MoreHorizontal,
   Pencil,
   RefreshCw,
   Send,
@@ -20,25 +11,26 @@ import {
 } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { relayScopedPath } from '../../../lib/relayRoutes';
+import { fetchGitBranches, type GitBranches } from '../../../lib/gitApi';
 import { PullRequestList } from './review/PullRequestList';
 import { PullRequestReview } from './review/PullRequestReview';
 import { DEFAULT_QUERY, normalizeQuery } from './review/listModel';
-import { Body, MenuButton, PullStateMark, type MenuItem } from './review/parts';
+import { Body, ChecksMark, PullStateBadge, PullStateMark, normalizeReviewState } from './review/parts';
 import {
   fetchPullRequests,
   fetchViews,
   saveViews,
+  type ChecksState,
   type ListQuery,
   type PageResponse,
+  type PullDetail,
   type PullState,
   type SavedView,
 } from './review/reviewApi';
 import { rt } from './review/reviewText';
-import { Select, confirmAsync, ErrorMark, PathChip, matchesSendModKey, useMenuKeyboard } from '@pockymoe/thread-ui';
+import { Select, confirmAsync, ErrorMark, PathChip, matchesSendModKey } from '@pockymoe/thread-ui';
 import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
 import { request } from '../../../lib/api';
-import { ReviewPatch } from '../ReviewPatch';
-import { parsePatch } from '../patch';
 import { sourceAction, sourceRoot, type ItemLink } from './api';
 import { prText as t } from './text';
 import './review/review.css';
@@ -46,15 +38,15 @@ import './pr.css';
 
 type Data = Record<string, unknown>;
 export type PrListState = 'open' | 'merged' | 'closed' | 'all';
-type DetailTab = 'comments' | 'checks' | 'reviews' | 'commits' | 'files';
-type MergeMethod = 'squash' | 'merge' | 'rebase';
+
+interface LinkedPullMeta {
+  title: string;
+  state: PullState;
+  draft: boolean;
+  checks: ChecksState | null;
+}
 
 const LIST_STATE_KEY = 'pockymoe.pr.listState';
-const MERGE_METHODS: { value: MergeMethod; label: string }[] = [
-  { value: 'squash', label: 'Squash' },
-  { value: 'merge', label: 'Merge' },
-  { value: 'rebase', label: 'Rebase' },
-];
 const ALL_QUERY_KEY = (device: string | null | undefined) => `pockymoe.pullRequests.query:${device ?? 'local'}`;
 
 function readListState(): PrListState {
@@ -83,11 +75,8 @@ function asString(value: unknown) {
 
 function normalizePullState(data: Data | null): PullState {
   if (!data) return 'open';
-  if (data.merged === true || asString(data.merged_at)) return 'merged';
-  const raw = (asString(data.state) || asString(data.status)).toLowerCase();
-  if (['merged', 'completed'].includes(raw)) return 'merged';
-  if (['closed', 'declined', 'abandoned'].includes(raw)) return 'closed';
-  return 'open';
+  const merged = data.merged === true || Boolean(asString(data.merged_at));
+  return normalizeReviewState(asString(data.state) || asString(data.status), merged);
 }
 
 function stateLabel(value: unknown) {
@@ -107,13 +96,6 @@ function listStateLabel(state: PrListState) {
   }
 }
 
-function headOid(data: Data) {
-  return asString((data.head as Data)?.sha)
-    || asString(data.sha)
-    || asString(((data.source as Data)?.commit as Data)?.hash)
-    || asString((data.lastMergeSourceCommit as Data)?.commitId);
-}
-
 function extractRows(value: unknown): Data[] {
   if (!value || typeof value !== 'object') return [];
   if (Array.isArray(value)) return value.filter((item): item is Data => Boolean(item && typeof item === 'object'));
@@ -126,131 +108,21 @@ function extractRows(value: unknown): Data[] {
   return [];
 }
 
-function MergeSplitButton({
-  method,
-  onMethodChange,
-  disabled,
-  disabledReason,
-  onMerge,
-}: {
-  method: MergeMethod;
-  onMethodChange: (next: MergeMethod) => void;
-  disabled: boolean;
-  disabledReason?: string | undefined;
-  onMerge: () => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
-  const splitRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLButtonElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
-
-  const close = useCallback((restore = false) => {
-    setOpen(false);
-    if (restore) triggerRef.current?.focus();
-  }, []);
-
-  useMenuKeyboard(menuRef, open && pos !== null, close);
-
-  const place = useCallback(() => {
-    const box = splitRef.current?.getBoundingClientRect();
-    if (!box) return null;
-    const vw = window.visualViewport?.width ?? window.innerWidth;
-    const vh = window.visualViewport?.height ?? window.innerHeight;
-    const width = menuRef.current?.getBoundingClientRect().width ?? 180;
-    const height = menuRef.current?.getBoundingClientRect().height ?? 128;
-    const left = Math.max(8, Math.min(box.left, vw - width - 8));
-    let top = box.bottom + 4;
-    if (top + height > vh - 8 && box.top - 4 - height >= 8) {
-      top = box.top - 4 - height;
-    }
-    return { left, top: Math.max(8, top) };
-  }, []);
-
-  useLayoutEffect(() => {
-    if (!open) { setPos(null); return; }
-    setPos(place());
-  }, [open, place]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!menuRef.current?.contains(target) && !triggerRef.current?.contains(target)) close(false);
-    };
-    const onMove = () => setPos(place());
-    document.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('resize', onMove);
-    window.addEventListener('scroll', onMove, true);
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('resize', onMove);
-      window.removeEventListener('scroll', onMove, true);
-    };
-  }, [open, close, place]);
-
-  const methodLabel = MERGE_METHODS.find(item => item.value === method)?.label ?? 'Squash';
-
-  return (
-    <div ref={splitRef} className="pr-merge-split" data-disabled={disabled || undefined}>
-      <button
-        type="button"
-        className="pr-merge-main"
-        disabled={disabled}
-        title={disabled ? disabledReason : `${t('merge')} (${methodLabel})`}
-        onClick={onMerge}
-      >
-        <GitMerge size={14} aria-hidden="true" />
-        <span>{t('merge')}</span>
-        <span className="pr-split-method">· {methodLabel}</span>
-      </button>
-      <button
-        ref={triggerRef}
-        type="button"
-        className="pr-merge-caret"
-        aria-label={t('mergeMethod')}
-        title={t('mergeMethod')}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        disabled={disabled}
-        onClick={() => setOpen(value => !value)}
-        onKeyDown={event => {
-          if (!open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
-            event.preventDefault();
-            setOpen(true);
-          }
-        }}
-      >
-        <ChevronDown size={14} aria-hidden="true" />
-      </button>
-      {open && pos && createPortal(
-        <div
-          ref={menuRef}
-          role="menu"
-          aria-label={t('mergeMethod')}
-          className="pr-menu"
-          style={{ left: pos.left, top: pos.top }}
-        >
-          {MERGE_METHODS.map(item => (
-            <button
-              key={item.value}
-              type="button"
-              role="menuitemradio"
-              aria-checked={method === item.value}
-              onClick={() => {
-                onMethodChange(item.value);
-                close(true);
-              }}
-            >
-              <span>{item.label}</span>
-              {method === item.value ? <Check size={14} aria-hidden="true" style={{ marginLeft: 'auto' }} /> : null}
-            </button>
-          ))}
-        </div>,
-        document.body,
-      )}
-    </div>
-  );
+/** Collect clean branch names for the New PR base selector (default branch first). */
+function collectBaseBranches(
+  branchInfo: GitBranches | null,
+  defaultBranch: string,
+  currentBase: string,
+): string[] {
+  const names = new Set<string>();
+  if (defaultBranch) names.add(defaultBranch);
+  if (currentBase) names.add(currentBase);
+  for (const entry of branchInfo?.branches ?? []) {
+    const clean = entry.remote ? entry.name.replace(/^[^/]+\//, '') : entry.name;
+    if (!clean || clean === 'HEAD' || clean.endsWith('/HEAD')) continue;
+    names.add(clean);
+  }
+  return [...names];
 }
 
 /**
@@ -339,23 +211,38 @@ function DockAllPullRequests({
   );
 }
 
+export interface PullRequestsPanelProps {
+  threadId: string;
+  workingCopyId?: string | undefined;
+  deviceId?: string | null | undefined;
+  initialUrl?: string | undefined;
+  currentBranch?: string | null | undefined;
+  defaultBranch?: string | null | undefined;
+  hasRemote?: boolean | undefined;
+  repoLabel?: string | undefined;
+  onDetailOpenChange?: ((open: boolean) => void) | undefined;
+}
+
 export function PullRequestsPanel({
   threadId,
   workingCopyId,
   deviceId,
   initialUrl,
-}: {
-  threadId: string;
-  workingCopyId?: string | undefined;
-  deviceId?: string | null | undefined;
-  initialUrl?: string | undefined;
-}) {
+  currentBranch,
+  defaultBranch,
+  hasRemote,
+  repoLabel,
+  onDetailOpenChange,
+}: PullRequestsPanelProps) {
   useI18n();
-  const tabsId = useId();
   const [reviewing, setReviewing] = useState<string | null>(initialUrl ?? null);
   const [browsingAll, setBrowsingAll] = useState(false);
 
   const [links, setLinks] = useState<ItemLink[]>([]);
+  const [pullMeta, setPullMeta] = useState<Record<string, LinkedPullMeta>>({});
+  const [branchInfo, setBranchInfo] = useState<GitBranches | null>(null);
+  const [scanHasRepo, setScanHasRepo] = useState(false);
+  const [cleanupSuggestions, setCleanupSuggestions] = useState<Data[]>([]);
   const [url, setUrl] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
@@ -368,26 +255,45 @@ export function PullRequestsPanel({
   const [creating, setCreating] = useState(false);
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
-  const [head, setHead] = useState('');
-  const [base, setBase] = useState('main');
+  const [head, setHead] = useState(() => currentBranch ?? '');
+  const [base, setBase] = useState(() => defaultBranch || 'main');
   const [draft, setDraft] = useState(true);
   const [stackOn, setStackOn] = useState('');
 
-  const [selected, setSelected] = useState<ItemLink | null>(null);
-  const [detail, setDetail] = useState<Data | null>(null);
-  const [editingBody, setEditingBody] = useState(false);
-  const [detailTab, setDetailTab] = useState<DetailTab>('comments');
-  const [tabData, setTabData] = useState<Partial<Record<DetailTab, unknown>>>({});
-  const [tabLoading, setTabLoading] = useState<DetailTab | null>(null);
-  const [tabError, setTabError] = useState<Partial<Record<DetailTab, string>>>({});
-  const [comment, setComment] = useState('');
-  const [method, setMethod] = useState<MergeMethod>('squash');
-  const [watching, setWatching] = useState(false);
+  // Linked issues keep a lightweight detail view (PullRequestReview is PR-only).
+  const [selectedIssue, setSelectedIssue] = useState<ItemLink | null>(null);
+  const [issueDetail, setIssueDetail] = useState<Data | null>(null);
+  const [issueComments, setIssueComments] = useState<Data[] | null>(null);
+  const [issueCommentsLoading, setIssueCommentsLoading] = useState(false);
+  const [editingIssue, setEditingIssue] = useState(false);
+  const [issueTitle, setIssueTitle] = useState('');
+  const [issueBody, setIssueBody] = useState('');
+  const [issueComment, setIssueComment] = useState('');
+
   const [actionResult, setActionResult] = useState<unknown>(null);
 
-  const tabButtonRefs = useRef<Partial<Record<DetailTab, HTMLButtonElement | null>>>({});
   const copyGenerationRef = useRef(0);
   const prevWorkingCopyRef = useRef(workingCopyId);
+
+  const resolvedCurrentBranch = currentBranch || branchInfo?.current || '';
+  const resolvedDefaultBranch = useMemo(() => {
+    if (defaultBranch) return defaultBranch;
+    const names = (branchInfo?.branches ?? []).map(entry => (entry.remote ? entry.name.replace(/^[^/]+\//, '') : entry.name));
+    if (names.includes('main')) return 'main';
+    if (names.includes('master')) return 'master';
+    return 'main';
+  }, [defaultBranch, branchInfo]);
+
+  const baseBranchOptions = useMemo(
+    () => collectBaseBranches(branchInfo, resolvedDefaultBranch, base),
+    [branchInfo, resolvedDefaultBranch, base],
+  );
+
+  // Notify ThreadGitPanel so phones collapse the outer Git header to one back bar while reviewing a PR.
+  useEffect(() => {
+    onDetailOpenChange?.(Boolean(reviewing));
+    return () => { onDetailOpenChange?.(false); };
+  }, [reviewing, onDetailOpenChange]);
 
   const reload = useCallback(async () => {
     const result = await request<{ links: ItemLink[] }>(`${sourceRoot(deviceId)}/threads/${encodeURIComponent(threadId)}/pull-requests`);
@@ -400,21 +306,65 @@ export function PullRequestsPanel({
     return () => { alive = false; };
   }, [reload]);
 
+  // Opportunistically enrich linked PR rows with title, state badge and check mark.
+  const hasLinkedPr = links.some(item => item.kind === 'pr');
+  useEffect(() => {
+    if (!hasLinkedPr) return;
+    const controller = new AbortController();
+    void fetchPullRequests(deviceId, 'all', controller.signal)
+      .then(page => {
+        if (controller.signal.aborted || !Array.isArray(page?.pulls)) return;
+        setPullMeta(current => {
+          const next = { ...current };
+          for (const pull of page.pulls) {
+            next[pull.url] = {
+              title: pull.title,
+              state: normalizeReviewState(pull.state),
+              draft: pull.draft,
+              checks: pull.checks,
+            };
+          }
+          return next;
+        });
+      })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [deviceId, hasLinkedPr, links.length]);
+
+  // Load local/remote branches (for New PR pre-fill & remote detection) and local cleanup suggestions.
+  useEffect(() => {
+    let alive = true;
+    setBranchInfo(null);
+    setScanHasRepo(false);
+    setCleanupSuggestions([]);
+    if (workingCopyId) {
+      void fetchGitBranches(threadId, workingCopyId, deviceId)
+        .then(info => { if (alive && info && Array.isArray(info.branches)) setBranchInfo(info); })
+        .catch(() => {});
+    }
+    void sourceAction<Data>(threadId, 'cleanup', { workingCopyId }, deviceId)
+      .then(result => {
+        if (alive && Array.isArray(result?.suggestions)) {
+          setCleanupSuggestions(result.suggestions as Data[]);
+        }
+      })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [threadId, workingCopyId, deviceId]);
+
   // Rebind PR state when the Git header switches to another repository / working directory.
   useEffect(() => {
     if (prevWorkingCopyRef.current === workingCopyId) return;
     prevWorkingCopyRef.current = workingCopyId;
     copyGenerationRef.current += 1;
-    setSelected(null);
-    setDetail(null);
-    setEditingBody(false);
-    setTabData({});
-    setTabLoading(null);
-    setTabError({});
+    setReviewing(null);
+    setSelectedIssue(null);
+    setIssueDetail(null);
+    setIssueComments(null);
+    setEditingIssue(false);
     setBrowseResult(null);
     setActionResult(null);
     setCreating(false);
-    setWatching(false);
     setBrowsingAll(false);
     setError('');
     setBusy(false);
@@ -453,7 +403,26 @@ export function PullRequestsPanel({
     const effectiveState: PrListState = kind === 'issue' && state === 'merged' ? 'closed' : state;
     const result = await run('list', { kind, search: queryText, state: effectiveState });
     if (result) {
-      setBrowseResult({ kind, state: effectiveState, items: extractRows(result.data) });
+      const items = extractRows(result.data);
+      setBrowseResult({ kind, state: effectiveState, items });
+      if (kind === 'pr') {
+        setPullMeta(current => {
+          const next = { ...current };
+          for (const row of items) {
+            const href = asString(row.html_url) || asString(row.web_url);
+            const rowTitle = asString(row.title);
+            if (href && rowTitle) {
+              next[href] = {
+                title: rowTitle,
+                state: normalizePullState(row),
+                draft: Boolean(row.draft),
+                checks: current[href]?.checks ?? null,
+              };
+            }
+          }
+          return next;
+        });
+      }
     }
   };
 
@@ -474,67 +443,93 @@ export function PullRequestsPanel({
     }
   };
 
-  const open = async (link: ItemLink) => {
-    setSelected(link);
-    setDetail(null);
-    setEditingBody(false);
-    setDetailTab('comments');
-    setTabData({});
-    setTabError({});
-    setActionResult(null);
+  const openLinkedItem = (link: ItemLink) => {
+    if (link.kind === 'pr') {
+      setSelectedIssue(null);
+      setReviewing(link.url);
+      return;
+    }
+    void openIssue(link);
+  };
+
+  const openIssue = async (link: ItemLink) => {
+    setSelectedIssue(link);
+    setIssueDetail(null);
+    setIssueComments(null);
+    setEditingIssue(false);
     const result = await run('show', { number: link.number, kind: link.kind, url: link.url });
     if (result) {
       const data = result.data as Data;
-      setDetail(data);
-      setTitle(asString(data.title));
-      setBody(asString(data.body) || asString(data.description));
-      const watch = await run('watchStatus');
-      setWatching(Boolean((watch?.state as Data)?.active));
-      void fetchDetailTab(link, data, 'comments', true);
+      setIssueDetail(data);
+      setIssueTitle(asString(data.title));
+      setIssueBody(asString(data.body) || asString(data.description));
+      setIssueCommentsLoading(true);
+      try {
+        const commentsRes = await sourceAction<Data>(
+          threadId,
+          'comments',
+          { workingCopyId, number: link.number, kind: link.kind, url: link.url },
+          deviceId,
+        );
+        setIssueComments(extractRows(commentsRes?.data));
+      } catch {
+        setIssueComments([]);
+      } finally {
+        setIssueCommentsLoading(false);
+      }
     }
   };
 
-  const itemInput = () => ({ number: selected?.number, kind: selected?.kind, url: selected?.url });
+  const handleDetailLoaded = useCallback((detail: PullDetail) => {
+    setPullMeta(current => ({
+      ...current,
+      [detail.url]: {
+        title: detail.title,
+        state: normalizeReviewState(detail.state),
+        draft: detail.draft,
+        checks: detail.checks,
+      },
+    }));
+  }, []);
 
-  const fetchDetailTab = async (link: ItemLink, detailData: Data, tab: DetailTab, force = false) => {
-    if (!force && tabData[tab] !== undefined) return;
-    setTabLoading(tab);
-    setTabError(current => {
-      if (!current[tab]) return current;
-      const next = { ...current };
-      delete next[tab];
-      return next;
+  const toggleCreateForm = () => {
+    setCreating(current => {
+      const opening = !current;
+      if (opening) {
+        setSelectedIssue(null);
+        setTitle('');
+        setBody('');
+        setStackOn('');
+        setHead(resolvedCurrentBranch);
+        setBase(resolvedDefaultBranch);
+      }
+      return opening;
     });
-    try {
-      const result = await sourceAction<Data>(
-        threadId,
-        tab,
-        { workingCopyId, number: link.number, kind: link.kind, url: link.url, headSha: headOid(detailData) },
-        deviceId,
-      );
-      setTabData(current => ({ ...current, [tab]: result?.data ?? [] }));
-    } catch (caught) {
-      setTabError(current => ({ ...current, [tab]: String(caught) }));
-    } finally {
-      setTabLoading(current => (current === tab ? null : current));
-    }
-  };
-
-  const loadDetailTab = async (tab: DetailTab, force = false) => {
-    setDetailTab(tab);
-    if (!selected || !detail) return;
-    await fetchDetailTab(selected, detail, tab, force);
   };
 
   if (reviewing) {
     return (
-      <PullRequestReview
-        key={reviewing}
-        url={reviewing}
-        deviceId={deviceId}
-        onBack={() => setReviewing(null)}
-        onOpenPull={setReviewing}
-      />
+      <div className="pr-dock-review" data-testid="pr-dock-review">
+        <div className="pr-phone-bar" data-testid="pr-phone-bar">
+          <button type="button" className="pr-phone-back" onClick={() => setReviewing(null)}>
+            <ChevronLeft size={16} aria-hidden="true" />
+            <span>{rt('backToPullRequests')}</span>
+          </button>
+          {repoLabel ? <span className="pr-phone-bar-meta" title={repoLabel}>{repoLabel}</span> : null}
+        </div>
+        <PullRequestReview
+          key={reviewing}
+          url={reviewing}
+          deviceId={deviceId}
+          threadId={threadId}
+          workingCopyId={workingCopyId}
+          inDock
+          onBack={() => setReviewing(null)}
+          onChanged={() => { void reload(); }}
+          onDetailLoaded={handleDetailLoaded}
+          onOpenPull={setReviewing}
+        />
+      </div>
     );
   }
 
@@ -562,55 +557,12 @@ export function PullRequestsPanel({
       { value: 'all', label: t('stateAll') },
     ];
 
-  const detailState = normalizePullState(detail);
-  const detailDraft = Boolean(detail?.draft);
-  const detailHead = detail ? headOid(detail) : '';
-  const detailTerminal = detailState === 'merged' || detailState === 'closed';
-  const mergeDisabled = busy || !detailHead || detailTerminal;
-  const mergeDisabledReason = detailTerminal ? t('mergeUnavailable') : undefined;
-  const detailTabs: DetailTab[] = selected?.kind === 'pr'
-    ? ['comments', 'checks', 'reviews', 'commits', 'files']
-    : ['comments'];
-
-  const secondaryMenuItems: MenuItem[] = selected ? [
-    ...(selected.kind === 'pr' ? [
-      {
-        label: t('ready'),
-        icon: <Check size={14} aria-hidden="true" />,
-        disabled: busy || detailTerminal,
-        onSelect: () => {
-          if (detail) void run('ready', { ...itemInput(), nodeId: detail.node_id, title });
-        },
-      },
-      {
-        label: watching ? t('unwatch') : t('watch'),
-        icon: watching ? <EyeOff size={14} aria-hidden="true" /> : <Eye size={14} aria-hidden="true" />,
-        disabled: busy,
-        onSelect: () => {
-          void run(watching ? 'unwatch' : 'watch', itemInput()).then(v => { if (v) setWatching(!watching); });
-        },
-      },
-      {
-        label: t('workOn'),
-        icon: <GitBranchPlus size={14} aria-hidden="true" />,
-        disabled: busy,
-        onSelect: () => {
-          void run('workOn', itemInput()).then(v => { if (v) setActionResult(v); });
-        },
-      },
-      {
-        label: rt('viewLink'),
-        icon: <MessageSquareText size={14} aria-hidden="true" />,
-        onSelect: () => setReviewing(selected.url),
-      },
-      { label: '', separator: true },
-    ] : []),
-    {
-      label: t('openInBrowser'),
-      icon: <ExternalLink size={14} aria-hidden="true" />,
-      href: selected.url,
-    },
-  ] : [];
+  // Only offer "Publish repository" when we know the repo has no remote yet.
+  const branchHasRemote = Boolean(branchInfo?.branches.some(entry => entry.remote || Boolean(entry.upstream)));
+  const remoteConfirmedAbsent = !links.length
+    && !scanHasRepo
+    && hasRemote !== true
+    && (hasRemote === false || (branchInfo !== null && !branchHasRemote));
 
   const browseSummary = browseResult
     ? (() => {
@@ -655,7 +607,12 @@ export function PullRequestsPanel({
             className="pr-icon-btn"
             disabled={busy}
             onClick={() => {
-              void run('scan').then(v => { if (v) setActionResult({ repository: v.repository, authenticated: v.authenticated }); });
+              void run('scan').then(v => {
+                if (v) {
+                  if (v.repository) setScanHasRepo(true);
+                  setActionResult({ repository: v.repository, authenticated: v.authenticated });
+                }
+              });
             }}
             title={t('refresh')}
             aria-label={t('refresh')}
@@ -665,12 +622,7 @@ export function PullRequestsPanel({
           <button
             type="button"
             className="pr-toolbar-btn"
-            onClick={() => {
-              setCreating(value => !value);
-              setSelected(null);
-              setTitle('');
-              setBody('');
-            }}
+            onClick={toggleCreateForm}
           >
             {creating ? t('cancel') : t('newPr')}
           </button>
@@ -732,6 +684,7 @@ export function PullRequestsPanel({
         {creating ? (
           <form
             className="pr-form"
+            data-testid="pr-create-form"
             onSubmit={event => {
               event.preventDefault();
               void run('create', {
@@ -748,16 +701,36 @@ export function PullRequestsPanel({
             {itemKind === 'pr' ? (
               <>
                 <label>{t('head')}<input required value={head} onChange={event => setHead(event.target.value)} /></label>
-                <label>
-                  {rt('stackOn')}
-                  <input
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    value={stackOn}
-                    onChange={event => setStackOn(event.target.value.replace(/\D/g, ''))}
-                  />
-                </label>
-                {!stackOn ? <label>{t('base')}<input required value={base} onChange={event => setBase(event.target.value)} /></label> : null}
+                {!stackOn ? (
+                  baseBranchOptions.length > 1 ? (
+                    <label>
+                      {t('base')}
+                      <Select
+                        aria-label={t('base')}
+                        value={base}
+                        onValueChange={setBase}
+                        options={baseBranchOptions.map(name => ({ value: name, label: name }))}
+                      />
+                    </label>
+                  ) : (
+                    <label>{t('base')}<input required value={base} onChange={event => setBase(event.target.value)} /></label>
+                  )
+                ) : null}
+                <details className="pr-advanced" open={Boolean(stackOn) || undefined}>
+                  <summary>{t('advancedOptions')}</summary>
+                  <div className="pr-advanced-body">
+                    <label>
+                      {rt('stackOn')}
+                      <input
+                        inputMode="numeric"
+                        pattern="[0-9]*"
+                        value={stackOn}
+                        onChange={event => setStackOn(event.target.value.replace(/\D/g, ''))}
+                      />
+                    </label>
+                    <p className="pr-field-hint">{t('stackOnHint')}</p>
+                  </div>
+                </details>
               </>
             ) : null}
             <label>{t('body')}<textarea value={body} onChange={event => setBody(event.target.value)} /></label>
@@ -807,13 +780,20 @@ export function PullRequestsPanel({
                   const rowState = normalizePullState(row);
                   const rowHref = asString(row.html_url) || asString(row.web_url);
                   const author = asString((row.user as Data)?.login) || asString((row.author as Data)?.username) || asString((row.author as Data)?.login);
+                  const canOpenReview = browseResult.kind === 'pr' && /^https?:\/\//.test(rowHref);
                   return (
                     <li key={rowHref || `${rowNumber ?? index}`} className="pr-browse-row">
                       {browseResult.kind === 'pr' ? <PullStateMark state={rowState} draft={Boolean(row.draft)} /> : null}
                       <div className="pr-browse-main">
-                        <span className="pr-browse-title">
-                          {rowNumber ? `#${rowNumber} ` : ''}{rowTitle}
-                        </span>
+                        {canOpenReview ? (
+                          <button type="button" className="pr-browse-open-btn" onClick={() => setReviewing(rowHref)}>
+                            {rowNumber ? `#${rowNumber} ` : ''}{rowTitle}
+                          </button>
+                        ) : (
+                          <span className="pr-browse-title">
+                            {rowNumber ? `#${rowNumber} ` : ''}{rowTitle}
+                          </span>
+                        )}
                         <span className="pr-browse-meta">
                           <span>{stateLabel(rowState)}</span>
                           {author ? <span>{author}</span> : null}
@@ -841,87 +821,95 @@ export function PullRequestsPanel({
 
         <div className="pr-dock-utility-row">
           <span className="pr-dock-section-label">{t('linkedSection')}</span>
-          <button
-            type="button"
-            className="pr-quiet-btn"
-            disabled={busy}
-            onClick={() => { void run('cleanup').then(v => { if (v) setActionResult(v); }); }}
-          >
-            {t('cleanup')}
-          </button>
+          {cleanupSuggestions.length > 0 ? (
+            <button
+              type="button"
+              className="pr-quiet-btn"
+              disabled={busy}
+              onClick={() => { setActionResult({ suggestions: cleanupSuggestions }); }}
+            >
+              {t('cleanupAvailable', { n: formatNumber(cleanupSuggestions.length) })}
+            </button>
+          ) : null}
         </div>
 
-        {!links.length ? <PublishRepository threadId={threadId} deviceId={deviceId} /> : null}
+        {remoteConfirmedAbsent ? <PublishRepository threadId={threadId} deviceId={deviceId} /> : null}
         {!links.length ? <p className="pr-dock-empty">{t('empty')}</p> : null}
 
         {links.length > 0 ? (
           <ul className="pr-linked-list">
-            {links.map(link => (
-              <li key={link.url} className="pr-linked-row">
-                <button
-                  className="pr-linked-item"
-                  type="button"
-                  aria-current={selected?.url === link.url || undefined}
-                  onClick={() => { void open(link); }}
-                >
-                  <span className="pr-linked-item-text">
-                    {link.repository.owner}/{link.repository.name} · {link.kind === 'issue' ? t('issues') : 'PR'} #{link.number}
-                  </span>
-                </button>
-                {link.kind === 'pr' ? (
+            {links.map(link => {
+              const meta = link.kind === 'pr' ? pullMeta[link.url] : undefined;
+              return (
+                <li key={link.url} className="pr-linked-row">
+                  <button
+                    className="pr-linked-item"
+                    type="button"
+                    aria-current={selectedIssue?.url === link.url || undefined}
+                    onClick={() => openLinkedItem(link)}
+                  >
+                    {link.kind === 'pr' ? (
+                      <PullStateMark state={meta?.state ?? 'open'} draft={Boolean(meta?.draft)} />
+                    ) : null}
+                    <span className="pr-linked-item-body">
+                      <span className="pr-linked-item-primary">
+                        {meta ? (
+                          <>
+                            <span className="pr-linked-num">#{link.number}</span>
+                            <span className="pr-linked-item-text">{meta.title}</span>
+                          </>
+                        ) : (
+                          <span className="pr-linked-item-text">
+                            {link.repository.owner}/{link.repository.name} · {link.kind === 'issue' ? t('issues') : 'PR'} #{link.number}
+                          </span>
+                        )}
+                      </span>
+                      {meta ? (
+                        <span className="pr-linked-item-meta">
+                          <PullStateBadge state={meta.state} draft={meta.draft} />
+                          <ChecksMark checks={meta.checks} />
+                          <span>{link.repository.owner}/{link.repository.name}</span>
+                        </span>
+                      ) : null}
+                    </span>
+                  </button>
+                  <a
+                    className="pr-icon-btn"
+                    href={link.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label={t('openInBrowser')}
+                    title={t('openInBrowser')}
+                  >
+                    <ExternalLink size={14} aria-hidden="true" />
+                  </a>
                   <button
                     type="button"
                     className="pr-icon-btn"
-                    aria-label={`${rt('viewLink')} #${link.number}`}
-                    title={rt('viewLink')}
-                    onClick={() => setReviewing(link.url)}
+                    disabled={busy}
+                    aria-label={`${t('unlink')} #${link.number}`}
+                    title={t('unlink')}
+                    onClick={() => {
+                      if (selectedIssue?.url === link.url) { setSelectedIssue(null); setIssueDetail(null); }
+                      void run('unlink', { url: link.url });
+                    }}
                   >
-                    <MessageSquareText size={14} aria-hidden="true" />
+                    <X size={14} aria-hidden="true" />
                   </button>
-                ) : null}
-                <a
-                  className="pr-icon-btn"
-                  href={link.url}
-                  target="_blank"
-                  rel="noreferrer"
-                  aria-label={link.url}
-                  title={t('openInBrowser')}
-                >
-                  <ExternalLink size={14} aria-hidden="true" />
-                </a>
-                <button
-                  type="button"
-                  className="pr-icon-btn"
-                  disabled={busy}
-                  aria-label={`${t('unlink')} #${link.number}`}
-                  title={t('unlink')}
-                  onClick={() => {
-                    if (selected?.url === link.url) { setSelected(null); setDetail(null); }
-                    void run('unlink', { url: link.url });
-                  }}
-                >
-                  <X size={14} aria-hidden="true" />
-                </button>
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         ) : null}
 
-        {selected ? (
-          <article className="pr-detail-card" data-testid="pr-detail-card">
+        {selectedIssue ? (
+          <article className="pr-detail-card" data-testid="pr-issue-card">
             <header className="pr-detail-head">
-              {selected.kind === 'pr' ? <PullStateMark state={detailState} draft={detailDraft} /> : null}
               <div className="pr-detail-title-wrap">
-                <h4>#{selected.number} {detail ? asString(detail.title) : ''}</h4>
-                {detail ? (
+                <h4>#{selectedIssue.number} {issueDetail ? asString(issueDetail.title) : ''}</h4>
+                {issueDetail ? (
                   <p className="pr-detail-meta">
-                    <span>{t('state')}: {stateLabel(detail.merged === true || asString(detail.merged_at) ? 'merged' : detail.state || detail.status)}</span>
-                    {watching ? <span>· {t('watching')}</span> : null}
-                    {selected.kind === 'pr' && (detail.mergeable === false || detail.has_conflicts === true || detail.mergeStatus === 'conflicts') ? (
-                      <span className="is-conflict">· {t('conflicts')}</span>
-                    ) : selected.kind === 'pr' && (detail.mergeable === true || detail.mergeStatus === 'succeeded') ? (
-                      <span className="is-mergeable">· {t('mergeable')}</span>
-                    ) : null}
+                    <span>{t('state')}: {stateLabel(issueDetail.state || issueDetail.status)}</span>
                   </p>
                 ) : null}
               </div>
@@ -930,89 +918,34 @@ export function PullRequestsPanel({
                 className="pr-icon-btn"
                 aria-label={t('close')}
                 title={t('close')}
-                onClick={() => { setSelected(null); setDetail(null); setEditingBody(false); }}
+                onClick={() => { setSelectedIssue(null); setIssueDetail(null); setEditingIssue(false); }}
               >
                 <X size={15} aria-hidden="true" />
               </button>
             </header>
 
-            {!detail ? (
+            {!issueDetail ? (
               <p className="pr-dock-empty">{t('loading')}</p>
             ) : (
               <>
-                {/* Grouped actions: Merge split + Auto-merge primary; secondary in ⋯ menu */}
-                <div className="pr-detail-actions">
-                  {selected.kind === 'pr' ? (
-                    <>
-                      <MergeSplitButton
-                        method={method}
-                        onMethodChange={setMethod}
-                        disabled={mergeDisabled}
-                        disabledReason={mergeDisabledReason}
-                        onMerge={() => {
-                          void confirmAsync({
-                            title: t('merge'),
-                            description: t('mergeBody'),
-                            confirmLabel: t('merge'),
-                            tone: 'danger',
-                          }).then(ok => {
-                            if (ok) {
-                              void run('merge', { ...itemInput(), expectedHead: detailHead, method })
-                                .then(v => { if (v) void open(selected); });
-                            }
-                          });
-                        }}
-                      />
-                      <button
-                        type="button"
-                        className="pr-action-btn"
-                        disabled={mergeDisabled}
-                        title={mergeDisabledReason}
-                        onClick={() => {
-                          void run('autoMerge', { ...itemInput(), nodeId: detail.node_id, expectedHead: detailHead, method });
-                        }}
-                      >
-                        {t('autoMerge')}
-                      </button>
-                    </>
-                  ) : null}
-                  <span className="pr-detail-actions-end">
-                    <MenuButton
-                      label={t('moreActions')}
-                      icon={<MoreHorizontal size={15} aria-hidden="true" />}
-                      items={secondaryMenuItems}
-                    />
-                  </span>
-                </div>
-
-                {/* Body collapsed to rendered preview with Edit toggle */}
                 <div className="pr-detail-description">
-                  {editingBody ? (
+                  {editingIssue ? (
                     <form
                       className="pr-edit-form"
                       onSubmit={event => {
                         event.preventDefault();
-                        void run('update', { ...itemInput(), title, body }).then(v => {
+                        void run('update', { number: selectedIssue.number, kind: selectedIssue.kind, url: selectedIssue.url, title: issueTitle, body: issueBody }).then(v => {
                           if (v) {
-                            setDetail(current => (current ? { ...current, title, body, description: body } : current));
-                            setEditingBody(false);
+                            setIssueDetail(current => (current ? { ...current, title: issueTitle, body: issueBody, description: issueBody } : current));
+                            setEditingIssue(false);
                           }
                         });
                       }}
                     >
-                      <label>{t('prTitle')}<input value={title} onChange={event => setTitle(event.target.value)} /></label>
-                      <label>{t('body')}<textarea value={body} onChange={event => setBody(event.target.value)} /></label>
+                      <label>{t('prTitle')}<input value={issueTitle} onChange={event => setIssueTitle(event.target.value)} /></label>
+                      <label>{t('body')}<textarea value={issueBody} onChange={event => setIssueBody(event.target.value)} /></label>
                       <div className="pr-edit-actions">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setTitle(asString(detail.title));
-                            setBody(asString(detail.body) || asString(detail.description));
-                            setEditingBody(false);
-                          }}
-                        >
-                          {t('cancel')}
-                        </button>
+                        <button type="button" onClick={() => { setIssueTitle(asString(issueDetail.title)); setIssueBody(asString(issueDetail.body) || asString(issueDetail.description)); setEditingIssue(false); }}>{t('cancel')}</button>
                         <button type="submit" className="pr-primary" disabled={busy}>{t('update')}</button>
                       </div>
                     </form>
@@ -1020,113 +953,68 @@ export function PullRequestsPanel({
                     <>
                       <div className="pr-detail-description-head">
                         <span className="pr-dock-section-label">{rt('description')}</span>
-                        <button
-                          type="button"
-                          className="pr-quiet-btn"
-                          onClick={() => setEditingBody(true)}
-                        >
+                        <button type="button" className="pr-quiet-btn" onClick={() => setEditingIssue(true)}>
                           <Pencil size={12} aria-hidden="true" />
                           <span>{t('edit')}</span>
                         </button>
                       </div>
                       <div className="pr-detail-description-body">
-                        <Body text={body} empty={rt('noDescription')} />
+                        <Body text={issueBody} empty={rt('noDescription')} />
                       </div>
                     </>
                   )}
                 </div>
 
-                {/* Detail sections as accessible tabs */}
-                <div className="pr-detail-tabs" role="tablist" aria-label={t('details')}>
-                  {detailTabs.map((tab, index) => {
-                    const isSelected = detailTab === tab;
-                    return (
-                      <button
-                        key={tab}
-                        ref={node => { tabButtonRefs.current[tab] = node; }}
-                        id={`${tabsId}-tab-${tab}`}
-                        type="button"
-                        role="tab"
-                        className="pr-detail-tab"
-                        aria-selected={isSelected}
-                        aria-controls={`${tabsId}-panel-${tab}`}
-                        tabIndex={isSelected ? 0 : -1}
-                        onClick={() => { void loadDetailTab(tab); }}
+                <div className="pr-detail-tabpanel">
+                  {issueCommentsLoading ? <p className="pr-dock-empty">{t('loading')}</p> : issueComments && issueComments.length > 0 ? (
+                    <ul className="pr-tab-list">
+                      {issueComments.map((row, index) => {
+                        const author = asString((row.user as Data)?.login) || asString((row.author as Data)?.username) || asString((row.author as Data)?.login);
+                        const text = asString(row.body) || asString(row.description) || asString((row.content as Data)?.raw);
+                        return (
+                          <li key={index} className="pr-tab-entry">
+                            <div className="pr-tab-entry-head"><strong>{author || '—'}</strong></div>
+                            {text ? <Body text={text} /> : null}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : (
+                    <p className="pr-dock-empty">{t('noComments')}</p>
+                  )}
+                  <form
+                    className="pr-comment-form"
+                    onSubmit={event => {
+                      event.preventDefault();
+                      void run('comment', { number: selectedIssue.number, kind: selectedIssue.kind, url: selectedIssue.url, body: issueComment }).then(v => {
+                        if (v) {
+                          setIssueComment('');
+                          void openIssue(selectedIssue);
+                        }
+                      });
+                    }}
+                  >
+                    <label>
+                      {t('comment')}
+                      <textarea
+                        required
+                        value={issueComment}
+                        onChange={event => setIssueComment(event.target.value)}
                         onKeyDown={event => {
-                          let nextIndex: number | null = null;
-                          if (event.key === 'ArrowRight') nextIndex = (index + 1) % detailTabs.length;
-                          else if (event.key === 'ArrowLeft') nextIndex = (index - 1 + detailTabs.length) % detailTabs.length;
-                          else if (event.key === 'Home') nextIndex = 0;
-                          else if (event.key === 'End') nextIndex = detailTabs.length - 1;
-                          if (nextIndex !== null) {
+                          if (matchesSendModKey(event) && event.key === 'Enter' && issueComment.trim() && !busy) {
                             event.preventDefault();
-                            const nextTab = detailTabs[nextIndex]!;
-                            tabButtonRefs.current[nextTab]?.focus();
-                            void loadDetailTab(nextTab);
+                            event.currentTarget.form?.requestSubmit();
                           }
                         }}
-                      >
-                        {t(tab)}
+                      />
+                    </label>
+                    <div className="pr-comment-form-actions">
+                      <button type="submit" className="pr-primary" disabled={busy || !issueComment.trim()}>
+                        <Send size={13} aria-hidden="true" style={{ marginRight: 5 }} />
+                        {t('comment')}
                       </button>
-                    );
-                  })}
-                </div>
-
-                <div
-                  id={`${tabsId}-panel-${detailTab}`}
-                  role="tabpanel"
-                  aria-labelledby={`${tabsId}-tab-${detailTab}`}
-                  className="pr-detail-tabpanel"
-                >
-                  {detailTab === 'comments' ? (
-                    <>
-                      {tabLoading === 'comments' ? <p className="pr-dock-empty">{t('loading')}</p> : null}
-                      {tabError.comments ? (
-                        <ErrorMark message={tabError.comments} onRetry={() => { void loadDetailTab('comments', true); }} />
-                      ) : tabData.comments !== undefined ? (
-                        <DetailSectionRows tab="comments" value={tabData.comments} />
-                      ) : null}
-                      <form
-                        className="pr-comment-form"
-                        onSubmit={event => {
-                          event.preventDefault();
-                          void run('comment', { ...itemInput(), body: comment }).then(v => {
-                            if (v) {
-                              setComment('');
-                              void loadDetailTab('comments', true);
-                            }
-                          });
-                        }}
-                      >
-                        <label>
-                          {t('comment')}
-                          <textarea
-                            required
-                            value={comment}
-                            onChange={event => setComment(event.target.value)}
-                            onKeyDown={event => {
-                              if (matchesSendModKey(event) && event.key === 'Enter' && comment.trim() && !busy) {
-                                event.preventDefault();
-                                event.currentTarget.form?.requestSubmit();
-                              }
-                            }}
-                          />
-                        </label>
-                        <div className="pr-comment-form-actions">
-                          <button type="submit" className="pr-primary" disabled={busy || !comment.trim()}>
-                            <Send size={13} aria-hidden="true" style={{ marginRight: 5 }} />
-                            {t('comment')}
-                          </button>
-                        </div>
-                      </form>
-                    </>
-                  ) : tabLoading === detailTab ? (
-                    <p className="pr-dock-empty">{t('loading')}</p>
-                  ) : tabError[detailTab] ? (
-                    <ErrorMark message={tabError[detailTab]!} onRetry={() => { void loadDetailTab(detailTab, true); }} />
-                  ) : (
-                    <DetailSectionRows tab={detailTab} value={tabData[detailTab]} />
-                  )}
+                    </div>
+                  </form>
                 </div>
               </>
             )}
@@ -1158,7 +1046,12 @@ export function PullRequestsPanel({
                   if (ok) {
                     void run('removeWorktree', { workingCopyId: id })
                       .then(() => run('cleanup'))
-                      .then(v => { if (v) setActionResult(v); });
+                      .then(v => {
+                        if (v) {
+                          setActionResult(v);
+                          if (Array.isArray(v.suggestions)) setCleanupSuggestions(v.suggestions as Data[]);
+                        }
+                      });
                   }
                 });
               }}
@@ -1167,65 +1060,6 @@ export function PullRequestsPanel({
         ) : null}
       </div>
     </section>
-  );
-}
-
-function DetailSectionRows({ tab, value }: { tab: DetailTab; value: unknown }) {
-  const rows = extractRows(value);
-  if (rows.length === 0) {
-    const emptyKey = tab === 'comments' ? 'noComments' : tab === 'checks' ? 'noChecks' : tab === 'reviews' ? 'noReviews' : tab === 'commits' ? 'noCommits' : 'noFiles';
-    return <p className="pr-dock-empty">{t(emptyKey)}</p>;
-  }
-  return (
-    <ul className="pr-tab-list">
-      {rows.map((row, index) => {
-        const heading = asString(row.filename)
-          || asString(row.path)
-          || asString((row.new_file as Data)?.path)
-          || asString(row.name)
-          || asString(row.title)
-          || asString((row.commit as Data)?.message)?.split('\n')[0]
-          || asString((row.user as Data)?.login)
-          || asString((row.author as Data)?.username)
-          || asString((row.author as Data)?.login)
-          || asString(row.state)
-          || asString(row.status);
-        const body = asString(row.body) || asString(row.description) || asString((row.content as Data)?.raw) || asString(row.message);
-        const state = asString(row.conclusion) || asString(row.status) || asString(row.state);
-        const href = asString(row.html_url) || asString(row.web_url) || asString(row.details_url) || asString(row.target_url);
-        const rawPatch = tab === 'files' ? asString(row.patch) : '';
-        const syntheticPatch = rawPatch && heading
-          ? `diff --git a/${heading} b/${heading}\n--- a/${heading}\n+++ b/${heading}\n${rawPatch}\n`
-          : '';
-        return (
-          <li key={index} className="pr-tab-entry">
-            <div className="pr-tab-entry-head">
-              <strong>{heading}</strong>
-              {state && state !== heading ? <span className="pr-tab-entry-state">{state}</span> : null}
-              {/^https?:\/\//.test(href) ? (
-                <a className="pr-tab-entry-link" href={href} target="_blank" rel="noreferrer">{t('openInBrowser')}</a>
-              ) : null}
-            </div>
-            {body && body !== heading ? <Body text={body} /> : null}
-            {syntheticPatch ? (
-              <ReviewPatch
-                patch={syntheticPatch}
-                parsed={parsePatch(syntheticPatch)}
-                single
-                onSelect={() => {}}
-                split={false}
-                collapsed={false}
-                wrap
-                hideFind
-                area="pr"
-                write={undefined}
-                busy={false}
-              />
-            ) : null}
-          </li>
-        );
-      })}
-    </ul>
   );
 }
 
