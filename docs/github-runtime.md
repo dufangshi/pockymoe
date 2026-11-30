@@ -136,6 +136,26 @@ PowerShell 5.1 otherwise treats ordinary tracing output as a terminating error.
 Maintenance stops the already-drained headless Supervisor by its validated PID
 with `taskkill /F`; a console-close request cannot stop a windowless process.
 
+## Sandbox image
+
+After the release job, the optional `sandbox-image` job builds
+`ghcr.io/dufangshi/pockymoe-sandbox:VERSION` (linux/amd64) for
+[org sandboxes](sandboxes.md#sandbox-image-and-container-run). It runs only
+for `channel=latest` and only when the repository variable
+`POCKYMOE_PUBLISH_SANDBOX_IMAGE` is `true`; it is off by default. It checks
+the release's `remote-codex-linux-x64-gnu` and `remote-codex-web.zip` against
+`SHA256SUMS`, builds the environment image and then the sandbox image from
+those two assets with `containers/sandbox/build.sh`, and pushes it with the
+workflow's token. A tag that already exists is never replaced, like release
+assets. The job has `continue-on-error`: it starts after the release is
+published and a failure cannot change or fail the release; it shows only in
+that job's log.
+
+A sandbox container updates like any device, through the management
+Update API, into `native/` on its state volume. Its keeper
+(`pockymoe container-run`) restarts the Supervisor into the new release without
+redeploying the container ([details](sandboxes.md#sandbox-image-and-container-run)).
+
 ## Portable release addresses
 
 The runtime release contains no built-in production Relay or Web address.
