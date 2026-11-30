@@ -7,13 +7,14 @@ harnesses with their own accounts. The org attaches the sandbox to its
 projects.
 
 **Not available yet.** Only the signed records below exist, in the protocol
-crate. No relay route, device endpoint or Web page creates,
+crate and the browser. No relay route, device endpoint or Web page creates,
 stores or acts on them. The relay refuses `sandbox` revocations
 (`400 bad_request`). A device stores them as tombstones that end nothing it
 holds.
 
 Code: `crates/protocol/src/org.rs` (records, signing inputs and rules; tests in
-`org_tests.rs`). Interop
+`org_tests.rs`) and `apps/supervisor-web/src/lib/orgProtocol.ts` (the same
+inputs and rules for the browser; tests in `orgProtocol.test.ts`). Interop
 vectors are the `org.provisioner`, `org.sandbox`, `org.revocations.sandbox` and
 `org.negative.sandboxHandOffChangingProjects` entries of the three shared
 fixture files listed in [account key trust](account-key-trust.md).
