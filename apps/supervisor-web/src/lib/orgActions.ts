@@ -5,9 +5,9 @@ import { confirmRecipient } from './signedSharing';
 import { currentAccount, orgRosterPins, pinOrgRoster, requireUnlock } from './accountVault';
 import { unlockCause } from './unlockCause';
 import {
-  accountKeyIdOf, certificateSignerCurrent, membershipSubject, nextRoster, OrgError, Revocations, rosterHash,
-  signMembership, signRevocation, signRoster, VerifiedChain,
-  type MembershipCertificate, type OrgAccount, type OrgRevocation, type OrgSigner, type ProjectRole, type RevocationKind, type Roster, type RosterPin,
+  accountKeyIdOf, certificateSignerCurrent, membershipSubject, nextRoster, OrgError, Revocations, rosterAdmin, rosterHash,
+  signChannel, signMembership, signRevocation, signRoster, verifyChannel, verifyChannelIn, VerifiedChain,
+  type MembershipCertificate, type OrgAccount, type OrgRevocation, type OrgSigner, type ProjectChannel, type ProjectRole, type RevocationKind, type Roster, type RosterPin,
 } from './orgProtocol';
 import { announceOrgsChanged, orgApi, type MyInvitation, type OrgMember, type OrgProject, type OrgStateRecord, type OrgSummary, type ProjectMember } from './orgApi';
 
@@ -26,10 +26,39 @@ export interface OrgTrust {
   pendingRevocations: OrgRevocation[];
   /** I am an admin of the verified head. */
   admin: boolean;
+  /** Channels whose signature verifies against the chain (`OrgStateRecord.channels`). */
+  channels: TrustedChannel[];
+}
+
+/** A channel this browser verified: whether it is revoked, and whether its signer still counts. */
+export interface TrustedChannel {
+  record: ProjectChannel;
+  revoked: boolean;
+  /** Signed by an admin of the head (the relay's and the devices' rule); otherwise it opens nothing. */
+  signerCurrent: boolean;
+}
+
+/**
+ * A channel signed by an admin of the revision it names. One whose signer has
+ * since left the admins still verifies (shown as no longer counting); anything
+ * else is dropped, as the relay and devices drop it.
+ */
+async function trustedChannel(chain: VerifiedChain, revocations: Revocations, c: ProjectChannel): Promise<TrustedChannel | null> {
+  const revoked = revocations.channelRevoked(c);
+  try {
+    await verifyChannelIn(chain, c, 'stored');
+    return { record: c, revoked, signerCurrent: true };
+  } catch (e) {
+    if (!(e instanceof OrgError) || e.code !== 'org_signer_not_admin') return null;
+    const roster = chain.rosterAt(c.rosterRevision);
+    const signer = roster && rosterAdmin(roster, c.signerAccountKeyId);
+    if (!signer) return null;
+    try { return await verifyChannel(c, signer.accountPublicKey) ? { record: c, revoked, signerCurrent: false } : null; } catch { return null; }
+  }
 }
 
 export async function verifyOrgState(state: OrgStateRecord, pin: RosterPin | null, myKeyId: string | null): Promise<OrgTrust> {
-  const empty: OrgTrust = { chain: null, pin, pinStatus: 'invalid', forkedAt: state.frozenAtRevision, revocations: [], pendingRevocations: [], admin: false };
+  const empty: OrgTrust = { chain: null, pin, pinStatus: 'invalid', forkedAt: state.frozenAtRevision, revocations: [], pendingRevocations: [], admin: false, channels: [] };
   if (!state.rosters.length) return { ...empty, pinStatus: pin ? 'rollback' : 'unpinned' };
   let chain: VerifiedChain;
   try { chain = await VerifiedChain.verify(state.rosters); } catch { return empty; }
@@ -39,11 +68,13 @@ export async function verifyOrgState(state: OrgStateRecord, pin: RosterPin | nul
     try { chain.checkPin(pin); pinStatus = pin.revision === chain.head.revision ? 'pinned' : 'ahead'; }
     catch (e) { pinStatus = e instanceof OrgError && e.code === 'roster_below_pin' ? 'rollback' : 'mismatch'; }
   }
-  const revocations = (await Revocations.verified(chain, state.revocations ?? [])).entries;
+  const verified = await Revocations.verified(chain, state.revocations ?? []);
+  const revocations = verified.entries;
+  const channels = (await Promise.all((state.channels ?? []).map((c) => trustedChannel(chain, verified, c)))).filter((c): c is TrustedChannel => !!c);
   return {
     chain, pin, pinStatus, forkedAt: chain.forkedAt ?? state.frozenAtRevision,
     revocations, pendingRevocations: revocations.filter((r) => !chain.isAdmin(r.signerAccountKeyId)),
-    admin: !!myKeyId && chain.isAdmin(myKeyId),
+    admin: !!myKeyId && chain.isAdmin(myKeyId), channels,
   };
 }
 
@@ -170,6 +201,10 @@ export interface RemovalPlan {
   resignRevocations: OrgRevocation[];
   /** The next revision's admins. */
   admins: OrgAccount[];
+  /** Live channels the removed admin signed, opened again under my key (a revocation of the old one, then a new channel). */
+  resignChannels: ProjectChannel[];
+  /** Live channels the removed admin signed, revoked ("also revoke"). */
+  revokeChannels: string[];
 }
 
 /**
@@ -182,9 +217,11 @@ export interface RemovalPlan {
  */
 export function planAdminRemoval(input: {
   chain: VerifiedChain; removed: { userId: string; accountKeyId: string | null }; mode: 'keep' | 'revoke'; leaveOrg: boolean;
-  rows: CertifiedRow[]; revocations: OrgRevocation[]; now?: number;
+  rows: CertifiedRow[]; revocations: OrgRevocation[]; channels?: TrustedChannel[]; now?: number;
 }): RemovalPlan {
   const { chain, removed, mode, leaveOrg, rows } = input;
+  // A channel stops counting once its signer is not an admin of the head, like a certificate.
+  const theirChannels = (input.channels ?? []).filter((c) => !c.revoked && c.signerCurrent && !!removed.accountKeyId && c.record.signerAccountKeyId === removed.accountKeyId).map((c) => c.record);
   const admins = chain.head.admins.filter((a) => a.userId !== removed.userId);
   const adminKeys = new Set(admins.map((a) => a.accountKeyId));
   const subject = (r: CertifiedRow) => membershipSubject(r.projectId, r.certificate.member.accountKeyId);
@@ -202,8 +239,10 @@ export function planAdminRemoval(input: {
     if (r.kind !== 'membership') continue;
     for (const row of rows) if (row.live && subject(row) === r.subjectId && !revoke.has(r.subjectId)) resign.set(r.subjectId, row);
   }
-  const at = Math.max(input.now ?? Date.now(), ...rows.map((r) => r.certificate.issuedAt + 1), ...input.revocations.map((r) => r.revokedAt + 1));
-  return { at, resign: [...resign.values()], revoke: [...revoke], removalRevocations, resignRevocations, admins };
+  const at = Math.max(input.now ?? Date.now(), ...rows.map((r) => r.certificate.issuedAt + 1), ...input.revocations.map((r) => r.revokedAt + 1),
+    ...theirChannels.map((c) => c.createdAt + 1));
+  return { at, resign: [...resign.values()], revoke: [...revoke], removalRevocations, resignRevocations, admins,
+    resignChannels: mode === 'keep' ? theirChannels : [], revokeChannels: mode === 'revoke' ? theirChannels.map((c) => c.channelId) : [] };
 }
 
 async function certifiedRows(orgId: string, chain: VerifiedChain): Promise<CertifiedRow[]> {
@@ -222,6 +261,11 @@ async function signPlan(ctx: AdminContext, plan: RemovalPlan) {
     await orgApi.putProjectMember(row.projectId, row.userId, { role: c.role, certificate });
   }
   const revocation = (kind: RevocationKind, subjectId: string) => signRevocation(ctx.me, { orgId: ctx.orgId, kind, subjectId, revokedAt: plan.at, rosterRevision: revision });
+  // A channel cannot be signed again under its own ID, and the relay refuses a
+  // second live channel with the same projects and direction: the old one is
+  // revoked, then the same channel opened under a new ID.
+  for (const c of plan.resignChannels) await reopenChannel(ctx, c, plan.at, await revocation('channel', c.channelId));
+  for (const channelId of plan.revokeChannels) await orgApi.revokeChannel(ctx.orgId, channelId, await revocation('channel', channelId));
   const batch: OrgRevocation[] = [];
   for (const s of plan.revoke) if (!plan.removalRevocations.includes(s)) batch.push(await revocation('membership', s));
   for (const r of plan.resignRevocations) batch.push(await revocation(r.kind, r.subjectId));
@@ -239,7 +283,7 @@ export async function removeAdmin(orgId: string, member: OrgMember, mode: 'keep'
   const removed = ctx.chain.head.admins.find((a) => a.userId === member.userId);
   if (!removed) throw fail('not_an_admin');
   if (ctx.chain.frozen) throw fail('org_frozen');
-  const plan = planAdminRemoval({ chain: ctx.chain, removed, mode, leaveOrg, rows: await certifiedRows(orgId, ctx.chain), revocations: ctx.trust.revocations });
+  const plan = planAdminRemoval({ chain: ctx.chain, removed, mode, leaveOrg, rows: await certifiedRows(orgId, ctx.chain), revocations: ctx.trust.revocations, channels: ctx.trust.channels });
   if (!plan.admins.length) throw fail('last_admin');
   const removal = await signPlan(ctx, plan);
   const roster = await nextRoster(ctx.chain, ctx.me, plan.admins, plan.at);
@@ -349,3 +393,62 @@ export async function revokeAttachment(orgId: string, attachmentId: string) {
 }
 
 export const confirmMemberKey = async (orgId: string, member: OrgMember, code: string) => done(await orgApi.confirmMember(orgId, member.userId, code));
+
+// ---------------------------------------------------------------------------
+// Channels between projects (docs/orgs-and-projects.md#project-messaging)
+
+export type ChannelDirection = ProjectChannel['direction'];
+
+/**
+ * The record's projects for what the admin chose: `both` names them in
+ * ascending ID order (its canonical form), `aToB` keeps the order, since only
+ * `projectA` sends over it.
+ */
+export function channelEnds(from: string, to: string, direction: ChannelDirection) {
+  return direction === 'both' && to < from ? { projectA: to, projectB: from } : { projectA: from, projectB: to };
+}
+
+/** Whether a live channel lets `from` reach `to` (`channel_allows` in org.rs). */
+export const channelAllows = (c: Pick<ProjectChannel, 'projectA' | 'projectB' | 'direction'>, from: string, to: string) =>
+  (c.projectA === from && c.projectB === to) || (c.direction === 'both' && c.projectA === to && c.projectB === from);
+
+/** A live channel with the same projects and direction (the relay's `channel_exists`). */
+export const sameChannel = (channels: TrustedChannel[], ends: { projectA: string; projectB: string }, direction: ChannelDirection) =>
+  channels.find((c) => !c.revoked && c.record.projectA === ends.projectA && c.record.projectB === ends.projectB && c.record.direction === direction);
+
+async function reopenChannel(ctx: AdminContext, c: ProjectChannel, at: number, revocation: OrgRevocation) {
+  await orgApi.revokeChannel(ctx.orgId, c.channelId, revocation);
+  const next = await signChannel(ctx.me, { channelId: crypto.randomUUID(), orgId: ctx.orgId, projectA: c.projectA, projectB: c.projectB,
+    direction: c.direction, createdAt: at, rosterRevision: ctx.chain.head.revision });
+  return orgApi.openChannel(ctx.orgId, next);
+}
+
+/** An admin opens a channel between two open projects of the org, signed over the verified head. */
+export async function openChannel(orgId: string, from: string, to: string, direction: ChannelDirection) {
+  if (from === to) throw fail('channel_same_project');
+  const ctx = await adminContext(orgId);
+  if (ctx.chain.frozen) throw fail('org_frozen');
+  const ends = channelEnds(from, to, direction);
+  if (sameChannel(ctx.trust.channels, ends, direction)) throw fail('channel_exists');
+  const channel = await signChannel(ctx.me, { channelId: crypto.randomUUID(), orgId, ...ends, direction, createdAt: Date.now(), rosterRevision: ctx.chain.head.revision });
+  return done(await orgApi.openChannel(orgId, channel));
+}
+
+/** An admin closes a channel with their signed `channel` revocation; the relay stops routing at once. */
+export async function revokeChannel(orgId: string, channelId: string) {
+  const ctx = await adminContext(orgId);
+  const old = ctx.trust.channels.find((c) => c.record.channelId === channelId)?.record;
+  const revocation = await signRevocation(ctx.me, { orgId, kind: 'channel', subjectId: channelId, revokedAt: after(old?.createdAt), rosterRevision: ctx.chain.head.revision });
+  return done(await orgApi.revokeChannel(orgId, channelId, revocation));
+}
+
+/** A channel whose signer no longer counts, opened again under my key. */
+export async function resignChannel(orgId: string, channelId: string) {
+  const ctx = await adminContext(orgId);
+  if (ctx.chain.frozen) throw fail('org_frozen');
+  const old = ctx.trust.channels.find((c) => c.record.channelId === channelId && !c.revoked)?.record;
+  if (!old) throw fail('chain_invalid');
+  const at = after(old.createdAt);
+  const revocation = await signRevocation(ctx.me, { orgId, kind: 'channel', subjectId: channelId, revokedAt: at, rosterRevision: ctx.chain.head.revision });
+  return done(await reopenChannel(ctx, old, at, revocation));
+}

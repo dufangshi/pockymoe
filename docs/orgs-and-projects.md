@@ -849,6 +849,10 @@ pin, signing and sending, the admin-removal plan; tests in
 attach window and review, the Access tab, project marks; tests in
 `projects.test.tsx`) and `pages/projects/` (the project page; tests in
 `ProjectPage.test.tsx`), with the E2E run in `e2e/projects-web.spec.ts`.
+Project messaging: `pages/orgs/ChannelsSection.tsx` (channels; tests in
+`OrgsPage.test.tsx`), the channel actions in `lib/orgActions.ts` and
+`components/projects/ThreadProjectMail.tsx` (project mail in a thread; tests in
+`ThreadProjectMail.test.tsx`), with the E2E run in `e2e/project-peer-web.spec.ts`.
 
 ### Where it appears
 
@@ -932,6 +936,15 @@ in this order, with one time `T` later than every record it follows:
    membership revocation would otherwise end;
 3. signs the next roster revision without the admin (for a removal from the
    org, sent with the revocations of the admin's own memberships).
+
+Channels between projects follow the same choice: a channel stops counting when
+its signer is no longer an admin of the head, so with "keep" the browser revokes
+each live channel the removed admin signed and opens the same channel (projects
+and direction) again under a new ID signed by the reader at `T`; with "revoke"
+it only revokes them. A channel cannot be signed again under its own ID, and the
+relay refuses a second live channel with the same projects and direction, so
+for a moment between the two requests that channel is closed. This happens
+after step 1 and before step 2.
 
 Certificates and revocations go first, so nothing kept is ever without a
 counting signer; if a step fails, nothing after it is sent. An admin cannot
@@ -1049,6 +1062,50 @@ relay's.
   device through (`via` in `GET /relay/access`), and the device's owner sees
   each project whose live attachment covers the thread's workspace, so the
   owner always knows others can read it.
+
+### Channels and project mail
+
+The org's **Projects** tab has **Messaging between projects** below the
+projects. Admins see every channel (live first, then revoked and closed ones)
+and **Open channel…**, greyed with the reason when the org is frozen or has
+fewer than two open projects. The window asks for two projects and a direction:
+**Both ways**, or **Only A → B**, which says that B cannot answer because a
+one-way channel carries no replies. The same project twice, or a live channel
+with the same projects and direction, cannot be signed (the relay's
+`channel_exists`); `channel_limit` and other refusals show on the error mark.
+**Sign and open** signs the [project channel](#records) with the reader's
+account key as an admin of the verified head, naming that revision; `both`
+names the projects in ascending ID order and `aToB` keeps the order chosen.
+Each row's ⋯ has **Revoke channel…**, which signs a `channel` revocation after
+a confirmation. A channel whose signer no longer counts (checked against the
+verified chain, from the org state's `channels`) says so and offers **Sign
+again**, which revokes it and opens the same channel under the reader's key.
+Members see only the live channels of their projects, without controls.
+
+The project page has **Messaging**: which projects this project's threads can
+write to and in which direction ("Both ways with API", "Writes to Docs" or
+"Receives from Ops", one-way ones marked as carrying no replies), from the
+relay's channel list. The threads a thread can reach are not listed in the
+browser: the directory and each target's thread list come from the devices,
+end to end encrypted to the sending device, and `pockymoe project threads` on
+that device shows them. Listing them here would need a new owner route that
+puts other accounts' thread titles in front of the browser for a choice the
+agent makes on the device anyway.
+
+A thread's owner sees **Project mail** in its header when another account's
+thread has written to it: a mail icon with the unread count (only the icon on
+a phone), which opens a window with each message, newest first, from the
+device's owner-only `GET /api/threads/{id}/project-mail` (read-only, at most
+50, the same exposure as `pockymoe inbox` on the device; reading it there
+marks nothing read). Each message is framed apart from everything else in the
+thread and names its kind, subject, time, the sender's label, the device's
+name and the project; `verified: false` (an unbound receiving device, where the
+relay named the sender) shows **Not verified** with what that means. The text
+is plain React text: no Markdown, no links, nothing that navigates. The reply
+address (`project:DEVICE/THREAD`) has a copy button. A project member who
+reaches the thread does not see it (the route is `owner_only`). A mail wake
+names project mail by its sender only ("project mail from DEVICE/THREAD"),
+never quoting it.
 
 ### The relay operator
 
@@ -1304,6 +1361,10 @@ kept apart:
   kind-only waits ignore it, and it never answers a local question.
 - **Bounded.** The caps above, and unread project mail is deleted after 14
   days (acknowledged mail follows the usual 30-day retention).
+- **Its owner sees it.** The thread's owner reads it in the Web, read-only,
+  through the owner-only `GET /api/threads/{id}/project-mail`
+  `{threadId, messages: [{id, kind, subject, text, createdAt, readAt, acknowledgedAt, inReplyTo, replyTo, fromThreadId, fromDeviceId, fromDeviceName, fromProject}]}`
+  (newest first, at most 50; [the Web](#channels-and-project-mail)).
 
 ### Known limits
 

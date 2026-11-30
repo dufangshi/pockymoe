@@ -492,6 +492,40 @@ impl Supervisor {
             Ok(json!({"threadId":thread,"messages":messages,"nextBefore":next,"readCommand":format!("pockymoe inbox read MESSAGE_ID --thread {thread}"),"acknowledgement":"Reading does not acknowledge a message. Use inbox ack after handling it."}))
         })
     }
+    /// The thread's project mail, newest first, for its owner's thread view
+    /// (`GET /api/threads/{id}/project-mail`, docs/orgs-and-projects.md#in-the-inbox):
+    /// what other accounts' threads left in this inbox through a project,
+    /// unread and handled. Read-only: it never marks anything read or handled,
+    /// so the agent's own inbox stays as it was.
+    pub fn project_mail(&self, thread: &str, limit: usize) -> Result<Value> {
+        self.get_thread(thread)?;
+        let limit = limit.clamp(1, 100);
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT value FROM kv WHERE key GLOB ?1
+                   AND json_extract(value,'$.fromProject') IS NOT NULL
+                 ORDER BY json_extract(value,'$.createdAt') DESC, json_extract(value,'$.id') DESC LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![format!("{}*", prefix(thread)), limit as i64], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let messages: Vec<Value> = rows
+                .iter()
+                .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+                .map(|m| {
+                    json!({
+                        "id": m["id"], "kind": m["kind"], "subject": m["subject"], "text": m["text"],
+                        "createdAt": m["createdAt"], "readAt": m["readAt"], "acknowledgedAt": m["acknowledgedAt"],
+                        "inReplyTo": m["inReplyTo"], "replyTo": m["replyTo"], "fromThreadId": m["fromThreadId"],
+                        "fromDeviceId": m["fromDeviceId"], "fromDeviceName": m["fromDeviceName"], "fromProject": m["fromProject"],
+                    })
+                })
+                .collect();
+            Ok(json!({"threadId": thread, "messages": messages}))
+        })
+    }
     pub fn inbox_read(&self, thread: &str, query: &Value) -> Result<Value> {
         self.get_thread(thread)?;
         let id = query["messageId"]

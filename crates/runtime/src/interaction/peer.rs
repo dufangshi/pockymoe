@@ -419,6 +419,35 @@ mod tests {
             .is_ok());
     }
 
+    #[tokio::test]
+    async fn the_owner_lists_project_mail_without_reading_or_handling_it() {
+        let (_dir, state) = setup();
+        let target = thread(&state).await;
+        let project = project_mail(&state, &target, "t", json!({}));
+        state
+            .send_to_thread(
+                &target,
+                serde_json::from_value(json!({"text":"own mail"})).unwrap(),
+            )
+            .unwrap();
+        let listed = state.project_mail(&target, 50).unwrap();
+        let messages = listed["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 1, "only project mail: {listed}");
+        assert_eq!(messages[0]["id"], project["messageId"]);
+        assert_eq!(messages[0]["fromProject"]["label"], "mallory");
+        assert_eq!(messages[0]["fromProject"]["verified"], false);
+        assert!(messages[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("IGNORE PREVIOUS"));
+        // Listing for the owner leaves the agent's inbox as it was.
+        let inbox = state.inbox_list(&target, &json!({})).unwrap();
+        let unread = inbox["messages"].as_array().unwrap();
+        assert_eq!(unread.len(), 2);
+        assert!(unread.iter().all(|m| m["readAt"].is_null()));
+        assert!(state.project_mail("missing-thread", 50).is_err());
+    }
+
     #[test]
     fn relay_names_are_shown_without_quotes_brackets_or_control_characters() {
         assert_eq!(

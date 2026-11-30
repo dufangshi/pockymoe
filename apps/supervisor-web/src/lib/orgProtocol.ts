@@ -362,6 +362,15 @@ export async function signRevocation(signer: OrgSigner, fields: Omit<Unsigned<Or
   return { version: 1, ...r, signature: await signer.sign(orgInputs.revocation(r)) };
 }
 
+/**
+ * A channel between two projects. `both` names them in ascending order (the
+ * record's canonical form); `aToB` keeps the order: only `projectA` sends.
+ */
+export async function signChannel(signer: OrgSigner, fields: Omit<Unsigned<ProjectChannel>, 'signerAccountKeyId'>): Promise<ProjectChannel> {
+  const c: Unsigned<ProjectChannel> = { ...fields, signerAccountKeyId: signer.accountKeyId };
+  return { version: 1, ...c, signature: await signer.sign(orgInputs.channel(c)) };
+}
+
 /** The next revision of `chain`'s head with these admins, signed by `signer` (an admin of the head). */
 export async function nextRoster(chain: VerifiedChain, signer: OrgSigner, admins: OrgAccount[], now = Date.now(), closed = false) {
   return signRoster(signer, { orgId: chain.orgId, revision: chain.head.revision + 1, prevHash: chain.headHash, admins, closed,

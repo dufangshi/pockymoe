@@ -326,6 +326,8 @@ pub(crate) fn effective_access(
 pub(crate) fn owner_only(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     (path.starts_with("/api/threads/") && path.ends_with("/environment"))
+        // Another account's mail in the owner's thread (docs/orgs-and-projects.md#in-the-inbox).
+        || (path.starts_with("/api/threads/") && path.ends_with("/project-mail"))
         || path.starts_with("/api/environments")
         || path.starts_with("/api/environment-requests")
         || path.starts_with("/api/transport/trust")

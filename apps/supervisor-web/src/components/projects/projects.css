@@ -53,3 +53,27 @@
 /* On a phone the mark keeps only its icon; the name stays its accessible name (ui-principles §13). */
 @media (max-width: 639px) { .thread-project-badge { position: relative; padding: 4px 6px; } .thread-project-badge > span { display: none; } .thread-project-badge::after { content: ''; position: absolute; inset: -8px -4px; } }
 .thread-project-badge > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Project mail: another account's words in the owner's thread. It looks unlike
+   the owner's own mail and prompts: a dashed frame and a "from another account"
+   head, the text as plain pre-wrapped text. */
+.thread-project-mail { cursor: pointer; }
+.project-mail-dialog { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.project-mail-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.project-mail { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px dashed var(--theme-border-strong); border-left: 3px solid var(--theme-border-strong); border-radius: 8px; background: var(--theme-surface); }
+.project-mail[data-verified='false'] { border-color: color-mix(in oklab, var(--status-warning-fg) 55%, var(--theme-border)); border-left-color: var(--status-warning-fg); }
+.project-mail-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
+.project-mail-kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--theme-fg-muted); }
+.project-mail-subject { flex: 1 1 10rem; min-width: 0; font-size: 13px; font-weight: 600; color: var(--theme-fg); overflow-wrap: anywhere; }
+.project-mail-time { margin-left: auto; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--theme-fg-muted); }
+.project-mail-from { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0; font-size: 12px; color: var(--theme-fg-soft); overflow-wrap: anywhere; }
+.project-mail-verified, .project-mail-unverified, .project-mail-state { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.project-mail-verified { color: var(--theme-fg-muted); }
+.project-mail-unverified { font-weight: 600; color: var(--status-warning-fg); }
+.project-mail-state { color: var(--theme-fg-muted); }
+.project-mail[data-unread] .project-mail-state { font-weight: 600; color: var(--theme-fg); }
+.project-mail-note { margin: 0; font-size: 12px; line-height: 1.45; color: var(--theme-fg-muted); overflow-wrap: anywhere; }
+.project-mail-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.5; color: var(--theme-fg); }
+.project-mail-reply { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0; font-size: 12px; color: var(--theme-fg-muted); }
+.project-mail-reply code { min-width: 0; font-size: 11px; overflow-wrap: anywhere; color: var(--theme-fg-soft); }
+:root[data-theme-preset='terminal'] .project-mail { border-radius: 0; }

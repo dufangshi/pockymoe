@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
@@ -15,6 +15,7 @@ const h = vi.hoisted(() => ({
   deviceAttachments: null as unknown,
   approve: vi.fn(),
   revoke: vi.fn(),
+  channels: [] as unknown[],
 }));
 const denied = () => Object.assign(new Error('denied'), { code: 'project_member_required' });
 vi.mock('../../lib/api', async (original) => ({
@@ -30,6 +31,7 @@ vi.mock('../../lib/orgApi', async (original) => ({
     list: async () => ({ orgs: h.orgs, invitations: [] }),
     projects: async () => ({ projects: h.projects }),
     projectMembers: async () => { if (!h.members) throw denied(); return { members: h.members }; },
+    channels: async () => ({ channels: h.channels }),
   },
 }));
 vi.mock('../../lib/orgActions', () => ({
@@ -68,6 +70,7 @@ beforeEach(() => {
   h.attachments = [attachment()];
   h.projectDevices = [{ attachmentId: 'a1', role: 'contributor', approvalPending: false, deviceId: 'dev-mac', deviceName: 'mac', ownerUsername: 'olga', scope: 'device', threadAccess: 'control', workspaceAccess: 'read', canCreateThreads: true, deviceConnected: true, via }];
   h.approve.mockReset(); h.revoke.mockReset();
+  h.channels = [];
 });
 
 const renderAt = (path: string, element = <ProjectPage />) => render(<MemoryRouter initialEntries={[path]}><Routes><Route path="/desktop/projects/:projectId" element={element} /><Route path="*" element={element} /></Routes></MemoryRouter>);
@@ -141,4 +144,32 @@ it('the device\'s Access tab lists its attachments with members, and approves a 
   fireEvent.click(within(rows[2]!).getByRole('button', { name: 'Approve' }));
   expect(h.approve).toHaveBeenCalledTimes(1);
   expect(h.approve.mock.calls[0]![1].map((m: { userId: string }) => m.userId)).toEqual(['u2']);
+});
+
+it('the project page says which projects its threads can write to, and in which direction', async () => {
+  const channel = (id: string, a: [string, string], b: [string, string], direction: string, status = 'live') =>
+    ({ channelId: id, projectA: a[0], projectAName: a[1], projectB: b[0], projectBName: b[1], direction, createdAt: 1, status });
+  h.channels = [
+    channel('c1', ['p1', 'Web'], ['p2', 'API'], 'both'),
+    channel('c2', ['p1', 'Web'], ['p3', 'Docs'], 'aToB'),
+    channel('c3', ['p4', 'Ops'], ['p1', 'Web'], 'aToB'),
+    channel('c4', ['p1', 'Web'], ['p5', 'Old'], 'both', 'revoked'),
+    channel('c5', ['p6', 'Else'], ['p7', 'Other'], 'both'),
+  ];
+  renderAt('/desktop/projects/p1');
+  const section = await screen.findByTestId('project-messaging');
+  await waitFor(() => expect(within(section).getAllByTestId('project-channel')).toHaveLength(3));
+  expect(within(section).getAllByTestId('project-channel').map((c) => [c.dataset.direction, c.textContent])).toEqual([
+    ['both', 'Both ways with API'],
+    ['sends', 'Writes to DocsOne way, no replies'],
+    ['receives', 'Receives from OpsOne way, no replies'],
+  ]);
+  expect(section).toHaveTextContent('pockymoe project threads');
+  // Members do not manage channels.
+  expect(within(section).queryByRole('link', { name: /Manage channels/ })).toBeNull();
+});
+
+it('without channels the project messages only itself', async () => {
+  renderAt('/desktop/projects/p1');
+  expect(await screen.findByTestId('project-messaging')).toHaveTextContent('No channels: threads here can message only threads of Web.');
 });
