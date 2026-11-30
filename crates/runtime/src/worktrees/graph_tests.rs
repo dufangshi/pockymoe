@@ -153,6 +153,54 @@ fn parses_git_upstream_track_formats() {
 }
 
 #[tokio::test]
+async fn nested_git_repo_thread_is_not_attributed_to_outer_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let outer = dir.path().join("outer");
+    let nested = outer.join("scratch").join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let outer = std::fs::canonicalize(&outer).unwrap();
+    let nested = std::fs::canonicalize(&nested).unwrap();
+    run_git(&outer, &["init", "-q", "-b", "main"]);
+    commit_file(&outer, "outer.txt", "1\n", "outer init", 1_700_006_000);
+    run_git(&nested, &["init", "-q", "-b", "main"]);
+    commit_file(&nested, "nested.txt", "1\n", "nested init", 1_700_006_100);
+
+    let (state, _, outer_thread) = make_state(dir.path(), &outer).await;
+    let nested_ws = state
+        .create_workspace(CreateWorkspaceInput {
+            abs_path: Some(nested.to_string_lossy().into_owned()),
+            git_url: None,
+            label: None,
+        })
+        .unwrap()
+        .id;
+    let _nested_thread = state
+        .create_thread(CreateThreadInput {
+            workspace_id: nested_ws,
+            provider: Some(Provider::Codex),
+            agent_id: Some("codex".into()),
+            title: Some("Nested Repo Thread".into()),
+            model: "ios-e2e-stream".into(),
+            reasoning_effort: None,
+            approval_mode: "yolo".into(),
+            parent_thread_id: None,
+        })
+        .await
+        .unwrap();
+
+    let data = state
+        .worktree_git_graph(&outer_thread, &GitGraphQuery::default(), None, false)
+        .unwrap();
+    let ids: Vec<&str> = data["workingCopies"][0]["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![outer_thread.as_str()]);
+}
+
+#[tokio::test]
 async fn graph_linear_history_and_refs() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");

@@ -5,12 +5,12 @@ use std::collections::{HashMap, HashSet};
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 500;
 const MAX_SKIP: usize = 100_000;
-const MAX_DEFAULT_DISTANCE_BRANCHES: usize = 16;
+const MAX_DEFAULT_DISTANCE_BRANCHES: usize = 12;
 const MAX_DIRTY_WORKTREES: usize = 20;
 const MAX_UNTRACKED_COUNT_FILES: usize = 100;
 const MAX_UNTRACKED_FILE_BYTES: u64 = 256 * 1024;
 const MAX_REMOTE_REFS: usize = 500;
-const MAX_TAG_REFS: usize = 200;
+const MAX_TAG_REFS: usize = 100;
 
 #[derive(Clone, Debug, Default)]
 pub struct GitGraphQuery {
@@ -279,6 +279,27 @@ fn dirty_summary(root: &Path, has_head: bool) -> Option<Value> {
     }))
 }
 
+/// True when `dir` is `wc_root` or inside it with no nested `.git` repository boundary in between.
+fn within_same_checkout(dir: &Path, wc_root: &Path) -> bool {
+    if dir == wc_root {
+        return true;
+    }
+    if !dir.starts_with(wc_root) {
+        return false;
+    }
+    let mut cursor = Some(dir);
+    while let Some(current) = cursor {
+        if current == wc_root {
+            return true;
+        }
+        if current.join(".git").exists() {
+            return false;
+        }
+        cursor = current.parent();
+    }
+    false
+}
+
 fn detect_default_branch(root: &Path, local_names: &HashSet<String>) -> Option<String> {
     if let Ok(sym) = git_text(
         root,
@@ -300,6 +321,19 @@ fn detect_default_branch(root: &Path, local_names: &HashSet<String>) -> Option<S
 }
 
 impl Supervisor {
+    fn select_graph_copy(&self, thread: &str, id: Option<&str>) -> Result<WorkingCopy> {
+        if let Some(id) = id {
+            return self.worktree_copy(thread, id);
+        }
+        let target = self.get_thread(thread)?;
+        let cwd = self
+            .session_cwd(&target)
+            .context("thread has no working directory")?;
+        let probed =
+            probe(Path::new(&cwd)).context("thread directory is not a Git working copy")?;
+        self.remember_copy(thread, probed, "configured", false)
+    }
+
     pub fn worktree_git_graph(
         &self,
         thread: &str,
@@ -307,7 +341,7 @@ impl Supervisor {
         may_view_thread: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
         restrict_to_visible_worktrees: bool,
     ) -> Result<Value> {
-        let copy = self.selected_copy(thread, query.working_copy_id.as_deref())?;
+        let copy = self.select_graph_copy(thread, query.working_copy_id.as_deref())?;
         let refs_mode = match query.refs.as_deref().unwrap_or("all") {
             "all" => "all",
             "current" => "current",
@@ -321,6 +355,79 @@ impl Supervisor {
         };
         let is_first_page = skip == 0;
         let root = Path::new(&copy.path);
+
+        // Cursor pages only need the next slice of commits; avoid re-scanning
+        // refs, worktrees, and dirty trees on every scroll page.
+        if !is_first_page {
+            let max_count_arg = format!("--max-count={}", limit + 1);
+            let skip_arg = format!("--skip={skip}");
+            let mut log_args: Vec<&str> = vec![
+                "log",
+                "-z",
+                "--date-order",
+                "--format=%H%x00%P%x00%s%x00%an%x00%aI",
+                &max_count_arg,
+                &skip_arg,
+            ];
+            let has_head = copy.head.is_some();
+            match refs_mode {
+                "current" => {
+                    if !has_head {
+                        return Ok(json!({
+                            "workingCopyId": copy.id,
+                            "repositoryId": copy.repository_id,
+                            "defaultBranch": Value::Null,
+                            "refsFilter": refs_mode,
+                            "includeRemotes": include_remotes,
+                            "commits": [],
+                            "refs": [],
+                            "workingCopies": [],
+                            "nextCursor": Value::Null,
+                            "hasMore": false,
+                            "truncated": false,
+                        }));
+                    }
+                    log_args.push("HEAD");
+                }
+                "all" => {
+                    log_args.push("--branches");
+                    if include_remotes {
+                        log_args.push("--remotes");
+                    }
+                    if has_head {
+                        log_args.push("HEAD");
+                    }
+                }
+                _ => {}
+            }
+            let out = git(root, &log_args)?;
+            let log_truncated = out.truncated;
+            let mut commits = parse_log_commits(&out.bytes, log_truncated);
+            let has_more = commits.len() > limit || log_truncated;
+            commits.truncate(limit);
+            let next_cursor = if has_more && !commits.is_empty() {
+                Some(encode_cursor(
+                    skip + commits.len(),
+                    refs_mode,
+                    include_remotes,
+                ))
+            } else {
+                None
+            };
+            return Ok(json!({
+                "workingCopyId": copy.id,
+                "repositoryId": copy.repository_id,
+                "defaultBranch": Value::Null,
+                "refsFilter": refs_mode,
+                "includeRemotes": include_remotes,
+                "commits": commits,
+                "refs": [],
+                "workingCopies": [],
+                "nextCursor": next_cursor,
+                "hasMore": has_more,
+                "truncated": log_truncated,
+            }));
+        }
 
         // 1. Enumerate refs in one bounded git call. Never include hidden Pockymoe refs.
         let refs_out = git(
@@ -481,35 +588,7 @@ impl Supervisor {
             }
             let out = git(root, &log_args)?;
             log_truncated = out.truncated;
-            let fields: Vec<&[u8]> = out.bytes.split(|b| *b == 0).collect();
-            let full_chunks = if log_truncated {
-                // Drop any trailing partial chunk when output hit OUTPUT_LIMIT.
-                (fields.len() / 5).saturating_sub(1)
-            } else {
-                fields.len() / 5
-            };
-            for idx in 0..full_chunks {
-                let row = &fields[idx * 5..idx * 5 + 5];
-                if row[0].is_empty() {
-                    continue;
-                }
-                let oid = String::from_utf8_lossy(row[0]).into_owned();
-                let parents: Vec<String> = String::from_utf8_lossy(row[1])
-                    .split_ascii_whitespace()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                let subject = String::from_utf8_lossy(row[2]).into_owned();
-                let author = String::from_utf8_lossy(row[3]).into_owned();
-                let authored_at = String::from_utf8_lossy(row[4]).into_owned();
-                commits.push(json!({
-                    "oid": oid,
-                    "parents": parents,
-                    "subject": subject,
-                    "author": author,
-                    "authoredAt": authored_at,
-                }));
-            }
+            commits = parse_log_commits(&out.bytes, log_truncated);
             has_more = commits.len() > limit || log_truncated;
             commits.truncate(limit);
             for item in &commits {
@@ -538,7 +617,7 @@ impl Supervisor {
             is_first_page,
         )?;
 
-        // 4. Compute ahead/behind default branch for active local branches on page 1.
+        // 4. Compute ahead/behind default branch in parallel for active local branches on page 1.
         if is_first_page {
             if let Some(def_branch) = default_branch.as_deref() {
                 if local_names.contains(def_branch) {
@@ -559,27 +638,44 @@ impl Supervisor {
                         }
                     }
                     let def_ref = format!("refs/heads/{def_branch}");
-                    for idx in priority_indices
+                    let targets: Vec<(usize, String)> = priority_indices
                         .into_iter()
                         .chain(rest_indices)
                         .take(MAX_DEFAULT_DISTANCE_BRANCHES)
-                    {
-                        let range = format!("{}...{def_ref}", local_refs[idx].full_name);
-                        if let Ok(counts) = git_text(
-                            root,
-                            &[
-                                "rev-list",
-                                "--left-right",
-                                "--count",
-                                "--end-of-options",
-                                &range,
-                            ],
-                        ) {
-                            let mut parts = counts
-                                .split_whitespace()
-                                .filter_map(|v| v.parse::<u64>().ok());
-                            let ahead = parts.next().unwrap_or(0);
-                            let behind = parts.next().unwrap_or(0);
+                        .map(|idx| (idx, format!("{}...{def_ref}", local_refs[idx].full_name)))
+                        .collect();
+                    let results: Vec<(usize, Option<(u64, u64)>)> = std::thread::scope(|s| {
+                        let handles: Vec<_> = targets
+                            .iter()
+                            .map(|(idx, range)| {
+                                let idx = *idx;
+                                let range = range.as_str();
+                                s.spawn(move || {
+                                    let counts = git_text(
+                                        root,
+                                        &[
+                                            "rev-list",
+                                            "--left-right",
+                                            "--count",
+                                            "--end-of-options",
+                                            range,
+                                        ],
+                                    )
+                                    .ok()
+                                    .map(|text| {
+                                        let mut parts = text
+                                            .split_whitespace()
+                                            .filter_map(|v| v.parse::<u64>().ok());
+                                        (parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+                                    });
+                                    (idx, counts)
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+                    });
+                    for (idx, counts) in results {
+                        if let Some((ahead, behind)) = counts {
                             local_refs[idx].ahead_of_default = Some(ahead);
                             local_refs[idx].behind_default = Some(behind);
                         }
@@ -760,7 +856,7 @@ impl Supervisor {
                 .unwrap_or_else(|_| cwd.to_owned());
             let canon_path = Path::new(&canon);
             for (wc_path, wc_id) in &path_list {
-                if canon == *wc_path || canon_path.starts_with(Path::new(wc_path)) {
+                if within_same_checkout(canon_path, Path::new(wc_path)) {
                     wc_threads
                         .entry(wc_id.clone())
                         .or_default()
@@ -857,13 +953,34 @@ impl Supervisor {
                 .then_with(|| a.entry.path.cmp(&b.entry.path))
         });
 
+        let dirty_results: Vec<Option<Value>> = if compute_dirty {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = ordered
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, item)| {
+                        let path = item.entry.path.as_str();
+                        let has_head = item.entry.head.is_some();
+                        s.spawn(move || {
+                            if idx < MAX_DIRTY_WORKTREES {
+                                dirty_summary(Path::new(path), has_head)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().ok().flatten())
+                    .collect()
+            })
+        } else {
+            vec![None; ordered.len()]
+        };
+
         let mut out = Vec::with_capacity(ordered.len());
-        for (idx, item) in ordered.into_iter().enumerate() {
-            let dirty = if compute_dirty && idx < MAX_DIRTY_WORKTREES {
-                dirty_summary(Path::new(&item.entry.path), item.entry.head.is_some())
-            } else {
-                None
-            };
+        for (item, dirty) in ordered.into_iter().zip(dirty_results) {
             let threads_json: Vec<Value> = item
                 .threads
                 .into_iter()
@@ -888,6 +1005,40 @@ impl Supervisor {
         }
         Ok(out)
     }
+}
+
+fn parse_log_commits(bytes: &[u8], truncated: bool) -> Vec<Value> {
+    let fields: Vec<&[u8]> = bytes.split(|b| *b == 0).collect();
+    let full_chunks = if truncated {
+        // Drop any trailing partial chunk when output hit OUTPUT_LIMIT.
+        (fields.len() / 5).saturating_sub(1)
+    } else {
+        fields.len() / 5
+    };
+    let mut commits = Vec::with_capacity(full_chunks);
+    for idx in 0..full_chunks {
+        let row = &fields[idx * 5..idx * 5 + 5];
+        if row[0].is_empty() {
+            continue;
+        }
+        let oid = String::from_utf8_lossy(row[0]).into_owned();
+        let parents: Vec<String> = String::from_utf8_lossy(row[1])
+            .split_ascii_whitespace()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let subject = String::from_utf8_lossy(row[2]).into_owned();
+        let author = String::from_utf8_lossy(row[3]).into_owned();
+        let authored_at = String::from_utf8_lossy(row[4]).into_owned();
+        commits.push(json!({
+            "oid": oid,
+            "parents": parents,
+            "subject": subject,
+            "author": author,
+            "authoredAt": authored_at,
+        }));
+    }
+    commits
 }
 
 fn ref_to_json(r: &RawRef) -> Value {

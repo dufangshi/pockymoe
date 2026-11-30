@@ -111,6 +111,16 @@ function agentKeyForThread(thread: GitGraphThread): string | undefined {
   });
 }
 
+function refSortOrder(ref: GitGraphRef): number {
+  if (ref.current && ref.kind === 'local') return 0;
+  if (ref.kind === 'head') return 1;
+  if (ref.kind === 'local' && !ref.isDefault) return 2;
+  if (ref.kind === 'local' && ref.isDefault) return 3;
+  if (ref.kind === 'remote' && ref.isDefault) return 4;
+  if (ref.kind === 'remote') return 5;
+  return 6;
+}
+
 function refBadgeStyle(ref: GitGraphRef): 'solid' | 'outline' {
   if (ref.kind === 'local' && !ref.isDefault) return 'solid';
   if (ref.kind === 'head') return 'solid';
@@ -1097,7 +1107,12 @@ export function GitGraph({
               const { commit } = row;
               const refs = refsByOid.get(commit.oid) ?? [];
               const currentLocal = refs.find(r => r.kind === 'local' && r.current);
-              const badgeRefs = refs.filter(r => !(r.kind === 'head' && currentLocal));
+              const badgeRefs = refs
+                .filter(r => !(r.kind === 'head' && currentLocal))
+                .sort((a, b) => refSortOrder(a) - refSortOrder(b));
+              const maxInlineBadges = narrow ? 2 : 2;
+              const visibleBadges = badgeRefs.slice(0, maxInlineBadges);
+              const hiddenBadgeCount = Math.max(0, badgeRefs.length - visibleBadges.length);
               const relTime = formatRelativeTime(commit.authoredAt, clockNow);
               const isSelected = selectedOid === commit.oid;
               const dimmed = focusedReachable !== null && !focusedReachable.has(commit.oid);
@@ -1143,9 +1158,9 @@ export function GitGraph({
                     narrow={narrow}
                   />
                   <span className="git-graph-main">
-                    {badgeRefs.length > 0 && (
+                    {visibleBadges.length > 0 && (
                       <span className="git-graph-refs" aria-hidden="true">
-                        {badgeRefs.map(r => (
+                        {visibleBadges.map(r => (
                           <span
                             key={`${r.kind}:${r.name}`}
                             className="git-graph-ref"
@@ -1159,6 +1174,11 @@ export function GitGraph({
                             <span className="git-graph-ref-name">{r.name}</span>
                           </span>
                         ))}
+                        {hiddenBadgeCount > 0 && (
+                          <span className="git-graph-ref" data-kind="more">
+                            +{hiddenBadgeCount}
+                          </span>
+                        )}
                       </span>
                     )}
                     <span className="git-graph-subject">{commit.subject}</span>

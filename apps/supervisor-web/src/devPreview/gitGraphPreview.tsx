@@ -41,14 +41,15 @@ function Preview() {
 
   const loadGraph = useCallback(async (params: GitGraphQuery, signal?: AbortSignal): Promise<GitGraphResponse> => {
     const t0 = performance.now();
-    if (liveMode && apiBase) {
+    if (liveMode) {
       const sp = new URLSearchParams();
       if (params.workingCopyId) sp.set('workingCopyId', params.workingCopyId);
       if (params.refs) sp.set('refs', params.refs);
       if (params.remotes !== undefined) sp.set('remotes', params.remotes ? '1' : '0');
       if (params.limit !== undefined) sp.set('limit', String(params.limit));
       if (params.cursor) sp.set('cursor', params.cursor);
-      const url = `${apiBase.replace(/\/+$/, '')}/api/threads/${encodeURIComponent(liveThreadId)}/git/graph?${sp}`;
+      const prefix = apiBase ? apiBase.replace(/\/+$/, '') : '';
+      const url = `${prefix}/api/threads/${encodeURIComponent(liveThreadId)}/git/graph?${sp}`;
       const res = await fetch(url, { cache: 'no-store', ...(signal ? { signal } : {}) });
       if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`);
       const data = (await res.json()) as GitGraphResponse;
@@ -123,6 +124,7 @@ function Preview() {
         </nav>
       )}
       <div
+        data-preview-dock=""
         style={{
           width: dockWidth,
           maxWidth: '100%',
