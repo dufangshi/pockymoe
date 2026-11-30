@@ -4,7 +4,7 @@
 // The relay's member-added notifications link here.
 import { ErrorMark, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { ArrowLeft, ArrowRight, FolderKanban, Hourglass, Settings, Unplug } from 'lucide-react';
+import { ArrowLeft, ArrowLeftRight, ArrowRight, FolderKanban, Hourglass, MoveLeft, MoveRight, Settings, Unplug } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { DeviceStateMark } from '../../components/DeviceStateMark';
@@ -18,7 +18,7 @@ import { useDesktopSelector } from '../../desktop/data';
 import { fetchRelaySession } from '../../lib/api';
 import { devicePageHref } from '../../lib/devicesRoute';
 import { loadOrgTrust, revokeAttachment } from '../../lib/orgActions';
-import { orgApi, orgErrorText, type OrgProject, type OrgSummary, type ProjectMember } from '../../lib/orgApi';
+import { orgApi, orgErrorText, type OrgChannel, type OrgProject, type OrgSummary, type ProjectMember } from '../../lib/orgApi';
 import { errorCode, projectApi, projectErrorText, type StoredAttachment } from '../../lib/projectApi';
 import { projectRoleLabel } from '../orgs/parts';
 import '../orgs/orgs.css';
@@ -29,6 +29,8 @@ interface ProjectData {
   /** Null when the reader may not see them (an org member outside the project). */
   members: ProjectMember[] | null;
   attachments: StoredAttachment[] | null;
+  /** Live channels linking this project to another, as the relay lists them for me. */
+  channels: OrgChannel[];
 }
 
 /** Find the project among the reader's orgs: there is no project route outside its org. */
@@ -38,12 +40,13 @@ async function loadProject(projectId: string): Promise<ProjectData | null> {
     const project = (await orgApi.projects(org.id)).projects.find((p) => p.id === projectId);
     if (!project) continue;
     const hidden = (e: unknown) => { if (errorCode(e) === 'project_member_required') return null; throw e; };
-    const [{ trust }, members, attachments] = await Promise.all([
+    const [{ trust }, members, attachments, channels] = await Promise.all([
       loadOrgTrust(org.id),
       orgApi.projectMembers(projectId).then((r) => r.members.filter((m) => !m.removedAt), hidden),
       projectApi.projectAttachments(projectId).then((r) => r.attachments, hidden),
+      orgApi.channels(org.id).then((r) => r.channels.filter((c) => c.status === 'live' && (c.projectA === projectId || c.projectB === projectId)), () => [] as OrgChannel[]),
     ]);
-    return { org, project, admin: trust.admin, me: session.user?.id ?? '', members, attachments };
+    return { org, project, admin: trust.admin, me: session.user?.id ?? '', members, attachments, channels };
   }
   return null;
 }
@@ -84,6 +87,33 @@ function AttachedDevice({ data, attachment }: { data: ProjectData; attachment: S
   </li>;
 }
 
+/**
+ * Which other projects this one's threads can write to, and in which
+ * direction. Only the relay's channel list: the threads a thread can reach
+ * come from each target device, end to end encrypted, so they are listed on a
+ * device with `pockymoe project threads`, not here.
+ */
+export function ProjectMessaging({ data }: { data: ProjectData }) {
+  useI18n();
+  const id = data.project.id;
+  return <section className="orgs-section" aria-labelledby="project-messaging" data-testid="project-messaging">
+    <h2 className="orgs-section-head" id="project-messaging">{translate('projects.messaging')}</h2>
+    <p className="orgs-text">{translate('projects.messagingLead', { project: data.project.name })}</p>
+    {data.channels.length ? <ul className="orgs-members">{data.channels.map((c) => {
+      const mineA = c.projectA === id;
+      const other = (mineA ? c.projectBName : c.projectAName) ?? (mineA ? c.projectB : c.projectA).slice(0, 8);
+      const [Icon, text] = c.direction === 'both' ? [ArrowLeftRight, translate('projects.channelBoth', { project: other })]
+        : mineA ? [MoveRight, translate('projects.channelSends', { project: other })] : [MoveLeft, translate('projects.channelReceives', { project: other })];
+      return <li key={c.channelId} className="orgs-member-row" data-testid="project-channel" data-direction={c.direction === 'both' ? 'both' : mineA ? 'sends' : 'receives'} data-project={other}>
+        <div className="orgs-member-main"><Icon size={15} aria-hidden className="orgs-channel-icon" /><span className="orgs-member-name">{text}</span>
+          {c.direction === 'aToB' ? <span className="orgs-muted">{translate('projects.channelNoReplies')}</span> : null}</div>
+      </li>;
+    })}</ul> : <p className="orgs-note">{translate('projects.channelsNone', { project: data.project.name })}</p>}
+    <p className="orgs-muted">{translate('projects.threadsHint')} <code>pockymoe project threads</code></p>
+    {data.admin ? <p><Link className="orgs-link" to={`/desktop/orgs/${encodeURIComponent(data.org.id)}`}>{translate('projects.manageChannels', { org: data.org.name })}</Link></p> : null}
+  </section>;
+}
+
 function ProjectDetail({ projectId }: { projectId: string }) {
   useI18n();
   const { data, error, reload } = useProject(projectId);
@@ -111,6 +141,7 @@ function ProjectDetail({ projectId }: { projectId: string }) {
           : <p className="orgs-empty">{translate('projects.noDevices')}</p>}
       <p className="orgs-muted">{translate('projects.attachHint')}</p>
     </section>
+    {data.project.closedAt ? null : <ProjectMessaging data={data} />}
     <section className="orgs-section" aria-labelledby="project-members">
       <h2 className="orgs-section-head" id="project-members">{translate('orgs.tabMembers')}</h2>
       {data.members === null ? <p className="orgs-note">{translate('orgs.projectMembersHidden')}</p>

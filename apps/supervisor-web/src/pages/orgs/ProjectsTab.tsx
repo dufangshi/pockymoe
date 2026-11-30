@@ -7,6 +7,7 @@ import { ManagedObjectMenu, type ManagedAction } from '../../components/managed/
 import { closeProject, createProject, renameProject, resignCertificate, revokeProjectMember, setProjectRole } from '../../lib/orgActions';
 import { orgApi, orgErrorText, ORGS_CHANGED, type OrgProject, type ProjectMember } from '../../lib/orgApi';
 import type { ProjectRole } from '../../lib/orgProtocol';
+import { ChannelsSection } from './ChannelsSection';
 import { ProjectRoleChoice, projectRoleLabel } from './parts';
 import type { OrgData } from './useOrgs';
 
@@ -159,6 +160,7 @@ export function ProjectsTab({ data }: { data: OrgData }) {
     {admin && writable ? <div className="orgs-toolbar"><button type="button" className="relay-button-primary min-h-10 px-3 text-sm" onClick={() => setCreating(true)}><Plus size={14} aria-hidden />{translate('orgs.newProject')}</button></div> : null}
     {open.length ? <ul className="orgs-projects">{open.map((p) => <ProjectCard key={p.id} data={data} project={p} admin={admin && writable} frozen={frozen} expandedByDefault={open.length === 1} />)}</ul>
       : <p className="orgs-empty">{translate(admin ? 'orgs.noProjectsAdmin' : 'orgs.noProjects')}</p>}
+    {open.length || data.channels.length ? <ChannelsSection data={data} admin={admin && writable} frozen={frozen} /> : null}
     {closed.length ? <section className="orgs-section"><h3 className="orgs-section-head">{translate('orgs.closedProjects')}</h3>
       <ul className="orgs-projects">{closed.map((p) => <ProjectCard key={p.id} data={data} project={p} admin={false} frozen={frozen} expandedByDefault={false} />)}</ul></section> : null}
     {creating ? <NameDialog title={translate('orgs.newProjectTitle')} initial="" submitLabel={translate('orgs.create')} onSubmit={(name) => createProject(data.org.id, name)} onClose={() => setCreating(false)} /> : null}

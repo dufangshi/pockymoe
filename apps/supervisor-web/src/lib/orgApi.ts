@@ -3,7 +3,7 @@
 // trusted or signed over; these calls only move JSON.
 import { translate, type TranslationKey } from '@pockymoe/thread-ui/i18n';
 import { ApiError, request } from './api';
-import type { MembershipCertificate, OrgRevocation, Roster, RosterPin } from './orgProtocol';
+import type { MembershipCertificate, OrgRevocation, ProjectChannel, Roster, RosterPin } from './orgProtocol';
 
 export type OrgStateName = 'awaitingGenesis' | 'active' | 'frozen' | 'closed' | 'disabled';
 export interface OrgSummary {
@@ -41,6 +41,18 @@ export interface ProjectMember {
 export interface OrgStateRecord {
   orgId: string; state: OrgStateName; frozenAtRevision: number | null; rosters: Roster[]; forks: Roster[];
   revocations: OrgRevocation[]; memberships: MembershipCertificate[]; approvals?: unknown[];
+  /** Admin-signed channels between projects: all of them for an admin, those of my projects for a member. */
+  channels?: ProjectChannel[];
+}
+export type ChannelStatus = 'live' | 'revoked' | 'closed';
+/**
+ * A channel as `GET /relay/orgs/{orgId}/channels` lists it: admins get every
+ * channel with its record; a member gets the live ones of their projects,
+ * without records (docs/orgs-and-projects.md#channels-on-the-relay).
+ */
+export interface OrgChannel {
+  channelId: string; projectA: string; projectAName: string | null; projectB: string; projectBName: string | null;
+  direction: ProjectChannel['direction']; createdAt: number; status: ChannelStatus; record?: ProjectChannel;
 }
 export interface AuditItem { id: number; event: string; actorUserId: string | null; actorUsername: string | null; subject: string | null; detail: Record<string, unknown> | null; at: string }
 
@@ -74,6 +86,9 @@ export const orgApi = {
   removeProjectMember: (projectId: string, userId: string, revocation: OrgRevocation) => relay<{ ok: true }>(`projects/${id(projectId)}/members/${id(userId)}`, json('DELETE', { revocation })),
   revocations: (orgId: string, revocations: OrgRevocation[]) => relay<{ stored: number }>(`orgs/${id(orgId)}/revocations`, json('POST', { revocations })),
   detachAttachment: (attachmentId: string, revocation: OrgRevocation) => relay<{ id: string; revokedAt: string }>(`attachments/${id(attachmentId)}`, json('DELETE', { revocation })),
+  channels: (orgId: string) => relay<{ channels: OrgChannel[] }>(`orgs/${id(orgId)}/channels`),
+  openChannel: (orgId: string, channel: ProjectChannel) => relay<OrgChannel>(`orgs/${id(orgId)}/channels`, json('POST', { channel })),
+  revokeChannel: (orgId: string, channelId: string, revocation: OrgRevocation) => relay<{ revoked: true }>(`orgs/${id(orgId)}/channels/${id(channelId)}`, json('DELETE', { revocation })),
   audit: (orgId: string, before?: number) => relay<{ items: AuditItem[] }>(`orgs/${id(orgId)}/audit${before ? `?before=${before}` : ''}`),
 };
 
@@ -85,7 +100,8 @@ const KNOWN = new Set(['account_key_changed', 'admin_not_member', 'already_membe
   'last_admin', 'member_unconfirmed', 'not_an_admin', 'org_admin_required', 'org_awaiting_genesis', 'org_closed', 'org_disabled',
   'org_fork', 'org_frozen', 'project_closed', 'project_limit', 'project_name_taken', 'recipient_account_missing', 'revocation_limit',
   'roster_changed', 'roster_pin_mismatch', 'roster_below_pin', 'safety_code_mismatch', 'safety_code_required', 'stale_certificate',
-  'org_signer_not_admin', 'org_bad_signature', 'key_unverified', 'chain_invalid', 'not_admin_here']);
+  'org_signer_not_admin', 'org_bad_signature', 'key_unverified', 'chain_invalid', 'not_admin_here', 'channel_exists', 'channel_limit',
+  'channel_same_project']);
 
 /** A reader-facing reason for a failed org request or check. */
 export function orgErrorText(error: unknown) {

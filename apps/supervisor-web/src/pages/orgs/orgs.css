@@ -114,3 +114,9 @@
   .orgs-row-link, .orgs-project-toggle { min-height: 52px; }
 }
 :root[data-theme-preset='terminal'] :is(.orgs-card, .orgs-banner, .orgs-list, .orgs-projects, .orgs-members, .orgs-audit, .orgs-chip, .orgs-empty, .orgs-choice label, .orgs-icon-button) { border-radius: 0; }
+
+/* Channels between projects (ChannelsSection). */
+.orgs-channels-head { justify-content: space-between; flex-wrap: wrap; }
+.orgs-channels-head h3 { font-size: 13px; font-weight: 600; }
+.orgs-channel-icon { flex: none; color: var(--theme-fg-muted); }
+.orgs-state[data-state='revoked'] { color: var(--theme-fg-muted); }

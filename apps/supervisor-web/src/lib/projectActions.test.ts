@@ -47,7 +47,7 @@ const signerFor = async (key: typeof owner): Promise<org.OrgSigner> => {
 };
 const P = '3c9d2e14-8a7b-4c6d-a5e4-f30112233445';
 const trustOf = async (extra: Partial<OrgTrust> = {}): Promise<OrgTrust> => ({
-  chain: await org.VerifiedChain.verify([r1, r2, r3]), pin: null, pinStatus: 'pinned', forkedAt: null, revocations: [], pendingRevocations: [], admin: false, ...extra,
+  chain: await org.VerifiedChain.verify([r1, r2, r3]), pin: null, pinStatus: 'pinned', forkedAt: null, revocations: [], pendingRevocations: [], admin: false, channels: [], ...extra,
 });
 const choice = (extra: Partial<Parameters<typeof actions.attachDevice>[1]> = {}) => ({
   orgId: r1.orgId, projectId: P, scope: 'device' as const, workspaces: [],

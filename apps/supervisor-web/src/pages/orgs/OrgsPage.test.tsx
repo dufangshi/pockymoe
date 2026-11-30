@@ -13,7 +13,9 @@ const h = vi.hoisted(() => ({
   members: [] as unknown[],
   projects: [] as unknown[],
   invitations: [] as unknown[],
-  actions: { acceptInvitation: vi.fn(async () => ({})), signGenesis: vi.fn(async () => ({})), resignPendingRevocations: vi.fn(async () => ({})) },
+  channels: [] as unknown[],
+  actions: { acceptInvitation: vi.fn(async () => ({})), signGenesis: vi.fn(async () => ({})), resignPendingRevocations: vi.fn(async () => ({})),
+    openChannel: vi.fn(async () => ({})), revokeChannel: vi.fn(async () => ({})), resignChannel: vi.fn(async () => ({})) },
 }));
 vi.mock('../../lib/api', () => ({
   ApiError: class extends Error {},
@@ -39,15 +41,19 @@ vi.mock('../../lib/orgApi', async (original) => ({
     invitations: async () => ({ invitations: h.invitations }),
     projectMembers: async () => ({ members: [] }),
     audit: async () => ({ items: [] }),
+    channels: async () => ({ channels: h.channels }),
   },
 }));
-vi.mock('../../lib/orgActions', () => ({ loadOrgTrust: async () => ({ trust: h.trust }), ...h.actions }));
+vi.mock('../../lib/orgActions', async (original) => {
+  const real = await original<typeof import('../../lib/orgActions')>();
+  return { loadOrgTrust: async () => ({ trust: h.trust }), channelEnds: real.channelEnds, sameChannel: real.sameChannel, ...h.actions };
+});
 
 const org = (extra: Partial<OrgSummary> = {}): OrgSummary => ({ id: 'org-1', name: 'Acme', role: 'member', state: 'active', awaitingGenesis: false, rosterRevision: 2, rosterHash: 'h',
   frozenAtRevision: null, closedAt: null, disabledAt: null, requireSafetyCode: true, createdAt: '2026-01-01T00:00:00Z', ...extra });
 const trust = (extra: Partial<OrgTrust> = {}): OrgTrust => ({
   chain: { head: { admins: [{ userId: 'boss', accountKeyId: 'KEY-BOSS' }] } } as never,
-  pin: null, pinStatus: 'pinned', forkedAt: null, revocations: [], pendingRevocations: [], admin: false, ...extra,
+  pin: null, pinStatus: 'pinned', forkedAt: null, revocations: [], pendingRevocations: [], admin: false, channels: [], ...extra,
 });
 
 beforeEach(() => {
@@ -56,6 +62,7 @@ beforeEach(() => {
   h.members = [{ userId: 'me', username: 'alice', role: 'member' }, { userId: 'boss', username: 'boss', role: 'admin' }];
   h.projects = [{ id: 'p1', name: 'Web', myRole: 'contributor' }];
   h.invitations = [];
+  h.channels = [];
   for (const fn of Object.values(h.actions)) fn.mockClear();
 });
 
@@ -150,4 +157,97 @@ it('lists invitations with the admin code check and the genesis waiting for me',
   // Orgs waiting for their genesis are not listed as mine yet.
   expect(screen.getAllByRole('link', { name: /Acme/ })).toHaveLength(1);
   expect(screen.queryByRole('link', { name: /Beta/ })).toBeNull();
+});
+
+// ---------------------------------------------------------------------------
+// Channels between projects
+
+const P = '3c9d2e14-8a7b-4c6d-a5e4-f30112233445', Q = '7e1f0a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b';
+const record = (extra: Record<string, unknown> = {}) => ({ version: 1, channelId: 'c1', orgId: 'org-1', projectA: P, projectB: Q, direction: 'both', createdAt: 1, rosterRevision: 2, signerAccountKeyId: 'KEY-ME', signature: '', ...extra });
+const listed = (extra: Record<string, unknown> = {}) => ({ channelId: 'c1', projectA: P, projectAName: 'Web', projectB: Q, projectBName: 'API', direction: 'both', createdAt: 1, status: 'live', ...extra });
+const asAdmin = (channels: unknown[] = []) => {
+  h.org = org({ role: 'admin' });
+  h.projects = [{ id: P, name: 'Web', myRole: null }, { id: Q, name: 'API', myRole: null }];
+  h.trust = trust({ admin: true, channels: channels as never, chain: { head: { admins: [{ userId: 'me', accountKeyId: 'KEY-ME' }] } } as never });
+};
+const openDialog = async () => {
+  fireEvent.click(await screen.findByRole('button', { name: 'Open channel…' }));
+  return screen.findByRole('dialog', { name: 'Open a channel between projects' });
+};
+
+it('opening a channel: both ways by default, one way says it carries no replies, and the same project or an open channel cannot be signed', async () => {
+  asAdmin([{ record: record(), revoked: false, signerCurrent: true }]);
+  h.channels = [listed()];
+  renderAt('/desktop/orgs/org-1');
+  expect(await screen.findByTestId('org-channel')).toHaveTextContent('Web ↔ API');
+  const dialog = await openDialog();
+  const sign = within(dialog).getByRole('button', { name: 'Sign and open' });
+  // Web and API both ways is already open.
+  expect(within(dialog).getByRole('radio', { name: 'Both ways' })).toHaveAttribute('aria-checked', 'true');
+  expect(within(dialog).getByTestId('channel-exists')).toHaveTextContent('This channel is already open.');
+  expect(sign).toBeDisabled();
+  fireEvent.click(within(dialog).getByRole('radio', { name: 'Only Web → API' }));
+  expect(within(dialog).queryByTestId('channel-exists')).toBeNull();
+  expect(within(dialog).getByTestId('channel-direction-hint')).toHaveTextContent('Threads of Web can write to threads of API, but API cannot answer: a one-way channel carries no replies.');
+  expect(sign).toBeEnabled();
+  fireEvent.click(sign);
+  await waitFor(() => expect(h.actions.openChannel).toHaveBeenCalledWith('org-1', P, Q, 'aToB'));
+});
+
+it('the same project twice is refused in the form', async () => {
+  asAdmin();
+  renderAt('/desktop/orgs/org-1');
+  const dialog = await openDialog();
+  expect(within(dialog).getByTestId('channel-direction-hint')).toHaveTextContent('Threads of Web and of API can write to each other, and answer.');
+  const second = within(dialog).getByRole('combobox', { name: 'Other project' });
+  fireEvent.click(second);
+  fireEvent.click(await screen.findByRole('option', { name: 'Web' }));
+  expect(within(dialog).getByTestId('channel-same')).toHaveTextContent('Choose two different projects.');
+  expect(within(dialog).getByRole('button', { name: 'Sign and open' })).toBeDisabled();
+});
+
+it('with one open project there is nothing to link, and the reason is on the mark', async () => {
+  asAdmin();
+  h.projects = [{ id: P, name: 'Web', myRole: null }];
+  renderAt('/desktop/orgs/org-1');
+  expect(await screen.findByRole('button', { name: 'Open channel…' })).toBeDisabled();
+});
+
+it('revoking a channel asks first, and cancelling signs nothing', async () => {
+  asAdmin([{ record: record({ direction: 'aToB' }), revoked: false, signerCurrent: true }]);
+  h.channels = [listed({ direction: 'aToB' }), listed({ channelId: 'c2', status: 'revoked' })];
+  renderAt('/desktop/orgs/org-1');
+  const row = (await screen.findAllByTestId('org-channel')).find((r) => r.dataset.status === 'live')!;
+  expect(row).toHaveTextContent('Web → API');
+  expect(row).toHaveTextContent('One way, no replies from API');
+  expect(screen.getByTestId('org-channels-ended')).toHaveTextContent('Revoked');
+  const revoke = async () => {
+    fireEvent.click(within(row).getByRole('button', { name: 'More actions for Web → API' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Revoke channel…' }));
+    return screen.findByRole('alertdialog', { name: 'Revoke the channel Web → API?' }).catch(() => screen.findByRole('dialog', { name: 'Revoke the channel Web → API?' }));
+  };
+  let confirm = await revoke();
+  fireEvent.click(within(confirm).getByRole('button', { name: 'Cancel' }));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Revoke' })).toBeNull());
+  expect(h.actions.revokeChannel).not.toHaveBeenCalled();
+  confirm = await revoke();
+  fireEvent.click(within(confirm).getByRole('button', { name: 'Revoke' }));
+  await waitFor(() => expect(h.actions.revokeChannel).toHaveBeenCalledWith('org-1', 'c1'));
+});
+
+it('a channel whose signer left the admins is offered for signing again', async () => {
+  asAdmin([{ record: record(), revoked: false, signerCurrent: false }]);
+  h.channels = [listed()];
+  renderAt('/desktop/orgs/org-1');
+  const note = await screen.findByText(/Signed by someone who is no longer an admin/);
+  fireEvent.click(within(note).getByRole('button', { name: 'Sign again' }));
+  await waitFor(() => expect(h.actions.resignChannel).toHaveBeenCalledWith('org-1', 'c1'));
+});
+
+it('a member sees the live channels of their projects, without admin controls', async () => {
+  h.channels = [listed()];
+  renderAt('/desktop/orgs/org-1');
+  expect(await screen.findByTestId('org-channel')).toHaveTextContent('Web ↔ API');
+  expect(screen.queryByRole('button', { name: 'Open channel…' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /More actions for Web ↔ API/ })).toBeNull();
 });
