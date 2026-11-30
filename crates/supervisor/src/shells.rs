@@ -184,6 +184,8 @@ pub struct ShellProgram {
     pub args: Vec<String>,
     /// Added to the terminal's usual environment.
     pub env: Vec<(String, String)>,
+    /// Removed from it (applied before `env`).
+    pub env_remove: Vec<String>,
     /// The harness it signs in (`signIn` in the terminal's JSON).
     pub sign_in: String,
 }
@@ -265,10 +267,12 @@ impl ShellHub {
         };
         let sign_in = program.as_ref().map(|program| program.sign_in.clone());
         let mut program_env = Vec::new();
+        let mut program_env_remove = Vec::new();
         let mut cmd = if let Some(program) = program {
             let mut command = CommandBuilder::new(&program.program);
             command.args(&program.args);
             program_env = program.env;
+            program_env_remove = program.env_remove;
             command
         } else if let Some(context) = &execution {
             let env = context.checked()?;
@@ -310,6 +314,9 @@ impl ShellHub {
             terminal_env(&mut cmd, |name| std::env::var_os(name));
             // `codex`, `claude` and their Node right after a first install.
             cmd.env("PATH", pockymoe_runtime::acp::child_path());
+        }
+        for key in program_env_remove {
+            cmd.env_remove(key);
         }
         for (key, value) in program_env {
             cmd.env(key, value);
