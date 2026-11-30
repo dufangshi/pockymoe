@@ -58,7 +58,6 @@ pub(crate) fn render(spec: &SandboxSpec<'_>) -> Result<String> {
     environment.insert("HOME", STATE_PATH.into());
     environment.insert("POCKYMOE_WORKSPACE_ROOT", WORK_PATH.into());
     environment.insert("POCKYMOE_HOST", "127.0.0.1".into());
-    environment.insert("POCKYMOE_SANDBOX_ID", spec.id.into());
     let limits = spec.limits;
     let service = json!({
         "image":literal(spec.image), "container_name":app_name(spec.id),
@@ -68,7 +67,9 @@ pub(crate) fn render(spec: &SandboxSpec<'_>) -> Result<String> {
         "cpus":limits.cpu, "mem_limit":limits.memory_bytes,
         "memswap_limit":limits.memory_bytes, "pids_limit":limits.pids,
         "ulimits":{"nofile":{"soft":limits.nofile,"hard":limits.nofile}},
-        "tmpfs":["/tmp:rw,nosuid,nodev,size=1073741824","/run:rw,nosuid,nodev,size=16777216"],
+        // The image contract (containers/sandbox): only /tmp is writable
+        // besides the two volumes.
+        "tmpfs":["/tmp:rw,nosuid,nodev,size=1073741824,mode=1777"],
         "environment":environment,
         "volumes":[
             {"type":"volume","source":"state","target":STATE_PATH},
@@ -147,7 +148,15 @@ mod tests {
         assert_eq!(service["memswap_limit"], limits.memory_bytes);
         assert_eq!(service["pids_limit"], 4096);
         assert_eq!(service["ulimits"]["nofile"]["hard"], 65536);
-        assert_eq!(service["cap_drop"][0], "ALL");
+        assert_eq!(service["cap_drop"], json!(["ALL"]));
+        assert_eq!(service["init"], true);
+        assert_eq!(service["security_opt"], json!(["no-new-privileges:true"]));
+        assert_eq!(
+            service["tmpfs"],
+            json!(["/tmp:rw,nosuid,nodev,size=1073741824,mode=1777"]),
+            "only /tmp, world-writable with the sticky bit"
+        );
+        assert!(service["environment"].get("POCKYMOE_SANDBOX_ID").is_none());
         assert_eq!(service["networks"][0], "sandbox");
         assert_eq!(value["networks"]["sandbox"]["driver"], "bridge");
         assert_eq!(value["volumes"]["state"]["name"], "pmsbx-abc-1-state");

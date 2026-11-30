@@ -103,8 +103,10 @@ pub struct EnvironmentManager {
     directory: PathBuf,
     store: Mutex<std::result::Result<Store, String>>,
     _process_lock: Option<crate::owner_lock::OwnerLock>,
-    /// Serializes environment and sandbox provider operations.
-    pub(crate) operation: tokio::sync::Mutex<()>,
+    operation: tokio::sync::Mutex<()>,
+    /// Per-sandbox operation locks (`crate::sandbox`); independent of
+    /// `operation`, so sandbox deploys never wait for environments.
+    pub(crate) sandbox_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     docker: RwLock<Arc<dyn EnvironmentDocker>>,
 }
 
@@ -132,6 +134,7 @@ impl EnvironmentManager {
             store: Mutex::new(store),
             _process_lock: process_lock,
             operation: tokio::sync::Mutex::new(()),
+            sandbox_locks: Mutex::new(Default::default()),
             docker: RwLock::new(Arc::new(CliEnvironmentDocker::default())),
         }
     }

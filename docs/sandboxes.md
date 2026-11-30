@@ -24,7 +24,10 @@ purpose cannot be removed.
 
 **Records.** Sandbox records live in the environments sidecar
 `<database>.environments/resources.json` under `sandboxes`, with the same
-process lock, atomic replacement and operation lock as environments. They keep
+process lock and atomic replacement as environments. Each sandbox has its own
+operation lock, so a long deploy blocks neither environments nor other
+sandboxes; the budget, the connection purpose and the sandbox identity are
+checked inside the atomic write that depends on them. They keep
 the relay device token, the deployment settings and the escrowed enrolment
 secret. Responses (`SandboxResourceDto`) contain none of them. Errors redact the
 Dokploy key, the device token and the secret.
@@ -50,20 +53,24 @@ While no resource is visible, it refuses to create a duplicate.
 **Compose.** One `supervisor` service:
 
 - user `1000:1000`, `init`, all capabilities dropped, `no-new-privileges`, a
-  read-only root, tmpfs `/tmp` (1 GiB) and `/run`;
+  read-only root and a 1 GiB tmpfs `/tmp` (mode `1777`), the only writable
+  path besides the volumes;
 - `restart: unless-stopped`, so running sandboxes do not depend on the
   provisioner;
 - mandatory CPU, memory (equal swap), PID and open-file limits;
 - the two named volumes and its own bridge network with outbound access. The
   service is detached from the Dokploy network, so it cannot reach Traefik or
   other apps there;
-- no published ports, Docker socket or host bind mounts.
+- no published ports, Docker socket or host bind mounts. The Supervisor listens
+  on `127.0.0.1:8787` inside the container.
 
-Its environment is `HOME`, `POCKYMOE_WORKSPACE_ROOT`, `POCKYMOE_HOST=127.0.0.1`,
-`POCKYMOE_SANDBOX_ID`, `POCKYMOE_RELAY_SERVER_URL`, `POCKYMOE_RELAY_AGENT_TOKEN`,
-`POCKYMOE_WEB_ORIGIN`, `POCKYMOE_ACCOUNT_KEY` (the assignee's public key),
-`POCKYMOE_SANDBOX_RECORD` (base64url) and, while escrowed,
-`POCKYMOE_ENROLL_SECRET`. Values are written literally into the Compose file
+Its environment follows the image's `pockymoe container-run` contract:
+`POCKYMOE_RELAY_SERVER_URL`, `POCKYMOE_RELAY_AGENT_TOKEN`, `POCKYMOE_ACCOUNT_KEY`
+(the assignee's public key) and, while escrowed, `POCKYMOE_ENROLL_SECRET`; the
+optional `POCKYMOE_WEB_ORIGIN`; `POCKYMOE_WORKSPACE_ROOT`; and
+`POCKYMOE_SANDBOX_RECORD` (base64url JSON). `HOME` and `POCKYMOE_HOST=127.0.0.1`
+repeat the image's values. The relay URL and Web origin must be origins over
+TLS, or plain HTTP to loopback. Values are written literally into the Compose file
 (`$` is escaped); Dokploy's own env file is not used. Dokploy stores the file,
 which is acceptable because Dokploy access is local authority over the sandbox.
 

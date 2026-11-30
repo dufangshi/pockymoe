@@ -42,7 +42,8 @@ pub struct SandboxDeploymentInput {
     pub relay_server_url: String,
     /// Write-only device token minted by the relay.
     pub relay_agent_token: String,
-    pub web_origin: String,
+    #[serde(default)]
+    pub web_origin: Option<String>,
     /// The assignee's account public key; the device binds to it at first boot.
     pub account_key: String,
     /// Base64url JSON of the admin-signed sandbox record.

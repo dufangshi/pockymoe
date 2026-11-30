@@ -30,7 +30,7 @@ fn deployment(account: &str) -> SandboxDeploymentInput {
     SandboxDeploymentInput {
         relay_server_url: "wss://relay.example".into(),
         relay_agent_token: format!("{TOKEN}-{account}"),
-        web_origin: "https://web.example".into(),
+        web_origin: Some("https://web.example".into()),
         account_key: account.into(),
         sandbox_record: "eyJyZXZpc2lvbiI6MX0".into(),
     }
@@ -626,4 +626,117 @@ async fn an_interrupted_operation_becomes_an_error_after_restart() {
     assert!(record.resource_active);
     assert!(record.dto.last_error.unwrap().contains("restarted"));
     assert!(record.enroll_secret.is_some(), "escrow survives a restart");
+}
+
+#[test]
+fn deployment_env_matches_the_image_contract() {
+    let mut record = SandboxResource {
+        dto: SandboxResourceDto {
+            id: "sbx-e".into(),
+            name: "n".into(),
+            connection_id: "c".into(),
+            provider: "dokploy".into(),
+            state: SandboxResourceState::Stopped,
+            image: "i:1".into(),
+            size: None,
+            limits: SandboxSize::Small.limits(),
+            compose_id: None,
+            server_id: None,
+            volumes: SandboxVolumesDto {
+                state: compose::state_volume("sbx-e"),
+                work: compose::work_volume("sbx-e"),
+            },
+            account_key: "account-a".into(),
+            enrollment_pending: true,
+            last_error: None,
+            disk_quota_supported: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+        },
+        app_name: compose::app_name("sbx-e"),
+        dokploy_app_name: None,
+        create_pending: false,
+        deploy_pending: false,
+        resource_active: false,
+        deployment: Some(deployment("account-a")),
+        enroll_secret: Some(new_secret()),
+    };
+    let env = |record: &SandboxResource| {
+        let value: Value = serde_yaml::from_str(&render(record).unwrap()).unwrap();
+        value["services"]["supervisor"]["environment"].clone()
+    };
+    let full = env(&record);
+    for required in [
+        "POCKYMOE_RELAY_SERVER_URL",
+        "POCKYMOE_RELAY_AGENT_TOKEN",
+        "POCKYMOE_ACCOUNT_KEY",
+        "POCKYMOE_ENROLL_SECRET",
+        "POCKYMOE_WEB_ORIGIN",
+        "POCKYMOE_WORKSPACE_ROOT",
+        "POCKYMOE_SANDBOX_RECORD",
+    ] {
+        assert!(full[required].is_string(), "{required}");
+    }
+    // The Web origin is optional; after enrolment only the secret goes.
+    record.deployment.as_mut().unwrap().web_origin = None;
+    record.enroll_secret = None;
+    let enrolled = env(&record);
+    assert!(enrolled.get("POCKYMOE_WEB_ORIGIN").is_none());
+    assert!(enrolled.get("POCKYMOE_ENROLL_SECRET").is_none());
+    assert_eq!(
+        enrolled["POCKYMOE_ACCOUNT_KEY"],
+        full["POCKYMOE_ACCOUNT_KEY"]
+    );
+
+    // Relay and Web must be origins over TLS, or plain HTTP to loopback.
+    for (relay, ok) in [
+        ("wss://relay.example", true),
+        ("https://relay.example/", true),
+        ("ws://127.0.0.1:8080", true),
+        ("ws://relay.example", false),
+        ("wss://relay.example/path", false),
+        ("wss://relay.example/?q=1", false),
+    ] {
+        let mut input = deployment("a");
+        input.relay_server_url = relay.into();
+        assert_eq!(validate_deployment(&input).is_ok(), ok, "{relay}");
+    }
+    let mut input = deployment("a");
+    input.web_origin = Some("wss://web.example".into());
+    assert!(validate_deployment(&input).is_err());
+}
+
+#[tokio::test]
+async fn a_busy_sandbox_blocks_neither_environments_nor_other_sandboxes() {
+    let lab = Lab::new().await;
+    let (environments, sandboxes, connection) = lab.provisioner("p").await;
+    sandboxes
+        .create(&create_request("sbx-busy", &connection))
+        .await
+        .unwrap();
+    let held = sandboxes.lock("sbx-busy").await.unwrap();
+    let quick = std::time::Duration::from_secs(5);
+    tokio::time::timeout(
+        quick,
+        environments.save_budget(&EnvironmentBudgetDto::default()),
+    )
+    .await
+    .expect("environments wait for a sandbox")
+    .unwrap();
+    tokio::time::timeout(
+        quick,
+        sandboxes.create(&create_request("sbx-other", &connection)),
+    )
+    .await
+    .expect("another sandbox waits")
+    .unwrap();
+    // The same sandbox, also through another manager of this sidecar, waits.
+    let other = environments.sandboxes();
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        other.start("sbx-busy")
+    )
+    .await
+    .is_err());
+    drop(held);
 }

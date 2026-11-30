@@ -5,8 +5,11 @@
 //! the limit validators with execution environments, but none of their
 //! fencing, same-storage proofs or local Docker inspection: the container may
 //! run on a remote Dokploy server. Records live in the environments sidecar
-//! (`Store::sandboxes`) under the same process lock, atomic replacement and
-//! operation mutex.
+//! (`Store::sandboxes`) under the same process lock and atomic replacement.
+//! Each sandbox has its own operation lock, so a slow deploy blocks neither
+//! environments nor other sandboxes. Every cross-record rule (budget,
+//! connection purpose, identity) is checked inside the atomic store write that
+//! depends on it, so concurrent operations cannot both pass it.
 //!
 //! Authorization (who may create, start, reassign, …) is the caller's job.
 //! This module never returns the relay token or the enrolment secret except
@@ -118,7 +121,8 @@ impl SandboxManager {
     }
 
     pub async fn save_budget(&self, input: &SandboxBudgetDto) -> Result<SandboxBudgetDto> {
-        let _operation = self.environments.operation.lock().await;
+        // No operation lock: the check against current use and the save are
+        // one atomic store write.
         ensure!(
             (1..=1024).contains(&input.max_running),
             "running sandbox budget must be between 1 and 1024"
@@ -143,8 +147,8 @@ impl SandboxManager {
     /// sent to Dokploy until [`Self::start`]. Repeating a create for the same
     /// identity and connection returns the existing resource.
     pub async fn create(&self, input: &CreateSandboxResourceRequest) -> Result<SandboxResourceDto> {
-        let _operation = self.environments.operation.lock().await;
         ensure!(valid_id(&input.sandbox_id), "invalid sandbox identity");
+        let _operation = self.lock(&input.sandbox_id).await?;
         let connection = self.environments.connection(&input.connection_id)?;
         ensure!(
             connection.public.serves(ConnectionPurpose::Sandboxes),
@@ -191,6 +195,15 @@ impl SandboxManager {
             updated_at: now,
         };
         self.environments.write(|store| {
+            // Re-check under the store lock: a concurrent connection save may
+            // have removed the purpose since it was read above.
+            ensure!(
+                store
+                    .connections
+                    .get(&input.connection_id)
+                    .is_some_and(|c| c.public.serves(ConnectionPurpose::Sandboxes)),
+                "this Dokploy connection is not configured for sandboxes"
+            );
             if let Some(existing) = store.sandboxes.get(&input.sandbox_id) {
                 if existing.dto.state != SandboxResourceState::Deleted {
                     ensure!(
@@ -262,7 +275,7 @@ impl SandboxManager {
     /// `compose.update` only. The running container is not redeployed; its
     /// keeper has already removed the variable from its own environment.
     pub async fn mark_enrolled(&self, id: &str) -> Result<SandboxResourceDto> {
-        let _operation = self.environments.operation.lock().await;
+        let _operation = self.lock(id).await?;
         let record = self.record(id)?;
         ensure!(
             record.dto.state != SandboxResourceState::Deleted,
@@ -309,8 +322,21 @@ impl SandboxManager {
         self.environments.write(|store| f(sandbox_mut(store, id)?))
     }
 
+    /// The operation lock of one sandbox, shared by every manager of this sidecar.
+    async fn lock(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        let lock = self
+            .environments
+            .sandbox_locks
+            .lock()
+            .map_err(|_| anyhow::anyhow!("sandbox lock table is unavailable"))?
+            .entry(id.to_owned())
+            .or_default()
+            .clone();
+        Ok(lock.lock_owned().await)
+    }
+
     async fn lifecycle(&self, id: &str, operation: Operation) -> Result<SandboxResourceDto> {
-        let _operation = self.environments.operation.lock().await;
+        let _operation = self.lock(id).await?;
         let record = self.record(id)?;
         if record.dto.state == SandboxResourceState::Deleted {
             ensure!(
@@ -375,15 +401,16 @@ impl SandboxManager {
         connection: &ConnectionRecord,
     ) -> Result<()> {
         let record = self.record(id)?;
-        self.environments.read(|store| {
+        // Check and reserve in one atomic write, so two sandboxes starting at
+        // once cannot both fit the same remaining budget.
+        self.environments.write(|store| {
             ensure_budget(
                 store,
                 Some(id),
                 Some(&record.dto.limits),
                 &store.sandbox_budget,
-            )
-        })?;
-        self.update(id, |record| {
+            )?;
+            let record = sandbox_mut(store, id)?;
             record.dto.state = SandboxResourceState::Starting;
             record.dto.last_error = None;
             record.dto.updated_at = now();
@@ -612,10 +639,12 @@ fn render(record: &SandboxResource) -> Result<String> {
             "POCKYMOE_RELAY_AGENT_TOKEN",
             deployment.relay_agent_token.clone(),
         ),
-        ("POCKYMOE_WEB_ORIGIN", deployment.web_origin.clone()),
         ("POCKYMOE_ACCOUNT_KEY", deployment.account_key.clone()),
         ("POCKYMOE_SANDBOX_RECORD", deployment.sandbox_record.clone()),
     ]);
+    if let Some(origin) = &deployment.web_origin {
+        environment.insert("POCKYMOE_WEB_ORIGIN", origin.clone());
+    }
     if let Some(secret) = &record.enroll_secret {
         environment.insert("POCKYMOE_ENROLL_SECRET", secret.clone());
     }
@@ -733,25 +762,30 @@ fn resolve_limits(
 }
 
 fn validate_deployment(input: &SandboxDeploymentInput) -> Result<()> {
-    let url = |value: &str, schemes: &[&str], what: &str| -> Result<()> {
+    // The same origin rules as `pockymoe container-run`: TLS, or plain HTTP
+    // to loopback only, and no path, query or credentials.
+    let origin = |value: &str, what: &str| -> Result<()> {
         let url = url::Url::parse(value).map_err(|_| anyhow::anyhow!("invalid {what}"))?;
+        let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
         ensure!(
             value.len() <= 2048
-                && schemes.contains(&url.scheme())
+                && (matches!(url.scheme(), "https" | "wss")
+                    || (matches!(url.scheme(), "http" | "ws") && loopback))
                 && url.host_str().is_some()
                 && url.username().is_empty()
                 && url.password().is_none()
-                && url.fragment().is_none(),
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && matches!(url.path(), "" | "/"),
             "invalid {what}"
         );
         Ok(())
     };
-    url(
-        &input.relay_server_url,
-        &["wss", "ws", "https", "http"],
-        "relay server URL",
-    )?;
-    url(&input.web_origin, &["https", "http"], "Web origin")?;
+    origin(&input.relay_server_url, "relay server URL")?;
+    if let Some(web) = &input.web_origin {
+        ensure!(!web.starts_with("ws"), "invalid Web origin");
+        origin(web, "Web origin")?;
+    }
     let token = |value: &str, max: usize, what: &str| -> Result<()> {
         ensure!(
             !value.is_empty() && value.len() <= max && value.bytes().all(|b| b.is_ascii_graphic()),
