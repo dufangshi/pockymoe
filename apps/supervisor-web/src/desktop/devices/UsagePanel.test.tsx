@@ -135,9 +135,13 @@ it('switches breakdown dimensions, expands rolled-up thread delegates with model
   expect(tableHeaderSort.closest('th')).toHaveAttribute('aria-sort', 'ascending');
   // Switch to Thread view.
   fireEvent.click(screen.getByRole('group', { name: 'Group by' }).querySelectorAll('button')[1]!);
-  // Single mixed fleet notice at the top of the statistics section names the old device.
+  // Single compact fleet notice at the top shows count and reveals the old device + update link on disclosure.
   expect(document.querySelectorAll('.pd-fleet-notice')).toHaveLength(1);
-  expect(screen.getByTestId('fleet-old-devices-notice')).toHaveTextContent('Device old');
+  expect(screen.getByTestId('fleet-old-devices-notice')).toHaveTextContent('1 older device');
+  fireEvent.click(screen.getByRole('button', { name: 'Show devices' }));
+  expect(screen.getByTestId('fleet-stale-devices-list')).toHaveTextContent('Device old');
+  expect(screen.getByTestId('fleet-stale-devices-list').querySelector('a')?.getAttribute('href')).toBe('/desktop/devices/old?tab=settings&section=device');
+  fireEvent.click(screen.getByRole('button', { name: 'Hide' }));
   // Root thread rolls up delegate and shows both models as short chips with full ID in title.
   expect(screen.getByText('Main polish')).toBeVisible();
   expect(screen.getByText('incl. 1 delegate')).toBeVisible();
@@ -257,9 +261,13 @@ it('shows one top-level range fallback notice for older devices and validates cu
     </MemoryRouter>,
   );
 
-  // Single top-level notice explains the fallback from Last 24 hours to Today and names Old Box.
+  // Single compact notice summarizes the fallback count and reveals Old Box + update link on disclosure.
   expect(document.querySelectorAll('.pd-fleet-notice')).toHaveLength(1);
-  expect(screen.getByTestId('fleet-range-fallback-note')).toHaveTextContent('Old Box');
+  expect(screen.getByTestId('fleet-old-devices-notice')).toHaveTextContent('1 older device');
+  fireEvent.click(screen.getByRole('button', { name: 'Show devices' }));
+  expect(screen.getByTestId('fleet-stale-devices-list')).toHaveTextContent('Old Box');
+  expect(screen.getByTestId('fleet-stale-devices-list')).toHaveTextContent('No Last 24 hours; fell back to Today');
+  expect(screen.getByTestId('fleet-stale-devices-list').querySelector('a')?.getAttribute('href')).toBe('/desktop/devices/old?tab=settings&section=device');
 
   // Custom window popover validates 5m..365d and applies valid input.
   fireEvent.click(screen.getByRole('button', { name: 'Custom…' }));
@@ -271,4 +279,162 @@ it('shows one top-level range fallback notice for older devices and validates cu
   expect(screen.getByRole('button', { name: 'Apply' })).not.toBeDisabled();
   fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
   expect(onChange).toHaveBeenCalledWith({ range: 'custom', custom: { value: 12, unit: 'h' } });
+});
+
+it('merges model efficiency into the model table with sortable speed, rich expanded speed details, and labelled responsive cells', () => {
+  window.sessionStorage.clear();
+  const src = usageSource('a', 350000);
+  src.summary.byModel = [
+    { model: 'claude-fable-5-2', turns: 57, tokens: 350000, inputTokens: 300000, cachedTokens: 280000, outputTokens: 50000, costUsd: 150.7 },
+    { model: 'gemini-4-neon', turns: 20, tokens: 120000, inputTokens: 100000, cachedTokens: 90000, outputTokens: 20000, costUsd: 40.0 },
+  ];
+  src.summary.efficiency = [
+    {
+      model: 'claude-fable-5-2',
+      turns: 57,
+      completed: 56,
+      failed: 1,
+      interrupted: 0,
+      durationSamples: 57,
+      avgDurationMs: 750000,
+      p50DurationMs: 420000,
+      speedTurns: 40,
+      speedOutputTokens: 39000,
+      speedOutputTimeMs: 500000,
+      firstTokenMsSum: 222000,
+      firstTokenRequests: 30,
+      llmRequests: 112,
+      burstRequests: 6,
+      subagentOutputTokens: 11000,
+      llmTimeMs: 650000,
+      prefillTokens: 250000,
+      prefillTimeMs: 200000,
+      decodeTokens: 36000,
+      decodeTimeMs: 400000,
+      excludedUntrustedTurns: 3,
+      excludedToolOrEmptyTurns: 7,
+      excludedSubagentTurns: 5,
+      excludedNoSampleTurns: 2,
+      method: 'parentStreamedRequests',
+    },
+    {
+      model: 'gemini-4-neon',
+      turns: 20,
+      completed: 20,
+      failed: 0,
+      interrupted: 0,
+      durationSamples: 20,
+      avgDurationMs: 60000,
+      p50DurationMs: 50000,
+      speedTurns: 10,
+      speedOutputTokens: 10000,
+      speedOutputTimeMs: 100000,
+      firstTokenMsSum: 0,
+      firstTokenRequests: 0,
+    },
+  ];
+  src.summary.totals.speedTurns = 50;
+  src.summary.totals.speedOutputTokens = 49000;
+  src.summary.totals.speedOutputTimeMs = 600000;
+
+  render(panel([src]));
+
+  // Model table includes Output speed column alongside Model, Tokens, Cost, etc., and every body cell has a data-label.
+  const table = document.querySelector('.pd-breakdown-table.is-models')!;
+  expect(table).not.toBeNull();
+  const speedHeader = screen.getByRole('button', { name: 'Output speed' });
+  expect(speedHeader).toBeVisible();
+  expect(table.querySelector('[data-col="speed"]')).toHaveTextContent('78 tok/s');
+
+  const fableRow = screen.getByRole('rowheader', { name: 'claude-fable-5-2' }).closest('tr')!;
+  const bodyCells = Array.from(fableRow.querySelectorAll('td'));
+  expect(bodyCells.every(td => Boolean(td.getAttribute('data-label')))).toBe(true);
+  expect(fableRow.querySelector('.pd-col-speed')).toHaveTextContent('78 tok/s');
+
+  // Sorting by Output speed puts faster model (gemini 100 tok/s) first.
+  fireEvent.click(speedHeader);
+  const rowNames = Array.from(table.querySelectorAll('tbody tr th[scope="row"]')).map(el => el.getAttribute('aria-label'));
+  expect(rowNames).toEqual(['gemini-4-neon', 'claude-fable-5-2']);
+
+  // Expand claude-fable-5-2 row via keyboard Enter and inspect speed + exclusion + method details.
+  fableRow.focus();
+  fireEvent.keyDown(fableRow, { key: 'Enter' });
+  const detail = screen.getByTestId('model-detail-claude-fable-5-2');
+  expect(detail).toHaveTextContent('78 tok/s');
+  expect(detail).toHaveTextContent('7.4 s'); // 222000 / 30
+  expect(detail).toHaveTextContent('1250 tok/s'); // prefill 250000 * 1000 / 200000
+  expect(detail).toHaveTextContent('90 tok/s'); // decode 36000 * 1000 / 400000
+  expect(detail).toHaveTextContent('98.2%'); // 56 / 57
+  expect(detail).toHaveTextContent('40 turns measured');
+  expect(detail).toHaveTextContent('112 requests');
+  expect(detail).toHaveTextContent('17 turns excluded');
+  expect(detail).toHaveTextContent('sub-agents 5');
+  expect(detail).toHaveTextContent('tools/no output 7');
+  expect(detail).toHaveTextContent('untrusted 3');
+  expect(detail).toHaveTextContent('no record 2');
+  expect(detail).toHaveTextContent('6 burst requests excluded');
+  expect(detail).toHaveTextContent('11K sub-agent output tokens excluded');
+  expect(detail).toHaveTextContent('Parent-agent streamed request intervals');
+
+  // Donut legend highlights and toggles model slices.
+  const donutLegend = screen.getByTestId('donut-legend');
+  const gemBtn = donutLegend.querySelector('[data-legend-id="gemini-4-neon"]') as HTMLButtonElement;
+  fireEvent.mouseEnter(gemBtn);
+  expect(document.querySelector('[data-donut-slice="gemini-4-neon"]')).toHaveAttribute('data-highlighted', 'true');
+  expect(document.querySelector('[data-donut-slice="claude-fable-5-2"]')).toHaveAttribute('data-dimmed', 'true');
+  fireEvent.click(gemBtn);
+  expect(document.querySelector('[data-donut-slice="gemini-4-neon"]')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Show all' }));
+  expect(document.querySelector('[data-donut-slice="gemini-4-neon"]')).not.toBeNull();
+
+  // Switching to Device grouping removes the model-only Output speed column.
+  fireEvent.click(screen.getByRole('group', { name: 'Group by' }).querySelectorAll('button')[3]!);
+  expect(document.querySelector('.pd-breakdown-table.is-models')).toBeNull();
+  expect(document.querySelector('.pd-col-speed')).toBeNull();
+});
+
+it('suppresses noisy KPI percentage deltas on near-zero baselines and shows New when prior window had zero activity', () => {
+  const spike = usageSource('a', 1_900_000_000);
+  spike.summary.totals = { ...spike.summary.totals, turns: 130, completed: 129, failed: 1, tokens: 1_900_000_000, inputTokens: 1_800_000_000, cachedTokens: 1_750_000_000, outputTokens: 100_000_000, costUsd: 608.61 };
+  spike.summary.previous = {
+    turns: 2, completed: 2, failed: 0, interrupted: 0,
+    tokens: 28_000_000, inputTokens: 25_000_000, cachedTokens: 20_000_000, cacheWriteTokens: 0, outputTokens: 3_000_000, reasoningTokens: 0,
+    costUsd: 0.2, unpricedTokens: 0, usageTurns: 2, partialUsageTurns: 0, durationSamples: 2, avgDurationMs: 5000, p50DurationMs: 5000,
+    speedTurns: 1, speedOutputTokens: 500, speedOutputTimeMs: 10000, byFamily: [], byModel: [],
+  };
+  const view = render(panel([spike], { range: '24h' }));
+  const kpis = screen.getByTestId('usage-kpis');
+  const cards = kpis.querySelectorAll('.pd-kpi-card');
+  // 6679% token spike, below-min-base cost ($0.20) & turns (2) are suppressed while valid 25M-input cache pp delta remains.
+  expect(cards[0]).not.toHaveTextContent('6679%');
+  expect(cards[0]).not.toHaveTextContent('vs prior 24h');
+  expect(cards[1]).not.toHaveTextContent('vs prior 24h');
+  expect(cards[2]).not.toHaveTextContent('vs prior 24h');
+  expect(cards[3]).toHaveTextContent('↑ 17.2 pp vs prior 24h');
+  view.unmount();
+
+  const fresh = usageSource('b', 50000);
+  fresh.summary.totals = { ...fresh.summary.totals, turns: 5, completed: 5, tokens: 50000, inputTokens: 40000, outputTokens: 10000, costUsd: 2.5 };
+  fresh.summary.previous = {
+    turns: 0, completed: 0, failed: 0, interrupted: 0,
+    tokens: 0, inputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0, reasoningTokens: 0,
+    costUsd: 0, unpricedTokens: 0, usageTurns: 0, partialUsageTurns: 0, durationSamples: 0, avgDurationMs: null, p50DurationMs: null,
+    speedTurns: 0, speedOutputTokens: 0, speedOutputTimeMs: 0, byFamily: [], byModel: [],
+  };
+  render(panel([fresh], { range: '24h' }));
+  expect(screen.getAllByText('New').length).toBeGreaterThanOrEqual(2);
+});
+
+it('supports device usage legend hover highlight and session toggle', () => {
+  window.sessionStorage.clear();
+  render(panel([usageSource('a', 4000), usageSource('b', 2000)]));
+  const devLegend = screen.getByTestId('device-usage-legend');
+  const devABtn = devLegend.querySelector('[data-legend-id="a"]') as HTMLButtonElement;
+  fireEvent.mouseEnter(devABtn);
+  expect(document.querySelectorAll('.pd-usage-device[data-highlighted="true"]')).toHaveLength(1);
+  expect(document.querySelectorAll('.pd-usage-device[data-dimmed="true"]')).toHaveLength(1);
+  fireEvent.click(devABtn);
+  expect(Array.from(document.querySelectorAll('.pd-usage-label')).map(el => el.textContent)).toEqual(['Device b']);
+  fireEvent.click(screen.getByRole('button', { name: 'Show all' }));
+  expect(Array.from(document.querySelectorAll('.pd-usage-label')).map(el => el.textContent)).toEqual(['Device a', 'Device b']);
 });

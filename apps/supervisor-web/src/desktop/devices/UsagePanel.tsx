@@ -1,23 +1,26 @@
-import { useUsageColors } from './UsageColors';
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
 import { ErrorMark, MiddleName } from '@pockymoe/thread-ui';
 import { useI18n } from '@pockymoe/thread-ui/i18n';
+import { ChartLegend, useChartSeriesState, type ChartLegendItem } from './ChartLegend';
 import { compact, exact, type StatsRange, type StatsWindowSpec, type TurnOrigin } from './model';
+import { StaleDevicesBanner, type StaleDeviceEntry } from './StaleDevicesBanner';
 import {
   costLabel,
   mergeAccountBreakdowns,
+  mergeAccountEfficiency,
   mergeAccountKpis,
   mergeAccountSeries,
   metricValue,
   type BreakdownDimension,
+  type MergedEfficiencyRow,
   type UsageMetric,
   type UsageRow,
   type UsageSource,
 } from './usage';
-import { rangeDisplayLabel } from './windowing';
 import { UsageBreakdown } from './UsageBreakdown';
+import { useUsageColors } from './UsageColors';
 import { UsageKpis } from './UsageKpis';
 import { UsageMap } from './UsageMap';
 import { UsageBreakdownSkeleton, UsageKpisSkeleton, UsageProgressBar, type UsageLoadingInfo } from './UsageSkeleton';
@@ -26,8 +29,10 @@ import type { DesktopIndex } from '../data/types';
 export function Info({ message, label }: { message: string; label?: string | undefined }) {
   return <ErrorMark className="pd-info" kind="unavailable" message={message} label={label ?? message} announce={false} />;
 }
+
 /** Devices per page in the usage list. */
 const DEVICES_PER_PAGE = 8;
+
 export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC', metric, onMetric, origin, filters, onShowAll, loading }: {
   sources: UsageSource[]; index: DesktopIndex; range: StatsRange; windowSpec?: StatsWindowSpec; timeZone?: string; metric: UsageMetric; onMetric(value: UsageMetric): void; origin: TurnOrigin | ''; filters?: ReactNode; onShowAll?(): void; loading?: UsageLoadingInfo | undefined;
 }) {
@@ -42,6 +47,12 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
     : sources;
   const data = mergeAccountBreakdowns(activeSources, index, range, metric, origin);
   const kpis = mergeAccountKpis(activeSources, origin);
+  const efficiencyInfo = useMemo(() => mergeAccountEfficiency(activeSources, origin), [activeSources, origin]);
+  const efficiencyByModel = useMemo(() => {
+    const map = new Map<string, MergedEfficiencyRow>();
+    for (const row of efficiencyInfo.rows) map.set(row.model, row);
+    return map;
+  }, [efficiencyInfo.rows]);
   const hasAnySummary = activeSources.some(source => Boolean(source.summary && (!origin || source.summary.origin === origin)));
   const seriesInfo = mergeAccountSeries(activeSources, range, origin, timeZone);
   const { deviceColor, usageColor } = useUsageColors(index.devices.map(device => device.id).concat(sources.map(source => source.deviceId)), data.models.map(row => row.id));
@@ -61,7 +72,6 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
     }
   }, [expanded]);
   const [page, setPage] = useState(0);
-  const maximum = Math.max(1, ...data.devices.map(row => metricValue(row, metric)));
   const value = (row: UsageRow) => row.unknown || metric === 'tokens' && row.tokenUnknown && !row.tokens ? '—' : metric === 'tokens' ? compact(row.tokens) : costLabel(row);
   const priceInfo = (row: UsageRow) => row.costUsd == null ? t('desktopDevices.priceUnknown') : row.unpricedTokens ? t('desktopDevices.priceCoverage', { tokens: exact(row.unpricedTokens) }) : t('desktopDevices.unpricedUnknown');
   const breakdown = (row: UsageRow) => row.tokenUnknown && !row.tokens ? t('desktopDevices.unknownUsage') : t('desktopDevices.usageBreakdown', { input: row.inputTokens == null ? '—' : exact(row.inputTokens), read: row.cachedTokens == null ? '—' : exact(row.cachedTokens), write: row.cacheWriteTokens == null ? '—' : exact(row.cacheWriteTokens), output: row.outputTokens == null ? '—' : exact(row.outputTokens), reasoning: row.reasoningTokens == null ? '—' : exact(row.reasoningTokens) });
@@ -73,33 +83,52 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
   const modelNumbers = (row: UsageRow) => <><td data-label={t('desktopDevices.turnsColumn')} title={originHint}>{compact(row.turns)}</td><td data-label={t('desktopDevices.tokens')}>{usageNumber(<span title={exact(row.tokens)}>{row.tokenUnknown && !row.tokens ? '—' : compact(row.tokens)}</span>, <Info message={breakdown(row)} />)}</td><td data-label={t('desktopDevices.cost')} title={exactCost(row)}>{usageNumber(costLabel(row), row.costUsd == null || row.unpricedTokens || row.partial ? <Info message={priceInfo(row)} /> : null)}</td></>;
   // A device with no usage in this range is not news, and one with no statistics is only counted.
   const used = data.devices.filter(row => !row.unknown && metricValue(row, metric) > 0);
+  const deviceLegendIds = useMemo(() => used.map(d => d.id), [used]);
+  const deviceSeriesState = useChartSeriesState('device-usage', deviceLegendIds);
+  const visibleUsed = used.filter(d => !deviceSeriesState.isHidden(d.id));
+  const maximum = Math.max(1, ...visibleUsed.map(row => metricValue(row, metric)));
   const missing = data.devices.filter(row => row.unknown).length;
-  const pages = Math.max(1, Math.ceil(used.length / DEVICES_PER_PAGE)), shownPage = Math.min(page, pages - 1);
-  const visible = used.slice(shownPage * DEVICES_PER_PAGE, (shownPage + 1) * DEVICES_PER_PAGE);
+  const pages = Math.max(1, Math.ceil(visibleUsed.length / DEVICES_PER_PAGE)), shownPage = Math.min(page, pages - 1);
+  const visible = visibleUsed.slice(shownPage * DEVICES_PER_PAGE, (shownPage + 1) * DEVICES_PER_PAGE);
+  const deviceLegendItems: ChartLegendItem[] = useMemo(
+    () => used.map(d => ({
+      id: d.id,
+      label: d.label,
+      color: deviceColor(d.id),
+      value: value(d),
+      shape: 'bar',
+    })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [used, metric],
+  );
   const cachedSummaries = activeSources.filter(source => Boolean(source.summary));
   const allShownRefreshing = isLoading && Boolean(loading) && cachedSummaries.length > 0 && cachedSummaries.every(source => loading!.refreshingIds.has(source.deviceId));
   const isEmptyRange = !isLoading && !data.total.unknown && data.total.turns === 0 && data.models.length === 0;
-  // Report mixed older/updated devices and range fallbacks once at the top of the statistics section.
+  // Deduplicate stale/fallback devices into one compact notice with disclosure + update links.
   const settledSummaries = activeSources.filter(source => Boolean(source.summary && (!origin || source.summary.origin === origin)));
-  const olderFleetDevices = settledSummaries
-    .filter(source => {
-      const s = source.summary!;
-      return !Array.isArray(s.byThread) && !Array.isArray(s.byFamily) && !Array.isArray(s.series) && !Array.isArray(s.activity) && !Array.isArray(s.efficiency);
-    })
-    .map(source => source.name);
-  const updatedFleetCount = settledSummaries.length - olderFleetDevices.length;
-  const rangeFallbackGroups = (() => {
-    const map = new Map<StatsRange, string[]>();
+  const { staleEntries, updatedFleetCount } = useMemo(() => {
+    const byId = new Map<string, StaleDeviceEntry>();
+    let updated = 0;
     for (const source of settledSummaries) {
       const s = source.summary!;
-      if (s.fallbackFromRange && s.range !== s.fallbackFromRange) {
-        const list = map.get(s.range) ?? [];
-        list.push(source.name);
-        map.set(s.range, list);
+      const missingBreakdown = !Array.isArray(s.byThread) && !Array.isArray(s.byFamily) && !Array.isArray(s.series) && !Array.isArray(s.activity) && !Array.isArray(s.efficiency);
+      const hasFallback = Boolean(s.fallbackFromRange && s.range !== s.fallbackFromRange);
+      if (!missingBreakdown) updated++;
+      if (missingBreakdown || hasFallback) {
+        byId.set(source.deviceId, {
+          deviceId: source.deviceId,
+          name: source.name,
+          missingBreakdown,
+          ...(hasFallback ? { fallbackFrom: s.fallbackFromRange!, fallbackTo: s.range } : {}),
+        });
       }
     }
-    return [...map.entries()];
-  })();
+    const list = [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+    // Only warn about missing breakdowns when mixed with updated devices, or whenever any device fell back to another range.
+    const showEntries = list.filter(item => Boolean(item.fallbackFrom) || updated > 0);
+    return { staleEntries: showEntries, updatedFleetCount: updated };
+  }, [settledSummaries]);
+
   const unsupportedNotice = dimension === 'thread'
     ? { allUnsupported: data.threadsSupported === 0 && data.threadsUnsupported.length > 0, supportedCount: data.threadsSupported, unsupportedDevices: data.threadsUnsupported }
     : dimension === 'agent'
@@ -116,27 +145,7 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
       <div className="pd-usage-filters">{filters}<div className="pd-segment" role="group" aria-label={t('desktopDevices.usageMetric')}><button aria-pressed={metric === 'tokens'} onClick={() => onMetric('tokens')}>{t('desktopDevices.byTokens')}</button><button aria-pressed={metric === 'cost'} onClick={() => onMetric('cost')}>{t('desktopDevices.byCost')}</button></div></div>
     </header>
     {isLoading && loading ? <UsageProgressBar total={loading.total} done={loading.done} /> : null}
-    {!showSkeleton && ((updatedFleetCount > 0 && olderFleetDevices.length > 0) || rangeFallbackGroups.length > 0) ? (
-      <div className="pd-fleet-notice" role="status" data-testid="fleet-old-devices-notice">
-        {updatedFleetCount > 0 && olderFleetDevices.length > 0 ? (
-          <div>
-            {t('desktopDevices.mixedFleetNotice', {
-              updated: updatedFleetCount,
-              devices: olderFleetDevices.join(t('desktopDevices.listSeparator')),
-            })}
-          </div>
-        ) : null}
-        {rangeFallbackGroups.map(([fallbackRange, names]) => (
-          <div key={fallbackRange} data-testid="fleet-range-fallback-note">
-            {t('desktopDevices.rangeFallbackNotice', {
-              requested: rangeDisplayLabel(activeSpec, t, true),
-              fallback: rangeDisplayLabel(fallbackRange, t, true),
-              devices: names.join(t('desktopDevices.listSeparator')),
-            })}
-          </div>
-        ))}
-      </div>
-    ) : null}
+    {!showSkeleton ? <StaleDevicesBanner entries={staleEntries} updatedCount={updatedFleetCount} activeSpec={activeSpec} /> : null}
     {showSkeleton ? <><UsageKpisSkeleton /><UsageBreakdownSkeleton pendingNames={loading?.pendingNames ?? []} /></> : isEmptyRange ? <>
       <div className="pd-usage-empty" data-testid="usage-empty">
         <strong>{t('desktopDevices.noUsage')}</strong>
@@ -154,6 +163,8 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
       metric={metric}
       range={range}
       models={data.models}
+      efficiencyByModel={efficiencyByModel}
+      totalSpeedTokPerSec={kpis.combinedSpeedTokPerSec}
       threads={data.threads}
       workspaces={data.workspaces}
       devices={data.devices}
@@ -185,10 +196,26 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
     />
     <section className="pd-device-usage" aria-label={t('desktopDevices.usageByDevice')}><header><h3>{t('desktopDevices.usageByDevice')}</h3>{data.partial ? <Info message={t('desktopDevices.usagePartial')} /> : null}</header>
       {!used.length && !missing && !isLoading ? <p className="pd-row-empty">{t('desktopDevices.usageNoneInRange')}</p> : null}
+      {used.length > 0 && deviceSeriesState.allHidden ? <p className="pd-row-empty">{t('desktopDevices.allSeriesHidden')}</p> : null}
       {visible.map(device => {
         const refreshing = Boolean(loading?.refreshingIds.has(device.id));
-        return <div className={`pd-usage-device${refreshing ? ' is-refreshing' : ''}`} key={device.id} data-refreshing={refreshing || undefined}>
-          <button className="pd-usage-device-row" aria-expanded={expanded.has(device.id)} aria-label={`${device.label} · ${fullValue(device)}`} title={`${device.label} · ${fullValue(device)}`} onClick={event => { anchor.current = { element: event.currentTarget, top: event.currentTarget.getBoundingClientRect().top }; setExpanded(previous => { const next = new Set(previous); if (next.has(device.id)) next.delete(device.id); else next.add(device.id); return next; }); }}>
+        const highlighted = deviceSeriesState.isHighlighted(device.id);
+        const dimmed = deviceSeriesState.isDimmed(device.id);
+        return <div
+          className={`pd-usage-device${refreshing ? ' is-refreshing' : ''}`}
+          key={device.id}
+          data-refreshing={refreshing || undefined}
+          data-highlighted={highlighted || undefined}
+          data-dimmed={dimmed || undefined}
+        >
+          <button
+            className="pd-usage-device-row"
+            aria-expanded={expanded.has(device.id)}
+            aria-label={`${device.label} · ${fullValue(device)}`}
+            title={`${device.label} · ${fullValue(device)}`}
+            {...deviceSeriesState.seriesProps(device.id)}
+            onClick={event => { anchor.current = { element: event.currentTarget, top: event.currentTarget.getBoundingClientRect().top }; setExpanded(previous => { const next = new Set(previous); if (next.has(device.id)) next.delete(device.id); else next.add(device.id); return next; }); }}
+          >
             {expanded.has(device.id) ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}<span className="pd-usage-label" title={device.label}>{device.label}{refreshing ? <span className="pd-updating-badge">{t('desktopDevices.updating')}</span> : null}</span><span className="pd-horizontal-track"><i style={{ width: `${metricValue(device, metric) / maximum * 100}%`, background: deviceColor(device.id) }} /></span><b>{value(device)}</b></button>
           {expanded.has(device.id) ? <div className="pd-device-details">
             <section aria-label={`${device.label} · ${t('desktopDevices.model')}`}>{!device.modelHistory || !device.models.length ? <h4>{t('desktopDevices.model')}</h4> : null}
@@ -198,6 +225,15 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
           </div> : null}
         </div>;
       })}
+      {used.length > 1 ? (
+        <ChartLegend
+          items={deviceLegendItems}
+          state={deviceSeriesState}
+          compact
+          ariaLabel={`${t('desktopDevices.usageByDevice')} · ${t('desktopDevices.chartLegend')}`}
+          testId="device-usage-legend"
+        />
+      ) : null}
       {pages > 1 || missing ? <footer className="pd-usage-footer">
         {missing ? <span className="pd-usage-missing">{t('desktopDevices.usageMissingDevices', { count: missing })}<Info message={t('desktopDevices.usageMissingHint')} /></span> : <span />}
         {pages > 1 ? <span className="pd-pager"><button aria-label={t('desktopDevices.usagePrevious')} title={t('desktopDevices.usagePrevious')} disabled={shownPage === 0} onClick={() => setPage(shownPage - 1)}><ChevronLeft size={13} aria-hidden /></button><span>{t('desktopDevices.usagePage', { page: shownPage + 1, pages })}</span><button aria-label={t('desktopDevices.usageNext')} title={t('desktopDevices.usageNext')} disabled={shownPage === pages - 1} onClick={() => setPage(shownPage + 1)}><ChevronRight size={13} aria-hidden /></button></span> : null}
