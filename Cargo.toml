@@ -61,15 +61,6 @@ codegen-units = 1
 lto = "thin"
 strip = "symbols"
 
-# The two largest crates each took minutes on one core (8.5 of macOS's 13
-# release-build minutes). Four units halve the workspace build for a 6% larger
-# executable; thin LTO still optimizes across them. Eight units were no faster
-# and 12% larger. Dependencies and the other crates stay at one unit.
-[profile.release.package.pockymoe-runtime]
-codegen-units = 4
-[profile.release.package.pockymoe-supervisor]
-codegen-units = 4
-
 # Tests hash passwords and sign with production parameters. Unoptimized,
 # scrypt alone took 20-65 s per account test; optimizing only the crypto
 # crates keeps debug builds quick and the tests unchanged.
