@@ -33,11 +33,13 @@ it('reproduces every org signing input and hash', async () => {
   for (const r of Object.values(o.revocations)) expect(org.orgInputs.revocation(r.record as org.OrgRevocation)).toBe(r.signingInput);
   expect(org.orgInputs.channel(o.channel.record as org.ProjectChannel)).toBe(o.channel.signingInput);
   expect(org.orgInputs.provisioner(o.provisioner.record as org.ProvisionerDelegation)).toBe(o.provisioner.signingInput);
-  for (const r of o.sandbox.records) {
+  expect(await org.provisionerHash(o.provisioner.record as org.ProvisionerDelegation)).toBe(o.provisioner.provisionerHash);
+  expect(org.orgInputs.revocation(o.provisionerRevocation.record as org.OrgRevocation)).toBe(o.provisionerRevocation.signingInput);
+  for (const r of [...o.sandbox.records, o.sandbox.competing]) {
     expect(org.orgInputs.sandbox(r.record as org.SandboxRecord)).toBe(r.signingInput);
     expect(await org.sandboxRecordHash(r.record as org.SandboxRecord)).toBe(r.recordHash);
   }
-  expect(org.orgInputs.revocation(o.sandbox.assigneeRevocation.record as org.OrgRevocation)).toBe(o.sandbox.assigneeRevocation.signingInput);
+  for (const r of [o.sandbox.assigneeRevocation, o.sandbox.adminRevocation]) expect(org.orgInputs.revocation(r.record as org.OrgRevocation)).toBe(r.signingInput);
 });
 
 it('verifies the vector records and refuses the negative ones', async () => {
@@ -163,74 +165,140 @@ it('signs records that verify with WebCrypto keys from the vectors', async () =>
 });
 
 describe('provisioners and sandboxes', () => {
+  const now = o.sandbox.now;
+  const skew = org.MAX_CLOCK_SKEW_MS;
   const sb = o.sandbox.records.map((r) => r.record as org.SandboxRecord) as [org.SandboxRecord, org.SandboxRecord, org.SandboxRecord];
+  const competing = o.sandbox.competing.record as org.SandboxRecord;
   const delegation = o.provisioner.record as org.ProvisionerDelegation;
+  const ended = o.provisionerRevocation.record as org.OrgRevocation;
+  const byAssignee = o.sandbox.assigneeRevocation.record as org.OrgRevocation;
+  const byAdmin = o.sandbox.adminRevocation.record as org.OrgRevocation;
+  const sandboxId = sb[0].sandboxId;
   const chain = () => org.VerifiedChain.verify([r1, r2, r3]);
+  const update = async (history: org.SandboxRecord[], next: org.SandboxRecord, tombstones: org.OrgRevocation[] = []) =>
+    code(org.verifySandboxUpdate(await chain(), history, next, tombstones, 'new', now));
+  const revoke = async (history: org.SandboxRecord[], r: org.OrgRevocation, admission: 'new' | 'stored' = 'new') =>
+    code(org.verifySandboxRevocationIn(await chain(), sandboxId, history, r, admission, now));
 
-  it('verifies the delegation and picks the newest one', async () => {
+  it('verifies the delegation, its revocation and the current provisioner', async () => {
     const c = await chain();
-    expect((await org.verifyProvisionerIn(c, delegation)).accountKeyId).toBe(o.keys.admin2.accountKeyId);
-    expect(await code(org.verifyProvisionerIn(c, { ...delegation, connectionLabel: 'other' }))).toBe('org_bad_signature');
+    expect((await org.verifyProvisionerIn(c, delegation, 'new', now)).accountKeyId).toBe(o.keys.admin2.accountKeyId);
+    expect(await code(org.verifyProvisionerIn(c, { ...delegation, connectionLabel: 'other' }, 'new', now))).toBe('org_bad_signature');
+    expect(await code(org.verifyProvisionerIn(c, { ...delegation, extra: 1 } as org.ProvisionerDelegation, 'new', now))).toBe('org_record_invalid');
     const byMember = await org.signProvisioner(await signerOf('member'), { orgId: r1.orgId, deviceId: 'device-m', rosterPin: c.headPin, connectionLabel: 'x', createdAt: 1 });
-    expect(await code(org.verifyProvisionerIn(c, byMember))).toBe('org_signer_not_admin');
-    const newer = await org.signProvisioner(await signerOf('admin2'), { orgId: r1.orgId, deviceId: 'device-2', rosterPin: c.headPin, connectionLabel: 'dokploy-2', createdAt: delegation.createdAt + 1 });
-    expect(await org.currentProvisioner(c, [delegation, newer, byMember])).toEqual(newer);
-    expect(await org.currentProvisioner(c, [byMember])).toBeNull();
-    expect(await code(org.verifyProvisionerIn(c, { ...delegation, rosterPin: { ...delegation.rosterPin, rosterHash: o.rosters[1]!.rosterHash } }))).toBe('roster_pin_mismatch');
+    expect(await code(org.verifyProvisionerIn(c, byMember, 'new', now))).toBe('org_signer_not_admin');
+    const sign = async (deviceId: string, createdAt: number) => org.signProvisioner(await signerOf('admin2'), { orgId: r1.orgId, deviceId, rosterPin: c.headPin, connectionLabel: 'd', createdAt });
+    const newer = await sign('device-2', delegation.createdAt + 1);
+    const future = await sign('device-3', now + skew + 1);
+    expect(await code(org.verifyProvisionerIn(c, future, 'new', now))).toBe('org_record_future');
+    expect(await org.currentProvisioner(c, [delegation, newer, byMember, future], [], now)).toEqual(newer);
+    expect(await org.currentProvisioner(c, [delegation, newer], [], now, (d) => d.deviceId !== 'device-2')).toEqual(delegation);
+    expect(await code(org.verifyProvisionerRevocationIn(c, ended, 'new', now))).toBe('ok');
+    expect(await org.currentProvisioner(c, [delegation], [ended], now)).toBeNull();
+    expect(await org.currentProvisioner(c, [delegation], [{ ...ended, revokedAt: 1 }], now)).toEqual(delegation);
+    expect(await code(org.verifyRevocationIn(c, ended))).toBe('org_record_invalid');
   });
 
-  it('walks admin revisions and the assignee hand-off like org.rs', async () => {
+  it('walks the vector history and lets an admin record beat a hand-off in any order', async () => {
     const c = await chain();
-    expect(await code(org.verifySandboxRecordIn(c, sb[0]))).toBe('ok');
-    expect(await code(org.verifySandboxRecordIn(c, sb[1]))).toBe('org_signer_not_admin');
-    expect(await org.verifySandboxUpdate(c, sb[0], sb[1])).toBe('advanced');
-    expect(await org.verifySandboxUpdate(c, sb[1], sb[2])).toBe('advanced');
-    expect(await org.verifySandboxHistory(c, sb)).toEqual(sb[2]);
-    expect(await code(org.verifySandboxHistory(c, sb.slice(1)))).toBe('org_signer_not_admin');
-    expect(await code(org.verifySandboxUpdate(c, sb[0], o.negative.sandboxHandOffChangingProjects as org.SandboxRecord))).toBe('sandbox_handoff_invalid');
-    expect(await org.verifySandboxUpdate(c, sb[0], { ...sb[0] })).toBe('unchanged');
-    expect(await code(org.verifySandboxUpdate(c, sb[1], sb[0]))).toBe('sandbox_record_stale');
-    expect(await code(org.verifySandboxUpdate(c, sb[0], { ...sb[1], revision: 1 }))).toBe('sandbox_record_conflict');
-    expect(await code(org.verifySandboxUpdate(c, sb[0], { ...sb[1], deviceId: 'device-other' }))).toBe('sandbox_record_mismatch');
-    // The new assignee hands it back; the earlier one cannot hand it off again.
+    expect(await code(org.verifySandboxRecordIn(c, sb[0], 'new', now))).toBe('ok');
+    expect(await code(org.verifySandboxRecordIn(c, sb[1], 'new', now))).toBe('org_signer_not_admin');
+    expect(await org.verifySandboxHistory(c, sb, [], 'new', now)).toEqual(sb[2]);
+    expect(await code(org.verifySandboxHistory(c, sb.slice(1), [], 'new', now))).toBe('org_signer_not_admin');
+    expect(await org.verifySandboxUpdate(c, [sb[0]], sb[1], [], 'new', now)).toEqual({ kind: 'advanced', history: [sb[0], sb[1]] });
+    expect(await org.verifySandboxUpdate(c, [sb[0], sb[1]], competing, [], 'new', now)).toEqual({ kind: 'advanced', history: [competing] });
+    expect(await update([competing], sb[1])).toBe('sandbox_record_conflict');
+    // A higher admin revision starts a new history whatever branch it names.
+    expect(await org.verifySandboxUpdate(c, [sb[0], competing], sb[2], [], 'new', now)).toEqual({ kind: 'advanced', history: [sb[2]] });
+    expect(await update([sb[0]], o.negative.sandboxHandOffChangingProjects as org.SandboxRecord)).toBe('sandbox_handoff_invalid');
+    expect(await org.verifySandboxUpdate(c, sb, { ...sb[2] }, [], 'new', now)).toEqual({ kind: 'unchanged' });
+    expect(await update([sb[2]], sb[1])).toBe('sandbox_record_stale');
+    expect(await update([sb[0]], { ...sb[1], deviceId: 'device-other' })).toBe('sandbox_record_mismatch');
+    // Tombstones end the sandbox.
+    expect(await update([sb[0]], sb[1], [byAssignee])).toBe('org_revoked');
+    expect(org.sandboxRevoked([byAssignee], sandboxId)).toBe(true);
+    expect(org.sandboxRevoked([byAssignee], 'CAgICAgICAgICAgICAgICA')).toBe(false);
+  });
+
+  it('hand-offs follow their predecessor and are capped', async () => {
+    const c = await chain();
     const back = await org.handOffSandbox(await signerOf('outsider'), sb[1], keyOf('member'), 1);
     expect(back.issuedAt).toBe(sb[1].issuedAt);
-    expect(await org.verifySandboxUpdate(c, sb[1], back)).toBe('advanced');
-    const stolen = await org.handOffSandbox(await signerOf('member'), sb[1], keyOf('member'));
-    expect(await code(org.verifySandboxUpdate(c, sb[1], stolen))).toBe('org_signer_not_admin');
-    const toSelf = await org.handOffSandbox(await signerOf('member'), sb[0], keyOf('member'));
-    expect(await code(org.verifySandboxUpdate(c, sb[0], toSelf))).toBe('sandbox_handoff_invalid');
-    // A Rust-made record with a spec and a WebCrypto-signed one verify alike.
-    const resigned = await org.signSandboxRecord(await signerOf('admin2'), { ...sb[0], revision: 9, issuedAt: sb[2].issuedAt });
-    expect(await org.verifySandboxUpdate(c, sb[2], resigned)).toBe('advanced');
+    expect(back.prevHash).toBe(o.sandbox.records[1]!.recordHash);
+    expect(await org.verifySandboxUpdate(c, [sb[0], sb[1]], back, [], 'new', now)).toEqual({ kind: 'advanced', history: [sb[0], sb[1], back] });
+    expect(await update([sb[0], sb[1]], await org.handOffSandbox(await signerOf('member'), sb[1], keyOf('member'), 1))).toBe('org_signer_not_admin');
+    expect(await update([sb[0]], await org.handOffSandbox(await signerOf('member'), sb[0], keyOf('member'), 1))).toBe('sandbox_handoff_invalid');
+    expect(await update([sb[0]], await org.handOffSandbox(await signerOf('member'), sb[0], keyOf('outsider'), now + skew + 1))).toBe('org_record_future');
+    const wrongPrev = await org.signSandboxRecord(await signerOf('member'), { ...sb[1], prevHash: o.sandbox.records[2]!.recordHash });
+    expect(await update([sb[0]], wrongPrev)).toBe('sandbox_handoff_invalid');
+    let history = [sb[0]];
+    while (history.length < org.MAX_SANDBOX_HISTORY) {
+      const prev = history.at(-1)!;
+      const [to, by] = prev.assignee.label === 'member' ? ['outsider', 'member'] as const : ['member', 'outsider'] as const;
+      const result = await org.verifySandboxUpdate(c, history, await org.handOffSandbox(await signerOf(by), prev, keyOf(to), prev.issuedAt), [], 'new', now);
+      if (result.kind !== 'advanced') throw new Error('unchanged');
+      history = result.history;
+    }
+    const last = history.at(-1)!;
+    const by = last.assignee.label as 'member' | 'outsider';
+    expect(await update(history, await org.handOffSandbox(await signerOf(by), last, keyOf(by === 'member' ? 'outsider' : 'member'), last.issuedAt))).toBe('sandbox_history_full');
+    // A WebCrypto-signed admin revision starts a new history.
+    const reset = await org.signSandboxRecord(await signerOf('admin2'), { ...last, revision: last.revision + 1, prevHash: await org.sandboxRecordHash(last) });
+    expect(await org.verifySandboxUpdate(c, history, reset, [], 'new', now)).toEqual({ kind: 'advanced', history: [reset] });
   });
 
-  it('refuses malformed sandbox records', async () => {
+  it('refuses malformed sandbox records like org.rs', async () => {
     const c = await chain();
     const spec = sb[0].spec!;
+    const missing: Partial<org.SandboxRecord> = { ...sb[0] };
+    delete missing.prevHash;
     for (const bad of [
       { ...sb[0], spec: null },
       { ...sb[0], provisionerDeviceId: null },
-      { ...sb[0], spec: { ...spec, cpu: 0 } },
+      { ...sb[0], spec: { ...spec, cpuMillis: 99 } },
+      { ...sb[0], spec: { ...spec, cpuMillis: 1.5 } },
       { ...sb[0], spec: { ...spec, memoryBytes: 1 } },
+      { ...sb[0], spec: { ...spec, gpu: 1 } },
+      { ...sb[0], prevHash: o.sandbox.records[1]!.recordHash },
+      { ...sb[0], revision: 2 },
       { ...sb[0], sandboxId: o.channel.record.projectA },
+      { ...sb[0], extra: true },
+      missing,
       { ...sb[0], projects: [...sb[0].projects, { ...sb[0].projects[0]!, attachmentId: sb[0].sandboxId }] },
       { ...sb[0], projects: [{ ...sb[0].projects[0]!, ceiling: { threadAccess: 'read' as const, workspaceAccess: 'read' as const, canCreateThreads: true } }] },
       { ...sb[0], assignee: { ...sb[0].assignee, label: 'a\nb' } },
-    ]) expect(await code(org.verifySandboxRecordIn(c, bad))).toBe('org_record_invalid');
-    expect(await code(org.verifySandboxRecordIn(c, { ...sb[0], assignee: { ...sb[0].assignee, label: 'x'.repeat(9000) } }))).toBe('org_record_too_large');
+      { ...sb[0], assignee: { ...sb[0].assignee, label: 'a\ud800b' } },
+      { ...sb[0], assignee: { ...sb[0].assignee, label: '\udc00' } },
+    ]) expect(await code(org.verifySandboxRecordIn(c, bad as org.SandboxRecord, 'new', now))).toBe('org_record_invalid');
+    // A well-formed pair is fine (and Rust parses it too).
+    expect(await code(org.verifySandboxRecordIn(c, { ...sb[0], assignee: { ...sb[0].assignee, label: '😀' } }, 'new', now))).toBe('org_bad_signature');
+    expect(await code(org.verifySandboxRecordIn(c, { ...sb[0], issuedAt: now + skew + 1 }, 'new', now))).toBe('org_record_future');
+    expect(await code(org.verifySandboxRecordIn(c, { ...sb[0], assignee: { ...sb[0].assignee, label: 'x'.repeat(9000) } }, 'new', now))).toBe('org_record_too_large');
   });
 
-  it('ends a sandbox by an admin or the current assignee', async () => {
-    const c = await chain();
-    const byAdmin = o.revocations.sandbox.record as org.OrgRevocation;
-    const byAssignee = o.sandbox.assigneeRevocation.record as org.OrgRevocation;
-    expect((await org.Revocations.verified(c, [byAdmin, byAssignee])).sandboxClosed(sb[0].sandboxId)).toBe(true);
-    expect((await org.Revocations.verified(c, [byAssignee])).sandboxClosed(sb[0].sandboxId)).toBe(false);
-    expect(await code(org.verifySandboxRevocationIn(c, sb[2], byAssignee))).toBe('ok');
-    expect(await code(org.verifySandboxRevocationIn(c, sb[0], byAssignee))).toBe('org_signer_not_admin');
-    expect(await org.sandboxRevoked(c, sb[2], [byAssignee])).toBe(true);
-    expect(await org.sandboxRevoked(c, sb[2], [{ ...byAssignee, revokedAt: 1 }])).toBe(false);
-    expect(await code(org.verifySandboxRevocationIn(c, sb[2], { ...byAssignee, kind: 'attachment' }))).toBe('org_record_invalid');
+  it('binds sandbox revocations to a revision their signer held', async () => {
+    expect(await revoke(sb, byAssignee)).toBe('ok');
+    expect(await revoke(sb, byAdmin)).toBe('ok');
+    expect(await revoke([], byAdmin)).toBe('ok');
+    const sign = async (name: 'member' | 'outsider' | 'founder' | 'admin2', revision: number, rosterRevision = 3) =>
+      org.signRevocation(await signerOf(name), { orgId: r1.orgId, kind: 'sandbox', subjectId: org.sandboxSubject(sandboxId, revision), revokedAt: 1760000012000, rosterRevision });
+    expect(await revoke(sb, await sign('outsider', 2))).toBe('ok');
+    expect(await revoke(sb, await sign('member', 1))).toBe('sandbox_handoff_invalid');
+    expect(await revoke(sb.slice(0, 1), await sign('member', 1))).toBe('ok');
+    expect(await revoke(sb, await sign('member', 3))).toBe('org_signer_not_admin');
+    const byRemoved = await sign('founder', 1, 2);
+    expect(await revoke(sb, byRemoved)).toBe('org_signer_not_admin');
+    expect(await revoke(sb, byRemoved, 'stored')).toBe('ok');
+    expect(await revoke(sb, { ...byAssignee, revokedAt: byAssignee.revokedAt + 1 })).toBe('org_bad_signature');
+    for (const subjectId of [sandboxId, `${sandboxId}/0`, `${sandboxId}/03`, `${sandboxId}/x`, 'CAgICAgICAgICAgICAgICA/3']) {
+      expect(await revoke(sb, { ...byAdmin, subjectId })).toBe('org_record_invalid');
+    }
+    expect(await revoke(sb, { ...byAdmin, kind: 'attachment' })).toBe('org_record_invalid');
+    expect(await code(org.verifyRevocationIn(await chain(), byAdmin))).toBe('org_record_invalid');
+  });
+
+  it('checks a hand-off target against the members', () => {
+    expect(() => org.checkHandOffTarget(sb[1], [keyOf('member'), keyOf('outsider')])).not.toThrow();
+    expect(() => org.checkHandOffTarget(sb[1], [keyOf('member')])).toThrow('sandbox_assignee_not_member');
   });
 });
