@@ -89,7 +89,8 @@ test('Git docks beside a usable conversation and follows the open thread', async
   await expect.poll(() => diffs.length).toBeGreaterThan(0);
   const added = dock.locator('[data-kind="add"]', { hasText: 'read_port()' });
   await expect(added).toBeVisible();
-  expect(await added.evaluate(node => getComputedStyle(node).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
+  // The row carries the add/del tint; the code cell inside it is transparent.
+  expect(await added.evaluate(node => getComputedStyle(node.closest('.thread-git-row') ?? node).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
   if (phone(page)) {
     // Touch targets (UI §10): the 3-way dock header switch buttons are at least 40px tall.
     for (const view of ['git', 'isolation', 'schedules']) {
@@ -116,7 +117,7 @@ test('Git docks beside a usable conversation and follows the open thread', async
   // Another thread: the dock stays open and never shows the previous diff.
   await page.goto(`/threads/${second}`);
   await expect(page.getByTestId('workbench-inspector')).toBeVisible();
-  await expect(page.getByTestId('workbench-inspector').locator('[data-kind="add"]', { hasText: 'second_copy_port()' })).toBeVisible();
+  await expect(page.getByTestId('workbench-inspector').locator('[data-kind="add"]', { hasText: 'second_copy_port()' }).first()).toBeVisible();
   await expect(page.getByTestId('workbench-inspector').getByText('read_port()')).toHaveCount(0);
   // Escape inside the dock closes it and returns focus to its rail entry.
   await page.getByRole('button', { name: 'Thread panel', exact: true }).first().click();
