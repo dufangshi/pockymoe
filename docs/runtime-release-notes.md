@@ -1,10 +1,9 @@
-Organizations and projects in the Web, and VS Code in the thread dock.
+Threads in a project can now write to each other across devices and accounts.
 
 **New**
 
-- **Organizations and projects.** An organization is a group of accounts with admins; a Relay operator creates it and names its first admin. Admins create projects, invite people (both sides check a safety code), add them to projects as viewers or contributors, and promote or remove admins — every change is signed in the admin's browser with their account key. Find it under Organizations in the account menu.
-- **Devices in projects.** "Add to project…" on a device (or a few of its workspaces) gives that project's members access up to the ceiling you choose, optionally only after you approve each member. A protected device verifies every organization record itself and never trusts the Relay's word for it; removing a member ends their access at once. Devices you reach through a project are grouped in the device switcher, and each project has its own page.
-- **VS Code in the thread dock.** The VS Code plugin (Settings → Plugins, Linux devices) runs the open-source openvscode-server and shows it beside a thread, opened at the thread's folder. Only the device owner gets it, like a terminal. It stops after 15 idle minutes.
-- **`pockymoe device projects`, `project list`, `project show`** show which projects a device belongs to.
+- **Project messaging.** A thread whose workspace is attached to a project can leave inbox mail (a status, a result or a question) for a thread on another member's device in the same project: `pockymoe project threads` lists the threads you can reach, and `pockymoe thread send project:DEVICE/THREAD` sends. It is mail only: it never starts, steers or queues work in the other thread, never wakes its agent by itself, and the other agent reads it when it checks its inbox. A protected device verifies the sender's membership itself.
+- **Channels between projects.** By default projects cannot write to each other. An organization admin can open a channel between two projects, both ways or one way (a one-way channel carries no replies), and revoke it.
+- **Project mail in the thread.** The device owner sees mail from other projects in the thread header ("Project mail"), with the sender, device, project and whether the sender was verified, as plain text.
 
 Update a device from Settings → Check/Update.
