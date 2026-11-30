@@ -981,7 +981,9 @@ impl AgentRuntime for CodexRuntime {
         Some(self.events.subscribe())
     }
     async fn release_session(&self, id: &str) -> Result<()> {
-        let s = self.session(id)?;
+        let Some(s) = self.sessions.read().unwrap().get(id).cloned() else {
+            return Ok(());
+        };
         let _operation = s.operation.try_lock().map_err(|_| TurnRunning)?;
         if s.active.read().unwrap().is_some() {
             return Err(TurnRunning.into());
@@ -1004,7 +1006,9 @@ impl AgentRuntime for CodexRuntime {
         _scope: ReleaseScope,
         process: Option<&str>,
     ) -> Result<Vec<LoadedSession>> {
-        let s = self.session(id)?;
+        let Some(s) = self.sessions.read().unwrap().get(id).cloned() else {
+            return Ok(Vec::new());
+        };
         if process.is_some_and(|p| p != s.process.id) {
             bail!("conflict: process changed");
         }
