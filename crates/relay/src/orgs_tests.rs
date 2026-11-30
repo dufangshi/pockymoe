@@ -212,6 +212,7 @@ impl Fixture {
         let app = Router::new()
             .merge(routes())
             .merge(crate::org_access::routes())
+            .merge(crate::project_peer::routes())
             .merge(crate::admin::routes())
             .merge(crate::workbench::routes())
             // The device owner's public key (`owner-account`), which a project member's browser reads.
