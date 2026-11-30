@@ -532,6 +532,12 @@ fn project_target(value: &str) -> Result<Option<(String, String)>> {
     )))
 }
 
+/// A project mail sender for inbox filters: `project:DEVICE/THREAD`, as its
+/// `replyTo` and `fromThreadId` name it.
+fn project_sender(value: &str) -> Result<Option<String>> {
+    Ok(project_target(value)?.map(|(device, thread)| format!("project:{device}/{thread}")))
+}
+
 fn parse_target(value: &str, device: Option<&str>) -> Result<Option<ThreadTarget>> {
     ensure!(
         !value.starts_with("project:"),
@@ -1146,7 +1152,10 @@ impl Client {
             } => {
                 let mut from = Vec::new();
                 for id in &from_threads {
-                    from.push(self.id(id).await?);
+                    from.push(match project_sender(id)? {
+                        Some(sender) => sender,
+                        None => self.id(id).await?,
+                    });
                 }
                 json!({"operation":"inbox","limit":limit,"before":before,"all":all,"fromThreadIds":from,"kinds":kind})
             }
@@ -1165,8 +1174,12 @@ impl Client {
             } => {
                 let mut from = Vec::new();
                 for id in &from_threads {
-                    // Mail from another device carries the sender's thread UUID.
-                    from.push(self.target(id, None).await?.thread_id);
+                    // Mail from another device carries the sender's thread UUID;
+                    // project mail its namespaced sender, the message's replyTo.
+                    from.push(match project_sender(id)? {
+                        Some(sender) => sender,
+                        None => self.target(id, None).await?.thread_id,
+                    });
                 }
                 if wake {
                     return self.request(json!({"operation":"inboxWake","threadId":thread,"fromThreadIds":from,"kinds":kind,"inReplyTo":in_reply_to,"lifetimeSeconds":expires_in,"fromThreadId":self.from})).await;
@@ -1369,6 +1382,12 @@ mod tests {
         ] {
             assert!(project_target(bad).is_err(), "{bad}");
         }
+        // Inbox filters name a project sender as its replyTo.
+        assert_eq!(
+            project_sender(&format!("project:dev/{THREAD}")).unwrap(),
+            Some(format!("project:dev/{THREAD}"))
+        );
+        assert_eq!(project_sender(THREAD).unwrap(), None);
         let error = parse_target(&format!("project:dev/{THREAD}"), None).unwrap_err();
         assert!(error.to_string().contains("only take `thread send`"));
     }

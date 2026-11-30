@@ -418,12 +418,17 @@ impl Supervisor {
             .as_ref()
             .map(|sender| match &sender.project {
                 Some(project) => format!(
-                    "{}/{} (device \"{}\", {} in project {})",
+                    "{}/{} (device \"{}\", {} in project {}{})",
                     sender.device_id,
                     sender.thread_id.as_deref().unwrap_or("local"),
-                    sender.device_name,
-                    project.label,
-                    project.project_id
+                    peer::display_name(&sender.device_name),
+                    peer::display_name(&project.label),
+                    project.project_id,
+                    if project.verified {
+                        ""
+                    } else {
+                        ", unverified: named by the relay"
+                    }
                 ),
                 None => format!(
                     "{}/{} (device \"{}\")",
@@ -479,7 +484,8 @@ impl Supervisor {
             let retry_key = input.client_request_id.as_ref().map(|key| {
                 match &remote {
                     Some(sender) => format!(
-                        "cli:request:{id}:peer:{}:{}:{key}",
+                        "cli:request:{id}:{}:{}:{}:{key}",
+                        if sender.project.is_some() { "project" } else { "peer" },
                         sender.device_id,
                         sender.thread_id.as_deref().unwrap_or("local")
                     ),
