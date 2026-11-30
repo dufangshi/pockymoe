@@ -22,6 +22,13 @@ import { devicePageHref, deviceSettingsHref, type DevicePageTab } from '../../li
 import { workspacesHref } from '../../lib/relayRoutes';
 import { useMediaQuery } from '../../lib/useMediaQuery';
 import { DeviceCard } from './DeviceCard';
+import {
+  BatchUpdateSummary,
+  UpdateAllDevicesButton,
+  UpdateAllDevicesDialog,
+} from './UpdateAllDevices';
+import type { BatchDeviceInput } from './batchUpdate';
+import { useBatchSupervisorUpdate } from './useBatchSupervisorUpdate';
 import { SandboxPanel } from '../../components/sandboxes/SandboxPanel';
 import { SandboxDeviceLabel } from '../../components/sandboxes/SandboxDeviceLabel';
 import { HourlyActivityChart, TurnsChart, UsageChart, type ChartSource } from './Charts';
@@ -75,9 +82,63 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   // Closing a device's window reads the cards' isolation again.
   const [isolationRevision, setIsolationRevision] = useState(0);
   const [nameSaved, setNameSaved] = useState(false);
+  const [updateAllOpen, setUpdateAllOpen] = useState(false);
   // Rename, share, isolation and removal open here, over this page (issue #114).
   const management = useDeviceActionHost({ onRemoved: removed, onRenamed: () => setNameSaved(true), onClosed: () => { setIsolationRevision(value => value + 1); void store.refresh(); } });
   const devices = useMemo(() => [...index.devices].sort((a, b) => Number(b.connected) - Number(a.connected) || a.name.localeCompare(b.name)), [index.devices]);
+  const batchDevices = useMemo<BatchDeviceInput[]>(() => {
+    const owned: BatchDeviceInput[] = devices.map(device => ({
+      id: device.id,
+      name: device.name,
+      connected: device.connected,
+      ownership: 'owner',
+      runningTurns: deviceCounts(index, device.id).running,
+    }));
+    const sharedById = new Map<string, BatchDeviceInput>();
+    for (const entry of index.sharedDevices ?? []) {
+      sharedById.set(entry.id, {
+        id: entry.id,
+        name: entry.name,
+        connected: entry.connected,
+        ownership: 'shared',
+        ownerName: entry.ownerName,
+        runningTurns: 0,
+      });
+    }
+    for (const grant of [...(portal?.sharedDevicesWithMe ?? []), ...(portal?.sharedWithMe ?? [])]) {
+      if (grant.revokedAt || sharedById.has(grant.deviceId)) continue;
+      sharedById.set(grant.deviceId, {
+        id: grant.deviceId,
+        name: grant.deviceName || grant.deviceId,
+        connected: Boolean(grant.deviceConnected),
+        ownership: 'shared',
+        ownerName: grant.ownerUsername,
+        runningTurns: 0,
+      });
+    }
+    const project: BatchDeviceInput[] = (index.projectDevices ?? [])
+      .filter((entry): entry is typeof entry & { deviceId: string } => Boolean(entry.deviceId && !entry.approvalPending))
+      .map(entry => ({
+        id: entry.deviceId,
+        name: entry.deviceName || entry.deviceId,
+        connected: Boolean(entry.deviceConnected),
+        ownership: 'project',
+        ownerName: entry.ownerUsername,
+        contextLabel: entry.via.projectName ? (entry.via.orgName ? `${entry.via.projectName} · ${entry.via.orgName}` : entry.via.projectName) : undefined,
+        runningTurns: 0,
+      }));
+    return [...owned, ...sharedById.values(), ...project];
+  }, [devices, index, portal?.sharedDevicesWithMe, portal?.sharedWithMe]);
+  const ownedBatchDevices = useMemo(() => batchDevices.filter(d => d.ownership === 'owner'), [batchDevices]);
+  const batch = useBatchSupervisorUpdate({
+    accountId: index.accountId,
+    devices: batchDevices,
+    enabled: !selected,
+    onDeviceDone: () => {
+      void store.refresh(false);
+      stats.refresh();
+    },
+  });
   const scoped = useMemo(() => devices.filter(d => !selected || d.id === selected), [devices, selected]);
   const current = devices.find(d => d.id === selected);
   const isolated = useIsolated(current, isolationRevision);
@@ -166,7 +227,7 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
     manage(current, linkedAction as DeviceManageAction);
     setParams(value => { const next = new URLSearchParams(value); next.delete('action'); return next; }, { replace: true });
   }, [current, linkedAction, manage, setParams]);
-  const refresh = () => { void store.refresh(); stats.refresh(); };
+  const refresh = () => { void store.refresh(); stats.refresh(); if (!selected) void batch.recheckAll(); };
   const reveal = (id: string) => onRevealDevice ? onRevealDevice(id) : navigate(`/?revealDevice=${encodeURIComponent(id)}`);
   const chooseWindow = (nextSpec: StatsWindowSpec, replace = false) => {
     writeSavedWindow(nextSpec);
@@ -189,7 +250,8 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
     const metric = metrics[d.id];
     const activeCardSummary = saved(d.id, rangeKey);
     const cacheLabel = !d.connected || metric?.unavailable || (metric?.partial && activeCardSummary) ? t('desktopDevices.cachedAge', { age: age(activeCardSummary?.generatedAt ?? metric?.checkedAt ?? d.lastHeartbeatAt, +now) }) : '';
-    return <DeviceCard key={d.id} bare={bare} device={d} metric={metric} today={summary(d.id, rangeKey)} rangeLabel={windowLabelFull} history={(metric?.summaries['30d'] ?? partialSummary(index, d.id, '30d', timeZone, now)).daily.slice(-14)} counts={deviceCounts(index, d.id)} cacheLabel={cacheLabel} partial={!activeCardSummary} loading={Boolean(d.connected && !activeCardSummary && !metric?.partial && !metric?.unavailable)} skeleton={stats.skeleton} onUpdate={() => navigate(deviceSettingsHref(d.id, 'device'))} menuItems={deviceActions(d, { navigate, manage: action => management.manage(d, action), renameSupported: management.renameSupported, reveal: () => reveal(d.id), addToProject: management.addToProject && (() => management.addToProject!(d)) })} isolationRevision={isolationRevision} protectionPending={pendingProtection.has(d.id)} />;
+    const deviceBatchProgress = bare ? undefined : batch.progressByDevice[d.id];
+    return <DeviceCard key={d.id} bare={bare} device={d} metric={metric} today={summary(d.id, rangeKey)} rangeLabel={windowLabelFull} history={(metric?.summaries['30d'] ?? partialSummary(index, d.id, '30d', timeZone, now)).daily.slice(-14)} counts={deviceCounts(index, d.id)} cacheLabel={cacheLabel} partial={!activeCardSummary} loading={Boolean(d.connected && !activeCardSummary && !metric?.partial && !metric?.unavailable)} skeleton={stats.skeleton} onUpdate={() => navigate(deviceSettingsHref(d.id, 'device'))} menuItems={deviceActions(d, { navigate, manage: action => management.manage(d, action), renameSupported: management.renameSupported, reveal: () => reveal(d.id), addToProject: management.addToProject && (() => management.addToProject!(d)) })} isolationRevision={isolationRevision} protectionPending={pendingProtection.has(d.id)} checkedStatus={batch.checks[d.id]?.status} batchProgress={deviceBatchProgress} onRetryBatch={deviceBatchProgress?.phase === 'failed' && !batch.run?.active ? () => batch.retryDevices([d.id]) : undefined} />;
   };
   // The statistics' own controls: in their own row, except on a computer's overview,
   // where they sit in the page header as before (no row pushes the statistics down).
@@ -255,13 +317,15 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   return colours(<div className="pd-page" data-page="devices" data-testid="desktop-devices">
     {tabs}
     <div role="tabpanel" id="devices-page-panel-devices" aria-labelledby="devices-page-tab-devices">
-    <header className="pd-page-header"><h1>{t('desktopDevices.devices')}</h1><span className="pd-device-count" title={t('desktopDevices.deviceCount', { online: devices.filter(d => d.connected).length, total: devices.length })}>{devices.filter(d => d.connected).length}/{devices.length}</span>{statsControlsInHeader && scoped.length ? <>{scopeControl}{rangeControls}</> : null}<div className="pd-header-actions"><UnprotectedDevicesButton devices={portal?.devices ?? []} /><button aria-controls="add-device-form" className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button>{nameSaved ? <span role="status">{t('desktopDevices.nameSaved')}</span> : null}{statusInfo}{refreshButton}</div></header>
+    <header className="pd-page-header"><h1>{t('desktopDevices.devices')}</h1><span className="pd-device-count" title={t('desktopDevices.deviceCount', { online: devices.filter(d => d.connected).length, total: devices.length })}>{devices.filter(d => d.connected).length}/{devices.length}</span>{statsControlsInHeader && scoped.length ? <>{scopeControl}{rangeControls}</> : null}<div className="pd-header-actions"><UnprotectedDevicesButton devices={portal?.devices ?? []} /><UpdateAllDevicesButton ownedDevices={ownedBatchDevices} classification={batch.classification} checking={batch.checking} checkedAt={batch.checkedAt} run={batch.run} onOpenDialog={() => { setUpdateAllOpen(true); void batch.recheckAll(); }} onFocusSummary={() => { document.getElementById('pd-batch-update-summary')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }} onCheckAgain={() => { void batch.recheckAll(); }} /><button aria-controls="add-device-form" className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button>{nameSaved ? <span role="status">{t('desktopDevices.nameSaved')}</span> : null}{statusInfo}{refreshButton}</div></header>
+    <BatchUpdateSummary run={batch.run} onRetryFailed={() => batch.retryDevices()} onDismiss={batch.dismissSummary} />
     <section className="pd-device-grid" aria-label={t('desktopDevices.overview')}>{devices.map(d => card(d))}{!devices.length && index.hydrated && !index.refreshing ? <div className="pd-empty"><Monitor size={28} /><h2>{t('desktopDevices.noDevices')}</h2><p>{t('desktopDevices.noDevicesHint')}</p>{/* An empty list offers its first step, as the workspace list does. */}<button className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button></div> : null}</section>
     {/* Devices of others the account reaches through projects, each via its project (issue #193). */}
     <ProjectDevicesList entries={index.projectDevices} />
     {/* A phone shows its devices first; the account's statistics fold away below them (issue #115). */}
     {statistics ? narrow ? <details className="pd-stats-fold"><summary className="settings-summary">{t('desktopDevices.statistics')}</summary>{statistics}</details> : statistics : null}
     </div>
+    <UpdateAllDevicesDialog open={updateAllOpen} checking={batch.checking} classification={batch.classification} onRecheck={() => { void batch.recheckAll(); }} onConfirm={selectedIds => batch.startBatch(selectedIds)} onClose={() => setUpdateAllOpen(false)} />
     <DeviceManagement sharingOnly dialogsOnly />
     {management.windows}
   </div>);

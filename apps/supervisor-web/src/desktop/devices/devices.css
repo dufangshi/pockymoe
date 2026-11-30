@@ -714,3 +714,90 @@
   .pd-comp-legend > span:not(.pd-comp-hint) { display: none; }
   .pd-comp-hint { margin-left: 0; }
 }
+
+/* Batch Supervisor updates (Update all header action, confirmation dialog, summary & inline card status) */
+.pd-header-actions .pd-update-all-button { display: inline-flex; align-items: center; gap: 5px; min-height: 30px; padding: 0 10px; font-size: 12px; white-space: nowrap; }
+.pd-header-actions .pd-update-all-button.is-available { border-color: color-mix(in oklch, var(--theme-accent-solid) 45%, var(--theme-border)); color: var(--theme-fg); }
+.pd-header-actions .pd-update-all-button.is-running { border-color: color-mix(in oklch, var(--theme-accent-solid) 45%, var(--theme-border)); }
+.pd-update-all-unavailable { display: inline-flex; align-items: center; gap: 4px; }
+
+.pd-batch-summary { margin: 0 0 10px; padding: 10px 12px; border: 1px solid var(--theme-border); border-radius: var(--pd-radius); background: var(--theme-panel); display: flex; flex-direction: column; gap: 8px; }
+.pd-batch-summary.has-failures { border-color: color-mix(in oklch, var(--status-danger-fg) 40%, var(--theme-border)); }
+.pd-batch-summary.is-complete { border-color: color-mix(in oklch, var(--status-success-fg) 40%, var(--theme-border)); }
+.pd-batch-summary-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.pd-batch-summary-title { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.pd-batch-summary-title strong { font-size: 12px; font-weight: 600; color: var(--theme-fg); }
+.pd-batch-summary-pill { font-size: 10.5px; padding: 1px 6px; border-radius: var(--pd-radius); background: var(--theme-hover); color: var(--theme-fg-soft); white-space: nowrap; }
+.pd-batch-summary-pill.is-failed { color: var(--status-danger-fg); background: color-mix(in oklch, var(--status-danger-fg) 12%, transparent); }
+.pd-batch-summary-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.pd-batch-retry-btn { min-height: 28px; padding: 0 9px; font-size: 11px; }
+.pd-batch-icon-done { color: var(--status-success-fg); flex: none; }
+.pd-batch-icon-accent { color: var(--theme-accent-solid); flex: none; }
+.pd-batch-progress-track { position: relative; height: 3px; width: 100%; background: var(--theme-hover); border-radius: 2px; overflow: hidden; }
+.pd-batch-progress-fill { display: block; height: 100%; background: var(--theme-accent-solid); transition: width 0.2s ease; }
+.pd-batch-progress-fill.is-done { background: var(--status-success-fg); }
+@media (prefers-reduced-motion: reduce) {
+  .pd-batch-progress-fill { transition: none; }
+}
+.pd-batch-summary-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 5px 12px; }
+.pd-batch-summary-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; font-size: 11px; padding: 2px 0; }
+.pd-batch-summary-device { font-weight: 500; color: var(--theme-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
+.pd-batch-summary-phase { display: inline-flex; align-items: center; gap: 5px; color: var(--theme-fg-muted); min-width: 0; flex: 0 1 auto; max-width: 72%; }
+.pd-batch-summary-label { white-space: nowrap; flex: none; }
+.pd-batch-summary-item.is-done .pd-batch-summary-phase { color: var(--status-success-fg); }
+.pd-batch-summary-item.is-failed .pd-batch-summary-phase { color: var(--status-danger-fg); }
+.pd-batch-summary-item:is(.is-downloading, .is-restarting, .is-verifying) .pd-batch-summary-phase { color: var(--theme-fg); }
+.pd-batch-summary-error-text { color: var(--theme-fg-muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; max-width: 140px; }
+
+.pd-page .pd-device-grid:has(.has-batch-update) .pd-device-card,
+.pd-page .pd-device-card.has-batch-update { height: auto; min-height: 92px; display: flex; flex-direction: column; }
+.pd-card-update-status { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: auto; padding-top: 6px; border-top: 1px solid var(--theme-border); font-size: 10.5px; line-height: 16px; color: var(--theme-fg-muted); }
+.pd-card-update-main { display: inline-flex; align-items: center; gap: 5px; min-width: 0; flex: 1; }
+.pd-card-update-label { white-space: nowrap; flex: none; }
+.pd-card-update-status:is(.is-downloading, .is-restarting, .is-verifying) { color: var(--theme-fg); }
+.pd-card-update-status.is-done { color: var(--status-success-fg); }
+.pd-card-update-status.is-failed .pd-card-update-label { color: var(--status-danger-fg); font-weight: 500; }
+.pd-card-update-error-snippet { color: var(--theme-fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+
+/* Batch confirmation dialog (uses shared FormDialog + form-controls.css checkboxes) */
+.pd-batch-dialog { max-width: 560px; width: min(560px, calc(100vw - 24px)); }
+.pd-batch-dialog-body { display: flex; flex-direction: column; gap: 14px; font-size: 13px; }
+.pd-batch-check-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--theme-fg-muted); }
+.pd-batch-checking-note { display: inline-flex; align-items: center; gap: 6px; color: var(--theme-fg); }
+.pd-batch-recheck { font-size: 12px; }
+.pd-batch-section { display: flex; flex-direction: column; gap: 8px; }
+.pd-batch-section-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.pd-batch-section-head h3 { margin: 0; font-size: 12px; font-weight: 600; color: var(--theme-fg-soft); }
+.pd-batch-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+.pd-batch-item { border: 1px solid var(--theme-border); border-radius: var(--pd-radius, 6px); background: var(--theme-panel); }
+.pd-batch-row { display: flex; align-items: flex-start; gap: 10px; padding: 9px 11px; cursor: pointer; }
+.pd-batch-row > input[type='checkbox'] { margin-top: 2px; flex: none; }
+.pd-batch-row-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+.pd-batch-row-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.pd-batch-device-name { font-size: 13px; font-weight: 600; color: var(--theme-fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.pd-batch-version { font-family: var(--theme-font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--theme-fg-soft); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pd-batch-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 11.5px; color: var(--theme-fg-muted); }
+.pd-batch-turns-note { display: inline-flex; align-items: center; gap: 5px; color: var(--status-warning-fg); }
+.pd-batch-turns-note .status-mark { width: 9px; height: 9px; flex: none; }
+.pd-batch-meta-tag { color: var(--theme-fg-muted); }
+.pd-batch-empty-note { margin: 0; font-size: 12.5px; color: var(--theme-fg-muted); padding: 10px 12px; border: 1px solid var(--theme-border); border-radius: var(--pd-radius, 6px); background: var(--theme-panel); }
+
+.pd-batch-section-skipped { padding-top: 10px; border-top: 1px solid var(--theme-border); }
+.pd-batch-skipped-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 240px; overflow-y: auto; }
+.pd-batch-skipped-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; padding: 6px 10px; border: 1px solid var(--theme-border); border-radius: var(--pd-radius, 6px); background: color-mix(in oklch, var(--theme-fg) 2%, var(--theme-bg)); font-size: 12px; }
+.pd-batch-skipped-name { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+.pd-batch-skipped-name strong { font-weight: 500; color: var(--theme-fg); }
+.pd-batch-skipped-ver { font-family: var(--theme-font-mono, ui-monospace, monospace); font-size: 11px; color: var(--theme-fg-muted); }
+.pd-batch-skipped-reason { color: var(--theme-fg-muted); font-size: 11.5px; }
+
+:root[data-theme-preset='terminal'] :is(.pd-batch-summary, .pd-batch-summary-pill, .pd-batch-progress-track, .pd-batch-item, .pd-batch-empty-note, .pd-batch-skipped-row) { border-radius: 0; }
+
+@media (max-width: 639px) {
+  .pd-header-actions { flex-wrap: wrap; }
+  .pd-header-actions .pd-update-all-button { min-height: 44px; }
+  .pd-batch-retry-btn { min-height: 40px; }
+  .pd-batch-row { min-height: 44px; }
+  .pd-batch-summary-item { flex-direction: column; align-items: flex-start; gap: 2px; padding: 4px 0; border-bottom: 1px solid var(--theme-border); }
+  .pd-batch-summary-item:last-child { border-bottom: 0; }
+  .pd-batch-summary-phase { max-width: 100%; }
+}

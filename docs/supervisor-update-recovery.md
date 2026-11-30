@@ -11,6 +11,8 @@ See [execution reliability](execution-reliability.md) for owner-only access, sta
 
 Through a relay, use the selected device's `/relay/devices/<deviceId>` prefix and existing authenticated owner access. These are device-specific operations. Local mode remains bound to the configured local interface. Update errors and progress are available after a browser refresh; keep polling through the brief restart disconnect.
 
+From the Devices page, the owner can update every eligible online owned device in one batch (**Update all (N)**) using the same `/management/supervisor/check`, `/management/supervisor/update`, and `/management/supervisor` endpoints. The batch checks each online owned device first, excludes shared, project, offline, unmanaged and legacy devices with reasons in the confirmation dialog, lets the owner untick devices, runs at most two updates at a time (scheduling the browser's current or local connection strictly last), isolates failures, and marks a device done only once it reconnects and reports the new running version.
+
 ## Restart contract
 
 1. Reject concurrent updates and avoid pausing anything if no update is available. The lock is the directory `updates/supervisor-update.lock` next to the database. Its `owner.json` records a job ID, the PID and process instance that took it, and its creation time; every status the job writes carries the same `jobId`. A new update removes a stale lock once: the job's status is terminal, or no status was written for it yet and its owner process is gone (a reused PID counts as gone when the instance differs, and any such lock older than ten minutes is stale), or the lock has no owner record and is older than thirty seconds. A lock whose job status is still active is left to the stale-worker check.
