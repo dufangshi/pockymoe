@@ -855,6 +855,7 @@ async fn plugin_mail_subjects_stay_out_of_prompts() {
             interrupt_reason: None,
             topic_key: None,
             retry_failed: false,
+            timing_unspecified: false,
         },
         PLANE_PLUGIN_ID,
     )

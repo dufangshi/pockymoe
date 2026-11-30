@@ -550,9 +550,17 @@ impl Supervisor {
                             matches!(kind, "task" | "question"),
                             "peer direct/steer is only for urgent corrections or unblock requests (kind=task/question); send ordinary status/results to inbox"
                         );
+                        // A thread directs its own delegates: changing their
+                        // work in progress needs no justification. Everyone
+                        // else interrupts someone else's turn and says why.
+                        let own_delegate = remote.is_none()
+                            && input
+                                .from_thread_id
+                                .as_deref()
+                                .is_some_and(|from| agents::is_descendant(&tx, from, id).unwrap_or(false));
                         ensure!(
-                            input.interrupt_reason.is_some(),
-                            "peer direct/steer requires interruptReason (--interrupt-reason): explain why waiting for the next checkpoint would cause harm or wasted work; otherwise use inbox or queue a task"
+                            own_delegate || input.interrupt_reason.is_some(),
+                            "peer direct/steer to a thread that is not your delegate requires interruptReason (--interrupt-reason): explain why waiting for the next checkpoint would cause harm or wasted work; otherwise use inbox, or send the task with --after-turn"
                         );
                     }
                     _ => {}
@@ -572,6 +580,17 @@ impl Supervisor {
                 "SELECT status,(SELECT id FROM thread_turns WHERE thread_id=?1 AND status='inProgress' ORDER BY ordinal DESC LIMIT 1) FROM threads WHERE id=?1", [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
+            let busy = active_turn.is_some() || status == "running";
+            // An untimed task for a busy thread is ambiguous, and the two
+            // readings differ by a whole turn: make the sender choose.
+            ensure!(
+                !(input.timing_unspecified
+                    && busy
+                    && kind == "task"
+                    && input.delivery == "queue"
+                    && input.from_thread_id.is_some()),
+                "conflict: the thread is running a turn, so say when it should get this task. --now: it corrects, adds to or replaces what the thread is doing now, and is delivered into the running turn. --after-turn: it is separate work, and starts only after the whole current turn ends, which can be much later. Nothing was sent."
+            );
             let delivery = if input.delivery == "direct" {
                 match status.as_str() {
                     "idle" if active_turn.is_none() => "queue",
@@ -591,12 +610,17 @@ impl Supervisor {
                     thread.provider_session_id.as_deref().is_some_and(|session| {
                         runtime.session_negotiated_caps(thread.agent_id.as_deref(), session).turns.steer
                     }),
-                    "conflict: this backend does not support steering"
+                    "conflict: this thread's harness does not support steering, so it cannot take a message during a turn. Send it with --after-turn to run when the turn ends, or, for your own delegate on the wrong path, `thread stop` it and send again"
                 );
             }
             let mut receipt = json!({"threadId":id,"pendingSteerId":if delivery == "inbox" {None} else {Some(&pending_id)},"clientRequestId":input.client_request_id,"delivery":if delivery == "queue" {"queued"} else {delivery},"requestedDelivery":input.delivery,"acceptedAt":now,"messageId":pending_id,"kind":kind});
             if let Some(reason) = &input.interrupt_reason {
                 receipt["interruptReason"] = json!(reason);
+            }
+            if delivery == "queue" && busy {
+                // Queued is acceptance only; say plainly how far away reading is.
+                receipt["waitsForTurn"] = json!(active_turn);
+                receipt["note"] = json!("The thread is running. It reads this only after its whole current turn ends. If this changes what it is doing now, withdraw it with `thread unqueue` and send it again with --now.");
             }
             if delivery == "inbox" {
                 let envelope = inbox::Envelope {

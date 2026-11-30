@@ -32,7 +32,7 @@ Do not hand-write `Subject:` or `Kind:` into the message text. The flags populat
 real envelope; prose in the body does not.
 
 ```bash
-pockymoe thread send PEER_ID --delivery queue --kind task --subject 'Port the auth tests' \
+pockymoe thread send PEER_ID --kind task --after-turn --subject 'Port the auth tests' \
   --text-file /tmp/task.txt
 pockymoe thread send PEER_ID --kind question --subject 'Which staging key?' \
   --in-reply-to MESSAGE_ID --text 'The task did not say which credential to use.'
@@ -46,21 +46,28 @@ request `direct` merely because a result is important, the recipient is idle, a 
 asked for frequent reports, or you want a quicker acknowledgement. The recipient
 controls when to collect results; sending mail does not entitle you to start its turn.
 
-| Intent | Delivery |
+| Intent | Send |
 | --- | --- |
-| Change the active task before more obsolete/invalid work is dispatched | `steer` or `direct`, kind `task` or `question`, with `--interrupt-reason` |
-| A usable result or a question awaiting a decision | `inbox`, kind `result` or `question` |
-| A distinct assignment that should execute after the entire current turn ends | `queue`, kind `task` |
-| Correction/unblock request that cannot wait for a checkpoint | `direct` or `steer`, kind `task` or `question`, with `--interrupt-reason` |
+| Correct, add to, replace or stop what the receiver is doing now | `--kind task --now` (`--kind question --delivery direct` for an unblock question) |
+| Separate work for after the receiver's entire current turn | `--kind task --after-turn` |
+| A usable result or a question awaiting a decision | default inbox, kind `result` or `question` |
 | Routine progress | Shared progress file; send a batched inbox `status` only if a dependent needs it |
 
-For peer sends the server rejects queued reports and direct/steer without the proper
-kind and a nonempty reason. Explain the actual harm or wasted work if handling waits;
-"urgent", "please read now" and "peer is idle" are not useful reasons. Examples of
-valid urgency: a running calculation uses invalid inputs, a worker exceeds an agreed
-resource allocation, or an imminent publication must stop. Classify active-task
-corrections before new assignments; kind `task` does not imply queue. A routine
-milestone belongs in inbox. Do not relabel a report as a task or
+A task needs its timing. `--now` is delivered into the running turn, or starts a turn
+when the receiver is idle. `--after-turn` waits for the whole current turn and for
+everything queued before it. A task with neither flag starts on an idle receiver and
+is **refused** on a running one, with nothing sent: the two readings differ by a whole
+turn, so you choose. `--delivery direct|steer|queue` are the low-level names
+(`direct` = `--now`, `queue` = `--after-turn`, `steer` = direct that fails unless the
+receiver is running).
+
+To your own delegate `--now` needs nothing more: its work is yours to direct. To any
+other thread (a parent, a sibling, another conversation, another device) the server
+also requires kind `task` or `question` and `--interrupt-reason`. Explain the actual
+harm or wasted work if handling waits; "urgent", "please read now" and "peer is idle"
+are not useful reasons. Examples of valid urgency: a running calculation uses invalid
+inputs, a worker exceeds an agreed resource allocation, or an imminent publication
+must stop. A routine milestone belongs in inbox. Do not relabel a report as a task or
 invent urgency to evade this rule. Explicit user instructions take precedence over
 workflow preferences, but do not bypass the API's delivery requirements.
 
@@ -138,8 +145,7 @@ pockymoe thread stop NAME --clear-queue --reason "..."   # withdraw yours, then 
   was already steered into the running turn, cannot be withdrawn.
 - After a stop the delegate runs whatever still waits in its queue, in order. To replace
   its work, use `--clear-queue` and then send the new instructions with
-  `thread send NAME --delivery direct --kind task --interrupt-reason "..."`: on a
-  stopped thread `direct` starts a new turn at once.
+  `thread send NAME --kind task --now`: on a stopped thread it starts a new turn at once.
 - A stopped delegate keeps its history and its slot. It is not closed or deleted.
 - In `thread queue`, `queued` runs in order, `held` is a steer whose turn ended (it never
   runs; withdraw it or resend), and `steered` is already in the running turn.
@@ -153,14 +159,14 @@ pockymoe thread stop NAME --clear-queue --reason "..."   # withdraw yours, then 
 ```bash
 pockymoe thread send PEER_ID --kind result --subject 'Build artifact ready' \
   --text 'Artifact at /path/to/artifact.'
-pockymoe thread send PEER_ID --delivery queue --kind task --subject 'Port auth tests' \
+pockymoe thread send PEER_ID --kind task --after-turn --subject 'Port auth tests' \
   --text-file /tmp/task.txt
-pockymoe thread send PEER_ID --delivery direct --kind task --subject 'Stop: wrong version' \
+pockymoe thread send PEER_ID --kind task --now --subject 'Stop: wrong version' \
   --interrupt-reason 'Publication is about to use an invalid version; waiting risks publishing it' \
   --text 'Pause publication: use the corrected version number.'
 ```
 
-For an eligible urgent request, direct resolves idle to a new turn and running to steering in the acceptance transaction. Only idle and running states qualify; inspect other states before acting. Unsupported steering is rejected, with no silent queue fallback. Receipts include `requestedDelivery`, resolved `delivery`, kind and any interrupt reason. `queued` is acceptance, not execution. An idle route stays queued if other work starts first; an active route stays pinned to its selected turn. A race/backend failure returns `held` plus an error and pending ID, never an automatic continuation. Inspect status/history before retrying uncertain acknowledgement. `steered` proves backend acknowledgement, not that the agent followed it.
+For an eligible urgent request, direct resolves idle to a new turn and running to steering in the acceptance transaction. Only idle and running states qualify; inspect other states before acting. Unsupported steering is rejected, with no silent queue fallback: send with `--after-turn`, or stop your delegate and send again. Receipts include `requestedDelivery`, resolved `delivery`, kind and any interrupt reason. `queued` is acceptance, not execution; when the receiver is running, the receipt adds `waitsForTurn` and a `note` saying it will be read only after that turn. An idle route stays queued if other work starts first; an active route stays pinned to its selected turn. A race/backend failure returns `held` plus an error and pending ID, never an automatic continuation. Inspect status/history before retrying uncertain acknowledgement. `steered` proves backend acknowledgement, not that the agent followed it.
 
 Preserve and inspect the full JSON receipt. Counting a field with `grep -c`, or
 checking only the exit code, hides whether the send was queued, steered or held.

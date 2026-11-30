@@ -282,6 +282,25 @@ mod tests {
     }
 
     #[test]
+    fn a_task_takes_one_timing() {
+        let send = |flags: &[&str]| {
+            Cli::try_parse_from(
+                [
+                    "pockymoe", "thread", "send", "worker", "--kind", "task", "--text", "x",
+                ]
+                .iter()
+                .chain(flags)
+                .copied(),
+            )
+        };
+        assert!(send(&["--now"]).is_ok());
+        assert!(send(&["--after-turn"]).is_ok());
+        assert!(send(&["--now", "--after-turn"]).is_err());
+        assert!(send(&["--now", "--delivery", "queue"]).is_err());
+        assert!(send(&["--after-turn", "--delivery", "direct"]).is_err());
+    }
+
+    #[test]
     fn peer_send_accepts_explicit_interrupt_reason_and_status_topic() {
         let cli = Cli::try_parse_from([
             "pockymoe",

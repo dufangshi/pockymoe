@@ -107,6 +107,12 @@ pub struct ThreadSendInput {
     /// a thread credential is refused after 3 failed turns in a row.
     #[serde(default, skip_serializing_if = "is_false")]
     pub retry_failed: bool,
+    /// The sender named no timing for a task (`thread send --kind task` without
+    /// `--now`, `--after-turn` or `--delivery`). A thread's untimed task to a
+    /// thread that is running a turn is refused, so a correction to active work
+    /// is never queued behind that work by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub timing_unspecified: bool,
 }
 
 fn is_false(value: &bool) -> bool {
