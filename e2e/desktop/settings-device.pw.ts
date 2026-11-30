@@ -436,10 +436,10 @@ test('device settings window and harness loading screenshots across all themes, 
 
         await deviceDialog.getByRole('tab', { name: 'Harness', exact: true }).click();
         await expect(deviceDialog.getByTestId('settings-skeleton')).toBeVisible();
-        // Only "Harness" is selected and highlighted; "通用" must match an inactive tab's style immediately.
+        // Only "Harness" is selected; once the tab's 150 ms transition ends, "通用" looks like any inactive tab.
         await expect(deviceDialog.locator('[role="tablist"] [role="tab"][aria-selected="true"]')).toHaveCount(1);
         const tabPaint = (el: HTMLElement) => { const s = getComputedStyle(el); return { bg: s.backgroundColor, color: s.color }; };
-        expect(await deviceDialog.getByRole('tab', { name: '通用', exact: true }).evaluate(tabPaint)).toEqual(
+        await expect.poll(async () => deviceDialog.getByRole('tab', { name: '通用', exact: true }).evaluate(tabPaint)).toEqual(
           await deviceDialog.getByRole('tab', { name: 'Supervisor', exact: true }).evaluate(tabPaint),
         );
         await page.screenshot({ path: `${shots}/harness-skeleton-${tag}-desktop.png` });
