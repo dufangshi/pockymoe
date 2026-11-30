@@ -32,6 +32,8 @@ fn org_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "pendingInvitations": row.get::<_, i64>(12)?,
         "createdAt": org.created_at,
         "lastActiveAt": row.get::<_, Option<i64>>(13)?.map(rfc3339_from_ms),
+        "sandboxCount": row.get::<_, i64>(14)?,
+        "provisionerDesignated": row.get::<_, bool>(15)?,
         "disabledAt": org.disabled_at,
         "closedAt": org.closed_at,
     }))
@@ -43,7 +45,9 @@ const ORG_COLUMNS: &str = "o.id,o.name,o.first_admin_user_id,u.username,o.create
     (SELECT COUNT(*) FROM relay_org_members m WHERE m.org_id=o.id AND m.removed_at IS NULL) AS member_count,
     (SELECT COUNT(*) FROM relay_projects p WHERE p.org_id=o.id AND p.closed_at IS NULL),
     (SELECT COUNT(*) FROM relay_org_invitations i WHERE i.org_id=o.id AND i.status IN ('sent','accepted') AND i.expires_at>?1),
-    (SELECT MAX(a.created_at) FROM relay_org_audit a WHERE a.org_id=o.id) AS last_active";
+    (SELECT MAX(a.created_at) FROM relay_org_audit a WHERE a.org_id=o.id) AS last_active,
+    (SELECT COUNT(*) FROM relay_org_sandboxes s WHERE s.org_id=o.id AND s.deleted_at IS NULL),
+    EXISTS(SELECT 1 FROM relay_org_provisioners p WHERE p.org_id=o.id)";
 
 /// `GET /relay/admin/orgs`: paged, searchable by name or ID, newest first
 /// (`sort`: `name`, `created`, `members`, `lastActive`).

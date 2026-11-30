@@ -49,8 +49,12 @@ pub(super) async fn directory(state: &AppState, device: &str, connection: Uuid, 
     let rows = {
         let c = state.store.conn.lock().await;
         (|| -> Result<Vec<Value>> {
-            let owner:String=c.query_row("SELECT d.owner_user_id FROM relay_devices d JOIN relay_users u ON u.id=d.owner_user_id WHERE d.id=?1 AND u.enabled=1",[device],|r|r.get(0))?;
-            let mut stmt=c.prepare("SELECT m.connection_id,m.name,m.protocol,m.revision,d.id,d.name FROM relay_upstream_catalog m JOIN relay_devices d ON d.id=m.device_id WHERE d.owner_user_id=?1 ORDER BY m.connection_id,d.id")?;
+            // A sandbox is not in its assignee's same-owner mesh (docs/sandboxes.md):
+            // it neither reads nor is listed in the owner's catalog.
+            let owner:String=c.query_row("SELECT d.owner_user_id FROM relay_devices d JOIN relay_users u ON u.id=d.owner_user_id WHERE d.id=?1 AND u.enabled=1
+              AND NOT EXISTS (SELECT 1 FROM relay_org_sandboxes s WHERE s.allocated_device_id=d.id)",[device],|r|r.get(0))?;
+            let mut stmt=c.prepare("SELECT m.connection_id,m.name,m.protocol,m.revision,d.id,d.name FROM relay_upstream_catalog m JOIN relay_devices d ON d.id=m.device_id WHERE d.owner_user_id=?1
+              AND NOT EXISTS (SELECT 1 FROM relay_org_sandboxes s WHERE s.allocated_device_id=d.id) ORDER BY m.connection_id,d.id")?;
             let rows=stmt.query_map([owner],|r|Ok(json!({"id":r.get::<_,String>(0)?,"name":r.get::<_,String>(1)?,"protocol":r.get::<_,String>(2)?,"revision":r.get::<_,String>(3)?,"deviceId":r.get::<_,String>(4)?,"deviceName":r.get::<_,String>(5)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows)
         })()

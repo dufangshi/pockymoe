@@ -539,6 +539,9 @@ pub struct SandboxRecord {
     pub projects: Vec<SandboxProject>,
     #[serde(deserialize_with = "present")]
     pub spec: Option<SandboxSpec>,
+    /// Whether a reassignment to this revision's assignee keeps the
+    /// repositories volume; `false` starts it fresh. A hand-off may change it.
+    pub keep_workspace: bool,
     pub issued_at: i64,
     pub signer_account_key_id: String,
     pub signature: String,
@@ -751,7 +754,10 @@ pub fn sandbox_signing_input(r: &SandboxRecord) -> String {
             s.image,
         )),
     }
-    out.push_str(&format!("\n{}\n{}", r.issued_at, r.signer_account_key_id));
+    out.push_str(&format!(
+        "\n{}\n{}\n{}",
+        r.keep_workspace, r.issued_at, r.signer_account_key_id
+    ));
     out
 }
 
@@ -1598,7 +1604,8 @@ fn record_inner(
 }
 
 /// Whether `next` gives the sandbox to another account key and changes
-/// nothing else (beyond the fields every revision changes).
+/// nothing else (beyond the fields every revision changes and
+/// `keepWorkspace`, the previous assignee's choice for the hand-off).
 fn only_assignee_differs(prev: &SandboxRecord, next: &SandboxRecord) -> bool {
     next.assignee.account_key_id != prev.assignee.account_key_id
         && next.provisioner_device_id == prev.provisioner_device_id

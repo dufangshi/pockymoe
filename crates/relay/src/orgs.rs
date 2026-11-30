@@ -247,7 +247,11 @@ pub(crate) fn org_error(error: OrgError) -> Fail {
         | OrgFrozen
         | RevisionNotInChain
         | TooManyRevisions
-        | Revoked => StatusCode::CONFLICT,
+        | Revoked
+        | SandboxStale
+        | SandboxConflict { .. }
+        | HandOffsFrozen
+        | SandboxHistoryFull => StatusCode::CONFLICT,
         _ => StatusCode::BAD_REQUEST,
     };
     fail(status, error.code(), &error.to_string())
@@ -284,7 +288,7 @@ pub(crate) fn record<T: OrgRecord>(value: &Value) -> std::result::Result<(T, Str
     Ok((parsed, json))
 }
 
-fn valid_name(name: &str) -> Option<String> {
+pub(crate) fn valid_name(name: &str) -> Option<String> {
     let name = name.trim();
     (!name.is_empty()
         && name.chars().count() <= MAX_NAME_CHARS
@@ -554,6 +558,8 @@ pub(crate) fn audit(
         "project" => "org.project",
         "attachment" => "org.attachment",
         "channel" => "org.channel",
+        "sandbox" => "org.sandbox",
+        "provisioner" => "org.provisioner",
         _ => "org.revocation",
     };
     security::audit(conn, actor, category, Some(org));
@@ -984,6 +990,9 @@ pub(crate) struct StateView<'a> {
     pub(crate) revocation_projects: Vec<String>,
     /// Channels with one of these projects at either end (`all`: every one).
     pub(crate) channel_projects: Vec<String>,
+    /// Sandbox records, sandbox and provisioner revocations and the
+    /// provisioner (docs/sandboxes.md, Frames).
+    pub(crate) sandboxes: crate::sandboxes::Scope,
 }
 
 /// The org state browsers verify, pin and push to devices, and the relay sends
@@ -1078,7 +1087,7 @@ pub(crate) fn state_value(
          ORDER BY created_at, id",
         &[&org.id, &view.all, &channel_projects],
     )?;
-    Ok(json!({
+    let mut value = json!({
         "orgId": org.id,
         "state": org.state(),
         "frozenAtRevision": org.forked_at,
@@ -1088,7 +1097,15 @@ pub(crate) fn state_value(
         "memberships": memberships,
         "approvals": approvals,
         "channels": channels,
-    }))
+    });
+    if let Value::Object(map) = &mut value {
+        map.extend(crate::sandboxes::state_parts(
+            conn,
+            &org.id,
+            &view.sandboxes,
+        )?);
+    }
+    Ok(value)
 }
 
 /// What browsers verify, pin and push to devices: the roster chain, fork
@@ -1119,6 +1136,7 @@ async fn org_state(
             "state": org.state(),
             "frozenAtRevision": org.forked_at,
             "rosters": [], "forks": [], "revocations": [], "memberships": [], "approvals": [], "channels": [],
+            "provisioner": null, "provisionerRevocations": [], "sandboxRecords": [], "sandboxRevocations": [], "members": [],
             "attachments": crate::org_access::owner_attachments(&conn, &org.id, &caller.user.id)?,
         }));
     };
@@ -1147,6 +1165,11 @@ async fn org_state(
         owner: Some(caller.user.id.as_str()),
         device: None,
         revocation_projects,
+        sandboxes: if member.role == "admin" {
+            crate::sandboxes::Scope::All
+        } else {
+            crate::sandboxes::Scope::Assigned(caller.user.id.clone())
+        },
     };
     ok(state_value(&conn, &org, &view)?)
 }
@@ -1238,14 +1261,16 @@ pub(crate) fn verified_revocation(
             "Sign the revocation with your own account key",
         ));
     }
-    // Sandbox and provisioner revocations belong to the sandbox routes, which
-    // the relay does not serve yet (docs/sandboxes.md); `relay_org_revocations`
-    // refuses the kinds.
+    // Sandbox and provisioner revocations are checked against the sandbox's
+    // records and kept as tombstones (`sandboxes::verify_revocation`); only
+    // the revocations batch and the sandbox routes take them.
     if matches!(
         revocation.kind,
         RevocationKind::Sandbox | RevocationKind::Provisioner
     ) {
-        return Err(bad_request("Sandboxes are not available on this relay"));
+        return Err(bad_request(
+            "Send sandbox and provisioner revocations to the revocations batch or the sandbox routes",
+        ));
     }
     records::verify_revocation(chain, &revocation).map_err(org_error)?;
     // A new revocation needs an admin of the head, like on a device; stored
@@ -1565,6 +1590,9 @@ async fn confirm_member(
         Some(&user_id),
         json!({"verified": verified}),
     );
+    // A provisioner's owner confirmed under another key no longer holds the
+    // delegation's key: the push retires it (`sandboxes::retire_stale`).
+    crate::org_access::schedule_org_push(&state, &org.id);
     ok(json!({"userId": user_id, "accountKeyId": key}))
 }
 
@@ -2735,7 +2763,26 @@ async fn submit_revocations(
     let org = admin_org(&conn, &caller, &org_id)?;
     let chain = chain(&conn, &org)?;
     let mut verified = Vec::new();
+    let mut sandbox_revocations = Vec::new();
     for value in &input.revocations {
+        let (parsed, json) = record::<OrgRevocation>(value)?;
+        if matches!(
+            parsed.kind,
+            RevocationKind::Sandbox | RevocationKind::Provisioner
+        ) {
+            if sandbox_revocations.iter().any(|r| match r {
+                crate::sandboxes::Revoke::Sandbox(_, held, _)
+                | crate::sandboxes::Revoke::Provisioner(held, _, _) => {
+                    held.kind == parsed.kind && held.subject_id == parsed.subject_id
+                }
+            }) {
+                continue;
+            }
+            sandbox_revocations.push(crate::sandboxes::verify_revocation(
+                &conn, &org, &caller, &chain, parsed, json,
+            )?);
+            continue;
+        }
         let (revocation, json) = verified_revocation(&chain, &caller, value)?;
         let project = match revocation.kind {
             RevocationKind::Membership => revocation
@@ -2804,9 +2851,20 @@ async fn submit_revocations(
             json!({"kind": revocation.kind.as_str()}),
         );
     }
+    let stored = verified.len() + sandbox_revocations.len();
+    let mut effects = Vec::new();
+    for revoke in sandbox_revocations {
+        effects.push(crate::sandboxes::apply_revocation(
+            &tx,
+            &state.store.session_secret,
+            &caller,
+            revoke,
+        )?);
+    }
     tx.commit().map_err(sql)?;
+    crate::sandboxes::after(&state, &org.id, effects);
     crate::org_access::schedule_org_push(&state, &org.id);
-    ok(json!({"stored": verified.len()}))
+    ok(json!({"stored": stored}))
 }
 
 // ---------------------------------------------------------------------------

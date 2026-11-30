@@ -199,8 +199,10 @@ ceiling, and sends attached devices the org state they verify themselves.
 Code: `crates/relay/src/orgs.rs` (orgs, members, invitations and projects;
 tests in `orgs_tests.rs`), `crates/relay/src/org_access.rs` (attachments,
 project access, org-state pushes and owner notifications; tests in
-`org_access_tests.rs`) and `crates/relay/src/admin/orgs.rs` (the operator's
-routes).
+`org_access_tests.rs`), `crates/relay/src/sandboxes.rs` (org sandboxes and
+the provisioner, [sandboxes](sandboxes.md#relay-and-device-wire-contract);
+tests in `sandboxes_tests.rs`) and `crates/relay/src/admin/orgs.rs` (the
+operator's routes).
 
 ### Creating an org
 
@@ -417,6 +419,12 @@ The member's role is clamped to the ceiling (the table in
 [Effective access](#effective-access)), as a device row with
 `workspaceScope: "all"` or one workspace row.
 
+A sandbox's projects are org-managed attachments: rows the relay makes from
+the sandbox record an admin signed, owned by the assignee, that count while
+that record's signer does and the sandbox is not deleted
+([sandboxes](sandboxes.md#org-managed-attachments)). A sandbox device's
+assignee has owner access only while they are in the org.
+
 These rows join the grant rows in the relay's access derivation, so access is
 the union of shares, grants and projects and none narrows another; the route
 rules apply unchanged (no terminal; owner-only routes stay the owner's, among
@@ -426,8 +434,8 @@ or a disabled org stops forwarding at once; the device also enforces it when
 the org state arrives. Being an org admin gives nothing by itself, and the
 device's owner keeps owner access.
 
-- `GET /relay/access` also answers `source` (`owner`, `share`, `grant` or
-  `project`), `projectId` and `via {orgId, orgName, projectId, projectName,
+- `GET /relay/access` also answers `source` (`owner`, `share`, `grant`,
+  `project`, or `sandbox` on an org's provisioner), `projectId` and `via {orgId, orgName, projectId, projectName,
   attachmentId}` when a project row matched. A member waiting for the owner's
   approval gets `403 owner_approval_pending`.
 - `GET /relay/devices` and `GET /relay/portal` add `projectDevices`: each
@@ -469,7 +477,12 @@ ignore the frame, and nothing on the device waits for an answer. Each
 roster chain, fork evidence, the membership revocations of the projects it is
 attached to and every other revocation, the certificates of those projects
 and the approvals of its attachments, in full every time (devices drop what
-they do not hold, so a push never relies on an earlier one). Every record was
+they do not hold, so a push never relies on an earlier one). Each state also
+has `provisioner`, `provisionerRevocations`, `sandboxRecords` and
+`sandboxRevocations`, filled for the org's provisioner, its sandbox devices
+and in `GET …/state` ([sandboxes](sandboxes.md#frames)); other devices get
+them empty. The provisioner and sandbox devices are sent their org without an
+attachment and may ask for it. Every record was
 verified when it was submitted; certificates whose signer no longer counts
 are left out. When the device's owner is no longer in the org, the device gets
 only the rosters, fork evidence and revocations, to process detaches, and no
@@ -517,7 +530,8 @@ approved (and whether the admin checked a code); members added, removed, leaving
 and confirmed; projects created, renamed and closed; project members added,
 changed and removed (and whether an admin added themselves); revocations
 stored; attachments created, changed, detached (and whether by an admin),
-approvals stored and channels opened. Entries hold IDs, roles, revisions and booleans only, never safety
+approvals stored and channels opened; and the sandbox and provisioner events
+of [sandboxes](sandboxes.md#audit-and-tables). Entries hold IDs, roles, revisions and booleans only, never safety
 codes, signatures, keys or email addresses. Each also goes to the relay's
 security audit as an `org.*` event that names only the org's ID.
 
@@ -538,6 +552,7 @@ security audit as an `org.*` event that names only the org's ID.
 | `relay_project_approvals` | Owner approvals, verbatim, per attachment and certificate hash |
 | `relay_device_capabilities` | What each device reported in the first heartbeat of its latest connection |
 | `relay_project_channels` | Admin-signed channels between projects, verbatim, with who opened them ([project messaging](#channels-on-the-relay)) |
+| `relay_org_provisioners`, `relay_org_sandboxes`, `relay_org_sandbox_attachments`, `relay_org_sandbox_revocations`, `relay_org_provisioner_revocations` | Org sandboxes and the provisioner ([sandboxes](sandboxes.md#audit-and-tables)) |
 
 They are created when missing and change no existing table. User and device
 references cascade or are set to null, so deleting an account or a device
@@ -671,6 +686,11 @@ Org state reaches the device in two ways, with one body:
   owner's browser after attaching. The relay forwards it like a browser
   registration (`access::grantee_registration_allowed`), for callers with
   access to the device.
+
+A sandbox provisioner and a sandbox device also take the state of their org
+without an attachment, including its `sandboxRecords`, `sandboxRevocations` and
+`provisionerRevocations` ([sandboxes](sandboxes.md#on-a-device)); other
+devices ignore those keys.
 
 `state` is exactly the relay's `GET /relay/orgs/{orgId}/state` object
 `{orgId, state, frozenAtRevision, rosters, forks, revocations, memberships}`,

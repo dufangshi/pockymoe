@@ -391,6 +391,15 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    Migration {
+        version: 34,
+        name: "device_sandboxes",
+        // Additive only (docs/sandboxes.md, "On a device").
+        apply: |conn| {
+            conn.execute_batch(include_str!("device_sandboxes.sql"))?;
+            Ok(())
+        },
+    },
 ];
 
 /// The Node Supervisor's migrations, in the order its migrator applied them

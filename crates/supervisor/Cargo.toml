@@ -49,6 +49,7 @@ rusqlite.workspace = true
 libc = "0.2"
 
 [dev-dependencies]
+pockymoe-runtime = { workspace = true, features = ["test-support"] }
 tracing-subscriber.workspace = true
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 tempfile = "3"

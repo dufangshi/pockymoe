@@ -131,7 +131,7 @@ pub(crate) async fn record_capabilities(state: &AppState, device: &str, value: &
     );
 }
 
-fn capabilities(conn: &Connection, device: &str) -> Vec<String> {
+pub(crate) fn capabilities(conn: &Connection, device: &str) -> Vec<String> {
     conn.query_row(
         "SELECT capabilities FROM relay_device_capabilities WHERE device_id=?1",
         [device],
@@ -246,7 +246,11 @@ impl Stored {
     }
 }
 
-fn ceiling(thread_access: &str, workspace_access: &str, can_create_threads: bool) -> Ceiling {
+pub(crate) fn ceiling(
+    thread_access: &str,
+    workspace_access: &str,
+    can_create_threads: bool,
+) -> Ceiling {
     Ceiling {
         thread_access: if thread_access == "control" {
             ThreadAccess::Control
@@ -403,6 +407,22 @@ impl Signers {
 }
 
 impl Signers {
+    /// Whether `key` is an admin of `revision` and of the head: the rule for a
+    /// stored sandbox record's admin signer.
+    pub(crate) fn admin_counts(
+        &mut self,
+        conn: &Connection,
+        org: &str,
+        revision: u64,
+        key: &str,
+    ) -> bool {
+        let Some((head, _, _)) = self.org(conn, org) else {
+            return false;
+        };
+        lists(self.roster(conn, org, revision).as_ref(), key)
+            && lists(self.roster(conn, org, head).as_ref(), key)
+    }
+
     /// Whether a stored channel still opens anything, by the device's rule
     /// (`verify_channel` with `Admission::Stored`): its signer is an admin of
     /// the revision it names and of the head. A frozen org routes nothing.
@@ -498,8 +518,9 @@ pub(crate) fn project_rows(conn: &Connection, user: &str, device: Option<&str>) 
     let Ok(mut stmt) = conn.prepare(
         "SELECT a.id,a.org_id,o.name,a.project_id,p.name,a.device_id,d.name,a.owner_user_id,ou.username,
                 a.scope,a.workspace_id,a.workspace_label,a.thread_access,a.workspace_access,
-                a.can_create_threads,a.require_approval,pm.role,pm.certificate_json
+                a.can_create_threads,a.require_approval,pm.role,pm.certificate_json,sa.sandbox_id
          FROM relay_project_attachments a
+         LEFT JOIN relay_org_sandbox_attachments sa ON sa.attachment_id=a.id
          JOIN relay_devices d ON d.id=a.device_id AND d.owner_user_id=a.owner_user_id
          JOIN relay_users ou ON ou.id=a.owner_user_id
          JOIN relay_account_vaults ov ON ov.user_id=a.owner_user_id AND ov.account_key_id=a.owner_account_key_id
@@ -547,6 +568,7 @@ pub(crate) fn project_rows(conn: &Connection, user: &str, device: Option<&str>) 
             row.get::<_, bool>(15)?,
             row.get::<_, String>(16)?,
             row.get::<_, String>(17)?,
+            row.get::<_, Option<String>>(18)?,
         ))
     });
     let Ok(rows) = rows else {
@@ -557,9 +579,13 @@ pub(crate) fn project_rows(conn: &Connection, user: &str, device: Option<&str>) 
         .filter(|row| {
             records::parse::<MembershipCertificate>(&row.6)
                 .is_ok_and(|c| signers.certificate_counts(conn, &c))
+                // An org-managed attachment grants while its sandbox record does.
+                && row.7.as_deref().is_none_or(|sandbox| {
+                    crate::sandboxes::attachment_counts(conn, &mut signers, sandbox)
+                })
         })
         .map(
-            |(text, workspace_id, workspace_label, limits, require, role, certificate)| {
+            |(text, workspace_id, workspace_label, limits, require, role, certificate, _)| {
                 let [attachment_id, org_id, org_name, project_id, project_name, device_id, device_name, owner_user_id, owner_username, scope] =
                     text;
                 let role = role_of(&role);
@@ -708,17 +734,34 @@ fn device_orgs(conn: &Connection, device: &str) -> std::result::Result<Vec<Strin
          WHERE device_id=?1 AND (revoked_at IS NULL OR revoked_by_user_id IS NULL OR revoked_by_user_id<>owner_user_id)
          ORDER BY 1",
     )
-    .and_then(|mut stmt| stmt.query_map([device], |row| row.get(0))?.collect())
+    .and_then(|mut stmt| stmt.query_map([device], |row| row.get::<_, String>(0))?.collect())
     .map_err(sql)
+    .map(|mut orgs: Vec<String>| {
+        // A provisioner and a sandbox get their org without an attachment.
+        for org in crate::sandboxes::device_orgs(conn, device) {
+            if !orgs.contains(&org) {
+                orgs.push(org);
+            }
+        }
+        orgs.sort();
+        orgs
+    })
 }
 
 fn org_devices(conn: &Connection, org: &str) -> Vec<String> {
-    conn.prepare(
-        "SELECT DISTINCT device_id FROM relay_project_attachments
-         WHERE org_id=?1 AND (revoked_at IS NULL OR revoked_by_user_id IS NULL OR revoked_by_user_id<>owner_user_id)",
-    )
-    .and_then(|mut stmt| stmt.query_map([org], |row| row.get(0))?.collect())
-    .unwrap_or_default()
+    let mut devices: Vec<String> = conn
+        .prepare(
+            "SELECT DISTINCT device_id FROM relay_project_attachments
+             WHERE org_id=?1 AND (revoked_at IS NULL OR revoked_by_user_id IS NULL OR revoked_by_user_id<>owner_user_id)",
+        )
+        .and_then(|mut stmt| stmt.query_map([org], |row| row.get(0))?.collect())
+        .unwrap_or_default();
+    for device in crate::sandboxes::org_devices(conn, org) {
+        if !devices.contains(&device) {
+            devices.push(device);
+        }
+    }
+    devices
 }
 
 /// `{"type": "relay.org-state", "orgs": [state, …]}` for the device: per org,
@@ -781,6 +824,7 @@ fn org_frame(
             channel_projects: projects.clone(),
             projects: if owner_in_org { projects } else { Vec::new() },
             device: owner_in_org.then_some(device),
+            sandboxes: crate::sandboxes::device_scope(conn, device, &org.id),
             ..Default::default()
         };
         states.push(orgs::state_value(conn, &org, &view)?);
@@ -815,7 +859,8 @@ pub(crate) async fn org_state_request(
     let live = live_attachment_in(&conn, device, org)
         .inspect_err(|_| tracing::warn!(%device, "Org state request could not be checked"))
         .ok()?;
-    if !live {
+    if !live && crate::sandboxes::device_scope(&conn, device, org) == crate::sandboxes::Scope::None
+    {
         return None;
     }
     org_frame(&conn, device, Some(org))
@@ -858,7 +903,16 @@ pub(crate) fn schedule_org_push(state: &Arc<AppState>, org: &str) {
     let state = state.clone();
     let org = org.to_string();
     tokio::spawn(async move {
-        let devices = org_devices(&*state.store.conn.lock().await, &org);
+        let (devices, retired) = {
+            let conn = state.store.conn.lock().await;
+            // A provisioner whose owner stopped being an admin is retired
+            // before the push, so it is no longer sent the org.
+            let retired = crate::sandboxes::retire_stale(&conn, &state.store.session_secret, &org);
+            (org_devices(&conn, &org), retired)
+        };
+        if let Some((former, rotated)) = retired {
+            crate::sandboxes::after_retired(&state, &org, former, rotated);
+        }
         push(&state, devices).await;
     });
 }
@@ -1020,9 +1074,12 @@ fn owned_device(
     caller: &Caller,
     device: &str,
 ) -> std::result::Result<String, Fail> {
+    if !crate::owns_device(conn, device, &caller.user.id) {
+        return Err(not_found("Device"));
+    }
     conn.query_row(
-        "SELECT name FROM relay_devices WHERE id=?1 AND owner_user_id=?2",
-        params![device, caller.user.id],
+        "SELECT name FROM relay_devices WHERE id=?1",
+        [device],
         |row| row.get(0),
     )
     .optional()
@@ -1054,6 +1111,18 @@ fn device_org(
     device: &str,
     except: &str,
 ) -> std::result::Result<Option<String>, Fail> {
+    // A sandbox belongs to its org, with or without projects.
+    let sandbox: Option<String> = conn
+        .query_row(
+            "SELECT org_id FROM relay_org_sandboxes WHERE device_id=?1 AND deleted_at IS NULL",
+            [device],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if sandbox.is_some() {
+        return Ok(sandbox);
+    }
     conn.query_row(
         "SELECT a.org_id FROM relay_project_attachments a
          JOIN relay_projects p ON p.id=a.project_id AND p.closed_at IS NULL
@@ -1101,6 +1170,14 @@ fn verify(
         return Err(org_error(OrgError::OrgMismatch));
     }
     owned_device(conn, caller, &attachment.device_id)?;
+    // A sandbox is in projects only through its record (org-managed).
+    if crate::sandboxes::is_sandbox_device(conn, &attachment.device_id) {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "sandbox_device",
+            "A sandbox joins projects through its record, which an admin signs",
+        ));
+    }
     let owner = owner_key(conn, caller)?;
     let chain = orgs::chain(conn, &project.org)?;
     let other = device_org(conn, &attachment.device_id, &attachment.attachment_id)?;
@@ -1337,6 +1414,13 @@ async fn replace(
     let conn = state.store.conn.lock().await;
     let caller = caller(&conn, &state, &headers)?;
     let stored = owned_attachment(&conn, &caller, &id)?;
+    if crate::sandboxes::attachment_sandbox(&conn, &stored.id).is_some() {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "sandbox_attachment",
+            "This attachment comes from the sandbox's record; an admin changes it",
+        ));
+    }
     let project =
         orgs::load_project(&conn, &stored.project_id).ok_or_else(|| not_found("Project"))?;
     writable_project(&project)?;
@@ -1424,7 +1508,10 @@ async fn detach(
     let conn = state.store.conn.lock().await;
     let caller = caller(&conn, &state, &headers)?;
     let stored = load(&conn, &id)?.ok_or_else(|| not_found("Attachment"))?;
-    let owner = stored.owner_user_id == caller.user.id;
+    // The raw owner of a sandbox's device (its assignee) detaches only while
+    // the relay still lets them use it (`owns_device`).
+    let owner = stored.owner_user_id == caller.user.id
+        && crate::owns_device(&conn, &stored.device_id, &caller.user.id);
     let admin = orgs::membership(&conn, &stored.org_id, &caller.user.id)
         .is_some_and(|m| !m.removed && m.role == "admin");
     let tx = conn.unchecked_transaction().map_err(sql)?;
@@ -1505,7 +1592,31 @@ async fn approve(
             "Your account key changed since you attached; attach again",
         ));
     }
-    let attachment = records::parse::<Attachment>(&stored.record_json).map_err(internal)?;
+    // An org-managed attachment has the sandbox record, not an owner-signed
+    // one; the approval names its ID, org, project and the assignee's key.
+    let attachment = if crate::sandboxes::attachment_sandbox(&conn, &stored.id).is_some() {
+        Attachment {
+            version: 1,
+            attachment_id: stored.id.clone(),
+            device_id: stored.device_id.clone(),
+            owner_account_key_id: stored.owner_key.clone(),
+            org_id: stored.org_id.clone(),
+            project_id: stored.project_id.clone(),
+            roster_pin: pockymoe_protocol::org::RosterPin {
+                revision: 1,
+                roster_hash: String::new(),
+            },
+            scope: pockymoe_protocol::org::AttachmentScope::Device,
+            workspace_id: None,
+            ceiling: stored.ceiling(),
+            require_approval: stored.require_approval,
+            created_at: 0,
+            expires_at: None,
+            signature: String::new(),
+        }
+    } else {
+        records::parse::<Attachment>(&stored.record_json).map_err(internal)?
+    };
     let mut verified = Vec::new();
     for value in &input.approvals {
         let (approval, json) = record::<OwnerApproval>(value)?;
@@ -1701,6 +1812,7 @@ async fn device_attachments(
         let project = orgs::load_project(&conn, &stored.project_id);
         let mut value = stored.json(true);
         value["status"] = json!(status);
+        value["sandboxId"] = json!(crate::sandboxes::attachment_sandbox(&conn, &stored.id));
         value["projectName"] = json!(project.as_ref().map(|p| p.name.clone()));
         value["orgName"] = json!(project.as_ref().map(|p| p.org.name.clone()));
         // An owner no longer in the org sees what detaching needs, not who

@@ -129,6 +129,16 @@ can bind or reset the device (`pockymoe bind`), and whoever can use its local AP
 its admin login) can create local port mappings and preview leases. Strict mode
 applies only to requests that arrive through the relay tunnel.
 
+For an [org sandbox](sandboxes.md) that local authority is whoever controls its
+Dokploy connection: the provisioner's owner and anyone with the Dokploy
+credentials. They set the container environment, so they choose the account key
+a fresh state volume binds to, the escrowed enrolment secret and the sandbox
+record the device installs at first boot, and they can read and change the
+volumes, the assignee's sign-ins included. The device trusts that record
+because it came that way, but grants nothing from it until it verifies against
+the org's roster chain, names this device and the bound account, and no
+tombstone ends it.
+
 ## Keys
 
 | Key | Held by | Lifetime |
@@ -594,7 +604,11 @@ signature:
 Everything else needs an encrypted request signed by a registered owner or
 grantee browser, or a verified peer. A grantee is a recipient of a live grant
 or a project member whose access the device verified
-([orgs and projects](orgs-and-projects.md#members)). WebSocket clients must use a secure channel
+([orgs and projects](orgs-and-projects.md#members)), or, on a sandbox
+provisioner, a sandbox principal: an admin of the head of its org or the
+assignee of the verified head of one of its open sandboxes. A sandbox principal
+reaches only `/api/transport/sandboxes` and below, and each operation there
+checks the role it needs ([sandboxes](sandboxes.md#the-provisioner)). WebSocket clients must use a secure channel
 created by a signed request; others are closed. The device rechecks channels at
 every relay heartbeat (3 seconds) and immediately after revocations, org-state changes and grant
 changes, and closes those whose browser, grant, project access or peer registration is no longer
@@ -602,8 +616,10 @@ valid. File saves are attributed to `owner:<browserId>` or `grantee:<userId>`,
 never to the relay's `x-rcd-file-actor` header.
 
 Owner-only paths: `/api/transport/trust`, `/api/transport/device-certificate`,
-`/api/transport/grants`, `/api/transport/project-attachments`, `/api/ports`, `/api/port-mappings`, `/api/config`,
-`/api/management`, `/api/settings`, `/api/thread-activity`. Direct local access (CLI, local mode, server
+`/api/transport/grants`, `/api/transport/project-attachments`,
+`/api/transport/sandbox-provisioner`, `/api/sandbox`, `/api/ports`, `/api/port-mappings`, `/api/config`,
+`/api/management`, `/api/settings`, `/api/thread-activity`. The trust endpoints
+and `/api/transport/sandboxes*` answer only encrypted, signed requests. Direct local access (CLI, local mode, server
 mode) is not subject to strict mode; the trust and bootstrap endpoints answer
 only encrypted tunnel requests.
 
@@ -629,6 +645,8 @@ only encrypted tunnel requests.
 | `invalid_certificate` | 400 | Any other failed verification: certificate for another device, identity or key, revoked device, more than 4096 revocations in one push, unbound device or device that has not connected to the relay yet |
 | `peer_certificate_required` | 401 | Strict target without a valid peer registration and signature |
 | `peer_target_unverified` | — | Caller-side error: a bound caller cannot verify the target's certificate |
+| `sandbox_forbidden` | 403 | A sandbox route without the role the operation needs: not an admin of the provisioner's org, not the head's assignee, or the sandbox is closed ([sandboxes](sandboxes.md#the-provisioner)) |
+| `sandbox_peer_refused` | 403 | Same-owner peer request to an org sandbox ([sandboxes](sandboxes.md#sandbox-mode)) |
 | `peer_source_shared` | 403 | Peer request from a device shared with other people who can control its agents; the relay refuses it with the responsible `shares`, and a target refuses `sharedControl: true` in the relay's `peer` identity ([agent isolation](agent-isolation.md#devices-shared-with-other-people)) |
 
 Owner endpoint `GET /api/transport/trust` returns `{deviceId, bound, strict,
@@ -1438,6 +1456,9 @@ senders).
 | `PUT /api/transport/project-attachments/{attachmentId}` | Owner | `{attachment, rosters, resolveFork?, revocations?}` → `{attachment, createdAt, createdBy, status}`; 409 `device_in_other_org`, `org_fork`, `org_revoked`, `attachment_limit` |
 | `DELETE /api/transport/project-attachments/{attachmentId}` | Owner | → `{}` |
 | `PUT /api/transport/org-state` | Encrypted | The relay's org state object or `{orgs: [...]}` → `{accepted, unchanged, refused, refusedCount, frozen}`; 429 `org_state_limit` for more than 4096 records of one kind (a record over a stored limit is only listed in `refused`) |
+| `PUT`, `DELETE /api/transport/sandbox-provisioner` | Owner | `{delegation, rosters, connectionId}` → `{provisioner}`; `DELETE` → `{}` ([sandboxes](sandboxes.md#the-provisioner)) |
+| `/api/transport/sandboxes*` | Owner, sandbox principal | List, create, start, stop, rebuild, record, delete, enrolment escrow ([sandboxes](sandboxes.md#the-provisioner)) |
+| `GET /api/sandbox` | Owner | A sandbox device's record, enrolment and org-managed attachments ([sandboxes](sandboxes.md#sandbox-mode)) |
 | `POST /api/port-mappings/{id}/lease` | Owner | → `{leaseId, expiresAt}`; 404 `mapping_not_found`, 403 `owner_required` |
 | `POST /api/peer/transport/certificate` | Peer | Caller's device certificate → `{}` |
 | `GET /healthz` | None | Includes `relayStatus`: `null`, `{code: "device_id_mismatch", retryAt}` or `{code: "unauthorized", retryAt: null}` |

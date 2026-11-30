@@ -70,7 +70,11 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
     state.start_source_control_worker();
     crate::environments::start(state.clone());
     crate::peer_send::start_outbox_worker(&state);
+    if let Err(error) = crate::sandboxes::install_pending(&state) {
+        tracing::warn!(error = %format!("{error:#}"), "pending sandbox record not installed");
+    }
     let router = Router::new()
+        .merge(crate::sandboxes::routes())
         .merge(crate::source_control::routes())
         .merge(crate::source_control_review::routes())
         .merge(crate::git_state::routes())

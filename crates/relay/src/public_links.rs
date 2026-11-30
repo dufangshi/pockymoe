@@ -14,17 +14,7 @@ pub(super) struct Scope {
 }
 
 fn owns(conn: &Connection, owner: &str, scope: &Scope) -> bool {
-    Uuid::parse_str(&scope.thread_id).is_ok()
-        && conn
-            .query_row(
-                "SELECT 1 FROM relay_devices WHERE id=?1 AND owner_user_id=?2",
-                params![scope.device_id, owner],
-                |_| Ok(()),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
+    Uuid::parse_str(&scope.thread_id).is_ok() && crate::owns_device(conn, &scope.device_id, owner)
 }
 
 // The fragment key never reaches the relay. Store exactly the opaque envelope:

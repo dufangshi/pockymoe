@@ -364,8 +364,9 @@
         },
         "deviceId": "device-sandbox",
         "issuedAt": 1760000010000,
+        "keepWorkspace": false,
         "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
-        "prevHash": "uJtcegBo_exQBk5o_-JGN5ugbWBzKeGj04o6n8gvjyo",
+        "prevHash": "j9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo",
         "projects": [],
         "provisionerDeviceId": "device-provisioner",
         "revision": 2,
@@ -374,7 +375,7 @@
           "rosterHash": "swvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w"
         },
         "sandboxId": "CQkJCQkJCQkJCQkJCQkJCQ",
-        "signature": "eT7xp4p7PcOenXfk4LOtJXQK16jhGeBYujvAnHS6BBZHACVMxe-Hrvzj8F-lat_PyDDAWjr25oQXuaqidYIUSg",
+        "signature": "a-lgtVlKmem9jpxu1-DaPKMU7_CDwPYlqsAwIeq8-9zxn57os49u14Lk_DuM5HMkbfkLSpjcoIJQJV57L4Ezlw",
         "signerAccountKeyId": "sYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA",
         "spec": {
           "cpuMillis": 1500,
@@ -592,8 +593,9 @@
           },
           "deviceId": "device-sandbox",
           "issuedAt": 1760000010000,
+          "keepWorkspace": false,
           "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
-          "prevHash": "uJtcegBo_exQBk5o_-JGN5ugbWBzKeGj04o6n8gvjyo",
+          "prevHash": "j9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo",
           "projects": [
             {
               "attachmentId": "CwsLCwsLCwsLCwsLCwsLCw",
@@ -613,7 +615,7 @@
             "rosterHash": "swvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w"
           },
           "sandboxId": "CQkJCQkJCQkJCQkJCQkJCQ",
-          "signature": "HNpOtPK7uaoWJF5N7n-BOVMQ7tDvNMRSqWnmIVOMR_Bz876A3Bggdq8ovdTSNv0Bp8tiMIB84uG5Grj8oFUxgA",
+          "signature": "vcNs06usbQ9MDqPYNfpcB8da_iW_dGgCeOV0zf1BkhgSRhOZCdXYuW6L6swHYAPuyEyxxDYHc61aGh4O6slegA",
           "signerAccountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
           "spec": {
             "cpuMillis": 1500,
@@ -625,8 +627,55 @@
           },
           "version": 1
         },
-        "recordHash": "R_8aUqZ44Bc9qOcjoqUAhwbfWwRTG_emkUyM56VZYPU",
-        "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\ndevice-provisioner\n2\nuJtcegBo_exQBk5o_-JGN5ugbWBzKeGj04o6n8gvjyo\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-admin2\nadmin2\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwdl5b4bmo1lU0lFQFpXyLmKH3S5uV_KZaS66QGqcdnhrnG0kVuM1UcfYs-w0XJLhygeIkhQ1M_9oyEtktkx2Kg\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\ncontrol\nwrite\ntrue\nfalse\nsmall\n1500\n4294967296\n4096\n65536\nghcr.io/dufangshi/pockymoe-sandbox:0.14.10\n1760000010000\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
+        "recordHash": "H4kkkR0hU62ZZPNLt0QZdx1IwA0T5Ns6NKllz98NT7o",
+        "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\ndevice-provisioner\n2\nj9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-admin2\nadmin2\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwdl5b4bmo1lU0lFQFpXyLmKH3S5uV_KZaS66QGqcdnhrnG0kVuM1UcfYs-w0XJLhygeIkhQ1M_9oyEtktkx2Kg\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\ncontrol\nwrite\ntrue\nfalse\nsmall\n1500\n4294967296\n4096\n65536\nghcr.io/dufangshi/pockymoe-sandbox:0.14.10\nfalse\n1760000010000\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
+      },
+      "keepingHandOff": {
+        "record": {
+          "assignee": {
+            "accountKeyId": "sWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE",
+            "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnamVC5X76SxQ0JoVQThkOD3CM_o4mcmMk4krUcAcu1Sgq2hg83RaaXNNeu4cNmGHByRyrH13YLwnjPFSfTk1OQ",
+            "label": "outsider",
+            "userId": "user-outsider"
+          },
+          "deviceId": "device-sandbox",
+          "issuedAt": 1760000010000,
+          "keepWorkspace": true,
+          "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+          "prevHash": "j9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo",
+          "projects": [
+            {
+              "attachmentId": "CwsLCwsLCwsLCwsLCwsLCw",
+              "ceiling": {
+                "canCreateThreads": true,
+                "threadAccess": "control",
+                "workspaceAccess": "write"
+              },
+              "projectId": "3c9d2e14-8a7b-4c6d-a5e4-f30112233445",
+              "requireApproval": false
+            }
+          ],
+          "provisionerDeviceId": "device-provisioner",
+          "revision": 2,
+          "rosterPin": {
+            "revision": 3,
+            "rosterHash": "swvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w"
+          },
+          "sandboxId": "CQkJCQkJCQkJCQkJCQkJCQ",
+          "signature": "15-KmAUEL_axu46F-0H2WcsGUE2a_Q39kZNpzaKOYDXNHKJ6Inl7nswxiCJRPI5LMSoEJHagaLJa8c6ARS1Ykg",
+          "signerAccountKeyId": "sYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA",
+          "spec": {
+            "cpuMillis": 1500,
+            "image": "ghcr.io/dufangshi/pockymoe-sandbox:0.14.10",
+            "memoryBytes": 4294967296,
+            "nofile": 65536,
+            "pids": 4096,
+            "preset": "small"
+          },
+          "version": 1
+        },
+        "recordHash": "yoJ5CUWC9SJlQ2re1wGAkPgr9KIIwri6UyBLbowM3V8",
+        "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\ndevice-provisioner\n2\nj9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-outsider\noutsider\nsWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnamVC5X76SxQ0JoVQThkOD3CM_o4mcmMk4krUcAcu1Sgq2hg83RaaXNNeu4cNmGHByRyrH13YLwnjPFSfTk1OQ\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\ncontrol\nwrite\ntrue\nfalse\nsmall\n1500\n4294967296\n4096\n65536\nghcr.io/dufangshi/pockymoe-sandbox:0.14.10\ntrue\n1760000010000\nsYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA"
       },
       "now": 1760000100000,
       "records": [
@@ -640,6 +689,7 @@
             },
             "deviceId": "device-sandbox",
             "issuedAt": 1760000009000,
+            "keepWorkspace": false,
             "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
             "prevHash": null,
             "projects": [
@@ -661,7 +711,7 @@
               "rosterHash": "swvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w"
             },
             "sandboxId": "CQkJCQkJCQkJCQkJCQkJCQ",
-            "signature": "CCcT_LuGZgHdZHcMyEubIorRXhBT3qj5BhjcB7Y2e9ycJEd7gKgk3ukK1wPDKCcGUVbbIHaFfK_VUp7GLZ6i0g",
+            "signature": "pnfwr48QsgC5dYcX2zW1VcidNeW754cIdzeClDA8uf8I0Ww6qppHZ1U-fMgz46Z82Hmbse67iXcsppjEfI-dwA",
             "signerAccountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
             "spec": {
               "cpuMillis": 1500,
@@ -673,8 +723,8 @@
             },
             "version": 1
           },
-          "recordHash": "uJtcegBo_exQBk5o_-JGN5ugbWBzKeGj04o6n8gvjyo",
-          "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\ndevice-provisioner\n1\n-\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-member\nmember\nsYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETo-rm6vqDYbfH8dEFYZJWUQNZ-UDgwc6j6bkQVT2uVP9AL4YxHhVO-KtQdf04pm-OPmpVKrSDq2gE58yFC5sVA\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\ncontrol\nwrite\ntrue\nfalse\nsmall\n1500\n4294967296\n4096\n65536\nghcr.io/dufangshi/pockymoe-sandbox:0.14.10\n1760000009000\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
+          "recordHash": "j9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo",
+          "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\ndevice-provisioner\n1\n-\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-member\nmember\nsYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETo-rm6vqDYbfH8dEFYZJWUQNZ-UDgwc6j6bkQVT2uVP9AL4YxHhVO-KtQdf04pm-OPmpVKrSDq2gE58yFC5sVA\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\ncontrol\nwrite\ntrue\nfalse\nsmall\n1500\n4294967296\n4096\n65536\nghcr.io/dufangshi/pockymoe-sandbox:0.14.10\nfalse\n1760000009000\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
         },
         {
           "record": {
@@ -686,8 +736,9 @@
             },
             "deviceId": "device-sandbox",
             "issuedAt": 1760000010000,
+            "keepWorkspace": false,
             "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
-            "prevHash": "uJtcegBo_exQBk5o_-JGN5ugbWBzKeGj04o6n8gvjyo",
+            "prevHash": "j9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo",
             "projects": [
               {
                 "attachmentId": "CwsLCwsLCwsLCwsLCwsLCw",
@@ -707,7 +758,7 @@
               "rosterHash": "swvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w"
             },
             "sandboxId": "CQkJCQkJCQkJCQkJCQkJCQ",
-            "signature": "xLzVWIsQnjMjSK5ao2mZIKw3qTvVz96zuc4-4moNlymbGKKyJfmnbIHYT0LMqXIdnlDY_2wy08e88Q2pZ-_zcg",
+            "signature": "JZdZgupzogUfvgwfjCs2LUTwEZS_PGdx1eINc9lBkNzCjaWkYw2XA-LJrcMyazizePuT6Ea1sc4fO_MuRbg_qg",
             "signerAccountKeyId": "sYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA",
             "spec": {
               "cpuMillis": 1500,
@@ -719,8 +770,8 @@
             },
             "version": 1
           },
-          "recordHash": "WNKhiOnzfGqCVVMjKsZvUVomGfDYUYMWbuB9zdefn7k",
-          "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\ndevice-provisioner\n2\nuJtcegBo_exQBk5o_-JGN5ugbWBzKeGj04o6n8gvjyo\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-outsider\noutsider\nsWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnamVC5X76SxQ0JoVQThkOD3CM_o4mcmMk4krUcAcu1Sgq2hg83RaaXNNeu4cNmGHByRyrH13YLwnjPFSfTk1OQ\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\ncontrol\nwrite\ntrue\nfalse\nsmall\n1500\n4294967296\n4096\n65536\nghcr.io/dufangshi/pockymoe-sandbox:0.14.10\n1760000010000\nsYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA"
+          "recordHash": "lB-m2U74uihWM8mltixRhUQNLRYHAVTYCVz2qO63ddQ",
+          "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\ndevice-provisioner\n2\nj9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-outsider\noutsider\nsWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnamVC5X76SxQ0JoVQThkOD3CM_o4mcmMk4krUcAcu1Sgq2hg83RaaXNNeu4cNmGHByRyrH13YLwnjPFSfTk1OQ\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\ncontrol\nwrite\ntrue\nfalse\nsmall\n1500\n4294967296\n4096\n65536\nghcr.io/dufangshi/pockymoe-sandbox:0.14.10\nfalse\n1760000010000\nsYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA"
         },
         {
           "record": {
@@ -732,8 +783,9 @@
             },
             "deviceId": "device-sandbox",
             "issuedAt": 1760000011000,
+            "keepWorkspace": false,
             "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
-            "prevHash": "WNKhiOnzfGqCVVMjKsZvUVomGfDYUYMWbuB9zdefn7k",
+            "prevHash": "lB-m2U74uihWM8mltixRhUQNLRYHAVTYCVz2qO63ddQ",
             "projects": [
               {
                 "attachmentId": "CwsLCwsLCwsLCwsLCwsLCw",
@@ -753,13 +805,13 @@
               "rosterHash": "swvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w"
             },
             "sandboxId": "CQkJCQkJCQkJCQkJCQkJCQ",
-            "signature": "yFNQ7RR-WEU5zxxr4zmedv1EK2KnFUtCNVr8yre7rZbTP3a0bZaFxPsbpUiy7wnIXdeSOA9Qx_1e8rPS9QlAfQ",
+            "signature": "6SzdAh-vwxyLAGpjOs9U3785cJ_RA3GLipSVIcGdyKtMIlzAH5AMG5XaAOur4CXS33V1r__exyROGoi07e7iQQ",
             "signerAccountKeyId": "gM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes",
             "spec": null,
             "version": 1
           },
-          "recordHash": "ryvNot8_ctJ3BdDuYLhcdmBRT5m-94LG39gq07y9K9Y",
-          "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\n-\n3\nWNKhiOnzfGqCVVMjKsZvUVomGfDYUYMWbuB9zdefn7k\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-outsider\noutsider\nsWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnamVC5X76SxQ0JoVQThkOD3CM_o4mcmMk4krUcAcu1Sgq2hg83RaaXNNeu4cNmGHByRyrH13YLwnjPFSfTk1OQ\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\nread\nread\nfalse\ntrue\n-\n1760000011000\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
+          "recordHash": "B-miFxHTpB0AiA4AnvT8K57lbZS80dirLPgSzaoyJaw",
+          "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\n-\n3\nlB-m2U74uihWM8mltixRhUQNLRYHAVTYCVz2qO63ddQ\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-outsider\noutsider\nsWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnamVC5X76SxQ0JoVQThkOD3CM_o4mcmMk4krUcAcu1Sgq2hg83RaaXNNeu4cNmGHByRyrH13YLwnjPFSfTk1OQ\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\nread\nread\nfalse\ntrue\n-\nfalse\n1760000011000\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
         }
       ],
       "rivalHandOff": {
@@ -772,8 +824,9 @@
           },
           "deviceId": "device-sandbox",
           "issuedAt": 1760000010000,
+          "keepWorkspace": false,
           "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
-          "prevHash": "uJtcegBo_exQBk5o_-JGN5ugbWBzKeGj04o6n8gvjyo",
+          "prevHash": "j9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo",
           "projects": [
             {
               "attachmentId": "CwsLCwsLCwsLCwsLCwsLCw",
@@ -793,7 +846,7 @@
             "rosterHash": "swvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w"
           },
           "sandboxId": "CQkJCQkJCQkJCQkJCQkJCQ",
-          "signature": "9Ji3pHOAE20E1DB5ZVKeoFQ3ZSdPcum6Zz6Hq58xh4mymgYGnfLnZzDbrD3jKZQiFEs94WxlTqLfHBebDMBSDg",
+          "signature": "RWoW9zREzL0bsCA0FeK1-3I657hUApvV1le7-s8hvm1-SooTNhQcUPKjJKRwm-u-SQN-fKMYgWHFgdPb7mjrAA",
           "signerAccountKeyId": "sYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA",
           "spec": {
             "cpuMillis": 1500,
@@ -805,8 +858,8 @@
           },
           "version": 1
         },
-        "recordHash": "IrO_H_nX3qPHzbhMRMkSTP4CPLDGzOcK948q3GYGNCI",
-        "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\ndevice-provisioner\n2\nuJtcegBo_exQBk5o_-JGN5ugbWBzKeGj04o6n8gvjyo\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-admin2\nadmin2\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwdl5b4bmo1lU0lFQFpXyLmKH3S5uV_KZaS66QGqcdnhrnG0kVuM1UcfYs-w0XJLhygeIkhQ1M_9oyEtktkx2Kg\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\ncontrol\nwrite\ntrue\nfalse\nsmall\n1500\n4294967296\n4096\n65536\nghcr.io/dufangshi/pockymoe-sandbox:0.14.10\n1760000010000\nsYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA"
+        "recordHash": "tdv1kOhwajU4-tx2X9I3ll59PypakZ-MXqVQxmPX45s",
+        "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\ndevice-provisioner\n2\nj9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-admin2\nadmin2\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwdl5b4bmo1lU0lFQFpXyLmKH3S5uV_KZaS66QGqcdnhrnG0kVuM1UcfYs-w0XJLhygeIkhQ1M_9oyEtktkx2Kg\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\ncontrol\nwrite\ntrue\nfalse\nsmall\n1500\n4294967296\n4096\n65536\nghcr.io/dufangshi/pockymoe-sandbox:0.14.10\nfalse\n1760000010000\nsYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA"
       }
     }
   }

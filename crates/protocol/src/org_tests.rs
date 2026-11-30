@@ -307,6 +307,7 @@ fn sandbox_with(edit: impl FnOnce(&mut SandboxRecord)) -> SandboxRecord {
             nofile: 65536,
             image: "ghcr.io/dufangshi/pockymoe-sandbox:0.14.10".into(),
         }),
+        keep_workspace: false,
         issued_at: T0 + 9000,
         signer_account_key_id: String::new(),
         signature: String::new(),
@@ -473,6 +474,14 @@ fn org_vectors() -> Value {
     let competing = admin_next(&sb1, |r| r.assignee = account("admin2"));
     // A second hand-off of revision 1 by its assignee: a fork, never a replacement.
     let rival = hand_off(&sb1, "admin2", "member");
+    // A hand-off that keeps the repositories (`keepWorkspace: true`).
+    let keeping = sign_sandbox(
+        next_of(&sb1, |r| {
+            r.assignee = account("outsider");
+            r.keep_workspace = true;
+        }),
+        "member",
+    );
     let sandbox_entry = |r: &SandboxRecord| {
         let mut e = entry(r, sandbox_signing_input(r));
         e["recordHash"] = json!(sandbox_record_hash(r));
@@ -516,6 +525,7 @@ fn org_vectors() -> Value {
             "records": [sandbox_entry(&sb1), sandbox_entry(&sb2), sandbox_entry(&sb3)],
             "competing": sandbox_entry(&competing),
             "rivalHandOff": sandbox_entry(&rival),
+            "keepingHandOff": sandbox_entry(&keeping),
             "assigneeRevocation": entry(&assignee_revocation, revocation_signing_input(&assignee_revocation)),
             "adminRevocation": entry(&admin_sandbox_revocation, revocation_signing_input(&admin_sandbox_revocation)),
         },
@@ -621,6 +631,21 @@ fn vectors_reproduce_in_all_three_fixture_files() {
             hand_off_fork: false
         })
     );
+    let keeping: SandboxRecord =
+        parse(&fixture["sandbox"]["keepingHandOff"]["record"].to_string()).unwrap();
+    assert!(keeping.keep_workspace);
+    assert!(matches!(
+        verify_sandbox_update(
+            &chain,
+            &sandboxes[..1],
+            &keeping,
+            &[],
+            false,
+            Admission::New,
+            NOW
+        ),
+        Ok(SandboxUpdate::Advanced { .. })
+    ));
     let rival: SandboxRecord =
         parse(&fixture["sandbox"]["rivalHandOff"]["record"].to_string()).unwrap();
     assert_eq!(
@@ -2060,7 +2085,7 @@ fn sandbox_record_shapes_are_checked() {
     let input = sandbox_signing_input(&manual);
     assert!(input.contains(&format!("\n{SANDBOX_DEVICE}\n-\n1\n-\n3\n")));
     assert!(input.ends_with(&format!(
-        "\n-\n{}\n{}",
+        "\n-\nfalse\n{}\n{}",
         manual.issued_at, manual.signer_account_key_id
     )));
     let project = |id: &str, attachment: u8| SandboxProject {
@@ -2855,4 +2880,30 @@ fn an_assignee_revokes_in_a_frozen_org() {
         verify_sandbox_history(&frozen, std::slice::from_ref(&r1), &[], Admission::New, NOW),
         Err(OrgError::OrgFrozen)
     );
+}
+
+#[test]
+fn a_hand_off_may_choose_to_keep_the_workspace_but_nothing_else() {
+    let chain = chain();
+    let history = vec![sandbox()];
+    let keeping = sign_sandbox(
+        next_of(&history[0], |r| {
+            r.assignee = account("outsider");
+            r.keep_workspace = true;
+        }),
+        "member",
+    );
+    assert!(sandbox_signing_input(&keeping).contains(&format!("\ntrue\n{}\n", keeping.issued_at)));
+    assert!(matches!(
+        update(&chain, &history, &keeping),
+        Ok(SandboxUpdate::Advanced { .. })
+    ));
+    // The flag is signed: changing it breaks the signature.
+    let mut tampered = keeping.clone();
+    tampered.keep_workspace = false;
+    assert!(update(&chain, &history, &tampered).is_err());
+    // A key that is absent is refused.
+    let mut value = serde_json::to_value(&keeping).unwrap();
+    value.as_object_mut().unwrap().remove("keepWorkspace");
+    assert!(parse::<SandboxRecord>(&value.to_string()).is_err());
 }

@@ -554,6 +554,24 @@ impl EnvironmentManager {
                     Some(id.clone())
                 }
             };
+            let image_repositories = match &input.sandbox_image_repositories {
+                None => old
+                    .map(|v| v.public.sandbox_image_repositories.clone())
+                    .unwrap_or_default(),
+                Some(list) => {
+                    ensure!(list.len() <= 32, "at most 32 sandbox image repositories");
+                    let mut list: Vec<String> = list.iter().map(|r| r.trim().to_owned()).collect();
+                    for repository in &list {
+                        ensure!(
+                            crate::sandbox::valid_repository(repository),
+                            "a sandbox image repository is a registry path without tag or digest"
+                        );
+                    }
+                    list.sort();
+                    list.dedup();
+                    list
+                }
+            };
             let key = input
                 .api_key
                 .as_ref()
@@ -588,6 +606,7 @@ impl EnvironmentManager {
                 nofile_limit: input.nofile_limit,
                 purposes,
                 dokploy_server_id: server_id,
+                sandbox_image_repositories: image_repositories,
             };
             if let Some(old) = old {
                 let owns_environments = store
@@ -598,7 +617,7 @@ impl EnvironmentManager {
                 // adding the sandbox purpose is allowed while environments exist.
                 let environment_view = |dto: &EnvironmentConnectionDto| {
                     let mut value = serde_json::to_value(dto)?;
-                    for field in ["name", "purposes", "dokployServerId"] {
+                    for field in ["name", "purposes", "dokployServerId", "sandboxImageRepositories"] {
                         value[field] = serde_json::Value::Null;
                     }
                     Ok::<_, anyhow::Error>(value)
@@ -1708,5 +1727,7 @@ fn persist(directory: &Path, store: &Store) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture;
 #[cfg(test)]
 pub(crate) mod tests;
