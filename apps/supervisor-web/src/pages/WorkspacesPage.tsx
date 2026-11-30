@@ -14,6 +14,7 @@ import {
   useEffect,
   useMemo,
   useCallback,
+  useRef,
   useState,
 } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
@@ -40,7 +41,6 @@ import {
   ApiError,
   deleteWorkspace,
   fetchRelayPortal,
-  fetchRuntimeConfig,
   fetchStorageOverview,
   fetchWorkspace,
   fetchWorkspaces,
@@ -50,6 +50,7 @@ import {
   updateWorkspace,
   updateWorkspaceFavorite,
 } from '../lib/api';
+import { fetchCachedRuntimeConfig } from '../lib/hostCapabilities';
 import {
   currentNewThreadHref,
   currentRelayScopedPath,
@@ -102,6 +103,7 @@ export function WorkspacesPage() {
   const [workspaces, setWorkspaces] = useState<WorkspaceDto[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const forcedRuntimeAttemptRef = useRef(0);
   const reloadAfterProtection = useCallback(() => { setError(null); setLoadAttempt((attempt) => attempt + 1); }, []);
   const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigDto | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
@@ -147,13 +149,15 @@ export function WorkspacesPage() {
 
   useEffect(() => {
     let cancelled = false;
+    const forceRuntime = loadAttempt > forcedRuntimeAttemptRef.current;
+    if (forceRuntime) forcedRuntimeAttemptRef.current = loadAttempt;
 
     const load = async () => {
       setLoading(true);
       setError(null);
       const [workspaceResult, runtimeResult] = await Promise.allSettled([
         fetchWorkspaces(),
-        fetchRuntimeConfig(),
+        fetchCachedRuntimeConfig(deviceId ?? undefined, { force: forceRuntime }),
       ]);
       if (cancelled) {
         return;
