@@ -168,6 +168,19 @@ pub struct EnvironmentDto {
     pub updated_at: String,
 }
 
+/// What a Dokploy connection may be used for. Saved connections from before
+/// purposes existed are environment connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConnectionPurpose {
+    Environments,
+    Sandboxes,
+}
+
+pub fn default_connection_purposes() -> Vec<ConnectionPurpose> {
+    vec![ConnectionPurpose::Environments]
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentConnectionDto {
@@ -187,6 +200,18 @@ pub struct EnvironmentConnectionDto {
     pub memory_limit_bytes: u64,
     pub pids_limit: u32,
     pub nofile_limit: u32,
+    #[serde(default = "default_connection_purposes")]
+    pub purposes: Vec<ConnectionPurpose>,
+    /// Dokploy remote server for sandboxes; absent means the Dokploy host.
+    /// Environments always run on the Dokploy host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dokploy_server_id: Option<String>,
+}
+
+impl EnvironmentConnectionDto {
+    pub fn serves(&self, purpose: ConnectionPurpose) -> bool {
+        self.purposes.contains(&purpose)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -209,6 +234,12 @@ pub struct UpdateEnvironmentConnectionRequest {
     pub memory_limit_bytes: u64,
     pub pids_limit: u32,
     pub nofile_limit: u32,
+    /// Omission keeps the saved purposes (environments for a new connection).
+    #[serde(default)]
+    pub purposes: Option<Vec<ConnectionPurpose>>,
+    /// Omission keeps the saved server; an empty string selects the Dokploy host.
+    #[serde(default)]
+    pub dokploy_server_id: Option<String>,
 }
 
 impl std::fmt::Debug for UpdateEnvironmentConnectionRequest {
