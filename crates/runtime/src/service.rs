@@ -1987,7 +1987,9 @@ impl Supervisor {
                     &pockymoe_protocol::CreateEnvironmentRequest {
                         connection_id: connection.clone(),
                         thread_id: id.clone(),
+                        workspace_id: Some(workspace.id.clone()),
                         name: None,
+                        ..Default::default()
                     },
                     Path::new(&workspace.abs_path),
                     Path::new(&cwd),

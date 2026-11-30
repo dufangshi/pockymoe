@@ -6,28 +6,255 @@ import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { DokploySettings } from './DokploySettings';
 import * as api from '../lib/environmentApi';
 import { markDeviceResourceCacheStale } from '../lib/useDeviceResource';
-import { environmentConnection, environmentsFixture, isolatedEnvironment } from '../test/environmentFixtures';
-vi.mock('../lib/environmentApi', async original => ({ ...await original<typeof import('../lib/environmentApi')>(), fetchEnvironments: vi.fn(), fetchEnvironmentRequests: vi.fn(), saveEnvironmentConnection: vi.fn(), saveEnvironmentBudget: vi.fn(), testEnvironmentConnection: vi.fn(), actOnEnvironment: vi.fn() }));
+import {
+  dokployStatusFixture,
+  environmentConnection,
+  environmentsFixture,
+  isolatedEnvironment,
+  signInOptionsFixture,
+} from '../test/environmentFixtures';
+
+vi.mock('../lib/environmentApi', async original => ({
+  ...await original<typeof import('../lib/environmentApi')>(),
+  fetchEnvironments: vi.fn(),
+  fetchDokployStatus: vi.fn(),
+  connectDokploy: vi.fn(),
+  installDokploy: vi.fn(),
+  updateDokploy: vi.fn(),
+  pullDokployImage: vi.fn(),
+  validateEnvironmentPath: vi.fn(),
+  allowEnvironmentRoot: vi.fn(),
+  fetchSignInOptions: vi.fn(),
+  createEnvironment: vi.fn(),
+  fetchEnvironmentRequests: vi.fn(),
+  saveEnvironmentConnection: vi.fn(),
+  saveEnvironmentBudget: vi.fn(),
+  testEnvironmentConnection: vi.fn(),
+  actOnEnvironment: vi.fn(),
+}));
+
 beforeEach(() => {
-  vi.clearAllMocks(); localStorage.clear(); setLocale('en', false);
+  vi.clearAllMocks();
+  localStorage.clear();
+  setLocale('en', false);
   vi.mocked(api.fetchEnvironmentRequests).mockResolvedValue([]);
   vi.mocked(api.fetchEnvironments).mockResolvedValue(environmentsFixture());
+  vi.mocked(api.fetchDokployStatus).mockResolvedValue(dokployStatusFixture());
+  vi.mocked(api.fetchSignInOptions).mockResolvedValue(signInOptionsFixture());
+  vi.mocked(api.connectDokploy).mockResolvedValue(environmentConnection);
   vi.mocked(api.saveEnvironmentConnection).mockResolvedValue(environmentConnection);
   vi.mocked(api.testEnvironmentConnection).mockResolvedValue({ ok: true, detail: 'redacted' });
-  vi.mocked(api.actOnEnvironment).mockImplementation(async (_id, action) => ({ ...isolatedEnvironment, state: action === 'destroy' ? 'destroyed' : action === 'stop' ? 'stopped' : 'starting' }));
+  vi.mocked(api.createEnvironment).mockResolvedValue({
+    ...isolatedEnvironment,
+    id: 'env-new',
+    name: 'pockymoe-1234',
+    threadId: '',
+  });
+  vi.mocked(api.validateEnvironmentPath).mockResolvedValue({
+    status: 'exists',
+    canonicalPath: '/projects/data',
+    canAllowRoot: false,
+    detail: null,
+  });
+  vi.mocked(api.allowEnvironmentRoot).mockResolvedValue({
+    ...environmentConnection,
+    allowedRoots: ['/projects', '/srv/datasets'],
+  });
+  vi.mocked(api.actOnEnvironment).mockImplementation(async (_id, action) => ({
+    ...isolatedEnvironment,
+    state: action === 'destroy' ? 'destroyed' : action === 'stop' ? 'stopped' : 'starting',
+  }));
 });
+
 async function open() {
-  render(<MemoryRouter><SettingsDialog open onOpenChange={() => {}} sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]} /></MemoryRouter>);
-  await screen.findByRole('article', { name: 'Local Dokploy' });
+  render(
+    <MemoryRouter>
+      <SettingsDialog
+        open
+        onOpenChange={() => {}}
+        sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]}
+      />
+    </MemoryRouter>,
+  );
+  await screen.findByTestId('dokploy-status-card');
 }
+
+function openAdvanced() {
+  const section = screen.getByTestId('env-advanced-settings');
+  const toggle = within(section).getByRole('button', { name: /Advanced settings/ });
+  if (toggle.getAttribute('aria-expanded') !== 'true') {
+    fireEvent.click(toggle);
+  }
+}
+
 const row = () => within(screen.getByRole('article', { name: 'Local Dokploy' }));
-it('edits a saved connection, never prefills its key and clears it on successful save', async () => {
-  await open(); fireEvent.click(row().getByRole('button', { name: 'Edit' }));
+
+it('shows zero-input Dokploy status and connects locally with a single API key field', async () => {
+  vi.mocked(api.fetchEnvironments).mockResolvedValue({
+    ...environmentsFixture(),
+    connections: [],
+    environments: [],
+  });
+  vi.mocked(api.fetchDokployStatus).mockResolvedValue(
+    dokployStatusFixture({ connected: false, connectedConnectionId: null }),
+  );
+  await open();
+  const card = within(screen.getByTestId('dokploy-status-card'));
+  expect(card.getByText('Running')).toBeVisible();
+  expect(card.getByText('Version v0.30.6')).toBeVisible();
+  expect(card.getByText('Not connected')).toBeVisible();
+  fireEvent.click(card.getByRole('button', { name: 'Connect' }));
+
+  const dialog = within(await screen.findByRole('dialog', { name: 'Connect local Dokploy' }));
+  expect(dialog.getByRole('link', { name: /Create key in Dokploy/ })).toHaveAttribute(
+    'href',
+    'http://127.0.0.1:3000/dashboard/settings/profile',
+  );
+  fireEvent.change(dialog.getByLabelText(/Dokploy API key/), {
+    target: { value: 'synthetic-one-click-key' },
+  });
+  fireEvent.click(dialog.getByRole('button', { name: 'Connect' }));
+  await waitFor(() =>
+    expect(api.connectDokploy).toHaveBeenCalledWith(
+      { apiKey: 'synthetic-one-click-key', baseUrl: 'http://127.0.0.1:3000' },
+      null,
+    ),
+  );
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Connect local Dokploy' })).toBeNull());
+  expect(JSON.stringify(localStorage)).not.toContain('synthetic-one-click-key');
+  expect(document.body.textContent).not.toContain('synthetic-one-click-key');
+});
+
+it('creates an environment with all fields left blank, validates extra directories, allows outside roots, and picks sign-in mounts', async () => {
+  await open();
+  fireEvent.click(screen.getByRole('button', { name: 'New isolated environment' }));
+  const dialog = within(await screen.findByRole('dialog', { name: 'New isolated environment' }));
+
+  // Antigravity keyring limitation is plainly shown and cannot be checked.
+  expect(dialog.getByText(/Uses OS keyring \/ Keychain/)).toBeVisible();
+  const antigravityRow = dialog.getByText('Antigravity').closest('li')!;
+  expect(within(antigravityRow).getByRole('checkbox')).toBeDisabled();
+
+  // Clicking Create with nothing filled in works directly.
+  fireEvent.click(dialog.getByRole('button', { name: 'Create' }));
+  await waitFor(() =>
+    expect(api.createEnvironment).toHaveBeenCalledWith(
+      { connectionId: 'dokploy-local' },
+      null,
+    ),
+  );
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: 'New isolated environment' })).toBeNull(),
+  );
+
+  // Open again to test outside-root one-click allow + sign-in mount pick.
+  vi.mocked(api.validateEnvironmentPath).mockResolvedValueOnce({
+    status: 'outsideAllowedRoots',
+    canonicalPath: '/srv/datasets',
+    canAllowRoot: true,
+    detail: null,
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'New isolated environment' }));
+  const dialog2 = within(await screen.findByRole('dialog', { name: 'New isolated environment' }));
+  fireEvent.click(dialog2.getByRole('button', { name: 'Add directory' }));
+  fireEvent.change(dialog2.getByPlaceholderText('/path/to/directory'), {
+    target: { value: '/srv/datasets' },
+  });
+  await waitFor(() => expect(dialog2.getByText('Outside allowed mount roots.')).toBeVisible());
+  fireEvent.click(dialog2.getByRole('button', { name: 'Allow this directory' }));
+  const allowConfirm = within(await screen.findByRole('dialog', { name: 'Allow mounting this directory?' }));
+  fireEvent.click(allowConfirm.getByRole('button', { name: 'Allow directory' }));
+  await waitFor(() =>
+    expect(api.allowEnvironmentRoot).toHaveBeenCalledWith('dokploy-local', '/srv/datasets', null),
+  );
+  await waitFor(() => expect(dialog2.getByText('Directory exists and is allowed.')).toBeVisible());
+
+  // Pick Codex sign-in mount (defaults to RO) and submit.
+  const codexRow = dialog2.getByText('Codex').closest('li')!;
+  fireEvent.click(within(codexRow).getByRole('checkbox'));
+  fireEvent.click(dialog2.getByRole('button', { name: 'Create' }));
+  await waitFor(() =>
+    expect(api.createEnvironment).toHaveBeenLastCalledWith(
+      {
+        connectionId: 'dokploy-local',
+        extraMounts: [{ source: '/srv/datasets', readOnly: true }],
+        signInPicks: [{ harness: 'codex', readOnly: true }],
+      },
+      null,
+    ),
+  );
+});
+
+it('shows agent-created badge and mounted sign-in badges on environment cards', async () => {
+  vi.mocked(api.fetchEnvironments).mockResolvedValue({
+    ...environmentsFixture(),
+    environments: [
+      {
+        ...isolatedEnvironment,
+        id: 'env-agent',
+        name: 'agent-sandbox',
+        createdBy: 'agent',
+        signInMounts: [
+          {
+            harness: 'codex',
+            source: '/home/owner/.codex/auth.json',
+            target: '/pockymoe/state/codex/auth.json',
+            readOnly: true,
+          },
+        ],
+      },
+    ],
+  });
+  await open();
+  const card = within(screen.getByRole('article', { name: 'agent-sandbox' }));
+  expect(card.getByText('Created by agent')).toBeVisible();
+  expect(card.getByText('Codex sign-in mounted')).toBeVisible();
+  act(() => setLocale('zh-CN', false));
+  expect(card.getByText('智能体创建')).toBeVisible();
+  expect(card.getByText('挂载了 Codex 登录')).toBeVisible();
+});
+
+it('offers Dokploy update confirmation warning about restarts and triggers update job', async () => {
+  vi.mocked(api.fetchDokployStatus).mockResolvedValue(
+    dokployStatusFixture({
+      version: 'v0.30.2',
+      recommendedVersion: 'v0.30.6',
+      updateAvailable: true,
+      canUpdate: true,
+    }),
+  );
+  vi.mocked(api.updateDokploy).mockResolvedValue({
+    state: 'running',
+    action: 'update',
+    command: 'docker service update --force --image dokploy/dokploy:v0.30.6 dokploy',
+    logs: '',
+    startedAt: '2026-11-30T00:00:00Z',
+  });
+  await open();
+  const card = within(screen.getByTestId('dokploy-status-card'));
+  fireEvent.click(card.getByRole('button', { name: /Update to v0.30.6/ }));
+  const confirm = within(await screen.findByRole('dialog', { name: 'Update local Dokploy to v0.30.6?' }));
+  expect(confirm.getByText(/may restart during the update/)).toBeVisible();
+  fireEvent.click(confirm.getByRole('button', { name: 'Update Dokploy' }));
+  await waitFor(() => expect(api.updateDokploy).toHaveBeenCalledWith('v0.30.6', null));
+  expect(await screen.findByTestId('dokploy-job')).toBeVisible();
+});
+
+it('edits a saved connection under Advanced settings, never prefills its key and clears it on successful save', async () => {
+  await open();
+  openAdvanced();
+  fireEvent.click(row().getByRole('button', { name: 'Edit' }));
   const editor = within(screen.getByRole('dialog', { name: 'Edit connection' }));
   expect(editor.getByLabelText(/API key/)).toHaveValue('');
   fireEvent.change(editor.getByLabelText('Name'), { target: { value: 'Renamed' } });
   fireEvent.click(editor.getByRole('button', { name: 'Save' }));
-  await waitFor(() => expect(api.saveEnvironmentConnection).toHaveBeenCalledWith('dokploy-local', expect.not.objectContaining({ apiKey: expect.anything() }), null));
+  await waitFor(() =>
+    expect(api.saveEnvironmentConnection).toHaveBeenCalledWith(
+      'dokploy-local',
+      expect.not.objectContaining({ apiKey: expect.anything() }),
+      null,
+    ),
+  );
   await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Edit connection' })).toBeNull());
   fireEvent.click(row().getByRole('button', { name: 'Edit' }));
   fireEvent.change(screen.getByLabelText(/API key/), { target: { value: 'synthetic-component-key' } });
@@ -36,8 +263,11 @@ it('edits a saved connection, never prefills its key and clears it on successful
   expect(JSON.stringify(localStorage)).not.toContain('synthetic-component-key');
   expect(document.body.textContent).not.toContain('synthetic-component-key');
 });
+
 it('protects edits when closing the nested connection form, and retains them on cancel', async () => {
-  await open(); fireEvent.click(row().getByRole('button', { name: 'Edit' }));
+  await open();
+  openAdvanced();
+  fireEvent.click(row().getByRole('button', { name: 'Edit' }));
   fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'Keep this' } });
   fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
   const confirm = within(await screen.findByRole('dialog', { name: 'Discard unsaved changes?' }));
@@ -45,19 +275,31 @@ it('protects edits when closing the nested connection form, and retains them on 
   expect(screen.getByLabelText('Name')).toHaveValue('Keep this');
   expect(api.saveEnvironmentConnection).not.toHaveBeenCalled();
 });
+
 it('accepts exact outbound domains, rejects wildcards and sends only the authorized host list', async () => {
-  await open(); fireEvent.click(row().getByRole('button', { name: 'Edit' }));
+  await open();
+  openAdvanced();
+  fireEvent.click(row().getByRole('button', { name: 'Edit' }));
   fireEvent.change(screen.getByLabelText(/Allowed outbound domains/), { target: { value: '*.example.test' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save' }));
   expect(api.saveEnvironmentConnection).not.toHaveBeenCalled();
   expect(screen.getByText('Enter exact domains without a scheme, port, path or wildcard.')).toBeVisible();
   fireEvent.change(screen.getByLabelText(/Allowed outbound domains/), { target: { value: 'github.com\nregistry.npmjs.org' } });
   fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-  await waitFor(() => expect(api.saveEnvironmentConnection).toHaveBeenCalledWith('dokploy-local', expect.objectContaining({ allowedEgressHosts: ['github.com', 'registry.npmjs.org'] }), null));
+  await waitFor(() =>
+    expect(api.saveEnvironmentConnection).toHaveBeenCalledWith(
+      'dokploy-local',
+      expect.objectContaining({ allowedEgressHosts: ['github.com', 'registry.npmjs.org'] }),
+      null,
+    ),
+  );
 });
+
 it('tests a saved connection and keeps upstream error text out of feedback', async () => {
   vi.mocked(api.testEnvironmentConnection).mockRejectedValueOnce(new Error('sensitive upstream body'));
-  await open(); fireEvent.click(row().getByRole('button', { name: 'Test connection' }));
+  await open();
+  openAdvanced();
+  fireEvent.click(row().getByRole('button', { name: 'Test connection' }));
   await waitFor(() => expect(row().getByRole('button', { name: 'Test connection' })).toBeEnabled());
   fireEvent.click(row().getByRole('button', { name: 'Why it failed' }));
   expect(await screen.findByRole('dialog', { name: 'Why it failed' })).toHaveTextContent('Connection test failed');
@@ -65,14 +307,18 @@ it('tests a saved connection and keeps upstream error text out of feedback', asy
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
   await screen.findByText('Connection successful');
 });
+
 it('validates budget reserves and reports the actual lifecycle after explicit destroy confirmation', async () => {
-  await open(); fireEvent.click(screen.getByRole('button', { name: 'Edit budget' }));
+  await open();
+  openAdvanced();
+  fireEvent.click(screen.getByRole('button', { name: 'Edit budget' }));
   const budget = within(screen.getByRole('dialog', { name: 'Edit budget' }));
   fireEvent.change(budget.getByLabelText('Reserved CPU (cores)'), { target: { value: '999' } });
   expect(budget.getByRole('button', { name: 'Save' })).toBeDisabled();
   fireEvent.change(budget.getByLabelText('Reserved CPU (cores)'), { target: { value: '2' } });
   vi.mocked(api.saveEnvironmentBudget).mockResolvedValue({ ...environmentsFixture().budget, reservedCpu: 2 });
-  fireEvent.click(budget.getByRole('button', { name: 'Save' })); await screen.findByText('Saved');
+  fireEvent.click(budget.getByRole('button', { name: 'Save' }));
+  await screen.findByText('Saved');
   const env = within(screen.getByRole('article', { name: 'Feature worktree' }));
   fireEvent.click(env.getByRole('button', { name: 'Destroy' }));
   expect(api.actOnEnvironment).not.toHaveBeenCalled();
@@ -91,14 +337,30 @@ it('shows a skeleton on first load and renders cached environments immediately o
     .mockResolvedValueOnce(environmentsFixture())
     .mockImplementationOnce(() => new Promise(resolve => { resolveRefresh = resolve; }));
 
-  const first = render(<MemoryRouter><SettingsDialog open onOpenChange={() => {}} sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]} /></MemoryRouter>);
+  const first = render(
+    <MemoryRouter>
+      <SettingsDialog
+        open
+        onOpenChange={() => {}}
+        sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]}
+      />
+    </MemoryRouter>,
+  );
   expect(screen.getByTestId('settings-skeleton')).toBeVisible();
-  expect(await screen.findByRole('article', { name: 'Local Dokploy' })).toBeVisible();
+  expect(await screen.findByRole('article', { name: 'Feature worktree' })).toBeVisible();
   first.unmount();
 
   markDeviceResourceCacheStale();
-  render(<MemoryRouter><SettingsDialog open onOpenChange={() => {}} sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]} /></MemoryRouter>);
+  render(
+    <MemoryRouter>
+      <SettingsDialog
+        open
+        onOpenChange={() => {}}
+        sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]}
+      />
+    </MemoryRouter>,
+  );
   expect(screen.queryByTestId('settings-skeleton')).toBeNull();
-  expect(screen.getByRole('article', { name: 'Local Dokploy' })).toBeVisible();
+  expect(screen.getByRole('article', { name: 'Feature worktree' })).toBeVisible();
   await act(async () => { resolveRefresh(environmentsFixture()); });
 });

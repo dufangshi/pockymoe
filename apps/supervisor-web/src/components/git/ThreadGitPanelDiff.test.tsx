@@ -162,7 +162,7 @@ describe('ThreadGitPanel Round 2 diff, compare & merge history flows', () => {
     });
     const notice = await screen.findByTestId('git-hunk-disabled-notice');
     expect(notice).toHaveTextContent('Ignore whitespace is on — per-hunk stage and discard are unavailable.');
-    expect(screen.queryByRole('button', { name: 'Stage hunk' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^Stage hunk/ })).toBeNull();
 
     // Quick recovery button turns ignore whitespace off and restores Stage hunk button
     fireEvent.click(within(notice).getByRole('button', { name: 'Turn off ignore whitespace' }));
@@ -181,7 +181,7 @@ describe('ThreadGitPanel Round 2 diff, compare & merge history flows', () => {
     render(<ThreadGitPanel threadId="t1" canWrite />);
     await waitFor(() => expect(document.querySelector('[data-text="const a = 2;"]')).toBeTruthy());
 
-    fireEvent.click(screen.getByRole('button', { name: 'Changes scope' }));
+    fireEvent.click(screen.getByRole('button', { name: /^Changes scope:/ }));
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /Compare with base/ }));
     await waitFor(() => expect(git.fetchThreadGitDiff).toHaveBeenLastCalledWith(
       't1',

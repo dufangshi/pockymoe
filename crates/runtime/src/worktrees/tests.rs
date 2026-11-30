@@ -1573,3 +1573,278 @@ async fn worktree_context_reports_repositories_missing_dirs_and_forgets_missing_
         .iter()
         .all(|c| c["id"] != ext_id));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn commit_runs_pre_commit_hook_while_checkout_keeps_post_checkout_disabled() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new().await;
+    run_git(&f.repo, &["config", "user.name", "Test"]);
+    run_git(&f.repo, &["config", "user.email", "test@example.invalid"]);
+    let hooks_dir = f.repo.join(".git/hooks");
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+
+    // pre-commit rejects files containing FORBIDDEN_MARKER and prints to both stdout & stderr.
+    let pre_commit = hooks_dir.join("pre-commit");
+    std::fs::write(
+        &pre_commit,
+        "#!/bin/sh\nif grep -q FORBIDDEN_MARKER tracked.txt; then\n  echo 'pre-commit stdout: lint failed'\n  echo 'pre-commit stderr: remove FORBIDDEN_MARKER' >&2\n  exit 1\nfi\nexit 0\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&pre_commit, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // post-checkout must NOT run when switching branches.
+    let checkout_marker = f.repo.join("post-checkout-ran.txt");
+    let post_checkout = hooks_dir.join("post-checkout");
+    std::fs::write(
+        &post_checkout,
+        format!("#!/bin/sh\necho ran > '{}'\n", checkout_marker.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&post_checkout, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Failing pre-commit stops commit and preserves hook output.
+    std::fs::write(f.repo.join("tracked.txt"), "FORBIDDEN_MARKER\n").unwrap();
+    let err = f
+        .state
+        .worktree_git_write(
+            &f.thread,
+            "commit",
+            &json!({"message": "should fail hook", "all": true}),
+        )
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("remove FORBIDDEN_MARKER"), "{msg}");
+    assert!(msg.contains("lint failed"), "{msg}");
+
+    // 2. Fixing the file lets pre-commit pass and commit succeed, and status exposes headSubject/headMessage.
+    std::fs::write(f.repo.join("tracked.txt"), "clean value\n").unwrap();
+    let ok = f
+        .state
+        .worktree_git_write(
+            &f.thread,
+            "commit",
+            &json!({"message": "feat: clean commit\n\nBody details", "all": true}),
+        )
+        .unwrap();
+    assert_eq!(ok["status"]["headSubject"], "feat: clean commit");
+    assert_eq!(
+        ok["status"]["headMessage"],
+        "feat: clean commit\n\nBody details"
+    );
+
+    // 3. Amend also runs pre-commit and blocks when hook rejects.
+    std::fs::write(f.repo.join("tracked.txt"), "FORBIDDEN_MARKER\n").unwrap();
+    let amend_err = f
+        .state
+        .worktree_git_write(
+            &f.thread,
+            "commit",
+            &json!({"message": "amend blocked", "amend": true, "all": true}),
+        )
+        .unwrap_err();
+    assert!(amend_err.to_string().contains("remove FORBIDDEN_MARKER"));
+
+    // Reset tracked.txt before switching branches.
+    run_git(&f.repo, &["reset", "--hard", "HEAD"]);
+
+    // 4. Switching branches does NOT run post-checkout hook.
+    f.state
+        .worktree_git_write(
+            &f.thread,
+            "branchCreate",
+            &json!({"name": "feat/no-hook", "checkout": true}),
+        )
+        .unwrap();
+    f.state
+        .worktree_git_write(&f.thread, "checkout", &json!({"branch": "main"}))
+        .unwrap();
+    assert!(
+        !checkout_marker.exists(),
+        "post-checkout hook must stay disabled on checkout"
+    );
+}
+
+#[tokio::test]
+async fn branches_omit_origin_head_symref_and_mark_other_worktree_and_support_base_and_stashes() {
+    let f = Fixture::new().await;
+    // Set up a bare remote with HEAD -> main so refs/remotes/origin/HEAD exists.
+    let remote = f._dir.path().join("origin.git");
+    std::fs::create_dir_all(&remote).unwrap();
+    run_git(&remote, &["init", "--bare", "-q", "-b", "main"]);
+    run_git(
+        &f.repo,
+        &["remote", "add", "origin", remote.to_str().unwrap()],
+    );
+    run_git(&f.repo, &["push", "-u", "origin", "main"]);
+    run_git(&f.repo, &["remote", "set-head", "origin", "main"]);
+
+    // Create a linked worktree on another branch.
+    let linked = f.create("wt-side");
+    let linked_branch = linked.branch.clone().unwrap();
+
+    // Branches list must NOT include bare "origin" (origin/HEAD symref), and MUST mark linked_branch with checkedOutIn.
+    let listed = f.state.worktree_git_branches(&f.thread, None).unwrap();
+    let branches = listed["branches"].as_array().unwrap();
+    assert!(
+        branches
+            .iter()
+            .all(|b| b["name"] != "origin" && !b["name"].as_str().unwrap_or("").ends_with("/HEAD")),
+        "symbolic remote HEAD must be filtered: {branches:?}"
+    );
+    let side_entry = branches
+        .iter()
+        .find(|b| b["name"] == linked_branch && b["remote"] == false)
+        .expect("linked branch present");
+    assert!(side_entry["checkedOutIn"]["directoryName"]
+        .as_str()
+        .unwrap()
+        .starts_with("wt-side"));
+    assert!(side_entry["checkedOutIn"]["path"]
+        .as_str()
+        .unwrap()
+        .contains("wt-side"));
+
+    // Create a commit on main, then create a new branch from a specific base commit (HEAD~1).
+    let base_sha = run_git(&f.repo, &["rev-parse", "HEAD"]);
+    std::fs::write(f.repo.join("tracked.txt"), "second commit\n").unwrap();
+    run_git(&f.repo, &["add", "tracked.txt"]);
+    run_git(
+        &f.repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "second",
+        ],
+    );
+    let created = f
+        .state
+        .worktree_git_write(
+            &f.thread,
+            "branchCreate",
+            &json!({"name": "hotfix/from-base", "base": base_sha, "checkout": true}),
+        )
+        .unwrap();
+    assert_eq!(created["status"]["branch"], "hotfix/from-base");
+    assert_eq!(created["status"]["head"], base_sha);
+
+    // Stash apply keeps the stash; stash drop removes it.
+    std::fs::write(f.repo.join("tracked.txt"), "stashed edit\n").unwrap();
+    f.state
+        .worktree_git_write(&f.thread, "stashPush", &json!({"message": "save work"}))
+        .unwrap();
+    let stashes = f.state.worktree_git_stashes(&f.thread, None).unwrap();
+    assert_eq!(stashes["stashes"].as_array().unwrap().len(), 1);
+
+    let applied = f
+        .state
+        .worktree_git_write(&f.thread, "stashApply", &json!({"index": 0}))
+        .unwrap();
+    assert_eq!(applied["status"]["stashCount"], 1);
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tracked.txt")).unwrap(),
+        "stashed edit\n"
+    );
+
+    let dropped = f
+        .state
+        .worktree_git_write(&f.thread, "stashDrop", &json!({"index": 0}))
+        .unwrap();
+    assert_eq!(dropped["status"]["stashCount"], 0);
+}
+
+#[tokio::test]
+async fn checkpoint_restore_single_file_preserves_others_and_preview_lists_later_edits() {
+    let f = Fixture::new().await;
+    // Start of turn: tracked.txt="hello\n", keep.txt="keep-before\n"
+    std::fs::write(f.repo.join("keep.txt"), "keep-before\n").unwrap();
+    run_git(&f.repo, &["add", "keep.txt"]);
+    run_git(
+        &f.repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "add keep",
+        ],
+    );
+    f.state
+        .capture_turn_checkpoints(&f.thread, "turn-single", "start");
+
+    // Agent modifies tracked.txt, keep.txt, and creates created.txt during the turn.
+    std::fs::write(f.repo.join("tracked.txt"), "agent-edit\n").unwrap();
+    std::fs::write(f.repo.join("keep.txt"), "agent-keep-edit\n").unwrap();
+    std::fs::write(f.repo.join("created.txt"), "agent-created\n").unwrap();
+    f.state
+        .capture_turn_checkpoints(&f.thread, "turn-single", "end");
+
+    // User makes a later edit to keep.txt AFTER the turn finished.
+    std::fs::write(f.repo.join("keep.txt"), "user-later-edit\n").unwrap();
+
+    // Preview restoring before the turn must list keep.txt in laterEdits!
+    let preview = f
+        .state
+        .checkpoint_preview(
+            &f.thread,
+            &json!({"turnId": "turn-single", "phase": "start"}),
+        )
+        .unwrap();
+    let later = preview["laterEdits"].as_array().unwrap();
+    assert!(
+        later.iter().any(|item| item["path"] == "keep.txt"),
+        "laterEdits should include keep.txt: {later:?}"
+    );
+    assert!(
+        later.iter().all(|item| item["path"] != "tracked.txt"),
+        "tracked.txt had no edits after turn end: {later:?}"
+    );
+
+    // Restore ONLY tracked.txt and created.txt from before the turn; keep.txt must remain untouched!
+    let restored = f
+        .state
+        .checkpoint_restore(
+            &f.thread,
+            &json!({"turnId": "turn-single", "phase": "start", "paths": ["tracked.txt", "created.txt"]}),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored["restored"], true);
+    let undo_id = restored["undoId"].as_str().unwrap().to_owned();
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tracked.txt")).unwrap(),
+        "initial\n"
+    );
+    assert!(!f.repo.join("created.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("keep.txt")).unwrap(),
+        "user-later-edit\n"
+    );
+
+    // Undo restores everything cleanly back to before the partial restore.
+    f.state.checkpoint_undo(&f.thread, &undo_id).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("tracked.txt")).unwrap(),
+        "agent-edit\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("created.txt")).unwrap(),
+        "agent-created\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("keep.txt")).unwrap(),
+        "user-later-edit\n"
+    );
+}

@@ -1044,7 +1044,6 @@
 }
 
 .thread-git-files {
-  order: 1;
   display: flex;
   flex-direction: column;
   flex: 0 0 auto;
@@ -1076,7 +1075,6 @@
 }
 
 .thread-git-resizer {
-  order: 2;
   flex: none;
   height: 6px;
   cursor: row-resize;
@@ -1098,7 +1096,6 @@
 }
 
 .thread-git-diff {
-  order: 3;
   display: flex;
   flex-direction: column;
   flex: 1 1 0;
@@ -1109,7 +1106,6 @@
 }
 
 .thread-git-commit-slot {
-  order: 4;
   flex: none;
   border-top: 1px solid var(--theme-border);
   background: var(--theme-surface);
@@ -2156,7 +2152,6 @@
 
   .thread-git-commit-slot {
     grid-area: commit;
-    order: initial;
     border-top: 0;
     border-right: 1px solid var(--theme-border);
     border-bottom: 1px solid var(--theme-border);
@@ -2169,7 +2164,6 @@
 
   .thread-git-files {
     grid-area: files;
-    order: initial;
     height: auto;
     min-height: 0;
     max-height: none;
@@ -2179,7 +2173,6 @@
 
   .thread-git-diff {
     grid-area: diff;
-    order: initial;
   }
 
   .thread-git-resizer,

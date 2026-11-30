@@ -3,15 +3,17 @@ import type { ReactElement } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
+import { detail as reviewDetailFixture } from './review/fixtures.test-data';
 import { PullRequestsPanel } from './PullRequestsPanel';
 
 const render = (ui: ReactElement) => baseRender(ui, { wrapper: MemoryRouter });
 
 const request = vi.hoisted(() => vi.fn());
+const deviceRequest = vi.hoisted(() => vi.fn());
 const action = vi.hoisted(() => vi.fn());
 const confirmAsync = vi.hoisted(() => vi.fn(() => Promise.resolve(true)));
 
-vi.mock('../../../lib/api', () => ({ request }));
+vi.mock('../../../lib/api', () => ({ request, deviceRequest }));
 vi.mock('./api', () => ({ sourceRoot: () => 'api', sourceAction: action }));
 vi.mock('@pockymoe/thread-ui', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@pockymoe/thread-ui')>();
@@ -25,9 +27,42 @@ beforeEach(() => {
   localStorage.clear();
   setLocale('en');
   request.mockReset();
+  deviceRequest.mockReset();
   action.mockReset();
   confirmAsync.mockClear();
-  request.mockImplementation(async (path: string) => {
+
+  deviceRequest.mockImplementation(async (_device: unknown, path: string) => {
+    if (path.includes('/git/branches')) {
+      return {
+        current: 'feat/auth',
+        detached: false,
+        branches: [
+          { name: 'feat/auth', upstream: 'origin/feat/auth', ahead: 1, behind: 0, remote: false },
+          { name: 'main', upstream: 'origin/main', ahead: 0, behind: 0, remote: false },
+          { name: 'origin/main', ahead: 0, behind: 0, remote: true },
+        ],
+      };
+    }
+    return {};
+  });
+
+  request.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path.includes('/source-control/pull-requests/detail')) {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as { url?: string };
+      const isMerged = parsed.url?.endsWith('/39');
+      return reviewDetailFixture({
+        url: parsed.url ?? 'https://github.com/a/b/pull/42',
+        number: isMerged ? 39 : 42,
+        title: isMerged ? 'Already merged' : 'Review me',
+        state: isMerged ? 'merged' : 'open',
+        mergeState: isMerged ? 'conflicts' : 'clean',
+        mergeable: !isMerged,
+        headSha: isMerged ? 'merged-head' : 'reviewed-head',
+      });
+    }
+    if (path.includes('/source-control/pull-requests/update') || path.includes('/source-control/pull-requests/')) {
+      return { ok: true };
+    }
     if (path.includes('/source-control/pull-requests')) {
       return {
         state: 'open',
@@ -74,12 +109,10 @@ beforeEach(() => {
       ],
     };
   });
+
   action.mockImplementation(async (_thread: string, op: string) => {
-    if (op === 'show') {
-      return { data: { title: 'Review me', body: '**Summary** details', head: { sha: 'reviewed-head' }, state: 'open' } };
-    }
     if (op === 'watchStatus') return { state: { active: false } };
-    if (op === 'checks') return { data: { check_runs: [{ name: 'cargo test', conclusion: 'success' }] } };
+    if (op === 'cleanup') return { suggestions: [] };
     if (op === 'list') {
       return {
         data: [
@@ -91,80 +124,76 @@ beforeEach(() => {
   });
 });
 
-it('merges only the displayed head via split button and supports choosing merge method', async () => {
-  render(<PullRequestsPanel threadId="thread" workingCopyId="copy" deviceId="device" />);
-  fireEvent.click(await screen.findByRole('button', { name: 'a/b · PR #42' }));
-  await screen.findByRole('heading', { name: /#42 Review me/ });
-
-  // Switch merge method via the split button's menu
-  fireEvent.click(screen.getByRole('button', { name: 'Merge method' }));
-  fireEvent.click(await screen.findByRole('menuitemradio', { name: 'Rebase' }));
-
-  fireEvent.click(screen.getByRole('button', { name: /Merge.*Rebase/ }));
-  await waitFor(() =>
-    expect(action).toHaveBeenCalledWith(
-      'thread',
-      'merge',
-      expect.objectContaining({
-        number: 42,
-        method: 'rebase',
-        expectedHead: 'reviewed-head',
-        workingCopyId: 'copy',
-        url: 'https://github.com/a/b/pull/42',
-      }),
-      'device',
-    ),
+it('opens PullRequestReview directly from a linked PR row (single detail view) and reports phone detail state', async () => {
+  const onDetailOpenChange = vi.fn();
+  render(
+    <PullRequestsPanel
+      threadId="thread"
+      workingCopyId="copy"
+      deviceId="device"
+      repoLabel="a/b · feat/auth"
+      onDetailOpenChange={onDetailOpenChange}
+    />,
   );
+
+  // Enriched linked PR row shows title, Open badge, check mark — and no duplicate Review icon button.
+  const rowBtn = await screen.findByRole('button', { name: /#42.*Review me/ });
+  expect(within(rowBtn).getByText('Open')).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Review #42' })).toBeNull();
+  expect(screen.queryByTestId('pr-detail-card')).toBeNull();
+
+  // Clicking the row enters the unified PullRequestReview directly.
+  fireEvent.click(rowBtn);
+  const review = await screen.findByTestId('pr-review');
+  expect(within(review).getByRole('heading', { name: /Review me/ })).toBeVisible();
+  expect(screen.queryByTestId('pr-detail-card')).toBeNull();
+  expect(onDetailOpenChange).toHaveBeenCalledWith(true);
+
+  // Phone back bar shows repo context and returns to the PR list cleanly.
+  const phoneBar = screen.getByTestId('pr-phone-bar');
+  expect(within(phoneBar).getByText('a/b · feat/auth')).toBeVisible();
+  fireEvent.click(within(phoneBar).getByRole('button', { name: 'Back to pull requests' }));
+  await screen.findByRole('button', { name: /#42.*Review me/ });
+  expect(onDetailOpenChange).toHaveBeenLastCalledWith(false);
 });
 
-it('collapses body to a rendered preview with Edit toggle and exposes tabs + secondary menu', async () => {
-  render(<PullRequestsPanel threadId="thread" />);
-  fireEvent.click(await screen.findByRole('button', { name: 'a/b · PR #42' }));
-  await screen.findByRole('heading', { name: /#42 Review me/ });
+it('shows merged PR state in the unified review view without conflict claim or merge/review controls', async () => {
+  request.mockImplementation(async (path: string) => {
+    if (path.includes('/source-control/pull-requests/detail')) {
+      return reviewDetailFixture({
+        url: 'https://github.com/a/b/pull/39',
+        number: 39,
+        title: 'Already merged',
+        state: 'merged',
+        mergeState: 'conflicts',
+        mergeable: false,
+        headSha: 'merged-head',
+      });
+    }
+    if (path.includes('/source-control/pull-requests')) {
+      return { state: 'all', pulls: [], fetchedAt: '2026-11-29T11:00:00Z', viewers: {}, repositories: [] };
+    }
+    return {
+      links: [
+        { url: 'https://github.com/a/b/pull/39', number: 39, kind: 'pr', repository: { owner: 'a', name: 'b', host: 'github.com', kind: 'github' } },
+      ],
+    };
+  });
 
-  // Rendered preview is shown by default without the title/body form inputs
-  expect(screen.getByText('Summary')).toBeVisible();
-  expect(screen.queryByLabelText('Title')).toBeNull();
-
-  // Clicking Edit opens title/body inputs and Update saves & returns to preview
-  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
-  expect(screen.getByLabelText('Title')).toHaveValue('Review me');
-  fireEvent.change(screen.getByLabelText('Body'), { target: { value: 'Updated notes' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Update' }));
-  await waitFor(() =>
-    expect(action).toHaveBeenCalledWith('thread', 'update', expect.objectContaining({ title: 'Review me', body: 'Updated notes' }), undefined),
-  );
-  expect(await screen.findByText('Updated notes')).toBeVisible();
-  expect(screen.queryByLabelText('Title')).toBeNull();
-
-  // Detail sections are accessible tabs
-  fireEvent.click(screen.getByRole('tab', { name: 'Checks' }));
-  expect(await screen.findByText('cargo test')).toBeVisible();
-
-  // Secondary actions live in the ⋯ menu
-  fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
-  const menu = await screen.findByRole('menu', { name: 'More actions' });
-  expect(within(menu).getByRole('menuitem', { name: 'Ready for review' })).toBeVisible();
-  expect(within(menu).getByRole('menuitem', { name: 'Watch' })).toBeVisible();
-  expect(within(menu).getByRole('menuitem', { name: 'Create worktree' })).toBeVisible();
-  expect(within(menu).getByRole('menuitem', { name: 'Open in browser' })).toHaveAttribute('href', 'https://github.com/a/b/pull/42');
+  render(<PullRequestsPanel threadId="thread" workingCopyId="copy" />);
+  fireEvent.click(await screen.findByRole('button', { name: /a\/b · PR #39/ }));
+  const review = await screen.findByTestId('pr-review');
+  expect(within(review).getByText('Merged')).toBeVisible();
+  expect(within(review).queryByText(/Conflicts/)).toBeNull();
+  expect(within(review).queryByRole('button', { name: /^Merge$/ })).toBeNull();
+  expect(within(review).queryByRole('button', { name: /^Review/ })).toBeNull();
+  expect(within(review).queryByRole('button', { name: 'Request review' })).toBeNull();
 });
 
-it('preserves comment drafts after a failed host request', async () => {
-  render(<PullRequestsPanel threadId="thread" />);
-  fireEvent.click(await screen.findByRole('button', { name: 'a/b · PR #42' }));
-  await screen.findByRole('heading', { name: /#42 Review me/ });
-  action.mockRejectedValueOnce(new Error('Host unavailable'));
-  fireEvent.change(screen.getByLabelText('Comment'), { target: { value: 'Keep this draft' } });
-  fireEvent.click(screen.getByRole('button', { name: /^Comment$/ }));
-  await screen.findByRole('button', { name: 'Why it failed' });
-  expect(screen.getByDisplayValue('Keep this draft')).toBeTruthy();
-});
-
-it('shows setup failure and output while retaining the created worktree result', async () => {
-  render(<PullRequestsPanel threadId="thread" />);
-  fireEvent.click(await screen.findByRole('button', { name: 'a/b · PR #42' }));
-  await screen.findByRole('heading', { name: /#42 Review me/ });
+it('shows Create worktree setup failure and output inside the unified review view', async () => {
+  render(<PullRequestsPanel threadId="thread" workingCopyId="copy" />);
+  fireEvent.click(await screen.findByRole('button', { name: /#42.*Review me/ }));
+  await screen.findByRole('heading', { name: /Review me/ });
   action.mockResolvedValueOnce({
     workingCopy: { path: '/tmp/new-copy' },
     setup: { completed: false, error: 'Setup command 1 failed', output: ['Installing dependencies', 'Missing local fixture'] },
@@ -176,25 +205,78 @@ it('shows setup failure and output while retaining the created worktree result',
   expect(screen.getByText(/Missing local fixture/)).toBeTruthy();
 });
 
-it('shows merged state when the host closes a successfully merged PR and disables merge controls', async () => {
-  action.mockImplementation(async (_thread: string, op: string) =>
-    op === 'show'
-      ? { data: { title: 'Already merged', head: { sha: 'merged-head' }, state: 'closed', merged: true } }
-      : op === 'watchStatus'
-        ? { state: { active: false } }
-        : { data: [] },
+it('pre-fills New pull request with current branch and default branch, folds Stack on PR, and gates Publish repository on missing remote', async () => {
+  request.mockImplementation(async (path: string) => {
+    if (path.includes('/pull-requests')) return { links: [] };
+    return {};
+  });
+
+  // Repository WITH a remote (hasRemote=true / origin/main branch): must NOT offer "Publish repository".
+  const { unmount } = render(
+    <PullRequestsPanel
+      threadId="thread"
+      workingCopyId="copy"
+      currentBranch="feat/auth"
+      defaultBranch="main"
+      hasRemote
+    />,
   );
+  await screen.findByText('No linked pull requests or issues');
+  expect(screen.queryByText('Publish repository')).toBeNull();
+  // Cleanup suggestions stays hidden when there are 0 suggestions.
+  expect(screen.queryByRole('button', { name: /Cleanup suggestions/ })).toBeNull();
+
+  // Open New pull request: Head branch pre-filled with feat/auth, Base branch pre-filled with main, Stack folded.
+  fireEvent.click(screen.getByRole('button', { name: 'New pull request' }));
+  const form = await screen.findByTestId('pr-create-form');
+  expect(within(form).getByLabelText('Head branch')).toHaveValue('feat/auth');
+  expect(within(form).getByRole('combobox', { name: 'Base branch' })).toHaveTextContent('main');
+  const advanced = form.querySelector('details.pr-advanced')!;
+  expect(advanced).not.toHaveAttribute('open');
+  expect(within(form).getByText('Advanced options')).toBeVisible();
+  unmount();
+
+  // Repository confirmed WITHOUT any remote: offers "Publish repository" and shows Cleanup suggestions count when present.
+  deviceRequest.mockResolvedValueOnce({ current: 'main', detached: false, branches: [{ name: 'main', ahead: 0, behind: 0, remote: false }] });
+  action.mockImplementation(async (_thread: string, op: string) => {
+    if (op === 'cleanup') return { suggestions: [{ workingCopyId: 'wc-old', path: '/tmp/wt-old' }] };
+    return { data: [] };
+  });
+  render(<PullRequestsPanel threadId="thread" workingCopyId="copy" currentBranch="main" hasRemote={false} />);
+  expect(await screen.findByText('Publish repository', { selector: 'summary' })).toBeVisible();
+  expect(await screen.findByRole('button', { name: 'Cleanup suggestions (1)' })).toBeVisible();
+});
+
+it('preserves comment drafts for a linked issue after a failed host request', async () => {
+  request.mockImplementation(async (path: string) => {
+    if (path.includes('/pull-requests')) {
+      return {
+        links: [
+          { url: 'https://github.com/a/b/issues/11', number: 11, kind: 'issue', repository: { owner: 'a', name: 'b', host: 'github.com', kind: 'github' } },
+        ],
+      };
+    }
+    return {};
+  });
+  action.mockImplementation(async (_thread: string, op: string) => {
+    if (op === 'show') return { data: { title: 'Track bug', body: 'Repro steps', state: 'open' } };
+    if (op === 'cleanup') return { suggestions: [] };
+    return { data: [] };
+  });
+
   render(<PullRequestsPanel threadId="thread" />);
-  fireEvent.click(await screen.findByRole('button', { name: 'a/b · PR #42' }));
-  await screen.findByText('State: Merged');
-  expect(screen.getByRole('button', { name: /Merge ·/ })).toBeDisabled();
-  expect(screen.getByRole('button', { name: 'Merge method' })).toBeDisabled();
-  expect(screen.getByRole('button', { name: 'Auto-merge' })).toBeDisabled();
+  fireEvent.click(await screen.findByRole('button', { name: 'a/b · Issues #11' }));
+  await screen.findByRole('heading', { name: /#11 Track bug/ });
+  action.mockRejectedValueOnce(new Error('Host unavailable'));
+  fireEvent.change(screen.getByLabelText('Comment'), { target: { value: 'Keep this draft' } });
+  fireEvent.click(screen.getByRole('button', { name: /^Comment$/ }));
+  await screen.findByRole('button', { name: 'Why it failed' });
+  expect(screen.getByDisplayValue('Keep this draft')).toBeTruthy();
 });
 
 it('remembers the state filter per browser, sends state to host list, and keeps All pull requests in the dock', async () => {
   render(<PullRequestsPanel threadId="thread" />);
-  await screen.findByRole('button', { name: 'a/b · PR #42' });
+  await screen.findByRole('button', { name: /#42.*Review me/ });
 
   // Explicit Open in new page link points to /pull-requests, while All pull requests stays in dock
   expect(screen.getByRole('link', { name: 'Open in new page' })).toHaveAttribute('href', '/pull-requests');
@@ -209,7 +291,7 @@ it('remembers the state filter per browser, sends state to host list, and keeps 
     expect(action).toHaveBeenCalledWith('thread', 'list', expect.objectContaining({ kind: 'pr', state: 'merged' }), undefined),
   );
   expect(await screen.findByText('Merged · 1 pull request')).toBeVisible();
-  expect(screen.getByText('#99 Merged cleanup')).toBeVisible();
+  expect(screen.getByRole('button', { name: '#99 Merged cleanup' })).toBeVisible();
 
   // Clicking All pull requests opens the list inside the dock with an explicit Open in new page link
   fireEvent.click(screen.getByRole('button', { name: 'All pull requests' }));

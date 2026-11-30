@@ -749,3 +749,270 @@
 @media (max-width: 639px) {
   .pr-settings .relay-input, .pr-long-textarea { font-size: 16px; }
 }
+
+/* ============================================================================
+   G1-20: Unified PR review in dock, state badges, enriched linked rows,
+   advanced New PR options, and phone outer-Git-header collapse.
+   ============================================================================ */
+.pr-state-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--theme-border);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.pr-state-badge svg { width: 12px; height: 12px; flex: none; }
+.pr-state-badge[data-state='open'] {
+  color: var(--status-success-fg);
+  background: var(--status-success-bg);
+  border-color: var(--status-success-border);
+}
+.pr-state-badge[data-state='merged'] {
+  color: color-mix(in oklch, var(--status-info-fg) 62%, var(--status-danger-fg));
+  background: color-mix(in oklch, var(--status-info-bg) 62%, var(--status-danger-bg));
+  border-color: color-mix(in oklch, var(--status-info-border) 62%, var(--status-danger-border));
+}
+.pr-state-badge[data-state='closed'] {
+  color: var(--status-neutral-fg, var(--theme-fg-muted));
+  background: var(--status-neutral-bg, var(--theme-surface));
+  border-color: var(--status-neutral-border, var(--theme-border));
+}
+.pr-state-badge[data-state='draft'] {
+  color: var(--theme-fg-muted);
+  background: var(--theme-surface);
+  border-color: var(--theme-border);
+  border-style: dashed;
+}
+
+.pr-dock-review {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  height: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+.pr-dock-review > .pr-review {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.pr-phone-bar {
+  display: none;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 10px 0 4px;
+  border-bottom: 1px solid var(--theme-border);
+  background: var(--theme-surface);
+  color: var(--theme-fg);
+}
+.pr-phone-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  min-height: 40px;
+  padding: 0 8px 0 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--theme-fg);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pr-phone-back:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: -2px;
+}
+.pr-phone-bar-meta {
+  margin-left: auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--theme-fg-muted);
+}
+
+/* On a phone (< 640px), opening a PR collapses the outer Git header to one back bar. */
+@media (max-width: 639px) {
+  .thread-git-panel[data-pr-detail='true'] > .thread-git-where,
+  .thread-git-panel[data-pr-detail='true'] > .git-sync-wrap,
+  .thread-git-panel[data-pr-detail='true'] > .thread-git-action-line,
+  .thread-git-panel[data-pr-detail='true'] > .git-notice,
+  .thread-git-panel[data-pr-detail='true'] > .thread-git-details,
+  .thread-git-panel[data-pr-detail='true'] > .thread-git-recent,
+  .thread-git-panel[data-pr-detail='true'] > .thread-git-nav-bar {
+    display: none;
+  }
+  .thread-git-panel[data-pr-detail='true'] .pr-phone-bar {
+    display: flex;
+  }
+  .thread-git-panel[data-pr-detail='true'] .pr-dock-review .pr-review-head > .pr-back {
+    display: none;
+  }
+  .thread-git-panel[data-pr-detail='true'] .pr-dock-review .pr-review-title {
+    grid-column: 1 / 3;
+  }
+}
+
+.pr-linked-item-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pr-linked-item-primary {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+}
+.pr-linked-num {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  color: var(--theme-fg-muted);
+  font-weight: 600;
+}
+.pr-linked-item-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 7px;
+  min-width: 0;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--theme-fg-muted);
+}
+
+.pr-dock-panel .pr-browse-open-btn {
+  display: block;
+  width: 100%;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--theme-fg);
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+@media (hover: hover) {
+  .pr-dock-panel .pr-browse-open-btn:hover {
+    background: transparent;
+    color: var(--theme-accent-strong, var(--theme-accent-solid));
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+}
+
+.pr-advanced {
+  border: 1px solid var(--theme-border);
+  border-radius: 6px;
+  padding: 6px 9px;
+  background: var(--theme-surface);
+}
+.pr-advanced > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--theme-fg-soft, var(--theme-fg-muted));
+}
+.pr-advanced > summary:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.pr-advanced-body {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+.pr-field-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--theme-fg-muted);
+}
+
+.pr-desc-edit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  min-height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--theme-border);
+  border-radius: 6px;
+  background: var(--theme-surface);
+  color: var(--theme-fg-soft, var(--theme-fg));
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.pr-desc-edit-btn:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: 1px;
+}
+@media (hover: hover) {
+  .pr-desc-edit-btn:hover:not(:disabled) {
+    background: var(--theme-hover);
+    color: var(--theme-fg);
+  }
+}
+
+.pr-worktree-result {
+  display: grid;
+  gap: 6px;
+  margin: 8px 12px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--theme-border);
+  border-radius: 8px;
+  background: var(--theme-surface);
+  font-size: 12.5px;
+}
+.pr-worktree-result-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pr-worktree-output {
+  margin: 0;
+  padding: 6px 8px;
+  max-height: 160px;
+  overflow: auto;
+  border: 1px solid var(--theme-border);
+  border-radius: 6px;
+  background: var(--theme-panel);
+  font-size: 11.5px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+:root[data-theme-preset='terminal'] :is(
+  .pr-state-badge,
+  .pr-advanced,
+  .pr-desc-edit-btn,
+  .pr-worktree-result,
+  .pr-worktree-output,
+  .pr-phone-back
+) {
+  border-radius: 0;
+}

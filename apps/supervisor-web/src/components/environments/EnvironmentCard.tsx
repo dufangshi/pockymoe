@@ -7,7 +7,22 @@ import { environmentText as t } from '../../lib/environmentI18n';
 import { environmentRequestText as rt } from '../../lib/environmentRequestI18n';
 import { environmentActions, environmentError } from './model';
 import { EnvironmentConfirmation } from './EnvironmentConfirmation';
-import { EnvironmentStateMark, Fact, ThreadRef, limitsText, sameLimits } from './ui';
+import { EnvironmentStateMark, Fact, Tag, ThreadRef, limitsText, sameLimits } from './ui';
+
+const SIGN_IN_LABELS: Record<string, string> = {
+  codex: 'Codex',
+  claude: 'Claude Code',
+  github: 'GitHub CLI',
+  gemini: 'Gemini CLI',
+  grok: 'Grok',
+  deepseek: 'DeepSeek',
+  opencode: 'OpenCode',
+  antigravity: 'Antigravity',
+};
+
+export function signInDisplayName(harness: string): string {
+  return SIGN_IN_LABELS[harness.toLowerCase()] ?? harness;
+}
 
 /** Start/stop, rebuild and destroy for one environment. Rebuild and destroy
     confirm first (Cancel focused); destroy is set apart in the danger color. */
@@ -44,12 +59,32 @@ export function EnvironmentLifecycle({ environment: env, deviceId, onUpdate, dis
 
 /** Where an environment's files come from and what limits it has. */
 export function EnvironmentFacts({ environment: env, connection, showThread = false }: { environment: EnvironmentDto; connection?: EnvironmentConnectionDto | undefined; showThread?: boolean }) {
+  const { t: tr } = useI18n();
   const observed = env.observedLimits;
+  const extraMounts = env.extraMounts ?? [];
+  const signInMounts = env.signInMounts ?? [];
   return <dl className="env-facts is-compact">
     {connection && <Fact label={t('connection')} note={<code>{connection.image}</code>}>{connection.name} <span className="env-dim">· Dokploy · {t('generationN', { n: formatNumber(env.generation) })}</span></Fact>}
-    {showThread && <Fact label={t('thread')}><span className="env-id"><code>{env.threadId}</code><CopyButton value={env.threadId} label={rt('copyThread')} /></span></Fact>}
+    {showThread && env.threadId && <Fact label={t('thread')}><span className="env-id"><code>{env.threadId}</code><CopyButton value={env.threadId} label={rt('copyThread')} /></span></Fact>}
     <Fact label={t('workspace')}><PathChip path={env.workspacePath} label={t('copyAbsolutePath')} /></Fact>
     {env.worktreePath && env.worktreePath !== env.workspacePath && <Fact label={t('worktree')}><PathChip path={env.worktreePath} label={t('copyAbsolutePath')} /></Fact>}
+    {extraMounts.length > 0 && <Fact label={tr('environments.card.extraMounts')}>
+      <ul className="env-fact-list">
+        {extraMounts.map(mount => <li key={mount.source} className="env-fact-list-item">
+          <PathChip path={mount.source} label={t('copyAbsolutePath')} />
+          <Tag tone={mount.readOnly ? 'neutral' : 'warning'}>{tr(mount.readOnly ? 'environments.create.mountReadOnly' : 'environments.create.mountReadWrite')}</Tag>
+        </li>)}
+      </ul>
+    </Fact>}
+    {signInMounts.length > 0 && <Fact label={tr('environments.card.signInMounts')}>
+      <ul className="env-fact-list">
+        {signInMounts.map(mount => <li key={`${mount.harness}:${mount.source}`} className="env-fact-list-item">
+          <strong>{signInDisplayName(mount.harness)}</strong>
+          <PathChip path={mount.source} label={t('copyAbsolutePath')} />
+          <Tag tone={mount.readOnly ? 'neutral' : 'warning'}>{tr(mount.readOnly ? 'environments.create.signInReadOnlyTag' : 'environments.create.signInReadWriteTag')}</Tag>
+        </li>)}
+      </ul>
+    </Fact>}
     <Fact label={t('resources')} note={t('diskQuota')}>{limitsText(env.limits)}</Fact>
     <Fact label={t('observedLimits')}>{!observed ? <span className="env-dim">{t('notObserved')}</span>
       : sameLimits(observed, env.limits) ? <span className="env-ok">{t('observedVerified')}</span> : limitsText(observed)}</Fact>
@@ -62,15 +97,26 @@ export function EnvironmentCard({ environment: env, connection, deviceId, onUpda
   /** The thread it runs, by title. */
   threadTitle?: string | undefined;
 }) {
-  useI18n();
+  const { t: tr } = useI18n();
   const [expanded, setExpanded] = useState(false);
+  const signIns = env.signInMounts ?? [];
   return <article className="env-item" aria-label={env.name} data-state={env.state}>
     <div className="env-item-head">
       <button type="button" className="env-expand" aria-expanded={expanded} aria-label={`${env.name} · ${t('environmentDetails')}`} onClick={() => setExpanded(value => !value)}>
         <ChevronRight aria-hidden="true" />
         <span className="env-row-main">
-          <span className="env-row-title">{env.name}</span>
-          <span className="env-row-meta"><span>{connection?.name ?? 'Dokploy'}</span><span>{limitsText(env.limits)}</span><ThreadRef threadId={env.threadId} title={threadTitle} /></span>
+          <span className="env-row-title-line">
+            <span className="env-row-title">{env.name}</span>
+            {env.createdBy === 'agent' && <Tag tone="accent">{tr('environments.card.createdByAgent')}</Tag>}
+            {signIns.map(mount => <Tag key={`${mount.harness}:${mount.source}`} tone={mount.readOnly ? 'neutral' : 'warning'}>
+              {tr('environments.card.signInBadge', { value1: signInDisplayName(mount.harness) })}
+            </Tag>)}
+          </span>
+          <span className="env-row-meta">
+            <span>{connection?.name ?? 'Dokploy'}</span>
+            <span>{limitsText(env.limits)}</span>
+            {env.threadId ? <ThreadRef threadId={env.threadId} title={threadTitle} /> : <span>{tr('environments.card.unassigned')}</span>}
+          </span>
         </span>
       </button>
       <EnvironmentStateMark state={env.state} />

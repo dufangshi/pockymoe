@@ -31,7 +31,8 @@ it('find opens collapsed files, shows match counts, and hunk icon buttons write 
   fireEvent.change(screen.getByRole('textbox', { name: 'Find in diff' }), { target: { value: 'after' } });
   expect(screen.getByText('1 / 1')).toBeVisible();
   expect(container.querySelector('[data-text="after"]')).toHaveAttribute('data-match', 'true');
-  fireEvent.click(screen.getAllByRole('button', { name: 'Stage hunk' })[1]!);
+  expect(screen.getByRole('button', { name: 'Collapse file diff: a.rs' })).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'Stage hunk 2 of a.rs' }));
   expect(write).toHaveBeenCalledWith('git/stage', { patch: hunkPatches(patch).get('a.rs')![1] });
 });
 
@@ -91,7 +92,7 @@ it('renders Unstage hunk icon button for index diffs and applies data-wrap', () 
     <ReviewPatch patch={patch} parsed={parsePatch(patch)} single={false} onSelect={() => {}} split={false} collapsed={false} wrap area="index" write={write} busy={false} />,
   );
   expect(container.querySelector('.thread-git-review')).toHaveAttribute('data-wrap', 'true');
-  fireEvent.click(screen.getAllByRole('button', { name: 'Unstage hunk' })[0]!);
+  fireEvent.click(screen.getByRole('button', { name: 'Unstage hunk 1 of a.rs' }));
   expect(write).toHaveBeenCalledWith('git/unstage', { patch: hunkPatches(patch).get('a.rs')![0] });
 });
 
@@ -139,6 +140,33 @@ it('shows old -> new rename banner in single-file diffs even when patch omits re
   const banner = screen.getByTestId('git-rename-banner');
   expect(banner).toHaveTextContent('Renamed from src/old_router.ts');
   expect(banner).toHaveTextContent('src/router.ts');
+});
+
+it('captures Ctrl+F inside the diff without propagating and restores focus on Escape', async () => {
+  setLocale('en');
+  const parentKeyDown = vi.fn();
+  const { container } = render(
+    <div onKeyDown={parentKeyDown}>
+      <ReviewPatch patch={patch} parsed={parsePatch(patch)} single={false} onSelect={() => {}} split={false} collapsed={false} area="worktree" write={undefined} busy={false} />
+    </div>,
+  );
+  const diffRoot = container.querySelector<HTMLElement>('.thread-git-patch')!;
+  expect(diffRoot).toHaveAttribute('data-native-find', 'true');
+
+  // Focus a control inside the diff, press Ctrl+F -> diff Find opens, parent handler never fires.
+  const collapseBtn = screen.getByRole('button', { name: 'Collapse file diff: a.rs' });
+  collapseBtn.focus();
+  expect(document.activeElement).toBe(collapseBtn);
+  fireEvent.keyDown(collapseBtn, { key: 'f', ctrlKey: true });
+  const findInput = await screen.findByRole('textbox', { name: 'Find in diff' });
+  await waitFor(() => expect(document.activeElement).toBe(findInput));
+  expect(parentKeyDown).not.toHaveBeenCalled();
+
+  // Press Escape in Find -> closes Find without propagating Escape and returns focus to collapseBtn.
+  fireEvent.keyDown(findInput, { key: 'Escape' });
+  expect(screen.queryByRole('textbox', { name: 'Find in diff' })).toBeNull();
+  expect(parentKeyDown).not.toHaveBeenCalled();
+  await waitFor(() => expect(document.activeElement).toBe(collapseBtn));
 });
 
 it('addresses Git-quoted UTF-8 paths without changing patch bytes', () => {

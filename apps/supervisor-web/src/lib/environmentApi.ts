@@ -27,6 +27,27 @@ export interface EnvironmentBudgetDto {
   reservedMemoryBytes: number;
 }
 export interface EnvironmentLimits { cpu: number; memoryBytes: number; pids: number; nofile: number }
+export interface PartialEnvironmentLimits {
+  cpu?: number | null;
+  memoryBytes?: number | null;
+  pids?: number | null;
+  nofile?: number | null;
+  diskBytes?: number | null;
+}
+export interface ExtraMountSpec {
+  source: string;
+  readOnly: boolean;
+}
+export interface SignInPickSpec {
+  harness: string;
+  readOnly?: boolean | null;
+}
+export interface EnvironmentSignInMountDto {
+  harness: string;
+  source: string;
+  target: string;
+  readOnly: boolean;
+}
 export type EnvironmentState = 'creating' | 'stopped' | 'starting' | 'running' | 'stopping' | 'error' | 'destroyed' | 'interrupted';
 export interface EnvironmentDto {
   id: string;
@@ -34,6 +55,8 @@ export interface EnvironmentDto {
   connectionId: string;
   provider: 'dokploy';
   threadId: string;
+  workspaceId?: string | null;
+  createdBy?: 'owner' | 'agent' | string;
   generation: number;
   state: EnvironmentState;
   containerId?: string | null;
@@ -41,6 +64,8 @@ export interface EnvironmentDto {
   workspacePath: string;
   worktreePath?: string | null;
   mounts: { source: string; target: string; readOnly: boolean }[];
+  extraMounts?: ExtraMountSpec[];
+  signInMounts?: EnvironmentSignInMountDto[];
   limits: EnvironmentLimits;
   observedLimits?: EnvironmentLimits | null;
   lastError?: string | null;
@@ -52,6 +77,87 @@ export interface EnvironmentsDto {
   connections: EnvironmentConnectionDto[];
   environments: EnvironmentDto[];
   budget: EnvironmentBudgetDto;
+}
+export interface DokployJobDto {
+  state: 'running' | 'succeeded' | 'failed';
+  action: 'install' | 'update' | 'pullImage';
+  command: string;
+  logs: string;
+  error?: string | null;
+  startedAt: string;
+  finishedAt?: string | null;
+}
+export type DokployStatusState = 'notInstalled' | 'stopped' | 'running' | 'unsupportedVersion';
+export interface DokployStatusDto {
+  state: DokployStatusState;
+  dockerAvailable: boolean;
+  dockerError?: string | null;
+  storageDriver?: string | null;
+  diskQuotaSupported: boolean;
+  hostCpus?: number | null;
+  hostMemoryBytes?: number | null;
+  version?: string | null;
+  supportedVersionRange: string;
+  recommendedVersion: string;
+  updateAvailable: boolean;
+  detectedVia: string;
+  localUrl?: string | null;
+  serviceName?: string | null;
+  connected: boolean;
+  connectedConnectionId?: string | null;
+  defaultImage: string;
+  defaultImagePulled: boolean;
+  defaultAllowedRoots: string[];
+  defaultLimits: EnvironmentLimits;
+  canInstall: boolean;
+  installCommand: string;
+  canUpdate: boolean;
+  updateCommand?: string | null;
+  pullImageCommand: string;
+  job?: DokployJobDto | null;
+}
+export interface ConnectDokployInput {
+  apiKey: string;
+  baseUrl?: string;
+  name?: string;
+  allowedRoots?: string[];
+  image?: string;
+}
+export type PathValidationStatus = 'exists' | 'notFound' | 'notDirectory' | 'outsideAllowedRoots' | 'forbidden' | 'invalid';
+export interface ValidateEnvironmentPathResponse {
+  status: PathValidationStatus;
+  canonicalPath?: string | null;
+  canAllowRoot: boolean;
+  detail?: string | null;
+}
+export interface HarnessSignInOptionDto {
+  id: string;
+  name: string;
+  installed: boolean;
+  supported: boolean;
+  available: boolean;
+  sourcePath?: string | null;
+  targetPath?: string | null;
+  readOnlySufficient: boolean;
+  readOnlyMode: boolean;
+  readOnlyOptionAvailable: boolean;
+  readOnlySourcePath?: string | null;
+  readOnlyTargetPath?: string | null;
+  environmentVariables: string[];
+  egressHosts: string[];
+  inDefaultImage: boolean;
+  noteKey: string;
+  detail?: string | null;
+}
+export interface CreateEnvironmentInput {
+  connectionId?: string;
+  threadId?: string;
+  workspaceId?: string;
+  name?: string;
+  limits?: PartialEnvironmentLimits;
+  extraMounts?: ExtraMountSpec[];
+  signInPicks?: SignInPickSpec[];
+  egressHosts?: string[];
 }
 export interface ThreadEnvironmentDto {
   environment: EnvironmentDto | null;
@@ -101,6 +207,34 @@ const json = (method: string, body?: unknown): RequestInit => ({ method, ...(bod
 export function fetchEnvironments(deviceId?: string | null, signal?: AbortSignal) {
   return deviceRequest<EnvironmentsDto>(deviceId, root, { cache: 'no-store', ...(signal ? { signal } : {}) });
 }
+export function fetchDokployStatus(deviceId?: string | null, signal?: AbortSignal) {
+  return deviceRequest<DokployStatusDto>(deviceId, `${root}/dokploy/status`, { cache: 'no-store', ...(signal ? { signal } : {}) });
+}
+export function connectDokploy(input: ConnectDokployInput, deviceId?: string | null) {
+  return deviceRequest<EnvironmentConnectionDto>(deviceId, `${root}/dokploy/connect`, json('POST', input));
+}
+export function installDokploy(deviceId?: string | null) {
+  return deviceRequest<DokployJobDto>(deviceId, `${root}/dokploy/install`, json('POST', {}));
+}
+export function updateDokploy(targetVersion?: string, deviceId?: string | null) {
+  return deviceRequest<DokployJobDto>(deviceId, `${root}/dokploy/update`, json('POST', targetVersion ? { targetVersion } : {}));
+}
+export function pullDokployImage(image?: string, deviceId?: string | null) {
+  return deviceRequest<DokployJobDto>(deviceId, `${root}/dokploy/pull-image`, json('POST', image ? { image } : {}));
+}
+export function validateEnvironmentPath(path: string, connectionId?: string | null, deviceId?: string | null, signal?: AbortSignal) {
+  return deviceRequest<ValidateEnvironmentPathResponse>(
+    deviceId,
+    `${root}/validate-path`,
+    { ...json('POST', { path, ...(connectionId ? { connectionId } : {}) }), ...(signal ? { signal } : {}) },
+  );
+}
+export function allowEnvironmentRoot(connectionId: string, path: string, deviceId?: string | null) {
+  return deviceRequest<EnvironmentConnectionDto>(deviceId, `${root}/connections/${encodeURIComponent(connectionId)}/allow-root`, json('POST', { path }));
+}
+export function fetchSignInOptions(deviceId?: string | null, signal?: AbortSignal) {
+  return deviceRequest<HarnessSignInOptionDto[]>(deviceId, `${root}/sign-in-options`, { cache: 'no-store', ...(signal ? { signal } : {}) });
+}
 export function saveEnvironmentConnection(id: string, input: UpdateEnvironmentConnection, deviceId?: string | null) {
   // An empty write-only field means keep the stored key, never erase it.
   const { apiKey, ...fields } = input;
@@ -112,8 +246,8 @@ export function testEnvironmentConnection(id: string, deviceId?: string | null) 
 export function saveEnvironmentBudget(input: EnvironmentBudgetDto, deviceId?: string | null) {
   return deviceRequest<EnvironmentBudgetDto>(deviceId, `${root}/budget`, json('PUT', input));
 }
-export function createEnvironment(input: { connectionId: string; threadId: string; name?: string }, deviceId?: string | null) {
-  return deviceRequest<EnvironmentDto>(deviceId, root, json('POST', input), input.threadId);
+export function createEnvironment(input: CreateEnvironmentInput, deviceId?: string | null) {
+  return deviceRequest<EnvironmentDto>(deviceId, root, json('POST', input), input.threadId || undefined);
 }
 export function actOnEnvironment(id: string, action: EnvironmentAction, deviceId?: string | null) {
   return deviceRequest<EnvironmentDto>(deviceId, `${root}/${encodeURIComponent(id)}/${action}`, json('POST'));

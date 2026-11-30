@@ -15,20 +15,25 @@ authentication and Git SSH/HTTPS transport credentials are separate.
 Thread tools → Linked PRs and issues shows the thread's links and watch status.
 The Git panel's PR view uses a fixed header and browse toolbar above one
 scrollable dock body (at every dock width and on phones). It lists linked PRs
-and issues, accepts manual links, browses host items with a per-browser state
-filter (`open`, `merged`, `closed`, `all`; default `open`, showing the active
-state and item count) and creates PRs or issues. The "All pull requests" list
-icon opens the device-wide PR list in place inside the dock without leaving the
-thread; opening the standalone `/pull-requests` page is an explicit "Open in
-new page" control with an external-page icon. PR creation pushes the current
-branch if it has no upstream. PR detail groups primary merge controls (a Merge
-split button with method selection and Auto-merge), secondary actions in a `⋯`
-menu (Ready for review, Watch/Unwatch, Create worktree, Review, Open in
-browser), a rendered Markdown body preview with an Edit toggle, and
-Comments/Checks/Reviews/Commits/Files tabs. Update title/body, comment,
-ready-for-review, auto-merge and guarded merge depend on the host. A merge
-requires the head SHA the caller reviewed. GitHub, GitLab and Forgejo receive
-the expected SHA in the host write itself.
+(enriched with title, state badge, and check mark) and issues, accepts manual
+links, browses host items with a per-browser state filter (`open`, `merged`,
+`closed`, `all`; default `open`, showing the active state and item count), and
+creates PRs or issues. "New pull request" pre-fills the current branch as head
+and the default branch as base (folding "Stack on PR" under Advanced options),
+pushes the current branch if it has no upstream, and only offers "Publish
+repository" when no remote exists; "Cleanup suggestions (N)" appears when merged
+worktrees are detected. The "All pull requests" list icon opens the device-wide
+PR list in place inside the dock without leaving the thread; opening the
+standalone `/pull-requests` page is an explicit "Open in new page" control with
+an external-page icon. Opening any linked or browsed PR enters the single
+unified `PullRequestReview` view directly (with Edit title & description,
+Watch/Unwatch, and Create worktree in its `⋯` menu; merged and closed PRs show
+explicit state badges with no conflict claim and no enabled merge, review, or
+reviewer controls; all five review tabs keep their labels visible at every width;
+on phones, opening a PR collapses the outer Git header to a one-line back bar).
+Update title/body, comment, ready-for-review, auto-merge and guarded merge
+depend on the host. A merge requires the head SHA the caller reviewed. GitHub,
+GitLab and Forgejo receive the expected SHA in the host write itself.
 
 GitHub and GitLab support issue list/search/show/create/comment. Forgejo supports
 basic issues. Unsupported operations return an error instead of guessing a host
