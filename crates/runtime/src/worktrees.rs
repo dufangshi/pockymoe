@@ -16,7 +16,9 @@ use std::{
 
 pub(crate) mod actions;
 pub(crate) mod checkpoints;
+pub(crate) mod graph;
 pub use checkpoints::CheckpointBusy;
+pub use graph::GitGraphQuery;
 
 const OUTPUT_LIMIT: usize = 512 * 1024;
 static MUTATION: Mutex<()> = Mutex::new(());
@@ -892,6 +894,8 @@ impl Supervisor {
     }
 }
 
+#[cfg(test)]
+mod graph_tests;
 #[cfg(test)]
 mod tests;
 
