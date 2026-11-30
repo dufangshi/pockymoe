@@ -299,7 +299,7 @@ describe('GitGraph', () => {
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText('Alice')).toBeInTheDocument();
     expect(within(dialog).getByText('8cd7cce111111111111111111111111111111111')).toBeInTheDocument();
-    expect(within(dialog).getByRole('button', { name: '复制完整提交 ID' })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: '复制完整提交哈希' })).toBeInTheDocument();
 
     fireEvent.keyDown(listbox, { key: 'Escape' });
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());

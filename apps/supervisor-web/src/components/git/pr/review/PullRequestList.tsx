@@ -3,6 +3,8 @@ import { Bookmark, RefreshCw, Search, X } from 'lucide-react';
 import { ErrorMark, Select, confirmAsync } from '@pockymoe/thread-ui';
 import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
 import { FormDialog } from '../../../FormDialog';
+import { HorizontalScrollStrip } from '../../HorizontalScrollStrip';
+import '../../git-graph.css';
 import { activeFilters, DEFAULT_QUERY, filterPulls, matchingView } from './listModel';
 import type { ListQuery, PageResponse, PullSummary, SavedView } from './reviewApi';
 import { Ago, ChecksMark, DecisionMark, MenuButton, PullStateMark, StackChip, Stat } from './parts';
@@ -58,7 +60,14 @@ export function PullRequestList({ page, loading, error, query, onQuery, views, o
       ]} />
       <button type="button" className="pr-icon" onClick={onRefresh} disabled={loading} aria-label={rt('refresh')} title={rt('refresh')}><RefreshCw aria-hidden="true" className={loading ? 'request-spin' : undefined} /></button>
     </div>
-    <div className="pr-pills" role="group" aria-label={rt('filters')}>
+    <HorizontalScrollStrip
+      size="compact"
+      className="pr-pills-strip"
+      trackClassName="pr-pills"
+      role="group"
+      ariaLabel={rt('filters')}
+      watchDeps={[repositories.length, filters, query.state, query.involvement, query.review, query.checks, query.draft, query.sort]}
+    >
       <Select aria-label={rt('page')} value={query.state} onValueChange={value => set('state', value as ListQuery['state'])} options={[{ value: 'open', label: rt('stateOpenFilter') }, { value: 'merged', label: rt('merged') }, { value: 'closed', label: rt('closed') }, { value: 'all', label: rt('all') }]} />
       <Select aria-label={rt('involvement')} value={query.involvement} onValueChange={value => set('involvement', value as ListQuery['involvement'])} options={[{ value: 'all', label: rt('anyone') }, { value: 'reviewing', label: rt('reviewing') }, { value: 'authored', label: rt('authored') }]} />
       <Select aria-label={rt('review')} value={query.review} onValueChange={value => set('review', value as ListQuery['review'])} options={[{ value: 'all', label: rt('reviewAll') }, { value: 'approved', label: rt('approved') }, { value: 'changesRequested', label: rt('changesRequested') }, { value: 'reviewRequired', label: rt('reviewRequired') }, { value: 'none', label: rt('noReview') }]} />
@@ -67,7 +76,7 @@ export function PullRequestList({ page, loading, error, query, onQuery, views, o
       {repositories.length > 1 && <Select aria-label={rt('repository')} value={query.repository} onValueChange={value => set('repository', value)} options={[{ value: '', label: rt('repositoryAll') }, ...repositories]} />}
       <Select aria-label={rt('sort')} value={query.sort} onValueChange={value => set('sort', value as ListQuery['sort'])} options={[{ value: 'ready', label: rt('sortReady') }, { value: 'updated', label: rt('sortUpdated') }, { value: 'newest', label: rt('sortNewest') }, { value: 'oldest', label: rt('sortOldest') }, { value: 'largest', label: rt('sortLargest') }, { value: 'smallest', label: rt('sortSmallest') }]} />
       {filters > 0 && <button type="button" className="pr-clear" onClick={() => onQuery({ ...DEFAULT_QUERY, state: query.state, search: query.search, sort: query.sort })}><X aria-hidden="true" />{rt('clearFilters')}</button>}
-    </div>
+    </HorizontalScrollStrip>
     {(error || failed.length > 0) && <div className="pr-list-note">
       {error ? <ErrorMark message={error} onRetry={onRefresh} /> : <><span>{rt('repoFailed', { n: failed.length })}</span><ErrorMark message={failed.map(entry => `${entry.repository.owner}/${entry.repository.name}: ${entry.error}`).join('\n')} onRetry={onRefresh} /></>}
     </div>}

@@ -93,7 +93,7 @@ describe('TurnControls (G1-07)', () => {
     );
 
     fireEvent.click(screen.getByRole('button', { name: 'Restore…' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Restore working copy' });
+    const dialog = await screen.findByRole('dialog', { name: 'Restore working directory' });
 
     const dangerBox = await within(dialog).findByTestId('git-restore-danger');
     expect(dangerBox).toHaveTextContent(/Dangerous: overwrites files/);

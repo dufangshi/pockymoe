@@ -1127,6 +1127,8 @@ export function SchedulesContent({ dock = false, contextDeviceId, contextThreadI
   const pinnedSelectAll = buildSectionSelectAll(pinnedRealRows, translate('schedules.selectAllOnDevice', { value1: translate('schedules.pinned') }));
   const threadSelectAll = buildSectionSelectAll(threadRows, translate('schedules.scopeThisThread'));
   const showSuggestionBar = !selecting && (orphans.length > 0 || (activeFilter === 'attention' && visibleSelectable.length > 0));
+  // Empty states render their own centered primary New button; keep a single primary CTA on screen (G2-13).
+  const emptyCardHasNew = allLoadedEmpty || threadEmptyWithOthers;
 
   return (
     <div
@@ -1215,16 +1217,18 @@ export function SchedulesContent({ dock = false, contextDeviceId, contextThreadI
             >
               <RefreshCw aria-hidden="true" />
             </button>
-            <button
-              ref={newButtonRef}
-              type="button"
-              className="relay-button-primary schedules-new-btn inline-flex items-center gap-1.5 text-sm"
-              disabled={!hasOnlineDevice}
-              onClick={() => setDialog({ duplicate: null })}
-            >
-              <CalendarPlus aria-hidden="true" className="h-4 w-4" />
-              <span>{translate('schedules.new')}</span>
-            </button>
+            {!emptyCardHasNew ? (
+              <button
+                ref={newButtonRef}
+                type="button"
+                className="relay-button-primary schedules-new-btn inline-flex items-center gap-1.5 text-sm"
+                disabled={!hasOnlineDevice}
+                onClick={() => setDialog({ duplicate: null })}
+              >
+                <CalendarPlus aria-hidden="true" className="h-4 w-4" />
+                <span>{translate('schedules.new')}</span>
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -1313,16 +1317,18 @@ export function SchedulesContent({ dock = false, contextDeviceId, contextThreadI
               >
                 <RefreshCw aria-hidden="true" />
               </button>
-              <button
-                ref={newButtonRef}
-                type="button"
-                className="relay-button-primary inline-flex min-h-10 items-center gap-2 px-4 text-sm"
-                disabled={!hasOnlineDevice}
-                onClick={() => setDialog({ duplicate: null })}
-              >
-                <CalendarPlus aria-hidden="true" className="h-4 w-4" />
-                {translate('schedules.new')}
-              </button>
+              {!emptyCardHasNew ? (
+                <button
+                  ref={newButtonRef}
+                  type="button"
+                  className="relay-button-primary inline-flex min-h-10 items-center gap-2 px-4 text-sm"
+                  disabled={!hasOnlineDevice}
+                  onClick={() => setDialog({ duplicate: null })}
+                >
+                  <CalendarPlus aria-hidden="true" className="h-4 w-4" />
+                  {translate('schedules.new')}
+                </button>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1395,6 +1401,7 @@ export function SchedulesContent({ dock = false, contextDeviceId, contextThreadI
           <strong>{translate('schedules.empty')}</strong>
           <p>{translate('schedules.emptyHint')}</p>
           <button
+            ref={newButtonRef}
             type="button"
             className="relay-button-primary inline-flex min-h-10 items-center gap-2 px-4 text-sm"
             disabled={!hasOnlineDevice}
@@ -1413,6 +1420,7 @@ export function SchedulesContent({ dock = false, contextDeviceId, contextThreadI
           <p>{translate(relay ? 'schedules.threadEmptyHint' : 'schedules.threadEmptyHintLocal', { count: fullView.total })}</p>
           <div className="schedules-empty-actions">
             <button
+              ref={newButtonRef}
               type="button"
               className="relay-button-primary schedules-new-btn inline-flex items-center gap-1.5 text-sm"
               disabled={!hasOnlineDevice}

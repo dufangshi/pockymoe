@@ -148,3 +148,21 @@ it('renders labels on all five review tabs and supports keyboard arrow navigatio
     expect(calls.find(call => call.action === 'update')?.input).toEqual({ title: 'Stream tokens v2', body: 'Updated PR body' }),
   );
 });
+
+it('keeps the mergeable status inside the scrolling tab panel and wraps tabs in a horizontal scroll strip (G2-13)', async () => {
+  current = detail({ state: 'open', mergeState: 'clean', mergeable: true });
+  const { container } = renderReview();
+  await screen.findByRole('heading', { name: /Stream tokens/ });
+
+  // Mergeable line sits inside .pr-tab-panel so scrolling content never passes underneath it.
+  const tabPanel = container.querySelector('.pr-tab-panel');
+  const mergeLine = container.querySelector('.pr-merge-state');
+  expect(tabPanel).not.toBeNull();
+  expect(mergeLine).not.toBeNull();
+  expect(tabPanel!.contains(mergeLine)).toBe(true);
+
+  // Review tablist uses the shared HorizontalScrollStrip so narrow widths show scroll fades/arrows instead of hard clipping.
+  const tabStrip = container.querySelector('.pr-tabs-strip.git-hscroll');
+  expect(tabStrip).not.toBeNull();
+  expect(within(tabStrip as HTMLElement).getByRole('tablist')).toHaveClass('pr-tabs');
+});

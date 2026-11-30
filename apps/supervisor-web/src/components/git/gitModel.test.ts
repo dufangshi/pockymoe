@@ -64,7 +64,7 @@ describe('resolvePrimaryGitAction', () => {
       hasRepository: true,
       status: status({ branch: null }),
       expectedKind: 'disabled',
-      expectedLabel: '分离头指针',
+      expectedLabel: '游离 HEAD',
       expectedDisabled: true,
       hasReason: true,
     },
@@ -200,7 +200,7 @@ describe('buildGitActionMenuItems', () => {
     expect(byId.push!.label).toBe('发布分支');
     expect(byId.push!.disabled).toBe(false);
     expect(byId.stashPush!.disabled).toBe(false);
-    expect(byId.stashPop!.label).toBe('恢复储藏 (3)');
+    expect(byId.stashPop!.label).toBe('弹出储藏 (3)');
     expect(byId.stashPop!.disabled).toBe(false);
   });
 });
@@ -215,7 +215,7 @@ describe('resolveCommitButton', () => {
     expect(resolveCommitButton({ stagedCount: 0, unstagedCount: 1, message: '', mode: 'commit' }))
       .toMatchObject({ label: '提交全部 1 个文件', disabled: true, willStageAll: true });
     expect(resolveCommitButton({ stagedCount: 0, unstagedCount: 0, message: 'msg', mode: 'commit' }))
-      .toMatchObject({ label: '提交', disabled: true, disabledReason: '没有可提交的更改。' });
+      .toMatchObject({ label: '提交', disabled: true, disabledReason: '没有可提交的改动。' });
     expect(resolveCommitButton({ stagedCount: 0, unstagedCount: 0, message: 'edit msg', mode: 'amend' }))
       .toEqual({ label: '修订上次提交', disabled: false, willStageAll: false });
   });
@@ -340,10 +340,10 @@ describe('branch badges, checkpoint reasons, and scope formatting', () => {
 
   it('translates runtime English checkpoint-unavailable reasons', () => {
     setLocale('zh-CN');
-    expect(formatCheckpointUnavailableReason('Turn statistics unavailable')).toBe('这一轮没有记录工作副本快照。');
+    expect(formatCheckpointUnavailableReason('Turn statistics unavailable')).toBe('这一轮没有记录工作目录快照。');
     expect(formatCheckpointUnavailableReason('Working copy first observed after the turn started')).toContain('本轮开始后');
     setLocale('en');
-    expect(formatCheckpointUnavailableReason('Turn statistics unavailable')).toContain('No working-copy snapshot');
+    expect(formatCheckpointUnavailableReason('Turn statistics unavailable')).toContain('No working-directory snapshot');
   });
 
   it('formats turn scope labels with 24-hour time and stats', () => {
