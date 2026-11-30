@@ -903,7 +903,16 @@ pub(crate) fn schedule_org_push(state: &Arc<AppState>, org: &str) {
     let state = state.clone();
     let org = org.to_string();
     tokio::spawn(async move {
-        let devices = org_devices(&*state.store.conn.lock().await, &org);
+        let (devices, retired) = {
+            let conn = state.store.conn.lock().await;
+            // A provisioner whose owner stopped being an admin is retired
+            // before the push, so it is no longer sent the org.
+            let retired = crate::sandboxes::retire_stale(&conn, &state.store.session_secret, &org);
+            (org_devices(&conn, &org), retired)
+        };
+        if let Some((former, rotated)) = retired {
+            crate::sandboxes::after_retired(&state, &org, former, rotated);
+        }
         push(&state, devices).await;
     });
 }
@@ -1065,9 +1074,12 @@ fn owned_device(
     caller: &Caller,
     device: &str,
 ) -> std::result::Result<String, Fail> {
+    if !crate::owns_device(conn, device, &caller.user.id) {
+        return Err(not_found("Device"));
+    }
     conn.query_row(
-        "SELECT name FROM relay_devices WHERE id=?1 AND owner_user_id=?2",
-        params![device, caller.user.id],
+        "SELECT name FROM relay_devices WHERE id=?1",
+        [device],
         |row| row.get(0),
     )
     .optional()
@@ -1158,6 +1170,14 @@ fn verify(
         return Err(org_error(OrgError::OrgMismatch));
     }
     owned_device(conn, caller, &attachment.device_id)?;
+    // A sandbox is in projects only through its record (org-managed).
+    if crate::sandboxes::is_sandbox_device(conn, &attachment.device_id) {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "sandbox_device",
+            "A sandbox joins projects through its record, which an admin signs",
+        ));
+    }
     let owner = owner_key(conn, caller)?;
     let chain = orgs::chain(conn, &project.org)?;
     let other = device_org(conn, &attachment.device_id, &attachment.attachment_id)?;

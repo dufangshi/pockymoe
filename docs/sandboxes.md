@@ -233,7 +233,7 @@ the provisioner has not acknowledged the latest delivery of the device token.
 | Route | Who | Body and answer |
 | --- | --- | --- |
 | `GET /relay/orgs/{orgId}/sandboxes` | admin: all, deleted included; member: the live ones assigned to them | `{sandboxes: [view], provisioner: {deviceId, deviceName, ownerUserId, ownerUsername, connectionLabel, createdAt, online, delegation} \| null}` |
-| `POST /relay/orgs/{orgId}/sandboxes` | admin, signed in within 10 minutes (`403 reauthentication_required`) | `{id, name, assigneeUserId, provider: "dokploy" \| "manual"}` → `201 {sandbox: view, deviceId}`. `id` is B64 of 16 bytes chosen by the browser, `name` 1 to 80 characters, unique in the org (`409 name_taken`). The assignee must be a live member whose confirmed key is their current one (`409 assignee_unconfirmed`); `dokploy` needs a designated provisioner (`409 provisioner_required`). The relay creates the device row (owner = assignee, name = `name`) and its token, which it delivers only to the provisioner ([Device tokens](#device-tokens)) |
+| `POST /relay/orgs/{orgId}/sandboxes` | admin, signed in within 10 minutes (`403 reauthentication_required`) | `{id, name, assigneeUserId, provider: "dokploy"}` → `201 {sandbox: view, deviceId}`. Bare-metal (`manual`) sandboxes come later (design PR 9); any other provider answers `400 bad_request`. `id` is B64 of 16 bytes chosen by the browser, `name` 1 to 80 characters, unique in the org (`409 name_taken`). The assignee must be a live member whose confirmed key is their current one (`409 assignee_unconfirmed`); `dokploy` needs a designated provisioner (`409 provisioner_required`). The relay creates the device row (owner = assignee, name = `name`) and its token, which it delivers only to the provisioner ([Device tokens](#device-tokens)) |
 | `GET /relay/sandboxes/{id}` | admin, assignee | `{sandbox: view, audit: [entries naming this sandbox, newest first, at most 50]}` |
 | `PUT /relay/sandboxes/{id}/record` | admin; the head's assignee for a hand-off | `{record}` → `{sandbox: view, update: "advanced" \| "unchanged", reassigned}`. See below |
 | `POST /relay/sandboxes/{id}/device-token` | admin, assignee | `{}` → `{deliveryId, provisionerDeviceId}`: deliver the device's current token to the provisioner again, under a new delivery ID (`409 provisioner_required`, `409 sandbox_unassigned`). No token is answered |
@@ -248,8 +248,8 @@ the provisioner has not acknowledged the latest delivery of the device token.
 - `orgId`, `sandboxId` and `deviceId` are the sandbox's: the device the relay
   allocated to this sandbox and org (`409 sandbox_device_mismatch`);
 - for an admin-signed record of a `dokploy` sandbox, `provisionerDeviceId` is
-  the org's designated provisioner (`409 provisioner_mismatch`); a `manual`
-  sandbox has `provisionerDeviceId: null` and `spec: null`;
+  the org's designated provisioner, and `spec` is set
+  (`409 provisioner_mismatch`);
 - every project is an open project of the org (`404`, `409 project_closed`)
   and no attachment ID is used by another attachment (`409 attachment_exists`);
 - the assignee is a live member with the key an admin confirmed
@@ -288,16 +288,32 @@ and the org-managed attachments go with it), keeps the sandbox row with
 sandbox answers `409 org_revoked`. The browser sends the same revocation to P
 (`DELETE /api/transport/sandboxes/{id}`) so it stops the container.
 
+**Hand-offs** are limited to 6 accepted per sandbox per hour
+(`429 rate_limited`), so histories stay short; admin revisions are not.
+
 **Designating P.** The delegation must be signed by the caller
 (`ownerAccountKeyId`), name a device the caller owns that is not a sandbox and
 reported the `sandbox-provisioner` capability (`409 device_update_required`),
 and verify with `verify_provisioner` (`Admission::New`). A device provisions
 for one org at most (`409 device_in_other_org`). The relay keeps one
 delegation per org: the new one replaces the stored one only if
-`current_provisioner` over both picks it (`409 provisioner_stale`). A
+`current_provisioner` over both picks it (`409 provisioner_stale`).
+Designating another device rotates every live sandbox's token (owners
+unchanged), so the previous provisioner's copies stop working, and queues the
+new ones for the new device; a first designation queues the current ones.
+
+The relay honours a designation only while its owner is a live admin of the
+org whose confirmed key is the delegation's `ownerAccountKeyId` and still owns
+the device. Once that stops (the owner is demoted, removed or changes key, or
+gives up the device), P loses the `sandbox` source, its state frames and token
+acknowledgements are ignored and it is no longer sent the org's sandboxes at
+once; the next org-state push retires the designation (`provisioner.lapsed`
+in the audit, no actor), rotates every sandbox token and tells the former
+device. An admin designates a new provisioner. A
 `provisioner` revocation must name the stored delegation's `provisionerHash`
 (`409 revocation_mismatch`) and verify with `verify_provisioner_revocation`
-(`Admission::New`); the relay keeps it as a tombstone keyed by
+(`Admission::New`); removing P also rotates every sandbox token. The relay
+keeps it as a tombstone keyed by
 `(orgId, provisionerHash)` and refuses that delegation again (`409 org_revoked`).
 
 ### Forwarding to P
@@ -331,6 +347,17 @@ and gets owner access while they are a live member of the org, the org is not
 disabled and the sandbox is not deleted; project members reach it through its
 org-managed attachments.
 
+Every owner-only route checks the same thing (`owns_device`): renaming,
+writing the device certificate, public links and previews. Shares and access
+grants do not apply to sandbox devices: creating one answers
+`409 sandbox_device`, and any that exist give nothing; project membership is
+how others reach a sandbox. The device's own setup-token, setup-code and
+token-rotation routes (`POST /relay/devices/{id}/setup-token`, `/bootstrap`,
+`/token`) answer `409 sandbox_device`, a setup code never redeems a sandbox's
+token, and every token mint deletes the device's setup codes. An owner-signed
+attachment of a sandbox device answers `409 sandbox_device`: a sandbox is in
+projects only through its record.
+
 ### Frames
 
 **`relay.sandbox-state`** (P → relay):
@@ -346,8 +373,8 @@ close, the container stopped and its volumes kept, distinct from `stopped`
 and `deleted`); `operation`, optional, one of `create`,
 `start`, `stop`, `rebuild`, `reassign`, `delete`; `error`, optional, at most
 500 characters without control characters. The relay accepts it only from the
-org's designated provisioner, for a sandbox whose row names that device as its
-provisioner, at most 60 frames a minute per device, and ignores anything else
+org's currently designated (and honoured) provisioner, for a live (not
+deleted) sandbox of that org, at most 60 frames a minute per device, and ignores anything else
 without answering. It stores `providerState`, `providerError` and `operation`
 and writes `sandbox.state` (or `sandbox.failed` for `error`) to the org audit
 when the state changes.
@@ -370,10 +397,11 @@ and P answers
 {"type": "relay.sandbox-token.ack", "deliveryId": "<uuid>"}
 ```
 
-once it stored the token. Each mint (creating, and every reassignment,
-including a hand-off) and each re-delivery (`POST …/device-token`, and
-designating a new provisioner device, which queues every live sandbox's
-token) replaces the sandbox's delivery with a new `deliveryId`; a newer one
+once it stored the token. Each mint (creating; every reassignment,
+including a hand-off; designating another provisioner device, removing the
+provisioner and retiring a lapsed one, which rotate every live sandbox's
+token) and each re-delivery (`POST …/device-token`, at most 10 per sandbox
+per hour, `429 rate_limited`; a first designation) replaces the sandbox's delivery with a new `deliveryId`; a newer one
 supersedes the older, whose late acknowledgement is ignored. `recordHash` is
 `null` at creation (no record yet) and otherwise names the head the token was
 minted or re-delivered for, so P can match it with the record a browser sends
@@ -409,6 +437,10 @@ gain five keys in each org's state:
   "members": [{"userId": "…", "accountKeyId": "…", "accountPublicKey": "…"}, …]
 }
 ```
+
+At most 4 MiB of histories and fork evidence go into one state; past that
+the remaining sandboxes' records are left out and `sandboxRecordsTruncated` is
+`true` (`false` otherwise).
 
 Sandbox and provisioner revocations are never in `revocations`, so devices
 that predate sandboxes are unaffected. `handOffForks` holds the rival
@@ -486,7 +518,9 @@ Sandbox devices are left out of their assignee's same-owner peer mesh: a
 answers `403 forbidden`. Project messaging is unchanged; it checks
 attachments. In `GET /relay/devices`, a sandbox device has
 `sandbox: {sandboxId, orgId, orgName}`. `DELETE /relay/devices/{id}` refuses a
-sandbox device (`409 sandbox_device`); it is deleted through its sandbox.
+sandbox device (`409 sandbox_device`); it is deleted through its sandbox. A
+sandbox neither reads nor appears in its assignee's upstream connection
+catalog (`upstream.directory`), and its `pricing.sync` is refused.
 
 ## Dokploy provider
 
