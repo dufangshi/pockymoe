@@ -70,13 +70,30 @@ The panel provides an optional PR view slot for the source-control integration.
 It refreshes when opened, on thread updates and on request; it does not poll.
 
 The endpoints are `GET /api/threads/{id}/working-context` and
-`GET /api/threads/{id}/git/{status|diff|commits}`. `diff` takes `area`
+`GET /api/threads/{id}/git/{status|diff|commits|branches|graph}`. `diff` takes `area`
 (`worktree`, `index`, `branch` with `base`, or `commit` with `base` set to the
 commit). Git reads accept a
 `workingCopyId`; leaving it out selects the configured checkout. They require
 the existing linked-file permission, so a conversation or workspace share does
 not gain access to associated external worktrees. Older Supervisors show the
 feature as unavailable until updated.
+
+`GET /api/threads/{id}/git/graph` returns a read-only multi-branch commit graph
+for the repository of the selected working copy. Query parameters are
+`workingCopyId`, `refs` (`all` or `current`, default `all`), `remotes` (`0` or
+`1`, default `0`), `limit` (default `200`, max `500`), and `cursor` (an opaque
+token for incremental paging). Commits (`oid`, `parents`, `subject`, `author`,
+`authoredAt`) are returned newest-first in `--date-order` (parents always follow
+their children, excluding hidden `refs/pockymoe/` checkpoint refs). `refs`
+lists `HEAD`, local branches, relevant remote-tracking refs, and peeled tags
+with `oid`, `current`, `upstream`, `ahead`/`behind`, `isDefault`, and distance
+from the default branch. `workingCopies` lists the repository's live worktrees
+on the device with `id`, `path`, `branch`, `head`, uncommitted `dirty` counts
+(`files`, `additions`, `deletions`), and the visible threads working in each
+checkout; threads are filtered through the caller's existing read permissions so
+share recipients never learn of other threads or private worktrees. When a
+device does not implement `/git/graph` (404/501/unknown action), the Web UI
+falls back to the flat `/git/commits` list.
 
 Each Git command, on the host or in an environment worker, has fifteen seconds
 in total, including the closing of its output pipes, and keeps at most 512 KiB of

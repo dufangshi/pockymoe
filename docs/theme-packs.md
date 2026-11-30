@@ -164,7 +164,9 @@ A pack may rely on these. Selectors outside them (internal class names, lucide
 icon classes, `data-slot`) work but can change between releases.
 
 **Tokens.** `--theme-*` and `--app-*` (main app), `--matter-*` and
-`--thread-gc-*` (shared UI, on `.thread-ui-shell` and `.thread-graph-dialog`).
+`--thread-gc-*` (shared UI, on `.thread-ui-shell` and `.thread-graph-dialog`),
+and `--git-lane-1` … `--git-lane-6`, `--git-lane-fg` and `--git-graph-radius`
+for the Git commit graph lanes and cards.
 Palettes painted by JavaScript read optional hex colors from CSS and re-read them
 when the theme changes: `--terminal-bg`, `--terminal-fg`, `--terminal-cursor`,
 `--terminal-selection` on `.terminal-panel`; `--editor-*` on an ancestor of the
