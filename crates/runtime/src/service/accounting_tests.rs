@@ -218,3 +218,127 @@ async fn accounting_persists_normalized_turn_and_usage_model_labels() {
     assert_eq!(summary["byModel"][0]["model"], "gpt-6.1-sol");
     assert_eq!(summary["totals"]["tokens"], 110);
 }
+
+#[tokio::test]
+async fn accounting_import_fork_and_usage_events_preserve_pricing_keys_and_concrete_models() {
+    let (_dir, s, id) = setup().await;
+    // 1. Imported turn resolves and persists pricing_model_key, pricing_tier_key, and priceEstimate.
+    let imported: pockymoe_protocol::ThreadTurnDto = serde_json::from_value(json!({
+        "id": "import-pricing-1",
+        "status": "completed",
+        "startedAt": "2026-01-01T00:00:00Z",
+        "completedAt": "2026-01-01T00:00:02Z",
+        "error": null,
+        "model": "gpt-6.1-sol",
+        "items": [],
+        "tokenUsage": {
+            "total": {"inputTokens": 1000, "outputTokens": 200},
+            "last": {"inputTokens": 1000, "outputTokens": 200}
+        }
+    }))
+    .unwrap();
+    s.persist_imported_turns(
+        &id,
+        &ImportSessionMeta {
+            turns: vec![imported],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (imp_key, imp_tier, imp_usage): (Option<String>, Option<String>, Option<String>) = s
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT pricing_model_key, pricing_tier_key, token_usage_json FROM thread_turns WHERE id='import-pricing-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(imp_key.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(imp_tier.as_deref(), Some("standard"));
+    let imp_usage_val: Value = serde_json::from_str(&imp_usage.unwrap()).unwrap();
+    assert!(imp_usage_val["priceEstimate"]["totalUsd"].as_f64().unwrap() > 0.0);
+
+    // 2. Forked thread copies preserve pricing_model_key and pricing_tier_key (including fast tier).
+    s.db.with(|c| {
+        c.execute(
+            "UPDATE thread_turns SET pricing_tier_key='fast' WHERE id='import-pricing-1'",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let detail = s.get_thread_detail(&id, None).await.unwrap();
+    let (fork, _, _) = s
+        .persist_forked_thread(
+            &detail,
+            crate::actor::StartSessionResult {
+                provider_session_id: Uuid::new_v4().to_string(),
+                model: None,
+                reasoning_effort: None,
+            },
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+    let (fork_key, fork_tier): (Option<String>, Option<String>) =
+        s.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT pricing_model_key, pricing_tier_key FROM thread_turns WHERE thread_id=?1",
+                [&fork.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(fork_key.as_deref(), Some("gpt-6.1-sol"));
+    assert_eq!(fork_tier.as_deref(), Some("fast"));
+
+    // 3. Live usage events ignore `<synthetic>` and never downgrade a concrete model to an alias.
+    s.run_turn(
+        s.get_thread(&id).unwrap(),
+        "concrete check".into(),
+        None,
+        None,
+        vec![],
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let live_turn = s.load_turns_meta(&id).unwrap().pop().unwrap();
+    s.persist_usage_event(&pockymoe_protocol::ThreadEventEnvelope {
+        event_type: pockymoe_protocol::ThreadEventType::RuntimeUsageUpdated,
+        thread_id: id.clone(),
+        timestamp: now_rfc3339(),
+        payload: json!({
+            "turnId": live_turn.id,
+            "usage": {"model": "claude-opus-5-5", "total": {"inputTokens": 100, "outputTokens": 20}}
+        }),
+    })
+    .unwrap();
+    for bad in ["<synthetic>", "opus"] {
+        s.persist_usage_event(&pockymoe_protocol::ThreadEventEnvelope {
+            event_type: pockymoe_protocol::ThreadEventType::RuntimeUsageUpdated,
+            thread_id: id.clone(),
+            timestamp: now_rfc3339(),
+            payload: json!({
+                "turnId": live_turn.id,
+                "usage": {"model": bad, "total": {"inputTokens": 110, "outputTokens": 25}}
+            }),
+        })
+        .unwrap();
+    }
+    let (live_model, live_key): (Option<String>, Option<String>) =
+        s.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT model, pricing_model_key FROM thread_turns WHERE id=?1",
+                [&live_turn.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(live_model.as_deref(), Some("claude-opus-5-5"));
+    assert_eq!(live_key.as_deref(), Some("claude-opus-5-5"));
+}

@@ -89,8 +89,13 @@ other orphan rows are never fabricated. No unrelated devices are included; the c
 fall-back hours share their clock-hour bucket; a skipped spring-forward hour stays
 zero. Fractional offsets use the local clock hour. Other ranges omit `hourly`.
 
-`completed`, `failed`, `interrupted` are terminal subsets of `turns`; running and
-recovering turns remain in the total. `durationSamples` counts terminal executions
+`completed`, `failed`, `interrupted` and `stopped` are terminal subsets of `turns`;
+running and recovering turns remain in the total. An owner-initiated turn interrupted
+before producing any output (empty `error`, zero output tokens, no non-user history
+items) is counted in `stopped` rather than `interrupted` so owner cancellations before
+output do not count as failures in the success rate (`completed ÷ (completed + failed +
+interrupted)`), while failed turns, supervisor-restart/abandoned turns and post-output
+interruptions remain failures. `durationSamples` counts terminal executions
 with valid, ordered start/end timestamps. Average and median p50 use only those
 samples; p50 averages the middle pair for even samples. No valid durations means
 null, not zero. Duration is wall time including tools, user input and waits, not
@@ -114,8 +119,12 @@ to it**. Repeated snapshots of one `messageId`/`requestId` retain the largest fi
 output counter and count once. Parent and native subagent snapshots are grouped
 under their actual reported models and priced at their observation times. Native
 subagent calls are requests inside the owning execution, not extra thread turns.
-Models are canonicalized with this device's existing pricing catalog and aliases;
-ambiguous labels without an explicit alias are not guessed from current settings.
+Models are canonicalized with this device's existing pricing catalog and aliases.
+When a turn's recorded model is a picker alias (`fable`, `opus`, `sonnet`, `haiku`,
+`mythos`, `default`, including context-window suffixes such as `opus[1m]`), summary
+aggregation counts it under the matching concrete model reported by the harness in
+that turn or session; aliases with no matching concrete model in the session keep
+their own row and are never guessed from unrelated models.
 
 - `tokens` = recorded input plus output. Token source counters are normalized
   through the existing harness adapter, including session-counter deltas/resets.
@@ -185,9 +194,13 @@ ambiguous labels without an explicit alias are not guessed from current settings
   hit-rate deltas.
 
 Live Claude native usage includes observed parent and child snapshots once.
-Claude imports/scheduled recovery retain parent request models and usage, but do
-not claim to have backfilled every child log: their request/usage coverage stays
-partial. Codex uses rollout turn totals in preference to a late ACP final-request
+Native Claude scheduled-turn recovery (`claudeScheduledImport`) resolves pricing
+keys with the same catalog and tier rules as live turns and scans companion
+`subagents/agent-*.jsonl` logs alongside the session transcript so recovered
+scheduled turns report complete usage and pricing. External Claude transcript
+imports (`claudeImport`) retain parent request models and usage, but do not claim
+to have backfilled every child log: their request/usage coverage stays partial.
+Codex uses rollout turn totals in preference to a late ACP final-request
 fallback, and subtracts cumulative baselines across resumed processes. Generic
 ACP and Grok can report totals without request IDs: tokens remain usable while
 request counts stay null. Context-window occupancy is never billable usage.
@@ -196,6 +209,13 @@ request counts stay null. Context-window occupancy is never billable usage.
 
 Costs reuse this Supervisor's existing pricing helper, saved user overrides,
 per-request models/times, fast mode, cache durations and long-context rates.
+Historical rows whose `pricing_model_key` or `pricing_tier_key` is `NULL` are
+resolved on read against the live pricing catalog (including Relay-synced
+catalogs and local overrides) and thread fast-mode tier; models absent from the
+catalog remain unpriced (`unpricedTokens > 0`, lower-bound `≥`) and never receive
+invented prices. An owner-stopped turn with no recorded output contributes zero
+usage rather than missing/partial usage so folding it under its session's
+concrete model does not mark that model's cost incomplete.
 `costUsd` is the **known priced subtotal**. An unpriced model does not erase priced
 siblings or earlier turns. `unpricedTokens` counts known tokens lacking a usable
 price. Entirely unpriceable nonempty groups have null cost; empty groups cost zero.
@@ -291,6 +311,7 @@ export interface StatsSummary {
     completed: number;
     failed: number;
     interrupted: number;
+    stopped?: number;
     durationSamples: number;
     avgDurationMs: number | null;
     p50DurationMs: number | null;
@@ -355,6 +376,7 @@ export interface StatsSummary {
     completed: number;
     failed: number;
     interrupted: number;
+    stopped?: number;
     durationSamples: number;
     avgDurationMs: number | null;
     p50DurationMs: number | null;
@@ -370,6 +392,7 @@ export interface StatsSummary {
     completed: number;
     failed: number;
     interrupted: number;
+    stopped?: number;
     tokens: number;
     inputTokens: number;
     cachedTokens: number;

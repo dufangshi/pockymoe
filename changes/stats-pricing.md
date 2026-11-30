@@ -1,0 +1,3 @@
+Summary: Fix scheduled-turn pricing and stray model alias rows in Usage statistics
+Fixed: Claude scheduled turns recovered from session transcripts now record pricing keys, price estimates, and subagent usage the same way live turns do, and older turns with missing pricing keys resolve against the current catalog on read instead of marking known model costs incomplete (`≥`).
+Fixed: Turns recorded under a model picker alias (such as `fable`, `opus`, `sonnet`, `haiku`, `mythos`, or `default`) now roll up under the concrete model reported in the same turn or session instead of creating a stray alias row, and turns stopped by the owner before any output are counted as stopped rather than failed in the success rate.

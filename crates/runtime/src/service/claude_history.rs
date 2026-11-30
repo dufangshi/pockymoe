@@ -119,6 +119,7 @@ impl ScheduledReader {
         file.seek(SeekFrom::Start(self.offset))?;
         // Bound this read to the observed length: a busy writer cannot keep the
         // import worker chasing an ever-growing tail.
+        let prev_turns = self.turns.len();
         let mut reader = BufReader::new(file.take(meta.len() - self.offset));
         loop {
             let count = reader.read_until(b'\n', &mut self.partial)?;
@@ -138,6 +139,9 @@ impl ScheduledReader {
                 // Match the old reader's treatment of malformed complete lines.
                 self.partial.clear();
             }
+        }
+        if self.turns.len() > prev_turns {
+            attach_scheduled_subagent_usage(&self.path, session, &mut self.turns[prev_turns..]);
         }
         self.stamp = Some(stamp);
         Ok(())
@@ -174,7 +178,10 @@ impl ScheduledReader {
                 continue;
             };
             if kind == "assistant" {
-                if let Some(model) = value["message"]["model"].as_str().filter(|v| !v.is_empty()) {
+                if let Some(model) = value["message"]["model"]
+                    .as_str()
+                    .filter(|v| !v.is_empty() && *v != "<synthetic>")
+                {
                     pending.model = Some(model.into());
                 }
                 if let (Some(message), Some(usage)) = (
@@ -285,7 +292,10 @@ fn scheduled_turns(raw: &str, thread: &str, session: &str, since: &str) -> Vec<S
             continue;
         };
         if kind == "assistant" {
-            if let Some(model) = value["message"]["model"].as_str().filter(|v| !v.is_empty()) {
+            if let Some(model) = value["message"]["model"]
+                .as_str()
+                .filter(|v| !v.is_empty() && *v != "<synthetic>")
+            {
                 pending.model = Some(model.into());
             }
             if let (Some(message), Some(usage)) = (
@@ -368,6 +378,152 @@ fn text_content(value: &Value) -> String {
             .collect::<Vec<_>>()
             .join("\n")
     })
+}
+
+fn timestamp_within(at: &str, started: &str, completed: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(at),
+        chrono::DateTime::parse_from_rfc3339(started),
+        chrono::DateTime::parse_from_rfc3339(completed),
+    ) {
+        (Ok(at), Ok(started), Ok(completed)) => at >= started && at <= completed,
+        _ => at >= started && at <= completed,
+    }
+}
+
+/// Recover child subagent request usage recorded alongside a session while
+/// scheduled turns ran, matching `acp/claude_usage.rs`'s `agent-*.jsonl` rules.
+fn attach_scheduled_subagent_usage(path: &Path, session: &str, turns: &mut [ScheduledTurn]) {
+    let subagents_dir = path.with_extension("").join("subagents");
+    let Ok(entries) = std::fs::read_dir(&subagents_dir) else {
+        return;
+    };
+    let child_paths: Vec<(PathBuf, String)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let child = entry.path();
+            let id = child
+                .file_name()?
+                .to_str()?
+                .strip_prefix("agent-")?
+                .strip_suffix(".jsonl")?
+                .to_owned();
+            (!id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+            .then_some((child, id))
+        })
+        .collect();
+    if child_paths.is_empty() {
+        return;
+    }
+    let parent_ids: Vec<std::collections::HashSet<String>> = turns
+        .iter()
+        .map(|turn| {
+            turn.usage
+                .as_ref()
+                .and_then(|u| u["requests"].as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["messageId"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .collect();
+    let mut per_turn: Vec<HashMap<String, (u64, Value)>> =
+        (0..turns.len()).map(|_| HashMap::new()).collect();
+    for (child_path, agent) in child_paths {
+        let Ok(file) = std::fs::File::open(&child_path) else {
+            continue;
+        };
+        let mut reader = BufReader::new(file);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let Ok(count) = reader.read_line(&mut line) else {
+                break;
+            };
+            if count == 0 {
+                break;
+            }
+            let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if entry["sessionId"] != session
+                || entry["type"] != "assistant"
+                || entry["agentId"].as_str().is_some_and(|id| id != agent)
+            {
+                continue;
+            }
+            let Some(at) = entry["timestamp"].as_str().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let Some(msg_id) = entry["message"]["id"].as_str().filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let Some(tokens) = crate::usage::Tokens::parse(&entry["message"]["usage"]) else {
+                continue;
+            };
+            let Some(turn_idx) = turns
+                .iter()
+                .position(|turn| timestamp_within(at, &turn.started, &turn.completed))
+            else {
+                continue;
+            };
+            if parent_ids[turn_idx].contains(msg_id) {
+                continue;
+            }
+            let req = json!({
+                "messageId": msg_id,
+                "model": entry["message"]["model"],
+                "parent": false,
+                "observedAt": at,
+                "total": tokens,
+                "last": tokens,
+            });
+            per_turn[turn_idx]
+                .entry(msg_id.to_owned())
+                .and_modify(|(prev_out, prev_req)| {
+                    if tokens.output_tokens >= *prev_out {
+                        *prev_out = tokens.output_tokens;
+                        *prev_req = req.clone();
+                    }
+                })
+                .or_insert((tokens.output_tokens, req));
+        }
+    }
+    for (turn, children) in turns.iter_mut().zip(per_turn) {
+        if children.is_empty() {
+            continue;
+        }
+        let mut child_requests: Vec<Value> = children.into_values().map(|(_, v)| v).collect();
+        child_requests.sort_by(|a, b| a["messageId"].as_str().cmp(&b["messageId"].as_str()));
+        if let Some(usage) = turn.usage.as_mut() {
+            if let Some(requests) = usage["requests"].as_array_mut() {
+                requests.extend(child_requests);
+                let total = requests
+                    .iter()
+                    .filter_map(|r| crate::usage::Tokens::parse(&r["total"]))
+                    .fold(crate::usage::Tokens::default(), |sum, u| sum.add(&u));
+                usage["total"] = json!(total);
+            }
+        } else if let Some(last) = child_requests
+            .last()
+            .and_then(|r| crate::usage::Tokens::parse(&r["total"]))
+        {
+            let total = child_requests
+                .iter()
+                .filter_map(|r| crate::usage::Tokens::parse(&r["total"]))
+                .fold(crate::usage::Tokens::default(), |sum, u| sum.add(&u));
+            turn.usage = Some(json!({
+                "total": total,
+                "last": last,
+                "cumulative": false,
+                "requests": child_requests,
+                "source": "claudeScheduledImport",
+            }));
+        }
+    }
 }
 
 impl Supervisor {
@@ -495,6 +651,7 @@ impl Supervisor {
         {
             return Ok(());
         }
+        let catalog = self.model_pricing();
         let mut ran = 0;
         let imported = self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -504,14 +661,42 @@ impl Supervisor {
                 // that were already saved. Insert at its native chronological
                 // position rather than displaying it as the newest user turn.
                 let ordinal: i64 = tx.query_row("SELECT COALESCE(MIN(CASE WHEN started_at>?2 THEN ordinal END),COALESCE(MAX(ordinal),0)+1) FROM thread_turns WHERE thread_id=?1", params![id,turn.started], |r| r.get(0))?;
-                let model = turn.model.as_deref().or(thread.model.as_deref());
-                let usage = turn.usage.as_ref().map(serde_json::to_string).transpose()?;
-                let inserted = tx.execute("INSERT OR IGNORE INTO thread_turns(id,thread_id,status,model,reasoning_effort,display_prompt,started_at,completed_at,ordinal,token_usage_json,origin) VALUES(?1,?2,'completed',?3,?4,?5,?6,?7,?8,?9,'automation')", params![turn.id,id,model,thread.reasoning_effort,turn.prompt,turn.started,turn.completed,ordinal,usage])?;
+                let mut usage_val = turn.usage.clone();
+                let (resolved_model, pricing_model_key, pricing_tier_key) =
+                    crate::usage::resolve_persisted_turn_pricing(
+                        usage_val.as_mut(),
+                        turn.model.as_deref().or(thread.model.as_deref()),
+                        None,
+                        thread.fast_mode,
+                        None,
+                        &catalog,
+                        Some(&turn.started),
+                    );
+                let usage = usage_val.as_ref().map(serde_json::to_string).transpose()?;
+                let inserted = tx.execute(
+                    "INSERT OR IGNORE INTO thread_turns(id,thread_id,status,model,reasoning_effort,display_prompt,started_at,completed_at,ordinal,token_usage_json,pricing_model_key,pricing_tier_key,origin) VALUES(?1,?2,'completed',?3,?4,?5,?6,?7,?8,?9,?10,?11,'automation')",
+                    params![turn.id,id,resolved_model,thread.reasoning_effort,turn.prompt,turn.started,turn.completed,ordinal,usage,pricing_model_key,pricing_tier_key],
+                )?;
                 if inserted == 0 {
                     // Upgrade already-recovered timers without duplicating their
                     // history or touching active execution/ordinary user turns.
                     if usage.is_some() {
-                        imported += tx.execute("UPDATE thread_turns SET token_usage_json=?1,model=?2 WHERE id=?3 AND thread_id=?4 AND token_usage_json IS NULL", params![usage,model,turn.id,id])?;
+                        let upgraded = tx.execute(
+                            "UPDATE thread_turns SET token_usage_json=?1,model=COALESCE(?2,model),pricing_model_key=COALESCE(?3,pricing_model_key),pricing_tier_key=COALESCE(?4,pricing_tier_key) WHERE id=?5 AND thread_id=?6 AND token_usage_json IS NULL",
+                            params![usage,resolved_model,pricing_model_key,pricing_tier_key,turn.id,id],
+                        )?;
+                        imported += upgraded;
+                        if upgraded == 0 {
+                            imported += tx.execute(
+                                "UPDATE thread_turns SET pricing_model_key=COALESCE(pricing_model_key,?1),pricing_tier_key=COALESCE(pricing_tier_key,?2),model=COALESCE(?3,model),token_usage_json=?4 WHERE id=?5 AND thread_id=?6 AND ((?1 IS NOT NULL AND pricing_model_key IS NULL) OR (?2 IS NOT NULL AND pricing_tier_key IS NULL))",
+                                params![pricing_model_key,pricing_tier_key,resolved_model,usage,turn.id,id],
+                            )?;
+                        }
+                    } else {
+                        imported += tx.execute(
+                            "UPDATE thread_turns SET pricing_model_key=COALESCE(pricing_model_key,?1),pricing_tier_key=COALESCE(pricing_tier_key,?2),model=COALESCE(?3,model) WHERE id=?4 AND thread_id=?5 AND ((?1 IS NOT NULL AND pricing_model_key IS NULL) OR (?2 IS NOT NULL AND pricing_tier_key IS NULL))",
+                            params![pricing_model_key,pricing_tier_key,resolved_model,turn.id,id],
+                        )?;
                     }
                     continue;
                 }
@@ -1074,5 +1259,270 @@ mod tests {
             ],
             "late recovery must not move an older timer after later ordinary turns"
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_turn_persists_pricing_keys_subagents_fast_mode_and_prices_cleanly_in_stats()
+    {
+        use crate::fake::FakeRuntime;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = RuntimeConfig::from_env().unwrap();
+        config.mode = pockymoe_protocol::Mode::Local;
+        config.database_url = dir.path().join("isolated.sqlite");
+        config.workspace_root = dir.path().join("workspaces");
+        config.fake_runtime = true;
+        config.relay_server_url = None;
+        config.relay_agent_token = None;
+        let homes = LocalSessionHomes {
+            claude_home: dir.path().join("claude"),
+            codex_home: dir.path().join("codex"),
+            grok_home: dir.path().join("grok"),
+        };
+        let supervisor = Supervisor::new(
+            config,
+            Database::open(&dir.path().join("isolated.sqlite")).unwrap(),
+            vec![Arc::new(FakeRuntime::new(Provider::Claude))],
+        )
+        .with_local_session_homes(homes.clone());
+        // Register a Relay/local custom rate for `claude-fable-5-2` (not in bundled defaults).
+        supervisor
+            .update_model_pricing(&json!({
+                "id": "claude-fable-5-2",
+                "rates": {
+                    "inputUsdPerMillion": 15.0,
+                    "cachedInputUsdPerMillion": 1.5,
+                    "cacheWriteInputUsdPerMillion": 18.75,
+                    "outputUsdPerMillion": 75.0,
+                    "supportsFastMode": true,
+                    "fastMultiplier": 2.0
+                }
+            }))
+            .unwrap();
+        let workspace = supervisor
+            .create_workspace(CreateWorkspaceInput {
+                abs_path: Some(dir.path().to_string_lossy().into_owned()),
+                git_url: None,
+                label: Some("test".into()),
+            })
+            .unwrap();
+        let thread = supervisor
+            .create_thread(CreateThreadInput {
+                workspace_id: workspace.id,
+                title: Some("fable-timer".into()),
+                provider: Some(Provider::Claude),
+                agent_id: None,
+                model: "fable".into(),
+                reasoning_effort: None,
+                approval_mode: "yolo".into(),
+                parent_thread_id: None,
+            })
+            .await
+            .unwrap();
+        let session = "7a29e312-910b-4df0-9339-99b6a69e4a12";
+        let base = chrono::Utc::now() - chrono::Duration::minutes(10);
+        let ts = |secs: i64| {
+            (base + chrono::Duration::seconds(secs))
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        supervisor
+            .db
+            .with(|conn| {
+                conn.execute(
+                    "UPDATE threads SET provider_session_id=?1, created_at=?3 WHERE id=?2",
+                    params![format!("claude::{session}"), thread.id, ts(-60)],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let project = homes.claude_home.join("projects/test");
+        let subagents = project.join(session).join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let path = project.join(format!("{session}.jsonl"));
+        let scheduled_rows = [
+            json!({"sessionId":session,"timestamp":ts(0),"type":"user","uuid":"sched-fable-1","turnOrigin":"scheduled","message":{"content":"Check cluster"}}),
+            json!({"sessionId":session,"timestamp":ts(2),"type":"assistant","message":{"id":"parent-msg-1","model":"claude-fable-5-2","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":500,"cache_creation_input_tokens":100},"content":[{"type":"tool_use","id":"tool-a","name":"Agent","input":{"prompt":"inspect"}}],"stop_reason":"tool_use"}}),
+            // Synthetic error record must not overwrite `claude-fable-5-2`.
+            json!({"sessionId":session,"timestamp":ts(4),"type":"assistant","message":{"id":"synth-1","model":"<synthetic>","content":[{"type":"thinking","thinking":"retry"}]}}),
+            json!({"sessionId":session,"timestamp":ts(6),"type":"assistant","message":{"id":"parent-msg-2","model":"claude-fable-5-2","usage":{"input_tokens":2000,"output_tokens":300,"cache_read_input_tokens":0,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"Cluster healthy."}],"stop_reason":"end_turn"}}),
+        ];
+        let raw = scheduled_rows
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        std::fs::write(&path, &raw).unwrap();
+        // Companion subagent log: one in-window record (with duplicate snapshot) + one out-of-window record.
+        let child_rows = [
+            json!({"sessionId":session,"agentId":"child1","timestamp":ts(-1),"type":"assistant","message":{"id":"old-child","model":"claude-haiku-4-5","usage":{"input_tokens":9999,"output_tokens":999}}}),
+            json!({"sessionId":session,"agentId":"child1","timestamp":ts(3),"type":"assistant","message":{"id":"child-msg-1","model":"claude-haiku-4-5","usage":{"input_tokens":500,"output_tokens":10}}}),
+            json!({"sessionId":session,"agentId":"child1","timestamp":ts(4),"type":"assistant","message":{"id":"child-msg-1","model":"claude-haiku-4-5","usage":{"input_tokens":500,"output_tokens":50}}}),
+        ];
+        std::fs::write(
+            subagents.join("agent-child1.jsonl"),
+            child_rows
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        supervisor
+            .sync_claude_scheduled_history(&thread.id)
+            .await
+            .unwrap();
+
+        let turn_id = format!("{}:scheduled:sched-fable-1", thread.id);
+        let (db_model, db_price_key, db_tier, db_usage_raw): (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        ) = supervisor
+            .db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT model, pricing_model_key, pricing_tier_key, token_usage_json FROM thread_turns WHERE id=?1",
+                    [&turn_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(db_model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(db_price_key.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(db_tier.as_deref(), Some("standard"));
+        let stored_usage: Value = serde_json::from_str(&db_usage_raw.unwrap()).unwrap();
+        assert!(
+            stored_usage["priceEstimate"]["totalUsd"].as_f64().unwrap() > 0.0,
+            "recovered scheduled turn must persist priceEstimate"
+        );
+        assert_eq!(stored_usage["priceEstimate"]["unpricedTokens"], 0);
+        assert_eq!(
+            stored_usage["requests"].as_array().unwrap().len(),
+            3,
+            "2 parent + 1 deduped in-window child request"
+        );
+
+        let summary = supervisor.stats_summary("all", "UTC").unwrap();
+        assert_eq!(summary["totals"]["turns"], 1);
+        assert_eq!(summary["totals"]["unpricedTokens"], 0);
+        assert_eq!(summary["totals"]["partialUsageTurns"], 0);
+        let standard_cost = summary["totals"]["costUsd"].as_f64().unwrap();
+        assert!(standard_cost > 0.0);
+        let by_model = summary["byModel"].as_array().unwrap();
+        let fable = by_model
+            .iter()
+            .find(|r| r["model"] == "claude-fable-5-2")
+            .unwrap();
+        assert_eq!(fable["unpricedTokens"], 0);
+        assert_eq!(fable["partialUsageTurns"], 0);
+        assert!(fable["costUsd"].as_f64().unwrap() > 0.0);
+        let haiku = by_model
+            .iter()
+            .find(|r| r["model"] == "claude-haiku-4-5")
+            .unwrap();
+        assert_eq!(haiku["tokens"], 550);
+        assert_eq!(haiku["unpricedTokens"], 0);
+
+        // Existing scheduled rows with NULL pricing keys must be backfilled once without duplicate notifications.
+        supervisor
+            .db
+            .with(|conn| {
+                conn.execute(
+                    "UPDATE thread_turns SET pricing_model_key=NULL, pricing_tier_key=NULL WHERE id=?1",
+                    [&turn_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut events = supervisor.bus.subscribe();
+        supervisor.claude_history.0.lock().unwrap().clear();
+        supervisor
+            .sync_claude_scheduled_history(&thread.id)
+            .await
+            .unwrap();
+        assert!(events.try_recv().is_ok(), "backfill emits one update");
+        let (re_key, re_tier): (Option<String>, Option<String>) = supervisor
+            .db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT pricing_model_key, pricing_tier_key FROM thread_turns WHERE id=?1",
+                    [&turn_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(re_key.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(re_tier.as_deref(), Some("standard"));
+        supervisor.claude_history.0.lock().unwrap().clear();
+        supervisor
+            .sync_claude_scheduled_history(&thread.id)
+            .await
+            .unwrap();
+        assert!(
+            events.try_recv().is_err(),
+            "already-priced row must not emit duplicate notifications"
+        );
+
+        // Fast mode and uncatalogued models follow live tier rules and never invent unknown prices.
+        supervisor
+            .db
+            .with(|conn| {
+                conn.execute("UPDATE threads SET fast_mode=1 WHERE id=?1", [&thread.id])?;
+                Ok(())
+            })
+            .unwrap();
+        let extra = [
+            json!({"sessionId":session,"timestamp":ts(60),"type":"user","uuid":"sched-fable-fast","turnOrigin":"scheduled","message":{"content":"Fast check"}}),
+            json!({"sessionId":session,"timestamp":ts(65),"type":"assistant","message":{"id":"fast-msg-1","model":"claude-fable-5-2","usage":{"input_tokens":1000,"output_tokens":200},"content":[{"type":"text","text":"Fast ok."}],"stop_reason":"end_turn"}}),
+            json!({"sessionId":session,"timestamp":ts(120),"type":"user","uuid":"sched-unknown-1","turnOrigin":"scheduled","message":{"content":"Unknown model"}}),
+            json!({"sessionId":session,"timestamp":ts(125),"type":"assistant","message":{"id":"unk-msg-1","model":"unknown-future-model-99","usage":{"input_tokens":1000,"output_tokens":200},"content":[{"type":"text","text":"Done."}],"stop_reason":"end_turn"}}),
+        ];
+        std::fs::write(
+            &path,
+            format!(
+                "{raw}{}\n",
+                extra
+                    .iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        )
+        .unwrap();
+        supervisor.claude_history.0.lock().unwrap().clear();
+        supervisor
+            .sync_claude_scheduled_history(&thread.id)
+            .await
+            .unwrap();
+        let fast_id = format!("{}:scheduled:sched-fable-fast", thread.id);
+        let (fast_tier, fast_usage_raw): (Option<String>, String) = supervisor
+            .db
+            .with(|conn| {
+                Ok(conn.query_row(
+                    "SELECT pricing_tier_key, token_usage_json FROM thread_turns WHERE id=?1",
+                    [&fast_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(fast_tier.as_deref(), Some("fast"));
+        let fast_usage: Value = serde_json::from_str(&fast_usage_raw).unwrap();
+        assert_eq!(fast_usage["priceEstimate"]["pricingTierKey"], "fast");
+        let fast_usd = fast_usage["priceEstimate"]["totalUsd"].as_f64().unwrap();
+        // Fast multiplier = 2.0 on 1000 input ($15/M) + 200 output ($75/M) => 2 * (0.015 + 0.015) = 0.06
+        assert!((fast_usd - 0.06).abs() < 1e-9, "got {fast_usd}");
+
+        let summary2 = supervisor.stats_summary("all", "UTC").unwrap();
+        let unk_row = summary2["byModel"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["model"] == "unknown-future-model-99")
+            .unwrap();
+        assert!(unk_row["costUsd"].is_null());
+        assert_eq!(unk_row["unpricedTokens"], 1200);
     }
 }

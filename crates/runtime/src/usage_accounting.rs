@@ -70,21 +70,26 @@ pub(crate) fn components(
         return request_snapshots(requests)
             .into_iter()
             .map(|r| {
+                let req_model = r["model"].as_str().filter(|m| !m.is_empty());
+                let eff_model = match (req_model, model) {
+                    (Some(rm), Some(fb)) if crate::usage::concrete_model_matches_alias(rm, fb) => {
+                        Some(fb)
+                    }
+                    (Some(rm), _) => Some(rm),
+                    (None, fb) => fb,
+                };
                 let known = r["model"] != "<synthetic>"
                     && (r["messageId"].is_string() || r["requestId"].is_string());
-                let mut row = one(Some(r), r["model"].as_str(), u64::from(known), known);
-                if usage.is_some_and(|u| {
-                    matches!(
-                        u["source"].as_str(),
-                        Some("claudeImport" | "claudeScheduledImport")
-                    )
-                }) {
+                let mut row = one(Some(r), eff_model, u64::from(known), known);
+                // External Claude transcript imports lack child subagent logs;
+                // native scheduled recovery scans subagents alongside the session.
+                if usage.is_some_and(|u| u["source"].as_str() == Some("claudeImport")) {
                     row.requests_complete = false;
                     row.usage_complete = false;
                 }
                 let price = crate::usage::estimate_price_with_catalog(
                     r,
-                    r["model"].as_str(),
+                    eff_model,
                     tier,
                     catalog,
                     r["observedAt"].as_str().or(at),
@@ -541,10 +546,9 @@ impl<'a> CatalogPricing<'a> {
             if has_requests || lean.total.is_some() {
                 let speed = lean.generation_speed.and_then(LeanSpeed::into_trusted);
                 if let Some(requests) = lean.requests.filter(|r| !r.is_empty()) {
-                    let is_claude_import = matches!(
-                        lean.source.as_deref(),
-                        Some("claudeImport" | "claudeScheduledImport")
-                    );
+                    // External Claude transcript imports lack child subagent logs;
+                    // scheduled session turns recover parent + subagent usage together.
+                    let is_claude_import = lean.source.as_deref() == Some("claudeImport");
                     let mut unique: BTreeMap<String, LeanRequest> = BTreeMap::new();
                     let mut anonymous: Vec<LeanRequest> = Vec::new();
                     for req in requests {
@@ -583,19 +587,22 @@ impl<'a> CatalogPricing<'a> {
                             .or_else(|| tokens.as_ref().map(|t| t.input_tokens))
                             .unwrap_or(0);
                         let at = req.observed_at.as_deref().or(started_at);
+                        let req_model = req.model.as_deref().filter(|m| !m.is_empty());
+                        let eff_model = match (req_model, fallback_model) {
+                            (Some(rm), Some(fb))
+                                if crate::usage::concrete_model_matches_alias(rm, fb) =>
+                            {
+                                Some(fb)
+                            }
+                            (Some(rm), _) => Some(rm),
+                            (None, fb) => fb,
+                        };
                         let (model, priced) = if let Some(ref t) = tokens {
-                            self.price_tokens(t, last_input, req.model.as_deref(), tier, at)
+                            self.price_tokens(t, last_input, eff_model, tier, at)
                         } else {
-                            let m = req
-                                .model
-                                .as_deref()
+                            let m = eff_model
                                 .and_then(|m| self.match_model_cached(m))
-                                .or_else(|| {
-                                    req.model
-                                        .as_deref()
-                                        .filter(|m| !m.is_empty())
-                                        .map(str::to_owned)
-                                })
+                                .or_else(|| eff_model.filter(|m| !m.is_empty()).map(str::to_owned))
                                 .unwrap_or_else(|| "unknown".into());
                             (m, None)
                         };
@@ -664,10 +671,14 @@ impl<'a> CatalogPricing<'a> {
         {
             for r in request_snapshots(requests) {
                 if r.get("parent").and_then(Value::as_bool) == Some(true) {
-                    if let Some(m) = r["model"]
+                    if let Some(raw_m) = r["model"]
                         .as_str()
                         .filter(|m| !m.is_empty() && *m != "<synthetic>")
                     {
+                        let m = match fallback_model {
+                            Some(fb) if crate::usage::concrete_model_matches_alias(raw_m, fb) => fb,
+                            _ => raw_m,
+                        };
                         let canonical = self.match_model_cached(m).unwrap_or_else(|| m.to_owned());
                         let tok = Tokens::parse(&r["total"]).map_or(0, |t| t.total_tokens);
                         *parent_models.entry(canonical).or_default() += tok;
