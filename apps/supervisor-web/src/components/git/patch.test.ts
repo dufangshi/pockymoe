@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { fileChange, parsePatch } from './patch';
+import { fileChange, parsePatch, patchFileHasConflictMarkers } from './patch';
 
 it('splits a multi-file patch, counts lines and keeps the text unchanged', () => {
   const patch = [
@@ -139,4 +139,43 @@ it('parses combined diff --cc conflict patches without miscounting conflict bloc
       contextAfter: [],
     },
   ]);
+});
+
+it('detects remaining conflict markers accurately without flagging deleted markers or resolved diffs', () => {
+  const unresolvedCombined = parsePatch([
+    'diff --cc docs/guide.md',
+    '@@@ -1,2 -1,2 +1,6 @@@',
+    '++<<<<<<< HEAD',
+    '+ ours',
+    '++=======',
+    ' +theirs',
+    '++>>>>>>> feat/x',
+  ].join('\n')).files[0];
+  expect(patchFileHasConflictMarkers(unresolvedCombined)).toBe(true);
+
+  // Partial leftover marker even when the closing >>>>>>> was already deleted
+  const partialLeftover = parsePatch([
+    'diff --git a/docs/guide.md b/docs/guide.md',
+    '--- a/docs/guide.md',
+    '+++ b/docs/guide.md',
+    '@@ -1,2 +1,2 @@',
+    ' keep',
+    '+<<<<<<< HEAD',
+  ].join('\n')).files[0];
+  expect(patchFileHasConflictMarkers(partialLeftover)).toBe(true);
+
+  // Deleting markers during resolution must not false-positive
+  const deletedMarkers = parsePatch([
+    'diff --git a/docs/guide.md b/docs/guide.md',
+    '--- a/docs/guide.md',
+    '+++ b/docs/guide.md',
+    '@@ -1,4 +1,1 @@',
+    '-<<<<<<< HEAD',
+    '-=======',
+    '->>>>>>> feat/x',
+    '+resolved content',
+  ].join('\n')).files[0];
+  expect(patchFileHasConflictMarkers(deletedMarkers)).toBe(false);
+
+  expect(patchFileHasConflictMarkers(undefined)).toBe(false);
 });

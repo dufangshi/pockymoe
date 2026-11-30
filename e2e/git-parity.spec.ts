@@ -1453,17 +1453,498 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
   await expect.poll(() => writes.some(w => w.path.endsWith('/git/abort'))).toBe(true);
   await expect(dock.getByTestId('git-notice-conflicts')).toHaveCount(0);
 
-  // 6. G1-09: Offline state disables writes, shows notice, and recovers on Retry.
+  // 6. G1-09: Offline state hides disabled sync bar (G2-04), disables writes, shows notice, and recovers on Retry.
   modeState = 'offline';
   await dock.getByRole('button', { name: '刷新 Git 状态' }).click();
   const offlineNotice = dock.getByTestId('git-notice-offline');
   await expect(offlineNotice).toBeVisible();
   await expect(dock.getByRole('textbox', { name: '提交说明' })).toBeDisabled();
-  await expect(dock.getByRole('button', { name: '更多 Git 操作' })).toBeDisabled();
+  await expect(dock.getByRole('button', { name: '更多 Git 操作' })).toHaveCount(0);
   await page.screenshot({ path: `${shots}/r2-offline-classic-light.png` });
 
   modeState = 'allChanges';
   await offlineNotice.getByRole('button', { name: '重试连接' }).click();
   await expect(dock.getByTestId('git-notice-offline')).toHaveCount(0);
   await expect(dock.getByRole('textbox', { name: '提交说明' })).toBeEnabled();
+  await expect(dock.getByRole('button', { name: '更多 Git 操作' })).toBeEnabled();
+});
+
+test('Git round 3 state: header compaction geometry, details bar, conflict guard, phone triggers, zero-staged hint, and Terminal square notice buttons', async ({ page, request }) => {
+  const root = path.resolve(process.env.E2E_WORKSPACE_ROOT ?? '.local/e2e-playwright', `git-r3-${randomUUID()}`);
+  await mkdir(root, { recursive: true });
+  const r3Shots = path.resolve('.scratch/shots-r3-state');
+  await mkdir(r3Shots, { recursive: true });
+  const workspace = await (await request.post(`${base}/api/workspaces`, { data: { absPath: root, label: 'Git Round 3' } })).json();
+  const started = await (await request.post(`${base}/api/threads/start`, {
+    data: { workspaceId: workspace.id, provider: 'acp', agentId: 'codex', model: 'ios-e2e-stream', approvalMode: 'yolo' },
+  })).json();
+  const id = started.thread?.id ?? started.id;
+  const shots = r3Shots;
+
+  type LayoutCase = 'single' | 'multi';
+  type PanelMode = 'dirtyZeroStaged' | 'dirtyStagedAndUnstaged' | 'conflicts' | 'detached' | 'offline';
+  let layoutCase: LayoutCase = 'single';
+  let panelMode: PanelMode = 'dirtyZeroStaged';
+  let stageRequests = 0;
+  let commitShouldHookFail = false;
+
+  const conflictPatch = [
+    'diff --cc docs/guide.md',
+    'index 1111111,2222222..0000000',
+    '--- a/docs/guide.md',
+    '+++ b/docs/guide.md',
+    '@@@ -1,3 -1,3 +1,7 @@@',
+    '  # Guide',
+    '++<<<<<<< HEAD',
+    '+ current line',
+    '++=======',
+    ' +incoming line',
+    '++>>>>>>> feat/incoming',
+    '  end',
+  ].join('\n');
+
+  const unstagedPatch = [
+    'diff --git a/src/config.ts b/src/config.ts',
+    '--- a/src/config.ts',
+    '+++ b/src/config.ts',
+    '@@ -1,2 +1,2 @@',
+    '-export const TIMEOUT = 5000;',
+    '+export const TIMEOUT = 12000;',
+  ].join('\n');
+
+  const stagedPatch = [
+    'diff --git a/src/staged.ts b/src/staged.ts',
+    '--- a/src/staged.ts',
+    '+++ b/src/staged.ts',
+    '@@ -1,1 +1,2 @@',
+    ' export const ok = true;',
+    '+export const ready = true;',
+  ].join('\n');
+
+  await page.route(/\/api\/automations(\?|$)/, route => route.fulfill({ json: { automations: [] } }));
+  await page.route(/\/api\/(environments|environment-requests|threads\/[^/]+\/environment$)/, route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.includes('/environment-requests')) return route.fulfill({ json: [] });
+    if (url.pathname.endsWith('/environment')) return route.fulfill({ json: { environment: null, supportedHarnesses: ['codex'], limitations: [] } });
+    return route.fulfill({ json: { connections: [], environments: [] } });
+  });
+  await page.route(/\/api\/source-control\/settings(\?|$)/, route => route.fulfill({
+    json: { hosts: [], writingInstructions: '', generation: { source: 'auto', resolved: { kind: 'codex' } } },
+  }));
+  await page.route(/\/api\/threads\/[^/]+\/(working-context|git\/|checkpoints)/, async route => {
+    const url = new URL(route.request().url());
+    if (panelMode === 'offline') {
+      return route.fulfill({ status: 503, json: { code: 'service_unavailable', message: 'Device is offline' } });
+    }
+    if (route.request().method() === 'POST') {
+      if (url.pathname.endsWith('/git/stage')) {
+        stageRequests += 1;
+        return route.fulfill({
+          json: {
+            status: {
+              workingCopyId: 'main',
+              branch: 'feat/r3-compact',
+              head: 'b788aec12345',
+              upstream: 'origin/feat/r3-compact',
+              ahead: 0,
+              behind: 0,
+              operation: 'merge',
+              conflicted: [],
+              files: [{ path: 'docs/guide.md', indexStatus: 'M', worktreeStatus: ' ' }],
+              truncated: false,
+            },
+          },
+        });
+      }
+      if (url.pathname.endsWith('/git/commit') && commitShouldHookFail) {
+        return route.fulfill({
+          status: 400,
+          json: {
+            code: 'git_failed',
+            message: 'pre-commit hook failed (exit 1):\n  src/config.ts:1:1 error Unexpected console statement\nhusky - pre-commit script failed',
+          },
+        });
+      }
+      return route.fulfill({ json: { ok: true } });
+    }
+    if (url.pathname.endsWith('/checkpoints')) return route.fulfill({ json: { turns: [] } });
+    if (url.pathname.endsWith('/working-context')) {
+      const baseMain = {
+        id: 'main',
+        repositoryId: 'repo-acme',
+        repositoryPath: '/dev/acme-app',
+        repositoryName: 'acme-app',
+        path: '/dev/acme-app',
+        branch: panelMode === 'detached' ? null : 'feat/r3-compact',
+        head: 'b788aec12345',
+        defaultBranch: 'main',
+        managed: false,
+        source: 'configured',
+        lastObservedAt: null,
+        exists: true,
+      };
+      const workingCopies = layoutCase === 'single'
+        ? [baseMain]
+        : [
+          baseMain,
+          {
+            id: 'wt-search',
+            repositoryId: 'repo-acme',
+            repositoryPath: '/dev/acme-app',
+            repositoryName: 'acme-app',
+            path: '/dev/acme-app.worktrees/wt-search',
+            branch: 'feat/search',
+            head: '222222222222',
+            defaultBranch: 'main',
+            managed: true,
+            source: 'created',
+            lastObservedAt: null,
+            exists: true,
+          },
+          {
+            id: 'side-tool',
+            repositoryId: 'repo-side',
+            repositoryPath: '/dev/side-tool',
+            repositoryName: 'side-tool',
+            path: '/dev/side-tool',
+            branch: 'main',
+            head: '333333333333',
+            defaultBranch: 'main',
+            managed: false,
+            source: 'observed',
+            lastObservedAt: null,
+            exists: true,
+          },
+        ];
+      return route.fulfill({
+        json: { configuredCwd: '/dev/acme-app', primaryWorkingCopyId: 'main', workingCopies, observations: [] },
+      });
+    }
+    if (url.pathname.endsWith('/git/status')) {
+      if (panelMode === 'conflicts') {
+        return route.fulfill({
+          json: {
+            workingCopyId: 'main',
+            branch: 'feat/r3-compact',
+            head: 'b788aec12345',
+            upstream: 'origin/feat/r3-compact',
+            ahead: 0,
+            behind: 0,
+            operation: 'merge',
+            conflicted: ['docs/guide.md'],
+            files: [
+              { path: 'docs/guide.md', indexStatus: 'U', worktreeStatus: 'U' },
+              { path: 'src/config.ts', indexStatus: ' ', worktreeStatus: 'M' },
+            ],
+            truncated: false,
+          },
+        });
+      }
+      if (panelMode === 'detached') {
+        return route.fulfill({
+          json: {
+            workingCopyId: 'main',
+            branch: null,
+            head: '1e35ea299999',
+            upstream: null,
+            ahead: 0,
+            behind: 0,
+            operation: null,
+            conflicted: [],
+            files: [{ path: 'src/config.ts', indexStatus: ' ', worktreeStatus: 'M' }],
+            truncated: false,
+          },
+        });
+      }
+      if (panelMode === 'dirtyStagedAndUnstaged') {
+        return route.fulfill({
+          json: {
+            workingCopyId: 'main',
+            branch: 'feat/r3-compact',
+            head: 'b788aec12345',
+            upstream: 'origin/feat/r3-compact',
+            ahead: 1,
+            behind: 0,
+            operation: null,
+            conflicted: [],
+            files: [
+              { path: 'src/staged.ts', indexStatus: 'M', worktreeStatus: ' ' },
+              { path: 'src/config.ts', indexStatus: ' ', worktreeStatus: 'M' },
+            ],
+            truncated: false,
+          },
+        });
+      }
+      return route.fulfill({
+        json: {
+          workingCopyId: 'main',
+          branch: 'feat/r3-compact',
+          head: 'b788aec12345',
+          upstream: 'origin/feat/r3-compact',
+          ahead: 1,
+          behind: 0,
+          operation: null,
+          conflicted: [],
+          files: [{ path: 'src/config.ts', indexStatus: ' ', worktreeStatus: 'M' }],
+          truncated: false,
+        },
+      });
+    }
+    if (url.pathname.endsWith('/git/diff')) {
+      const area = url.searchParams.get('area');
+      const filePath = url.searchParams.get('path');
+      if (panelMode === 'conflicts') {
+        if (filePath === 'docs/guide.md') {
+          return route.fulfill({ json: { workingCopyId: 'main', area: 'worktree', patch: conflictPatch, truncated: false } });
+        }
+        return route.fulfill({ json: { workingCopyId: 'main', area: 'worktree', patch: `${conflictPatch}\n${unstagedPatch}`, truncated: false } });
+      }
+      if (area === 'index') {
+        return route.fulfill({
+          json: { workingCopyId: 'main', area: 'index', patch: panelMode === 'dirtyStagedAndUnstaged' ? stagedPatch : '', truncated: false },
+        });
+      }
+      return route.fulfill({ json: { workingCopyId: 'main', area: 'worktree', patch: unstagedPatch, truncated: false } });
+    }
+    if (url.pathname.endsWith('/git/graph')) {
+      return route.fulfill({
+        json: {
+          workingCopyId: 'main',
+          repositoryId: 'repo-acme',
+          repositoryRoot: '/dev/acme-app',
+          defaultBranch: 'main',
+          refsFilter: 'all',
+          includeRemotes: false,
+          commits: [
+            { oid: 'b788aec123450000000000000000000000000000', parents: ['1111111111110000000000000000000000000000'], subject: 'feat: compact header', author: 'Dev', authoredAt: '2026-11-30T04:00:00Z' },
+            { oid: '1111111111110000000000000000000000000000', parents: [], subject: 'init', author: 'Dev', authoredAt: '2026-11-29T04:00:00Z' },
+          ],
+          refs: [
+            { name: 'feat/r3-compact', kind: 'local', oid: 'b788aec123450000000000000000000000000000', current: true, upstream: 'origin/feat/r3-compact', ahead: 1, behind: 0, aheadOfDefault: 1, behindDefault: 0, isDefault: false },
+            { name: 'main', kind: 'local', oid: '1111111111110000000000000000000000000000', current: false, upstream: 'origin/main', ahead: 0, behind: 0, isDefault: true },
+          ],
+          workingCopies: [
+            { id: 'main', path: '/dev/acme-app', branch: 'feat/r3-compact', head: 'b788aec123450000000000000000000000000000', dirty: { files: 1, additions: 1, deletions: 1 }, threads: [] },
+            { id: 'wt-search', path: '/dev/acme-app.worktrees/wt-search', branch: 'feat/search', head: '1111111111110000000000000000000000000000', dirty: null, threads: [] },
+          ],
+          nextCursor: null,
+          hasMore: false,
+          truncated: false,
+        },
+      });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.addInitScript(() => {
+    if (!localStorage.getItem('remote-codex.locale')) localStorage.setItem('remote-codex.locale', 'zh-CN');
+    if (!localStorage.getItem('pockymoe-theme-preset')) localStorage.setItem('pockymoe-theme-preset', 'classic');
+    if (!localStorage.getItem('remote-codex-theme-mode')) localStorage.setItem('remote-codex-theme-mode', 'light');
+    if (!localStorage.getItem('pockymoe.workbench.inspector')) localStorage.setItem('pockymoe.workbench.inspector', 'git');
+    if (!localStorage.getItem('pockymoe.phoneDock')) localStorage.setItem('pockymoe.phoneDock', 'off');
+    if (!localStorage.getItem('remote-codex.explorer-width')) localStorage.setItem('remote-codex.explorer-width', '560');
+    const tourKey = `pockymoe.onboarding.v1:${JSON.stringify([window.location.origin, 'local:owner'])}`;
+    if (!localStorage.getItem(tourKey)) {
+      localStorage.setItem(tourKey, JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} }));
+    }
+  });
+  await page.addLocatorHandler(page.locator('.pm-tour-welcome'), async () => {
+    await page.locator('.pm-tour-welcome').getByRole('button', { name: /^(Later|稍后)$/ }).click();
+  });
+
+  await page.goto(`/threads/${id}`);
+  const inspector = page.getByTestId('workbench-inspector');
+  const dock = page.getByTestId('thread-git');
+
+  const measureHeaderStack = async () => {
+    const inspBox = (await inspector.boundingBox())!;
+    const firstFileBox = (await dock.locator('.thread-git-file-item').first().boundingBox())!;
+    return Math.round(firstFileBox.y - inspBox.y);
+  };
+
+  // 1. G2-04 & G2-11 & G2-13: Single repo & single dir healthy dirty state (560px dock)
+  await expect(dock.locator('.thread-git-file-item').first()).toBeVisible();
+  const singleDesktopH = await measureHeaderStack();
+  expect(singleDesktopH).toBeLessThanOrEqual(230);
+
+  // Merged dock header: one row, no CSS order backwards jump on Tab (G2-13)
+  const dockHeader = inspector.locator('> header');
+  const headerRect = (await dockHeader.boundingBox())!;
+  expect(headerRect.height).toBeLessThanOrEqual(46);
+  const gitSwitchBtn = dockHeader.locator('[data-dock-view="git"]');
+  const closeBtn = dockHeader.getByTestId('workbench-close-inspector');
+  const gitSwitchBox = (await gitSwitchBtn.boundingBox())!;
+  const closeBox = (await closeBtn.boundingBox())!;
+  expect(Math.abs(gitSwitchBox.y - closeBox.y)).toBeLessThanOrEqual(8);
+  expect(closeBox.x).toBeGreaterThan(gitSwitchBox.x);
+  // Tab through dock header controls: Git -> Environments -> Schedules -> Close stays on one row (no 44px jump)
+  await gitSwitchBtn.focus();
+  let prevBox = gitSwitchBox;
+  for (let step = 0; step < 3; step += 1) {
+    await page.keyboard.press('Tab');
+    const focusedBox = await page.evaluate(() => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: r.x, y: r.y, testid: el.dataset.testid ?? el.dataset.dockView ?? '' };
+    });
+    expect(focusedBox).toBeTruthy();
+    expect(Math.abs(focusedBox!.y - prevBox.y)).toBeLessThanOrEqual(8);
+    expect(focusedBox!.x).toBeGreaterThanOrEqual(prevBox.x);
+    prevBox = { ...prevBox, x: focusedBox!.x, y: focusedBox!.y };
+  }
+  await expect(closeBtn).toBeFocused();
+
+  // G2-11: zero staged -> unstaged section says included when committing all
+  const unstagedSection = dock.getByTestId('git-all-unstaged-section');
+  await expect(unstagedSection).toContainText('未单独暂存 · 提交时将一并包含');
+  await expect(unstagedSection).not.toContainText('不含在本次提交中');
+
+  // G2-07: Hook failure expands details with ZERO .git-notice-details-bar and CopyButton inline with 收起详情
+  commitShouldHookFail = true;
+  await dock.getByRole('textbox', { name: '提交说明' }).fill('Test hook output');
+  await dock.getByRole('button', { name: '提交全部 1 个文件' }).click();
+  const commitNotice = dock.getByTestId('git-commit-notice');
+  await expect(commitNotice).toBeVisible();
+  await expect(commitNotice.getByText(/Unexpected console statement/)).toBeVisible();
+  await expect(commitNotice.locator('.git-notice-details-bar')).toHaveCount(0);
+  const hideBtnBox = (await commitNotice.getByRole('button', { name: '收起详情' }).boundingBox())!;
+  const copyDetailsBox = (await commitNotice.getByRole('button', { name: '复制详情' }).boundingBox())!;
+  expect(Math.abs(hideBtnBox.y - copyDetailsBox.y)).toBeLessThanOrEqual(6);
+  await page.screenshot({ path: `${shots}/r3-hook-details-classic-light-560.png` });
+  await commitNotice.getByRole('button', { name: '关闭提示' }).click();
+  commitShouldHookFail = false;
+
+  // 2. G2-04 & G2-09: Phone 390px single repo & single dir healthy dirty <= 270px (1 static control + branch on 1 row)
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(dock.locator('.thread-git-file-item').first()).toBeVisible();
+  const singlePhoneH = await measureHeaderStack();
+  expect(singlePhoneH).toBeLessThanOrEqual(270);
+  await expect(dock.getByTestId('git-repo-static')).toBeVisible();
+  await expect(dock.getByTestId('git-working-dir-static')).toHaveCount(0);
+  const staticRepoBox = (await dock.getByTestId('git-repo-static').boundingBox())!;
+  const singleBranchBox = (await dock.locator('.thread-git-branch-button').boundingBox())!;
+  expect(Math.abs(staticRepoBox.y - singleBranchBox.y)).toBeLessThanOrEqual(6);
+  // Phone History worktree overview starts collapsed
+  await dock.getByRole('button', { name: '历史' }).click();
+  await expect(dock.getByRole('button', { name: /工作目录 \(2\)/ })).toBeVisible();
+  await expect(page.locator('.git-wt-sheet')).toHaveCount(0);
+  await dock.getByRole('button', { name: /^改动/ }).click();
+
+  // 3. G2-04 & G2-09: Multi-repo & multi-dir where activeRepo.name === activeDirName ("acme-app")
+  layoutCase = 'multi';
+  panelMode = 'dirtyStagedAndUnstaged';
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.reload();
+  await expect(dock.locator('.thread-git-file-item').first()).toBeVisible();
+  const multiDesktopH = await measureHeaderStack();
+  expect(multiDesktopH).toBeLessThanOrEqual(230);
+
+  // Switch to 390px phone: <= 270px AND two triggers have DISTINCT visible text ("仓库 acme-app" vs "目录 acme-app")
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(dock.locator('.thread-git-file-item').first()).toBeVisible();
+  const multiPhoneH = await measureHeaderStack();
+  expect(multiPhoneH).toBeLessThanOrEqual(270);
+  const repoTrigger = dock.getByTestId('git-repo-trigger');
+  const dirTrigger = dock.getByTestId('git-working-dir-trigger');
+  const repoVisibleText = (await repoTrigger.innerText()).replace(/\s+/g, ' ').trim();
+  const dirVisibleText = (await dirTrigger.innerText()).replace(/\s+/g, ' ').trim();
+  expect(repoVisibleText).not.toBe(dirVisibleText);
+  expect(repoVisibleText).toContain('仓库');
+  expect(dirVisibleText).toContain('目录');
+
+  // 4. G2-08: Conflict view — single primary CTA, disabled sync bar hidden, conflict-marker guard blocks direct stage
+  panelMode = 'conflicts';
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.reload();
+  const conflictNotice = dock.getByTestId('git-notice-conflicts');
+  await expect(conflictNotice).toBeVisible();
+  await expect(dock.locator('.thread-git-action-line')).toHaveCount(0);
+  const conflictDesktopH = await measureHeaderStack();
+  expect(conflictDesktopH).toBeLessThanOrEqual(285);
+  await expect(dock.locator('[data-action-tone="primary"]')).toHaveCount(1);
+  // Click Mark as resolved while markers remain -> refusal dialog opens, Cancel does not stage, Mark anyway stages
+  await dock.getByTestId('git-conflict-diff').getByRole('button', { name: '将 docs/guide.md 标记为已解决' }).click();
+  const guardDialog = page.getByRole('alertdialog').or(page.getByRole('dialog')).first();
+  await expect(guardDialog).toContainText('文件仍包含冲突标记');
+  expect(stageRequests).toBe(0);
+  await guardDialog.getByRole('button', { name: '取消' }).click();
+  await expect(guardDialog).toHaveCount(0);
+  expect(stageRequests).toBe(0);
+  await dock.getByTestId('git-conflict-diff').getByRole('button', { name: '将 docs/guide.md 标记为已解决' }).click();
+  await page.getByRole('alertdialog').or(page.getByRole('dialog')).first().getByRole('button', { name: '仍然标记' }).click();
+  await expect.poll(() => stageRequests).toBe(1);
+
+  // 5. Multi-theme sweep (Classic light, Plum Pocket light, Terminal dark) at 560px dock & 390px phone + G2-14 Terminal square corners
+  const themeCases = [
+    { theme: 'classic', mode: 'light' },
+    { theme: 'plum-pocket', mode: 'light' },
+    { theme: 'terminal', mode: 'dark' },
+  ] as const;
+
+  // Healthy multi-repo dirty sweep
+  panelMode = 'dirtyStagedAndUnstaged';
+  for (const { theme, mode } of themeCases) {
+    await page.evaluate(({ theme, mode }) => {
+      localStorage.setItem('pockymoe-theme-preset', theme);
+      localStorage.setItem('remote-codex-theme-mode', mode);
+      localStorage.setItem('remote-codex.explorer-width', '560');
+    }, { theme, mode });
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.reload();
+    await expect.poll(() => page.evaluate(() => ({
+      preset: document.documentElement.getAttribute('data-theme-preset') ?? 'classic',
+      effective: document.documentElement.getAttribute('data-theme-effective'),
+    }))).toEqual({ preset: theme, effective: mode });
+    await expect(dock.locator('.thread-git-file-item').first()).toBeVisible();
+    expect(await measureHeaderStack()).toBeLessThanOrEqual(230);
+    await page.screenshot({ path: `${shots}/r3-dirty-${theme}-${mode}-560.png` });
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(dock.locator('.thread-git-file-item').first()).toBeVisible();
+    expect(await measureHeaderStack()).toBeLessThanOrEqual(270);
+    await page.screenshot({ path: `${shots}/r3-dirty-${theme}-${mode}-390.png` });
+  }
+
+  // Detached HEAD & Conflicts under Terminal dark & light (G2-14 square .git-notice-btn assertion + compact notice)
+  panelMode = 'detached';
+  for (const mode of ['dark', 'light'] as const) {
+    await page.evaluate(({ mode }) => {
+      localStorage.setItem('pockymoe-theme-preset', 'terminal');
+      localStorage.setItem('remote-codex-theme-mode', mode);
+      localStorage.setItem('remote-codex.explorer-width', '560');
+    }, { mode });
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.reload();
+    const detachedNotice = dock.getByTestId('git-notice-detached');
+    await expect(detachedNotice).toBeVisible();
+    await expect(dock.locator('.thread-git-action-line')).toHaveCount(0);
+    const noticeBtn = detachedNotice.locator('.git-notice-btn').first();
+    expect(await noticeBtn.evaluate(el => getComputedStyle(el).borderRadius)).toBe('0px');
+    if (mode === 'dark') {
+      await page.screenshot({ path: `${shots}/r3-detached-terminal-dark-560.png` });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await expect(detachedNotice).toBeVisible();
+      await page.screenshot({ path: `${shots}/r3-detached-terminal-dark-390.png` });
+    }
+  }
+
+  // Conflicts screenshot in Classic light & Terminal dark (560px + 390px)
+  panelMode = 'conflicts';
+  for (const { theme, mode } of themeCases) {
+    await page.evaluate(({ theme, mode }) => {
+      localStorage.setItem('pockymoe-theme-preset', theme);
+      localStorage.setItem('remote-codex-theme-mode', mode);
+      localStorage.setItem('remote-codex.explorer-width', '560');
+    }, { theme, mode });
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.reload();
+    await expect(dock.getByTestId('git-notice-conflicts')).toBeVisible();
+    if (theme === 'terminal') {
+      const cardBtn = dock.getByTestId('git-conflict-diff').locator('.git-notice-btn').first();
+      expect(await cardBtn.evaluate(el => getComputedStyle(el).borderRadius)).toBe('0px');
+    }
+    await page.screenshot({ path: `${shots}/r3-conflicts-${theme}-${mode}-560.png` });
+  }
 });

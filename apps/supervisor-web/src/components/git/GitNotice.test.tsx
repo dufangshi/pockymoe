@@ -32,7 +32,11 @@ describe('GitNotice', () => {
     expect(screen.queryByText(/non-fast-forward/)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /查看详情/ }));
     expect(screen.getByText(/non-fast-forward/)).toBeTruthy();
-    expect(screen.getByRole('button', { name: '复制详情' })).toBeTruthy();
+
+    // G2-07: no empty .git-notice-details-bar above <pre>; CopyButton lives on the actions row
+    expect(document.querySelector('.git-notice-details-bar')).toBeNull();
+    const copyBtn = screen.getByRole('button', { name: '复制详情' });
+    expect(copyBtn.closest('.git-notice-actions')).not.toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: '先拉取' }));
     expect(onRetry).toHaveBeenCalledTimes(1);
@@ -46,5 +50,27 @@ describe('GitNotice', () => {
     render(<GitNotice tone="info" title="Detached HEAD" body="Create a branch to save commits." />);
     expect(screen.getByRole('status')).toBeTruthy();
     expect(screen.queryByRole('button', { name: /Details/i })).toBeNull();
+  });
+
+  it('G2-04: collapses verbose body text behind Details when collapseBody is set', () => {
+    setLocale('en');
+    render(
+      <GitNotice
+        tone="warning"
+        title="Device is offline"
+        body="Showing cached state from before disconnection."
+        collapseBody
+        actions={[{ id: 'retry', label: 'Retry connection', tone: 'primary', onClick: () => {} }]}
+      />,
+    );
+
+    expect(screen.getByText('Device is offline')).toBeTruthy();
+    expect(screen.queryByText(/Showing cached state/)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Copy details' })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Details' }));
+    expect(screen.getByText(/Showing cached state/)).toBeTruthy();
+    expect(document.querySelector('.git-notice-details-bar')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Copy details' })).toBeNull();
   });
 });

@@ -589,6 +589,14 @@ const messages = {
   fileViewTree: ['目录树', 'Tree view'],
   switchToTreeView: ['切换为目录树视图', 'Switch to tree view'],
   switchToFlatView: ['切换为平铺列表', 'Switch to flat list'],
+
+  // Round 3 state, header compaction, conflict guard & zero-staged hint
+  repoShortLabel: ['仓库', 'Repo'],
+  workingDirShortLabel: ['目录', 'Dir'],
+  allChangesUnstagedWillCommitAll: ['未单独暂存 · 提交时将一并包含', 'Not staged separately · included when committing all'],
+  conflictMarkersRemainTitle: ['文件仍包含冲突标记', 'Conflict markers remain'],
+  conflictMarkersRemainDesc: ['「{path}」仍包含 <<<<<<< / ======= / >>>>>>> 冲突标记，直接标记会将这些标记暂存进提交。请先打开文件编辑或请智能体解决。', '“{path}” still contains <<<<<<< / ======= / >>>>>>> conflict markers. Marking it resolved now will stage those markers into the commit. Open the file to edit it or ask the agent to resolve it first.'],
+  markResolvedAnyway: ['仍然标记', 'Mark anyway'],
 } as const;
 
 export type GitMessage = keyof typeof messages;

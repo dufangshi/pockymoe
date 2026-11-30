@@ -143,7 +143,6 @@ export function ConflictDiffView({
                   <button
                     type="button"
                     className="git-notice-btn"
-                    data-action-tone="primary"
                     disabled={busy || offline}
                     aria-label={gt('markResolvedLabel', { path })}
                     title={offline ? gt('offlineReason') : gt('markResolved')}

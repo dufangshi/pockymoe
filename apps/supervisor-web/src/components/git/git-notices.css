@@ -4,14 +4,51 @@
 
 .git-notice {
   display: grid;
-  gap: 8px;
+  gap: 6px;
   flex: none;
-  padding: 9px 12px;
+  padding: 7px 10px;
   border-bottom: 1px solid var(--theme-border);
   background: var(--status-info-bg, var(--theme-surface));
   color: var(--theme-fg);
   font-size: 12.5px;
-  line-height: 1.45;
+  line-height: 1.4;
+}
+
+.git-notice[data-collapsed-body] {
+  padding: 5px 10px;
+  gap: 5px;
+}
+
+.git-notice-main {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.git-notice[data-collapsed-body] .git-notice-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+}
+
+.git-notice[data-collapsed-body] .git-notice-head {
+  flex: 1 1 180px;
+  align-items: center;
+  gap: 6px;
+}
+
+.git-notice[data-collapsed-body] .git-notice-icon {
+  margin-top: 0;
+}
+
+.git-notice[data-collapsed-body] .git-notice-actions {
+  padding-left: 0;
+  margin-left: auto;
+}
+
+.git-notice[data-collapsed-body] .git-notice-details {
+  margin-left: 0;
 }
 
 .git-notice[data-tone='warning'] {
@@ -103,8 +140,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 28px;
-  padding: 2px 10px;
+  min-height: 26px;
+  padding: 2px 9px;
   border: 1px solid var(--theme-border);
   border-radius: 6px;
   background: var(--theme-panel);
@@ -118,7 +155,7 @@
 .git-notice-btn[data-action-tone='primary'] {
   border-color: var(--theme-accent-solid);
   background: var(--theme-accent-solid);
-  color: var(--theme-accent-fg);
+  color: var(--theme-accent-solid-fg, var(--theme-accent-fg, #fff));
 }
 
 .git-notice-btn[data-action-tone='danger'] {
@@ -143,7 +180,7 @@
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  min-height: 28px;
+  min-height: 26px;
   padding: 2px 6px;
   border: 0;
   border-radius: 6px;
@@ -154,6 +191,10 @@
   cursor: pointer;
 }
 
+.git-notice-copy-details {
+  flex: none;
+}
+
 .git-notice-details {
   margin-left: 23px;
   border: 1px solid var(--theme-border);
@@ -162,12 +203,17 @@
   overflow: hidden;
 }
 
-.git-notice-details-bar {
-  display: flex;
-  justify-content: flex-end;
-  padding: 2px 4px;
-  border-bottom: 1px solid var(--theme-border);
-  background: var(--theme-surface);
+.git-notice-details-body {
+  margin: 0;
+  padding: 7px 10px;
+  color: var(--theme-fg-soft, var(--theme-fg-muted));
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.git-notice-details-body + .git-notice-details-pre {
+  border-top: 1px solid var(--theme-border);
 }
 
 .git-notice-details-pre {
@@ -505,17 +551,25 @@
   }
 }
 
-/* Phone (< 640px) 2-row header (G1-23):
-   Row 1: compact Repository + Working directory selectors + Info & Refresh
-   Row 2: full-width readable Branch picker (HEAD short SHA moves into Info drawer) */
+/* Phone (< 640px) compact header (G1-23, G2-04, G2-09):
+   - Single repo & single dir (`data-single-context`): one compact row with
+     combined repo/dir chip + branch picker + Info & Refresh.
+   - Multiple repos or dirs: Row 1 has compact labelled triggers ("仓库"/"目录"
+     or "Repo"/"Dir" + distinct icons, never identical labels) + Info & Refresh;
+     Row 2 has full-width readable Branch picker (HEAD stays in Info drawer). */
 @media (max-width: 639px) {
   .thread-git-where {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     grid-template-rows: auto auto;
     align-items: center;
-    gap: 6px;
-    padding: 6px 8px;
+    gap: 2px 4px;
+    padding: 3px 6px;
+  }
+
+  .thread-git-where[data-single-context] {
+    grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
+    grid-template-rows: auto;
   }
 
   .thread-git-where-main {
@@ -540,22 +594,37 @@
     justify-self: end;
   }
 
-  .thread-git-where-end .thread-git-icon {
-    width: 34px;
-    height: 34px;
+  .thread-git-where[data-single-context] .thread-git-where-end {
+    grid-column: 3;
   }
 
-  .thread-git-selectors .thread-git-field-label {
+  .thread-git-where-end .thread-git-icon {
+    width: 30px;
+    height: 30px;
+  }
+
+  .thread-git-selectors .thread-git-field-label .is-full {
     display: none;
+  }
+
+  .thread-git-selectors .thread-git-field-label .is-short {
+    display: inline;
+    font-size: 10.5px;
   }
 
   .thread-git-selectors .thread-git-context-trigger,
   .thread-git-selectors .thread-git-context-static {
     flex: 1 1 0;
     min-width: 0;
-    min-height: 34px;
-    padding: 0 6px;
-    gap: 4px;
+    min-height: 30px;
+    padding: 0 5px;
+    gap: 3px;
+  }
+
+  .thread-git-where[data-single-context] .thread-git-context-static {
+    flex: 0 1 auto;
+    max-width: 148px;
+    padding: 0 4px;
   }
 
   .thread-git-selectors .thread-git-field-value {
@@ -570,6 +639,11 @@
     min-width: 0;
   }
 
+  .thread-git-where[data-single-context] .thread-git-ref-group {
+    grid-row: 1;
+    grid-column: 2;
+  }
+
   .thread-git-ref-group .thread-git-head {
     display: none;
   }
@@ -578,8 +652,17 @@
     flex: 1 1 auto;
     width: 100%;
     max-width: 100%;
-    min-height: 36px;
+    min-height: 28px;
     justify-content: flex-start;
+  }
+
+  .git-notice[data-collapsed-body] {
+    padding: 4px 8px;
+    gap: 4px;
+  }
+
+  .git-notice[data-collapsed-body] .git-notice-actions {
+    margin-left: 0;
   }
 
   .git-notice-actions {
@@ -592,16 +675,17 @@
 
   .git-notice-btn,
   .thread-git-conflict-resolve {
-    min-height: 36px;
+    min-height: 32px;
   }
 }
 
 /* Terminal theme: square corners throughout */
-:root[data-theme-preset='terminal'] .thread-git-panel :is(
+:root[data-theme-preset='terminal'] :is(
   .git-notice,
   .git-notice-btn,
   .git-notice-details,
   .git-notice-details-toggle,
+  .git-notice-copy-details,
   .thread-git-commit-generating,
   .thread-git-conflict-resolve,
   .git-conflict-file,
