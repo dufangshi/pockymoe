@@ -2574,8 +2574,51 @@ async fn stats_summary_http_defaults_validation_and_health_capability() {
     assert_eq!(all["totals"]["turns"], 0);
     assert_eq!(all["byOrigin"].as_array().unwrap().len(), 5);
     assert_eq!(all["coverage"]["source"], "persisted");
+    let rolling: Value = client
+        .get(format!("{base}/api/stats/summary"))
+        .query(&[("range", "24h"), ("tz", "America/Toronto")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rolling["range"], "24h");
+    assert_eq!(rolling["seriesGranularity"], "hour");
+    assert_eq!(rolling["series"].as_array().unwrap().len(), 24);
+    let one_hour: Value = client
+        .get(format!("{base}/api/stats/summary"))
+        .query(&[("range", "1h"), ("tz", "America/Toronto")])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(one_hour["seriesGranularity"], "5m");
+    assert_eq!(one_hour["series"].as_array().unwrap().len(), 12);
+    let custom: Value = client
+        .get(format!("{base}/api/stats/summary"))
+        .query(&[
+            ("range", "custom"),
+            ("tz", "America/Toronto"),
+            ("start", "2026-11-29T18:00:00Z"),
+            ("end", "2026-11-30T00:00:00Z"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(custom["range"], "custom");
+    assert_eq!(custom["seriesGranularity"], "hour");
+    assert_eq!(custom["series"].as_array().unwrap().len(), 6);
     for query in [
         "range=bad",
+        "range=custom",
+        "range=custom&start=2026-11-30T00:00:00Z&end=2026-11-30T00:02:00Z",
+        "range=24h&start=2026-11-29T00:00:00Z&end=2026-11-30T00:00:00Z",
         "tz=Invalid/Timezone",
         "tz=9999",
         "origin=guessed",

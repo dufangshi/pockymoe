@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
 import { ErrorMark, MiddleName } from '@pockymoe/thread-ui';
 import { useI18n } from '@pockymoe/thread-ui/i18n';
-import { compact, exact, type StatsRange, type TurnOrigin } from './model';
+import { compact, exact, type StatsRange, type StatsWindowSpec, type TurnOrigin } from './model';
 import {
   costLabel,
   mergeAccountBreakdowns,
@@ -16,6 +16,7 @@ import {
   type UsageRow,
   type UsageSource,
 } from './usage';
+import { rangeDisplayLabel } from './windowing';
 import { UsageBreakdown } from './UsageBreakdown';
 import { UsageKpis } from './UsageKpis';
 import { UsageMap } from './UsageMap';
@@ -27,10 +28,11 @@ export function Info({ message, label }: { message: string; label?: string | und
 }
 /** Devices per page in the usage list. */
 const DEVICES_PER_PAGE = 8;
-export function UsagePanel({ sources, index, range, metric, onMetric, origin, filters, onShowAll, loading }: {
-  sources: UsageSource[]; index: DesktopIndex; range: StatsRange; metric: UsageMetric; onMetric(value: UsageMetric): void; origin: TurnOrigin | ''; filters?: ReactNode; onShowAll?(): void; loading?: UsageLoadingInfo | undefined;
+export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC', metric, onMetric, origin, filters, onShowAll, loading }: {
+  sources: UsageSource[]; index: DesktopIndex; range: StatsRange; windowSpec?: StatsWindowSpec; timeZone?: string; metric: UsageMetric; onMetric(value: UsageMetric): void; origin: TurnOrigin | ''; filters?: ReactNode; onShowAll?(): void; loading?: UsageLoadingInfo | undefined;
 }) {
   const { t, formatNumber } = useI18n();
+  const activeSpec: StatsWindowSpec = windowSpec ?? { range };
   const isLoading = Boolean(loading && loading.total > 0 && loading.done < loading.total);
   const hasUsableData = sources.some(source => Boolean(source.summary) || Boolean(!source.summary && source.activity && range === 'all' && !origin));
   const showSkeleton = isLoading && !hasUsableData;
@@ -41,7 +43,7 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
   const data = mergeAccountBreakdowns(activeSources, index, range, metric, origin);
   const kpis = mergeAccountKpis(activeSources, origin);
   const hasAnySummary = activeSources.some(source => Boolean(source.summary && (!origin || source.summary.origin === origin)));
-  const seriesInfo = mergeAccountSeries(activeSources, range, origin);
+  const seriesInfo = mergeAccountSeries(activeSources, range, origin, timeZone);
   const { deviceColor, usageColor } = useUsageColors(index.devices.map(device => device.id).concat(sources.map(source => source.deviceId)), data.models.map(row => row.id));
   const [dimension, setDimension] = useState<BreakdownDimension>('model');
   const [viewMode, setViewMode] = useState<'table' | 'map'>('table');
@@ -77,7 +79,7 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
   const cachedSummaries = activeSources.filter(source => Boolean(source.summary));
   const allShownRefreshing = isLoading && Boolean(loading) && cachedSummaries.length > 0 && cachedSummaries.every(source => loading!.refreshingIds.has(source.deviceId));
   const isEmptyRange = !isLoading && !data.total.unknown && data.total.turns === 0 && data.models.length === 0;
-  // Report mixed older/updated devices once at the top of the statistics section rather than repeating it in every block.
+  // Report mixed older/updated devices and range fallbacks once at the top of the statistics section.
   const settledSummaries = activeSources.filter(source => Boolean(source.summary && (!origin || source.summary.origin === origin)));
   const olderFleetDevices = settledSummaries
     .filter(source => {
@@ -86,6 +88,18 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
     })
     .map(source => source.name);
   const updatedFleetCount = settledSummaries.length - olderFleetDevices.length;
+  const rangeFallbackGroups = (() => {
+    const map = new Map<StatsRange, string[]>();
+    for (const source of settledSummaries) {
+      const s = source.summary!;
+      if (s.fallbackFromRange && s.range !== s.fallbackFromRange) {
+        const list = map.get(s.range) ?? [];
+        list.push(source.name);
+        map.set(s.range, list);
+      }
+    }
+    return [...map.entries()];
+  })();
   const unsupportedNotice = dimension === 'thread'
     ? { allUnsupported: data.threadsSupported === 0 && data.threadsUnsupported.length > 0, supportedCount: data.threadsSupported, unsupportedDevices: data.threadsUnsupported }
     : dimension === 'agent'
@@ -102,12 +116,25 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
       <div className="pd-usage-filters">{filters}<div className="pd-segment" role="group" aria-label={t('desktopDevices.usageMetric')}><button aria-pressed={metric === 'tokens'} onClick={() => onMetric('tokens')}>{t('desktopDevices.byTokens')}</button><button aria-pressed={metric === 'cost'} onClick={() => onMetric('cost')}>{t('desktopDevices.byCost')}</button></div></div>
     </header>
     {isLoading && loading ? <UsageProgressBar total={loading.total} done={loading.done} /> : null}
-    {!showSkeleton && updatedFleetCount > 0 && olderFleetDevices.length > 0 ? (
+    {!showSkeleton && ((updatedFleetCount > 0 && olderFleetDevices.length > 0) || rangeFallbackGroups.length > 0) ? (
       <div className="pd-fleet-notice" role="status" data-testid="fleet-old-devices-notice">
-        {t('desktopDevices.mixedFleetNotice', {
-          updated: updatedFleetCount,
-          devices: olderFleetDevices.join(t('desktopDevices.listSeparator')),
-        })}
+        {updatedFleetCount > 0 && olderFleetDevices.length > 0 ? (
+          <div>
+            {t('desktopDevices.mixedFleetNotice', {
+              updated: updatedFleetCount,
+              devices: olderFleetDevices.join(t('desktopDevices.listSeparator')),
+            })}
+          </div>
+        ) : null}
+        {rangeFallbackGroups.map(([fallbackRange, names]) => (
+          <div key={fallbackRange} data-testid="fleet-range-fallback-note">
+            {t('desktopDevices.rangeFallbackNotice', {
+              requested: rangeDisplayLabel(activeSpec, t, true),
+              fallback: rangeDisplayLabel(fallbackRange, t, true),
+              devices: names.join(t('desktopDevices.listSeparator')),
+            })}
+          </div>
+        ))}
       </div>
     ) : null}
     {showSkeleton ? <><UsageKpisSkeleton /><UsageBreakdownSkeleton pendingNames={loading?.pendingNames ?? []} /></> : isEmptyRange ? <>
@@ -139,7 +166,9 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
       multiDevice={sources.length > 1}
       unsupportedNotice={unsupportedNotice}
       bucketKeys={seriesInfo.buckets.map(b => b.key)}
+      buckets={seriesInfo.buckets}
       granularity={seriesInfo.granularity}
+      timeZone={timeZone}
       refreshing={allShownRefreshing}
       renderMap={({ rows, threads, totalMetric }) => (
         <UsageMap

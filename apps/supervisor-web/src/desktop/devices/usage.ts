@@ -19,6 +19,7 @@ import {
   type TurnOrigin,
   type UsageValues,
 } from './model';
+import { bucketLocalDate, isIsoBucketSeries } from './windowing';
 
 type ActivityRow = ThreadActivityResponseDto['threads'][number] & { byOrigin?: Partial<Record<TurnOrigin, number>>; usageCoverage?: { missingUsageTurns?: number; partialUsageTurns?: number; unpricedTokens?: number } };
 export type UsageMetric = 'tokens' | 'cost';
@@ -725,14 +726,30 @@ function weekMondayIso(dateStr: string): string {
   return d.toISOString().slice(0, 10);
 }
 
-export function coarsenBucketKey(key: string, from: SeriesGranularity, to: SeriesGranularity): string {
+export function coarsenBucketKey(key: string, from: SeriesGranularity, to: SeriesGranularity, timeZone = 'UTC'): string {
   if (from === to) return key;
-  if (to === 'month') return key.slice(0, 7);
-  if (to === 'week' && from === 'day') return weekMondayIso(key);
+  if (to === 'day' || to === 'week' || to === 'month') {
+    const localDay = bucketLocalDate(key, timeZone);
+    if (to === 'month') return localDay.slice(0, 7);
+    if (to === 'week') return weekMondayIso(localDay);
+    return localDay;
+  }
+  if (to === 'hour' && from === '5m' && key.includes('T') && Number.isFinite(Date.parse(key))) {
+    const dt = new Date(key);
+    dt.setUTCMinutes(0, 0, 0);
+    return dt.toISOString().replace(/\.\d{3}Z$/, 'Z');
+  }
   return key;
 }
 
-const GRAN_RANK: Record<SeriesGranularity, number> = { hour: 0, day: 1, week: 2, month: 3 };
+const GRAN_RANK: Record<SeriesGranularity, number> = {
+  '5m': 0,
+  hour: 1,
+  '6h': 2,
+  day: 3,
+  week: 4,
+  month: 5,
+};
 
 function emptySeriesEntry(): SeriesEntry {
   return { turns: 0, tokens: 0, inputTokens: 0, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0, costUsd: null, unpricedTokens: 0 };
@@ -751,14 +768,30 @@ function mergeSeriesEntry(target: SeriesEntry, src: SeriesEntry) {
 
 export interface MergedSeriesBucket extends SeriesEntry {
   key: string;
+  start?: string;
+  end?: string;
+  partial?: boolean;
   byModel: Map<string, SeriesEntry>;
   byFamily: Map<ModelFamily, SeriesEntry>;
   byDevice: Map<string, SeriesEntry>;
 }
 
-export function mergeAccountSeries(sources: UsageSource[], range: StatsRange, origin: TurnOrigin | '' = '') {
+const localHourFormatterCache = new Map<string, Intl.DateTimeFormat>();
+function localDateHour(iso: string, timeZone: string): { date: string; hour: string } {
+  let fmt = localHourFormatterCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat('en-GB', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' });
+    localHourFormatterCache.set(timeZone, fmt);
+  }
+  const parts = fmt.formatToParts(new Date(iso));
+  const get = (type: string) => parts.find(p => p.type === type)?.value ?? '';
+  const hour = get('hour') === '24' ? '00' : get('hour');
+  return { date: `${get('year')}-${get('month')}-${get('day')}`, hour };
+}
+
+export function mergeAccountSeries(sources: UsageSource[], range: StatsRange, origin: TurnOrigin | '' = '', timeZone = 'UTC') {
   const unsupported: string[] = [];
-  const valid: { source: UsageSource; summary: StatsSummary; gran: SeriesGranularity }[] = [];
+  const valid: { source: UsageSource; summary: StatsSummary; gran: SeriesGranularity; isIso: boolean }[] = [];
   for (const source of sources) {
     const summary = source.summary && (!origin || source.summary.origin === origin) ? source.summary : undefined;
     if (!summary) continue;
@@ -766,32 +799,90 @@ export function mergeAccountSeries(sources: UsageSource[], range: StatsRange, or
       unsupported.push(source.name);
       continue;
     }
-    const gran: SeriesGranularity = summary.seriesGranularity ?? (range === 'today' ? 'hour' : 'day');
-    valid.push({ source, summary, gran });
+    const gran: SeriesGranularity = summary.seriesGranularity ?? (range === 'today' || range === '24h' ? 'hour' : range === '1h' ? '5m' : range === '7d' ? '6h' : 'day');
+    valid.push({ source, summary, gran, isIso: isIsoBucketSeries(summary.series) });
   }
 
-  let granularity: SeriesGranularity = range === 'today' ? 'hour' : 'day';
-  for (const item of valid) {
+  // If updated devices provide rolling 5m buckets (`1h`) while an older device fell back to hourly `today`,
+  // omit the coarser fallback device from the 5m trend chart instead of coarsening the whole 1h chart to hours.
+  const hasRolling5m = valid.some(v => v.gran === '5m' && !v.summary.fallbackFromRange);
+  const filtered = hasRolling5m
+    ? valid.filter(v => {
+        if (v.summary.fallbackFromRange && v.gran !== '5m') {
+          unsupported.push(v.source.name);
+          return false;
+        }
+        return true;
+      })
+    : valid;
+
+  let granularity: SeriesGranularity = filtered[0]?.gran ?? (range === 'today' || range === '24h' ? 'hour' : range === '1h' ? '5m' : range === '7d' ? '6h' : 'day');
+  for (const item of filtered) {
     if (GRAN_RANK[item.gran] > GRAN_RANK[granularity]) granularity = item.gran;
   }
 
+  const anyIsoHour = granularity === 'hour' && filtered.some(item => item.gran === 'hour' && item.isIso);
   const bucketsMap = new Map<string, MergedSeriesBucket>();
-  const ensureBucket = (key: string) => {
+  const ensureBucket = (key: string, meta?: { start?: string; end?: string; partial?: boolean }) => {
     let b = bucketsMap.get(key);
     if (!b) {
-      b = { key, ...emptySeriesEntry(), byModel: new Map(), byFamily: new Map(), byDevice: new Map() };
+      b = {
+        key,
+        ...(meta?.start ? { start: meta.start } : {}),
+        ...(meta?.end ? { end: meta.end } : {}),
+        ...(meta?.partial ? { partial: true } : {}),
+        ...emptySeriesEntry(),
+        byModel: new Map(),
+        byFamily: new Map(),
+        byDevice: new Map(),
+      };
       bucketsMap.set(key, b);
+    } else if (meta) {
+      if (meta.start && !b.start) b.start = meta.start;
+      if (meta.end && (!b.end || meta.end > b.end)) b.end = meta.end;
+      if (meta.partial) b.partial = true;
     }
     return b;
   };
-  if (granularity === 'hour') {
+
+  if (granularity === 'hour' && !anyIsoHour) {
     for (let h = 0; h < 24; h++) ensureBucket(String(h).padStart(2, '0'));
   }
 
-  for (const { source, summary, gran } of valid) {
+  // First pass: insert ISO-keyed / non-legacy-fallback devices so legacy `"00".."23"` fallback
+  // devices can map onto today's matching rolling hourly bucket when mixed in a 24h fleet.
+  const ordered = [...filtered].sort((a, b) => Number(b.isIso) - Number(a.isIso));
+  const todayHourToIsoKey = new Map<string, string>();
+  const recordIsoHour = (bucket: SeriesBucket) => {
+    const iso = bucket.start ?? (bucket.key.includes('T') ? bucket.key : undefined);
+    if (!iso || !Number.isFinite(Date.parse(iso))) return;
+    const { date, hour } = localDateHour(iso, timeZone);
+    todayHourToIsoKey.set(`${date}:${hour}`, bucket.key);
+  };
+
+  for (const { source, summary, gran, isIso } of ordered) {
+    const legacyDay = summary.daily[0]?.date;
     for (const rawBucket of summary.series as SeriesBucket[]) {
-      const key = coarsenBucketKey(rawBucket.key, gran, granularity);
-      const bucket = ensureBucket(key);
+      let key: string;
+      let meta: { start?: string; end?: string; partial?: boolean } | undefined;
+      if (anyIsoHour && !isIso && gran === 'hour' && legacyDay) {
+        const mapped = todayHourToIsoKey.get(`${legacyDay}:${rawBucket.key.padStart(2, '0')}`);
+        if (!mapped) continue;
+        key = mapped;
+      } else {
+        key = coarsenBucketKey(rawBucket.key, gran, granularity, timeZone);
+        if (gran === granularity) {
+          meta = {
+            ...(rawBucket.start ? { start: rawBucket.start } : {}),
+            ...(rawBucket.end ? { end: rawBucket.end } : {}),
+            ...(rawBucket.partial ? { partial: true } : {}),
+          };
+          if (anyIsoHour && isIso) recordIsoHour(rawBucket);
+        } else if (rawBucket.partial) {
+          meta = { partial: true };
+        }
+      }
+      const bucket = ensureBucket(key, meta);
       mergeSeriesEntry(bucket, rawBucket);
       const devEntry = bucket.byDevice.get(source.deviceId) ?? emptySeriesEntry();
       mergeSeriesEntry(devEntry, rawBucket);
@@ -810,8 +901,8 @@ export function mergeAccountSeries(sources: UsageSource[], range: StatsRange, or
     }
   }
 
-  const buckets = [...bucketsMap.values()].sort((a, b) => a.key.localeCompare(b.key));
-  return { buckets, granularity, unsupported, supportedCount: valid.length };
+  const buckets = [...bucketsMap.values()].sort((a, b) => (a.start ?? a.key).localeCompare(b.start ?? b.key));
+  return { buckets, granularity, unsupported, supportedCount: filtered.length };
 }
 
 export function mergeAccountActivity(sources: UsageSource[], origin: TurnOrigin | '' = '') {

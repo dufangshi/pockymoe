@@ -53,14 +53,18 @@ for (const pack of ['classic']) for (const dark of [false]) for (const width of 
     await capture('30d-cost');
     await page.route('**/api/stats/summary*', route => {
       const url = new URL(route.request().url());
+      const requested = url.searchParams.get('range') as StatsRange;
+      if (requested === '1h' || requested === '24h' || requested === 'custom') {
+        return route.fulfill({ status: 400, json: { code: 'bad_request', message: 'range must be today, 7d, 30d or all' } });
+      }
       const device = Number(url.pathname.split('/')[3]!.slice(-1));
-      const value = summary(url.searchParams.get('range') as StatsRange, device);
+      const value = summary(requested, device);
       delete value.hourly;
       return route.fulfill({ json: value });
     });
     // The offline device retains valid hourly data. Scope this separate fallback
     // scenario to a device whose refreshed response genuinely has no hourly data.
-    await page.getByRole('button', { name: '今天', exact: true }).click();
+    await page.getByRole('button', { name: '24 小时', exact: true }).click();
     await page.getByRole('combobox', { name: '统计范围', exact: true }).click();
     await page.getByRole('option', { name: 'MacBook Pro', exact: true }).click();
     const runtime = page.getByRole('group', { name: '今日每小时运行时长，按设备堆叠', exact: true });

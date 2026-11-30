@@ -15,6 +15,7 @@ import {
   type SeriesEntry,
   type SeriesGranularity,
   type StatsRange,
+  type StatsWindowSpec,
   type TurnOrigin,
 } from './model';
 import {
@@ -33,6 +34,14 @@ import {
   type UsageMetric,
   type UsageSource,
 } from './usage';
+import {
+  duplicateLocalBucketKeys,
+  formatBucketFullLabel,
+  formatBucketTick,
+  selectVisibleTicks,
+  shouldUseWeekdayHeatmap,
+  spansMultipleLocalDates,
+} from './windowing';
 import { useUsageColors } from './UsageColors';
 import { Info } from './UsagePanel';
 import type { DesktopIndex } from '../data/types';
@@ -60,29 +69,6 @@ interface CacheSeriesDef {
     cachedTokens: number;
     rate: number | null;
   }[];
-}
-
-function formatBucketAxis(key: string, granularity: SeriesGranularity): string {
-  if (granularity === 'hour') return `${key}:00`;
-  if (granularity === 'month') return key;
-  return key.slice(5).replace('-', '/');
-}
-
-function formatBucketFull(key: string, granularity: SeriesGranularity): string {
-  if (granularity === 'hour') {
-    const h = Number(key);
-    if (Number.isFinite(h)) return `${String(h).padStart(2, '0')}:00–${String(h + 1).padStart(2, '0')}:00`;
-    return `${key}:00`;
-  }
-  return key;
-}
-
-function shouldShowTick(index: number, total: number, granularity: SeriesGranularity): boolean {
-  if (total <= 12) return true;
-  if (granularity === 'hour') return index % 6 === 0 || index === total - 1;
-  if (index === 0 || index === total - 1) return true;
-  const stride = Math.ceil(total / 6);
-  return index % stride === 0 && index < total - Math.floor(stride / 2);
 }
 
 function entryMetric(entry: SeriesEntry | undefined, metric: UsageMetric): number {
@@ -139,6 +125,7 @@ function FleetPartialInfo({
 function StackedTrendPanel({
   buckets,
   granularity,
+  timeZone,
   metric,
   threads,
   deviceNames,
@@ -147,6 +134,7 @@ function StackedTrendPanel({
 }: {
   buckets: MergedSeriesBucket[];
   granularity: SeriesGranularity;
+  timeZone: string;
   metric: UsageMetric;
   threads: ThreadTreeNode[];
   deviceNames: Map<string, string>;
@@ -215,7 +203,7 @@ function StackedTrendPanel({
         for (const pt of node.series) {
           const targetKey = bucketIndexByKey.has(pt.key)
             ? pt.key
-            : coarsenBucketKey(pt.key, pt.key.length === 2 ? 'hour' : 'day', granularity);
+            : coarsenBucketKey(pt.key, pt.key.length === 2 ? 'hour' : pt.key.includes('T') ? 'hour' : 'day', granularity, timeZone);
           const idx = bucketIndexByKey.get(targetKey);
           if (idx == null) continue;
           const val = metric === 'tokens' ? pt.tokens : (pt.costUsd ?? 0);
@@ -255,13 +243,17 @@ function StackedTrendPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [buckets, stackBy, metric, threads, deviceNames, granularity, t]);
 
-  const titleKey = granularity === 'hour'
-    ? metric === 'tokens' ? 'desktopDevices.trendHourlyTokens' : 'desktopDevices.trendHourlyCost'
-    : granularity === 'week'
-      ? metric === 'tokens' ? 'desktopDevices.trendWeeklyTokens' : 'desktopDevices.trendWeeklyCost'
-      : granularity === 'month'
-        ? metric === 'tokens' ? 'desktopDevices.trendMonthlyTokens' : 'desktopDevices.trendMonthlyCost'
-        : metric === 'tokens' ? 'desktopDevices.trendDailyTokens' : 'desktopDevices.trendDailyCost';
+  const titleKey = granularity === '5m'
+    ? metric === 'tokens' ? 'desktopDevices.trend5mTokens' : 'desktopDevices.trend5mCost'
+    : granularity === 'hour'
+      ? metric === 'tokens' ? 'desktopDevices.trendHourlyTokens' : 'desktopDevices.trendHourlyCost'
+      : granularity === '6h'
+        ? metric === 'tokens' ? 'desktopDevices.trend6hTokens' : 'desktopDevices.trend6hCost'
+        : granularity === 'week'
+          ? metric === 'tokens' ? 'desktopDevices.trendWeeklyTokens' : 'desktopDevices.trendWeeklyCost'
+          : granularity === 'month'
+            ? metric === 'tokens' ? 'desktopDevices.trendMonthlyTokens' : 'desktopDevices.trendMonthlyCost'
+            : metric === 'tokens' ? 'desktopDevices.trendDailyTokens' : 'desktopDevices.trendDailyCost';
 
   const stackLabel = stackBy === 'model'
     ? t('desktopDevices.model')
@@ -274,15 +266,21 @@ function StackedTrendPanel({
   const width = 620;
   const height = 212;
   const left = 48;
-  const right = 10;
+  const right = 18;
   const top = 22;
   const baseline = 180;
   const plotH = baseline - top;
-  const step = (width - left - right) / Math.max(1, buckets.length);
+  const plotW = width - left - right;
+  const step = plotW / Math.max(1, buckets.length);
   const barWidth = Math.max(4, Math.min(34, step * 0.56));
   const segGap = 2;
   const scale = Math.max(maxTotal, Number.EPSILON);
   const showBarTotals = buckets.length <= 12;
+  const hasPartial = buckets.some(b => Boolean(b.partial));
+  const multiDay = useMemo(() => spansMultipleLocalDates(buckets, timeZone), [buckets, timeZone]);
+  const dupes = useMemo(() => duplicateLocalBucketKeys(buckets, timeZone), [buckets, timeZone]);
+  const visibleTicks = useMemo(() => selectVisibleTicks(buckets, granularity, timeZone, plotW), [buckets, granularity, timeZone, plotW]);
+  const fullLabel = (b: MergedSeriesBucket) => formatBucketFullLabel(b, granularity, timeZone, t, { multiDay, duplicates: dupes });
 
   const activeIdx = selected != null && selected < buckets.length ? selected : null;
 
@@ -345,7 +343,7 @@ function StackedTrendPanel({
             <tbody>
               {buckets.map((bucket, idx) => (
                 <tr key={bucket.key}>
-                  <th scope="row">{formatBucketFull(bucket.key, granularity)}</th>
+                  <th scope="row">{fullLabel(bucket)}</th>
                   {series.map(s => {
                     const val = matrix[idx]?.get(s.id) ?? 0;
                     return <td key={s.id}>{val > 0 ? formatMetricVal(val, metric) : '—'}</td>;
@@ -385,15 +383,20 @@ function StackedTrendPanel({
               const usableH = Math.max(0, totalH - availGap);
               const x = left + idx * step + (step - barWidth) / 2;
               let yCursor = baseline;
+              const isPartial = Boolean(bucket.partial);
+              const isLastNow = idx === buckets.length - 1 && isPartial;
               const desc = nonZero.length
                 ? nonZero.map(item => `${item.s.label} ${formatMetricVal(item.val, metric)}`).join(t('desktopDevices.listSeparator'))
                 : formatMetricVal(0, metric);
+              const topY = nonZero.length ? Math.max(top, baseline - totalH) : baseline - 4;
+              const outlineH = Math.max(4, baseline - topY);
 
               return (
                 <g
                   key={bucket.key}
                   tabIndex={0}
-                  aria-label={t('desktopDevices.chartValue', { period: formatBucketFull(bucket.key, granularity), values: desc })}
+                  data-partial-bucket={isPartial ? 'true' : undefined}
+                  aria-label={t('desktopDevices.chartValue', { period: fullLabel(bucket), values: desc })}
                   onMouseEnter={() => setSelected(idx)}
                   onFocus={() => setSelected(idx)}
                   onBlur={() => setSelected(prev => (prev === idx ? null : prev))}
@@ -429,9 +432,24 @@ function StackedTrendPanel({
                         height={Math.max(1, segH)}
                         rx={Math.min(1.5, segH / 2)}
                         fill={item.s.color}
+                        fillOpacity={isPartial ? 0.72 : 1}
                       />
                     );
                   })}
+                  {isPartial ? (
+                    <rect
+                      className="pd-partial-bar-outline"
+                      x={x - 0.5}
+                      y={topY - 0.5}
+                      width={barWidth + 1}
+                      height={outlineH + 1}
+                      rx={2}
+                      fill="none"
+                      stroke="var(--theme-fg-muted)"
+                      strokeWidth={1}
+                      strokeDasharray="2 2"
+                    />
+                  ) : null}
                   {showBarTotals && total > 0 ? (
                     <text
                       x={left + (idx + 0.5) * step}
@@ -442,9 +460,14 @@ function StackedTrendPanel({
                       {formatMetricVal(total, metric)}
                     </text>
                   ) : null}
-                  {shouldShowTick(idx, buckets.length, granularity) ? (
-                    <text x={left + (idx + 0.5) * step} y={height - 8} textAnchor="middle" className="pd-axis-label">
-                      {formatBucketAxis(bucket.key, granularity)}
+                  {visibleTicks.has(idx) ? (
+                    <text
+                      x={left + (idx + 0.5) * step}
+                      y={height - 8}
+                      textAnchor={idx === buckets.length - 1 ? 'end' : idx === 0 ? 'start' : 'middle'}
+                      className={`pd-axis-label${isLastNow ? ' is-now' : ''}`}
+                    >
+                      {formatBucketTick(bucket, idx, buckets, granularity, timeZone, t)}
                     </text>
                   ) : null}
                 </g>
@@ -459,7 +482,7 @@ function StackedTrendPanel({
               const rows = series.map(s => ({ s, val: cell.get(s.id) ?? 0 })).filter(item => item.val > 0);
               return (
                 <>
-                  <strong>{formatBucketFull(bucket.key, granularity)}</strong>
+                  <strong>{fullLabel(bucket)}</strong>
                   <span className="pd-readout-total">{formatMetricVal(bucketTotals[activeIdx] ?? 0, metric)}</span>
                   {rows.length ? rows.map(item => (
                     <span key={item.s.id} className="pd-readout-item">
@@ -484,6 +507,7 @@ function StackedTrendPanel({
                 {s.label}
               </span>
             ))}
+            {hasPartial ? <span className="pd-partial-hint">{t('desktopDevices.partialBucketHint')}</span> : null}
           </div>
         </div>
       )}
@@ -494,6 +518,7 @@ function StackedTrendPanel({
 function CacheHitRatePanel({
   buckets,
   granularity,
+  timeZone,
   range,
   kpis,
   supportedCount,
@@ -501,6 +526,7 @@ function CacheHitRatePanel({
 }: {
   buckets: MergedSeriesBucket[];
   granularity: SeriesGranularity;
+  timeZone: string;
   range: StatsRange;
   kpis: MergedKpis;
   supportedCount: number;
@@ -633,13 +659,17 @@ function CacheHitRatePanel({
   const plotH = baseline - top;
   const xFor = (idx: number) => (buckets.length <= 1 ? left + plotW / 2 : left + (idx / (buckets.length - 1)) * plotW);
   const yFor = (rate: number) => baseline - Math.max(0, Math.min(1, rate)) * plotH;
+  const multiDay = useMemo(() => spansMultipleLocalDates(buckets, timeZone), [buckets, timeZone]);
+  const dupes = useMemo(() => duplicateLocalBucketKeys(buckets, timeZone), [buckets, timeZone]);
+  const visibleTicks = useMemo(() => selectVisibleTicks(buckets, granularity, timeZone, plotW), [buckets, granularity, timeZone, plotW]);
+  const fullLabel = (b: MergedSeriesBucket) => formatBucketFullLabel(b, granularity, timeZone, t, { multiDay, duplicates: dupes });
 
   // Build non-bridging SVG path runs per series + collision-avoided end labels.
   const chartGeometry = useMemo(() => {
     const rawEnds: { id: string; label: string; color: string; y: number; rate: number }[] = [];
     const lines = series.map(s => {
-      const runs: { x: number; y: number; idx: number; rate: number }[][] = [];
-      let current: { x: number; y: number; idx: number; rate: number }[] = [];
+      const runs: { x: number; y: number; idx: number; rate: number; partial: boolean }[][] = [];
+      let current: { x: number; y: number; idx: number; rate: number; partial: boolean }[] = [];
       s.points.forEach((pt, idx) => {
         if (pt.rate == null) {
           if (current.length) {
@@ -647,7 +677,7 @@ function CacheHitRatePanel({
             current = [];
           }
         } else {
-          current.push({ x: xFor(idx), y: yFor(pt.rate), idx, rate: pt.rate });
+          current.push({ x: xFor(idx), y: yFor(pt.rate), idx, rate: pt.rate, partial: Boolean(buckets[idx]?.partial) });
         }
       });
       if (current.length) runs.push(current);
@@ -655,9 +685,20 @@ function CacheHitRatePanel({
       if (lastPoint) {
         rawEnds.push({ id: s.id, label: s.label, color: s.color, y: lastPoint.y, rate: lastPoint.rate });
       }
-      const pathSegments = runs
-        .filter(run => run.length >= 2)
-        .map(run => run.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' '));
+      const pathSegments: { d: string; dashed: boolean }[] = [];
+      for (const run of runs) {
+        if (run.length < 2) continue;
+        // Split out the final segment if it connects into a partial (in-progress) last bucket so it renders dashed.
+        const endsPartial = run.at(-1)!.partial && !run.at(-2)!.partial;
+        if (endsPartial && run.length >= 3) {
+          const solid = run.slice(0, -1);
+          pathSegments.push({ d: solid.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' '), dashed: false });
+          const tail = run.slice(-2);
+          pathSegments.push({ d: tail.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' '), dashed: true });
+        } else {
+          pathSegments.push({ d: run.map((pt, i) => `${i === 0 ? 'M' : 'L'}${pt.x.toFixed(1)},${pt.y.toFixed(1)}`).join(' '), dashed: endsPartial });
+        }
+      }
       return { series: s, runs, pathSegments };
     });
 
@@ -734,7 +775,7 @@ function CacheHitRatePanel({
             <tbody>
               {buckets.map((bucket, idx) => (
                 <tr key={bucket.key}>
-                  <th scope="row">{formatBucketFull(bucket.key, granularity)}</th>
+                  <th scope="row">{fullLabel(bucket)}</th>
                   {series.map(s => {
                     const pt = s.points[idx]!;
                     return (
@@ -784,20 +825,22 @@ function CacheHitRatePanel({
               {chartGeometry.lines.map(({ series: s, runs, pathSegments }) => {
                 const dimmed = focusedSeries != null && focusedSeries !== s.id;
                 const opacity = dimmed ? 0.22 : 1;
+                const solidRunCount = runs.filter(r => r.length >= 2).length;
                 return (
                   <g
                     key={s.id}
                     data-cache-series={s.id}
-                    data-segment-count={pathSegments.length}
+                    data-segment-count={solidRunCount}
                     opacity={opacity}
                   >
-                    {pathSegments.map((d, segIdx) => (
+                    {pathSegments.map((seg, segIdx) => (
                       <path
                         key={segIdx}
-                        d={d}
+                        d={seg.d}
                         fill="none"
                         stroke={s.color}
                         strokeWidth={focusedSeries === s.id ? 2.6 : 2}
+                        strokeDasharray={seg.dashed ? '4 3' : undefined}
                         strokeLinecap="round"
                         strokeLinejoin="round"
                       />
@@ -809,9 +852,9 @@ function CacheHitRatePanel({
                         cx={pt.x}
                         cy={pt.y}
                         r={activeIdx === pt.idx ? 4.5 : 2.8}
-                        fill={s.color}
-                        stroke="var(--theme-bg)"
-                        strokeWidth="1.2"
+                        fill={pt.partial ? 'var(--theme-bg)' : s.color}
+                        stroke={pt.partial ? s.color : 'var(--theme-bg)'}
+                        strokeWidth={pt.partial ? '1.8' : '1.2'}
                       />
                     ))}
                   </g>
@@ -845,9 +888,14 @@ function CacheHitRatePanel({
                   .join(t('desktopDevices.listSeparator'));
                 return (
                   <g key={bucket.key}>
-                    {shouldShowTick(idx, buckets.length, granularity) ? (
-                      <text x={cx} y={height - 10} textAnchor="middle" className="pd-axis-label">
-                        {formatBucketAxis(bucket.key, granularity)}
+                    {visibleTicks.has(idx) ? (
+                      <text
+                        x={cx}
+                        y={height - 10}
+                        textAnchor={idx === buckets.length - 1 ? 'end' : idx === 0 ? 'start' : 'middle'}
+                        className={`pd-axis-label${idx === buckets.length - 1 && bucket.partial ? ' is-now' : ''}`}
+                      >
+                        {formatBucketTick(bucket, idx, buckets, granularity, timeZone, t)}
                       </text>
                     ) : null}
                     <rect
@@ -858,7 +906,7 @@ function CacheHitRatePanel({
                       fill="transparent"
                       tabIndex={0}
                       role="button"
-                      aria-label={t('desktopDevices.chartValue', { period: formatBucketFull(bucket.key, granularity), values: summaryText })}
+                      aria-label={t('desktopDevices.chartValue', { period: fullLabel(bucket), values: summaryText })}
                       onMouseEnter={() => setSelectedBucket(idx)}
                       onFocus={() => setSelectedBucket(idx)}
                       onBlur={() => setSelectedBucket(prev => (prev === idx ? null : prev))}
@@ -880,7 +928,7 @@ function CacheHitRatePanel({
             <div className="pd-chart-readout" role="status" aria-live="polite" data-testid="cache-hit-readout">
               {activeIdx !== null ? (
                 <>
-                  <strong>{formatBucketFull(buckets[activeIdx]!.key, granularity)}</strong>
+                  <strong>{fullLabel(buckets[activeIdx]!)}</strong>
                   {series.map(s => {
                     const pt = s.points[activeIdx]!;
                     return (
@@ -962,6 +1010,9 @@ function ActivityHeatmapPanel({
   matrix,
   max,
   totalTurns,
+  buckets,
+  granularity,
+  showWeekdayGrid,
   timeZone,
   supportedCount,
   unsupported,
@@ -969,6 +1020,9 @@ function ActivityHeatmapPanel({
   matrix: number[][];
   max: number;
   totalTurns: number;
+  buckets: MergedSeriesBucket[];
+  granularity: SeriesGranularity;
+  showWeekdayGrid: boolean;
   timeZone: string;
   supportedCount: number;
   unsupported: string[];
@@ -976,6 +1030,7 @@ function ActivityHeatmapPanel({
   const { t } = useI18n();
   const [asTable, setAsTable] = useState(false);
   const [selectedCell, setSelectedCell] = useState<{ day: number; hour: number } | null>(null);
+  const [selectedStrip, setSelectedStrip] = useState<number | null>(null);
 
   const weekdays = [
     t('desktopDevices.weekday0'),
@@ -987,11 +1042,27 @@ function ActivityHeatmapPanel({
     t('desktopDevices.weekday6'),
   ];
 
+  const stripTotal = useMemo(() => buckets.reduce((sum, b) => sum + b.turns, 0), [buckets]);
+  const stripMax = useMemo(() => Math.max(0, ...buckets.map(b => b.turns)), [buckets]);
+  const stripPeakIdx = useMemo(() => {
+    if (stripMax <= 0) return -1;
+    return buckets.findIndex(b => b.turns === stripMax);
+  }, [buckets, stripMax]);
+  const multiDay = useMemo(() => spansMultipleLocalDates(buckets, timeZone), [buckets, timeZone]);
+  const dupes = useMemo(() => duplicateLocalBucketKeys(buckets, timeZone), [buckets, timeZone]);
+  const stripTicks = useMemo(() => selectVisibleTicks(buckets, granularity, timeZone, 340), [buckets, granularity, timeZone]);
+  const fullLabel = (b: MergedSeriesBucket) => formatBucketFullLabel(b, granularity, timeZone, t, { multiDay, duplicates: dupes });
+
+  const effectiveMax = showWeekdayGrid ? max : stripMax;
+  const effectiveTotal = showWeekdayGrid ? totalTurns : stripTotal;
+
   const cellColor = (value: number) => {
-    if (value <= 0 || max <= 0) return 'var(--theme-hover)';
-    const pct = Math.round(18 + (value / max) * 82);
+    if (value <= 0 || effectiveMax <= 0) return 'var(--theme-hover)';
+    const pct = Math.round(18 + (value / effectiveMax) * 82);
     return `color-mix(in oklch, var(--theme-accent-solid) ${pct}%, var(--theme-hover))`;
   };
+
+  const activeStripIdx = selectedStrip != null && selectedStrip < buckets.length ? selectedStrip : null;
 
   return (
     <section className="pd-chart-panel pd-heatmap-panel" data-testid="activity-heatmap-panel">
@@ -1013,8 +1084,107 @@ function ActivityHeatmapPanel({
 
       <FleetUnavailableNotice supportedCount={supportedCount} unsupported={unsupported} allMessage={t('desktopDevices.dimensionAllNeedUpdate')} />
 
-      {supportedCount === 0 ? null : totalTurns === 0 ? (
+      {supportedCount === 0 ? null : effectiveTotal === 0 ? (
         <div className="pd-chart-empty">{t('desktopDevices.noRangeUsage')}</div>
+      ) : !showWeekdayGrid ? (
+        asTable ? (
+          <div className="pd-chart-data-table-wrap">
+            <table className="pd-chart-data-table">
+              <thead>
+                <tr>
+                  <th scope="col">{t('desktopDevices.byTimeBucket')}</th>
+                  <th scope="col">{t('desktopDevices.turnsColumn')}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {buckets.map(bucket => (
+                  <tr key={bucket.key}>
+                    <th scope="row">{fullLabel(bucket)}</th>
+                    <td>{bucket.turns > 0 ? exact(bucket.turns) : '·'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="pd-heatmap-body pd-activity-strip-body" data-testid="activity-strip">
+            <div
+              className="pd-activity-strip-cells"
+              role="group"
+              aria-label={t('desktopDevices.activityStripLabel')}
+              style={{ gridTemplateColumns: `repeat(${Math.max(1, buckets.length)}, minmax(0, 1fr))` }}
+            >
+              {buckets.map((bucket, idx) => {
+                const label = t('desktopDevices.chartValue', { period: fullLabel(bucket), values: turns(bucket.turns) });
+                const isSelected = activeStripIdx === idx;
+                return (
+                  <button
+                    key={bucket.key}
+                    type="button"
+                    className={`pd-heatmap-cell pd-strip-cell${isSelected ? ' is-selected' : ''}${bucket.partial ? ' is-partial' : ''}`}
+                    style={{ background: cellColor(bucket.turns) }}
+                    aria-label={label}
+                    title={label}
+                    onMouseEnter={() => setSelectedStrip(idx)}
+                    onMouseLeave={() => setSelectedStrip(prev => (prev === idx ? null : prev))}
+                    onFocus={() => setSelectedStrip(idx)}
+                    onBlur={() => setSelectedStrip(prev => (prev === idx ? null : prev))}
+                    onClick={() => setSelectedStrip(prev => (prev === idx ? null : idx))}
+                  />
+                );
+              })}
+            </div>
+
+            <div className="pd-activity-strip-axis" aria-hidden="true">
+              {buckets.map((bucket, idx) => {
+                if (!stripTicks.has(idx)) return null;
+                const pct = ((idx + 0.5) / Math.max(1, buckets.length)) * 100;
+                const align = idx === 0 ? 'start' : idx === buckets.length - 1 ? 'end' : 'center';
+                const isNow = idx === buckets.length - 1 && Boolean(bucket.partial);
+                return (
+                  <span
+                    key={bucket.key}
+                    className={`pd-strip-tick is-${align}${isNow ? ' is-now' : ''}`}
+                    style={{ left: `${pct}%` }}
+                  >
+                    {formatBucketTick(bucket, idx, buckets, granularity, timeZone, t)}
+                  </span>
+                );
+              })}
+            </div>
+
+            {stripPeakIdx >= 0 ? (
+              <p className="pd-activity-strip-meta">
+                {t('desktopDevices.activityPeak', {
+                  period: fullLabel(buckets[stripPeakIdx]!),
+                  turns: turns(stripMax),
+                })}
+              </p>
+            ) : null}
+
+            <p className="pd-activity-strip-note">{t('desktopDevices.activityStripNote')}</p>
+
+            <div className="pd-heatmap-footer">
+              <span className="pd-heatmap-readout" role="status" aria-live="polite" data-testid="heatmap-readout">
+                {activeStripIdx !== null ? (
+                  t('desktopDevices.chartValue', {
+                    period: fullLabel(buckets[activeStripIdx]!),
+                    values: turns(buckets[activeStripIdx]!.turns),
+                  })
+                ) : (
+                  `${exact(stripTotal)} ${t('desktopDevices.turnsColumn')}`
+                )}
+              </span>
+              <span className="pd-heatmap-scale">
+                <span>{t('desktopDevices.heatmapLow')} (0)</span>
+                {[0, 0.25, 0.5, 0.75, 1].map(step => (
+                  <i key={step} style={{ background: cellColor(step * stripMax) }} />
+                ))}
+                <span>{t('desktopDevices.heatmapHigh')} ({exact(stripMax)})</span>
+              </span>
+            </div>
+          </div>
+        )
       ) : asTable ? (
         <div className="pd-chart-data-table-wrap">
           <table className="pd-chart-data-table">
@@ -1194,6 +1364,7 @@ export interface UsageTrendsProps {
   sources: UsageSource[];
   index: DesktopIndex;
   range: StatsRange;
+  windowSpec?: StatsWindowSpec;
   metric: UsageMetric;
   origin: TurnOrigin | '';
   timeZone: string;
@@ -1204,12 +1375,15 @@ export function UsageTrends({
   sources,
   index,
   range,
+  windowSpec,
   metric,
   origin,
   timeZone,
   refreshing = false,
 }: UsageTrendsProps) {
-  const seriesInfo = useMemo(() => mergeAccountSeries(sources, range, origin), [sources, range, origin]);
+  const activeSpec: StatsWindowSpec = windowSpec ?? { range };
+  const showWeekdayGrid = shouldUseWeekdayHeatmap(activeSpec);
+  const seriesInfo = useMemo(() => mergeAccountSeries(sources, range, origin, timeZone), [sources, range, origin, timeZone]);
   const activityInfo = useMemo(() => mergeAccountActivity(sources, origin), [sources, origin]);
   const efficiencyInfo = useMemo(() => mergeAccountEfficiency(sources, origin), [sources, origin]);
   const kpis = useMemo(() => mergeAccountKpis(sources, origin), [sources, origin]);
@@ -1222,6 +1396,7 @@ export function UsageTrends({
         <StackedTrendPanel
           buckets={seriesInfo.buckets}
           granularity={seriesInfo.granularity}
+          timeZone={timeZone}
           metric={metric}
           threads={breakdowns.threads}
           deviceNames={deviceNames}
@@ -1232,15 +1407,19 @@ export function UsageTrends({
           matrix={activityInfo.matrix}
           max={activityInfo.max}
           totalTurns={activityInfo.totalTurns}
+          buckets={seriesInfo.buckets}
+          granularity={seriesInfo.granularity}
+          showWeekdayGrid={showWeekdayGrid}
           timeZone={timeZone}
-          supportedCount={activityInfo.supportedCount}
-          unsupported={activityInfo.unsupported}
+          supportedCount={showWeekdayGrid ? activityInfo.supportedCount : seriesInfo.supportedCount}
+          unsupported={showWeekdayGrid ? activityInfo.unsupported : seriesInfo.unsupported}
         />
       </div>
 
       <CacheHitRatePanel
         buckets={seriesInfo.buckets}
         granularity={seriesInfo.granularity}
+        timeZone={timeZone}
         range={range}
         kpis={kpis}
         supportedCount={seriesInfo.supportedCount}

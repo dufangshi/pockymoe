@@ -259,3 +259,65 @@ it('renders stacked trends, cache hit curve with zero-input gaps, activity heatm
   const rows = eff.querySelectorAll('tbody tr');
   expect(rows[1]).toHaveTextContent('—'); // gemini has speedTurns = 0
 });
+
+it('renders single-row activity strip, Now tick and partial last bucket for rolling 24h and 1h windows', () => {
+  setLocale('en');
+  const rolling24: UsageSource = {
+    deviceId: 'u',
+    name: 'Ubuntu Box',
+    summary: {
+      range: '24h',
+      generatedAt: '2026-11-30T05:07:00Z',
+      activeThreads: 0,
+      runningTurns: 0,
+      totals: { turns: 5, completed: 5, failed: 0, interrupted: 0, avgDurationMs: 1000, p50DurationMs: 1000, inputTokens: 2000, outputTokens: 400, cachedTokens: 1500, costUsd: 1.0 },
+      daily: [{ date: '2026-11-29', turns: 4, failed: 0, tokens: 1800, costUsd: 0.8 }, { date: '2026-11-30', turns: 1, failed: 0, tokens: 600, costUsd: 0.2 }],
+      byModel: [{ model: 'claude-fable-5-2', turns: 5, tokens: 2400, costUsd: 1.0 }],
+      byWorkspace: [],
+      longestThreads: [],
+      seriesGranularity: 'hour',
+      series: Array.from({ length: 24 }, (_, i) => {
+        const start = new Date(Date.parse('2026-11-29T06:00:00Z') + i * 3_600_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+        const end = i === 23 ? '2026-11-30T05:07:00Z' : new Date(Date.parse(start) + 3_600_000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+        const active = i === 22 || i === 23;
+        return {
+          key: start,
+          start,
+          end,
+          ...(i === 23 ? { partial: true } : {}),
+          turns: i === 22 ? 4 : i === 23 ? 1 : 0,
+          tokens: i === 22 ? 1800 : i === 23 ? 600 : 0,
+          inputTokens: i === 22 ? 1500 : i === 23 ? 500 : 0,
+          cachedTokens: i === 22 ? 1200 : i === 23 ? 300 : 0,
+          cacheWriteTokens: 0,
+          outputTokens: i === 22 ? 300 : i === 23 ? 100 : 0,
+          costUsd: i === 22 ? 0.8 : i === 23 ? 0.2 : 0,
+          unpricedTokens: 0,
+          byModel: active ? [{ model: 'claude-fable-5-2', turns: i === 22 ? 4 : 1, tokens: i === 22 ? 1800 : 600, inputTokens: i === 22 ? 1500 : 500, cachedTokens: i === 22 ? 1200 : 300, cacheWriteTokens: 0, outputTokens: i === 22 ? 300 : 100, costUsd: i === 22 ? 0.8 : 0.2, unpricedTokens: 0 }] : [],
+          byFamily: active ? [{ family: 'claude' as const, turns: i === 22 ? 4 : 1, tokens: i === 22 ? 1800 : 600, inputTokens: i === 22 ? 1500 : 500, cachedTokens: i === 22 ? 1200 : 300, cacheWriteTokens: 0, outputTokens: i === 22 ? 300 : 100, costUsd: i === 22 ? 0.8 : 0.2, unpricedTokens: 0 }] : [],
+        };
+      }),
+      activity: Array.from({ length: 7 }, () => Array<number>(24).fill(0)),
+      efficiency: [],
+    },
+  };
+
+  render(
+    <UsageColors deviceIds={['u']} metrics={{ u: { summaries: { '24h': rolling24.summary! }, unavailable: false, partial: false } }}>
+      <UsageTrends sources={[rolling24]} index={emptyIndex} range="24h" metric="tokens" origin="" timeZone="America/Toronto" />
+    </UsageColors>,
+  );
+
+  // Stacked trend marks the partial last bucket and labels the right end with "Now" (and midnight date boundary).
+  const trendPanel = screen.getByTestId('trend-stacked-panel');
+  expect(trendPanel.querySelectorAll('[data-partial-bucket="true"]')).toHaveLength(1);
+  expect(trendPanel).toHaveTextContent('Now');
+  expect(trendPanel).toHaveTextContent('Dashed bar = current partial bucket');
+
+  // Short window (24h) renders the single-row activity strip (24 cells) instead of the 7x24 weekday grid.
+  const strip = screen.getByTestId('activity-strip');
+  expect(strip.querySelectorAll('.pd-strip-cell')).toHaveLength(24);
+  expect(strip.querySelectorAll('.pd-strip-cell.is-partial')).toHaveLength(1);
+  expect(strip).toHaveTextContent('Weekday × hour heatmap appears for 7 days and longer.');
+  expect(screen.getByTestId('activity-heatmap-panel').querySelector('.pd-heatmap-grid')).toBeNull();
+});

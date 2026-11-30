@@ -1,12 +1,15 @@
 # Device turn statistics
 
-`GET /api/stats/summary?range=today|7d|30d|all&tz=<timezone>&origin=<origin>`
+`GET /api/stats/summary?range=1h|24h|7d|30d|all|today|custom&tz=<timezone>&origin=<origin>[&start=<rfc3339>&end=<rfc3339>]`
 reports this Supervisor's **persisted** execution ledger. It is available through
 normal encrypted relay device transport, to the owner only. Shared grants and
 Treer thread-scoped viewers cannot read device-wide totals. Health advertises
-`capabilities.statsSummary: true`; clients must also handle older devices' 404
-responses and missing additive fields. Defaults are `today`, `UTC`, `all` origins.
-Invalid range, timezone or origin returns 400.
+`capabilities.statsSummary: true`; clients must also handle older devices' 404/400
+responses and missing additive fields. When omitted, HTTP defaults remain `today`,
+`UTC`, `all` origins for backwards compatibility; the Web UI defaults to rolling
+`24h` (and remembers the browser's choice, falling back older devices that return
+400 for rolling/custom ranges to their nearest calendar range with a note).
+Invalid range, timezone, origin, or custom bounds return 400.
 
 ## Turns and initiating origin
 
@@ -45,20 +48,42 @@ safely and are not guessed away. A subsequent execution in a fork counts normall
 ## Time, counts and duration
 
 Timezone accepts an IANA name or integer minutes **east of UTC**, -840 to 840
-(the inverse of JavaScript `Date.getTimezoneOffset()`). A finite range contains
-today plus zero, six or 29 prior local dates, assigned by execution **start time**.
-Future starts are excluded. Undated/invalid starts cannot be assigned to a finite
-range; `coverage.excludedUndatedTurns` reports their device-wide count for the
-selected origin without pretending to know whether they fall inside the range.
+(the inverse of JavaScript `Date.getTimezoneOffset()`).
+
+### Rolling windows and bucket alignment
+
+Rolling presets (`1h`, `24h`, `7d`, `30d`) end at `now` and align buckets to
+round boundaries in the requested timezone, with **only the last bucket partial**
+(`partial: true`, `end` clamped to `now`) whenever `now` is not on an exact
+bucket boundary (when `now` lands on an exact boundary, the final completed bucket
+ends at `now` and `partial` is omitted):
+
+| `range` | Window kind | `seriesGranularity` | Buckets | Alignment & DST behavior |
+| --- | --- | --- | --- | --- |
+| `1h` | `rolling` | `5m` | 12 | Local 5-minute boundaries (`:00`, `:05`, …), UTC RFC 3339 keys |
+| `24h` | `rolling` | `hour` | 24 | Local clock hours (`:00`), UTC RFC 3339 keys; fall-back repeated hours keep two distinct chronological buckets; spring-forward skips the nonexistent hour |
+| `7d` | `rolling` | `6h` | 28 | Local civil 6-hour blocks (`00:00`, `06:00`, `12:00`, `18:00`), UTC RFC 3339 keys; fall-back `00:00–06:00` spans 7 real hours, spring-forward spans 5 |
+| `30d` | `rolling` | `day` | 30 | Local civil midnights (`YYYY-MM-DD` keys) |
+| `custom` | `custom` | `5m` / `hour` / `6h` / `day` / `week` / `month` | Aligned to `[start, end]` | Requires RFC 3339 `start` & `end` with span between 5 minutes and 365 days: `≤2h` → `5m`, `≤48h` → `hour`, `≤10d` → `6h`, `≤45d` → `day`, `≤210d` → `week`, `>210d` → `month` |
+| `all` | `all` | `day` / `week` / `month` | First turn to last turn | `≤31d` → `day`, `≤180d` → `week` (Monday), `>180d` → `month`; bucket covering `now` is marked `partial: true` |
+| `today` | `calendar` | `hour` | 24 | Legacy calendar day (`00`–`23` local clock hours) retained for older clients |
+
+Every finite window exposes a top-level `window` object (`kind`, `start`, `end`,
+`previousStart`, `previousEnd`, `timeZone`). Turns are assigned by execution
+**start time** (`window.start <= started_at <= window.end`). Future starts are
+excluded. Undated/invalid starts cannot be assigned to a finite window;
+`coverage.excludedUndatedTurns` reports their device-wide count for the selected
+origin without pretending to know whether they fall inside the window.
 
 `all` includes undated persisted turns in its totals/model/workspace/origin/family/agent/thread
 breakdowns. `coverage.undatedTurns` counts them. They have no daily/hourly/series bucket.
-Finite daily and `series` arrays are zero-filled in local-date order; `all` returns only dates
-with recorded executions. The totals can therefore exceed the sum of daily rows
-by the number of undated turns. For `byThread`, turns whose thread row was deleted
-retain their usage under a single `"deleted"` aggregate entry whenever persisted
-accounting rows still exist (while excluding `history_copy_of` fork copies); other
-orphan rows are never fabricated. No unrelated devices are included; the client aggregates devices.
+Finite `series` arrays are zero-filled in chronological order (oldest left, `now` right;
+empty buckets are never dropped); `daily` is zero-filled across the local dates spanned by
+a finite window, while `all` returns only dates with recorded executions. The totals can
+therefore exceed the sum of daily rows by the number of undated turns. For `byThread`, turns
+whose thread row was deleted retain their usage under a single `"deleted"` aggregate entry
+whenever persisted accounting rows still exist (while excluding `history_copy_of` fork copies);
+other orphan rows are never fabricated. No unrelated devices are included; the client aggregates devices.
 
 `today` adds 24 zero-filled local-clock `hourly` rows (`hour: 0..23`). Both repeated
 fall-back hours share their clock-hour bucket; a skipped spring-forward hour stays
@@ -133,9 +158,11 @@ ambiguous labels without an explicit alias are not guessed from current settings
   supplies metadata for zero-turn parent/root threads referenced by active delegates
   so clients can roll up multi-depth delegate trees accurately.
 - **Time-bucketed series (`seriesGranularity`, `series[]`)** runs in a single pass
-  in the requested timezone: `hour` for `today` (24 zero-filled clock hours),
-  `day` for `7d` and `30d`, and `day` / `week` / `month` for `all` depending on span.
-  Each bucket carries `byModel[]` and `byFamily[]` with `inputTokens`, `cachedTokens`,
+  in the requested timezone using the rolling/custom bucket rules above (`5m` for `1h`,
+  `hour` for `24h` and legacy `today`, `6h` for `7d`, `day` for `30d`, and
+  `day` / `week` / `month` for `all`; `custom` chooses granularity by window length).
+  Each bucket carries `key`, optional `start`/`end` (RFC 3339 UTC) and `partial: true`
+  when incomplete, plus `byModel[]` and `byFamily[]` with `inputTokens`, `cachedTokens`,
   `cacheWriteTokens`, `outputTokens`, `tokens`, `turns` and `costUsd`. Legacy
   `daily` and `hourly` arrays remain unchanged for older clients.
 - **Per-model efficiency (`efficiency[]`) and parent-agent speed** only count
@@ -147,9 +174,14 @@ ambiguous labels without an explicit alias are not guessed from current settings
   time stay unavailable (`—`) with the sample count shown in Info.
 - **Activity heatmap (`activity`)** returns a `7 × 24` matrix (Monday `0` through
   Sunday `6`, local clock hours `0..23`) of turn counts in the requested timezone.
-- **Previous period (`previous`)** summarizes the immediately preceding equal-length
-  local period (yesterday for `today`, prior 7 days for `7d`, prior 30 days for `30d`,
-  and `null` for `all`), including `byFamily` and `byModel` input/cached totals for
+  In the Web UI, the `7 × 24` weekday × hour heatmap renders for windows of 7 days
+  and longer (`7d`, `30d`, `all`, `custom ≥ 7d`); shorter windows (`1h`, `24h`,
+  `today`, `custom < 7d`) display a single-row bucket intensity strip in the same
+  panel slot so the layout stays stable.
+- **Previous period (`previous`)** summarizes the immediately preceding window of
+  equal elapsed length (`[window.start - (window.end - window.start), window.start)`
+  for rolling and custom windows, yesterday's calendar day for legacy `today`, and
+  `null` for `all`), including `byFamily` and `byModel` input/cached totals for
   hit-rate deltas.
 
 Live Claude native usage includes observed parent and child snapshots once.
@@ -216,7 +248,7 @@ Fields added to existing endpoints are optional when consuming older devices.
 ```ts
 export type TurnOrigin = 'owner' | 'guest' | 'agent' | 'automation' | 'unknown';
 export type ModelFamily = 'gpt' | 'claude' | 'gemini' | 'deepseek' | 'grok' | 'other';
-export type SeriesGranularity = 'hour' | 'day' | 'week' | 'month';
+export type SeriesGranularity = '5m' | 'hour' | '6h' | 'day' | 'week' | 'month';
 export interface UsageStats {
   turns: number;
   usageTurns: number;
@@ -244,9 +276,17 @@ export interface SeriesEntry {
   unpricedTokens: number;
 }
 export interface StatsSummary {
-  range: 'today' | '7d' | '30d' | 'all';
+  range: '1h' | '24h' | '7d' | '30d' | 'all' | 'today' | 'custom';
   origin: 'all' | TurnOrigin;
   generatedAt: string;
+  window?: {
+    kind: 'rolling' | 'calendar' | 'custom' | 'all';
+    start: string | null;
+    end: string;
+    previousStart: string | null;
+    previousEnd: string | null;
+    timeZone: string;
+  };
   totals: UsageStats & {
     completed: number;
     failed: number;
@@ -303,6 +343,9 @@ export interface StatsSummary {
   seriesGranularity?: SeriesGranularity;
   series?: Array<SeriesEntry & {
     key: string;
+    start?: string;
+    end?: string;
+    partial?: boolean;
     byModel: Array<SeriesEntry & { model: string }>;
     byFamily: Array<SeriesEntry & { family: ModelFamily }>;
   }>;
@@ -463,8 +506,19 @@ of range, metric and filters; overflow beyond the chart palette folds into "Othe
 (`--usage-other`) rather than cycling colours. Tooltips, chart readouts, data-table
 toggles and row labels keep every view readable without relying on colour.
 
-### Loading, breakdown, usage map and trends
+### Rolling windows, loading, breakdown, usage map and trends
 
+- **Rolling windows & persistence**: the range control defaults to rolling **24h**
+  (`1h`, `24h`, `7d`, `30d`, `All`, plus a `Custom…` dialog accepting 5 minutes to
+  365 days ending now) and remembers the choice per browser (`localStorage` key
+  `pockymoe.statsWindow.v1`, overridden by explicit `?range=` URL params including
+  legacy `?range=today`). Every statistics block—device cards, key figures,
+  breakdown, usage map, trends, cache hit rate curve, activity panel, efficiency
+  table and "Usage by device"—uses the same window. When an older device rejects a
+  rolling or custom range with HTTP 400, the client falls back to the nearest
+  calendar range (`today` for `1h`/`24h`/`custom ≤ 36h`, `7d` for `≤ 14d`, `30d`
+  for `≤ 60d`, `all` otherwise) and reports the affected devices once in the
+  top-level fleet notice.
 - **Loading state**: while the first answers for a range/origin load, each statistics
   block renders a final-shape skeleton reusing `.product-skeleton` (no shimmer under
   `prefers-reduced-motion`) with a thin determinate progress bar (`Reading N devices ·
@@ -484,11 +538,17 @@ toggles and row labels keep every view readable without relying on colour.
   "Table / Map" toggle renders a squarified treemap reusing shared UI `squarify`,
   nesting delegates inside their root block (replaced by the ranked list on phone).
   The "Usage by device" list remains immediately below the breakdown.
-- **Trends & older-device fallback**: when at least one device provides `series[]`,
-  the Trends section shows stacked bars (by Model, Family, top-6 Threads + Other, or
-  Device), the cache hit rate curve per family or per model (0–100% axis, 2 px lines,
-  point markers, explicit gaps on zero-input buckets, collision-avoided end labels,
-  crosshair readout and summary side table), the 7×24 activity heatmap, and the
-  per-model efficiency table — each with a reachable data-table view. Mixed fleets
-  display data from updated devices and name omitted older devices; fleets where no
-  device supplies `series[]` fall back cleanly to the legacy hourly/daily charts.
+- **Trends, partial buckets & older-device fallback**: when at least one device provides
+  `series[]`, the Trends section shows stacked bars (by Model, Family, top-6 Threads +
+  Other, or Device) aligned left = oldest → right = Now (`现在`) with empty buckets
+  retained, date boundaries shown where sub-day windows cross midnight, and the
+  in-progress final bucket marked with a dashed outline; the cache hit rate curve per
+  family or per model (0–100% axis, 2 px lines, point markers, explicit gaps on
+  zero-input buckets, dashed final segment + open dot into partial buckets,
+  collision-avoided end labels, crosshair readout and summary side table); the
+  activity panel (7×24 weekday × hour heatmap for `7d` and longer; single-row bucket
+  intensity strip in the same grid slot for `1h`, `24h`, `today` and shorter custom
+  windows); and the per-model efficiency table — each with a reachable data-table
+  view. Mixed fleets display data from updated devices with one top-level notice and
+  compact per-panel Info marks for omitted older devices; fleets where no device
+  supplies `series[]` fall back cleanly to the legacy hourly/daily charts.

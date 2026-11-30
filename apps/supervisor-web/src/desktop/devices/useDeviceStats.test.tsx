@@ -81,7 +81,7 @@ it('keeps All time unsupported separate from finite summaries and requests the l
   const hook = renderHook(() => useDeviceStats('owner', devices, 'all', '', fallback));
   await waitFor(() => expect(fallback).toHaveBeenCalledWith('mac'));
   expect(hook.result.current.metrics.mac?.allUnsupported).toBe(true);
-  expect(hook.result.current.metrics.mac?.summaries.today).toBe(summary);
+  expect(hook.result.current.metrics.mac?.summaries['24h']).toBe(summary);
   expect(hook.result.current.metrics.mac?.unavailable).toBe(false); hook.unmount();
 });
 it('caches origins separately and rejects legacy responses that silently ignore the origin query', async () => {
@@ -126,4 +126,27 @@ it('tracks per-device pending and settled progress as devices answer incremental
   await waitFor(() => expect(hook.result.current.pendingIds.size).toBe(0));
   expect(hook.result.current.settledIds.has('slow')).toBe(true);
   hook.unmount();
+});
+it('falls back to nearest calendar range when an older device rejects rolling 24h or custom with 400', async () => {
+  const todaySummary = { ...summary, range: 'today' as const, daily: [{ date: '2026-11-30', turns: 4, failed: 0, tokens: 400, costUsd: 0.2 }] };
+  const sevenSummary = { ...summary, range: '7d' as const };
+  vi.mocked(request).mockImplementation(async (path: RequestInfo) => {
+    const url = String(path);
+    if (url.endsWith('/healthz')) return { version: '0.14.10', capabilities: { statsSummary: true } };
+    if (url.includes('management')) return { runningVersion: '0.14.10' };
+    if (url.includes('range=24h') || url.includes('range=custom')) throw { statusCode: 400 };
+    if (url.includes('range=today')) return todaySummary;
+    if (url.includes('range=7d')) return sevenSummary;
+    return summary;
+  });
+  const hook = renderHook(() => useDeviceStats('owner', devices, '24h', '', vi.fn()));
+  await waitFor(() => expect(hook.result.current.metrics.mac?.summaries['24h']?.range).toBe('today'));
+  expect(hook.result.current.metrics.mac?.summaries['24h']?.fallbackFromRange).toBe('24h');
+  expect(hook.result.current.metrics.mac?.unavailable).toBe(false);
+  hook.unmount();
+
+  const customHook = renderHook(() => useDeviceStats('owner', devices, { range: 'custom', custom: { value: 5, unit: 'd' } }, '', vi.fn()));
+  await waitFor(() => expect(customHook.result.current.metrics.mac?.summaries['custom:5d']?.range).toBe('7d'));
+  expect(customHook.result.current.metrics.mac?.summaries['custom:5d']?.fallbackFromRange).toBe('custom');
+  customHook.unmount();
 });
