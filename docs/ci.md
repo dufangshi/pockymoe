@@ -127,6 +127,12 @@ one pool, `.config/nextest.toml`), builds them with line-table debug info only,
 and optimizes the crypto crates in the dev profile, because unoptimized scrypt
 made each account test take 20-65 s. nextest reports a test past 10 s as slow
 and stops it at 60 s; keep timer-bound tests on short, injectable durations.
+A failed test runs once more before the gate fails, and one that then passes
+is listed as FLAKY in the summary and should be fixed.
+The release profile builds without whole-program LTO and with four codegen
+units for the two largest crates (`Cargo.toml` has the measurements); the
+native build caches carry a `-profileN` key suffix that must be bumped whenever
+that profile changes, because a fixed cache key is never saved again.
 `validation=full` explicitly selects the full workspace. `channel=dry-run` builds
 and verifies the complete artifacts without publishing. The Windows worker smoke
 compiles a tiny harness with rustc using the exact production launcher source;
