@@ -175,7 +175,10 @@ def releases_in_flight(own_pr=None):
     found = []
     for status in ("queued", "in_progress"):
         for item in gh_json("run", "list", "-R", REPOSITORY, "--workflow", "runtime-release.yml", "--status", status, "--json", "databaseId,headSha"):
-            found.append(f"runtime release run {item['databaseId']} is {status}")
+            # A run that already published only has its optional follow-up left.
+            jobs = gh_json("run", "view", str(item["databaseId"]), "-R", REPOSITORY, "--json", "jobs")["jobs"]
+            if not any(j["name"].startswith("Publish immutable") and j.get("conclusion") == "success" for j in jobs):
+                found.append(f"runtime release run {item['databaseId']} is {status}")
     for pull in gh_json("pr", "list", "-R", REPOSITORY, "--state", "open", "--json", "number,title,headRefName"):
         if pull["number"] != own_pr and (pull["headRefName"].startswith("release/") or re.match(r"Release \d+\.\d+\.\d+", pull["title"])):
             found.append(f"pull request #{pull['number']} ({pull['title']}) is an open release")
