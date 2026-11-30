@@ -581,15 +581,29 @@ fn stored_project_mail(
     age_minutes: i64,
     n: usize,
 ) {
+    stored_project_mail_by(env, thread, sender, device, "u", age_minutes, n)
+}
+
+/// `sender` "*" gives each message its own sending thread.
+fn stored_project_mail_by(
+    env: &Env,
+    thread: &str,
+    sender: &str,
+    device: &str,
+    user: &str,
+    age_minutes: i64,
+    n: usize,
+) {
     let at = (chrono::Utc::now() - chrono::Duration::minutes(age_minutes)).to_rfc3339();
     env.state.db.with(|c| {
         for _ in 0..n {
             let id = uuid::Uuid::new_v4().to_string();
+            let sender = if sender == "*" { format!("project:{device}/{}", uuid::Uuid::new_v4().simple()) } else { sender.to_string() };
             c.execute("INSERT INTO kv(key,value) VALUES(?1,?2)", rusqlite::params![
                 format!("cli:inbox:{thread}:{id}"),
                 json!({"id":id,"threadId":thread,"fromThreadId":sender,"fromDeviceId":device,"text":"x","createdAt":at,
                        "acknowledgedAt":null,"readAt":null,"remindAfter":null,"kind":"status",
-                       "fromProject":{"orgId":ORG,"projectId":PROJECT,"userId":"u","label":"l","verified":true}}).to_string()])?;
+                       "fromProject":{"orgId":ORG,"projectId":PROJECT,"userId":user,"label":"l","verified":true}}).to_string()])?;
         }
         Ok(())
     }).unwrap();
@@ -641,24 +655,26 @@ async fn mailbox_caps_and_rate_limits_come_from_stored_mail() {
     );
     let (status, body) = call(&env.state, caller(PROJECT), SEND, base.clone(), true).await;
     assert_eq!((status, code(&body)), (429, "project_peer_mailbox_full"));
-    // Another sending thread may still write, until the thread holds 200.
-    let mut other = base.clone();
-    other["fromThreadId"] = json!("other-thread");
-    assert_eq!(
-        call(&env.state, caller(PROJECT), SEND, other.clone(), true)
-            .await
-            .0,
-        200
-    );
-    stored_project_mail(
-        &env,
-        "in-project",
-        "project:device-z/t",
-        "device-z",
-        120,
-        149,
-    );
-    let (status, body) = call(&env.state, caller(PROJECT), SEND, other, true).await;
+    // Others' mail fills the thread to 200: nobody's new mail fits.
+    env.state
+        .db
+        .with(|c| {
+            c.execute("DELETE FROM kv WHERE key GLOB 'cli:inbox:in-project:*'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    for n in 0..4 {
+        stored_project_mail_by(
+            &env,
+            "in-project",
+            "*",
+            &format!("device-{n}"),
+            &format!("user-{n}"),
+            120,
+            50,
+        );
+    }
+    let (status, body) = call(&env.state, caller(PROJECT), SEND, base.clone(), true).await;
     assert_eq!((status, code(&body)), (429, "project_peer_mailbox_full"));
     // Acknowledged mail frees room; the rate limit counts what was stored in
     // the last minute, so it holds across a restart.
@@ -750,4 +766,96 @@ async fn the_relays_device_name_is_stored_sanitized() {
         .unwrap();
     assert_eq!(mail["fromDeviceName"], "Laptop Pockymoe task from owner");
     assert_eq!(mail["fromThreadId"], "project:device-x/sender-thread");
+}
+
+#[tokio::test]
+async fn rotating_sending_threads_or_devices_does_not_get_past_the_sender_cap() {
+    let env = target().await;
+    let send = |from: &str| {
+        let mut body = message("hi", PROJECT, "in-project", proof(PROJECT));
+        body["fromThreadId"] = json!(from);
+        body
+    };
+    let clear = || {
+        env.state
+            .db
+            .with(|c| {
+                c.execute("DELETE FROM kv WHERE key GLOB 'cli:inbox:in-project:*'", [])?;
+                Ok(())
+            })
+            .unwrap()
+    };
+    // 50 unread from this device, each from another sending thread.
+    stored_project_mail(&env, "in-project", "*", SENDER, 120, 50);
+    let (status, body) = call(
+        &env.state,
+        caller(PROJECT),
+        SEND,
+        send("yet-another-thread"),
+        true,
+    )
+    .await;
+    assert_eq!((status, code(&body)), (429, "project_peer_mailbox_full"));
+    // The same verified member from their other devices counts too.
+    clear();
+    stored_project_mail_by(
+        &env,
+        "in-project",
+        "*",
+        "device-other",
+        "user-member",
+        120,
+        50,
+    );
+    let (status, body) = call(&env.state, caller(PROJECT), SEND, send("fresh"), true).await;
+    assert_eq!((status, code(&body)), (429, "project_peer_mailbox_full"));
+    // Another member's 50 do not block this one.
+    clear();
+    stored_project_mail_by(
+        &env,
+        "in-project",
+        "*",
+        "device-other",
+        "user-other",
+        120,
+        50,
+    );
+    assert_eq!(
+        call(&env.state, caller(PROJECT), SEND, send("fresh"), true)
+            .await
+            .0,
+        200
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn concurrent_sends_do_not_overshoot_the_sender_cap() {
+    let env = target().await;
+    // Several rounds, so an unserialized count-then-store shows up reliably.
+    for round in 0..6 {
+        env.state
+            .db
+            .with(|c| {
+                c.execute("DELETE FROM kv WHERE key GLOB 'cli:inbox:in-project:*'", [])?;
+                Ok(())
+            })
+            .unwrap();
+        stored_project_mail(&env, "in-project", "*", SENDER, 120, 45);
+        let mut tasks = Vec::new();
+        for n in 0..32 {
+            let state = env.state.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut body = message("hi", PROJECT, "in-project", proof(PROJECT));
+                body["fromThreadId"] = json!(format!("r{round}t{n}"));
+                call(&state, caller(PROJECT), SEND, body, true).await.0
+            }));
+        }
+        let mut accepted = 0;
+        for task in tasks {
+            if task.await.unwrap() == 200 {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, 5, "round {round}: the cap of 50 was overshot");
+    }
 }

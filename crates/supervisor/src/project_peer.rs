@@ -514,7 +514,16 @@ const MAX_UNREAD_PER_SENDER: i64 = 50;
 /// reset them: at most 30 messages a minute and 300 an hour from one sending
 /// device, 200 unread project messages in one thread and 50 from one sender
 /// there.
-fn admit(state: &Supervisor, device: &str, thread: &str, sender: &str) -> Result<(), Refusal> {
+///
+/// The per-sender cap counts the sending device, and on a bound device also
+/// the verified member, so neither rotating sending thread IDs nor spreading
+/// over the member's devices gets past it.
+fn admit(
+    state: &Supervisor,
+    device: &str,
+    member: Option<&str>,
+    thread: &str,
+) -> Result<(), Refusal> {
     let counts = state.db.with(|c| {
         let recent = |seconds: i64| -> rusqlite::Result<i64> {
             c.query_row(
@@ -526,22 +535,19 @@ fn admit(state: &Supervisor, device: &str, thread: &str, sender: &str) -> Result
                 |r| r.get(0),
             )
         };
-        let unread = |from: Option<&str>| -> rusqlite::Result<i64> {
+        let unread = |sender: bool| -> rusqlite::Result<i64> {
             c.query_row(
                 "SELECT COUNT(*) FROM kv WHERE key GLOB ?1
                    AND json_extract(value,'$.fromProject') IS NOT NULL
                    AND json_extract(value,'$.acknowledgedAt') IS NULL
-                   AND (?2 IS NULL OR json_extract(value,'$.fromThreadId')=?2)",
-                rusqlite::params![format!("cli:inbox:{thread}:*"), from],
+                   AND (NOT ?2 OR json_extract(value,'$.fromDeviceId')=?3
+                        OR (?4 IS NOT NULL AND json_extract(value,'$.fromProject.verified')=1
+                            AND json_extract(value,'$.fromProject.userId')=?4))",
+                rusqlite::params![format!("cli:inbox:{thread}:*"), sender, device, member],
                 |r| r.get(0),
             )
         };
-        Ok((
-            recent(60)?,
-            recent(3600)?,
-            unread(None)?,
-            unread(Some(sender))?,
-        ))
+        Ok((recent(60)?, recent(3600)?, unread(false)?, unread(true)?))
     });
     let Ok((minute, hour, unread, from_sender)) = counts else {
         return Err(refuse(500, "internal", "Limits could not be checked"));
@@ -649,11 +655,18 @@ fn deliver(
         thread_id: Some(from_thread.to_string()),
         project: Some(sender.origin.clone()),
     };
+    // Counting and storing happen under one lock, so concurrent requests
+    // cannot overshoot the limits.
+    static ADMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _admitted = ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
     admit(
         state,
         &caller.device_id,
+        sender
+            .origin
+            .verified
+            .then_some(sender.origin.user_id.as_str()),
         thread_id,
-        &remote.sender_id().unwrap_or_default(),
     )?;
     let input: SendInput = serde_json::from_value(json!({
         "text": text,

@@ -1236,8 +1236,12 @@ itself, §5.6 of the design:
    a sending thread ID of letters, digits, `-` and `_` (at most 128), the size
    limits, at most 30 messages a minute and 300 an hour from one sending device
    (`429 rate_limited`), and at most 200 unread project messages in the thread
-   and 50 from one sender there (`429 project_peer_mailbox_full`). The limits
-   are counted from the stored mail, so a restart does not reset them.
+   and 50 from one sender there (`429 project_peer_mailbox_full`). A sender is
+   the sending device and, on a bound device, also the verified member: mail
+   counts against both, so neither new sending thread IDs nor the member's
+   other devices get past it. The limits are counted from the stored mail, so
+   a restart does not reset them, and counting and storing happen under one
+   lock, so concurrent requests cannot overshoot them.
 
 Refusals, all `403` unless noted: `project_peer_proof_required` (no proof),
 `project_peer_refused` (conditions 1 to 5; the message carries the protocol
@@ -1315,6 +1319,12 @@ kept apart:
   device ID and name. `fromProject.label` and
   `userId` (on a bound device) are verified; `fromDeviceId` and
   `fromDeviceName` are not more than the relay's claim.
+- **An answer to a question stored elsewhere is anyone's.** A project reply
+  whose `inReplyTo` names a message in no local mailbox (the question this
+  thread sent to a project thread) satisfies `inbox wait --in-reply-to` from
+  any project sender, not only the thread that was asked. The ID is a random
+  UUID that only the asked device and the asker hold, so it has to leak first;
+  name the sender too (`--from-thread project:DEVICE/THREAD`) to rule it out.
 
 ### Command line
 
