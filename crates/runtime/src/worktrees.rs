@@ -16,7 +16,9 @@ use std::{
 
 pub(crate) mod actions;
 pub(crate) mod checkpoints;
+pub(crate) mod graph;
 pub use checkpoints::CheckpointBusy;
+pub use graph::GitGraphQuery;
 
 const OUTPUT_LIMIT: usize = 512 * 1024;
 static MUTATION: Mutex<()> = Mutex::new(());
@@ -174,6 +176,7 @@ fn git_options_input(
         }
         Ok(())
     };
+    let mut poll = Duration::from_millis(1);
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break Some(status);
@@ -183,7 +186,8 @@ fn git_options_input(
             let _ = child.wait();
             break None;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(poll);
+        poll = (poll * 2).min(Duration::from_millis(10));
     };
     // After a timeout the stop above closes the pipes; allow a moment for that.
     let drained = deadline.max(Instant::now()) + Duration::from_millis(500);
@@ -892,6 +896,8 @@ impl Supervisor {
     }
 }
 
+#[cfg(test)]
+mod graph_tests;
 #[cfg(test)]
 mod tests;
 

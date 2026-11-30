@@ -150,6 +150,19 @@ credentials or rejected OAuth credentials clear the cache. The response includes
   account usage endpoint using the existing local OAuth access token. An expired
   token hides the badge until the harness refreshes its credentials. Pockymoe
   does not rotate credentials or log tokens.
+- Google Antigravity: run the resolved `agy` executable in print mode with
+  `agy -p "/usage" --output-format json` (stdin closed, home working directory,
+  bounded timeout) without starting a turn, reading the OS keyring, or calling
+  Google endpoints directly. Antigravity groups models into shared 5h and weekly
+  (`7d`) buckets (for example Gemini models and third-party Claude/GPT models).
+  Unused buckets report an epoch reset time and are kept with `resetsAt: null`
+  and `usedPercent: 0`, shown as "Not started" / "未开始计时" rather than
+  "reset time unavailable". The composer badge displays the two windows for the
+  thread's current model group (matched by model display name, then `gemini` /
+  `orchestrator` ID fallback, then the first group), and the details panel shows
+  the active group first followed by the remaining groups visually quieter. When
+  `agy` is missing, not signed in (detected from its auth prompt on stderr), or
+  returns no groups, the route reports `unavailable: true`.
 
 ACP threads select the account adapter using their agent ID. Usage reflects the
 local harness account; custom wrappers or separate credential stores must expose

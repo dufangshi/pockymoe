@@ -25,6 +25,63 @@ pub(crate) fn model_name(raw: &str) -> String {
     pockymoe_protocol::pricing::model_id(raw).into_owned()
 }
 
+/// Coarse provider/model family used for grouped statistics and cache hit-rate
+/// curves (`gpt`, `claude`, `gemini`, `deepseek`, `grok`, `other`).
+pub(crate) fn model_family(raw: &str) -> &'static str {
+    let unwrapped = model_name(raw);
+    let base = unwrapped
+        .rsplit('/')
+        .next()
+        .unwrap_or(&unwrapped)
+        .trim()
+        .to_ascii_lowercase();
+    if base.is_empty() || base == "<synthetic>" || base == "unknown" {
+        return "other";
+    }
+    let starts_word = |prefix: &str, allow_digit: bool| {
+        base.strip_prefix(prefix).is_some_and(|rest| {
+            rest.is_empty()
+                || matches!(rest.as_bytes()[0], b'-' | b' ' | b'.' | b'_' | b'[' | b':')
+                || (allow_digit && rest.as_bytes()[0].is_ascii_digit())
+        })
+    };
+    if starts_word("gpt", true)
+        || starts_word("codex", false)
+        || starts_word("chatgpt", false)
+        || (base.starts_with('o')
+            && base.as_bytes().get(1).is_some_and(u8::is_ascii_digit)
+            && base
+                .as_bytes()
+                .get(2)
+                .is_none_or(|b| matches!(b, b'-' | b' ' | b'.' | b'_' | b':')))
+    {
+        return "gpt";
+    }
+    if starts_word("claude", false)
+        || starts_word("opus", false)
+        || starts_word("sonnet", false)
+        || starts_word("haiku", false)
+        || starts_word("fable", false)
+        || starts_word("mythos", false)
+    {
+        return "claude";
+    }
+    if starts_word("gemini", false) {
+        return "gemini";
+    }
+    if starts_word("deepseek", false)
+        || base == "d4-flash"
+        || base == "d4-pro"
+        || starts_word("ds", false)
+    {
+        return "deepseek";
+    }
+    if starts_word("grok", false) {
+        return "grok";
+    }
+    "other"
+}
+
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }
@@ -214,27 +271,49 @@ pub(crate) fn normalize_usage(raw: &Value) -> Option<Value> {
         .get("total")
         .or_else(|| value.get("total_token_usage"));
     let last = value.get("last").or_else(|| value.get("last_token_usage"));
-    let (total, last) = match (total, last) {
-        (Some(total), last) => {
+    let explicit_last = last.and_then(Tokens::parse);
+    let (total, last, inferred_scope) = match (total, explicit_last) {
+        (Some(total), Some(last)) => (Tokens::parse(total)?, last, "request"),
+        (Some(total), None) => {
             let total = Tokens::parse(total)?;
-            let last = last
-                .and_then(Tokens::parse)
-                .unwrap_or_else(|| total.clone());
-            (total, last)
+            (total.clone(), total, "turn")
         }
-        _ => {
+        (None, _) => {
             let tokens = Tokens::parse(value)?;
-            (tokens.clone(), tokens)
+            (tokens.clone(), tokens, "turn")
         }
     };
-    Some(json!({
+    let last_scope = value
+        .get("lastScope")
+        .or_else(|| raw.get("lastScope"))
+        .and_then(Value::as_str)
+        .filter(|scope| matches!(*scope, "request" | "turn"))
+        .unwrap_or(inferred_scope);
+    let mut normalized = json!({
         "total": total, "last": last,
+        "lastScope": last_scope,
         "modelContextWindow": number(value, &["modelContextWindow", "model_context_window"])
             .or_else(|| number(raw, &["size"])),
         "cumulative": value.get("cumulative").and_then(Value::as_bool).unwrap_or(value.get("total_token_usage").is_some()),
         "baselineTotal": value.get("baselineTotal"),
         "requests": value.get("requests").filter(|v| v.is_array()),
-    }))
+    });
+    for key in [
+        "lastRequestId",
+        "parentOutputTokens",
+        "parentUncachedInputTokens",
+        "subagentOutputTokens",
+        "parentRequests",
+    ] {
+        if let Some(field) = value
+            .get(key)
+            .or_else(|| raw.get(key))
+            .filter(|v| !v.is_null())
+        {
+            normalized[key] = field.clone();
+        }
+    }
+    Some(normalized)
 }
 
 /// Context occupancy is the latest request, not the cumulative billing total.
@@ -287,7 +366,7 @@ pub(crate) fn estimate_price_with_catalog(
         // Native Claude children may use a different model from the parent.
         // Price each request snapshot once, retaining its context size and time.
         let mut total = json!({"currency":"USD","inputUsd":0.0,"cachedInputUsd":0.0,
-            "cacheWriteInputUsd":0.0,"outputUsd":0.0,"totalUsd":0.0});
+            "cacheWriteInputUsd":0.0,"outputUsd":0.0,"totalUsd":0.0,"cacheSavingsUsd":0.0});
         let mut signatures = std::collections::BTreeSet::new();
         let (mut priced, mut unpriced) = (false, 0u64);
         let mut models = std::collections::BTreeSet::new();
@@ -311,8 +390,9 @@ pub(crate) fn estimate_price_with_catalog(
                 "cacheWriteInputUsd",
                 "outputUsd",
                 "totalUsd",
+                "cacheSavingsUsd",
             ] {
-                total[field] = json!(total[field].as_f64()? + price[field].as_f64()?);
+                total[field] = json!(total[field].as_f64()? + price[field].as_f64().unwrap_or(0.0));
             }
             models.insert(price["pricingModelKey"].as_str()?.to_owned());
             signatures.insert(
@@ -382,7 +462,7 @@ pub(crate) fn estimate_price_with_catalog(
     }
     let signature = signature_rates.to_string();
     if let Some(estimate) = usage.get("priceEstimate").filter(|v| v.is_object()) {
-        if estimate["ratesSignature"] == signature {
+        if estimate["ratesSignature"] == signature && estimate.get("cacheSavingsUsd").is_some() {
             return Some(estimate.clone());
         }
     }
@@ -452,6 +532,11 @@ pub(crate) fn estimate_price_with_catalog(
     let cached_usd =
         tokens.cached_input_tokens as f64 * rate("cachedInputUsdPerMillion") * input_multiplier
             / 1e6;
+    let cache_savings_usd = ((rate("inputUsdPerMillion") - rate("cachedInputUsdPerMillion"))
+        .max(0.0)
+        * tokens.cached_input_tokens as f64
+        * input_multiplier)
+        / 1e6;
     let write_rate = rates
         .get("cacheWriteInputUsdPerMillion")
         .and_then(Value::as_f64)
@@ -476,7 +561,7 @@ pub(crate) fn estimate_price_with_catalog(
     let output_usd =
         tokens.output_tokens as f64 * rate("outputUsdPerMillion") * output_multiplier / 1e6;
     Some(
-        json!({"ratesSignature":signature,"pricingModelKey":model,"pricingTierKey":tier,"currency":"USD","inputUsd":input_usd,"cachedInputUsd":cached_usd,"cacheWriteInputUsd":written_usd,"outputUsd":output_usd,"totalUsd":input_usd+cached_usd+written_usd+output_usd}),
+        json!({"ratesSignature":signature,"pricingModelKey":model,"pricingTierKey":tier,"currency":"USD","inputUsd":input_usd,"cachedInputUsd":cached_usd,"cacheWriteInputUsd":written_usd,"outputUsd":output_usd,"totalUsd":input_usd+cached_usd+written_usd+output_usd,"cacheSavingsUsd":cache_savings_usd}),
     )
 }
 
@@ -605,6 +690,18 @@ mod tests {
         );
         let single = json!({"total":{"inputTokens":1,"outputTokens":1},"last":{"inputTokens":1,"outputTokens":1}});
         assert!(public_usage(&single).unwrap().get("models").is_none());
+    }
+
+    #[test]
+    fn normalize_usage_marks_flat_and_total_only_reports_as_turn_scope() {
+        let flat = json!({"inputTokens": 13849, "outputTokens": 611, "cachedReadTokens": 14716, "thoughtTokens": 472});
+        let norm = normalize_usage(&flat).unwrap();
+        assert_eq!(norm["lastScope"], "turn");
+        assert_eq!(norm["last"]["outputTokens"], 611);
+        let explicit = json!({"total":{"inputTokens":500,"outputTokens":100},"last":{"inputTokens":200,"outputTokens":40}});
+        assert_eq!(normalize_usage(&explicit).unwrap()["lastScope"], "request");
+        let forced_turn = json!({"total":{"inputTokens":500,"outputTokens":100},"last":{"inputTokens":500,"outputTokens":100},"lastScope":"turn"});
+        assert_eq!(normalize_usage(&forced_turn).unwrap()["lastScope"], "turn");
     }
 
     #[test]
@@ -763,7 +860,58 @@ mod tests {
         let usage = json!({"total":{"inputTokens":1000000,"cachedInputTokens":600000,"outputTokens":10000},"last":{"inputTokens":200000}});
         let price = estimate_price(&usage, Some("openai/gpt-6-astra"), Some("fast")).unwrap();
         assert!((price["totalUsd"].as_f64().unwrap() - 10.2).abs() < 1e-10);
+        // 600k cached tokens save (10 - 1) * 2 (fast) / 1e6 = $10.80.
+        assert!((price["cacheSavingsUsd"].as_f64().unwrap() - 10.8).abs() < 1e-10);
         assert!(estimate_price(&usage, Some("unknown-model"), None).is_none());
+    }
+
+    #[test]
+    fn model_family_classifies_pricing_catalog_and_common_aliases() {
+        let models = pricing()["models"].as_object().unwrap();
+        for id in models.keys() {
+            let expected = if id.starts_with("gpt-") {
+                "gpt"
+            } else if id.starts_with("claude-")
+                || matches!(
+                    id.as_str(),
+                    "sonnet" | "sonnet[1m]" | "opus" | "haiku" | "fable"
+                )
+            {
+                "claude"
+            } else if id.starts_with("gemini-") {
+                "gemini"
+            } else if id.starts_with("deepseek-") {
+                "deepseek"
+            } else if id.starts_with("grok-") {
+                "grok"
+            } else {
+                "other"
+            };
+            assert_eq!(model_family(id), expected, "catalog id {id}");
+        }
+        for (raw, expected) in [
+            ("o1-preview", "gpt"),
+            ("o3-mini", "gpt"),
+            ("o4-mini", "gpt"),
+            ("o3", "gpt"),
+            ("codex-mini-latest", "gpt"),
+            ("openai/gpt-6-astra", "gpt"),
+            ("gpt4o", "gpt"),
+            ("anthropic/claude-fable-5-2", "claude"),
+            ("opus[1m]", "claude"),
+            ("mythos-5", "claude"),
+            ("gemini-4-neon", "gemini"),
+            ("google/gemini-3.1-pro", "gemini"),
+            ("d4-flash", "deepseek"),
+            ("ds-v4", "deepseek"),
+            (r#"["remote-codex","grok-4.7"]"#, "grok"),
+            ("glm-5.1", "other"),
+            ("<synthetic>", "other"),
+            ("unknown", "other"),
+            ("", "other"),
+        ] {
+            assert_eq!(model_family(raw), expected, "raw {raw}");
+        }
     }
 }
 

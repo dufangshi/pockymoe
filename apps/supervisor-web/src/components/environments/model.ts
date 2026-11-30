@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect } from 'react';
 import { ApiError } from '../../lib/api';
 import { fetchEnvironments, type EnvironmentsDto, type EnvironmentState } from '../../lib/environmentApi';
 import { environmentText as t, type EnvironmentMessage } from '../../lib/environmentI18n';
+import { useDeviceResource } from '../../lib/useDeviceResource';
 
 export const GIB = 1024 ** 3;
 export const environmentTransitioning = (state: EnvironmentState) => ['creating', 'starting', 'stopping'].includes(state);
@@ -26,33 +27,53 @@ export function positive(value: string, integer = false, zero = false) {
   return Number.isFinite(number) && (zero ? number >= 0 : number > 0) && (!integer || Number.isSafeInteger(number));
 }
 export function useEnvironmentSnapshot(deviceId?: string | null) {
-  const [snapshot, setSnapshot] = useState<EnvironmentsDto | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const scope = useRef(0);
-  const refresh = useCallback(async (manual = true) => {
-    const version = scope.current;
-    if (manual) { setLoading(true); setError(null); }
-    try {
-      const next = await fetchEnvironments(deviceId);
-      if (scope.current === version) { setSnapshot(next); if (manual) setError(null); }
-    } catch (cause) {
-      if (scope.current === version && manual) setError(environmentError(cause, 'loadFailed'));
-    } finally { if (scope.current === version && manual) setLoading(false); }
-  }, [deviceId]);
-  useEffect(() => {
-    scope.current += 1;
-    setSnapshot(null);
-    void refresh();
-    return () => { scope.current += 1; };
-  }, [refresh]);
+  const resource = useDeviceResource<EnvironmentsDto>(
+    deviceId ?? null,
+    'environments',
+    () => fetchEnvironments(deviceId),
+  );
+  const { set: setResource, reload: reloadResource } = resource;
+  const snapshot = resource.data ?? null;
+  const setSnapshot = useCallback(
+    (next: EnvironmentsDto | null | ((current: EnvironmentsDto | null) => EnvironmentsDto | null)) => {
+      setResource((previous) => {
+        const value = typeof next === 'function' ? next(previous ?? null) : next;
+        return value as EnvironmentsDto;
+      });
+    },
+    [setResource],
+  );
+  const refresh = useCallback(
+    async (manual = true) => {
+      if (manual) {
+        await reloadResource();
+        return;
+      }
+      // Background polling keeps the last snapshot quietly on failure (UI §11).
+      try {
+        const next = await fetchEnvironments(deviceId);
+        setResource(next);
+      } catch {
+        /* Keep last reading. */
+      }
+    },
+    [deviceId, reloadResource, setResource],
+  );
   const active = snapshot?.environments.some(env => environmentTransitioning(env.state) || env.state === 'running');
   useEffect(() => {
     if (!active) return;
     const timer = window.setInterval(() => { if (document.visibilityState !== 'hidden') void refresh(false); }, 5000);
     return () => window.clearInterval(timer);
   }, [active, refresh]);
-  return { snapshot, setSnapshot, loading, error, refresh };
+  const error = resource.error ? environmentError(resource.error, 'loadFailed') : null;
+  return {
+    snapshot,
+    setSnapshot,
+    loading: resource.loading,
+    refreshing: resource.refreshing,
+    error,
+    refresh,
+  };
 }
 
 export const ENVIRONMENT_STATES = ['creating', 'stopped', 'starting', 'running', 'stopping', 'error', 'destroyed', 'interrupted'] as const;

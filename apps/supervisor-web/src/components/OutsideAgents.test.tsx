@@ -49,3 +49,21 @@ it('names workspaces and calling clients instead of showing IDs', async () => {
   expect(screen.getByText(/ok · Codex/)).toBeVisible();
   expect(screen.getByText(/error · Local stdio/)).toBeVisible();
 });
+
+it('shows a skeleton on first load and renders cached clients immediately on remount', async () => {
+  const payload = { endpoint: 'http://127.0.0.1/mcp', clients: [{ id: 'g', clientName: 'Cached client', access: 'read', workspaces: null, lastUsedAt: 1 }], calls: [] };
+  let clientCalls = 0;
+  vi.mocked(request).mockImplementation((path) => {
+    if (String(path).endsWith('/workspaces')) return Promise.resolve([]);
+    clientCalls += 1;
+    return clientCalls === 1 ? Promise.resolve(payload) : new Promise(() => {});
+  });
+  const first = render(<OutsideAgentsSettings />);
+  expect(screen.getByTestId('settings-skeleton')).toBeVisible();
+  expect(await screen.findByText('Cached client')).toBeVisible();
+  first.unmount();
+
+  render(<OutsideAgentsSettings />);
+  expect(screen.queryByTestId('settings-skeleton')).toBeNull();
+  expect(screen.getByText('Cached client')).toBeVisible();
+});

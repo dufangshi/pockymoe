@@ -1,18 +1,65 @@
-import type { ReactNode } from 'react';
+import type { ReactNode, RefObject } from 'react';
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { GitActions, CommitBox, useGitWrite } from './GitActions';
-import { TurnControls } from './TurnControls';
-import { ReviewPatch } from './ReviewPatch';
-import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, FileDiff, GitBranch, Info, MapPin, RefreshCw } from 'lucide-react';
-import { CopyButton, ErrorMark, MiddleName, PathChip, Select, formatShortTimestamp } from '@pockymoe/thread-ui';
-import { formatNumber, getLocale, translate, useI18n } from '@pockymoe/thread-ui/i18n';
+import { createPortal } from 'react-dom';
+import {
+  Check,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Columns2,
+  Copy,
+  ExternalLink,
+  FileDiff,
+  GitCompareArrows,
+  History,
+  Info,
+  MapPin,
+  RefreshCw,
+  Rows3,
+  Search,
+  Settings,
+  WrapText,
+  X,
+} from 'lucide-react';
+import { CopyButton, ErrorMark, PathChip, Select, formatShortTimestamp, useMenuKeyboard } from '@pockymoe/thread-ui';
+import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ApiError } from '../../lib/api';
 import {
-  fetchThreadGitCommits, fetchThreadGitDiff, fetchThreadGitStatus, fetchThreadWorkingContext, fetchCheckpoints, type TurnCheckpoint,
-  type GitCommit, type GitCommits, type GitDiff, type GitDiffArea, type GitStatus, type ThreadWorkingContext, type WorkingCopy,
+  fetchCheckpoints,
+  fetchThreadGitCommits,
+  fetchThreadGitDiff,
+  fetchThreadGitStatus,
+  fetchThreadWorkingContext,
+  gitWrite,
+  type GitCommit,
+  type GitCommits,
+  type GitDiff,
+  type GitDiffArea,
+  type GitGraphCommit,
+  type GitGraphWorkingCopy,
+  type GitStatus,
+  type ThreadWorkingContext,
+  type TurnCheckpoint,
+  type WorkingCopy,
 } from '../../lib/gitApi';
 import { gitText as gt } from '../../lib/gitI18n';
-import { fileChange, parsePatch, type FileChange, type PatchFile } from './patch';
+import { BranchPicker } from './BranchPicker';
+import { CommitBox, GitSplitAction, useGitWrite } from './GitActions';
+import { GroupedFileList, ReadOnlyFileList, type FlatFileEntry } from './GitFileList';
+import { GitGraph } from './GitGraph';
+import {
+  formatGitRelative,
+  formatTurnScopeLabel,
+  groupWorkingTreeFiles,
+  type CommitMode,
+  type GitChangeScope,
+  type GitTopView,
+  type GroupedFileEntry,
+} from './gitModel';
+import { parsePatch, type PatchFile } from './patch';
+import { ReviewPatch } from './ReviewPatch';
+import { TurnControls } from './TurnControls';
 import './thread-git.css';
 
 export interface ThreadGitPanelProps {
@@ -22,6 +69,8 @@ export interface ThreadGitPanelProps {
   canWrite?: boolean;
   initialTurnId?: string | undefined;
   onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote) => boolean) | undefined;
+  onOpenFile?: ((path: string) => void) | undefined;
+  onOpenThread?: ((threadId: string) => void) | undefined;
   renderPullRequests?: ((props: { threadId: string; workingCopyId?: string; initialUrl?: string | undefined }) => ReactNode) | undefined;
   /** Open the PR view on this pull request (a thread link with `?pr=`). */
   initialPullRequest?: string | undefined;
@@ -30,66 +79,182 @@ export interface ThreadGitPanelProps {
   refreshKey?: string | undefined;
 }
 
-type View = 'worktree' | 'index' | 'branch' | 'commits' | 'turn' | 'pr';
-const SOURCE_KEY = { created: 'workbench.gitSourceCreated', adopted: 'workbench.gitSourceAdopted', observed: 'workbench.gitSourceObserved', configured: 'workbench.gitSourceConfigured' } as const;
-const CHANGE_LETTER: Record<FileChange, string> = { untracked: 'U', added: 'A', modified: 'M', deleted: 'D', renamed: 'R', copied: 'C', conflicted: '!', typeChanged: 'T', changed: '•' };
+interface DiffPreferences {
+  split?: boolean;
+  whitespace?: boolean;
+  collapsed?: boolean;
+  wrap?: boolean;
+}
+
+interface SelectedFileTarget {
+  area: 'index' | 'worktree' | 'readonly';
+  path: string;
+}
+
+const SOURCE_KEY = {
+  created: 'workbench.gitSourceCreated',
+  adopted: 'workbench.gitSourceAdopted',
+  observed: 'workbench.gitSourceObserved',
+  configured: 'workbench.gitSourceConfigured',
+} as const;
 const PAGE = 30;
-// The dock width (thread-git.css's container query) from which the list sits beside the diff.
+// Dock width (thread-git.css container query) from which list sits beside diff.
 const WIDE = 720;
+const MENU_MARGIN = 8;
+
 const baseName = (path: string) => path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path;
-const dirName = (path: string) => path.includes('/') ? path.slice(0, path.lastIndexOf('/') + 1) : '';
 const shortOid = (oid: string) => oid.slice(0, 7);
 
-/** A time in as few words as it needs: the hour today, the day this year, else the date.
-    The full timestamp stays in the title and, for operations, in the details. */
-function compactTime(value: string) {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  const now = new Date();
-  const options: Intl.DateTimeFormatOptions = date.toDateString() === now.toDateString() ? { hour: 'numeric', minute: '2-digit' }
-    : date.getFullYear() === now.getFullYear() ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' };
-  return date.toLocaleString(getLocale(), options);
-}
-function Time({ value }: { value: string }) {
-  return <time dateTime={value} title={Number.isNaN(Date.parse(value)) ? undefined : formatShortTimestamp(value)}>{compactTime(value)}</time>;
+function RelativeTime({ value }: { value: string }) {
+  return (
+    <time dateTime={value} title={Number.isNaN(Date.parse(value)) ? undefined : formatShortTimestamp(value)}>
+      {formatGitRelative(value)}
+    </time>
+  );
 }
 
-interface ListedFile { path: string; change: FileChange; originalPath?: string | undefined }
+function readPreferences(): DiffPreferences {
+  try {
+    return JSON.parse(localStorage.getItem('pockymoe.git.diff') ?? '{}') as DiffPreferences;
+  } catch {
+    return {};
+  }
+}
 
-/** The thread's Git inspector, docked beside the conversation (read only).
-    One line says where you are (working copy, HEAD, details, refresh), one row
-    picks what to look at, and the rest is the file list and the diff. Narrow,
-    the list sits above the scope's combined diff in one scroll and a file opens
-    on its own; wide (a dragged-out dock), they sit side by side (docs/worktrees.md). */
-export function ThreadGitPanel({ threadId, deviceId, refreshKey, running = false, canWrite = false, initialTurnId, renderPullRequests, onReviewQuote, onAskAgent, initialPullRequest }: ThreadGitPanelProps) {
+function savePreferences(next: DiffPreferences) {
+  try {
+    localStorage.setItem('pockymoe.git.diff', JSON.stringify(next));
+  } catch {
+    /* Optional preference. */
+  }
+}
+
+function useAnchoredMenu(
+  open: boolean,
+  align: 'left' | 'right',
+  triggerRef: RefObject<HTMLButtonElement | null>,
+  menuRef: RefObject<HTMLDivElement | null>,
+  close: (restore?: boolean) => void,
+) {
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const place = useCallback(() => {
+    const box = triggerRef.current?.getBoundingClientRect();
+    if (!box) return null;
+    const vw = window.visualViewport?.width ?? window.innerWidth;
+    const vh = window.visualViewport?.height ?? window.innerHeight;
+    const size = menuRef.current?.getBoundingClientRect();
+    const width = size?.width ?? 240;
+    const height = size?.height ?? 220;
+    const rawLeft = align === 'left' ? box.left : box.right - width;
+    const left = Math.max(MENU_MARGIN, Math.min(rawLeft, vw - width - MENU_MARGIN));
+    let top = box.bottom + 4;
+    if (top + height > vh - MENU_MARGIN && box.top - 4 - height >= MENU_MARGIN) {
+      top = box.top - 4 - height;
+    }
+    return { left, top: Math.max(MENU_MARGIN, top) };
+  }, [align, triggerRef, menuRef]);
+
+  useMenuKeyboard(menuRef, open && pos !== null, close);
+
+  useLayoutEffect(() => {
+    if (!open) { setPos(null); return; }
+    setPos(place());
+  }, [open, place]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node;
+      if (!menuRef.current?.contains(target) && !triggerRef.current?.contains(target)) close(false);
+    };
+    const onReposition = () => setPos(place());
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('resize', onReposition);
+    window.addEventListener('scroll', onReposition, true);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('resize', onReposition);
+      window.removeEventListener('scroll', onReposition, true);
+    };
+  }, [open, close, place, menuRef, triggerRef]);
+
+  return pos;
+}
+
+/**
+ * The thread's Git inspector, docked beside the conversation (or full-screen on
+ * a phone). Two-line header (branch picker + HEAD + details/refresh, then one
+ * context-aware split action), three top views (Changes / History / PR), scope
+ * dropdown inside Changes, grouped Staged + Changes file list with adjacent
+ * commit box, and a one-line sticky diff toolbar (docs/worktrees.md).
+ */
+export function ThreadGitPanel({
+  threadId,
+  deviceId,
+  refreshKey,
+  running = false,
+  canWrite = false,
+  initialTurnId,
+  renderPullRequests,
+  onReviewQuote,
+  onOpenFile,
+  onOpenThread,
+  onAskAgent,
+  initialPullRequest,
+}: ThreadGitPanelProps) {
   useI18n();
   const detailsId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
   const changesRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLElement>(null);
   const diffRef = useRef<HTMLElement>(null);
+  const commitTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const scopeTriggerRef = useRef<HTMLButtonElement>(null);
+  const scopeMenuRef = useRef<HTMLDivElement>(null);
+  const diffMenuTriggerRef = useRef<HTMLButtonElement>(null);
+  const diffMenuRef = useRef<HTMLDivElement>(null);
+
+  const [isWide, setIsWide] = useState(false);
   const [turns, setTurns] = useState<TurnCheckpoint[]>([]);
-  const [turnId, setTurnId] = useState(initialTurnId ?? '');
-  const [preferences, setPreferences] = useState(() => {
-    try { return JSON.parse(localStorage.getItem('pockymoe.git.diff') ?? '{}') as { split?: boolean; whitespace?: boolean; collapsed?: boolean }; } catch { return {}; }
-  });
-  const preference = (key: 'split' | 'whitespace' | 'collapsed') => setPreferences(value => { const next = { ...value, [key]: !value[key] }; try { localStorage.setItem('pockymoe.git.diff', JSON.stringify(next)); } catch { /* Optional preference. */ } return next; });
+  const [preferences, setPreferences] = useState<DiffPreferences>(readPreferences);
+  const [findOpen, setFindOpen] = useState(false);
+  const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
+  const [diffMenuOpen, setDiffMenuOpen] = useState(false);
+  const [listCollapsed, setListCollapsed] = useState(false);
+  const [listHeight, setListHeight] = useState(40);
+  const [listResized, setListResized] = useState(false);
+  const [branchPickerReq, setBranchPickerReq] = useState(0);
+
   const [context, setContext] = useState<ThreadWorkingContext | null>(null);
   const [selected, setSelected] = useState('');
-  const [view, setView] = useState<View>(initialTurnId ? 'turn' : initialPullRequest && renderPullRequests ? 'pr' : 'worktree');
-  // A commit opened from the list; its changes show in place of the list.
+  const [topView, setTopView] = useState<GitTopView>(
+    initialTurnId ? 'changes' : initialPullRequest && renderPullRequests ? 'pr' : 'changes',
+  );
+  const [scope, setScope] = useState<GitChangeScope>(
+    initialTurnId ? { kind: 'turn', turnId: initialTurnId } : { kind: 'uncommitted' },
+  );
+  const [baseDraft, setBaseDraft] = useState('HEAD');
   const [commit, setCommit] = useState<GitCommit | null>(null);
-  const [path, setPath] = useState('');
-  // Narrow only: whether the selected file's diff replaces the list and the combined diff.
+  const [lastCommitOid, setLastCommitOid] = useState<string | null>(null);
+  const [graphUnsupported, setGraphUnsupported] = useState(false);
+  const [otherWcNotice, setOtherWcNotice] = useState<GitGraphWorkingCopy | null>(null);
+  const graphWorkingCopiesRef = useRef<GitGraphWorkingCopy[]>([]);
+  const [selectedFile, setSelectedFile] = useState<SelectedFileTarget | null>(null);
   const [opened, setOpened] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [baseDraft, setBaseDraft] = useState('HEAD');
-  const [base, setBase] = useState('HEAD');
+
+  const [commitMessage, setCommitMessage] = useState('');
+  const [commitMode, setCommitMode] = useState<CommitMode>('commit');
+  const [generating, setGenerating] = useState(false);
+
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [diff, setDiff] = useState<GitDiff | null>(null);
+  const [diffArea, setDiffArea] = useState<GitDiffArea>('worktree');
   const [commits, setCommits] = useState<GitCommits | null>(null);
-  // Per-file counts and the comparison's file list come from the last whole-scope patch.
-  const [scopeFiles, setScopeFiles] = useState<{ scope: string; files: PatchFile[] } | null>(null);
+  const [stagedStats, setStagedStats] = useState<Map<string, PatchFile>>(() => new Map());
+  const [unstagedStats, setUnstagedStats] = useState<Map<string, PatchFile>>(() => new Map());
+  const [readonlyScopeFiles, setReadonlyScopeFiles] = useState<{ key: string; files: PatchFile[] } | null>(null);
+
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
@@ -98,12 +263,62 @@ export function ThreadGitPanel({ threadId, deviceId, refreshKey, running = false
   const showFailure = useRef(true);
   const loadedScope = useRef('');
   const returnFocus = useRef<string | null>(null);
-  const refresh = useCallback(() => { showFailure.current = true; setRevision(value => value + 1); }, []);
+
+  const refresh = useCallback(() => {
+    showFailure.current = true;
+    setRevision(value => value + 1);
+  }, []);
+
   useEffect(() => {
-    const update = () => { const next = document.visibilityState !== 'hidden'; setVisible(next); if (next) { showFailure.current = false; setRevision(value => value + 1); } };
+    setGraphUnsupported(false);
+    setOtherWcNotice(null);
+    setLastCommitOid(null);
+  }, [threadId, deviceId]);
+
+  const handleGraphUnsupported = useCallback(() => {
+    setGraphUnsupported(true);
+  }, []);
+
+  const handleGraphWorkingCopies = useCallback((copies: GitGraphWorkingCopy[]) => {
+    graphWorkingCopiesRef.current = copies;
+  }, []);
+
+  // Measure dock width to decide default line-wrap and narrow/wide interactions.
+  useEffect(() => {
+    const node = panelRef.current;
+    if (!node || typeof ResizeObserver === 'undefined') return;
+    const update = () => setIsWide(node.clientWidth >= WIDE);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+
+  // Switch to the requested turn if "View in Git" is clicked while already open.
+  const prevInitialTurn = useRef(initialTurnId);
+  useEffect(() => {
+    if (initialTurnId && initialTurnId !== prevInitialTurn.current) {
+      prevInitialTurn.current = initialTurnId;
+      setTopView('changes');
+      setScope({ kind: 'turn', turnId: initialTurnId });
+      setCommit(null);
+      setSelectedFile(null);
+      setOpened(false);
+    }
+  }, [initialTurnId]);
+
+  useEffect(() => {
+    const update = () => {
+      const next = document.visibilityState !== 'hidden';
+      setVisible(next);
+      if (next) {
+        showFailure.current = false;
+        setRevision(value => value + 1);
+      }
+    };
     document.addEventListener('visibilitychange', update);
     return () => document.removeEventListener('visibilitychange', update);
-  }, [refresh]);
+  }, []);
 
   useEffect(() => {
     if (!visible) return;
@@ -113,44 +328,198 @@ export function ThreadGitPanel({ threadId, deviceId, refreshKey, running = false
     void fetchThreadWorkingContext(threadId, deviceId, controller.signal).then(value => {
       if (controller.signal.aborted) return;
       setContext(value);
-      setSelected(current => value.workingCopies.some(copy => copy.id === current) ? current : value.primaryWorkingCopyId ?? value.workingCopies[0]?.id ?? '');
-    }).catch(caught => { if (!controller.signal.aborted) { if (showFailure.current) setError(caught); setLoading(false); } });
+      setSelected(current =>
+        value.workingCopies.some(copy => copy.id === current)
+          ? current
+          : value.primaryWorkingCopyId ?? value.workingCopies[0]?.id ?? '',
+      );
+    }).catch(caught => {
+      if (!controller.signal.aborted) {
+        if (showFailure.current) setError(caught);
+        setLoading(false);
+      }
+    });
     return () => controller.abort();
   }, [threadId, deviceId, revision, refreshKey, visible]);
 
-  const { write, busy, error: writeError } = useGitWrite(threadId, selected, deviceId, running, refresh);
+  const gitWriteState = useGitWrite(threadId, selected, deviceId, running, refresh);
+  const { write, busy } = gitWriteState;
+
   useEffect(() => {
     const controller = new AbortController();
-    void fetchCheckpoints(threadId, deviceId, controller.signal).then(value => { setTurns(value.turns); setTurnId(current => current || value.turns.at(-1)?.turnId || ''); }).catch(() => {});
+    void fetchCheckpoints(threadId, deviceId, controller.signal)
+      .then(value => { setTurns(value.turns); })
+      .catch(() => {});
     return () => controller.abort();
   }, [threadId, deviceId, refreshKey, revision]);
-  const area: GitDiffArea | null = view === 'pr' ? null : view === 'commits' ? commit ? 'commit' : null : view;
-  const diffBase = area === 'commit' ? commit?.oid ?? '' : base;
-  const areaScope = JSON.stringify([selected, area, area === 'branch' || area === 'commit' ? diffBase : area === 'turn' ? turnId : '']);
+
+  // Keep turn scope pointing at an existing turn if turns load later.
   useEffect(() => {
-    if (!visible || !context || view === 'pr' || area === 'turn' && !turnId) return;
+    if (scope.kind === 'turn' && !scope.turnId && turns.length > 0) {
+      setScope({ kind: 'turn', turnId: turns.at(-1)!.turnId });
+    }
+  }, [scope, turns]);
+
+  const isUncommitted = topView === 'changes' && scope.kind === 'uncommitted';
+  const activeReadonlyArea: GitDiffArea | null =
+    topView === 'pr'
+      ? null
+      : topView === 'history'
+        ? (commit ? 'commit' : null)
+        : scope.kind === 'turn'
+          ? 'turn'
+          : scope.kind === 'compare'
+            ? 'branch'
+            : null;
+  const readonlyBase = activeReadonlyArea === 'commit' ? commit?.oid ?? '' : scope.kind === 'compare' ? scope.base : '';
+  const readonlyTurnId = scope.kind === 'turn' ? scope.turnId : '';
+  const activeTurnCopy = activeReadonlyArea === 'turn'
+    ? turns.find(item => item.turnId === readonlyTurnId)?.workingCopies.find(copy => copy.workingCopyId === selected)
+    : undefined;
+  const turnSnapshotUnavailable = Boolean(activeReadonlyArea === 'turn' && activeTurnCopy && !activeTurnCopy.available);
+  const readonlyScopeKey = JSON.stringify([selected, activeReadonlyArea, activeReadonlyArea === 'turn' ? readonlyTurnId : readonlyBase]);
+
+  useEffect(() => {
+    if (!visible || !context || topView === 'pr') return;
+    if (activeReadonlyArea === 'turn' && !readonlyTurnId) { setLoading(false); return; }
     if (!selected) { setLoading(false); return; }
+
     const controller = new AbortController();
     setLoading(true);
     setError(null);
-    const scope = JSON.stringify([selected, area, path, diffBase, offset]);
-    if (scope !== loadedScope.current) { setDiff(null); setCommits(null); showFailure.current = true; }
-    loadedScope.current = scope;
-    const operation = area
-      ? Promise.all([
-        fetchThreadGitStatus(threadId, selected, deviceId, controller.signal),
-        fetchThreadGitDiff(threadId, selected, { area, ...(preferences.whitespace ? { ignoreWhitespace: true } : {}), ...(area === 'turn' ? { turnId } : {}), ...(path ? { path } : {}), ...(area === 'branch' || area === 'commit' ? { base: diffBase } : {}) }, deviceId, controller.signal),
-      ]).then(([nextStatus, nextDiff]) => {
+    const ignoreWs = preferences.whitespace ? { ignoreWhitespace: true } : {};
+    const requestKey = JSON.stringify([
+      selected, topView, scope, commit?.oid ?? '', selectedFile?.area ?? '', selectedFile?.path ?? '', offset, preferences.whitespace, graphUnsupported,
+    ]);
+    if (requestKey !== loadedScope.current) {
+      setDiff(null);
+      if (topView === 'history' && !commit && graphUnsupported) setCommits(null);
+      showFailure.current = true;
+    }
+    loadedScope.current = requestKey;
+
+    const run = async () => {
+      if (topView === 'history' && !commit) {
+        if (!graphUnsupported) {
+          const nextStatus = await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
+          if (controller.signal.aborted) return;
+          setStatus(nextStatus);
+          return;
+        }
+        const [nextStatus, nextCommits] = await Promise.all([
+          fetchThreadGitStatus(threadId, selected, deviceId, controller.signal),
+          fetchThreadGitCommits(threadId, selected, offset, deviceId, controller.signal),
+        ]);
         if (controller.signal.aborted) return;
-        setStatus(nextStatus); setDiff(nextDiff);
-        if (!path) setScopeFiles({ scope: areaScope, files: parsePatch(nextDiff.patch).files });
-      })
-      : fetchThreadGitCommits(threadId, selected, offset, deviceId, controller.signal).then(value => { if (!controller.signal.aborted) setCommits(value); });
-    void operation.catch(caught => { if (!controller.signal.aborted && showFailure.current) setError(caught); }).finally(() => { if (!controller.signal.aborted) { setLoading(false); showFailure.current = false; } });
+        setStatus(nextStatus);
+        setCommits(nextCommits);
+        return;
+      }
+
+      if (isUncommitted) {
+        const nextStatus = await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
+        if (controller.signal.aborted) return;
+        setStatus(nextStatus);
+
+        const nextStaged = nextStatus.files.filter(f => f.indexStatus !== ' ' && f.indexStatus !== '?');
+        const nextUnstaged = nextStatus.files.filter(f => f.worktreeStatus !== ' ');
+
+        // Clear selected file if it was staged/unstaged/discarded out of its group.
+        let effectiveTarget = selectedFile;
+        if (effectiveTarget) {
+          const exists = effectiveTarget.area === 'index'
+            ? nextStaged.some(f => f.path === effectiveTarget!.path)
+            : nextUnstaged.some(f => f.path === effectiveTarget!.path);
+          if (!exists) {
+            effectiveTarget = null;
+            setSelectedFile(null);
+            setOpened(false);
+          }
+        }
+
+        if (effectiveTarget) {
+          const targetArea: GitDiffArea = effectiveTarget.area === 'index' ? 'index' : 'worktree';
+          const singleDiff = await fetchThreadGitDiff(
+            threadId,
+            selected,
+            { area: targetArea, path: effectiveTarget.path, ...ignoreWs },
+            deviceId,
+            controller.signal,
+          );
+          if (controller.signal.aborted) return;
+          setDiff(singleDiff);
+          setDiffArea(targetArea);
+          return;
+        }
+
+        if (!nextStaged.length && !nextUnstaged.length) {
+          setStagedStats(new Map());
+          setUnstagedStats(new Map());
+          setDiff({ workingCopyId: selected, area: 'worktree', patch: '', truncated: false });
+          setDiffArea('worktree');
+          return;
+        }
+
+        const [worktreeDiff, indexDiff] = await Promise.all([
+          nextUnstaged.length > 0
+            ? fetchThreadGitDiff(threadId, selected, { area: 'worktree', ...ignoreWs }, deviceId, controller.signal)
+            : Promise.resolve(null),
+          nextStaged.length > 0
+            ? fetchThreadGitDiff(threadId, selected, { area: 'index', ...ignoreWs }, deviceId, controller.signal)
+            : Promise.resolve(null),
+        ]);
+        if (controller.signal.aborted) return;
+
+        setUnstagedStats(new Map(worktreeDiff ? parsePatch(worktreeDiff.patch).files.map(f => [f.path, f]) : []));
+        setStagedStats(new Map(indexDiff ? parsePatch(indexDiff.patch).files.map(f => [f.path, f]) : []));
+        if (worktreeDiff) {
+          setDiff(worktreeDiff);
+          setDiffArea('worktree');
+        } else if (indexDiff) {
+          setDiff(indexDiff);
+          setDiffArea('index');
+        }
+        return;
+      }
+
+      if (activeReadonlyArea) {
+        if (turnSnapshotUnavailable) {
+          const nextStatus = await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
+          if (controller.signal.aborted) return;
+          setStatus(nextStatus);
+          setDiff(null);
+          setDiffArea('turn');
+          setReadonlyScopeFiles({ key: readonlyScopeKey, files: [] });
+          return;
+        }
+        const diffInput = {
+          area: activeReadonlyArea,
+          ...ignoreWs,
+          ...(activeReadonlyArea === 'turn' ? { turnId: readonlyTurnId } : {}),
+          ...(selectedFile?.path ? { path: selectedFile.path } : {}),
+          ...(activeReadonlyArea === 'branch' || activeReadonlyArea === 'commit' ? { base: readonlyBase } : {}),
+        };
+        const [nextStatus, nextDiff] = await Promise.all([
+          fetchThreadGitStatus(threadId, selected, deviceId, controller.signal),
+          fetchThreadGitDiff(threadId, selected, diffInput, deviceId, controller.signal),
+        ]);
+        if (controller.signal.aborted) return;
+        setStatus(nextStatus);
+        setDiff(nextDiff);
+        setDiffArea(activeReadonlyArea);
+        if (!selectedFile?.path) {
+          setReadonlyScopeFiles({ key: readonlyScopeKey, files: parsePatch(nextDiff.patch).files });
+        }
+      }
+    };
+
+    void run()
+      .catch(caught => { if (!controller.signal.aborted && showFailure.current) setError(caught); })
+      .finally(() => { if (!controller.signal.aborted) { setLoading(false); showFailure.current = false; } });
+
     return () => controller.abort();
-    // areaScope is derived from selected, area and diffBase.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threadId, deviceId, selected, context, area, path, diffBase, offset, visible, turnId, preferences.whitespace, view]);
+  }, [threadId, deviceId, selected, context, topView, scope, commit, selectedFile, offset, visible, preferences.whitespace, turnSnapshotUnavailable, graphUnsupported]);
 
   const workingCopy = context?.workingCopies.find(copy => copy.id === selected);
   const manyCopies = (context?.workingCopies.length ?? 0) > 1;
@@ -158,193 +527,1109 @@ export function ThreadGitPanel({ threadId, deviceId, refreshKey, running = false
   const observedOutside = latestObservation && latestObservation.workingCopyId !== context?.primaryWorkingCopyId ? latestObservation : undefined;
   const observedCopy = observedOutside && context?.workingCopies.find(copy => copy.id === observedOutside.workingCopyId);
   const unavailable = error instanceof ApiError && [403, 404, 501].includes(error.statusCode);
-  const errorMessage = error instanceof ApiError && error.statusCode === 403 ? translate('workbench.gitAccessUnavailable') : unavailable ? translate('workbench.gitUnavailable') : translate('workbench.gitLoadFailed');
+  const errorMessage = error instanceof ApiError && error.statusCode === 403
+    ? translate('workbench.gitAccessUnavailable')
+    : unavailable
+      ? translate('workbench.gitUnavailable')
+      : translate('workbench.gitLoadFailed');
 
-  const reset = () => { setPath(''); setOpened(false); };
-  const selectCopy = (id: string) => { setSelected(id); setStatus(null); setCommit(null); setOffset(0); reset(); };
-  const selectView = (next: View) => { setView(next); setCommit(null); reset(); };
-  const openCommit = (next: GitCommit) => { setCommit(next); reset(); };
+  const togglePreference = (key: keyof DiffPreferences) => {
+    setPreferences(current => {
+      const currentValue = key === 'wrap' ? (current.wrap ?? !isWide) : Boolean(current[key]);
+      const next = { ...current, [key]: !currentValue };
+      savePreferences(next);
+      return next;
+    });
+  };
+  const effectiveWrap = preferences.wrap ?? !isWide;
 
-  const known = scopeFiles?.scope === areaScope ? scopeFiles.files : null;
-  const stats = useMemo(() => new Map((known ?? []).map(file => [file.path, file])), [known]);
-  const unstaged = status?.files.filter(file => file.worktreeStatus !== ' ') ?? [];
-  const staged = status?.files.filter(file => file.indexStatus !== ' ' && file.indexStatus !== '?') ?? [];
-  const listed: ListedFile[] = area === 'worktree' ? unstaged.map(file => ({ path: file.path, originalPath: file.originalPath, change: fileChange(file.worktreeStatus === '?' ? '?' : file.worktreeStatus, file.indexStatus) }))
-    : area === 'index' ? staged.map(file => ({ path: file.path, originalPath: file.originalPath, change: fileChange(file.indexStatus, file.worktreeStatus) }))
-    : (known ?? []).map(file => ({ path: file.path, originalPath: file.oldPath, change: file.created ? 'added' : file.removed ? 'deleted' : file.oldPath ? 'renamed' : 'modified' }));
-  const listReady = area === 'worktree' || area === 'index' ? !!status : !!known;
-  const totals = useMemo(() => (known ?? []).reduce((sum, file) => ({ additions: sum.additions + file.additions, deletions: sum.deletions + file.deletions }), { additions: 0, deletions: 0 }), [known]);
+  const resetFile = useCallback(() => { setSelectedFile(null); setOpened(false); }, []);
+  const selectCopy = (id: string) => { setSelected(id); setStatus(null); setCommit(null); setLastCommitOid(null); setOtherWcNotice(null); setOffset(0); resetFile(); };
+  const selectTopView = (next: GitTopView) => { setTopView(next); setCommit(null); setOtherWcNotice(null); resetFile(); };
+  const selectScope = (next: GitChangeScope) => { setTopView('changes'); setScope(next); setCommit(null); setOtherWcNotice(null); resetFile(); };
+  const openCommit = useCallback((next: GitCommit) => {
+    setCommit(next);
+    setLastCommitOid(next.oid);
+    setOtherWcNotice(null);
+    resetFile();
+  }, [resetFile]);
+  const openGraphCommit = useCallback((next: GitGraphCommit) => {
+    openCommit({ oid: next.oid, subject: next.subject, author: next.author, authoredAt: next.authoredAt });
+  }, [openCommit]);
+  const handleOpenGraphChanges = useCallback((targetWcId: string) => {
+    const owned = context?.workingCopies.some(copy => copy.id === targetWcId) ?? false;
+    if (owned || targetWcId === selected) {
+      if (targetWcId !== selected) setSelected(targetWcId);
+      setTopView('changes');
+      setScope({ kind: 'uncommitted' });
+      setCommit(null);
+      setOtherWcNotice(null);
+      resetFile();
+      return;
+    }
+    const found = graphWorkingCopiesRef.current.find(copy => copy.id === targetWcId);
+    if (found) setOtherWcNotice(found);
+  }, [context?.workingCopies, selected, resetFile]);
+
+  const grouped = useMemo(
+    () => groupWorkingTreeFiles(status, stagedStats, unstagedStats),
+    [status, stagedStats, unstagedStats],
+  );
+  const knownReadonly = readonlyScopeFiles?.key === readonlyScopeKey ? readonlyScopeFiles.files : null;
+  const readonlyFiles: FlatFileEntry[] = useMemo(() => (knownReadonly ?? []).map(file => ({
+    key: `readonly:${file.path}`,
+    path: file.path,
+    area: 'readonly' as const,
+    change: file.created ? 'added' : file.removed ? 'deleted' : file.oldPath ? 'renamed' : 'modified',
+    originalPath: file.oldPath,
+    stat: file,
+  })), [knownReadonly]);
+
+  const flatNavigationList: { area: 'index' | 'worktree' | 'readonly'; path: string; change: string; stat?: PatchFile | undefined }[] = useMemo(() => {
+    if (isUncommitted) {
+      return [...grouped.staged, ...grouped.unstaged];
+    }
+    return readonlyFiles;
+  }, [isUncommitted, grouped.staged, grouped.unstaged, readonlyFiles]);
+
+  const fileCount = isUncommitted ? grouped.totalUnique : readonlyFiles.length;
+  const listReady = isUncommitted ? Boolean(status) : Boolean(knownReadonly);
   const parsed = useMemo(() => diff ? parsePatch(diff.patch) : null, [diff]);
-  const current = path ? listed.findIndex(file => file.path === path) : -1;
 
-  // A file opens on its own (narrow: in place of the list and the combined
-  // diff); '' is every file, which the narrow layout already shows under the list.
-  const choose = (next: string) => { setPath(next); setOpened(next !== ''); };
-  const back = () => { returnFocus.current = path; reset(); };
-  // Narrow, opening a file lands the reader on its Back button at the top, and
-  // Back returns to the row they opened. Wide, the list stays where it was.
+  const scopeTotals = useMemo(() => {
+    const source = isUncommitted
+      ? [...stagedStats.values(), ...unstagedStats.values()]
+      : (knownReadonly ?? []);
+    return source.reduce(
+      (sum, file) => ({ additions: sum.additions + file.additions, deletions: sum.deletions + file.deletions }),
+      { additions: 0, deletions: 0 },
+    );
+  }, [isUncommitted, stagedStats, unstagedStats, knownReadonly]);
+
+  const currentIdx = selectedFile
+    ? flatNavigationList.findIndex(item => item.path === selectedFile.path && item.area === selectedFile.area)
+    : -1;
+  const activeFileEntry = currentIdx >= 0 ? flatNavigationList[currentIdx] : null;
+  const activeFileStat = activeFileEntry?.stat
+    ?? (selectedFile && parsed?.files.length === 1 ? parsed.files[0] : undefined);
+
+  const chooseUncommitted = (entry: GroupedFileEntry) => {
+    setSelectedFile({ area: entry.area, path: entry.path });
+    setOpened(true);
+  };
+  const chooseReadonly = (filePath: string) => {
+    setSelectedFile(filePath ? { area: 'readonly', path: filePath } : null);
+    setOpened(Boolean(filePath));
+  };
+  const chooseFromPatch = (filePath: string) => {
+    if (!filePath) { resetFile(); return; }
+    if (isUncommitted) {
+      setSelectedFile({ area: diffArea === 'index' ? 'index' : 'worktree', path: filePath });
+    } else {
+      setSelectedFile({ area: 'readonly', path: filePath });
+    }
+    setOpened(true);
+  };
+  const backToFiles = () => {
+    returnFocus.current = selectedFile ? `${selectedFile.area}:${selectedFile.path}` : null;
+    resetFile();
+  };
+
   useLayoutEffect(() => {
     const narrow = (panelRef.current?.clientWidth ?? 0) < WIDE;
     if (!narrow) { returnFocus.current = null; return; }
     if (opened) {
-      changesRef.current?.scrollTo?.({ top: 0 });
-      if (changesRef.current?.contains(document.activeElement)) diffRef.current?.querySelector<HTMLElement>('.thread-git-back')?.focus();
+      diffRef.current?.scrollTo?.({ top: 0 });
+      if (changesRef.current?.contains(document.activeElement)) {
+        diffRef.current?.querySelector<HTMLElement>('.thread-git-back')?.focus();
+      }
     } else if (returnFocus.current) {
-      Array.from(listRef.current?.querySelectorAll<HTMLElement>('[data-path]') ?? []).find(element => element.dataset.path === returnFocus.current)?.focus();
+      Array.from(listRef.current?.querySelectorAll<HTMLElement>('[data-file-key]') ?? [])
+        .find(el => el.dataset.fileKey === returnFocus.current)?.focus();
       returnFocus.current = null;
     }
-  }, [opened, path]);
+  }, [opened, selectedFile]);
 
-  const counts = { worktree: status ? unstaged.length : null, index: status ? staged.length : null };
-  const scopeEmpty = area === 'worktree' ? (status?.files.length ? gt('noUnstaged') : gt('clean'))
-    : area === 'index' ? gt('noStaged') : area === 'branch' ? gt('noDifference', { base }) : gt('noFiles');
+  // Write action callbacks
+  const handleCheckout = async (branchName: string, remote: boolean) => {
+    const target = remote ? branchName.replace(/^[^/]+\//, '') : branchName;
+    const ok = await write('git/checkout', { branch: target }).catch(() => null);
+    if (ok) gitWriteState.setFeedback(gt('doneBranch', { name: target }));
+  };
 
-  return <div ref={panelRef} className="thread-git-panel" data-testid="thread-git" data-opened={opened || undefined}>
-    {/* Where: the working copy (a switch when there are several), HEAD, details and refresh, on one line. */}
-    {(workingCopy || !!error) && <div className="thread-git-where">
-      {workingCopy && (manyCopies && context
-        ? <div className="thread-git-copy"><Select aria-label={translate('workbench.gitWorkingCopy')} value={selected} onValueChange={selectCopy}
-          options={context.workingCopies.map(copy => ({ value: copy.id, label: <CopyOption copy={copy} primary={copy.id === context.primaryWorkingCopyId} /> }))} /></div>
-        : <span className="thread-git-branch" title={workingCopy.branch ?? undefined}><GitBranch aria-hidden="true" /><span>{status?.branch ?? workingCopy.branch ?? translate('workbench.gitDetached')}</span></span>)}
-      {workingCopy && (status?.head ?? workingCopy.head) && <span className="thread-git-head" title={(status?.head ?? workingCopy.head)!}>
-        <code>{shortOid((status?.head ?? workingCopy.head)!)}</code><CopyButton value={(status?.head ?? workingCopy.head)!} label={gt('copyHead')} />
-      </span>}
-      <span className="thread-git-where-end">
-        {error ? <ErrorMark message={errorMessage} detail={error instanceof Error ? error.message : undefined} kind={unavailable ? 'unavailable' : 'error'} onRetry={refresh} /> : null}
-        {workingCopy && <button type="button" className="thread-git-icon" aria-expanded={detailsOpen} aria-controls={detailsId} onClick={() => setDetailsOpen(value => !value)}
-          aria-label={gt('details')} title={gt('details')}><Info aria-hidden="true" /></button>}
-        <button type="button" className="thread-git-icon" onClick={refresh} disabled={loading} aria-label={translate('workbench.gitRefresh')} title={translate('workbench.gitRefresh')}><RefreshCw aria-hidden="true" className={loading ? 'request-spin' : ''} /></button>
-      </span>
-    </div>}
-    {/* A short request: the refresh icon turns; readers hear the words. */}
-    <span role="status" className="thread-git-sr">{loading && workingCopy ? translate('workbench.gitLoading') : ''}</span>
-    {workingCopy && detailsOpen && <dl className="thread-git-details" id={detailsId} aria-label={gt('details')}>
-      <dt>{gt('path')}</dt><dd><PathChip path={workingCopy.path} label={translate('workbench.gitCopyAbsolutePath')} /></dd>
-      {(manyCopies || workingCopy.source !== 'configured') && <><dt>{gt('kind')}</dt><dd className="thread-git-tags">
-        {manyCopies && <span className="thread-git-tag" data-primary={workingCopy.id === context?.primaryWorkingCopyId || undefined}>{workingCopy.id === context?.primaryWorkingCopyId ? translate('workbench.gitPrimary') : translate('workbench.gitViewing')}</span>}
-        {workingCopy.source !== 'configured' && <span className="thread-git-tag">{translate(SOURCE_KEY[workingCopy.source] ?? 'workbench.gitSourceConfigured')}</span>}
-      </dd></>}
-      {observedOutside && <><dt>{gt('recent')}</dt><dd className="thread-git-recent-where"><PathChip path={observedOutside.cwd} label={translate('workbench.gitCopyAbsolutePath')} /><time dateTime={observedOutside.observedAt}>{formatShortTimestamp(observedOutside.observedAt)}</time></dd></>}
-      {manyCopies && <dd className="thread-git-hint">{translate('workbench.gitViewOnly')}</dd>}
-    </dl>}
-    {/* The agent's latest operation was in another working copy: say where, once, with a way there. */}
-    {workingCopy && observedOutside && <div className="thread-git-recent" role="note">
-      <MapPin aria-hidden="true" />
-      <span className="thread-git-recent-text">{observedCopy ? observedCopy.id === selected ? gt('recentHere') : gt('recentIn', { name: copyName(observedCopy) }) : gt('recentElsewhere')}</span>
-      <Time value={observedOutside.observedAt} />
-      {observedCopy && observedCopy.id !== selected && <button type="button" className="thread-git-link" onClick={() => selectCopy(observedCopy.id)} aria-label={gt('viewObservedLabel')}>{gt('viewObserved')}</button>}
-    </div>}
-    {!context?.workingCopies.length && !loading && !error && <p className="thread-git-empty is-page">{translate('workbench.gitNoRepository')}</p>}
-    {!workingCopy && loading && <p className="thread-git-empty is-page" aria-hidden="true">{translate('workbench.gitLoading')}</p>}
-    {workingCopy && <>
-      {canWrite && <GitActions threadId={threadId} workingCopyId={selected} deviceId={deviceId} status={status} write={write} busy={busy} />}
-      {writeError ? <ErrorMark message={String(writeError).split('\n')[0] ?? 'Git'} detail={String(writeError)} /> : null}
-      <div className="thread-git-views" role="group" aria-label={translate('workbench.gitScope')}>
-        <button type="button" aria-pressed={view === 'turn'} onClick={() => selectView('turn')}>{gt('turn')}</button>
-        {renderPullRequests && <button type="button" aria-pressed={view === 'pr'} onClick={() => selectView('pr')}>PR</button>}
-        <button type="button" aria-pressed={view === 'worktree'} onClick={() => selectView('worktree')}>{translate('workbench.gitUnstaged')}<Count value={counts.worktree} /></button>
-        <button type="button" aria-pressed={view === 'index'} onClick={() => selectView('index')}>{translate('workbench.gitStaged')}<Count value={counts.index} /></button>
-        <button type="button" aria-pressed={view === 'branch'} onClick={() => selectView('branch')}>{translate('workbench.gitCompare')}</button>
-        <button type="button" aria-pressed={view === 'commits'} onClick={() => selectView('commits')}>{translate('workbench.gitCommits')}</button>
-      </div>
-      {view === 'turn' && <TurnControls turns={turns} turnId={turnId} onTurn={id => { setTurnId(id); reset(); }} workingCopyId={selected} threadId={threadId} deviceId={deviceId} write={write} busy={busy || !canWrite || running} />}
-      {view === 'pr' && renderPullRequests?.({ threadId, workingCopyId: selected, initialUrl: initialPullRequest })}
-      {view === 'branch' && <form className="thread-git-bar thread-git-base" onSubmit={event => { event.preventDefault(); setBase(baseDraft.trim() || 'HEAD'); reset(); }}>
-        <label><span>{gt('base')}</span><input aria-label={translate('workbench.gitBase')} value={baseDraft} spellCheck={false} autoCapitalize="off" autoCorrect="off" onChange={event => setBaseDraft(event.target.value)} /></label>
-        <button type="submit" className="thread-git-button">{gt('apply')}</button>
-      </form>}
-      {commit && <div className="thread-git-bar thread-git-commit-bar">
-        <button type="button" className="thread-git-icon" onClick={() => { setCommit(null); reset(); }} aria-label={gt('backToCommits')} title={gt('backToCommits')}><ChevronLeft aria-hidden="true" /></button>
-        <span className="thread-git-head"><code>{shortOid(commit.oid)}</code><CopyButton value={commit.oid} label={translate('workbench.gitCopyCommit')} /></span>
-        <span className="thread-git-commit-bar-subject" title={commit.subject}>{commit.subject}</span>
-      </div>}
-      {view === 'pr' ? null : area ? <div ref={changesRef} className="thread-git-changes" data-empty={listReady && !listed.length || undefined}>
-        <aside ref={listRef} className="thread-git-files" aria-label={translate('workbench.gitChangedFiles')}>
-          {listReady && listed.length > 0 && <div className="thread-git-summary">
-            <span className="thread-git-summary-text">{gt(listed.length === 1 ? 'oneFile' : 'files', { n: formatNumber(listed.length) })}{known && <Stat file={totals} />}</span>
-            <button type="button" className="thread-git-all" aria-pressed={!path} onClick={() => choose('')}><FileDiff aria-hidden="true" />{gt('allDiffs')}</button>
-          </div>}
-          {listReady && listed.length > 0 && <ul className="thread-git-file-list">
-            {listed.map(file => { const stat = stats.get(file.path); return <li key={file.path}>
-              <button type="button" className="thread-git-file" data-path={file.path} title={file.originalPath ? `${file.originalPath} → ${file.path}` : file.path}
-                aria-label={translate('workbench.gitViewFile', { path: file.path })} aria-pressed={path === file.path} onClick={() => choose(file.path)}>
-                <span className="thread-git-letter" data-change={file.change} aria-hidden="true">{CHANGE_LETTER[file.change]}</span>
-                <MiddleName name={baseName(file.path)} className="thread-git-file-name" />
-                <span className="thread-git-file-dir"><bdi>{file.originalPath ? `← ${baseName(file.originalPath)} ` : ''}{dirName(file.path)}</bdi></span>
-                {stat?.binary ? <span className="thread-git-dim thread-git-file-kind">{gt('binary')}</span> : stat && <Stat file={stat} />}
-                <span className="thread-git-sr">{gt(file.change)}</span>
+  const handleCreateBranch = async (name: string) => {
+    const created = await write('git/branchCreate', { name }).catch(() => null);
+    if (!created) return;
+    const switched = await write('git/checkout', { branch: name }).catch(() => null);
+    if (switched) gitWriteState.setFeedback(gt('doneBranch', { name }));
+  };
+
+  const handleRunSync = async () => {
+    try {
+      const pulled = await write('git/pull', { mode: 'ffOnly' }, { silent: true });
+      if (!pulled) return;
+    } catch (caught) {
+      const msg = caught instanceof Error ? caught.message : String(caught);
+      gitWriteState.setFailed(new Error(`${gt('reasonSyncPullFailed')}\n${msg}`));
+      return;
+    }
+    const pushed = await write('git/push', {}).catch(() => null);
+    if (pushed) gitWriteState.setFeedback(gt('doneSync'));
+  };
+
+  const handleFocusCommit = () => {
+    setTopView('changes');
+    setScope({ kind: 'uncommitted' });
+    setCommit(null);
+    setOpened(false);
+    setListCollapsed(false);
+    queueMicrotask(() => {
+      commitTextareaRef.current?.focus();
+    });
+  };
+
+  const handleGenerateMessage = async () => {
+    if (generating || !selected) return;
+    setGenerating(true);
+    gitWriteState.clearError();
+    try {
+      const res = await gitWrite<{ message?: string }>(
+        threadId,
+        'git/commitMessage',
+        { workingCopyId: selected, all: grouped.staged.length === 0 },
+        deviceId,
+      );
+      if (res?.message) setCommitMessage(res.message);
+    } catch (caught) {
+      gitWriteState.setFailed(caught);
+    } finally {
+      setGenerating(false);
+    }
+  };
+
+  const handleCommit = async (overrideMode?: CommitMode) => {
+    const activeMode = overrideMode ?? commitMode;
+    const trimmed = commitMessage.trim();
+    if (!trimmed) return;
+    const all = grouped.staged.length === 0 && activeMode !== 'amend';
+    const committed = await write('git/commit', { message: trimmed, amend: activeMode === 'amend', all }).catch(() => null);
+    if (!committed) return;
+    setCommitMessage('');
+    if (activeMode === 'commitAndPush') {
+      const pushed = await write('git/push', status?.upstream ? {} : { setUpstream: true }).catch(() => null);
+      if (pushed) gitWriteState.setFeedback(gt('doneCommitPush'));
+      return;
+    }
+    gitWriteState.setFeedback(gt('doneCommit'));
+  };
+
+  // Drag resize for narrow file list height.
+  const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    const container = changesRef.current;
+    if (!container) return;
+    event.preventDefault();
+    const startY = event.clientY;
+    const startPct = listHeight;
+    const totalHeight = Math.max(200, container.getBoundingClientRect().height);
+    const onMove = (moveEvent: PointerEvent) => {
+      const deltaPct = ((moveEvent.clientY - startY) / totalHeight) * 100;
+      setListResized(true);
+      setListHeight(Math.round(Math.max(20, Math.min(70, startPct + deltaPct))));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  // Scope menu portal positioning
+  const closeScopeMenu = useCallback((restore = false) => {
+    setScopeMenuOpen(false);
+    if (restore) scopeTriggerRef.current?.focus();
+  }, []);
+  const scopeMenuPos = useAnchoredMenu(scopeMenuOpen, 'left', scopeTriggerRef, scopeMenuRef, closeScopeMenu);
+
+  // Diff settings menu portal positioning
+  const closeDiffMenu = useCallback((restore = false) => {
+    setDiffMenuOpen(false);
+    if (restore) diffMenuTriggerRef.current?.focus();
+  }, []);
+  const diffMenuPos = useAnchoredMenu(diffMenuOpen, 'right', diffMenuTriggerRef, diffMenuRef, closeDiffMenu);
+
+  const turnsNewestFirst = useMemo(() => [...turns].reverse(), [turns]);
+  const latestTurnId = turns.at(-1)?.turnId ?? '';
+
+  const activeScopeSummary = useMemo(() => {
+    if (scope.kind === 'uncommitted') {
+      return {
+        label: gt('scopeUncommitted'),
+        meta: status && status.files.length > 0 ? formatNumber(status.files.length) : null,
+      };
+    }
+    if (scope.kind === 'compare') {
+      return { label: gt('scopeCompare', { base: scope.base }), meta: null };
+    }
+    const turn = turns.find(item => item.turnId === scope.turnId);
+    if (!turn) return { label: gt('turn'), meta: null };
+    const formatted = formatTurnScopeLabel(turn, selected, turn.turnId === latestTurnId);
+    return { label: formatted.primary, meta: formatted.meta };
+  }, [scope, status, turns, selected, latestTurnId]);
+
+  const scopeEmpty = isUncommitted
+    ? gt('clean')
+    : scope.kind === 'compare'
+      ? gt('noDifference', { base: scope.base })
+      : gt('noFiles');
+
+  const showChangesWorkspace = (topView === 'changes') || (topView === 'history' && Boolean(commit));
+  const showCommitBox = isUncommitted && canWrite;
+  const graphRefreshKey = `${refreshKey ?? ''}:${revision}`;
+  const activeHead = status?.head ?? workingCopy?.head ?? null;
+  const activeBranch = status?.branch ?? workingCopy?.branch ?? null;
+  const canPushCommit = Boolean(workingCopy && status?.branch && (!status.upstream || (status.behind ?? 0) === 0));
+  const pushCommitDisabledReason = !workingCopy
+    ? gt('reasonNoRepo')
+    : !status?.branch
+      ? gt('reasonDetached')
+      : (status.upstream && (status.behind ?? 0) > 0)
+        ? gt('reasonBehind')
+        : undefined;
+
+  return (
+    <div
+      ref={panelRef}
+      className="thread-git-panel"
+      data-testid="thread-git"
+      data-opened={opened || undefined}
+      data-list-collapsed={listCollapsed || undefined}
+    >
+      {/* Header line 1: branch picker (or working-copy switcher), short HEAD + copy, details & refresh. */}
+      {(workingCopy || !!error) && (
+        <div className="thread-git-where">
+          {workingCopy && manyCopies && context ? (
+            <div className="thread-git-copy">
+              <Select
+                aria-label={translate('workbench.gitWorkingCopy')}
+                value={selected}
+                onValueChange={selectCopy}
+                options={context.workingCopies.map(copy => ({
+                  value: copy.id,
+                  label: canWrite
+                    ? <span className="thread-git-option">{baseName(copy.path)}</span>
+                    : <CopyOption copy={copy} primary={copy.id === context.primaryWorkingCopyId} />,
+                }))}
+              />
+            </div>
+          ) : null}
+
+          {workingCopy && (!manyCopies || canWrite) ? (
+            <BranchPicker
+              threadId={threadId}
+              workingCopyId={selected}
+              deviceId={deviceId}
+              branch={activeBranch}
+              canWrite={canWrite}
+              busy={busy}
+              openRequest={branchPickerReq}
+              onCheckout={handleCheckout}
+              onCreateBranch={handleCreateBranch}
+            />
+          ) : null}
+
+          {workingCopy && activeHead ? (
+            <span className="thread-git-head" title={activeHead}>
+              <code>{shortOid(activeHead)}</code>
+              <CopyButton value={activeHead} label={gt('copyHead')} />
+            </span>
+          ) : null}
+
+          <span className="thread-git-where-end">
+            {error ? (
+              <ErrorMark
+                message={errorMessage}
+                detail={error instanceof Error ? error.message : undefined}
+                kind={unavailable ? 'unavailable' : 'error'}
+                onRetry={refresh}
+              />
+            ) : null}
+            {workingCopy ? (
+              <button
+                type="button"
+                className="thread-git-icon"
+                aria-expanded={detailsOpen}
+                aria-controls={detailsId}
+                onClick={() => setDetailsOpen(value => !value)}
+                aria-label={gt('details')}
+                title={gt('details')}
+              >
+                <Info aria-hidden="true" />
               </button>
-              {canWrite && (area === 'worktree' || area === 'index') && <div className="thread-git-actions thread-git-file-actions"><button disabled={busy} onClick={() => { void write(area === 'index' ? 'git/unstage' : 'git/stage', { paths: [file.path] }).catch(() => {}); }}>{gt(area === 'index' ? 'unstage' : 'stage')}</button>{area === 'worktree' && <button disabled={busy} onClick={() => { void write('git/discard', { paths: [file.path] }).catch(() => {}); }}>{gt('discard')}</button>}</div>}
-            </li>; })}
-          </ul>}
-          {listReady && !listed.length && <p className="thread-git-empty">{area === 'worktree' && !status?.files.length ? <Check aria-hidden="true" /> : null}{scopeEmpty}</p>}
-          {!!status?.conflicted?.length && <div className="thread-git-note"><strong>{gt('conflicts')}</strong>{status.conflicted.map(path => <PathChip key={path} path={path} />)}{onAskAgent && <button onClick={() => onAskAgent(`${gt('resolve')}:\n${status.conflicted!.join('\n')}`)}>{gt('resolve')}</button>}</div>}
-          {status?.truncated && <p role="status" className="thread-git-hint thread-git-note">{translate('workbench.gitTruncated')}</p>}
-        </aside>
-        <section ref={diffRef} className="thread-git-diff" aria-label={path || translate('workbench.gitAllFiles')}>
-          <div className="thread-git-diff-head">
-            <button type="button" className="thread-git-icon thread-git-back" aria-label={gt('backToFiles')} title={gt('backToFiles')} onClick={back}><ChevronLeft aria-hidden="true" /></button>
-            <span className="thread-git-diff-title">{path ? <PathChip path={path} /> : <span>{translate('workbench.gitAllFiles')}</span>}</span>
-            {path && current >= 0 && <>
-              <button type="button" className="thread-git-icon" disabled={current <= 0} onClick={() => choose(listed[current - 1]!.path)} aria-label={gt('previousFile')} title={gt('previousFile')}><ChevronUp aria-hidden="true" /></button>
-              <button type="button" className="thread-git-icon" disabled={current >= listed.length - 1} onClick={() => choose(listed[current + 1]!.path)} aria-label={gt('nextFile')} title={gt('nextFile')}><ChevronDown aria-hidden="true" /></button>
-              {view === 'index' && canWrite && <CommitBox staged={!!staged.length} write={write} busy={busy} />}
-    </>}
-            {diff?.patch && <CopyButton value={diff.patch} label={translate('workbench.gitCopyPatch')} />}
-          </div>
-          <div className="thread-git-actions thread-git-preferences">
-            <button aria-pressed={!preferences.split} onClick={() => { if (preferences.split) preference('split'); }}>{gt('unified')}</button><button aria-pressed={!!preferences.split} onClick={() => { if (!preferences.split) preference('split'); }}>{gt('split')}</button>
-            <label><input type="checkbox" checked={!!preferences.whitespace} onChange={() => preference('whitespace')} />{gt('whitespace')}</label><label><input type="checkbox" checked={!!preferences.collapsed} onChange={() => preference('collapsed')} />{gt('collapse')}</label>
-          </div>
-          {diff?.truncated && <p role="status" className="thread-git-hint thread-git-note">{translate('workbench.gitTruncated')}</p>}
-          {diff && (parsed && (parsed.files.length || parsed.preamble.length)
-            ? <ReviewPatch patch={diff.patch} parsed={parsed} single={!!path} onSelect={choose} onReviewQuote={onReviewQuote} split={!!preferences.split} collapsed={!!preferences.collapsed} area={area} write={canWrite && !preferences.whitespace && !diff.truncated ? write : undefined} busy={busy} />
-            : <p className="thread-git-empty">{path && ['untracked', 'added'].includes(listed[current]?.change ?? '') ? gt('emptyFile') : gt('noDiff')}</p>)}
-        </section>
-      </div> : <section className="thread-git-history" aria-label={translate('workbench.gitCommits')}>
-        {commits && !!commits.commits.length && <ol className="thread-git-commits">
-          {commits.commits.map(item => <li key={item.oid}>
-            {/* A commit opens what it changed, in place of the list. */}
-            <button type="button" className="thread-git-commit" onClick={() => openCommit(item)} aria-label={translate('workbench.gitOpenCommit', { subject: item.subject })}>
-              <span className="thread-git-commit-main"><span className="thread-git-commit-subject">{item.subject}</span>
-                <span className="thread-git-commit-meta"><code>{shortOid(item.oid)}</code><span className="thread-git-commit-author">{item.author}</span><Time value={item.authoredAt} /></span></span>
-              <ChevronRight aria-hidden="true" className="thread-git-chevron" />
+            ) : null}
+            <button
+              type="button"
+              className="thread-git-icon"
+              onClick={refresh}
+              disabled={loading}
+              aria-label={translate('workbench.gitRefresh')}
+              title={translate('workbench.gitRefresh')}
+            >
+              <RefreshCw aria-hidden="true" className={loading ? 'request-spin' : ''} />
             </button>
-          </li>)}
-        </ol>}
-        {commits && !commits.commits.length && <p className="thread-git-empty">{translate('workbench.gitNoCommits')}</p>}
-        {(offset > 0 || commits?.hasMore) && <div className="thread-git-pagination">
-          <button type="button" className="thread-git-icon" disabled={loading || offset === 0} onClick={() => setOffset(value => Math.max(0, value - PAGE))} aria-label={translate('workbench.gitPrevious')} title={translate('workbench.gitPrevious')}><ChevronLeft aria-hidden="true" /></button>
-          <span className="thread-git-dim">{gt('page', { n: formatNumber(offset / PAGE + 1) })}</span>
-          <button type="button" className="thread-git-icon" disabled={loading || !commits?.hasMore} onClick={() => setOffset(value => value + PAGE)} aria-label={translate('workbench.gitNext')} title={translate('workbench.gitNext')}><ChevronRight aria-hidden="true" /></button>
-        </div>}
-      </section>}
-      {view === 'index' && canWrite && <CommitBox staged={!!staged.length} write={write} busy={busy} />}
-    </>}
-  </div>;
+          </span>
+        </div>
+      )}
+
+      {/* Header line 2: one context-aware split action button + full actions menu. */}
+      {canWrite && (workingCopy || (!loading && !error && context && !context.workingCopies.length)) ? (
+        <GitSplitAction
+          hasRepository={Boolean(workingCopy)}
+          status={status}
+          commitMessage={commitMessage}
+          gitWriteState={gitWriteState}
+          spinner={<RefreshCw size={14} className="request-spin" aria-hidden="true" />}
+          onFocusCommit={handleFocusCommit}
+          onCommitNow={() => handleCommit()}
+          onOpenNewBranch={() => setBranchPickerReq(value => value + 1)}
+          onRunSync={handleRunSync}
+        />
+      ) : null}
+
+      <span role="status" className="thread-git-sr">{loading && workingCopy ? translate('workbench.gitLoading') : ''}</span>
+
+      {workingCopy && detailsOpen && (
+        <dl className="thread-git-details" id={detailsId} aria-label={gt('details')}>
+          <dt>{gt('path')}</dt>
+          <dd><PathChip path={workingCopy.path} label={translate('workbench.gitCopyAbsolutePath')} /></dd>
+          {(manyCopies || workingCopy.source !== 'configured') && (
+            <>
+              <dt>{gt('kind')}</dt>
+              <dd className="thread-git-tags">
+                {manyCopies && (
+                  <span className="thread-git-tag" data-primary={workingCopy.id === context?.primaryWorkingCopyId || undefined}>
+                    {workingCopy.id === context?.primaryWorkingCopyId ? translate('workbench.gitPrimary') : translate('workbench.gitViewing')}
+                  </span>
+                )}
+                {workingCopy.source !== 'configured' && (
+                  <span className="thread-git-tag">{translate(SOURCE_KEY[workingCopy.source] ?? 'workbench.gitSourceConfigured')}</span>
+                )}
+              </dd>
+            </>
+          )}
+          {observedOutside && (
+            <>
+              <dt>{gt('recent')}</dt>
+              <dd className="thread-git-recent-where">
+                <PathChip path={observedOutside.cwd} label={translate('workbench.gitCopyAbsolutePath')} />
+                <time dateTime={observedOutside.observedAt}>{formatShortTimestamp(observedOutside.observedAt)}</time>
+              </dd>
+            </>
+          )}
+          {manyCopies && <dd className="thread-git-hint">{translate('workbench.gitViewOnly')}</dd>}
+        </dl>
+      )}
+
+      {workingCopy && observedOutside && (
+        <div className="thread-git-recent" role="note">
+          <MapPin aria-hidden="true" />
+          <span className="thread-git-recent-text">
+            {observedCopy
+              ? observedCopy.id === selected
+                ? gt('recentHere')
+                : gt('recentIn', { name: copyName(observedCopy) })
+              : gt('recentElsewhere')}
+          </span>
+          <RelativeTime value={observedOutside.observedAt} />
+          {observedCopy && observedCopy.id !== selected && (
+            <button type="button" className="thread-git-link" onClick={() => selectCopy(observedCopy.id)} aria-label={gt('viewObservedLabel')}>
+              {gt('viewObserved')}
+            </button>
+          )}
+        </div>
+      )}
+
+      {!context?.workingCopies.length && !loading && !error && (
+        <p className="thread-git-empty is-page">{translate('workbench.gitNoRepository')}</p>
+      )}
+      {!workingCopy && loading && (
+        <p className="thread-git-empty is-page" aria-hidden="true">{translate('workbench.gitLoading')}</p>
+      )}
+
+      {workingCopy && (
+        <>
+          {/* Three top-level views: Changes · History · (PR) */}
+          <div className="thread-git-nav-bar">
+            <div className="product-segmented is-compact thread-git-top-views" role="group" aria-label={translate('workbench.gitScope')}>
+              <button
+                type="button"
+                className="product-segment"
+                aria-pressed={topView === 'changes'}
+                onClick={() => selectTopView('changes')}
+              >
+                <span>{gt('changesView')}</span>
+                {status && status.files.length > 0 ? (
+                  <span className="thread-git-view-count">{formatNumber(status.files.length)}</span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                className="product-segment"
+                aria-pressed={topView === 'history'}
+                onClick={() => selectTopView('history')}
+              >
+                <span>{gt('historyView')}</span>
+              </button>
+              {renderPullRequests ? (
+                <button
+                  type="button"
+                  className="product-segment"
+                  aria-pressed={topView === 'pr'}
+                  onClick={() => selectTopView('pr')}
+                >
+                  <span>{gt('prView')}</span>
+                </button>
+              ) : null}
+            </div>
+
+            {topView === 'changes' ? (
+              <button
+                ref={scopeTriggerRef}
+                type="button"
+                className="thread-git-scope-trigger"
+                aria-label={gt('scopeLabel')}
+                aria-haspopup="menu"
+                aria-expanded={scopeMenuOpen}
+                onClick={() => setScopeMenuOpen(value => !value)}
+                onKeyDown={event => {
+                  if (!scopeMenuOpen && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+                    event.preventDefault();
+                    setScopeMenuOpen(true);
+                  }
+                }}
+              >
+                <span className="thread-git-scope-trigger-label">{activeScopeSummary.label}</span>
+                {activeScopeSummary.meta ? <span className="thread-git-scope-trigger-meta">{activeScopeSummary.meta}</span> : null}
+                <ChevronDown size={13} aria-hidden="true" className="thread-git-scope-caret" />
+              </button>
+            ) : null}
+          </div>
+
+          {scopeMenuOpen && scopeMenuPos && createPortal(
+            <div
+              ref={scopeMenuRef}
+              className="managed-menu thread-git-scope-menu"
+              role="menu"
+              aria-label={gt('scopeLabel')}
+              data-theme-effective={document.documentElement.dataset.themeEffective}
+              style={scopeMenuPos}
+            >
+              <div className="managed-menu-row" role="none">
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={scope.kind === 'uncommitted'}
+                  onClick={() => { closeScopeMenu(true); selectScope({ kind: 'uncommitted' }); }}
+                >
+                  <span className="managed-menu-label">{gt('scopeUncommitted')}</span>
+                  {status && status.files.length > 0 ? (
+                    <span className="managed-menu-detail">{formatNumber(status.files.length)}</span>
+                  ) : null}
+                  {scope.kind === 'uncommitted' ? <Check className="managed-menu-check" aria-hidden="true" /> : null}
+                </button>
+              </div>
+
+              {turnsNewestFirst.map((turn, idx) => {
+                const info = formatTurnScopeLabel(turn, selected, turn.turnId === latestTurnId);
+                const active = scope.kind === 'turn' && scope.turnId === turn.turnId;
+                return (
+                  <div key={turn.turnId} className="managed-menu-row" role="none" data-separated={idx === 0 || undefined}>
+                    {idx === 0 ? <span role="separator" className="sr-only" /> : null}
+                    <button
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active}
+                      onClick={() => { closeScopeMenu(true); selectScope({ kind: 'turn', turnId: turn.turnId }); }}
+                    >
+                      <span className="managed-menu-icon" aria-hidden="true"><History size={13} /></span>
+                      <span className="managed-menu-label">{info.primary}</span>
+                      <span className="managed-menu-detail">{info.meta}</span>
+                      {info.available && (info.additions > 0 || info.deletions > 0) ? (
+                        <span className="thread-git-stat">
+                          {info.additions > 0 ? <ins>+{formatNumber(info.additions)}</ins> : null}
+                          {info.deletions > 0 ? <del>−{formatNumber(info.deletions)}</del> : null}
+                        </span>
+                      ) : null}
+                      {active ? <Check className="managed-menu-check" aria-hidden="true" /> : null}
+                    </button>
+                  </div>
+                );
+              })}
+
+              <div className="managed-menu-row" role="none" data-separated="true">
+                <span role="separator" className="sr-only" />
+                <button
+                  type="button"
+                  role="menuitemradio"
+                  aria-checked={scope.kind === 'compare'}
+                  onClick={() => {
+                    closeScopeMenu(true);
+                    selectScope({ kind: 'compare', base: baseDraft.trim() || 'HEAD' });
+                  }}
+                >
+                  <span className="managed-menu-icon" aria-hidden="true"><GitCompareArrows size={13} /></span>
+                  <span className="managed-menu-label">
+                    {scope.kind === 'compare' ? gt('scopeCompare', { base: scope.base }) : gt('scopeCompareOption')}
+                  </span>
+                  {scope.kind === 'compare' ? <Check className="managed-menu-check" aria-hidden="true" /> : null}
+                </button>
+              </div>
+            </div>,
+            document.body,
+          )}
+
+          {topView === 'changes' && scope.kind === 'turn' && (
+            <TurnControls
+              turns={turns}
+              turnId={scope.turnId}
+              workingCopyId={selected}
+              threadId={threadId}
+              deviceId={deviceId}
+              write={write}
+              canWrite={canWrite}
+              busy={busy || running}
+            />
+          )}
+
+          {topView === 'changes' && scope.kind === 'compare' && (
+            <form
+              className="thread-git-bar thread-git-base"
+              onSubmit={event => {
+                event.preventDefault();
+                const nextBase = baseDraft.trim() || 'HEAD';
+                setScope({ kind: 'compare', base: nextBase });
+                resetFile();
+              }}
+            >
+              <label>
+                <span>{gt('base')}</span>
+                <input
+                  aria-label={translate('workbench.gitBase')}
+                  value={baseDraft}
+                  spellCheck={false}
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  onChange={event => setBaseDraft(event.target.value)}
+                />
+              </label>
+              <button type="submit" className="thread-git-button">{gt('apply')}</button>
+            </form>
+          )}
+
+          <div className="thread-git-body">
+            {topView === 'history' && !graphUnsupported && (
+              <section
+                className="thread-git-history is-graph"
+                data-covered={Boolean(commit) || undefined}
+                aria-hidden={Boolean(commit) || undefined}
+                inert={Boolean(commit) || undefined}
+                aria-label={translate('workbench.gitCommits')}
+              >
+                {otherWcNotice && (
+                  <div className="thread-git-other-wc" role="status">
+                    <span className="thread-git-other-wc-text">
+                      {otherWcNotice.threads[0]
+                        ? gt('otherWorkingCopyWithThread', {
+                          name: otherWcNotice.branch ?? baseName(otherWcNotice.path),
+                          thread: otherWcNotice.threads[0].title,
+                        })
+                        : gt('otherWorkingCopyNote', {
+                          name: otherWcNotice.branch ?? baseName(otherWcNotice.path),
+                        })}
+                    </span>
+                    {otherWcNotice.threads[0] && onOpenThread ? (
+                      <button
+                        type="button"
+                        className="thread-git-link"
+                        onClick={() => onOpenThread(otherWcNotice.threads[0]!.id)}
+                      >
+                        {gt('openThread')}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="thread-git-icon"
+                      aria-label={gt('closeNotice')}
+                      title={gt('closeNotice')}
+                      onClick={() => setOtherWcNotice(null)}
+                    >
+                      <X aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+                <GitGraph
+                  threadId={threadId}
+                  workingCopyId={selected}
+                  deviceId={deviceId}
+                  refreshKey={graphRefreshKey}
+                  selectedOid={commit?.oid ?? lastCommitOid}
+                  onSelectCommit={openGraphCommit}
+                  onOpenChanges={handleOpenGraphChanges}
+                  onWorkingCopiesChange={handleGraphWorkingCopies}
+                  onUnsupported={handleGraphUnsupported}
+                />
+              </section>
+            )}
+
+            {topView === 'history' && commit && (
+              <div className="thread-git-bar thread-git-commit-bar">
+                <button
+                  type="button"
+                  className="thread-git-icon"
+                  onClick={() => { setCommit(null); resetFile(); }}
+                  aria-label={gt('backToCommits')}
+                  title={gt('backToCommits')}
+                >
+                  <ChevronLeft aria-hidden="true" />
+                </button>
+                <span className="thread-git-head">
+                  <code>{shortOid(commit.oid)}</code>
+                  <CopyButton value={commit.oid} label={translate('workbench.gitCopyCommit')} />
+                </span>
+                <span className="thread-git-commit-bar-subject" title={commit.subject}>{commit.subject}</span>
+              </div>
+            )}
+
+            {topView === 'pr' ? (
+              renderPullRequests?.({ threadId, workingCopyId: selected, initialUrl: initialPullRequest })
+            ) : showChangesWorkspace ? (
+              <div
+                ref={changesRef}
+                className="thread-git-changes"
+              data-empty={listReady && fileCount === 0 || undefined}
+              data-has-commit={showCommitBox || undefined}
+              data-list-resized={listResized || undefined}
+              style={{ '--thread-git-list-height': `${listHeight}%` } as React.CSSProperties}
+            >
+              {showCommitBox ? (
+                <div className="thread-git-commit-slot">
+                  <CommitBox
+                    stagedCount={grouped.staged.length}
+                    unstagedCount={grouped.unstaged.length}
+                    message={commitMessage}
+                    onMessageChange={setCommitMessage}
+                    mode={commitMode}
+                    onModeChange={setCommitMode}
+                    textareaRef={commitTextareaRef}
+                    busy={busy}
+                    generating={generating}
+                    canPush={canPushCommit}
+                    pushDisabledReason={pushCommitDisabledReason}
+                    onGenerate={() => { void handleGenerateMessage(); }}
+                    onSubmit={handleCommit}
+                  />
+                </div>
+              ) : null}
+
+              <aside ref={listRef} className="thread-git-files" aria-label={translate('workbench.gitChangedFiles')}>
+                {listReady && fileCount > 0 && (
+                  <div className="thread-git-summary">
+                    <button
+                      type="button"
+                      className="thread-git-collapse-list"
+                      aria-expanded={!listCollapsed}
+                      aria-label={listCollapsed ? gt('expandFiles') : gt('collapseFiles')}
+                      title={listCollapsed ? gt('expandFiles') : gt('collapseFiles')}
+                      onClick={() => setListCollapsed(value => !value)}
+                    >
+                      {listCollapsed ? <ChevronRight size={14} aria-hidden="true" /> : <ChevronDown size={14} aria-hidden="true" />}
+                    </button>
+                    <span className="thread-git-summary-text">
+                      {gt(fileCount === 1 ? 'oneFile' : 'files', { n: formatNumber(fileCount) })}
+                      <Stat file={scopeTotals} />
+                    </span>
+                    <button
+                      type="button"
+                      className="thread-git-all"
+                      aria-pressed={!selectedFile}
+                      onClick={resetFile}
+                    >
+                      <FileDiff aria-hidden="true" />
+                      <span>{gt('allDiffs')}</span>
+                    </button>
+                  </div>
+                )}
+
+                {!listCollapsed && (
+                  <div className="thread-git-files-scroll">
+                    {listReady && fileCount > 0 && isUncommitted ? (
+                      <GroupedFileList
+                        staged={grouped.staged}
+                        unstaged={grouped.unstaged}
+                        selectedKey={selectedFile ? `${selectedFile.area}:${selectedFile.path}` : ''}
+                        canWrite={canWrite}
+                        busy={busy}
+                        onSelect={chooseUncommitted}
+                        onStage={paths => { void write('git/stage', { paths }).catch(() => {}); }}
+                        onUnstage={paths => { void write('git/unstage', { paths }).catch(() => {}); }}
+                        onDiscard={paths => { void write('git/discard', { paths }).catch(() => {}); }}
+                        onOpenFile={onOpenFile}
+                      />
+                    ) : null}
+
+                    {listReady && fileCount > 0 && !isUncommitted ? (
+                      <ReadOnlyFileList
+                        files={readonlyFiles}
+                        selectedPath={selectedFile?.path ?? ''}
+                        onSelect={chooseReadonly}
+                        onOpenFile={onOpenFile}
+                      />
+                    ) : null}
+
+                    {listReady && fileCount === 0 && !turnSnapshotUnavailable && (
+                      <p className="thread-git-empty">
+                        {isUncommitted && !status?.files.length ? <Check aria-hidden="true" /> : null}
+                        {scopeEmpty}
+                      </p>
+                    )}
+
+                    {!!status?.conflicted?.length && isUncommitted && (
+                      <div className="thread-git-note thread-git-conflicts">
+                        <strong>{gt('conflicts')}</strong>
+                        <div className="thread-git-conflict-paths">
+                          {status.conflicted.map(item => <PathChip key={item} path={item} />)}
+                        </div>
+                        {onAskAgent && (
+                          <button
+                            type="button"
+                            className="thread-git-button"
+                            onClick={() => onAskAgent(`${gt('resolve')}:\n${status.conflicted!.join('\n')}`)}
+                          >
+                            {gt('resolve')}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {status?.truncated && (
+                      <p role="status" className="thread-git-hint thread-git-note">{translate('workbench.gitTruncated')}</p>
+                    )}
+                  </div>
+                )}
+              </aside>
+
+              {/* Drag resizer between file list and diff on narrow desktop docks */}
+              {listReady && fileCount > 0 && !listCollapsed && (
+                <div
+                  className="thread-git-resizer"
+                  role="separator"
+                  aria-orientation="horizontal"
+                  aria-label={gt('resizeList')}
+                  aria-valuenow={listHeight}
+                  aria-valuemin={20}
+                  aria-valuemax={70}
+                  tabIndex={0}
+                  onPointerDown={startResize}
+                  onKeyDown={event => {
+                    if (event.key === 'ArrowUp') { event.preventDefault(); setListResized(true); setListHeight(v => Math.max(20, v - 5)); }
+                    if (event.key === 'ArrowDown') { event.preventDefault(); setListResized(true); setListHeight(v => Math.min(70, v + 5)); }
+                  }}
+                />
+              )}
+
+              <section ref={diffRef} className="thread-git-diff" aria-label={selectedFile?.path || translate('workbench.gitAllFiles')}>
+                {/* One-line sticky diff toolbar */}
+                <div className="thread-git-diff-head">
+                  <button
+                    type="button"
+                    className="thread-git-icon thread-git-back"
+                    aria-label={gt('backToFiles')}
+                    title={gt('backToFiles')}
+                    onClick={backToFiles}
+                  >
+                    <ChevronLeft aria-hidden="true" />
+                  </button>
+
+                  <span className="thread-git-diff-title">
+                    {selectedFile ? <PathChip path={selectedFile.path} /> : <span>{translate('workbench.gitAllFiles')}</span>}
+                    {activeFileStat?.binary ? (
+                      <span className="thread-git-dim thread-git-file-kind">{gt('binary')}</span>
+                    ) : activeFileStat ? (
+                      <Stat file={activeFileStat} />
+                    ) : !selectedFile ? (
+                      <Stat file={scopeTotals} />
+                    ) : null}
+                  </span>
+
+                  <div className="thread-git-diff-tools">
+                    {selectedFile && currentIdx >= 0 && flatNavigationList.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          className="thread-git-icon thread-git-diff-desktop-tool"
+                          disabled={currentIdx <= 0}
+                          onClick={() => {
+                            const prev = flatNavigationList[currentIdx - 1];
+                            if (prev) setSelectedFile({ area: prev.area, path: prev.path });
+                          }}
+                          aria-label={gt('previousFile')}
+                          title={gt('previousFile')}
+                        >
+                          <ChevronUp aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          className="thread-git-icon thread-git-diff-desktop-tool"
+                          disabled={currentIdx >= flatNavigationList.length - 1}
+                          onClick={() => {
+                            const next = flatNavigationList[currentIdx + 1];
+                            if (next) setSelectedFile({ area: next.area, path: next.path });
+                          }}
+                          aria-label={gt('nextFile')}
+                          title={gt('nextFile')}
+                        >
+                          <ChevronDown aria-hidden="true" />
+                        </button>
+                      </>
+                    )}
+
+                    {selectedFile && onOpenFile && activeFileEntry?.change !== 'deleted' && (
+                      <button
+                        type="button"
+                        className="thread-git-icon thread-git-diff-desktop-tool"
+                        aria-label={`${gt('openFile')}: ${selectedFile.path}`}
+                        title={gt('openFile')}
+                        onClick={() => onOpenFile(selectedFile.path)}
+                      >
+                        <ExternalLink aria-hidden="true" />
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      className="thread-git-icon thread-git-diff-desktop-tool"
+                      aria-pressed={Boolean(preferences.split)}
+                      aria-label={gt('diffLayout')}
+                      title={`${gt('diffLayout')} (${preferences.split ? gt('split') : gt('unified')})`}
+                      onClick={() => togglePreference('split')}
+                    >
+                      {preferences.split ? <Rows3 aria-hidden="true" /> : <Columns2 aria-hidden="true" />}
+                    </button>
+
+                    <button
+                      type="button"
+                      className="thread-git-icon"
+                      aria-pressed={effectiveWrap}
+                      aria-label={gt('wrapLines')}
+                      title={gt('wrapLines')}
+                      onClick={() => togglePreference('wrap')}
+                    >
+                      <WrapText aria-hidden="true" />
+                    </button>
+
+                    <button
+                      type="button"
+                      className="thread-git-icon"
+                      aria-pressed={findOpen}
+                      aria-label={gt('find')}
+                      title={gt('find')}
+                      onClick={() => setFindOpen(value => !value)}
+                    >
+                      <Search aria-hidden="true" />
+                    </button>
+
+                    <button
+                      ref={diffMenuTriggerRef}
+                      type="button"
+                      className="thread-git-icon"
+                      aria-haspopup="menu"
+                      aria-expanded={diffMenuOpen}
+                      aria-label={gt('diffSettings')}
+                      title={gt('diffSettings')}
+                      onClick={() => setDiffMenuOpen(value => !value)}
+                    >
+                      <Settings aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+
+                {diffMenuOpen && diffMenuPos && createPortal(
+                  <div
+                    ref={diffMenuRef}
+                    className="managed-menu thread-git-diff-menu"
+                    role="menu"
+                    aria-label={gt('diffSettings')}
+                    data-theme-effective={document.documentElement.dataset.themeEffective}
+                    style={diffMenuPos}
+                  >
+                    <div className="managed-menu-row" role="none">
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={Boolean(preferences.whitespace)}
+                        onClick={() => { togglePreference('whitespace'); closeDiffMenu(true); }}
+                      >
+                        <span className="managed-menu-label">{gt('whitespace')}</span>
+                        {preferences.whitespace ? <Check className="managed-menu-check" aria-hidden="true" /> : null}
+                      </button>
+                    </div>
+                    <div className="managed-menu-row" role="none">
+                      <button
+                        type="button"
+                        role="menuitemcheckbox"
+                        aria-checked={Boolean(preferences.collapsed)}
+                        onClick={() => { togglePreference('collapsed'); closeDiffMenu(true); }}
+                      >
+                        <span className="managed-menu-label">{gt('collapse')}</span>
+                        {preferences.collapsed ? <Check className="managed-menu-check" aria-hidden="true" /> : null}
+                      </button>
+                    </div>
+                    <div className="managed-menu-row" role="none" data-separated="true">
+                      <span role="separator" className="sr-only" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={!diff?.patch}
+                        onClick={() => {
+                          if (diff?.patch) void navigator.clipboard?.writeText(diff.patch).catch(() => {});
+                          closeDiffMenu(true);
+                        }}
+                      >
+                        <span className="managed-menu-icon" aria-hidden="true"><Copy size={14} /></span>
+                        <span className="managed-menu-label">{translate('workbench.gitCopyPatch')}</span>
+                      </button>
+                    </div>
+                    {selectedFile && onOpenFile && activeFileEntry?.change !== 'deleted' ? (
+                      <div className="managed-menu-row" role="none">
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onOpenFile(selectedFile.path);
+                            closeDiffMenu(true);
+                          }}
+                        >
+                          <span className="managed-menu-icon" aria-hidden="true"><ExternalLink size={14} /></span>
+                          <span className="managed-menu-label">{gt('openFile')}</span>
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>,
+                  document.body,
+                )}
+
+                {diff?.truncated && (
+                  <p role="status" className="thread-git-hint thread-git-note">{translate('workbench.gitTruncated')}</p>
+                )}
+
+                {diff && (parsed && (parsed.files.length || parsed.preamble.length) ? (
+                  <ReviewPatch
+                    patch={diff.patch}
+                    parsed={parsed}
+                    single={Boolean(selectedFile)}
+                    onSelect={chooseFromPatch}
+                    onReviewQuote={onReviewQuote}
+                    onOpenFile={onOpenFile}
+                    split={Boolean(preferences.split)}
+                    collapsed={Boolean(preferences.collapsed)}
+                    wrap={effectiveWrap}
+                    hideFind
+                    findOpen={findOpen}
+                    onFindOpenChange={setFindOpen}
+                    area={diffArea}
+                    write={canWrite && isUncommitted && !preferences.whitespace && !diff.truncated ? write : undefined}
+                    busy={busy}
+                  />
+                ) : (
+                  <p className="thread-git-empty">
+                    {selectedFile && ['untracked', 'added'].includes(activeFileEntry?.change ?? '') ? gt('emptyFile') : gt('noDiff')}
+                  </p>
+                ))}
+              </section>
+            </div>
+            ) : graphUnsupported ? (
+              <section className="thread-git-history" aria-label={translate('workbench.gitCommits')}>
+                {commits && !!commits.commits.length && (
+                  <ol className="thread-git-commits">
+                    {commits.commits.map(item => (
+                      <li key={item.oid}>
+                        <button
+                          type="button"
+                          className="thread-git-commit"
+                          onClick={() => openCommit(item)}
+                          aria-label={translate('workbench.gitOpenCommit', { subject: item.subject })}
+                        >
+                          <span className="thread-git-commit-main">
+                            <span className="thread-git-commit-subject">{item.subject}</span>
+                            <span className="thread-git-commit-meta">
+                              <code>{shortOid(item.oid)}</code>
+                              <span className="thread-git-commit-author">{item.author}</span>
+                              <RelativeTime value={item.authoredAt} />
+                            </span>
+                          </span>
+                          <ChevronRight aria-hidden="true" className="thread-git-chevron" />
+                        </button>
+                      </li>
+                    ))}
+                  </ol>
+                )}
+                {commits && !commits.commits.length && (
+                  <p className="thread-git-empty">{translate('workbench.gitNoCommits')}</p>
+                )}
+                {(offset > 0 || commits?.hasMore) && (
+                  <div className="thread-git-pagination">
+                    <button
+                      type="button"
+                      className="thread-git-icon"
+                      disabled={loading || offset === 0}
+                      onClick={() => setOffset(value => Math.max(0, value - PAGE))}
+                      aria-label={translate('workbench.gitPrevious')}
+                      title={translate('workbench.gitPrevious')}
+                    >
+                      <ChevronLeft aria-hidden="true" />
+                    </button>
+                    <span className="thread-git-dim">{gt('page', { n: formatNumber(offset / PAGE + 1) })}</span>
+                    <button
+                      type="button"
+                      className="thread-git-icon"
+                      disabled={loading || !commits?.hasMore}
+                      onClick={() => setOffset(value => value + PAGE)}
+                      aria-label={translate('workbench.gitNext')}
+                      title={translate('workbench.gitNext')}
+                    >
+                      <ChevronRight aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
+              </section>
+            ) : null}
+          </div>
+        </>
+      )}
+    </div>
+  );
 }
 
 /** A working copy's short name: its branch, or its directory when detached. */
 function copyName(copy: WorkingCopy) { return copy.branch ?? baseName(copy.path); }
 
-/** A working copy in the switch: the branch, then (in the list only) its directory and role. */
+/** A working copy in the read-only switch: the branch, then (in the list only) its directory and role. */
 function CopyOption({ copy, primary }: { copy: WorkingCopy; primary: boolean }) {
-  return <span className="thread-git-option" data-detached={!copy.branch || undefined}>
-    <span className="thread-git-option-branch">{copy.branch ?? translate('workbench.gitDetached')}</span>
-    <span className="thread-git-option-meta"> · {baseName(copy.path)}{primary ? ` · ${gt('primaryShort')}` : ''}</span>
-  </span>;
-}
-
-/** A scope's file count; zero is shown dimmed, an unknown count not at all. */
-function Count({ value }: { value: number | null }) {
-  return value === null ? null : <span className="thread-git-count" data-zero={value === 0 || undefined}>{formatNumber(value)}</span>;
+  return (
+    <span className="thread-git-option" data-detached={!copy.branch || undefined}>
+      <span className="thread-git-option-branch">{copy.branch ?? translate('workbench.gitDetached')}</span>
+      <span className="thread-git-option-meta"> · {baseName(copy.path)}{primary ? ` · ${gt('primaryShort')}` : ''}</span>
+    </span>
+  );
 }
 
 /** Lines added and removed; a side with none is left out, not shown as a red 0. */
 function Stat({ file }: { file: Pick<PatchFile, 'additions' | 'deletions'> }) {
   if (!file.additions && !file.deletions) return null;
-  return <span className="thread-git-stat" title={gt('statTitle', { added: formatNumber(file.additions), removed: formatNumber(file.deletions) })}>
-    {file.additions > 0 && <ins>+{formatNumber(file.additions)}</ins>}
-    {file.deletions > 0 && <del>−{formatNumber(file.deletions)}</del>}
-  </span>;
+  return (
+    <span className="thread-git-stat" title={gt('statTitle', { added: formatNumber(file.additions), removed: formatNumber(file.deletions) })}>
+      {file.additions > 0 && <ins>+{formatNumber(file.additions)}</ins>}
+      {file.deletions > 0 && <del>−{formatNumber(file.deletions)}</del>}
+    </span>
+  );
 }

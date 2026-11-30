@@ -1,6 +1,6 @@
 {
   "name": "pockymoe",
-  "version": "0.14.8",
+  "version": "0.14.9",
   "description": "Self-hosted control plane for coding agents. Rust supervisor, ACP runtimes, React thread UI.",
   "license": "MIT",
   "private": true,

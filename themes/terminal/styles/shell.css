@@ -45,6 +45,9 @@
 @media (hover: hover) {
   :theme .thread-ui-shell .matter-workbench .matter-thread-row:hover { background: var(--theme-hover); }
 }
+:theme .thread-ui-shell .matter-workbench .matter-thread-row[data-opening] {
+  background: color-mix(in srgb, var(--theme-accent-solid) 14%, var(--theme-hover));
+}
 :theme .thread-ui-shell .matter-workbench .matter-thread-row[aria-current='page'] {
   background: var(--theme-fg);
   color: var(--theme-bg);
@@ -160,6 +163,7 @@
 
 :theme .thread-map[data-presentation='page'] { font-family: var(--term-font); }
 :theme .thread-map :is(.thread-map-attention-card, .thread-map-compressed, .thread-map-scope, .thread-map-scope button, .thread-map-filter, .thread-map-tile, .thread-map-section) { border-radius: 0; }
+:theme :is(.thread-opening-skeleton-prompt, .thread-opening-skeleton-bar, .thread-opening-bar-static, .thread-opening-skeleton-title-row > .thread-map-agent) { border-radius: 0; }
 :theme .thread-map-device-state { border-radius: 50%; }
 :theme .matter-thread-group[data-avatar] > .matter-group-tab > .matter-thread-avatar + .matter-status-dot[data-status='waiting'] { width: 12px; height: 11px; border: 0; box-shadow: none; }
 /* Readability overflow and the focused workspace list keep terminal geometry. */

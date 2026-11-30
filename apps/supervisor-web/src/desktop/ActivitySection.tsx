@@ -8,6 +8,7 @@ import type { ActivityItem } from './host';
 import { useDesktopSelector, useDesktopStore, mergeRows } from './data';
 import { buildActivityItems } from './data/activity';
 import { threadHref } from '../lib/relayRoutes';
+import { useOpeningThreadKey } from '../lib/openingThread';
 import { appUrl } from '../lib/webBase';
 import type { NavigationActions } from './context';
 import { formatRunTime } from './duration';
@@ -17,34 +18,36 @@ function RunningTime({ since }: { since: string }) {
   const now = useVisibleClock(true, 1000, element);
   return <span ref={setElement} className="desktop-activity-time">{formatRunTime(now - Date.parse(since))}</span>;
 }
-const ActivityRow = memo(function ActivityRow({ item, favorite, onOpen, menu }: { item: ActivityItem; favorite: boolean; onOpen(key: string): void; menu(key: string, favorite: boolean): React.ReactNode }) {
+const ActivityRow = memo(function ActivityRow({ item, favorite, opening, onOpen, menu }: { item: ActivityItem; favorite: boolean; opening: boolean; onOpen(key: string): void; menu(key: string, favorite: boolean): React.ReactNode }) {
   useI18n();
   const state = item.state === 'needsInput' ? 'waiting' : item.state === 'completed' ? 'unread' : item.state;
-  return <div className="matter-thread-row desktop-activity-row" data-activity-key={item.key}>
-    <a href={appUrl(threadHref(item.threadId, item.deviceId))} onClick={event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) { event.preventDefault(); onOpen(item.key); } }} title={item.title}>
-      <StatusMark status={state} /><span className="matter-thread-copy"><span>{item.title}</span><small>{item.deviceName} · {item.workspaceLabel}</small></span>
+  return <div className="matter-thread-row desktop-activity-row" data-activity-key={item.key} data-opening={opening || undefined} aria-busy={opening || undefined}>
+    <a href={appUrl(threadHref(item.threadId, item.deviceId))} aria-busy={opening || undefined} onClick={event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) { event.preventDefault(); if (opening) return; onOpen(item.key); } }} title={item.title}>
+      {opening ? <span className="thread-opening-ring" role="img" aria-label={translate('workbench.openingThread')} /> : <StatusMark status={state} />}<span className="matter-thread-copy"><span>{item.title}</span><small>{item.deviceName} · {item.workspaceLabel}</small></span>
       {item.state === 'running' ? <RunningTime since={item.since} /> : item.request ? <span className="desktop-activity-request">{item.request.kind === 'approval' ? translate('desktopShell.approval') : translate('desktopShell.input')}</span> : null}
     </a>{menu(item.key, favorite)}
   </div>;
 });
 /** The chevron folds the agent threads, and the rest of the row opens the conversation, like any other row. */
-export function ActivityFamily({ root, item, members, favorites, onOpen, menu }: { root: { key: string; id: string; deviceId: string; title: string }; item: ActivityItem; members: readonly ActivityItem[]; favorites: ReadonlySet<string>; onOpen(key: string): void; menu(key: string, favorite: boolean): React.ReactNode }) {
+export function ActivityFamily({ root, item, members, favorites, openingKey, onOpen, menu }: { root: { key: string; id: string; deviceId: string; title: string }; item: ActivityItem; members: readonly ActivityItem[]; favorites: ReadonlySet<string>; openingKey?: string | null; onOpen(key: string): void; menu(key: string, favorite: boolean): React.ReactNode }) {
   useI18n();
   const [expanded, setExpanded] = useState(false);
   const status = item.state === 'needsInput' ? 'waiting' : item.state === 'running' ? 'agents-running' : item.state === 'completed' ? 'unread' : item.state;
+  const rootOpening = Boolean(openingKey && openingKey === root.key);
   return <div className="desktop-activity-family">
-    <div className="matter-thread-row desktop-activity-row desktop-activity-family-row" data-activity-key={root.key}>
+    <div className="matter-thread-row desktop-activity-row desktop-activity-family-row" data-activity-key={root.key} data-opening={rootOpening || undefined} aria-busy={rootOpening || undefined}>
       <button type="button" className="desktop-activity-family-toggle" aria-expanded={expanded} aria-label={translate('workbench.agentThreads', { value1: root.title, value2: members.length })} onClick={() => setExpanded(current => !current)}>{expanded ? <ChevronDown size={11} aria-hidden /> : <ChevronRight size={11} aria-hidden />}</button>
-      <a href={appUrl(threadHref(root.id, root.deviceId))} onClick={event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) { event.preventDefault(); onOpen(root.key); } }} title={root.title}>
-        <StatusMark status={status} /><span className="matter-thread-copy"><span>{root.title}</span></span><span className="desktop-activity-time">{members.length}</span>
+      <a href={appUrl(threadHref(root.id, root.deviceId))} aria-busy={rootOpening || undefined} onClick={event => { if (!event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey && event.button === 0) { event.preventDefault(); if (rootOpening) return; onOpen(root.key); } }} title={root.title}>
+        {rootOpening ? <span className="thread-opening-ring" role="img" aria-label={translate('workbench.openingThread')} /> : <StatusMark status={status} />}<span className="matter-thread-copy"><span>{root.title}</span></span><span className="desktop-activity-time">{members.length}</span>
       </a>{menu(root.key, favorites.has(root.key))}
     </div>
-    {expanded ? members.map(member => <ActivityRow key={member.key} item={member} favorite={favorites.has(member.key)} onOpen={onOpen} menu={menu} />) : null}
+    {expanded ? members.map(member => <ActivityRow key={member.key} item={member} favorite={favorites.has(member.key)} opening={openingKey === member.key} onOpen={onOpen} menu={menu} />) : null}
   </div>;
 }
 /** Shared activity sidebar; only the native host also uses this index for alerts. */
 export function ActivitySection({ navigation, onOpen }: { navigation: NavigationActions; onOpen(key: string): void }) {
   useI18n();
+  const openingKey = useOpeningThreadKey();
   const store = useDesktopStore();
   const index = useDesktopSelector(index => index);
   const previous = useRef<readonly ActivityItem[]>([]);
@@ -82,10 +85,10 @@ export function ActivitySection({ navigation, onOpen }: { navigation: Navigation
       return <div key={group.id} className="desktop-activity-group" data-activity-group={group.id}><div className="desktop-activity-heading">{group.label}<span>{families.size}</span></div>{[...families].map(([key, members]) => {
         const item = members[0]!;
         const root = index.threads.find(thread => thread.key === key);
-        if (!root || (members.length === 1 && key === item.key)) return <ActivityRow key={item.key} item={item} favorite={favorites.has(item.key)} onOpen={onOpen} menu={renderMenu} />;
+        if (!root || (members.length === 1 && key === item.key)) return <ActivityRow key={item.key} item={item} favorite={favorites.has(item.key)} opening={openingKey === item.key} onOpen={onOpen} menu={renderMenu} />;
         // Agent activity always retains its conversation; a family appears once
         // in a group, with its individual requests folded underneath.
-        return <ActivityFamily key={key} root={root} item={item} members={members} favorites={favorites} onOpen={onOpen} menu={renderMenu} />;
+        return <ActivityFamily key={key} root={root} item={item} members={members} favorites={favorites} openingKey={openingKey} onOpen={onOpen} menu={renderMenu} />;
       })}</div>;
     })}
   </section>;

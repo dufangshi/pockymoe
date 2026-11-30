@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { request } from './api';
+import { invalidateDeviceResource } from './useDeviceResource';
 
 /** The owner's VS Code Remote Tunnel on one device (docs/vscode.md). */
 export type VsCodeTunnelState = 'notInstalled' | 'signedOut' | 'stopped' | 'starting' | 'running' | 'error';
@@ -74,6 +75,7 @@ const CACHE_MS = 30_000;
 /** Forget what was read, after Settings changed the tunnel. */
 export function forgetVsCodeTunnel(deviceId: string | null) {
   cache.delete(deviceId ?? 'local');
+  invalidateDeviceResource(deviceId, 'management/vscode-tunnel');
 }
 
 function cachedStatus(deviceId: string | null) {

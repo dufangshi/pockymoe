@@ -6,15 +6,11 @@ test('production bundle applies running rings, steady agent colour and request s
     await expect(page.locator('html')).toHaveAttribute('data-audit-ready', 'true');
     await expect(page.locator('html')).toHaveAttribute('data-theme-preset', theme);
     const avatar = page.locator('[data-audit="tabs"] .matter-thread-avatar').first();
-    if (theme === 'classic') {
-      await expect(page.locator('[data-audit="tabs"] .matter-status-dot[data-status="running"]')).toBeVisible();
-    } else {
-      await expect(avatar).toBeVisible();
-      const ring = await avatar.evaluate(el => ({ shadow: getComputedStyle(el).boxShadow, token: getComputedStyle(el).getPropertyValue('--tab-ring').trim() }));
-      expect(ring.token).not.toBe('');
-      expect(ring.shadow).toContain('2px');
-      expect(ring.shadow).toContain('4.5px');
-    }
+    await expect(avatar).toBeVisible();
+    const ring = await avatar.evaluate(el => ({ shadow: getComputedStyle(el).boxShadow, token: getComputedStyle(el).getPropertyValue('--tab-ring').trim() }));
+    expect(ring.token).not.toBe('');
+    expect(ring.shadow).toContain('2px');
+    expect(ring.shadow).toContain('4.5px');
     const running = page.locator('[data-audit="status"] .matter-status-dot[data-status="running"]');
     await expect(running).toHaveCSS('opacity', '1');
     if (theme === 'terminal') await expect(running).toHaveCSS('border-top-width', '0px');
@@ -40,7 +36,7 @@ test('production bundle applies running rings, steady agent colour and request s
 
     await expect(badge).toHaveCSS('color', color);
     await page.emulateMedia({ reducedMotion: 'reduce' });
-    if (theme !== 'classic') await expect(avatar).not.toHaveCSS('box-shadow', 'none');
+    await expect(avatar).not.toHaveCSS('box-shadow', 'none');
     await expect(badge).toHaveCSS('color', color);
     await expect(spinner).toHaveCSS('animation-name', 'none');
     await page.emulateMedia({ reducedMotion: 'no-preference' });

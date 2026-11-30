@@ -26,7 +26,7 @@ use crate::actor::{
 use crate::files::{write_file_with_scope, WriteScope};
 use crate::import_id::session_ids_match;
 
-use super::adapter::{adapter_for, SessionSettingOp};
+use super::adapter::{adapter_for, SessionSettingOp, SteeringMode};
 use super::capabilities::{negotiate, parse_commands, NegotiatedCaps, NegotiatedCommand};
 use super::catalog::{
     builtin_agents, classify_availability, command_program, parse_command_models, AcpAgentDef,
@@ -56,6 +56,10 @@ mod release_tests;
 #[cfg(all(test, unix))]
 #[path = "completion_tests.rs"]
 mod completion_tests;
+
+#[cfg(all(test, unix))]
+#[path = "antigravity_steer_tests.rs"]
+mod antigravity_steer_tests;
 
 #[cfg(all(test, unix))]
 #[path = "compact_tests.rs"]
@@ -106,6 +110,10 @@ struct ActiveTurn {
     background_owned: bool,
     cancel: CancellationToken,
     pending_prompts: usize,
+    /// Set once every in-flight prompt request of a concurrent-prompt-steered
+    /// turn has answered, so a steer arriving during the post-turn drain is
+    /// rejected and becomes a new turn instead of a detached prompt.
+    prompt_settled: bool,
     continuations: mpsc::UnboundedSender<BoxFuture<'static, Result<Value>>>,
 }
 
@@ -2779,7 +2787,10 @@ impl AgentRuntime for AcpRuntime {
             .unwrap_or_default(),
             None => Vec::new(),
         };
-        let claude_sequence = {
+        let steering_mode = adapter.steering_mode();
+        let accepts_continuations =
+            adapter_id == "claude" || steering_mode == SteeringMode::ConcurrentPrompt;
+        let (claude_sequence, eager_prompt_rpc) = {
             let mut sessions = self.inner.sessions.lock().await;
             let live = sessions
                 .get_mut(&input.provider_session_id)
@@ -2794,8 +2805,32 @@ impl AgentRuntime for AcpRuntime {
                 background_owned: false,
                 cancel: cancel.clone(),
                 pending_prompts: 0,
+                prompt_settled: false,
                 continuations: continuation_tx,
             });
+            // Write the initial prompt under `sessions` for concurrent-prompt
+            // steering so a mid-turn steer can never be written ahead of it.
+            let eager_prompt_rpc =
+                if steering_mode == SteeringMode::ConcurrentPrompt && dsh_goal_command.is_none() {
+                    match process
+                        .begin_request(
+                            "session/prompt",
+                            json!({
+                                "sessionId": session_id,
+                                "prompt": prompt_blocks
+                            }),
+                        )
+                        .await
+                    {
+                        Ok(rpc) => Some(rpc),
+                        Err(err) => {
+                            live.active = None;
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    None
+                };
             if input.hidden {
                 live.load.touch();
             } else {
@@ -2809,9 +2844,11 @@ impl AgentRuntime for AcpRuntime {
                 // DSH fixes the run mode at its first turn; the next read confirms.
                 meta.insert("presetLocked".into(), Value::Bool(true));
             }
-            live.claude_lifecycle.begin_turn()
+            (live.claude_lifecycle.begin_turn(), eager_prompt_rpc)
         };
         let mut adapter_usage = super::usage::AdapterUsageAccumulator::default();
+        let mut prompt_usage = super::usage::PromptUsageAccumulator::default();
+        let mut next_prompt_seq = 1u64;
         let host_state = process.execution.is_none();
         let mut usage_reader = (adapter_id == "codex" && host_state)
             .then(|| super::usage::CodexUsageReader::new(&session_id));
@@ -2864,7 +2901,9 @@ impl AgentRuntime for AcpRuntime {
         let mut dsh_running = false;
         let prompt_rpc: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<Value>> + Send + '_>,
-        > = if let Some(bridge) = dsh_goal_command {
+        > = if let Some(rpc) = eager_prompt_rpc {
+            rpc
+        } else if let Some(bridge) = dsh_goal_command {
             let (session_id, line) = (session_id.clone(), input.prompt.clone());
             dsh_goal_active = true;
             Box::pin(async move {
@@ -2890,9 +2929,9 @@ impl AgentRuntime for AcpRuntime {
             });
         }
         let mut prompt_requests = FuturesUnordered::new();
-        prompt_requests.push(Box::pin(async move { (false, prompt_rpc.await) })
+        prompt_requests.push(Box::pin(async move { (false, 1u64, prompt_rpc.await) })
             as std::pin::Pin<
-                Box<dyn std::future::Future<Output = (bool, Result<Value>)> + Send + '_>,
+                Box<dyn std::future::Future<Output = (bool, u64, Result<Value>)> + Send + '_>,
             >);
         let mut prompt_done = false;
         let mut cancel_sent = false;
@@ -2902,21 +2941,26 @@ impl AgentRuntime for AcpRuntime {
         let mut coalesced_ready_since = None;
         let mut draining_coalesced = false;
         let mut outcome = loop {
-            let (sdk_pending, sdk_waiting, pending_prompts) = if adapter_id == "claude" {
+            let (sdk_pending, sdk_waiting, pending_prompts) = if accepts_continuations {
                 let mut sessions = self.inner.sessions.lock().await;
                 sessions
                     .get_mut(&input.provider_session_id)
                     .map(|live| {
-                        let sdk_pending = live.claude_lifecycle.background_pending();
-                        if let Some(active) = live.active.as_mut() {
-                            active.background_owned = sdk_pending
-                                || claude_usage_reader
-                                    .as_ref()
-                                    .is_some_and(|reader| reader.background_pending());
-                        }
+                        let (sdk_pending, sdk_waiting) = if adapter_id == "claude" {
+                            let sdk_pending = live.claude_lifecycle.background_pending();
+                            if let Some(active) = live.active.as_mut() {
+                                active.background_owned = sdk_pending
+                                    || claude_usage_reader
+                                        .as_ref()
+                                        .is_some_and(|reader| reader.background_pending());
+                            }
+                            (sdk_pending, live.claude_lifecycle.waiting_count())
+                        } else {
+                            (false, 0)
+                        };
                         (
                             sdk_pending,
-                            live.claude_lifecycle.waiting_count(),
+                            sdk_waiting,
                             live.active
                                 .as_ref()
                                 .map_or(0, |active| active.pending_prompts),
@@ -2951,30 +2995,47 @@ impl AgentRuntime for AcpRuntime {
                     cancel_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                     let _ = process.notify("session/cancel", json!({ "sessionId": session_id })).await;
                 }
-                _ = tokio::time::sleep_until(cancel_deadline), if cancel_sent && !prompt_done => {
+                _ = tokio::time::sleep_until(cancel_deadline), if cancel_sent && (!prompt_done || pending_prompts > 0) => {
                     // Never reuse a session while its previous prompt may still be
                     // executing. A stalled cancellation must resume a fresh process.
                     let _ = process.shutdown().await;
                     discard_session = true;
                     break TurnOutcome::Interrupted;
                 }
-                continuation = continuation_rx.recv(), if adapter_id == "claude" && !cancel_sent => {
+                continuation = continuation_rx.recv(), if accepts_continuations => {
                     if let Some(response) = continuation {
-                        prompt_requests.push(Box::pin(async move { (true, response.await) }));
+                        next_prompt_seq += 1;
+                        let seq = next_prompt_seq;
+                        prompt_requests.push(Box::pin(async move { (true, seq, response.await) }));
                         prompt_done = false;
                     }
                 }
                 result = prompt_requests.next(), if !prompt_requests.is_empty() => {
-                    let (continuation, result) = result.expect("nonempty prompt response queue");
-                    if continuation {
+                    let (continuation, prompt_seq, result) = result.expect("nonempty prompt response queue");
+                    let remaining_continuations = if continuation || steering_mode == SteeringMode::ConcurrentPrompt {
                         let mut sessions = self.inner.sessions.lock().await;
                         if let Some(active) = sessions.get_mut(&input.provider_session_id).and_then(|live| live.active.as_mut()) {
-                            active.pending_prompts = active.pending_prompts.saturating_sub(1);
+                            if continuation {
+                                active.pending_prompts = active.pending_prompts.saturating_sub(1);
+                            }
+                            if steering_mode == SteeringMode::ConcurrentPrompt
+                                && prompt_requests.is_empty()
+                                && active.pending_prompts == 0
+                            {
+                                active.prompt_settled = true;
+                            }
+                            active.pending_prompts
+                        } else {
+                            0
                         }
-                    }
+                    } else {
+                        0
+                    };
                     match result {
                         Ok(response) => {
+                            let mut adapter_billed = false;
                             if let Some(usage) = adapter.billing_usage(&response).and_then(|usage| adapter_usage.apply(usage)) {
+                                adapter_billed = true;
                                 emit_usage(&bus, &input.thread_id, &input.turn_id, usage, input.hidden);
                             }
                             if let Some(context) = adapter.context_usage(&response, &harness_state) {
@@ -2993,10 +3054,20 @@ impl AgentRuntime for AcpRuntime {
                                     emit_mapped(&bus, &input.thread_id, &input.turn_id, mapper.native_task_notification(&notice), input.hidden);
                                 }
                             }
-                            if let Some(usage) = response.get("usage").filter(|v| v.is_object() && !matches!(adapter_id.as_str(), "codex" | "copilot")) {
-                                emit_usage(&bus, &input.thread_id, &input.turn_id, usage.clone(), input.hidden);
+                            if !adapter_billed {
+                                if let Some(usage) = response
+                                    .get("usage")
+                                    .filter(|v| v.is_object() && !matches!(adapter_id.as_str(), "codex" | "copilot"))
+                                    .and_then(|usage| prompt_usage.apply(prompt_seq, usage))
+                                {
+                                    emit_usage(&bus, &input.thread_id, &input.turn_id, usage, input.hidden);
+                                }
                             }
-                            if response.get("stopReason").and_then(Value::as_str) == Some("cancelled") && !draining_coalesced {
+                            let last_prompt = prompt_requests.is_empty() && remaining_continuations == 0;
+                            if response.get("stopReason").and_then(Value::as_str) == Some("cancelled")
+                                && !draining_coalesced
+                                && (steering_mode != SteeringMode::ConcurrentPrompt || last_prompt)
+                            {
                                 cancel.cancel();
                                 cancel_sent = true;
                             }
@@ -3008,6 +3079,12 @@ impl AgentRuntime for AcpRuntime {
                         },
                         Err(err) => {
                             if cancel_sent || cancel.is_cancelled() {
+                                if (!prompt_requests.is_empty() || remaining_continuations > 0)
+                                    && !process.exited().await.unwrap_or(true)
+                                {
+                                    prompt_done = prompt_requests.is_empty();
+                                    continue;
+                                }
                                 discard_session = process.exited().await.unwrap_or(true);
                                 break TurnOutcome::Interrupted;
                             }
@@ -3284,7 +3361,7 @@ impl AgentRuntime for AcpRuntime {
                 // not discard that output. An active DSH goal gets time for
                 // its driver to admit the next round.
                 _ = tokio::time::sleep(Duration::from_millis(if dsh_goal_active { 3000 } else { 250 })),
-                    if prompt_done && (pending_prompts == 0 || cancel.is_cancelled()) && ((!dsh_running && !claude_background_pending) || cancel.is_cancelled()) => {
+                    if prompt_done && pending_prompts == 0 && ((!dsh_running && !claude_background_pending) || cancel.is_cancelled()) => {
                     // A waiting steer may have been admitted while this timer
                     // was armed. Check under the delivery lock before retiring
                     // the output owner, then prevent further handoffs.
@@ -3889,12 +3966,52 @@ impl AgentRuntime for AcpRuntime {
             if !live.negotiated.steer {
                 bail!("this harness does not support steering");
             }
+            let steering_mode = adapter_for(&live.adapter_id).steering_mode();
             if !live.active.as_ref().is_some_and(|active| {
                 active.turn_id == turn_id
                     && !active.cancel.is_cancelled()
                     && !active.continuations.is_closed()
+                    && (steering_mode != SteeringMode::ConcurrentPrompt || !active.prompt_settled)
             }) {
                 bail!("conflict: The active turn finished before this prompt could be steered.");
+            }
+            if steering_mode == SteeringMode::ConcurrentPrompt {
+                // Antigravity steers by sending a concurrent `session/prompt`
+                // while holding `sessions` so turn exit cannot race between
+                // `prompt_settled` and registering the pending prompt continuation.
+                let process = live.process.clone();
+                let provider_session_id = live.session_id.clone();
+                if !process.connection_open().await {
+                    bail!("ACP turn output owner is unavailable");
+                }
+                let active = live.active.as_mut().ok_or_else(|| {
+                    anyhow!(
+                        "conflict: The active turn finished before this prompt could be steered."
+                    )
+                })?;
+                active.pending_prompts += 1;
+                let response = match process
+                    .begin_request(
+                        "session/prompt",
+                        json!({
+                            "sessionId": provider_session_id,
+                            "prompt": [{ "type": "text", "text": prompt }]
+                        }),
+                    )
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(err) => {
+                        active.pending_prompts = active.pending_prompts.saturating_sub(1);
+                        return Err(err);
+                    }
+                };
+                if active.continuations.send(response).is_err() {
+                    active.pending_prompts = active.pending_prompts.saturating_sub(1);
+                    bail!("ACP turn output owner closed during delivery");
+                }
+                live.load.prompt();
+                return Ok(());
             }
             let background_owned = live.adapter_id == "claude"
                 && live
@@ -5492,6 +5609,25 @@ pub(crate) fn emit_mapped(
     }
     if let Some(usage) = mapped.usage {
         emit_usage(bus, thread_id, turn_id, usage, hidden);
+    }
+    for signal in mapped.timing {
+        let payload = match signal {
+            crate::acp::mapper::TimingSignal::AnswerDelta { bytes } => {
+                json!({ "turnId": turn_id, "kind": "answerDelta", "bytes": bytes })
+            }
+            crate::acp::mapper::TimingSignal::Wait { id, running } => {
+                json!({ "turnId": turn_id, "kind": "wait", "id": id, "running": running })
+            }
+            crate::acp::mapper::TimingSignal::RequestEnd => {
+                json!({ "turnId": turn_id, "kind": "requestEnd" })
+            }
+        };
+        bus.emit(ThreadEventEnvelope {
+            event_type: pockymoe_protocol::ThreadEventType::RuntimeTimingUpdated,
+            thread_id: thread_id.into(),
+            timestamp: now_rfc3339(),
+            payload,
+        });
     }
     if let Some(active_subagents) = mapped.active_subagents {
         bus.emit(ThreadEventEnvelope {

@@ -12,6 +12,8 @@ function createCaches() {
     isCurrent: () => revision === sessionRevision(),
     recentThreadDetails: cacheMap<ThreadDetailDto>(revision),
     pendingThreadDetails: cacheMap<Promise<ThreadDetailDto>>(revision),
+    navigationPreparedKeys: new Set<string>(),
+    recentPrepareErrors: cacheMap<{ error: unknown; at: number }>(revision),
     recentRelayAccess: cacheMap<RelayEffectiveAccessDto>(revision),
     lastThreadLists: cacheMap<ThreadDto[]>(revision),
   };
@@ -20,6 +22,7 @@ let caches = createCaches();
 function invalidateIfChanged() {
   if (caches.isCurrent()) return;
   caches.recentThreadDetails.clear(); caches.pendingThreadDetails.clear();
+  caches.navigationPreparedKeys.clear(); caches.recentPrepareErrors.clear();
   caches.recentRelayAccess.clear(); caches.lastThreadLists.clear();
   caches = createCaches();
 }
@@ -30,4 +33,9 @@ export function rememberThreadDetail(cache: ReturnType<typeof getThreadCaches>, 
   if (!cache.isCurrent()) return;
   cache.recentThreadDetails.delete(key); cache.recentThreadDetails.set(key, detail);
   while (cache.recentThreadDetails.size > 12) cache.recentThreadDetails.delete(cache.recentThreadDetails.keys().next().value!);
+}
+/** True when a thread's initial detail page is already warm in the bounded cache. */
+export function hasPreparedThread(threadId: string, deviceId: string | null) {
+  const caches = getThreadCaches();
+  return caches.recentThreadDetails.has(`${deviceId ?? 'local'}:${threadId}`);
 }

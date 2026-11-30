@@ -1,12 +1,13 @@
 //! Indexed turn summaries; never load transcript/tool payloads or contact a harness.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Result};
-use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Timelike, Utc};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::usage_accounting::{CatalogPricing, ModelUsage, TrustedSpeed, UsageSum};
 use crate::Supervisor;
 
 enum Zone {
@@ -40,9 +41,17 @@ impl Zone {
             Self::Offset(zone) => at.with_timezone(zone).hour(),
         }
     }
+
+    fn weekday(&self, at: DateTime<Utc>) -> usize {
+        match self {
+            Self::Iana(zone) => at.with_timezone(zone).weekday().num_days_from_monday() as usize,
+            Self::Offset(zone) => at.with_timezone(zone).weekday().num_days_from_monday() as usize,
+        }
+    }
 }
 
 const ORIGINS: [&str; 5] = ["owner", "guest", "agent", "automation", "unknown"];
+const MAX_THREADS: usize = 300;
 
 fn days(range: &str) -> Result<i64> {
     match range {
@@ -70,19 +79,443 @@ pub fn validate_origin(origin: &str) -> Result<()> {
 #[serde(rename_all = "camelCase")]
 struct Bucket {
     #[serde(flatten)]
-    usage: crate::usage_accounting::UsageSum,
+    usage: UsageSum,
     failed: u64,
 }
 impl Bucket {
     fn empty() -> Self {
         Self {
-            usage: crate::usage_accounting::UsageSum::empty(),
+            usage: UsageSum::empty(),
             failed: 0,
         }
     }
-    fn add(&mut self, failed: bool, rows: &[crate::usage_accounting::ModelUsage]) {
+    fn add(&mut self, failed: bool, rows: &[ModelUsage]) {
         self.failed += u64::from(failed);
         self.usage.add_turn(rows);
+    }
+}
+
+#[derive(Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SeriesTotals {
+    turns: u64,
+    tokens: u64,
+    input_tokens: u64,
+    cached_tokens: u64,
+    cache_write_tokens: u64,
+    output_tokens: u64,
+    cost_usd: Option<f64>,
+    unpriced_tokens: u64,
+}
+
+impl SeriesTotals {
+    fn empty() -> Self {
+        Self {
+            cost_usd: Some(0.0),
+            ..Self::default()
+        }
+    }
+
+    fn add_turn(&mut self, rows: &[ModelUsage]) {
+        if self.turns == 0 {
+            self.cost_usd = None;
+        }
+        self.turns += 1;
+        for row in rows {
+            if let Some(t) = &row.tokens {
+                self.tokens = self.tokens.saturating_add(t.total_tokens);
+                self.input_tokens = self.input_tokens.saturating_add(t.input_tokens);
+                self.cached_tokens = self.cached_tokens.saturating_add(t.cached_input_tokens);
+                self.cache_write_tokens = self
+                    .cache_write_tokens
+                    .saturating_add(t.cache_write_input_tokens);
+                self.output_tokens = self.output_tokens.saturating_add(t.output_tokens);
+                if row.cost.is_none() {
+                    self.unpriced_tokens = self.unpriced_tokens.saturating_add(t.total_tokens);
+                }
+            }
+            if let Some(cost) = row.cost {
+                self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + cost);
+            }
+        }
+    }
+
+    fn merge_from(&mut self, other: &SeriesTotals) {
+        if other.turns == 0 {
+            return;
+        }
+        if self.turns == 0 {
+            self.cost_usd = None;
+        }
+        self.turns += other.turns;
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        if let Some(cost) = other.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + cost);
+        }
+        self.unpriced_tokens = self.unpriced_tokens.saturating_add(other.unpriced_tokens);
+    }
+}
+
+struct SeriesBucketAcc {
+    totals: SeriesTotals,
+    by_model: BTreeMap<String, SeriesTotals>,
+    by_family: BTreeMap<&'static str, SeriesTotals>,
+}
+
+impl SeriesBucketAcc {
+    fn empty() -> Self {
+        Self {
+            totals: SeriesTotals::empty(),
+            by_model: BTreeMap::new(),
+            by_family: BTreeMap::new(),
+        }
+    }
+
+    fn add_turn(
+        &mut self,
+        parts: &[ModelUsage],
+        per_model: &BTreeMap<&str, Vec<ModelUsage>>,
+        per_family: &BTreeMap<&'static str, Vec<ModelUsage>>,
+    ) {
+        self.totals.add_turn(parts);
+        for (model, rows) in per_model {
+            self.by_model
+                .entry((*model).to_owned())
+                .or_insert_with(SeriesTotals::empty)
+                .add_turn(rows);
+        }
+        for (family, rows) in per_family {
+            self.by_family
+                .entry(*family)
+                .or_insert_with(SeriesTotals::empty)
+                .add_turn(rows);
+        }
+    }
+
+    fn merge_from(&mut self, other: SeriesBucketAcc) {
+        self.totals.merge_from(&other.totals);
+        for (model, totals) in other.by_model {
+            self.by_model
+                .entry(model)
+                .or_insert_with(SeriesTotals::empty)
+                .merge_from(&totals);
+        }
+        for (family, totals) in other.by_family {
+            self.by_family
+                .entry(family)
+                .or_insert_with(SeriesTotals::empty)
+                .merge_from(&totals);
+        }
+    }
+
+    fn into_json(self, key: String) -> Value {
+        let mut by_model: Vec<_> = self.by_model.into_iter().collect();
+        by_model.sort_by(|a, b| b.1.tokens.cmp(&a.1.tokens).then_with(|| a.0.cmp(&b.0)));
+        let mut by_family: Vec<_> = self.by_family.into_iter().collect();
+        by_family.sort_by(|a, b| b.1.tokens.cmp(&a.1.tokens).then_with(|| a.0.cmp(b.0)));
+        let mut v = json!(self.totals);
+        v["key"] = json!(key);
+        v["byModel"] = json!(by_model
+            .into_iter()
+            .map(|(model, entry)| {
+                let mut m = json!(entry);
+                m["model"] = json!(model);
+                m
+            })
+            .collect::<Vec<_>>());
+        v["byFamily"] = json!(by_family
+            .into_iter()
+            .map(|(family, entry)| {
+                let mut f = json!(entry);
+                f["family"] = json!(family);
+                f
+            })
+            .collect::<Vec<_>>());
+        v
+    }
+}
+
+#[derive(Default)]
+struct SpeedAcc {
+    speed_turns: u64,
+    output_tokens: u64,
+    output_time_ms: u64,
+    first_token_ms_sum: f64,
+    first_token_requests: u64,
+}
+
+impl SpeedAcc {
+    fn add(&mut self, speed: TrustedSpeed) {
+        if speed.output_tokens > 0 && speed.output_time_ms > 0 {
+            self.speed_turns += 1;
+            self.output_tokens = self.output_tokens.saturating_add(speed.output_tokens);
+            self.output_time_ms = self.output_time_ms.saturating_add(speed.output_time_ms);
+        }
+        if speed.first_token_requests > 0 && speed.first_token_ms_sum > 0.0 {
+            self.first_token_ms_sum += speed.first_token_ms_sum;
+            self.first_token_requests = self
+                .first_token_requests
+                .saturating_add(speed.first_token_requests);
+        }
+    }
+}
+
+#[derive(Default)]
+struct EfficiencyAcc {
+    turns: u64,
+    completed: u64,
+    failed: u64,
+    interrupted: u64,
+    durations: Vec<u64>,
+    speed: SpeedAcc,
+}
+
+#[derive(Clone, Copy)]
+enum RawBucketKey {
+    Hour(u32),
+    Date(NaiveDate),
+}
+
+impl Ord for RawBucketKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Hour(a), Self::Hour(b)) => a.cmp(b),
+            (Self::Date(a), Self::Date(b)) => a.cmp(b),
+            (Self::Hour(_), Self::Date(_)) => std::cmp::Ordering::Less,
+            (Self::Date(_), Self::Hour(_)) => std::cmp::Ordering::Greater,
+        }
+    }
+}
+impl PartialOrd for RawBucketKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for RawBucketKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for RawBucketKey {}
+
+#[derive(Default, Clone)]
+struct ThreadBucketVal {
+    tokens: u64,
+    cost_usd: Option<f64>,
+    turns: u64,
+}
+
+impl ThreadBucketVal {
+    fn add(&mut self, parts: &[ModelUsage]) {
+        self.turns += 1;
+        for row in parts {
+            if let Some(t) = &row.tokens {
+                self.tokens = self.tokens.saturating_add(t.total_tokens);
+            }
+            if let Some(c) = row.cost {
+                self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
+            }
+        }
+    }
+
+    fn merge_from(&mut self, other: &ThreadBucketVal) {
+        self.turns += other.turns;
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        if let Some(c) = other.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
+        }
+    }
+}
+
+struct ThreadAcc {
+    thread_id: String,
+    title: String,
+    workspace_id: Option<String>,
+    workspace_label: Option<String>,
+    provider: Option<String>,
+    agent_id: Option<String>,
+    parent_thread_id: Option<String>,
+    root_thread_id: Option<String>,
+    deleted: bool,
+    is_others: bool,
+    others_count: u64,
+    last_activity_at: Option<String>,
+    usage: UsageSum,
+    models: BTreeMap<String, (u64, u64)>, // model -> (tokens, turns)
+    buckets: BTreeMap<RawBucketKey, ThreadBucketVal>,
+}
+
+impl ThreadAcc {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        thread_id: String,
+        title: String,
+        workspace_id: Option<String>,
+        workspace_label: Option<String>,
+        provider: Option<String>,
+        agent_id: Option<String>,
+        parent_thread_id: Option<String>,
+        root_thread_id: Option<String>,
+        deleted: bool,
+    ) -> Self {
+        Self {
+            thread_id,
+            title,
+            workspace_id,
+            workspace_label,
+            provider,
+            agent_id,
+            parent_thread_id,
+            root_thread_id,
+            deleted,
+            is_others: false,
+            others_count: 0,
+            last_activity_at: None,
+            usage: UsageSum::empty(),
+            models: BTreeMap::new(),
+            buckets: BTreeMap::new(),
+        }
+    }
+
+    fn add_turn(
+        &mut self,
+        parts: &[ModelUsage],
+        per_model: &BTreeMap<&str, Vec<ModelUsage>>,
+        last: &Option<String>,
+        bucket_key: Option<RawBucketKey>,
+    ) {
+        self.usage.add_turn(parts);
+        if *last > self.last_activity_at {
+            self.last_activity_at = last.clone();
+        }
+        for (model, rows) in per_model {
+            let entry = self.models.entry((*model).to_owned()).or_insert((0, 0));
+            let tok: u64 = rows
+                .iter()
+                .filter_map(|r| r.tokens.as_ref().map(|t| t.total_tokens))
+                .sum();
+            entry.0 = entry.0.saturating_add(tok);
+            entry.1 += 1;
+        }
+        if let Some(key) = bucket_key {
+            self.buckets.entry(key).or_default().add(parts);
+        }
+    }
+
+    fn merge_other(&mut self, other: ThreadAcc) {
+        self.others_count += 1;
+        self.usage.merge_from(&other.usage);
+        if other.last_activity_at > self.last_activity_at {
+            self.last_activity_at = other.last_activity_at;
+        }
+        for (model, (tok, turns)) in other.models {
+            let entry = self.models.entry(model).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(tok);
+            entry.1 += turns;
+        }
+        for (k, v) in other.buckets {
+            self.buckets.entry(k).or_default().merge_from(&v);
+        }
+    }
+
+    fn into_json(self, granularity: &str) -> Value {
+        let mut models: Vec<_> = self.models.into_iter().collect();
+        models.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
+        if self.is_others {
+            models.truncate(12);
+        }
+        let mut collapsed: BTreeMap<String, ThreadBucketVal> = BTreeMap::new();
+        for (raw_key, val) in self.buckets {
+            let key = format_bucket_key(raw_key, granularity);
+            collapsed.entry(key).or_default().merge_from(&val);
+        }
+        let mut v = json!(self.usage);
+        v["threadId"] = json!(self.thread_id);
+        v["title"] = json!(self.title);
+        v["workspaceId"] = json!(self.workspace_id);
+        v["workspaceLabel"] = json!(self.workspace_label);
+        v["provider"] = json!(self.provider);
+        v["agentId"] = json!(self.agent_id);
+        v["parentThreadId"] = json!(self.parent_thread_id);
+        v["rootThreadId"] = json!(self.root_thread_id);
+        v["lastActivityAt"] = json!(self.last_activity_at);
+        if self.deleted {
+            v["deleted"] = json!(true);
+        }
+        if self.is_others {
+            v["isOthers"] = json!(true);
+            v["othersCount"] = json!(self.others_count);
+        }
+        v["models"] = json!(models
+            .into_iter()
+            .map(
+                |(model, (tokens, turns))| json!({"model": model, "tokens": tokens, "turns": turns})
+            )
+            .collect::<Vec<_>>());
+        v["series"] = json!(collapsed
+            .into_iter()
+            .map(|(key, val)| json!({"key": key, "tokens": val.tokens, "costUsd": val.cost_usd, "turns": val.turns}))
+            .collect::<Vec<_>>());
+        v
+    }
+}
+
+#[derive(Default)]
+struct PrevGroupSum {
+    input_tokens: u64,
+    cached_tokens: u64,
+    tokens: u64,
+    cost_usd: Option<f64>,
+}
+
+impl PrevGroupSum {
+    fn add(&mut self, rows: &[ModelUsage]) {
+        for row in rows {
+            if let Some(t) = &row.tokens {
+                self.tokens = self.tokens.saturating_add(t.total_tokens);
+                self.input_tokens = self.input_tokens.saturating_add(t.input_tokens);
+                self.cached_tokens = self.cached_tokens.saturating_add(t.cached_input_tokens);
+            }
+            if let Some(c) = row.cost {
+                self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + c);
+            }
+        }
+    }
+}
+
+fn duration_stats(durations: &mut [u64]) -> (Option<f64>, Option<f64>) {
+    if durations.is_empty() {
+        return (None, None);
+    }
+    durations.sort_unstable();
+    let avg = durations.iter().map(|d| *d as f64).sum::<f64>() / durations.len() as f64;
+    let m = durations.len() / 2;
+    let p50 = if durations.len() % 2 == 0 {
+        (durations[m - 1] as f64 + durations[m] as f64) / 2.0
+    } else {
+        durations[m] as f64
+    };
+    (Some(avg), Some(p50))
+}
+
+fn week_monday(date: NaiveDate) -> NaiveDate {
+    date - Duration::days(date.weekday().num_days_from_monday() as i64)
+}
+
+fn format_bucket_key(raw: RawBucketKey, granularity: &str) -> String {
+    match raw {
+        RawBucketKey::Hour(h) => format!("{h:02}"),
+        RawBucketKey::Date(d) => match granularity {
+            "week" => week_monday(d).to_string(),
+            "month" => format!("{:04}-{:02}", d.year(), d.month()),
+            _ => d.to_string(),
+        },
     }
 }
 
@@ -121,8 +554,12 @@ fn summarize_origin(
     let today = zone.date(now);
     let count = days(range)?;
     let first = (count > 0).then(|| today - Duration::days(count - 1));
-    let lower =
-        first.map(|d| (d.and_hms_opt(0, 0, 0).unwrap().and_utc() - Duration::days(1)).to_rfc3339());
+    let prev_first = first.map(|f| f - Duration::days(count));
+    // Include the preceding period of equal length in the same bounded index scan.
+    let lower = prev_first
+        .map(|d| (d.and_hms_opt(0, 0, 0).unwrap().and_utc() - Duration::days(1)).to_rfc3339());
+    let mut pricing = CatalogPricing::new(catalog, now);
+
     let mut daily: BTreeMap<String, Bucket> = BTreeMap::new();
     if let Some(first) = first {
         for day in 0..count {
@@ -131,26 +568,62 @@ fn summarize_origin(
     }
     let mut hourly =
         (range == "today").then(|| (0..24).map(|_| Bucket::empty()).collect::<Vec<_>>());
-    let mut models: BTreeMap<String, crate::usage_accounting::UsageSum> = BTreeMap::new();
-    let mut origins: BTreeMap<&str, crate::usage_accounting::UsageSum> = ORIGINS
+    let mut series_raw: BTreeMap<RawBucketKey, SeriesBucketAcc> = BTreeMap::new();
+    if range == "today" {
+        for hour in 0..24 {
+            series_raw.insert(RawBucketKey::Hour(hour), SeriesBucketAcc::empty());
+        }
+    } else if let Some(first) = first {
+        for day in 0..count {
+            series_raw.insert(
+                RawBucketKey::Date(first + Duration::days(day)),
+                SeriesBucketAcc::empty(),
+            );
+        }
+    }
+
+    let mut models: BTreeMap<String, (UsageSum, Option<String>)> = BTreeMap::new();
+    let mut families: BTreeMap<&'static str, (UsageSum, Option<String>)> = BTreeMap::new();
+    let mut agents: BTreeMap<String, (UsageSum, Option<String>)> = BTreeMap::new();
+    let mut origins: BTreeMap<&str, (UsageSum, Option<String>)> = ORIGINS
         .into_iter()
-        .map(|o| (o, crate::usage_accounting::UsageSum::empty()))
+        .map(|o| (o, (UsageSum::empty(), None)))
         .collect();
     let mut workspaces: BTreeMap<String, (String, Bucket, Option<String>)> = BTreeMap::new();
-    let mut threads: BTreeMap<String, (String, String, u64, u64)> = BTreeMap::new();
+    let mut longest_threads: BTreeMap<String, (String, String, u64, u64)> = BTreeMap::new();
+    let mut by_thread_map: BTreeMap<String, ThreadAcc> = BTreeMap::new();
+    let mut deleted_thread: Option<ThreadAcc> = None;
+    let mut efficiency_map: BTreeMap<String, EfficiencyAcc> = BTreeMap::new();
+    let mut activity = [[0u64; 24]; 7];
+
     let mut totals = Bucket::empty();
     let (mut completed, mut interrupted, mut undated) = (0u64, 0u64, 0u64);
     let mut durations = Vec::new();
+    let mut total_speed = SpeedAcc::default();
+
+    let mut prev_totals = Bucket::empty();
+    let (mut prev_completed, mut prev_interrupted) = (0u64, 0u64);
+    let mut prev_durations = Vec::new();
+    let mut prev_speed = SpeedAcc::default();
+    let mut prev_by_family: BTreeMap<&'static str, PrevGroupSum> = BTreeMap::new();
+    let mut prev_by_model: BTreeMap<String, PrevGroupSum> = BTreeMap::new();
+
     // Keep a bounded range scan on the expression index for finite ranges.
     let bounds = if count > 0 {
         "julianday(tt.started_at)>=julianday(?1) AND julianday(tt.started_at)<=julianday(?2)"
     } else {
         "(julianday(tt.started_at) IS NULL OR julianday(tt.started_at)<=julianday(?2)) AND ?1 IS NULL"
     };
-    let sql=format!("SELECT tt.status,tt.started_at,tt.completed_at,tt.model,tt.token_usage_json,
-        tt.pricing_model_key,tt.pricing_tier_key,t.id,t.title,t.workspace_id,w.label,tt.origin
-        FROM all_turn_accounting tt JOIN threads t ON t.id=tt.thread_id LEFT JOIN workspaces w ON w.id=t.workspace_id
-        WHERE tt.history_copy_of IS NULL AND (?3='all' OR tt.origin=?3) AND {bounds}");
+    let sql = format!(
+        "SELECT tt.status,tt.started_at,tt.completed_at,tt.model,tt.token_usage_json,
+        tt.pricing_model_key,tt.pricing_tier_key,tt.thread_id,t.id,t.title,
+        t.workspace_id,w.label,tt.origin,t.provider,t.agent_id,
+        t.parent_thread_id,t.root_thread_id
+        FROM all_turn_accounting tt
+        LEFT JOIN threads t ON t.id=tt.thread_id
+        LEFT JOIN workspaces w ON w.id=t.workspace_id
+        WHERE tt.history_copy_of IS NULL AND (?3='all' OR tt.origin=?3) AND {bounds}"
+    );
     let mut stmt = c.prepare_cached(&sql)?;
     let mut query = stmt.query(params![lower, now.to_rfc3339(), origin])?;
     while let Some(row) = query.next()? {
@@ -160,112 +633,466 @@ fn summarize_origin(
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.with_timezone(&Utc));
         let local = start.map(|s| zone.date(s));
-        if count > 0 && local.is_none_or(|d| d < first.unwrap() || d > today) {
-            continue;
-        }
-        if local.is_none() {
-            undated += 1;
-        }
+        let in_previous = if count > 0 {
+            let Some(d) = local else { continue };
+            if d > today || d < prev_first.unwrap() {
+                continue;
+            }
+            d < first.unwrap()
+        } else {
+            false
+        };
+
         let status: String = row.get(0)?;
         let end: Option<String> = row.get(2)?;
         let model: Option<String> = row.get(3)?;
         let raw: Option<String> = row.get(4)?;
-        let usage: Option<Value> = raw.and_then(|s| serde_json::from_str(&s).ok());
         let price_model: Option<String> = row.get(5)?;
         let tier: Option<String> = row.get(6)?;
-        let id: String = row.get(7)?;
-        let title: String = row.get(8)?;
-        let workspace: String = row.get(9)?;
-        let label: Option<String> = row.get(10)?;
-        let turn_origin: String = row.get(11)?;
-        let parts = crate::usage_accounting::components(
-            usage.as_ref(),
+        let parsed = pricing.parse_turn_usage(
+            raw.as_deref(),
             price_model.as_deref().or(model.as_deref()),
             tier.as_deref(),
-            catalog,
             started.as_deref(),
         );
+        let parts = parsed.parts;
         let failed = status == "failed";
+        let finish = end
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
+        let term_ms = if matches!(status.as_str(), "completed" | "failed" | "interrupted") {
+            start
+                .zip(finish)
+                .filter(|(s, e)| e >= s)
+                .map(|(s, e)| (e - s).num_milliseconds() as u64)
+        } else {
+            None
+        };
+
+        if in_previous {
+            prev_completed += u64::from(status == "completed");
+            prev_interrupted += u64::from(status == "interrupted");
+            prev_totals.add(failed, &parts);
+            if let Some(ms) = term_ms {
+                prev_durations.push(ms);
+            }
+            if let Some(sp) = parsed.speed {
+                prev_speed.add(sp);
+            }
+            let mut per_model: BTreeMap<&str, Vec<ModelUsage>> = BTreeMap::new();
+            let mut per_family: BTreeMap<&'static str, Vec<ModelUsage>> = BTreeMap::new();
+            for part in &parts {
+                per_model.entry(&part.model).or_default().push(part.clone());
+                let fam = crate::usage::model_family(&part.model);
+                per_family.entry(fam).or_default().push(part.clone());
+            }
+            for (fam, rows) in &per_family {
+                prev_by_family.entry(*fam).or_default().add(rows);
+            }
+            for (m, rows) in &per_model {
+                prev_by_model.entry((*m).to_owned()).or_default().add(rows);
+            }
+            continue;
+        }
+
+        if local.is_none() {
+            undated += 1;
+        }
+        let raw_thread_id: String = row.get(7)?;
+        let live_thread_id: Option<String> = row.get(8)?;
+        let title: Option<String> = row.get(9)?;
+        let workspace: Option<String> = row.get(10)?;
+        let label: Option<String> = row.get(11)?;
+        let turn_origin: String = row.get(12)?;
+        let provider: Option<String> = row.get(13)?;
+        let agent_id: Option<String> = row.get(14)?;
+        let parent_thread_id: Option<String> = row.get(15)?;
+        let root_thread_id: Option<String> = row.get(16)?;
+
+        let last = finish
+            .filter(|end| start.is_some_and(|s| *end >= s))
+            .or(start)
+            .map(|d| d.to_rfc3339());
+
         completed += u64::from(status == "completed");
         interrupted += u64::from(status == "interrupted");
         totals.add(failed, &parts);
-        if let Some(local) = local {
+        if let Some(sp) = parsed.speed {
+            total_speed.add(sp);
+        }
+
+        let mut per_model: BTreeMap<&str, Vec<ModelUsage>> = BTreeMap::new();
+        let mut per_family: BTreeMap<&'static str, Vec<ModelUsage>> = BTreeMap::new();
+        for part in &parts {
+            per_model.entry(&part.model).or_default().push(part.clone());
+            let fam = crate::usage::model_family(&part.model);
+            per_family.entry(fam).or_default().push(part.clone());
+        }
+
+        let bucket_key = match (range, local, start) {
+            ("today", Some(_), Some(s)) => Some(RawBucketKey::Hour(zone.hour(s))),
+            (_, Some(d), _) => Some(RawBucketKey::Date(d)),
+            _ => None,
+        };
+
+        if let Some(local_date) = local {
             daily
-                .entry(local.to_string())
+                .entry(local_date.to_string())
                 .or_insert_with(Bucket::empty)
                 .add(failed, &parts);
             if let Some(hours) = &mut hourly {
                 hours[zone.hour(start.unwrap()) as usize].add(failed, &parts);
             }
         }
-        origins
-            .get_mut(turn_origin.as_str())
-            .unwrap()
-            .add_turn(&parts);
-        let mut per_model: BTreeMap<&str, Vec<crate::usage_accounting::ModelUsage>> =
-            BTreeMap::new();
-        for part in &parts {
-            per_model.entry(&part.model).or_default().push(part.clone());
+        if let Some(bk) = bucket_key {
+            series_raw
+                .entry(bk)
+                .or_insert_with(SeriesBucketAcc::empty)
+                .add_turn(&parts, &per_model, &per_family);
         }
-        for (model, parts) in per_model {
-            models
-                .entry(model.to_owned())
-                .or_insert_with(crate::usage_accounting::UsageSum::empty)
-                .add_turn(&parts);
+        if let Some(s) = start {
+            activity[zone.weekday(s)][zone.hour(s) as usize] += 1;
         }
-        let finish = end
+
+        if let Some(orig) = origins.get_mut(turn_origin.as_str()) {
+            orig.0.add_turn(&parts);
+            if last > orig.1 {
+                orig.1 = last.clone();
+            }
+        }
+
+        for (m, rows) in &per_model {
+            let entry = models
+                .entry((*m).to_owned())
+                .or_insert_with(|| (UsageSum::empty(), None));
+            entry.0.add_turn(rows);
+            if last > entry.1 {
+                entry.1 = last.clone();
+            }
+        }
+
+        for (fam, rows) in &per_family {
+            let entry = families
+                .entry(*fam)
+                .or_insert_with(|| (UsageSum::empty(), None));
+            entry.0.add_turn(rows);
+            if last > entry.1 {
+                entry.1 = last.clone();
+            }
+        }
+
+        let agent_key = agent_id
             .as_deref()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&Utc));
-        let last = finish
-            .filter(|end| start.is_some_and(|s| *end >= s))
-            .or(start)
-            .map(|d| d.to_rfc3339());
-        let ws = workspaces.entry(workspace.clone()).or_insert_with(|| {
-            (
-                label.unwrap_or_else(|| workspace.clone()),
-                Bucket::empty(),
-                None,
-            )
-        });
-        ws.1.add(failed, &parts);
-        if last > ws.2 {
-            ws.2 = last;
+            .filter(|s| !s.is_empty())
+            .or(provider.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("unknown")
+            .to_owned();
+        let agent_entry = agents
+            .entry(agent_key)
+            .or_insert_with(|| (UsageSum::empty(), None));
+        agent_entry.0.add_turn(&parts);
+        if last > agent_entry.1 {
+            agent_entry.1 = last.clone();
         }
-        if matches!(status.as_str(), "completed" | "failed" | "interrupted") {
-            if let Some(ms) = start
-                .zip(finish)
-                .filter(|(s, e)| e >= s)
-                .map(|(s, e)| (e - s).num_milliseconds() as u64)
-            {
+
+        if let Some(ref ws_id) = workspace {
+            let ws = workspaces.entry(ws_id.clone()).or_insert_with(|| {
+                (
+                    label.clone().unwrap_or_else(|| ws_id.clone()),
+                    Bucket::empty(),
+                    None,
+                )
+            });
+            ws.1.add(failed, &parts);
+            if last > ws.2 {
+                ws.2 = last.clone();
+            }
+        }
+
+        if let Some(tid) = live_thread_id {
+            let ws_label = label.clone().or_else(|| workspace.clone());
+            let entry = by_thread_map.entry(tid.clone()).or_insert_with(|| {
+                ThreadAcc::new(
+                    tid.clone(),
+                    title.clone().unwrap_or_default(),
+                    workspace.clone(),
+                    ws_label,
+                    provider.clone(),
+                    agent_id.clone(),
+                    parent_thread_id.clone(),
+                    root_thread_id.clone(),
+                    false,
+                )
+            });
+            entry.add_turn(&parts, &per_model, &last, bucket_key);
+
+            if let Some(ms) = term_ms {
                 durations.push(ms);
-                let entry = threads.entry(id).or_insert((title, workspace, 0, 0));
-                entry.2 = entry.2.saturating_add(ms);
-                entry.3 += 1;
+                let l = longest_threads.entry(tid).or_insert((
+                    title.unwrap_or_default(),
+                    workspace.unwrap_or_default(),
+                    0,
+                    0,
+                ));
+                l.2 = l.2.saturating_add(ms);
+                l.3 += 1;
+            }
+        } else {
+            let _ = raw_thread_id;
+            let entry = deleted_thread.get_or_insert_with(|| {
+                ThreadAcc::new(
+                    "__deleted__".into(),
+                    String::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    true,
+                )
+            });
+            entry.add_turn(&parts, &per_model, &last, bucket_key);
+            if let Some(ms) = term_ms {
+                durations.push(ms);
+            }
+        }
+
+        let eff_model = parsed.primary_model.unwrap_or_else(|| "unknown".into());
+        let eff = efficiency_map.entry(eff_model).or_default();
+        eff.turns += 1;
+        eff.completed += u64::from(status == "completed");
+        eff.failed += u64::from(failed);
+        eff.interrupted += u64::from(status == "interrupted");
+        if let Some(ms) = term_ms {
+            eff.durations.push(ms);
+        }
+        if let Some(sp) = parsed.speed {
+            eff.speed.add(sp);
+        }
+    }
+
+    // Determine series granularity and build zero-filled series buckets.
+    let (series_granularity, series_json) = if range == "today" {
+        let out: Vec<Value> = series_raw
+            .into_iter()
+            .map(|(k, acc)| acc.into_json(format_bucket_key(k, "hour")))
+            .collect();
+        ("hour", out)
+    } else if count > 0 {
+        let out: Vec<Value> = series_raw
+            .into_iter()
+            .map(|(k, acc)| acc.into_json(format_bucket_key(k, "day")))
+            .collect();
+        ("day", out)
+    } else {
+        let dates: Vec<NaiveDate> = series_raw
+            .keys()
+            .filter_map(|k| match k {
+                RawBucketKey::Date(d) => Some(*d),
+                RawBucketKey::Hour(_) => None,
+            })
+            .collect();
+        if let (Some(&min_d), Some(&max_d)) = (dates.first(), dates.last()) {
+            let span = (max_d - min_d).num_days();
+            let gran = if span <= 31 {
+                "day"
+            } else if span <= 180 {
+                "week"
+            } else {
+                "month"
+            };
+            let mut buckets: BTreeMap<String, SeriesBucketAcc> = BTreeMap::new();
+            match gran {
+                "day" => {
+                    let mut d = min_d;
+                    while d <= max_d {
+                        buckets.insert(d.to_string(), SeriesBucketAcc::empty());
+                        d += Duration::days(1);
+                    }
+                }
+                "week" => {
+                    let mut d = week_monday(min_d);
+                    let end = week_monday(max_d);
+                    while d <= end {
+                        buckets.insert(d.to_string(), SeriesBucketAcc::empty());
+                        d += Duration::days(7);
+                    }
+                }
+                _ => {
+                    let (mut y, mut m) = (min_d.year(), min_d.month());
+                    let (ey, em) = (max_d.year(), max_d.month());
+                    while (y, m) <= (ey, em) {
+                        buckets.insert(format!("{y:04}-{m:02}"), SeriesBucketAcc::empty());
+                        if m == 12 {
+                            y += 1;
+                            m = 1;
+                        } else {
+                            m += 1;
+                        }
+                    }
+                }
+            }
+            for (k, acc) in series_raw {
+                let key = format_bucket_key(k, gran);
+                buckets
+                    .entry(key)
+                    .or_insert_with(SeriesBucketAcc::empty)
+                    .merge_from(acc);
+            }
+            let out: Vec<Value> = buckets
+                .into_iter()
+                .map(|(key, acc)| acc.into_json(key))
+                .collect();
+            (gran, out)
+        } else {
+            ("day", Vec::new())
+        }
+    };
+
+    // Sort threads by tokens DESC, cap top 300 while retaining parents/roots of kept
+    // threads that also have usage, and fold the tail into one `others` aggregate.
+    let mut thread_list: Vec<ThreadAcc> = by_thread_map.into_values().collect();
+    thread_list.sort_by(|a, b| {
+        b.usage
+            .tokens
+            .cmp(&a.usage.tokens)
+            .then_with(|| a.thread_id.cmp(&b.thread_id))
+    });
+    let mut kept_ids: BTreeSet<String> = thread_list
+        .iter()
+        .take(MAX_THREADS)
+        .map(|t| t.thread_id.clone())
+        .collect();
+    // Keep in-range parent/root threads referenced by top-300 threads so lineages stay intact.
+    let mut needed_ancestors: BTreeSet<String> = BTreeSet::new();
+    for t in thread_list.iter().take(MAX_THREADS) {
+        if let Some(p) = &t.parent_thread_id {
+            needed_ancestors.insert(p.clone());
+        }
+        if let Some(r) = &t.root_thread_id {
+            needed_ancestors.insert(r.clone());
+        }
+    }
+    let mut kept_threads: Vec<ThreadAcc> = Vec::with_capacity(kept_ids.len() + 2);
+    let mut others_acc: Option<ThreadAcc> = None;
+    for t in thread_list {
+        if kept_ids.contains(&t.thread_id) || needed_ancestors.contains(&t.thread_id) {
+            kept_ids.insert(t.thread_id.clone());
+            kept_threads.push(t);
+        } else {
+            let agg = others_acc.get_or_insert_with(|| {
+                let mut o = ThreadAcc::new(
+                    "__others__".into(),
+                    String::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    false,
+                );
+                o.is_others = true;
+                o
+            });
+            agg.merge_other(t);
+        }
+    }
+    // Resolve metadata for any ancestor thread referenced by kept_threads that had 0 turns in range.
+    let mut missing_ancestors: BTreeSet<String> = BTreeSet::new();
+    for t in &kept_threads {
+        if let Some(p) = &t.parent_thread_id {
+            if !kept_ids.contains(p) {
+                missing_ancestors.insert(p.clone());
+            }
+        }
+        if let Some(r) = &t.root_thread_id {
+            if !kept_ids.contains(r) {
+                missing_ancestors.insert(r.clone());
             }
         }
     }
-    durations.sort_unstable();
-    let avg = (!durations.is_empty())
-        .then(|| durations.iter().map(|d| *d as f64).sum::<f64>() / durations.len() as f64);
-    let p50 = if durations.is_empty() {
-        None
-    } else {
-        let m = durations.len() / 2;
-        Some(if durations.len() % 2 == 0 {
-            (durations[m - 1] as f64 + durations[m] as f64) / 2.0
-        } else {
-            durations[m] as f64
-        })
-    };
-    let mut longest: Vec<_> = threads.into_iter().collect();
+    let mut ancestors_json: Vec<Value> = Vec::new();
+    if !missing_ancestors.is_empty() {
+        let mut anc_stmt = c.prepare_cached(
+            "SELECT t.id,t.title,t.workspace_id,w.label,t.provider,t.agent_id,t.parent_thread_id,t.root_thread_id
+             FROM threads t LEFT JOIN workspaces w ON w.id=t.workspace_id WHERE t.id=?1",
+        )?;
+        let mut seen: BTreeSet<String> = kept_ids.clone();
+        let mut queue: Vec<String> = missing_ancestors.into_iter().collect();
+        while let Some(id) = queue.pop() {
+            if !seen.insert(id.clone()) {
+                continue;
+            }
+            let mut rows = anc_stmt.query([&id])?;
+            if let Some(r) = rows.next()? {
+                let tid: String = r.get(0)?;
+                let title: String = r.get(1)?;
+                let ws_id: Option<String> = r.get(2)?;
+                let ws_label: Option<String> = r.get(3)?;
+                let provider: Option<String> = r.get(4)?;
+                let agent_id: Option<String> = r.get(5)?;
+                let parent_id: Option<String> = r.get(6)?;
+                let root_id: Option<String> = r.get(7)?;
+                if let Some(p) = &parent_id {
+                    if !seen.contains(p) {
+                        queue.push(p.clone());
+                    }
+                }
+                if let Some(root) = &root_id {
+                    if !seen.contains(root) {
+                        queue.push(root.clone());
+                    }
+                }
+                ancestors_json.push(json!({
+                    "threadId": tid,
+                    "title": title,
+                    "workspaceId": ws_id,
+                    "workspaceLabel": ws_label.or(ws_id),
+                    "provider": provider,
+                    "agentId": agent_id,
+                    "parentThreadId": parent_id,
+                    "rootThreadId": root_id,
+                }));
+            }
+        }
+    }
+    if let Some(others) = others_acc {
+        kept_threads.push(others);
+    }
+    if let Some(deleted) = deleted_thread {
+        kept_threads.push(deleted);
+    }
+    let by_thread_json: Vec<Value> = kept_threads
+        .into_iter()
+        .map(|t| t.into_json(series_granularity))
+        .collect();
+
+    let (avg, p50) = duration_stats(&mut durations);
+    let mut longest: Vec<_> = longest_threads.into_iter().collect();
     longest.sort_by(|a, b| {
         (b.1 .2 as f64 / b.1 .3 as f64)
             .total_cmp(&(a.1 .2 as f64 / a.1 .3 as f64))
             .then_with(|| a.0.cmp(&b.0))
     });
     let mut by_model: Vec<_> = models.into_iter().collect();
-    by_model.sort_by(|a, b| b.1.tokens.cmp(&a.1.tokens).then_with(|| a.0.cmp(&b.0)));
+    by_model.sort_by(|a, b| {
+        b.1 .0
+            .tokens
+            .cmp(&a.1 .0.tokens)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut by_family: Vec<_> = families.into_iter().collect();
+    by_family.sort_by(|a, b| b.1 .0.tokens.cmp(&a.1 .0.tokens).then_with(|| a.0.cmp(b.0)));
+    let mut by_agent: Vec<_> = agents.into_iter().collect();
+    by_agent.sort_by(|a, b| {
+        b.1 .0
+            .tokens
+            .cmp(&a.1 .0.tokens)
+            .then_with(|| a.0.cmp(&b.0))
+    });
     let mut by_workspace: Vec<_> = workspaces.into_iter().collect();
     by_workspace.sort_by(|a, b| {
         b.1 .1
@@ -274,10 +1101,23 @@ fn summarize_origin(
             .cmp(&a.1 .1.usage.turns)
             .then_with(|| a.0.cmp(&b.0))
     });
-    let active:u64=c.query_row("SELECT count(*) FROM threads WHERE status IN ('running','recovering') AND closed_at IS NULL",[],|r|r.get(0))?;
-    let running:u64=c.query_row("SELECT count(*) FROM all_turn_accounting tt JOIN threads t ON t.id=tt.thread_id WHERE tt.history_copy_of IS NULL AND tt.status IN ('inProgress','recovering') AND t.status IN ('running','recovering')",[],|r|r.get(0))?;
+    let mut efficiency_rows: Vec<_> = efficiency_map.into_iter().collect();
+    efficiency_rows.sort_by(|a, b| b.1.turns.cmp(&a.1.turns).then_with(|| a.0.cmp(&b.0)));
+
+    let active: u64 = c.query_row(
+        "SELECT count(*) FROM threads WHERE status IN ('running','recovering') AND closed_at IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let running: u64 = c.query_row(
+        "SELECT count(*) FROM all_turn_accounting tt JOIN threads t ON t.id=tt.thread_id WHERE tt.history_copy_of IS NULL AND tt.status IN ('inProgress','recovering') AND t.status IN ('running','recovering')",
+        [],
+        |r| r.get(0),
+    )?;
     let (mut excluded_undated, mut excluded_copies) = (0u64, 0u64);
-    let mut coverage_stmt=c.prepare_cached("SELECT tt.started_at,tt.history_copy_of FROM all_turn_accounting tt JOIN threads t ON t.id=tt.thread_id WHERE ?1='all' OR tt.origin=?1")?;
+    let mut coverage_stmt = c.prepare_cached(
+        "SELECT tt.started_at,tt.history_copy_of FROM all_turn_accounting tt WHERE ?1='all' OR tt.origin=?1",
+    )?;
     let mut coverage_rows = coverage_stmt.query([origin])?;
     while let Some(row) = coverage_rows.next()? {
         let copied: Option<String> = row.get(1)?;
@@ -294,20 +1134,94 @@ fn summarize_origin(
             excluded_undated += 1;
         }
     }
+
     let mut total = serde_json::to_value(&totals)?;
     total["completed"] = json!(completed);
     total["interrupted"] = json!(interrupted);
     total["avgDurationMs"] = json!(avg);
     total["p50DurationMs"] = json!(p50);
     total["durationSamples"] = json!(durations.len());
-    let mut summary = json!({"range":range,"origin":origin,"generatedAt":now.to_rfc3339(),"totals":total,
-        "daily":daily.into_iter().map(|(date,b)|{let mut v=json!(b);v["date"]=json!(date);v}).collect::<Vec<_>>(),
-        "byModel":by_model.into_iter().map(|(model,b)|{let mut v=json!(b);v["model"]=json!(model);v}).collect::<Vec<_>>(),
-        "byOrigin":origins.iter().map(|(origin,b)|{let mut v=json!(b);v["origin"]=json!(origin);v}).collect::<Vec<_>>(),
-        "byWorkspace":by_workspace.into_iter().map(|(id,(label,b,last))|{let mut v=json!(b);v["workspaceId"]=json!(id);v["label"]=json!(label);v["lastActivityAt"]=json!(last);v}).collect::<Vec<_>>(),
-        "longestThreads":longest.into_iter().take(5).map(|(id,(title,ws,ms,n))|json!({"threadId":id,"title":title,"workspaceId":ws,"durationMs":ms as f64/n as f64})).collect::<Vec<_>>(),
-        "activeThreads":active,"runningTurns":running,
-        "coverage":{"source":"persisted","partialUsageTurns":totals.usage.partial_usage_turns,"missingUsageTurns":totals.usage.turns-totals.usage.usage_turns,"unknownOriginTurns":origins["unknown"].turns,"undatedTurns":undated,"excludedUndatedTurns":if count>0 {excluded_undated}else{0},"excludedHistoryCopies":excluded_copies}
+    total["speedTurns"] = json!(total_speed.speed_turns);
+    total["speedOutputTokens"] = json!(total_speed.output_tokens);
+    total["speedOutputTimeMs"] = json!(total_speed.output_time_ms);
+    total["firstTokenMsSum"] = json!(total_speed.first_token_ms_sum);
+    total["firstTokenRequests"] = json!(total_speed.first_token_requests);
+
+    let previous_json = if count > 0 {
+        let (p_avg, p_p50) = duration_stats(&mut prev_durations);
+        let mut pf: Vec<_> = prev_by_family.into_iter().collect();
+        pf.sort_by(|a, b| b.1.tokens.cmp(&a.1.tokens).then_with(|| a.0.cmp(b.0)));
+        let mut pm: Vec<_> = prev_by_model.into_iter().collect();
+        pm.sort_by(|a, b| b.1.tokens.cmp(&a.1.tokens).then_with(|| a.0.cmp(&b.0)));
+        let mut prev = serde_json::to_value(&prev_totals)?;
+        prev["completed"] = json!(prev_completed);
+        prev["interrupted"] = json!(prev_interrupted);
+        prev["avgDurationMs"] = json!(p_avg);
+        prev["p50DurationMs"] = json!(p_p50);
+        prev["durationSamples"] = json!(prev_durations.len());
+        prev["speedTurns"] = json!(prev_speed.speed_turns);
+        prev["speedOutputTokens"] = json!(prev_speed.output_tokens);
+        prev["speedOutputTimeMs"] = json!(prev_speed.output_time_ms);
+        prev["byFamily"] = json!(pf
+            .into_iter()
+            .map(|(family, s)| json!({"family": family, "inputTokens": s.input_tokens, "cachedTokens": s.cached_tokens, "tokens": s.tokens, "costUsd": s.cost_usd}))
+            .collect::<Vec<_>>());
+        prev["byModel"] = json!(pm
+            .into_iter()
+            .map(|(model, s)| json!({"model": model, "inputTokens": s.input_tokens, "cachedTokens": s.cached_tokens, "tokens": s.tokens, "costUsd": s.cost_usd}))
+            .collect::<Vec<_>>());
+        prev
+    } else {
+        Value::Null
+    };
+
+    let mut summary = json!({
+        "range": range,
+        "origin": origin,
+        "generatedAt": now.to_rfc3339(),
+        "totals": total,
+        "daily": daily.into_iter().map(|(date, b)| { let mut v = json!(b); v["date"] = json!(date); v }).collect::<Vec<_>>(),
+        "byModel": by_model.into_iter().map(|(model, (b, last))| { let mut v = json!(b); v["model"] = json!(model); v["lastActivityAt"] = json!(last); v }).collect::<Vec<_>>(),
+        "byFamily": by_family.into_iter().map(|(family, (b, last))| { let mut v = json!(b); v["family"] = json!(family); v["lastActivityAt"] = json!(last); v }).collect::<Vec<_>>(),
+        "byAgent": by_agent.into_iter().map(|(agent, (b, last))| { let mut v = json!(b); v["agent"] = json!(agent); v["lastActivityAt"] = json!(last); v }).collect::<Vec<_>>(),
+        "byThread": by_thread_json,
+        "threadAncestors": ancestors_json,
+        "byOrigin": origins.iter().map(|(origin, (b, last))| { let mut v = json!(b); v["origin"] = json!(origin); v["lastActivityAt"] = json!(last); v }).collect::<Vec<_>>(),
+        "byWorkspace": by_workspace.into_iter().map(|(id, (label, b, last))| { let mut v = json!(b); v["workspaceId"] = json!(id); v["label"] = json!(label); v["lastActivityAt"] = json!(last); v }).collect::<Vec<_>>(),
+        "seriesGranularity": series_granularity,
+        "series": series_json,
+        "efficiency": efficiency_rows.into_iter().map(|(model, mut eff)| {
+            let (e_avg, e_p50) = duration_stats(&mut eff.durations);
+            json!({
+                "model": model,
+                "turns": eff.turns,
+                "completed": eff.completed,
+                "failed": eff.failed,
+                "interrupted": eff.interrupted,
+                "durationSamples": eff.durations.len(),
+                "avgDurationMs": e_avg,
+                "p50DurationMs": e_p50,
+                "speedTurns": eff.speed.speed_turns,
+                "speedOutputTokens": eff.speed.output_tokens,
+                "speedOutputTimeMs": eff.speed.output_time_ms,
+                "firstTokenMsSum": eff.speed.first_token_ms_sum,
+                "firstTokenRequests": eff.speed.first_token_requests,
+            })
+        }).collect::<Vec<_>>(),
+        "activity": activity,
+        "previous": previous_json,
+        "longestThreads": longest.into_iter().take(5).map(|(id, (title, ws, ms, n))| json!({"threadId": id, "title": title, "workspaceId": ws, "durationMs": ms as f64 / n as f64})).collect::<Vec<_>>(),
+        "activeThreads": active,
+        "runningTurns": running,
+        "coverage": {
+            "source": "persisted",
+            "partialUsageTurns": totals.usage.partial_usage_turns,
+            "missingUsageTurns": totals.usage.turns - totals.usage.usage_turns,
+            "unknownOriginTurns": origins["unknown"].0.turns,
+            "undatedTurns": undated,
+            "excludedUndatedTurns": if count > 0 { excluded_undated } else { 0 },
+            "excludedHistoryCopies": excluded_copies
+        }
     });
     if let Some(hours) = hourly {
         summary["hourly"] = json!(hours
@@ -823,6 +1737,234 @@ mod tests {
             eprintln!("5000-turn summary: {elapsed:?}");
             assert_eq!(stats["totals"]["turns"],5000);
             assert!(elapsed < std::time::Duration::from_millis(150),"{elapsed:?}");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stats_by_thread_lineage_two_models_deleted_agents_and_history_copies() -> Result<()> {
+        let (_dir, db) = db();
+        db.with(|c| {
+            // Root thread (claude) with 0 turns today, child (acp/antigravity) with 2 models, grandchild (codex).
+            c.execute(
+                "INSERT INTO threads(id,workspace_id,provider,agent_id,title,created_at,updated_at,status)
+                 VALUES ('root','ws','claude',NULL,'Root Lead','now','now','idle')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO threads(id,workspace_id,provider,agent_id,title,parent_thread_id,root_thread_id,lineage_depth,created_at,updated_at,status)
+                 VALUES ('child','ws','acp','antigravity','Delegate Child','root','root',1,'now','now','idle')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO threads(id,workspace_id,provider,agent_id,title,parent_thread_id,root_thread_id,lineage_depth,created_at,updated_at,status)
+                 VALUES ('grand','ws','codex',NULL,'Grandchild','child','root',2,'now','now','idle')",
+                [],
+            )?;
+            let insert_turn = |id: &str, tid: &str, start: &str, model: &str, input: u64, cached: u64, out: u64| -> Result<()> {
+                let usage = json!({"total":{"inputTokens":input,"cachedInputTokens":cached,"outputTokens":out,"totalTokens":input+out},"last":{"inputTokens":input,"outputTokens":out}});
+                c.execute(
+                    "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,token_usage_json)
+                     VALUES (?1,?2,'completed',?3,?3,1,?4,?4,?5)",
+                    params![id, tid, start, model, usage.to_string()],
+                )?;
+                Ok(())
+            };
+            // Child switches models across two turns today.
+            insert_turn("c1", "child", "2026-11-29T14:00:00Z", "gemini-3.8-flash", 1000, 800, 200)?;
+            insert_turn("c2", "child", "2026-11-29T15:00:00Z", "claude-opus-5-5", 500, 400, 100)?;
+            // History copy on child must be excluded.
+            insert_turn("c-copy", "child", "2026-11-29T15:05:00Z", "claude-opus-5-5", 9999, 0, 1)?;
+            c.execute("UPDATE thread_turns SET history_copy_of='c2' WHERE id='c-copy'", [])?;
+            // Grandchild runs today.
+            insert_turn("g1", "grand", "2026-11-29T16:00:00Z", "gpt-6.1-sol", 400, 100, 50)?;
+            // Deleted thread still has an accounting turn.
+            insert_turn("del1", "deleted-tid", "2026-11-29T17:00:00Z", "deepseek-v4-flash", 300, 150, 50)?;
+
+            let now: DateTime<Utc> = "2026-11-29T20:00:00Z".parse()?;
+            let stats = summarize(c, "today", "UTC", now, crate::usage::pricing())?;
+
+            // History copy excluded.
+            assert_eq!(stats["coverage"]["excludedHistoryCopies"], 1);
+            assert_eq!(stats["totals"]["turns"], 4);
+            assert_eq!(stats["totals"]["tokens"], 2600);
+            assert!(stats["totals"]["cacheSavingsUsd"].as_f64().unwrap() > 0.0);
+
+            // byThread has child, grand, and one __deleted__ entry.
+            let by_thread = stats["byThread"].as_array().unwrap();
+            assert_eq!(by_thread.len(), 3);
+            let child = by_thread.iter().find(|t| t["threadId"] == "child").unwrap();
+            assert_eq!(child["parentThreadId"], "root");
+            assert_eq!(child["rootThreadId"], "root");
+            assert_eq!(child["agentId"], "antigravity");
+            assert_eq!(child["tokens"], 1800);
+            assert_eq!(child["turns"], 2);
+            assert_eq!(child["models"].as_array().unwrap().len(), 2);
+            assert_eq!(child["models"][0]["model"], "gemini-3.8-flash");
+            assert_eq!(child["models"][0]["tokens"], 1200);
+            assert_eq!(child["models"][1]["model"], "claude-opus-5-5");
+            assert_eq!(child["models"][1]["tokens"], 600);
+            assert_eq!(child["series"].as_array().unwrap().len(), 2);
+
+            let deleted = by_thread.iter().find(|t| t["deleted"] == true).unwrap();
+            assert_eq!(deleted["threadId"], "__deleted__");
+            assert_eq!(deleted["tokens"], 350);
+
+            // Root had 0 turns today so it appears in threadAncestors.
+            let ancestors = stats["threadAncestors"].as_array().unwrap();
+            assert_eq!(ancestors.len(), 1);
+            assert_eq!(ancestors[0]["threadId"], "root");
+            assert_eq!(ancestors[0]["title"], "Root Lead");
+
+            // byAgent uses agentId when present, else provider, else unknown.
+            let by_agent = stats["byAgent"].as_array().unwrap();
+            assert!(by_agent.iter().any(|a| a["agent"] == "antigravity" && a["tokens"] == 1800));
+            assert!(by_agent.iter().any(|a| a["agent"] == "codex" && a["tokens"] == 450));
+            assert!(by_agent.iter().any(|a| a["agent"] == "unknown" && a["tokens"] == 350));
+
+            // byFamily groups into gemini, claude, gpt, deepseek.
+            let by_family = stats["byFamily"].as_array().unwrap();
+            assert_eq!(by_family.len(), 4);
+            assert_eq!(by_family[0]["family"], "gemini");
+            assert_eq!(by_family[0]["cachedTokens"], 800);
+            assert_eq!(by_family[0]["inputTokens"], 1000);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stats_series_previous_activity_and_trustworthy_efficiency() -> Result<()> {
+        let (_dir, db) = db();
+        db.with(|c| {
+            // Yesterday (Nov 28, Saturday): 1 turn for previous comparison.
+            let prev_usage = json!({
+                "total":{"inputTokens":1000,"cachedInputTokens":500,"outputTokens":200,"totalTokens":1200},
+                "last":{"inputTokens":1000,"outputTokens":200},
+                "generationSpeed":{"splitMethod":"parentStreamedRequests","outputTokens":200,"outputTimeMs":2000,"firstTokenMs":400.0,"firstTokenRequests":2}
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,token_usage_json)
+                 VALUES ('y1','thread','completed','2026-11-28T10:00:00Z','2026-11-28T10:00:10Z',1,'gpt-6.1-sol','gpt-6.1-sol',?1)",
+                [prev_usage.to_string()],
+            )?;
+            // Today (Nov 29, Sunday = weekday 6):
+            // Hour 10: trustworthy speed turn #1 (output=100, time=1000ms, ttft=200ms * 1 req)
+            let t1 = json!({
+                "total":{"inputTokens":2000,"cachedInputTokens":1600,"outputTokens":100,"totalTokens":2100},
+                "last":{"inputTokens":2000,"outputTokens":100},
+                "generationSpeed":{"splitMethod":"parentStreamedRequests","outputTokens":100,"outputTimeMs":1000,"firstTokenMs":200.0,"firstTokenRequests":1}
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,token_usage_json)
+                 VALUES ('t1','thread','completed','2026-11-29T10:15:00Z','2026-11-29T10:15:04Z',2,'gpt-6.1-sol','gpt-6.1-sol',?1)",
+                [t1.to_string()],
+            )?;
+            // Hour 12: trustworthy speed turn #2 (output=300, time=3000ms, ttft=500ms * 3 reqs) + zero-input hour 11 gap in between!
+            let t2 = json!({
+                "total":{"inputTokens":0,"cachedInputTokens":0,"outputTokens":300,"totalTokens":300},
+                "last":{"inputTokens":0,"outputTokens":300},
+                "generationSpeed":{"splitMethod":"parentStreamedRequests","outputTokens":300,"outputTimeMs":3000,"firstTokenMs":500.0,"firstTokenRequests":3}
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,token_usage_json)
+                 VALUES ('t2','thread','failed','2026-11-29T12:30:00Z','2026-11-29T12:30:08Z',3,'gpt-6.1-sol','gpt-6.1-sol',?1)",
+                [t2.to_string()],
+            )?;
+            // Hour 12: legacy streamedRequests snapshot must NOT contribute to speed sums.
+            let t3 = json!({
+                "total":{"inputTokens":500,"cachedInputTokens":100,"outputTokens":500,"totalTokens":1000},
+                "last":{"inputTokens":500,"outputTokens":500},
+                "generationSpeed":{"splitMethod":"streamedRequests","outputTokens":99999,"outputTimeMs":10,"firstTokenMs":1.0,"firstTokenRequests":99}
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,token_usage_json)
+                 VALUES ('t3','thread','completed','2026-11-29T12:45:00Z','2026-11-29T12:45:06Z',4,'gpt-6.1-sol','gpt-6.1-sol',?1)",
+                [t3.to_string()],
+            )?;
+
+            let now: DateTime<Utc> = "2026-11-29T18:00:00Z".parse()?;
+            let today = summarize(c, "today", "UTC", now, crate::usage::pricing())?;
+
+            // Series has 24 hourly buckets; hour 11 has 0 input (gap); hour 10 has 2000 input / 1600 cached.
+            assert_eq!(today["seriesGranularity"], "hour");
+            let series = today["series"].as_array().unwrap();
+            assert_eq!(series.len(), 24);
+            assert_eq!(series[10]["key"], "10");
+            assert_eq!(series[10]["inputTokens"], 2000);
+            assert_eq!(series[10]["cachedTokens"], 1600);
+            assert_eq!(series[10]["byFamily"][0]["family"], "gpt");
+            assert_eq!(series[11]["inputTokens"], 0);
+            assert_eq!(series[11]["byFamily"], json!([]));
+
+            // Activity heatmap: Sunday (index 6), hour 10 has 1 turn, hour 12 has 2 turns.
+            assert_eq!(today["activity"][6][10], 1);
+            assert_eq!(today["activity"][6][12], 2);
+            assert_eq!(today["activity"][5][10], 0); // yesterday excluded from today's activity
+
+            // Efficiency sums parent output & time across trustworthy snapshots only.
+            let eff = &today["efficiency"][0];
+            assert_eq!(eff["model"], "gpt-6.1-sol");
+            assert_eq!(eff["turns"], 3);
+            assert_eq!(eff["completed"], 2);
+            assert_eq!(eff["failed"], 1);
+            assert_eq!(eff["speedTurns"], 2);
+            assert_eq!(eff["speedOutputTokens"], 400);
+            assert_eq!(eff["speedOutputTimeMs"], 4000);
+            assert_eq!(eff["firstTokenRequests"], 4);
+            // 200*1 + 500*3 = 1700ms weighted sum
+            assert!((eff["firstTokenMsSum"].as_f64().unwrap() - 1700.0).abs() < 1e-9);
+            assert_eq!(eff["p50DurationMs"], 6000.0);
+            assert_eq!(eff["avgDurationMs"], 6000.0);
+
+            // Previous period is yesterday (Nov 28).
+            let prev = &today["previous"];
+            assert_eq!(prev["turns"], 1);
+            assert_eq!(prev["tokens"], 1200);
+            assert_eq!(prev["cachedTokens"], 500);
+            assert_eq!(prev["inputTokens"], 1000);
+            assert_eq!(prev["byFamily"][0]["family"], "gpt");
+            assert_eq!(prev["byFamily"][0]["cachedTokens"], 500);
+            assert_eq!(prev["speedOutputTokens"], 200);
+            assert_eq!(prev["speedOutputTimeMs"], 2000);
+
+            // Range `all` sets previous to null and picks day/week/month granularity.
+            let all = summarize(c, "all", "UTC", now, crate::usage::pricing())?;
+            assert!(all["previous"].is_null());
+            assert_eq!(all["seriesGranularity"], "day");
+            assert_eq!(all["series"].as_array().unwrap().len(), 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stats_by_thread_caps_at_300_with_others_aggregate() -> Result<()> {
+        let (_dir, db) = db();
+        db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for i in 0..305 {
+                let tid = format!("t-{i:03}");
+                tx.execute(
+                    "INSERT INTO threads(id,workspace_id,provider,title,created_at,updated_at,status)
+                     VALUES (?1,'ws','codex',?1,'now','now','idle')",
+                    [&tid],
+                )?;
+                let tok = (305 - i) as u64 * 10;
+                let usage = json!({"total":{"inputTokens":tok,"outputTokens":0,"totalTokens":tok}});
+                tx.execute(
+                    "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,token_usage_json)
+                     VALUES (?1,?2,'completed','2026-11-29T10:00:00Z','2026-11-29T10:00:01Z',1,'gpt-6.1-sol',?3)",
+                    params![format!("turn-{i}"), tid, usage.to_string()],
+                )?;
+            }
+            tx.commit()?;
+            let stats = summarize(c, "today", "UTC", "2026-11-29T12:00:00Z".parse()?, crate::usage::pricing())?;
+            let threads = stats["byThread"].as_array().unwrap();
+            assert_eq!(threads.len(), 301);
+            let others = threads.last().unwrap();
+            assert_eq!(others["isOthers"], true);
+            assert_eq!(others["othersCount"], 5);
+            // Bottom 5 threads: 50 + 40 + 30 + 20 + 10 = 150 tokens
+            assert_eq!(others["tokens"], 150);
             Ok(())
         })
     }

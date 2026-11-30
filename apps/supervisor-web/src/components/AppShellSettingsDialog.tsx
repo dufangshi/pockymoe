@@ -236,7 +236,7 @@ export function AppShellSettingsDialog({
           {section === 'resources' && !target.missing && <HarnessResourceSettings deviceId={target.deviceId} />}
           {section === 'environments' && !target.missing && <DokploySettings deviceId={target.deviceId} />}
           {section === 'device' && !hostScope && <LocalPasscodeSettings />}
-          {section === 'outside-agents' && !hostScope && !target.missing && <OutsideAgentsSettings deviceId={target.deviceId ?? null} />}
+          {section === 'outside-agents' && !hostScope && !target.missing && <OutsideAgentsSettings key={target.deviceId ?? 'local'} deviceId={target.deviceId ?? null} />}
           {section === 'vscode' && !hostScope && !target.missing && <VsCodeTunnelSettings deviceId={target.deviceId ?? null} />}
           {(section === 'device' || section === 'harnesses') && !target.missing && (
             <RuntimeManagement deviceId={target.deviceId} view={section === 'device' && hostScope ? 'supervisor' : section} />
@@ -271,15 +271,19 @@ export function AppShellSettingsDialog({
 
 }
 
-/** The tabs that administer one device and, in Relay mode, live on that device's
- * own page (its Settings tab, issue #115), not in the settings window. */
+/** The tabs that administer one device and, in Relay mode, live in the device
+ * settings window and on that device's own page (issue #115), not in the account
+ * settings window. */
 const DEVICE_PAGE_SECTIONS = ['device', 'harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'workspace', 'outside-agents', 'vscode'];
+
+/** Every section that belongs to the device settings window in Relay mode. */
+export const DEVICE_SETTINGS_SECTIONS = new Set(['general', ...DEVICE_PAGE_SECTIONS]);
 
 /** Plugin settings open from the gear on their row in Plugins, not as top-level tabs.
  * A host scope (Treer Agent UI) gets Preferences and Device, which there holds only
  * hub maintenance (Check/Update/Restart); the other tabs administer the device.
  * In Relay mode the window keeps this browser's and the account's tabs (and the
- * plugins of a chosen device); a device's own settings are on its page. */
+ * plugins of a chosen device); a device's own settings open in the device settings window. */
 export function appSettingsSections({ scoped = false }: { scoped?: boolean } = {}): SettingsSection[] {
   const relay = relayModeActive();
   return settingsSectionList({ scoped }).filter(section => scoped || !relay || !DEVICE_PAGE_SECTIONS.includes(section.id)).map((section) => ({
@@ -288,16 +292,19 @@ export function appSettingsSections({ scoped = false }: { scoped?: boolean } = {
   }));
 }
 
-/** The Settings tab of a device's page: the device's own settings, then the
- * device-level tabs the settings window had, all acting on `deviceId`. */
+/** The Settings tab of a device's page and the device settings window: the device's
+ * own settings, then the device-level tabs, all keyed and scoped to `deviceId`. */
 export function deviceSettingsSections(deviceId: string, general: ReactNode): SettingsSection[] {
   const sections = settingsSectionList({ scoped: false });
   const byId = (id: string) => sections.find(section => section.id === id)!;
   return [
     { id: 'general', label: translate('devices.settingsGeneral'), description: translate('devices.settingsGeneralDescription'), content: general },
-    // "Supervisor" here: on a device's page the device is already named.
-    { ...byId('device'), label: 'Supervisor', content: <AppShellSettingsDialog embedded section="device" deviceId={deviceId} /> },
-    ...['harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'workspace', 'outside-agents', 'vscode'].map(id => ({ ...byId(id), content: <AppShellSettingsDialog embedded section={id} deviceId={deviceId} /> })),
+    // "Supervisor" here: the window or page already names the device.
+    { ...byId('device'), label: 'Supervisor', content: <AppShellSettingsDialog key={deviceId} embedded section="device" deviceId={deviceId} /> },
+    ...['harnesses', 'sourceControl', 'upstreams', 'resources', 'environments', 'workspace', 'outside-agents', 'vscode'].map(id => ({
+      ...byId(id),
+      content: <AppShellSettingsDialog key={deviceId} embedded section={id} deviceId={deviceId} />,
+    })),
   ];
 }
 
@@ -397,6 +404,6 @@ export function useAppSettingsChrome(): { title: string | undefined; description
     title: !relay && !hostScope && name ? `${translate('files.settings')} · ${name}` : undefined,
     // In Relay mode the window holds this browser's and the account's settings only.
     description: relay && !hostScope ? translate('settings.windowDescriptionRelay') : undefined,
-    extraContent: close => relay && !hostScope ? <DeviceSettingsLink onNavigate={close} /> : null,
+    extraContent: close => relay && !hostScope ? <DeviceSettingsLink onCloseSettings={close} /> : null,
   };
 }

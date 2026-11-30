@@ -1,0 +1,773 @@
+/* Commit graph across branches. Theme tokens only (--theme-*, --status-*,
+   --git-lane-1..6, --git-lane-fg, --git-graph-radius) so Classic, Plum Pocket
+   and Terminal restyle appearance without changing meaning (docs/theme-packs.md). */
+
+.git-graph {
+  container: git-graph / inline-size;
+  --git-graph-row: 30px;
+  --git-graph-r: var(--git-graph-radius, 8px);
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--theme-panel);
+  color: var(--theme-fg);
+  font-size: 13px;
+}
+
+.git-graph code,
+.git-graph-ref,
+.git-graph-meta-hash,
+.git-graph-card-distance,
+.git-graph-stat,
+.git-graph-lane-more {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-variant-numeric: tabular-nums;
+}
+
+.git-graph-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* 1. Branch overview cards: horizontal strip, scrolls cleanly when many. */
+.git-graph-cards {
+  display: flex;
+  flex: none;
+  gap: 8px;
+  padding: 10px 14px 4px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+}
+
+.git-graph-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1 0 172px;
+  min-width: 164px;
+  max-width: 240px;
+  padding: 8px 10px;
+  border: 1px solid var(--theme-border);
+  border-radius: var(--git-graph-r);
+  background: var(--theme-surface);
+  color: var(--theme-fg);
+  text-align: left;
+  scroll-snap-align: start;
+}
+
+.git-graph-card-focus {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .git-graph-card:hover {
+    border-color: var(--theme-border-strong, var(--theme-border));
+    background: var(--theme-hover);
+  }
+}
+
+.git-graph-card:has(.git-graph-card-focus:focus-visible) {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: -2px;
+}
+
+.git-graph-card-focus:focus-visible {
+  outline: none;
+}
+
+.git-graph-card[data-focused] {
+  border-color: var(--theme-accent-solid);
+  background: color-mix(in oklab, var(--theme-accent-soft, var(--theme-surface)) 55%, var(--theme-surface));
+}
+
+.git-graph-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-weight: 700;
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+
+.git-graph-card-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+.git-graph-card-branch {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-graph-card-who {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  color: var(--theme-fg-muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.git-graph-card-who .thread-map-agent {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  font-size: 8.5px;
+}
+
+.git-graph-card-who-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-graph-card-status {
+  flex: none;
+  white-space: nowrap;
+}
+
+.git-graph-card-status[data-running] {
+  color: var(--status-success-fg, var(--theme-accent-strong, var(--theme-accent-solid)));
+  font-weight: 600;
+}
+
+.git-graph-card-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  margin-top: 1px;
+  color: var(--theme-fg-soft);
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.git-graph-card-meta > span,
+.git-graph-card-meta > time {
+  flex: none;
+}
+
+.git-graph-card-meta > time {
+  margin-left: auto;
+  color: var(--theme-fg-muted);
+}
+
+.git-graph-card-dirty {
+  color: var(--status-warning-fg, var(--theme-fg-soft));
+}
+
+.git-graph-card-dirty-btn {
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--status-warning-fg, var(--theme-fg-soft));
+  font: inherit;
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, currentColor 45%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .git-graph-card-dirty-btn:hover {
+    text-decoration-color: currentColor;
+  }
+}
+
+.git-graph-card-dirty-btn:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: 1px;
+}
+
+/* 2. Filter bar & inline find input. */
+.git-graph-filters {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  min-width: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--theme-border);
+}
+
+.git-graph-chips {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.git-graph-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--theme-border);
+  border-radius: calc(var(--git-graph-r) * 12);
+  background: transparent;
+  color: var(--theme-fg-soft);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .git-graph-chip:hover {
+    border-color: var(--theme-border-strong, var(--theme-border));
+    background: var(--theme-hover);
+  }
+}
+
+.git-graph-chip[aria-pressed='true'] {
+  border-color: var(--theme-accent-border, var(--theme-accent-solid));
+  background: var(--theme-accent-soft, var(--theme-surface));
+  color: var(--theme-accent-strong, var(--theme-accent-solid));
+  font-weight: 600;
+}
+
+.git-graph-chip:focus-visible,
+.git-graph-icon-btn:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: -2px;
+}
+
+.git-graph-filters-end {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-left: auto;
+  min-width: 0;
+}
+
+.git-graph-summary {
+  color: var(--theme-fg-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.git-graph-icon-btn {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--git-graph-r);
+  background: transparent;
+  color: var(--theme-fg-muted);
+  cursor: pointer;
+}
+
+.git-graph-icon-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+@media (hover: hover) {
+  .git-graph-icon-btn:hover {
+    background: var(--theme-hover);
+    color: var(--theme-fg);
+  }
+}
+
+.git-graph-icon-btn[aria-expanded='true'] {
+  background: var(--theme-accent-soft, var(--theme-hover));
+  color: var(--theme-accent-strong, var(--theme-accent-solid));
+}
+
+.git-graph-find {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--theme-border);
+  background: var(--theme-surface);
+}
+
+.git-graph-find-icon {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  color: var(--theme-fg-muted);
+}
+
+.git-graph-find input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--theme-fg);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.git-graph-find input::placeholder {
+  color: var(--theme-fg-muted);
+}
+
+.git-graph-find-count {
+  flex: none;
+  color: var(--theme-fg-muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 3. Virtualised commit graph list. */
+.git-graph-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  position: relative;
+}
+
+.git-graph-list {
+  outline: none;
+}
+
+.git-graph-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  height: var(--git-graph-row);
+  padding-right: 14px;
+  color: var(--theme-fg);
+  cursor: pointer;
+  user-select: none;
+}
+
+@media (hover: hover) {
+  .git-graph-row:hover {
+    background: var(--theme-hover);
+  }
+}
+
+.git-graph-row[data-selected] {
+  background: var(--theme-hover);
+  box-shadow: inset 2px 0 0 var(--theme-accent-solid);
+}
+
+.git-graph-row:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: -2px;
+}
+
+.git-graph-row[data-dimmed] {
+  opacity: 0.36;
+}
+
+.git-graph-lanes-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: var(--git-graph-row);
+  padding-left: 4px;
+}
+
+.git-graph-lanes {
+  display: block;
+  flex: none;
+  height: var(--git-graph-row);
+  overflow: visible;
+}
+
+.git-graph-lane-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 16px;
+  margin-right: 4px;
+  padding: 0 4px;
+  border: 1px solid var(--theme-border-strong, var(--theme-border));
+  border-radius: calc(var(--git-graph-r) / 2);
+  background: var(--theme-surface);
+  color: var(--theme-fg-muted);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.git-graph-main {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 0;
+  min-width: 0;
+  padding-left: 4px;
+}
+
+.git-graph-refs {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+
+.git-graph-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 18px;
+  max-width: 156px;
+  padding: 0 6px;
+  border-radius: calc(var(--git-graph-r) / 2 + 1px);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.git-graph-ref[data-style='solid'] {
+  background: var(--ref-color);
+  color: var(--git-lane-fg);
+}
+
+.git-graph-ref[data-style='outline'] {
+  background: transparent;
+  color: var(--ref-color);
+  box-shadow: inset 0 0 0 1px var(--ref-color);
+}
+
+.git-graph-ref[data-kind='tag'],
+.git-graph-ref[data-kind='more'] {
+  background: var(--theme-surface);
+  color: var(--theme-fg-soft);
+  box-shadow: inset 0 0 0 1px var(--theme-border-strong, var(--theme-border));
+  font-weight: 600;
+}
+
+.git-graph-ref-head-dot {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.git-graph-ref-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.git-graph-subject {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  line-height: 1.3;
+}
+
+.git-graph-row[data-uncommitted] .git-graph-subject {
+  color: var(--theme-fg-soft);
+  font-style: italic;
+}
+
+.git-graph-stat {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  margin-left: 6px;
+  font-size: 11.5px;
+  font-style: normal;
+}
+
+.git-graph-stat ins {
+  color: var(--status-success-fg, var(--theme-accent-strong));
+  text-decoration: none;
+}
+
+.git-graph-stat del {
+  color: var(--status-danger-fg, var(--theme-fg-soft));
+  text-decoration: none;
+}
+
+.git-graph-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin-left: auto;
+  padding-left: 10px;
+  color: var(--theme-fg-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.git-graph-meta-sep {
+  opacity: 0.65;
+}
+
+.git-graph-meta-hash {
+  font-size: 11.5px;
+}
+
+.git-graph-inspect-btn {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 0;
+  height: 22px;
+  margin-left: 0;
+  padding: 0;
+  border: 0;
+  border-radius: calc(var(--git-graph-r) / 2);
+  background: transparent;
+  color: var(--theme-fg-muted);
+  opacity: 0;
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.git-graph-inspect-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.git-graph-row:focus-visible .git-graph-inspect-btn,
+.git-graph-row:has(:focus-visible) .git-graph-inspect-btn,
+.git-graph-inspect-btn:focus-visible {
+  width: 22px;
+  margin-left: 4px;
+  opacity: 1;
+  overflow: visible;
+}
+
+@media (hover: hover) {
+  .git-graph-row:hover .git-graph-inspect-btn {
+    width: 22px;
+    margin-left: 4px;
+    opacity: 1;
+    overflow: visible;
+  }
+
+  .git-graph-inspect-btn:hover {
+    background: var(--theme-surface-strong, var(--theme-muted));
+    color: var(--theme-fg);
+  }
+}
+
+.git-graph-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 14px 14px;
+}
+
+.git-graph-load-more {
+  height: 28px;
+  padding: 0 12px;
+  border: 1px solid var(--theme-border);
+  border-radius: var(--git-graph-r);
+  background: var(--theme-surface);
+  color: var(--theme-fg-soft);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .git-graph-load-more:hover:not(:disabled) {
+    border-color: var(--theme-border-strong, var(--theme-border));
+    background: var(--theme-hover);
+    color: var(--theme-fg);
+  }
+}
+
+.git-graph-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 0;
+  padding: 28px 16px;
+  color: var(--theme-fg-muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+/* 4. Hover / focus commit detail popover (portalled to document.body). */
+.git-graph-popover {
+  position: fixed;
+  z-index: 120;
+  width: min(410px, calc(100vw - 16px));
+  padding: 10px 12px;
+  border: 1px solid var(--theme-border-strong, var(--theme-border));
+  border-radius: var(--git-graph-radius, 8px);
+  background: var(--theme-panel);
+  color: var(--theme-fg);
+  box-shadow: var(--theme-shadow, 0 10px 28px color-mix(in oklab, var(--theme-fg) 16%, transparent));
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.git-graph-popover .git-graph-ref {
+  max-width: 100%;
+}
+
+.git-graph-popover-subject {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.git-graph-popover-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 10px;
+  margin: 0;
+}
+
+.git-graph-popover-grid dt {
+  color: var(--theme-fg-muted);
+  white-space: nowrap;
+}
+
+.git-graph-popover-grid dd {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  margin: 0;
+  color: var(--theme-fg-soft);
+  overflow-wrap: anywhere;
+}
+
+.git-graph-popover-hash {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+}
+
+.git-graph-popover-hash code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+/* 5. Narrow dock (~420px): cap lanes (in SVG), truncate subjects, hash-only meta. */
+@container git-graph (max-width: 450px) {
+  .git-graph-cards {
+    padding: 8px 10px 4px;
+  }
+
+  .git-graph-card {
+    flex: 0 0 164px;
+    min-width: 158px;
+  }
+
+  .git-graph-filters {
+    padding: 7px 10px;
+  }
+
+  .git-graph-summary {
+    display: none;
+  }
+
+  .git-graph-row {
+    padding-right: 10px;
+  }
+
+  .git-graph-meta-time,
+  .git-graph-meta-sep {
+    display: none;
+  }
+
+  .git-graph-ref {
+    max-width: 112px;
+  }
+}
+
+/* 6. Phone / coarse pointer: 44px rows, touch-sized controls, horizontal card scroll. */
+@media (max-width: 640px), (pointer: coarse) {
+  .git-graph {
+    --git-graph-row: 44px;
+  }
+
+  .git-graph-card {
+    flex: 0 0 184px;
+    min-width: 176px;
+  }
+
+  .git-graph-chip {
+    min-height: 30px;
+  }
+
+  .git-graph-chip::after,
+  .git-graph-icon-btn::after,
+  .git-graph-inspect-btn::after {
+    content: '';
+    position: absolute;
+    inset: -7px -4px;
+  }
+
+  .git-graph-icon-btn {
+    width: 34px;
+    height: 34px;
+  }
+
+  .git-graph-inspect-btn {
+    opacity: 0.78;
+    width: 30px;
+    height: 30px;
+    margin-left: 4px;
+    overflow: visible;
+  }
+}

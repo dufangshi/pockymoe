@@ -25,6 +25,18 @@ when the thread is running, since a running turn's events may predate the
 subscription. A failed first load retries with backoff (3 s doubling to 60 s).
 The agent status, models and capability bundle loads once per provider.
 
+Opening a thread from the map, sidebar, tabs, activity list, notifications,
+device page, search or phone sheets starts its initial summary fetch
+(`?view=summary&limit=3`) immediately and shows one-frame opening feedback on
+the clicked item plus a thin top progress bar. Route commit is bounded to 200 ms
+(`THREAD_OPEN_COMMIT_BOUND_MS`): cached threads switch synchronously, fast loads
+(< 200 ms) keep the previous view painted to avoid a blank flash, and slower
+loads commit at 200 ms into a non-blank loading skeleton backed by the thread
+index with a disabled composer. Duplicate clicks on the same opening thread are
+ignored; clicking another thread supersedes the pending open so stale
+responses cannot steal the route, and failures before or after commit surface
+the ordinary retryable error state.
+
 The thread list is the single source for the page, its workspace tabs and the
 workbench navigation. In relay mode the navigation reuses it for the current
 device, and re-reads other devices' lists every 30 s and on return to the tab.

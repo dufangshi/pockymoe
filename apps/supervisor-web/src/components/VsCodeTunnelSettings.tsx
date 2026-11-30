@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Download, ExternalLink, LogIn, LogOut, Play, RefreshCw, Square, Trash2 } from 'lucide-react';
 import { confirmAsync, CopyButton, ErrorMark } from '@pockymoe/thread-ui';
 import { formatDate, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ApiError } from '../lib/api';
 import { useSettingsDevice } from '../lib/settingsDevice';
+import { useDeviceResource } from '../lib/useDeviceResource';
 import {
   fetchVsCodeTunnel,
   forgetVsCodeTunnel,
@@ -11,6 +12,7 @@ import {
   type VsCodeTunnelStatus,
 } from '../lib/vscodeTunnel';
 import { HarnessSignInDialog } from './HarnessSignInDialog';
+import { SettingsSkeleton } from './SettingsSkeleton';
 
 const button =
   'host-secondary-button inline-flex min-h-9 items-center justify-center gap-1.5 rounded-md border px-2.5 text-xs disabled:opacity-50 max-sm:min-h-10';
@@ -37,49 +39,46 @@ export function tunnelStateText(status: Pick<VsCodeTunnelStatus, 'state' | 'name
 
 function DeviceVsCodeTunnel({ deviceId }: { deviceId: string | null }) {
   useI18n();
-  const [status, setStatus] = useState<VsCodeTunnelStatus | null>(null);
-  const [unavailable, setUnavailable] = useState(false);
+  const resource = useDeviceResource<VsCodeTunnelStatus>(
+    deviceId,
+    'management/vscode-tunnel',
+    () => fetchVsCodeTunnel(deviceId),
+  );
+  const status = resource.data ?? null;
+  const unavailable = resource.error instanceof SyntaxError || (resource.error instanceof ApiError && resource.error.statusCode === 404);
   const [accepted, setAccepted] = useState(false);
   const [busy, setBusy] = useState(false);
   // A failure shows by the control the reader used ('load' by the heading).
-  const [error, setError] = useState<{ at: string; message: string } | null>(null);
+  const [actionError, setActionError] = useState<{ at: string; message: string } | null>(null);
   const [signIn, setSignIn] = useState<'github' | 'microsoft' | null>(null);
 
-  const load = useCallback(async () => {
-    try {
-      const value = await fetchVsCodeTunnel(deviceId);
-      setStatus(value);
-      setUnavailable(false);
-    } catch (failure) {
-      // An older device serves its page (SyntaxError) or no route (404).
-      if (failure instanceof SyntaxError || (failure instanceof ApiError && failure.statusCode === 404)) {
-        setUnavailable(true);
-        return;
-      }
-      setError({ at: 'load', message: failure instanceof Error ? failure.message : String(failure) });
-    }
-  }, [deviceId]);
-  useEffect(() => { void load(); }, [load]);
+  const loadError = resource.error && !unavailable
+    ? { at: 'load', message: resource.error instanceof Error ? resource.error.message : String(resource.error) }
+    : null;
+  const error = actionError ?? loadError;
 
+  const { set: setStatusCache } = resource;
   const pending = status?.job?.state === 'running' || status?.state === 'starting';
   useEffect(() => {
     if (!pending) return;
     // Background refreshes keep the last reading on failure (§11).
-    const timer = window.setInterval(() => { void fetchVsCodeTunnel(deviceId).then(setStatus, () => undefined); }, 2000);
+    const timer = window.setInterval(() => {
+      void fetchVsCodeTunnel(deviceId).then(next => setStatusCache(next), () => undefined);
+    }, 2000);
     return () => window.clearInterval(timer);
-  }, [pending, deviceId]);
+  }, [pending, deviceId, setStatusCache]);
 
   async function act(action: 'install' | 'start' | 'stop' | 'signOut' | 'uninstall') {
     setBusy(true);
-    setError(null);
+    setActionError(null);
     try {
       const value = await vsCodeTunnelAction(deviceId, action, accepted);
       forgetVsCodeTunnel(deviceId);
-      if ('installed' in value) setStatus(value);
-      else await load();
+      if ('installed' in value) resource.set(value);
+      else await resource.reload();
     } catch (failure) {
-      setError({ at: action, message: failure instanceof Error ? failure.message : String(failure) });
-      await load();
+      setActionError({ at: action, message: failure instanceof Error ? failure.message : String(failure) });
+      await resource.reload();
     } finally {
       setBusy(false);
     }
@@ -105,13 +104,14 @@ function DeviceVsCodeTunnel({ deviceId }: { deviceId: string | null }) {
         <h3 id="vscode-tunnel-title" className="flex items-center gap-1 text-[13px] font-semibold">
           {translate('vscode.title')}{mark('load')}
         </h3>
-        <button type="button" className={`${button} !w-9 !px-0 max-sm:!w-10`} aria-label={translate('files.refresh')} title={translate('files.refresh')} disabled={busy} onClick={() => { setError(null); void load(); }}>
+        <button type="button" className={`${button} !w-9 !px-0 max-sm:!w-10`} aria-label={translate('files.refresh')} title={translate('files.refresh')} disabled={busy || resource.refreshing} onClick={() => { setActionError(null); void resource.reload(); }}>
           <RefreshCw data-icon="refresh" aria-hidden="true" className="h-3.5 w-3.5" />
         </button>
       </div>
       {/* A security statement, not help: theme packs may restyle it but not hide it. */}
       <p className="settings-note mt-2 text-xs leading-5 text-[var(--theme-fg-muted)]">{translate('vscode.securityNote')}</p>
 
+      {resource.loading && !status && !unavailable ? <SettingsSkeleton rows={2} className="mt-3" /> : null}
       {unavailable ? <p className="mt-3 text-xs text-[var(--theme-fg-muted)]">{translate('vscode.olderDevice')}</p> : null}
       {status && !status.supported ? <p className="mt-3 text-xs text-[var(--theme-fg-muted)]">{translate('vscode.unsupported')}</p> : null}
 
@@ -231,7 +231,7 @@ function DeviceVsCodeTunnel({ deviceId }: { deviceId: string | null }) {
           onClose={() => {
             setSignIn(null);
             forgetVsCodeTunnel(deviceId);
-            void load();
+            void resource.reload();
           }}
         />
       )}

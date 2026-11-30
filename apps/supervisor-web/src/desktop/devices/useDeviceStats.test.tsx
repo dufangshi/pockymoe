@@ -99,3 +99,31 @@ it('caches origins separately and rejects legacy responses that silently ignore 
   await waitFor(() => expect(hook.result.current.metrics.mac?.originSummaries?.guest?.['7d']?.origin).toBe('guest'));
   expect(hook.result.current.metrics.mac?.summaries['7d']).toBe(base); hook.unmount();
 });
+it('tracks per-device pending and settled progress as devices answer incrementally', async () => {
+  const two = [
+    { id: 'fast', name: 'Fast', connected: true, lastHeartbeatAt: null },
+    { id: 'slow', name: 'Slow', connected: true, lastHeartbeatAt: null },
+  ];
+  let resolveSlow!: (value: unknown) => void;
+  vi.mocked(request).mockImplementation(async (path: RequestInfo) => {
+    const url = String(path);
+    if (url.endsWith('/healthz')) return { version: '0.14.6', capabilities: { statsSummary: true } };
+    if (url.includes('management')) return { runningVersion: '0.14.6' };
+    if (url.startsWith('relay/devices/slow/') && url.includes('range=today')) {
+      return new Promise(resolve => { resolveSlow = resolve; });
+    }
+    return summary;
+  });
+  const hook = renderHook(() => useDeviceStats('owner', two, 'today', '', vi.fn()));
+  // Before hydration completes, connected devices are already marked pending.
+  expect(hook.result.current.pendingIds.has('fast')).toBe(true);
+  expect(hook.result.current.pendingIds.has('slow')).toBe(true);
+  // Fast settles while slow is still pending.
+  await waitFor(() => expect(hook.result.current.settledIds.has('fast')).toBe(true));
+  expect(hook.result.current.pendingIds.has('fast')).toBe(false);
+  expect(hook.result.current.pendingIds.has('slow')).toBe(true);
+  await act(async () => { resolveSlow(summary); });
+  await waitFor(() => expect(hook.result.current.pendingIds.size).toBe(0));
+  expect(hook.result.current.settledIds.has('slow')).toBe(true);
+  hook.unmount();
+});

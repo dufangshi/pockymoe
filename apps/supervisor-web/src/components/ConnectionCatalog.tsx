@@ -34,6 +34,7 @@ import {
 import type { ConnectionCatalogStore } from '../lib/useConnectionCatalog';
 import { ConnectionDialog } from './ConnectionDialog';
 import { FormDialog } from './FormDialog';
+import { SettingsSkeleton } from './SettingsSkeleton';
 
 export const button =
   'host-secondary-button inline-flex min-h-10 shrink-0 items-center justify-center gap-1 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap disabled:opacity-40 sm:min-h-9';
@@ -70,7 +71,7 @@ export function ConnectionCatalog({
   const {
     api,
     catalog,
-    loading,
+    refreshing,
     error,
     reload,
     sync,
@@ -102,8 +103,8 @@ export function ConnectionCatalog({
   // a Refresh the reader asked for gets a mark until a reload succeeds.
   const [refreshAsked, setRefreshAsked] = useState(false);
   useEffect(() => {
-    if (!loading && !error) setRefreshAsked(false);
-  }, [loading, error]);
+    if (!refreshing && !error) setRefreshAsked(false);
+  }, [refreshing, error]);
   // An older Supervisor has no catalog: Add stays greyed, with the reason on a mark.
   const unsupported =
     !catalog && error === translate('settings.connUpdateSupervisor');
@@ -227,7 +228,7 @@ export function ConnectionCatalog({
               className={iconButton}
               aria-label={translate('settings.upstreamsRefresh')}
               title={translate('settings.upstreamsRefresh')}
-              disabled={loading}
+              disabled={refreshing}
               onClick={() => {
                 setRefreshAsked(true);
                 onRefresh();
@@ -236,7 +237,7 @@ export function ConnectionCatalog({
               <RefreshCw size={14} aria-hidden />
             </button>
           )}
-          {refreshAsked && error && catalog && !loading && (
+          {refreshAsked && error && catalog && !refreshing && (
             <span className="flex items-center">
               <ErrorMark message={error} onRetry={onRefresh} />
             </span>
@@ -307,9 +308,7 @@ export function ConnectionCatalog({
           <ErrorMark message={error} />
         </div>
       ) : !catalog ? (
-        <p role="status" className="py-4 text-xs text-[var(--theme-fg-muted)]">
-          {translate('settings.connLoading')}
-        </p>
+        <SettingsSkeleton rows={2} label={translate('settings.connLoading')} className="mt-3" />
       ) : !all.length ? (
         <p className="my-3 rounded-xl border border-dashed border-[var(--theme-border)] p-3 text-xs leading-5 text-[var(--theme-fg-muted)]">
           {translate('settings.connEmpty')}

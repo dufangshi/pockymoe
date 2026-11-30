@@ -265,6 +265,12 @@ Since 0.12.48, completion subscriptions on executable messages always deliver to
 
 Unsupported active steering is rejected without enqueueing. Accepted steering targets that specific turn; failures or a replaced/finished turn remain held, never silently becoming a continuation or steering a replacement turn. Retries reuse the original route. Existing unpinned steering from older versions retains its previous behavior.
 
+### Mid-turn steering across harnesses
+
+A harness advertises mid-turn steering through `capabilities.turns.steer`. Native Codex and native Claude deliver steers over their direct protocols, and ACP harnesses that declare `_meta.steering.supported` receive `_session/steering` (with Claude's `promptRequired` follow-up when foreground work is waiting on a background task).
+
+Google Antigravity (`agy acp`) does not advertise `_meta.steering.supported`, so its adapter (`AntigravityAdapter`) enables `turns.steer` with concurrent-prompt steering: `send_input` writes a second `session/prompt` to the active ACP session, which causes `agy` to settle the previous prompt with `end_turn` immediately and continue the running turn under the steered request. Pockymoe tracks pending prompts inside the active turn loop so the turn finishes only when the last pending prompt responds (using its stop reason), rejects late steers once the last prompt has already settled (`conflict:`), cancels all in-flight prompts on `session/cancel`, and relies on the Supervisor's recorded steer item because `agy` emits no `user_message_chunk` echo. Unverified ACP harnesses do not enable concurrent-prompt steering.
+
 Inbox remains passive by default. Peer direct/steer is reserved for urgent correction or unblocking, with `--kind task|question --interrupt-reason REASON`; use `queue --kind task` for assignments. Completion notification delivery is always inbox. Claude `CronCreate` / `/loop` can independently wake its native session while the harness process remains alive; that is not an automatic completion callback. See [scheduled history recovery](claude-scheduled-history.md) for visibility and persistence limits.
 
 ## Delayed unread inbox reminders
@@ -564,8 +570,17 @@ between them as one counted line; tapping it opens that stretch alone, under the
 line (its narration, its last run open), while the rest of the turn stays folded.
 A folded turn shows the prompts that started it above its work line and the
 prompts added while it worked below it, so opening or folding the turn never
-moves what is above the line, and every toggle stays where it was clicked. The file counts on the work line open only the
-changed files. Command and tool output never opens by itself, and a row loads its
+moves what is above the line, and every toggle stays where it was clicked. The file counts on the work line are the single place a turn's file changes
+appear (no separate pill under the turn). When a completed turn has an
+available Git checkpoint with changed files, the work line uses the
+checkpoint's totals (so edits made through commands or sub-agents are included,
+even without a harness `fileChange` item) and lazily loads the checkpoint file
+list and per-file diffs only when unfolded or opened, with a skeleton and an
+`ErrorMark` retry on failure; otherwise it uses the harness's `fileChange`
+items. Clicking the file count unfolds the files in place (showing status
+letters, renames and "Binary" where applicable, with the first few small diffs
+open), and a quiet **View in Git** button at the end of the first row opens the
+Git dock on that turn. Command and tool output never opens by itself, and a row loads its
 output only when clicked. An opened command row shows the whole command (up to
 five lines, then it scrolls) whenever its title was cut. Clicking an output, diff
 or code block opens it in a floating viewer, and command rows carry a copy button;

@@ -21,6 +21,8 @@
 .desktop-activity { margin-bottom: 12px; }
 .desktop-activity-heading { display: flex; justify-content: space-between; padding: 5px 12px 3px; font-size: 10px; color: var(--theme-fg-muted); }
 .desktop-activity-row > a { min-width: 0; flex: 1; display: flex; align-items: center; gap: 8px; text-decoration: none; color: inherit; padding: 5px 8px; }
+.desktop-activity-row[data-opening] { background: color-mix(in srgb, var(--theme-accent-solid) 12%, var(--theme-hover)); color: var(--theme-fg); cursor: progress; }
+.desktop-activity-row[data-opening] > a { cursor: progress; }
 .desktop-activity-row .matter-thread-copy { flex: 1; }
 .desktop-activity-time { font-variant-numeric: tabular-nums; white-space: nowrap; font-size: 10px; color: var(--theme-fg-muted); }
 .desktop-activity-request { font-size: 10px; white-space: nowrap; color: var(--status-warning-fg); }
@@ -77,8 +79,14 @@
 :root:root [data-desktop-surface] .desktop-workspaces-shell :is(.matter-sidebar, .matter-content) { margin: 0; }
 /* Keep the retained transcript's viewport geometry while Devices/Map cover it.
    display:none reports a zero-height scroller to tail-follow observers and can
-   move a reader's saved position. hidden + inert still suppress paint and input. */
-.desktop-route[hidden] { display: block; visibility: hidden; pointer-events: none; }
+   move a reader's saved position. Tailwind's preflight sets
+   `@layer base { [hidden] { display: none !important; } }`, and CSS Cascade
+   Level 5 reverses layer order for `!important`, so this override must live in
+   `@layer base` (where higher specificity wins). hidden + inert still suppress
+   paint and input. */
+@layer base {
+  .desktop-route[hidden] { display: block !important; visibility: hidden; pointer-events: none; }
+}
 
 
 /* A ready update is a host action, not a thread status: an outlined accent ring with a

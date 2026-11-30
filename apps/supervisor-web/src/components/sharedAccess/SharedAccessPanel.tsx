@@ -30,6 +30,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { AccountSafetyCode, SignedShareDetails } from '../SignedShareDetails';
+import { useOpeningThreadKey } from '../../lib/openingThread';
 import {
   filterItems,
   groupByDevice,
@@ -255,9 +256,15 @@ function ShareRow({ item, attention, busyKey, actions, expanded, onToggle, depth
   const flag = attention.get(item.key);
   // Shared with me, waiting for the owner to confirm my safety code.
   const waiting = item.direction === 'in' && item.source.row.pending === true;
+  const openingKey = useOpeningThreadKey();
+  const itemThreadKey =
+    item.scope === 'thread' && item.source.row.threadId
+      ? `${item.deviceId}:${item.source.row.threadId}`
+      : null;
+  const isOpening = Boolean(itemThreadKey && openingKey === itemThreadKey);
   const kindLabel = translate(item.scope === 'device' ? 'sharing.kindDevice' : item.scope === 'workspace' ? 'sharing.kindWorkspace' : 'sharing.kindThread');
   return (
-    <div className="shared-row" data-open={open || undefined} data-depth={depth || undefined}>
+    <div className="shared-row" data-open={open || undefined} data-opening={isOpening || undefined} aria-busy={isOpening || undefined} data-depth={depth || undefined}>
       <div className="shared-row-line">
         <button type="button" className="shared-row-toggle" aria-expanded={open} aria-controls={detailId} onClick={() => onToggle(item.key)}>
           <span className="shared-kind" data-scope={item.scope} role="img" aria-label={kindLabel} title={kindLabel}><Icon size={16} /></span>
@@ -276,8 +283,8 @@ function ShareRow({ item, attention, busyKey, actions, expanded, onToggle, depth
             <KeyRound size={14} aria-hidden="true" /><span>{translate('sharing.showMyCode')}</span>
           </button>
         ) : item.direction === 'in' ? (
-          <button type="button" className="shared-open" aria-label={translate('sharing.openNamed', { name: item.title })} disabled={item.deviceConnected !== true} title={item.deviceConnected === true ? translate('sharing.open') : translate('sharing.supervisorOfflineReconnectTheDeviceToOpen')} onClick={() => actions.onOpen(item)}>
-            <span>{translate('sharing.open')}</span><ArrowUpRight size={14} aria-hidden="true" />
+          <button type="button" className="shared-open" data-opening={isOpening || undefined} aria-busy={isOpening || undefined} aria-label={translate('sharing.openNamed', { name: item.title })} disabled={item.deviceConnected !== true || isOpening} title={item.deviceConnected === true ? (isOpening ? translate('workbench.openingThread') : translate('sharing.open')) : translate('sharing.supervisorOfflineReconnectTheDeviceToOpen')} onClick={() => { if (!isOpening) actions.onOpen(item); }}>
+            <span>{isOpening ? translate('workbench.openingThread') : translate('sharing.open')}</span>{isOpening ? <span className="thread-opening-ring" aria-hidden="true" /> : <ArrowUpRight size={14} aria-hidden="true" />}
           </button>
         ) : null}
       </div>

@@ -1,11 +1,14 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { RefreshCw } from 'lucide-react';
+import type { PluginDto } from '@pockymoe/shared';
 import { ErrorMark, PluginProvider, PluginSettingsButton, useDevicePlugins } from '@pockymoe/thread-ui';
 import { translate, useI18n, type TranslationKey } from '@pockymoe/thread-ui/i18n';
 import { useRoutedDeviceId } from '../lib/settingsDevice';
+import { readDeviceResourceCache, setDeviceResourceCache } from '../lib/useDeviceResource';
 import { builtinFrontendPlugins } from '../plugins/builtin-plugin-modules';
 import { devicePluginAdapter } from '../plugins/devicePluginAdapter';
 import { iconButton } from './ConnectionCatalog';
+import { SettingsSkeleton } from './SettingsSkeleton';
 
 // The Rust Supervisor answers every plugin import with 501 (`import_plugin_unsupported`
 // in crates/supervisor/src/http.rs), so the form stays hidden until it can import.
@@ -61,8 +64,50 @@ export function PluginsSettings({ deviceId }: { deviceId: string | null }) {
 }
 
 function DevicePlugins({ deviceId, children }: { deviceId: string; children: ReactNode }) {
-  const adapter = useMemo(() => devicePluginAdapter(deviceId), [deviceId]);
-  return <PluginProvider scope={deviceId} adapter={adapter} builtinPlugins={builtinFrontendPlugins}>{children}</PluginProvider>;
+  const initialPlugins = useMemo(() => readDeviceResourceCache<PluginDto[]>(deviceId, 'plugins'), [deviceId]);
+  const adapter = useMemo(() => {
+    const base = devicePluginAdapter(deviceId);
+    return {
+      ...base,
+      fetchPlugins: async () => {
+        const list = base.fetchPlugins ? await base.fetchPlugins() : [];
+        setDeviceResourceCache(deviceId, 'plugins', list);
+        return list;
+      },
+      ...(base.updatePlugin ? {
+        updatePlugin: async (pluginId: string, input: Parameters<NonNullable<typeof base.updatePlugin>>[1]) => {
+          const updated = await base.updatePlugin!(pluginId, input);
+          setDeviceResourceCache<PluginDto[]>(deviceId, 'plugins', (current) =>
+            current ? current.map((item) => (item.id === updated.id ? updated : item)) : [updated],
+          );
+          return updated;
+        },
+      } : {}),
+      ...(base.importPlugin ? {
+        importPlugin: async (input: Parameters<NonNullable<typeof base.importPlugin>>[0]) => {
+          const imported = await base.importPlugin!(input);
+          setDeviceResourceCache<PluginDto[]>(deviceId, 'plugins', (current) =>
+            current ? [...current.filter((item) => item.id !== imported.id), imported] : [imported],
+          );
+          return imported;
+        },
+      } : {}),
+      ...(base.deletePlugin ? {
+        deletePlugin: async (pluginId: string) => {
+          const removed = await base.deletePlugin!(pluginId);
+          setDeviceResourceCache<PluginDto[]>(deviceId, 'plugins', (current) =>
+            current ? current.filter((item) => item.id !== removed.id) : [],
+          );
+          return removed;
+        },
+      } : {}),
+    };
+  }, [deviceId]);
+  return (
+    <PluginProvider scope={deviceId} adapter={adapter} initialPlugins={initialPlugins} builtinPlugins={builtinFrontendPlugins}>
+      {children}
+    </PluginProvider>
+  );
 }
 
 function PluginList() {
@@ -115,11 +160,14 @@ function PluginList() {
   const enabledPluginCount = plugins.plugins.filter(
     (plugin) => plugin.enabled,
   ).length;
-  const pluginCountLabel = plugins.loading
+  const firstLoad = plugins.loading && !plugins.devicePluginsKnown;
+  const pluginCountLabel = firstLoad
     ? translate("files.loading")
     : translate('files.pluginsEnabledCount', { value1: enabledPluginCount, value2: plugins.plugins.length });
   const anyUnavailable = plugins.plugins.some((plugin) => unavailablePluginReason(plugin) !== null);
-  const pluginsManagementNode = (
+  const pluginsManagementNode = firstLoad ? (
+    <SettingsSkeleton rows={3} label={translate('files.loading')} className="mt-3" />
+  ) : (
     <>
       <div className="mt-3 divide-y divide-[var(--theme-border)] border-y border-[var(--theme-border)]">
         {plugins.plugins.map((plugin) => {

@@ -1,7 +1,8 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { StrictMode } from 'react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { RuntimeConfigDto } from '@pockymoe/shared';
-import { HostCapabilitiesProvider, HostFeatureGate } from './hostCapabilities';
+import { fetchCachedRuntimeConfig, HostCapabilitiesProvider, HostFeatureGate } from './hostCapabilities';
 import { fetchRuntimeConfig, relayModeActive } from './api';
 
 vi.mock('./api', () => ({ fetchRuntimeConfig: vi.fn(), relayModeActive: vi.fn(() => false) }));
@@ -83,4 +84,47 @@ it('still waits for a local host to state its scope before showing anything', as
   render(<Entries />);
   await new Promise(resolve => setTimeout(resolve, 20));
   expect(screen.queryByRole('button')).toBeNull();
+});
+
+it('deduplicates config/runtime across StrictMode double-effects, concurrent callers, and remounts', async () => {
+  vi.mocked(relayModeActive).mockReturnValue(true);
+  let resolveConfig: (config: RuntimeConfigDto) => void = () => {};
+  vi.mocked(fetchRuntimeConfig).mockImplementation(
+    () => new Promise<RuntimeConfigDto>(resolve => { resolveConfig = resolve; }),
+  );
+
+  const view = render(
+    <StrictMode>
+      <Entries scope="device-0" />
+    </StrictMode>,
+  );
+  // A second caller (e.g. WorkspacesPage) joins the same in-flight read.
+  const second = fetchCachedRuntimeConfig('device-0');
+  expect(fetchRuntimeConfig).toHaveBeenCalledTimes(1);
+  expect(fetchRuntimeConfig).toHaveBeenCalledWith('device-0');
+
+  resolveConfig({
+    hostCapabilities: { relay: true, accountBinding: true, devicePeer: true, previews: false },
+  } as RuntimeConfigDto);
+  await expect(second).resolves.toMatchObject({ hostCapabilities: { previews: false } });
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Port previews' })).toBeNull());
+
+  // Unmounting and remounting within the freshness window reuses the cached answer with no new round trip.
+  view.unmount();
+  render(<Entries scope="device-0" />);
+  expect(screen.getByRole('button', { name: 'Local threads' })).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Port previews' })).toBeNull();
+  expect(fetchRuntimeConfig).toHaveBeenCalledTimes(1);
+});
+
+it('forces a fresh config/runtime request when the user retries a failed local host', async () => {
+  vi.mocked(fetchRuntimeConfig)
+    .mockRejectedValueOnce(new Error('offline'))
+    .mockResolvedValueOnce({} as RuntimeConfigDto);
+  render(<StrictMode><Entries /></StrictMode>);
+  const retry = await screen.findByRole('button', { name: /retry/i });
+  expect(fetchRuntimeConfig).toHaveBeenCalledTimes(1);
+  fireEvent.click(retry);
+  expect(await screen.findByRole('button', { name: 'Local threads' })).toBeVisible();
+  expect(fetchRuntimeConfig).toHaveBeenCalledTimes(2);
 });
