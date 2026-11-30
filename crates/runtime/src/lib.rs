@@ -9,6 +9,7 @@ pub mod context_steps;
 pub mod db;
 pub mod device_metrics;
 pub mod disk_cleanup;
+mod dokploy;
 pub mod environment;
 pub mod execution;
 pub mod fake;

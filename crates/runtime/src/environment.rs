@@ -2,7 +2,6 @@
 //! Supervisor's worker transport; this module never falls back to host work.
 mod compose;
 pub mod docker;
-mod dokploy;
 pub(crate) mod requests;
 mod storage;
 pub use requests::EnvironmentRequestContext;
@@ -19,11 +18,13 @@ use anyhow::{bail, ensure, Context, Result};
 use pockymoe_protocol::*;
 use serde::{Deserialize, Serialize};
 
+use crate::dokploy::{
+    find_owned_compose, verify_owned_compose, CreateOptions, DokployClient, ServiceNetwork,
+};
 use docker::{
     CliEnvironmentDocker, DockerHostInfo, EnvironmentDocker, ExpectedContainer, LocalDockerContext,
     QuiesceTarget,
 };
-use dokploy::{find_owned_compose, verify_owned_compose, DokployClient};
 
 #[derive(Clone, Serialize, Deserialize)]
 struct ConnectionRecord {
@@ -581,7 +582,7 @@ impl EnvironmentManager {
     pub async fn test_connection(&self, id: &str) -> Result<TestEnvironmentConnectionResponse> {
         let connection = self.connection(id)?;
         let result = async {
-            let api = DokployClient::new(&connection)?;
+            let api = environment_client(&connection)?;
             let projects = api.projects().await?;
             ensure!(
                 has_environment(&projects, &connection.public.dokploy_environment_id),
@@ -898,7 +899,7 @@ impl EnvironmentManager {
         })?;
         let record = self.record(id)?;
         let yaml = compose::render(&record.dto, &record.image, &record.uid_gid)?;
-        let api = DokployClient::new(&connection)?;
+        let api = environment_client(&connection)?;
         let compose_id = match &record.dto.compose_id {
             Some(id) => id.clone(),
             None => match find_owned_compose(
@@ -922,6 +923,7 @@ impl EnvironmentManager {
                         &connection.public.dokploy_environment_id,
                         &record.app_name,
                         &yaml,
+                        &CreateOptions::ENVIRONMENT,
                     )
                     .await?
                 }
@@ -952,7 +954,8 @@ impl EnvironmentManager {
                 .dokploy_app_name = Some(app_name);
             Ok(())
         })?;
-        api.update(&compose_id, &yaml).await?;
+        api.update(&compose_id, &yaml, &ServiceNetwork::ENVIRONMENT)
+            .await?;
         self.write(|store| {
             let record = store
                 .environments
@@ -1192,7 +1195,7 @@ impl EnvironmentManager {
         if self.record(id)?.pending_quiesce.is_some() {
             let _ = self.quiesce_inner(id).await;
         }
-        let api = DokployClient::new(&connection)?;
+        let api = environment_client(&connection)?;
         let mut compose_id = match record.dto.compose_id.clone() {
             Some(id) => Some(id),
             None => find_owned_compose(
@@ -1234,6 +1237,7 @@ impl EnvironmentManager {
                 api.update(
                     id,
                     &compose::render(&record.dto, &record.image, &record.uid_gid)?,
+                    &ServiceNetwork::ENVIRONMENT,
                 )
                 .await?;
                 api.stop_or_down(id, &app_name, destroy).await?;
@@ -1251,7 +1255,8 @@ impl EnvironmentManager {
                         .await
                         .map_err(|_| anyhow::anyhow!("destroyed environment inspection failed"))?;
                     ensure!(remaining.is_empty(),"Dokploy did not remove the owned environment containers; data and capacity are retained for recovery");
-                    api.delete(id).await?;
+                    // Environments never own their storage.
+                    api.delete(id, false).await?;
                 }
             } else {
                 compose_id = None;
@@ -1301,6 +1306,14 @@ impl EnvironmentManager {
             Ok(())
         })
     }
+}
+
+fn environment_client(connection: &ConnectionRecord) -> Result<DokployClient> {
+    DokployClient::new(
+        &connection.public.base_url,
+        &connection.api_key,
+        "pockymoe-environment/1.0",
+    )
 }
 
 fn remember_writer(record: &mut EnvironmentRecord) {
