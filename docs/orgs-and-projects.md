@@ -850,7 +850,9 @@ attach window and review, the Access tab, project marks; tests in
 `projects.test.tsx`) and `pages/projects/` (the project page; tests in
 `ProjectPage.test.tsx`), with the E2E run in `e2e/projects-web.spec.ts`.
 Project messaging: `pages/orgs/ChannelsSection.tsx` (channels; tests in
-`OrgsPage.test.tsx`) and the channel actions in `lib/orgActions.ts`.
+`OrgsPage.test.tsx`), the channel actions in `lib/orgActions.ts` and
+`components/projects/ThreadProjectMail.tsx` (project mail in a thread; tests in
+`ThreadProjectMail.test.tsx`), with the E2E run in `e2e/project-peer-web.spec.ts`.
 
 ### Where it appears
 
@@ -1089,6 +1091,21 @@ end to end encrypted to the sending device, and `pockymoe project threads` on
 that device shows them. Listing them here would need a new owner route that
 puts other accounts' thread titles in front of the browser for a choice the
 agent makes on the device anyway.
+
+A thread's owner sees **Project mail** in its header when another account's
+thread has written to it: a mail icon with the unread count (only the icon on
+a phone), which opens a window with each message, newest first, from the
+device's owner-only `GET /api/threads/{id}/project-mail` (read-only, at most
+50, the same exposure as `pockymoe inbox` on the device; reading it there
+marks nothing read). Each message is framed apart from everything else in the
+thread and names its kind, subject, time, the sender's label, the device's
+name and the project; `verified: false` (an unbound receiving device, where the
+relay named the sender) shows **Not verified** with what that means. The text
+is plain React text: no Markdown, no links, nothing that navigates. The reply
+address (`project:DEVICE/THREAD`) has a copy button. A project member who
+reaches the thread does not see it (the route is `owner_only`). A mail wake
+names project mail by its sender only ("project mail from DEVICE/THREAD"),
+never quoting it.
 
 ### The relay operator
 

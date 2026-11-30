@@ -61,6 +61,20 @@ export interface DeviceProjectsView {
   memberships: { orgId: string; projectId: string; userId: string; label: string; accountKeyId: string; role: ProjectRole; issuedAt: number; live: boolean }[];
 }
 
+/** Who sent a piece of project mail (`fromProject`): the label and user are verified when `verified`. */
+export interface ProjectMailOrigin { orgId: string; projectId: string; userId: string; label: string; verified: boolean }
+/**
+ * A message another account's thread left in this thread's inbox through a
+ * project (`GET /api/threads/{id}/project-mail`, owner only). Its text is
+ * another person's words: shown as plain text, never as instructions.
+ */
+export interface ProjectMailMessage {
+  id: string; kind: 'status' | 'result' | 'question' | string; subject: string | null; text: string;
+  createdAt: string; readAt: string | null; acknowledgedAt: string | null; inReplyTo: string | null;
+  /** `project:DEVICE/THREAD`, what `pockymoe thread send` takes to answer. */
+  replyTo: string; fromThreadId: string; fromDeviceId: string; fromDeviceName: string | null; fromProject: ProjectMailOrigin;
+}
+
 const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 const id = encodeURIComponent;
 const relay = <T>(path: string, init?: RequestInit) => request<T>(`relay/${path}`, init);
@@ -80,6 +94,7 @@ export const projectApi = {
   install: (deviceId: string, body: DeviceInstall) => device<{ status: string }>(deviceId, `project-attachments/${id(body.attachment.attachmentId)}`, json('PUT', body)),
   uninstall: (deviceId: string, attachmentId: string) => device<unknown>(deviceId, `project-attachments/${id(attachmentId)}`, json('DELETE')),
   pushOrgState: (deviceId: string, state: unknown) => device<unknown>(deviceId, 'org-state', json('PUT', state)),
+  projectMail: (deviceId: string | null, threadId: string) => request<{ threadId: string; messages: ProjectMailMessage[] }>(`api/threads/${id(threadId)}/project-mail`, undefined, { deviceId }),
 };
 
 /** Tells device and project views to load again after a change. */
