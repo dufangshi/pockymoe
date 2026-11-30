@@ -780,27 +780,13 @@ async fn setup_at(options: SetupOptions, file: &Path) -> Result<()> {
                 .context("Invalid setup enrollment response")?
                 .into()
         };
-        saved["POCKYMOE_RELAY_SERVER_URL"] = json!(origin
-            .replacen("https:", "wss:", 1)
-            .replacen("http:", "ws:", 1));
-        saved["POCKYMOE_RELAY_AGENT_TOKEN"] = json!(token);
-        if let Some(origin) = &web_origin {
-            saved["webOrigin"] = json!(origin);
-        }
-        saved["POCKYMOE_RELAY_SUPERVISOR_PORT"] = json!(options.port.to_string());
-        saved["POCKYMOE_ADMIN_USERNAME"] = json!("admin");
-        saved["POCKYMOE_ADMIN_PASSWORD"] = json!(format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        saved["POCKYMOE_SESSION_SECRET"] = json!(format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        ));
-        saved["POCKYMOE_DATABASE_PATH"] =
-            json!(home().join(".remote-codex/relay-supervisor.sqlite"));
+        new_registration(
+            &mut saved,
+            &origin,
+            &token,
+            options.port,
+            web_origin.as_deref(),
+        );
         write_device_config(&file, &saved)?;
         write(
             &receipt_file,
@@ -818,6 +804,40 @@ async fn setup_at(options: SetupOptions, file: &Path) -> Result<()> {
         println!("Running detached. Automatic startup after reboot is unavailable without a user service manager.");
     }
     online(options.port, version, file).await
+}
+/// The saved configuration of a newly registered relay device: its relay,
+/// token and port, a random local login and the database under HOME.
+pub(super) fn new_registration(
+    saved: &mut Value,
+    origin: &str,
+    token: &str,
+    port: u16,
+    web_origin: Option<&str>,
+) {
+    saved["POCKYMOE_RELAY_SERVER_URL"] = json!(relay_socket_url(origin));
+    saved["POCKYMOE_RELAY_AGENT_TOKEN"] = json!(token);
+    if let Some(origin) = web_origin {
+        saved["webOrigin"] = json!(origin);
+    }
+    saved["POCKYMOE_RELAY_SUPERVISOR_PORT"] = json!(port.to_string());
+    saved["POCKYMOE_ADMIN_USERNAME"] = json!("admin");
+    saved["POCKYMOE_ADMIN_PASSWORD"] = json!(format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    saved["POCKYMOE_SESSION_SECRET"] = json!(format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    saved["POCKYMOE_DATABASE_PATH"] = json!(home().join(".remote-codex/relay-supervisor.sqlite"));
+}
+/// The relay origin as the Supervisor's tunnel URL.
+pub(super) fn relay_socket_url(origin: &str) -> String {
+    origin
+        .replacen("https:", "wss:", 1)
+        .replacen("http:", "ws:", 1)
 }
 pub fn load_environment(config: &Path) -> Result<BTreeMap<String, String>> {
     load_environment_with_host_mode(config, None)
@@ -927,11 +947,19 @@ pub async fn run_device_with_host_mode(
         Some(mode) => load_environment_with_host_mode(&config, Some(mode))?,
         None => load_environment(&config)?,
     };
+    // A container keeper chose the executable and its matching Web bundle,
+    // which may be the image's baked one rather than `native/current.json`.
+    let container = std::env::var("POCKYMOE_MANAGED_SERVICE").as_deref() == Ok(service::CONTAINER);
     for (key, _) in std::env::vars().filter(|(k, _)| k.starts_with("POCKYMOE_")) {
         if !matches!(
             key.as_str(),
             "POCKYMOE_MANAGED_SERVICE" | "POCKYMOE_SUPERVISOR_RESTART_STRATEGY"
-        ) {
+        ) && !(container
+            && matches!(
+                key.as_str(),
+                "POCKYMOE_WEB_DIST_DIR" | "POCKYMOE_SANDBOX_FORCE_IMAGE_RUNTIME"
+            ))
+        {
             std::env::remove_var(key);
         }
     }
@@ -955,7 +983,9 @@ pub async fn run_device_with_host_mode(
                 }
             }
         }
-        std::env::set_var("POCKYMOE_WEB_DIST_DIR", installed.web_dist);
+        if !container {
+            std::env::set_var("POCKYMOE_WEB_DIST_DIR", installed.web_dist);
+        }
     }
     let state = pockymoe_runtime::boot().await?;
     crate::serve(state).await

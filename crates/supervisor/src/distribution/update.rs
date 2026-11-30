@@ -65,14 +65,20 @@ fn active(job: &Value) -> bool {
     )
 }
 fn status_path(context: &ContextData) -> PathBuf {
-    context
-        .database
+    status_path_for(&context.database)
+}
+fn status_path_for(database: &Path) -> PathBuf {
+    database
         .parent()
         .unwrap_or(Path::new("."))
         .join("updates/supervisor-update.json")
 }
 fn lock_path(context: &ContextData) -> PathBuf {
-    status_path(context).with_file_name("supervisor-update.lock")
+    update_lock(&context.database)
+}
+/// The lock an update job holds from scheduling until its worker exits.
+pub(super) fn update_lock(database: &Path) -> PathBuf {
+    status_path_for(database).with_file_name("supervisor-update.lock")
 }
 fn job(context: &ContextData) -> Value {
     let file = status_path(context);
@@ -157,9 +163,13 @@ async fn action(context: ContextData, action: &str) -> Result<Value> {
         .as_ref()
         .map(|i| i.version.as_str())
         .unwrap_or(&context.running_version);
-    let release_binary = current
-        .as_ref()
-        .is_some_and(|i| i.executable == context.executable)
+    // A container keeper runs its image's baked executable until an update
+    // installs a release on the state volume; both are managed runtimes.
+    let container = context.manager.as_deref() == Some(service::CONTAINER);
+    let release_binary = container
+        || current
+            .as_ref()
+            .is_some_and(|i| i.executable == context.executable)
         || std::env::current_exe()?.starts_with(install_root());
     // The last npm release runs this binary from the retired npm launcher.
     // Its Update moves the device to the native GitHub runtime; Device
@@ -191,6 +201,14 @@ async fn action(context: ContextData, action: &str) -> Result<Value> {
             action != "restart",
             "Update this device to the native runtime before restarting it"
         );
+    }
+    if container && action != "restart" && force_image_runtime() {
+        base["canUpdate"] = json!(false);
+        base["reason"] = json!("The sandbox's administrator pinned it to its image's runtime (POCKYMOE_SANDBOX_FORCE_IMAGE_RUNTIME). Rebuild it with a newer image instead.");
+        if action == "launch" {
+            bail!("Updates are off while the sandbox runs its image's runtime");
+        }
+        return Ok(base);
     }
     if action == "status" {
         return Ok(base);
@@ -272,6 +290,11 @@ async fn action(context: ContextData, action: &str) -> Result<Value> {
         lock::release(&lock, &job_id);
     }
     result
+}
+/// Set by the sandbox's administrator to run the image's executable even
+/// when an update installed a release on the state volume (docs/sandboxes.md).
+pub(super) fn force_image_runtime() -> bool {
+    std::env::var("POCKYMOE_SANDBOX_FORCE_IMAGE_RUNTIME").as_deref() == Ok("1")
 }
 fn npm_launched(environment: &BTreeMap<String, String>) -> bool {
     environment
@@ -362,14 +385,21 @@ pub async fn run_worker(path: PathBuf) -> Result<()> {
             "The running Supervisor changed"
         );
         let tmux = service::capture_tmux(plan.context.pid, &plan.context.environment)?;
-        let candidate = if plan.restart {
-            previous
-                .clone()
-                .filter(|i| i.version == plan.version)
-                .context("Native installation is not available for restart")?
+        let container = plan.context.manager.as_deref() == Some(service::CONTAINER);
+        // A container keeper restarts whatever it runs (possibly the image's
+        // own executable, outside `native/`); nothing is activated.
+        let candidate = if plan.restart && container {
+            None
+        } else if plan.restart {
+            Some(
+                previous
+                    .clone()
+                    .filter(|i| i.version == plan.version)
+                    .context("Native installation is not available for restart")?,
+            )
         } else {
             set_status(&plan, "installing", json!({}))?;
-            releases::install(&plan.version, None).await?
+            Some(releases::install(&plan.version, None).await?)
         };
         set_status(&plan, "restarting", json!({}))?;
         let original = setup::health(plan.context.port, &plan.context.host)
@@ -380,10 +410,13 @@ pub async fn run_worker(path: PathBuf) -> Result<()> {
                 && original["activeTurnCount"].as_u64().unwrap_or(1) == 0,
             "Supervisor changed or a turn started during update preparation"
         );
-        if let Some(manager) = &plan.context.manager {
-            service::manage(manager, "stop", &plan.context.config)?;
-        } else {
-            service::stop(plan.context.pid)?;
+        // A container keeper holds a stopped Supervisor while this job's lock
+        // exists, so stopping it by PID does not race with a keeper restart.
+        match plan.context.manager.as_deref() {
+            Some(manager) if manager != service::CONTAINER => {
+                service::manage(manager, "stop", &plan.context.config)?
+            }
+            _ => service::stop(plan.context.pid)?,
         }
         stopped = true;
         for _ in 0..60 {
@@ -407,6 +440,18 @@ pub async fn run_worker(path: PathBuf) -> Result<()> {
             "Original Supervisor did not stop; refusing to replace a running process"
         );
         service::retire_tmux(&tmux)?;
+        let Some(candidate) = candidate else {
+            started = true;
+            service::manage(service::CONTAINER, "start", &plan.context.config)?;
+            set_status(&plan, "verifying", json!({"runningVersion":plan.version}))?;
+            let health = verify(&plan).await?;
+            set_status(
+                &plan,
+                "completed",
+                json!({"runningVersion":plan.version,"processId":health["processId"]}),
+            )?;
+            return Ok(());
+        };
         releases::activate(&candidate)?;
         activated = true;
         started = true;
