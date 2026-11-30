@@ -633,6 +633,7 @@ export function UsageBreakdown({
         <>
           <div className="pd-account-models" data-refreshing={refreshing || undefined}>
             <div className="pd-donut-wrap">
+              {/* UI principles §18 exception: retains the existing overview donut alongside the 5-part composition bars and full numeric table. */}
               <svg className="pd-donut" viewBox="0 0 180 180" role="group" aria-label={t('desktopDevices.models')} onMouseLeave={() => setFocused(null)}>
                 <circle cx="90" cy="90" r="64" fill="none" stroke="var(--theme-hover)" strokeWidth="22" />
                 {donutItems.filter(item => metricValue(item.row, metric) > 0).map(item => {
