@@ -29,6 +29,8 @@ checked out at `pockymoe-thread-ui/`. Documentation index: [docs/README.md](docs
 
 ## Releases and deployment
 
+Skills live in `.agents/skills/` (Codex reads them there) and are linked as `.claude/skills` for Claude Code; add a skill once, under `.agents/skills/`.
+
 - Follow the [release-runtime skill](.agents/skills/release-runtime/SKILL.md) for runtime releases and installed-version problems. GitHub Releases are authoritative. A release is immutable and contains every platform; do not publish npm packages.
 - The Windows Device Manager is released independently. Bump or release it only when its own UI, installer, tray/startup or self-update behavior changes, never for a runtime fix, and mark its releases `--latest=false`.
 - The public Web UI is a GitHub Pages site that `pages-deploy.yml` builds on pushes to `main` with the shared UI at the SHA in `thread-ui.sha`; the relay is API-only.

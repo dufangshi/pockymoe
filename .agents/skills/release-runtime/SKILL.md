@@ -1,6 +1,6 @@
 ---
 name: release-runtime
-description: 排查 Pockymoe 原生安装与更新，固定提交并验证、发布不可变 GitHub runtime release；Windows Device Manager 独立发布。
+description: 发版（ship / release）Pockymoe runtime：用 scripts/ship.py 一条命令完成版本号、发版说明、合并、中继部署、GitHub runtime release 与核对；也用于排查原生安装与更新、Windows Device Manager 独立发布。用户说「发版」「发布新版本」「release」「部署中继」或更新失败时使用。
 ---
 
 # Pockymoe 原生更新与发布

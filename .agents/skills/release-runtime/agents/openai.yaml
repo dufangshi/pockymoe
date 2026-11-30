@@ -1,4 +1,4 @@
 interface:
   display_name: "Pockymoe 发布与更新"
-  short_description: "固定发布提交、验证安装路径并高效完成 runtime/npm 发布"
-  default_prompt: "使用 $release-runtime 检查更新路径并完成 Pockymoe runtime/npm 发布。"
+  short_description: "用 scripts/ship.py 一条命令发版并核对；排查安装与更新"
+  default_prompt: "使用 $release-runtime 运行 scripts/ship.py 完成 Pockymoe runtime 发版并核对结果。"
