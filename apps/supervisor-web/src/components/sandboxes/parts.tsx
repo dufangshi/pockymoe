@@ -23,8 +23,13 @@ const STATES: Record<string, { shape: Shape; label: TranslationKey }> = {
 };
 
 /** Which lifecycle state a sandbox is in, for its mark and its buttons. */
-export function sandboxState(view: Pick<SandboxView, 'providerState' | 'tokenPending' | 'deletedAt'>) {
-  if (view.deletedAt && view.providerState !== 'closed') return 'deleted';
+export function sandboxState(view: Pick<SandboxView, 'providerState' | 'tokenPending' | 'deletedAt'> & Partial<Pick<SandboxView, 'revocation' | 'assigneeAccountKeyId'>>) {
+  if (view.deletedAt && view.providerState !== 'closed') {
+    // The relay keeps no state frame after the deletion: the revocation says who ended it.
+    // The assignee's close keeps the volumes until the provisioner reports them deleted.
+    const byAssignee = !!view.revocation && view.revocation.signerAccountKeyId === view.assigneeAccountKeyId;
+    return byAssignee && view.providerState !== 'deleted' ? 'closed' : 'deleted';
+  }
   // The provisioner has not taken the device token yet: nothing can run.
   if (view.tokenPending && !['closed', 'deleted', 'error'].includes(view.providerState)) return 'tokenPending';
   return STATES[view.providerState] ? view.providerState : 'unknown';
@@ -37,7 +42,7 @@ export function sandboxState(view: Pick<SandboxView, 'providerState' | 'tokenPen
  * dashed circle of an ended environment; waiting for the provisioner is the
  * open ring of a transition.
  */
-export function SandboxStateMark({ view }: { view: Pick<SandboxView, 'providerState' | 'tokenPending' | 'deletedAt'> }) {
+export function SandboxStateMark({ view }: { view: Parameters<typeof sandboxState>[0] }) {
   useI18n();
   const state = sandboxState(view);
   if (state === 'tokenPending') return <EnvironmentStateMark state="creating" label={translate('sandboxes.stateTokenPending')} />;

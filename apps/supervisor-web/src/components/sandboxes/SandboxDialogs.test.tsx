@@ -7,15 +7,19 @@ import type { SandboxData } from './SandboxPanel';
 
 const h = vi.hoisted(() => ({
   create: vi.fn(async (_org: string, _input: unknown, _p: unknown, onStep: (s: string) => void) => { onStep('relay'); onStep('sign'); onStep('provisioner'); return { sandbox: {}, sentToProvisioner: true }; }),
-  reassign: vi.fn(async () => ({ sandbox: {}, sentToProvisioner: true })),
-  handOff: vi.fn(async () => ({ sandbox: {}, sentToProvisioner: true })),
+  signReassign: vi.fn(async () => ({ revision: 3, signed: 'reassign' })),
+  signHandOff: vi.fn(async () => ({ revision: 3, signed: 'handoff' })),
+  submit: vi.fn(async () => ({ sandbox: {}, sentToProvisioner: true })),
+  base: vi.fn(async () => ({ source: 'signatures', head: { projects: [{ projectId: 'p1', ceiling: { threadAccess: 'control', workspaceAccess: 'write', canCreateThreads: false } }],
+    spec: { preset: 'small', cpuMillis: 2000, memoryBytes: 4 * 2 ** 30, image: 'ghcr.io/dufangshi/pockymoe-sandbox:1.0.0' } } })),
 }));
 vi.mock('../../lib/sandboxActions', async (original) => ({ ...(await original<typeof import('../../lib/sandboxActions')>()),
-  createSandbox: h.create, reassignSandbox: h.reassign, handOffSandbox: h.handOff, provisionerVersion: async () => '1.2.3',
+  createSandbox: h.create, signReassign: h.signReassign, signHandOffRecord: h.signHandOff, submitRecord: h.submit, reassignBase: h.base, provisionerVersion: async () => '1.2.3',
   provisionerCaps: async () => ({ cpuMillis: 3000, memoryBytes: 6 * 2 ** 30 }),
   handOffTargets: async () => [{ account: { userId: 'carol', label: 'carol', accountKeyId: 'K', accountPublicKey: 'P' }, certificate: null }] }));
 vi.mock('../../lib/api', () => ({ ApiError: class extends Error {}, request: vi.fn(), deviceRequest: vi.fn(), relayModeActive: () => true }));
 vi.mock('../RelaySecurity', () => ({ SecurityVerification: () => null }));
+vi.mock('../../lib/orgApi', async (original) => ({ ...(await original<typeof import('../../lib/orgApi')>()), orgApi: { projects: async () => ({ projects: [{ id: 'p1', name: 'Web' }] }), list: async () => ({ orgs: [] }) } }));
 
 const { CreateSandboxDialog, ReassignDialog } = await import('./SandboxDialogs');
 
@@ -76,10 +80,22 @@ it('an admin reassigns starting fresh by default, or keeps the repositories with
   fireEvent.click(within(choose).getByRole('combobox'));
   fireEvent.click(screen.getByRole('option', { name: 'carol' }));
   fireEvent.click(within(choose).getByRole('button', { name: 'Review' }));
-  expect(await screen.findByTestId('sandbox-reassign-lines')).toHaveTextContent('Repositories are deleted too.');
+  const lines = await screen.findByTestId('sandbox-reassign-lines');
+  expect(lines).toHaveTextContent('Repositories are deleted too.');
+  // What it keeps, from the verified base: projects with access, size and image, and the warning.
+  await waitFor(() => expect(lines).toHaveTextContent('Members of Web get work access'));
+  expect(lines).toHaveTextContent('It keeps size Small · 2 CPU · 4 GiB.');
+  expect(lines).toHaveTextContent('Image ghcr.io/dufangshi/pockymoe-sandbox:1.0.0.');
+  expect(lines).toHaveTextContent('Only its signatures were checked');
+  // The relay refuses once; the retry sends the same signed record, signed once.
+  h.submit.mockRejectedValueOnce(Object.assign(new Error('x'), { code: 'sandbox_record_conflict' }));
   fireEvent.click(screen.getByRole('button', { name: 'Sign and reassign' }));
-  await waitFor(() => expect(h.reassign).toHaveBeenCalled());
-  expect((h.reassign.mock.calls[0] as unknown[])[2]).toBe(false);
+  await waitFor(() => expect(h.submit).toHaveBeenCalledTimes(1));
+  fireEvent.click(await screen.findByRole('button', { name: 'Sign and reassign' }));
+  await waitFor(() => expect(h.submit).toHaveBeenCalledTimes(2));
+  expect(h.signReassign).toHaveBeenCalledTimes(1);
+  expect((h.signReassign.mock.calls[0] as unknown[])[3]).toBe(false);
+  expect((h.submit.mock.calls[1] as unknown[])[1]).toBe((h.submit.mock.calls[0] as unknown[])[1]);
 });
 
 it('the assignee hands off, choosing like an admin whether to keep the repositories', async () => {
@@ -93,6 +109,7 @@ it('the assignee hands off, choosing like an admin whether to keep the repositor
   fireEvent.click(within(choose).getByRole('button', { name: 'Review' }));
   expect(await screen.findByTestId('sandbox-reassign-lines')).toHaveTextContent('You lose access at once');
   fireEvent.click(screen.getByRole('button', { name: 'Sign and hand off' }));
-  await waitFor(() => expect(h.handOff).toHaveBeenCalled());
-  expect((h.handOff.mock.calls[0] as unknown[])[2]).toBe(true);
+  await waitFor(() => expect(h.submit).toHaveBeenCalled());
+  expect((h.signHandOff.mock.calls[0] as unknown[])[2]).toBe(true);
+  expect((h.submit.mock.calls[0] as unknown[])[1]).toMatchObject({ signed: 'handoff' });
 });

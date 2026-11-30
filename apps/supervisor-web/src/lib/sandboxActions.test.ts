@@ -7,10 +7,15 @@ const h = vi.hoisted(() => ({
   admins: new Set(['KEY-ADMIN', 'KEY-OWNER']),
   verifyProvisioner: vi.fn(async () => ({ userId: 'owner', label: 'owner', accountKeyId: 'KEY-OWNER', accountPublicKey: 'PUB-OWNER' })),
   head: null as SandboxRecord | null,
+  myDevices: [] as string[],
+  unlocks: 0,
+  revocations: [] as unknown[],
+  verifyRevocation: vi.fn(async () => {}),
   relay: {
     create: vi.fn(async () => ({ sandbox: { id: 'x' }, deviceId: 'dev-sbx' })),
     putRecord: vi.fn(async () => ({ sandbox: { id: 'x' }, update: 'advanced', reassigned: true })),
     remove: vi.fn(async () => ({ id: 'x', deletedAt: 'now' })),
+    list: vi.fn(async () => ({ sandboxes: [], provisioner: null })),
   },
   p: {
     create: vi.fn(async () => ({ sandbox: null, awaitingToken: true })),
@@ -32,25 +37,30 @@ const chain = {
   headPin: { revision: 3, rosterHash: 'ROSTER-HASH' },
   head: { revision: 3, admins: [] },
   isAdmin: (key: string) => h.admins.has(key),
+  rosterAt: () => null,
 };
 vi.mock('./accountVault', () => ({
   currentAccount: async () => h.me,
-  requireUnlock: async () => ({ accountKeyId: h.me.accountKeyId, sign: async (input: string) => `SIG(${input.split('\n')[0]})` }),
+  requireUnlock: async () => { h.unlocks++; return { accountKeyId: h.me.accountKeyId, sign: async (input: string) => `SIG(${input.split('\n')[0]})` }; },
 }));
 vi.mock('./sharedDeviceTrust', () => ({ pinInviteOwner: h.pin }));
-vi.mock('./api', () => ({ deviceRequest: vi.fn(), request: vi.fn(), ApiError: class extends Error {} }));
+vi.mock('./api', () => ({ deviceRequest: vi.fn(), request: vi.fn(), ApiError: class extends Error {},
+  fetchRelayPortal: async () => ({ devices: h.myDevices.map((id) => ({ id })) }),
+  isConnectionError: (e: { code?: string }) => e?.code === 'device_offline' }));
 vi.mock('./environmentApi', () => ({ saveEnvironmentConnection: vi.fn() }));
 vi.mock('./deviceEnrollment', () => ({ completeDeviceEnrollment: h.complete, EnrollmentIdentityChangeError: class extends Error {} }));
 vi.mock('./pendingEnrollmentStore', () => ({ listPendingEnrollments: async () => [], savePending: h.savePending }));
 vi.mock('./projectActions', () => ({ signableChain: (trust: { chain: unknown }) => trust.chain }));
 vi.mock('./orgActions', () => ({
-  loadOrgTrust: async () => ({ state: { rosters: [{ revision: 1 }], memberships: [] }, trust: { chain } }),
+  loadOrgTrust: async () => ({ state: { rosters: [{ revision: 1 }], memberships: [], provisionerRevocations: h.revocations }, trust: { chain } }),
   memberAccount: async (m: { userId: string; username: string }) => ({ userId: m.userId, label: m.username, accountKeyId: `KEY-${m.userId}`, accountPublicKey: `PUB-${m.userId}` }),
 }));
 vi.mock('./orgProtocol', async (original) => ({
   ...(await original<typeof import('./orgProtocol')>()),
   verifyProvisionerIn: h.verifyProvisioner,
-  verifySandboxHistory: async () => { if (!h.head) throw new Error('no'); return h.head; },
+  // A history verifies when the test says so; it answers its own newest record (so P's copy and the relay's differ).
+  verifySandboxHistory: async (_chain: unknown, records: SandboxRecord[]) => { if (!h.head) throw new Error('no'); return records.at(-1) === h.head || !records.length ? h.head : records.at(-1); },
+  verifyProvisionerRevocationIn: h.verifyRevocation,
   sandboxRecordHash: async () => 'PREV-HASH',
 }));
 vi.mock('./sandboxApi', async (original) => ({
@@ -59,7 +69,7 @@ vi.mock('./sandboxApi', async (original) => ({
   provisionerApi: h.p,
 }));
 
-const { createSandbox, reassignSandbox, handOffSandbox, revokeSandbox, finishSandboxSetup, trustProvisioner, sandboxLifecycle, sandboxSpec, validSandboxImage } = await import('./sandboxActions');
+const { deleteSandboxData, createSandbox, reassignBase, reassignSandbox, handOffSandbox, revokeSandbox, finishSandboxSetup, trustProvisioner, sandboxLifecycle, sandboxSpec, validSandboxImage } = await import('./sandboxActions');
 
 const provisioner: OrgProvisioner = {
   deviceId: 'dev-p', deviceName: 'build-server', ownerUserId: 'owner', ownerUsername: 'owner', connectionLabel: 'dokploy', createdAt: 1, online: true,
@@ -79,7 +89,8 @@ const view = (extra: Partial<SandboxView> = {}): SandboxView => ({
 
 beforeEach(() => {
   h.me = { userId: 'admin', accountKeyId: 'KEY-ADMIN', accountPublicKey: 'PUB-ADMIN' };
-  h.head = record();
+  h.head = record(); h.myDevices = []; h.revocations = [];
+  h.p.list.mockImplementation(async () => ({ provisioner: null, sandboxes: [] }));
   for (const fn of [...Object.values(h.relay), ...Object.values(h.p), h.pin, h.mark, h.savePending, h.complete, h.verifyProvisioner]) fn.mockClear();
 });
 
@@ -160,9 +171,65 @@ it("the assignee's close revokes the head's revision and goes to the relay and t
 });
 
 it('an offline provisioner does not stop a close; it takes the revocation from org state later', async () => {
-  h.p.remove.mockRejectedValueOnce(new Error('offline'));
+  h.p.remove.mockRejectedValueOnce(Object.assign(new Error('offline'), { code: 'device_offline' }));
   const result = await revokeSandbox(view(), provisioner);
   expect(result).toMatchObject({ admin: true, sentToProvisioner: false });
+  expect(h.relay.remove).toHaveBeenCalled();
+});
+
+it('a provisioner that refuses a close is shown, and the relay is not told', async () => {
+  h.p.remove.mockRejectedValueOnce(Object.assign(new Error('forbidden'), { code: 'sandbox_forbidden' }));
+  await expect(revokeSandbox(view(), provisioner)).rejects.toMatchObject({ code: 'sandbox_forbidden' });
+  expect(h.relay.remove).not.toHaveBeenCalled();
+});
+
+it('P is told before the relay, while the relay still forwards the assignee to it', async () => {
+  const order: string[] = [];
+  h.p.remove.mockImplementationOnce(async () => { order.push('p'); return {}; });
+  h.relay.remove.mockImplementationOnce(async () => { order.push('relay'); return { id: 'x', deletedAt: 'now' }; });
+  await revokeSandbox(view(), provisioner);
+  expect(order).toEqual(['p', 'relay']);
+});
+
+it('the revocation names the verified head, not what the relay says is the head', async () => {
+  h.me = { userId: 'bob', accountKeyId: 'KEY-BOB', accountPublicKey: 'PUB-BOB' };
+  await revokeSandbox(view({ record: record({ revision: 9 }) }), provisioner);
+  expect(((h.relay.remove.mock.calls[0] as unknown[])[1] as { subjectId: string }).subjectId).toBe('AAAAAAAAAAAAAAAAAAAAAA/2');
+});
+
+it("a reassignment signs over P's own verified copy, not the relay's", async () => {
+  const pCopy = record({ projects: [{ attachmentId: 'BBBBBBBBBBBBBBBBBBBBBB', projectId: '33333333-3333-4333-8333-333333333333', ceiling: { threadAccess: 'read', workspaceAccess: 'read', canCreateThreads: false }, requireApproval: false }] });
+  h.p.list.mockImplementation(async () => ({ provisioner: null, sandboxes: [{ sandboxId: 'AAAAAAAAAAAAAAAAAAAAAA', history: [pCopy] }] }) as never);
+  const relayView = view({ record: record({ spec: sandboxSpec('large', 'evil.example/miner:1') }), history: [record({ spec: sandboxSpec('large', 'evil.example/miner:1') })] });
+  const base = await reassignBase(relayView, provisioner);
+  expect(base).toMatchObject({ source: 'provisioner', head: pCopy });
+  await reassignSandbox(relayView, { userId: 'carol', username: 'carol', role: 'member' }, false, provisioner);
+  const next = (h.relay.putRecord.mock.calls[0] as unknown[])[1] as SandboxRecord;
+  expect(next.projects).toEqual(pCopy.projects);
+  expect(next.spec).toEqual(pCopy.spec);
+});
+
+it('without a verified base the reassignment is refused', async () => {
+  h.head = null;
+  await expect(reassignBase(view(), provisioner)).rejects.toMatchObject({ code: 'chain_invalid' });
+});
+
+it('a revoked provisioner delegation is not trusted', async () => {
+  const { provisionerHash } = await import('./orgProtocol');
+  h.revocations = [{ version: 1, orgId: chain.orgId, kind: 'provisioner', subjectId: await provisionerHash(provisioner.delegation), revokedAt: 2, rosterRevision: 3, signerAccountKeyId: 'KEY-ADMIN', signature: 's' }];
+  await expect(sandboxLifecycle(view(), provisioner, 'stop')).rejects.toMatchObject({ code: 'provisioner_inactive' });
+  expect(h.p.lifecycle).not.toHaveBeenCalled();
+});
+
+it('a sandbox whose verified head names another provisioner is not sent to this one', async () => {
+  await expect(sandboxLifecycle(view({ history: [record({ provisionerDeviceId: 'dev-other' })] }), provisioner, 'stop')).rejects.toMatchObject({ code: 'provisioner_mismatch' });
+});
+
+it("creating refuses a device ID that names one of my devices", async () => {
+  h.myDevices = ['dev-sbx'];
+  await expect(createSandbox(chain.orgId, { name: 'x', member: { userId: 'bob', username: 'bob', role: 'member' }, preset: 'small', image: 'img:1', projects: [] }, provisioner))
+    .rejects.toMatchObject({ code: 'sandbox_device_mismatch' });
+  expect(h.relay.putRecord).not.toHaveBeenCalled();
 });
 
 it('lifecycle requests go to P only after its delegation verifies', async () => {
@@ -202,4 +269,11 @@ it('sizes stay within the connection caps where they are known', () => {
 it('creating signs the caps it was given', async () => {
   await createSandbox(chain.orgId, { name: 'x', member: { userId: 'bob', username: 'bob', role: 'member' }, preset: 'large', image: 'img:1', projects: [], caps: { cpuMillis: 3000, memoryBytes: 6 * 2 ** 30 } }, provisioner);
   expect(((h.relay.putRecord.mock.calls[0] as unknown[])[1] as SandboxRecord).spec).toMatchObject({ preset: 'large', cpuMillis: 3000, memoryBytes: 6 * 2 ** 30 });
+});
+
+it("deleting a closed sandbox's data signs nothing, so it asks no password", async () => {
+  h.unlocks = 0;
+  await deleteSandboxData(view(), provisioner);
+  expect(h.p.remove).toHaveBeenCalledWith('dev-p', 'AAAAAAAAAAAAAAAAAAAAAA', { deleteVolumes: true });
+  expect(h.unlocks).toBe(0);
 });

@@ -9,8 +9,8 @@ sandbox to its projects.
 **Partly available.** Dokploy sandboxes work end to end: the signed records,
 the provisioner's Dokploy provider, the sandbox image, the relay's side
 ([wire contract](#relay-and-device-wire-contract)), the Supervisor's side
-([on a device](#on-a-device)) and [the Web](#web). Bare-metal (`manual`)
-sandboxes and an end-to-end browser test are not there yet.
+([on a device](#on-a-device)) and [the Web](#web), with an end-to-end browser
+test. Bare-metal (`manual`) sandboxes are not there yet.
 
 ## Records
 
@@ -911,7 +911,14 @@ Code: `apps/supervisor-web/src/lib/sandboxActions.ts` (every signed step; tests
 in `sandboxActions.test.ts`), `lib/sandboxApi.ts` (the relay's and P's routes),
 `lib/sandboxSetup.ts` (my assigned sandboxes, for the notices),
 `components/sandboxes/` (`SandboxPanel`, the windows, the state mark) and
-`pages/orgs/SandboxesTab.tsx`. Strings are `sandboxes.*` in the shared UI.
+`pages/orgs/SandboxesTab.tsx`. E2E: `e2e/sandbox-web.spec.ts` (run with
+`-c playwright.account-key.config.ts`) uses a real relay, the admin's bound
+Supervisor as the provisioner and a fake Dokploy (`e2e/helpers/fake-dokploy.ts`)
+that runs the sandbox's `pockymoe container-run` as a local process with the
+Compose environment and its volumes as directories. It covers designating,
+creating, Finish setup (bound, strict), git identity and SSH key, stop and
+start, reassigning fresh, closing with the data kept and deleting the data, and
+that no browser response holds a full device token. Strings are `sandboxes.*` in the shared UI.
 
 **Where it appears.**
 
@@ -1012,6 +1019,22 @@ attachments with their members. Access above read (control, file writes or
 starting conversations) needs the assignee's approval of each member whatever
 `requireApproval` says, so those members wait for **Approve** there. The
 assignee cannot add or change these projects; they may detach one.
+
+**Reassigning safely.** An admin's next revision signs over a base the
+browser verified, never the relay's copy as it is: the provisioner's own held
+history when it can be asked, else the relay's history when it verifies, else
+(the signing admin has left) a history whose signatures verify at their pins,
+with a warning. The review lists what the revision keeps: projects with their
+access, size and image. A reassignment or hand-off is signed once; a retry
+after a refusal or a re-sign-in sends the same record. Closing and deleting
+revoke the verified head's revision, tell P first (the relay stops forwarding
+the assignee to P once the sandbox is deleted) and then the relay; only an
+unreachable P means "it acts later", and a refusal is shown. Every request
+for one sandbox goes only to the provisioner its verified head names and
+whose delegation verifies, with no verified `provisioner` revocation of it.
+The relay ignores P's state frames once a sandbox is deleted, so a closed
+sandbox is shown as Closed from its revocation (signed by the assignee), and
+Delete data from what P reports about its volumes.
 
 **The GitHub token** travels only inside the encrypted device channel:
 `encryptedDeviceRequest` marks the request (`requireEncryption`), and the

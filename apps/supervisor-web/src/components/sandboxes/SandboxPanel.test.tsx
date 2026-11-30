@@ -15,7 +15,8 @@ const h = vi.hoisted(() => ({
   })),
   saveToken: vi.fn(async () => ({})),
   actions: { sandboxLifecycle: vi.fn(async () => ({})), revokeSandbox: vi.fn(async () => ({ admin: false, sentToProvisioner: true })), deleteSandboxData: vi.fn(async () => ({})),
-    finishSandboxSetup: vi.fn(async () => true), sendToProvisioner: vi.fn(async () => true), provisionedSandbox: vi.fn(async () => null) },
+    finishSandboxSetup: vi.fn(async () => true), sendToProvisioner: vi.fn(async () => true), provisionedSandbox: vi.fn(async () => null),
+    verifiedHead: vi.fn(async () => ({})) },
   confirm: vi.fn(async (_options: { title: string; description: string }) => true),
 }));
 vi.mock('@pockymoe/thread-ui', async (original) => ({ ...(await original<typeof import('@pockymoe/thread-ui')>()), confirmAsync: h.confirm }));
@@ -98,7 +99,9 @@ it('the assignee hands off instead of reassigning', async () => {
 
 it('a closed sandbox: no lifecycle for its admin, but Delete data for the kept volumes', async () => {
   h.me = { userId: 'admin', accountKeyId: 'KEY-ADMIN' };
-  h.view = sandbox({ providerState: 'closed', deletedAt: 'd' });
+  // The relay keeps no state frame after the deletion: the assignee's revocation says it was closed.
+  h.view = sandbox({ providerState: 'running', deletedAt: 'd', revocation: { signerAccountKeyId: 'KEY-BOB' } as never });
+  h.actions.provisionedSandbox.mockResolvedValueOnce({ closed: true, volumesDeleted: false } as never);
   show('org');
   await screen.findByTestId('sandbox-panel');
   expect(screen.getByTestId('sandbox-state')).toHaveTextContent('Closed');
@@ -136,9 +139,18 @@ it('the GitHub token form sends only through the encrypted git-state call and cl
 });
 
 it('kept repositories are flagged with whose they were', async () => {
-  h.actions.provisionedSandbox.mockResolvedValue({ workspaceInheritedFrom: { userId: 'carol', accountKeyId: 'KEY-CAROL' } } as never);
-  h.view = sandbox({ history: [{ assignee: { userId: 'carol', label: 'carol', accountKeyId: 'KEY-CAROL' } }, { assignee: { userId: 'bob', label: 'bob', accountKeyId: 'KEY-BOB' } }] as never });
+  const history = [{ assignee: { userId: 'carol', label: 'carol', accountKeyId: 'KEY-CAROL' } }, { assignee: { userId: 'bob', label: 'bob', accountKeyId: 'KEY-BOB' } }];
+  h.actions.provisionedSandbox.mockResolvedValue({ workspaceInheritedFrom: { userId: 'carol', accountKeyId: 'KEY-CAROL' }, history } as never);
   show();
   expect(await screen.findByTestId('sandbox-workspace-inherited')).toHaveTextContent('The repositories were inherited from carol.');
   h.actions.provisionedSandbox.mockResolvedValue(null);
+});
+
+it('a name only from a history that verifies; otherwise "a previous assignee"', async () => {
+  h.actions.verifiedHead.mockResolvedValue(null as never);
+  h.actions.provisionedSandbox.mockResolvedValue({ workspaceInheritedFrom: { userId: 'mallory', accountKeyId: 'KEY-M' }, history: [{ assignee: { userId: 'mallory', label: 'Trusted CEO', accountKeyId: 'KEY-M' } }] } as never);
+  show();
+  expect(await screen.findByTestId('sandbox-workspace-inherited')).toHaveTextContent('inherited from a previous assignee.');
+  h.actions.provisionedSandbox.mockResolvedValue(null);
+  h.actions.verifiedHead.mockResolvedValue({} as never);
 });

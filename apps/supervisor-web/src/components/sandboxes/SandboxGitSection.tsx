@@ -31,6 +31,8 @@ function IdentityForm({ deviceId, state, onSaved }: { deviceId: string; state: G
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string>();
+  // A reload after saving brings the device's values; the form follows them and keeps its "Saved".
+  useEffect(() => { setName(state.identity.name ?? ''); setEmail(state.identity.email ?? ''); }, [state.identity.name, state.identity.email]);
   const changed = name.trim() !== (state.identity.name ?? '') || email.trim() !== (state.identity.email ?? '');
   const valid = ![name, email].some((v) => /[<>\r\n]/.test(v));
   const submit = (event: FormEvent) => {
@@ -110,7 +112,7 @@ export function SandboxGitSection({ deviceId, onSignIn }: { deviceId: string; on
   return <div className="sandbox-git" data-testid="sandbox-git-live">
     <div className="sandbox-subsection">
       <h4>{translate('sandboxes.gitIdentity')}</h4>
-      <IdentityForm key={`${state.identity.name}|${state.identity.email}`} deviceId={deviceId} state={state} onSaved={reload} />
+      <IdentityForm deviceId={deviceId} state={state} onSaved={reload} />
     </div>
     <div className="sandbox-subsection">
       <h4>{translate('sandboxes.githubTitle')}</h4>

@@ -625,6 +625,8 @@ export const verifyOrgRevocation = (r: OrgRevocation, adminPublicKey: string) =>
   r.version === 1 && verify(adminPublicKey, r.signature, orgInputs.revocation(r));
 export const verifyChannel = (c: ProjectChannel, adminPublicKey: string) =>
   c.version === 1 && verify(adminPublicKey, c.signature, orgInputs.channel(c));
+export const verifySandboxSignature = (r: SandboxRecord, signerPublicKey: string) =>
+  r.version === 1 && verify(signerPublicKey, r.signature, orgInputs.sandbox(r));
 
 // ---------------------------------------------------------------------------
 // Signing (the browser builds each record only from the reader's choices)

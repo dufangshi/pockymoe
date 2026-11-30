@@ -4,7 +4,7 @@ import { getLocale, translate } from '@pockymoe/thread-ui/i18n';
 import type { Ceiling, SandboxPreset } from '../../lib/orgProtocol';
 import type { ReviewLine } from '../projects/attachReview';
 import { sizeLabel } from './parts';
-import { sandboxSpec, type SandboxCaps } from '../../lib/sandboxActions';
+import { sandboxSpec, type ReassignBase, type SandboxCaps } from '../../lib/sandboxActions';
 
 const list = (items: string[]) => new Intl.ListFormat(getLocale(), { style: 'long', type: 'conjunction' }).format(items);
 
@@ -51,3 +51,25 @@ export function reassignReview(input: { name: string; from: string | null; to: s
 }
 
 export const listNames = list;
+
+/**
+ * What the next revision keeps from the base it signs over: its projects with
+ * their access, size and image, and a warning when only the signatures of that
+ * base verify (its signing admin has left; design review #1).
+ */
+export function baseReview(base: ReassignBase, projectNames: Record<string, string>): ReviewLine[] {
+  const head = base.head;
+  const lines: ReviewLine[] = [];
+  if (base.source === 'signatures') lines.push({ id: 'base', text: translate('sandboxes.review.baseUnverified'), tone: 'warn' });
+  if (!head.projects.length) lines.push({ id: 'base-projects', text: translate('sandboxes.review.baseNoProjects') });
+  for (const p of head.projects) {
+    const name = projectNames[p.projectId] ?? p.projectId.slice(0, 8);
+    lines.push({ id: `base-project:${p.projectId}`, text: translate(accessKind(p.ceiling) === 'work'
+      ? p.ceiling.canCreateThreads ? 'sandboxes.review.projectWorkCreate' : 'sandboxes.review.projectWork' : 'sandboxes.review.projectView', { project: name }) });
+  }
+  if (head.spec) {
+    lines.push({ id: 'base-size', text: translate('sandboxes.review.baseSize', { size: sizeLabel(head.spec) }) });
+    lines.push({ id: 'base-image', text: translate('sandboxes.review.image', { image: head.spec.image }) });
+  }
+  return lines;
+}

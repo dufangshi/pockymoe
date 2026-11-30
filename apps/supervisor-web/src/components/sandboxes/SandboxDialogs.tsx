@@ -9,14 +9,14 @@ import { FormDialog } from '../FormDialog';
 import { fetchRelayPortal } from '../../lib/api';
 import type { EnvironmentConnectionDto } from '../../lib/environmentApi';
 import { orgApi, type OrgMember, type OrgProject, type OrgSummary } from '../../lib/orgApi';
-import type { Ceiling, SandboxPreset } from '../../lib/orgProtocol';
+import type { Ceiling, SandboxPreset, SandboxRecord } from '../../lib/orgProtocol';
 import {
-  createSandbox, defaultSandboxImage, designateProvisioner, handOffSandbox, handOffTargets, provisionerCaps, provisionerVersion, reassignSandbox, sandboxSpec, validSandboxImage,
-  type CreateStep, type HandOffTarget, type SandboxCaps,
+  createSandbox, defaultSandboxImage, designateProvisioner, handOffTargets, provisionerCaps, provisionerVersion, reassignBase, sandboxSpec, signHandOffRecord, signReassign, submitRecord, validSandboxImage,
+  type CreateStep, type HandOffTarget, type ReassignBase, type SandboxCaps,
 } from '../../lib/sandboxActions';
 import { sandboxApi, sandboxErrorText, type OrgProvisioner, type SandboxView } from '../../lib/sandboxApi';
 import type { ReviewLine } from '../projects/attachReview';
-import { createReview, reassignReview } from './sandboxReview';
+import { baseReview, createReview, reassignReview } from './sandboxReview';
 import { sizeLabel, useReverification } from './parts';
 import type { SandboxData } from './SandboxPanel';
 import { SANDBOX_PRESETS } from '../../lib/sandboxActions';
@@ -174,7 +174,21 @@ export function ReassignDialog({ data, onClose }: { data: SandboxData; onClose: 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [done, setDone] = useState<string | null>(null);
+  // Signed once: a retry (after a failure or a re-sign-in) sends the same record again.
+  const [signedRecord, setSignedRecord] = useState<{ key: string; record: SandboxRecord } | null>(null);
+  // What the admin's revision signs over, read from P or verified (`reassignBase`), shown in the review.
+  const [base, setBase] = useState<ReassignBase | null>(null);
+  const [baseError, setBaseError] = useState<string | null>(null);
+  const [projectNames, setProjectNames] = useState<Record<string, string>>({});
   const { run, window: reverify } = useReverification();
+  useEffect(() => {
+    if (handOff || step !== 'review' || base) return;
+    let active = true;
+    setBaseError(null);
+    reassignBase(view, provisioner).then((next) => { if (active) setBase(next); }, (e: unknown) => { if (active) setBaseError(sandboxErrorText(e)); });
+    orgApi.projects(view.orgId).then((r) => { if (active) setProjectNames(Object.fromEntries(r.projects.map((p) => [p.id, p.name]))); }, () => {});
+    return () => { active = false; };
+  }, [handOff, step, base, view, provisioner]);
   useEffect(() => {
     if (!handOff) return;
     let active = true;
@@ -185,13 +199,21 @@ export function ReassignDialog({ data, onClose }: { data: SandboxData; onClose: 
     ? (targets ?? []).map((t) => ({ value: t.account.userId, label: t.account.label }))
     : data.members.filter((m) => m.userId !== view.assignee?.userId).map((m) => ({ value: m.userId, label: memberConfirmed(m) ? m.username : translate('sandboxes.needsConfirmation', { name: m.username }), disabled: !memberConfirmed(m) }));
   const targetName = options.find((o) => o.value === targetId)?.label ?? '';
-  const lines = reassignReview({ name: view.name, from: view.assignee?.username ?? null, to: targetName, keepWorkspace: keep, handOff });
+  const lines = [...reassignReview({ name: view.name, from: view.assignee?.username ?? null, to: targetName, keepWorkspace: keep, handOff }),
+    ...(base ? baseReview(base, projectNames) : [])];
+  const choiceKey = `${targetId}|${keep}`;
   const sign = async () => {
     setBusy(true); setError(undefined);
     try {
-      const result = handOff
-        ? await handOffSandbox(view, targets!.find((t) => t.account.userId === targetId)!, keep, provisioner)
-        : await run(() => reassignSandbox(view, data.members.find((m) => m.userId === targetId)!, keep, provisioner));
+      const target = targets?.find((t) => t.account.userId === targetId);
+      let record = signedRecord?.key === choiceKey ? signedRecord.record : null;
+      if (!record) {
+        record = handOff ? await signHandOffRecord(view, target!, keep) : await signReassign(view, base!, data.members.find((m) => m.userId === targetId)!, keep);
+        setSignedRecord({ key: choiceKey, record });
+      }
+      const signed = record;
+      // Both need a recent sign-in on the relay: asked in place, then the same record again.
+      const result = await run(() => submitRecord(view, signed, provisioner, handOff && target?.certificate ? [target.certificate] : []));
       setDone(result.sentToProvisioner ? translate('sandboxes.reassigned', { name: targetName }) : translate('sandboxes.reassignedProvisionerLater', { name: targetName }));
     } catch (e) { setError(sandboxErrorText(e)); }
     finally { setBusy(false); }
@@ -214,10 +236,11 @@ export function ReassignDialog({ data, onClose }: { data: SandboxData; onClose: 
           <button type="submit" className="relay-button-primary min-h-10 px-4 text-sm" disabled={!targetId}>{translate('projects.review')}</button></Actions>
       </form>
         : <div className="orgs-form projects-form" data-testid="sandbox-reassign-review">
+          {!handOff && !base ? baseError ? <p className="orgs-note">{translate('sandboxes.unavailable')}<ErrorMark message={baseError} /></p> : <div className="product-skeleton h-10 w-full" role="status" aria-busy="true" /> : null}
           <Review lines={lines} testId="sandbox-reassign-lines" />
           <Actions>{cancelButton(busy, () => setStep('choose'), translate('projects.back'))}
             {error ? <ErrorMark message={error} /> : null}
-            <button type="button" className="relay-button-primary min-h-10 px-4 text-sm" disabled={busy} onClick={() => void sign()}>{translate(handOff ? 'sandboxes.signAndHandOff' : 'sandboxes.signAndReassign')}</button></Actions>
+            <button type="button" className="relay-button-primary min-h-10 px-4 text-sm" disabled={busy || (!handOff && !base)} onClick={() => void sign()}>{translate(handOff ? 'sandboxes.signAndHandOff' : 'sandboxes.signAndReassign')}</button></Actions>
         </div>}
     {reverify}
   </FormDialog>;

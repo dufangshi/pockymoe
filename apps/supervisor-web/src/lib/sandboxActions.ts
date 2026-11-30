@@ -5,16 +5,16 @@
 // channel, and finish an assignee's setup with P's escrowed enrolment secret.
 // A device token never passes through here: the relay hands it to P only.
 import { currentAccount, requireUnlock } from './accountVault';
-import { deviceRequest } from './api';
+import { deviceRequest, fetchRelayPortal, isConnectionError } from './api';
 import { completeDeviceEnrollment, EnrollmentIdentityChangeError, type EnrollmentIdentityReplacement } from './deviceEnrollment';
 import { fetchEnvironments, saveEnvironmentConnection, type EnvironmentConnectionDto } from './environmentApi';
 import { listPendingEnrollments, savePending, type PendingEnrollment } from './pendingEnrollmentStore';
 import { loadOrgTrust, memberAccount } from './orgActions';
-import { orgApi, type OrgMember, type OrgStateRecord } from './orgApi';
+import { type OrgMember, type OrgStateRecord } from './orgApi';
 import {
-  newAttachmentId, provisionerHash, sandboxRecordHash, sandboxSubject, signProvisioner, signRevocation, signSandboxRecord,
+  newAttachmentId, provisionerHash, provisionerRevoked, rosterAdmin, sandboxRecordHash, verifyProvisionerRevocationIn, verifySandboxSignature, sandboxSubject, signProvisioner, signRevocation, signSandboxRecord,
   handOffSandbox as signHandOff, verifyMembershipIn, verifyProvisionerIn, verifySandboxHistory, VerifiedChain,
-  type Ceiling, type MembershipCertificate, type OrgAccount, type OrgSigner, type ProvisionerDelegation, type SandboxPreset, type SandboxProject, type SandboxRecord, type SandboxSpec,
+  type Ceiling, type MembershipCertificate, type OrgRevocation, type OrgAccount, type OrgSigner, type ProvisionerDelegation, type SandboxPreset, type SandboxProject, type SandboxRecord, type SandboxSpec,
 } from './orgProtocol';
 import { signableChain } from './projectActions';
 import { relayOrigin } from './relayOrigin';
@@ -74,13 +74,20 @@ async function adminContext(orgId: string) {
  * key is pinned for P, so the transport's certificate check
  * (`verifySharedDevice`) accepts nothing else (design §4.3 step 3).
  */
-export async function trustProvisioner(chain: VerifiedChain, provisioner: Pick<OrgProvisioner, 'deviceId' | 'delegation'> | null) {
+export async function trustProvisioner(chain: VerifiedChain, provisioner: Pick<OrgProvisioner, 'deviceId' | 'delegation'> | null, revocations: OrgRevocation[] = []) {
   if (!provisioner) throw fail('no_provisioner');
   const d = provisioner.delegation;
   if (d.deviceId !== provisioner.deviceId) throw fail('provisioner_untrusted');
   let owner: OrgAccount;
   try { owner = await verifyProvisionerIn(chain, d, 'stored'); } catch { throw fail('provisioner_untrusted'); }
   if (!chain.isAdmin(owner.accountKeyId)) throw fail('provisioner_untrusted');
+  // A verified `provisioner` revocation of this delegation ends it, whatever the relay still lists.
+  const hash = await provisionerHash(d);
+  for (const r of revocations) {
+    if (r.kind !== 'provisioner' || r.subjectId !== hash) continue;
+    try { await verifyProvisionerRevocationIn(chain, r, 'stored'); } catch { continue; }
+    if (provisionerRevoked([r], d.orgId, hash)) throw fail('provisioner_inactive');
+  }
   const me = await currentAccount();
   if (me?.accountKeyId !== owner.accountKeyId) await pinInviteOwner(d.deviceId, owner.accountKeyId);
   return d.deviceId;
@@ -90,6 +97,70 @@ export async function trustProvisioner(chain: VerifiedChain, provisioner: Pick<O
 export async function verifiedHead(chain: VerifiedChain, view: Pick<SandboxView, 'history'>) {
   if (!view.history.length) return null;
   try { return await verifySandboxHistory(chain, view.history, [], 'stored'); } catch { return null; }
+}
+
+/**
+ * The provisioner for one sandbox: trusted as above, and the one its verified
+ * head names (`provisionerDeviceId`). Without a verified head (its admin was
+ * removed) only the delegation counts, so an admin can still stop or delete it.
+ */
+async function provisionerFor(chain: VerifiedChain, state: OrgStateRecord, view: SandboxView, provisioner: OrgProvisioner | null) {
+  const p = await trustProvisioner(chain, provisioner, state.provisionerRevocations ?? []);
+  const head = await verifiedHead(chain, view);
+  if (head && head.provisionerDeviceId !== p) throw fail('provisioner_mismatch');
+  return p;
+}
+
+/**
+ * A provisioner request that may wait: only an unreachable provisioner (offline,
+ * no answer) means "it acts later" (it also takes records and revocations from
+ * org state). A refusal or a trust failure is the reader's to see.
+ */
+async function laterIfOffline(work: () => Promise<unknown>) {
+  try { await work(); return true; }
+  catch (error) { if (isConnectionError(error)) return false; throw error; }
+}
+
+/**
+ * Every record of a history whose signatures verify at their pins, without the
+ * head-admin rule: the last resort when the signing admin was removed. The
+ * admin then signs over a base that someone in the org did sign, with a warning.
+ */
+async function signedHistoryHead(chain: VerifiedChain, history: SandboxRecord[]) {
+  let previous: SandboxRecord | null = null;
+  for (const r of history) {
+    const pinned = chain.rosterAt(r.rosterPin.revision);
+    const admin = pinned && rosterAdmin(pinned, r.signerAccountKeyId);
+    const key = admin ? admin.accountPublicKey : previous && r.signerAccountKeyId === previous.assignee.accountKeyId ? previous.assignee.accountPublicKey : null;
+    let valid = false;
+    try { valid = !!key && await verifySandboxSignature(r, key); } catch { valid = false; }
+    if (!valid) return null;
+    if (previous && (r.revision !== previous.revision + 1 || r.prevHash !== await sandboxRecordHash(previous))) return null;
+    previous = r;
+  }
+  return previous;
+}
+
+/** What a reassignment signs over, and where it came from (`signatures`: only the signatures verify; warn). */
+export interface ReassignBase { head: SandboxRecord; source: 'provisioner' | 'relay' | 'signatures' }
+
+/**
+ * The base of an admin's next revision: the provisioner's own held history when
+ * it can be asked and verifies, else the relay's verified history, else a
+ * history whose signatures verify at their pins. Never the relay's copy unchecked.
+ */
+export async function reassignBase(view: SandboxView, provisioner: OrgProvisioner | null): Promise<ReassignBase> {
+  const { trust } = await loadOrgTrust(view.orgId);
+  const chain = trust.chain;
+  if (!chain) throw fail('chain_invalid');
+  const held = await provisionedSandbox(chain, provisioner, view.id).catch(() => null);
+  const fromP = held?.history?.length ? await verifiedHead(chain, { history: held.history }) : null;
+  if (fromP && fromP.sandboxId === view.id) return { head: fromP, source: 'provisioner' };
+  const fromRelay = await verifiedHead(chain, view);
+  if (fromRelay) return { head: fromRelay, source: 'relay' };
+  const signed = await signedHistoryHead(chain, view.history);
+  if (signed && signed.sandboxId === view.id) return { head: signed, source: 'signatures' };
+  throw fail('chain_invalid');
 }
 
 // ---------------------------------------------------------------------------
@@ -119,6 +190,9 @@ export async function designateProvisioner(orgId: string, deviceId: string, conn
 /** An admin ends the org's provisioner; its owner's browser also drops it on the device. */
 export async function removeProvisioner(orgId: string, provisioner: OrgProvisioner) {
   const { chain, me } = await adminContext(orgId);
+  // Revoke only a delegation that verifies and names the device the reader was shown.
+  if (provisioner.delegation.deviceId !== provisioner.deviceId) throw fail('provisioner_untrusted');
+  try { await verifyProvisionerIn(chain, provisioner.delegation, 'stored'); } catch { throw fail('provisioner_untrusted'); }
   const revocation = await signRevocation(me, { orgId, kind: 'provisioner', subjectId: await provisionerHash(provisioner.delegation), revokedAt: Math.max(Date.now(), provisioner.delegation.createdAt + 1), rosterRevision: chain.head.revision });
   await sandboxApi.undesignate(orgId, revocation);
   if (provisioner.delegation.ownerAccountKeyId === me.accountKeyId) await provisionerApi.undesignate(provisioner.deviceId).catch(() => {});
@@ -186,7 +260,7 @@ const createBody = (record: SandboxRecord, state: OrgStateRecord, name: string) 
  */
 export async function createSandbox(orgId: string, input: NewSandbox, provisioner: OrgProvisioner | null, onStep: (step: CreateStep) => void = () => {}) {
   const { state, chain, me } = await adminContext(orgId);
-  const p = await trustProvisioner(chain, provisioner);
+  const p = await trustProvisioner(chain, provisioner, state.provisionerRevocations ?? []);
   const assignee = await memberAccount(input.member);
   const image = input.image.trim();
   const caps = input.caps ?? null;
@@ -194,6 +268,9 @@ export async function createSandbox(orgId: string, input: NewSandbox, provisione
   onStep('relay');
   const id = newAttachmentId();
   const created = await sandboxApi.create(orgId, { id, name: input.name.trim(), assigneeUserId: assignee.userId, provider: 'dokploy' });
+  // The relay picks the device ID: never sign one that names a device I own or another sandbox's.
+  const [portal, listed] = await Promise.all([fetchRelayPortal().catch(() => null), sandboxApi.list(orgId).catch(() => null)]);
+  if (portal?.devices?.some((d) => d.id === created.deviceId) || listed?.sandboxes.some((s) => s.id !== id && s.deviceId === created.deviceId)) throw fail('sandbox_device_mismatch');
   onStep('sign');
   const projects: SandboxProject[] = input.projects.map((x) => ({ attachmentId: newAttachmentId(), projectId: x.projectId, ceiling: normalCeiling(x.ceiling), requireApproval: x.requireApproval }));
   const record = await signSandboxRecord(me, {
@@ -211,9 +288,10 @@ export async function createSandbox(orgId: string, input: NewSandbox, provisione
 /** P does not hold a sandbox the relay has (it was offline at creation, or it is a new provisioner): send its history. */
 export async function sendToProvisioner(view: SandboxView, provisioner: OrgProvisioner | null) {
   const { state, chain } = await context(view.orgId);
-  const head = view.history.at(-1);
-  if (!head) throw fail('org_record_invalid');
-  const p = await trustProvisioner(chain, provisioner);
+  // Only a history that verifies goes to P (it checks it too).
+  const head = await verifiedHead(chain, view);
+  if (!head) throw fail('chain_invalid');
+  const p = await provisionerFor(chain, state, view, provisioner);
   // The whole history, so a head that is a hand-off is taken too (a new provisioner adopting it).
   await provisionerApi.create(p, { ...createBody(head, state, view.name), ...(view.history.length > 1 ? { history: view.history } : {}) });
   return done(true);
@@ -223,40 +301,53 @@ export async function sendToProvisioner(view: SandboxView, provisioner: OrgProvi
 // Lifecycle
 
 export async function sandboxLifecycle(view: SandboxView, provisioner: OrgProvisioner | null, action: 'start' | 'stop' | 'rebuild') {
-  const { trust } = await loadOrgTrust(view.orgId);
+  const { state, trust } = await loadOrgTrust(view.orgId);
   if (!trust.chain) throw fail('chain_invalid');
-  const p = await trustProvisioner(trust.chain, provisioner);
+  const p = await provisionerFor(trust.chain, state, view, provisioner);
   return done(await provisionerApi.lifecycle(p, view.id, action));
 }
 
 // ---------------------------------------------------------------------------
 // Reassigning
 
-/** The next admin revision of the head: another assignee and the signed repository choice, the head pin moved to the verified head. */
-async function adminRevision(me: OrgSigner, chain: VerifiedChain, view: SandboxView, assignee: OrgAccount, keepWorkspace: boolean) {
-  const head = view.record ?? view.history.at(-1);
-  if (!head) throw fail('org_record_invalid');
+/**
+ * An admin's next revision over a verified base (`reassignBase`): another
+ * assignee and the signed repository choice, the head pin moved to the
+ * verified head. Signed once; `submitRecord` may then be retried.
+ */
+export async function signReassign(view: SandboxView, base: ReassignBase, member: OrgMember, keepWorkspace: boolean) {
+  const { chain, me } = await adminContext(view.orgId);
+  const assignee = await memberAccount(member);
+  const head = base.head;
+  if (head.sandboxId !== view.id) throw fail('sandbox_record_mismatch');
+  if (assignee.accountKeyId === head.assignee.accountKeyId) throw fail('sandbox_handoff_invalid');
   const { orgId, sandboxId, deviceId, provisionerDeviceId, projects, spec } = head;
   return signSandboxRecord(me, { orgId, sandboxId, deviceId, provisionerDeviceId, revision: head.revision + 1, prevHash: await sandboxRecordHash(head),
     rosterPin: chain.headPin, assignee, projects, spec, keepWorkspace, issuedAt: Math.max(Date.now(), head.issuedAt) });
 }
 
 /**
- * An admin gives the sandbox to another member. The relay swaps the device's
- * owner and rotates its token (to P only); P starts a fresh state volume for
- * the new key, and keeps the work volume (repositories) only when the signed
- * record's `keepWorkspace` says so.
+ * Store a signed revision (an admin's reassignment or the assignee's hand-off)
+ * on the relay and send it to P. The relay swaps the device's owner and rotates
+ * its token (to P only); P starts a fresh state volume for the new key and
+ * keeps the repositories only as the signed `keepWorkspace` says. Safe to call
+ * again with the same record after a failure or a re-sign-in.
  */
-export async function reassignSandbox(view: SandboxView, member: OrgMember, keepWorkspace: boolean, provisioner: OrgProvisioner | null) {
-  const { state, chain, me } = await adminContext(view.orgId);
-  const assignee = await memberAccount(member);
-  if (assignee.userId === view.assignee?.userId && assignee.accountKeyId === view.assigneeAccountKeyId) throw fail('sandbox_handoff_invalid');
-  const record = await adminRevision(me, chain, view, assignee, keepWorkspace);
+export async function submitRecord(view: SandboxView, record: SandboxRecord, provisioner: OrgProvisioner | null, memberships: MembershipCertificate[] = []) {
+  const { state, trust } = await loadOrgTrust(view.orgId);
+  if (!trust.chain) throw fail('chain_invalid');
+  const chain = trust.chain;
   const stored = await sandboxApi.putRecord(view.id, record);
-  let sentToProvisioner = true;
-  try { await provisionerApi.putRecord(await trustProvisioner(chain, provisioner), view.id, { record, rosters: state.rosters }); }
-  catch { sentToProvisioner = false; }
+  const sentToProvisioner = await laterIfOffline(async () => provisionerApi.putRecord(
+    await provisionerFor(chain, state, { ...view, history: stored.sandbox?.history ?? view.history }, provisioner), view.id,
+    { record, rosters: state.rosters, ...(memberships.length ? { memberships } : {}) }));
   return done({ sandbox: stored.sandbox, sentToProvisioner });
+}
+
+/** Sign and send an admin reassignment (tests and one-shot callers). */
+export async function reassignSandbox(view: SandboxView, member: OrgMember, keepWorkspace: boolean, provisioner: OrgProvisioner | null) {
+  const record = await signReassign(view, await reassignBase(view, provisioner), member, keepWorkspace);
+  return submitRecord(view, record, provisioner);
 }
 
 /** Someone the assignee may hand the sandbox to: an org member whose key an admin signed into a membership certificate. */
@@ -283,63 +374,63 @@ export async function handOffTargets(orgId: string): Promise<HandOffTarget[]> {
 }
 
 /**
- * The assignee hands the sandbox to another member: the next revision, only the
+ * The assignee's hand-off: the next revision of the verified head, only the
  * assignee and the signed choice to keep the repositories (or start fresh)
- * changed, signed by them.
+ * changed, signed by them. Signed once; `submitRecord` may be retried.
  */
-export async function handOffSandbox(view: SandboxView, target: HandOffTarget, keepWorkspace: boolean, provisioner: OrgProvisioner | null) {
+export async function signHandOffRecord(view: SandboxView, target: HandOffTarget, keepWorkspace: boolean) {
   const me = await signer();
-  const { state, trust } = await loadOrgTrust(view.orgId);
+  const { trust } = await loadOrgTrust(view.orgId);
   if (!trust.chain) throw fail('chain_invalid');
   const head = await verifiedHead(trust.chain, view);
   if (!head) throw fail('chain_invalid');
   if (head.assignee.accountKeyId !== me.accountKeyId) throw fail('not_assignee');
   if (view.handOffsFrozen) throw fail('sandbox_handoffs_frozen');
-  const record = await signHandOff(me, head, target.account, Date.now(), keepWorkspace);
-  const stored = await sandboxApi.putRecord(view.id, record);
-  let sentToProvisioner = true;
-  try {
-    await provisionerApi.putRecord(await trustProvisioner(trust.chain, provisioner), view.id,
-      { record, rosters: state.rosters, ...(target.certificate ? { memberships: [target.certificate] } : {}) });
-  } catch { sentToProvisioner = false; }
-  return done({ sandbox: stored.sandbox, sentToProvisioner });
+  return signHandOff(me, head, target.account, Date.now(), keepWorkspace);
+}
+
+/** Sign and send a hand-off (tests and one-shot callers). */
+export async function handOffSandbox(view: SandboxView, target: HandOffTarget, keepWorkspace: boolean, provisioner: OrgProvisioner | null) {
+  const record = await signHandOffRecord(view, target, keepWorkspace);
+  return submitRecord(view, record, provisioner, target.certificate ? [target.certificate] : []);
 }
 
 // ---------------------------------------------------------------------------
 // Closing and deleting
 
 /**
- * Delete (admin) or close (assignee): a `sandbox` revocation of the head's
- * revision. An admin's also deletes both volumes on P; the assignee's stops
- * the container and keeps them, until an admin deletes the data. P also
- * takes it from org state, so an offline P acts when it reconnects.
+ * Delete (admin) or close (assignee): a `sandbox` revocation of the verified
+ * head's revision. An admin's also deletes both volumes on P; the assignee's
+ * stops the container and keeps them, until an admin deletes the data.
+ * P gets it first, while the relay still forwards the assignee's requests
+ * to P (it stops once the sandbox is deleted there); an unreachable P takes
+ * it from org state later. A refusal stops here, before the relay.
  */
 export async function revokeSandbox(view: SandboxView, provisioner: OrgProvisioner | null) {
   const me = await signer();
-  const { trust } = await loadOrgTrust(view.orgId);
+  const { state, trust } = await loadOrgTrust(view.orgId);
   if (!trust.chain) throw fail('chain_invalid');
   const chain = trust.chain;
-  const head = view.record ?? view.history.at(-1) ?? null;
   const admin = chain.isAdmin(me.accountKeyId);
+  // The assignee revokes the verified head only; an admin may end one whose signing admin left.
+  const head = await verifiedHead(chain, view) ?? (admin ? await signedHistoryHead(chain, view.history) : null);
   if (!admin && head?.assignee.accountKeyId !== me.accountKeyId) throw fail('not_assignee');
   const revocation = await signRevocation(me, { orgId: view.orgId, kind: 'sandbox', subjectId: sandboxSubject(view.id, Math.max(head?.revision ?? 1, 1)),
     revokedAt: Math.max(Date.now(), (head?.issuedAt ?? 0) + 1), rosterRevision: chain.head.revision });
+  const sentToProvisioner = await laterIfOffline(async () => provisionerApi.remove(await provisionerFor(chain, state, view, provisioner), view.id, { revocation }));
   await sandboxApi.remove(view.id, revocation);
-  let sentToProvisioner = true;
-  try { await provisionerApi.remove(await trustProvisioner(chain, provisioner), view.id, { revocation }); }
-  catch { sentToProvisioner = false; }
   return done({ admin, sentToProvisioner });
 }
 
-/** An admin deletes the volumes of a sandbox its assignee closed. */
+/**
+ * An admin deletes the volumes of a sandbox its assignee closed. Nothing is
+ * signed (P checks the caller is an admin of its org), so no password is asked.
+ */
 export async function deleteSandboxData(view: SandboxView, provisioner: OrgProvisioner | null) {
-  const { chain } = await adminContext(view.orgId).catch(async (e: unknown) => {
-    // A frozen org still lets admins remove data; only the admin check matters here.
-    if ((e as { code?: string }).code !== 'org_fork') throw e;
-    const { trust } = await loadOrgTrust(view.orgId);
-    return { chain: trust.chain! };
-  });
-  return done(await provisionerApi.remove(await trustProvisioner(chain, provisioner), view.id, { deleteVolumes: true }));
+  const [{ state, trust }, me] = await Promise.all([loadOrgTrust(view.orgId), currentAccount()]);
+  if (!trust.chain) throw fail('chain_invalid');
+  if (!me || !trust.chain.isAdmin(me.accountKeyId)) throw fail('not_admin_here');
+  return done(await provisionerApi.remove(await provisionerFor(trust.chain, state, view, provisioner), view.id, { deleteVolumes: true }));
 }
 
 // ---------------------------------------------------------------------------
@@ -358,14 +449,14 @@ export const needsSetup = (view: SandboxView, me: { userId: string; accountKeyId
  * new identity for a sandbox this account enrolled before (it came back).
  */
 export async function finishSandboxSetup(view: SandboxView, provisioner: OrgProvisioner | null, replacement?: EnrollmentIdentityReplacement) {
-  const { trust } = await loadOrgTrust(view.orgId);
+  const { state, trust } = await loadOrgTrust(view.orgId);
   if (!trust.chain) throw fail('chain_invalid');
   const account = await currentAccount();
   if (!account) throw fail('account_missing');
   const head = await verifiedHead(trust.chain, view);
   if (!head || head.assignee.accountKeyId !== account.accountKeyId) throw fail('not_assignee');
   if (head.deviceId !== view.deviceId) throw fail('sandbox_device_mismatch');
-  const p = await trustProvisioner(trust.chain, provisioner);
+  const p = await provisionerFor(trust.chain, state, view, provisioner);
   const escrow = await provisionerApi.enrollment(p, view.id);
   if (escrow.deviceId !== view.deviceId) throw fail('sandbox_device_mismatch');
   const existing = (await listPendingEnrollments(account)).find((x) => x.deviceId === view.deviceId) ?? null;

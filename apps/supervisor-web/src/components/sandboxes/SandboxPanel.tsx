@@ -20,7 +20,7 @@ import { loadOrgTrust, type OrgTrust } from '../../lib/orgActions';
 import { orgApi, type OrgMember } from '../../lib/orgApi';
 import { workspacesHref } from '../../lib/relayRoutes';
 import {
-  deleteSandboxData, EnrollmentIdentityChangeError, finishSandboxSetup, needsSetup, provisionedSandbox, revokeSandbox, sandboxLifecycle, sendToProvisioner,
+  deleteSandboxData, EnrollmentIdentityChangeError, verifiedHead, finishSandboxSetup, needsSetup, provisionedSandbox, revokeSandbox, sandboxLifecycle, sendToProvisioner,
 } from '../../lib/sandboxActions';
 import { SANDBOXES_CHANGED, sandboxApi, sandboxErrorText, type OrgProvisioner, type ProvisionedSandbox, type SandboxAuditItem, type SandboxView } from '../../lib/sandboxApi';
 import { ReassignDialog } from './SandboxDialogs';
@@ -66,17 +66,31 @@ export function useSandbox(sandboxId: string) {
 /** What P itself holds for the sandbox (limits it deploys, volumes), when it can be asked. */
 function useProvisioned(data: SandboxData | null) {
   const [held, setHeld] = useState<ProvisionedSandbox | null | undefined>(undefined);
+  const [inheritedFrom, setInheritedFrom] = useState<string | null>(null);
   const chain = data?.trust?.chain ?? null;
   const provisioner = data?.provisioner ?? null;
   const id = data?.view.id;
-  const ask = (data?.admin || data?.assignee) && provisioner?.online && !data?.view.deletedAt;
+  const history = data?.view.history;
+  // Admins still ask about a deleted (closed) sandbox: whether its volumes are kept.
+  const ask = (data?.admin || (data?.assignee && !data.view.deletedAt)) && provisioner?.online;
   useEffect(() => {
     if (!ask || !chain || !id) { setHeld(undefined); return; }
     let active = true;
-    provisionedSandbox(chain, provisioner, id).then((value) => { if (active) setHeld(value); }, () => { if (active) setHeld(undefined); });
+    void (async () => {
+      const value = await provisionedSandbox(chain, provisioner, id);
+      // The previous owner's name only from a history that verifies (P's or the relay's); otherwise no name.
+      let name: string | null = null;
+      const from = value?.workspaceInheritedFrom;
+      if (from) for (const records of [value.history ?? [], history ?? []]) {
+        if (!records.length || !await verifiedHead(chain, { history: records })) continue;
+        const match = [...records].reverse().find((r) => r.assignee.accountKeyId === from.accountKeyId);
+        if (match) { name = match.assignee.label; break; }
+      }
+      return { value, name };
+    })().then(({ value, name }) => { if (active) { setHeld(value); setInheritedFrom(name); } }, () => { if (active) setHeld(undefined); });
     return () => { active = false; };
-  }, [ask, chain, provisioner, id]);
-  return held;
+  }, [ask, chain, provisioner, id, history]);
+  return { held, inheritedFrom };
 }
 
 function Section({ title, children, testId }: { title: string; children: ReactNode; testId?: string }) {
@@ -118,12 +132,6 @@ export function FinishSetupButton({ data, compact = false, onDone }: { data: Pic
   </span>;
 }
 
-/** The member whose repositories were kept: from the held records' labels, or the org's members. */
-function inheritedName(data: SandboxData, from: { userId: string | null; accountKeyId: string }) {
-  const record = [...data.view.history].reverse().find((r) => r.assignee.accountKeyId === from.accountKeyId || (!!from.userId && r.assignee.userId === from.userId));
-  return record?.assignee.label ?? data.members.find((m) => m.userId === from.userId)?.username ?? translate('sandboxes.previousAssignee');
-}
-
 /** Audit events in the reader's words. */
 function auditText(item: SandboxAuditItem) {
   const known = ['sandbox.created', 'sandbox.record', 'sandbox.reassigned', 'sandbox.handoff_fork', 'sandbox.token_delivered', 'sandbox.token_redelivered',
@@ -143,7 +151,7 @@ function auditText(item: SandboxAuditItem) {
 export function SandboxPanel({ sandboxId, context }: { sandboxId: string; context: 'org' | 'device' }) {
   useI18n();
   const { data, error, reload } = useSandbox(sandboxId);
-  const held = useProvisioned(data);
+  const { held, inheritedFrom } = useProvisioned(data);
   const [busy, setBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string>();
   const [notice, setNotice] = useState<string | null>(null);
@@ -194,7 +202,7 @@ export function SandboxPanel({ sandboxId, context }: { sandboxId: string; contex
     {admin && !assignee && !view.enrolled && !ended && view.record ? <SandboxNotice testId="sandbox-awaiting-setup">{translate('sandboxes.awaitingSetup', { name: view.assignee?.username ?? translate('orgs.someone') })}</SandboxNotice> : null}
     {/* Kept repositories come as they are (docs/sandboxes.md, accepted risk): say from whom. */}
     {held?.workspaceInheritedFrom && !ended ? <SandboxNotice tone="warn" testId="sandbox-workspace-inherited">
-      {translate('sandboxes.workspaceInherited', { name: inheritedName(data, held.workspaceInheritedFrom) })}</SandboxNotice> : null}
+      {translate('sandboxes.workspaceInherited', { name: inheritedFrom ?? translate('sandboxes.previousAssignee') })}</SandboxNotice> : null}
     {missingOnP ? <SandboxNotice tone="warn" testId="sandbox-missing-on-provisioner" action={<button type="button" className="relay-button-secondary min-h-9 px-3 text-xs" disabled={!!busy} onClick={() => run('send', () => sendToProvisioner(view, provisioner))}>{translate('sandboxes.sendToProvisioner')}</button>}>
       {translate('sandboxes.missingOnProvisioner')}</SandboxNotice> : null}
 
@@ -222,7 +230,7 @@ export function SandboxPanel({ sandboxId, context }: { sandboxId: string; contex
         <span className="sandbox-actions-gap" />
         <button type="button" className="sandbox-danger-button min-h-10 px-4 text-sm" disabled={!!busy} onClick={remove} data-testid="sandbox-delete"><Trash2 size={14} aria-hidden />{translate(admin ? 'sandboxes.deleteMenu' : 'sandboxes.closeMenu')}</button>
       </div> : null}
-      {admin && state === 'closed' && !held?.volumesDeleted ? <div className="sandbox-actions">
+      {admin && state === 'closed' && held && !held.volumesDeleted ? <div className="sandbox-actions">
         <span className="orgs-muted">{translate('sandboxes.closedDataKept')}</span>
         <button type="button" className="sandbox-danger-button min-h-10 px-4 text-sm" disabled={!!busy || pOffline} onClick={deleteData} data-testid="sandbox-delete-data"><Trash2 size={14} aria-hidden />{translate('sandboxes.deleteDataMenu')}</button>
         {pOffline ? <ErrorMark kind="unavailable" message={lifecycleBlocked ?? ''} /> : null}
