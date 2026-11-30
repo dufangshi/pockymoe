@@ -8,30 +8,33 @@ projects.
 
 **Not available yet.** Only the signed records below exist, in the protocol
 crate and the browser. No relay route, device endpoint or Web page creates,
-stores or acts on them. The relay refuses `sandbox` revocations
-(`400 bad_request`). A device stores them as tombstones that end nothing it
-holds.
+stores or acts on them. The relay refuses `sandbox` and `provisioner`
+revocations (`400 bad_request`), and a device refuses them
+(`org_record_invalid`).
 
 Code: `crates/protocol/src/org.rs` (records, signing inputs and rules; tests in
 `org_tests.rs`) and `apps/supervisor-web/src/lib/orgProtocol.ts` (the same
 inputs and rules for the browser; tests in `orgProtocol.test.ts`). Interop
-vectors are the `org.provisioner`, `org.sandbox`, `org.revocations.sandbox` and
-`org.negative.sandboxHandOffChangingProjects` entries of the three shared
+vectors are the `org.provisioner`, `org.provisionerRevocation`, `org.sandbox`
+and `org.negative.sandboxHandOffChangingProjects` entries of the three shared
 fixture files listed in [account key trust](account-key-trust.md).
 
 ## Records
 
 The records follow the conventions of the other org records
 ([orgs and projects](orgs-and-projects.md#conventions)): `version: 1`, camelCase
-JSON with unknown fields refused, `null` for absent values, at most 8 KiB of
-JSON, and a signing input made of the domain line and the fields joined with
-`\n`, with `-` for an absent value.
+JSON, at most 8 KiB, and a signing input made of the domain line and the fields
+joined with `\n`, with `-` for an absent value. For these records every key
+must be present, absent values included (as `null`), and no other key is
+allowed; text with a lone UTF-16 surrogate is refused. Rust and the browser
+refuse the same JSON.
 
 | Record | Signed by | Shape |
 | --- | --- | --- |
 | Provisioner delegation | The provisioner's owner, an admin | `{version, orgId, deviceId, ownerAccountKeyId, rosterPin: {revision, rosterHash}, connectionLabel, createdAt, signature}` |
-| Sandbox record | An admin, or the previous revision's assignee for a hand-off | `{version, orgId, sandboxId, deviceId, provisionerDeviceId, revision, rosterPin, assignee, projects: [{attachmentId, projectId, ceiling, requireApproval}], spec: {preset: "small" \| "medium" \| "large", cpu, memoryBytes, pids, nofile, image}, issuedAt, signerAccountKeyId, signature}` |
-| Org revocation, `kind: "sandbox"` | An admin, or the current assignee | The org revocation shape; `subjectId` is the `sandboxId` |
+| Sandbox record | An admin, or the previous revision's assignee for a hand-off | `{version, orgId, sandboxId, deviceId, provisionerDeviceId, revision, prevHash, rosterPin, assignee, projects: [{attachmentId, projectId, ceiling, requireApproval}], spec: {preset: "small" \| "medium" \| "large", cpuMillis, memoryBytes, pids, nofile, image}, issuedAt, signerAccountKeyId, signature}` |
+| Org revocation, `kind: "sandbox"` | An admin, or the assignee of the named revision | The org revocation shape; `subjectId` is `{sandboxId}/{revision}` |
+| Org revocation, `kind: "provisioner"` | An admin | The org revocation shape; `subjectId` is the delegation's `provisionerHash` |
 
 Field shapes beyond the shared ones:
 
@@ -39,19 +42,22 @@ Field shapes beyond the shared ones:
 | --- | --- |
 | `sandboxId`, `projects[].attachmentId` | B64 of 16 bytes |
 | `deviceId`, `provisionerDeviceId`, `connectionLabel`, `spec.image` | 1 to 256 bytes, no control characters, not `-` |
-| `revision` (sandbox) | 1 to 2^53 − 1 |
+| `revision` (sandbox) | 1 to 2^53 − 1; in a revocation subject, decimal without leading zeros |
+| `prevHash` | `null` for revision 1, otherwise B64 of 32 bytes |
 | `assignee` | An account, `{userId, label, accountKeyId, accountPublicKey}` |
 | `projects` | At most 16, no repeated `projectId` or `attachmentId`; `canCreateThreads` needs `threadAccess: "control"` |
-| `spec.cpu` | 0.1 to 1024 |
+| `spec.cpuMillis` | 100 to 1024000 (thousandths of a CPU) |
 | `spec.memoryBytes` | 64 MiB to 1 TiB |
 | `spec.pids` | 16 to 65536 |
 | `spec.nofile` | 64 to 1048576 |
+| `createdAt`, `issuedAt`, `revokedAt` | No later than the verifier's clock plus 5 minutes |
 
 `provisionerDeviceId` and `spec` are both set, or both `null` for a sandbox that
 no provisioner deploys. The `spec` limits are those of
-[Dokploy environments](environments.md). `spec.preset` names the size the admin
-chose. The limits may be lower than the preset, because the Dokploy connection
-caps them.
+[Dokploy environments](environments.md), with CPU as an integer so that no
+floating-point value is signed. `spec.preset` names the size the admin chose.
+The limits may be lower than the preset, because the Dokploy connection caps
+them.
 
 Each project entry is an org-managed, whole-device attachment.
 Its `attachmentId` is what `attachment` revocations and owner approvals name,
@@ -62,21 +68,23 @@ as for an attachment the device owner signs.
 | Record | Input |
 | --- | --- |
 | Provisioner delegation | `pockymoe-org-provisioner-v1\n{orgId}\n{deviceId}\n{ownerAccountKeyId}\n{rosterPin.revision}\n{rosterPin.rosterHash}\n{connectionLabel}\n{createdAt}` |
-| Sandbox record | `pockymoe-org-sandbox-v1\n{orgId}\n{sandboxId}\n{deviceId}\n{provisionerDeviceId\|-}\n{revision}\n{rosterPin.revision}\n{rosterPin.rosterHash}\n{assignee.userId}\n{assignee.label}\n{assignee.accountKeyId}\n{assignee.accountPublicKey}\n{projectCount}`, then `\n{attachmentId}\n{projectId}\n{threadAccess}\n{workspaceAccess}\n{canCreateThreads}\n{requireApproval}` for each project in record order, then `\n{preset}\n{cpu}\n{memoryBytes}\n{pids}\n{nofile}\n{image}` or `\n-` without a spec, then `\n{issuedAt}\n{signerAccountKeyId}` |
+| Sandbox record | `pockymoe-org-sandbox-v1\n{orgId}\n{sandboxId}\n{deviceId}\n{provisionerDeviceId\|-}\n{revision}\n{prevHash\|-}\n{rosterPin.revision}\n{rosterPin.rosterHash}\n{assignee.userId}\n{assignee.label}\n{assignee.accountKeyId}\n{assignee.accountPublicKey}\n{projectCount}`, then `\n{attachmentId}\n{projectId}\n{threadAccess}\n{workspaceAccess}\n{canCreateThreads}\n{requireApproval}` for each project in record order, then `\n{preset}\n{cpuMillis}\n{memoryBytes}\n{pids}\n{nofile}\n{image}` or `\n-` without a spec, then `\n{issuedAt}\n{signerAccountKeyId}` |
 
-`cpu` is written as the shortest decimal that reads back as the same number,
-without an exponent (`1.5`, `2`). Rust and JavaScript print it the same way in
-its range. `recordHash = B64(SHA256(sandbox signing input))`.
+`recordHash = B64(SHA256(sandbox signing input))` and
+`provisionerHash = B64(SHA256(provisioner signing input))`.
 
 ## Verification rules
 
 **Provisioner delegation.** The owner must be an admin of the pinned roster
 revision and of the chain's head, and the chain must contain the pin. A
 provisioner therefore acts for the org only while its owner is an admin. The
-check returns the owner's roster entry, under whose key the verifier checks the
-provisioner's device certificate. An org has one provisioner: the newest
-delegation that verifies (highest `createdAt`; on a tie, the lower hash of the
-signing input). Designating another device replaces the previous one.
+check returns the owner's roster entry. An org has one provisioner: among the
+delegations that verify, that no verified `provisioner` revocation ends and
+whose device certificate verifies under the owner's key (the verifier supplies
+that check), the one with the highest `createdAt`, and on a tie the lower
+`provisionerHash`. Designating another device replaces the previous one. A
+`provisioner` revocation needs an admin of the head when it is new, and stays
+valid after its signer leaves.
 
 **Sandbox revision on its own.** An admin-signed revision verifies by itself.
 Its signer must be an admin of the pinned revision and of the head, and the
@@ -85,36 +93,56 @@ closed, and newly refused while the org is frozen. Revision 1 must verify this
 way. When an admin is removed, the sandbox records they signed stop verifying
 until another admin signs a new revision, as their membership certificates do.
 
-**Next revision.** A verifier holds one accepted revision and keeps the highest:
+**History.** Each revision names the one before it in `prevHash`. A verifier
+holds a history: the revisions from the newest admin-signed one, oldest first.
+The first must verify on its own. Each later one must be the next revision,
+name the one before it, keep the `orgId`, `sandboxId` and `deviceId`
+(`sandbox_record_mismatch`), and not go back in `issuedAt`. It is either
+admin-signed or a **hand-off**: signed by the previous revision's assignee and
+changing only `assignee` (`sandbox_handoff_invalid`); the pin, projects, spec
+and provisioner stay as they are. A history holds at most 64 revisions, so at
+most 63 hand-offs follow an admin-signed revision (`sandbox_history_full`).
+The whole history is verified again against the current chain every time a
+revision is offered, so a history whose admin was removed takes no hand-off.
 
-- Every revision keeps the `orgId`, `sandboxId` and `deviceId`
-  (`sandbox_record_mismatch`), and `issuedAt` never goes back.
-- A lower revision is stale (`sandbox_record_stale`). A different record with
-  the held revision is refused (`sandbox_record_conflict`) rather than forked,
-  because records are not chained. The same content, even re-signed, is the
-  held record.
-- A higher revision signed by an admin, as above, may change anything else and
-  may skip revisions.
-- Otherwise it is a **hand-off**: exactly the next revision, signed by the held
-  revision's assignee, changing only `assignee` (`sandbox_handoff_invalid`).
-  The pin, projects, spec and provisioner stay as they are. An earlier
-  assignee cannot sign once the sandbox has been handed off.
+**Next revision.** Offered a record, a verifier:
 
-A hand-off verifies only after the revision before it. Whoever passes the
-latest record on also keeps the revisions back to the newest admin-signed one.
-A verifier checks that list oldest first (`verify_sandbox_history`, at most 64
-revisions).
+- refuses a revision below its history (`sandbox_record_stale`);
+- at a held revision, keeps the same record (re-signed content included), and
+  takes a different one only if it ranks higher: an admin-signed record beats
+  a hand-off, then the lower `recordHash` wins. The winner replaces the held
+  revision and drops what followed it; a loser is refused
+  (`sandbox_record_conflict`). Every verifier that sees both picks the same
+  one, in whichever order they arrive;
+- takes a higher admin-signed revision on its own, even if it skips revisions
+  or names another branch, and starts a new history with it;
+- otherwise takes a hand-off that directly follows the head.
 
-The protocol does not check that the new assignee is a member whose key the
-signer confirmed. The signer's browser checks that against the key the member
-confirmed with a safety code.
+**Sandbox revocation.** `subjectId` is `{sandboxId}/{revision}`. It verifies
+when it is signed:
 
-**Sandbox revocation.** A `sandbox` revocation ends the sandbox's records, and
-its ID is never reused. An admin's revocation verifies like every other
-revocation: the signer is an admin of the named roster revision and may have
-left since. The assignee of the held revision may also sign one. It names a
-roster revision the chain holds and is verified under the assignee's key, so
-only a verifier that holds the record can check it.
+- by an admin of `rosterRevision`, who must also be an admin of the head when
+  the revocation is new, so a removed admin cannot close a sandbox; or
+- by the assignee of the named revision, which the verifier's history (verified
+  against the chain) must hold, unless a later held revision is one in which
+  the signer gave the sandbox to someone else. A later revision that keeps the
+  same assignee does not undo it.
+
+A verifier that accepts one keeps it as a tombstone for the sandbox ID: it is
+not checked again, and every later revision and history of that sandbox is
+refused (`org_revoked`). The provisioner applies the same check, against its
+own history, before it deletes anything.
+
+## What the relay and the provisioner must also check
+
+The records cannot prove these, so whoever takes a record checks them:
+
+- **Hand-off targets.** Before taking a hand-off, the provisioner and the
+  relay check that the new assignee is a current member of the org, with the
+  key the member confirmed (`check_hand_off_target`, given the members they
+  hold).
+- **Device IDs.** The relay accepts a record's `deviceId` only for a device it
+  allocated to that sandbox and org, so a record cannot claim another device.
 
 ## Decisions
 

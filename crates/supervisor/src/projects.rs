@@ -699,8 +699,9 @@ fn revocation_held(
                     params![r.org_id, r.subject_id],
                 )?
         }
-        // No sandbox identity is held on a device yet (docs/sandboxes.md).
-        RevocationKind::Sandbox => false,
+        // No sandbox identity or provisioner is held on a device yet, and
+        // `admit_revocation` refuses both kinds (docs/sandboxes.md).
+        RevocationKind::Sandbox | RevocationKind::Provisioner => false,
     })
 }
 

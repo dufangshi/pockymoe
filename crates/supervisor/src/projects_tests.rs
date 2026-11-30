@@ -2377,3 +2377,36 @@ async fn an_attach_skips_a_former_admins_revocation_and_still_refuses_other_orgs
     .await;
     assert_eq!((status, body["code"].as_str()), (400, Some("org_mismatch")));
 }
+
+#[tokio::test]
+async fn sandbox_and_provisioner_revocations_are_refused_on_devices() {
+    let env = env().await;
+    let a = attachment_with(|_| {});
+    assert_eq!(attach(&env, &a, &chain_records(), false).await.0, 200);
+    let sandbox = revocation(
+        RevocationKind::Sandbox,
+        "CQkJCQkJCQkJCQkJCQkJCQ/1",
+        T0 + 6000,
+        "admin2",
+        3,
+    );
+    let provisioner = revocation(
+        RevocationKind::Provisioner,
+        "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+        T0 + 6000,
+        "admin2",
+        3,
+    );
+    let (status, report) = push(&env, json!({"revocations":[sandbox, provisioner]})).await;
+    assert_eq!((status, &report["accepted"]), (200, &json!(0)));
+    let codes: Vec<_> = report["refused"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["code"].clone())
+        .collect();
+    assert_eq!(
+        codes,
+        [json!("org_record_invalid"), json!("org_record_invalid")]
+    );
+}
