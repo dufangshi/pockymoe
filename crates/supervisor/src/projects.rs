@@ -1607,6 +1607,10 @@ pub(crate) struct MessagingView {
     pub attachments: Vec<Attachment>,
     /// The owner's own membership certificates in the org, newest first.
     pub owner_memberships: Vec<MembershipCertificate>,
+    /// The owner's approvals of members for this device's attachments.
+    pub approvals: Vec<OwnerApproval>,
+    /// This device's owner key.
+    pub owner: AccountKey,
 }
 
 /// `None` on an unbound device, or one with no live attachment (or live
@@ -1665,6 +1669,8 @@ pub(crate) fn messaging_view(c: &Connection, now: i64) -> Result<Option<Messagin
             channels,
             attachments: live,
             owner_memberships,
+            approvals: approvals_of(c, &id)?,
+            owner: owner.clone(),
         });
     }
     Ok(found)

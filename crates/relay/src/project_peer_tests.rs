@@ -65,7 +65,11 @@ impl World {
         }
     }
 
-    async fn member(&self, project: &str, who: &str) {
+    async fn member(
+        &self,
+        project: &str,
+        who: &str,
+    ) -> pockymoe_protocol::org::MembershipCertificate {
         let c = certificate(
             &self.org,
             project,
@@ -83,6 +87,7 @@ impl World {
                 Some(json!({"role": "viewer", "certificate": v(&c)})),
             )
             .await;
+        c
     }
 
     async fn attach(
@@ -92,6 +97,19 @@ impl World {
         project: &str,
         workspace: Option<&str>,
     ) -> String {
+        self.attach_with(device, owner, project, workspace, false)
+            .await
+            .attachment_id
+    }
+
+    async fn attach_with(
+        &self,
+        device: &str,
+        owner: &str,
+        project: &str,
+        workspace: Option<&str>,
+        require_approval: bool,
+    ) -> Attachment {
         let n = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut a = Attachment {
             version: 1,
@@ -114,7 +132,7 @@ impl World {
                 json!({"threadAccess":"read","workspaceAccess":"none","canCreateThreads":false}),
             )
             .unwrap(),
-            require_approval: false,
+            require_approval,
             created_at: time(),
             expires_at: None,
             signature: String::new(),
@@ -128,7 +146,7 @@ impl World {
                 Some(json!({"attachment": v(&a)})),
             )
             .await;
-        a.attachment_id
+        a
     }
 
     fn channel(
@@ -424,7 +442,11 @@ async fn channels_open_other_projects_in_their_direction_until_revoked() {
     let route = &directory["routes"][0];
     assert_eq!(route["deviceId"], Y);
     assert_eq!(route["deviceName"], "Desk");
-    assert_eq!(route["ownerUsername"], "member");
+    // Across a channel: project and device names only.
+    assert!(
+        route.get("ownerUsername").is_none() && route.get("online").is_none(),
+        "{route}"
+    );
     assert_eq!(route["projectName"], "API");
     assert_eq!(route["fromProjectName"], "Web");
     assert_eq!(route["channelId"], one_way.channel_id);
@@ -642,5 +664,67 @@ async fn other_orgs_shared_sources_and_floods_are_refused() {
     assert_eq!(
         error_code(&w.send(Y, X, &w.web, send_payload()).await.0).1,
         "project_peer_forbidden"
+    );
+}
+
+#[tokio::test]
+async fn an_attachment_needing_approval_takes_mail_only_from_approved_members_of_its_project() {
+    use pockymoe_protocol::org::{approval_signing_input, OwnerApproval};
+    let w = World::new("project-peer-approval").await;
+    w.attach(X, "outsider", &w.web, None).await;
+    let y = w.attach_with(Y, "member", &w.web, None, true).await;
+    let sender = w.member(&w.web, "outsider").await;
+    w.member(&w.web, "member").await;
+    // Not approved: unreachable, and the directory shows nothing.
+    assert_eq!(
+        error_code(&w.send(X, Y, &w.web, send_payload()).await.0).1,
+        "project_peer_unreachable"
+    );
+    assert_eq!(w.directory(X).await["routes"], json!([]));
+    // The owner approves the sender's exact certificate for that attachment.
+    let mut p = OwnerApproval {
+        version: 1,
+        attachment_id: y.attachment_id.clone(),
+        org_id: w.org.clone(),
+        project_id: w.web.clone(),
+        member_account_key_id: kid("outsider"),
+        certificate_hash: records::membership_hash(&sender),
+        approved_at: time(),
+        owner_account_key_id: kid("member"),
+        signature: String::new(),
+    };
+    p.signature = sign("member", &approval_signing_input(&p));
+    w.f.ok(
+        Method::PUT,
+        &format!("/relay/attachments/{}/approvals", y.attachment_id),
+        "member",
+        Some(json!({"approvals": [v(&p)]})),
+    )
+    .await;
+    assert_eq!(
+        w.send(X, Y, &w.web, send_payload()).await.0["statusCode"],
+        200
+    );
+    assert_eq!(w.directory(X).await["routes"].as_array().unwrap().len(), 1);
+    // The answer is checked against X's attachment, which needs no approval.
+    assert_eq!(
+        w.send(Y, X, &w.web, send_payload()).await.0["statusCode"],
+        200
+    );
+    // Over a channel, an attachment needing approval takes nothing.
+    let q = w.attach_with(Y, "member", &w.api, Some("wq"), true).await;
+    w.member(&w.api, "member").await;
+    let both = w.channel(&w.web, &w.api, ChannelDirection::Both, "founder");
+    assert_eq!(w.open(&both, "founder").await.0, StatusCode::OK);
+    let (answer, forwarded) = w.send(X, Y, &w.web, send_payload()).await;
+    assert_eq!(answer["statusCode"], 200);
+    let targets = forwarded.unwrap()["projectPeer"]["targets"].clone();
+    assert!(
+        targets
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|t| t["attachmentId"] != json!(q.attachment_id)),
+        "{targets}"
     );
 }

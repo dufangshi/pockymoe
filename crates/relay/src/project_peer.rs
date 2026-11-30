@@ -348,6 +348,10 @@ struct Endpoint {
     owner_username: String,
     scope: String,
     workspace_id: Option<String>,
+    /// "New members need my approval" on this attachment.
+    require_approval: bool,
+    /// The owner's membership certificate in the project, verbatim.
+    certificate: String,
 }
 
 /// Live means as for project access (`org_access::project_rows`), for the
@@ -359,7 +363,7 @@ struct Endpoint {
 fn endpoints(conn: &Connection, device: Option<&str>, org: Option<&str>) -> Vec<Endpoint> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT a.id,a.org_id,a.project_id,p.name,a.device_id,d.name,a.owner_user_id,ou.username,
-                a.scope,a.workspace_id,pm.certificate_json
+                a.scope,a.workspace_id,pm.certificate_json,a.require_approval
          FROM relay_project_attachments a
          JOIN relay_devices d ON d.id=a.device_id AND d.owner_user_id=a.owner_user_id
          JOIN relay_users ou ON ou.id=a.owner_user_id AND ou.enabled=1
@@ -395,6 +399,8 @@ fn endpoints(conn: &Connection, device: Option<&str>, org: Option<&str>) -> Vec<
                 owner_username: row.get(7)?,
                 scope: row.get(8)?,
                 workspace_id: row.get(9)?,
+                require_approval: row.get(11)?,
+                certificate: row.get(10)?,
             },
             row.get::<_, String>(10)?,
         ))
@@ -446,7 +452,25 @@ fn routes_from(conn: &Connection, source: &str) -> (Vec<Endpoint>, Vec<Route>) {
         from.sort_unstable();
         from.dedup();
         for (p, p_name) in from {
+            let source_certificate = own
+                .iter()
+                .find(|e| e.project_id == p)
+                .map(|e| e.certificate.as_str())
+                .unwrap_or_default();
             for target in &others {
+                // An attachment whose owner approves new members takes mail
+                // only from a member of its own project they approved; over a
+                // channel it takes none. The devices check the same.
+                if target.require_approval
+                    && !(target.project_id == p
+                        && crate::org_access::approved(
+                            conn,
+                            &target.attachment_id,
+                            source_certificate,
+                        ))
+                {
+                    continue;
+                }
                 let channel = if target.project_id == p {
                     None
                 } else if let Some(c) = channels
@@ -747,6 +771,20 @@ pub(super) async fn directory(
                 let routes: Vec<Value> = routes
                     .iter()
                     .map(|r| {
+                        // Across a channel the sender learns the project and
+                        // device names only; within one project, what its
+                        // members already see.
+                        if r.channel_id.is_some() {
+                            return json!({
+                                "deviceId": r.to.device_id,
+                                "deviceName": r.to.device_name,
+                                "projectId": r.to.project_id,
+                                "projectName": r.to.project_name,
+                                "fromProjectId": r.from_project_id,
+                                "fromProjectName": r.from_project_name,
+                                "channelId": r.channel_id,
+                            });
+                        }
                         json!({
                             "deviceId": r.to.device_id,
                             "deviceName": r.to.device_name,

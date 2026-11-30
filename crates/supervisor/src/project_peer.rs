@@ -31,11 +31,7 @@ use pockymoe_runtime::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 
 pub(crate) const PREFIX: &str = "/api/project-peer/";
 const KEY: &str = "/api/project-peer/transport/key";
@@ -272,6 +268,7 @@ fn verify_sender(
         ));
     }
     let mut no_route = None;
+    let mut unapproved = false;
     let mut reach = Vec::new();
     for own in &view.attachments {
         match org::project_route(
@@ -281,9 +278,27 @@ fn verify_sender(
             &from,
             &own.project_id,
         ) {
+            // "New members need my approval": such an attachment takes mail
+            // only from a member of its own project whose exact certificate
+            // the owner approved for it; over a channel it takes none.
+            Ok(_)
+                if own.require_approval
+                    && !(own.project_id == from
+                        && view.approvals.iter().any(|p| {
+                            org::verify_approval(&view.owner, own, &membership, p).is_ok()
+                        })) =>
+            {
+                unapproved = true
+            }
             Ok(_) => reach.push((own.project_id.clone(), scope_of(own))),
             Err(error) => no_route = Some(error),
         }
+    }
+    if reach.is_empty() && unapproved {
+        return Err(refused(
+            "project_peer_approval_required",
+            "This device's owner has not approved the sender for the attachment that would receive it.",
+        ));
     }
     if reach.is_empty() {
         return Err(refused(
@@ -347,6 +362,14 @@ pub(crate) async fn forward(
         return refused(
             "project_peer_forbidden",
             "Project messaging only lists threads and delivers inbox messages.",
+        )
+        .value();
+    }
+    // An isolated device answers nothing, not even the handshake.
+    if state.ensure_peer_reaches_device().is_err() {
+        return refused(
+            "peer_access_disabled",
+            "The target device is isolated: it accepts no requests from other devices.",
         )
         .value();
     }
@@ -483,33 +506,86 @@ fn list(state: &Supervisor, sender: &Sender) -> Result<Value, Refusal> {
     ))
 }
 
-type Window = Mutex<HashMap<(String, String), VecDeque<Instant>>>;
-static WINDOWS: OnceLock<Window> = OnceLock::new();
+/// Unread project mail one thread holds, and from one sender in it.
+const MAX_UNREAD: i64 = 200;
+const MAX_UNREAD_PER_SENDER: i64 = 50;
 
-/// At most 30 messages a minute and 300 an hour from one sending device.
-fn admit(state: &Supervisor, device: &str) -> bool {
-    let key = (
-        state.config.database_url.to_string_lossy().into_owned(),
-        device.to_string(),
-    );
-    let mut windows = WINDOWS.get_or_init(Mutex::default).lock().unwrap();
-    let now = Instant::now();
-    let window = windows.entry(key).or_default();
-    while window
-        .front()
-        .is_some_and(|at| now.duration_since(*at) > Duration::from_secs(3600))
-    {
-        window.pop_front();
+/// The limits, derived from the mail stored here, so a restart does not
+/// reset them: at most 30 messages a minute and 300 an hour from one sending
+/// device, 200 unread project messages in one thread and 50 from one sender
+/// there.
+fn admit(state: &Supervisor, device: &str, thread: &str, sender: &str) -> Result<(), Refusal> {
+    let counts = state.db.with(|c| {
+        let recent = |seconds: i64| -> rusqlite::Result<i64> {
+            c.query_row(
+                "SELECT COUNT(*) FROM kv WHERE key GLOB 'cli:inbox:*'
+                   AND json_extract(value,'$.fromProject') IS NOT NULL
+                   AND json_extract(value,'$.fromDeviceId')=?1
+                   AND julianday(json_extract(value,'$.createdAt')) > julianday(?3) - ?2/86400.0",
+                rusqlite::params![device, seconds, chrono::Utc::now().to_rfc3339()],
+                |r| r.get(0),
+            )
+        };
+        let unread = |from: Option<&str>| -> rusqlite::Result<i64> {
+            c.query_row(
+                "SELECT COUNT(*) FROM kv WHERE key GLOB ?1
+                   AND json_extract(value,'$.fromProject') IS NOT NULL
+                   AND json_extract(value,'$.acknowledgedAt') IS NULL
+                   AND (?2 IS NULL OR json_extract(value,'$.fromThreadId')=?2)",
+                rusqlite::params![format!("cli:inbox:{thread}:*"), from],
+                |r| r.get(0),
+            )
+        };
+        Ok((
+            recent(60)?,
+            recent(3600)?,
+            unread(None)?,
+            unread(Some(sender))?,
+        ))
+    });
+    let Ok((minute, hour, unread, from_sender)) = counts else {
+        return Err(refuse(500, "internal", "Limits could not be checked"));
+    };
+    if minute >= PER_MINUTE as i64 || hour >= PER_HOUR as i64 {
+        return Err(refuse(
+            429,
+            "rate_limited",
+            "Too many project messages from that device; retry later.",
+        ));
     }
-    let minute = window
-        .iter()
-        .filter(|at| now.duration_since(**at) <= Duration::from_secs(60))
-        .count();
-    if minute >= PER_MINUTE || window.len() >= PER_HOUR {
+    if unread >= MAX_UNREAD || from_sender >= MAX_UNREAD_PER_SENDER {
+        return Err(refuse(
+            429,
+            "project_peer_mailbox_full",
+            "That thread holds the most unread project mail it takes (from you, or in all); retry after it reads its inbox.",
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the thread is one the directory would list for this sender: an
+/// open top-level thread in a workspace a reachable attachment covers, not
+/// isolated. Anything else answers like an unknown thread.
+fn listable(state: &Supervisor, sender: &Sender, thread_id: &str) -> bool {
+    let Ok(thread) = state.get_thread(thread_id) else {
         return false;
-    }
-    window.push_back(now);
-    true
+    };
+    thread.closed_at.is_none()
+        && thread.parent_thread_id.is_none()
+        && sender.covers(&thread.workspace_id).is_some()
+        && state.agent_reaches_workspace(AgentRequester::Peer, &thread.workspace_id)
+        && state
+            .ensure_agent_reaches_thread(AgentRequester::Peer, thread_id)
+            .is_ok()
+}
+
+/// A sending thread ID another device chose: a plain token, so the
+/// namespaced sender `project:DEVICE/THREAD` stays unambiguous.
+fn valid_thread_token(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 /// One passive inbox message into a thread the sender may reach.
@@ -547,8 +623,10 @@ fn deliver(
         .ok_or_else(|| invalid("threadId is required"))?;
     let from_thread = body["fromThreadId"]
         .as_str()
-        .filter(|t| !t.is_empty() && t.len() <= 128)
-        .ok_or_else(|| invalid("fromThreadId is required"))?;
+        .filter(|t| valid_thread_token(t))
+        .ok_or_else(|| {
+            invalid("fromThreadId is required: letters, digits, - and _, at most 128")
+        })?;
     let text = body["text"].as_str().unwrap_or("");
     if text.trim().is_empty() || text.len() > MAX_TEXT {
         return Err(invalid("text must be nonempty and at most 16 KiB"));
@@ -560,31 +638,23 @@ fn deliver(
             "Project messages are status, result or question mail; tasks are not delivered across people.",
         ));
     }
-    let thread = state
-        .get_thread(thread_id)
-        .map_err(|_| refuse(404, "thread_not_found", "Thread not found"))?;
-    if sender.covers(&thread.workspace_id).is_none() {
-        return Err(refused(
-            "project_peer_workspace_not_attached",
-            "That thread's workspace is not in a project the sender may reach.",
-        ));
+    // Unknown, closed, delegate, unattached and isolated threads answer
+    // alike, so the sender learns nothing the directory does not show.
+    if !listable(state, sender, thread_id) {
+        return Err(refuse(404, "thread_not_found", "Thread not found"));
     }
-    if state
-        .ensure_agent_reaches_thread(AgentRequester::Peer, thread_id)
-        .is_err()
-    {
-        return Err(refused(
-            "peer_access_disabled",
-            "That thread's workspace is isolated: it accepts no requests from other devices.",
-        ));
-    }
-    if !admit(state, &caller.device_id) {
-        return Err(refuse(
-            429,
-            "rate_limited",
-            "Too many project messages from that device; retry later.",
-        ));
-    }
+    let remote = RemoteSender {
+        device_id: caller.device_id.clone(),
+        device_name: pockymoe_runtime::interaction::display_name(&caller.device_name),
+        thread_id: Some(from_thread.to_string()),
+        project: Some(sender.origin.clone()),
+    };
+    admit(
+        state,
+        &caller.device_id,
+        thread_id,
+        &remote.sender_id().unwrap_or_default(),
+    )?;
     let input: SendInput = serde_json::from_value(json!({
         "text": text,
         "delivery": "inbox",
@@ -594,12 +664,6 @@ fn deliver(
         "clientRequestId": body["clientRequestId"],
     }))
     .map_err(|_| invalid("Invalid message fields"))?;
-    let remote = RemoteSender {
-        device_id: caller.device_id.clone(),
-        device_name: caller.device_name.clone(),
-        thread_id: Some(from_thread.to_string()),
-        project: Some(sender.origin.clone()),
-    };
     state
         .send_to_thread_from_peer(thread_id, input, remote)
         .map(|receipt| reply(200, receipt))
@@ -814,7 +878,7 @@ pub(crate) async fn threads(
         {
             continue;
         }
-        if route["online"] != true {
+        if route["online"] == false {
             unreachable.push(
                 json!({"deviceId": device, "deviceName": route["deviceName"], "reason": "offline"}),
             );

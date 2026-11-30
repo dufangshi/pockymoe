@@ -591,7 +591,7 @@ pub(crate) fn project_rows(conn: &Connection, user: &str, device: Option<&str>) 
 
 /// The owner approved exactly this certificate for this attachment. The
 /// approval's signature was verified when it was stored.
-fn approved(conn: &Connection, attachment: &str, certificate_json: &str) -> bool {
+pub(crate) fn approved(conn: &Connection, attachment: &str, certificate_json: &str) -> bool {
     let Ok(certificate) = records::parse::<MembershipCertificate>(certificate_json) else {
         return false;
     };
