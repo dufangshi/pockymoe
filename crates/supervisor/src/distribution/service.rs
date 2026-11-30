@@ -52,6 +52,16 @@ fn unit(value: &str) -> String {
 }
 /// The device configuration of a local-mode install, next to the relay device's.
 pub const LOCAL_CONFIG_FILE: &str = "local-supervisor.json";
+/// `POCKYMOE_MANAGED_SERVICE` of a Supervisor that `pockymoe container-run`
+/// keeps running as the container's main process (docs/sandboxes.md).
+pub const CONTAINER: &str = "container";
+
+/// The file through which a container's update worker asks the keeper to
+/// start the Supervisor again, beside the device configuration. The keeper
+/// owns the process; the worker only stops it by PID and asks for a start.
+pub fn container_start_request(config: &Path) -> PathBuf {
+    config.with_file_name("container-supervisor.start")
+}
 
 /// Names of one installed Supervisor service. A relay device keeps the names it
 /// always had; a local-mode install has its own, so both can run side by side.
@@ -181,6 +191,15 @@ fn rewrite_if_changed(file: &Path, wanted: &str) -> Result<bool> {
     Ok(true)
 }
 pub fn manage(manager: &str, action: &str, config: &Path) -> Result<()> {
+    if manager == CONTAINER {
+        // The keeper starts the release `native/current.json` names (or its
+        // baked one) as soon as it sees the request; stopping is by PID.
+        ensure!(
+            action == "start",
+            "A container Supervisor is stopped by its process ID"
+        );
+        return write_bytes(&container_start_request(config), b"start\n");
+    }
     let id = service_id(config);
     if action == "restart" {
         // Pick up a new release or configuration of a running service.
@@ -398,6 +417,10 @@ pub fn independent(
     Ok(())
 }
 pub fn start(installed: &Installed, config: &Path, manager: Option<&str>) -> Result<()> {
+    if manager == Some(CONTAINER) {
+        // No service definition: the keeper chooses the executable itself.
+        return manage(CONTAINER, "start", config);
+    }
     if let Some(manager) = manager {
         install(manager, installed, config)?;
         manage(manager, "start", config)
@@ -601,6 +624,20 @@ mod tests {
             String::from_utf8(bytes).unwrap()
         };
         assert!(output.contains("ordinary native stderr"));
+    }
+    #[test]
+    fn a_container_start_is_a_request_to_the_keeper_and_writes_no_unit() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("relay-supervisor.json");
+        let installed = Installed {
+            version: "1.2.3".into(),
+            executable: dir.path().join("remote-codex"),
+            web_dist: dir.path().join("web"),
+        };
+        start(&installed, &config, Some(CONTAINER)).unwrap();
+        assert!(container_start_request(&config).is_file());
+        assert!(manage(CONTAINER, "stop", &config).is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     #[test]
     fn unit_refresh_rewrites_only_a_changed_existing_unit() {

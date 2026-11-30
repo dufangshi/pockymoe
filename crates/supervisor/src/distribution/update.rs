@@ -65,14 +65,20 @@ fn active(job: &Value) -> bool {
     )
 }
 fn status_path(context: &ContextData) -> PathBuf {
-    context
-        .database
+    status_path_for(&context.database)
+}
+fn status_path_for(database: &Path) -> PathBuf {
+    database
         .parent()
         .unwrap_or(Path::new("."))
         .join("updates/supervisor-update.json")
 }
 fn lock_path(context: &ContextData) -> PathBuf {
-    status_path(context).with_file_name("supervisor-update.lock")
+    update_lock(&context.database)
+}
+/// The lock an update job holds from scheduling until its worker exits.
+pub(super) fn update_lock(database: &Path) -> PathBuf {
+    status_path_for(database).with_file_name("supervisor-update.lock")
 }
 fn job(context: &ContextData) -> Value {
     let file = status_path(context);
@@ -157,9 +163,13 @@ async fn action(context: ContextData, action: &str) -> Result<Value> {
         .as_ref()
         .map(|i| i.version.as_str())
         .unwrap_or(&context.running_version);
-    let release_binary = current
-        .as_ref()
-        .is_some_and(|i| i.executable == context.executable)
+    // A container keeper runs its image's baked executable until an update
+    // installs a release on the state volume; both are managed runtimes.
+    let container = context.manager.as_deref() == Some(service::CONTAINER);
+    let release_binary = container
+        || current
+            .as_ref()
+            .is_some_and(|i| i.executable == context.executable)
         || std::env::current_exe()?.starts_with(install_root());
     // The last npm release runs this binary from the retired npm launcher.
     // Its Update moves the device to the native GitHub runtime; Device
@@ -380,10 +390,13 @@ pub async fn run_worker(path: PathBuf) -> Result<()> {
                 && original["activeTurnCount"].as_u64().unwrap_or(1) == 0,
             "Supervisor changed or a turn started during update preparation"
         );
-        if let Some(manager) = &plan.context.manager {
-            service::manage(manager, "stop", &plan.context.config)?;
-        } else {
-            service::stop(plan.context.pid)?;
+        // A container keeper holds a stopped Supervisor while this job's lock
+        // exists, so stopping it by PID does not race with a keeper restart.
+        match plan.context.manager.as_deref() {
+            Some(manager) if manager != service::CONTAINER => {
+                service::manage(manager, "stop", &plan.context.config)?
+            }
+            _ => service::stop(plan.context.pid)?,
         }
         stopped = true;
         for _ in 0..60 {
