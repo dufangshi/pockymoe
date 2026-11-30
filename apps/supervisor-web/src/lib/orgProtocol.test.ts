@@ -321,6 +321,16 @@ describe('provisioners and sandboxes', () => {
     expect(await code(org.verifyRevocationIn(await chain(), byAdmin))).toBe('org_record_invalid');
   });
 
+  it('verifies the keepWorkspace: true vector like org.rs', async () => {
+    const v = o.sandbox.keepingHandOff;
+    const keeping = v.record as org.SandboxRecord;
+    expect(keeping.keepWorkspace).toBe(true);
+    expect(org.orgInputs.sandbox(keeping)).toBe(v.signingInput);
+    expect(await org.sandboxRecordHash(keeping)).toBe(v.recordHash);
+    const result = await org.verifySandboxUpdate(await chain(), [sb[0]], keeping, [], false, 'new', now);
+    expect(result).toEqual({ kind: 'advanced', history: [sb[0], keeping], handOffsFrozen: false });
+  });
+
   it('checks a hand-off target against the members', () => {
     expect(() => org.checkHandOffTarget(sb[1], [keyOf('member'), keyOf('outsider')])).not.toThrow();
     expect(() => org.checkHandOffTarget(sb[1], [keyOf('member')])).toThrow('sandbox_assignee_not_member');

@@ -2250,6 +2250,10 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
         .await;
         ("start", result)
     } else {
+        let bound_key = manager
+            .get(&h.resource_id)
+            .map(|d| d.account_key)
+            .unwrap_or_default();
         let result = async {
             let (limits, image) = deployable(state, &head)?;
             let deployment = deployment(&head)?;
@@ -2261,8 +2265,7 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
                     &h.resource_id,
                     &ReassignSandboxResourceRequest {
                         deployment,
-                        // The head record's signed choice.
-                        keep_work: head.keep_workspace,
+                        keep_work: keep_work_for(&h.history, &bound_key),
                     },
                 )
                 .await?;
@@ -2314,6 +2317,20 @@ fn ensure_deployable(state: &Supervisor, sandbox_id: &str) -> Result<(Held, Sand
         "the sandbox waits for its device token"
     );
     Ok((h, head))
+}
+
+/// Whether a reassignment keeps the work volume, whose repositories belong to
+/// `bound_key`, the account key the state volume is bound to now: only if
+/// every held revision after the last one assigned to that key says
+/// `keepWorkspace: true` (all held revisions, if none is), so one assignee's
+/// hand-off cannot pass on an earlier assignee's repositories that an admin
+/// chose to start fresh. Otherwise the volume starts fresh.
+pub(crate) fn keep_work_for(history: &[SandboxRecord], bound_key: &str) -> bool {
+    let after = history
+        .iter()
+        .rposition(|r| r.assignee.account_public_key == bound_key)
+        .map_or(history, |i| &history[i + 1..]);
+    !after.is_empty() && after.iter().all(|r| r.keep_workspace)
 }
 
 fn clear_awaiting(state: &Supervisor, sandbox_id: &str) -> Result<()> {

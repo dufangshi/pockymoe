@@ -634,6 +634,22 @@ pub(crate) async fn set_user_enabled(
             Value::Null,
         );
     }
+    // A disabled owner's provisioner is not honoured: retire it now, rotating
+    // the sandbox tokens its device holds, rather than at the next push.
+    if !body.enabled {
+        let orgs: Vec<String> = conn
+            .prepare("SELECT org_id FROM relay_org_provisioners WHERE owner_user_id=?1")
+            .and_then(|mut stmt| stmt.query_map([&user_id], |r| r.get(0))?.collect())
+            .unwrap_or_default();
+        for org in orgs {
+            if let Some((former, rotated)) =
+                crate::sandboxes::retire_stale(&conn, &state.store.session_secret, &org)
+            {
+                crate::sandboxes::after_retired(&state, &org, former, rotated);
+                crate::org_access::schedule_org_push(&state, &org);
+            }
+        }
+    }
     let updated = load_user_by_id(&conn, &user_id).unwrap_or(user);
     Json(user_json(&updated)).into_response()
 }

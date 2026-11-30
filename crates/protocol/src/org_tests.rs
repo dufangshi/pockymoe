@@ -474,6 +474,14 @@ fn org_vectors() -> Value {
     let competing = admin_next(&sb1, |r| r.assignee = account("admin2"));
     // A second hand-off of revision 1 by its assignee: a fork, never a replacement.
     let rival = hand_off(&sb1, "admin2", "member");
+    // A hand-off that keeps the repositories (`keepWorkspace: true`).
+    let keeping = sign_sandbox(
+        next_of(&sb1, |r| {
+            r.assignee = account("outsider");
+            r.keep_workspace = true;
+        }),
+        "member",
+    );
     let sandbox_entry = |r: &SandboxRecord| {
         let mut e = entry(r, sandbox_signing_input(r));
         e["recordHash"] = json!(sandbox_record_hash(r));
@@ -517,6 +525,7 @@ fn org_vectors() -> Value {
             "records": [sandbox_entry(&sb1), sandbox_entry(&sb2), sandbox_entry(&sb3)],
             "competing": sandbox_entry(&competing),
             "rivalHandOff": sandbox_entry(&rival),
+            "keepingHandOff": sandbox_entry(&keeping),
             "assigneeRevocation": entry(&assignee_revocation, revocation_signing_input(&assignee_revocation)),
             "adminRevocation": entry(&admin_sandbox_revocation, revocation_signing_input(&admin_sandbox_revocation)),
         },
@@ -622,6 +631,21 @@ fn vectors_reproduce_in_all_three_fixture_files() {
             hand_off_fork: false
         })
     );
+    let keeping: SandboxRecord =
+        parse(&fixture["sandbox"]["keepingHandOff"]["record"].to_string()).unwrap();
+    assert!(keeping.keep_workspace);
+    assert!(matches!(
+        verify_sandbox_update(
+            &chain,
+            &sandboxes[..1],
+            &keeping,
+            &[],
+            false,
+            Admission::New,
+            NOW
+        ),
+        Ok(SandboxUpdate::Advanced { .. })
+    ));
     let rival: SandboxRecord =
         parse(&fixture["sandbox"]["rivalHandOff"]["record"].to_string()).unwrap();
     assert_eq!(
