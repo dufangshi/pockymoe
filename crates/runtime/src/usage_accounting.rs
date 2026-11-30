@@ -1,8 +1,9 @@
 //! Shared reporting of persisted usage. Request snapshots replace the parent
 //! aggregate; they are never added to it. No transcript I/O or guessed requests.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use serde::Serialize;
+use chrono::{DateTime, Datelike, Timelike, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::usage::Tokens;
@@ -12,9 +13,24 @@ pub(crate) struct ModelUsage {
     pub model: String,
     pub tokens: Option<Tokens>,
     pub cost: Option<f64>,
+    pub cache_savings: Option<f64>,
     pub known_requests: u64,
     pub requests_complete: bool,
     pub usage_complete: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct TrustedSpeed {
+    pub output_tokens: u64,
+    pub output_time_ms: u64,
+    pub first_token_ms_sum: f64,
+    pub first_token_requests: u64,
+}
+
+pub(crate) struct ParsedTurnUsage {
+    pub parts: Vec<ModelUsage>,
+    pub primary_model: Option<String>,
+    pub speed: Option<TrustedSpeed>,
 }
 
 pub(crate) fn components(
@@ -30,9 +46,10 @@ pub(crate) fn components(
         let price_usage = usage
             .filter(|u| u["total"].is_object())
             .or(normalized.as_ref());
-        let cost = price_usage
-            .and_then(|u| crate::usage::estimate_price_with_catalog(u, model, tier, catalog, at))
-            .and_then(|p| p["totalUsd"].as_f64());
+        let price = price_usage
+            .and_then(|u| crate::usage::estimate_price_with_catalog(u, model, tier, catalog, at));
+        let cost = price.as_ref().and_then(|p| p["totalUsd"].as_f64());
+        let cache_savings = price.as_ref().and_then(|p| p["cacheSavingsUsd"].as_f64());
         ModelUsage {
             model: model
                 .and_then(|m| crate::pricing::match_model(catalog, m))
@@ -41,6 +58,7 @@ pub(crate) fn components(
             usage_complete: tokens.is_some(),
             tokens,
             cost,
+            cache_savings,
             known_requests,
             requests_complete,
         }
@@ -64,19 +82,606 @@ pub(crate) fn components(
                     row.requests_complete = false;
                     row.usage_complete = false;
                 }
-                row.cost = crate::usage::estimate_price_with_catalog(
+                let price = crate::usage::estimate_price_with_catalog(
                     r,
                     r["model"].as_str(),
                     tier,
                     catalog,
                     r["observedAt"].as_str().or(at),
-                )
-                .and_then(|p| p["totalUsd"].as_f64());
+                );
+                row.cost = price.as_ref().and_then(|p| p["totalUsd"].as_f64());
+                row.cache_savings = price.as_ref().and_then(|p| p["cacheSavingsUsd"].as_f64());
                 row
             })
             .collect();
     }
     vec![one(usage, model, 0, false)]
+}
+
+#[derive(Clone)]
+struct RateSlice {
+    input: f64,
+    cached: f64,
+    output: f64,
+    cache_write: f64,
+    cache_write_1h: f64,
+    supports_fast: bool,
+    fast_multiplier: f64,
+    long_threshold: Option<u64>,
+    long_input_mul: f64,
+    long_output_mul: f64,
+    off_peak_mul: f64,
+    rates_change_at: Option<DateTime<Utc>>,
+    rates_change_mul: f64,
+}
+
+impl RateSlice {
+    fn from_value(model: &str, rates: &Value) -> Option<Self> {
+        let input = rates.get("inputUsdPerMillion")?.as_f64()?;
+        let cached = rates.get("cachedInputUsdPerMillion")?.as_f64()?;
+        let output = rates.get("outputUsdPerMillion")?.as_f64()?;
+        let cache_write = rates
+            .get("cacheWriteInputUsdPerMillion")
+            .and_then(Value::as_f64)
+            .unwrap_or(input);
+        let cache_write_1h = rates
+            .get("cacheWriteOneHourInputUsdPerMillion")
+            .and_then(Value::as_f64)
+            .unwrap_or_else(|| {
+                if model.starts_with("claude-") {
+                    input * 2.0
+                } else {
+                    cache_write
+                }
+            });
+        Some(Self {
+            input,
+            cached,
+            output,
+            cache_write,
+            cache_write_1h,
+            supports_fast: rates.get("supportsFastMode") == Some(&Value::Bool(true)),
+            fast_multiplier: rates
+                .get("fastMultiplier")
+                .and_then(Value::as_f64)
+                .unwrap_or(2.0),
+            long_threshold: rates
+                .get("longContextThresholdTokens")
+                .and_then(Value::as_u64),
+            long_input_mul: rates
+                .get("longContextInputMultiplier")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .max(1.0),
+            long_output_mul: rates
+                .get("longContextOutputMultiplier")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                .max(1.0),
+            off_peak_mul: rates
+                .get("offPeakMultiplier")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0),
+            rates_change_at: rates
+                .get("ratesChangeAt")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|d| d.with_timezone(&Utc)),
+            rates_change_mul: rates
+                .get("ratesChangeMultiplier")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0),
+        })
+    }
+
+    fn price(
+        &self,
+        tokens: &Tokens,
+        last_input: u64,
+        fast: bool,
+        explicit_fast: bool,
+        when: DateTime<Utc>,
+    ) -> (f64, f64) {
+        let mut multiplier = if fast && self.supports_fast && !explicit_fast {
+            self.fast_multiplier
+        } else {
+            1.0
+        };
+        if (self.off_peak_mul - 1.0).abs() > f64::EPSILON {
+            let peak = when.weekday().num_days_from_monday() < 5
+                && ((1..4).contains(&when.hour()) || (6..10).contains(&when.hour()));
+            if !peak {
+                multiplier *= self.off_peak_mul;
+            }
+        }
+        if let Some(change_at) = self.rates_change_at {
+            if when >= change_at {
+                multiplier *= self.rates_change_mul;
+            }
+        }
+        let long = self
+            .long_threshold
+            .is_some_and(|threshold| last_input > threshold);
+        let input_mul = if long {
+            multiplier * self.long_input_mul
+        } else {
+            multiplier
+        };
+        let output_mul = if long {
+            multiplier * self.long_output_mul
+        } else {
+            multiplier
+        };
+        let uncached_input = tokens
+            .input_tokens
+            .saturating_sub(tokens.cached_input_tokens)
+            .saturating_sub(tokens.cache_write_input_tokens);
+        let input_usd = uncached_input as f64 * self.input * input_mul / 1e6;
+        let cached_usd = tokens.cached_input_tokens as f64 * self.cached * input_mul / 1e6;
+        let written_usd = ((tokens
+            .cache_write_input_tokens
+            .saturating_sub(tokens.cache_write_one_hour_input_tokens))
+            as f64
+            * self.cache_write
+            + tokens.cache_write_one_hour_input_tokens as f64 * self.cache_write_1h)
+            * input_mul
+            / 1e6;
+        let output_usd = tokens.output_tokens as f64 * self.output * output_mul / 1e6;
+        let cache_savings =
+            ((self.input - self.cached).max(0.0) * tokens.cached_input_tokens as f64 * input_mul)
+                / 1e6;
+        (
+            input_usd + cached_usd + written_usd + output_usd,
+            cache_savings,
+        )
+    }
+}
+
+struct ParsedModelRates {
+    base: Option<RateSlice>,
+    fast: Option<RateSlice>,
+    has_context_tiers: bool,
+}
+
+/// Pre-indexed pricing catalog and model-name lookup cache for summary scans.
+pub(crate) struct CatalogPricing<'a> {
+    catalog: &'a Value,
+    models: HashMap<String, ParsedModelRates>,
+    match_cache: HashMap<String, Option<String>>,
+    now: DateTime<Utc>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LeanTokens {
+    #[serde(default)]
+    total_tokens: Option<u64>,
+    input_tokens: u64,
+    #[serde(default)]
+    cached_input_tokens: u64,
+    #[serde(default)]
+    cache_write_input_tokens: u64,
+    #[serde(default)]
+    cache_write_one_hour_input_tokens: u64,
+    output_tokens: u64,
+    #[serde(default)]
+    reasoning_output_tokens: u64,
+}
+
+impl LeanTokens {
+    fn into_tokens(self) -> Tokens {
+        Tokens {
+            total_tokens: self
+                .total_tokens
+                .unwrap_or_else(|| self.input_tokens.saturating_add(self.output_tokens)),
+            input_tokens: self.input_tokens,
+            cached_input_tokens: self.cached_input_tokens,
+            cache_write_input_tokens: self.cache_write_input_tokens,
+            cache_write_one_hour_input_tokens: self
+                .cache_write_one_hour_input_tokens
+                .min(self.cache_write_input_tokens),
+            output_tokens: self.output_tokens,
+            reasoning_output_tokens: self.reasoning_output_tokens,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeanLast {
+    input_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeanRequest {
+    message_id: Option<String>,
+    request_id: Option<String>,
+    model: Option<String>,
+    observed_at: Option<String>,
+    parent: Option<bool>,
+    total: Option<LeanTokens>,
+    last: Option<LeanLast>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeanSpeed {
+    split_method: Option<String>,
+    output_tokens: Option<u64>,
+    output_time_ms: Option<u64>,
+    first_token_ms: Option<f64>,
+    first_token_requests: Option<u64>,
+}
+
+impl LeanSpeed {
+    fn into_trusted(self) -> Option<TrustedSpeed> {
+        if self.split_method.as_deref() != Some("parentStreamedRequests") {
+            return None;
+        }
+        let output_tokens = self.output_tokens.unwrap_or(0);
+        let output_time_ms = self.output_time_ms.unwrap_or(0);
+        let first_token_requests = self.first_token_requests.unwrap_or(0);
+        let first_token_ms_sum = match (self.first_token_ms, first_token_requests) {
+            (Some(avg), n) if n > 0 && avg.is_finite() && avg >= 0.0 => avg * n as f64,
+            _ => 0.0,
+        };
+        let has_speed = output_tokens > 0 && output_time_ms > 0;
+        let has_ttft = first_token_requests > 0 && first_token_ms_sum > 0.0;
+        (has_speed || has_ttft).then_some(TrustedSpeed {
+            output_tokens: if has_speed { output_tokens } else { 0 },
+            output_time_ms: if has_speed { output_time_ms } else { 0 },
+            first_token_ms_sum: if has_ttft { first_token_ms_sum } else { 0.0 },
+            first_token_requests: if has_ttft { first_token_requests } else { 0 },
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LeanTurnUsage {
+    source: Option<String>,
+    total: Option<LeanTokens>,
+    last: Option<LeanLast>,
+    requests: Option<Vec<LeanRequest>>,
+    generation_speed: Option<LeanSpeed>,
+}
+
+fn speed_from_value(usage: &Value) -> Option<TrustedSpeed> {
+    let gs = usage.get("generationSpeed")?;
+    if gs.get("splitMethod").and_then(Value::as_str) != Some("parentStreamedRequests") {
+        return None;
+    }
+    let output_tokens = gs.get("outputTokens").and_then(Value::as_u64).unwrap_or(0);
+    let output_time_ms = gs.get("outputTimeMs").and_then(Value::as_u64).unwrap_or(0);
+    let first_token_requests = gs
+        .get("firstTokenRequests")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let first_token_ms_sum = match (
+        gs.get("firstTokenMs").and_then(Value::as_f64),
+        first_token_requests,
+    ) {
+        (Some(avg), n) if n > 0 && avg.is_finite() && avg >= 0.0 => avg * n as f64,
+        _ => 0.0,
+    };
+    let has_speed = output_tokens > 0 && output_time_ms > 0;
+    let has_ttft = first_token_requests > 0 && first_token_ms_sum > 0.0;
+    (has_speed || has_ttft).then_some(TrustedSpeed {
+        output_tokens: if has_speed { output_tokens } else { 0 },
+        output_time_ms: if has_speed { output_time_ms } else { 0 },
+        first_token_ms_sum: if has_ttft { first_token_ms_sum } else { 0.0 },
+        first_token_requests: if has_ttft { first_token_requests } else { 0 },
+    })
+}
+
+fn pick_primary_model(
+    parts: &[ModelUsage],
+    parent_models: &BTreeMap<String, u64>,
+) -> Option<String> {
+    if !parent_models.is_empty() {
+        return parent_models
+            .iter()
+            .max_by(|(ma, ta), (mb, tb)| ta.cmp(tb).then_with(|| mb.cmp(ma)))
+            .map(|(m, _)| m.clone());
+    }
+    let mut totals: BTreeMap<&str, u64> = BTreeMap::new();
+    for part in parts {
+        if part.model == "<synthetic>" {
+            continue;
+        }
+        *totals.entry(part.model.as_str()).or_default() +=
+            part.tokens.as_ref().map_or(0, |t| t.total_tokens);
+    }
+    totals
+        .into_iter()
+        .max_by(|(ma, ta), (mb, tb)| ta.cmp(tb).then_with(|| mb.cmp(ma)))
+        .map(|(m, _)| m.to_owned())
+        .or_else(|| parts.first().map(|p| p.model.clone()))
+}
+
+impl<'a> CatalogPricing<'a> {
+    pub(crate) fn new(catalog: &'a Value, now: DateTime<Utc>) -> Self {
+        let mut models = HashMap::new();
+        if let Some(map) = catalog.get("models").and_then(Value::as_object) {
+            for (id, base_rates) in map {
+                let has_context_tiers = base_rates
+                    .get("contextTiers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+                let base = RateSlice::from_value(id, base_rates);
+                let fast = base_rates
+                    .get("serviceTiers")
+                    .and_then(|s| s.get("fast"))
+                    .and_then(Value::as_object)
+                    .and_then(|overrides| {
+                        let mut merged = base_rates.clone();
+                        for (k, v) in overrides {
+                            merged[k] = v.clone();
+                        }
+                        RateSlice::from_value(id, &merged)
+                    });
+                models.insert(
+                    id.clone(),
+                    ParsedModelRates {
+                        base,
+                        fast,
+                        has_context_tiers,
+                    },
+                );
+            }
+        }
+        Self {
+            catalog,
+            models,
+            match_cache: HashMap::new(),
+            now,
+        }
+    }
+
+    pub(crate) fn match_model_cached(&mut self, raw: &str) -> Option<String> {
+        if let Some(hit) = self.match_cache.get(raw) {
+            return hit.clone();
+        }
+        let matched = crate::pricing::match_model(self.catalog, raw);
+        self.match_cache.insert(raw.to_owned(), matched.clone());
+        matched
+    }
+
+    fn price_tokens(
+        &mut self,
+        tokens: &Tokens,
+        last_input: u64,
+        raw_model: Option<&str>,
+        tier: Option<&str>,
+        at: Option<&str>,
+    ) -> (String, Option<(f64, f64)>) {
+        let canonical = raw_model.and_then(|m| self.match_model_cached(m));
+        let display_model = canonical
+            .clone()
+            .or_else(|| raw_model.filter(|m| !m.is_empty()).map(str::to_owned))
+            .unwrap_or_else(|| "unknown".into());
+        let Some(key) = canonical else {
+            return (display_model, None);
+        };
+        let Some(parsed) = self.models.get(&key) else {
+            return (display_model, None);
+        };
+        if parsed.has_context_tiers {
+            let usage = serde_json::json!({
+                "total": tokens,
+                "last": { "inputTokens": last_input }
+            });
+            let price = crate::usage::estimate_price_with_catalog(
+                &usage,
+                Some(&key),
+                tier,
+                self.catalog,
+                at,
+            );
+            let pair = price.and_then(|p| {
+                Some((
+                    p.get("totalUsd")?.as_f64()?,
+                    p.get("cacheSavingsUsd")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
+                ))
+            });
+            return (display_model, pair);
+        }
+        let fast = tier == Some("fast");
+        let (slice, explicit_fast) = if fast && parsed.fast.is_some() {
+            (parsed.fast.as_ref().unwrap(), true)
+        } else {
+            let Some(base) = parsed.base.as_ref() else {
+                return (display_model, None);
+            };
+            (base, false)
+        };
+        let when = at
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc))
+            .unwrap_or(self.now);
+        let priced = slice.price(tokens, last_input, fast, explicit_fast, when);
+        (display_model, Some(priced))
+    }
+
+    /// Parses one turn's `token_usage_json` using the zero-Value typed path for
+    /// canonical persisted records, falling back to `serde_json::Value` for legacy
+    /// or non-canonical payloads.
+    pub(crate) fn parse_turn_usage(
+        &mut self,
+        raw_json: Option<&str>,
+        fallback_model: Option<&str>,
+        tier: Option<&str>,
+        started_at: Option<&str>,
+    ) -> ParsedTurnUsage {
+        let Some(raw) = raw_json else {
+            let model = fallback_model
+                .and_then(|m| self.match_model_cached(m))
+                .or_else(|| fallback_model.filter(|m| !m.is_empty()).map(str::to_owned))
+                .unwrap_or_else(|| "unknown".into());
+            return ParsedTurnUsage {
+                primary_model: Some(model.clone()),
+                parts: vec![ModelUsage {
+                    model,
+                    tokens: None,
+                    cost: None,
+                    cache_savings: None,
+                    known_requests: 0,
+                    requests_complete: false,
+                    usage_complete: false,
+                }],
+                speed: None,
+            };
+        };
+
+        if let Ok(lean) = serde_json::from_str::<LeanTurnUsage>(raw) {
+            let has_requests = lean.requests.as_ref().is_some_and(|r| !r.is_empty());
+            if has_requests || lean.total.is_some() {
+                let speed = lean.generation_speed.and_then(LeanSpeed::into_trusted);
+                if let Some(requests) = lean.requests.filter(|r| !r.is_empty()) {
+                    let is_claude_import = matches!(
+                        lean.source.as_deref(),
+                        Some("claudeImport" | "claudeScheduledImport")
+                    );
+                    let mut unique: BTreeMap<String, LeanRequest> = BTreeMap::new();
+                    let mut anonymous: Vec<LeanRequest> = Vec::new();
+                    for req in requests {
+                        let id = req
+                            .message_id
+                            .as_deref()
+                            .or(req.request_id.as_deref())
+                            .map(str::to_owned);
+                        if let Some(id) = id {
+                            let new_out = req.total.as_ref().map_or(0, |t| t.output_tokens);
+                            match unique.get_mut(&id) {
+                                Some(prev) => {
+                                    let prev_out =
+                                        prev.total.as_ref().map_or(0, |t| t.output_tokens);
+                                    if new_out >= prev_out {
+                                        *prev = req;
+                                    }
+                                }
+                                None => {
+                                    unique.insert(id, req);
+                                }
+                            }
+                        } else {
+                            anonymous.push(req);
+                        }
+                    }
+                    let mut parts = Vec::with_capacity(unique.len() + anonymous.len());
+                    let mut parent_models: BTreeMap<String, u64> = BTreeMap::new();
+                    for req in unique.into_values().chain(anonymous) {
+                        let known = req.model.as_deref() != Some("<synthetic>")
+                            && (req.message_id.is_some() || req.request_id.is_some());
+                        let tokens = req.total.map(LeanTokens::into_tokens);
+                        let last_input = req
+                            .last
+                            .and_then(|l| l.input_tokens)
+                            .or_else(|| tokens.as_ref().map(|t| t.input_tokens))
+                            .unwrap_or(0);
+                        let at = req.observed_at.as_deref().or(started_at);
+                        let (model, priced) = if let Some(ref t) = tokens {
+                            self.price_tokens(t, last_input, req.model.as_deref(), tier, at)
+                        } else {
+                            let m = req
+                                .model
+                                .as_deref()
+                                .and_then(|m| self.match_model_cached(m))
+                                .or_else(|| {
+                                    req.model
+                                        .as_deref()
+                                        .filter(|m| !m.is_empty())
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_else(|| "unknown".into());
+                            (m, None)
+                        };
+                        if req.parent == Some(true) && model != "<synthetic>" {
+                            *parent_models.entry(model.clone()).or_default() +=
+                                tokens.as_ref().map_or(0, |t| t.total_tokens);
+                        }
+                        parts.push(ModelUsage {
+                            model,
+                            usage_complete: tokens.is_some() && !is_claude_import,
+                            tokens,
+                            cost: priced.map(|(c, _)| c),
+                            cache_savings: priced.map(|(_, s)| s),
+                            known_requests: u64::from(known),
+                            requests_complete: known && !is_claude_import,
+                        });
+                    }
+                    let primary_model = pick_primary_model(&parts, &parent_models);
+                    return ParsedTurnUsage {
+                        parts,
+                        primary_model,
+                        speed,
+                    };
+                }
+                if let Some(lean_total) = lean.total {
+                    let tokens = lean_total.into_tokens();
+                    let last_input = lean
+                        .last
+                        .and_then(|l| l.input_tokens)
+                        .unwrap_or(tokens.input_tokens);
+                    let (model, priced) =
+                        self.price_tokens(&tokens, last_input, fallback_model, tier, started_at);
+                    let primary_model = Some(model.clone());
+                    return ParsedTurnUsage {
+                        parts: vec![ModelUsage {
+                            model,
+                            usage_complete: true,
+                            tokens: Some(tokens),
+                            cost: priced.map(|(c, _)| c),
+                            cache_savings: priced.map(|(_, s)| s),
+                            known_requests: 0,
+                            requests_complete: false,
+                        }],
+                        primary_model,
+                        speed,
+                    };
+                }
+            }
+        }
+
+        // Legacy / non-canonical JSON fallback.
+        let usage: Option<Value> = serde_json::from_str(raw).ok();
+        let speed = usage.as_ref().and_then(speed_from_value);
+        let parts = components(
+            usage.as_ref(),
+            fallback_model,
+            tier,
+            self.catalog,
+            started_at,
+        );
+        let mut parent_models: BTreeMap<String, u64> = BTreeMap::new();
+        if let Some(requests) = usage
+            .as_ref()
+            .and_then(|u| u["requests"].as_array())
+            .filter(|r| !r.is_empty())
+        {
+            for r in request_snapshots(requests) {
+                if r.get("parent").and_then(Value::as_bool) == Some(true) {
+                    if let Some(m) = r["model"]
+                        .as_str()
+                        .filter(|m| !m.is_empty() && *m != "<synthetic>")
+                    {
+                        let canonical = self.match_model_cached(m).unwrap_or_else(|| m.to_owned());
+                        let tok = Tokens::parse(&r["total"]).map_or(0, |t| t.total_tokens);
+                        *parent_models.entry(canonical).or_default() += tok;
+                    }
+                }
+            }
+        }
+        let primary_model = pick_primary_model(&parts, &parent_models);
+        ParsedTurnUsage {
+            parts,
+            primary_model,
+            speed,
+        }
+    }
 }
 
 /// Keep the largest response snapshot per native ID. IDs are unique within
@@ -120,6 +725,8 @@ pub(crate) struct UsageSum {
     pub known_requests: u64,
     pub requests: Option<u64>,
     pub cost_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_savings_usd: Option<f64>,
     pub unpriced_tokens: u64,
 }
 
@@ -163,7 +770,39 @@ impl UsageSum {
             if let Some(cost) = row.cost {
                 self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + cost);
             }
+            if let Some(savings) = row.cache_savings {
+                self.cache_savings_usd = Some(self.cache_savings_usd.unwrap_or(0.0) + savings);
+            }
         }
+    }
+
+    pub fn merge_from(&mut self, other: &UsageSum) {
+        if other.turns == 0 {
+            return;
+        }
+        if self.turns == 0 {
+            self.cost_usd = None;
+        }
+        self.turns += other.turns;
+        self.usage_turns += other.usage_turns;
+        self.partial_usage_turns += other.partial_usage_turns;
+        self.tokens = self.tokens.saturating_add(other.tokens);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.cached_tokens = self.cached_tokens.saturating_add(other.cached_tokens);
+        self.cache_write_tokens = self
+            .cache_write_tokens
+            .saturating_add(other.cache_write_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.reasoning_tokens = self.reasoning_tokens.saturating_add(other.reasoning_tokens);
+        self.known_requests += other.known_requests;
+        self.requests = self.requests.zip(other.requests).map(|(a, b)| a + b);
+        if let Some(cost) = other.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + cost);
+        }
+        if let Some(savings) = other.cache_savings_usd {
+            self.cache_savings_usd = Some(self.cache_savings_usd.unwrap_or(0.0) + savings);
+        }
+        self.unpriced_tokens = self.unpriced_tokens.saturating_add(other.unpriced_tokens);
     }
 }
 
@@ -238,5 +877,58 @@ mod tests {
         assert_eq!(sum.partial_usage_turns, 1);
         assert_eq!(sum.known_requests, 1);
         assert!(sum.requests.is_none());
+    }
+
+    #[test]
+    fn fast_catalog_matches_components_and_filters_speed_snapshots() {
+        let now: DateTime<Utc> = "2026-11-29T12:00:00Z".parse().unwrap();
+        let catalog = crate::usage::pricing();
+        let mut fast = CatalogPricing::new(catalog, now);
+        let usage = json!({
+            "total":{"inputTokens":300,"cachedInputTokens":100,"outputTokens":40},
+            "requests":[
+                {"messageId":"p1","parent":true,"model":"claude-opus-5-5","total":{"inputTokens":200,"cachedInputTokens":80,"cacheWriteInputTokens":20,"outputTokens":30},"last":{"inputTokens":200}},
+                {"messageId":"c1","parent":false,"model":"gpt-6.1-sol","total":{"inputTokens":100,"cachedInputTokens":20,"outputTokens":10},"last":{"inputTokens":100}}
+            ],
+            "generationSpeed":{
+                "splitMethod":"parentStreamedRequests",
+                "outputTokens":30,"outputTimeMs":500,
+                "firstTokenMs":250.0,"firstTokenRequests":2
+            }
+        });
+        let raw = usage.to_string();
+        let parsed =
+            fast.parse_turn_usage(Some(&raw), Some("opus"), None, Some("2026-11-29T10:00:00Z"));
+        let slow = components(
+            Some(&usage),
+            Some("opus"),
+            None,
+            catalog,
+            Some("2026-11-29T10:00:00Z"),
+        );
+        let mut s_fast = UsageSum::empty();
+        s_fast.add_turn(&parsed.parts);
+        let mut s_slow = UsageSum::empty();
+        s_slow.add_turn(&slow);
+        assert_eq!(s_fast.tokens, s_slow.tokens);
+        assert_eq!(s_fast.cached_tokens, s_slow.cached_tokens);
+        assert_eq!(s_fast.requests, s_slow.requests);
+        assert!((s_fast.cost_usd.unwrap() - s_slow.cost_usd.unwrap()).abs() < 1e-12);
+        assert!(
+            (s_fast.cache_savings_usd.unwrap() - s_slow.cache_savings_usd.unwrap()).abs() < 1e-12
+        );
+        assert_eq!(parsed.primary_model.as_deref(), Some("claude-opus-5-5"));
+        let sp = parsed.speed.unwrap();
+        assert_eq!(sp.output_tokens, 30);
+        assert_eq!(sp.output_time_ms, 500);
+        assert_eq!(sp.first_token_requests, 2);
+        assert!((sp.first_token_ms_sum - 500.0).abs() < 1e-12);
+
+        // Legacy splitMethod="streamedRequests" must be ignored.
+        let mut legacy = usage.clone();
+        legacy["generationSpeed"]["splitMethod"] = json!("streamedRequests");
+        let parsed_legacy =
+            fast.parse_turn_usage(Some(&legacy.to_string()), Some("opus"), None, None);
+        assert!(parsed_legacy.speed.is_none());
     }
 }

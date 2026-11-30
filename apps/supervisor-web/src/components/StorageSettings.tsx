@@ -3,7 +3,7 @@ import { Select, ErrorMark, formatFileSize, useLongPress, useMenuKeyboard } from
 import { Eraser, FileDiff, HardDrive, MoreHorizontal, RefreshCw, Scissors, SquareTerminal } from 'lucide-react';
 import { useCallback, useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import type { CommandTextCleanup, StorageCleanupDto, StorageJobDto, StorageScanDto, StorageSettingsDto, StorageThreadDto } from '@pockymoe/shared';
+import type { CommandTextCleanup, StorageCleanupDto, StorageJobDto, StorageOverviewDto, StorageScanDto, StorageSettingsDto, StorageThreadDto } from '@pockymoe/shared';
 import {
   ApiError,
   cleanStorageThread,
@@ -14,7 +14,9 @@ import {
   scanStorage,
   updateStorageSettings,
 } from '../lib/api';
+import { useDeviceResource } from '../lib/useDeviceResource';
 import { ConfirmDialog } from './ConfirmDialog';
+import { SettingsSkeleton } from './SettingsSkeleton';
 
 const DEFAULT_DAYS = '30';
 const DEFAULT_CHARS = 512;
@@ -54,32 +56,43 @@ const reason = (cause: unknown) => cause instanceof Error ? cause.message : Stri
 export function StorageSettings({ deviceId }: { deviceId: string | null }) {
   const { locale } = useI18n();
   const scope = useId();
-  const [deviceName, setDeviceName] = useState('');
-  const [scan, setScan] = useState<StorageScanDto | null>(null);
-  const [rows, setRows] = useState<StorageThreadDto[]>([]);
-  const [unsupported, setUnsupported] = useState(false);
+  const initialRes = useDeviceResource<{ overview: StorageOverviewDto; settings: StorageSettingsDto }>(
+    deviceId,
+    'storage/initial',
+    async () => {
+      const [overview, settings] = await Promise.all([
+        fetchStorageOverview(0, deviceId),
+        fetchStorageSettings(deviceId),
+      ]);
+      return { overview, settings };
+    },
+  );
+  const cached = initialRes.data;
+  const [deviceName, setDeviceName] = useState(() => cached?.overview.deviceName ?? '');
+  const [scan, setScan] = useState<StorageScanDto | null>(() => cached?.overview.scan ?? null);
+  const [rows, setRows] = useState<StorageThreadDto[]>(() => cached?.overview.scan?.threads ?? []);
   const [scanning, setScanning] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   // Reading or measuring (mark by Scan), the next page (by Load more), saving
   // (by Save) and a job the device ran (by the control that started it).
-  const [readError, setReadError] = useState<Failure | null>(null);
+  const [scanError, setScanError] = useState<Failure | null>(null);
   const [moreError, setMoreError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [jobError, setJobError] = useState<{ message: string; job: StorageJobDto } | null>(null);
-  const [revision, setRevision] = useState(0);
-  const [saved, setSaved] = useState<StorageSettingsDto | null>(null);
-  const [retention, setRetention] = useState({ on: false, text: DEFAULT_DAYS });
-  const [output, setOutput] = useState(true);
-  const [textMode, setTextMode] = useState<CommandTextCleanup>('keep');
-  const [charsText, setCharsText] = useState(String(DEFAULT_CHARS));
-  const [diffs, setDiffs] = useState(false);
+  const [saved, setSaved] = useState<StorageSettingsDto | null>(() => cached?.settings ?? null);
+  const [retention, setRetention] = useState(() => ({ on: cached?.settings.retentionDays != null, text: String(cached?.settings.retentionDays ?? DEFAULT_DAYS) }));
+  const [output, setOutput] = useState(() => cached?.settings.commandOutput ?? true);
+  const [textMode, setTextMode] = useState<CommandTextCleanup>(() => cached?.settings.commandText ?? 'keep');
+  const [charsText, setCharsText] = useState(() => String(cached?.settings.commandTextChars ?? DEFAULT_CHARS));
+  const [diffs, setDiffs] = useState(() => cached?.settings.fileDiffs ?? false);
+  const dirtyRef = useRef(false);
   const [savingRetention, setSavingRetention] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<Pending | null>(null);
   const [starting, setStarting] = useState(false);
   const [confirmError, setConfirmError] = useState<string | null>(null);
   // Cleanup and compaction run on the device; this follows the job.
-  const [job, setJob] = useState<StorageJobDto | null>(null);
+  const [job, setJob] = useState<StorageJobDto | null>(() => cached?.overview.job ?? null);
   const sentinel = useRef<HTMLDivElement>(null);
 
   const apply = useCallback((next: StorageScanDto | null) => {
@@ -98,35 +111,40 @@ export function StorageSettings({ deviceId }: { deviceId: string | null }) {
   }, []);
 
   useEffect(() => {
-    let alive = true;
-    setReadError(null);
-    Promise.all([fetchStorageOverview(0, deviceId), fetchStorageSettings(deviceId)]).then(([overview, settings]) => {
-      if (!alive) return;
-      setDeviceName(overview.deviceName);
-      apply(overview.scan);
-      setJob(overview.job ?? null);
-      showSettings(settings);
-    }).catch((cause: unknown) => {
-      if (!alive) return;
-      if (cause instanceof ApiError && cause.statusCode === 404) setUnsupported(true);
-      else setReadError({ message: reason(cause), retry: () => setRevision(value => value + 1) });
-    });
-    return () => { alive = false; };
-  }, [deviceId, apply, showSettings, revision]);
+    if (!cached) return;
+    setDeviceName(cached.overview.deviceName);
+    apply(cached.overview.scan);
+    setJob(cached.overview.job ?? null);
+    // Keep unsaved cleanup form edits intact across background refreshes.
+    if (!dirtyRef.current) showSettings(cached.settings);
+    else setSaved(cached.settings);
+  }, [cached, apply, showSettings]);
 
+  const unsupported = initialRes.error instanceof ApiError && initialRes.error.statusCode === 404;
+  const readError: Failure | null = scanError ?? (
+    initialRes.error && !unsupported
+      ? { message: reason(initialRes.error), retry: () => void initialRes.reload() }
+      : null
+  );
+
+  const { set: setInitialRes } = initialRes;
   // `quiet`: the measurement after a job, on its own; its failure keeps the last one.
   const runScan = useCallback(async (quiet = false) => {
     setScanning(true);
-    if (!quiet) setReadError(null);
+    if (!quiet) setScanError(null);
     try {
-      apply(await scanStorage(deviceId));
-      setReadError(null);
+      const next = await scanStorage(deviceId);
+      apply(next);
+      setInitialRes((previous) => previous
+        ? { ...previous, overview: { ...previous.overview, deviceName: next.deviceName || previous.overview.deviceName, scan: next } }
+        : previous as unknown as { overview: StorageOverviewDto; settings: StorageSettingsDto });
+      setScanError(null);
     } catch (cause) {
-      if (!quiet) setReadError({ message: reason(cause), retry: () => void runScan() });
+      if (!quiet) setScanError({ message: reason(cause), retry: () => void runScan() });
     } finally {
       setScanning(false);
     }
-  }, [deviceId, apply]);
+  }, [deviceId, apply, setInitialRes]);
 
   // Follow a running job every second; when it ends, say what it did and measure again.
   const running = job?.state === 'running';
@@ -204,17 +222,22 @@ export function StorageSettings({ deviceId }: { deviceId: string | null }) {
     setSaveError(null);
     try {
       const next = await updateStorageSettings({ retentionDays: days, ...draft }, deviceId);
+      dirtyRef.current = false;
       showSettings(next);
-      setNotice(translate('settings.resourcesSaved'));
       // A saved age starts a cleanup on the device.
-      if (next.retentionDays != null) setJob((await fetchStorageOverview(0, deviceId)).job ?? null);
+      const nextJob = next.retentionDays != null ? (await fetchStorageOverview(0, deviceId)).job ?? null : null;
+      if (next.retentionDays != null) setJob(nextJob);
+      initialRes.set((previous) => previous
+        ? { ...previous, settings: next, overview: next.retentionDays != null ? { ...previous.overview, job: nextJob } : previous.overview }
+        : previous as unknown as { overview: StorageOverviewDto; settings: StorageSettingsDto });
+      setNotice(translate('settings.resourcesSaved'));
     } catch (cause) {
       setSaveError(reason(cause));
     } finally {
       setSavingRetention(false);
     }
   };
-  const edited = () => { setNotice(null); setSaveError(null); };
+  const edited = () => { dirtyRef.current = true; setNotice(null); setSaveError(null); };
 
   // The device answers at once; the job then runs there with its progress below.
   const confirmAction = async () => {
@@ -248,6 +271,7 @@ export function StorageSettings({ deviceId }: { deviceId: string | null }) {
   };
 
   if (unsupported) return <p className="pm-res-empty">{translate('settings.storageUnavailable')}</p>;
+  if (initialRes.loading && !cached) return <SettingsSkeleton rows={2} />;
 
   const scannedAt = scan ? new Date(scan.scannedAt).toLocaleString(locale, { dateStyle: 'medium', timeStyle: 'short' }) : null;
   const largest = rows[0]?.bytes ?? 0;

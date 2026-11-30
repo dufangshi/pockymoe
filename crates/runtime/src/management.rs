@@ -3,10 +3,86 @@ use crate::{acp::builtin_agents, Supervisor};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant, SystemTime},
 };
+
+const VERSION_FAILURE_TTL: Duration = Duration::from_secs(60);
+const MAX_VERSION_CACHE_ENTRIES: usize = 128;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct VersionCacheKey {
+    real_path: PathBuf,
+    modified: Option<SystemTime>,
+    size: u64,
+}
+
+#[derive(Clone, Debug)]
+enum CachedVersion {
+    Version(String),
+    Failed(Instant),
+}
+
+fn version_cache() -> &'static Mutex<HashMap<VersionCacheKey, CachedVersion>> {
+    static CACHE: OnceLock<Mutex<HashMap<VersionCacheKey, CachedVersion>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn version_cache_key(real_path: &Path) -> Option<VersionCacheKey> {
+    let meta = std::fs::metadata(real_path).ok()?;
+    Some(VersionCacheKey {
+        real_path: real_path.to_path_buf(),
+        modified: meta.modified().ok(),
+        size: meta.len(),
+    })
+}
+
+async fn probe_version_cached(
+    path: &Path,
+    real_path: &Path,
+    failure_ttl: Duration,
+) -> Option<String> {
+    let key = version_cache_key(real_path);
+    if let Some(ref key) = key {
+        let cache = version_cache().lock().unwrap();
+        match cache.get(key) {
+            Some(CachedVersion::Version(version)) => return Some(version.clone()),
+            Some(CachedVersion::Failed(at)) if at.elapsed() < failure_ttl => return None,
+            _ => {}
+        }
+    }
+    let parsed = match output(path, &["--version".into()], 5).await {
+        Ok(version) => {
+            let line = version.lines().next().unwrap_or_default();
+            line.chars()
+                .any(|c| c.is_ascii_digit())
+                .then(|| line.chars().take(100).collect::<String>())
+        }
+        Err(_) => None,
+    };
+    if let Some(key) = key {
+        let mut cache = version_cache().lock().unwrap();
+        // Drop any previous mtime/size entry for the same binary after an update.
+        cache.retain(|existing, _| existing.real_path != key.real_path);
+        if cache.len() >= MAX_VERSION_CACHE_ENTRIES {
+            cache.retain(|_, value| {
+                !matches!(value, CachedVersion::Failed(at) if at.elapsed() >= failure_ttl)
+            });
+            if cache.len() >= MAX_VERSION_CACHE_ENTRIES {
+                cache.clear();
+            }
+        }
+        let entry = match &parsed {
+            Some(version) => CachedVersion::Version(version.clone()),
+            None => CachedVersion::Failed(Instant::now()),
+        };
+        cache.insert(key, entry);
+    }
+    parsed
+}
 
 pub fn harness_prefix() -> PathBuf {
     crate::config::home_dir().join(".local/share/remote-codex/harnesses")
@@ -374,12 +450,7 @@ pub async fn inspect(command: &str, agent: &str) -> Result<Installation> {
     if found.version.is_some() {
         return Ok(found);
     }
-    if let Ok(version) = output(&found.path, &["--version".into()], 5).await {
-        let line = version.lines().next().unwrap_or_default();
-        if line.chars().any(|c| c.is_ascii_digit()) {
-            found.version = Some(line.chars().take(100).collect());
-        }
-    }
+    found.version = probe_version_cached(&found.path, &found.real_path, VERSION_FAILURE_TTL).await;
     Ok(found)
 }
 
@@ -561,5 +632,104 @@ mod tests {
             home
         ));
         assert!(!super::updates_itself("gemini", &agy, home));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inspect_caches_version_by_real_path_mtime_and_size() {
+        use std::{
+            os::unix::fs::PermissionsExt,
+            time::{Duration, SystemTime},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("fake-harness");
+        let counter = dir.path().join("runs.log");
+        let write_script = |version_line: &str| {
+            let body = format!(
+                "#!/bin/sh\necho run >> '{}'\necho '{}'\n",
+                counter.display(),
+                version_line
+            );
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let runs = || {
+            std::fs::read_to_string(&counter)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        write_script("fake-cli 1.0.0");
+        let cmd = script.to_string_lossy().into_owned();
+        let first = super::inspect(&cmd, "custom").await.unwrap();
+        assert_eq!(first.version.as_deref(), Some("fake-cli 1.0.0"));
+        assert_eq!(runs(), 1);
+
+        // Second inspect with identical file metadata hits the cache.
+        let second = super::inspect(&cmd, "custom").await.unwrap();
+        assert_eq!(second.version.as_deref(), Some("fake-cli 1.0.0"));
+        assert_eq!(runs(), 1);
+
+        // Touching mtime invalidates the cache key and runs --version again.
+        let later = SystemTime::now() + Duration::from_secs(5);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&script)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        let third = super::inspect(&cmd, "custom").await.unwrap();
+        assert_eq!(third.version.as_deref(), Some("fake-cli 1.0.0"));
+        assert_eq!(runs(), 2);
+
+        // Replacing the file with a new size/content runs --version again.
+        write_script("fake-cli 2.3.4-beta");
+        let fourth = super::inspect(&cmd, "custom").await.unwrap();
+        assert_eq!(fourth.version.as_deref(), Some("fake-cli 2.3.4-beta"));
+        assert_eq!(runs(), 3);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_version_probe_is_not_cached_as_version_and_throttles_retries() {
+        use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("failing-harness");
+        let counter = dir.path().join("fail-runs.log");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\necho run >> '{}'\nexit 1\n", counter.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runs = || {
+            std::fs::read_to_string(&counter)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        let real = script.canonicalize().unwrap();
+        assert_eq!(
+            super::probe_version_cached(&script, &real, Duration::from_millis(60)).await,
+            None
+        );
+        assert_eq!(runs(), 1);
+
+        // Immediate retry within TTL does not re-execute the failing binary.
+        assert_eq!(
+            super::probe_version_cached(&script, &real, Duration::from_millis(60)).await,
+            None
+        );
+        assert_eq!(runs(), 1);
+
+        // Once the short failure TTL expires, it retries again.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            super::probe_version_cached(&script, &real, Duration::from_millis(60)).await,
+            None
+        );
+        assert_eq!(runs(), 2);
     }
 }

@@ -22,6 +22,14 @@ pub enum SessionSettingOp {
     LoadWithMeta { meta: Value },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteeringMode {
+    /// Standard ACP `_session/steering` extension request (when negotiated).
+    Extension,
+    /// Concurrent `session/prompt` handed off to the running turn loop.
+    ConcurrentPrompt,
+}
+
 /// Per-harness translator over a shared ACP client.
 /// Generic session/prompt/cancel/permission stay in the runtime.
 /// Native extensions must reuse the ACP-owned connection, never a second writer.
@@ -120,6 +128,10 @@ pub trait HarnessAdapter: Send + Sync {
     }
     fn apply_reasoning(&self, _effort: &str, _state: &Value) -> Option<SessionSettingOp> {
         None
+    }
+    /// How mid-turn steering is delivered to this harness.
+    fn steering_mode(&self) -> SteeringMode {
+        SteeringMode::Extension
     }
     fn patch_capabilities(
         &self,
@@ -466,6 +478,27 @@ impl HarnessAdapter for GeminiAdapter {
     }
 }
 
+pub struct AntigravityAdapter;
+
+impl HarnessAdapter for AntigravityAdapter {
+    fn id(&self) -> &'static str {
+        "antigravity"
+    }
+    fn steering_mode(&self) -> SteeringMode {
+        SteeringMode::ConcurrentPrompt
+    }
+    fn patch_capabilities(
+        &self,
+        caps: &mut AgentProviderCapabilitiesDto,
+        negotiated: &NegotiatedCaps,
+    ) {
+        apply_negotiated(caps, negotiated);
+        // `agy acp` does not advertise `_meta.steering`, but accepts a concurrent
+        // `session/prompt` mid-turn and merges it into the running work.
+        caps.turns.steer = true;
+    }
+}
+
 pub fn adapter_for(agent_id: &str) -> Box<dyn HarnessAdapter> {
     match agent_id {
         "codex" => Box::new(CodexAdapter),
@@ -474,6 +507,7 @@ pub fn adapter_for(agent_id: &str) -> Box<dyn HarnessAdapter> {
         "grok" => Box::new(GrokAdapter),
         "deepseek" => Box::new(DeepSeekAdapter),
         "gemini" => Box::new(GeminiAdapter),
+        "antigravity" => Box::new(AntigravityAdapter),
         _ => Box::new(StandardAdapter),
     }
 }
@@ -648,5 +682,26 @@ mod fork_point_tests {
         assert!(StandardAdapter
             .fork_point_meta(&claude(Some("0.86.0")), &reply)
             .is_none());
+    }
+
+    #[test]
+    fn only_antigravity_steers_by_concurrent_prompt() {
+        let mut caps = AgentProviderCapabilitiesDto::conversational();
+        let adapter = adapter_for("antigravity");
+        assert_eq!(adapter.id(), "antigravity");
+        assert_eq!(adapter.steering_mode(), SteeringMode::ConcurrentPrompt);
+        adapter.patch_capabilities(&mut caps, &NegotiatedCaps::default());
+        assert!(caps.turns.steer);
+
+        for other in [
+            "codex", "claude", "cursor", "grok", "deepseek", "gemini", "copilot", "opencode",
+            "custom",
+        ] {
+            let mut caps = AgentProviderCapabilitiesDto::conversational();
+            let adapter = adapter_for(other);
+            assert_eq!(adapter.steering_mode(), SteeringMode::Extension, "{other}");
+            adapter.patch_capabilities(&mut caps, &NegotiatedCaps::default());
+            assert!(!caps.turns.steer, "{other}");
+        }
     }
 }

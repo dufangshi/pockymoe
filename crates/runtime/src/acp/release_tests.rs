@@ -324,6 +324,7 @@ async fn release_reports_each_runtime_busy_reason() {
             background_owned: false,
             cancel: CancellationToken::new(),
             pending_prompts: 1,
+            prompt_settled: false,
             continuations: mpsc::unbounded_channel().0,
         });
     }
@@ -425,6 +426,7 @@ async fn release_of_a_shared_fork_process_waits_for_every_session() {
         background_owned: false,
         cancel: CancellationToken::new(),
         pending_prompts: 0,
+        prompt_settled: false,
         continuations: mpsc::unbounded_channel().0,
     });
     let error = runtime

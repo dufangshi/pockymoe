@@ -45,7 +45,7 @@ test('a device page is its one home: Overview, Settings and Access, with one men
   await page.getByRole('menuitem', { name: '设置…', exact: true }).click();
   expect(await where(page)).toBe('/desktop/devices/device-0?tab=settings');
   const settings = content.getByRole('tablist', { name: '设置分类' });
-  await expect(settings.getByRole('tab')).toHaveText(['通用', 'Supervisor', 'Harness', '上游', '资源', '隔离环境', '工作区']);
+  await expect(settings.getByRole('tab')).toHaveText(['通用', 'Supervisor', 'Harness', '源代码管理', '上游', '资源', '隔离环境', '工作区', '外部智能体', 'VS Code']);
   await expect(content.getByRole('button', { name: '复制 macOS/Linux 设置命令', exact: true })).toBeVisible();
   await expect(content.getByRole('button', { name: '替换设备令牌', exact: true })).toBeVisible();
   await expect(content.getByRole('checkbox', { name: '隔离此设备', exact: true })).toBeVisible();
@@ -110,16 +110,24 @@ test('one device switcher tops the workspace, thread and device sidebars, with s
   await expect(page.getByRole('button', { name: '切换设备，当前：MacBook Pro，在线', exact: true })).toBeVisible();
 });
 
-test('the settings window keeps this browser and the account, and names where device settings went', async ({ page }) => {
+test('the settings window keeps this browser and the account, and opens device settings as a second-level window', async ({ page }) => {
   await prepare(page);
   await go(page, '/desktop/devices/device-1');
   const dialog = await openSettings(page);
   await expect(dialog.getByRole('tab')).toHaveText(['偏好设置', '通知', '插件']);
-  // Its subtitle says what it holds now.
-  await expect(dialog).toContainText('这个浏览器和你的账号：偏好、通知与插件。设备的设置在它的设备页。');
+  // Its subtitle says what it holds now (without claiming device settings are on another page).
+  await expect(dialog).toContainText('这个浏览器和你的账号：偏好、通知与插件。');
+  await expect(dialog).not.toContainText('设备的设置在它的设备页');
   const link = dialog.getByTestId('settings-device-link');
   await expect(link).toHaveText(/设备设置 · Windows Studio$/);
   await link.click();
+  const deviceDialog = page.getByTestId('deviceSettingsDialog');
+  await expect(deviceDialog).toBeVisible();
+  // The settings window stays open underneath and the URL does not change.
+  await expect(page.getByTestId('settingsDialog')).toBeVisible();
+  expect(await where(page)).toBe('/desktop/devices/device-1');
+  await deviceDialog.getByTestId('device-settings-open-page').click();
+  await expect(page.getByTestId('deviceSettingsDialog')).toHaveCount(0);
   await expect(page.getByTestId('settingsDialog')).toHaveCount(0);
   expect(await where(page)).toBe('/desktop/devices/device-1?tab=settings');
   // A page about every device lists them to choose from.

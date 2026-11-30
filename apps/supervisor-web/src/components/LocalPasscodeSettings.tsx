@@ -1,9 +1,10 @@
 import type { AuthSessionDto } from '@pockymoe/shared';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { confirmAsync, ErrorMark } from '@pockymoe/thread-ui';
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useState } from 'react';
 
 import { ApiError, fetchAuthSession, relayModeActive, removeLocalPasscode, setLocalPasscode } from '../lib/api';
+import { useDeviceResource } from '../lib/useDeviceResource';
 
 /**
  * The optional passcode of a Supervisor in local mode. It starts open; the owner
@@ -11,20 +12,20 @@ import { ApiError, fetchAuthSession, relayModeActive, removeLocalPasscode, setLo
  */
 export function LocalPasscodeSettings() {
   useI18n();
-  const [session, setSession] = useState<AuthSessionDto | null>(null);
+  const relay = relayModeActive();
+  const resource = useDeviceResource<AuthSessionDto>(
+    null,
+    'auth/session',
+    fetchAuthSession,
+    { enabled: !relay },
+  );
+  const session = resource.data ?? null;
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   // A too-short draft is a hint of the field being typed; a refusal is a mark.
   const [tooShort, setTooShort] = useState(false);
-
-  useEffect(() => {
-    if (relayModeActive()) return;
-    let active = true;
-    void fetchAuthSession().then(value => { if (active) setSession(value); }).catch(() => undefined);
-    return () => { active = false; };
-  }, []);
 
   if (!session || session.mode !== 'local') return null;
   const enabled = session.passcode === true;
@@ -41,13 +42,13 @@ export function LocalPasscodeSettings() {
     if ([...draft].length < 4) { setError(null); setTooShort(true); return; }
     void run(async () => {
       const result = await setLocalPasscode(draft);
-      setSession(result.session);
+      resource.set(result.session);
     }, translate('settings.passcodeSaved'));
   }
 
   async function disable() {
     if (!(await confirmAsync({ title: translate('settings.passcodeDisableTitle'), description: translate('settings.passcodeDisableConfirm'), confirmLabel: translate('settings.passcodeDisableAction') }))) return;
-    void run(async () => { setSession(await removeLocalPasscode()); }, translate('settings.passcodeRemoved'));
+    void run(async () => { resource.set(await removeLocalPasscode()); }, translate('settings.passcodeRemoved'));
   }
 
   return (

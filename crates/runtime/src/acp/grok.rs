@@ -10,7 +10,7 @@ pub fn billing_usage(update: &Value) -> Option<Value> {
         let mut tokens = crate::usage::Tokens::parse(usage)?;
         tokens.reasoning_output_tokens = usage["reasoning_tokens"].as_u64().unwrap_or(0);
         return Some(
-            json!({"total":tokens,"last":tokens,"reportKind":"delta","reportId":body.get("signature"),"source":"grokTurn"}),
+            json!({"total":tokens,"last":tokens,"lastScope":"request","reportKind":"delta","reportId":body.get("signature"),"source":"grokTurn"}),
         );
     }
     let usage = if body["sessionUpdate"] == "turn_completed" {
@@ -28,7 +28,7 @@ pub fn billing_usage(update: &Value) -> Option<Value> {
         "reasoningOutputTokens": usage["reasoningTokens"].as_u64().unwrap_or(0),
     });
     Some(
-        json!({"total": tokens, "last": tokens, "cumulative": false, "source": "grokTurn", "model": update.pointer("/_meta/modelId")}),
+        json!({"total": tokens, "last": tokens, "lastScope": "turn", "cumulative": false, "source": "grokTurn", "model": update.pointer("/_meta/modelId")}),
     )
 }
 

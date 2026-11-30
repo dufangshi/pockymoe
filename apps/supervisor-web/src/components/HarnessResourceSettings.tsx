@@ -1,5 +1,5 @@
 import { translate, useI18n, type TranslationKey } from '@pockymoe/thread-ui/i18n';
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ErrorMark } from '@pockymoe/thread-ui';
 import type { HarnessResourceSettingsDto } from '@pockymoe/shared';
 import {
@@ -10,7 +10,9 @@ import {
   updateHarnessResourceSettings,
 } from '../lib/api';
 import { useSettingsDevice } from '../lib/settingsDevice';
+import { useDeviceResource } from '../lib/useDeviceResource';
 import { gibText, parseResourceField, RESOURCE_LIMITS, type ResourceField as Field } from './harnessResourceModel';
+import { SettingsSkeleton } from './SettingsSkeleton';
 import { StorageSettings } from './StorageSettings';
 import './ResourceSettings.css';
 
@@ -68,41 +70,44 @@ export function HarnessResourceSettings({ deviceId: explicitDeviceId }: { device
     says so in place, and goes back to the saved value when saving fails. It stays
     enabled while saving, so keyboard focus is not dropped from the switch. */
 export function ContextInspectionSetting({ deviceId }: { deviceId: string | null }) {
-  const [enabled, setEnabled] = useState<boolean | null>(null);
-  const [unsupported, setUnsupported] = useState(false);
+  const resource = useDeviceResource<{ enabled: boolean }>(
+    deviceId,
+    'context-inspection/settings',
+    () => fetchContextInspectionSettings(deviceId),
+  );
+  const [optimistic, setOptimistic] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [saved, setSaved] = useState(false);
-  const [error, setError] = useState<{ message: string; retry: () => void } | null>(null);
+  const [saveError, setSaveError] = useState<{ message: string; retry: () => void } | null>(null);
   const saving = useRef(false);
-  const load = useCallback(() => {
-    let alive = true;
-    setError(null);
-    fetchContextInspectionSettings(deviceId).then(settings => {
-      if (alive) setEnabled(settings.enabled);
-    }).catch((cause: unknown) => {
-      if (!alive) return;
-      if (cause instanceof ApiError && cause.statusCode === 404) setUnsupported(true);
-      else setError({ message: cause instanceof Error ? cause.message : String(cause), retry: load });
-    });
-    return () => { alive = false; };
-  }, [deviceId]);
-  useEffect(() => load(), [load]);
+
+  const unsupported = resource.error instanceof ApiError && resource.error.statusCode === 404;
+  const loadError = resource.error && !unsupported
+    ? {
+        message: resource.error instanceof Error ? resource.error.message : String(resource.error),
+        retry: () => void resource.reload(),
+      }
+    : null;
+  const enabled = optimistic ?? resource.data?.enabled ?? null;
+  const error = saveError ?? loadError;
+
   const change = async (next: boolean) => {
     // One save at a time, so an earlier answer cannot overwrite a later choice.
     if (saving.current) return;
     saving.current = true;
-    const previous = !next;
     // The switch moves at once (§11); a save over a relay can take a while.
-    setEnabled(next);
+    setOptimistic(next);
     setBusy(true);
     setSaved(false);
-    setError(null);
+    setSaveError(null);
     try {
-      setEnabled((await updateContextInspectionSettings({ enabled: next }, deviceId)).enabled);
+      const updated = await updateContextInspectionSettings({ enabled: next }, deviceId);
+      resource.set({ enabled: updated.enabled });
+      setOptimistic(null);
       setSaved(true);
     } catch (cause) {
-      setEnabled(previous);
-      setError({ message: cause instanceof Error ? cause.message : String(cause), retry: () => void change(next) });
+      setOptimistic(null);
+      setSaveError({ message: cause instanceof Error ? cause.message : String(cause), retry: () => void change(next) });
     } finally {
       saving.current = false;
       setBusy(false);
@@ -129,40 +134,41 @@ export function ContextInspectionSetting({ deviceId }: { deviceId: string | null
 
 function DeviceResourceSettings({ deviceId }: { deviceId: string | null }) {
   const scope = useId();
-  const [saved, setSaved] = useState<HarnessResourceSettingsDto | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const [unsupported, setUnsupported] = useState(false);
+  const resource = useDeviceResource<HarnessResourceSettingsDto>(
+    deviceId,
+    'harness-resources/settings',
+    () => fetchHarnessResourceSettings(deviceId),
+  );
+  const saved = resource.data ?? null;
+  const [draft, setDraft] = useState<Draft | null>(() => (saved ? toDraft(saved) : null));
+  const dirtyRef = useRef(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [revision, setRevision] = useState(0);
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  // Refresh pristine forms only; unsaved edits survive background refreshes.
   useEffect(() => {
-    let alive = true;
-    setError(null);
-    fetchHarnessResourceSettings(deviceId).then(settings => {
-      if (!alive) return;
-      setSaved(settings);
-      setDraft(toDraft(settings));
-    }).catch((cause: unknown) => {
-      if (!alive) return;
-      if (cause instanceof ApiError && cause.statusCode === 404) setUnsupported(true);
-      else setError(cause instanceof Error ? cause.message : String(cause));
-    });
-    return () => { alive = false; };
-  }, [deviceId, revision]);
+    if (!saved) return;
+    if (!dirtyRef.current) setDraft(toDraft(saved));
+  }, [saved]);
+
+  const unsupported = resource.error instanceof ApiError && resource.error.statusCode === 404;
+  const loadError = resource.error && !unsupported
+    ? (resource.error instanceof Error ? resource.error.message : String(resource.error))
+    : null;
 
   if (unsupported)
     return <p className="py-5 text-sm text-[var(--theme-fg-muted)]">{translate('settings.resourcesUnavailable')}</p>;
   if (!draft) {
-    return error ? (
+    return loadError ? (
       // Nothing could be read: an obvious Retry, and the reason on its mark.
       <div className="flex items-center gap-1 py-5">
-        <button type="button" className="host-secondary-button min-h-9 rounded-md border px-3 text-xs" onClick={() => setRevision(value => value + 1)}>
+        <button type="button" className="host-secondary-button min-h-9 rounded-md border px-3 text-xs" onClick={() => void resource.reload()}>
           {translate('files.retry')}
         </button>
-        <ErrorMark message={error} />
+        <ErrorMark message={loadError} />
       </div>
-    ) : <p className="py-5 text-sm text-[var(--theme-fg-muted)]">{translate('settings.loading')}</p>;
+    ) : <SettingsSkeleton rows={3} label={translate('settings.loading')} />;
   }
 
   const values = Object.fromEntries(FIELDS.map(({ field }) =>
@@ -171,26 +177,29 @@ function DeviceResourceSettings({ deviceId }: { deviceId: string | null }) {
   // Save follows the page's other cards: available once something changed.
   const changed = !saved || FIELDS.some(({ field }) => (values[field] ?? null) !== (saved[field] ?? null));
   const change = (field: Field, patch: Partial<Draft[Field]>) => {
+    dirtyRef.current = true;
     setDraft(current => current && { ...current, [field]: { ...current[field], ...patch } });
     setMessage(null);
-    setError(null);
+    setSaveError(null);
   };
   const save = async () => {
     if (invalid || busy) return;
     setBusy(true);
     setMessage(null);
-    setError(null);
+    setSaveError(null);
     try {
       const next = await updateHarnessResourceSettings(values as HarnessResourceSettingsDto, deviceId);
-      setSaved(next);
+      dirtyRef.current = false;
+      resource.set(next);
       setDraft(toDraft(next));
       setMessage(translate('settings.resourcesSaved'));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      setSaveError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(false);
     }
   };
+  const error = saveError;
 
   return (
     <div className="pm-res-card">

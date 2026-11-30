@@ -103,7 +103,13 @@ export function apply(ctx, config) {
     const top = owner && rootOf(owner);
     if (!top) return;
     usageReports += 1;
-    send({ event: 'usage', sessionId: top.id, reportId: `${session.id}:${event.seq ?? `n${usageReports}`}`, usage });
+    send({
+      event: 'usage',
+      sessionId: top.id,
+      reportId: `${session.id}:${event.seq ?? `n${usageReports}`}`,
+      parent: owner === top,
+      usage,
+    });
   });
   let consoleServer = null;
   const busy = new Map();

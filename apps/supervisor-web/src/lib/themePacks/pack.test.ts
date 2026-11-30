@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { ThemePackError } from './errors';
@@ -74,6 +76,67 @@ describe('pack files', () => {
     expect(css).toContain('@font-face { font-family: "test-pack--Test Sans"; src: url("/packs/assets/test.woff2") format("woff2"); font-weight: 400 700;');
     expect(css).toContain(':root[data-theme-preset="test-pack"], :root[data-theme-preset="test-pack"] [data-agent] { --theme-agent-avatar: url("/packs/assets/agent.webp"); --theme-agent-peek: none; }');
     expect(css).toContain(':root[data-theme-preset="test-pack"] [data-agent="claude"] { --theme-agent-avatar: url("/packs/assets/claude.webp"); --theme-agent-peek: url("/packs/assets/claude.webp"); }');
+  });
+
+  it('overrides built-in agent art with pack art and default art, while preserving built-in tiles when a pack omits default', () => {
+    const builtinArtCss = readFileSync(
+      path.resolve(__dirname, '../../../../../pockymoe-thread-ui/packages/thread-ui/src/styles/agent-art.css'),
+      'utf8',
+    );
+    const fullPack = validatePackFiles(testPackFiles());
+    const fullCss = compileThemePack(fullPack, (p) => `/packs/${p}`);
+    const partialPack = validatePackFiles(
+      testPackFiles({
+        manifest: testManifest({
+          id: 'partial-pack',
+          agents: { claude: { avatar: 'assets/claude.webp' } },
+        }),
+      }),
+    );
+    const partialCss = compileThemePack(partialPack, (p) => `/packs/${p}`);
+    expect(partialCss).not.toContain('--theme-agent-avatar: none');
+    expect(partialCss).toContain(':root[data-theme-preset="partial-pack"] [data-agent="claude"] { --theme-agent-avatar: url("/packs/assets/claude.webp"); --theme-agent-peek: none; }');
+
+    // Verify cascade regardless of whether <style data-theme-pack> comes before or after shared UI styles.
+    for (const packFirst of [true, false]) {
+      const builtinStyle = document.createElement('style');
+      builtinStyle.textContent = builtinArtCss;
+      const packStyle = document.createElement('style');
+      if (packFirst) document.head.append(packStyle, builtinStyle);
+      else document.head.append(builtinStyle, packStyle);
+
+      const claude = document.createElement('span');
+      claude.dataset.agent = 'claude';
+      const antigravity = document.createElement('span');
+      antigravity.dataset.agent = 'antigravity';
+      document.body.append(claude, antigravity);
+
+      try {
+        // Classic: built-in tiles apply.
+        document.documentElement.dataset.themePreset = 'classic';
+        packStyle.textContent = '';
+        expect(getComputedStyle(claude).getPropertyValue('--theme-agent-avatar')).toContain('data:image/svg+xml');
+        expect(getComputedStyle(antigravity).getPropertyValue('--theme-agent-avatar')).toContain('data:image/svg+xml');
+
+        // Pack with explicit default: per-agent art wins for claude; pack default wins for unlisted antigravity.
+        packStyle.textContent = fullCss;
+        document.documentElement.dataset.themePreset = 'test-pack';
+        expect(getComputedStyle(claude).getPropertyValue('--theme-agent-avatar').trim()).toBe('url("/packs/assets/claude.webp")');
+        expect(getComputedStyle(antigravity).getPropertyValue('--theme-agent-avatar').trim()).toBe('url("/packs/assets/agent.webp")');
+
+        // Pack without default: claude uses pack art, unlisted antigravity keeps its built-in tile.
+        packStyle.textContent = partialCss;
+        document.documentElement.dataset.themePreset = 'partial-pack';
+        expect(getComputedStyle(claude).getPropertyValue('--theme-agent-avatar').trim()).toBe('url("/packs/assets/claude.webp")');
+        expect(getComputedStyle(antigravity).getPropertyValue('--theme-agent-avatar')).toContain('data:image/svg+xml');
+      } finally {
+        delete document.documentElement.dataset.themePreset;
+        claude.remove();
+        antigravity.remove();
+        packStyle.remove();
+        builtinStyle.remove();
+      }
+    }
   });
 
   it.each([

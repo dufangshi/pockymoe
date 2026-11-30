@@ -2,7 +2,8 @@ import { devicesHref } from './lib/devicesRoute';
 import { useHostSurface } from './desktop/surface';
 import { MobileHostBoundary, MobileActivity } from './mobile/MobileHost';
 import { useSessionRevision } from './lib/useSessionRevision';
-import { RetainedDesktopRoute } from './desktop/RetainedRoute';
+import { BoundedThreadOutlet, RetainedDesktopRoute } from './desktop/RetainedRoute';
+import { useOpeningThread } from './lib/openingThread';
 import { HostScopeRouteGate } from './components/HostScopeRouteGate';
 import {
   AUTO_COLLAPSE_COMPLETED_TURNS_STORAGE_KEY,
@@ -11,7 +12,7 @@ import {
 } from './lib/transcriptPreferences';
 import { appUrl, webBase } from './lib/webBase';
 import { HostCapabilitiesProvider, UnscopedOnly, useHostScope } from './lib/hostCapabilities';
-import { relayDeviceIdFromPath, settingsDeviceId } from './lib/relayRoutes';
+import { relayDeviceIdFromPath } from './lib/relayRoutes';
 import { AccountSessionGate } from './components/AccountSessionGate';
 import { SharedInvitePage } from './pages/SharedInvitePage';
 import { WorkspaceDocumentNavigationGuard } from "./components/WorkspaceDocumentNavigationGuard";
@@ -23,15 +24,14 @@ import { PublicThreadPage } from './pages/PublicThreadPage';
 import {
   BrowserRouter,
   Navigate,
-  Outlet,
   Route,
   Routes,
   useLocation,
   useNavigate,
   useParams,
 } from 'react-router-dom';
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
-import { PluginProvider, ThreadPluginScope } from '@pockymoe/thread-ui';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { PluginProvider, ThreadOpeningBar, ThreadPluginScope } from '@pockymoe/thread-ui';
 
 import type {
   AgentBackendIdDto,
@@ -50,6 +50,8 @@ import {
 import {
   AppShellSettingsDialog,
 } from './components/AppShellNavigation';
+import { DEVICE_SETTINGS_SECTIONS } from './components/AppShellSettingsDialog';
+import { DeviceSettingsDialog } from './components/DeviceSettingsDialog';
 import { TourProvider } from './components/onboarding/TourProvider';
 import { ThreadMapProvider } from './components/ThreadMapHost';
 import { LoginPage } from './pages/LoginPage';
@@ -81,8 +83,6 @@ import {
 } from './lib/api';
 import { builtinFrontendPlugins } from './plugins/builtin-plugin-modules';
 import { devicePluginAdapter } from './plugins/devicePluginAdapter';
-import { deviceSettingsHref } from './lib/devicesRoute';
-import { chosenSettingsDevice } from './lib/settingsDevice';
 import { useComposerPreferences } from './lib/useComposerPreferences';
 import { useReasoningSummaries } from './lib/useReasoningSummaries';
 import { startQuietEnrollment } from './lib/quietEnrollment';
@@ -268,9 +268,6 @@ function systemThemePreference(): 'light' | 'dark' {
   return 'light';
 }
 
-/** Settings tabs that, in Relay mode, open on the device's page instead of the window. */
-const DEVICE_PAGE_SECTIONS = new Set(['device', 'harnesses', 'upstreams', 'resources', 'environments', 'workspace']);
-
 function ScopedTourProvider({ children }: { children: ReactNode }) {
   return useHostScope() ? children : <TourProvider>{children}</TourProvider>;
 }
@@ -290,6 +287,13 @@ function AppShell({
   const composerPreferences = useComposerPreferences();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<string | null>(null);
+  const [deviceSettings, setDeviceSettings] = useState<{
+    open: boolean;
+    deviceId: string | null;
+    section: string | null;
+    token: number;
+  }>({ open: false, deviceId: null, section: null, token: 0 });
+  const closeParentSettingsRef = useRef<(() => void) | null>(null);
   const [showReasoningSummaries, setShowReasoningSummaries] = useReasoningSummaries();
   const [defaultBackend, setDefaultBackendState] = useState<AgentBackendIdDto>(readInitialBackend);
   const [autoCollapseCompletedTurns, setAutoCollapseCompletedTurnsState] = useState(
@@ -303,28 +307,33 @@ function AppShell({
     try { return localStorage.getItem(PHONE_HAND_STORAGE_KEY) === 'left' ? 'left' : 'right'; } catch { return 'right'; }
   });
   const location = useLocation();
-  const navigate = useNavigate();
+  const openingThread = useOpeningThread();
+  const settledPathnameRef = useRef(location.pathname);
+  if (!openingThread || openingThread.committed) {
+    settledPathnameRef.current = location.pathname;
+  }
+  const layoutPathname = openingThread && !openingThread.committed ? settledPathnameRef.current : location.pathname;
   const isThreadUtilityRoute =
-    /^\/threads\/(?:import|new)$/.test(location.pathname) ||
-    /^\/devices\/[^/]+\/threads\/(?:import|new)$/.test(location.pathname);
+    /^\/threads\/(?:import|new)$/.test(layoutPathname) ||
+    /^\/devices\/[^/]+\/threads\/(?:import|new)$/.test(layoutPathname);
   const isThreadDetailRoute =
     !isThreadUtilityRoute &&
-    (/^\/threads\/[^/]+$/.test(location.pathname) ||
-      /^\/devices\/[^/]+\/threads\/[^/]+$/.test(location.pathname));
+    (/^\/threads\/[^/]+$/.test(layoutPathname) ||
+      /^\/devices\/[^/]+\/threads\/[^/]+$/.test(layoutPathname));
   const isThreadsRoute =
-    location.pathname === '/threads' ||
-    /^\/devices\/[^/]+\/threads$/.test(location.pathname);
+    layoutPathname === '/threads' ||
+    /^\/devices\/[^/]+\/threads$/.test(layoutPathname);
   // The Pull requests page scrolls its list and its open PR on their own.
   const isPullRequestsRoute =
-    location.pathname === '/pull-requests' ||
-    /^\/devices\/[^/]+\/pull-requests$/.test(location.pathname);
+    layoutPathname === '/pull-requests' ||
+    /^\/devices\/[^/]+\/pull-requests$/.test(layoutPathname);
   const isViewportLockedRoute = isThreadDetailRoute || isThreadsRoute || isPullRequestsRoute;
   const isThreadWorkspaceRoute =
     isThreadsRoute || isThreadDetailRoute;
   const isWorkspacesRoute =
-    location.pathname === '/workspaces' ||
-    /^\/devices\/[^/]+\/workspaces$/.test(location.pathname);
-  const isSettingsRoute = location.pathname === '/relay-settings';
+    layoutPathname === '/workspaces' ||
+    /^\/devices\/[^/]+\/workspaces$/.test(layoutPathname);
+  const isSettingsRoute = layoutPathname === '/relay-settings';
   const [wideBrowser, setWideBrowser] = useState(() => window.matchMedia('(min-width: 640px)').matches);
   useEffect(() => {
     const media = window.matchMedia('(min-width: 640px)');
@@ -332,7 +341,7 @@ function AppShell({
     media.addEventListener('change', update);
     return () => media.removeEventListener('change', update);
   }, []);
-  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (location.pathname.startsWith('/desktop/devices') || location.pathname === '/relay-account' || location.pathname === '/schedules' || location.pathname.startsWith('/desktop/orgs') || location.pathname.startsWith('/desktop/projects') || isThreadWorkspaceRoute || isWorkspacesRoute || isPullRequestsRoute);
+  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (layoutPathname.startsWith('/desktop/devices') || layoutPathname === '/relay-account' || layoutPathname === '/schedules' || layoutPathname.startsWith('/desktop/orgs') || layoutPathname.startsWith('/desktop/projects') || isThreadWorkspaceRoute || isWorkspacesRoute || isPullRequestsRoute);
   const isNativeApp =
     new URLSearchParams(location.search).get('nativeApp') === '1';
 
@@ -379,12 +388,16 @@ function AppShell({
     },
     openSettingsSection: (sectionId: string, deviceId?: string | null) => {
       setNavOpen(false);
-      // In Relay mode a device's own settings are the Settings tab of its page (issue #115):
-      // the device asked for, the page's, or the one chosen in the window; else the list to choose from.
-      if (relayModeActive() && DEVICE_PAGE_SECTIONS.has(sectionId)) {
-        const device = deviceId ?? settingsDeviceId(location.pathname) ?? chosenSettingsDevice();
-        setSettingsOpen(false);
-        navigate(device ? deviceSettingsHref(device, sectionId) : devicesHref());
+      // In Relay mode a device-level settings request opens the second-level device
+      // settings window directly without navigating away from the current page.
+      if (relayModeActive() && DEVICE_SETTINGS_SECTIONS.has(sectionId)) {
+        closeParentSettingsRef.current = null;
+        setDeviceSettings((current) => ({
+          open: true,
+          deviceId: deviceId ?? null,
+          section: sectionId,
+          token: current.token + 1,
+        }));
         return;
       }
       setSettingsSection(sectionId);
@@ -395,6 +408,34 @@ function AppShell({
       if (isSettingsRoute && isNativeApp) {
         window.location.assign(appUrl('__native/close'));
       }
+    },
+    deviceSettingsOpen: deviceSettings.open,
+    deviceSettingsDeviceId: deviceSettings.deviceId,
+    deviceSettingsSection: deviceSettings.section,
+    deviceSettingsToken: deviceSettings.token,
+    openDeviceSettings: (deviceId?: string | null, section?: string, options?: { closeParent?: () => void }) => {
+      setNavOpen(false);
+      closeParentSettingsRef.current = options?.closeParent ?? null;
+      setDeviceSettings((current) => ({
+        open: true,
+        deviceId: deviceId ?? null,
+        section: section ?? null,
+        token: current.token + 1,
+      }));
+    },
+    closeDeviceSettings: () => {
+      closeParentSettingsRef.current = null;
+      setDeviceSettings((current) => (current.open ? { ...current, open: false } : current));
+      if (isSettingsRoute && isNativeApp && !settingsOpen) {
+        window.location.assign(appUrl('__native/close'));
+      }
+    },
+    closeAllSettings: () => {
+      const closeParent = closeParentSettingsRef.current;
+      closeParentSettingsRef.current = null;
+      setDeviceSettings((current) => (current.open ? { ...current, open: false } : current));
+      setSettingsOpen(false);
+      closeParent?.();
     },
     themeMode,
     setThemeMode,
@@ -423,14 +464,15 @@ function AppShell({
 
   if (webNavigation) return <AppShellNavContext.Provider value={shellNavValue}><ScopedTourProvider>
     <Suspense fallback={<DesktopOpening />}><WebEntry>
-      <HostCapabilitiesProvider scope={relayDeviceIdFromPath(location.pathname) ?? 'local'}><HostScopeRouteGate><Outlet /></HostScopeRouteGate></HostCapabilitiesProvider>
+      <BoundedThreadOutlet />
       <AppShellSettingsDialog />
+      <DeviceSettingsDialog />
     </WebEntry></Suspense>
   </ScopedTourProvider></AppShellNavContext.Provider>;
 
   return (
     <MobileActivity>
-    <HostCapabilitiesProvider scope={relayDeviceIdFromPath(location.pathname) ?? 'local'}>
+    <HostCapabilitiesProvider scope={relayDeviceIdFromPath(layoutPathname) ?? 'local'}>
     <AppShellNavContext.Provider value={shellNavValue}>
       <ThreadMapProvider>
       <ScopedTourProvider>
@@ -441,6 +483,9 @@ function AppShell({
             : 'min-h-screen'
         }`}
       >
+        {!isThreadWorkspaceRoute && openingThread ? (
+          <ThreadOpeningBar active className="fixed inset-x-0 top-0 z-50" />
+        ) : null}
         <main
           className={`mx-auto w-full ${
             isThreadWorkspaceRoute ? 'max-w-none' : 'max-w-[1600px]'
@@ -473,11 +518,11 @@ function AppShell({
                 : ''
             }`}
           >
-            <HostScopeRouteGate><Outlet /></HostScopeRouteGate>
+            <HostScopeRouteGate><BoundedThreadOutlet bare /></HostScopeRouteGate>
           </section>
         </main>
       </div>
-      <UnscopedOnly><AppShellSettingsDialog /></UnscopedOnly>
+      <UnscopedOnly><AppShellSettingsDialog /><DeviceSettingsDialog /></UnscopedOnly>
       </ScopedTourProvider>
       </ThreadMapProvider>
     </AppShellNavContext.Provider>

@@ -91,8 +91,16 @@ export function generatedRules(manifest: ThemeManifest, resolve: AssetResolver) 
   }
   const fallback = manifest.agents.default ?? {};
   const art = (path: string | undefined) => (path ? `url(${quote(resolve(path))})` : 'none');
-  const vars = (entry: { avatar?: string; peek?: string }) =>
-    `--theme-agent-avatar: ${art(entry.avatar ?? fallback.avatar)}; --theme-agent-peek: ${art(entry.peek ?? fallback.peek)};`;
+  // Omit `--theme-agent-avatar` when neither the entry nor `default` specifies one, so
+  // the shared UI's built-in harness tiles stay visible for agents a pack does not draw.
+  // Declaring `agents.default.avatar` opts in to replacing unlisted agents with pack art.
+  const vars = (entry: { avatar?: string; peek?: string }) => {
+    const avatar = entry.avatar ?? fallback.avatar;
+    const parts: string[] = [];
+    if (avatar) parts.push(`--theme-agent-avatar: ${art(avatar)};`);
+    parts.push(`--theme-agent-peek: ${art(entry.peek ?? fallback.peek)};`);
+    return parts.join(' ');
+  };
   if (Object.keys(manifest.agents).length) {
     rules.push(`${root}, ${root} [data-agent] { ${vars(fallback)} }`);
     for (const [key, entry] of Object.entries(manifest.agents)) if (key !== 'default') rules.push(`${root} [data-agent="${key}"] { ${vars(entry)} }`);

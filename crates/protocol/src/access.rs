@@ -248,7 +248,9 @@ pub fn access_allows(access: &EffectiveAccess, method: &str, path: &str) -> bool
         if pathname == format!("/api/threads/{thread_id}/working-context")
             || pathname
                 .strip_prefix(&format!("/api/threads/{thread_id}/git/"))
-                .is_some_and(|action| matches!(action, "status" | "diff" | "commits" | "branches"))
+                .is_some_and(|action| {
+                    matches!(action, "status" | "diff" | "commits" | "branches" | "graph")
+                })
         {
             return method == "GET" && linked_files_allowed(access);
         }
@@ -1164,6 +1166,7 @@ mod tests {
             "/api/threads/root/git/status?workingCopyId=outside",
             "/api/threads/root/git/diff",
             "/api/threads/root/git/commits",
+            "/api/threads/root/git/graph",
         ] {
             assert!(access_allows(&owner_access(), "GET", path));
             assert!(access_allows(

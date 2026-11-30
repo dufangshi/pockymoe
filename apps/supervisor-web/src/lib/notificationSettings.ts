@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { translate as t } from '@pockymoe/thread-ui/i18n';
 import { relayModeActive, request } from './api';
+import { useDeviceResource } from './useDeviceResource';
 
 export type NotificationScope = 'subscribed' | 'all' | 'selected';
 export interface NotificationDevice { deviceId: string; name: string }
@@ -24,64 +25,64 @@ export function turnSubscriptionPath(device: string | null, thread: string, turn
 }
 
 export function useNotificationSettings() {
-  const [value, setValue] = useState<NotificationSettings | null>(null);
-  const [loading, setLoading] = useState(true);
+  const scopeKey = relayModeActive() ? 'account' : 'local';
+  const resource = useDeviceResource<NotificationSettings>(
+    scopeKey,
+    'notifications/preferences',
+    () => fetchNotificationSettings(AbortSignal.timeout(15000)),
+  );
+  const { set: setResource } = resource;
+  const value = resource.data ?? null;
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  const revision = useRef(0);
   const mutation = useRef(false);
   const failedSave = useRef<NotificationSettings | null>(null);
-  const refresh = useCallback(async () => {
+  const quietRefresh = useCallback(async () => {
     if (mutation.current) return;
-    const current = ++revision.current;
-    setLoading(true);
     try {
       const next = await fetchNotificationSettings(AbortSignal.timeout(15000));
-      if (current !== revision.current) return;
-      setValue(next); setError(null); failedSave.current = null;
+      if (!mutation.current) {
+        setResource(next);
+        failedSave.current = null;
+      }
     } catch {
-      if (current === revision.current) setError(t('settings.notificationsLoadFailed'));
-    } finally {
-      if (current === revision.current) setLoading(false);
+      // Background refreshes on focus or cross-tab notice keep the shown choices quietly (§11).
     }
-  }, []);
+  }, [setResource]);
   useEffect(() => {
-    void refresh();
-    const visible = () => { if (document.visibilityState !== 'hidden') void refresh(); };
+    const visible = () => { if (document.visibilityState !== 'hidden') void quietRefresh(); };
     const storage = (event: StorageEvent) => { if (event.key === 'pockymoe.notification-revision') visible(); };
     window.addEventListener('focus', visible);
     window.addEventListener(NOTIFICATION_CHANGE, visible);
     window.addEventListener('storage', storage);
     document.addEventListener('visibilitychange', visible);
     return () => {
-      ++revision.current;
       window.removeEventListener('focus', visible);
       window.removeEventListener(NOTIFICATION_CHANGE, visible);
       window.removeEventListener('storage', storage);
       document.removeEventListener('visibilitychange', visible);
     };
-  }, [refresh]);
+  }, [quietRefresh]);
   const save = useCallback(async (next: NotificationSettings) => {
     if (mutation.current || !value) return false;
     const previous = value;
-    const current = ++revision.current;
     mutation.current = true;
-    setValue(next); setSaving(true); setLoading(false); setError(null); setSaved(false);
+    setResource(next); setSaving(true); setSaveError(null); setSaved(false);
     try {
       const result = await request<NotificationSettings>(`${notificationRoot()}/preferences`, { method: 'PUT', body: JSON.stringify(next), signal: AbortSignal.timeout(15000) });
-      if (current !== revision.current) return false;
-      setValue(result); setSaved(true); failedSave.current = null;
+      setResource(result); setSaved(true); failedSave.current = null;
       notifyNotificationChange();
       return true;
     } catch {
-      if (current === revision.current) { setValue(previous); setError(t('settings.notificationsSaveFailed')); failedSave.current = next; }
+      setResource(previous); setSaveError(t('settings.notificationsSaveFailed')); failedSave.current = next;
       return false;
     } finally {
       mutation.current = false;
-      if (current === revision.current) setSaving(false);
+      setSaving(false);
     }
-  }, [value]);
-  const retry = () => { if (failedSave.current) void save(failedSave.current); else void refresh(); };
-  return { value, loading, saving, saved, error, save, retry };
+  }, [value, setResource]);
+  const retry = () => { if (failedSave.current) void save(failedSave.current); else void resource.reload(); };
+  const error = saveError ?? (resource.error ? t('settings.notificationsLoadFailed') : null);
+  return { value, loading: resource.loading, saving, saved, error, save, retry };
 }

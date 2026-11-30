@@ -4,14 +4,16 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    process::Stdio,
     time::{Duration, Instant},
 };
-use tokio::sync::Mutex;
+use tokio::{io::AsyncReadExt, sync::Mutex};
 
 const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_STALE_AGE: Duration = Duration::from_secs(30 * 60);
 const MAX_BACKOFF: Duration = Duration::from_secs(30 * 60);
+const ANTIGRAVITY_TIMEOUT: Duration = Duration::from_secs(10);
 
 enum RefreshResult {
     Available(Value),
@@ -96,6 +98,7 @@ impl SubscriptionUsage {
         self.read_with(provider, async {
             match provider {
                 "claude" => claude().await,
+                "antigravity" => antigravity().await,
                 "codex" => codex()
                     .await
                     .map(RefreshResult::Available)
@@ -333,19 +336,22 @@ fn reset(value: &Value) -> Option<String> {
         })
         .map(|d| d.to_rfc3339())
 }
+fn window_label(minutes: i64) -> String {
+    if minutes % 1440 == 0 {
+        format!("{}d", minutes / 1440)
+    } else if minutes % 60 == 0 {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{}m", minutes)
+    }
+}
 fn window(id: &str, minutes: i64, used: &Value, resets: &Value) -> Option<Value> {
     let used = used.as_f64().filter(|v| v.is_finite() && *v >= 0.0)?;
     let resets = reset(resets)?;
     if DateTime::parse_from_rfc3339(&resets).ok()? <= Utc::now() {
         return None;
     }
-    let label = if minutes % 1440 == 0 {
-        format!("{}d", minutes / 1440)
-    } else if minutes % 60 == 0 {
-        format!("{}h", minutes / 60)
-    } else {
-        format!("{}m", minutes)
-    };
+    let label = window_label(minutes);
     Some(
         json!({"id":id,"durationMinutes":minutes,"label":label,"usedPercent":used.min(100.0),"resetsAt":resets}),
     )
@@ -588,6 +594,306 @@ pub(crate) fn parse_claude(data: &Value) -> Option<Value> {
     report("claude", windows)
 }
 
+fn is_antigravity_auth_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("authentication required")
+        || lower.contains("waiting for authentication")
+        || lower.contains("please visit the url to log in")
+        || lower.contains("not signed in")
+        || lower.contains("not logged in")
+        || lower.contains("login required")
+        || lower.contains("authentication failed")
+}
+
+async fn antigravity() -> RefreshResult {
+    let base = crate::acp::builtin_agents(None)
+        .into_iter()
+        .find(|def| def.id == "antigravity")
+        .map(|def| def.base_command)
+        .unwrap_or_else(|| "agy".into());
+    let Ok(program) = crate::management::resolve(&base) else {
+        return RefreshResult::Unavailable;
+    };
+    let mut args = shell_words::split(&base)
+        .ok()
+        .map(|parts| parts.into_iter().skip(1).collect::<Vec<_>>())
+        .unwrap_or_default();
+    args.extend(["-p", "/usage", "--output-format", "json"].map(String::from));
+    run_antigravity_command(&program, &args, ANTIGRAVITY_TIMEOUT).await
+}
+
+async fn run_antigravity_command(
+    program: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> RefreshResult {
+    let mut command = tokio::process::Command::new(program);
+    crate::child_process::hide_tokio(&mut command);
+    for key in crate::child_process::supervisor_secret_env() {
+        command.env_remove(key);
+    }
+    command
+        .env("PATH", crate::acp::child_path())
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some(dir) = home() {
+        command.current_dir(dir);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return RefreshResult::Unavailable;
+        }
+        Err(_) => return RefreshResult::TemporaryFailure(None),
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    enum RunOutcome {
+        Exited(std::process::ExitStatus, Vec<u8>, String),
+        AuthRequired,
+        IoError,
+    }
+
+    let outcome = tokio::time::timeout(timeout, async {
+        // When signed out, `agy -p /usage` prints an auth URL on stderr and blocks
+        // for 60s waiting for OAuth. Watch stderr so we detect that immediately.
+        let stderr_task = async {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            if let Some(mut err) = stderr_pipe {
+                loop {
+                    match err.read(&mut chunk).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let remain = (16 * 1024usize).saturating_sub(buf.len());
+                            buf.extend_from_slice(&chunk[..n.min(remain)]);
+                            if is_antigravity_auth_error(&String::from_utf8_lossy(&buf)) {
+                                return Err(());
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            Ok(String::from_utf8_lossy(&buf).into_owned())
+        };
+        let wait_all = async {
+            let stdout_task = async {
+                let mut buf = Vec::new();
+                if let Some(out) = stdout_pipe {
+                    let _ = out.take(1024 * 1024).read_to_end(&mut buf).await;
+                }
+                buf
+            };
+            tokio::join!(stdout_task, child.wait())
+        };
+        tokio::pin!(stderr_task);
+        tokio::pin!(wait_all);
+        let mut stderr_done: Option<String> = None;
+        let mut exit_done: Option<(Vec<u8>, std::io::Result<std::process::ExitStatus>)> = None;
+        loop {
+            tokio::select! {
+                res = &mut stderr_task, if stderr_done.is_none() => {
+                    match res {
+                        Ok(text) => stderr_done = Some(text),
+                        Err(()) => return RunOutcome::AuthRequired,
+                    }
+                }
+                res = &mut wait_all, if exit_done.is_none() => {
+                    exit_done = Some(res);
+                }
+            }
+            if let (Some(stderr_text), Some((stdout, status))) = (&stderr_done, &exit_done) {
+                return match status {
+                    Ok(exit) => RunOutcome::Exited(*exit, stdout.clone(), stderr_text.clone()),
+                    Err(_) => RunOutcome::IoError,
+                };
+            }
+        }
+    })
+    .await;
+
+    match outcome {
+        Ok(RunOutcome::AuthRequired) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            RefreshResult::Unavailable
+        }
+        Err(_) | Ok(RunOutcome::IoError) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            RefreshResult::TemporaryFailure(None)
+        }
+        Ok(RunOutcome::Exited(status, stdout, stderr)) => {
+            if is_antigravity_auth_error(&stderr) {
+                return RefreshResult::Unavailable;
+            }
+            let Ok(data) = serde_json::from_slice::<Value>(&stdout) else {
+                return RefreshResult::TemporaryFailure(None);
+            };
+            if data["error"]
+                .as_str()
+                .is_some_and(is_antigravity_auth_error)
+            {
+                return RefreshResult::Unavailable;
+            }
+            if !status.success() {
+                return RefreshResult::TemporaryFailure(None);
+            }
+            match data["status"].as_str() {
+                Some("SUCCESS") => match parse_antigravity(&data) {
+                    Some(report) => RefreshResult::Available(report),
+                    None => RefreshResult::Unavailable,
+                },
+                _ => RefreshResult::TemporaryFailure(None),
+            }
+        }
+    }
+}
+
+fn parse_antigravity_window(raw: &str) -> Option<i64> {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "weekly" => Some(7 * 1440),
+        "daily" => Some(1440),
+        _ => {
+            if let Some(num) = lower.strip_suffix('h') {
+                num.parse::<i64>()
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .and_then(|v| v.checked_mul(60))
+            } else if let Some(num) = lower.strip_suffix('d') {
+                num.parse::<i64>()
+                    .ok()
+                    .filter(|v| *v > 0)
+                    .and_then(|v| v.checked_mul(1440))
+            } else if let Some(num) = lower.strip_suffix('m') {
+                num.parse::<i64>().ok().filter(|v| *v > 0)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn bucket_group_id(bucket_id: &str) -> &str {
+    bucket_id
+        .rsplit_once('-')
+        .map(|(prefix, _)| prefix)
+        .filter(|prefix| !prefix.is_empty())
+        .unwrap_or(bucket_id)
+}
+
+fn parse_antigravity_group_models(description: &str) -> Vec<String> {
+    const PREFIX: &str = "models within this group:";
+    let lower = description.to_ascii_lowercase();
+    let Some(pos) = lower.find(PREFIX) else {
+        return Vec::new();
+    };
+    let start = pos + PREFIX.len();
+    if !description.is_char_boundary(start) {
+        return Vec::new();
+    }
+    let rest = description[start..].lines().next().unwrap_or_default();
+    rest.split(',')
+        .map(|item| item.trim().trim_end_matches('.').trim())
+        .filter(|item| !item.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn parse_antigravity(data: &Value) -> Option<Value> {
+    parse_antigravity_at(data, Utc::now())
+}
+
+fn parse_antigravity_at(data: &Value, now: DateTime<Utc>) -> Option<Value> {
+    if data["status"].as_str() != Some("SUCCESS") {
+        return None;
+    }
+    if data.pointer("/command/name").and_then(Value::as_str) != Some("usage") {
+        return None;
+    }
+    let raw_groups = data
+        .pointer("/command/data/groups")
+        .and_then(Value::as_array)
+        .filter(|groups| !groups.is_empty())?;
+    let mut windows = Vec::new();
+    let mut groups = Vec::new();
+    for group in raw_groups {
+        let Some(label) = group["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(raw_buckets) = group["buckets"].as_array() else {
+            continue;
+        };
+        let mut group_windows: Vec<Value> = raw_buckets
+            .iter()
+            .filter_map(|bucket| {
+                let id = bucket["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let minutes = parse_antigravity_window(bucket["window"].as_str()?)?;
+                let remaining = bucket["remaining_fraction"]
+                    .as_f64()
+                    .filter(|v| v.is_finite())?;
+                let used = ((1.0 - remaining) * 100.0).clamp(0.0, 100.0);
+                let resets_at = reset(&bucket["reset_time"]).filter(|ts| {
+                    DateTime::parse_from_rfc3339(ts)
+                        .ok()
+                        .is_some_and(|dt| dt > now)
+                });
+                let group_id = bucket_group_id(id);
+                Some(json!({
+                    "id": id,
+                    "durationMinutes": minutes,
+                    "label": window_label(minutes),
+                    "usedPercent": used,
+                    "resetsAt": resets_at,
+                    "group": group_id,
+                    "groupLabel": label,
+                }))
+            })
+            .collect();
+        if group_windows.is_empty() {
+            continue;
+        }
+        // Within a group, short window first (5h, then 7d), like Codex primary/secondary.
+        group_windows.sort_by_key(|w| w["durationMinutes"].as_i64().unwrap_or(i64::MAX));
+        let group_id = group_windows[0]["group"]
+            .as_str()
+            .unwrap_or(label)
+            .to_string();
+        let models =
+            parse_antigravity_group_models(group["description"].as_str().unwrap_or_default());
+        groups.push(json!({
+            "id": group_id,
+            "label": label,
+            "models": models,
+        }));
+        windows.extend(group_windows);
+    }
+    if windows.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "provider": "antigravity",
+        "authKind": "subscription",
+        "observedAt": now.to_rfc3339(),
+        "stale": false,
+        "windows": windows,
+        "groups": groups,
+    }))
+}
+
 #[cfg(test)]
 mod claude_rate_tests {
     use super::*;
@@ -786,5 +1092,214 @@ mod cache_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         cache.read_with("codex", fetch()).await;
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+}
+
+#[cfg(test)]
+mod antigravity_tests {
+    use super::*;
+
+    const SAMPLE_JSON: &str = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t100%\t2026-12-06T22:42:26Z\nGemini Models\tFive Hour Limit Remaining\t99%\t2026-11-30T03:42:26Z\nClaude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z\nClaude and GPT models\tFive Hour Limit Remaining\t100%\t1970-01-01T00:00:00Z\n","duration_seconds":0,"num_turns":0,"usage":{"input_tokens":0,"output_tokens":0,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":0},"command":{"name":"usage","data":{"description":"Within each group, models share a weekly limit and a 5-hour limit.","groups":[{"name":"Gemini Models","description":"Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon), Orchestrator (Argon), Gemini 3.8 Flash","buckets":[{"id":"gemini-weekly","name":"Weekly Limit Remaining","description":"You have used some of your weekly limit, it will fully refresh in 6 days, 23 hours.","window":"weekly","remaining_fraction":0.9969037771224976,"reset_time":"2026-12-06T22:42:26Z"},{"id":"gemini-5h","name":"Five Hour Limit Remaining","description":"You have used some of your 5-hour limit, it will fully refresh in 4 hours, 46 minutes.","window":"5h","remaining_fraction":0.9883599877357483,"reset_time":"2026-11-30T03:42:26Z"}]},{"name":"Claude and GPT models","description":"Models within this group: Claude Opus 5.5, Claude Sonnet 5.5, GPT-OSS 120B","buckets":[{"id":"3p-weekly","name":"Weekly Limit Remaining","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},{"id":"3p-5h","name":"Five Hour Limit Remaining","window":"5h","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"}]}]}}}"#;
+
+    #[test]
+    fn parses_real_antigravity_sample_with_groups_order_and_unused_buckets() {
+        let sample: Value = serde_json::from_str(SAMPLE_JSON).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-11-29T23:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let parsed = parse_antigravity_at(&sample, now).unwrap();
+        assert_eq!(parsed["provider"], "antigravity");
+        assert_eq!(parsed["authKind"], "subscription");
+        assert_eq!(parsed["stale"], false);
+        assert_eq!(parsed["observedAt"], "2026-11-29T23:00:00+00:00");
+
+        let groups = parsed["groups"].as_array().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0]["id"], "gemini");
+        assert_eq!(groups[0]["label"], "Gemini Models");
+        assert_eq!(
+            groups[0]["models"],
+            json!([
+                "Gemini 4 Neon",
+                "Gemini 4 Carbon",
+                "Gemini 4 Argon",
+                "Gemini 4 Hydrogen",
+                "Orchestrator (Neon)",
+                "Orchestrator (Carbon)",
+                "Orchestrator (Argon)",
+                "Gemini 3.8 Flash"
+            ])
+        );
+        assert_eq!(groups[1]["id"], "3p");
+        assert_eq!(groups[1]["label"], "Claude and GPT models");
+        assert_eq!(
+            groups[1]["models"],
+            json!(["Claude Opus 5.5", "Claude Sonnet 5.5", "GPT-OSS 120B"])
+        );
+
+        let windows = parsed["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 4);
+        // Short window first within each group.
+        assert_eq!(windows[0]["id"], "gemini-5h");
+        assert_eq!(windows[0]["durationMinutes"], 300);
+        assert_eq!(windows[0]["label"], "5h");
+        assert_eq!(windows[0]["group"], "gemini");
+        assert_eq!(windows[0]["groupLabel"], "Gemini Models");
+        assert!((windows[0]["usedPercent"].as_f64().unwrap() - 1.16400122642517).abs() < 1e-6);
+        assert_eq!(windows[0]["resetsAt"], "2026-11-30T03:42:26+00:00");
+
+        assert_eq!(windows[1]["id"], "gemini-weekly");
+        assert_eq!(windows[1]["durationMinutes"], 10080);
+        assert_eq!(windows[1]["label"], "7d");
+        assert_eq!(windows[1]["resetsAt"], "2026-12-06T22:42:26+00:00");
+
+        // Unused buckets (epoch reset) are kept with resetsAt: null and usedPercent: 0.
+        assert_eq!(windows[2]["id"], "3p-5h");
+        assert_eq!(windows[2]["group"], "3p");
+        assert_eq!(windows[2]["groupLabel"], "Claude and GPT models");
+        assert_eq!(windows[2]["usedPercent"], 0.0);
+        assert_eq!(windows[2]["resetsAt"], Value::Null);
+
+        assert_eq!(windows[3]["id"], "3p-weekly");
+        assert_eq!(windows[3]["usedPercent"], 0.0);
+        assert_eq!(windows[3]["resetsAt"], Value::Null);
+    }
+
+    #[test]
+    fn parse_antigravity_handles_edge_cases() {
+        let future = (Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
+        let data = json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Custom",
+                            "description": "No model list sentence here.",
+                            "buckets": [
+                                {"id": "custom-daily", "window": "daily", "remaining_fraction": 0.0, "reset_time": future},
+                                {"id": "custom-90m", "window": "90m", "remaining_fraction": -0.2, "reset_time": future},
+                                {"id": "custom-2d", "window": "2d", "remaining_fraction": 1.5, "reset_time": "1970-01-01T00:00:00Z"},
+                                {"id": "custom-unknown", "window": "monthly", "remaining_fraction": 0.5, "reset_time": future},
+                                {"id": "custom-utf8", "window": "5小", "remaining_fraction": 0.5, "reset_time": future}
+                            ]
+                        }
+                    ]
+                }
+            }
+        });
+        let parsed = parse_antigravity(&data).unwrap();
+        let windows = parsed["windows"].as_array().unwrap();
+        assert_eq!(windows.len(), 3);
+        assert_eq!(windows[0]["id"], "custom-90m");
+        assert_eq!(windows[0]["durationMinutes"], 90);
+        assert_eq!(windows[0]["label"], "90m");
+        assert_eq!(windows[0]["usedPercent"], 100.0);
+
+        assert_eq!(windows[1]["id"], "custom-daily");
+        assert_eq!(windows[1]["durationMinutes"], 1440);
+        assert_eq!(windows[1]["label"], "1d");
+        assert_eq!(windows[1]["usedPercent"], 100.0);
+
+        assert_eq!(windows[2]["id"], "custom-2d");
+        assert_eq!(windows[2]["durationMinutes"], 2880);
+        assert_eq!(windows[2]["label"], "2d");
+        assert_eq!(windows[2]["usedPercent"], 0.0);
+        assert_eq!(windows[2]["resetsAt"], Value::Null);
+
+        assert_eq!(parsed["groups"][0]["models"], json!([]));
+
+        // Non-SUCCESS, wrong command name, or empty groups return None.
+        assert!(parse_antigravity(&json!({
+            "status": "ERROR",
+            "command": {"name": "usage", "data": {"groups": [{"name": "G", "buckets": [{"id": "g-5h", "window": "5h", "remaining_fraction": 1.0, "reset_time": "1970-01-01T00:00:00Z"}]}]}}
+        }))
+        .is_none());
+        assert!(parse_antigravity(&json!({
+            "status": "SUCCESS",
+            "command": {"name": "status", "data": {"groups": []}}
+        }))
+        .is_none());
+        assert!(parse_antigravity(&json!({
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": []}}
+        }))
+        .is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_antigravity_command_classifies_auth_empty_crash_invalid_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+
+        // Signed-out CLI prints auth prompt on stderr and waits 60s; we detect and kill quickly.
+        let signed_out = make_script(
+            "signed_out.sh",
+            "echo 'Authentication required. Please visit the URL to log in:' >&2\nsleep 30",
+        );
+        let started = Instant::now();
+        assert!(matches!(
+            run_antigravity_command(&signed_out, &[], Duration::from_secs(5)).await,
+            RefreshResult::Unavailable
+        ));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        // Empty groups -> Unavailable.
+        let empty = make_script(
+            "empty.sh",
+            r#"printf '%s' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}'"#,
+        );
+        assert!(matches!(
+            run_antigravity_command(&empty, &[], Duration::from_secs(5)).await,
+            RefreshResult::Unavailable
+        ));
+
+        // Unparseable output -> TemporaryFailure.
+        let bad_json = make_script("bad.sh", "echo 'not json'");
+        assert!(matches!(
+            run_antigravity_command(&bad_json, &[], Duration::from_secs(5)).await,
+            RefreshResult::TemporaryFailure(None)
+        ));
+
+        // Crash -> TemporaryFailure.
+        let crash = make_script("crash.sh", "echo 'boom' >&2; exit 2");
+        assert!(matches!(
+            run_antigravity_command(&crash, &[], Duration::from_secs(5)).await,
+            RefreshResult::TemporaryFailure(None)
+        ));
+
+        // Timeout -> TemporaryFailure.
+        let slow = make_script("slow.sh", "sleep 5");
+        assert!(matches!(
+            run_antigravity_command(&slow, &[], Duration::from_millis(150)).await,
+            RefreshResult::TemporaryFailure(None)
+        ));
+    }
+
+    #[tokio::test]
+    #[ignore = "live check: runs local agy CLI with the real HOME and prints sanitized report"]
+    async fn live_antigravity_subscription_usage() {
+        match antigravity().await {
+            RefreshResult::Available(value) => {
+                println!("{}", serde_json::to_string_pretty(&value).unwrap());
+                assert_eq!(value["provider"], "antigravity");
+                assert_eq!(value["authKind"], "subscription");
+                assert!(!value["windows"].as_array().unwrap().is_empty());
+                assert!(!value["groups"].as_array().unwrap().is_empty());
+            }
+            RefreshResult::Unavailable => panic!("antigravity usage returned Unavailable"),
+            RefreshResult::TemporaryFailure(_) => {
+                panic!("antigravity usage returned TemporaryFailure")
+            }
+        }
     }
 }

@@ -1,11 +1,13 @@
 import { useThreadReadState } from './useThreadReadState';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { ShellRail } from './ShellRail';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { AppShellNavContext, useAppShellNav } from '../components/AppShellNavContext';
 import { appPathname, appUrl } from '../lib/webBase';
-import { threadHref } from '../lib/relayRoutes';
+import { relayDeviceIdFromPath, threadHref, threadIdFromPath } from '../lib/relayRoutes';
+import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
+import { hasPreparedThread } from '../pages/threadCaches';
 import { useDesktopSelector, useDesktopStore } from './data';
 import { ActivitySection } from './ActivitySection';
 import { ClientUpdateButton } from './ClientUpdateButton';
@@ -39,9 +41,22 @@ export function DesktopShell({ children, capabilities }: { children: ReactNode; 
   const open = useCallback((target: string, newWindow = false) => {
     const thread = store.getSnapshot().threads.find(thread => thread.key === target);
     const path = thread ? threadHref(thread.id, thread.deviceId) : appPathname(target);
-    if (newWindow && capabilities.features.multiWindow && typeof host.window?.openThread === 'function') host.window.openThread(appUrl(path), { newWindow: true });
-    else if (readyRoutePath.current === path) navigate(path);
-    else startTransition(() => navigate(path));
+    if (newWindow && capabilities.features.multiWindow && typeof host.window?.openThread === 'function') {
+      host.window.openThread(appUrl(path), { newWindow: true });
+      return;
+    }
+    if (isOpeningThread(target) || isOpeningThread(path)) return;
+    const threadId = threadIdFromPath(path);
+    const deviceId = relayDeviceIdFromPath(path);
+    if (
+      threadId &&
+      !['new', 'import'].includes(threadId) &&
+      readyRoutePath.current !== path &&
+      !hasPreparedThread(threadId, deviceId)
+    ) {
+      beginOpeningThread(path);
+    }
+    navigate(path);
   }, [capabilities.features.multiWindow, host, navigate, store]);
   const newThread = useCallback(() => {
     const currentDevice = route.current.match(/^\/devices\/([^/]+)/)?.[1];

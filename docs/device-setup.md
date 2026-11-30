@@ -153,14 +153,20 @@ Cursor Agent, Google Antigravity, GitHub Copilot, OpenCode and DeepSeek Harness.
 Codex and Claude also install the ACP adapter. Grok Build, Cursor Agent and Google
 Antigravity install with their vendor's official script (not on Windows);
 Antigravity's (`curl -fsSL https://antigravity.google/cli/install.sh | bash`)
-puts `agy` in `~/.local/bin`, Pockymoe starts it as `agy acp`, and Update runs
-`agy update`. DeepSeek Harness is one npm package (`@deepseek-ai/dsh`)
+puts `agy` in `~/.local/bin`, Pockymoe starts it as `agy acp` (with mid-turn
+steering over concurrent `session/prompt`; see
+[thread interaction](thread-interaction.md#mid-turn-steering-across-harnesses)),
+and Update runs `agy update`. DeepSeek Harness is one npm package (`@deepseek-ai/dsh`)
 with ACP and its Web console built in, so it has no separate adapter; Install and
 Update use its `latest` tag, which is currently a release candidate. Updates
 preserve the detected installation owner, and a global npm installation of
 `@deepseek-ai/dsh` updates in place. Custom executables still need an externally
 managed installation. npm installs use Node `^22.19 || >=24`; without one, the
-Supervisor installs a private Node 22.
+Supervisor installs a private Node 22. Harness inventory (`GET /api/management/harnesses`)
+caches CLI `--version` output in process memory by resolved executable path,
+modification time and file size so repeated opens do not re-run every binary;
+replacing or updating a binary changes the key automatically, and failed or
+timed-out probes are suppressed briefly rather than cached as a version.
 
 Settings → VS Code installs Microsoft's VS Code CLI from Microsoft once the owner
 accepts Microsoft's licence terms, signs it in to GitHub or Microsoft, and runs

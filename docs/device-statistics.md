@@ -51,12 +51,14 @@ Future starts are excluded. Undated/invalid starts cannot be assigned to a finit
 range; `coverage.excludedUndatedTurns` reports their device-wide count for the
 selected origin without pretending to know whether they fall inside the range.
 
-`all` includes undated persisted turns in its totals/model/workspace/origin
-breakdowns. `coverage.undatedTurns` counts them. They have no daily/hourly bucket.
-Finite daily series is zero-filled in local-date order; `all` returns only dates
+`all` includes undated persisted turns in its totals/model/workspace/origin/family/agent/thread
+breakdowns. `coverage.undatedTurns` counts them. They have no daily/hourly/series bucket.
+Finite daily and `series` arrays are zero-filled in local-date order; `all` returns only dates
 with recorded executions. The totals can therefore exceed the sum of daily rows
-by the number of undated turns. Deleted threads and their orphan records are
-excluded. No unrelated devices are included; the client aggregates devices.
+by the number of undated turns. For `byThread`, turns whose thread row was deleted
+retain their usage under a single `"deleted"` aggregate entry whenever persisted
+accounting rows still exist (while excluding `history_copy_of` fork copies); other
+orphan rows are never fabricated. No unrelated devices are included; the client aggregates devices.
 
 `today` adds 24 zero-filled local-clock `hourly` rows (`hour: 0..23`). Both repeated
 fall-back hours share their clock-hour bucket; a skipped spring-forward hour stays
@@ -107,6 +109,48 @@ ambiguous labels without an explicit alias are not guessed from current settings
 - `usageTurns` counts executions with any usable token evidence.
   `partialUsageTurns` counts executions missing usage or explicitly known to have
   partial evidence (for example imported parent-only Claude history).
+
+### Cache hit rate, model families, thread lineage and efficiency
+
+- **Cache hit rate** is defined everywhere as `cachedInputTokens ÷ inputTokens`
+  (the share of prompt input satisfied from cache, since `inputTokens` already
+  includes cached reads and cache writes). A bucket or group with zero input
+  (`inputTokens == 0`) has **no hit rate (`null`, never `0`)**; time-series charts
+  leave a gap rather than interpolating across zero-input buckets.
+- **Cache savings estimate (`cacheSavingsUsd`)** sums the difference between
+  uncached input pricing and cached-read pricing across priced requests only.
+  When pricing is unavailable for cached reads, it stays `null` and the UI omits
+  the savings subtitle.
+- **Model families (`byFamily`, `series[*].byFamily`)** are classified by a
+  single helper `usage::model_family` (mirrored on the client): `gpt` (OpenAI
+  `gpt-*`, `o1`/`o3`/`o4`, `codex-*`), `claude` (including `opus`/`sonnet`/`haiku`/`fable`/`mythos`),
+  `gemini`, `deepseek`, `grok`, and `other`.
+- **Thread usage and lineage (`byThread`, `threadAncestors`)** groups usage by
+  `threadId` (top 300 by tokens, plus one `isOthers` aggregate with `othersCount`
+  and one `deleted` entry if persisted turns reference a removed thread). Each row
+  includes `parentThreadId`, `rootThreadId`, `provider`, `agentId`, per-model
+  subtotals (`models[]`), and sparse per-bucket totals (`series[]`). `threadAncestors`
+  supplies metadata for zero-turn parent/root threads referenced by active delegates
+  so clients can roll up multi-depth delegate trees accurately.
+- **Time-bucketed series (`seriesGranularity`, `series[]`)** runs in a single pass
+  in the requested timezone: `hour` for `today` (24 zero-filled clock hours),
+  `day` for `7d` and `30d`, and `day` / `week` / `month` for `all` depending on span.
+  Each bucket carries `byModel[]` and `byFamily[]` with `inputTokens`, `cachedTokens`,
+  `cacheWriteTokens`, `outputTokens`, `tokens`, `turns` and `costUsd`. Legacy
+  `daily` and `hourly` arrays remain unchanged for older clients.
+- **Per-model efficiency (`efficiency[]`) and parent-agent speed** only count
+  trustworthy `generationSpeed` snapshots where `splitMethod == "parentStreamedRequests"`
+  (see [turn token speed](turn-token-speed.md)). The API returns raw sums
+  (`speedOutputTokens`, `speedOutputTimeMs`, `firstTokenMsSum`, `firstTokenRequests`,
+  `speedTurns`) so clients divide total tokens by total time across devices instead
+  of averaging averages. When no trustworthy snapshots exist, speed and first-token
+  time stay unavailable (`—`) with the sample count shown in Info.
+- **Activity heatmap (`activity`)** returns a `7 × 24` matrix (Monday `0` through
+  Sunday `6`, local clock hours `0..23`) of turn counts in the requested timezone.
+- **Previous period (`previous`)** summarizes the immediately preceding equal-length
+  local period (yesterday for `today`, prior 7 days for `7d`, prior 30 days for `30d`,
+  and `null` for `all`), including `byFamily` and `byModel` input/cached totals for
+  hit-rate deltas.
 
 Live Claude native usage includes observed parent and child snapshots once.
 Claude imports/scheduled recovery retain parent request models and usage, but do
@@ -171,6 +215,8 @@ Fields added to existing endpoints are optional when consuming older devices.
 
 ```ts
 export type TurnOrigin = 'owner' | 'guest' | 'agent' | 'automation' | 'unknown';
+export type ModelFamily = 'gpt' | 'claude' | 'gemini' | 'deepseek' | 'grok' | 'other';
+export type SeriesGranularity = 'hour' | 'day' | 'week' | 'month';
 export interface UsageStats {
   turns: number;
   usageTurns: number;
@@ -183,6 +229,17 @@ export interface UsageStats {
   cacheWriteTokens: number;
   outputTokens: number;
   reasoningTokens: number;
+  costUsd: number | null;
+  cacheSavingsUsd?: number | null;
+  unpricedTokens: number;
+}
+export interface SeriesEntry {
+  turns: number;
+  tokens: number;
+  inputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
   costUsd: number | null;
   unpricedTokens: number;
 }
@@ -197,11 +254,45 @@ export interface StatsSummary {
     durationSamples: number;
     avgDurationMs: number | null;
     p50DurationMs: number | null;
+    speedTurns?: number;
+    speedOutputTokens?: number;
+    speedOutputTimeMs?: number;
+    firstTokenMsSum?: number;
+    firstTokenRequests?: number;
   };
   daily: Array<UsageStats & { date: string; failed: number }>;
   hourly?: Array<UsageStats & { hour: number; failed: number }>;
-  byModel: Array<UsageStats & { model: string }>;
-  byOrigin: Array<UsageStats & { origin: TurnOrigin }>;
+  byModel: Array<UsageStats & { model: string; lastActivityAt?: string | null }>;
+  byFamily?: Array<UsageStats & { family: ModelFamily; lastActivityAt?: string | null }>;
+  byAgent?: Array<UsageStats & { agent: string; lastActivityAt?: string | null }>;
+  byThread?: Array<UsageStats & {
+    threadId: string;
+    title: string;
+    workspaceId: string | null;
+    workspaceLabel: string | null;
+    provider: string | null;
+    agentId: string | null;
+    parentThreadId: string | null;
+    rootThreadId: string | null;
+    lastActivityAt: string | null;
+    deleted?: boolean;
+    isOthers?: boolean;
+    othersCount?: number;
+    models: Array<{ model: string; tokens: number; turns: number }>;
+    series: Array<{ key: string; tokens: number; costUsd: number | null; turns: number }>;
+  }>;
+  threadAncestors?: Array<{
+    threadId: string;
+    title: string;
+    workspaceId: string | null;
+    workspaceLabel: string | null;
+    provider: string | null;
+    agentId: string | null;
+    parentThreadId: string | null;
+    rootThreadId: string | null;
+    lastActivityAt: string | null;
+  }>;
+  byOrigin: Array<UsageStats & { origin: TurnOrigin; lastActivityAt?: string | null }>;
   byWorkspace: Array<UsageStats & {
     workspaceId: string; label: string; failed: number;
     lastActivityAt: string | null;
@@ -209,6 +300,53 @@ export interface StatsSummary {
   longestThreads: Array<{
     threadId: string; title: string; workspaceId: string; durationMs: number;
   }>;
+  seriesGranularity?: SeriesGranularity;
+  series?: Array<SeriesEntry & {
+    key: string;
+    byModel: Array<SeriesEntry & { model: string }>;
+    byFamily: Array<SeriesEntry & { family: ModelFamily }>;
+  }>;
+  efficiency?: Array<{
+    model: string;
+    turns: number;
+    completed: number;
+    failed: number;
+    interrupted: number;
+    durationSamples: number;
+    avgDurationMs: number | null;
+    p50DurationMs: number | null;
+    speedTurns: number;
+    speedOutputTokens: number;
+    speedOutputTimeMs: number;
+    firstTokenMsSum: number;
+    firstTokenRequests: number;
+  }>;
+  activity?: number[][];
+  previous?: {
+    turns: number;
+    completed: number;
+    failed: number;
+    interrupted: number;
+    tokens: number;
+    inputTokens: number;
+    cachedTokens: number;
+    cacheWriteTokens: number;
+    outputTokens: number;
+    reasoningTokens: number;
+    costUsd: number | null;
+    cacheSavingsUsd?: number | null;
+    unpricedTokens: number;
+    usageTurns: number;
+    partialUsageTurns: number;
+    durationSamples: number;
+    avgDurationMs: number | null;
+    p50DurationMs: number | null;
+    speedTurns: number;
+    speedOutputTokens: number;
+    speedOutputTimeMs: number;
+    byFamily: Array<{ family: ModelFamily; inputTokens: number; cachedTokens: number; tokens: number; costUsd: number | null }>;
+    byModel: Array<{ model: string; inputTokens: number; cachedTokens: number; tokens: number; costUsd: number | null }>;
+  } | null;
   activeThreads: number;
   runningTurns: number;
   coverage: {
@@ -316,10 +454,41 @@ merge equal labels in both model tables. `<synthetic>` remains in totals as mute
 these labels without changing opaque ACP session settings or rewriting old rows.
 
 Usage charts and rows share twelve `--usage-category-1` through
-`--usage-category-12` CSS tokens, with light/dark defaults that theme packs may
-override. Categories follow sorted IDs from the full account inventory, including
-cached and all-time model summaries, independently of range, metric and filters.
-Additional cycles mix the hue with foreground at different strengths. Tooltips
-and row labels keep the data readable without relying on colour. A newly learned
-or removed inventory ID can change its sorted position; unavailable historical
-models cannot be discovered from an activity-only runtime.
+`--usage-category-12` CSS tokens plus `--usage-other` and the five token-composition
+tokens (`--usage-comp-input`, `--usage-comp-cache-read`, `--usage-comp-cache-write`,
+`--usage-comp-output`, `--usage-comp-reasoning`), with light/dark defaults that
+theme packs may override. Categories follow fixed family slots or sorted IDs from
+the full account inventory, including cached and all-time summaries, independently
+of range, metric and filters; overflow beyond the chart palette folds into "Other"
+(`--usage-other`) rather than cycling colours. Tooltips, chart readouts, data-table
+toggles and row labels keep every view readable without relying on colour.
+
+### Loading, breakdown, usage map and trends
+
+- **Loading state**: while the first answers for a range/origin load, each statistics
+  block renders a final-shape skeleton reusing `.product-skeleton` (no shimmer under
+  `prefers-reduced-motion`) with a thin determinate progress bar (`Reading N devices ·
+  M returned`). Devices appear incrementally as they answer; cached copies stay visible
+  dimmed with an `"Updating"` badge until replaced, so values never flash to zero.
+  Failed or offline devices appear in the missing-statistics footer count rather than
+  as zeros, and a settled empty range renders a distinct worded empty state.
+- **Key figures row**: six summary cards (Tokens, Equivalent cost with `≥` when
+  unpriced/partial, Turns with success rate, Cache hit rate with savings estimate when
+  computable, Average & median turn duration, Parent-agent combined output speed)
+  each show neutral-colour deltas against `previous` (omitted for `all`).
+- **Breakdown & Usage map**: a "Group by" control switches the donut and sortable
+  seven-column table (including the 5-segment token composition bar and search filter)
+  across Model, Thread, Workspace, Device, Agent, Family and Origin. Thread rows roll
+  up delegates under their root thread with `AgentChip`, coloured model chips (up to
+  three + `+n`), recursive expansion, clickable titles and an inline detail card. A
+  "Table / Map" toggle renders a squarified treemap reusing shared UI `squarify`,
+  nesting delegates inside their root block (replaced by the ranked list on phone).
+  The "Usage by device" list remains immediately below the breakdown.
+- **Trends & older-device fallback**: when at least one device provides `series[]`,
+  the Trends section shows stacked bars (by Model, Family, top-6 Threads + Other, or
+  Device), the cache hit rate curve per family or per model (0–100% axis, 2 px lines,
+  point markers, explicit gaps on zero-input buckets, collision-avoided end labels,
+  crosshair readout and summary side table), the 7×24 activity heatmap, and the
+  per-model efficiency table — each with a reachable data-table view. Mixed fleets
+  display data from updated devices and name omitted older devices; fleets where no
+  device supplies `series[]` fall back cleanly to the legacy hourly/daily charts.

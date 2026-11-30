@@ -1,8 +1,9 @@
 import { changeControl } from '../test/formControls';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import { HarnessResourceSettings } from './HarnessResourceSettings';
+import { markDeviceResourceCacheStale } from '../lib/useDeviceResource';
 import { parseResourceField } from './harnessResourceModel';
 import {
   ApiError, cleanStorageThread, compactStorage, fetchContextInspectionSettings, fetchHarnessResourceSettings, fetchStorageOverview, fetchStorageSettings, pruneStorage,
@@ -241,4 +242,29 @@ it('cleans up one conversation from its menu, whatever its age, with progress on
   expect(await disk.findByText('Cleaning up 400 / 1,000', {}, { timeout: 3000 })).toBeVisible();
   expect(disk.getByRole('button', { name: 'Clean up “Thread b”' })).toBeEnabled();
   expect(disk.getByRole('button', { name: 'Clean up now' })).toBeDisabled();
+});
+
+it('shows skeletons on first read, renders cached values on remount and keeps unsaved edits on background refresh', async () => {
+  let resolveRefresh!: (value: { idleReleaseMinutes: number | null; maxLoadedThreads: number | null; maxHarnessMemoryBytes: number | null }) => void;
+  vi.mocked(fetchHarnessResourceSettings)
+    .mockResolvedValueOnce({ idleReleaseMinutes: 10, maxLoadedThreads: null, maxHarnessMemoryBytes: null })
+    .mockImplementationOnce(() => new Promise(resolve => { resolveRefresh = resolve; }));
+
+  const first = renderAt();
+  expect(screen.getAllByTestId('settings-skeleton').length).toBeGreaterThan(0);
+  await waitFor(() => expect(field('Release idle threads')).toHaveValue(10));
+  first.unmount();
+
+  markDeviceResourceCacheStale();
+  renderAt();
+  // Cached value is shown at once without a skeleton while background refresh is in flight.
+  expect(field('Release idle threads')).toHaveValue(10);
+  changeControl(field('Release idle threads'), { target: { value: '25' } });
+  expect(field('Release idle threads')).toHaveValue(25);
+
+  await act(async () => {
+    resolveRefresh({ idleReleaseMinutes: 15, maxLoadedThreads: 8, maxHarnessMemoryBytes: null });
+  });
+  // Unsaved edit survives the background refresh.
+  expect(field('Release idle threads')).toHaveValue(25);
 });

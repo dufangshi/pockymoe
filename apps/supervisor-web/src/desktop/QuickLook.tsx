@@ -7,12 +7,14 @@ import { useDesktopSelector, useDesktopStore } from './data';
 import { useDesktopSurface } from './context';
 import { formatRunTime } from './duration';
 import { resolveRequest } from './integration';
+import { useOpeningThreadKey } from '../lib/openingThread';
 import { workbenchThreadStatus } from '../pages/useWorkbenchNavigation';
 
 export function QuickLook({ threadKey, onClose, onOpen }: { threadKey: string; onClose(): void; onOpen(key: string, newWindow?: boolean): void }) {
   useI18n();
   const store = useDesktopStore();
   const surface = useDesktopSurface();
+  const openingKey = useOpeningThreadKey();
   const thread = useDesktopSelector(index => index.threads.find(thread => thread.key === threadKey));
   const activity = useDesktopSelector(index => thread ? index.activity[thread.deviceId]?.threads.find(item => item.threadId === thread.id) : undefined);
   const dialog = useRef<HTMLDivElement>(null);
@@ -69,6 +71,7 @@ export function QuickLook({ threadKey, onClose, onOpen }: { threadKey: string; o
     };
   }, [threadKey, onClose]);
   if (!thread) return null;
+  const opening = openingKey === thread.key;
   const state = thread.requests.length ? 'waiting' : workbenchThreadStatus(thread, thread.lastViewedAt ?? thread.firstIndexedCompletedAt);
   const decide = async (decision: 'approve' | 'deny') => {
     const request = thread.requests[0]; if (!request) return;
@@ -89,7 +92,7 @@ export function QuickLook({ threadKey, onClose, onOpen }: { threadKey: string; o
         <TokenUsageCost usage={activity?.tokenUsage ?? null} price={activity?.priceEstimate ?? null} {...(activity?.pricePartial ? { detailsNote: translate('desktopShell.partialPrices') } : {})} />
         {error ? <ErrorMark message={error} onRetry={() => { setError(''); void store.loadDetail(thread.deviceId, thread.id, true).catch(error => setError(String(error))); }} /> : null}
       </div>
-      <footer><button className="relay-button-primary" onClick={() => onOpen(thread.key)}>{translate('desktopShell.openThread')}</button><button className="relay-button-secondary" disabled={!surface?.multiWindow} onClick={() => onOpen(thread.key, true)}><ExternalLink size={13} data-icon="open" />{translate('desktopShell.openNewWindow')}</button>{!surface?.multiWindow ? <ErrorMark kind="unavailable" message={translate('desktopShell.multiWindowUnavailable')} /> : null}</footer>
+      <footer><button className="relay-button-primary" disabled={opening} aria-busy={opening || undefined} onClick={() => onOpen(thread.key)}>{opening ? <><span className="thread-opening-ring" aria-hidden="true" />{translate('workbench.openingThread')}</> : translate('desktopShell.openThread')}</button><button className="relay-button-secondary" disabled={!surface?.multiWindow} onClick={() => onOpen(thread.key, true)}><ExternalLink size={13} data-icon="open" />{translate('desktopShell.openNewWindow')}</button>{!surface?.multiWindow ? <ErrorMark kind="unavailable" message={translate('desktopShell.multiWindowUnavailable')} /> : null}</footer>
     </div>
   </div>, document.body);
 }

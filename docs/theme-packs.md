@@ -164,7 +164,9 @@ A pack may rely on these. Selectors outside them (internal class names, lucide
 icon classes, `data-slot`) work but can change between releases.
 
 **Tokens.** `--theme-*` and `--app-*` (main app), `--matter-*` and
-`--thread-gc-*` (shared UI, on `.thread-ui-shell` and `.thread-graph-dialog`).
+`--thread-gc-*` (shared UI, on `.thread-ui-shell` and `.thread-graph-dialog`),
+and `--git-lane-1` … `--git-lane-6`, `--git-lane-fg` and `--git-graph-radius`
+for the Git commit graph lanes and cards.
 Palettes painted by JavaScript read optional hex colors from CSS and re-read them
 when the theme changes: `--terminal-bg`, `--terminal-fg`, `--terminal-cursor`,
 `--terminal-selection` on `.terminal-panel`; `--editor-*` on an ancestor of the
@@ -207,10 +209,12 @@ with reduced motion; only short request animations need a reduced-motion rule.
   `settings-harness-picker`, `settings-harness-switch`, `settings-harness-row`;
   the theme cards are `theme-preset-card`, `theme-preset-option`,
   `theme-preset-name`, `theme-preset-meta`;
-- workbench: `.matter-thread-avatar[data-agent]` on thread rows and tabs (hidden
-  by default), `matter-agent-threads`, `matter-agent-threads-summary`,
-  `matter-agent-threads-menu`, `matter-agent-threads-item`, `matter-drawer-tools`,
-  and `--load` (0–100) inline on each device-monitor reading;
+- workbench: `.matter-thread-avatar[data-agent]` on thread rows, tabs and
+  grouped-tab menus (shown at 16×16 in Classic with the built-in harness tiles;
+  packs can resize, restyle or hide it), `matter-agent-threads`,
+  `matter-agent-threads-summary`, `matter-agent-threads-menu`,
+  `matter-agent-threads-item`, `matter-drawer-tools`, and `--load` (0–100)
+  inline on each device-monitor reading;
 - composer: the form's `data-agent` and `data-composer-busy`, `data-send-intent`
   on the send button (`send`, `queue`, `goal`), `data-toolbox-action` on toolbox
   rows, `data-effort`, `data-variant`, `thread-composer-usage-tag`;
@@ -219,8 +223,9 @@ with reduced motion; only short request animations need a reduced-motion rule.
 - Explorer: `workspace-node-icon is-<kind>`, `workspace-file-alert`;
 - thread map: `thread-map-dialog`, `thread-map-section` (`data-kind` `device` or
   `workspace`), `thread-map-tile`, both with `data-heat` (0–4) and `data-running`;
-  `thread-map-agent[data-agent]` (shows `--theme-agent-avatar` when the pack has
-  art for that agent); `thread-map-usage` (tokens and the price button),
+  `thread-map-agent[data-agent]` (shows `--theme-agent-avatar` from the active
+  pack or the shared UI's built-in tiles, falling back to a monogram only when
+  `--theme-agent-avatar` is `none` or unavailable); `thread-map-usage` (tokens and the price button),
   `thread-map-children` (the agent-thread button) and `thread-map-group` (a thread
   opened up into its agent threads); `--thread-map-heat` (default the accent),
   `--thread-map-tile` (the unheated fill), `--thread-map-spark` (the hourly bars)
@@ -265,11 +270,32 @@ Every agent maps to one canonical key (`themeAgentKey` in the shared UI): thread
 agent ids, providers and harness labels such as `claude-code` and "Claude Code"
 all become `claude`; `dsh` becomes `deepseek`; the families are claude, opencode,
 codex, deepseek, copilot, gemini, antigravity (`agy` too), grok, cursor, qwen and
-kimi. Any other agent
-uses its id as a slug. The loader turns `agents` into
-`--theme-agent-avatar` and `--theme-agent-peek` on `[data-agent="<key>"]`
-elements (`default` everywhere else), so a pack's CSS only uses the two
-variables.
+kimi. Any other agent uses its id as a slug.
+
+The shared UI ships a built-in 32×32 SVG tile set (`src/assets/agents/*.svg`,
+compiled to `src/styles/agent-art.css` via `src/assets/agents/generate.mjs`) for
+all eleven canonical families plus a generic `agent` fallback. Every host of the
+shared UI (Web, embedded Agent UI, native WebViews) gets these tiles in Classic
+without downloading a theme pack.
+
+The loader turns a pack's `agents` map into `--theme-agent-avatar` and
+`--theme-agent-peek` rules scoped under `:root[data-theme-preset="<id>"]`
+(specificity `0,3,0` on `[data-agent]` / `[data-agent="<key>"]`), while the
+built-in rules use `[data-agent]` / `[data-agent='<key>']` (`0,1,0`). Avatar art
+precedence is therefore independent of stylesheet load order:
+
+1. **Pack per-agent art** (`agents.<key>.avatar`) always wins for that harness.
+2. **Pack default art** (`agents.default.avatar`), when declared by the pack,
+   applies to every harness the pack does not list individually. Packs with a
+   distinct visual style (such as Plum Pocket's mascots) declare `default` so
+   unlisted harnesses keep the pack's own aesthetic instead of mixing in Classic
+   tiles.
+3. **Built-in shared UI tile** (`[data-agent='<key>']`, else `[data-agent]`
+   generic `agent` tile) applies in Classic, in hosts with no pack, and for any
+   unlisted harness in a pack that omits `agents.default.avatar`.
+4. **Monogram fallback** on `AgentChip` applies only when `--theme-agent-avatar`
+   is explicitly set to `none` (e.g. `:theme [data-agent] { --theme-agent-avatar: none; }`)
+   or cannot load.
 
 ### Capability flags
 

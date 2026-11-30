@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react';
 import { confirmAsync, CopyButton, ErrorMark } from '@pockymoe/thread-ui';
 import { getLocale, useI18n } from '@pockymoe/thread-ui/i18n';
 import { request } from '../lib/api';
+import { useDeviceResource } from '../lib/useDeviceResource';
 import { FormDialog } from './FormDialog';
+import { SettingsSkeleton } from './SettingsSkeleton';
 import { setupCommands, type SetupCommand } from '../lib/outsideAgentSetup';
 
 const words = {
@@ -34,16 +36,34 @@ const post = (body: unknown) => ({ method: 'POST', body: JSON.stringify(body) })
 export function OutsideAgentsSettings({ deviceId = null }: { deviceId?: string | null } = {}) {
   const apiRoot = deviceId ? `relay/devices/${encodeURIComponent(deviceId)}/api` : 'api';
   useI18n();
-  const [data, setData] = useState<Data | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  async function load() { try { setData(await request<Data>(`${apiRoot}/mcp/clients`)); setError(null); } catch (e) { setError(String(e)); } }
-  useEffect(() => { void load(); }, []);
-  const [workspaceNames, setWorkspaceNames] = useState<Record<string, string>>({});
-  useEffect(() => { request<{ id: string; label: string }[]>('api/workspaces').then(list => setWorkspaceNames(Object.fromEntries(list.map(w => [w.id, w.label])))).catch(() => {}); }, []);
+  const resource = useDeviceResource<Data>(
+    deviceId,
+    'mcp/clients',
+    () => request<Data>(`${apiRoot}/mcp/clients`),
+  );
+  const workspacesRes = useDeviceResource<Record<string, string>>(
+    deviceId,
+    'workspaces/labels',
+    async () => {
+      const list = await request<{ id: string; label: string }[]>(`${apiRoot}/workspaces`);
+      return Array.isArray(list) ? Object.fromEntries(list.map(w => [w.id, w.label])) : {};
+    },
+  );
+  const data = resource.data ?? null;
+  const workspaceNames = workspacesRes.data ?? {};
+  const [actionError, setActionError] = useState<string | null>(null);
+  const error = actionError ?? (resource.error ? String(resource.error) : null);
+  async function load() {
+    setActionError(null);
+    await resource.reload();
+  }
   async function revoke(client: Client) {
     const confirmed = await confirmAsync({ title: text('revokeTitle').replace('{name}', client.clientName), description: text('revokeBody'), confirmLabel: text('revoke') });
     if (!confirmed) return;
-    try { await request(`${apiRoot}/mcp/clients/${encodeURIComponent(client.id)}`, { method: 'DELETE' }); await load(); } catch (e) { setError(String(e)); }
+    try {
+      await request(`${apiRoot}/mcp/clients/${encodeURIComponent(client.id)}`, { method: 'DELETE' });
+      await load();
+    } catch (e) { setActionError(String(e)); }
   }
   const time = (seconds: number) => new Date(seconds * 1000).toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' });
   const callClient = (call: Call) => call.clientName ?? (call.client === 'local-stdio' ? text('stdioClient') : text('revokedClient'));
@@ -56,12 +76,18 @@ export function OutsideAgentsSettings({ deviceId = null }: { deviceId?: string |
       {data && <><h4 className="text-xs font-semibold">{text('http')}</h4><div className="flex gap-2"><code className="min-w-0 break-all text-xs">{data.endpoint}</code><CopyButton value={data.endpoint} label={text('copy')} /></div>{rows(setup.http)}</>}
     </div></details>
     <h3 className="text-[13px] font-semibold">{text('clients')}</h3>
-    {data?.clients.length === 0 && <p>{text('empty')}</p>}
-    {data?.clients.map(client => <div key={client.id} className="flex items-center gap-3 rounded border border-[var(--theme-border)] px-3 py-2">
-      <div className="min-w-0 flex-1"><b className="block truncate" title={client.clientName}>{client.clientName}</b>
-        <p className="settings-note text-xs">{text(client.access)} · {client.workspaces?.map(id => workspaceNames[id] ?? id).join(', ') ?? text('all')} · {text('lastUse')} {time(client.lastUsedAt)}</p></div>
-      <button className="relay-button-secondary shrink-0 px-3 py-2 text-[var(--status-danger-fg)]" onClick={() => void revoke(client)}>{text('revoke')}</button>
-    </div>)}
+    {resource.loading && !data ? (
+      <SettingsSkeleton rows={2} label={text('loading')} />
+    ) : (
+      <>
+        {data?.clients.length === 0 && <p>{text('empty')}</p>}
+        {data?.clients.map(client => <div key={client.id} className="flex items-center gap-3 rounded border border-[var(--theme-border)] px-3 py-2">
+          <div className="min-w-0 flex-1"><b className="block truncate" title={client.clientName}>{client.clientName}</b>
+            <p className="settings-note text-xs">{text(client.access)} · {client.workspaces?.map(id => workspaceNames[id] ?? id).join(', ') ?? text('all')} · {text('lastUse')} {time(client.lastUsedAt)}</p></div>
+          <button className="relay-button-secondary shrink-0 px-3 py-2 text-[var(--status-danger-fg)]" onClick={() => void revoke(client)}>{text('revoke')}</button>
+        </div>)}
+      </>
+    )}
     <details><summary>{text('calls')}</summary><div>{data?.calls.map((call, index) => <div key={index} className="border-b border-[var(--theme-border)] py-2 text-xs"><p className="break-all"><b>{call.tool.replace(/^pockymoe_/, '')}</b> · {call.result} · {callClient(call)}</p><p className="settings-note">{time(call.time)}{call.target && <> · <span className="break-all">{call.target}</span></>}</p></div>)}</div></details>
   </section>;
 }

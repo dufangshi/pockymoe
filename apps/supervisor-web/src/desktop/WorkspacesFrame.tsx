@@ -10,7 +10,9 @@ import { useDesktopSelector } from './data';
 import { useWorkbenchNavigation } from '../pages/useWorkbenchNavigation';
 import { appUrl } from '../lib/webBase';
 import { workbenchUrls } from '../lib/workbenchUrls';
-import { currentRelayScopedPath, relayScopedPath, workspacesHref } from '../lib/relayRoutes';
+import { currentRelayScopedPath, relayDeviceIdFromPath, relayScopedPath, threadIdFromPath, workspacesHref } from '../lib/relayRoutes';
+import { beginOpeningThread, isOpeningThread, threadKeyFromHref } from '../lib/openingThread';
+import { hasPreparedThread } from '../pages/threadCaches';
 import { prText } from '../components/git/pr/text';
 import { useAppShellNav } from '../components/AppShellNavContext';
 import { RecentThreadMenu } from '../components/RecentThreadMenu';
@@ -34,6 +36,16 @@ export function WorkspacesFrame({ deviceId, children, sharedOnly }: { deviceId: 
   const desktop = useDesktopWorkbench(navigation);
   const surface = useDesktopSurface();
   const shell = useAppShellNav(); const navigate = useNavigate();
+  const navigateThread = (href: string) => {
+    const targetKey = threadKeyFromHref(href);
+    if (targetKey && isOpeningThread(targetKey)) return;
+    if (targetKey) {
+      const nextId = threadIdFromPath(href);
+      const nextDevice = relayDeviceIdFromPath(href);
+      if (nextId && !hasPreparedThread(nextId, nextDevice)) beginOpeningThread(href);
+    }
+    navigate(href);
+  };
   const actions = <div className="desktop-workspace-actions">
     {!sharedOnly && <Link to={currentRelayScopedPath('/workspaces/new')}><Plus size={16} aria-hidden />{translate('files.addWorkspace')}</Link>}
     {!sharedOnly && <Link to={currentRelayScopedPath('/threads/import')}><FileInput size={16} aria-hidden />{translate('files.importSession')}</Link>}
@@ -41,11 +53,11 @@ export function WorkspacesFrame({ deviceId, children, sharedOnly }: { deviceId: 
     <button onClick={surface?.openMap}><LayoutDashboard size={16} aria-hidden />{translate('workbench.threadMap')}</button>
   </div>;
   return <div className="thread-ui-shell thread-ui-viewport-constrained desktop-workspaces-shell" data-theme-effective={shell?.effectiveTheme} data-theme-mode={shell?.themeMode}>
-    <MatterWorkbench homeHref={appUrl('/')} title={translate('files.workspaces')} options={workbenchUrls({ ...navigation, ...desktop, workspaceControlsEnabled: false, emptyWorkspace: true, activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onSearch: () => {}, onNavigate: navigate,
+    <MatterWorkbench homeHref={appUrl('/')} title={translate('files.workspaces')} options={workbenchUrls({ ...navigation, ...desktop, workspaceControlsEnabled: false, emptyWorkspace: true, activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onSearch: () => {}, onNavigate: navigateThread,
       // The one device switcher (issue #115): the account's devices and those shared with it.
       sidebarHeader: <div className="desktop-workspace-device"><IndexedDeviceSwitcher currentId={deviceId} hrefFor={workspacesHref} /></div>,
       sidebarLeading: <>{actions}{desktop.sidebarLeading}</>,
-      renderThreadMenu: (thread, context) => <RecentThreadMenu thread={thread} context={context} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigate} />,
+      renderThreadMenu: (thread, context) => <RecentThreadMenu thread={thread} context={context} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigateThread} />,
     })} settings={relayModeActive() ? <RelayUserMenu rail /> : <button aria-label={translate('desktopShell.settings')} onClick={shell?.openSettings}><Settings data-icon="settings" /></button>} newThread={null} actions={null} threadMenu={null} connection={null} explorer={null} revealExplorer={0}>
       <div className="desktop-workspaces-scroll">{children}</div>
     </MatterWorkbench>
