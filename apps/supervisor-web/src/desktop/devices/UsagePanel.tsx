@@ -5,7 +5,17 @@ import { ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
 import { ErrorMark, MiddleName } from '@pockymoe/thread-ui';
 import { useI18n } from '@pockymoe/thread-ui/i18n';
 import { compact, exact, type StatsRange, type TurnOrigin } from './model';
-import { accountUsage, costLabel, metricValue, type UsageMetric, type UsageRow, type UsageSource } from './usage';
+import {
+  costLabel,
+  mergeAccountBreakdowns,
+  mergeAccountSeries,
+  metricValue,
+  type BreakdownDimension,
+  type UsageMetric,
+  type UsageRow,
+  type UsageSource,
+} from './usage';
+import { UsageBreakdown } from './UsageBreakdown';
 import { UsageBreakdownSkeleton, UsageProgressBar, type UsageLoadingInfo } from './UsageSkeleton';
 import type { DesktopIndex } from '../data/types';
 
@@ -25,8 +35,11 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
   const activeSources = isLoading && loading
     ? sources.filter(source => Boolean(source.summary) || Boolean(!source.summary && source.activity && range === 'all' && !origin) || !loading.pendingIds.has(source.deviceId))
     : sources;
-  const data = accountUsage(activeSources, index, range, metric, origin);
+  const data = mergeAccountBreakdowns(activeSources, index, range, metric, origin);
+  const seriesInfo = mergeAccountSeries(activeSources, range, origin);
   const { deviceColor, usageColor } = useUsageColors(index.devices.map(device => device.id).concat(sources.map(source => source.deviceId)), data.models.map(row => row.id));
+  const [dimension, setDimension] = useState<BreakdownDimension>('model');
+  const [viewMode, setViewMode] = useState<'table' | 'map'>('table');
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const anchor = useRef<{ element: HTMLElement; top: number } | null>(null);
   useLayoutEffect(() => {
@@ -40,21 +53,17 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
       anchor.current = null;
     }
   }, [expanded]);
-  const [focused, setFocused] = useState<string | null>(null);
   const [page, setPage] = useState(0);
-  const modelTotal = data.models.reduce((sum, row) => sum + metricValue(row, metric), 0);
   const maximum = Math.max(1, ...data.devices.map(row => metricValue(row, metric)));
   const value = (row: UsageRow) => row.unknown || metric === 'tokens' && row.tokenUnknown && !row.tokens ? '—' : metric === 'tokens' ? compact(row.tokens) : costLabel(row);
   const priceInfo = (row: UsageRow) => row.costUsd == null ? t('desktopDevices.priceUnknown') : row.unpricedTokens ? t('desktopDevices.priceCoverage', { tokens: exact(row.unpricedTokens) }) : t('desktopDevices.unpricedUnknown');
   const breakdown = (row: UsageRow) => row.tokenUnknown && !row.tokens ? t('desktopDevices.unknownUsage') : t('desktopDevices.usageBreakdown', { input: row.inputTokens == null ? '—' : exact(row.inputTokens), read: row.cachedTokens == null ? '—' : exact(row.cachedTokens), write: row.cacheWriteTokens == null ? '—' : exact(row.cacheWriteTokens), output: row.outputTokens == null ? '—' : exact(row.outputTokens), reasoning: row.reasoningTokens == null ? '—' : exact(row.reasoningTokens) });
   const originHint = t('desktopDevices.turnOrigins', Object.fromEntries(Object.entries(data.origins).map(([key, count]) => [key, exact(count)])));
-  const focusedRow = data.models.find(row => row.id === focused);
   const exactCost = (row: UsageRow) => row.costUsd == null ? '—' : `${row.unpricedTokens || row.partial ? '≥ ' : ''}$${formatNumber(row.costUsd, { maximumSignificantDigits: 12 })}`;
   const fullValue = (row: UsageRow) => row.unknown || metric === 'tokens' && row.tokenUnknown && !row.tokens ? '—' : metric === 'tokens' ? `${exact(row.tokens)} ${t('desktopDevices.tokens')}` : exactCost(row);
   const modelName = (row: UsageRow) => <span className="pd-model-name" data-muted={row.id === '<synthetic>' || undefined}><i style={{ background: usageColor(row.id) }} /><MiddleName name={row.label || t('desktopDevices.unknownModel')} /><Info label={t('desktopDevices.fullModelName')} message={row.label} /></span>;
   const usageNumber = (content: ReactNode, info?: ReactNode) => <span className="pd-usage-number"><span>{content}</span><span>{info}</span></span>;
   const modelNumbers = (row: UsageRow) => <><td data-label={t('desktopDevices.turnsColumn')} title={originHint}>{compact(row.turns)}</td><td data-label={t('desktopDevices.tokens')}>{usageNumber(<span title={exact(row.tokens)}>{row.tokenUnknown && !row.tokens ? '—' : compact(row.tokens)}</span>, <Info message={breakdown(row)} />)}</td><td data-label={t('desktopDevices.cost')} title={exactCost(row)}>{usageNumber(costLabel(row), row.costUsd == null || row.unpricedTokens || row.partial ? <Info message={priceInfo(row)} /> : null)}</td></>;
-  const emptyNote = modelTotal ? null : metric === 'cost' && data.total.costUsd == null ? t('desktopDevices.priceUnknown') : data.total.tokenUnknown ? t('desktopDevices.unknownUsage') : !data.models.length ? t('desktopDevices.noModels') : null;
   // A device with no usage in this range is not news, and one with no statistics is only counted.
   const used = data.devices.filter(row => !row.unknown && metricValue(row, metric) > 0);
   const missing = data.devices.filter(row => row.unknown).length;
@@ -63,7 +72,13 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
   const cachedSummaries = activeSources.filter(source => Boolean(source.summary));
   const allShownRefreshing = isLoading && Boolean(loading) && cachedSummaries.length > 0 && cachedSummaries.every(source => loading!.refreshingIds.has(source.deviceId));
   const isEmptyRange = !isLoading && !data.total.unknown && data.total.turns === 0 && data.models.length === 0;
-  let offset = 0;
+  const unsupportedNotice = dimension === 'thread'
+    ? { allUnsupported: data.threadsSupported === 0 && data.threadsUnsupported.length > 0, supportedCount: data.threadsSupported, unsupportedDevices: data.threadsUnsupported }
+    : dimension === 'agent'
+      ? { allUnsupported: data.agentsSupported === 0 && data.agentsUnsupported.length > 0, supportedCount: data.agentsSupported, unsupportedDevices: data.agentsUnsupported }
+      : dimension === 'family'
+        ? { allUnsupported: data.familiesSupported === 0 && data.familiesUnsupported.length > 0, supportedCount: data.familiesSupported, unsupportedDevices: data.familiesUnsupported }
+        : { allUnsupported: false, supportedCount: activeSources.length, unsupportedDevices: [] as string[] };
   return <section className="pd-account-usage" aria-label={t('desktopDevices.accountUsage')}>
     <header className="pd-usage-header">
       <h2>{t('desktopDevices.accountUsage')}</h2>
@@ -80,22 +95,31 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
       </div>
       {missing ? <footer className="pd-usage-footer"><span className="pd-usage-missing">{t('desktopDevices.usageMissingDevices', { count: missing })}<Info message={t('desktopDevices.usageMissingHint')} /></span></footer> : null}
     </> : <>
-    <div className="pd-account-models" data-refreshing={allShownRefreshing || undefined}>
-      <div className="pd-donut-wrap"><svg className="pd-donut" viewBox="0 0 180 180" role="group" aria-label={t('desktopDevices.models')} onMouseLeave={() => setFocused(null)}>
-        <circle cx="90" cy="90" r="64" fill="none" stroke="var(--theme-hover)" strokeWidth="22" />
-        {data.models.filter(row => metricValue(row, metric) > 0).map(row => {
-          const share = metricValue(row, metric) / modelTotal, start = offset; offset += share;
-          const label = `${row.label} · ${metric === 'tokens' ? exact(row.tokens) : exactCost(row)} · ${(share * 100).toFixed(1)}%`;
-          return <circle key={row.id} cx="90" cy="90" r="64" fill="none" stroke={usageColor(row.id)} strokeWidth={focused === row.id ? 26 : 22} pathLength="1" strokeDasharray={`${share} ${1 - share}`} strokeDashoffset={-start} transform="rotate(-90 90 90)" tabIndex={0} aria-label={label} onFocus={() => setFocused(row.id)} onBlur={() => setFocused(null)} onMouseEnter={() => setFocused(row.id)}><title>{label}</title></circle>;
-        })}
-        <text x="90" y="86" textAnchor="middle" className="pd-donut-value" style={{ fontSize: metric === 'cost' ? 17 : 21 }}>{value(data.total)}</text><text x="90" y="105" textAnchor="middle" className="pd-donut-caption">{t(metric === 'tokens' ? 'desktopDevices.tokens' : 'desktopDevices.cost')}</text>
-      </svg>{focusedRow ? <div role="tooltip" className="pd-donut-tip">{focusedRow.label} · {metric === 'tokens' ? exact(focusedRow.tokens) : exactCost(focusedRow)}</div> : null}
-      {emptyNote ? <span className="pd-donut-empty">{emptyNote}</span> : null}</div>
-      <table className="pd-usage-table"><thead><tr><th scope="col">{t('desktopDevices.model')}</th><th scope="col">{t('desktopDevices.turnsColumn')}</th><th scope="col" aria-sort={metric === 'tokens' ? 'descending' : 'none'}>{t('desktopDevices.tokens')}</th><th scope="col" aria-sort={metric === 'cost' ? 'descending' : 'none'}>{t('desktopDevices.cost')}</th><th scope="col">{t('desktopDevices.share')}</th></tr></thead><tbody>
-        {data.models.map(row => <tr key={row.id} data-active={focused === row.id || undefined} onMouseEnter={() => setFocused(row.id)} onMouseLeave={() => setFocused(null)}><th scope="row" aria-label={row.label}>{modelName(row)}</th>{modelNumbers(row)}<td data-label={t('desktopDevices.share')}>{modelTotal && (metric !== 'cost' || row.costUsd != null) ? `${(metricValue(row, metric) / modelTotal * 100).toFixed(1)}%` : '—'}</td></tr>)}
-        {!data.models.length ? <tr><td colSpan={5} className="pd-table-empty">{t(data.total.unknown ? 'desktopDevices.usageNeedsUpdate' : data.total.turns ? 'desktopDevices.noModels' : 'desktopDevices.noUsage')}{data.partial && !data.total.unknown ? <Info message={t('desktopDevices.usagePartial')} /> : null}{data.total.unknown && range !== 'all' && onShowAll ? <button className="pd-link" onClick={onShowAll}>{t('desktopDevices.usageShowAll')}</button> : null}</td></tr> : null}
-      </tbody><tfoot><tr><th scope="row">{t('desktopDevices.total')}</th><td data-label={t('desktopDevices.turnsColumn')} title={originHint}>{data.total.unknown ? '—' : compact(data.total.turns)}</td><td data-label={t('desktopDevices.tokens')} title={exact(data.total.tokens)}>{usageNumber(data.total.unknown || data.total.tokenUnknown && !data.total.tokens ? '—' : compact(data.total.tokens))}</td><td data-label={t('desktopDevices.cost')} title={exactCost(data.total)}>{usageNumber(costLabel(data.total), data.total.unpricedTokens || data.total.partial || data.total.costUsd == null ? <Info message={priceInfo(data.total)} /> : null)}</td><td /></tr></tfoot></table>
-    </div>
+    <UsageBreakdown
+      dimension={dimension}
+      onDimension={setDimension}
+      viewMode={viewMode}
+      onViewMode={setViewMode}
+      showMapToggle={false}
+      metric={metric}
+      range={range}
+      models={data.models}
+      threads={data.threads}
+      workspaces={data.workspaces}
+      devices={data.devices}
+      agents={data.agents}
+      families={data.families}
+      originRows={data.originRows}
+      total={data.total}
+      partial={data.partial}
+      origins={data.origins}
+      multiDevice={sources.length > 1}
+      unsupportedNotice={unsupportedNotice}
+      bucketKeys={seriesInfo.buckets.map(b => b.key)}
+      granularity={seriesInfo.granularity}
+      refreshing={allShownRefreshing}
+      {...(onShowAll ? { onShowAll } : {})}
+    />
     <section className="pd-device-usage" aria-label={t('desktopDevices.usageByDevice')}><header><h3>{t('desktopDevices.usageByDevice')}</h3>{data.partial ? <Info message={t('desktopDevices.usagePartial')} /> : null}</header>
       {!used.length && !missing && !isLoading ? <p className="pd-row-empty">{t('desktopDevices.usageNoneInRange')}</p> : null}
       {visible.map(device => {

@@ -1,8 +1,8 @@
 import { afterEach, expect, it } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import type { DesktopIndex } from '../data/types';
-import { accountUsage, costLabel, normalizeModelName } from './usage';
-import { money, categoryColor, partialSummary, type StatsSummary } from './model';
+import { accountUsage, buildThreadTree, compositionSegments, costLabel, mergeAccountActivity, mergeAccountBreakdowns, mergeAccountEfficiency, mergeAccountKpis, mergeAccountSeries, modelFamily, normalizeModelName } from './usage';
+import { cacheHitRate, formatDeltaPct, formatDeltaPoints, money, categoryColor, partialSummary, type StatsSummary } from './model';
 const index = { accountId: 'a', devices: [], workspaces: [], threads: [], activity: {}, extras: {}, pulseKeys: [], hydrated: true, refreshing: false, error: null } as DesktopIndex;
 const summary = (): StatsSummary => ({ ...partialSummary(index, 'a', 'today', 'UTC'), totals: { turns: 5, completed: 4, failed: 1, interrupted: 0, inputTokens: 8000, outputTokens: 2000, cachedTokens: 3000, avgDurationMs: 100, p50DurationMs: 100, costUsd: 6, unpricedTokens: 2000 }, byModel: [{ model: 'Fast', turns: 4, tokens: 8000, costUsd: 1 }, { model: 'Premium', turns: 1, tokens: 2000, costUsd: 5, unpricedTokens: 2000 }], byWorkspace: [{ workspaceId: 'same', label: 'Code', turns: 5, tokens: 10000, costUsd: 6, lastActivityAt: '2026-11-01' }] });
 afterEach(() => setLocale('en', false));
@@ -97,4 +97,118 @@ it('assigns twelve distinct categories in stable ID order and varies reused hues
   expect(new Set(colors).size).toBe(30);
   expect(new Set(colors.slice(0, 12)).size).toBe(12);
   expect(categoryColor(ids[5]!, [...ids].reverse())).toBe(colors[5]);
+});
+
+it('mirrors Rust modelFamily classification across providers, aliases and tuples', () => {
+  const cases: [string, string][] = [
+    ['gpt-6.1-sol', 'gpt'],
+    ['o1-preview', 'gpt'],
+    ['o3-mini', 'gpt'],
+    ['o4-mini', 'gpt'],
+    ['codex-mini', 'gpt'],
+    ['openai/gpt-6-astra', 'gpt'],
+    ['claude-opus-5-5', 'claude'],
+    ['claude-fable-5-2', 'claude'],
+    ['sonnet[1m]', 'claude'],
+    ['opus', 'claude'],
+    ['haiku', 'claude'],
+    ['fable', 'claude'],
+    ['gemini-4-neon', 'gemini'],
+    ['google/gemini-3.1-pro-preview', 'gemini'],
+    ['deepseek-v4-flash', 'deepseek'],
+    ['d4-pro', 'deepseek'],
+    ['["remote-codex","grok-4.7"]', 'grok'],
+    ['glm-5.1', 'other'],
+    ['<synthetic>', 'other'],
+    ['unknown', 'other'],
+  ];
+  for (const [raw, expected] of cases) expect(modelFamily(raw)).toBe(expected);
+});
+
+it('computes cache hit rate as cached/input with null for zero input and neutral deltas', () => {
+  expect(cacheHitRate(800, 1000)).toBeCloseTo(0.8);
+  expect(cacheHitRate(0, 1000)).toBe(0);
+  expect(cacheHitRate(0, 0)).toBeNull();
+  expect(cacheHitRate(50, 0)).toBeNull();
+  expect(cacheHitRate(undefined, 1000)).toBeNull();
+  expect(formatDeltaPct(200, 100)).toEqual({ arrow: '↑', text: '100%' });
+  expect(formatDeltaPct(75, 100)).toEqual({ arrow: '↓', text: '25.0%' });
+  expect(formatDeltaPct(100, 0)).toBeNull();
+  expect(formatDeltaPoints(0.85, 0.8)).toEqual({ arrow: '↑', text: '5.0 pp' });
+  expect(formatDeltaPoints(0.7, null)).toBeNull();
+  expect(compositionSegments({ inputTokens: 1000, cachedTokens: 600, cacheWriteTokens: 100, outputTokens: 200, reasoningTokens: 50 }))
+    .toEqual({ uncachedInput: 300, cacheRead: 600, cacheWrite: 100, output: 150, reasoning: 50, total: 1200 });
+});
+
+it('rolls up multi-depth thread lineages including zero-turn root ancestors across devices', () => {
+  const devA = summary();
+  devA.byThread = [
+    { threadId: 'child', title: 'token-stats', workspaceId: 'w1', workspaceLabel: 'remoteCodex', provider: 'acp', agentId: 'antigravity', parentThreadId: 'root', rootThreadId: 'root', lastActivityAt: '2026-11-29T15:00:00Z', turns: 3, tokens: 9000, inputTokens: 8000, cachedTokens: 7000, outputTokens: 1000, costUsd: 3, models: [{ model: 'gemini-4-neon', tokens: 9000, turns: 3 }], series: [{ key: '15', tokens: 9000, costUsd: 3, turns: 3 }] },
+    { threadId: 'grand', title: 'leaf-check', workspaceId: 'w1', workspaceLabel: 'remoteCodex', provider: 'codex', agentId: null, parentThreadId: 'child', rootThreadId: 'root', lastActivityAt: '2026-11-29T16:00:00Z', turns: 1, tokens: 1000, inputTokens: 800, cachedTokens: 400, outputTokens: 200, costUsd: 1, models: [{ model: 'gpt-6.1-sol', tokens: 1000, turns: 1 }], series: [{ key: '16', tokens: 1000, costUsd: 1, turns: 1 }] },
+  ];
+  devA.threadAncestors = [
+    { threadId: 'root', title: 'thread ui优化', workspaceId: 'w1', workspaceLabel: 'remoteCodex', provider: 'claude', agentId: 'claude', parentThreadId: null, rootThreadId: null },
+  ];
+  const devOld = summary(); // no byThread -> old device
+  const tree = buildThreadTree([{ deviceId: 'a', name: 'Ubuntu', summary: devA }, { deviceId: 'old', name: 'OldMac', summary: devOld }], index, 'tokens');
+  expect(tree.supportedCount).toBe(1);
+  expect(tree.unsupported).toEqual(['OldMac']);
+  expect(tree.roots).toHaveLength(1);
+  const root = tree.roots[0]!;
+  expect(root.title).toBe('thread ui优化');
+  expect(root.descendantCount).toBe(2);
+  expect(root.total.tokens).toBe(10000);
+  expect(root.self.tokens).toBe(0);
+  expect(root.models.map(m => m.model)).toEqual(['gemini-4-neon', 'gpt-6.1-sol']);
+  expect(root.children).toHaveLength(1);
+  expect(root.children[0]!.children).toHaveLength(1);
+  expect(root.children[0]!.total.tokens).toBe(10000);
+});
+
+it('merges series (coarsening mixed granularities), activity, efficiency and KPIs across devices', () => {
+  const s1 = summary();
+  s1.totals.cacheSavingsUsd = 10;
+  s1.totals.speedTurns = 2; s1.totals.speedOutputTokens = 1000; s1.totals.speedOutputTimeMs = 10000;
+  s1.byFamily = [{ family: 'gpt', turns: 4, tokens: 8000, inputTokens: 6000, cachedTokens: 3000, outputTokens: 2000, costUsd: 1 }];
+  s1.byAgent = [{ agent: 'codex', turns: 4, tokens: 8000, costUsd: 1 }];
+  s1.seriesGranularity = 'day';
+  s1.series = [{ key: '2026-11-29', turns: 4, tokens: 8000, inputTokens: 6000, cachedTokens: 3000, cacheWriteTokens: 0, outputTokens: 2000, costUsd: 1, unpricedTokens: 0, byModel: [{ model: 'gpt-6.1-sol', turns: 4, tokens: 8000, inputTokens: 6000, cachedTokens: 3000, cacheWriteTokens: 0, outputTokens: 2000, costUsd: 1, unpricedTokens: 0 }], byFamily: [{ family: 'gpt', turns: 4, tokens: 8000, inputTokens: 6000, cachedTokens: 3000, cacheWriteTokens: 0, outputTokens: 2000, costUsd: 1, unpricedTokens: 0 }] }];
+  s1.efficiency = [{ model: 'gpt-6.1-sol', turns: 4, completed: 3, failed: 1, interrupted: 0, durationSamples: 4, avgDurationMs: 4000, p50DurationMs: 3000, speedTurns: 2, speedOutputTokens: 1000, speedOutputTimeMs: 10000, firstTokenMsSum: 800, firstTokenRequests: 4 }];
+  s1.activity = Array.from({ length: 7 }, (_, d) => Array.from({ length: 24 }, (_, h) => (d === 6 && h === 18 ? 4 : 0)));
+  s1.previous = { turns: 2, completed: 2, failed: 0, interrupted: 0, tokens: 5000, inputTokens: 4000, cachedTokens: 1000, cacheWriteTokens: 0, outputTokens: 1000, reasoningTokens: 0, costUsd: 0.5, unpricedTokens: 0, usageTurns: 2, partialUsageTurns: 0, durationSamples: 2, avgDurationMs: 2000, p50DurationMs: 2000, speedTurns: 1, speedOutputTokens: 200, speedOutputTimeMs: 4000, byFamily: [{ family: 'gpt', inputTokens: 4000, cachedTokens: 1000, tokens: 5000, costUsd: 0.5 }], byModel: [] };
+
+  const s2 = summary();
+  s2.totals.speedTurns = 1; s2.totals.speedOutputTokens = 3000; s2.totals.speedOutputTimeMs = 10000;
+  s2.seriesGranularity = 'month';
+  s2.series = [{ key: '2026-11', turns: 1, tokens: 2000, inputTokens: 1000, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 1000, costUsd: 2, unpricedTokens: 0, byModel: [], byFamily: [{ family: 'gpt', turns: 1, tokens: 2000, inputTokens: 1000, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 1000, costUsd: 2, unpricedTokens: 0 }] }];
+  s2.efficiency = [{ model: 'gpt-6.1-sol', turns: 1, completed: 1, failed: 0, interrupted: 0, durationSamples: 1, avgDurationMs: 9000, p50DurationMs: 9000, speedTurns: 1, speedOutputTokens: 3000, speedOutputTimeMs: 10000, firstTokenMsSum: 200, firstTokenRequests: 1 }];
+
+  const sources = [{ deviceId: 'a', name: 'A', summary: s1 }, { deviceId: 'b', name: 'B', summary: s2 }];
+  const kpis = mergeAccountKpis(sources);
+  // Weighted speed: (1000 + 3000) * 1000 / (10000 + 10000) = 200 tok/s (NOT average of 100 and 300 if times differed).
+  expect(kpis.combinedSpeedTokPerSec).toBeCloseTo(200);
+  expect(kpis.cacheSavingsUsd).toBe(10);
+  expect(kpis.previous.hasData).toBe(true);
+  expect(kpis.previous.byFamily.get('gpt')?.cachedTokens).toBe(1000);
+
+  const series = mergeAccountSeries(sources, 'all');
+  expect(series.granularity).toBe('month');
+  expect(series.buckets).toHaveLength(1);
+  expect(series.buckets[0]!.key).toBe('2026-11');
+  expect(series.buckets[0]!.tokens).toBe(10000);
+
+  const eff = mergeAccountEfficiency(sources);
+  expect(eff.rows[0]!.avgDurationMs).toBeCloseTo(5000); // (4000*4 + 9000*1)/5
+  expect(eff.rows[0]!.avgFirstTokenMs).toBeCloseTo(200); // (800 + 200) / (4 + 1)
+  expect(eff.rows[0]!.combinedSpeedTokPerSec).toBeCloseTo(200);
+
+  const act = mergeAccountActivity(sources);
+  expect(act.supportedCount).toBe(1);
+  expect(act.unsupported).toEqual(['B']);
+  expect(act.matrix[6]![18]).toBe(4);
+
+  const bd = mergeAccountBreakdowns(sources, index, 'today', 'tokens');
+  expect(bd.familiesSupported).toBe(1);
+  expect(bd.familiesUnsupported).toEqual(['B']);
+  expect(bd.agentsSupported).toBe(1);
 });
