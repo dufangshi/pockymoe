@@ -7,6 +7,8 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AutomationBatchItemResultDto,
+  AutomationBatchResultDto,
   AutomationDefinition,
   AutomationDto,
   AutomationPreviewDto,
@@ -33,8 +35,33 @@ export function errorText(caught: unknown) {
   return caught instanceof ApiError ? caught.payload.message : caught instanceof Error ? caught.message : translate('schedules.actionFailed');
 }
 
+export const BATCH_CONTROL_LIMIT = 200;
+
+export function isBatchUnsupportedError(caught: unknown): boolean {
+  return caught instanceof ApiError && caught.statusCode === 404;
+}
+
 export function controlAutomation(device: ScheduleDevice, threadId: string, automationId: string, op: 'pause' | 'resume' | 'cancel') {
   return deviceRequest<AutomationDto>(device.id, automationPath(threadId, automationId, op), { method: 'POST' });
+}
+/** Device-wide owner batch control (`POST /api/automations/{cancel,pause,resume}`), chunked to 200 IDs. */
+export async function batchControlAutomations(
+  device: ScheduleDevice,
+  op: 'pause' | 'resume' | 'cancel',
+  ids: string[],
+): Promise<AutomationBatchResultDto> {
+  if (!ids.length) return { results: [] };
+  const merged: AutomationBatchItemResultDto[] = [];
+  for (let offset = 0; offset < ids.length; offset += BATCH_CONTROL_LIMIT) {
+    const chunk = ids.slice(offset, offset + BATCH_CONTROL_LIMIT);
+    const response = await deviceRequest<AutomationBatchResultDto>(
+      device.id,
+      `api/automations/${op}`,
+      { method: 'POST', body: JSON.stringify({ ids: chunk }) },
+    );
+    merged.push(...(response.results ?? []));
+  }
+  return { results: merged };
 }
 export function runAutomationNow(device: ScheduleDevice, threadId: string, automationId: string, clientRequestId: string) {
   return deviceRequest<AutomationRunNowDto>(device.id, automationPath(threadId, automationId, 'run'), { method: 'POST', body: JSON.stringify({ clientRequestId }) });

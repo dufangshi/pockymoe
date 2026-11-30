@@ -234,6 +234,19 @@ impl Supervisor {
             }
             tokio::time::sleep(PRUNE_PAUSE).await;
         }
+        loop {
+            let state = self.clone();
+            let purged = tokio::task::spawn_blocking(move || {
+                state.db.with(|c| {
+                    maintenance::purge_cancelled_orphan_automations(c, Utc::now().timestamp())
+                })
+            })
+            .await??;
+            if purged < 128 {
+                break;
+            }
+            tokio::time::sleep(PRUNE_PAUSE).await;
+        }
         let path = self.database_path()?;
         tokio::task::spawn_blocking(move || side_checkpoint(&path)).await??;
         // Admission uses this gate too. Recheck idle under the database lock;

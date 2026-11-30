@@ -26,6 +26,11 @@ pub struct DeviceListQuery {
     pub include_cancelled: Option<bool>,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchControlInput {
+    pub ids: Vec<String>,
+}
+#[derive(Deserialize)]
 pub struct RunsQuery {
     pub limit: Option<u64>,
 }
@@ -119,6 +124,29 @@ pub async fn list_device(
         s.automation_list_device(q.include_cancelled.unwrap_or(false))
             .map_err(map_err)?,
     ))
+}
+/// Owner only (`grants::owner_only`): cancel up to 200 automations by ID
+/// regardless of whether their threads are live, closed, or deleted.
+pub async fn batch_cancel(
+    State(s): State<Arc<Supervisor>>,
+    Json(v): Json<BatchControlInput>,
+) -> Result<Json<Value>, ApiErr> {
+    Ok(Json(s.automation_batch_cancel(&v.ids).map_err(map_err)?))
+}
+/// Owner only (`grants::owner_only`): pause up to 200 automations by ID.
+pub async fn batch_pause(
+    State(s): State<Arc<Supervisor>>,
+    Json(v): Json<BatchControlInput>,
+) -> Result<Json<Value>, ApiErr> {
+    Ok(Json(s.automation_batch_pause(&v.ids).map_err(map_err)?))
+}
+/// Owner only (`grants::owner_only`): resume up to 200 automations by ID,
+/// refusing rows whose thread is deleted or closed per ID.
+pub async fn batch_resume(
+    State(s): State<Arc<Supervisor>>,
+    Json(v): Json<BatchControlInput>,
+) -> Result<Json<Value>, ApiErr> {
+    Ok(Json(s.automation_batch_resume(&v.ids).map_err(map_err)?))
 }
 pub async fn run_now(
     State(s): State<Arc<Supervisor>>,

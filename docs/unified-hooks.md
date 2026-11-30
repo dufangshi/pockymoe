@@ -276,8 +276,12 @@ pause schedules with a visible reason. Recovering threads defer actions and neve
 silently reconnect or reopen. Native historical imports do not generate script events.
 
 Definitions, event journal and execution history are retained in the database;
-automatic history retention/pruning and editable definition revisions are future
-work. Create a replacement definition explicitly when changing a hook.
+editable definition revisions are future work. Create a replacement definition
+explicitly when changing a hook. During background database maintenance,
+cancelled automations whose target thread was deleted and that have remained
+cancelled for at least 30 days (with no active runs) are purged along with
+their `automation_runs` rows; cancelled rules whose thread still exists stay
+for per-thread history and lifetime statistics.
 
 ## Schedules view
 
@@ -289,15 +293,38 @@ rail after Devices, and in local mode's navigation menu.
 
 - Data path: the browser asks each online device for `GET /api/automations`
   through the relay, like other per-device pages; the relay stores nothing about
-  automations. Pause, resume, cancel, run now, preview and create are the
-  device's existing thread routes. A device answers within 12 seconds or counts
-  as failing for now; the page reads again every 30 seconds and on focus, and a
-  background read that fails keeps the previous answer.
-- Overview and filtering: a segmented filter shows counts by state (**All**,
-  **Enabled**, **Paused**, **Needs attention** — paused with a reason, last run
-  failed, or thread gone), omitting any zero-count segment other than **All**.
-  When there are more than five schedules in total, a search field with a clear
-  button filters by name, thread title, workspace label and trigger words.
+  automations. Single-row pause, resume, live/closed cancel, run now, preview
+  and create use the device's thread routes; cancelling a row whose thread was
+  deleted and all bulk operations use the owner-only device routes
+  `POST /api/automations/{cancel,pause,resume}` (with a translated update notice
+  if an older Supervisor answers `404`). A device answers within 12 seconds or
+  counts as failing for now; the page reads again every 30 seconds and on focus,
+  and a background read that fails keeps the previous answer.
+- Overview, filtering and error wording: a segmented filter shows counts by
+  state (**All**, **Enabled**, **Paused**, **Needs attention** — paused with a
+  reason, last run failed, or thread gone), omitting any zero-count segment
+  other than **All**. When there are more than five schedules in total, a search
+  field with a clear button filters by name, thread title, workspace label and
+  trigger words. Known device error codes (`targetUnavailable`,
+  `sourceUnavailable`, `userStop`, `invalidTrigger`, `pluginSettingsDisabled`,
+  `pluginDisabled`, `pluginDisabledOrUnavailable`, `maxLateness`,
+  `maxLatenessOrMissedRun`, `automationPaused`, `queueRemoved`) are rendered as
+  translated text rather than raw codes.
+- Orphaned rows and bulk actions: when a schedule's thread was deleted (or is
+  closed and the rule is paused), its enable switch is disabled with an
+  unavailable `ErrorMark` explaining why, while **Cancel schedule…** stays
+  enabled and cancels via `POST /api/automations/cancel`. When any online device
+  has schedules whose thread was deleted, a contextual bar below the toolbar
+  offers **Cancel all…** directly; in the **Needs attention** filter it also
+  offers one-click **Select all** so cleanup reaches confirmation in three
+  clicks. Clicking **Select** in the toolbar (or long-pressing a live row on
+  touch) enters selection mode with native checkboxes (`form-controls.css`),
+  per-device and global select-all, `Shift+click` range selection,
+  `Mod+click` toggling, `Esc` exit, and a sticky `role="toolbar"` action bar
+  (**Pause**, **Resume**, **Cancel schedules…** with one shared confirmation
+  listing counts and devices, **Exit selection**). Offline/cached rows cannot be
+  selected; per-row successes clear while failures stay selected with an
+  `ErrorMark` showing the reason.
 - Sections and ordering: pinned rows appear first (in pin order), then one
   section per device (with device name, `DeviceStateMark` in relay mode, and
   count). Local mode has only one device and omits the redundant device heading.
@@ -362,6 +389,9 @@ All public DTO fields are camelCase. Existing device/relay control permissions a
 
 ```text
 GET      /api/automations?includeCancelled=false     (device owner only)
+POST     /api/automations/cancel                     (device owner only, max 200 ids)
+POST     /api/automations/pause                      (device owner only, max 200 ids)
+POST     /api/automations/resume                     (device owner only, max 200 ids)
 GET/POST /api/threads/{threadId}/automations
 POST     /api/threads/{threadId}/automations/preview
 GET      /api/threads/{threadId}/automations/{automationId}
@@ -377,6 +407,17 @@ list's item plus `thread` (`id`, `title`, `workspaceId`, `workspaceLabel`,
 `closed`; null when the thread was deleted), `lastRun` (the latest run or null) and
 `upcomingRuns` (the next three times of an enabled time rule). It is owner only,
 like `/api/thread-activity`: a share or grant never sees other threads' rules.
+
+`POST /api/automations/{cancel,pause,resume}` takes `{"ids": ["…"]}` (at most
+200 IDs) and returns `{"results": [{"id", "status", "errorCode"?, "error"?}]}`
+for each requested ID in order. `cancel` commits in one transaction regardless
+of whether each automation's thread is live, closed or deleted (`cancelled`,
+`alreadyCancelled`, `notFound`). `pause` pauses enabled rules in one
+transaction while preserving existing pause reasons on already-paused rules
+(`paused`, `alreadyPaused`, `alreadyCancelled`, `notFound`). `resume` validates
+each paused rule and refuses deleted/closed threads or invalid rules per ID
+(`resumed`, `alreadyEnabled`, `refused`, `alreadyCancelled`, `notFound`). All
+three are owner only (`grants::owner_only`).
 
 Create body: `{ "definition": { ... }, "clientRequestId": "stable-key" }`.
 Preview body: the definition directly. Command body: `{ "argv": ["..."],

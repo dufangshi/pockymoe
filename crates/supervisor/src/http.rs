@@ -444,6 +444,18 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
         )
         .route("/api/automations", get(crate::automations::list_device))
         .route(
+            "/api/automations/cancel",
+            post(crate::automations::batch_cancel),
+        )
+        .route(
+            "/api/automations/pause",
+            post(crate::automations::batch_pause),
+        )
+        .route(
+            "/api/automations/resume",
+            post(crate::automations::batch_resume),
+        )
+        .route(
             "/api/threads/{id}/automations/{automationId}/run",
             post(crate::automations::run_now),
         )

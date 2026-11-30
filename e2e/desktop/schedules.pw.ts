@@ -273,6 +273,41 @@ async function prepareSchedules(page: Page, pack = 'classic', dark = false, host
     await route.fulfill({ json: { automations: byDevice[deviceId] ?? [] } });
   });
 
+  await page.route('**/relay/devices/*/api/automations/*', async route => {
+    const url = new URL(route.request().url());
+    const deviceId = url.pathname.split('/')[3]!;
+    const op = url.pathname.split('/').pop()!;
+    const body = (route.request().postDataJSON() ?? {}) as { ids?: string[] };
+    const ids = body.ids ?? [];
+    if (op === 'cancel') {
+      const existing = new Set((byDevice[deviceId] ?? []).map(a => a.id));
+      byDevice[deviceId] = (byDevice[deviceId] ?? []).filter(a => !ids.includes(a.id));
+      await route.fulfill({ json: { results: ids.map(id => ({ id, status: existing.has(id) ? 'cancelled' : 'notFound' })) } });
+      return;
+    }
+    if (op === 'pause') {
+      byDevice[deviceId] = (byDevice[deviceId] ?? []).map(a =>
+        ids.includes(a.id) ? { ...a, state: 'paused', nextRunAt: null } : a,
+      );
+      await route.fulfill({ json: { results: ids.map(id => ({ id, status: 'paused' })) } });
+      return;
+    }
+    if (op === 'resume') {
+      const results = ids.map(id => {
+        const row = (byDevice[deviceId] ?? []).find(a => a.id === id);
+        if (!row) return { id, status: 'notFound' };
+        if (!row.thread) return { id, status: 'refused', errorCode: 'threadDeleted', error: 'thread not found' };
+        if (row.thread.closed) return { id, status: 'refused', errorCode: 'threadClosed', error: 'targetUnavailable: thread is closed' };
+        row.state = 'enabled';
+        row.nextRunAt = isoOffset(60);
+        return { id, status: 'resumed' };
+      });
+      await route.fulfill({ json: { results } });
+      return;
+    }
+    await route.fulfill({ status: 404, json: { message: 'Not Found' } });
+  });
+
   await page.route('**/relay/devices/*/api/threads/*/automations/**', async route => {
     const url = new URL(route.request().url());
     const deviceId = url.pathname.split('/')[3]!;
@@ -539,6 +574,141 @@ test('keeps New-schedule phone sheet header and actions fixed on 390x844 and key
   if (CAPTURE) {
     await page.screenshot({ path: `${SHOTS_DIR}/dialog-phone-390x480-keyboard.png` });
   }
+});
+
+test('supports orphaned deleted-thread rows, bulk cancel across two devices, and old-device 404 handling', async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const { device0, device1, device2Cached } = makeFixtures();
+  const now = new Date().toISOString();
+
+  // Add an orphaned deleted-thread row and a pluginSettingsDisabled row on device-0,
+  // and an orphaned row on device-1 (which we will also test with a 404 response).
+  device0.push(
+    {
+      ...device0[0]!,
+      id: 'mac-orphan',
+      threadId: 't-deleted',
+      state: 'paused',
+      nextRunAt: null,
+      upcomingRuns: [],
+      error: 'targetUnavailable',
+      thread: null,
+      definition: {
+        name: 'Content Quality reply polishing',
+        trigger: { kind: 'threadEnded', sourceThreadId: 't-deleted' },
+        action: { kind: 'pluginAction', pluginId: 'content-quality', action: 'polish' },
+      },
+    },
+    {
+      ...device0[0]!,
+      id: 'mac-plugin-off',
+      threadId: 't-0',
+      state: 'paused',
+      nextRunAt: null,
+      upcomingRuns: [],
+      error: 'pluginSettingsDisabled',
+      definition: {
+        name: '回复自动润色',
+        trigger: { kind: 'threadEnded', sourceThreadId: 't-0' },
+        action: { kind: 'pluginAction', pluginId: 'content-quality', action: 'polish' },
+      },
+    },
+  );
+  device1.push({
+    ...device1[0]!,
+    id: 'win-orphan',
+    threadId: 't-gone-win',
+    state: 'paused',
+    nextRunAt: null,
+    upcomingRuns: [],
+    error: 'targetUnavailable',
+    thread: null,
+    createdAt: now,
+    updatedAt: now,
+    definition: {
+      name: '旧任务清理',
+      trigger: { kind: 'threadEnded', sourceThreadId: 't-gone-win' },
+      action: { kind: 'pluginAction', pluginId: 'content-quality', action: 'polish' },
+    },
+  });
+
+  const byDevice: Record<string, DeviceAutomationDto[]> = { 'device-0': device0, 'device-1': device1 };
+  let failDevice1With404 = true;
+  const cachedAt = isoOffset(-180);
+
+  await page.addInitScript(({ cached, at }) => {
+    localStorage.setItem('remote-codex-relay-mode', 'true');
+    localStorage.setItem(
+      `pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'relay:devices-test'])}`,
+      JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} }),
+    );
+    localStorage.setItem(
+      'pockymoe.schedules.lastSeen.v1',
+      JSON.stringify({ 'devices-test': { 'device-2': { at, automations: cached } } }),
+    );
+  }, { cached: device2Cached, at: cachedAt });
+
+  await seed(page, 'classic', true, false, false, true);
+  await page.route('**/relay/account/preferences', async route => {
+    await route.fulfill({ json: { pinnedSchedules: [] } });
+  });
+  await page.route('**/relay/devices/*/api/automations', async route => {
+    const deviceId = new URL(route.request().url()).pathname.split('/')[3]!;
+    await route.fulfill({ json: { automations: byDevice[deviceId] ?? [] } });
+  });
+  await page.route('**/relay/devices/*/api/automations/cancel', async route => {
+    const deviceId = new URL(route.request().url()).pathname.split('/')[3]!;
+    if (deviceId === 'device-1' && failDevice1With404) {
+      await route.fulfill({ status: 404, json: { message: 'Not Found' } });
+      return;
+    }
+    const { ids = [] } = (route.request().postDataJSON() ?? {}) as { ids?: string[] };
+    byDevice[deviceId] = (byDevice[deviceId] ?? []).filter(a => !ids.includes(a.id));
+    await route.fulfill({ json: { results: ids.map(id => ({ id, status: 'cancelled' })) } });
+  });
+
+  await page.getByRole('button', { name: '定时任务', exact: true }).click();
+  await expect(page.getByTestId('schedules-page')).toBeVisible();
+
+  // pluginSettingsDisabled shows translated Chinese text, never the raw code.
+  await expect(page.locator('[data-schedule-id="mac-plugin-off"]')).toContainText('已暂停：插件设置已关闭');
+  await expect(page.locator('[data-schedule-id="mac-plugin-off"]')).not.toContainText('pluginSettingsDisabled');
+
+  // Orphan row has disabled switch and deleted-thread banner appears for both devices.
+  await expect(page.locator('[data-schedule-id="mac-orphan"]').getByRole('switch')).toBeDisabled();
+  await expect(page.getByTestId('schedules-orphan-banner')).toContainText('有 2 个定时任务的线程已不存在');
+
+  // Enter selection mode, verify offline cached rows cannot be selected, and select rows across both devices.
+  await page.getByTestId('schedules-select-toggle').click();
+  const bulkBar = page.getByRole('toolbar', { name: '批量操作定时任务' });
+  await expect(bulkBar).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: '选择 每小时指标采样' })).toBeDisabled();
+
+  await page.getByRole('checkbox', { name: '选择 Content Quality reply polishing' }).check();
+  await page.getByRole('checkbox', { name: '选择 旧任务清理' }).check();
+  await expect(page.getByTestId('schedules-selected-count')).toContainText('已选 2 项');
+
+  // Bulk cancel: confirmation names both devices; device-0 succeeds while old device-1 returns 404 and stays selected with ErrorMark.
+  await bulkBar.getByRole('button', { name: '取消定时任务…' }).click();
+  const dlg = page.getByRole('alertdialog').or(page.getByRole('dialog')).last();
+  await expect(dlg).toContainText('2 台设备上的 2 个定时任务');
+  await expect(dlg).toContainText('MacBook Pro：1 个');
+  await expect(dlg).toContainText('Windows Studio：1 个');
+  await dlg.getByRole('button', { name: '取消 2 个定时任务' }).click();
+
+  await expect(page.locator('[data-schedule-id="mac-orphan"]')).toHaveCount(0);
+  const failedWin = page.locator('[data-schedule-id="win-orphan"]');
+  await expect(failedWin).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: '选择 旧任务清理' })).toBeChecked();
+  await expect(failedWin.getByRole('button', { name: '旧任务清理：失败原因' })).toBeVisible();
+
+  // Now simulate device-1 upgraded: retrying bulk cancel clears it cleanly.
+  failDevice1With404 = false;
+  await bulkBar.getByRole('button', { name: '取消定时任务…' }).click();
+  const dlg2 = page.getByRole('alertdialog').or(page.getByRole('dialog')).last();
+  await dlg2.getByRole('button', { name: '取消 1 个定时任务' }).click();
+  await expect(failedWin).toHaveCount(0);
+  await expect(page.getByTestId('schedules-bulk-bar')).toHaveCount(0);
 });
 
 if (CAPTURE) {

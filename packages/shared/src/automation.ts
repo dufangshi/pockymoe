@@ -79,6 +79,26 @@ export interface DeviceAutomationDto extends AutomationDto {
 export interface DeviceAutomationListDto {
   automations: DeviceAutomationDto[];
 }
+/** Per-id status returned by `POST /api/automations/{cancel,pause,resume}`. */
+export type AutomationBatchItemStatus =
+  | 'cancelled'
+  | 'alreadyCancelled'
+  | 'paused'
+  | 'alreadyPaused'
+  | 'resumed'
+  | 'alreadyEnabled'
+  | 'refused'
+  | 'notFound';
+export interface AutomationBatchItemResultDto {
+  id: string;
+  status: AutomationBatchItemStatus;
+  errorCode?: string | null;
+  error?: string | null;
+}
+/** `POST /api/automations/{cancel,pause,resume}` (owner only, max 200 ids). */
+export interface AutomationBatchResultDto {
+  results: AutomationBatchItemResultDto[];
+}
 /** `POST /api/threads/:id/automations/:aid/run`. */
 export interface AutomationRunNowDto {
   automation: AutomationDto;

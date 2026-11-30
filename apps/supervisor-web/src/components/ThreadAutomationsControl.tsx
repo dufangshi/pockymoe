@@ -30,7 +30,7 @@ import type {
   ThreadDto,
 } from '@pockymoe/shared';
 import { request } from '../lib/api';
-import { describeTrigger } from '../lib/schedules/model';
+import { automationErrorMessage, describeTrigger } from '../lib/schedules/model';
 import {
   AutomationRunHistory,
   AutomationTime,
@@ -250,7 +250,7 @@ function AutomationCard({
             {state(a.state)}
           </span>
           {/* The rule's last failure: a mark beside its state, the reason on a tap. */}
-          {a.error && <ErrorMark message={a.error} />}
+          {a.error && <ErrorMark message={automationErrorMessage(a.error) ?? a.error} />}
         </span>
       </div>
       <div className="automation-rule-schedule">
