@@ -1955,6 +1955,19 @@ export type ShellStatusDto =
   | 'not_found'
   | 'workspace_missing';
 
+export interface ShellDiagnosticsDto {
+  /** Total raw bytes read by the Supervisor from the PTY master since spawn. */
+  ptyBytesRead: number;
+  /** Total non-empty UTF-8 output chunks published by the Supervisor. */
+  ptyChunksRead: number;
+  /** Current replay buffer size in bytes (capped at 256 KiB). */
+  replayBytes: number;
+  /** Whether older output has been trimmed from the replay buffer. */
+  replayTrimmed: boolean;
+  /** Total output chunks skipped across lagged WebSocket viewers before resync. */
+  laggedChunks: number;
+}
+
 export interface ShellSessionDto {
   id: string;
   threadId: string;
@@ -1968,10 +1981,14 @@ export interface ShellSessionDto {
   createdAt: string;
   updatedAt: string;
   lastActivityAt: string | null;
+  cols?: number;
+  rows?: number;
   /** A command, not the prompt, owns the terminal; null when the device cannot tell. */
   commandRunning?: boolean | null;
   /** The harness a sign-in terminal signs in; its `threadId` is then empty. */
   signIn?: string | null;
+  /** Per-terminal PTY vs replay byte/chunk counters reported by the Supervisor. */
+  diagnostics?: ShellDiagnosticsDto;
 }
 
 export interface ThreadShellStateDto {
@@ -2192,6 +2209,7 @@ export type ThreadEventEnvelope = {
 export interface ShellEventPayloadMap {
   'shell.connected': {
     viewerId: string;
+    diagnostics?: ShellDiagnosticsDto;
   };
   'shell.status': {
     threadId: string;
@@ -2201,12 +2219,19 @@ export interface ShellEventPayloadMap {
   'shell.output': {
     data: string;
     replace?: boolean;
+    /** Recorded output a viewer gets on attaching, written after a reset. */
+    replay?: boolean;
     cursorX?: number;
     cursorY?: number;
     paneHeight?: number;
     cwdBaseName?: string;
     envPrefix?: string;
     isCommandRunning?: boolean;
+    ptyBytesRead?: number;
+    ptyChunksRead?: number;
+    replayBytes?: number;
+    replayTrimmed?: boolean;
+    laggedChunks?: number;
   };
   'shell.detached': {
     threadId: string;
