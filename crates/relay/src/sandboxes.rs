@@ -31,6 +31,21 @@ const MAX_FORKS: usize = 8;
 const STATE_FRAMES_PER_MINUTE: u32 = 60;
 const MAX_ERROR_CHARS: usize = 500;
 const AUDIT_TAIL: i64 = 50;
+/// Hand-offs one sandbox takes per hour, so its history stays short.
+const HAND_OFFS_PER_HOUR: u32 = 6;
+/// Token re-deliveries per sandbox per hour.
+const REDELIVERIES_PER_HOUR: u32 = 10;
+/// Bytes of sandbox histories one org state carries; past it, the remaining
+/// sandboxes' records are left out and `sandboxRecordsTruncated` is set.
+const MAX_STATE_RECORD_BYTES: usize = 4 * 1024 * 1024;
+/// The designations the relay honours: the device is still its owner's, and
+/// the owner is still a live admin of the org with the key that signed the
+/// delegation. A row that stops qualifying is retired (`retire_stale`).
+const LIVE_PROVISIONERS: &str = "(SELECT p.* FROM relay_org_provisioners p
+    JOIN relay_devices d ON d.id=p.device_id AND d.owner_user_id=p.owner_user_id
+    JOIN relay_org_members m ON m.org_id=p.org_id AND m.user_id=p.owner_user_id
+      AND m.removed_at IS NULL AND m.role='admin'
+      AND m.account_key_id=json_extract(p.delegation_json,'$.ownerAccountKeyId'))";
 /// `closed`: an assignee's close (container stopped, volumes kept), distinct
 /// from `stopped` and `deleted`.
 const PROVIDER_STATES: [&str; 7] = [
@@ -263,8 +278,10 @@ pub(crate) struct Designation {
 fn designation(conn: &Connection, org: &str) -> Option<Designation> {
     let (json, device_id, owner_user_id, hash): (String, String, Option<String>, String) = conn
         .query_row(
-            "SELECT delegation_json,device_id,owner_user_id,provisioner_hash FROM relay_org_provisioners
-             WHERE org_id=?1",
+            &format!(
+                "SELECT delegation_json,device_id,owner_user_id,provisioner_hash FROM {LIVE_PROVISIONERS}
+                 WHERE org_id=?1"
+            ),
             [org],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
@@ -284,9 +301,11 @@ fn designation(conn: &Connection, org: &str) -> Option<Designation> {
 /// provisioner is `device`.
 fn provisioner_org(conn: &Connection, device: &str) -> Option<String> {
     conn.query_row(
-        "SELECT p.org_id FROM relay_org_provisioners p
-         JOIN relay_orgs o ON o.id=p.org_id AND o.disabled_at IS NULL AND o.roster_revision>0
-         WHERE p.device_id=?1",
+        &format!(
+            "SELECT p.org_id FROM {LIVE_PROVISIONERS} p
+             JOIN relay_orgs o ON o.id=p.org_id AND o.disabled_at IS NULL AND o.roster_revision>0
+             WHERE p.device_id=?1"
+        ),
         [device],
         |row| row.get(0),
     )
@@ -515,6 +534,12 @@ fn install_token(
         .map_err(sql)?;
     }
     device_tokens::save(conn, secret, device, &token).map_err(internal)?;
+    // A setup code issued for the device before would redeem the new token.
+    conn.execute(
+        "DELETE FROM relay_bootstrap_codes WHERE device_id=?1",
+        [device],
+    )
+    .map_err(sql)?;
     conn.execute(
         "UPDATE relay_org_sandboxes SET device_id=?2 WHERE id=?1",
         params![sandbox.id, device],
@@ -553,16 +578,16 @@ fn pending_tokens(
     only: Option<&str>,
 ) -> Vec<String> {
     let rows: Vec<(String, String, String, String, Option<String>)> = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT s.id,s.org_id,s.allocated_device_id,t.delivery_id,t.record_hash
              FROM relay_org_sandbox_token_deliveries t
              JOIN relay_org_sandboxes s ON s.id=t.sandbox_id AND s.deleted_at IS NULL
                AND s.device_id=s.allocated_device_id
-             JOIN relay_org_provisioners p ON p.org_id=s.org_id AND p.device_id=?1
+             JOIN {LIVE_PROVISIONERS} p ON p.org_id=s.org_id AND p.device_id=?1
              JOIN relay_orgs o ON o.id=s.org_id AND o.disabled_at IS NULL
-             WHERE t.acked_at IS NULL AND (?2 IS NULL OR s.id=?2)
-             ORDER BY t.created_at, s.id",
-        )
+             WHERE t.acked_at IS NULL AND s.provider='dokploy' AND (?2 IS NULL OR s.id=?2)
+             ORDER BY t.created_at, s.id"
+        ))
         .and_then(|mut stmt| {
             stmt.query_map(params![device, only], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
@@ -641,10 +666,12 @@ pub(crate) async fn token_ack(state: &AppState, device: &str, msg: &Value) {
     let conn = state.store.conn.lock().await;
     let acked: Option<(String, String)> = conn
         .query_row(
-            "SELECT s.id,s.org_id FROM relay_org_sandbox_token_deliveries t
-             JOIN relay_org_sandboxes s ON s.id=t.sandbox_id
-             JOIN relay_org_provisioners p ON p.org_id=s.org_id AND p.device_id=?2
-             WHERE t.delivery_id=?1 AND t.acked_at IS NULL",
+            &format!(
+                "SELECT s.id,s.org_id FROM relay_org_sandbox_token_deliveries t
+                 JOIN relay_org_sandboxes s ON s.id=t.sandbox_id
+                 JOIN {LIVE_PROVISIONERS} p ON p.org_id=s.org_id AND p.device_id=?2
+                 WHERE t.delivery_id=?1 AND t.acked_at IS NULL"
+            ),
             params![delivery, device],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -692,6 +719,88 @@ fn drop_socket(state: &Arc<AppState>, device: &str, reason: metrics::EndReason) 
             state.metrics.disconnected(socket.connection_id, reason);
         }
     });
+}
+
+fn too_many(message: &str) -> Fail {
+    fail(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message)
+}
+
+/// New tokens for every live sandbox of the org (owners unchanged), queued
+/// for the org's provisioner: the previous provisioner's copies stop
+/// working. Answers the sandbox devices whose tunnels to close.
+fn rotate_all(
+    conn: &Connection,
+    secret: &str,
+    org: &str,
+) -> std::result::Result<Vec<String>, Fail> {
+    let rows: Vec<Sandbox> = conn
+        .prepare(&format!(
+            "SELECT {COLUMNS} FROM relay_org_sandboxes WHERE org_id=?1 AND deleted_at IS NULL
+               AND device_id IS NOT NULL AND assigned_user_id IS NOT NULL AND provider='dokploy'"
+        ))
+        .and_then(|mut stmt| stmt.query_map([org], sandbox_row)?.collect())
+        .map_err(sql)?;
+    let mut devices = Vec::new();
+    for s in rows {
+        let owner = s.assigned_user_id.clone().expect("assigned");
+        let hash = s.history().last().map(records::sandbox_record_hash);
+        install_token(conn, secret, &s, &owner, hash.as_deref())?;
+        devices.push(s.allocated_device_id.clone());
+    }
+    Ok(devices)
+}
+
+/// A designation whose owner is no longer a live admin with the delegation's
+/// key, or no longer owns the device, is not honoured (`LIVE_PROVISIONERS`).
+/// Retire it: drop the row, rotate every sandbox token so the old
+/// provisioner's copies die, and answer the former device and the sandbox
+/// devices to disconnect. Called with each org-state push.
+pub(crate) fn retire_stale(
+    conn: &Connection,
+    secret: &str,
+    org: &str,
+) -> Option<(String, Vec<String>)> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT device_id FROM relay_org_provisioners WHERE org_id=?1",
+            [org],
+            |r| r.get(0),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let former = raw?;
+    if designation(conn, org).is_some() {
+        return None;
+    }
+    let tx = conn.unchecked_transaction().ok()?;
+    tx.execute("DELETE FROM relay_org_provisioners WHERE org_id=?1", [org])
+        .ok()?;
+    let devices = rotate_all(&tx, secret, org).ok()?;
+    orgs::audit(
+        &tx,
+        org,
+        None,
+        "provisioner.lapsed",
+        Some(&former),
+        json!({"deviceId": former}),
+    );
+    tx.commit().ok()?;
+    Some((former, devices))
+}
+
+/// After a retired designation: close the sandboxes' tunnels and tell the
+/// former provisioner.
+pub(crate) fn after_retired(
+    state: &Arc<AppState>,
+    org: &str,
+    former: String,
+    devices: Vec<String>,
+) {
+    for device in devices {
+        drop_socket(state, &device, metrics::EndReason::TokenRotated);
+    }
+    push_to_former(state, former, org.to_string());
 }
 
 // ---------------------------------------------------------------------------
@@ -809,7 +918,7 @@ pub(crate) fn owner_may_use(conn: &Connection, device: &str, user: &str) -> bool
 
 pub(crate) fn is_sandbox_device(conn: &Connection, device: &str) -> bool {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM relay_org_sandboxes WHERE device_id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM relay_org_sandboxes WHERE allocated_device_id=?1)",
         [device],
         |r| r.get(0),
     )
@@ -902,6 +1011,7 @@ pub(crate) fn state_parts(
         Scope::Device(device) => (false, None, Some(device.as_str())),
         Scope::None | Scope::ProvisionerOnly => {
             out.insert("sandboxRecords".into(), json!([]));
+            out.insert("sandboxRecordsTruncated".into(), json!(false));
             out.insert("sandboxRevocations".into(), json!([]));
             return Ok(out);
         }
@@ -918,11 +1028,18 @@ pub(crate) fn state_parts(
         .map_err(sql)?;
     let mut sandbox_records = Vec::new();
     let mut revocations = Vec::new();
+    let mut bytes = 0;
+    let mut truncated = false;
     for s in &rows {
         if let Some(r) = tombstone(conn, org, &s.id) {
             revocations.push(r);
         }
         if s.deleted_at.is_none() && s.record_revision > 0 {
+            bytes += s.history_json.len() + s.forks_json.len();
+            if bytes > MAX_STATE_RECORD_BYTES {
+                truncated = true;
+                continue;
+            }
             sandbox_records.push(json!({
                 "sandboxId": s.id,
                 "history": Sandbox::values(&s.history_json),
@@ -932,6 +1049,7 @@ pub(crate) fn state_parts(
         }
     }
     out.insert("sandboxRecords".into(), json!(sandbox_records));
+    out.insert("sandboxRecordsTruncated".into(), json!(truncated));
     out.insert("sandboxRevocations".into(), json!(revocations));
     Ok(out)
 }
@@ -939,21 +1057,21 @@ pub(crate) fn state_parts(
 /// Orgs a device gets in `relay.org-state` because it is their provisioner or
 /// one of their live sandboxes.
 pub(crate) fn device_orgs(conn: &Connection, device: &str) -> Vec<String> {
-    conn.prepare(
-        "SELECT org_id FROM relay_org_provisioners WHERE device_id=?1
-         UNION SELECT org_id FROM relay_org_sandboxes WHERE device_id=?1 AND deleted_at IS NULL",
-    )
+    conn.prepare(&format!(
+        "SELECT org_id FROM {LIVE_PROVISIONERS} WHERE device_id=?1
+         UNION SELECT org_id FROM relay_org_sandboxes WHERE device_id=?1 AND deleted_at IS NULL"
+    ))
     .and_then(|mut stmt| stmt.query_map([device], |r| r.get(0))?.collect())
     .unwrap_or_default()
 }
 
 /// The provisioner's and the live sandboxes' devices of an org.
 pub(crate) fn org_devices(conn: &Connection, org: &str) -> Vec<String> {
-    conn.prepare(
-        "SELECT device_id FROM relay_org_provisioners WHERE org_id=?1
+    conn.prepare(&format!(
+        "SELECT device_id FROM {LIVE_PROVISIONERS} WHERE org_id=?1
          UNION SELECT device_id FROM relay_org_sandboxes WHERE org_id=?1 AND device_id IS NOT NULL
-           AND deleted_at IS NULL",
-    )
+           AND deleted_at IS NULL"
+    ))
     .and_then(|mut stmt| stmt.query_map([org], |r| r.get(0))?.collect())
     .unwrap_or_default()
 }
@@ -1241,8 +1359,9 @@ async fn create_sandbox(
     }
     let name = orgs::valid_name(&input.name)
         .ok_or_else(|| orgs::bad_request("A sandbox name has 1 to 80 characters"))?;
-    if !matches!(input.provider.as_str(), "dokploy" | "manual") {
-        return Err(orgs::bad_request("provider is dokploy or manual"));
+    // Manual (bare-metal) sandboxes come later (design PR 9).
+    if input.provider != "dokploy" {
+        return Err(orgs::bad_request("provider must be dokploy"));
     }
     let key = assignable(&conn, &org.id, &input.assignee_user_id)?;
     let provisioner = if input.provider == "dokploy" {
@@ -1560,6 +1679,18 @@ async fn put_record(
         let value = view(&conn, &sandbox);
         return ok(json!({"sandbox": value, "update": "unchanged", "reassigned": false}));
     };
+    // Accepted hand-offs per sandbox are limited, so histories stay short.
+    if !by_admin
+        && !state.admission.allow(
+            format!("sandbox-handoff:{}", sandbox.id),
+            HAND_OFFS_PER_HOUR,
+            3600,
+        )
+    {
+        return Err(too_many(
+            "Too many hand-offs of this sandbox; try again later",
+        ));
+    }
     let head = kept.last().expect("not empty").clone();
     let reassigned = sandbox.assigned_user_id.as_deref() != Some(head.assignee.user_id.as_str())
         || sandbox.assignee_key.as_deref() != Some(head.assignee.account_key_id.as_str());
@@ -1689,6 +1820,15 @@ async fn redeliver_token(
             "The organization has no provisioner to deliver the token to",
         )
     })?;
+    if !state.admission.allow(
+        format!("sandbox-redeliver:{}", sandbox.id),
+        REDELIVERIES_PER_HOUR,
+        3600,
+    ) {
+        return Err(too_many(
+            "Too many deliveries of this token; try again later",
+        ));
+    }
     let record_hash = sandbox.history().last().map(records::sandbox_record_hash);
     let delivery = queue_token(&conn, &sandbox.id, record_hash.as_deref())?;
     orgs::audit(
@@ -1715,7 +1855,8 @@ pub(crate) enum Revoke {
 /// What to do after the transaction committed.
 pub(crate) enum Effect {
     DropDevice(String),
-    Former(String),
+    /// A former provisioner, and the sandbox devices whose tokens rotated.
+    Former(String, Vec<String>),
 }
 
 /// Verify a `sandbox` or `provisioner` revocation from `caller` (docs/sandboxes.md).
@@ -1798,6 +1939,7 @@ pub(crate) fn verify_revocation(
 /// Store a verified revocation and end what it ends.
 pub(crate) fn apply_revocation(
     conn: &Connection,
+    secret: &str,
     caller: &Caller,
     revoke: Revoke,
 ) -> std::result::Result<Effect, Fail> {
@@ -1810,8 +1952,13 @@ pub(crate) fn apply_revocation(
                 params![sandbox.org_id, sandbox.id, json, now],
             )
             .map_err(sql)?;
-            // The token, the certificate copy and the org-managed attachments
-            // go with the device row.
+            // The token, setup codes, the certificate copy and the
+            // org-managed attachments go with the device row.
+            conn.execute(
+                "DELETE FROM relay_bootstrap_codes WHERE device_id=?1",
+                [&sandbox.allocated_device_id],
+            )
+            .map_err(sql)?;
             conn.execute(
                 "DELETE FROM relay_devices WHERE id=?1",
                 [&sandbox.allocated_device_id],
@@ -1855,7 +2002,10 @@ pub(crate) fn apply_revocation(
                 Some(&held.device_id),
                 json!({"deviceId": held.device_id}),
             );
-            Ok(Effect::Former(held.device_id))
+            // The removed provisioner's copies of the tokens stop working;
+            // the next one gets new ones.
+            let rotated = rotate_all(conn, secret, &r.org_id)?;
+            Ok(Effect::Former(held.device_id, rotated))
         }
     }
 }
@@ -1865,7 +2015,7 @@ pub(crate) fn after(state: &Arc<AppState>, org: &str, effects: Vec<Effect>) {
     for effect in effects {
         match effect {
             Effect::DropDevice(device) => drop_socket(state, &device, metrics::EndReason::Deleted),
-            Effect::Former(device) => push_to_former(state, device, org.to_string()),
+            Effect::Former(device, rotated) => after_retired(state, org, device, rotated),
         }
     }
 }
@@ -1900,7 +2050,7 @@ async fn delete_sandbox(
     let chain = orgs::chain(&conn, &org)?;
     let revoke = verify_revocation(&conn, &org, &caller, &chain, revocation, json)?;
     let tx = conn.unchecked_transaction().map_err(sql)?;
-    let effect = apply_revocation(&tx, &caller, revoke)?;
+    let effect = apply_revocation(&tx, &state.store.session_secret, &caller, revoke)?;
     tx.commit().map_err(sql)?;
     let deleted_at = load(&conn, &sandbox.id).and_then(|s| s.deleted_at);
     after(&state, &org.id, vec![effect]);
@@ -1985,6 +2135,9 @@ async fn designate(
     let chain = orgs::chain(&conn, &org)?;
     let now = orgs::now_ms();
     records::verify_provisioner(&chain, &d, Admission::New, now).map_err(org_error)?;
+    // A designation no longer honoured is retired first, so its device's
+    // tokens are rotated before anything is queued for the new one.
+    let retired = retire_stale(&conn, &state.store.session_secret, &org.id);
     let held = designation(&conn, &org.id);
     if let Some(held) = &held {
         let both = [held.delegation.clone(), d.clone()];
@@ -2015,21 +2168,32 @@ async fn designate(
     )
     .map_err(sql)?;
     let replaced = held.as_ref().is_some_and(|h| h.hash != hash);
-    // A new provisioner device needs every live sandbox's token.
-    if held.as_ref().is_none_or(|h| h.device_id != d.device_id) {
-        let live: Vec<(String, Option<String>)> = tx
-            .prepare(
-                "SELECT id,history_json FROM relay_org_sandboxes WHERE org_id=?1 AND deleted_at IS NULL
-                   AND device_id IS NOT NULL",
-            )
-            .and_then(|mut stmt| stmt.query_map([&org.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
-            .map_err(sql)?;
-        for (sandbox, history) in live {
-            let hash = history
-                .as_deref()
-                .and_then(|h| records_of(h).pop())
-                .map(|r| records::sandbox_record_hash(&r));
-            queue_token(&tx, &sandbox, hash.as_deref())?;
+    // Another provisioner device: new tokens for every sandbox, so the
+    // previous device's copies die. A first designation (or one after a
+    // removal, which rotated them already) gets the current ones.
+    let mut rotated = Vec::new();
+    match &held {
+        Some(h) if h.device_id != d.device_id => {
+            rotated = rotate_all(&tx, &state.store.session_secret, &org.id)?;
+        }
+        Some(_) => {}
+        None => {
+            let live: Vec<(String, String)> = tx
+                .prepare(
+                    "SELECT id,history_json FROM relay_org_sandboxes WHERE org_id=?1 AND deleted_at IS NULL
+                       AND device_id IS NOT NULL AND provider='dokploy'",
+                )
+                .and_then(|mut stmt| {
+                    stmt.query_map([&org.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                        .collect()
+                })
+                .map_err(sql)?;
+            for (sandbox, history) in live {
+                let hash = records_of(&history)
+                    .pop()
+                    .map(|r| records::sandbox_record_hash(&r));
+                queue_token(&tx, &sandbox, hash.as_deref())?;
+            }
         }
     }
     orgs::audit(
@@ -2044,8 +2208,11 @@ async fn designate(
     let value = designation(&conn, &org.id)
         .map(|d| provisioner_view(&conn, &d))
         .ok_or_else(|| internal("lost"))?;
+    if let Some((former, devices)) = retired {
+        after_retired(&state, &org.id, former, devices);
+    }
     if let Some(former) = held.filter(|h| h.device_id != d.device_id) {
-        push_to_former(&state, former.device_id, org.id.clone());
+        after_retired(&state, &org.id, former.device_id, rotated);
     }
     crate::org_access::schedule_org_push(&state, &org.id);
     schedule_device_tokens(&state, &d.device_id);
@@ -2074,7 +2241,7 @@ async fn remove_provisioner(
     let chain = orgs::chain(&conn, &org)?;
     let revoke = verify_revocation(&conn, &org, &caller, &chain, revocation, json)?;
     let tx = conn.unchecked_transaction().map_err(sql)?;
-    let effect = apply_revocation(&tx, &caller, revoke)?;
+    let effect = apply_revocation(&tx, &state.store.session_secret, &caller, revoke)?;
     tx.commit().map_err(sql)?;
     after(&state, &org.id, vec![effect]);
     crate::org_access::schedule_org_push(&state, &org.id);
@@ -2124,7 +2291,7 @@ pub(crate) async fn state_frame(state: &Arc<AppState>, device: &str, msg: &Value
         return;
     };
     if provisioner_org(&conn, device).as_deref() != Some(sandbox.org_id.as_str())
-        || sandbox.provisioner_device_id.as_deref() != Some(device)
+        || sandbox.deleted_at.is_some()
     {
         tracing::info!(%device, "Sandbox state from a device that does not provision it");
         return;

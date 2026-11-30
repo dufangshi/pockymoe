@@ -214,6 +214,8 @@ impl Fixture {
             .merge(crate::org_access::routes())
             .merge(crate::project_peer::routes())
             .merge(crate::sandboxes::routes())
+            // Device setup, bootstrap, token rotation and certificates.
+            .merge(crate::auth_api::device_routes())
             .merge(crate::admin::routes())
             .merge(crate::workbench::routes())
             // The device owner's public key (`owner-account`), which a project member's browser reads.

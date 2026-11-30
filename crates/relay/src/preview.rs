@@ -988,12 +988,7 @@ async fn issue_launch(
 }
 
 fn owns(conn: &Connection, user: &str, device: &str) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM relay_devices WHERE id=?1 AND owner_user_id=?2)",
-        params![device, user],
-        |r| r.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+    crate::owns_device(conn, device, user)
 }
 
 /// The device owner opens every mapping. A mapping an agent created from a

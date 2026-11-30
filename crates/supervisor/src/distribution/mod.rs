@@ -3,7 +3,7 @@ mod cleanup;
 #[cfg(unix)]
 mod container;
 mod releases;
-mod service;
+pub(crate) mod service;
 mod setup;
 mod update;
 

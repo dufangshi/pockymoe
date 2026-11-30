@@ -97,13 +97,7 @@ async fn write(
 ) -> Result<Response, Failure> {
     let conn = state.store.conn.lock().await;
     let (user, _) = auth(&conn, &state, &headers)?;
-    let owned: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM relay_devices WHERE id=?1 AND owner_user_id=?2)",
-            params![id, user.id],
-            |row| row.get(0),
-        )
-        .map_err(internal)?;
+    let owned = crate::owns_device(&conn, &id, &user.id);
     if !owned {
         return Err(not_found());
     }

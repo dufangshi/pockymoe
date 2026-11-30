@@ -1631,3 +1631,485 @@ fn sandbox_paths_are_literal() {
         "registration only through the encrypted check"
     );
 }
+
+#[tokio::test]
+async fn ordinary_device_token_routes_refuse_sandbox_devices() {
+    let w = World::new("sbx-h1").await;
+    let (device, token, r1) = w.sandbox(1, "member").await;
+    for path in ["setup-token", "bootstrap", "token"] {
+        let (status, body) =
+            w.f.call(
+                Method::POST,
+                &format!("/relay/devices/{device}/{path}"),
+                "member",
+                None,
+            )
+            .await;
+        assert_eq!(
+            (status, code_of(&body)),
+            (StatusCode::CONFLICT, Some("sandbox_device")),
+            "{path}"
+        );
+    }
+    // A setup code from before a reassignment never redeems the new token.
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        conn.execute(
+            "INSERT INTO relay_bootstrap_codes VALUES (?1,?2,?3)",
+            params![
+                security::token_hash("old-code"),
+                device,
+                now_ms() + 3_600_000
+            ],
+        )
+        .unwrap();
+    }
+    let (status, _) =
+        w.f.call(
+            Method::POST,
+            "/relay/setup/redeem",
+            "member",
+            Some(json!({"code": "old-code"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let r2 = w.record(1, &device, 2, Some(&r1), "outsider", "founder");
+    assert_eq!(w.put(1, "founder", &r2).await.0, StatusCode::OK);
+    let codes: i64 = w.f.sql("SELECT COUNT(*) FROM relay_bootstrap_codes").await;
+    assert_eq!(codes, 0);
+    assert_ne!(w.held_token(&device).await, token);
+}
+
+#[tokio::test]
+async fn sandboxes_take_no_shares_or_grants_and_a_removed_assignee_loses_owner_routes() {
+    let w = World::new("sbx-h2").await;
+    let (device, _, _) = w.sandbox(1, "outsider").await;
+    // A share or grant made before (directly in the store) gives nothing.
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        conn.execute(
+            "INSERT INTO relay_access_grants(id,owner_user_id,target_user_id,device_id,scope,workspace_scope,workspace_ids,
+               thread_access,workspace_access,can_create_threads,created_at)
+             VALUES ('g',?1,?2,?3,'device','all','[]','control','write',1,?4)",
+            params![uid("outsider"), uid("admin2"), device, now_rfc3339()],
+        )
+        .unwrap();
+    }
+    assert_eq!(w.access("admin2", &device).await.0, StatusCode::FORBIDDEN);
+    // The certificate route is the owner's while they are in the org.
+    let certificate = |who: &'static str| {
+        let w = &w;
+        let device = device.clone();
+        async move {
+            w.f.client
+                .put(format!("{}/relay/devices/{device}/certificate", w.f.base))
+                .bearer_auth(&w.f.tokens[who])
+                .json(&json!({"version": 1, "deviceId": device, "accountKeyId": "k", "identityKey": "i",
+                    "signature": "s", "createdAt": 1}))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        }
+    };
+    assert_eq!(certificate("outsider").await, StatusCode::OK);
+    let events = w.audit_events().await;
+    assert!(events.contains(&"sandbox.enrolled".to_string()));
+    w.f.ok(
+        Method::DELETE,
+        &format!("/relay/orgs/{}/members/{}", w.org, uid("outsider")),
+        "founder",
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(certificate("outsider").await, StatusCode::NOT_FOUND);
+    let (status, _) =
+        w.f.call(
+            Method::POST,
+            &format!("/relay/devices/{device}/setup-token"),
+            "outsider",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let devices =
+        w.f.ok(Method::GET, "/relay/devices", "outsider", None)
+            .await;
+    assert!(devices["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["id"] == device.as_str()));
+    assert_eq!(w.access("outsider", &device).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn a_provisioner_whose_owner_stops_being_admin_is_retired_and_tokens_rotate() {
+    let w = World::new("sbx-h3").await;
+    let (_, mut p_frames) = fake_device(&w.f.state, P).await;
+    let (device, token, _) = w.sandbox(1, "member").await;
+    assert_eq!(
+        w.device("admin2", P, Method::GET, "/api/transport/sandboxes", false)
+            .await,
+        StatusCode::OK
+    );
+    // admin2 demotes the founder, P's owner.
+    let r3 = roster(&w.org, 3, Some(&w.r2), &["admin2"], "admin2");
+    w.f.ok(
+        Method::POST,
+        &format!("/relay/orgs/{}/rosters", w.org),
+        "admin2",
+        Some(json!({"roster": v(&r3)})),
+    )
+    .await;
+    // Not honoured at once, retired by the push that follows.
+    assert_ne!(
+        w.device("admin2", P, Method::GET, "/api/transport/sandboxes", false)
+            .await,
+        StatusCode::OK
+    );
+    assert_ne!(
+        w.device("member", P, Method::GET, "/api/transport/sandboxes", false)
+            .await,
+        StatusCode::OK
+    );
+    let mut retired = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let rows: i64 = w.f.sql("SELECT COUNT(*) FROM relay_org_provisioners").await;
+        if rows == 0 {
+            retired = true;
+            break;
+        }
+    }
+    assert!(retired, "the designation stays");
+    assert_ne!(w.held_token(&device).await, token, "tokens rotate");
+    let list =
+        w.f.ok(
+            Method::GET,
+            &format!("/relay/orgs/{}/sandboxes", w.org),
+            "admin2",
+            None,
+        )
+        .await;
+    assert_eq!(list["provisioner"], Value::Null);
+    // The former provisioner is told it is no longer designated.
+    loop {
+        let told = frame_of(&mut p_frames, "relay.org-state").await;
+        if told["orgs"][0]["provisioner"].is_null() {
+            break;
+        }
+    }
+    let audit =
+        w.f.ok(
+            Method::GET,
+            &format!("/relay/orgs/{}/audit", w.org),
+            "admin2",
+            None,
+        )
+        .await;
+    assert!(audit["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|i| i["event"] == "provisioner.lapsed"));
+    // No token is delivered to the former provisioner.
+    schedule_device_tokens(&w.f.state, P);
+    let sent = tokio::time::timeout(Duration::from_millis(300), async {
+        loop {
+            if p_frames.recv().await.unwrap()["type"] == "relay.sandbox-token" {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(sent.is_err());
+}
+
+#[tokio::test]
+async fn a_new_provisioner_gets_new_tokens_and_the_old_ones_die() {
+    let w = World::new("sbx-m1").await;
+    let (device, token, _) = w.sandbox(1, "member").await;
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        conn.execute(
+            "INSERT INTO relay_devices(id,owner_user_id,name,token_hash,token_preview,created_at)
+             VALUES ('p2',?1,'p2','h2','test','now')",
+            [uid("admin2")],
+        )
+        .unwrap();
+    }
+    crate::org_access::record_capabilities(&w.f.state, "p2", &json!([PROVISIONER_CAPABILITY]))
+        .await;
+    let (_, mut p2) = fake_device(&w.f.state, "p2").await;
+    let d2 = delegation(&w.org, "p2", "admin2", &w.r2, now_ms() + 10);
+    w.f.ok(
+        Method::PUT,
+        &format!("/relay/orgs/{}/provisioner", w.org),
+        "admin2",
+        Some(json!({"delegation": v(&d2)})),
+    )
+    .await;
+    let rotated = w.held_token(&device).await;
+    assert_ne!(rotated, token);
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        assert_eq!(token_device(&conn, &token), None);
+    }
+    let frame = frame_of(&mut p2, "relay.sandbox-token").await;
+    assert_eq!(frame["token"], rotated.as_str());
+    // Removing the provisioner rotates them again.
+    let r = revocation(
+        &w.org,
+        RevocationKind::Provisioner,
+        &records::provisioner_hash(&d2),
+        now_ms(),
+        "founder",
+        2,
+    );
+    w.f.ok(
+        Method::DELETE,
+        &format!("/relay/orgs/{}/provisioner", w.org),
+        "founder",
+        Some(json!({"revocation": v(&r)})),
+    )
+    .await;
+    assert_ne!(w.held_token(&device).await, rotated);
+}
+
+#[tokio::test]
+async fn manual_sandboxes_and_owner_attachments_of_sandboxes_are_refused() {
+    let w = World::new("sbx-m2").await;
+    let (status, body) = w
+        .f
+        .call(
+            Method::POST,
+            &format!("/relay/orgs/{}/sandboxes", w.org),
+            "founder",
+            Some(json!({"id": b64(9), "name": "bare", "assigneeUserId": uid("member"), "provider": "manual"})),
+        )
+        .await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::BAD_REQUEST, Some("bad_request"))
+    );
+    let (device, _, _) = w.sandbox(1, "outsider").await;
+    crate::org_access::record_capabilities(&w.f.state, &device, &json!(["projects"])).await;
+    let mut a = pockymoe_protocol::org::Attachment {
+        version: 1,
+        attachment_id: b64(50),
+        device_id: device.clone(),
+        owner_account_key_id: kid("outsider"),
+        org_id: w.org.clone(),
+        project_id: w.project.clone(),
+        roster_pin: pin(&w.genesis),
+        scope: pockymoe_protocol::org::AttachmentScope::Device,
+        workspace_id: None,
+        ceiling: Ceiling {
+            thread_access: ThreadAccess::Read,
+            workspace_access: WorkspaceAccess::None,
+            can_create_threads: false,
+        },
+        require_approval: false,
+        created_at: now_ms(),
+        expires_at: None,
+        signature: String::new(),
+    };
+    a.signature = sign(
+        "outsider",
+        &pockymoe_protocol::org::attachment_signing_input(&a),
+    );
+    let (status, body) =
+        w.f.call(
+            Method::POST,
+            &format!("/relay/projects/{}/attachments", w.project),
+            "outsider",
+            Some(json!({"attachment": v(&a)})),
+        )
+        .await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::CONFLICT, Some("sandbox_device"))
+    );
+}
+
+#[tokio::test]
+async fn state_frames_follow_the_designation_and_skip_deleted_sandboxes() {
+    let w = World::new("sbx-l1").await;
+    w.sandbox(1, "member").await;
+    // The column names P, but the frame counts because P is designated.
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        conn.execute(
+            "UPDATE relay_org_sandboxes SET provisioner_device_id='old'",
+            [],
+        )
+        .unwrap();
+    }
+    let frame =
+        |state: &str| json!({"type": "relay.sandbox-state", "sandboxId": b64(1), "state": state});
+    state_frame(&w.f.state, P, &frame("running")).await;
+    let path = format!("/relay/sandboxes/{}", b64(1));
+    let read = || w.f.ok(Method::GET, &path, "founder", None);
+    assert_eq!(read().await["sandbox"]["providerState"], "running");
+    let r = w.sandbox_revocation(1, 1, "founder");
+    w.f.ok(
+        Method::DELETE,
+        &format!("/relay/sandboxes/{}", b64(1)),
+        "founder",
+        Some(json!({"revocation": v(&r)})),
+    )
+    .await;
+    state_frame(&w.f.state, P, &frame("stopped")).await;
+    assert_eq!(read().await["sandbox"]["providerState"], "running");
+}
+
+#[tokio::test]
+async fn sandboxes_are_left_out_of_the_upstream_catalog_and_pricing() {
+    let w = World::new("sbx-l2").await;
+    let (device, _, _) = w.sandbox(1, "member").await;
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        conn.execute(
+            "INSERT INTO relay_devices(id,owner_user_id,name,token_hash,token_preview,created_at)
+             VALUES ('laptop',?1,'laptop','hl','test','now')",
+            [uid("member")],
+        )
+        .unwrap();
+        let catalog = |id: &str| {
+            json!([{"id": Uuid::new_v4().to_string(), "name": id, "protocol": "anthropic",
+            "revision": Uuid::new_v4().to_string()}])
+        };
+        crate::upstream_catalog::replace(&conn, "laptop", &catalog("laptop")).unwrap();
+        crate::upstream_catalog::replace(&conn, &device, &catalog("sandbox")).unwrap();
+    }
+    let (laptop_conn, mut laptop) = fake_device(&w.f.state, "laptop").await;
+    let (sandbox_conn, mut sandbox) = fake_device(&w.f.state, &device).await;
+    crate::upstream_catalog::directory(
+        &w.f.state,
+        "laptop",
+        laptop_conn,
+        json!({"requestId": "a"}),
+    )
+    .await;
+    let listed = frame_of(&mut laptop, "upstream.directory.result").await;
+    let names: Vec<&str> = listed["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["laptop"]);
+    crate::upstream_catalog::directory(
+        &w.f.state,
+        &device,
+        sandbox_conn,
+        json!({"requestId": "b"}),
+    )
+    .await;
+    let refused = frame_of(&mut sandbox, "peer.response").await;
+    assert_eq!(refused["payload"]["statusCode"], 403);
+    crate::model_pricing::sync(
+        &w.f.state,
+        &device,
+        sandbox_conn,
+        &json!({"models": ["secret-model"]}),
+    )
+    .await;
+    let unpriced: i64 = w.f.sql("SELECT COUNT(*) FROM relay_unpriced_models").await;
+    assert_eq!(unpriced, 0);
+}
+
+#[tokio::test]
+async fn hand_offs_and_redeliveries_are_rate_limited_and_the_state_is_capped() {
+    let w = World::new("sbx-l3").await;
+    let (device, _, r1) = w.sandbox(1, "outsider").await;
+    let mut prev = r1;
+    let people = ["admin2", "outsider"];
+    for i in 0..HAND_OFFS_PER_HOUR as u64 {
+        let (from, to) = (people[(i as usize + 1) % 2], people[i as usize % 2]);
+        let next = w.record(1, &device, i + 2, Some(&prev), to, from);
+        let (status, body) = w.put(1, from, &next).await;
+        assert_eq!(status, StatusCode::OK, "{i}: {body}");
+        prev = next;
+    }
+    let from =
+        w.f.ok(
+            Method::GET,
+            &format!("/relay/sandboxes/{}", b64(1)),
+            "founder",
+            None,
+        )
+        .await["sandbox"]["assignee"]["userId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let from = if from == uid("outsider") {
+        "outsider"
+    } else {
+        "admin2"
+    };
+    let to = if from == "outsider" {
+        "admin2"
+    } else {
+        "outsider"
+    };
+    let next = w.record(
+        1,
+        &device,
+        HAND_OFFS_PER_HOUR as u64 + 2,
+        Some(&prev),
+        to,
+        from,
+    );
+    let (status, body) = w.put(1, from, &next).await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::TOO_MANY_REQUESTS, Some("rate_limited"))
+    );
+    // Admins are not limited.
+    let a = w.record(
+        1,
+        &device,
+        HAND_OFFS_PER_HOUR as u64 + 2,
+        Some(&prev),
+        "member",
+        "founder",
+    );
+    assert_eq!(w.put(1, "founder", &a).await.0, StatusCode::OK);
+    for _ in 0..REDELIVERIES_PER_HOUR {
+        w.f.ok(
+            Method::POST,
+            &format!("/relay/sandboxes/{}/device-token", b64(1)),
+            "founder",
+            None,
+        )
+        .await;
+    }
+    let (status, _) =
+        w.f.call(
+            Method::POST,
+            &format!("/relay/sandboxes/{}/device-token", b64(1)),
+            "founder",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    // Past the byte cap, records are left out and the state says so.
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        let big = json!(["x".repeat(MAX_STATE_RECORD_BYTES)]).to_string();
+        conn.execute("UPDATE relay_org_sandboxes SET history_json=?1", [big])
+            .unwrap();
+    }
+    let state =
+        w.f.ok(
+            Method::GET,
+            &format!("/relay/orgs/{}/state", w.org),
+            "founder",
+            None,
+        )
+        .await;
+    assert_eq!(state["sandboxRecordsTruncated"], true);
+    assert!(state["sandboxRecords"].as_array().unwrap().is_empty());
+}

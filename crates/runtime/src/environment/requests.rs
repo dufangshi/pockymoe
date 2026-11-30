@@ -935,6 +935,7 @@ mod tests {
                                 nofile_limit: 1024,
                                 purposes: default_connection_purposes(),
                                 dokploy_server_id: None,
+                                sandbox_image_repositories: Vec::new(),
                             },
                         },
                     );

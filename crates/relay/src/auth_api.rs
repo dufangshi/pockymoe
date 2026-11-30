@@ -62,6 +62,17 @@ fn recent(conn: &Connection, token: &str) -> Result<(), Failure> {
         ))
     }
 }
+/// The device setup, bootstrap, token and certificate routes alone, for the
+/// org route tests (their fixture already has the account routes).
+#[cfg(test)]
+pub(crate) fn device_routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/relay/devices/{id}/setup-token", post(device_setup_token))
+        .route("/relay/devices/{id}/bootstrap", post(device_bootstrap))
+        .route("/relay/setup/redeem", post(redeem_bootstrap))
+        .route("/relay/devices/{id}/token", post(rotate_device_token))
+        .merge(certificates::routes())
+}
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/relay/devices/{id}/setup-token", post(device_setup_token))
@@ -589,6 +600,19 @@ async fn setup_powershell_script() -> impl IntoResponse {
         include_str!("../../../scripts/setup.ps1"),
     )
 }
+/// A sandbox's device token goes only to its org's provisioner
+/// (docs/sandboxes.md, Device tokens): the setup, bootstrap and rotation
+/// routes refuse sandbox devices.
+fn sandbox_refused(conn: &Connection, device: &str) -> Result<(), Failure> {
+    if crate::sandboxes::is_sandbox_device(conn, device) {
+        return Err(failure(
+            StatusCode::CONFLICT,
+            "sandbox_device",
+            "A sandbox's token goes only to its organization's provisioner",
+        ));
+    }
+    Ok(())
+}
 async fn device_bootstrap(
     Path(id): Path<String>,
     State(state): State<Arc<AppState>>,
@@ -597,13 +621,8 @@ async fn device_bootstrap(
     let conn = state.store.conn.lock().await;
     let (user, session) = auth(&conn, &state, &headers)?;
     recent(&conn, &session)?;
-    let owned: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM relay_devices WHERE id=?1 AND owner_user_id=?2)",
-            params![id, user.id],
-            |r| r.get(0),
-        )
-        .map_err(internal)?;
+    sandbox_refused(&conn, &id)?;
+    let owned = super::owns_device(&conn, &id, &user.id);
     if !owned {
         return Err(failure(
             StatusCode::NOT_FOUND,
@@ -691,7 +710,9 @@ async fn redeem_bootstrap(
 ) -> Result<Response, Failure> {
     let conn = state.store.conn.lock().await;
     let tx = conn.unchecked_transaction().map_err(internal)?;
-    let id:Option<String>=tx.query_row("SELECT b.device_id FROM relay_bootstrap_codes b JOIN relay_devices d ON d.id=b.device_id JOIN relay_users u ON u.id=d.owner_user_id WHERE b.code_hash=?1 AND b.expires_at>?2 AND u.enabled=1",params![security::token_hash(&body.code),factors::now()],|r|r.get(0)).optional().map_err(internal)?;
+    let id:Option<String>=tx.query_row("SELECT b.device_id FROM relay_bootstrap_codes b JOIN relay_devices d ON d.id=b.device_id JOIN relay_users u ON u.id=d.owner_user_id WHERE b.code_hash=?1 AND b.expires_at>?2 AND u.enabled=1
+       -- A sandbox's token goes only to its provisioner (docs/sandboxes.md).
+       AND NOT EXISTS (SELECT 1 FROM relay_org_sandboxes s WHERE s.allocated_device_id=b.device_id)",params![security::token_hash(&body.code),factors::now()],|r|r.get(0)).optional().map_err(internal)?;
     let id = id.ok_or_else(|| {
         failure(
             StatusCode::UNAUTHORIZED,
@@ -721,13 +742,8 @@ async fn device_setup_token(
     let conn = state.store.conn.lock().await;
     let (user, session) = auth(&conn, &state, &headers)?;
     recent(&conn, &session)?;
-    let owned: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM relay_devices WHERE id=?1 AND owner_user_id=?2)",
-            params![id, user.id],
-            |r| r.get(0),
-        )
-        .map_err(internal)?;
+    sandbox_refused(&conn, &id)?;
+    let owned = super::owns_device(&conn, &id, &user.id);
     if !owned {
         return Err(failure(
             StatusCode::NOT_FOUND,
@@ -752,6 +768,7 @@ async fn rotate_device_token(
     let conn = state.store.conn.lock().await;
     let (user, session) = auth(&conn, &state, &headers)?;
     recent(&conn, &session)?;
+    sandbox_refused(&conn, &id)?;
     let device: Option<(String, String)> = conn
         .query_row(
             "SELECT name,created_at FROM relay_devices WHERE id=?1 AND owner_user_id=?2",

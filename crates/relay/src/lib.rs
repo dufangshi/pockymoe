@@ -2280,25 +2280,18 @@ fn access_detail(
     if !load_user_by_id(conn, user_id).is_some_and(|user| user.enabled == 1) {
         return None;
     }
-    let owned = !pending
-        && conn
-            .query_row(
-                "SELECT 1 FROM relay_devices WHERE id=?1 AND owner_user_id=?2",
-                params![device_id, user_id],
-                |_| Ok(()),
-            )
-            .optional()
-            .ok()
-            .flatten()
-            .is_some()
-        // A sandbox's assignee owns its device only while they are in its org.
-        && sandboxes::owner_may_use(conn, device_id, user_id);
+    let owned = !pending && owns_device(conn, device_id, user_id);
     if owned {
         return Some((owner_access(), None));
     }
+    // Shares and access grants do not apply to a sandbox (docs/sandboxes.md):
+    // project membership is how others reach it.
+    let sandbox = sandboxes::is_sandbox_device(conn, device_id);
 
     let now = now_rfc3339();
-    let share = if let Some(thread_id) = thread_id {
+    let share = if sandbox {
+        None
+    } else if let Some(thread_id) = thread_id {
         conn.query_row(
             "SELECT id,thread_id,thread_access,workspace_access,workspace_id
              FROM relay_shares
@@ -2394,7 +2387,7 @@ fn access_detail(
         .map(|thread| thread_groups::workspaces(conn, device_id, thread))
         .unwrap_or_default();
     let mut matching: Vec<(EffectiveAccess, Option<org_access::ProjectRow>)> = Vec::new();
-    for row in rows.flatten() {
+    for row in rows.flatten().filter(|_| !sandbox) {
         let (
             id,
             scope,
@@ -2472,6 +2465,20 @@ fn access_detail(
     let rows: Vec<EffectiveAccess> = matching.into_iter().map(|(row, _)| row).collect();
     pockymoe_protocol::access::merge_access(false, share, &rows, thread_id, workspace_id)
         .map(|access| (access, via))
+}
+
+/// Whether `user` owns `device` for the relay: its relay owner, and, for a
+/// sandbox, still a live member of its org, the org not disabled and the
+/// sandbox not deleted (`sandboxes::owner_may_use`). Every owner-only check
+/// goes through this.
+pub(crate) fn owns_device(conn: &Connection, device: &str, user: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM relay_devices WHERE id=?1 AND owner_user_id=?2)",
+        params![device, user],
+        |row| row.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+        && sandboxes::owner_may_use(conn, device, user)
 }
 
 /// Where an answer of `access_detail` comes from: `owner`, `share`, `grant`
@@ -2584,7 +2591,9 @@ fn registration_access(conn: &Connection, user: &str, device: &str) -> Option<Ef
         .optional()
         .ok()
         .flatten();
-    shared.or_else(|| org_access::registration_row(conn, user, device))
+    shared
+        .filter(|_| !sandboxes::is_sandbox_device(conn, device))
+        .or_else(|| org_access::registration_row(conn, user, device))
 }
 
 /// The self-verifying org-state push, which org admins may deliver to a device
@@ -3001,7 +3010,8 @@ async fn rename_device(
             )
             .optional();
         match owner {
-            Ok(Some(owner)) if owner == user.id => {}
+            Ok(Some(owner))
+                if owner == user.id && sandboxes::owner_may_use(&conn, &device_id, &user.id) => {}
             Ok(Some(_)) => {
                 return (
                     StatusCode::FORBIDDEN,
@@ -3078,14 +3088,8 @@ async fn delete_device(
         return unauthorized();
     };
     let conn = state.store.conn.lock().await;
-    let owned_sandbox = sandboxes::is_sandbox_device(&conn, &device_id)
-        && conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM relay_devices WHERE id=?1 AND owner_user_id=?2)",
-                params![device_id, user.id],
-                |row| row.get::<_, bool>(0),
-            )
-            .unwrap_or(false);
+    let owned_sandbox =
+        sandboxes::is_sandbox_device(&conn, &device_id) && owns_device(&conn, &device_id, &user.id);
     if owned_sandbox {
         return (
             StatusCode::CONFLICT,
@@ -3173,14 +3177,27 @@ async fn create_share(
         )
             .into_response();
     }
-    let device_name: Option<String> = conn
-        .query_row(
-            "SELECT name FROM relay_devices WHERE id=?1 AND owner_user_id=?2",
-            params![device_id, owner.id],
-            |row| row.get(0),
+    if sandboxes::is_sandbox_device(&conn, &device_id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError::new(
+                "sandbox_device",
+                "A sandbox is shared through its organization's projects, not shares or grants",
+            )),
         )
-        .optional()
-        .ok()
+            .into_response();
+    }
+    let device_name: Option<String> = owns_device(&conn, &device_id, &owner.id)
+        .then(|| {
+            conn.query_row(
+                "SELECT name FROM relay_devices WHERE id=?1",
+                params![device_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
         .flatten();
     let Some(device_name) = device_name else {
         return (
@@ -3536,14 +3553,27 @@ async fn create_grant(
         )
             .into_response();
     }
-    let device_name: Option<String> = conn
-        .query_row(
-            "SELECT name FROM relay_devices WHERE id=?1 AND owner_user_id=?2",
-            params![device_id, owner.id],
-            |row| row.get(0),
+    if sandboxes::is_sandbox_device(&conn, &device_id) {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError::new(
+                "sandbox_device",
+                "A sandbox is shared through its organization's projects, not shares or grants",
+            )),
         )
-        .optional()
-        .ok()
+            .into_response();
+    }
+    let device_name: Option<String> = owns_device(&conn, &device_id, &owner.id)
+        .then(|| {
+            conn.query_row(
+                "SELECT name FROM relay_devices WHERE id=?1",
+                params![device_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+        })
         .flatten();
     let Some(device_name) = device_name else {
         return (

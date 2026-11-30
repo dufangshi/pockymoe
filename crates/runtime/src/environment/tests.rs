@@ -132,6 +132,7 @@ fn connection(base_url: &str, root: &Path) -> UpdateEnvironmentConnectionRequest
         nofile_limit: 1024,
         purposes: None,
         dokploy_server_id: None,
+        sandbox_image_repositories: None,
     }
 }
 

@@ -2851,7 +2851,12 @@ async fn submit_revocations(
     let stored = verified.len() + sandbox_revocations.len();
     let mut effects = Vec::new();
     for revoke in sandbox_revocations {
-        effects.push(crate::sandboxes::apply_revocation(&tx, &caller, revoke)?);
+        effects.push(crate::sandboxes::apply_revocation(
+            &tx,
+            &state.store.session_secret,
+            &caller,
+            revoke,
+        )?);
     }
     tx.commit().map_err(sql)?;
     crate::sandboxes::after(&state, &org.id, effects);
