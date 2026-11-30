@@ -11,6 +11,7 @@ import { BudgetEditor } from './environments/BudgetEditor';
 import { EnvironmentCard } from './environments/EnvironmentCard';
 import { environmentError, gibValue, useEnvironmentSnapshot } from './environments/model';
 import { SectionHeading, Tag, useThreadTitles } from './environments/ui';
+import { SettingsSkeleton } from './SettingsSkeleton';
 import './environments/environments.css';
 
 /** `deviceId` names the device (null: this Supervisor). Without it the panel follows
@@ -27,7 +28,7 @@ const byLiveness = (a: EnvironmentDto, b: EnvironmentDto) => Number(a.state === 
 
 function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
   useI18n();
-  const { snapshot, setSnapshot, loading, error, refresh } = useEnvironmentSnapshot(deviceId);
+  const { snapshot, setSnapshot, loading, refreshing, error, refresh } = useEnvironmentSnapshot(deviceId);
   const [editing, setEditing] = useState<EnvironmentConnectionDto | 'new' | null>(null);
   const [editBudget, setEditBudget] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -36,17 +37,20 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
   const budget = snapshot?.budget;
   const threadTitles = useThreadTitles(deviceId, environments.length > 0);
   return <div className="env-settings" data-testid="dokploy-settings">
-    {!snapshot && <div className="env-toolbar">
-      {loading && <span role="status" className="env-dim">{t('loading')}</span>}
-      {error && <ErrorMark message={error} onRetry={() => void refresh()} kind={error === t('unsupported') || error === t('forbidden') ? 'unavailable' : 'error'} />}
-    </div>}
+    {!snapshot && (
+      loading ? <SettingsSkeleton rows={3} label={t('loading')} /> : (
+        <div className="env-toolbar">
+          {error && <ErrorMark message={error} onRetry={() => void refresh()} kind={error === t('unsupported') || error === t('forbidden') ? 'unavailable' : 'error'} />}
+        </div>
+      )
+    )}
     <EnvironmentRequests deviceId={deviceId} hideWhenEmpty onChanged={() => void refresh()} environments={snapshot?.environments} />
     {snapshot && budget && <>
       <section className="env-section" aria-label={t('connections')}>
         <SectionHeading title={t('connections')} count={snapshot.connections.length}>
           {saved && <span role="status" className="env-ok">{t('saved')}</span>}
           {error && <ErrorMark message={error} onRetry={() => void refresh()} kind={error === t('unsupported') || error === t('forbidden') ? 'unavailable' : 'error'} />}
-          <button type="button" className="env-icon-button" aria-label={t('refresh')} title={t('refresh')} disabled={loading} onClick={() => void refresh()}><RefreshCw aria-hidden="true" className={loading ? 'request-spin' : undefined} /></button>
+          <button type="button" className="env-icon-button" aria-label={t('refresh')} title={t('refresh')} disabled={refreshing} onClick={() => void refresh()}><RefreshCw aria-hidden="true" className={refreshing ? 'request-spin' : undefined} /></button>
           <button type="button" className="env-button" aria-label={t('addConnection')} title={t('addConnection')} onClick={() => setEditing('new')}><Plus aria-hidden="true" />{t('add')}</button>
         </SectionHeading>
         {!snapshot.connections.length ? <p className="env-empty">{t('noConnections')}</p>

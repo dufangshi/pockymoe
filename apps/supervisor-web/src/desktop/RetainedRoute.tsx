@@ -4,6 +4,7 @@ import { HostCapabilitiesProvider } from '../lib/hostCapabilities';
 import { HostScopeRouteGate } from '../components/HostScopeRouteGate';
 import type { ReactNode } from 'react';
 import { AppShellSettingsDialog } from '../components/AppShellSettingsDialog';
+import { DeviceSettingsDialog } from '../components/DeviceSettingsDialog';
 import { prepareDesktopThread } from '../pages/ThreadDetailPage';
 import { relayDeviceIdFromPath, threadIdFromPath } from '../lib/relayRoutes';
 import { RetainedRouteActiveContext, useDesktopSurface } from './context';
@@ -36,7 +37,7 @@ export function RetainedDesktopRoute() {
     <HostCapabilitiesProvider scope={shown.scope}>
       <RoutePaintReady path={shown.path} visit={shown}><HostScopeRouteGate>{shown.outlet}</HostScopeRouteGate></RoutePaintReady>
     </HostCapabilitiesProvider>
-  </UNSAFE_LocationContext.Provider></RetainedRouteActiveContext.Provider> : null}<AppShellSettingsDialog /></>;
+  </UNSAFE_LocationContext.Provider></RetainedRouteActiveContext.Provider> : null}<AppShellSettingsDialog /><DeviceSettingsDialog /></>;
 }
 
 /** Scope discovery is part of readiness too. Keep the previous page until this

@@ -56,3 +56,15 @@ it.each(['en', 'zh-CN'] as const)('asks only for the passcode when the Superviso
   fireEvent.click(screen.getByRole('button', { name: translate('auth.signIn') }));
   await waitFor(() => expect(onLogin).toHaveBeenCalledWith({ username: '', password: 'open sesame' }));
 });
+
+it('renders cached passcode status immediately on remount without waiting for another read', async () => {
+  api.session
+    .mockResolvedValueOnce(session(true))
+    .mockImplementationOnce(() => new Promise(() => {}));
+  const first = render(<LocalPasscodeSettings />);
+  expect(await screen.findByText(translate('settings.passcodeOnDescription'))).toBeVisible();
+  first.unmount();
+
+  render(<LocalPasscodeSettings />);
+  expect(screen.getByText(translate('settings.passcodeOnDescription'))).toBeVisible();
+});

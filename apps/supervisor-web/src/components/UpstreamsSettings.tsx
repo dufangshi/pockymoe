@@ -1,8 +1,8 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { useEffect, useState } from 'react';
 import { request } from '../lib/api';
 import { useSettingsDevice } from '../lib/settingsDevice';
 import { useConnectionCatalog } from '../lib/useConnectionCatalog';
+import { useDeviceResource } from '../lib/useDeviceResource';
 import { ConnectionCatalog } from './ConnectionCatalog';
 import {
   HarnessConnections,
@@ -19,39 +19,27 @@ export function UpstreamsSettings({ deviceId: explicitDeviceId }: { deviceId?: s
   const apiRoot = deviceId
     ? `relay/devices/${encodeURIComponent(deviceId)}/api`
     : 'api';
-  return <DeviceUpstreams key={apiRoot} apiRoot={apiRoot} />;
+  return <DeviceUpstreams key={apiRoot} deviceId={deviceId ?? null} apiRoot={apiRoot} />;
 }
 
 /**
  * Connections first: they are saved, synced and edited without any harness. Using
  * them in a harness is a separate section below that reads the same catalog.
  */
-function DeviceUpstreams({ apiRoot }: { apiRoot: string }) {
+function DeviceUpstreams({ deviceId, apiRoot }: { deviceId: string | null; apiRoot: string }) {
   const store = useConnectionCatalog(apiRoot);
-  const [harnesses, setHarnesses] = useState<InventoryHarness[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [revision, setRevision] = useState(0);
-  useEffect(() => {
-    let alive = true;
-    setLoading(true);
-    setError('');
-    void request<InventoryHarness[]>(`${apiRoot}/management/harnesses`, {
-      cache: 'no-store',
-    })
-      .then((inventory) => {
-        if (alive) setHarnesses(Array.isArray(inventory) ? inventory : []);
-      })
-      .catch(() => {
-        if (alive) setError(translate('settings.upstreamsInventoryError'));
-      })
-      .finally(() => {
-        if (alive) setLoading(false);
+  const harnessesRes = useDeviceResource<InventoryHarness[]>(
+    deviceId,
+    'management/harnesses',
+    async () => {
+      const inventory = await request<InventoryHarness[]>(`${apiRoot}/management/harnesses`, {
+        cache: 'no-store',
       });
-    return () => {
-      alive = false;
-    };
-  }, [apiRoot, revision]);
+      return Array.isArray(inventory) ? inventory : [];
+    },
+  );
+  const harnesses = harnessesRes.data ?? [];
+  const error = harnessesRes.error ? translate('settings.upstreamsInventoryError') : '';
   return (
     <section
       className="min-w-0 space-y-6 py-1"
@@ -63,16 +51,16 @@ function DeviceUpstreams({ apiRoot }: { apiRoot: string }) {
         harnessNames={Object.fromEntries(harnesses.map((h) => [h.id, h.name]))}
         onRefresh={() => {
           void store.reload();
-          setRevision((v) => v + 1);
+          void harnessesRes.reload();
         }}
       />
       <HarnessConnections
         apiRoot={apiRoot}
         store={store}
         harnesses={harnesses}
-        loading={loading}
+        loading={harnessesRes.loading}
         error={error}
-        onRetry={() => setRevision((v) => v + 1)}
+        onRetry={() => void harnessesRes.reload()}
       />
     </section>
   );

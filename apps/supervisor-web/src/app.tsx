@@ -11,7 +11,7 @@ import {
 } from './lib/transcriptPreferences';
 import { appUrl, webBase } from './lib/webBase';
 import { HostCapabilitiesProvider, UnscopedOnly, useHostScope } from './lib/hostCapabilities';
-import { relayDeviceIdFromPath, settingsDeviceId } from './lib/relayRoutes';
+import { relayDeviceIdFromPath } from './lib/relayRoutes';
 import { AccountSessionGate } from './components/AccountSessionGate';
 import { SharedInvitePage } from './pages/SharedInvitePage';
 import { WorkspaceDocumentNavigationGuard } from "./components/WorkspaceDocumentNavigationGuard";
@@ -30,7 +30,7 @@ import {
   useNavigate,
   useParams,
 } from 'react-router-dom';
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { PluginProvider, ThreadPluginScope } from '@pockymoe/thread-ui';
 
 import type {
@@ -50,6 +50,8 @@ import {
 import {
   AppShellSettingsDialog,
 } from './components/AppShellNavigation';
+import { DEVICE_SETTINGS_SECTIONS } from './components/AppShellSettingsDialog';
+import { DeviceSettingsDialog } from './components/DeviceSettingsDialog';
 import { TourProvider } from './components/onboarding/TourProvider';
 import { ThreadMapProvider } from './components/ThreadMapHost';
 import { LoginPage } from './pages/LoginPage';
@@ -79,8 +81,6 @@ import {
 } from './lib/api';
 import { builtinFrontendPlugins } from './plugins/builtin-plugin-modules';
 import { devicePluginAdapter } from './plugins/devicePluginAdapter';
-import { deviceSettingsHref } from './lib/devicesRoute';
-import { chosenSettingsDevice } from './lib/settingsDevice';
 import { useComposerPreferences } from './lib/useComposerPreferences';
 import { useReasoningSummaries } from './lib/useReasoningSummaries';
 import { startQuietEnrollment } from './lib/quietEnrollment';
@@ -266,9 +266,6 @@ function systemThemePreference(): 'light' | 'dark' {
   return 'light';
 }
 
-/** Settings tabs that, in Relay mode, open on the device's page instead of the window. */
-const DEVICE_PAGE_SECTIONS = new Set(['device', 'harnesses', 'upstreams', 'resources', 'environments', 'workspace']);
-
 function ScopedTourProvider({ children }: { children: ReactNode }) {
   return useHostScope() ? children : <TourProvider>{children}</TourProvider>;
 }
@@ -288,6 +285,13 @@ function AppShell({
   const composerPreferences = useComposerPreferences();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsSection, setSettingsSection] = useState<string | null>(null);
+  const [deviceSettings, setDeviceSettings] = useState<{
+    open: boolean;
+    deviceId: string | null;
+    section: string | null;
+    token: number;
+  }>({ open: false, deviceId: null, section: null, token: 0 });
+  const closeParentSettingsRef = useRef<(() => void) | null>(null);
   const [showReasoningSummaries, setShowReasoningSummaries] = useReasoningSummaries();
   const [defaultBackend, setDefaultBackendState] = useState<AgentBackendIdDto>(readInitialBackend);
   const [autoCollapseCompletedTurns, setAutoCollapseCompletedTurnsState] = useState(
@@ -301,7 +305,6 @@ function AppShell({
     try { return localStorage.getItem(PHONE_HAND_STORAGE_KEY) === 'left' ? 'left' : 'right'; } catch { return 'right'; }
   });
   const location = useLocation();
-  const navigate = useNavigate();
   const isThreadUtilityRoute =
     /^\/threads\/(?:import|new)$/.test(location.pathname) ||
     /^\/devices\/[^/]+\/threads\/(?:import|new)$/.test(location.pathname);
@@ -377,12 +380,16 @@ function AppShell({
     },
     openSettingsSection: (sectionId: string, deviceId?: string | null) => {
       setNavOpen(false);
-      // In Relay mode a device's own settings are the Settings tab of its page (issue #115):
-      // the device asked for, the page's, or the one chosen in the window; else the list to choose from.
-      if (relayModeActive() && DEVICE_PAGE_SECTIONS.has(sectionId)) {
-        const device = deviceId ?? settingsDeviceId(location.pathname) ?? chosenSettingsDevice();
-        setSettingsOpen(false);
-        navigate(device ? deviceSettingsHref(device, sectionId) : devicesHref());
+      // In Relay mode a device-level settings request opens the second-level device
+      // settings window directly without navigating away from the current page.
+      if (relayModeActive() && DEVICE_SETTINGS_SECTIONS.has(sectionId)) {
+        closeParentSettingsRef.current = null;
+        setDeviceSettings((current) => ({
+          open: true,
+          deviceId: deviceId ?? null,
+          section: sectionId,
+          token: current.token + 1,
+        }));
         return;
       }
       setSettingsSection(sectionId);
@@ -393,6 +400,34 @@ function AppShell({
       if (isSettingsRoute && isNativeApp) {
         window.location.assign(appUrl('__native/close'));
       }
+    },
+    deviceSettingsOpen: deviceSettings.open,
+    deviceSettingsDeviceId: deviceSettings.deviceId,
+    deviceSettingsSection: deviceSettings.section,
+    deviceSettingsToken: deviceSettings.token,
+    openDeviceSettings: (deviceId?: string | null, section?: string, options?: { closeParent?: () => void }) => {
+      setNavOpen(false);
+      closeParentSettingsRef.current = options?.closeParent ?? null;
+      setDeviceSettings((current) => ({
+        open: true,
+        deviceId: deviceId ?? null,
+        section: section ?? null,
+        token: current.token + 1,
+      }));
+    },
+    closeDeviceSettings: () => {
+      closeParentSettingsRef.current = null;
+      setDeviceSettings((current) => (current.open ? { ...current, open: false } : current));
+      if (isSettingsRoute && isNativeApp && !settingsOpen) {
+        window.location.assign(appUrl('__native/close'));
+      }
+    },
+    closeAllSettings: () => {
+      const closeParent = closeParentSettingsRef.current;
+      closeParentSettingsRef.current = null;
+      setDeviceSettings((current) => (current.open ? { ...current, open: false } : current));
+      setSettingsOpen(false);
+      closeParent?.();
     },
     themeMode,
     setThemeMode,
@@ -423,6 +458,7 @@ function AppShell({
     <Suspense fallback={<DesktopOpening />}><WebEntry>
       <HostCapabilitiesProvider scope={relayDeviceIdFromPath(location.pathname) ?? 'local'}><HostScopeRouteGate><Outlet /></HostScopeRouteGate></HostCapabilitiesProvider>
       <AppShellSettingsDialog />
+      <DeviceSettingsDialog />
     </WebEntry></Suspense>
   </ScopedTourProvider></AppShellNavContext.Provider>;
 
@@ -475,7 +511,7 @@ function AppShell({
           </section>
         </main>
       </div>
-      <UnscopedOnly><AppShellSettingsDialog /></UnscopedOnly>
+      <UnscopedOnly><AppShellSettingsDialog /><DeviceSettingsDialog /></UnscopedOnly>
       </ScopedTourProvider>
       </ThreadMapProvider>
     </AppShellNavContext.Provider>

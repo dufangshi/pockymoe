@@ -10,6 +10,7 @@ import {
 import { beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { UpstreamsSettings } from './UpstreamsSettings';
+import { markDeviceResourceCacheStale } from '../lib/useDeviceResource';
 import { relayModeActive, request } from '../lib/api';
 import { chooseSettingsDevice } from '../lib/settingsDevice';
 vi.mock('../lib/api', () => ({
@@ -313,4 +314,37 @@ it('offers a connection to every harness whose format its upstream serves', asyn
     'Work API',
     'Anthropic Direct',
   ]);
+});
+
+it('shows skeletons on first load and renders cached connections and harnesses immediately on remount', async () => {
+  let resolveConnections!: (value: unknown) => void;
+  let resolveHarnesses!: (value: unknown) => void;
+  let calls = 0;
+  vi.mocked(request).mockImplementation((path) => {
+    calls += 1;
+    if (calls <= 2) {
+      return String(path).endsWith('/harnesses')
+        ? Promise.resolve(inventory)
+        : Promise.resolve(catalog);
+    }
+    return String(path).endsWith('/harnesses')
+      ? new Promise((resolve) => { resolveHarnesses = resolve; })
+      : new Promise((resolve) => { resolveConnections = resolve; });
+  });
+
+  const first = render(<MemoryRouter><UpstreamsSettings /></MemoryRouter>);
+  expect(await screen.findByRole('listitem', { name: 'Work API' })).toBeVisible();
+  expect(await screen.findByRole('listitem', { name: 'OpenAI Codex' })).toBeVisible();
+  first.unmount();
+
+  // Remounting after staleness hits cache synchronously while background refreshes stay pending.
+  markDeviceResourceCacheStale();
+  render(<MemoryRouter><UpstreamsSettings /></MemoryRouter>);
+  expect(screen.queryByTestId('settings-skeleton')).toBeNull();
+  expect(screen.getByRole('listitem', { name: 'Work API' })).toBeVisible();
+  expect(screen.getByRole('listitem', { name: 'OpenAI Codex' })).toBeVisible();
+  await act(async () => {
+    resolveConnections(catalog);
+    resolveHarnesses(inventory);
+  });
 });

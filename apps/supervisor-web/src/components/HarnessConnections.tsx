@@ -13,6 +13,7 @@ import type { ConnectionCatalogStore } from '../lib/useConnectionCatalog';
 import { button, iconButton } from './ConnectionCatalog';
 import { ConnectionModelField } from './ConnectionModelField';
 import { FormDialog } from './FormDialog';
+import { SettingsSkeleton } from './SettingsSkeleton';
 import { UpstreamManagement } from './UpstreamManagement';
 
 export const managedHarnesses = [
@@ -70,9 +71,12 @@ export function HarnessConnections({
       aria-label={translate('settings.connHarnessesTitle')}
     >
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-        <h3 className="text-[13px] font-semibold">
-          {translate('settings.connHarnessesTitle')}
-        </h3>
+        <span className="flex items-center gap-1">
+          <h3 className="text-[13px] font-semibold">
+            {translate('settings.connHarnessesTitle')}
+          </h3>
+          {error && visible.length > 0 && <ErrorMark message={error} onRetry={onRetry} />}
+        </span>
         {managed.some((h) => !isInstalled(h)) && (
           <label className="flex w-fit items-center gap-2 text-xs text-[var(--theme-fg-muted)]">
             <input
@@ -88,10 +92,8 @@ export function HarnessConnections({
         {translate('settings.connHarnessesHint')}
       </p>
       {loading ? (
-        <p role="status" className="py-3 text-xs text-[var(--theme-fg-muted)]">
-          {translate('settings.loading')}
-        </p>
-      ) : error ? (
+        <SettingsSkeleton rows={2} label={translate('settings.loading')} className="mt-2.5" />
+      ) : error && !visible.length ? (
         // Nothing could be read: an obvious Retry, with the reason on its mark.
         <div className="mt-2 flex items-center gap-1">
           <button type="button" className={button} onClick={onRetry}>

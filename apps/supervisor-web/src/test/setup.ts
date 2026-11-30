@@ -1,6 +1,7 @@
 import '@testing-library/jest-dom/vitest';
 import { cleanup } from '@testing-library/react';
 import { afterEach } from 'vitest';
+import { clearDeviceResourceCache } from '../lib/useDeviceResource';
 
 if (!globalThis.URL.createObjectURL) {
   globalThis.URL.createObjectURL = (() => `blob:mock-${Math.random().toString(36).slice(2)}`) as typeof URL.createObjectURL;
@@ -25,6 +26,7 @@ if (typeof globalThis.window !== 'undefined' && !globalThis.window.matchMedia) {
 
 afterEach(() => {
   cleanup();
+  clearDeviceResourceCache();
 });
 
 // jsdom has no layout. Give custom combobox triggers an on-screen rectangle so

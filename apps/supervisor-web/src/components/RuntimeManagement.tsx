@@ -1,11 +1,14 @@
 import { formatNumber, translate, useI18n, type TranslationKey } from '@pockymoe/thread-ui/i18n';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Download, LogIn, RefreshCw, RotateCw } from 'lucide-react';
 import { ErrorMark, useVisibleClock } from '@pockymoe/thread-ui';
 import { ApiError, request } from '../lib/api';
+import { fetchHarnessesManagement, fetchSupervisorManagement } from '../lib/deviceSettingsPrefetch';
 import { useSettingsDevice } from '../lib/settingsDevice';
+import { onDeviceResourceCacheClear, useDeviceResource } from '../lib/useDeviceResource';
 import { FormDialog } from './FormDialog';
 import { HarnessSignInDialog } from './HarnessSignInDialog';
+import { SettingsSkeleton } from './SettingsSkeleton';
 import { UpstreamManagement } from './UpstreamManagement';
 
 type Installation = {
@@ -143,6 +146,14 @@ const button =
   'host-secondary-button inline-flex min-h-9 items-center justify-center gap-1.5 rounded-md border px-2.5 text-xs disabled:opacity-50';
 // A Supervisor job that ended without doing its work.
 const failedPhases = ['failed', 'rolled-back', 'rollback-failed'];
+// Remembered per device for the session so reopening the tab keeps the same harness.
+const selectedHarnessByDevice = new Map<string, string>();
+onDeviceResourceCacheClear(() => {
+  selectedHarnessByDevice.clear();
+});
+
+const isOwnerDenied = (caught: unknown) => caught instanceof ApiError && caught.statusCode === 403;
+const errorText = (caught: unknown) => (caught instanceof Error ? caught.message : String(caught));
 /** `supervisor` is the hub maintenance block alone (a Treer Agent UI): status,
  *  Check, Update and Restart, without harnesses, jobs or device templates. */
 export function RuntimeManagement({
@@ -181,26 +192,64 @@ function DeviceRuntimeManagement({
   view: 'all' | 'device' | 'harnesses' | 'supervisor';
 }) {
   const { locale: i18nLocale } = useI18n();
-  const [selectedHarness, setSelectedHarness] = useState('codex');
-  const api = <T,>(path: string, action?: unknown) =>
-    request<T>(
-      `${apiRoot}/management/${path}`,
-      action
-        ? { method: 'POST', body: JSON.stringify(action) }
-        : { cache: 'no-store' },
+  const deviceKey = deviceId ?? 'local';
+  const showSupervisor = view !== 'harnesses';
+  const showHarnesses = view !== 'device' && view !== 'supervisor';
+  const [preferredHarness, setPreferredHarness] = useState<string | null>(
+    () => selectedHarnessByDevice.get(deviceKey) ?? null,
+  );
+  const selectHarness = (id: string) => {
+    selectedHarnessByDevice.set(deviceKey, id);
+    setPreferredHarness(id);
+  };
+  const api = useCallback(
+    <T,>(path: string, action?: unknown) =>
+      request<T>(
+        `${apiRoot}/management/${path}`,
+        action
+          ? { method: 'POST', body: JSON.stringify(action) }
+          : { cache: 'no-store' },
+      ),
+    [apiRoot],
+  );
+
+  const supervisorRes = useDeviceResource<Supervisor>(
+    deviceId,
+    'management/supervisor',
+    () => fetchSupervisorManagement<Supervisor>(deviceId),
+    { enabled: showSupervisor },
+  );
+
+  const harnessesRes = useDeviceResource<Harness[]>(
+    deviceId,
+    'management/harnesses',
+    () => fetchHarnessesManagement<Harness>(deviceId),
+    { enabled: showHarnesses },
+  );
+
+  const supervisor = supervisorRes.data ?? null;
+  const harnesses = harnessesRes.data ?? [];
+  const [jobs, setJobs] = useState<Record<string, Job>>(() =>
+    Object.fromEntries(
+      harnesses.filter((row) => row.job).map((row) => [row.id, row.job!]),
+    ),
+  );
+  useEffect(() => {
+    if (!harnessesRes.data) return;
+    setJobs(
+      Object.fromEntries(
+        harnessesRes.data.filter((row) => row.job).map((row) => [row.id, row.job!]),
+      ),
     );
-  const [supervisor, setSupervisor] = useState<Supervisor | null>(null);
-  const [harnesses, setHarnesses] = useState<Harness[]>([]);
-  const [jobs, setJobs] = useState<Record<string, Job>>({});
-  // Where a failure shows: by the heading (nothing read), by Check updates, by a
-  // harness's Restart, or in the open confirmation by its button.
-  const [error, setError] = useState<{ at: 'load' | 'check' | 'dialog' | `restart:${string}`; message: string } | null>(null);
+  }, [harnessesRes.data]);
+
+  // Where a failure shows: by Check updates, by a harness's Restart, or in the open confirmation.
+  const [error, setError] = useState<{ at: 'check' | 'dialog' | `restart:${string}`; message: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [reconnectSince, setReconnectSince] = useState<number | null>(null);
-  const [ownerDenied, setOwnerDenied] = useState(false);
   const [signIn, setSignIn] = useState<{ id: string; name: string } | null>(null);
   const [clockElement, setClockElement] = useState<HTMLElement | null>(null);
-  const clock = useVisibleClock(view !== 'harnesses' || reconnectSince !== null, 1000, clockElement);
+  const clock = useVisibleClock(showSupervisor || reconnectSince !== null, 1000, clockElement);
   const [confirm, setConfirm] = useState<{
     id?: string;
     action?: 'restart';
@@ -210,88 +259,72 @@ function DeviceRuntimeManagement({
     name: string;
     command?: string | undefined;
   } | null>(null);
-  async function load() {
-    try {
-      const [s, h] = await Promise.all([
-        api<Supervisor>('supervisor'),
-        view === 'supervisor' ? Promise.resolve([]) : api<Harness[]>('harnesses'),
-      ]);
-      setSupervisor((previous) => ({
-        ...previous,
-        ...s,
-        job: s.job,
-        observedAt: performance.now(),
-      }));
-      setHarnesses(h);
-      setJobs(
-        Object.fromEntries(
-          h.filter((row) => row.job).map((row) => [row.id, row.job!]),
-        ),
-      );
-    } catch (error) {
-      if (error instanceof ApiError && error.statusCode === 403) {
-        setOwnerDenied(true);
-        setSupervisor(null);
-        setHarnesses([]);
-        return;
-      }
-      // Older devices may serve their SPA fallback for an unknown management route.
-      if (
-        !(error instanceof SyntaxError) &&
-        !(error instanceof ApiError && error.statusCode === 404)
-      )
-        throw error;
-      const current = await request<{ version: string }>(`${apiRoot}/version`);
-      setSupervisor({
-        runningVersion: current.version,
-        canUpdate: false,
-        reason:
-          translate("devices.upgradeThisDeviceTo01217"),
-      });
-      setHarnesses([]);
-    }
-  }
-  const reload = () => {
-    setError(null);
-    void load().catch((e) => setError({ at: 'load', message: e.message }));
-  };
-  useEffect(reload, []);
+
+  const { reload: reloadSupervisorResource, set: setSupervisorResource } = supervisorRes;
+  const { reload: reloadHarnessesResource } = harnessesRes;
+  const reloadSupervisor = useCallback(() => {
+    void reloadSupervisorResource();
+  }, [reloadSupervisorResource]);
+  const reloadHarnesses = useCallback(() => {
+    void reloadHarnessesResource();
+  }, [reloadHarnessesResource]);
+  const reloadAll = useCallback(async () => {
+    await Promise.all([
+      showSupervisor ? reloadSupervisorResource() : Promise.resolve(),
+      showHarnesses ? reloadHarnessesResource() : Promise.resolve(),
+    ]);
+  }, [showSupervisor, showHarnesses, reloadSupervisorResource, reloadHarnessesResource]);
+
+  const ownerDenied = isOwnerDenied(supervisorRes.error) || isOwnerDenied(harnessesRes.error);
+  const supervisorLoadError =
+    showSupervisor && supervisorRes.error && !isOwnerDenied(supervisorRes.error)
+      ? errorText(supervisorRes.error)
+      : null;
+  const harnessesLoadError =
+    showHarnesses && harnessesRes.error && !isOwnerDenied(harnessesRes.error)
+      ? errorText(harnessesRes.error)
+      : null;
+
   const pending = Object.values(jobs).some(active) || active(supervisor?.job);
   useEffect(() => {
     if (!pending) return;
     let stopped = false;
-    let loading = false;
+    let polling = false;
     const timer = window.setInterval(async () => {
-      if (loading) return;
-      loading = true;
+      if (polling) return;
+      polling = true;
       try {
         const [j, s] = await Promise.all([
-          view === 'supervisor' ? Promise.resolve<Record<string, Job>>({}) : api<Record<string, Job>>('jobs'),
-          api<Supervisor>('supervisor'),
+          showHarnesses ? api<Record<string, Job>>('jobs') : Promise.resolve<Record<string, Job>>({}),
+          showSupervisor ? api<Supervisor>('supervisor') : Promise.resolve<Supervisor | null>(null),
         ]);
         if (stopped) return;
         setReconnectSince(null);
-        setJobs(j);
-        setSupervisor((previous) => ({
-          ...previous,
-          ...s,
-          job: s.job,
-          observedAt: performance.now(),
-        }));
-        if (!Object.values(j).some(active) && !active(s.job)) await load();
+        if (showHarnesses) setJobs(j);
+        if (s) {
+          setSupervisorResource((previous) => ({
+            ...previous,
+            ...s,
+            job: s.job,
+            observedAt: performance.now(),
+          }));
+        }
+        if (!Object.values(j).some(active) && !active(s?.job)) {
+          await reloadAll();
+        }
       } catch {
         /* Temporary disconnect during supervisor replacement; keep polling. */
         const lostAt = Date.now();
         if (!stopped) setReconnectSince((previous) => previous ?? lostAt);
       } finally {
-        loading = false;
+        polling = false;
       }
     }, 2500);
     return () => {
       stopped = true;
       clearInterval(timer);
     };
-  }, [pending]);
+  }, [pending, showHarnesses, showSupervisor, api, setSupervisorResource, reloadAll]);
   async function act(id: string, action: string, component = 'base') {
     setBusy(true);
     setError(null);
@@ -313,7 +346,7 @@ function DeviceRuntimeManagement({
     setError(null);
     try {
       const next = await api<Supervisor>(`supervisor/${action}`, {});
-      setSupervisor((previous) => ({
+      supervisorRes.set((previous) => ({
         ...previous,
         ...next,
         observedAt: performance.now(),
@@ -344,7 +377,7 @@ function DeviceRuntimeManagement({
         },
       );
       setConfirm(null);
-      await load();
+      await reloadAll();
     } catch (error) {
       setError({
         at: 'dialog',
@@ -566,25 +599,38 @@ function DeviceRuntimeManagement({
     seconds === undefined
       ? null
       : formatUptime(seconds);
+  const selectedHarness =
+    (preferredHarness && harnesses.some((h) => h.id === preferredHarness) ? preferredHarness : null) ??
+    (harnesses.some((h) => h.id === 'codex') ? 'codex' : null) ??
+    harnesses[0]?.id ??
+    null;
+
   return (
     <section ref={setClockElement} className="py-1" aria-label={translate("devices.runtimeManagement")}>
-      {view !== 'harnesses' && (
+      {showSupervisor && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <div className="flex items-center gap-1">
                 <h3 className="text-sm font-semibold">Supervisor</h3>
-                {error?.at === 'load' && (
-                  <ErrorMark message={error.message} onRetry={reload} />
+                {supervisorLoadError && (
+                  <ErrorMark message={supervisorLoadError} onRetry={reloadSupervisor} />
                 )}
                 {supervisor?.job && failedPhases.includes(supervisor.job.phase ?? '') && !reconnectSince && (
                   <ErrorMark message={supervisorJobText(supervisor.job) ?? ''} />
                 )}
               </div>
               <p className="mt-1 text-xs text-[var(--theme-fg-muted)]">
-                {supervisor?.runningVersion
-                  ? `${active(supervisor.job) ? translate("devices.version") : translate("devices.running_73989d")} ${supervisor.runningVersion}`
-                  : translate("devices.loadingVersion")}
+                {supervisor?.runningVersion ? (
+                  `${active(supervisor.job) ? translate("devices.version") : translate("devices.running_73989d")} ${supervisor.runningVersion}`
+                ) : supervisorRes.loading ? (
+                  <>
+                    <span className="product-skeleton inline-block h-3.5 w-32 align-middle" aria-hidden="true" />
+                    <span className="sr-only">{translate("devices.loadingVersion")}</span>
+                  </>
+                ) : (
+                  translate("devices.unavailable")
+                )}
                 {supervisor?.latestVersion &&
                   translate("devices.latest", { value1: supervisor.latestVersion })}
               </p>
@@ -667,51 +713,41 @@ function DeviceRuntimeManagement({
           )}
         </>
       )}
-      {view !== 'device' && view !== 'supervisor' && (
-        <>
-          <div
-            className="settings-harness-picker flex flex-wrap gap-2 pb-4"
-            role="group"
-            aria-label={translate("devices.chooseHarness")}
-          >
-            {[
-              ...new Map(
-                [
-                  ...[
-                    { id: 'codex', name: 'Codex' },
-                    { id: 'claude', name: 'Claude Code' },
-                    { id: 'gemini', name: 'Gemini CLI' },
-                    { id: 'grok', name: 'Grok Build' },
-                  ],
-                  ...harnesses,
-                ].map((h) => [h.id, h]),
-              ).values(),
-            ].map((h) => {
-              const status = 'base' in h ? harnessStatus(h) : null;
-              return (
-                <button
-                  key={h.id}
-                  type="button"
-                  aria-pressed={selectedHarness === h.id}
-                  title={status ? statusText(status) : undefined}
-                  className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3 text-xs transition ${selectedHarness === h.id ? 'border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]' : 'border-[var(--theme-border)] hover:bg-[var(--theme-hover)]'}`}
-                  onClick={() => setSelectedHarness(h.id)}
-                >
-                  {status && (
+      {showHarnesses && (
+        harnessesRes.loading ? (
+          <SettingsSkeleton variant="chips" />
+        ) : (
+          <>
+            <div
+              className="settings-harness-picker flex flex-wrap gap-2 pb-4"
+              role="group"
+              aria-label={translate("devices.chooseHarness")}
+            >
+              {harnesses.map((h) => {
+                const status = harnessStatus(h);
+                return (
+                  <button
+                    key={h.id}
+                    type="button"
+                    aria-pressed={selectedHarness === h.id}
+                    title={statusText(status)}
+                    className={`inline-flex min-h-10 items-center gap-1.5 rounded-xl border px-3 text-xs transition ${selectedHarness === h.id ? 'border-[var(--theme-accent-border)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]' : 'border-[var(--theme-border)] hover:bg-[var(--theme-hover)]'}`}
+                    onClick={() => selectHarness(h.id)}
+                  >
                     <span aria-hidden className={`h-1.5 w-1.5 shrink-0 rounded-full ${statusDot[status]}`} />
-                  )}
-                  {h.name}
-                </button>
-              );
-            })}
-            {view === 'harnesses' && error?.at === 'load' && (
-              <span className="flex min-h-10 items-center">
-                <ErrorMark message={error.message} onRetry={reload} />
-              </span>
-            )}
-          </div>
-          {harnesses.filter((h) => h.id === selectedHarness).map(row)}
-        </>
+                    {h.name}
+                  </button>
+                );
+              })}
+              {harnessesLoadError && (
+                <span className="flex min-h-10 items-center">
+                  <ErrorMark message={harnessesLoadError} onRetry={reloadHarnesses} />
+                </span>
+              )}
+            </div>
+            {selectedHarness ? harnesses.filter((h) => h.id === selectedHarness).map(row) : null}
+          </>
+        )
       )}
       {view !== 'harnesses' && view !== 'supervisor' && (
         <UpstreamManagement
@@ -728,7 +764,7 @@ function DeviceRuntimeManagement({
           name={signIn.name}
           onClose={() => {
             setSignIn(null);
-            reload();
+            reloadHarnesses();
           }}
         />
       )}

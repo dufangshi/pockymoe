@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { Select, ErrorMark } from '@pockymoe/thread-ui';
 import { request } from '../lib/api';
+import { useDeviceResource } from '../lib/useDeviceResource';
 import { FormDialog } from './FormDialog';
 import { UpstreamProviderCard } from './UpstreamProviderCard';
 import { UpstreamProviderForm } from './UpstreamProviderForm';
@@ -110,16 +111,10 @@ export function UpstreamManagement({
   const harnessOptions = Object.entries(labels).filter(
     ([id]) => !harness || id === harness,
   );
+  const deviceMatch = /^relay\/devices\/([^/]+)\/api$/.exec(apiRoot);
+  const deviceId = deviceMatch ? decodeURIComponent(deviceMatch[1]!) : null;
   const [deleting, setDeleting] = useState<Profile | null>(null);
-  const [data, setData] = useState<Snapshot>({
-    profiles: [],
-    active: {},
-    backups: [],
-  });
-  const [loaded, setLoaded] = useState(false),
-    // Nothing was read (an older Supervisor): the greyed buttons get a mark.
-    [loadError, setLoadError] = useState(''),
-    [error, setError] = useState(''),
+  const [error, setError] = useState(''),
     // Where the last failure shows: by the buttons row, a profile or backup's
     // own buttons, or the open dialog's action.
     [failedAt, setFailedAt] = useState('buttons'),
@@ -134,8 +129,7 @@ export function UpstreamManagement({
   const [preview, setPreview] = useState<{
       harnesses: string[];
       profiles: Profile[];
-    } | null>(null),
-    [job, setJob] = useState<Job | null>(null);
+    } | null>(null);
   const file = useRef<HTMLInputElement>(null);
   const api = <T,>(suffix: string, body?: unknown, method?: string) =>
     request<T>(
@@ -144,37 +138,30 @@ export function UpstreamManagement({
         ? { method: method ?? 'POST', body: JSON.stringify(body) }
         : { method: method ?? 'GET', cache: 'no-store' },
     );
+  const jobsRes = useDeviceResource<Record<string, Job>>(
+    deviceId,
+    'management/jobs',
+    () => api<Record<string, Job>>('jobs'),
+  );
+  const upstreamsRes = useDeviceResource<Snapshot>(
+    deviceId,
+    'management/upstreams',
+    async () => snapshot(await api<Snapshot>('upstreams')),
+  );
+  const [job, setJob] = useState<Job | null>(() => jobsRes.data?.template ?? null);
+  useEffect(() => {
+    if (jobsRes.data?.template) setJob(jobsRes.data.template);
+  }, [jobsRes.data]);
+  const data: Snapshot = upstreamsRes.data ?? { profiles: [], active: {}, backups: [] };
+  const loaded = Boolean(upstreamsRes.data);
+  const loadError = upstreamsRes.error && !upstreamsRes.data
+    ? translate('settings.updateThisSupervisorToEnableUpstreamAnd')
+    : '';
   async function load() {
     const value = snapshot(await api<Snapshot>('upstreams'));
-    setData(value);
-    setLoaded(true);
+    upstreamsRes.set(value);
     onChanged?.();
   }
-  useEffect(() => {
-    let alive = true;
-    void api<Record<string, Job>>('jobs')
-      .then((jobs) => {
-        if (alive && jobs.template) setJob(jobs.template);
-      })
-      .catch(() => {});
-    void api<Snapshot>('upstreams')
-      .then(snapshot)
-      .then((v) => {
-        if (alive) {
-          setData(v);
-          setLoaded(true);
-        }
-      })
-      .catch(() => {
-        if (alive)
-          setLoadError(
-            translate('settings.updateThisSupervisorToEnableUpstreamAnd'),
-          );
-      });
-    return () => {
-      alive = false;
-    };
-  }, [apiRoot]);
   useEffect(() => {
     if (job?.state !== 'running') return;
     let alive = true,

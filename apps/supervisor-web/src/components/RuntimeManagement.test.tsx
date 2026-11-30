@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { Link, MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
+import { markDeviceResourceCacheStale } from '../lib/useDeviceResource';
 import { RuntimeManagement } from './RuntimeManagement';
 
 const api = vi.hoisted(() => ({ request: vi.fn(), relay: true }));
@@ -207,4 +208,83 @@ it('lets a pockymoe-managed DSH update in place', async () => {
   const components = await screen.findByRole('list', {name:'DeepSeek Harness components'});
   expect(components).toHaveTextContent('0.2.1-rc.2 · Managed by Pockymoe');
   expect(screen.getByRole('button',{name:'Update DeepSeek Harness'})).toBeEnabled();
+});
+
+describe('non-popping harness loading and separate supervisor read', () => {
+  it('shows a skeleton with no hard-coded chips on first load, and renders Supervisor without waiting for harnesses', async () => {
+    let resolveHarnesses!: (value: unknown) => void;
+    api.request.mockImplementation((path: string) => {
+      if (path.endsWith('/harnesses')) return new Promise(resolve => { resolveHarnesses = resolve; });
+      return Promise.resolve({ runningVersion: '0.14.6', canUpdate: true });
+    });
+    mount('/devices/a/workspaces');
+    // Fast supervisor answer renders immediately without waiting for slow harnesses.
+    expect(await screen.findByText('Running 0.14.6')).toBeVisible();
+    expect(screen.getByTestId('settings-skeleton')).toBeVisible();
+    for (const fake of ['Codex', 'Claude Code', 'Gemini CLI', 'Grok Build']) {
+      expect(screen.queryByRole('button', { name: fake })).toBeNull();
+    }
+
+    await act(async () => {
+      resolveHarnesses([
+        { id: 'opencode', name: 'OpenCode', transport: 'acp', base: { installed: true, path: '/bin/opencode', resolvedPath: '/bin/opencode', manager: 'npm', canUpdate: false }, adapter: null },
+        { id: 'deepseek', name: 'DeepSeek Harness', transport: 'native', base: { installed: true, path: '/bin/dsh', resolvedPath: '/bin/dsh', manager: 'pockymoe', canUpdate: true }, adapter: null },
+      ]);
+    });
+    expect(screen.queryByTestId('settings-skeleton')).toBeNull();
+    // Defaults to the first harness in the device's order when codex is absent.
+    expect(screen.getByRole('button', { name: 'OpenCode' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('list', { name: 'OpenCode components' })).toBeVisible();
+  });
+
+  it('renders the cached harness list and remembered selection immediately on remount', async () => {
+    const list = [
+      { id: 'claude', name: 'Claude Code', transport: 'adapter', base: { installed: true, path: '/bin/claude', resolvedPath: '/bin/claude', manager: 'npm', canUpdate: false }, adapter: { installed: true, path: '/bin/a', resolvedPath: '/bin/a', manager: 'pockymoe', canUpdate: false } },
+      { id: 'deepseek', name: 'DeepSeek Harness', transport: 'native', base: { installed: true, path: '/bin/dsh', resolvedPath: '/bin/dsh', manager: 'pockymoe', canUpdate: false }, adapter: null },
+    ];
+    let resolveRefresh!: (value: unknown) => void;
+    let harnessCalls = 0;
+    api.request.mockImplementation((path: string) => {
+      if (path.endsWith('/harnesses')) {
+        harnessCalls += 1;
+        return harnessCalls === 1 ? Promise.resolve(list) : new Promise(resolve => { resolveRefresh = resolve; });
+      }
+      return Promise.resolve({ runningVersion: '0.14.6', canUpdate: true });
+    });
+
+    const first = render(<MemoryRouter initialEntries={['/devices/a/workspaces']}><RuntimeManagement view="harnesses" /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole('button', { name: 'DeepSeek Harness' }));
+    expect(screen.getByRole('button', { name: 'DeepSeek Harness' })).toHaveAttribute('aria-pressed', 'true');
+    expect(harnessCalls).toBe(1);
+    first.unmount();
+
+    // Reopening while fresh renders cached chips + remembered harness at once with no duplicate request.
+    const fresh = render(<MemoryRouter initialEntries={['/devices/a/workspaces']}><RuntimeManagement view="harnesses" /></MemoryRouter>);
+    expect(screen.queryByTestId('settings-skeleton')).toBeNull();
+    expect(screen.getByRole('button', { name: 'DeepSeek Harness' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('list', { name: 'DeepSeek Harness components' })).toBeVisible();
+    expect(harnessCalls).toBe(1);
+    fresh.unmount();
+
+    // Once stale, reopening still renders cached chips at once while refreshing in the background.
+    markDeviceResourceCacheStale('a', 'management/harnesses');
+    render(<MemoryRouter initialEntries={['/devices/a/workspaces']}><RuntimeManagement view="harnesses" /></MemoryRouter>);
+    expect(screen.queryByTestId('settings-skeleton')).toBeNull();
+    expect(screen.getByRole('button', { name: 'DeepSeek Harness' })).toHaveAttribute('aria-pressed', 'true');
+    expect(harnessCalls).toBe(2);
+    await act(async () => { resolveRefresh(list); });
+    expect(screen.getByRole('button', { name: 'DeepSeek Harness' })).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('requests no harnesses in device or supervisor views', async () => {
+    const deviceView = render(<MemoryRouter initialEntries={['/devices/a/workspaces']}><RuntimeManagement view="device" /></MemoryRouter>);
+    expect(await screen.findByText('Running A-version')).toBeVisible();
+    expect(api.request.mock.calls.some(([path]) => String(path).endsWith('/harnesses'))).toBe(false);
+    deviceView.unmount();
+
+    api.request.mockClear();
+    render(<MemoryRouter initialEntries={['/devices/a/workspaces']}><RuntimeManagement view="supervisor" /></MemoryRouter>);
+    expect(await screen.findByText('Running A-version')).toBeVisible();
+    expect(api.request.mock.calls.some(([path]) => String(path).endsWith('/harnesses'))).toBe(false);
+  });
 });

@@ -1,5 +1,5 @@
 import { translate } from '@pockymoe/thread-ui/i18n';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   connectionErrorMessage,
   connectionsApi,
@@ -8,43 +8,36 @@ import {
   type ConnectionSource,
   type ConnectionSummary,
 } from './connections';
+import { useDeviceResource } from './useDeviceResource';
+
+function deviceKeyFromApiRoot(apiRoot: string): string | null {
+  const match = /^relay\/devices\/([^/]+)\/api$/.exec(apiRoot);
+  return match ? decodeURIComponent(match[1]!) : null;
+}
 
 /** Loads the account catalog for one device and keeps per-row sync state. */
 export function useConnectionCatalog(apiRoot: string) {
   const api = useMemo(() => connectionsApi(apiRoot), [apiRoot]);
-  const [catalog, setCatalog] = useState<ConnectionCatalog | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const deviceKey = deviceKeyFromApiRoot(apiRoot);
+  const resource = useDeviceResource<ConnectionCatalog>(
+    deviceKey,
+    'management/connections',
+    () => api.list(),
+  );
+  const catalog = resource.data ?? null;
+  const loading = resource.loading;
+  const refreshing = resource.refreshing;
+  const error = resource.error
+    ? connectionErrorMessage(resource.error, translate('settings.connLoadFailed'))
+    : '';
   const [syncing, setSyncing] = useState<string | null>(null);
   const [syncErrors, setSyncErrors] = useState<Record<string, string>>({});
-  const request = useRef(0);
 
+  const { reload: reloadResource } = resource;
   const reload = useCallback(async () => {
-    const id = ++request.current;
-    setLoading(true);
-    setError('');
-    try {
-      const value = await api.list();
-      if (id !== request.current) return null;
-      setCatalog(value);
-      return value;
-    } catch (e) {
-      if (id === request.current)
-        setError(
-          connectionErrorMessage(e, translate('settings.connLoadFailed')),
-        );
-      return null;
-    } finally {
-      if (id === request.current) setLoading(false);
-    }
-  }, [api]);
-
-  useEffect(() => {
-    void reload();
-    return () => {
-      ++request.current;
-    };
-  }, [reload]);
+    const value = await reloadResource();
+    return value ?? null;
+  }, [reloadResource]);
 
   /** Credentials land on this device only; the caller decides what to do next. */
   const sync = useCallback(
@@ -82,6 +75,7 @@ export function useConnectionCatalog(apiRoot: string) {
     api,
     catalog,
     loading,
+    refreshing,
     error,
     reload,
     sync,
@@ -89,7 +83,7 @@ export function useConnectionCatalog(apiRoot: string) {
     syncErrors,
     /** Updates one row immediately after a save, before the reload lands. */
     upsert: (connection: ConnectionSummary) =>
-      setCatalog((current) =>
+      resource.set((current) =>
         current
           ? {
               ...current,
@@ -101,7 +95,7 @@ export function useConnectionCatalog(apiRoot: string) {
                   )
                 : [...current.connections, connection],
             }
-          : current,
+          : (current as unknown as ConnectionCatalog),
       ),
   };
 }
