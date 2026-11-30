@@ -6,7 +6,8 @@ import { useNavigate } from 'react-router-dom';
 import { FormDialog } from '../../../FormDialog';
 import { threadHref } from '../../../../lib/relayRoutes';
 import { seedThreadDraft } from '../../../../pages/useThreadDrafts';
-import { useHorizontalWheelScroll } from '../../useHorizontalWheelScroll';
+import { HorizontalScrollStrip } from '../../HorizontalScrollStrip';
+import '../../git-graph.css';
 import { sourceAction } from '../api';
 import { reviewAction, type DetailResponse, type Draft, type GuideState, type PullDetail, type PullFile, type ReviewEvent } from './reviewApi';
 import { ConversationTab } from './ConversationTab';
@@ -81,7 +82,6 @@ export function PullRequestReview({ url, deviceId, threadId, workingCopyId, inDo
   const [watching, setWatching] = useState(false);
   const [worktreeResult, setWorktreeResult] = useState<WorktreeResult | null>(null);
   const filesWanted = useRef(false);
-  const { scrollRef: tabsTrackRef } = useHorizontalWheelScroll<HTMLDivElement>([data?.detail.url, Boolean(data?.workspace || guide.guide)]);
   const tabButtonRefs = useRef<Partial<Record<ReviewTab, HTMLButtonElement | null>>>({});
   // Comments shown inside the diff's <pre> keep the page's (the theme pack's) text font.
   const [bodyFont] = useState(() => typeof document === 'undefined' ? '' : getComputedStyle(document.body).fontFamily);
@@ -292,7 +292,14 @@ export function PullRequestReview({ url, deviceId, threadId, workingCopyId, inDo
         {worktreeResult.setupOutput?.length ? <pre className="pr-worktree-output">{worktreeResult.setupOutput.join('\n')}</pre> : null}
       </div>
     )}
-    <div ref={tabsTrackRef} className="pr-tabs" role="tablist" aria-label={rt('page')}>
+    <HorizontalScrollStrip
+      size="compact"
+      className="pr-tabs-strip"
+      trackClassName="pr-tabs"
+      role="tablist"
+      ariaLabel={rt('page')}
+      watchDeps={[visibleTabs.length, detail.changedFiles, detail.commits.length, counts.failed, detail.threads.length]}
+    >
       {visibleTabs.map((item, index) => {
         const Icon = TAB_ICON[item];
         const selected = tab === item;
@@ -331,9 +338,9 @@ export function PullRequestReview({ url, deviceId, threadId, workingCopyId, inDo
           </button>
         );
       })}
-    </div>
-    {open && detail.mergeState && MERGE_STATE[detail.mergeState] && tab === 'conversation' && <p className="pr-merge-state" data-state={detail.mergeState}>{rt(MERGE_STATE[detail.mergeState]!)}{detail.checkRuns.length ? ` · ${rt('checksSummary', counts)}` : ''}</p>}
+    </HorizontalScrollStrip>
     <div id={`${tabsId}-panel`} className="pr-tab-panel" role="tabpanel" aria-labelledby={`${tabsId}-tab-${tab}`}>
+      {open && detail.mergeState && MERGE_STATE[detail.mergeState] && tab === 'conversation' && <p className="pr-merge-state" data-state={detail.mergeState}>{rt(MERGE_STATE[detail.mergeState]!)}{detail.checkRuns.length ? ` · ${rt('checksSummary', counts)}` : ''}</p>}
       {tab === 'conversation' && <ConversationTab data={data} act={act} busy={busy} onEdit={canEditDetails ? () => setDialog('edit') : undefined} />}
       {tab === 'code' && <CodeTab key={focusPath ?? ''} detail={detail} files={files} filesError={filesError} drafts={drafts} shownHead={shownHead} act={act} busy={busy} saveDraft={saveDraft} deleteDraft={deleteDraft} setViewed={setViewed} onAsk={openAsk} onRetry={() => { void loadFiles(); }} focusPath={focusPath} />}
       {tab === 'commits' && <CommitsTab detail={detail} />}

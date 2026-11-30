@@ -568,13 +568,34 @@ it('scopes to the current thread by default in dock mode, toggles to all devices
   expect(within(dlg).getByRole('combobox', { name: 'Device' })).toHaveTextContent('Mac');
 });
 
-it('shows scoped empty state in dock mode when this thread has no schedules and offers one-click View all devices', async () => {
+it('shows scoped empty state in dock mode when this thread has no schedules and keeps only one primary New schedule CTA (G2-13)', async () => {
   pins = [];
   render(<MemoryRouter><SchedulesContent dock contextDeviceId="mac" contextThreadId="t-empty" /></MemoryRouter>);
   const empty = await screen.findByTestId('schedules-thread-empty');
   expect(empty).toHaveTextContent('No schedules for this thread yet');
+  // Exactly one "New schedule" primary action on screen (inside the empty card, not duplicated in the toolbar).
+  expect(screen.getAllByRole('button', { name: 'New schedule' })).toHaveLength(1);
   fireEvent.click(within(empty).getByTestId('schedules-view-all'));
   expect(await screen.findByText('Nightly report')).toBeInTheDocument();
+  // Once rows are visible, the toolbar New schedule button returns.
+  expect(screen.getAllByRole('button', { name: 'New schedule' })).toHaveLength(1);
+});
+
+it('shows only one primary New schedule CTA when all schedules are empty in dock and page modes (G2-13)', async () => {
+  pins = [];
+  macAutomations = [];
+  vi.mocked(fetchRelayPortal).mockResolvedValue({
+    user: { id: 'me' },
+    devices: [{ id: 'mac', ownerUserId: 'me', name: 'Mac', connected: true }],
+  } as never);
+  const { unmount } = render(<MemoryRouter><SchedulesContent dock contextDeviceId="mac" contextThreadId="t-empty" /></MemoryRouter>);
+  await screen.findByTestId('schedules-empty');
+  expect(screen.getAllByRole('button', { name: 'New schedule' })).toHaveLength(1);
+  unmount();
+
+  render(<MemoryRouter><SchedulesContent /></MemoryRouter>);
+  await screen.findByTestId('schedules-empty');
+  expect(screen.getAllByRole('button', { name: 'New schedule' })).toHaveLength(1);
 });
 
 it('intercepts Escape in dock selection mode so it exits selection without closing the enclosing dock', async () => {
