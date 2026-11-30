@@ -9,7 +9,9 @@ import { ErrorMark, MatterWorkbench } from '@pockymoe/thread-ui';
 import type { RelayEffectiveAccessDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
 import { fetchRelayAccess, fetchThreads, fetchWorkspace, fetchWorkspaces, fetchWorkspaceThreads, relayModeActive } from '../lib/api';
 import { newThreadScope, workspaceShare } from '../lib/shareRules';
-import { currentNewThreadHref, currentRelayDeviceIdFromPath, currentWorkspacesHref } from '../lib/relayRoutes';
+import { currentNewThreadHref, currentRelayDeviceIdFromPath, currentWorkspacesHref, relayDeviceIdFromPath, threadIdFromPath } from '../lib/relayRoutes';
+import { beginOpeningThread, isOpeningThread, threadKeyFromHref } from '../lib/openingThread';
+import { hasPreparedThread } from './ThreadDetailPage';
 import { useAppShellNav } from '../components/AppShellNavContext';
 import { RecentThreadMenu } from '../components/RecentThreadMenu';
 import { TourLauncherButton } from '../components/onboarding/TourProvider';
@@ -72,11 +74,21 @@ export function ThreadsPage() {
   }, [workspaceId, deviceId, retry, hostScope, relayRoute]);
   if (!workspaceId && !hostScope) return <Navigate to={currentWorkspacesHref()} replace />;
   const createHref = currentNewThreadHref(workspaceId ?? workspace?.id);
+  const navigateThread = (href: string) => {
+    const targetKey = threadKeyFromHref(href);
+    if (targetKey && isOpeningThread(targetKey)) return;
+    if (targetKey) {
+      const nextId = threadIdFromPath(href);
+      const nextDevice = relayDeviceIdFromPath(href);
+      if (nextId && !hasPreparedThread(nextId, nextDevice)) beginOpeningThread(href);
+    }
+    navigate(href);
+  };
   return <div className="thread-ui-shell thread-ui-viewport-constrained h-full" data-theme-effective={shell?.effectiveTheme ?? 'light'} data-theme-mode={shell?.themeMode ?? 'system'}>
     <MatterWorkbench
       title={workspace?.label ?? translate("workbench.workspace")} homeHref={hostScope ? undefined : appUrl(desktopSurface ? '/' : currentWorkspacesHref())}
-      options={workbenchUrls({ ...navigation, ...desktopWorkbench, emptyWorkspace: true, workspacePath: workspace?.absPath ?? '', activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onSearch: () => {}, onNavigate: navigate,
-        renderThreadMenu: (thread, context) => <RecentThreadMenu thread={thread} context={context} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigate} /> })}
+      options={workbenchUrls({ ...navigation, ...desktopWorkbench, emptyWorkspace: true, workspacePath: workspace?.absPath ?? '', activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onSearch: () => {}, onNavigate: navigateThread,
+        renderThreadMenu: (thread, context) => <RecentThreadMenu thread={thread} context={context} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigateThread} /> })}
       deviceMonitor={hostScope ? null : <TourLauncherButton />}
       settings={!hostScope && (relayModeActive() && showAccountRail ? <RelayUserMenu rail /> : <button aria-label={translate("workbench.openSettings")} onClick={shell?.openSettings}><Settings data-icon="settings" /></button>)}
       newThread={!loading && !error && canCreate && (!hostScope || workspace) && <Link to={createHref} aria-label={translate("workbench.newThread_02057e")}><Plus data-icon="new-thread" /></Link>}

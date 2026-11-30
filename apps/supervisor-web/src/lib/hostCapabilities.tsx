@@ -48,11 +48,13 @@ export function HostCapabilitiesProvider({ scope, children }: { scope: string; c
   if (relayPage) return <HostScopeContext.Provider value={null}><HostCapabilitiesContext.Provider value={standalone}>{children}</HostCapabilitiesContext.Provider></HostScopeContext.Provider>;
   // Wait for scope discovery before mounting routes or unrestricted controls.
   // Nothing else can show: a short label, the reason behind a mark, and a visible Retry.
-  // On the relay, moving to another device keeps the app mounted: the device's
-  // last answer, or the previous device's until this one answers (returning
-  // nothing here unmounted the whole app and blanked the page between devices).
+  // On the relay, devices default to standalone capabilities until their runtime
+  // config answers so opening a thread on a slow link commits within the 200ms bound
+  // and moving between devices never unmounts the app.
   // The tour's sample device is answered in the page; it keeps the app mounted too.
-  const shown = snapshot?.scope === scope ? snapshot : known.current.get(scope) ?? (relay || isTourDevice(scope) ? snapshot : null);
+  const shown = snapshot?.scope === scope
+    ? snapshot
+    : known.current.get(scope) ?? (relay ? (snapshot ?? { scope, capabilities: standalone, hostScope: null }) : isTourDevice(scope) ? snapshot : null);
   if (!shown) return failed !== null
     ? <p className="flex items-center gap-2">{translate('workbench.statusUnavailable')}<ErrorMark message={failed} /><button onClick={() => setAttempt(value => value + 1)}>{translate('files.retry')}</button></p>
     : null;

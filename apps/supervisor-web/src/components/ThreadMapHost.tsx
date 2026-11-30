@@ -24,6 +24,8 @@ import {
 import { translate } from '@pockymoe/thread-ui/i18n';
 import { relayModeActive, request } from '../lib/api';
 import { relayDeviceIdFromPath, threadHref, threadIdFromPath, threadsHref, workspacesHref } from '../lib/relayRoutes';
+import { beginOpeningThread, isOpeningThread, useOpeningThread } from '../lib/openingThread';
+import { hasPreparedThread } from '../pages/ThreadDetailPage';
 import { appPathname, appUrl } from '../lib/webBase';
 import { workbenchThreadStatus } from '../pages/useWorkbenchNavigation';
 
@@ -251,20 +253,48 @@ function ThreadMapLayer({ open, onOpenChange }: { open: boolean; onOpenChange: (
   const surface = useHostSurface();
   const navigate = useNavigate();
   const location = useLocation();
+  const opening = useOpeningThread();
+  const waitingForOpenRef = useRef<string | null>(null);
   const { devices, retry } = useThreadMapDevices(open);
   const threadId = threadIdFromPath(location.pathname);
   const currentKey = threadId ? `${relayDeviceIdFromPath(location.pathname) ?? LOCAL}:${threadId}` : undefined;
+  useEffect(() => {
+    if (!open) { waitingForOpenRef.current = null; return; }
+    if (!waitingForOpenRef.current) return;
+    if (!opening || opening.committed) {
+      waitingForOpenRef.current = null;
+      onOpenChange(false);
+    }
+  }, [open, opening, onOpenChange]);
   return (
     <ThreadMapDialog hostSurface={surface === 'pending' ? 'browser' : surface} open={open} onOpenChange={onOpenChange} devices={devices} currentKey={currentKey}
+      openingKey={opening?.key ?? null}
       hours={THREAD_MAP_HOURS} themeMode={shell?.themeMode} effectiveTheme={shell?.effectiveTheme}
       onRetry={retry}
       onNavigate={href => {
+        waitingForOpenRef.current = null;
         onOpenChange(false);
         navigate(appPathname(href));
       }}
       onOpen={thread => {
+        const path = appPathname(thread.href);
+        if (thread.key === currentKey) {
+          waitingForOpenRef.current = null;
+          onOpenChange(false);
+          return;
+        }
+        if (isOpeningThread(thread.key)) return;
+        const nextId = threadIdFromPath(path);
+        const nextDevice = relayDeviceIdFromPath(path);
+        if (nextId && !hasPreparedThread(nextId, nextDevice)) {
+          waitingForOpenRef.current = thread.key;
+          beginOpeningThread(path);
+          navigate(path);
+          return;
+        }
+        waitingForOpenRef.current = null;
         onOpenChange(false);
-        navigate(appPathname(thread.href));
+        navigate(path);
       }} />
   );
 }

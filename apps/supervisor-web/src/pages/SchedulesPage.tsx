@@ -32,6 +32,7 @@ import { useDesktopSelector } from '../desktop/data';
 import { devicesHref } from '../lib/devicesRoute';
 import { relayModeActive } from '../lib/api';
 import { threadHref } from '../lib/relayRoutes';
+import { isOpeningThread, threadKeyFromHref, useOpeningThreadKey } from '../lib/openingThread';
 import { controlAutomation, errorText, runAutomationNow, useSchedulePins, useScheduleLoads } from '../lib/schedules/data';
 import {
   buildScheduleView,
@@ -202,6 +203,9 @@ function ScheduleRowView({
   const pin = { deviceId: row.device.key, automationId: a.id };
   const actionable = !row.stale && row.device.online && Boolean(a.thread);
   const href = a.thread ? threadHref(a.thread.id, row.device.id) : null;
+  const openingKey = useOpeningThreadKey();
+  const threadKey = href ? threadKeyFromHref(href) : null;
+  const isOpening = Boolean(threadKey && openingKey === threadKey);
   const effectiveEnabled = optimisticEnabled ?? (a.state === 'enabled');
   const upcoming = effectiveEnabled ? a.upcomingRuns : [];
   const unavailableReason = row.stale || !row.device.online
@@ -376,7 +380,7 @@ function ScheduleRowView({
             <TriggerSummary row={row} nowMs={nowMs} />
             <span className="schedule-sep" aria-hidden="true">·</span>
             {href && !row.stale
-              ? <Link to={href} className="schedule-thread-link" title={threadLabel}>{threadLabel}</Link>
+              ? <Link to={href} className="schedule-thread-link inline-flex items-center gap-1" data-opening={isOpening || undefined} aria-busy={isOpening || undefined} onClick={event => { if (href && isOpeningThread(href)) event.preventDefault(); }} title={threadLabel}>{isOpening ? <span className="thread-opening-ring" aria-hidden="true" /> : null}{threadLabel}</Link>
               : <span className="schedule-thread-muted" title={threadLabel}>{threadLabel}</span>}
             {showDevice ? (
               <>
