@@ -254,7 +254,9 @@ fn caller(conn: &Connection, device_id: &str, connection_id: Uuid) -> Result<Cal
     conn.query_row(
         "SELECT d.name,d.owner_user_id FROM relay_devices d
          JOIN relay_users u ON u.id=d.owner_user_id
-         WHERE d.id=?1 AND u.enabled=1",
+         WHERE d.id=?1 AND u.enabled=1
+           -- A sandbox is not in its assignee's same-owner mesh (docs/sandboxes.md).
+           AND NOT EXISTS (SELECT 1 FROM relay_org_sandboxes s WHERE s.device_id=d.id)",
         params![device_id],
         |row| {
             Ok(Caller {
@@ -396,7 +398,8 @@ async fn request_with_timeout(
             }
             if !conn
                 .query_row(
-                    "SELECT 1 FROM relay_devices WHERE id=?1 AND owner_user_id=?2",
+                    "SELECT 1 FROM relay_devices d WHERE d.id=?1 AND d.owner_user_id=?2
+                       AND NOT EXISTS (SELECT 1 FROM relay_org_sandboxes s WHERE s.device_id=d.id)",
                     params![target, caller.user_id],
                     |_| Ok(()),
                 )
@@ -460,7 +463,11 @@ pub(super) async fn directory(
         (|| {
             let caller = caller(&conn, device_id, connection_id)?;
             let mut stmt = conn
-                .prepare("SELECT id,name FROM relay_devices WHERE owner_user_id=?1 ORDER BY created_at,id")
+                .prepare(
+                    "SELECT d.id,d.name FROM relay_devices d WHERE d.owner_user_id=?1
+                       AND NOT EXISTS (SELECT 1 FROM relay_org_sandboxes s WHERE s.device_id=d.id)
+                     ORDER BY d.created_at,d.id",
+                )
                 .map_err(|_| Failure::forbidden())?;
             let rows = stmt
                 .query_map(params![caller.user_id], |row| {
