@@ -8,6 +8,7 @@ import { useState } from 'react';
 import {
   connectionProtocols,
   connectionState,
+  isPlaneProtocol,
   protocolLabel,
   remoteSources,
   syncSources,
@@ -168,7 +169,8 @@ export function ConnectionPicker({
           </span>
         )}
       </div>
-      {!!connectionId && (
+      {/* Plane credentials have no models. */}
+      {!!connectionId && !protocols.every(isPlaneProtocol) && (
         <ConnectionModelField
           value={model}
           onChange={(next) => onChange({ connectionId, model: next })}

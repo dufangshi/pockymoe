@@ -6,9 +6,10 @@ import { FlaskConical } from 'lucide-react';
 import { useEffect, useId, useMemo, useState } from 'react';
 import { ApiError } from '../lib/api';
 import {
+  allConnectionProtocols,
   connectionErrorMessage,
-  connectionProtocols,
   connectionsApi,
+  isPlaneProtocol,
   errorCode,
   protocolLabel,
   type ConnectionDraft,
@@ -100,7 +101,7 @@ export function parseHeaders(text: string) {
 export function ConnectionForm({
   apiRoot,
   initial,
-  protocols = connectionProtocols,
+  protocols = allConnectionProtocols,
   onSaved,
   onCancel,
   onDirtyChange,
@@ -115,7 +116,7 @@ export function ConnectionForm({
   useI18n();
   const id = useId();
   const api = useMemo(() => connectionsApi(apiRoot), [apiRoot]);
-  const allowed = protocols.length ? protocols : connectionProtocols;
+  const allowed = protocols.length ? protocols : allConnectionProtocols;
   const [base, setBase] = useState(initial ?? null);
   const pristine = useMemo(
     () => fromSummary(base, allowed[0]!),
@@ -141,6 +142,8 @@ export function ConnectionForm({
     (key) => form[key] !== pristine[key],
   );
   const protocolOutside = !allowed.includes(form.protocol);
+  // A Plane credential has no model, headers or auth choice (docs/plane.md).
+  const plane = isPlaneProtocol(form.protocol);
   const valid =
     !!form.name.trim() &&
     urlValid &&
@@ -164,8 +167,8 @@ export function ConnectionForm({
       baseUrl: form.baseUrl.trim(),
       ...(form.apiKey ? { apiKey: form.apiKey } : {}),
       ...(form.protocol === 'anthropic' ? { authType: form.authType } : {}),
-      model: form.model.trim(),
-      ...(headers ? { headers } : {}),
+      model: plane ? '' : form.model.trim(),
+      ...(plane ? {} : headers ? { headers } : {}),
     };
   }
 
@@ -259,7 +262,7 @@ export function ConnectionForm({
         void save();
       }}
     >
-      {!saved && (
+      {!saved && !plane && (
         <label className={label}>
           {translate('settings.connPreset')}
           <Select
@@ -310,7 +313,7 @@ export function ConnectionForm({
               update({ protocol: selectedValue as ConnectionProtocol })
             }
           >
-            {connectionProtocols
+            {allConnectionProtocols
               .filter((p) => allowed.includes(p) || p === form.protocol)
               .map((p) => (
                 <option key={p} value={p} disabled={!allowed.includes(p)}>
@@ -327,7 +330,9 @@ export function ConnectionForm({
         {translate(
           protocolOutside
             ? 'settings.connProtocolNotHere'
-            : 'settings.connProtocolHint',
+            : plane
+              ? 'settings.connPlaneHint'
+              : 'settings.connProtocolHint',
         )}
       </p>
       <label className={label}>
@@ -337,7 +342,13 @@ export function ConnectionForm({
           type="url"
           inputMode="url"
           required
-          placeholder="https://api.example.com/v1"
+          placeholder={
+            form.protocol === 'plane_api'
+              ? 'https://plane.example.com'
+              : form.protocol === 'plane_feed'
+                ? 'https://bridge.example.com'
+                : 'https://api.example.com/v1'
+          }
           value={form.baseUrl}
           autoComplete="off"
           spellCheck={false}
@@ -351,7 +362,13 @@ export function ConnectionForm({
       >
         <div>
           <label className={label}>
-            {translate('settings.connApiKey')}
+            {translate(
+              form.protocol === 'plane_api'
+                ? 'settings.connPlaneApiKey'
+                : form.protocol === 'plane_feed'
+                  ? 'settings.connPlaneFeedToken'
+                  : 'settings.connApiKey',
+            )}
             <input
               className={field}
               type="password"
@@ -392,13 +409,16 @@ export function ConnectionForm({
           </label>
         )}
       </div>
-      <ConnectionModelField
-        value={form.model}
-        onChange={(model) => update({ model })}
-        canDiscover={canDiscover}
-        discoverKey={discoverKey}
-        discover={(signal) => api.models(draft(), signal)}
-      />
+      {!plane && (
+        <ConnectionModelField
+          value={form.model}
+          onChange={(model) => update({ model })}
+          canDiscover={canDiscover}
+          discoverKey={discoverKey}
+          discover={(signal) => api.models(draft(), signal)}
+        />
+      )}
+      {!plane && (
       <details className="text-xs" open={form.headers !== null || undefined}>
         <summary className="settings-summary cursor-pointer py-1 text-xs text-[var(--theme-fg-muted)]">
           {translate('settings.connAdvanced')}
@@ -429,6 +449,7 @@ export function ConnectionForm({
           </p>
         )}
       </details>
+      )}
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
