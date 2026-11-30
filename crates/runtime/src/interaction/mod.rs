@@ -18,7 +18,7 @@ pub use ask::clamp_ask_wait;
 pub use coordination::CoordinationTimers;
 pub use inbox::MailFilter;
 pub use isolation::{AgentIsolation, AgentRequester};
-pub use peer::{ProjectOrigin, RemoteSender};
+pub use peer::{display_name, ProjectOrigin, RemoteSender, PROJECT_MAIL_DAYS};
 pub use transcript::TranscriptQuery;
 
 use crate::Supervisor;

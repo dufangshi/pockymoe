@@ -394,6 +394,31 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn unread_project_mail_expires_and_local_mail_stays() {
+        let (_dir, state) = setup();
+        let target = thread(&state).await;
+        let project = project_mail(&state, &target, "t", json!({}));
+        let local = state
+            .send_to_thread(
+                &target,
+                serde_json::from_value(json!({"text":"keep"})).unwrap(),
+            )
+            .unwrap();
+        let later =
+            (chrono::Utc::now() + chrono::Duration::days(PROJECT_MAIL_DAYS + 1)).to_rfc3339();
+        state
+            .db
+            .with(|c| super::super::inbox::cleanup_acknowledged(c, &later))
+            .unwrap();
+        assert!(state
+            .inbox_read(&target, &json!({"messageId": project["messageId"]}))
+            .is_err());
+        assert!(state
+            .inbox_read(&target, &json!({"messageId": local["messageId"]}))
+            .is_ok());
+    }
+
     #[test]
     fn relay_names_are_shown_without_quotes_brackets_or_control_characters() {
         assert_eq!(
