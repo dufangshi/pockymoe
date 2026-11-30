@@ -56,3 +56,7 @@ apps/windows-device-manager/obj/
 
 # Third-party projects cloned for comparison
 /reference/
+
+# Python bytecode from running scripts and their tests.
+__pycache__/
+*.pyc
