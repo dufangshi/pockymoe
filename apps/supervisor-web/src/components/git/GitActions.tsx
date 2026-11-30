@@ -38,6 +38,7 @@ export interface GitWriteState {
   error: unknown;
   lastFetchedAt: string | null;
   clearError: () => void;
+  clearFeedback: () => void;
   setFeedback: (note: string) => void;
   setFailed: (err: unknown) => void;
   markFetched: () => void;
@@ -65,8 +66,15 @@ function runningLabelFor(action: string, input: Record<string, unknown>): string
     case 'git/stashPop': return gt('runningStashPop');
     case 'git/checkout': return gt('runningCheckout');
     case 'git/branchCreate': return gt('runningBranchCreate');
+    case 'git/abort': return gt('runningAbort');
     default: return gt('saved');
   }
+}
+
+export interface UseGitWriteOptions {
+  offline?: boolean | undefined;
+  onStatus?: ((status: GitStatus) => void) | undefined;
+  onAfterWrite?: ((hadStatus: boolean) => void) | undefined;
 }
 
 export function useGitWrite(
@@ -75,6 +83,7 @@ export function useGitWrite(
   deviceId: string | null | undefined,
   running: boolean,
   refresh: () => void,
+  hookOptions?: UseGitWriteOptions,
 ): GitWriteState {
   const [busy, setBusy] = useState(false);
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
@@ -85,10 +94,23 @@ export function useGitWrite(
   const accepted = useRef(false);
   const timer = useRef<number | null>(null);
 
+  const clearFeedback = useCallback(() => {
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+    setSuccessNote(null);
+  }, []);
+
   useEffect(() => {
     accepted.current = false;
     setLastFetchedAt(readLastFetch(workingCopyId));
   }, [running, threadId, workingCopyId]);
+
+  useEffect(() => {
+    setError(null);
+    clearFeedback();
+  }, [threadId, workingCopyId, clearFeedback]);
 
   useEffect(() => () => {
     if (timer.current !== null) window.clearTimeout(timer.current);
@@ -108,6 +130,11 @@ export function useGitWrite(
 
   const write: Write = async (action, input = {}, options = {}) => {
     if (busyRef.current) return;
+    if (hookOptions?.offline) {
+      const offlineErr = new Error(gt('offlineReason'));
+      if (!options.silent) setError(offlineErr);
+      throw offlineErr;
+    }
     if (running && !accepted.current) {
       if (!await confirmAsync({ title: 'Git', description: gt('runningConfirm'), confirmLabel: gt('continue') })) return;
       accepted.current = true;
@@ -121,11 +148,21 @@ export function useGitWrite(
     setBusy(true);
     setBusyLabel(runningLabelFor(action, input));
     setError(null);
-    setSuccessNote(null);
+    clearFeedback();
     try {
       const result = await gitWrite(threadId, action, { ...input, workingCopyId, confirmRunning: running && accepted.current }, deviceId);
       if (action === 'git/fetch' || action === 'git/pull') markFetched();
-      refresh();
+      const nextStatus = result && typeof result === 'object' && 'status' in result
+        ? (result as { status?: GitStatus }).status
+        : undefined;
+      if (nextStatus && hookOptions?.onStatus) {
+        hookOptions.onStatus(nextStatus);
+      }
+      if (hookOptions?.onAfterWrite) {
+        hookOptions.onAfterWrite(Boolean(nextStatus));
+      } else {
+        refresh();
+      }
       return result;
     } catch (caught) {
       if (!options.silent) setError(caught);
@@ -145,6 +182,7 @@ export function useGitWrite(
     error,
     lastFetchedAt,
     clearError: () => setError(null),
+    clearFeedback,
     setFeedback,
     setFailed: setError,
     markFetched,
@@ -235,6 +273,8 @@ export interface GitSplitActionProps {
   commitMessage: string;
   gitWriteState: GitWriteState;
   spinner: ReactNode;
+  offline?: boolean | undefined;
+  hideInlineError?: boolean | undefined;
   onFocusCommit: () => void;
   onCommitNow: () => Promise<void>;
   onOpenNewBranch: () => void;
@@ -251,6 +291,8 @@ export function GitSplitAction({
   commitMessage,
   gitWriteState,
   spinner,
+  offline = false,
+  hideInlineError = false,
   onFocusCommit,
   onCommitNow,
   onOpenNewBranch,
@@ -268,8 +310,8 @@ export function GitSplitAction({
   }, []);
   const pos = usePortalMenu(menuOpen, triggerRef, menuRef, closeMenu, 'left', splitRef);
 
-  const primary = resolvePrimaryGitAction({ hasRepository, status, commitMessage, busy });
-  const menuItems = buildGitActionMenuItems({ hasRepository, status, busy });
+  const primary = resolvePrimaryGitAction({ hasRepository, status, commitMessage, busy, offline });
+  const menuItems = buildGitActionMenuItems({ hasRepository, status, busy, offline });
 
   const runAction = async (id: GitActionMenuEntry['id'] | 'publish' | 'sync') => {
     if (id === 'newBranch') { onOpenNewBranch(); return; }
@@ -319,9 +361,9 @@ export function GitSplitAction({
   };
 
   const errorText = error ? String(error) : null;
-  const errorHead = errorText ? errorText.split('\n')[0] ?? 'Git' : null;
-  const buttonText = busy && busyLabel ? busyLabel : successNote ? successNote : primary.label;
-  const buttonTone = primary.kind !== 'disabled' && primary.kind !== 'upToDate' && !successNote ? 'primary' : 'quiet';
+  const errorHead = !hideInlineError && errorText ? errorText.split('\n')[0] ?? 'Git' : null;
+  const buttonText = busy && busyLabel ? busyLabel : primary.label;
+  const buttonTone = primary.kind !== 'disabled' && primary.kind !== 'upToDate' ? 'primary' : 'quiet';
 
   // Concise status hint beside the primary split button (file count / upstream / last fetch).
   const actionHintParts: string[] = [];
@@ -350,7 +392,7 @@ export function GitSplitAction({
 
   return (
     <div className="thread-git-action-line">
-      <div ref={splitRef} className="thread-git-split" data-tone={buttonTone} data-success={Boolean(successNote) || undefined}>
+      <div ref={splitRef} className="thread-git-split" data-tone={buttonTone}>
         <button
           type="button"
           className="thread-git-split-main"
@@ -359,7 +401,7 @@ export function GitSplitAction({
           title={primary.disabled && primary.reason ? primary.reason : undefined}
           onClick={onPrimaryClick}
         >
-          {busy ? spinner : successNote ? <Check size={14} aria-hidden="true" className="thread-git-ok-icon" /> : primaryIcon(primary.kind)}
+          {busy ? spinner : primaryIcon(primary.kind)}
           <span className="thread-git-split-label">{buttonText}</span>
         </button>
         <button
@@ -367,10 +409,10 @@ export function GitSplitAction({
           type="button"
           className="thread-git-split-caret"
           aria-label={gt('moreGitActions')}
-          title={gt('moreGitActions')}
+          title={offline ? gt('offlineReason') : gt('moreGitActions')}
           aria-haspopup="menu"
           aria-expanded={menuOpen}
-          disabled={!hasRepository || busy}
+          disabled={!hasRepository || busy || offline}
           onClick={() => setMenuOpen(value => !value)}
           onKeyDown={event => {
             if (!menuOpen && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
@@ -383,13 +425,20 @@ export function GitSplitAction({
         </button>
       </div>
 
+      {successNote && !busy && !errorHead ? (
+        <span className="thread-git-action-feedback" role="status" data-testid="git-action-feedback">
+          <Check size={13} aria-hidden="true" className="thread-git-ok-icon" />
+          <span>{successNote}</span>
+        </span>
+      ) : null}
+
       {actionHint && !errorHead ? (
         <span className="thread-git-action-hint" title={lastFetchedAt ? `${actionHint} (${lastFetchedAt})` : actionHint}>
           {actionHint}
         </span>
       ) : null}
 
-      {primary.kind === 'disabled' && primary.reason && !error ? (
+      {primary.kind === 'disabled' && primary.reason && !error && !offline ? (
         <ErrorMark kind="unavailable" announce={false} message={primary.reason} />
       ) : null}
 
@@ -430,6 +479,8 @@ export function GitSplitAction({
 export interface CommitBoxProps {
   stagedCount: number;
   unstagedCount: number;
+  conflictedCount?: number | undefined;
+  offline?: boolean | undefined;
   message: string;
   onMessageChange: (next: string) => void;
   mode: CommitMode;
@@ -437,6 +488,9 @@ export interface CommitBoxProps {
   textareaRef: RefObject<HTMLTextAreaElement | null>;
   busy: boolean;
   generating: boolean;
+  generatingLabel?: string | undefined;
+  onCancelGenerate?: (() => void) | undefined;
+  commitNotice?: ReactNode | undefined;
   canPush: boolean;
   pushDisabledReason?: string | undefined;
   generationSourceLabel?: string | undefined;
@@ -453,6 +507,8 @@ export interface CommitBoxProps {
 export function CommitBox({
   stagedCount,
   unstagedCount,
+  conflictedCount = 0,
+  offline = false,
   message,
   onMessageChange,
   mode,
@@ -460,6 +516,9 @@ export function CommitBox({
   textareaRef,
   busy,
   generating,
+  generatingLabel,
+  onCancelGenerate,
+  commitNotice,
   canPush,
   pushDisabledReason,
   generationSourceLabel,
@@ -479,13 +538,23 @@ export function CommitBox({
   }, []);
   const pos = usePortalMenu(menuOpen, triggerRef, menuRef, closeMenu);
 
-  const commitState = resolveCommitButton({ stagedCount, unstagedCount, message, mode, busy: busy || generating });
+  const commitState = resolveCommitButton({
+    stagedCount,
+    unstagedCount,
+    conflictedCount,
+    message,
+    mode,
+    busy: busy || generating,
+    offline,
+  });
   const hasAnyFiles = stagedCount > 0 || unstagedCount > 0;
   const generateLabel = generationSourceLabel
     ? gt('generateMessageWith', { source: generationSourceLabel })
     : gt('generateMessage');
-  const needsMessageHint = commitState.disabled && !busy && !generating && !message.trim() && (hasAnyFiles || mode === 'amend');
-  const showUnavailableMark = commitState.disabled && Boolean(commitState.disabledReason) && !busy && !generating && !needsMessageHint;
+  const blockedVisibleReason = (conflictedCount > 0 || offline) && Boolean(commitState.disabledReason);
+  const needsMessageHint = !blockedVisibleReason && commitState.disabled && !busy && !generating && !message.trim() && (hasAnyFiles || mode === 'amend');
+  const showInlineReason = (blockedVisibleReason || needsMessageHint) && Boolean(commitState.disabledReason);
+  const showUnavailableMark = commitState.disabled && Boolean(commitState.disabledReason) && !busy && !generating && !showInlineReason;
 
   return (
     <form
@@ -499,6 +568,7 @@ export function CommitBox({
         <textarea
           ref={textareaRef}
           rows={2}
+          disabled={offline}
           aria-label={gt('commitMessage')}
           placeholder={gt('commitMessagePlaceholder')}
           value={message}
@@ -514,8 +584,8 @@ export function CommitBox({
           type="button"
           className="thread-git-generate-btn"
           aria-label={generateLabel}
-          title={hasAnyFiles ? generateLabel : gt('noChangesToCommit')}
-          disabled={busy || generating || !hasAnyFiles}
+          title={offline ? gt('offlineReason') : conflictedCount > 0 ? gt('commitBlockedByConflicts', { n: formatNumber(conflictedCount) }) : hasAnyFiles ? generateLabel : gt('noChangesToCommit')}
+          disabled={busy || generating || offline || conflictedCount > 0 || !hasAnyFiles}
           aria-busy={generating || undefined}
           onClick={onGenerate}
         >
@@ -529,7 +599,7 @@ export function CommitBox({
             type="submit"
             className="thread-git-commit-submit"
             disabled={commitState.disabled}
-            aria-describedby={needsMessageHint ? reasonId : undefined}
+            aria-describedby={showInlineReason ? reasonId : undefined}
             title={commitState.disabledReason}
           >
             <span>{commitState.label}</span>
@@ -539,10 +609,10 @@ export function CommitBox({
             type="button"
             className="thread-git-commit-caret"
             aria-label={gt('commitOptions')}
-            title={gt('commitOptions')}
+            title={offline ? gt('offlineReason') : gt('commitOptions')}
             aria-haspopup="menu"
             aria-expanded={menuOpen}
-            disabled={busy || generating}
+            disabled={busy || generating || offline || conflictedCount > 0}
             onClick={() => setMenuOpen(value => !value)}
           >
             <ChevronDown size={14} aria-hidden="true" />
@@ -553,11 +623,24 @@ export function CommitBox({
         ) : null}
       </div>
 
-      {needsMessageHint && commitState.disabledReason ? (
+      {showInlineReason && commitState.disabledReason ? (
         <p id={reasonId} className="thread-git-commit-reason">
           {commitState.disabledReason}
         </p>
       ) : null}
+
+      {generating ? (
+        <div className="thread-git-commit-generating" role="status">
+          <span>{generatingLabel ?? gt('generatingDefault')}</span>
+          {onCancelGenerate ? (
+            <button type="button" className="thread-git-commit-cancel-link" onClick={onCancelGenerate}>
+              {gt('cancel')}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {commitNotice}
 
       {generatedBy ? (
         <p className="thread-git-commit-meta-line">
