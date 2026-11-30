@@ -32,7 +32,14 @@ import { DshPluginPanel, type DshConsoleTarget, type DshPanelAction, type DshPan
 import { DEEPSEEK_HARNESS_PANEL_KIND } from '@pockymoe/thread-ui/builtin-plugins';
 import { ConversationSearch } from '../components/ConversationSearch';
 import { useSearchMessages } from '../components/searchMessages';
-import { useWorkbenchNavigation } from './useWorkbenchNavigation';
+import { useWorkbenchNavigation, workbenchThreadStatus } from './useWorkbenchNavigation';
+import {
+  beginOpeningThread,
+  finishOpeningThread,
+  isOpeningThread,
+  threadKeyFromHref,
+  useOpeningThread,
+} from '../lib/openingThread';
 import { useThreadDirectory } from './useThreadDirectory';
 import { useScopedState } from './useScopedState';
 import { useOptimisticAttachmentPreviews } from './useOptimisticAttachmentPreviews';
@@ -100,8 +107,12 @@ import {
   type ThreadGraphWorkspaceFeatures,
 } from '@pockymoe/thread-ui';
 import {
+  navigationStatusLabel,
+  themeAgentName,
   threadAgentKey,
   threadStatusLabel,
+  threadThemeAgentKey,
+  type ThreadOpeningMeta,
 } from '@pockymoe/thread-ui';
 import { closeFilesPatch, usePlugins } from '@pockymoe/thread-ui';
 import {
@@ -246,19 +257,44 @@ const EMPTY_ANSWERED_REQUEST_NOTES: NonNullable<
 > = [];
 const EMPTY_ACTIVITY_NOTES: NonNullable<ThreadDetailDto['activityNotes']> = [];
 const EMPTY_PENDING_STEERS: NonNullable<ThreadDetailDto['pendingSteers']> = [];
-/** Prime the existing bounded detail cache before revealing an unseen desktop
- * thread. The previous page stays painted; no second decryption path is added. */
+const RECENT_PREPARE_ERROR_TTL_MS = 5_000;
+/** True when a thread's initial detail page is already warm in the bounded cache. */
+export function hasPreparedThread(threadId: string, deviceId: string | null) {
+  const caches = getThreadCaches();
+  const key = `${deviceId ?? 'local'}:${threadId}`;
+  return caches.recentThreadDetails.has(key);
+}
+/** Prime the existing bounded detail cache before revealing an unseen thread.
+ * Bounded callers commit early if this takes longer than the 200ms threshold;
+ * failures are recorded once so an early-settled error reaches the error view
+ * without firing a duplicate request. */
 export function prepareDesktopThread(threadId: string, deviceId: string | null) {
   const caches = getThreadCaches();
-  const { recentThreadDetails, pendingThreadDetails } = caches;
+  const { recentThreadDetails, pendingThreadDetails, navigationPreparedKeys, recentPrepareErrors } = caches;
   const key = `${deviceId ?? 'local'}:${threadId}`;
-  if (recentThreadDetails.has(key)) return Promise.resolve();
+  if (recentThreadDetails.has(key)) {
+    recentPrepareErrors.delete(key);
+    return Promise.resolve();
+  }
+  recentPrepareErrors.delete(key);
   let pending = pendingThreadDetails.get(key);
   if (!pending) {
     pending = fetchThreadDetail(threadId, { limit: INITIAL_DETAIL_TURN_PAGE_SIZE }, deviceId);
     pendingThreadDetails.set(key, pending);
   }
-  return pending.then(detail => { rememberThreadDetail(caches, key, detail); }).finally(() => { pendingThreadDetails.delete(key); });
+  navigationPreparedKeys.add(key);
+  return pending
+    .then(detail => {
+      recentPrepareErrors.delete(key);
+      rememberThreadDetail(caches, key, detail);
+    }, cause => {
+      recentPrepareErrors.set(key, { error: cause, at: Date.now() });
+      throw cause;
+    })
+    .finally(() => {
+      if (pendingThreadDetails.get(key) === pending) pendingThreadDetails.delete(key);
+      navigationPreparedKeys.delete(key);
+    });
 }
 const UNAVAILABLE_AGENT_CAPABILITIES: AgentProviderCapabilitiesDto = {
   sessions: {
@@ -496,7 +532,7 @@ export function ThreadDetailPage() {
   const caches = getThreadCaches();
   const routeActive = useRetainedRouteActive();
   const routeActiveRef = useRef(routeActive); routeActiveRef.current = routeActive;
-  const { recentThreadDetails, pendingThreadDetails, recentRelayAccess, lastThreadLists } = caches;
+  const { recentThreadDetails, pendingThreadDetails, navigationPreparedKeys, recentPrepareErrors, recentRelayAccess, lastThreadLists } = caches;
   const hostScope = useHostScope();
   const { locale: i18nLocale } = useI18n();
   const { id = '' } = useParams();
@@ -669,9 +705,12 @@ export function ThreadDetailPage() {
   );
   const openThread = useCallback(
     (threadId: string) => {
-      navigate(currentThreadHref(threadId));
+      const path = currentThreadHref(threadId);
+      if (isOpeningThread(path)) return;
+      if (!hasPreparedThread(threadId, relayRouteDeviceId)) beginOpeningThread(path);
+      navigate(path);
     },
-    [navigate],
+    [navigate, relayRouteDeviceId],
   );
   const getNewThreadHref = useCallback(
     (workspaceId?: string | null) => appUrl(currentNewThreadHref(workspaceId)),
@@ -991,13 +1030,63 @@ export function ThreadDetailPage() {
     : toolsAccess?.kind === 'shared' && ((toolsAccess.scope === 'device' && toolsAccess.workspaceScope !== 'selected') || toolsAccess.workspaceId === toolsDetail?.workspace.id)
       ? toolsAccess.workspaceAccess : 'none';
   const toolsCanControl = toolsUseReference ? referenceController.canControl : relayThreadCanControl;
-  const deviceLabel = presentationDeviceName ?? (relayRouteDeviceId ? relayRouteDeviceId.slice(0, 8) : translate('workbench.localDeviceName'));
+  const indexStore = useContext(DesktopStoreContext);
+  const indexSnapshot = indexStore?.getSnapshot() ?? null;
+  const indexedDevice = relayRouteDeviceId
+    ? indexSnapshot?.devices.find(device => device.id === relayRouteDeviceId) ?? null
+    : null;
+  const indexedThread = indexSnapshot?.threads.find(thread => thread.key === routeKey) ?? null;
+  const indexedWorkspace = indexedThread
+    ? indexSnapshot?.workspaces.find(workspace => workspace.key === `${indexedThread.deviceId}:${indexedThread.workspaceId}`) ?? null
+    : null;
+  const listedThread = threads.find(thread => thread.id === id) ?? null;
+  const navKnownThread = [...workbenchNavigation.openTabs, ...workbenchNavigation.workspaceThreads, ...workbenchNavigation.threads]
+    .find(thread => thread.key === routeKey) ?? null;
+  const deviceLabel = presentationDeviceName ?? indexedDevice?.name ?? (relayRouteDeviceId ? relayRouteDeviceId.slice(0, 8) : translate('workbench.localDeviceName'));
+  const openingMeta = useMemo<ThreadOpeningMeta>(() => {
+    const sourceThread = detail?.thread ?? indexedThread ?? listedThread;
+    const agent = (sourceThread ? threadThemeAgentKey(sourceThread) : navKnownThread?.agent) ?? null;
+    const agentName = sourceThread && agent
+      ? themeAgentName(threadAgentKey(sourceThread) || sourceThread.provider, agent)
+      : agent ? themeAgentName(agent, agent) : null;
+    const statusValue = detail
+      ? workbenchThreadStatus(detail.thread)
+      : indexedThread
+        ? (indexedThread.requests.length ? 'waiting' : workbenchThreadStatus(indexedThread, indexedThread.lastViewedAt ?? indexedThread.firstIndexedCompletedAt))
+        : listedThread
+          ? workbenchThreadStatus(listedThread)
+          : navKnownThread?.status ?? null;
+    const workspaceLabelValue = detail?.workspace.label
+      ?? indexedWorkspace?.label
+      ?? (sourceThread?.workspaceId ? workbenchNavigation.workspaceLabel(sourceThread.workspaceId) : undefined)
+      ?? (navKnownThread?.subtitle || null);
+    return {
+      title: detail?.thread.title ?? indexedThread?.title ?? listedThread?.title ?? navKnownThread?.title ?? null,
+      agent,
+      agentName,
+      status: statusValue,
+      deviceLabel: relayRouteDeviceId ? deviceLabel : null,
+      workspaceLabel: workspaceLabelValue,
+      modelLabel: detail?.thread.model ?? indexedThread?.model ?? listedThread?.model ?? null,
+    };
+  }, [
+    detail,
+    indexedThread,
+    indexedWorkspace?.label,
+    listedThread,
+    navKnownThread?.agent,
+    navKnownThread?.status,
+    navKnownThread?.subtitle,
+    navKnownThread?.title,
+    relayRouteDeviceId,
+    deviceLabel,
+    workbenchNavigation,
+  ]);
   // The rail is for navigation: on every computer this conversation's device and
   // its labelled readings end the sidebar; phones keep them in the top bar.
   const phoneWidth = useMediaQuery('(max-width: 639px)');
   const settingsChrome = useAppSettingsChrome();
   // A computer's navigation shell starts the sidebar with the device switcher (issue #115).
-  const indexStore = useContext(DesktopStoreContext);
   const sidebarSwitcher = indexStore && !hostScope && !phoneWidth && relayRouteDeviceId ? <div className="desktop-workspace-device"><IndexedDeviceSwitcher currentId={relayRouteDeviceId} hrefFor={workspacesHref} /></div> : null;
   const sidebarDevice = !hostScope && !phoneWidth ? <>
     <MonitorSmartphone aria-hidden="true" className="matter-sidebar-device-icon" />
@@ -1620,11 +1709,13 @@ export function ThreadDetailPage() {
       showLoading = true,
       clearError = true,
       reportError = true,
+      fromRetry = false,
       limit = INITIAL_DETAIL_TURN_PAGE_SIZE,
     }: {
       showLoading?: boolean;
       clearError?: boolean;
       reportError?: boolean;
+      fromRetry?: boolean;
       limit?: number;
     } = {}) => {
       if (!routeActiveRef.current || !caches.isCurrent()) return;
@@ -1645,15 +1736,30 @@ export function ThreadDetailPage() {
       detailLoadsInFlightRef.current += 1;
       detailLoadStartedAtRef.current = Date.now();
       try {
-        const prefetched = limit === INITIAL_DETAIL_TURN_PAGE_SIZE ? pendingThreadDetails.get(routeKey) : undefined;
-        const detailResponse = await (prefetched?.catch(() => fetchThreadDetail(id, { limit }, relayRouteDeviceId)) ?? fetchThreadDetail(id, {
-          limit,
-        }, relayRouteDeviceId));
+        const recentPrepareError = !fromRetry && limit === INITIAL_DETAIL_TURN_PAGE_SIZE
+          ? recentPrepareErrors.get(routeKey)
+          : undefined;
+        if (recentPrepareError) {
+          recentPrepareErrors.delete(routeKey);
+          if (Date.now() - recentPrepareError.at <= RECENT_PREPARE_ERROR_TTL_MS) {
+            throw recentPrepareError.error;
+          }
+        }
+        const prefetched = !fromRetry && limit === INITIAL_DETAIL_TURN_PAGE_SIZE ? pendingThreadDetails.get(routeKey) : undefined;
+        const preparedForNavigation = Boolean(prefetched && navigationPreparedKeys.has(routeKey));
+        const detailResponse = await (
+          prefetched
+            ? preparedForNavigation
+              ? prefetched
+              : prefetched.catch(() => fetchThreadDetail(id, { limit }, relayRouteDeviceId))
+            : fetchThreadDetail(id, { limit }, relayRouteDeviceId)
+        );
         if (!caches.isCurrent() || loadRequestIdRef.current !== requestId || activeRouteRef.current !== routeKey) {
           return;
         }
 
         applyDetailResponse(detailResponse);
+        finishOpeningThread(routeKey);
         clearConnectionError();
         if (pageContextProviderRef.current !== detailResponse.thread.provider) {
           void loadPageContext({ seedThread: detailResponse.thread });
@@ -1668,6 +1774,7 @@ export function ThreadDetailPage() {
         }
       } catch (caught) {
         if (!caches.isCurrent() || loadRequestIdRef.current !== requestId || activeRouteRef.current !== routeKey) return;
+        finishOpeningThread(routeKey);
         if (hostScope && isInvisibleThreadError(caught)) {
           await workbenchNavigation.onThreadRemoved(`local:${id}`);
           setThreads(previous => previous.filter(thread => thread.id !== id));
@@ -1690,6 +1797,9 @@ export function ThreadDetailPage() {
     },
     [applyDetailResponse, id, loadPageContext, routeKey, hostScope, navigate],
   );
+  useEffect(() => {
+    if (detail && !loading) finishOpeningThread(routeKey);
+  }, [detail, loading, routeKey]);
 
   // A first load that failed retries with backoff while the tab is visible.
   const initialLoadFailed = !loading && detail === null && error !== null;
@@ -4149,6 +4259,41 @@ export function ThreadDetailPage() {
       terminalAvailable,
     ],
   );
+  const loadingComposerProps = useMemo<Omit<ThreadComposerProps, 'activeView' | 'onSubmit'>>(
+    () => ({
+      sendShortcut: shellNav?.sendShortcut ?? 'ctrlEnter',
+      busy: false,
+      settingsBusy: false,
+      error: null,
+      model: openingMeta.modelLabel ?? null,
+      ...(openingMeta.agentName ? { agentLabel: openingMeta.agentName } : {}),
+      followTail: true,
+      threadConnected: false,
+      shellAvailable: false,
+      disabled: true,
+      disabledPlaceholder: translate('workbench.openingThread'),
+      draftPrompt: chatDraft.prompt,
+      draftAttachments: chatDraft.attachments,
+      onDraftChange: setChatDraft,
+    }),
+    [shellNav?.sendShortcut, openingMeta.modelLabel, openingMeta.agentName, chatDraft.prompt, chatDraft.attachments, setChatDraft, i18nLocale],
+  );
+  const openingThread = useOpeningThread();
+  const navigateFromWorkbench = useCallback(
+    (href: string) => {
+      const targetKey = threadKeyFromHref(href);
+      if (targetKey && isOpeningThread(targetKey)) return;
+      if (targetKey && targetKey !== routeKey) {
+        const nextThread = threadIdFromPath(href);
+        const nextDevice = relayDeviceIdFromPath(href);
+        if (nextThread && !hasPreparedThread(nextThread, nextDevice)) {
+          beginOpeningThread(href);
+        }
+      }
+      navigate(href);
+    },
+    [navigate, routeKey],
+  );
   const workspaceReturnHref = appUrl(desktopSurface ? '/' : currentWorkspacesHref());
   // A failed turn's error sits behind a mark on its prompt, not again above the thread.
   const pageError = loading ? null : error ?? detail?.thread.lastError ?? null;
@@ -4237,15 +4382,16 @@ export function ThreadDetailPage() {
       restrictedNavigation={Boolean(hostScope)}
       scopedSettings={Boolean(hostScope)}
       deviceMonitor={hostScope ? <OpenFullPageButton /> : desktopSurface || !phoneWidth ? <TourLauncherButton /> : <><DeviceMonitor key={relayRouteDeviceId ?? 'local'} /><TourLauncherButton /></>}
-      workbench={workbenchUrls({ ...workbenchNavigation, ...desktopWorkbench, ...(sidebarDevice ? { sidebarFooter: sidebarDevice } : {}), ...(sidebarSwitcher ? { sidebarHeader: sidebarSwitcher } : {}), panels: {
+      workbench={workbenchUrls({ ...workbenchNavigation, ...desktopWorkbench, openingKey: openingThread?.key ?? null, openingActive: Boolean(openingThread), ...(sidebarDevice ? { sidebarFooter: sidebarDevice } : {}), ...(sidebarSwitcher ? { sidebarHeader: sidebarSwitcher } : {}), panels: {
         deviceLabel,
-        workspaceLabel: detail?.workspace.label ?? workbenchNavigation.workspacePath,
-        primaryTitle: detail?.thread.title ?? translate('workbench.loadingThreadDetail'),
-        primaryHarness: detail?.thread.agentId ?? detail?.thread.provider ?? '',
-        primaryStatus: detail ? threadStatusLabel(detail.thread.status) : '',
+        workspaceLabel: detail?.workspace.label ?? openingMeta.workspaceLabel ?? workbenchNavigation.workspacePath,
+        primaryTitle: detail?.thread.title ?? openingMeta.title ?? translate('workbench.openingThread'),
+        primaryHarness: detail?.thread.agentId ?? detail?.thread.provider ?? openingMeta.agent ?? '',
+        primaryStatus: detail ? threadStatusLabel(detail.thread.status) : openingMeta.status ? navigationStatusLabel(openingMeta.status) : '',
+        openingActive: Boolean(openingThread),
         // Status marks for the phone's two pinned conversations, as the sidebar shows them.
         marks: {
-          primary: [...workbenchNavigation.workspaceThreads, ...workbenchNavigation.threads].find(thread => thread.key === workbenchNavigation.currentKey)?.status,
+          primary: [...workbenchNavigation.openTabs, ...workbenchNavigation.workspaceThreads, ...workbenchNavigation.threads].find(thread => thread.key === workbenchNavigation.currentKey)?.status ?? openingMeta.status ?? undefined,
           reference: referenceId ? [...workbenchNavigation.workspaceThreads, ...workbenchNavigation.threads].find(thread => thread.key === `${referenceDevice ?? 'local'}:${referenceId}`)?.status : undefined,
         },
         presentation: !referenceAllowed ? { ...workbenchPresentation.value, mode: 'focus' } : workbenchPresentation.value.referenceId === id && referenceDevice === (relayRouteDeviceId ?? 'local') ? { ...workbenchPresentation.value, mode: workbenchPresentation.value.mode === 'thread' ? 'focus' : workbenchPresentation.value.mode } : workbenchPresentation.value,
@@ -4283,13 +4429,13 @@ export function ThreadDetailPage() {
         inspector: threadInspector.inspector,
         storageFailed: workbenchPresentation.storageFailed,
       }, subscriptionUsage, subscriptionUsageModel, statusActions: detail ? <><ThreadSubagentsControl key={`subagents-${detail.thread.id}`} detail={detail} /><UnscopedOnly><ThreadWatchesControl key={`watches-${detail.thread.id}`} thread={detail.thread} />{relayThreadIsOwner && <ThreadSourceLinksControl key={`source-links-${relayRouteDeviceId}:${detail.thread.id}`} threadId={detail.thread.id} deviceId={relayRouteDeviceId} refreshKey={detail.thread.updatedAt} />}</UnscopedOnly><ThreadPluginsControl key={`plugins-${detail.thread.id}`} readOnly={!relayThreadCanControl} {...(relayThreadIsOwner ? {} : { hiddenPluginIds: [TERMINAL_PLUGIN_ID] })} /><WorkbenchThreadPicker deviceId={relayRouteDeviceId} workspaceId={detail.workspace.id} threadId={detail.thread.id} threads={threads} navigationThreads={[...workbenchNavigation.workspaceThreads, ...workbenchNavigation.threads]} reference={referenceId ? {deviceId: referenceDevice === 'local' ? null : referenceDevice, threadId:referenceId} : null} splitActive={referenceShown} onSelect={selectSplitThread} onRestore={() => changePresentation({mode:'thread'})} onClose={() => changePresentation({mode:'focus'})} onCollaboration={() => changePresentation({mode:'collaboration'})} /></> : null, renderThreadMenu: (thread, context) => <RecentThreadMenu thread={thread} context={context} currentKey={workbenchNavigation.currentKey} onFavorite={workbenchNavigation.onToggleThreadFavorite} onRenamed={workbenchNavigation.onThreadRenamed} onRemoved={workbenchNavigation.onThreadRemoved} hrefAfterRemoving={workbenchNavigation.hrefAfterRemoving} onNavigate={navigate} />, harnessSessionId: detail?.thread.providerSessionId ?? null, harnessSessionUrl: detail?.thread.providerSessionId && (detail.thread.provider === 'codex' || detail.thread.agentId === 'codex') ? `codex://threads/${encodeURIComponent(detail.thread.providerSessionId)}` : null, activeView: toolsTerminalOpen ? 'shell' : 'chat', terminalEnabled: toolsTerminalAvailable, onViewChange: view => { if (view === 'shell') toggleTerminal(); },
-        toolPanels: [...threadInspector.toolPanels, ...(dshPanelAvailable ? [{ id: 'deepseek-harness', label: translate('workbench.deepseekHarness'), icon: <Puzzle data-icon="harness-panel" />, active: dshPanelOpen, onToggle: toggleDshPanel }] : [])], onNavigate: navigate, onPrefetchThread: prefetchThread, onSearch: () => setSearchOpen(true), searchOpen, search: id && detail ? <ConversationSearch key={id} threadId={id} workspaceId={detail.thread.workspaceId}
+        toolPanels: [...threadInspector.toolPanels, ...(dshPanelAvailable ? [{ id: 'deepseek-harness', label: translate('workbench.deepseekHarness'), icon: <Puzzle data-icon="harness-panel" />, active: dshPanelOpen, onToggle: toggleDshPanel }] : [])], onNavigate: navigateFromWorkbench, onPrefetchThread: prefetchThread, onSearch: () => setSearchOpen(true), searchOpen, search: id && detail ? <ConversationSearch key={id} threadId={id} workspaceId={detail.thread.workspaceId}
         deviceLabel={relayRouteDeviceId ?? searchLabels.localDevice}
         allowGlobal={!hostScope && (relayThreadIsOwner || (relayAccess?.scope === 'device' && (relayAccess.threadAccess === 'read' || relayAccess.threadAccess === 'control')))}
         onNavigate={(match, query) => {
           const params = new URLSearchParams();
           if (match.turnId && match.itemId) { params.set('searchTurn', match.turnId); params.set('searchItem', match.itemId); if (query) params.set('searchQuery', query); }
-          navigate(`${currentThreadHref(match.threadId)}${params.size ? `?${params}` : ''}`);
+          navigateFromWorkbench(`${currentThreadHref(match.threadId)}${params.size ? `?${params}` : ''}`);
         }} turns={detail.turns} open={searchOpen}
         onOpen={() => setSearchOpen(true)} onClose={() => setSearchOpen(false)}
         onSelect={(turns, turnId, itemId, query) => {
@@ -4342,11 +4488,15 @@ export function ThreadDetailPage() {
         ? { onShellThemeModeChange: shellNav.setThemeMode }
         : {})}
       onShellStateChange={setShellControlState}
-      emptyContent={error !== null && connectionErrorRef.current === error ? (
-        // The device did not answer: say so, not that the thread is broken.
+      openingMeta={openingMeta}
+      emptyContent={error !== null ? (
+        // Any detail load error (connection or HTTP) reaches the error view with retry.
         <div className="host-muted flex flex-1 flex-col items-center justify-center gap-3 px-6 py-12 text-center">
-          <p className="flex items-center gap-1.5">{translate("workbench.deviceUnreachable")}<ErrorMark message={error} /></p>
-          <button type="button" className="relay-button-secondary rounded-lg px-4 py-2" onClick={() => void loadThreadDetail()}>{translate("workbench.retry")}</button>
+          <p className="flex items-center gap-1.5">
+            {connectionErrorRef.current === error ? translate("workbench.deviceUnreachable") : translate("workbench.unableToLoadThreadDetail")}
+            <ErrorMark message={error} />
+          </p>
+          <button type="button" className="relay-button-secondary rounded-lg px-4 py-2" onClick={() => void loadThreadDetail({ fromRetry: true })}>{translate("workbench.retry")}</button>
         </div>
       ) : (
         <div className="host-muted flex flex-1 items-center justify-center px-6 py-12 text-center">
@@ -4369,7 +4519,7 @@ export function ThreadDetailPage() {
         onChange={async input => { if (dialogUseReference) await referenceController.updateSettings(input); else await handleUpdateThreadSettings(input); }}
         onClose={() => setHarnessSettingsTarget(null)}
       />}</>}
-      {...(chatComposerProps ? { composerProps: chatComposerProps } : {})}
+      {...(chatComposerProps ? { composerProps: chatComposerProps } : loading ? { composerProps: loadingComposerProps } : {})}
       {...(shellComposerProps ? { shellComposerProps } : {})}
     />
     </ImageDiagnosisProvider>

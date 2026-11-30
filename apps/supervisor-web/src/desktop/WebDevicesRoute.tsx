@@ -4,6 +4,9 @@ import { useContext, useEffect, useState } from 'react';
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { fetchRelaySession } from '../lib/api';
 import { useAppShellNav } from '../components/AppShellNavContext';
+import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
+import { threadHref } from '../lib/relayRoutes';
+import { hasPreparedThread } from '../pages/ThreadDetailPage';
 import { DesktopIndexStore, DesktopStoreContext } from './data';
 import { MobileIndexContext } from './data/context';
 import { useHostSurface } from './surface';
@@ -16,7 +19,11 @@ export default function WebDevicesRoute() {
   const navigate = useNavigate();
   return store ? <DesktopMapPage visible mapVisible={false} revealKey={null} onOpen={target => {
     const thread = store.getSnapshot().threads.find(thread => thread.key === target);
-    if (thread) navigate(`/devices/${encodeURIComponent(thread.deviceId)}/threads/${encodeURIComponent(thread.id)}`);
+    if (!thread) return;
+    const path = threadHref(thread.id, thread.deviceId);
+    if (isOpeningThread(target) || isOpeningThread(path)) return;
+    if (!hasPreparedThread(thread.id, thread.deviceId)) beginOpeningThread(path);
+    navigate(path);
   }} /> : <StandaloneWebDevicesRoute />;
 }
 function StandaloneWebDevicesRoute() {

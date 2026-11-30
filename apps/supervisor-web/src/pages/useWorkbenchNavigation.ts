@@ -13,6 +13,7 @@ import type {
 } from '@pockymoe/thread-ui';
 import { ApiError, isInvisibleThreadError, relayModeActive, request } from '../lib/api';
 import { threadHref, threadsHref } from '../lib/relayRoutes';
+import { useOpeningThread } from '../lib/openingThread';
 import { isTourDevice, tourStateKey } from '../lib/tourSandbox/tourDevice';
 import { displayThreadTitle, threadThemeAgentKey } from '@pockymoe/thread-ui';
 
@@ -232,16 +233,31 @@ export function useWorkbenchNavigation(
   // in this browser scope (favorites, read marks, statuses) until it refreshes.
   const cacheKey = `${relay ? 'relay' : 'local'}:${storageKey}`;
   const cached = lastNavigation.get(cacheKey);
+  const initialShared = sharedIndex?.getSnapshot() ?? null;
   const [snapshot, setSnapshot] = useState<NavigationSnapshot>(() => cached?.snapshot ?? {
     threads: [],
     notifications: [],
   });
-  const [statuses, setStatuses] = useState<Record<string, ThreadActivity>>(() => cached?.statuses ?? {});
-  const [families, setFamilies] = useState<Record<string, ThreadDto[]>>(() => cached?.families ?? {});
+  const [statuses, setStatuses] = useState<Record<string, ThreadActivity>>(() => ({
+    ...(cached?.statuses ?? {}),
+    ...(initialShared ? Object.fromEntries(initialShared.threads.map(thread => [thread.key, thread])) : {}),
+  }));
+  const [families, setFamilies] = useState<Record<string, ThreadDto[]>>(() => {
+    const base = { ...(cached?.families ?? {}) };
+    if (initialShared) {
+      const groups: Record<string, ThreadDto[]> = {};
+      for (const thread of initialShared.threads) (groups[`${thread.deviceId}:${thread.rootThreadId ?? thread.id}`] ??= []).push(thread);
+      Object.assign(base, groups);
+    }
+    return base;
+  });
   useEffect(() => { lastNavigation.set(cacheKey, { snapshot, statuses, families }); }, [cacheKey, snapshot, statuses, families]);
   // Every thread listed by the devices navigation read, for the running sheet:
   // running threads count wherever they are, opened before or not.
-  const [deviceLists, setDeviceLists] = useState<Record<string, ThreadDto[]>>({});
+  const [deviceLists, setDeviceLists] = useState<Record<string, ThreadDto[]>>(() => {
+    if (!initialShared) return {};
+    return Object.fromEntries(initialShared.devices.map(device => [device.id, initialShared.threads.filter(thread => thread.deviceId === device.id)]));
+  });
   // Owned devices come from the shell's single live index. Shared grants keep
   // their scoped fallback reads; they are deliberately absent from that index.
   useEffect(() => {
@@ -868,8 +884,21 @@ export function useWorkbenchNavigation(
     lastActiveTab.current = entry.key;
   }, [currentRoot?.key, currentRoot?.title, currentRoot?.subtitle, currentRoot?.href, currentRoot?.agent, routeThreadId, openTabsKey]);
   const storeOpenTabs = (update: (tabs: OpenTab[]) => OpenTab[]) => setOpenTabList(openTabsKey, update);
+  // Include a newly opened thread's tab on its very first render (before the
+  // persistence effect runs) so an early-committed loading thread page never
+  // jumps its tab strip when detail arrives.
+  const pendingCurrentTab: OpenTab | null =
+    currentRoot && routeThreadId && !removedThreadKeys.has(currentRoot.key) && !openTabs.some(tab => tab.key === currentRoot.key)
+      ? { key: currentRoot.key, title: currentRoot.title, subtitle: currentRoot.subtitle, href: currentRoot.href, ...(currentRoot.agent ? { agent: currentRoot.agent } : {}) }
+      : null;
+  const effectiveOpenTabs = pendingCurrentTab
+    ? (() => {
+        const after = openTabs.findIndex(tab => tab.key === lastActiveTab.current);
+        return after >= 0 ? [...openTabs.slice(0, after + 1), pendingCurrentTab, ...openTabs.slice(after + 1)] : [...openTabs, pendingCurrentTab];
+      })()
+    : openTabs;
   // Each tab shows the conversation as known now, with its agent threads.
-  const openTabThreads: WorkbenchThread[] = openTabs.flatMap(tab => {
+  const openTabThreads: WorkbenchThread[] = effectiveOpenTabs.flatMap(tab => {
     const live = known.get(tab.key);
     const root: WorkbenchThread = live
       ? (live.agent || !tab.agent ? live : { ...live, agent: tab.agent })
@@ -953,8 +982,12 @@ export function useWorkbenchNavigation(
     return draft ? { ...thread, draft } : thread;
   });
 
+  const opening = useOpeningThread();
+
   return {
     navigationReady,
+    openingKey: opening?.key ?? null,
+    openingActive: Boolean(opening),
     /** The label of a workspace on the open thread's device, when known. */
     workspaceLabel: (id: string) => workspaceLabels.get(id),
     threads: withDraft(sidebarThreads),

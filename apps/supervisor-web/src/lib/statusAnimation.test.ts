@@ -12,7 +12,7 @@ const allowed = new Map([
   ['apps/supervisor-web/src/desktop/devices/devices.css', ['pd-spin']],
   ['pockymoe-thread-ui/packages/thread-ui/src/styles/request-animations.css', ['request-spin', 'request-pulse']],
   ['pockymoe-thread-ui/packages/thread-ui/src/styles/base.css', ['history-lift']],
-  ['pockymoe-thread-ui/packages/thread-ui/src/styles/timeline-shell.css', ['thread-loading-rotate', 'thread-loading-pulse']],
+  ['pockymoe-thread-ui/packages/thread-ui/src/styles/timeline-shell.css', ['thread-loading-rotate', 'thread-loading-pulse', 'thread-opening-bar-sweep', 'thread-opening-skeleton-pulse']],
   ['pockymoe-thread-ui/packages/thread-ui/src/styles/layout-workspace.css', ['thread-graph-download-sweep']],
   ['pockymoe-thread-ui/packages/thread-ui/src/styles/matter-workbench.css', ['workbench-picker-spin']],
 ]);

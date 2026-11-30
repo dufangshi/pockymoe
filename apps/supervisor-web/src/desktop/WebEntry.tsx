@@ -4,7 +4,9 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import { Navigate, useLocation, useNavigate } from 'react-router-dom';
 import { PersistentWorkbenchNavigation } from '@pockymoe/thread-ui';
 import { fetchRelaySession } from '../lib/api';
-import { threadHref } from '../lib/relayRoutes';
+import { relayDeviceIdFromPath, threadHref, threadIdFromPath } from '../lib/relayRoutes';
+import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
+import { hasPreparedThread } from '../pages/ThreadDetailPage';
 import { appPathname } from '../lib/webBase';
 import { useAppShellNav } from '../components/AppShellNavContext';
 import { DesktopIndexStore, DesktopStoreContext } from './data';
@@ -39,7 +41,14 @@ function WebNavigation({ children, store }: { children: ReactNode; store: Deskto
   const location = useLocation(), navigate = useNavigate(), shell = useAppShellNav();
   const open = useCallback((target: string) => {
     const thread = store.getSnapshot().threads.find(thread => thread.key === target);
-    navigate(thread ? threadHref(thread.id, thread.deviceId) : appPathname(target));
+    const path = thread ? threadHref(thread.id, thread.deviceId) : appPathname(target);
+    if (isOpeningThread(target) || isOpeningThread(path)) return;
+    const threadId = threadIdFromPath(path);
+    const deviceId = relayDeviceIdFromPath(path);
+    if (threadId && !['new', 'import'].includes(threadId) && !hasPreparedThread(threadId, deviceId)) {
+      beginOpeningThread(path);
+    }
+    navigate(path);
   }, [navigate, store]);
   const openMap = useCallback(() => shell?.openThreadMap?.(), [shell?.openThreadMap]);
   const workspaceControlsEnabled = hasWorkspaceContext(location.pathname, location.search);

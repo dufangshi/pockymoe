@@ -12,6 +12,8 @@ function createCaches() {
     isCurrent: () => revision === sessionRevision(),
     recentThreadDetails: cacheMap<ThreadDetailDto>(revision),
     pendingThreadDetails: cacheMap<Promise<ThreadDetailDto>>(revision),
+    navigationPreparedKeys: new Set<string>(),
+    recentPrepareErrors: cacheMap<{ error: unknown; at: number }>(revision),
     recentRelayAccess: cacheMap<RelayEffectiveAccessDto>(revision),
     lastThreadLists: cacheMap<ThreadDto[]>(revision),
   };
@@ -20,6 +22,7 @@ let caches = createCaches();
 function invalidateIfChanged() {
   if (caches.isCurrent()) return;
   caches.recentThreadDetails.clear(); caches.pendingThreadDetails.clear();
+  caches.navigationPreparedKeys.clear(); caches.recentPrepareErrors.clear();
   caches.recentRelayAccess.clear(); caches.lastThreadLists.clear();
   caches = createCaches();
 }

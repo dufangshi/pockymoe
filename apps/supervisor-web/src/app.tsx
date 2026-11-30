@@ -2,7 +2,8 @@ import { devicesHref } from './lib/devicesRoute';
 import { useHostSurface } from './desktop/surface';
 import { MobileHostBoundary, MobileActivity } from './mobile/MobileHost';
 import { useSessionRevision } from './lib/useSessionRevision';
-import { RetainedDesktopRoute } from './desktop/RetainedRoute';
+import { BoundedThreadOutlet, RetainedDesktopRoute } from './desktop/RetainedRoute';
+import { useOpeningThread } from './lib/openingThread';
 import { HostScopeRouteGate } from './components/HostScopeRouteGate';
 import {
   AUTO_COLLAPSE_COMPLETED_TURNS_STORAGE_KEY,
@@ -23,7 +24,6 @@ import { PublicThreadPage } from './pages/PublicThreadPage';
 import {
   BrowserRouter,
   Navigate,
-  Outlet,
   Route,
   Routes,
   useLocation,
@@ -31,7 +31,7 @@ import {
   useParams,
 } from 'react-router-dom';
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { PluginProvider, ThreadPluginScope } from '@pockymoe/thread-ui';
+import { PluginProvider, ThreadOpeningBar, ThreadPluginScope } from '@pockymoe/thread-ui';
 
 import type {
   AgentBackendIdDto,
@@ -305,27 +305,33 @@ function AppShell({
     try { return localStorage.getItem(PHONE_HAND_STORAGE_KEY) === 'left' ? 'left' : 'right'; } catch { return 'right'; }
   });
   const location = useLocation();
+  const openingThread = useOpeningThread();
+  const settledPathnameRef = useRef(location.pathname);
+  if (!openingThread || openingThread.committed) {
+    settledPathnameRef.current = location.pathname;
+  }
+  const layoutPathname = openingThread && !openingThread.committed ? settledPathnameRef.current : location.pathname;
   const isThreadUtilityRoute =
-    /^\/threads\/(?:import|new)$/.test(location.pathname) ||
-    /^\/devices\/[^/]+\/threads\/(?:import|new)$/.test(location.pathname);
+    /^\/threads\/(?:import|new)$/.test(layoutPathname) ||
+    /^\/devices\/[^/]+\/threads\/(?:import|new)$/.test(layoutPathname);
   const isThreadDetailRoute =
     !isThreadUtilityRoute &&
-    (/^\/threads\/[^/]+$/.test(location.pathname) ||
-      /^\/devices\/[^/]+\/threads\/[^/]+$/.test(location.pathname));
+    (/^\/threads\/[^/]+$/.test(layoutPathname) ||
+      /^\/devices\/[^/]+\/threads\/[^/]+$/.test(layoutPathname));
   const isThreadsRoute =
-    location.pathname === '/threads' ||
-    /^\/devices\/[^/]+\/threads$/.test(location.pathname);
+    layoutPathname === '/threads' ||
+    /^\/devices\/[^/]+\/threads$/.test(layoutPathname);
   // The Pull requests page scrolls its list and its open PR on their own.
   const isPullRequestsRoute =
-    location.pathname === '/pull-requests' ||
-    /^\/devices\/[^/]+\/pull-requests$/.test(location.pathname);
+    layoutPathname === '/pull-requests' ||
+    /^\/devices\/[^/]+\/pull-requests$/.test(layoutPathname);
   const isViewportLockedRoute = isThreadDetailRoute || isThreadsRoute || isPullRequestsRoute;
   const isThreadWorkspaceRoute =
     isThreadsRoute || isThreadDetailRoute;
   const isWorkspacesRoute =
-    location.pathname === '/workspaces' ||
-    /^\/devices\/[^/]+\/workspaces$/.test(location.pathname);
-  const isSettingsRoute = location.pathname === '/relay-settings';
+    layoutPathname === '/workspaces' ||
+    /^\/devices\/[^/]+\/workspaces$/.test(layoutPathname);
+  const isSettingsRoute = layoutPathname === '/relay-settings';
   const [wideBrowser, setWideBrowser] = useState(() => window.matchMedia('(min-width: 640px)').matches);
   useEffect(() => {
     const media = window.matchMedia('(min-width: 640px)');
@@ -333,7 +339,7 @@ function AppShell({
     media.addEventListener('change', update);
     return () => media.removeEventListener('change', update);
   }, []);
-  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (location.pathname.startsWith('/desktop/devices') || location.pathname === '/relay-account' || location.pathname === '/schedules' || isThreadWorkspaceRoute || isWorkspacesRoute || isPullRequestsRoute);
+  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (layoutPathname.startsWith('/desktop/devices') || layoutPathname === '/relay-account' || layoutPathname === '/schedules' || isThreadWorkspaceRoute || isWorkspacesRoute || isPullRequestsRoute);
   const isNativeApp =
     new URLSearchParams(location.search).get('nativeApp') === '1';
 
@@ -456,7 +462,7 @@ function AppShell({
 
   if (webNavigation) return <AppShellNavContext.Provider value={shellNavValue}><ScopedTourProvider>
     <Suspense fallback={<DesktopOpening />}><WebEntry>
-      <HostCapabilitiesProvider scope={relayDeviceIdFromPath(location.pathname) ?? 'local'}><HostScopeRouteGate><Outlet /></HostScopeRouteGate></HostCapabilitiesProvider>
+      <BoundedThreadOutlet />
       <AppShellSettingsDialog />
       <DeviceSettingsDialog />
     </WebEntry></Suspense>
@@ -464,7 +470,7 @@ function AppShell({
 
   return (
     <MobileActivity>
-    <HostCapabilitiesProvider scope={relayDeviceIdFromPath(location.pathname) ?? 'local'}>
+    <HostCapabilitiesProvider scope={relayDeviceIdFromPath(layoutPathname) ?? 'local'}>
     <AppShellNavContext.Provider value={shellNavValue}>
       <ThreadMapProvider>
       <ScopedTourProvider>
@@ -475,6 +481,9 @@ function AppShell({
             : 'min-h-screen'
         }`}
       >
+        {!isThreadWorkspaceRoute && openingThread ? (
+          <ThreadOpeningBar active className="fixed inset-x-0 top-0 z-50" />
+        ) : null}
         <main
           className={`mx-auto w-full ${
             isThreadWorkspaceRoute ? 'max-w-none' : 'max-w-[1600px]'
@@ -507,7 +516,7 @@ function AppShell({
                 : ''
             }`}
           >
-            <HostScopeRouteGate><Outlet /></HostScopeRouteGate>
+            <HostScopeRouteGate><BoundedThreadOutlet bare /></HostScopeRouteGate>
           </section>
         </main>
       </div>
