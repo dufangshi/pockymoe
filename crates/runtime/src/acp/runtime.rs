@@ -2812,6 +2812,8 @@ impl AgentRuntime for AcpRuntime {
             live.claude_lifecycle.begin_turn()
         };
         let mut adapter_usage = super::usage::AdapterUsageAccumulator::default();
+        let mut prompt_usage = super::usage::PromptUsageAccumulator::default();
+        let mut next_prompt_seq = 1u64;
         let host_state = process.execution.is_none();
         let mut usage_reader = (adapter_id == "codex" && host_state)
             .then(|| super::usage::CodexUsageReader::new(&session_id));
@@ -2890,9 +2892,9 @@ impl AgentRuntime for AcpRuntime {
             });
         }
         let mut prompt_requests = FuturesUnordered::new();
-        prompt_requests.push(Box::pin(async move { (false, prompt_rpc.await) })
+        prompt_requests.push(Box::pin(async move { (false, 1u64, prompt_rpc.await) })
             as std::pin::Pin<
-                Box<dyn std::future::Future<Output = (bool, Result<Value>)> + Send + '_>,
+                Box<dyn std::future::Future<Output = (bool, u64, Result<Value>)> + Send + '_>,
             >);
         let mut prompt_done = false;
         let mut cancel_sent = false;
@@ -2960,12 +2962,14 @@ impl AgentRuntime for AcpRuntime {
                 }
                 continuation = continuation_rx.recv(), if adapter_id == "claude" && !cancel_sent => {
                     if let Some(response) = continuation {
-                        prompt_requests.push(Box::pin(async move { (true, response.await) }));
+                        next_prompt_seq += 1;
+                        let seq = next_prompt_seq;
+                        prompt_requests.push(Box::pin(async move { (true, seq, response.await) }));
                         prompt_done = false;
                     }
                 }
                 result = prompt_requests.next(), if !prompt_requests.is_empty() => {
-                    let (continuation, result) = result.expect("nonempty prompt response queue");
+                    let (continuation, prompt_seq, result) = result.expect("nonempty prompt response queue");
                     if continuation {
                         let mut sessions = self.inner.sessions.lock().await;
                         if let Some(active) = sessions.get_mut(&input.provider_session_id).and_then(|live| live.active.as_mut()) {
@@ -2974,7 +2978,9 @@ impl AgentRuntime for AcpRuntime {
                     }
                     match result {
                         Ok(response) => {
+                            let mut adapter_billed = false;
                             if let Some(usage) = adapter.billing_usage(&response).and_then(|usage| adapter_usage.apply(usage)) {
+                                adapter_billed = true;
                                 emit_usage(&bus, &input.thread_id, &input.turn_id, usage, input.hidden);
                             }
                             if let Some(context) = adapter.context_usage(&response, &harness_state) {
@@ -2993,8 +2999,14 @@ impl AgentRuntime for AcpRuntime {
                                     emit_mapped(&bus, &input.thread_id, &input.turn_id, mapper.native_task_notification(&notice), input.hidden);
                                 }
                             }
-                            if let Some(usage) = response.get("usage").filter(|v| v.is_object() && !matches!(adapter_id.as_str(), "codex" | "copilot")) {
-                                emit_usage(&bus, &input.thread_id, &input.turn_id, usage.clone(), input.hidden);
+                            if !adapter_billed {
+                                if let Some(usage) = response
+                                    .get("usage")
+                                    .filter(|v| v.is_object() && !matches!(adapter_id.as_str(), "codex" | "copilot"))
+                                    .and_then(|usage| prompt_usage.apply(prompt_seq, usage))
+                                {
+                                    emit_usage(&bus, &input.thread_id, &input.turn_id, usage, input.hidden);
+                                }
                             }
                             if response.get("stopReason").and_then(Value::as_str) == Some("cancelled") && !draining_coalesced {
                                 cancel.cancel();
@@ -5492,6 +5504,25 @@ pub(crate) fn emit_mapped(
     }
     if let Some(usage) = mapped.usage {
         emit_usage(bus, thread_id, turn_id, usage, hidden);
+    }
+    for signal in mapped.timing {
+        let payload = match signal {
+            crate::acp::mapper::TimingSignal::AnswerDelta { bytes } => {
+                json!({ "turnId": turn_id, "kind": "answerDelta", "bytes": bytes })
+            }
+            crate::acp::mapper::TimingSignal::Wait { id, running } => {
+                json!({ "turnId": turn_id, "kind": "wait", "id": id, "running": running })
+            }
+            crate::acp::mapper::TimingSignal::RequestEnd => {
+                json!({ "turnId": turn_id, "kind": "requestEnd" })
+            }
+        };
+        bus.emit(ThreadEventEnvelope {
+            event_type: pockymoe_protocol::ThreadEventType::RuntimeTimingUpdated,
+            thread_id: thread_id.into(),
+            timestamp: now_rfc3339(),
+            payload,
+        });
     }
     if let Some(active_subagents) = mapped.active_subagents {
         bus.emit(ThreadEventEnvelope {

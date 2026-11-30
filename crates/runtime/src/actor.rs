@@ -323,6 +323,9 @@ impl EventBus {
                 return;
             }
         }
+        if event.event_type == pockymoe_protocol::ThreadEventType::RuntimeTimingUpdated {
+            return;
+        }
         let completed = event.event_type == "thread.turn.completed";
         let _ = self.tx.send(event);
         if completed {

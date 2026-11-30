@@ -971,6 +971,12 @@ impl Supervisor {
                     Some(previous_turn.add(&total.cumulative_delta(&previous_counter, crate::usage::Tokens::parse(&usage["last"]).as_ref())))
                 }).unwrap_or_else(|| total.cumulative_delta(&baseline, crate::usage::Tokens::parse(&usage["last"]).as_ref()));
                 usage["total"] = json!(turn_total);
+                if usage.get("parentOutputTokens").is_none() {
+                    usage["parentOutputTokens"] = json!(turn_total.output_tokens);
+                    usage["parentUncachedInputTokens"] = json!(turn_total
+                        .input_tokens
+                        .saturating_sub(turn_total.cached_input_tokens));
+                }
             }
             if usage["modelContextWindow"].is_null() {
                 usage["modelContextWindow"] = previous.as_ref().and_then(|v| v.get("modelContextWindow")).cloned().unwrap_or(Value::Null);
