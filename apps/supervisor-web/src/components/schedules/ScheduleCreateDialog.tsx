@@ -52,10 +52,11 @@ function threadOptionLabel(entry: OpenScheduleThread): string {
  * Supports friendly Daily/Weekly/Interval/Once/Cron triggers, live summary +
  * 5-run device preview, and prefilled duplication from an existing schedule.
  */
-export function ScheduleCreateDialog({ devices, initialDeviceKey, duplicateFrom, onClose, onCreated }: {
+export function ScheduleCreateDialog({ devices, initialDeviceKey, initialThreadId, duplicateFrom, onClose, onCreated }: {
   devices: ScheduleDevice[];
-  initialDeviceKey?: string | null;
-  duplicateFrom?: ScheduleRow | null;
+  initialDeviceKey?: string | null | undefined;
+  initialThreadId?: string | null | undefined;
+  duplicateFrom?: ScheduleRow | null | undefined;
   onClose: () => void;
   onCreated: (device: ScheduleDevice, automationId: string, pin: boolean) => void;
 }) {
@@ -69,7 +70,7 @@ export function ScheduleCreateDialog({ devices, initialDeviceKey, duplicateFrom,
   const [threads, setThreads] = useState<{ at: 'loading' } | { at: 'ready'; threads: OpenScheduleThread[] } | { at: 'failed'; message: string }>({ at: 'loading' });
   const [threadId, setThreadId] = useState('');
   const [threadFilter, setThreadFilter] = useState('');
-  const preferredThread = useRef<string | null>(duplicateFrom?.automation.thread?.id ?? null);
+  const preferredThread = useRef<string | null>(duplicateFrom?.automation.thread?.id ?? initialThreadId ?? null);
 
   const [form, setForm] = useState<ScheduleForm>(() =>
     duplicateFrom ? scheduleFormFromAutomation(duplicateFrom.automation) : emptyScheduleForm(),

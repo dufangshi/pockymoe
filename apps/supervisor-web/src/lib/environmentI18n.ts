@@ -5,6 +5,7 @@ const messages = {
   outsideAgents: ['外部智能体', 'Outside agents'],
   outsideAgentsDescription: ['连接、授权与调用记录', 'Connections, grants and calls'],
   title: ['隔离环境', 'Isolated environments'],
+  shortTitle: ['隔离环境', 'Environments'],
   description: ['此设备的 Dokploy 连接、资源预算与线程环境。', 'Dokploy connections, resource budget and thread environments on this device.'],
   connections: ['Dokploy 连接', 'Dokploy connections'],
   addConnection: ['添加连接', 'Add connection'],
