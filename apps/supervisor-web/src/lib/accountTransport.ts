@@ -29,15 +29,9 @@ async function isPendingDevice(deviceId: string) {
   // Pending enrollment is stored in its own database and is authoritative local intent.
   return (await listPendingEnrollments(a)).some(e => e.deviceId === deviceId);
 }
-// An org's sandbox provisioner reached as an admin or assignee (docs/sandboxes.md#forwarding-to-p):
-// the relay forwards only its key, browser registration and `/api/transport/sandboxes…`
-// to such a caller, so the browser revocations of this account cannot be delivered there.
-const provisionerOnly = new Set<string>();
-export function markProvisionerDevice(deviceId: string) { provisionerOnly.add(deviceId); }
 export async function syncDeviceRevocations(deviceId: string, send: (revocations: Awaited<ReturnType<typeof accountRevocations>>) => Promise<void>) {
   const a = await currentAccount(); if (!a) return;
   const owned = (await boundDevices()).includes(deviceId) || !!await accountStore(`device-certificate:${a.accountKeyId}:${deviceId}`);
-  if (!owned && provisionerOnly.has(deviceId)) return;
   if (!owned && !await accountStore(`protected-device:${a.accountKeyId}:${deviceId}`)) return;
   const key = `${a.accountKeyId}:${deviceId}`; if (delivered.has(key)) return;
   const all = await accountRevocations(true), list = owned ? all : all.filter(r => r.kind === 'browser');

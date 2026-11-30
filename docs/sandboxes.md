@@ -930,7 +930,11 @@ in `sandboxActions.test.ts`), `lib/sandboxApi.ts` (the relay's and P's routes),
   its card, its page and in the device switcher. Its page has a **Sandbox** tab
   after Overview. Sharing it is not offered (the relay refuses shares and
   grants of a sandbox), nor adding it to a project or removing it from the
-  account; the Access tab shows its projects and says why there are no shares.
+  account; the Access tab shows its projects and says why there are no shares,
+  and the Settings tab has no setup command or token replacement (the relay
+  refuses both, and the token goes only to the provisioner). Project messaging
+  does not use a sandbox's org-managed attachments in v1, and nothing in the
+  Web offers it.
 - **Finish setup** appears while the assignee has not enrolled it: in the
   bell ("Acme assigned you sandbox api-bob."), on the Sandboxes tab, on the
   device card and at the top of the Sandbox tab.
@@ -966,7 +970,9 @@ and signed over the roster head this browser verified against its pin
   key; others are listed as needing confirmation), size, projects (View or
   Work, "Members may start conversations", the assignee's approval) and image
   (the newest sandbox's image, or the one of the provisioner's runtime version
-  when the admin owns it). A review step, then **Sign and create**: the relay
+  when the admin owns it). When the admin owns the provisioner, the window
+  reads its connection's CPU and memory caps and shows and signs each size
+  within them; otherwise the provisioner lowers them when it deploys. A review step, then **Sign and create**: the relay
   allocates the device, the admin signs revision 1 and stores it, and P gets it.
   Progress shows in place; creating needs a recent sign-in, asked in place.
 - **Reassigning and handing off.** The admin signs the next revision with
@@ -974,7 +980,13 @@ and signed over the roster head this browser verified against its pin
   to a member whose key an admin certified in a membership certificate (the
   relay gives members' keys only to admins). Both windows choose between
   **Start fresh** (the default) and **Keep repositories**, with its warning
-  about uncommitted work and credentials in `.git/config` or `.env`.
+  about uncommitted work, credentials in `.git/config` or `.env` and git hooks,
+  and that repositories are kept only if every reassignment and hand-off since
+  their owner kept them; the choice is the record's signed `keepWorkspace`,
+  never a request flag. When P reports `workspaceInheritedFrom`, the panel
+  (assignee and admin) says whose repositories these are and what they may
+  hold. A new sandbox's
+  record has `keepWorkspace: false`.
 - **Closing and deleting.** The assignee's **Close…** signs a `sandbox`
   revocation: it stops and the data stays. An admin's **Delete…** removes the
   container and both volumes; for a sandbox its assignee closed, admins get
@@ -984,10 +996,9 @@ and signed over the roster head this browser verified against its pin
 **Talking to P.** The browser sends lifecycle, record and enrolment requests to
 P through the ordinary encrypted device API. Before that it verifies P's
 delegation against the chain and pins its owner's account key for P, so the
-transport accepts P's device certificate only under that key. The relay
-forwards only P's key, browser registration and `/api/transport/sandboxes…` to
-admins and assignees, so the browser does not deliver its account's browser
-revocations to a P it does not own (`markProvisionerDevice`).
+transport accepts P's device certificate only under that key. As on any
+device it reaches, the browser first delivers its account's browser
+revocations (`PUT /api/transport/revocations`), so P drops a removed browser.
 
 **Finish setup** (the design's §4.3): the browser checks that the verified head
 names this account and the device, asks P for the escrowed secret

@@ -118,6 +118,12 @@ export function FinishSetupButton({ data, compact = false, onDone }: { data: Pic
   </span>;
 }
 
+/** The member whose repositories were kept: from the held records' labels, or the org's members. */
+function inheritedName(data: SandboxData, from: { userId: string | null; accountKeyId: string }) {
+  const record = [...data.view.history].reverse().find((r) => r.assignee.accountKeyId === from.accountKeyId || (!!from.userId && r.assignee.userId === from.userId));
+  return record?.assignee.label ?? data.members.find((m) => m.userId === from.userId)?.username ?? translate('sandboxes.previousAssignee');
+}
+
 /** Audit events in the reader's words. */
 function auditText(item: SandboxAuditItem) {
   const known = ['sandbox.created', 'sandbox.record', 'sandbox.reassigned', 'sandbox.handoff_fork', 'sandbox.token_delivered', 'sandbox.token_redelivered',
@@ -186,6 +192,9 @@ export function SandboxPanel({ sandboxId, context }: { sandboxId: string; contex
       {translate('sandboxes.setupBanner', { org: data.orgName, name: view.name })}
     </SandboxNotice> : null}
     {admin && !assignee && !view.enrolled && !ended && view.record ? <SandboxNotice testId="sandbox-awaiting-setup">{translate('sandboxes.awaitingSetup', { name: view.assignee?.username ?? translate('orgs.someone') })}</SandboxNotice> : null}
+    {/* Kept repositories come as they are (docs/sandboxes.md, accepted risk): say from whom. */}
+    {held?.workspaceInheritedFrom && !ended ? <SandboxNotice tone="warn" testId="sandbox-workspace-inherited">
+      {translate('sandboxes.workspaceInherited', { name: inheritedName(data, held.workspaceInheritedFrom) })}</SandboxNotice> : null}
     {missingOnP ? <SandboxNotice tone="warn" testId="sandbox-missing-on-provisioner" action={<button type="button" className="relay-button-secondary min-h-9 px-3 text-xs" disabled={!!busy} onClick={() => run('send', () => sendToProvisioner(view, provisioner))}>{translate('sandboxes.sendToProvisioner')}</button>}>
       {translate('sandboxes.missingOnProvisioner')}</SandboxNotice> : null}
 
@@ -211,11 +220,11 @@ export function SandboxPanel({ sandboxId, context }: { sandboxId: string; contex
         {lifecycleBlocked ? <ErrorMark kind="unavailable" message={lifecycleBlocked} /> : null}
         {view.tokenPending && !pOffline ? <button type="button" className="relay-button-secondary min-h-10 px-4 text-sm" disabled={!!busy} onClick={() => run('token', () => sandboxApi.redeliverToken(view.id))}>{translate('sandboxes.redeliverToken')}</button> : null}
         <span className="sandbox-actions-gap" />
-        <button type="button" className="relay-button-secondary sandbox-danger-button min-h-10 px-4 text-sm" disabled={!!busy} onClick={remove} data-testid="sandbox-delete"><Trash2 size={14} aria-hidden />{translate(admin ? 'sandboxes.deleteMenu' : 'sandboxes.closeMenu')}</button>
+        <button type="button" className="sandbox-danger-button min-h-10 px-4 text-sm" disabled={!!busy} onClick={remove} data-testid="sandbox-delete"><Trash2 size={14} aria-hidden />{translate(admin ? 'sandboxes.deleteMenu' : 'sandboxes.closeMenu')}</button>
       </div> : null}
       {admin && state === 'closed' && !held?.volumesDeleted ? <div className="sandbox-actions">
         <span className="orgs-muted">{translate('sandboxes.closedDataKept')}</span>
-        <button type="button" className="relay-button-secondary sandbox-danger-button min-h-10 px-4 text-sm" disabled={!!busy || pOffline} onClick={deleteData} data-testid="sandbox-delete-data"><Trash2 size={14} aria-hidden />{translate('sandboxes.deleteDataMenu')}</button>
+        <button type="button" className="sandbox-danger-button min-h-10 px-4 text-sm" disabled={!!busy || pOffline} onClick={deleteData} data-testid="sandbox-delete-data"><Trash2 size={14} aria-hidden />{translate('sandboxes.deleteDataMenu')}</button>
         {pOffline ? <ErrorMark kind="unavailable" message={lifecycleBlocked ?? ''} /> : null}
       </div> : null}
       {actionError ? <p className="sandbox-error"><ErrorMark message={actionError} /></p> : null}

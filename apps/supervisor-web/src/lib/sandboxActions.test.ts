@@ -37,7 +37,6 @@ vi.mock('./accountVault', () => ({
   currentAccount: async () => h.me,
   requireUnlock: async () => ({ accountKeyId: h.me.accountKeyId, sign: async (input: string) => `SIG(${input.split('\n')[0]})` }),
 }));
-vi.mock('./accountTransport', () => ({ markProvisionerDevice: h.mark }));
 vi.mock('./sharedDeviceTrust', () => ({ pinInviteOwner: h.pin }));
 vi.mock('./api', () => ({ deviceRequest: vi.fn(), request: vi.fn(), ApiError: class extends Error {} }));
 vi.mock('./environmentApi', () => ({ saveEnvironmentConnection: vi.fn() }));
@@ -69,7 +68,7 @@ const provisioner: OrgProvisioner = {
 const record = (extra: Partial<SandboxRecord> = {}): SandboxRecord => ({
   version: 1, orgId: chain.orgId, sandboxId: 'AAAAAAAAAAAAAAAAAAAAAA', deviceId: 'dev-sbx', provisionerDeviceId: 'dev-p', revision: 2, prevHash: 'P',
   rosterPin: chain.headPin, assignee: { userId: 'bob', label: 'bob', accountKeyId: 'KEY-BOB', accountPublicKey: 'PUB-BOB' }, projects: [],
-  spec: sandboxSpec('small', 'ghcr.io/dufangshi/pockymoe-sandbox:1.0.0'), issuedAt: 5, signerAccountKeyId: 'KEY-ADMIN', signature: 's', ...extra,
+  spec: sandboxSpec('small', 'ghcr.io/dufangshi/pockymoe-sandbox:1.0.0'), keepWorkspace: false, issuedAt: 5, signerAccountKeyId: 'KEY-ADMIN', signature: 's', ...extra,
 });
 const view = (extra: Partial<SandboxView> = {}): SandboxView => ({
   id: 'AAAAAAAAAAAAAAAAAAAAAA', orgId: chain.orgId, name: 'api-bob', provider: 'dokploy', deviceId: 'dev-sbx', deviceName: 'api-bob', online: true,
@@ -97,7 +96,7 @@ it('creates: relay first, then the admin-signed revision 1, then P over the encr
   const signed = (h.relay.putRecord.mock.calls[0] as unknown[])[1] as SandboxRecord;
   expect(signed).toMatchObject({ sandboxId: created.id, deviceId: 'dev-sbx', provisionerDeviceId: 'dev-p', revision: 1, prevHash: null, rosterPin: chain.headPin,
     signerAccountKeyId: 'KEY-ADMIN', signature: 'SIG(pockymoe-org-sandbox-v1)', assignee: { userId: 'bob', accountKeyId: 'KEY-bob' },
-    spec: { preset: 'medium', cpuMillis: 4000, memoryBytes: 8 * 2 ** 30, pids: 4096, nofile: 65536 } });
+    spec: { preset: 'medium', cpuMillis: 4000, memoryBytes: 8 * 2 ** 30, pids: 4096, nofile: 65536 }, keepWorkspace: false });
   // Starting conversations needs control: the signed ceiling drops it.
   expect(signed.projects[0]!.ceiling.canCreateThreads).toBe(false);
   expect(signed.projects[0]!.requireApproval).toBe(true);
@@ -124,11 +123,16 @@ it('a non-admin cannot create', async () => {
   expect(h.relay.create).not.toHaveBeenCalled();
 });
 
-it('an admin reassigns with the next admin revision and says explicitly whether to keep the repositories', async () => {
-  await reassignSandbox(view(), { userId: 'carol', username: 'carol', role: 'member' }, false, provisioner);
-  const next = (h.relay.putRecord.mock.calls[0] as unknown[])[1] as SandboxRecord;
-  expect(next).toMatchObject({ revision: 3, prevHash: 'PREV-HASH', signerAccountKeyId: 'KEY-ADMIN', assignee: { userId: 'carol' }, rosterPin: chain.headPin });
-  expect((h.p.putRecord.mock.calls[0] as unknown[])[2]).toMatchObject({ record: next, keepWorkspace: false });
+it('an admin reassigns with the next admin revision, the repository choice signed in it', async () => {
+  for (const keep of [false, true]) {
+    h.relay.putRecord.mockClear(); h.p.putRecord.mockClear();
+    await reassignSandbox(view(), { userId: 'carol', username: 'carol', role: 'member' }, keep, provisioner);
+    const next = (h.relay.putRecord.mock.calls[0] as unknown[])[1] as SandboxRecord;
+    expect(next).toMatchObject({ revision: 3, prevHash: 'PREV-HASH', signerAccountKeyId: 'KEY-ADMIN', assignee: { userId: 'carol' }, rosterPin: chain.headPin, keepWorkspace: keep });
+    const body = (h.p.putRecord.mock.calls[0] as unknown[])[2] as Record<string, unknown>;
+    expect(body.record).toEqual(next);
+    expect(body).not.toHaveProperty('keepWorkspace');
+  }
 });
 
 it('the assignee hands off: signed by them, only the assignee changes, with their repository choice', async () => {
@@ -136,8 +140,8 @@ it('the assignee hands off: signed by them, only the assignee changes, with thei
   const target = { account: { userId: 'carol', label: 'carol', accountKeyId: 'KEY-CAROL', accountPublicKey: 'PUB-CAROL' }, certificate: null };
   await handOffSandbox(view(), target, true, provisioner);
   const next = (h.relay.putRecord.mock.calls[0] as unknown[])[1] as SandboxRecord;
-  expect(next).toMatchObject({ revision: 3, signerAccountKeyId: 'KEY-BOB', assignee: target.account, projects: [], spec: record().spec, rosterPin: record().rosterPin });
-  expect((h.p.putRecord.mock.calls[0] as unknown[])[2]).toMatchObject({ keepWorkspace: true });
+  expect(next).toMatchObject({ revision: 3, signerAccountKeyId: 'KEY-BOB', assignee: target.account, projects: [], spec: record().spec, rosterPin: record().rosterPin, keepWorkspace: true });
+  expect((h.p.putRecord.mock.calls[0] as unknown[])[2]).not.toHaveProperty('keepWorkspace');
 });
 
 it('someone else cannot hand it off', async () => {
@@ -164,7 +168,7 @@ it('an offline provisioner does not stop a close; it takes the revocation from o
 it('lifecycle requests go to P only after its delegation verifies', async () => {
   await sandboxLifecycle(view(), provisioner, 'stop');
   expect(h.p.lifecycle).toHaveBeenCalledWith('dev-p', 'AAAAAAAAAAAAAAAAAAAAAA', 'stop');
-  expect(h.mark).toHaveBeenCalledWith('dev-p');
+  expect(h.pin).toHaveBeenCalledWith('dev-p', 'KEY-OWNER');
 });
 
 it("finish setup enrols with P's escrowed secret and tells P afterwards", async () => {
@@ -187,4 +191,15 @@ it('images need an explicit tag other than latest, or a digest', () => {
   expect(validSandboxImage('ghcr.io/dufangshi/pockymoe-sandbox')).toBe(false);
   expect(validSandboxImage('ghcr.io/dufangshi/pockymoe-sandbox:latest')).toBe(false);
   expect(validSandboxImage('registry:5000/x')).toBe(false);
+});
+
+it('sizes stay within the connection caps where they are known', () => {
+  expect(sandboxSpec('large', 'img:1', { cpuMillis: 3000, memoryBytes: 6 * 2 ** 30 })).toMatchObject({ preset: 'large', cpuMillis: 3000, memoryBytes: 6 * 2 ** 30 });
+  expect(sandboxSpec('small', 'img:1', { cpuMillis: 64000, memoryBytes: 2 ** 40 })).toMatchObject({ cpuMillis: 2000, memoryBytes: 4 * 2 ** 30 });
+  expect(sandboxSpec('small', 'img:1')).toMatchObject({ cpuMillis: 2000 });
+});
+
+it('creating signs the caps it was given', async () => {
+  await createSandbox(chain.orgId, { name: 'x', member: { userId: 'bob', username: 'bob', role: 'member' }, preset: 'large', image: 'img:1', projects: [], caps: { cpuMillis: 3000, memoryBytes: 6 * 2 ** 30 } }, provisioner);
+  expect(((h.relay.putRecord.mock.calls[0] as unknown[])[1] as SandboxRecord).spec).toMatchObject({ preset: 'large', cpuMillis: 3000, memoryBytes: 6 * 2 ** 30 });
 });

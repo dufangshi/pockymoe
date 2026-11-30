@@ -134,3 +134,11 @@ it('the GitHub token form sends only through the encrypted git-state call and cl
   await waitFor(() => expect(h.saveToken).toHaveBeenCalledWith('dev-sbx', 'ghp_secret', undefined));
   await waitFor(() => expect(field).toHaveValue(''));
 });
+
+it('kept repositories are flagged with whose they were', async () => {
+  h.actions.provisionedSandbox.mockResolvedValue({ workspaceInheritedFrom: { userId: 'carol', accountKeyId: 'KEY-CAROL' } } as never);
+  h.view = sandbox({ history: [{ assignee: { userId: 'carol', label: 'carol', accountKeyId: 'KEY-CAROL' } }, { assignee: { userId: 'bob', label: 'bob', accountKeyId: 'KEY-BOB' } }] as never });
+  show();
+  expect(await screen.findByTestId('sandbox-workspace-inherited')).toHaveTextContent('The repositories were inherited from carol.');
+  h.actions.provisionedSandbox.mockResolvedValue(null);
+});

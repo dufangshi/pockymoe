@@ -6,12 +6,13 @@ import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { Check, CircleAlert } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { FormDialog } from '../FormDialog';
+import { fetchRelayPortal } from '../../lib/api';
 import type { EnvironmentConnectionDto } from '../../lib/environmentApi';
 import { orgApi, type OrgMember, type OrgProject, type OrgSummary } from '../../lib/orgApi';
 import type { Ceiling, SandboxPreset } from '../../lib/orgProtocol';
 import {
-  createSandbox, defaultSandboxImage, designateProvisioner, handOffSandbox, handOffTargets, provisionerVersion, reassignSandbox, validSandboxImage,
-  type CreateStep, type HandOffTarget,
+  createSandbox, defaultSandboxImage, designateProvisioner, handOffSandbox, handOffTargets, provisionerCaps, provisionerVersion, reassignSandbox, sandboxSpec, validSandboxImage,
+  type CreateStep, type HandOffTarget, type SandboxCaps,
 } from '../../lib/sandboxActions';
 import { sandboxApi, sandboxErrorText, type OrgProvisioner, type SandboxView } from '../../lib/sandboxApi';
 import type { ReviewLine } from '../projects/attachReview';
@@ -67,6 +68,13 @@ export function CreateSandboxDialog({ org, members, projects, provisioner, sandb
   const [progress, setProgress] = useState<CreateStep | 'done' | null>(null);
   const [result, setResult] = useState<{ sentToProvisioner: boolean } | null>(null);
   const { run, window: reverify } = useReverification();
+  // A provisioner I own tells its connection's caps: the sizes are shown and signed within them.
+  const [caps, setCaps] = useState<SandboxCaps | null>(null);
+  useEffect(() => {
+    let active = true;
+    void provisionerCaps(provisioner).then((next) => { if (active) setCaps(next); });
+    return () => { active = false; };
+  }, [provisioner]);
   // Without an earlier sandbox to follow, a provisioner I own names the image of its runtime version.
   useEffect(() => {
     if (newest) return;
@@ -80,16 +88,16 @@ export function CreateSandboxDialog({ org, members, projects, provisioner, sandb
   const nameTaken = sandboxes.some((s) => !s.deletedAt && s.name === trimmed);
   const ready = trimmed.length > 0 && [...trimmed].length <= 80 && !nameTaken && !!member && memberConfirmed(member) && validSandboxImage(image);
   const lines = useMemo(() => member ? createReview({
-    name: trimmed, assignee: member.username, org: org.name, preset, image: image.trim(), provisioner: provisioner.deviceName ?? provisioner.deviceId.slice(0, 8), connection: provisioner.connectionLabel,
+    name: trimmed, assignee: member.username, org: org.name, preset, caps, image: image.trim(), provisioner: provisioner.deviceName ?? provisioner.deviceId.slice(0, 8), connection: provisioner.connectionLabel,
     projects: chosen.map((c) => ({ name: open.find((p) => p.id === c.projectId)?.name ?? c.projectId, ceiling: ceilingOf(c), requireApproval: c.requireApproval })),
-  }) : [], [member, trimmed, org.name, preset, image, provisioner, chosen, open]);
+  }) : [], [member, trimmed, org.name, preset, caps, image, provisioner, chosen, open]);
   const toggle = (projectId: string, on: boolean) => setChosen((list) => on ? [...list, { projectId, access: 'view', canCreateThreads: false, requireApproval: false }] : list.filter((c) => c.projectId !== projectId));
   const update = (projectId: string, patch: Partial<ProjectChoice>) => setChosen((list) => list.map((c) => c.projectId === projectId ? { ...c, ...patch } : c));
   const sign = async () => {
     if (!member) return;
     setBusy(true); setError(undefined); setStep('progress'); setProgress('relay');
     try {
-      const done = await run(() => createSandbox(org.id, { name: trimmed, member, preset, image, projects: chosen.map((c) => ({ projectId: c.projectId, ceiling: ceilingOf(c), requireApproval: c.requireApproval })) }, provisioner, setProgress));
+      const done = await run(() => createSandbox(org.id, { name: trimmed, member, preset, image, caps, projects: chosen.map((c) => ({ projectId: c.projectId, ceiling: ceilingOf(c), requireApproval: c.requireApproval })) }, provisioner, setProgress));
       setResult({ sentToProvisioner: done.sentToProvisioner }); setProgress('done');
     } catch (e) { setError(sandboxErrorText(e)); setStep('review'); setProgress(null); }
     finally { setBusy(false); }
@@ -105,7 +113,7 @@ export function CreateSandboxDialog({ org, members, projects, provisioner, sandb
         <small className="orgs-muted">{translate('sandboxes.assigneeHint')}</small></div>
       <div className="projects-field"><span className="projects-label">{translate('sandboxes.size')}</span>
         <Segmented label={translate('sandboxes.size')} value={preset} onChange={setPreset} options={(['small', 'medium', 'large'] as const).map((p) => ({ value: p, label: translate(`sandboxes.preset.${p}`) }))} />
-        <small className="orgs-muted">{sizeLabel({ preset, ...SANDBOX_PRESETS[preset] })}</small></div>
+        <small className="orgs-muted">{sizeLabel(sandboxSpec(preset, '', caps))}{caps && (caps.cpuMillis < SANDBOX_PRESETS[preset].cpuMillis || caps.memoryBytes < SANDBOX_PRESETS[preset].memoryBytes) ? ` · ${translate('sandboxes.cappedByConnection')}` : ''}</small></div>
       <fieldset className="projects-field sandbox-projects"><legend className="projects-label">{translate('sandboxes.projects')}</legend>
         {open.length ? open.map((p) => {
           const c = chosen.find((x) => x.projectId === p.id);
@@ -219,10 +227,19 @@ export function ReassignDialog({ data, onClose }: { data: SandboxData; onClose: 
  * "Use for sandboxes…" on a Dokploy connection of the admin's own device: pick
  * the org (one the account administers), review, "Sign and designate".
  */
-export function DesignateProvisionerDialog({ deviceId, deviceName, connection, orgs, onClose }: {
-  deviceId: string; deviceName: string; connection: EnvironmentConnectionDto; orgs: OrgSummary[]; onClose: (changed: boolean) => void;
+export function DesignateProvisionerDialog({ deviceId, deviceName: given, connection, orgs, onClose }: {
+  deviceId: string; deviceName?: string; connection: EnvironmentConnectionDto; orgs: OrgSummary[]; onClose: (changed: boolean) => void;
 }) {
   useI18n();
+  // The device's own name from the account's device list, so the review names it.
+  const [listed, setListed] = useState<string | null>(null);
+  useEffect(() => {
+    if (given) return;
+    let active = true;
+    Promise.resolve().then(() => fetchRelayPortal()).then((portal) => { if (active) setListed(portal?.devices?.find((d) => d.id === deviceId)?.name ?? null); }).catch(() => {});
+    return () => { active = false; };
+  }, [deviceId, given]);
+  const deviceName = given ?? listed ?? translate('sandboxes.thisDevice');
   const [orgId, setOrgId] = useState(orgs[0]?.id ?? '');
   const [current, setCurrent] = useState<OrgProvisioner | null | undefined>(undefined);
   const [busy, setBusy] = useState(false);

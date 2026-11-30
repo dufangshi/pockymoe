@@ -12,6 +12,7 @@ const h = vi.hoisted(() => ({
 }));
 vi.mock('../../lib/sandboxActions', async (original) => ({ ...(await original<typeof import('../../lib/sandboxActions')>()),
   createSandbox: h.create, reassignSandbox: h.reassign, handOffSandbox: h.handOff, provisionerVersion: async () => '1.2.3',
+  provisionerCaps: async () => ({ cpuMillis: 3000, memoryBytes: 6 * 2 ** 30 }),
   handOffTargets: async () => [{ account: { userId: 'carol', label: 'carol', accountKeyId: 'K', accountPublicKey: 'P' }, certificate: null }] }));
 vi.mock('../../lib/api', () => ({ ApiError: class extends Error {}, request: vi.fn(), deviceRequest: vi.fn(), relayModeActive: () => true }));
 vi.mock('../RelaySecurity', () => ({ SecurityVerification: () => null }));
@@ -35,6 +36,8 @@ it('New sandbox: choices, a review that says what signing means, then Sign and c
   expect(screen.getByRole('option', { name: 'dave · needs confirmation' })).toBeDisabled();
   fireEvent.click(screen.getByRole('option', { name: 'bob' }));
   fireEvent.click(within(choose).getByRole('radio', { name: 'Medium' }));
+  // The provisioner's connection caps lower Medium (4 CPU, 8 GiB) and the window says so.
+  await waitFor(() => expect(choose).toHaveTextContent("Medium · 3 CPU · 6 GiB · lowered to the connection's limits"));
   fireEvent.click(within(choose).getByRole('checkbox', { name: 'Web' }));
   fireEvent.click(within(choose).getByRole('radio', { name: 'Work' }));
   // The image of a provisioner the admin owns, by its runtime version.
@@ -47,7 +50,7 @@ it('New sandbox: choices, a review that says what signing means, then Sign and c
   expect(h.create).not.toHaveBeenCalled();
   fireEvent.click(screen.getByRole('button', { name: 'Sign and create' }));
   await waitFor(() => expect(h.create).toHaveBeenCalled());
-  expect(h.create.mock.calls[0]![1]).toMatchObject({ name: 'api-bob', preset: 'medium', image: 'ghcr.io/dufangshi/pockymoe-sandbox:1.2.3',
+  expect(h.create.mock.calls[0]![1]).toMatchObject({ caps: { cpuMillis: 3000 }, name: 'api-bob', preset: 'medium', image: 'ghcr.io/dufangshi/pockymoe-sandbox:1.2.3',
     projects: [{ projectId: 'p1', ceiling: { threadAccess: 'control', workspaceAccess: 'write', canCreateThreads: false }, requireApproval: false }] });
   expect(await screen.findByTestId('sandbox-create-progress')).toHaveTextContent('Waiting for bob to finish setup.');
 });

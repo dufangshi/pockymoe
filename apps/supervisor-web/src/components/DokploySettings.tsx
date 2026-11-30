@@ -87,7 +87,7 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
     {editing && <ConnectionEditor connection={editing === 'new' ? null : editing} deviceId={deviceId} onClose={() => setEditing(null)} onSaved={next => {
       setSnapshot(current => current && { ...current, connections: [...current.connections.filter(value => value.id !== next.id), next] }); setEditing(null); setSaved(true);
     }} />}
-    {designating && deviceId && <DesignateProvisionerDialog deviceId={deviceId} deviceName={translate('sandboxes.thisDevice')} connection={designating} orgs={adminOrgs}
+    {designating && deviceId && <DesignateProvisionerDialog deviceId={deviceId} connection={designating} orgs={adminOrgs}
       onClose={changed => { setDesignating(null); if (changed) { setSaved(true); void refresh(); } }} />}
     {editBudget && budget && <BudgetEditor budget={budget} deviceId={deviceId} onClose={() => setEditBudget(false)} onSaved={next => {
       setSnapshot(current => current && { ...current, budget: next }); setEditBudget(false); setSaved(true);

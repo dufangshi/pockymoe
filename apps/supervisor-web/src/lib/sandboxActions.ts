@@ -5,10 +5,9 @@
 // channel, and finish an assignee's setup with P's escrowed enrolment secret.
 // A device token never passes through here: the relay hands it to P only.
 import { currentAccount, requireUnlock } from './accountVault';
-import { markProvisionerDevice } from './accountTransport';
 import { deviceRequest } from './api';
 import { completeDeviceEnrollment, EnrollmentIdentityChangeError, type EnrollmentIdentityReplacement } from './deviceEnrollment';
-import { saveEnvironmentConnection, type EnvironmentConnectionDto } from './environmentApi';
+import { fetchEnvironments, saveEnvironmentConnection, type EnvironmentConnectionDto } from './environmentApi';
 import { listPendingEnrollments, savePending, type PendingEnrollment } from './pendingEnrollmentStore';
 import { loadOrgTrust, memberAccount } from './orgActions';
 import { orgApi, type OrgMember, type OrgStateRecord } from './orgApi';
@@ -36,7 +35,12 @@ export const SANDBOX_PRESETS: Record<SandboxPreset, Omit<SandboxSpec, 'preset' |
   medium: { cpuMillis: 4000, memoryBytes: 8 * GIB, pids: 4096, nofile: 65536 },
   large: { cpuMillis: 8000, memoryBytes: 16 * GIB, pids: 4096, nofile: 65536 },
 };
-export const sandboxSpec = (preset: SandboxPreset, image: string): SandboxSpec => ({ preset, ...SANDBOX_PRESETS[preset], image: image.trim() });
+/** The connection's caps, when the provisioner's owner can read them: P would lower the limits to them anyway. */
+export interface SandboxCaps { cpuMillis: number; memoryBytes: number }
+export const sandboxSpec = (preset: SandboxPreset, image: string, caps?: SandboxCaps | null): SandboxSpec => {
+  const size = SANDBOX_PRESETS[preset];
+  return { preset, ...size, ...(caps ? { cpuMillis: Math.max(100, Math.min(size.cpuMillis, caps.cpuMillis)), memoryBytes: Math.max(64 * 2 ** 20, Math.min(size.memoryBytes, caps.memoryBytes)) } : {}), image: image.trim() };
+};
 /** The image a provisioner of this runtime version deploys by default. */
 export const defaultSandboxImage = (version: string) => `ghcr.io/dufangshi/pockymoe-sandbox:${version}`;
 /** An explicit tag other than `latest`, or a digest, as the provider requires. */
@@ -78,10 +82,7 @@ export async function trustProvisioner(chain: VerifiedChain, provisioner: Pick<O
   try { owner = await verifyProvisionerIn(chain, d, 'stored'); } catch { throw fail('provisioner_untrusted'); }
   if (!chain.isAdmin(owner.accountKeyId)) throw fail('provisioner_untrusted');
   const me = await currentAccount();
-  if (me?.accountKeyId !== owner.accountKeyId) {
-    await pinInviteOwner(d.deviceId, owner.accountKeyId);
-    markProvisionerDevice(d.deviceId);
-  }
+  if (me?.accountKeyId !== owner.accountKeyId) await pinInviteOwner(d.deviceId, owner.accountKeyId);
   return d.deviceId;
 }
 
@@ -126,10 +127,25 @@ export async function removeProvisioner(orgId: string, provisioner: OrgProvision
 
 /** The version a provisioner I own runs, to name its default image; `null` when I cannot ask. */
 export async function provisionerVersion(provisioner: OrgProvisioner | null) {
-  const me = await currentAccount();
+  const me = await currentAccount().catch(() => null);
   if (!provisioner || !provisioner.online || provisioner.delegation.ownerAccountKeyId !== me?.accountKeyId) return null;
   try { return (await deviceRequest<{ runningVersion?: string }>(provisioner.deviceId, 'api/management/supervisor', { cache: 'no-store' })).runningVersion ?? null; }
   catch { return null; }
+}
+
+/**
+ * The caps of the Dokploy connection P deploys through, when I own P (only the
+ * owner reads its connections); `null` otherwise. The window shows the limits
+ * a preset gets under them, and the record is signed with those.
+ */
+export async function provisionerCaps(provisioner: OrgProvisioner | null): Promise<SandboxCaps | null> {
+  const me = await currentAccount().catch(() => null);
+  if (!provisioner || !provisioner.online || provisioner.delegation.ownerAccountKeyId !== me?.accountKeyId) return null;
+  try {
+    const [{ connections }, held] = await Promise.all([fetchEnvironments(provisioner.deviceId), provisionerApi.list(provisioner.deviceId)]);
+    const connection = connections.find((c) => c.id === held.provisioner?.connectionId);
+    return connection ? { cpuMillis: Math.round(connection.cpuLimit * 1000), memoryBytes: connection.memoryLimitBytes } : null;
+  } catch { return null; }
 }
 
 /** What P holds for one sandbox, or `null` (P offline, not trusted, or it does not hold it). */
@@ -144,6 +160,8 @@ export async function provisionedSandbox(chain: VerifiedChain, provisioner: OrgP
 
 export interface NewSandbox {
   name: string;
+  /** The provisioner's connection caps, where known (`provisionerCaps`). */
+  caps?: SandboxCaps | null;
   member: OrgMember;
   projects: { projectId: string; ceiling: Ceiling; requireApproval: boolean }[];
   preset: SandboxPreset;
@@ -171,6 +189,7 @@ export async function createSandbox(orgId: string, input: NewSandbox, provisione
   const p = await trustProvisioner(chain, provisioner);
   const assignee = await memberAccount(input.member);
   const image = input.image.trim();
+  const caps = input.caps ?? null;
   if (!validSandboxImage(image)) throw fail('org_record_invalid');
   onStep('relay');
   const id = newAttachmentId();
@@ -179,7 +198,7 @@ export async function createSandbox(orgId: string, input: NewSandbox, provisione
   const projects: SandboxProject[] = input.projects.map((x) => ({ attachmentId: newAttachmentId(), projectId: x.projectId, ceiling: normalCeiling(x.ceiling), requireApproval: x.requireApproval }));
   const record = await signSandboxRecord(me, {
     orgId, sandboxId: id, deviceId: created.deviceId, provisionerDeviceId: p, revision: 1, prevHash: null, rosterPin: chain.headPin,
-    assignee, projects, spec: sandboxSpec(input.preset, image), issuedAt: Date.now(),
+    assignee, projects, spec: sandboxSpec(input.preset, image, caps), keepWorkspace: false, issuedAt: Date.now(),
   });
   const stored = await sandboxApi.putRecord(id, record);
   onStep('provisioner');
@@ -213,29 +232,29 @@ export async function sandboxLifecycle(view: SandboxView, provisioner: OrgProvis
 // ---------------------------------------------------------------------------
 // Reassigning
 
-/** The next admin revision of the head: another assignee, the head pin moved to the verified head. */
-async function adminRevision(me: OrgSigner, chain: VerifiedChain, view: SandboxView, assignee: OrgAccount) {
+/** The next admin revision of the head: another assignee and the signed repository choice, the head pin moved to the verified head. */
+async function adminRevision(me: OrgSigner, chain: VerifiedChain, view: SandboxView, assignee: OrgAccount, keepWorkspace: boolean) {
   const head = view.record ?? view.history.at(-1);
   if (!head) throw fail('org_record_invalid');
   const { orgId, sandboxId, deviceId, provisionerDeviceId, projects, spec } = head;
   return signSandboxRecord(me, { orgId, sandboxId, deviceId, provisionerDeviceId, revision: head.revision + 1, prevHash: await sandboxRecordHash(head),
-    rosterPin: chain.headPin, assignee, projects, spec, issuedAt: Math.max(Date.now(), head.issuedAt) });
+    rosterPin: chain.headPin, assignee, projects, spec, keepWorkspace, issuedAt: Math.max(Date.now(), head.issuedAt) });
 }
 
 /**
  * An admin gives the sandbox to another member. The relay swaps the device's
  * owner and rotates its token (to P only); P starts a fresh state volume for
- * the new key. The work volume (repositories) goes only when the admin asks
- * for a fresh start: `keepWorkspace: false` is always sent explicitly.
+ * the new key, and keeps the work volume (repositories) only when the signed
+ * record's `keepWorkspace` says so.
  */
 export async function reassignSandbox(view: SandboxView, member: OrgMember, keepWorkspace: boolean, provisioner: OrgProvisioner | null) {
   const { state, chain, me } = await adminContext(view.orgId);
   const assignee = await memberAccount(member);
   if (assignee.userId === view.assignee?.userId && assignee.accountKeyId === view.assigneeAccountKeyId) throw fail('sandbox_handoff_invalid');
-  const record = await adminRevision(me, chain, view, assignee);
+  const record = await adminRevision(me, chain, view, assignee, keepWorkspace);
   const stored = await sandboxApi.putRecord(view.id, record);
   let sentToProvisioner = true;
-  try { await provisionerApi.putRecord(await trustProvisioner(chain, provisioner), view.id, { record, rosters: state.rosters, keepWorkspace }); }
+  try { await provisionerApi.putRecord(await trustProvisioner(chain, provisioner), view.id, { record, rosters: state.rosters }); }
   catch { sentToProvisioner = false; }
   return done({ sandbox: stored.sandbox, sentToProvisioner });
 }
@@ -265,8 +284,8 @@ export async function handOffTargets(orgId: string): Promise<HandOffTarget[]> {
 
 /**
  * The assignee hands the sandbox to another member: the next revision, only the
- * assignee changed, signed by them, with their choice to keep the repositories
- * or start fresh, as an admin's reassignment.
+ * assignee and the signed choice to keep the repositories (or start fresh)
+ * changed, signed by them.
  */
 export async function handOffSandbox(view: SandboxView, target: HandOffTarget, keepWorkspace: boolean, provisioner: OrgProvisioner | null) {
   const me = await signer();
@@ -276,12 +295,12 @@ export async function handOffSandbox(view: SandboxView, target: HandOffTarget, k
   if (!head) throw fail('chain_invalid');
   if (head.assignee.accountKeyId !== me.accountKeyId) throw fail('not_assignee');
   if (view.handOffsFrozen) throw fail('sandbox_handoffs_frozen');
-  const record = await signHandOff(me, head, target.account);
+  const record = await signHandOff(me, head, target.account, Date.now(), keepWorkspace);
   const stored = await sandboxApi.putRecord(view.id, record);
   let sentToProvisioner = true;
   try {
     await provisionerApi.putRecord(await trustProvisioner(trust.chain, provisioner), view.id,
-      { record, rosters: state.rosters, keepWorkspace, ...(target.certificate ? { memberships: [target.certificate] } : {}) });
+      { record, rosters: state.rosters, ...(target.certificate ? { memberships: [target.certificate] } : {}) });
   } catch { sentToProvisioner = false; }
   return done({ sandbox: stored.sandbox, sentToProvisioner });
 }

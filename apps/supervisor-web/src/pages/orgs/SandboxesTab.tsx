@@ -57,7 +57,7 @@ function ProvisionerLine({ data, provisioner, admin }: { data: OrgData; provisio
     <span className="sandbox-provisioner-name">{provisioner.deviceName ?? provisioner.deviceId.slice(0, 8)}</span>
     <DeviceStateMark state={provisioner.online ? 'online' : 'offline'} />
     <span className="orgs-muted">{translate('sandboxes.provisionerOwner', { owner: provisioner.ownerUsername ?? translate('orgs.someone'), connection: provisioner.connectionLabel })}</span>
-    {admin ? <button type="button" className="relay-button-secondary sandbox-danger-button min-h-9 px-3 text-xs" disabled={busy} onClick={() => void remove()}>{translate('sandboxes.removeProvisionerMenu')}</button> : null}
+    {admin ? <button type="button" className="sandbox-danger-button min-h-9 px-3 text-xs" disabled={busy} onClick={() => void remove()}>{translate('sandboxes.removeProvisionerMenu')}</button> : null}
     {error ? <ErrorMark message={error} /> : null}
   </div>;
 }

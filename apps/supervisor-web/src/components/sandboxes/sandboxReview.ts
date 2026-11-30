@@ -4,7 +4,7 @@ import { getLocale, translate } from '@pockymoe/thread-ui/i18n';
 import type { Ceiling, SandboxPreset } from '../../lib/orgProtocol';
 import type { ReviewLine } from '../projects/attachReview';
 import { sizeLabel } from './parts';
-import { SANDBOX_PRESETS } from '../../lib/sandboxActions';
+import { sandboxSpec, type SandboxCaps } from '../../lib/sandboxActions';
 
 const list = (items: string[]) => new Intl.ListFormat(getLocale(), { style: 'long', type: 'conjunction' }).format(items);
 
@@ -12,6 +12,8 @@ export interface CreateReviewInput {
   name: string; assignee: string; org: string;
   projects: { name: string; ceiling: Ceiling; requireApproval: boolean }[];
   preset: SandboxPreset; image: string;
+  /** The connection's caps, where known: the size is signed within them. */
+  caps?: SandboxCaps | null;
   provisioner: string; connection: string;
 }
 
@@ -29,7 +31,7 @@ export function createReview(input: CreateReviewInput): ReviewLine[] {
       : 'sandboxes.review.projectView', { project: p.name });
     lines.push({ id: `project:${p.name}`, text: p.requireApproval ? `${access} ${translate('sandboxes.review.projectApproval', { assignee: input.assignee })}` : access });
   }
-  lines.push({ id: 'size', text: translate('sandboxes.review.size', { size: sizeLabel({ preset: input.preset, ...SANDBOX_PRESETS[input.preset] }), provisioner: input.provisioner, connection: input.connection }) });
+  lines.push({ id: 'size', text: translate('sandboxes.review.size', { size: sizeLabel(sandboxSpec(input.preset, '', input.caps)), provisioner: input.provisioner, connection: input.connection }) });
   lines.push({ id: 'image', text: translate('sandboxes.review.image', { image: input.image }) });
   lines.push({ id: 'authority', text: translate('sandboxes.localAuthority'), tone: 'warn' });
   lines.push({ id: 'admins', text: translate('sandboxes.review.admins', { org: input.org }) });

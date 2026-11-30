@@ -47,6 +47,8 @@ export interface ProvisionedSandbox {
   sandboxId: string; orgId: string; resourceId: string;
   record: SandboxRecord | null; verified: boolean; history: SandboxRecord[]; handOffsFrozen: boolean;
   closed: boolean; closedAt: number | null; pendingAction: string | null; volumesDeleted: boolean;
+  /** Whose repositories the last reassignment kept (`userId` null if no held revision names them); null after a fresh start. */
+  workspaceInheritedFrom?: { userId: string | null; accountKeyId: string } | null;
   resource: {
     state: string; image: string; size?: string; limits: { cpu: number; memoryBytes: number; pids: number; nofile: number };
     volumes?: { state?: string; work?: string }; enrollmentPending: boolean; lastError?: string | null;
@@ -85,7 +87,7 @@ export const provisionerApi = {
     deviceRequest<{ sandbox: unknown; awaitingToken: boolean }>(deviceId, 'api/transport/sandboxes', json('POST', body)),
   lifecycle: (deviceId: string, sandboxId: string, action: 'start' | 'stop' | 'rebuild') =>
     deviceRequest<{ sandbox: unknown }>(deviceId, p(sandboxId, `/${action}`), json('POST', {})),
-  putRecord: (deviceId: string, sandboxId: string, body: { record: SandboxRecord; rosters?: Roster[]; keepWorkspace?: boolean; memberships?: MembershipCertificate[] }) =>
+  putRecord: (deviceId: string, sandboxId: string, body: { record: SandboxRecord; rosters?: Roster[]; memberships?: MembershipCertificate[] }) =>
     deviceRequest<{ sandbox: unknown; update: 'advanced' | 'unchanged'; reassigning: boolean }>(deviceId, p(sandboxId, '/record'), json('PUT', body)),
   remove: (deviceId: string, sandboxId: string, body: { revocation?: OrgRevocation; deleteVolumes?: boolean }) =>
     deviceRequest<unknown>(deviceId, p(sandboxId), json('DELETE', body)),

@@ -1681,6 +1681,9 @@ function DeviceGeneralSettings({ device, controlShares, renameSupported, onRenam
             <code className="min-w-0 truncate font-mono text-[var(--theme-fg)]">{device.tokenPreview}</code>
           </p>
         ) : null}
+        {/* An org sandbox: its token goes only to the provisioner, and the relay refuses
+            setup commands and token replacement for it (`409 sandbox_device`, docs/sandboxes.md). */}
+        {device.sandbox ? <p className="settings-note mt-3" data-testid="sandbox-connection-note">{translate('sandboxes.connectionManaged')}</p> : <>
         <div className="mt-3 flex flex-wrap items-center gap-2">
           {copyButton('unix', translate("devices.copySetupForMacOSLinux"))}
           {copyButton('windows', translate("devices.copySetupForWindows"))}
@@ -1695,6 +1698,7 @@ function DeviceGeneralSettings({ device, controlShares, renameSupported, onRenam
             {translate("devices.replaceDeviceToken_268410")}
           </button>
         </div>
+        </>}
       </section>
       <section aria-labelledby="device-settings-isolation" className="py-5">
         <h3 className="text-sm font-semibold text-[var(--theme-fg)]" id="device-settings-isolation">{translate('devices.agentIsolation')}</h3>
