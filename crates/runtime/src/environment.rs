@@ -1,9 +1,11 @@
 //! Dokploy lifecycle and private resource ownership. Execution stays in the
 //! Supervisor's worker transport; this module never falls back to host work.
 mod compose;
+pub mod detect;
 pub mod docker;
 mod dokploy;
 pub(crate) mod requests;
+pub mod sign_in;
 mod storage;
 pub use requests::EnvironmentRequestContext;
 
@@ -401,6 +403,370 @@ impl EnvironmentManager {
         })
     }
 
+    pub fn list_for_thread(
+        &self,
+        thread_id: &str,
+        ancestors: &[String],
+    ) -> Result<Vec<EnvironmentDto>> {
+        self.read(|store| {
+            let bound = store.bindings.get(thread_id).cloned();
+            let ancestor_bounds: Vec<String> = ancestors
+                .iter()
+                .filter_map(|id| store.bindings.get(id).cloned())
+                .collect();
+            Ok(store
+                .environments
+                .values()
+                .filter(|record| {
+                    record.dto.thread_id == thread_id
+                        || bound.as_deref() == Some(record.dto.id.as_str())
+                        || ancestor_bounds.iter().any(|id| id == &record.dto.id)
+                })
+                .map(|record| record.dto.clone())
+                .collect())
+        })
+    }
+
+    pub fn adopt_unassigned_environment(
+        &self,
+        thread_id: &str,
+        workspace_path: &str,
+        environment_id: &str,
+    ) -> Result<()> {
+        ensure!(!thread_id.trim().is_empty(), "thread identity is required");
+        let canonical_ws = storage::canonical_directory(Path::new(workspace_path))?;
+        self.write(|store| {
+            let existing = store
+                .environments
+                .get(environment_id)
+                .ok_or_else(|| anyhow::anyhow!("environment not found"))?;
+            ensure!(
+                existing.dto.state != "destroyed",
+                "destroyed environment cannot be bound"
+            );
+            ensure!(
+                existing.dto.thread_id.is_empty(),
+                "forbidden: environment belongs to another thread"
+            );
+            ensure!(
+                Path::new(&existing.dto.workspace_path) == canonical_ws,
+                "conflict: environment workspace does not match this thread's workspace"
+            );
+            ensure!(
+                !store.environments.values().any(|e| {
+                    e.dto.id != environment_id
+                        && e.dto.thread_id == thread_id
+                        && e.dto.state != "destroyed"
+                }),
+                "thread already owns an environment"
+            );
+            let record = store.environments.get_mut(environment_id).unwrap();
+            record.dto.thread_id = thread_id.into();
+            record.dto.updated_at = now_rfc3339();
+            Ok(())
+        })
+    }
+
+    pub fn default_connection_id(&self, workspace: &Path) -> Result<String> {
+        let canonical = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_path_buf());
+        self.read(|store| {
+            let configured: Vec<&EnvironmentConnectionDto> = store
+                .connections
+                .values()
+                .filter(|c| c.public.configured)
+                .map(|c| &c.public)
+                .collect();
+            let matching: Vec<&EnvironmentConnectionDto> = configured
+                .iter()
+                .copied()
+                .filter(|c| {
+                    c.allowed_roots
+                        .iter()
+                        .any(|root| canonical.starts_with(Path::new(root)))
+                })
+                .collect();
+            if matching.len() == 1 {
+                return Ok(matching[0].id.clone());
+            }
+            if matching.is_empty() && configured.len() == 1 {
+                return Ok(configured[0].id.clone());
+            }
+            if configured.is_empty() {
+                bail!("no Dokploy connection is configured on this device");
+            }
+            bail!("multiple Dokploy connections exist; specify connectionId explicitly")
+        })
+    }
+
+    pub fn validate_path(
+        &self,
+        connection_id: Option<&str>,
+        raw_path: &str,
+    ) -> ValidateEnvironmentPathResponse {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty()
+            || !Path::new(trimmed).is_absolute()
+            || trimmed.contains([',', '\0', '\n', '\r'])
+        {
+            return ValidateEnvironmentPathResponse {
+                status: "invalid".into(),
+                canonical_path: None,
+                can_allow_root: false,
+                detail: Some("Enter an absolute directory path without commas.".into()),
+            };
+        }
+        let path = Path::new(trimmed);
+        if path.symlink_metadata().is_err() && !path.exists() {
+            return ValidateEnvironmentPathResponse {
+                status: "notFound".into(),
+                canonical_path: None,
+                can_allow_root: false,
+                detail: None,
+            };
+        }
+        let Ok(canonical) = path.canonicalize() else {
+            return ValidateEnvironmentPathResponse {
+                status: "notFound".into(),
+                canonical_path: None,
+                can_allow_root: false,
+                detail: None,
+            };
+        };
+        let canonical_str = canonical.to_string_lossy().into_owned();
+        if !canonical.is_dir() {
+            return ValidateEnvironmentPathResponse {
+                status: "notDirectory".into(),
+                canonical_path: Some(canonical_str),
+                can_allow_root: false,
+                detail: None,
+            };
+        }
+        if let Err(error) = self
+            .validate_project_source(&canonical)
+            .and_then(|()| self.validate_credential_source_policy(&canonical))
+            .and_then(|()| {
+                ensure!(
+                    ![
+                        Path::new("/pockymoe"),
+                        Path::new("/opt/pockymoe"),
+                        Path::new("/credentials"),
+                    ]
+                    .iter()
+                    .any(|reserved| requests::overlap(&canonical, reserved))
+                        && canonical != Path::new("/tmp")
+                        && !canonical.starts_with("/run"),
+                    "mount directory collides with reserved environment paths"
+                );
+                Ok(())
+            })
+        {
+            return ValidateEnvironmentPathResponse {
+                status: "forbidden".into(),
+                canonical_path: Some(canonical_str),
+                can_allow_root: false,
+                detail: Some(error.to_string()),
+            };
+        }
+        let roots = self
+            .read(|store| {
+                let conn = connection_id
+                    .and_then(|id| store.connections.get(id))
+                    .or_else(|| store.connections.values().find(|c| c.public.configured));
+                Ok(conn
+                    .map(|c| c.public.allowed_roots.clone())
+                    .unwrap_or_default())
+            })
+            .unwrap_or_default();
+        if roots
+            .iter()
+            .any(|root| canonical.starts_with(Path::new(root)))
+        {
+            return ValidateEnvironmentPathResponse {
+                status: "exists".into(),
+                canonical_path: Some(canonical_str),
+                can_allow_root: false,
+                detail: None,
+            };
+        }
+        let can_allow_root = storage::allowed_roots(std::slice::from_ref(&canonical_str)).is_ok();
+        ValidateEnvironmentPathResponse {
+            status: "outsideAllowedRoots".into(),
+            canonical_path: Some(canonical_str),
+            can_allow_root,
+            detail: (!can_allow_root).then(|| {
+                "This path is too broad or forbidden to be added as an allowed mount root.".into()
+            }),
+        }
+    }
+
+    /// Monotonically add a validated directory to `allowedRoots` after explicit owner
+    /// confirmation. Never removes existing roots or weakens existing environments.
+    pub async fn allow_root(
+        &self,
+        connection_id: &str,
+        raw_path: &str,
+    ) -> Result<EnvironmentConnectionDto> {
+        let _operation = self.operation.lock().await;
+        let canonical = storage::allowed_roots(&[raw_path.trim().to_owned()])?
+            .into_iter()
+            .next()
+            .context("invalid allowed root")?;
+        self.validate_project_source(&canonical)?;
+        self.validate_credential_source_policy(&canonical)?;
+        let text = canonical
+            .to_str()
+            .filter(|p| !p.contains([',', '\0', '\n', '\r']))
+            .context("allowed root cannot be represented by Docker")?
+            .to_owned();
+        self.write(|store| {
+            let record = store
+                .connections
+                .get_mut(connection_id)
+                .context("environment connection not found")?;
+            if !record.public.allowed_roots.iter().any(|r| r == &text) {
+                ensure!(
+                    record.public.allowed_roots.len() < 64,
+                    "allowedRoots limit reached"
+                );
+                record.public.allowed_roots.push(text);
+            }
+            Ok(record.public.clone())
+        })
+    }
+
+    /// One-step local Dokploy connection: verifies the API key, finds or creates
+    /// a dedicated "Pockymoe" project/environment, and saves sensible defaults.
+    pub async fn connect_local_dokploy(
+        &self,
+        input: &ConnectDokployRequest,
+        detected_url: Option<&str>,
+        default_roots: &[String],
+        default_limits: EnvironmentLimitsDto,
+    ) -> Result<EnvironmentConnectionDto> {
+        let _operation = self.operation.lock().await;
+        let key = input.api_key.trim();
+        ensure!(
+            !key.is_empty() && key.len() <= 8192 && !key.contains(['\r', '\n', '\0']),
+            "a valid Dokploy API key is required"
+        );
+        let base_url = input
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(detected_url)
+            .context("no local Dokploy address was detected; specify a Dokploy URL")?
+            .trim_end_matches('/')
+            .to_owned();
+        let url =
+            url::Url::parse(&base_url).map_err(|_| anyhow::anyhow!("invalid Dokploy base URL"))?;
+        ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "Dokploy base URL must be HTTP(S) without credentials, query or fragment"
+        );
+        let api = DokployClient::from_url_and_key(&base_url, key)?;
+        let dokploy_environment_id = api
+            .find_or_create_pockymoe_environment()
+            .await
+            .map_err(|error| anyhow::anyhow!("{}", public_error(&error, key)))?;
+
+        let existing_id = self.read(|store| {
+            Ok(store
+                .connections
+                .values()
+                .find(|c| c.public.base_url.trim_end_matches('/') == base_url)
+                .map(|c| c.public.id.clone()))
+        })?;
+        let id = existing_id.unwrap_or_else(|| "dokploy-local".into());
+        let roots_input = input
+            .allowed_roots
+            .as_ref()
+            .filter(|v| !v.is_empty())
+            .cloned()
+            .unwrap_or_else(|| default_roots.to_vec());
+        let roots = storage::allowed_roots(&roots_input)?;
+        let image = input
+            .image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(detect::DEFAULT_HARNESS_IMAGE)
+            .to_owned();
+        let name = input
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Local Dokploy")
+            .to_owned();
+
+        self.write(|store| {
+            let has_active_envs = store
+                .environments
+                .values()
+                .any(|e| e.dto.connection_id == id && e.dto.state != "destroyed");
+            let public = if let Some(old) = store.connections.get(&id).filter(|_| has_active_envs) {
+                // Keep immutable storage/image/limits intact while refreshing the API key.
+                EnvironmentConnectionDto {
+                    name,
+                    configured: true,
+                    ..old.public.clone()
+                }
+            } else {
+                let candidate = UpdateEnvironmentConnectionRequest {
+                    name: name.clone(),
+                    base_url: base_url.clone(),
+                    api_key: Some(key.to_owned()),
+                    dokploy_environment_id: dokploy_environment_id.clone(),
+                    image: image.clone(),
+                    storage_node: "local".into(),
+                    docker_host: None,
+                    allowed_roots: roots
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect(),
+                    allowed_egress_hosts: Vec::new(),
+                    cpu_limit: default_limits.cpu,
+                    memory_limit_bytes: default_limits.memory_bytes,
+                    pids_limit: default_limits.pids,
+                    nofile_limit: default_limits.nofile,
+                };
+                validate_connection(&candidate)?;
+                EnvironmentConnectionDto {
+                    id: id.clone(),
+                    name,
+                    base_url,
+                    configured: true,
+                    dokploy_environment_id,
+                    image,
+                    storage_node: "local".into(),
+                    docker_host: None,
+                    allowed_roots: candidate.allowed_roots,
+                    allowed_egress_hosts: Vec::new(),
+                    cpu_limit: default_limits.cpu,
+                    memory_limit_bytes: default_limits.memory_bytes,
+                    pids_limit: default_limits.pids,
+                    nofile_limit: default_limits.nofile,
+                }
+            };
+            store.connections.insert(
+                id.clone(),
+                ConnectionRecord {
+                    public: public.clone(),
+                    api_key: key.to_owned(),
+                },
+            );
+            Ok(public)
+        })
+    }
+
     pub fn for_thread(&self, thread_id: &str) -> Result<Option<EnvironmentDto>> {
         self.read(|store| match store.bindings.get(thread_id) {
             None => Ok(None),
@@ -614,17 +980,106 @@ impl EnvironmentManager {
         trusted_workspace: &Path,
         trusted_working: &Path,
     ) -> Result<EnvironmentDto> {
-        self.create_configured(
-            input,
+        self.create_with_options(input, trusted_workspace, trusted_working, "owner")
+            .await
+    }
+
+    pub async fn create_with_options(
+        &self,
+        input: &CreateEnvironmentRequest,
+        trusted_workspace: &Path,
+        trusted_working: &Path,
+        created_by: &str,
+    ) -> Result<EnvironmentDto> {
+        let connection_id = if input.connection_id.trim().is_empty() {
+            self.default_connection_id(trusted_workspace)?
+        } else {
+            input.connection_id.clone()
+        };
+        let connection = self.connection(&connection_id)?;
+        let workspace = storage::canonical_directory(trusted_workspace)?;
+        let working = storage::canonical_directory(trusted_working)?;
+        let roots = storage::allowed_roots(&connection.public.allowed_roots)?;
+        let mut projects = storage::git_closure(&workspace, &working, &roots)?;
+        for path in &projects {
+            self.validate_project_source(path)?;
+        }
+        let extra_mounts = self.validate_extra_mounts(&input.extra_mounts, &roots, &projects)?;
+        for extra in &extra_mounts {
+            projects.push(PathBuf::from(&extra.source));
+        }
+
+        let mut egress_hosts = connection.public.allowed_egress_hosts.clone();
+        egress_hosts.extend(input.egress_hosts.iter().cloned());
+        let (authentication, credential_mounts, sign_in_egress, sign_in_mounts) = if input
+            .sign_in_picks
+            .is_empty()
+        {
+            (
+                EnvironmentAuthentication::default(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        } else {
+            let expanded =
+                sign_in::expand_sign_in_picks(&crate::config::home_dir(), &input.sign_in_picks)?;
+            (
+                expanded.authentication,
+                expanded.credential_mounts,
+                expanded.egress_hosts,
+                expanded.summary,
+            )
+        };
+        egress_hosts.extend(sign_in_egress);
+        let profile = if credential_mounts.is_empty() && input.egress_hosts.is_empty() {
+            requests::EnvironmentProfile::default()
+        } else {
+            self.build_profile(&projects, authentication, &credential_mounts, &egress_hosts)?
+        };
+
+        let limits = if let Some(partial) = &input.limits {
+            ensure!(
+                partial.disk_bytes.is_none(),
+                "disk hard quotas are unsupported on Docker bind storage"
+            );
+            let merged = EnvironmentLimitsDto {
+                cpu: partial.cpu.unwrap_or(connection.public.cpu_limit),
+                memory_bytes: partial
+                    .memory_bytes
+                    .unwrap_or(connection.public.memory_limit_bytes),
+                pids: partial.pids.unwrap_or(connection.public.pids_limit),
+                nofile: partial.nofile.unwrap_or(connection.public.nofile_limit),
+            };
+            validate_limits(&merged)?;
+            let budget = self.read(|store| Ok(store.budget.clone()))?;
+            ensure!(
+                merged.cpu <= budget.max_cpu + 0.000001
+                    && merged.memory_bytes <= budget.max_memory_bytes,
+                "environment resource budget would be exceeded"
+            );
+            Some(merged)
+        } else {
+            None
+        };
+
+        let mut normalized_input = input.clone();
+        normalized_input.connection_id = connection_id;
+        normalized_input.extra_mounts = extra_mounts;
+        self.create_configured_full(
+            &normalized_input,
             trusted_workspace,
             trusted_working,
-            Default::default(),
+            profile,
+            limits,
             None,
-            None,
+            created_by.to_owned(),
+            sign_in_mounts,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn create_configured(
         &self,
         input: &CreateEnvironmentRequest,
@@ -633,6 +1088,62 @@ impl EnvironmentManager {
         profile: requests::EnvironmentProfile,
         limits: Option<EnvironmentLimitsDto>,
         request_id: Option<String>,
+        created_by: String,
+    ) -> Result<EnvironmentDto> {
+        let sign_in_mounts = profile
+            .credentials
+            .iter()
+            .filter_map(|c| {
+                let harness = match c.proposal.purpose {
+                    CredentialMountPurpose::Codex => Some("codex"),
+                    CredentialMountPurpose::Claude => Some("claude"),
+                    CredentialMountPurpose::Github => Some("github"),
+                    CredentialMountPurpose::Generic => {
+                        if c.proposal.environment.contains_key("GEMINI_CLI_HOME") {
+                            Some("gemini")
+                        } else if c.proposal.environment.contains_key("GROK_HOME") {
+                            Some("grok")
+                        } else if c.proposal.environment.contains_key("DSH_HOME") {
+                            Some("deepseek")
+                        } else if c.proposal.environment.contains_key("OPENCODE_HOME") {
+                            Some("opencode")
+                        } else {
+                            None
+                        }
+                    }
+                }?;
+                Some(EnvironmentSignInMountDto {
+                    harness: harness.into(),
+                    source: c.proposal.source.clone(),
+                    target: c.proposal.target.clone(),
+                    read_only: c.proposal.read_only,
+                })
+            })
+            .collect();
+        self.create_configured_full(
+            input,
+            trusted_workspace,
+            trusted_working,
+            profile,
+            limits,
+            request_id,
+            created_by,
+            sign_in_mounts,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_configured_full(
+        &self,
+        input: &CreateEnvironmentRequest,
+        trusted_workspace: &Path,
+        trusted_working: &Path,
+        profile: requests::EnvironmentProfile,
+        limits: Option<EnvironmentLimitsDto>,
+        request_id: Option<String>,
+        created_by: String,
+        sign_in_mounts: Vec<EnvironmentSignInMountDto>,
     ) -> Result<EnvironmentDto> {
         let _operation = self.operation.lock().await;
         if let Some(id) = &request_id {
@@ -646,23 +1157,27 @@ impl EnvironmentManager {
                 return Ok(existing);
             }
         }
-        ensure!(
-            !input.thread_id.is_empty()
-                && input.thread_id.len() <= 128
-                && input
-                    .thread_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
-            "invalid thread identity"
-        );
+        let thread_id = input.thread_id.trim();
+        if !thread_id.is_empty() {
+            ensure!(
+                thread_id.len() <= 128
+                    && thread_id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+                "invalid thread identity"
+            );
+        }
         let connection = self.connection(&input.connection_id)?;
         let workspace = storage::canonical_directory(trusted_workspace)?;
         let working = storage::canonical_directory(trusted_working)?;
         let roots = storage::allowed_roots(&connection.public.allowed_roots)?;
-        for path in storage::git_closure(&workspace, &working, &roots)? {
-            self.validate_project_source(&path)?;
+        let projects = storage::git_closure(&workspace, &working, &roots)?;
+        for path in &projects {
+            self.validate_project_source(path)?;
         }
+        let extra_mounts = self.validate_extra_mounts(&input.extra_mounts, &roots, &projects)?;
         let uid_gid = owner(&working)?;
+        let id = uuid::Uuid::new_v4().to_string();
         let managed_parent = workspace
             .parent()
             .context("workspace parent is unavailable")?
@@ -675,7 +1190,8 @@ impl EnvironmentManager {
                     .context("workspace name is not UTF-8")?
             ));
         private_dir(&managed_parent)?;
-        let managed_root = managed_parent.join(&input.thread_id);
+        let managed_leaf = if thread_id.is_empty() { &id } else { thread_id };
+        let managed_root = managed_parent.join(managed_leaf);
         private_dir(&managed_root)?;
         self.validate_project_source(&managed_root)?;
         set_owner(&managed_root, &uid_gid)?;
@@ -684,24 +1200,26 @@ impl EnvironmentManager {
             "managed worktree storage must not traverse symlinks"
         );
         let binary = std::env::current_exe()?.canonicalize()?;
-        let id = uuid::Uuid::new_v4().to_string();
         let now = now_rfc3339();
         let name = input
             .name
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("Dokploy environment");
+            .map(str::to_owned)
+            .unwrap_or_else(|| default_environment_name(&workspace));
         ensure!(
             name.len() <= 200 && !name.contains(['\0', '\r', '\n']),
             "invalid environment name"
         );
         let dto = EnvironmentDto {
             id: id.clone(),
-            name: name.into(),
+            name,
             connection_id: input.connection_id.clone(),
             provider: "dokploy".into(),
-            thread_id: input.thread_id.clone(),
+            thread_id: thread_id.into(),
+            workspace_id: input.workspace_id.clone(),
+            created_by,
             generation: 1,
             state: "stopped".into(),
             container_id: None,
@@ -709,6 +1227,8 @@ impl EnvironmentManager {
             workspace_path: workspace.to_string_lossy().into_owned(),
             worktree_path: (working != workspace).then(|| working.to_string_lossy().into_owned()),
             mounts: Vec::new(),
+            extra_mounts,
+            sign_in_mounts,
             limits: limits.unwrap_or(EnvironmentLimitsDto {
                 cpu: connection.public.cpu_limit,
                 memory_bytes: connection.public.memory_limit_bytes,
@@ -722,13 +1242,21 @@ impl EnvironmentManager {
             updated_at: now,
         };
         self.write(|store| {
-            ensure!(
-                !store
-                    .environments
-                    .values()
-                    .any(|e| e.dto.thread_id == input.thread_id && e.dto.state != "destroyed"),
-                "thread already owns an environment"
-            );
+            if !thread_id.is_empty() {
+                ensure!(
+                    !store
+                        .environments
+                        .values()
+                        .any(|e| e.dto.thread_id == thread_id && e.dto.state != "destroyed"),
+                    "thread already owns an environment"
+                );
+            }
+            Self::ensure_writable_credentials_exclusive(
+                store,
+                &profile.credentials,
+                request_id.as_deref(),
+                None,
+            )?;
             store.environments.insert(
                 id.clone(),
                 EnvironmentRecord {
@@ -1076,12 +1604,12 @@ impl EnvironmentManager {
         }
         let mut mounts = Vec::new();
         self.validate_credential_sources(&record.profile)?;
-        for path in paths {
-            self.validate_project_source(&path)?;
+        for path in &paths {
+            self.validate_project_source(path)?;
             ensure!(
                 ![Path::new("/pockymoe"), Path::new("/opt/pockymoe")]
                     .iter()
-                    .any(|reserved| path.starts_with(reserved) || reserved.starts_with(&path))
+                    .any(|reserved| path.starts_with(reserved) || reserved.starts_with(path))
                     && path != Path::new("/tmp")
                     && !path.starts_with("/run"),
                 "project path collides with the worker/state namespace"
@@ -1091,12 +1619,46 @@ impl EnvironmentManager {
                     docker,
                     context,
                     host,
-                    &path,
+                    path,
                     path.to_str().context("project path is not UTF-8")?,
                     false,
                 )
                 .await?,
             );
+        }
+        let validated_extras =
+            self.validate_extra_mounts(&record.dto.extra_mounts, &roots, &paths)?;
+        for extra in validated_extras {
+            let path = PathBuf::from(&extra.source);
+            if extra.read_only {
+                let expected_id = requests::source_identity(&path)?;
+                let daemon_source = docker::resolve_daemon_source(&path, host)?;
+                let (device, inode, directory) = docker
+                    .bind_identity(context, &daemon_source)
+                    .await
+                    .map_err(|_| anyhow::anyhow!("read-only mount identity probe failed"))?;
+                ensure!(
+                    requests::SourceIdentity {
+                        device,
+                        inode,
+                        directory
+                    } == expected_id,
+                    "Docker bind source is not the Supervisor storage"
+                );
+                mounts.push(EnvironmentMountDto {
+                    source: daemon_source
+                        .to_str()
+                        .context("daemon bind path must be UTF-8")?
+                        .to_owned(),
+                    target: extra.source,
+                    read_only: true,
+                });
+            } else {
+                mounts.push(
+                    storage::verified_mount(docker, context, host, &path, &extra.source, false)
+                        .await?,
+                );
+            }
         }
         let managed = Path::new(&record.managed_worktree_root);
         self.validate_project_source(managed)?;
@@ -1301,6 +1863,22 @@ impl EnvironmentManager {
             Ok(())
         })
     }
+}
+
+fn default_environment_name(workspace: &Path) -> String {
+    let base = workspace
+        .file_name()
+        .and_then(|v| v.to_str())
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                .take(48)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "env".into());
+    let short = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    format!("{base}-{short}")
 }
 
 fn remember_writer(record: &mut EnvironmentRecord) {

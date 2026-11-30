@@ -91,6 +91,34 @@ impl EnvironmentDocker for FixtureDocker {
                 .unwrap_or_else(|| source.to_owned()),
         )
     }
+    async fn bind_identity(
+        &self,
+        _: &LocalDockerContext,
+        source: &Path,
+    ) -> Result<(u64, u64, bool)> {
+        let id = requests::source_identity(source)?;
+        Ok((id.device, id.inode, id.directory))
+    }
+    async fn container_bind_identity(
+        &self,
+        _: &LocalDockerContext,
+        _: &str,
+        target: &str,
+    ) -> Result<(u64, u64, bool)> {
+        let mount = self
+            .0
+            .lock()
+            .unwrap()
+            .container
+            .as_ref()
+            .and_then(|c| c["Mounts"].as_array())
+            .and_then(|mounts| mounts.iter().find(|m| m["Destination"] == target))
+            .and_then(|m| m["Source"].as_str())
+            .map(PathBuf::from)
+            .context("fixture container mount missing")?;
+        let id = requests::source_identity(&mount)?;
+        Ok((id.device, id.inode, id.directory))
+    }
     async fn inspect_environment(&self, _: &LocalDockerContext, id: &str) -> Result<Vec<Value>> {
         Ok(self
             .0
@@ -190,7 +218,16 @@ async fn api_fixture() -> (
                     state.calls.push((route.into(), payload.clone()));
                     match route {
                         "/api/project.all" => {
-                            json!([{"environments":[{"environmentId":"fixture-env"}]}])
+                            json!([{"name":"Default","projectId":"proj-default","environments":[{"environmentId":"fixture-env","isDefault":true}]}])
+                        }
+                        "/api/project.create" => {
+                            json!({
+                                "project":{"projectId":"proj-pockymoe","name":payload["name"]},
+                                "environment":{"environmentId":"env-pockymoe","name":"production","isDefault":true}
+                            })
+                        }
+                        "/api/environment.create" => {
+                            json!({"environmentId":"env-pockymoe-created","name":payload["name"]})
                         }
                         "/api/environment.one" => {
                             let entries = state.compose.iter().filter(|_| !state.hide_compose)
@@ -341,6 +378,7 @@ async fn lifecycle_is_persistent_generation_fenced_and_retains_data() {
         connection_id: connection.id.clone(),
         thread_id: "thread".into(),
         name: None,
+        ..Default::default()
     };
     let created = manager.create(&input, &project, &project).await.unwrap();
     assert!(manager.for_thread("thread").unwrap().is_none());
@@ -508,6 +546,7 @@ async fn lost_create_response_recovers_exact_suffixed_identity_without_recreatin
                 connection_id: conn.id,
                 thread_id: "thread".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,
@@ -619,6 +658,7 @@ async fn budgets_and_inspect_reject_overcommit_or_weakened_container() {
                 connection_id: conn.id.clone(),
                 thread_id: "a".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,
@@ -631,6 +671,7 @@ async fn budgets_and_inspect_reject_overcommit_or_weakened_container() {
                 connection_id: conn.id,
                 thread_id: "b".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,
@@ -732,6 +773,7 @@ async fn wrong_storage_identity_never_reaches_a_dokploy_mutation() {
                 connection_id: conn.id,
                 thread_id: "thread".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,
@@ -764,7 +806,7 @@ async fn upstream_error_bodies_and_credentials_are_not_public() {
     let task = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = [0; 4096];
-        socket.read(&mut request).await.unwrap();
+        let _ = socket.read(&mut request).await.unwrap();
         let body = "sensitive upstream body fixture-secret-should-not-escape";
         socket.write_all(format!("HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
     });
@@ -800,6 +842,7 @@ async fn reconcile_fences_oom_exit_replacement_and_unreachable_daemon() {
                 connection_id: conn.id,
                 thread_id: "thread".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,
@@ -891,6 +934,7 @@ async fn restart_quiescence_is_durable_blocks_new_writers_and_preserves_the_orig
                 connection_id: conn.id,
                 thread_id: "thread".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,
@@ -1013,6 +1057,7 @@ async fn crash_after_deploy_before_container_id_requires_verified_owned_cleanup(
                 connection_id: conn.id,
                 thread_id: "thread".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,
@@ -1105,6 +1150,7 @@ async fn legacy_lost_writer_identity_requires_an_explicit_owned_stop() {
                 connection_id: conn.id,
                 thread_id: "thread".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,
@@ -1189,6 +1235,7 @@ async fn incomplete_cleanup_retains_provider_record_and_capacity() {
                 connection_id: conn.id,
                 thread_id: "thread".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,
@@ -1262,6 +1309,7 @@ async fn changed_git_closure_cannot_mount_private_control_plane_storage() {
                 connection_id: conn.id,
                 thread_id: "thread".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,
@@ -1304,6 +1352,7 @@ async fn replacing_the_canonical_checkout_path_is_not_silently_adopted() {
                 connection_id: conn.id,
                 thread_id: "thread".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,
@@ -1319,5 +1368,266 @@ async fn replacing_the_canonical_checkout_path_is_not_silently_adopted() {
         .to_string()
         .contains("path changed"));
     assert!(fixture.lock().unwrap().calls.is_empty());
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn path_validation_distinguishes_all_cases_and_allow_root_extends_monotonically() {
+    let root = tempfile::tempdir().unwrap();
+    let allowed = root.path().join("allowed");
+    let project = fixture_project(&allowed, "app");
+    let outside = root.path().join("outside/extra-data");
+    let file_path = allowed.join("notes.txt");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(&file_path, "plain file").unwrap();
+
+    let (url, fixture, task) = api_fixture().await;
+    let manager = EnvironmentManager::new(&root.path().join("db"));
+    manager
+        .set_docker_driver(Arc::new(FixtureDocker(fixture.clone())))
+        .unwrap();
+    let conn = manager
+        .save_connection("new", &connection(&url, &allowed))
+        .await
+        .unwrap();
+
+    // Create an environment so we also verify allow_root works while an env exists.
+    manager
+        .create(
+            &CreateEnvironmentRequest {
+                connection_id: conn.id.clone(),
+                thread_id: "thread-1".into(),
+                ..Default::default()
+            },
+            &project,
+            &project,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        manager.validate_path(Some(&conn.id), "relative/dir").status,
+        "invalid"
+    );
+    assert_eq!(
+        manager
+            .validate_path(Some(&conn.id), &allowed.join("missing").to_string_lossy())
+            .status,
+        "notFound"
+    );
+    assert_eq!(
+        manager
+            .validate_path(Some(&conn.id), &file_path.to_string_lossy())
+            .status,
+        "notDirectory"
+    );
+    assert_eq!(
+        manager
+            .validate_path(Some(&conn.id), &project.to_string_lossy())
+            .status,
+        "exists"
+    );
+    assert_eq!(
+        manager.validate_path(Some(&conn.id), "/etc").status,
+        "forbidden"
+    );
+    assert_eq!(
+        manager
+            .validate_path(Some(&conn.id), &manager.directory.to_string_lossy())
+            .status,
+        "forbidden"
+    );
+
+    let out = manager.validate_path(Some(&conn.id), &outside.to_string_lossy());
+    assert_eq!(out.status, "outsideAllowedRoots");
+    assert!(out.can_allow_root);
+
+    let updated = manager
+        .allow_root(&conn.id, &outside.to_string_lossy())
+        .await
+        .unwrap();
+    assert!(updated.allowed_roots.contains(
+        &outside
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    ));
+    assert_eq!(
+        manager
+            .validate_path(Some(&conn.id), &outside.to_string_lossy())
+            .status,
+        "exists"
+    );
+    // Forbidden roots remain rejected by allow_root.
+    assert!(manager.allow_root(&conn.id, "/etc").await.is_err());
+    assert!(manager.allow_root(&conn.id, "/").await.is_err());
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_step_connect_creates_pockymoe_project_and_fills_defaults() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace_root = root.path().join("dev/projects");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    let (url, fixture, task) = api_fixture().await;
+    let manager = EnvironmentManager::new(&root.path().join("db"));
+
+    let secret_key = format!("dk-secret-{}", uuid::Uuid::new_v4());
+    let connected = manager
+        .connect_local_dokploy(
+            &ConnectDokployRequest {
+                api_key: secret_key.clone(),
+                base_url: None,
+                name: None,
+                allowed_roots: None,
+                image: None,
+            },
+            Some(&url),
+            &[workspace_root.to_string_lossy().into_owned()],
+            detect::default_limits_for_host(Some(4.0), Some(8 * 1024 * 1024 * 1024)),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(connected.name, "Local Dokploy");
+    assert_eq!(connected.base_url, url);
+    assert_eq!(connected.dokploy_environment_id, "env-pockymoe");
+    assert_eq!(connected.image, detect::DEFAULT_HARNESS_IMAGE);
+    assert!(connected.allowed_egress_hosts.is_empty());
+    assert!(connected.configured);
+    assert!(!serde_json::to_string(&connected)
+        .unwrap()
+        .contains(&secret_key));
+    assert!(fixture
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .any(|(route, _)| route == "/api/project.create"));
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn simplified_create_supports_blank_fields_partial_limits_extra_mounts_and_adoption() {
+    let root = tempfile::tempdir().unwrap();
+    let project = fixture_project(root.path(), "my-repo");
+    let extra_rw = root.path().join("shared-rw");
+    let extra_ro = root.path().join("shared-ro");
+    std::fs::create_dir_all(&extra_rw).unwrap();
+    std::fs::create_dir_all(&extra_ro).unwrap();
+
+    let (url, fixture, task) = api_fixture().await;
+    let manager = EnvironmentManager::new(&root.path().join("db"));
+    manager
+        .set_docker_driver(Arc::new(FixtureDocker(fixture.clone())))
+        .unwrap();
+    let _conn = manager
+        .save_connection("new", &connection(&url, root.path()))
+        .await
+        .unwrap();
+
+    // Blank connection_id, thread_id, name, limits all work with defaults.
+    let standalone = manager
+        .create_with_options(
+            &CreateEnvironmentRequest::default(),
+            &project,
+            &project,
+            "owner",
+        )
+        .await
+        .unwrap();
+    assert!(standalone.name.starts_with("my-repo-"));
+    assert_eq!(standalone.thread_id, "");
+    assert_eq!(standalone.created_by, "owner");
+    assert_eq!(standalone.limits.cpu, 1.0);
+    assert_eq!(standalone.limits.memory_bytes, 256 * 1024 * 1024);
+
+    // A thread in the same workspace can adopt an unassigned environment.
+    manager
+        .adopt_unassigned_environment("thread-adopt", &project.to_string_lossy(), &standalone.id)
+        .unwrap();
+    assert_eq!(
+        manager.get(&standalone.id).unwrap().thread_id,
+        "thread-adopt"
+    );
+
+    // Partial CPU/memory override + extra RW & RO mounts + agent creator.
+    let agent_env = manager
+        .create_with_options(
+            &CreateEnvironmentRequest {
+                thread_id: "thread-agent".into(),
+                limits: Some(PartialEnvironmentLimitsDto {
+                    cpu: Some(2.0),
+                    memory_bytes: Some(1024 * 1024 * 1024),
+                    disk_bytes: None,
+                    pids: None,
+                    nofile: None,
+                }),
+                extra_mounts: vec![
+                    ExtraMountSpec {
+                        source: extra_rw.to_string_lossy().into_owned(),
+                        read_only: false,
+                    },
+                    ExtraMountSpec {
+                        source: extra_ro.to_string_lossy().into_owned(),
+                        read_only: true,
+                    },
+                ],
+                ..Default::default()
+            },
+            &project,
+            &project,
+            "agent",
+        )
+        .await
+        .unwrap();
+    assert_eq!(agent_env.created_by, "agent");
+    assert_eq!(agent_env.limits.cpu, 2.0);
+    assert_eq!(agent_env.limits.memory_bytes, 1024 * 1024 * 1024);
+    assert_eq!(agent_env.extra_mounts.len(), 2);
+
+    // Starting verifies both RW and RO extra mounts without writing to RO dir.
+    let started = manager
+        .action(&agent_env.id, EnvironmentAction::Start)
+        .await
+        .unwrap();
+    assert_eq!(started.state, "running");
+    assert!(started
+        .mounts
+        .iter()
+        .any(|m| m.target == extra_rw.canonicalize().unwrap().to_string_lossy() && !m.read_only));
+    assert!(started
+        .mounts
+        .iter()
+        .any(|m| m.target == extra_ro.canonicalize().unwrap().to_string_lossy() && m.read_only));
+
+    // Disk quota cap is honestly rejected because Docker bind storage cannot enforce it.
+    let disk_err = manager
+        .create_with_options(
+            &CreateEnvironmentRequest {
+                thread_id: "thread-disk".into(),
+                limits: Some(PartialEnvironmentLimitsDto {
+                    disk_bytes: Some(10 * 1024 * 1024 * 1024),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            &project,
+            &project,
+            "owner",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(disk_err.contains("disk hard quotas are unsupported"));
+
+    // list_for_thread shows only owned/inherited environments.
+    let listed = manager.list_for_thread("thread-agent", &[]).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, agent_env.id);
     task.abort();
 }
