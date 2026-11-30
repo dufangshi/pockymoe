@@ -366,7 +366,7 @@ it('shows a skeleton on first load and renders cached environments immediately o
   await act(async () => { resolveRefresh(environmentsFixture()); });
 });
 
-it('excludes sandbox-only connections from Settings and disables thread-environment creation when none serve environments', async () => {
+it('never offers a sandbox-only connection for thread environments, but lists it under Advanced', async () => {
   const sandboxOnly = {
     ...environmentConnection,
     id: 'dokploy-sandbox',
@@ -388,8 +388,9 @@ it('excludes sandbox-only connections from Settings and disables thread-environm
   await screen.findByTestId('dokploy-status-card');
   expect(screen.getByRole('button', { name: 'New isolated environment' })).toBeDisabled();
   fireEvent.click(within(screen.getByTestId('env-advanced-settings')).getByRole('button', { name: /Advanced settings/ }));
-  expect(screen.queryByRole('article', { name: 'Org Sandboxes' })).toBeNull();
-  expect(screen.getByText(/No Dokploy connections yet/i)).toBeVisible();
+  // Advanced lists every connection so a sandbox one can be edited and designated;
+  // it just never counts as a place to create a thread environment.
+  expect(screen.getByRole('article', { name: 'Org Sandboxes' })).toBeVisible();
   first.unmount();
   markDeviceResourceCacheStale();
 
@@ -404,7 +405,7 @@ it('excludes sandbox-only connections from Settings and disables thread-environm
   );
   fireEvent.click(within(screen.getByTestId('env-advanced-settings')).getByRole('button', { name: /Advanced settings/ }));
   expect(screen.getByRole('article', { name: 'Shared Dokploy' })).toBeVisible();
-  expect(screen.queryByRole('article', { name: 'Org Sandboxes' })).toBeNull();
+  expect(screen.getByRole('article', { name: 'Org Sandboxes' })).toBeVisible();
 });
 
 it('keeps pending legacy isolation requests visible and reviewable in Settings', async () => {

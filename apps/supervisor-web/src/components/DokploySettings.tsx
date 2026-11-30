@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ChevronRight, Download, Plus, RefreshCw } from 'lucide-react';
 import { ErrorMark } from '@pockymoe/thread-ui';
-import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
+import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { WorkspaceDto } from '@pockymoe/shared';
-import { deviceRequest } from '../lib/api';
+import { deviceRequest, relayModeActive } from '../lib/api';
+import type { OrgSummary } from '../lib/orgApi';
+import { DesignateProvisionerDialog, useAdminOrgs } from './sandboxes/SandboxDialogs';
 import { useSettingsDevice } from '../lib/settingsDevice';
 import {
   createEnvironment,
@@ -90,7 +92,13 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
   }, [createOpen, deviceId]);
 
   const environments = snapshot?.environments.slice().sort(byLiveness) ?? [];
-  const environmentConnections = snapshot?.connections.filter(servesEnvironments) ?? [];
+  // An org admin's own relay device can provision that org's sandboxes (docs/sandboxes.md#web).
+  const adminOrgs = useAdminOrgs(!!deviceId && relayModeActive());
+  const [designating, setDesignating] = useState<EnvironmentConnectionDto | null>(null);
+  // Thread environments use only connections that serve them; the Advanced list
+  // shows every connection so sandbox ones can be edited and designated.
+  const allConnections = snapshot?.connections ?? [];
+  const environmentConnections = allConnections.filter(servesEnvironments);
   const configuredConnections = environmentConnections.filter(c => c.configured);
   const running = environments.filter(env => env.state === 'running' || env.state === 'starting').length;
   const budget = snapshot?.budget;
@@ -292,7 +300,7 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
               )}
 
               <section className="env-section" aria-label={t('connections')}>
-                <SectionHeading title={t('connections')} count={environmentConnections.length}>
+                <SectionHeading title={t('connections')} count={allConnections.length}>
                   <button
                     type="button"
                     className="env-button"
@@ -304,16 +312,18 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
                     {t('add')}
                   </button>
                 </SectionHeading>
-                {!environmentConnections.length ? (
+                {!allConnections.length ? (
                   <p className="env-empty">{t('noConnections')}</p>
                 ) : (
                   <div className="env-group env-list">
-                    {environmentConnections.map(connection => (
+                    {allConnections.map(connection => (
                       <ConnectionRow
                         key={connection.id}
                         connection={connection}
                         deviceId={deviceId}
                         onEdit={() => setEditing(connection)}
+                        sandboxOrgs={adminOrgs}
+                        onDesignate={() => setDesignating(connection)}
                       />
                     ))}
                   </div>
@@ -441,6 +451,20 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
         />
       )}
 
+      {designating && deviceId && (
+        <DesignateProvisionerDialog
+          deviceId={deviceId}
+          connection={designating}
+          orgs={adminOrgs}
+          onClose={changed => {
+            setDesignating(null);
+            if (changed) {
+              setSaved(true);
+              void refresh();
+            }
+          }}
+        />
+      )}
       {editBudget && budget && (
         <BudgetEditor
           budget={budget}
@@ -481,10 +505,14 @@ function ConnectionRow({
   connection,
   deviceId,
   onEdit,
+  sandboxOrgs,
+  onDesignate,
 }: {
   connection: EnvironmentConnectionDto;
   deviceId: string | null;
   onEdit(): void;
+  sandboxOrgs: OrgSummary[];
+  onDesignate(): void;
 }) {
   const [busy, setBusy] = useState(false);
   const [success, setSuccess] = useState(false);
@@ -520,6 +548,7 @@ function ConnectionRow({
         <Tag tone={connection.configured ? 'success' : 'warning'}>
           {t(connection.configured ? 'configured' : 'unconfigured')}
         </Tag>
+        {connection.purposes?.includes('sandboxes') ? <Tag tone="accent">{translate('sandboxes.purposeTag')}</Tag> : null}
         <div className="env-lifecycle">
           {success && (
             <span role="status" className="env-ok">
@@ -539,6 +568,14 @@ function ConnectionRow({
           <button type="button" className="env-button" onClick={onEdit} disabled={busy}>
             {t('edit')}
           </button>
+          {/* Only for an admin of an org, on their own relay device (docs/sandboxes.md). */}
+          {deviceId && sandboxOrgs.length && connection.configured ? (
+            <button type="button" className="env-button" onClick={onDesignate} disabled={busy}>
+              {sandboxOrgs.length === 1
+                ? translate('sandboxes.useForOrg', { org: sandboxOrgs[0]!.name })
+                : translate('sandboxes.useForSandboxes')}
+            </button>
+          ) : null}
         </div>
       </div>
     </article>

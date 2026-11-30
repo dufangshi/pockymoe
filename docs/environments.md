@@ -65,10 +65,12 @@ the `environments` purpose can create environments, and that purpose cannot be
 removed while it owns environments. Adding `sandboxes` is always allowed. The
 optional `dokployServerId` applies to [sandboxes](sandboxes.md#dokploy-provider) only;
 environments always deploy with `serverId: null`. A connection without the
-`environments` purpose needs no worker image or `allowedRoots`, is hidden from
-Settings → Isolated environments, the thread isolation dock, New thread and
-`dokploy/status` connection detection, and its test calls only `project.all`
-and `environment.one`, without local Docker.
+`environments` purpose needs no worker image or `allowedRoots`, is never offered
+for a thread environment (the create window, the thread isolation dock, New
+thread and `dokploy/status` connection detection ignore it), and its test calls
+only `project.all` and `environment.one`, without local Docker. Settings →
+Isolated environments → Advanced still lists it, tagged as a sandbox connection,
+so its owner can edit it and use it for an org's sandboxes.
 
 Environments and sandboxes share the Dokploy REST client
 (`crates/runtime/src/dokploy.rs`), the connection store in the private sidecar
