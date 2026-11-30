@@ -18,6 +18,9 @@ pub(crate) struct GitQuery {
     offset: Option<usize>,
     turn_id: Option<String>,
     ignore_whitespace: Option<String>,
+    refs: Option<String>,
+    remotes: Option<String>,
+    cursor: Option<String>,
 }
 pub(crate) async fn context(
     State(state): State<Arc<Supervisor>>,
@@ -33,7 +36,11 @@ pub(crate) async fn read_git(
     State(state): State<Arc<Supervisor>>,
     Path((id, action)): Path<(String, String)>,
     Query(query): Query<GitQuery>,
+    principal: Option<axum::Extension<crate::owner_trust::BrowserPrincipal>>,
+    treer_scope: Option<axum::Extension<crate::treer::Scope>>,
 ) -> Result<Json<Value>, ApiErr> {
+    let shared = principal.map(|p| p.0).filter(|p| !p.is_owner());
+    let treer_scope = treer_scope.map(|s| s.0);
     pockymoe_runtime::execution::spawn_blocking(move || match action.as_str() {
         "status" => state.worktree_git_status(&id, query.working_copy_id.as_deref()),
         "stashes" => state.worktree_git_stashes(&id, query.working_copy_id.as_deref()),
@@ -60,6 +67,34 @@ pub(crate) async fn read_git(
             query.limit.unwrap_or(30),
             query.offset.unwrap_or(0),
         ),
+        "graph" => {
+            let graph_query = pockymoe_runtime::worktrees::GitGraphQuery {
+                working_copy_id: query.working_copy_id,
+                refs: query.refs,
+                remotes: query.remotes.as_deref() == Some("1"),
+                limit: query.limit,
+                cursor: query.cursor,
+            };
+            let restrict = shared.is_some() || treer_scope.is_some();
+            let may_view = |other: &str| {
+                treer_scope.as_ref().is_none_or(|s| s.allows(other))
+                    && shared.as_ref().is_none_or(|p| {
+                        crate::grants::authorize_path(
+                            &state,
+                            p,
+                            "GET",
+                            &format!("/api/threads/{other}"),
+                        )
+                        .is_ok()
+                    })
+            };
+            state.worktree_git_graph(
+                &id,
+                &graph_query,
+                restrict.then_some(&may_view as &(dyn Fn(&str) -> bool + Send + Sync)),
+                restrict,
+            )
+        }
         _ => anyhow::bail!("unknown Git action"),
     })
     .await
@@ -310,6 +345,10 @@ mod tests {
                 "patch",
             ),
             (format!("git/commits?workingCopyId={id}&limit=1"), "commits"),
+            (
+                format!("git/graph?workingCopyId={id}&refs=all&remotes=0&limit=50"),
+                "workingCopies",
+            ),
         ] {
             let response = router
                 .clone()

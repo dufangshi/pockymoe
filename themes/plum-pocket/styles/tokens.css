@@ -53,6 +53,14 @@
   --plum-chrome-soft: #e0cde4;
   --plum-chrome-muted: #b79cc0;
   --plum-chrome-border: #33203f;
+  --git-lane-1: #f0b54a;
+  --git-lane-2: #c996f5;
+  --git-lane-3: #52d6a8;
+  --git-lane-4: #f48fb1;
+  --git-lane-5: #7db9ff;
+  --git-lane-6: #f59e6b;
+  --git-lane-fg: #22152b;
+  --git-graph-radius: 11px;
 }
 /* … and light mode. */
 :root:root:theme[data-theme-effective='light'] {
@@ -94,6 +102,14 @@
   --plum-chrome-soft: #e7d6ea;
   --plum-chrome-muted: #c6aecd;
   --plum-chrome-border: #4a2b58;
+  --git-lane-1: #b87409;
+  --git-lane-2: #6d3fa0;
+  --git-lane-3: #158062;
+  --git-lane-4: #c2416b;
+  --git-lane-5: #2b6cb0;
+  --git-lane-6: #b45309;
+  --git-lane-fg: #fffaf1;
+  --git-graph-radius: 11px;
 }
 
 /* Shared UI tokens. The workbench and dialogs set their own palette, so the
@@ -122,6 +138,14 @@
   --matter-chrome: #2f1a3b;
   --matter-composer-shadow: 0 16px 40px rgb(61 35 73 / 18%), 0 4px 12px rgb(61 35 73 / 8%);
   --matter-glass-highlight: rgb(255 250 241 / 70%);
+  --git-lane-1: #b87409;
+  --git-lane-2: #6d3fa0;
+  --git-lane-3: #158062;
+  --git-lane-4: #c2416b;
+  --git-lane-5: #2b6cb0;
+  --git-lane-6: #b45309;
+  --git-lane-fg: #fffaf1;
+  --git-graph-radius: 11px;
 }
 :theme :is(.thread-ui-shell, .thread-graph-dialog):is([data-theme-effective='dark'], .thread-ui-theme-dark, .dark),
 :theme[data-theme-effective='dark'] :is(.thread-ui-shell, .thread-graph-dialog):not([data-theme-effective='light']) {
@@ -147,6 +171,14 @@
   --matter-chrome: #170d1d;
   --matter-composer-shadow: 0 20px 48px rgb(8 3 12 / 50%), 0 4px 14px rgb(8 3 12 / 30%);
   --matter-glass-highlight: rgb(240 181 74 / 10%);
+  --git-lane-1: #f0b54a;
+  --git-lane-2: #c996f5;
+  --git-lane-3: #52d6a8;
+  --git-lane-4: #f48fb1;
+  --git-lane-5: #7db9ff;
+  --git-lane-6: #f59e6b;
+  --git-lane-fg: #22152b;
+  --git-graph-radius: 11px;
 }
 
 /* Plum chrome: rail, top bars and sidebar use light text on plum in both modes.

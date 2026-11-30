@@ -52,6 +52,63 @@ export interface GitCommit {
   authoredAt: string;
 }
 export interface GitCommits { commits: GitCommit[]; hasMore: boolean }
+export interface GitGraphCommit extends GitCommit {
+  parents: string[];
+}
+export type GitGraphRefKind = 'head' | 'local' | 'remote' | 'tag';
+export interface GitGraphRef {
+  name: string;
+  kind: GitGraphRefKind;
+  oid: string;
+  current: boolean;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  aheadOfDefault?: number | undefined;
+  behindDefault?: number | undefined;
+  isDefault: boolean;
+  committerDate?: string | undefined;
+}
+export interface GitGraphDirtySummary {
+  files: number;
+  additions: number;
+  deletions: number;
+}
+export interface GitGraphThread {
+  id: string;
+  title: string;
+  agentId: string | null;
+  provider: string;
+  status: string;
+}
+export interface GitGraphWorkingCopy {
+  id: string;
+  path: string;
+  branch: string | null;
+  head: string | null;
+  dirty: GitGraphDirtySummary | null;
+  threads: GitGraphThread[];
+}
+export interface GitGraphQuery {
+  workingCopyId?: string | undefined;
+  refs?: 'all' | 'current' | undefined;
+  remotes?: boolean | undefined;
+  limit?: number | undefined;
+  cursor?: string | null | undefined;
+}
+export interface GitGraphResponse {
+  workingCopyId: string;
+  repositoryId: string;
+  defaultBranch: string | null;
+  refsFilter: 'all' | 'current';
+  includeRemotes: boolean;
+  commits: GitGraphCommit[];
+  refs: GitGraphRef[];
+  workingCopies: GitGraphWorkingCopy[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  truncated: boolean;
+}
 
 const threadPath = (id: string) => `api/threads/${encodeURIComponent(id)}`;
 export function fetchThreadWorkingContext(id: string, deviceId?: string | null, signal?: AbortSignal) {
@@ -70,6 +127,24 @@ export function fetchThreadGitDiff(id: string, workingCopyId: string, input: { a
 }
 export function fetchThreadGitCommits(id: string, workingCopyId: string, offset: number, deviceId?: string | null, signal?: AbortSignal) {
   return deviceRequest<GitCommits>(deviceId, `${threadPath(id)}/git/commits?${new URLSearchParams({ workingCopyId, limit: '30', offset: String(offset) })}`, { cache: 'no-store', ...(signal ? { signal } : {}) }, id);
+}
+export function fetchThreadGitGraph(id: string, query: GitGraphQuery = {}, deviceId?: string | null, signal?: AbortSignal) {
+  const params = new URLSearchParams();
+  if (query.workingCopyId) params.set('workingCopyId', query.workingCopyId);
+  if (query.refs) params.set('refs', query.refs);
+  if (query.remotes !== undefined) params.set('remotes', query.remotes ? '1' : '0');
+  if (query.limit !== undefined) params.set('limit', String(query.limit));
+  if (query.cursor) params.set('cursor', query.cursor);
+  const qs = params.toString();
+  return deviceRequest<GitGraphResponse>(deviceId, `${threadPath(id)}/git/graph${qs ? `?${qs}` : ''}`, { cache: 'no-store', ...(signal ? { signal } : {}) }, id);
+}
+/** Older devices return 404, 501, or 400 "unknown Git action" for `/git/graph`; callers fall back to the flat list. */
+export function isGitGraphUnsupported(error: unknown) {
+  return error instanceof ApiError && (
+    error.statusCode === 404
+    || error.statusCode === 501
+    || (error.statusCode === 400 && /unknown git action/i.test(error.message))
+  );
 }
 
 export interface TurnCheckpoint {
