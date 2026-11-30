@@ -692,4 +692,24 @@ describe('open tabs of deleted threads', () => {
     unmount();
     vi.mocked(relayModeActive).mockReturnValue(true);
   });
+
+  it('keeps stored open-tab agent keys while workbench references load ahead of device thread lists, then updates them', async () => {
+    localStorage.setItem(OPEN_TABS, JSON.stringify([{ ...tab('wsl', 'ag1'), agent: 'antigravity' }]));
+    vi.mocked(request).mockImplementation(async url => {
+      if (url === 'relay/account/workbench') {
+        return { threads: [{ deviceId: 'wsl', threadId: 'ag1', title: 'ag1', workspaceLabel: 'Research', favorite: false }], notifications: [] };
+      }
+      return { thread: thread('ag1') };
+    });
+    const { result, rerender, unmount } = renderHook(({ list }) =>
+      useWorkbenchNavigation(null, list, 'wsl', 'ag1', { sharesDeviceThreads: true }),
+    { initialProps: { list: [] as ThreadDto[] } });
+    await waitFor(() => expect(result.current.navigationReady).toBe(true));
+    expect(result.current.openTabs.find(entry => entry.key === 'wsl:ag1')?.agent).toBe('antigravity');
+    expect((JSON.parse(localStorage.getItem(OPEN_TABS)!) as { key: string; agent?: string }[])[0]?.agent).toBe('antigravity');
+    rerender({ list: [thread('ag1', { provider: 'acp', agentId: 'qwen' })] });
+    await waitFor(() => expect(result.current.openTabs.find(entry => entry.key === 'wsl:ag1')?.agent).toBe('qwen'));
+    expect((JSON.parse(localStorage.getItem(OPEN_TABS)!) as { key: string; agent?: string }[])[0]?.agent).toBe('qwen');
+    unmount();
+  });
 });
