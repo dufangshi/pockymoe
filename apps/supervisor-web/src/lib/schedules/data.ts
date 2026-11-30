@@ -10,9 +10,11 @@ import type {
   AutomationDefinition,
   AutomationDto,
   AutomationPreviewDto,
+  AutomationRunDto,
   AutomationRunNowDto,
   DeviceAutomationListDto,
   ThreadDto,
+  WorkspaceDto,
 } from '@pockymoe/shared';
 import { translate } from '@pockymoe/thread-ui/i18n';
 import { ApiError, deviceRequest, fetchRelayPortal, relayModeActive, request } from '../api';
@@ -37,16 +39,42 @@ export function controlAutomation(device: ScheduleDevice, threadId: string, auto
 export function runAutomationNow(device: ScheduleDevice, threadId: string, automationId: string, clientRequestId: string) {
   return deviceRequest<AutomationRunNowDto>(device.id, automationPath(threadId, automationId, 'run'), { method: 'POST', body: JSON.stringify({ clientRequestId }) });
 }
+export function automationRuns(device: ScheduleDevice, threadId: string, automationId: string, limit = 5, signal?: AbortSignal) {
+  return deviceRequest<{ runs: AutomationRunDto[] }>(
+    device.id,
+    `${automationPath(threadId, automationId, 'runs')}?limit=${limit}`,
+    { cache: 'no-store', ...(signal ? { signal } : {}) },
+  );
+}
 export function previewAutomation(device: ScheduleDevice, threadId: string, definition: AutomationDefinition, signal?: AbortSignal) {
   return deviceRequest<AutomationPreviewDto>(device.id, automationPath(threadId, undefined, 'preview'), { method: 'POST', body: JSON.stringify(definition), ...(signal ? { signal } : {}) });
 }
 export function createAutomation(device: ScheduleDevice, threadId: string, definition: AutomationDefinition, clientRequestId: string) {
   return deviceRequest<AutomationDto>(device.id, automationPath(threadId), { method: 'POST', body: JSON.stringify({ definition, clientRequestId }) });
 }
-/** Open threads a new schedule can belong to. */
-export async function openThreads(device: ScheduleDevice) {
-  const threads = await deviceRequest<ThreadDto[]>(device.id, 'api/threads');
-  return threads.filter(thread => !thread.closedAt);
+
+export interface OpenScheduleThread {
+  thread: ThreadDto;
+  workspaceLabel: string | null;
+}
+
+function threadActivityAt(thread: ThreadDto): string {
+  return thread.lastTurnCompletedAt ?? thread.lastTurnStartedAt ?? thread.updatedAt ?? thread.createdAt ?? '';
+}
+
+/** Open threads a new schedule can belong to, most recently active first, with workspace labels. */
+export async function openThreads(device: ScheduleDevice): Promise<OpenScheduleThread[]> {
+  const [threads, workspaces] = await Promise.all([
+    deviceRequest<ThreadDto[]>(device.id, 'api/threads'),
+    deviceRequest<WorkspaceDto[]>(device.id, 'api/workspaces').catch(() => [] as WorkspaceDto[]),
+  ]);
+  const labels = new Map(
+    (Array.isArray(workspaces) ? workspaces : []).map(ws => [ws.id, ws.label?.trim() || null]),
+  );
+  return threads
+    .filter(thread => !thread.closedAt)
+    .sort((a, b) => threadActivityAt(b).localeCompare(threadActivityAt(a)))
+    .map(thread => ({ thread, workspaceLabel: labels.get(thread.workspaceId) ?? null }));
 }
 
 function readJson<T>(key: string): T | null {
@@ -97,6 +125,7 @@ export function useScheduleLoads() {
   const [loads, setLoads] = useState<DeviceLoad[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [scope, setScope] = useState<string | null>(null);
+  const [refreshTick, setRefreshTick] = useState(0);
   const current = useRef<DeviceLoad[] | null>(null);
   const generation = useRef(0);
   const apply = useCallback((next: DeviceLoad[]) => { current.current = next; setLoads(next); }, []);
@@ -123,7 +152,10 @@ export function useScheduleLoads() {
       if (background && load.status === 'failed' && before?.status === 'ok') return { ...before, device };
       return load;
     }));
-    if (run === generation.current) apply(answers);
+    if (run === generation.current) {
+      apply(answers);
+      setRefreshTick(tick => tick + 1);
+    }
   }, [apply]);
 
   /** Read one device again after acting on it. */
@@ -145,7 +177,7 @@ export function useScheduleLoads() {
     return () => { window.clearInterval(timer); window.removeEventListener('focus', again); document.removeEventListener('visibilitychange', again); };
   }, [refresh]);
 
-  return { loads, error, refresh, refreshDevice };
+  return { loads, error, refresh, refreshDevice, refreshTick };
 }
 
 interface AccountPreferences { pinnedSchedules?: PinnedSchedule[] }

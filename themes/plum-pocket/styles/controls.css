@@ -242,6 +242,7 @@
   background: var(--theme-accent-solid) radial-gradient(circle at 24px 50%, var(--theme-accent-solid-fg) 0 6px, transparent 6.5px) no-repeat;
   box-shadow: none;
 }
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only):checked::after { content: none; }
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only):focus-visible { outline: 2px solid var(--pc-focus); outline-offset: 2px; }
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only):disabled { cursor: not-allowed; opacity: 0.45; }
 /* A row with a switch centres it on the title line. */
