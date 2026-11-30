@@ -31,6 +31,11 @@ const worktreePatch = [
   '+ * still inside comment',
   '+ * closed here */',
   ' export function renderPanel(width: number): boolean { return width >= 720; }',
+  '@@ -12000,3 +12000,3 @@',
+  ' export const ROW_12000 = 12000;',
+  '-export const ROW_12001 = 12001;',
+  '+export const ROW_12001 = 12002;',
+  ' export const ROW_12002 = 12003;',
   'diff --git a/scripts/check.py b/scripts/check.py',
   'index 333..444 100644',
   '--- a/scripts/check.py',
@@ -620,15 +625,63 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
   expect(overflow).toBeLessThanOrEqual(1);
 
-  // G1-03 geometry check: split diff with wrap OFF on 480+ character lines must never overlap columns.
+  // G2-06 geometry check (unified): 5-digit line numbers (12,000-line file) never overlap adjacent column or sign.
+  const unstagedReview = dock.getByTestId('git-all-unstaged-section').locator('.thread-git-review');
+  const measure12kLines = () => unstagedReview.evaluate(el => {
+    const section = el.querySelector<HTMLElement>('section[data-patch-file="src/panel.ts"]');
+    const pre = section?.querySelector<HTMLElement>('pre');
+    if (!section || !pre) return null;
+    const textRect = (node: Element | null) => {
+      if (!node || !node.firstChild) return null;
+      const range = document.createRange();
+      range.selectNodeContents(node.firstChild);
+      return range.getBoundingClientRect().toJSON();
+    };
+    const ctxRow = Array.from(section.querySelectorAll<HTMLElement>('.thread-git-row[data-row-kind="ctx"]'))
+      .find(row => row.querySelector('.thread-git-line-num[data-col="old"]')?.textContent === '12000');
+    const delRow = Array.from(section.querySelectorAll<HTMLElement>('.thread-git-row[data-row-kind="del"]'))
+      .find(row => row.querySelector('.thread-git-line-num[data-col="old"]')?.textContent === '12001');
+    const addRow = Array.from(section.querySelectorAll<HTMLElement>('.thread-git-row[data-row-kind="add"]'))
+      .find(row => row.querySelector('.thread-git-line-num[data-col="new"]')?.textContent === '12001');
+    if (!ctxRow || !delRow || !addRow) return null;
+    const ctxOld = ctxRow.querySelector<HTMLElement>('.thread-git-line-num[data-col="old"]');
+    const ctxNew = ctxRow.querySelector<HTMLElement>('.thread-git-line-num[data-col="new"]');
+    const ctxSign = ctxRow.querySelector<HTMLElement>('.thread-git-line-sign');
+    const delNum = delRow.querySelector<HTMLElement>('.thread-git-line-num[data-col="old"]');
+    const delSign = delRow.querySelector<HTMLElement>('.thread-git-line-sign');
+    const addNum = addRow.querySelector<HTMLElement>('.thread-git-line-num[data-col="new"]');
+    const addSign = addRow.querySelector<HTMLElement>('.thread-git-line-sign');
+    return {
+      digits: pre.dataset.lineDigits ?? '',
+      ctxOldText: textRect(ctxOld),
+      ctxNewText: textRect(ctxNew),
+      ctxSignRect: ctxSign?.getBoundingClientRect().toJSON() ?? null,
+      delNumText: textRect(delNum),
+      delSignRect: delSign?.getBoundingClientRect().toJSON() ?? null,
+      addNumText: textRect(addNum),
+      addSignRect: addSign?.getBoundingClientRect().toJSON() ?? null,
+    };
+  });
+  const unified12k = await measure12kLines();
+  expect(unified12k).not.toBeNull();
+  expect(unified12k!.digits).toBe('5');
+  expect(unified12k!.ctxOldText!.x + unified12k!.ctxOldText!.width).toBeLessThanOrEqual(unified12k!.ctxNewText!.x - 1);
+  expect(unified12k!.ctxNewText!.x + unified12k!.ctxNewText!.width).toBeLessThanOrEqual(unified12k!.ctxSignRect!.x + 0.5);
+  expect(unified12k!.addNumText!.x + unified12k!.addNumText!.width).toBeLessThanOrEqual(unified12k!.addSignRect!.x + 0.5);
+
+  // G1-03 + G2-06 geometry check (split): 480+ character lines never overlap columns and 12,000-line gutters never overlap signs.
   await dock.getByRole('button', { name: 'Toggle unified / split diff' }).click();
   const wrapBtn = dock.getByRole('button', { name: 'Wrap long lines' });
   if ((await wrapBtn.getAttribute('aria-pressed')) === 'true') {
     await wrapBtn.click();
   }
-  const unstagedReview = dock.getByTestId('git-all-unstaged-section').locator('.thread-git-review');
   await expect(unstagedReview).toHaveAttribute('data-split', 'true');
   await expect(unstagedReview).not.toHaveAttribute('data-wrap', 'true');
+  const split12k = await measure12kLines();
+  expect(split12k).not.toBeNull();
+  expect(split12k!.digits).toBe('5');
+  expect(split12k!.delNumText!.x + split12k!.delNumText!.width).toBeLessThanOrEqual(split12k!.delSignRect!.x + 0.5);
+  expect(split12k!.addNumText!.x + split12k!.addNumText!.width).toBeLessThanOrEqual(split12k!.addSignRect!.x + 0.5);
   const splitGeom = await unstagedReview.evaluate(el => {
     const delLine = Array.from(el.querySelectorAll<HTMLElement>('.thread-git-line[data-kind="del"]'))
       .find(node => (node.dataset.text ?? '').length >= 480);

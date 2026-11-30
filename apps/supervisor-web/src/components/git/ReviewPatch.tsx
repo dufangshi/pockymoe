@@ -666,6 +666,11 @@ export function ReviewPatch({
         const fileTokens = tokensByKey[`${tokenKeyPrefix}${file.path}`];
         const numberedLines = numbered(file.lines);
         const hasOldLines = numberedLines.some(item => item.oldNumber !== null);
+        const maxLineNumber = numberedLines.reduce(
+          (max, item) => Math.max(max, item.oldNumber ?? 0, item.newNumber ?? 0),
+          0,
+        );
+        const lineNumDigits = Math.max(3, String(maxLineNumber).length);
         let hunk = -1;
 
         return (
@@ -751,7 +756,12 @@ export function ReviewPatch({
             ) : null}
 
             {open && file.lines.some(line => line.kind !== 'meta') ? (
-              <pre data-highlighted={Boolean(fileTokens) || undefined} data-lang={eligibility?.eligible ? eligibility.lang : undefined}>
+              <pre
+                data-highlighted={Boolean(fileTokens) || undefined}
+                data-lang={eligibility?.eligible ? eligibility.lang : undefined}
+                data-line-digits={lineNumDigits}
+                style={{ '--git-line-num-digits': lineNumDigits } as CSSProperties}
+              >
                 {numberedLines.map((line, index) => {
                   if (line.kind === 'meta') return null;
                   if (line.kind === 'hunk') {

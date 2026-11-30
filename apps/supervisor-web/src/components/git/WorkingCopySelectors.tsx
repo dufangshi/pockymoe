@@ -340,6 +340,7 @@ export function WorkingCopySelectors({
                 <div className="thread-git-missing-entry" data-missing="true">
                   <span className="thread-git-context-item-body">
                     <span className="thread-git-context-item-head">
+                      <strong className="thread-git-context-item-title">{pathBaseName(entry.copy.path)}</strong>
                       <span className="thread-git-context-badge is-missing">{gt('dirMissing')}</span>
                     </span>
                     <span className="thread-git-rel-path" title={entry.copy.path}>
