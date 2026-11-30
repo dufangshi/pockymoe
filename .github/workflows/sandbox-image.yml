@@ -1,0 +1,79 @@
+name: Sandbox image
+
+# Builds ghcr.io/dufangshi/pockymoe-sandbox:<version> from the assets of a
+# published runtime release (docs/sandboxes.md). The runtime release calls it
+# after publishing; dispatch it by hand to publish the image of an existing
+# release. A published tag is never replaced.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Runtime version of a published release, for example 0.14.11
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Runtime version of a published release, for example 0.14.11
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish the sandbox image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Download and verify the release's Linux x64 executable and Web bundle
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a version: $VERSION" >&2; exit 1; }
+          mkdir release-assets
+          cd release-assets
+          gh release download "v${VERSION}" --repo "$GITHUB_REPOSITORY" \
+            --pattern remote-codex-linux-x64-gnu --pattern remote-codex-web.zip \
+            --pattern SHA256SUMS --pattern runtime-version.txt
+          test "$(tr -d '[:space:]' < runtime-version.txt)" = "$VERSION"
+          grep -E '  (remote-codex-linux-x64-gnu|remote-codex-web\.zip)$' SHA256SUMS > selected-sums
+          test "$(wc -l < selected-sums)" = 2
+          sha256sum -c selected-sums
+      - name: Build the environment image the sandbox image extends
+        run: docker build --platform linux/amd64 --tag pockymoe-environment-api:release containers/environment
+      - name: Build and push the immutable versioned image
+        shell: bash
+        env:
+          REGISTRY_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/dufangshi/pockymoe-sandbox:${VERSION}"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # Like release assets, a published tag is never replaced. Push only
+          # when the registry answers definitely that the tag does not exist.
+          if docker manifest inspect "$image" >/dev/null 2>inspect-error; then
+            echo "${image} already exists; it is not replaced." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if ! grep -qiE 'no such manifest|manifest unknown' inspect-error; then
+            echo "Could not tell whether ${image} exists:" >&2
+            cat inspect-error >&2
+            exit 1
+          fi
+          containers/sandbox/build.sh --binary release-assets/remote-codex-linux-x64-gnu \
+            --web release-assets/remote-codex-web.zip --tag "$image" \
+            --environment-image pockymoe-environment-api:release
+          docker push "$image"
+          echo "Published ${image}" >> "$GITHUB_STEP_SUMMARY"

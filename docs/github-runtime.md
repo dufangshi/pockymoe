@@ -142,15 +142,19 @@ After the release job, the optional `sandbox-image` job builds
 `ghcr.io/dufangshi/pockymoe-sandbox:VERSION` (linux/amd64) for
 [org sandboxes](sandboxes.md#sandbox-image-and-container-run). It runs only
 for `channel=latest` and only when the repository variable
-`POCKYMOE_PUBLISH_SANDBOX_IMAGE` is `true`; it is off by default. It checks
-the release's `remote-codex-linux-x64-gnu` and `remote-codex-web.zip` against
-`SHA256SUMS`, builds the environment image and then the sandbox image from
-those two assets with `containers/sandbox/build.sh`, and pushes it with the
-workflow's token. A tag that already exists is never replaced, like release
-assets: the job pushes only when the registry answers that the tag does not
-exist, and fails on any other answer. The job has `continue-on-error`: it starts after the release is
-published and a failure cannot change or fail the release; it shows only in
-that job's log.
+`POCKYMOE_PUBLISH_SANDBOX_IMAGE` is `true`. It calls the reusable
+`sandbox-image.yml` workflow, which downloads the published release's
+`remote-codex-linux-x64-gnu` and `remote-codex-web.zip`, checks them against
+its `SHA256SUMS`, builds the environment image and then the sandbox image with
+`containers/sandbox/build.sh`, and pushes it with the workflow's token. A tag
+that already exists is never replaced, like release assets: it pushes only
+when the registry answers that the tag does not exist, and fails on any other
+answer. It starts after the release is published, so a failure cannot change
+the release. To publish the image of an existing release, dispatch
+`sandbox-image.yml` with its version.
+
+The package must be public so a provisioner's Dokploy can pull it without
+registry credentials.
 
 A sandbox container updates like any device, through the management
 Update API, into `native/` on its state volume. Its keeper
