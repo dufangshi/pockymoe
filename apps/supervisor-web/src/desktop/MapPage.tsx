@@ -17,7 +17,7 @@ import { appPathname, appUrl } from '../lib/webBase';
 import { relayFetchInit, relayUrl } from '../lib/relayOrigin';
 import { relayDeviceIdFromPath, threadHref, threadIdFromPath } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread, threadKeyFromHref } from '../lib/openingThread';
-import { hasPreparedThread } from '../pages/ThreadDetailPage';
+import { hasPreparedThread } from '../pages/threadCaches';
 import { useDesktopSelector, useDesktopStore, failed, unread } from './data';
 import { useDesktopSurface, useDesktopWorkbench } from './context';
 import { QuickLook } from './QuickLook';

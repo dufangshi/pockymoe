@@ -6,7 +6,7 @@ import { fetchRelaySession } from '../lib/api';
 import { useAppShellNav } from '../components/AppShellNavContext';
 import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
 import { threadHref } from '../lib/relayRoutes';
-import { hasPreparedThread } from '../pages/ThreadDetailPage';
+import { hasPreparedThread } from '../pages/threadCaches';
 import { DesktopIndexStore, DesktopStoreContext } from './data';
 import { MobileIndexContext } from './data/context';
 import { useHostSurface } from './surface';

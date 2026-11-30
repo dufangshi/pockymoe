@@ -77,7 +77,7 @@ import {
 } from '../lib/api';
 import { threadHref, threadsHref, workspacesHref } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
-import { hasPreparedThread } from '../pages/ThreadDetailPage';
+import { hasPreparedThread } from '../pages/threadCaches';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useDevicePresence } from '../lib/useDevicePresence';
 import { SHARING_CHANGED_EVENT, sharePendingHref } from '../lib/sharePending';
