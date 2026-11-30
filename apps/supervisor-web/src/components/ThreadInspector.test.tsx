@@ -225,3 +225,29 @@ it('keeps Files and switches nothing when closing Files is refused', () => {
   expect(screen.queryByRole('complementary')).toBeNull();
   expect(localStorage.getItem('pockymoe.workbench.inspector')).toBeNull();
 });
+
+it('sets compactHeader only when the 3-way header switch replaces the title row', () => {
+  function CompactHarness({ isolationAvailable = true, schedulesAvailable = true }: { isolationAvailable?: boolean; schedulesAvailable?: boolean }) {
+    const { toolPanels, inspector } = useThreadInspector({
+      thread: thread('one'),
+      deviceId: 'device-a',
+      canManage: true,
+      gitAvailable: true,
+      isolationAvailable,
+      schedulesAvailable,
+      filesOpen: false,
+      closeFiles: () => {},
+    });
+    return (
+      <>
+        <button onClick={toolPanels[0]!.onToggle}>Toggle dock</button>
+        {inspector ? <div data-testid="compact-flag">{String(Boolean(inspector.compactHeader))}</div> : null}
+      </>
+    );
+  }
+  const view = render(<CompactHarness />);
+  fireEvent.click(screen.getByRole('button', { name: 'Toggle dock' }));
+  expect(screen.getByTestId('compact-flag')).toHaveTextContent('true');
+  view.rerender(<CompactHarness isolationAvailable={false} schedulesAvailable={false} />);
+  expect(screen.getByTestId('compact-flag')).toHaveTextContent('false');
+});

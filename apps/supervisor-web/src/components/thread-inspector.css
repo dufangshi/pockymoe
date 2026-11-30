@@ -15,14 +15,14 @@
 .inspector-attention-mark > .matter-status-dot { transform: scale(.85); }
 
 .inspector-switch {
-  display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+  display: flex; align-items: center; gap: 2px; padding: 2px;
   border: 1px solid var(--theme-border); border-radius: 8px;
   background: var(--theme-surface);
 }
-.workbench-inspector > header > .inspector-switch { order: 2; flex: none; max-width: 100%; }
+.workbench-inspector > header > .inspector-switch { flex: 1 1 auto; min-width: 0; max-width: 100%; }
 .workbench-inspector > header .inspector-switch button {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  width: auto; height: 26px; min-width: 0; padding: 0 8px;
+  flex: 1 1 0; width: auto; height: 26px; min-width: 0; padding: 0 8px;
   border-radius: 6px; font-size: 12px; font-weight: 500; line-height: 1;
   color: var(--theme-fg-muted); white-space: nowrap;
 }
@@ -47,24 +47,18 @@
 .inspector-switch-attention > .matter-status-dot { transform: scale(.85); }
 .inspector-switch-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* At narrow dock widths (< 540px, e.g. 360–420px dock or phone), put the 3-way
-   switch on its own full-width row inside the header so the view title, thread
-   subtitle and all three switch labels stay readable without clipping. */
-@container inspector-header (max-width: 539px) {
-  .workbench-inspector > header > .inspector-switch {
-    order: 4; flex: 1 0 100%; display: flex;
-  }
+/* On narrow docks and phones, tighten padding while keeping one single header
+   row in DOM order (switch -> Close, no CSS order jumps). Phone buttons stay
+   40px tall for touch targets (docs/ui-principles.md §10). */
+@container inspector-header (max-width: 420px) {
   .workbench-inspector > header .inspector-switch button {
-    flex: 1 1 auto; height: 30px; padding: 0 6px;
+    gap: 4px; padding: 0 6px;
   }
 }
 
 @media (max-width: 639px) {
-  .workbench-inspector > header > .inspector-switch {
-    order: 4; flex: 1 0 100%; display: flex;
-  }
   .workbench-inspector > header .inspector-switch button {
-    flex: 1 1 auto; width: auto; height: 40px; min-height: 40px; padding: 0 8px; font-size: 12.5px;
+    flex: 1 1 auto; width: auto; height: 40px; min-height: 40px; gap: 4px; padding: 0 6px; font-size: 12px;
   }
 }
 

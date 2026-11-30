@@ -79,7 +79,7 @@ import {
   type GitTopView,
   type GroupedFileEntry,
 } from './gitModel';
-import { parsePatch, type PatchFile } from './patch';
+import { parsePatch, patchFileHasConflictMarkers, type PatchFile } from './patch';
 import { ReviewPatch } from './ReviewPatch';
 import { TurnControls } from './TurnControls';
 import { WorkingCopySelectors } from './WorkingCopySelectors';
@@ -316,6 +316,7 @@ export function ThreadGitPanel({
   const [generatedBy, setGeneratedBy] = useState<string | null>(null);
   const [commitFailure, setCommitFailure] = useState<CommitFailureState | null>(null);
   const generateTokenRef = useRef(0);
+  const checkingResolveRef = useRef(false);
 
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [diff, setDiff] = useState<GitDiff | null>(null);
@@ -1294,10 +1295,43 @@ export function ThreadGitPanel({
   };
 
   const handleMarkResolved = async (path: string) => {
-    if (!canWriteNow || busy) return;
-    const ok = await write('git/stage', { paths: [path] }).catch(() => null);
-    if (ok) {
-      gitWriteState.setFeedback(gt('doneMarkResolved', { path: baseName(path) }));
+    if (!canWriteNow || busy || checkingResolveRef.current) return;
+    checkingResolveRef.current = true;
+    try {
+      const fallbackFile = (selectedFile?.path === path ? parsed?.files.find(f => f.path === path) : undefined)
+        ?? conflictPatchFiles.find(f => f.path === path);
+      let stillHasMarkers = false;
+      if (selected) {
+        try {
+          const fresh = await fetchThreadGitDiff(threadId, selected, { area: 'worktree', path }, deviceId);
+          const freshParsed = parsePatch(fresh.patch);
+          if (fresh.patch.trim() === '' || freshParsed.files.length > 0) {
+            const freshFile = freshParsed.files.find(f => f.path === path) ?? freshParsed.files[0];
+            stillHasMarkers = patchFileHasConflictMarkers(freshFile);
+          } else {
+            stillHasMarkers = patchFileHasConflictMarkers(fallbackFile);
+          }
+        } catch {
+          stillHasMarkers = patchFileHasConflictMarkers(fallbackFile);
+        }
+      } else {
+        stillHasMarkers = patchFileHasConflictMarkers(fallbackFile);
+      }
+      if (stillHasMarkers) {
+        const proceedAnyway = await confirmAsync({
+          title: gt('conflictMarkersRemainTitle'),
+          description: gt('conflictMarkersRemainDesc', { path }),
+          confirmLabel: gt('markResolvedAnyway'),
+          tone: 'danger',
+        });
+        if (!proceedAnyway) return;
+      }
+      const ok = await write('git/stage', { paths: [path] }).catch(() => null);
+      if (ok) {
+        gitWriteState.setFeedback(gt('doneMarkResolved', { path: baseName(path) }));
+      }
+    } finally {
+      checkingResolveRef.current = false;
     }
   };
 
@@ -1753,6 +1787,18 @@ export function ThreadGitPanel({
     selectedFile && (selectedFile.area === 'conflicted' || parsed?.files.some(file => file.combined)),
   );
 
+  const singleRepoAndDir = Boolean(
+    activeRepo
+      && repoGroups.length <= 1
+      && (canForgetMissing && !isOffline ? activeRepo.copies : activeRepo.existingCopies).length <= 1,
+  );
+  const isBlockedState = Boolean(
+    isOffline
+      || selectedCopyMissing
+      || grouped.conflicted.length > 0
+      || (status && !status.branch),
+  );
+
   return (
     <div
       ref={panelRef}
@@ -1765,7 +1811,7 @@ export function ThreadGitPanel({
     >
       {/* Header line 1: explicit Repository & Working directory selectors, branch picker, short HEAD + copy, details & refresh. */}
       {(workingCopy || !!error || isOffline) && (
-        <div className="thread-git-where">
+        <div className="thread-git-where" data-single-context={singleRepoAndDir || undefined}>
           <div className="thread-git-where-main">
             {activeRepo && activeEntry ? (
               <WorkingCopySelectors
@@ -1843,8 +1889,10 @@ export function ThreadGitPanel({
         </div>
       )}
 
-      {/* Header line 2: remote sync split button + full actions menu (G1-10, G1-12). */}
-      {canWrite && ((workingCopy && !selectedCopyMissing) || (!loading && !error && !isOffline && effectiveContext && !effectiveContext.workingCopies.length)) ? (
+      {/* Header line 2: remote sync split button + full actions menu (G1-10, G1-12).
+          Hidden in blocked states (offline, missing directory, merge conflicts,
+          detached HEAD) where the compact notice below owns state and recovery (G2-04). */}
+      {canWrite && !isBlockedState && ((workingCopy && !selectedCopyMissing) || (!loading && !error && !isOffline && effectiveContext && !effectiveContext.workingCopies.length)) ? (
         <GitSplitAction
           threadId={threadId}
           workingCopyId={selected}
@@ -1865,7 +1913,7 @@ export function ThreadGitPanel({
       ) : null}
 
       {/* Single prioritized notice slot under the header (0 px when healthy). */}
-      {headerNotice ? <GitNotice {...headerNotice} /> : null}
+      {headerNotice ? <GitNotice {...headerNotice} collapseBody /> : null}
 
       <span role="status" className="thread-git-sr">{loading && workingCopy ? translate('workbench.gitLoading') : ''}</span>
 
@@ -2238,11 +2286,19 @@ export function ThreadGitPanel({
               <div
                 ref={changesRef}
                 className="thread-git-changes"
-              data-empty={listReady && fileCount === 0 || undefined}
-              data-has-commit={showCommitBox || undefined}
-              data-list-resized={listResized || undefined}
-              style={{ '--thread-git-list-height': `${listHeight}%` } as React.CSSProperties}
-            >
+                data-native-find="true"
+                data-empty={listReady && fileCount === 0 || undefined}
+                data-has-commit={showCommitBox || undefined}
+                data-list-resized={listResized || undefined}
+                style={{ '--thread-git-list-height': `${listHeight}%` } as React.CSSProperties}
+                onKeyDown={event => {
+                  if (diff && matchesModKey(event) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setFindOpen(true);
+                  }
+                }}
+              >
               {showCommitBox && isWide ? (
                 <div className="thread-git-commit-slot">
                   <CommitBox
@@ -2728,7 +2784,11 @@ export function ThreadGitPanel({
                                 ? gt('allChangesUnstagedOne')
                                 : gt('allChangesUnstagedSection', { n: formatNumber(regularUnstagedFiles.length) })}
                             </strong>
-                            <span>{gt('allChangesUnstagedHint')}</span>
+                            <span>
+                              {grouped.staged.length > 0
+                                ? gt('allChangesUnstagedHint')
+                                : gt('allChangesUnstagedWillCommitAll')}
+                            </span>
                           </div>
                           <ReviewPatch
                             patch={unstagedDiff.patch}

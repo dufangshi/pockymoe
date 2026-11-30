@@ -298,3 +298,24 @@ export function fileChange(code: string, other = ' '): FileChange {
     default: return 'changed';
   }
 }
+
+const CONFLICT_MARKER_LINE = /^(<{7}(?:\s|$)|={7}\s*$|>{7}(?:\s|$))/;
+
+/** True when a parsed diff file still contains unresolved Git conflict markers
+    (`<<<<<<<`, `=======`, `>>>>>>>`) in the working tree. Deleted marker lines
+    (`-` / `--`) are ignored so resolved edits do not trigger false positives. */
+export function patchFileHasConflictMarkers(file: PatchFile | null | undefined): boolean {
+  if (!file) return false;
+  if (file.conflictBlocks && file.conflictBlocks.length > 0) return true;
+  for (const line of file.lines) {
+    if (line.kind === 'hunk' || line.kind === 'meta' || line.kind === 'note' || line.kind === 'del') continue;
+    if (file.combined) {
+      if (/^-+/.test(line.text)) continue;
+      const stripped = line.text.replace(/^[ +]{1,3}/, '');
+      if (CONFLICT_MARKER_LINE.test(stripped)) return true;
+    } else if (CONFLICT_MARKER_LINE.test(line.text.slice(1))) {
+      return true;
+    }
+  }
+  return false;
+}

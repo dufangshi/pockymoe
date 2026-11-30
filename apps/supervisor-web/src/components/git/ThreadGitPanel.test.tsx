@@ -515,7 +515,7 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     await waitFor(() => expect(vi.mocked(git.fetchThreadGitGraph).mock.calls.length).toBeGreaterThan(callsBefore));
   });
 
-  it('shows static Repository and Working directory names (no menus) for a single repo and single checkout', async () => {
+  it('shows one compact static name (no duplicate labels or menus) for a single repo and single checkout with equal names', async () => {
     vi.mocked(git.fetchThreadWorkingContext).mockResolvedValue({
       configuredCwd: '/home/ubuntu/dev/remoteCodex',
       primaryWorkingCopyId: 'only',
@@ -539,10 +539,11 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     });
     render(<ThreadGitPanel threadId="thread" canWrite />);
     await screen.findByText('diff only');
-    expect(screen.getByTestId('git-repo-static')).toHaveTextContent('RepositoryremoteCodex');
-    expect(screen.getByTestId('git-working-dir-static')).toHaveTextContent('Working directoryremoteCodex');
+    expect(screen.getByTestId('git-repo-static')).toHaveTextContent('remoteCodex');
+    expect(screen.queryByTestId('git-working-dir-static')).toBeNull();
     expect(screen.queryByTestId('git-repo-trigger')).toBeNull();
     expect(screen.queryByTestId('git-working-dir-trigger')).toBeNull();
+    expect(document.querySelector('.thread-git-where')?.hasAttribute('data-single-context')).toBe(true);
   });
 
   it('separates Repository and Working directory menus, shows badges and missing remove, resets scope, and shows skeleton while switching', async () => {
@@ -983,6 +984,9 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
       expect(btn).toBeDisabled();
     }
 
+    // G2-04: disabled sync row is hidden while merge conflicts block sync
+    expect(screen.queryByRole('button', { name: 'More Git actions' })).toBeNull();
+
     // Selecting conflicted file shows ConflictDiffView with Current vs Incoming bands (not green additions)
     fireEvent.click(within(conflictGroup).getByRole('button', { name: 'View diff for docs/guide.md' }));
     const conflictDiff = await screen.findByTestId('git-conflict-diff');
@@ -991,8 +995,24 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
     expect(conflictDiff).toHaveTextContent('Incoming change (feat/incoming)');
     expect(conflictDiff).toHaveTextContent('incoming change line');
 
-    // Mark as resolved calls git/stage
-    fireEvent.click(within(conflictDiff).getByRole('button', { name: 'Mark docs/guide.md as resolved' }));
+    // G2-08: per-file "Mark as resolved" is secondary (only "Ask agent to resolve" is primary)
+    const markBtn = within(conflictDiff).getByRole('button', { name: 'Mark docs/guide.md as resolved' });
+    expect(markBtn).not.toHaveAttribute('data-action-tone', 'primary');
+    expect(document.querySelectorAll('[data-action-tone="primary"]')).toHaveLength(1);
+
+    // G2-08: refuses direct git/stage while conflict markers remain; Cancel keeps it unstaged
+    fireEvent.click(markBtn);
+    const guardDialog = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+    expect(guardDialog).toHaveTextContent('Conflict markers remain');
+    expect(git.gitWrite).not.toHaveBeenCalled();
+    fireEvent.click(within(guardDialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByText('Conflict markers remain')).toBeNull());
+    expect(git.gitWrite).not.toHaveBeenCalled();
+
+    // Explicit second step ("Mark anyway") proceeds to git/stage
+    fireEvent.click(markBtn);
+    const confirmAnyway = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+    fireEvent.click(within(confirmAnyway).getByRole('button', { name: 'Mark anyway' }));
     await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith(
       'thread',
       'git/stage',
@@ -1110,12 +1130,14 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
     fireEvent.click(screen.getByRole('button', { name: 'Refresh Git status' }));
     await screen.findByTestId('git-notice-offline');
     expect(screen.getByRole('textbox', { name: 'Commit message' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'More Git actions' })).toBeDisabled();
+    // G2-04: disabled sync action row is hidden while offline
+    expect(screen.queryByRole('button', { name: 'More Git actions' })).toBeNull();
 
     // Browser / reconnect event automatically recovers
     act(() => { window.dispatchEvent(new Event('online')); });
     await waitFor(() => expect(screen.queryByTestId('git-notice-offline')).toBeNull());
     expect(screen.getByRole('textbox', { name: 'Commit message' })).not.toBeDisabled();
+    expect(screen.getByRole('button', { name: 'More Git actions' })).toBeEnabled();
   });
 
   it('G1-13: shows plain-language errors with collapsible Details, clears on copy switch, and puts CommitBox errors inline', async () => {
@@ -1247,5 +1269,130 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
     fireEvent.click(screen.getByRole('button', { name: 'Working copy details' }));
     const shareDetails = document.querySelector('.thread-git-details')!;
     expect(shareDetails.textContent).toContain('Selecting a working copy here only changes this view.');
+  });
+
+  it('G2-04 & G2-08 & G2-09 & G2-11: hides blocked sync row, stages resolved conflicts directly, disambiguates equal triggers, and corrects zero-staged hint', async () => {
+    // 1. G2-11: zero staged + 1 unstaged shows truthful "included when committing all" copy
+    vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({
+      workingCopyId: 'a',
+      branch: 'feature/a',
+      head: 'abc1234',
+      files: [{ path: 'src/unstaged.ts', indexStatus: ' ', worktreeStatus: 'M' }],
+      truncated: false,
+    });
+    vi.mocked(git.fetchThreadGitDiff).mockImplementation(async (_tid, _wc, input) => ({
+      workingCopyId: 'a',
+      area: input.area,
+      patch: input.area === 'index'
+        ? ''
+        : 'diff --git a/src/unstaged.ts b/src/unstaged.ts\n--- a/src/unstaged.ts\n+++ b/src/unstaged.ts\n@@ -1 +1 @@\n-old\n+new\n',
+      truncated: false,
+    }));
+    const { unmount } = render(<ThreadGitPanel threadId="thread" canWrite />);
+    const unstagedSection = await screen.findByTestId('git-all-unstaged-section');
+    expect(unstagedSection).toHaveTextContent('Not staged separately · included when committing all');
+    expect(unstagedSection).not.toHaveTextContent('Not included in the next commit');
+    act(() => setLocale('zh-CN'));
+    expect(unstagedSection).toHaveTextContent('未单独暂存 · 提交时将一并包含');
+    expect(unstagedSection).not.toHaveTextContent('不含在本次提交中');
+    act(() => setLocale('en'));
+    unmount();
+
+    // 2. G2-04: detached HEAD hides disabled sync bar and folds notice body behind Details
+    vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({
+      workingCopyId: 'a',
+      branch: null,
+      head: 'deadbeef1234',
+      files: [{ path: 'src/app.rs', indexStatus: ' ', worktreeStatus: 'M' }],
+      truncated: false,
+    });
+    const detachedView = render(<ThreadGitPanel threadId="thread" canWrite />);
+    const detachedNotice = await screen.findByTestId('git-notice-detached');
+    expect(screen.queryByRole('button', { name: 'More Git actions' })).toBeNull();
+    expect(within(detachedNotice).queryByText(/belong to no branch/)).toBeNull();
+    fireEvent.click(within(detachedNotice).getByRole('button', { name: 'Details' }));
+    expect(within(detachedNotice).getByText(/belong to no branch/)).toBeVisible();
+    detachedView.unmount();
+
+    // 3. G2-08: resolved file with no remaining conflict markers stages directly without confirmation dialog
+    vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({
+      workingCopyId: 'a',
+      branch: 'feature/a',
+      head: 'abc1234',
+      operation: 'merge',
+      conflicted: ['docs/clean.md'],
+      files: [{ path: 'docs/clean.md', indexStatus: 'U', worktreeStatus: 'U' }],
+      truncated: false,
+    });
+    vi.mocked(git.fetchThreadGitDiff).mockResolvedValue({
+      workingCopyId: 'a',
+      area: 'worktree',
+      patch: 'diff --git a/docs/clean.md b/docs/clean.md\n--- a/docs/clean.md\n+++ b/docs/clean.md\n@@ -1 +1 @@\n-old\n+merged clean line\n',
+      truncated: false,
+    });
+    vi.mocked(git.gitWrite).mockResolvedValueOnce({
+      status: {
+        workingCopyId: 'a',
+        branch: 'feature/a',
+        head: 'abc1234',
+        operation: 'merge',
+        conflicted: [],
+        files: [{ path: 'docs/clean.md', indexStatus: 'M', worktreeStatus: ' ' }],
+        truncated: false,
+      },
+    });
+    const resolvedView = render(<ThreadGitPanel threadId="thread" canWrite />);
+    const resolveBtns = await screen.findAllByRole('button', { name: 'Mark docs/clean.md as resolved' });
+    fireEvent.click(resolveBtns[0]!);
+    await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith(
+      'thread',
+      'git/stage',
+      { workingCopyId: 'a', paths: ['docs/clean.md'], confirmRunning: false },
+      undefined,
+    ));
+    expect(screen.queryByText('Conflict markers remain')).toBeNull();
+    resolvedView.unmount();
+
+    // 4. G2-09: multi-repo + multi-dir with equal names keeps distinct visible short/full labels;
+    //    single-repo + multi-dir with equal names renders only the single working-dir trigger.
+    vi.mocked(git.fetchThreadWorkingContext).mockResolvedValue({
+      configuredCwd: '/dev/acme-app',
+      primaryWorkingCopyId: 'wc-main',
+      workingCopies: [
+        { id: 'wc-main', repositoryId: 'r1', repositoryPath: '/dev/acme-app', repositoryName: 'acme-app', path: '/dev/acme-app', branch: 'main', head: '1111111', managed: false, source: 'configured', lastObservedAt: null, exists: true },
+        { id: 'wc-wt', repositoryId: 'r1', repositoryPath: '/dev/acme-app', repositoryName: 'acme-app', path: '/dev/acme-app.wt/feat', branch: 'feat/x', head: '2222222', managed: true, source: 'created', lastObservedAt: null, exists: true },
+        { id: 'wc-r2', repositoryId: 'r2', repositoryPath: '/dev/side-tool', repositoryName: 'side-tool', path: '/dev/side-tool', branch: 'main', head: '3333333', managed: false, source: 'observed', lastObservedAt: null, exists: true },
+      ],
+      observations: [],
+    });
+    vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({
+      workingCopyId: 'wc-main',
+      branch: 'main',
+      head: '1111111',
+      files: [],
+      truncated: false,
+    });
+    const bothMenus = render(<ThreadGitPanel threadId="thread" canWrite />);
+    const repoTrigger = await screen.findByTestId('git-repo-trigger');
+    const dirTrigger = screen.getByTestId('git-working-dir-trigger');
+    expect(repoTrigger.querySelector('.thread-git-field-label .is-short')?.textContent).toBe('Repo');
+    expect(dirTrigger.querySelector('.thread-git-field-label .is-short')?.textContent).toBe('Dir');
+    expect(repoTrigger.getAttribute('aria-label')).not.toBe(dirTrigger.getAttribute('aria-label'));
+    bothMenus.unmount();
+
+    // Single repo + multi-dir where active dir name === repo name: only 1 control rendered
+    vi.mocked(git.fetchThreadWorkingContext).mockResolvedValue({
+      configuredCwd: '/dev/acme-app',
+      primaryWorkingCopyId: 'wc-main',
+      workingCopies: [
+        { id: 'wc-main', repositoryId: 'r1', repositoryPath: '/dev/acme-app', repositoryName: 'acme-app', path: '/dev/acme-app', branch: 'main', head: '1111111', managed: false, source: 'configured', lastObservedAt: null, exists: true },
+        { id: 'wc-wt', repositoryId: 'r1', repositoryPath: '/dev/acme-app', repositoryName: 'acme-app', path: '/dev/acme-app.wt/feat', branch: 'feat/x', head: '2222222', managed: true, source: 'created', lastObservedAt: null, exists: true },
+      ],
+      observations: [],
+    });
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+    await screen.findByTestId('git-working-dir-trigger');
+    expect(screen.queryByTestId('git-repo-static')).toBeNull();
+    expect(screen.queryByTestId('git-repo-trigger')).toBeNull();
   });
 });

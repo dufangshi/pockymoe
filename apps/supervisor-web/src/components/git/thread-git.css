@@ -72,12 +72,12 @@
 /* Header line 1: explicit Repository & Working directory controls, branch picker, short HEAD + copy, details & refresh. */
 .thread-git-where {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 6px;
   flex: none;
   min-width: 0;
-  min-height: 40px;
-  padding: 5px 6px 5px 10px;
+  min-height: 34px;
+  padding: 3px 6px 3px 8px;
   border-bottom: 1px solid var(--theme-border);
 }
 
@@ -85,16 +85,21 @@
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px 8px;
+  gap: 4px 6px;
   flex: 1 1 auto;
   min-width: 0;
+}
+
+.thread-git-where[data-single-context] .thread-git-where-main {
+  flex-wrap: nowrap;
 }
 
 .thread-git-selectors {
   display: inline-flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px 8px;
+  gap: 4px 6px;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
 }
@@ -103,19 +108,25 @@
 .thread-git-context-static {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
   max-width: 100%;
-  min-height: 28px;
-  padding: 0 7px;
+  min-height: 26px;
+  padding: 0 6px;
   border-radius: 6px;
   color: var(--theme-fg);
   font: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
 }
 
 .thread-git-context-static {
   padding-inline: 2px 4px;
+}
+
+.thread-git-context-sep {
+  flex: none;
+  color: var(--theme-fg-muted);
+  font-size: 11.5px;
 }
 
 .thread-git-context-trigger {
@@ -148,13 +159,17 @@
 .thread-git-field-label {
   flex: none;
   color: var(--theme-fg-muted);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 500;
+}
+
+.thread-git-field-label .is-short {
+  display: none;
 }
 
 .thread-git-field-value {
   min-width: 0;
-  max-width: 160px;
+  max-width: 150px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -165,8 +180,48 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
+}
+
+/* Compact single-row location + branch inside standard desktop docks (~460–619px) */
+@container thread-git (max-width: 619px) {
+  .thread-git-where-main {
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+
+  .thread-git-selectors {
+    flex-wrap: nowrap;
+    gap: 4px;
+  }
+
+  .thread-git-field-label .is-full {
+    display: none;
+  }
+
+  .thread-git-field-label .is-short {
+    display: inline;
+  }
+
+  .thread-git-selectors[data-count='2'] .thread-git-field-value {
+    max-width: 78px;
+  }
+
+  .thread-git-ref-group {
+    flex: 1 1 auto;
+  }
+
+  .thread-git-head code {
+    font-size: 11.5px;
+  }
+}
+
+@container thread-git (max-width: 440px) {
+  .thread-git-where:not([data-single-context]) .thread-git-head {
+    display: none;
+  }
 }
 
 .thread-git-context-menu {
@@ -400,13 +455,14 @@
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
-  min-height: 28px;
-  padding: 0 7px;
+  min-height: 26px;
+  padding: 0 6px;
   border: 1px solid transparent;
   border-radius: 6px;
   background: transparent;
   color: var(--theme-fg);
   font: inherit;
+  font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -472,8 +528,8 @@
   gap: 8px;
   flex: none;
   min-width: 0;
-  min-height: 40px;
-  padding: 5px 10px;
+  min-height: 34px;
+  padding: 3px 8px;
   border-bottom: 1px solid var(--theme-border);
   background: var(--theme-surface);
 }
@@ -502,8 +558,8 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  min-height: 28px;
-  padding: 0 10px;
+  min-height: 26px;
+  padding: 0 9px;
   border: 0;
   background: transparent;
   color: inherit;
@@ -524,8 +580,8 @@
   display: inline-grid;
   place-items: center;
   flex: none;
-  width: 28px;
-  min-height: 28px;
+  width: 26px;
+  min-height: 26px;
   padding: 0;
   border: 0;
   border-left: 1px solid color-mix(in oklch, currentColor 20%, transparent);
@@ -788,11 +844,11 @@
 .thread-git-nav-bar {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
   flex: none;
   min-width: 0;
-  padding: 6px 10px;
+  padding: 4px 8px;
   border-bottom: 1px solid var(--theme-border);
 }
 
@@ -802,16 +858,17 @@
   max-width: 100%;
 }
 
-.thread-git-top-views {
+.thread-git-panel .product-segmented.thread-git-top-views {
   flex: none;
   flex-wrap: nowrap;
+  padding: 2px;
 }
 
-.thread-git-top-views .product-segment {
-  min-height: 28px;
-  padding-inline: 10px;
-  gap: 5px;
-  font-size: 12.5px;
+.thread-git-panel .product-segmented.thread-git-top-views .product-segment {
+  min-height: 24px;
+  padding-inline: 8px;
+  gap: 4px;
+  font-size: 12px;
 }
 
 .thread-git-view-count {
@@ -825,10 +882,10 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex: 1 1 160px;
+  flex: 1 1 120px;
   min-width: 0;
   max-width: 280px;
-  min-height: 30px;
+  min-height: 28px;
   margin-left: auto;
   padding: 0 8px;
   border: 1px solid var(--theme-border);
@@ -836,7 +893,7 @@
   background: var(--theme-surface);
   color: var(--theme-fg);
   font: inherit;
-  font-size: 12.5px;
+  font-size: 12px;
   text-align: left;
   cursor: pointer;
 }
@@ -1140,8 +1197,8 @@
   align-items: center;
   gap: 6px;
   flex: none;
-  min-height: 32px;
-  padding: 2px 6px 2px 8px;
+  min-height: 28px;
+  padding: 1px 6px 1px 8px;
   border-bottom: 1px solid var(--theme-border);
   background: var(--theme-panel);
   color: var(--theme-fg-muted);
@@ -1209,8 +1266,8 @@
   display: flex;
   align-items: center;
   gap: 4px;
-  min-height: 28px;
-  padding: 2px 6px 2px 6px;
+  min-height: 25px;
+  padding: 1px 6px;
   background: var(--theme-surface);
   color: var(--theme-fg-soft);
   font-size: 11.5px;
@@ -2207,14 +2264,19 @@
     --thread-git-head: 44px;
   }
 
-  .thread-git-where { min-height: 48px; }
-  .thread-git-context-trigger { min-height: 36px; }
-  .thread-git-branch-button { min-height: 40px; }
-  .thread-git-action-line { min-height: 48px; }
-  .thread-git-split-main, .thread-git-split-caret { min-height: 40px; }
-  .thread-git-split-caret { width: 40px; }
-  .thread-git-scope-trigger { min-height: 40px; max-width: none; }
-  .thread-git-top-views .product-segment { min-height: 40px; font-size: 13px; }
+  .thread-git-where { min-height: 36px; }
+  .thread-git-context-trigger { min-height: 30px; }
+  .thread-git-branch-button { min-height: 28px; }
+  .thread-git-action-line { min-height: 34px; padding: 2px 6px; }
+  .thread-git-split-main, .thread-git-split-caret { min-height: 28px; }
+  .thread-git-split-caret { width: 32px; }
+  .thread-git-nav-bar { flex-wrap: nowrap; padding: 3px 6px; gap: 5px; }
+  .thread-git-scope-trigger { flex: 1 1 0; min-width: 0; min-height: 30px; max-width: none; font-size: 12px; }
+  .thread-git-panel .product-segmented.thread-git-top-views .product-segment { min-height: 26px; padding-inline: 7px; font-size: 12px; }
+  .thread-git-summary { min-height: 28px; padding-block: 0; }
+  .thread-git-summary .thread-git-icon { width: 28px; height: 28px; }
+  .thread-git-group-head { min-height: 28px; padding-block: 0; }
+  .thread-git-group-head .thread-git-row-icon { width: 28px; height: 28px; }
   .thread-git-recent { min-height: 40px; }
   .thread-git-link, .thread-git-all, .thread-git-button { min-height: 40px; }
   .thread-git-base input:not([type='checkbox']):not([type='radio']) { min-height: 40px; font-size: 16px; }

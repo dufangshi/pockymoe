@@ -255,6 +255,7 @@ export function useThreadInspector({
           ? translate('schedules.title')
           : (panel && shown === webPanelView(panel) ? panel.label : et('title')),
     subtitle: thread.title,
+    compactHeader: Boolean(shownBuiltIn && switchItems.length > 1),
     actions: shownBuiltIn && switchItems.length > 1
       ? <InspectorSwitch items={switchItems} value={shownBuiltIn} onChange={setView} />
       : undefined,

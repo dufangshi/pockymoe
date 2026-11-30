@@ -115,6 +115,7 @@ export function WorkingCopySelectors({
   const multiDir = visibleCopies.length > 1;
 
   const activeDirName = pathBaseName(activeEntry.copy.path);
+  const sameName = activeRepo.name === activeDirName;
   const workspaceRepo = groups.find(g => g.isWorkspace) ?? groups[0];
   const otherRepos = groups.filter(g => g.repositoryId !== workspaceRepo?.repositoryId);
 
@@ -124,79 +125,134 @@ export function WorkingCopySelectors({
     if (target) onSelectCopy(target.copy.id);
   };
 
+  // Avoid repeating identical repository & working-directory labels side by side:
+  // - Single repo & single dir: collapse into one compact static control.
+  // - One menu + one static with identical names: render only the interactive menu.
+  // - Both menus (or distinct names): always show distinct icons and compact visible labels.
+  const singleStaticContext = !multiRepo && !multiDir;
+  const showRepoControl = multiRepo || singleStaticContext || !sameName;
+  const showDirControl = multiDir || (!singleStaticContext && !sameName);
+  const selectorCount = (showRepoControl ? 1 : 0) + (showDirControl ? 1 : 0);
+
   return (
-    <div className="thread-git-selectors" data-testid="git-context-selectors">
-      {/* Repository ("仓库") */}
-      {multiRepo ? (
-        <button
-          ref={repoTriggerRef}
-          type="button"
-          className="thread-git-context-trigger"
-          data-testid="git-repo-trigger"
-          aria-label={`${gt('repoLabel')}: ${activeRepo.name} — ${gt('switchRepository')}`}
-          aria-haspopup="menu"
-          aria-expanded={repoOpen}
-          title={activeRepo.path}
-          onClick={() => { setDirOpen(false); setRepoOpen(value => !value); }}
-          onKeyDown={event => {
-            if (!repoOpen && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
-              event.preventDefault();
-              setDirOpen(false);
-              setRepoOpen(true);
-            }
-          }}
-        >
-          <FolderGit2 size={13} aria-hidden="true" className="thread-git-context-icon" />
-          <span className="thread-git-field-label">{gt('repoLabel')}</span>
-          <span className="thread-git-field-value">{activeRepo.name}</span>
-          <ChevronDown size={13} aria-hidden="true" className="thread-git-context-caret" />
-        </button>
-      ) : (
-        <span className="thread-git-context-static" data-testid="git-repo-static" title={activeRepo.path}>
-          <FolderGit2 size={13} aria-hidden="true" className="thread-git-context-icon" />
-          <span className="thread-git-field-label">{gt('repoLabel')}</span>
-          <span className="thread-git-field-value">{activeRepo.name}</span>
-        </span>
-      )}
+    <div
+      className="thread-git-selectors"
+      data-testid="git-context-selectors"
+      data-count={selectorCount}
+      data-single-context={singleStaticContext || undefined}
+    >
+      {/* Repository ("仓库"), or combined compact single-repo/single-dir label */}
+      {showRepoControl ? (
+        multiRepo ? (
+          <button
+            ref={repoTriggerRef}
+            type="button"
+            className="thread-git-context-trigger"
+            data-testid="git-repo-trigger"
+            aria-label={`${gt('repoLabel')}: ${activeRepo.name} — ${gt('switchRepository')}`}
+            aria-haspopup="menu"
+            aria-expanded={repoOpen}
+            title={activeRepo.path}
+            onClick={() => { setDirOpen(false); setRepoOpen(value => !value); }}
+            onKeyDown={event => {
+              if (!repoOpen && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+                event.preventDefault();
+                setDirOpen(false);
+                setRepoOpen(true);
+              }
+            }}
+          >
+            <FolderGit2 size={13} aria-hidden="true" className="thread-git-context-icon" />
+            <span className="thread-git-field-label" aria-hidden="true">
+              <span className="is-full">{gt('repoLabel')}</span>
+              <span className="is-short">{gt('repoShortLabel')}</span>
+            </span>
+            <span className="thread-git-field-value">{activeRepo.name}</span>
+            <ChevronDown size={13} aria-hidden="true" className="thread-git-context-caret" />
+          </button>
+        ) : singleStaticContext ? (
+          <span
+            className="thread-git-context-static is-combined"
+            data-testid="git-repo-static"
+            data-missing={!activeEntry.exists || undefined}
+            aria-label={sameName
+              ? `${gt('repoLabel')}: ${activeRepo.name}`
+              : `${gt('repoLabel')}: ${activeRepo.name}, ${gt('workingDirLabel')}: ${activeDirName}`}
+            title={activeEntry.copy.path}
+          >
+            <FolderGit2 size={13} aria-hidden="true" className="thread-git-context-icon" />
+            <span className="thread-git-field-value">{activeRepo.name}</span>
+            {!sameName ? (
+              <>
+                <span className="thread-git-context-sep" aria-hidden="true">/</span>
+                <span
+                  className="thread-git-field-value is-dir"
+                  data-testid="git-working-dir-static"
+                  data-missing={!activeEntry.exists || undefined}
+                >
+                  {activeDirName}
+                </span>
+              </>
+            ) : null}
+          </span>
+        ) : (
+          <span className="thread-git-context-static" data-testid="git-repo-static" title={activeRepo.path}>
+            <FolderGit2 size={13} aria-hidden="true" className="thread-git-context-icon" />
+            <span className="thread-git-field-label" aria-hidden="true">
+              <span className="is-full">{gt('repoLabel')}</span>
+              <span className="is-short">{gt('repoShortLabel')}</span>
+            </span>
+            <span className="thread-git-field-value">{activeRepo.name}</span>
+          </span>
+        )
+      ) : null}
 
       {/* Working directory ("工作目录") */}
-      {multiDir ? (
-        <button
-          ref={dirTriggerRef}
-          type="button"
-          className="thread-git-context-trigger"
-          data-testid="git-working-dir-trigger"
-          data-missing={!activeEntry.exists || undefined}
-          aria-label={`${gt('workingDirLabel')}: ${activeDirName} — ${gt('switchWorkingDir')}`}
-          aria-haspopup="menu"
-          aria-expanded={dirOpen}
-          title={activeEntry.copy.path}
-          onClick={() => { setRepoOpen(false); setDirOpen(value => !value); }}
-          onKeyDown={event => {
-            if (!dirOpen && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
-              event.preventDefault();
-              setRepoOpen(false);
-              setDirOpen(true);
-            }
-          }}
-        >
-          <FolderOpen size={13} aria-hidden="true" className="thread-git-context-icon" />
-          <span className="thread-git-field-label">{gt('workingDirLabel')}</span>
-          <span className="thread-git-field-value">{activeDirName}</span>
-          <ChevronDown size={13} aria-hidden="true" className="thread-git-context-caret" />
-        </button>
-      ) : (
-        <span
-          className="thread-git-context-static"
-          data-testid="git-working-dir-static"
-          data-missing={!activeEntry.exists || undefined}
-          title={activeEntry.copy.path}
-        >
-          <FolderOpen size={13} aria-hidden="true" className="thread-git-context-icon" />
-          <span className="thread-git-field-label">{gt('workingDirLabel')}</span>
-          <span className="thread-git-field-value">{activeDirName}</span>
-        </span>
-      )}
+      {showDirControl ? (
+        multiDir ? (
+          <button
+            ref={dirTriggerRef}
+            type="button"
+            className="thread-git-context-trigger"
+            data-testid="git-working-dir-trigger"
+            data-missing={!activeEntry.exists || undefined}
+            aria-label={`${gt('workingDirLabel')}: ${activeDirName} — ${gt('switchWorkingDir')}`}
+            aria-haspopup="menu"
+            aria-expanded={dirOpen}
+            title={activeEntry.copy.path}
+            onClick={() => { setRepoOpen(false); setDirOpen(value => !value); }}
+            onKeyDown={event => {
+              if (!dirOpen && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+                event.preventDefault();
+                setRepoOpen(false);
+                setDirOpen(true);
+              }
+            }}
+          >
+            <FolderOpen size={13} aria-hidden="true" className="thread-git-context-icon" />
+            <span className="thread-git-field-label" aria-hidden="true">
+              <span className="is-full">{gt('workingDirLabel')}</span>
+              <span className="is-short">{gt('workingDirShortLabel')}</span>
+            </span>
+            <span className="thread-git-field-value">{activeDirName}</span>
+            <ChevronDown size={13} aria-hidden="true" className="thread-git-context-caret" />
+          </button>
+        ) : (
+          <span
+            className="thread-git-context-static"
+            data-testid="git-working-dir-static"
+            data-missing={!activeEntry.exists || undefined}
+            title={activeEntry.copy.path}
+          >
+            <FolderOpen size={13} aria-hidden="true" className="thread-git-context-icon" />
+            <span className="thread-git-field-label" aria-hidden="true">
+              <span className="is-full">{gt('workingDirLabel')}</span>
+              <span className="is-short">{gt('workingDirShortLabel')}</span>
+            </span>
+            <span className="thread-git-field-value">{activeDirName}</span>
+          </span>
+        )
+      ) : null}
 
       {/* Repository menu portal */}
       {repoOpen && repoPos && createPortal(

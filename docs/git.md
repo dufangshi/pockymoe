@@ -25,20 +25,27 @@ The header uses two lines:
    exist appear last, greyed, labelled "Directory missing" with a **Remove**
    action when the owner can forget them via `POST .../git/forgetWorkingCopy`,
    or hidden when read-only). When a thread has one repository and one checkout,
-   neither is a menu: just the labelled names. Beside them sit the searchable
+   neither is a menu and identical repository/directory names collapse to a
+   single compact chip beside the branch picker on one row (both desktop and
+   phone); when one menu and one static label share the same name, only the
+   interactive menu renders; when both menus appear at narrow or phone widths,
+   each keeps a distinct icon, accessible name, and compact prefix label
+   (**Repo** / **Dir** or **仓库** / **目录**) so two triggers are never
+   identical. Beside them sit the searchable
    branch picker (`combobox` via `useMenuKeyboard`; excludes symbolic remote
    `HEAD` refs like `origin` / `origin/HEAD`; shows `current` / `remote` /
    `default` badges and `↑n ↓n` counts; marks branches already checked out in
    another working directory as non-switchable with direct **Open thread** or
    **Switch directory** actions; warns on dirty-tree checkout with **Bring
    changes along** vs **Stash & switch**; and pins **New branch…** with a
-   base-branch selector at the bottom), short HEAD ID with a copy button,
-   **Details** (`ⓘ`) and refresh. On phones under 640px, the location line
-   arranges into two compact rows — Row 1 holds compact Repository and Working
-   directory controls beside **Details** (`ⓘ`) and refresh, while Row 2 gives
-   the branch picker the full width and moves the short HEAD ID + copy into the
-   Details drawer so neither repository nor branch names collapse into cramped
-   fragments. Switching checkouts immediately updates the header, shows a
+   base-branch selector at the bottom), short HEAD ID with a copy button (shown
+   inline on desktop docks and always available in the Details drawer),
+   **Details** (`ⓘ`) and refresh. On phones under 640px, a
+   single-checkout header keeps the chip, branch picker, **Details** (`ⓘ`), and
+   refresh on one compact row, while multi-repository or multi-checkout headers
+   use two compact rows (Row 1: labelled Repository/Working directory triggers +
+   **Details** and refresh; Row 2: full-width branch picker, with short HEAD ID
+   in Details). Switching checkouts immediately updates the header, shows a
    list/diff skeleton, keeps the active view (**Changes** / **History** /
    **PR**) while rebinding PR/History to the new checkout, resets the Changes
    scope to **Uncommitted changes (working copy)**, and surfaces any failure or
@@ -58,9 +65,11 @@ The header uses two lines:
    ahead/behind state visible even when the working tree is dirty alongside a
    quiet uncommitted-file hint — **Publish branch** when no upstream exists,
    **Pull ↓n** when behind, **Push ↑n** when ahead, **Sync ↓n ↑m** when
-   diverged, **Up to date** (disabled, with last fetch time when known) when
-   synced, or disabled with a clear reason when offline, conflicted, detached,
-   or not a Git repository. Clicking **Sync ↓n ↑m** on a diverged branch opens
+   diverged, or **Up to date** (disabled, with last fetch time when known) when
+   synced; in blocked states (device offline, missing directory, unresolved
+   conflicts, or detached `HEAD`) the disabled sync row is hidden so the
+   compact notice below owns state and recovery actions without extra vertical
+   chrome. Clicking **Sync ↓n ↑m** on a diverged branch opens
    a strategy dialog choosing **Merge**, **Rebase**, or **Fetch only** (each
    explained in one sentence). Pulling on a dirty tree offers **Stash, pull,
    restore** and leaves the stash intact if the pull stops with conflicts so
@@ -93,7 +102,11 @@ The header uses two lines:
    conflict takeover, or refresh. Commit, hook-rejection (expanded by default so
    hook output is immediately readable), and message-generation failures
    (including partial commit-succeeded / push-rejected outcomes) render inline
-   inside the commit box via the same `GitNotice` component.
+   inside the commit box via the same `GitNotice` component. Top header notices
+   stay compact (one line + actions) with explanatory copy folded behind
+   **Details**; when raw output is expanded, the **Copy details** button sits
+   directly on the actions row beside **Hide details** with no empty bar above
+   `<pre>`.
 
 Below the header, a three-way segmented control (`product-segmented`) picks
 between **Changes** (default), **History** and **PR** (only when the PR slot is
@@ -104,7 +117,11 @@ and `+a −b`), or **Compare with \<base\>** (defaulting to the repository's def
 In **Uncommitted changes (working copy)**, one file list separates conflicted
 files (`U*`, `*U`, `AA`, `DD`) into a dedicated top **Merge conflicts · resolve
 first** group (never duplicating them into Staged or Changes, with per-file
-**Open file** and **Mark as resolved** via `git/stage`), followed by two
+**Open file** and secondary **Mark as resolved** via `git/stage` — leaving
+**Ask agent to resolve** as the sole primary CTA — which checks the live
+working-tree diff for remaining `<<<<<<<` / `=======` / `>>>>>>>` conflict
+markers and refuses direct staging with a confirmed **Mark anyway** second step
+if markers remain), followed by two
 collapsible groups — **Staged Changes (n)** (with bulk Unstage all) and
 **Changes (n)** (including untracked files, with bulk Stage all and Discard
 all…). A remembered **Flat list / Tree view** toggle (`pockymoe.git.fileView`)
@@ -115,8 +132,9 @@ is disabled with a visible reason. Combined conflict diffs (`diff --cc` /
 change** cards (`ConflictDiffView`) rather than green additions. When viewing
 **All diffs** with uncommitted changes, the diff pane keeps both staged and
 unstaged patches and renders labelled sections (**Merge conflicts**, **Staged
-changes · Included in the next commit**, and **Unstaged changes · Not included
-in the next commit**) whose counts match the header totals. Each file takes one
+changes · Included in the next commit**, and **Unstaged changes**, labelled
+**Not included in the next commit** when staged changes exist or **Not staged
+separately · included when committing all** when nothing is staged) whose counts match the header totals. Each file takes one
 line: status letter, middle-truncated name (`MiddleName`), separate rename
 origin (`← old_name`) and middle-truncated directory (`MiddleName`, never
 `direction: rtl`), `+a −d` (or "Binary"), and icon actions (open file, discard,
