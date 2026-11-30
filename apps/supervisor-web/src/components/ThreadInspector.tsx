@@ -1,12 +1,14 @@
 import { PullRequestsPanel } from './git/pr/PullRequestsPanel';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { AppWindow, Box, Code2, GitBranch } from 'lucide-react';
+import { AppWindow, Box, CalendarClock, Code2, GitBranch, PanelRight } from 'lucide-react';
 import type { WebPanelContribution, WorkbenchInspector, WorkbenchToolPanel } from '@pockymoe/thread-ui';
 import { StatusMark } from '@pockymoe/thread-ui';
-import { useI18n } from '@pockymoe/thread-ui/i18n';
+import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { ThreadDto } from '@pockymoe/shared';
 import { environmentText as et } from '../lib/environmentI18n';
+import { useSchedulesAttention } from '../lib/schedules/data';
+import { SchedulesContent } from '../pages/SchedulesPage';
 import { ThreadGitPanel } from './git/ThreadGitPanel';
 import { ThreadIsolationPanel, isolationMenuLabel, useIsolationAttention } from './environments/ThreadIsolationPanel';
 import { requestMark } from './environments/ui';
@@ -14,21 +16,65 @@ import { WebPanelView } from './WebPanelView';
 import { webPanelView } from './webPanels';
 import './thread-inspector.css';
 
-export type InspectorView = 'git' | 'isolation' | `panel:${string}`;
-// Only which inspector was open is remembered (per browser), never its content.
+export type DockBuiltInView = 'git' | 'isolation' | 'schedules';
+export type InspectorView = DockBuiltInView | `panel:${string}`;
+
+// Open state and last-used built-in view are stored separately (per browser):
+// closing the dock clears open state so reload does not reopen it, while
+// retaining the last-used built-in view so pressing the single rail entry
+// returns to where the reader left off (default: Git).
 const STORAGE_KEY = 'pockymoe.workbench.inspector';
-const readView = (): InspectorView | null => {
-  try { const value = localStorage.getItem(STORAGE_KEY); return value === 'git' || value === 'isolation' ? value : null; } catch { return null; }
+const LAST_VIEW_KEY = 'pockymoe.workbench.inspector.last';
+
+const isBuiltInView = (value: string | null | undefined): value is DockBuiltInView =>
+  value === 'git' || value === 'isolation' || value === 'schedules';
+
+const readOpenView = (): DockBuiltInView | null => {
+  try {
+    const value = localStorage.getItem(STORAGE_KEY);
+    return isBuiltInView(value) ? value : null;
+  } catch {
+    return null;
+  }
 };
 
+const readLastView = (): DockBuiltInView => {
+  try {
+    const value = localStorage.getItem(LAST_VIEW_KEY);
+    if (isBuiltInView(value)) return value;
+    const open = localStorage.getItem(STORAGE_KEY);
+    return isBuiltInView(open) ? open : 'git';
+  } catch {
+    return 'git';
+  }
+};
+
+const attentionRank = (status: string | undefined) =>
+  status === 'failed' ? 3 : status === 'waiting' ? 2 : status === 'running' ? 1 : 0;
+
 /**
- * The workbench's right dock for Git and isolation. Left stays navigation (rail
- * and thread list), the center the conversation; this dock inspects the open
- * thread beside it without covering it. The rail toggles each view, Files shares
- * the dock (opening one closes the other) and on a phone the dock is a full
- * view that Back closes (docs/ui-principles.md §4).
+ * The workbench's right dock for Git, isolated environments, schedules and
+ * plugin web panels. Left stays navigation (rail and thread list), the center
+ * the conversation; this dock inspects the open thread beside it without
+ * covering it. A single rail entry toggles the built-in views (reopening the
+ * last-used view, defaulting to Git), the dock header switches between them,
+ * Files shares the dock (opening one closes the other) and on a phone the dock
+ * is a full view that Back closes (docs/ui-principles.md §4).
  */
-export function useThreadInspector({ thread, deviceId, canManage, gitAvailable, isolationAvailable, webPanels = [], filesOpen, closeFiles, onReviewQuote, onAskAgent, onOpenFile }: {
+export function useThreadInspector({
+  thread,
+  deviceId,
+  canManage,
+  gitAvailable,
+  isolationAvailable,
+  schedulesAvailable = canManage,
+  webPanels = [],
+  filesOpen,
+  closeFiles,
+  onReviewQuote,
+  onAskAgent,
+  onOpenFile,
+}: {
   thread: Pick<ThreadDto, 'id' | 'title' | 'status' | 'agentId' | 'provider' | 'providerSessionId' | 'updatedAt' | 'parentThreadId'> | null | undefined;
   deviceId: string | null | undefined;
   onAskAgent?: ((prompt: string) => void) | undefined;
@@ -37,6 +83,7 @@ export function useThreadInspector({ thread, deviceId, canManage, gitAvailable, 
   canManage: boolean;
   gitAvailable: boolean;
   isolationAvailable: boolean;
+  schedulesAvailable?: boolean;
   /** Plugin web panels this reader may open here (`visibleWebPanels`). */
   webPanels?: WebPanelContribution[];
   filesOpen: boolean;
@@ -49,70 +96,272 @@ export function useThreadInspector({ thread, deviceId, canManage, gitAvailable, 
   // `?pr=URL` (from the Pull requests page's "Open beside thread") opens the
   // Git dock on that PR's review once; the URL keeps no other dock state.
   const pullRequest = new URLSearchParams(useLocation().search).get('pr') ?? undefined;
-  const [view, setViewState] = useState<InspectorView | null>(() => pullRequest ? 'git' : readView());
+  const [view, setViewState] = useState<InspectorView | null>(() => pullRequest ? 'git' : readOpenView());
+  const [lastView, setLastView] = useState<DockBuiltInView>(() => pullRequest ? 'git' : readLastView());
+
   const setView = useCallback((next: InspectorView | null) => {
     setViewState(next);
     // A web panel is not reopened by a reload: opening one starts its service.
     if (next?.startsWith('panel:')) return;
-    try { if (next) localStorage.setItem(STORAGE_KEY, next); else localStorage.removeItem(STORAGE_KEY); } catch { /* Optional preference. */ }
+    if (isBuiltInView(next)) {
+      setLastView(next);
+      try {
+        localStorage.setItem(STORAGE_KEY, next);
+        localStorage.setItem(LAST_VIEW_KEY, next);
+      } catch {
+        /* Optional preference. */
+      }
+      return;
+    }
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      /* Optional preference. */
+    }
   }, []);
+
   // Files and the inspectors share the dock: Files opening closes an inspector,
-  // and forgets it, so a reload does not bring back the view Files replaced.
+  // and forgets open state, so a reload does not bring back the view Files replaced.
   useEffect(() => { if (filesOpen) setView(null); }, [filesOpen, setView]);
-  useEffect(() => { if (pullRequest) setViewState('git'); }, [pullRequest]);
+  useEffect(() => {
+    if (pullRequest) {
+      setViewState('git');
+      setLastView('git');
+    }
+  }, [pullRequest]);
+
+  const builtInViews: DockBuiltInView[] = [
+    ...(gitAvailable ? (['git'] as const) : []),
+    ...(isolationAvailable ? (['isolation'] as const) : []),
+    ...(schedulesAvailable ? (['schedules'] as const) : []),
+  ];
+
   const panel = webPanels.find(entry => webPanelView(entry) === view);
-  const shown: InspectorView | null = view === 'git' && gitAvailable ? 'git' : view === 'isolation' && isolationAvailable ? 'isolation' : panel ? webPanelView(panel) : null;
-  const attention = useIsolationAttention(isolationAvailable ? thread?.id : undefined, thread?.status, deviceId, shown === 'isolation');
-  const toggle = (next: InspectorView) => {
-    if (shown === next) { setView(null); return; }
+  const shown: InspectorView | null =
+    view === 'git' && gitAvailable ? 'git'
+      : view === 'isolation' && isolationAvailable ? 'isolation'
+        : view === 'schedules' && schedulesAvailable ? 'schedules'
+          : panel ? webPanelView(panel) : null;
+  const shownBuiltIn = isBuiltInView(shown) ? shown : null;
+
+  const isolationAttention = useIsolationAttention(
+    isolationAvailable ? thread?.id : undefined,
+    thread?.status,
+    deviceId,
+    shown === 'isolation',
+  );
+  const isolationMark = isolationAttention ? requestMark(isolationAttention.state) : undefined;
+  const schedulesAttention = useSchedulesAttention(
+    schedulesAvailable ? thread?.id : undefined,
+    deviceId,
+    schedulesAvailable,
+    shown === 'schedules',
+  );
+
+  const combinedAttention = attentionRank(isolationMark) >= attentionRank(schedulesAttention?.status)
+    ? isolationMark
+    : schedulesAttention?.status;
+
+  const toggleBuiltInDock = () => {
+    if (shownBuiltIn) { setView(null); return; }
     // Files stays open when the reader keeps unsaved documents: then nothing switches.
+    if (filesOpen && closeFiles() === false) return;
+    const target = builtInViews.includes(lastView) ? lastView : builtInViews[0];
+    if (target) setView(target);
+  };
+
+  const toggleWebPanel = (next: `panel:${string}`) => {
+    if (shown === next) { setView(null); return; }
     if (filesOpen && closeFiles() === false) return;
     setView(next);
   };
-  const isolationLabel = isolationMenuLabel(attention);
+
+  const isolationLabel = isolationMenuLabel(isolationAttention);
+  const schedulesLabel = schedulesAttention ? schedulesAttention.label : translate('schedules.title');
+
+  const viewSummary = builtInViews
+    .map(item => (item === 'git' ? 'Git' : item === 'isolation' ? et('shortTitle') : translate('schedules.title')))
+    .join(' · ');
+  const attentionReasons = [
+    isolationAttention ? isolationLabel : null,
+    schedulesAttention ? schedulesAttention.label : null,
+  ].filter(Boolean).join(' · ');
+  const dockShortLabel = translate('workbench.threadDock');
+  const dockLabel = attentionReasons
+    ? translate('workbench.threadDockAttention', { reason: attentionReasons })
+    : dockShortLabel;
+  const dockTooltip = attentionReasons
+    ? `${translate('workbench.threadDockWithViews', { views: viewSummary })} · ${attentionReasons}`
+    : translate('workbench.threadDockWithViews', { views: viewSummary });
+
   const toolPanels: WorkbenchToolPanel[] = [
-    ...(gitAvailable ? [{ id: 'git', label: 'Git', icon: <GitBranch data-icon="git" />, active: shown === 'git', onToggle: () => toggle('git') }] : []),
-    ...(isolationAvailable ? [{ id: 'isolation', label: isolationLabel, active: shown === 'isolation', onToggle: () => toggle('isolation'),
-      attention: attention ? requestMark(attention.state) : undefined,
-      icon: <IsolationIcon attention={attention ? requestMark(attention.state) : undefined} /> }] : []),
-    ...webPanels.map(entry => ({ id: webPanelView(entry), label: entry.label, active: shown === webPanelView(entry),
-      onToggle: () => toggle(webPanelView(entry)),
-      icon: entry.icon === 'code' ? <Code2 data-icon="web-panel" aria-hidden="true" /> : <AppWindow data-icon="web-panel" aria-hidden="true" /> })),
+    ...(builtInViews.length > 0 ? [{
+      id: 'thread-dock',
+      label: dockLabel,
+      shortLabel: dockShortLabel,
+      tooltip: dockTooltip,
+      active: Boolean(shownBuiltIn),
+      attention: combinedAttention,
+      icon: <DockRailIcon attention={combinedAttention} />,
+      onToggle: toggleBuiltInDock,
+    }] : []),
+    ...webPanels.map(entry => ({
+      id: webPanelView(entry),
+      label: entry.label,
+      active: shown === webPanelView(entry),
+      onToggle: () => toggleWebPanel(webPanelView(entry)),
+      icon: entry.icon === 'code'
+        ? <Code2 data-icon="web-panel" aria-hidden="true" />
+        : <AppWindow data-icon="web-panel" aria-hidden="true" />,
+    })),
   ];
+
+  const switchItems: InspectorSwitchItem[] = builtInViews.map(id => {
+    if (id === 'git') {
+      return { id, label: 'Git', ariaLabel: 'Git', title: 'Git', icon: <GitBranch aria-hidden="true" /> };
+    }
+    if (id === 'isolation') {
+      return {
+        id,
+        label: et('shortTitle'),
+        ariaLabel: isolationLabel,
+        title: isolationLabel,
+        icon: <Box aria-hidden="true" />,
+        attention: isolationMark,
+      };
+    }
+    return {
+      id,
+      label: translate('schedules.title'),
+      ariaLabel: schedulesLabel,
+      title: schedulesLabel,
+      icon: <CalendarClock aria-hidden="true" />,
+      attention: schedulesAttention?.status,
+    };
+  });
+
   const scope = `${deviceId ?? 'local'}:${thread?.id ?? ''}`;
   const inspector: WorkbenchInspector | null = shown && thread ? {
     id: shown,
-    title: shown === 'git' ? 'Git' : panel && shown === webPanelView(panel) ? panel.label : et('title'),
+    title: shown === 'git'
+      ? 'Git'
+      : shown === 'isolation'
+        ? et('title')
+        : shown === 'schedules'
+          ? translate('schedules.title')
+          : (panel && shown === webPanelView(panel) ? panel.label : et('title')),
     subtitle: thread.title,
-    actions: gitAvailable && isolationAvailable && (shown === 'git' || shown === 'isolation') ? <InspectorSwitch value={shown} onChange={setView} isolationLabel={isolationLabel} attention={attention ? requestMark(attention.state) : undefined} /> : undefined,
+    actions: shownBuiltIn && switchItems.length > 1
+      ? <InspectorSwitch items={switchItems} value={shownBuiltIn} onChange={setView} />
+      : undefined,
     // Keyed by device and thread: switching threads never shows the previous
-    // thread's diff, request or decision target.
+    // thread's diff, request, schedules scope or decision target.
     content: shown === 'git'
       ? <ThreadGitPanel key={`git:${scope}:${turnId ?? ''}:${pullRequest ?? ''}`} initialTurnId={turnId} initialPullRequest={pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onAskAgent={onAskAgent} onOpenFile={onOpenFile} onOpenThread={targetId => navigate(deviceId ? `/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(targetId)}` : `/threads/${encodeURIComponent(targetId)}`)} threadId={thread.id} deviceId={deviceId} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} />
-      : shown === 'isolation' || !panel || !deviceId
-        ? <ThreadIsolationPanel key={`isolation:${scope}`} thread={thread} deviceId={deviceId} canManage={canManage} />
-        : <WebPanelView key={`${shown}:${scope}`} deviceId={deviceId} threadId={thread.id} panel={panel} />,
+      : shown === 'schedules'
+        ? <SchedulesContent key={`schedules:${scope}`} dock contextDeviceId={deviceId} contextThreadId={thread.id} />
+        : shown === 'isolation' || !panel || !deviceId
+          ? <ThreadIsolationPanel key={`isolation:${scope}`} thread={thread} deviceId={deviceId} canManage={canManage} />
+          : <WebPanelView key={`${shown}:${scope}`} deviceId={deviceId} threadId={thread.id} panel={panel} />,
     onClose: () => setView(null),
   } : null;
-  return { toolPanels, inspector, openTurn: (id: string) => { if (filesOpen && closeFiles() === false) return; setTurnId(id); setView('git'); } };
+
+  return {
+    toolPanels,
+    inspector,
+    openTurn: (id: string) => {
+      if (filesOpen && closeFiles() === false) return;
+      setTurnId(id);
+      setView('git');
+    },
+  };
 }
 
-/** The isolation entry's icon. A request that needs a look carries the thread
-    status mark itself (waiting bubble, running ring, failed diamond), so it is
-    told apart by shape in every theme (docs/ui-principles.md §6). */
-function IsolationIcon({ attention }: { attention: string | undefined }) {
-  return <span className="inspector-rail-icon" data-attention={attention}>
-    <Box data-icon="isolation" aria-hidden="true" />
-    {attention ? <span className="inspector-attention-mark" aria-hidden="true"><StatusMark status={attention} /></span> : null}
-  </span>;
+/** Single rail entry icon for the right thread dock (Git, isolated environments,
+    schedules). Any view needing attention shows the highest-priority thread
+    status mark itself (failed diamond, waiting bubble, running ring; UI §6). */
+function DockRailIcon({ attention }: { attention: string | undefined }) {
+  return (
+    <span className="inspector-rail-icon" data-attention={attention}>
+      <PanelRight data-icon="thread-dock" aria-hidden="true" />
+      {attention ? <span className="inspector-attention-mark" aria-hidden="true"><StatusMark status={attention} /></span> : null}
+    </span>
+  );
 }
 
-/** Switch the dock between Git and isolation without leaving it. */
-function InspectorSwitch({ value, onChange, isolationLabel, attention }: { value: 'git' | 'isolation'; onChange(view: InspectorView): void; isolationLabel: string; attention: string | undefined }) {
-  return <div className="inspector-switch" role="group" aria-label={et('inspectorViews')}>
-    <button type="button" aria-pressed={value === 'git'} aria-label="Git" title="Git" onClick={() => onChange('git')}><GitBranch aria-hidden="true" /></button>
-    <button type="button" aria-pressed={value === 'isolation'} aria-label={isolationLabel} title={isolationLabel} onClick={() => onChange('isolation')}>
-      <IsolationIcon attention={attention} />
-    </button>
-  </div>;
+interface InspectorSwitchItem {
+  id: DockBuiltInView;
+  label: string;
+  ariaLabel: string;
+  title: string;
+  icon: ReactNode;
+  attention?: string | undefined;
+}
+
+/** Three-way view switch inside the dock header: icons and names, tooltips,
+    `aria-pressed`, per-view attention marks, and arrow/Home/End navigation. */
+function InspectorSwitch({
+  items,
+  value,
+  onChange,
+}: {
+  items: InspectorSwitchItem[];
+  value: DockBuiltInView;
+  onChange(view: DockBuiltInView): void;
+}) {
+  const buttonRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const activeIndex = items.findIndex((_, index) => buttonRefs.current[index] === document.activeElement);
+    const currentIndex = activeIndex >= 0 ? activeIndex : items.findIndex(item => item.id === value);
+    if (currentIndex < 0) return;
+    let nextIndex = -1;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') {
+      nextIndex = (currentIndex + 1) % items.length;
+    } else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      nextIndex = (currentIndex - 1 + items.length) % items.length;
+    } else if (event.key === 'Home') {
+      nextIndex = 0;
+    } else if (event.key === 'End') {
+      nextIndex = items.length - 1;
+    }
+    if (nextIndex < 0) return;
+    event.preventDefault();
+    const target = items[nextIndex]!;
+    buttonRefs.current[nextIndex]?.focus();
+    onChange(target.id);
+  };
+
+  return (
+    <div
+      className="inspector-switch"
+      role="group"
+      aria-label={et('inspectorViews')}
+      data-testid="inspector-switch"
+      onKeyDown={onKeyDown}
+    >
+      {items.map((item, index) => (
+        <button
+          key={item.id}
+          ref={node => { buttonRefs.current[index] = node; }}
+          type="button"
+          data-dock-view={item.id}
+          data-attention={item.attention}
+          aria-pressed={value === item.id}
+          aria-label={item.ariaLabel}
+          title={item.title}
+          onClick={() => onChange(item.id)}
+        >
+          <span className="inspector-switch-icon" aria-hidden="true">
+            {item.icon}
+          </span>
+          <span className="inspector-switch-label">{item.label}</span>
+          {item.attention ? (
+            <span className="inspector-switch-attention" aria-hidden="true">
+              <StatusMark status={item.attention} />
+            </span>
+          ) : null}
+        </button>
+      ))}
+    </div>
+  );
 }

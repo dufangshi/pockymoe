@@ -181,6 +181,29 @@ export function needsAttention(row: ScheduleRow): boolean {
   return failedRun(a.lastRun);
 }
 
+/** Scope device loads down to one thread (for the thread dock's "This thread" view). */
+export function scopeLoadsToThread(loads: DeviceLoad[], deviceKey: string, threadId: string): DeviceLoad[] {
+  const matches = (a: DeviceAutomationDto) => a.threadId === threadId || a.thread?.id === threadId;
+  return loads
+    .filter(load => load.device.key === deviceKey)
+    .map(load => {
+      if (load.status === 'ok') return { ...load, automations: load.automations.filter(matches) };
+      if (load.cached) return { ...load, cached: { ...load.cached, automations: load.cached.automations.filter(matches) } };
+      return load;
+    });
+}
+
+/** Attention mark for a device's schedules: failed run ('failed') beats paused-with-reason / orphan ('waiting'). */
+export function schedulesAttentionStatus(automations: DeviceAutomationDto[]): 'failed' | 'waiting' | undefined {
+  let waiting = false;
+  for (const a of automations) {
+    if (a.state === 'cancelled') continue;
+    if (failedRun(a.lastRun)) return 'failed';
+    if (!a.thread || (a.state === 'paused' && Boolean(pauseReason(a.error)))) waiting = true;
+  }
+  return waiting ? 'waiting' : undefined;
+}
+
 export function matchesScheduleFilter(row: ScheduleRow, filter: ScheduleFilter): boolean {
   switch (filter) {
     case 'all': return true;

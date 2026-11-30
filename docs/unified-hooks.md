@@ -285,11 +285,34 @@ for per-thread history and lifetime statistics.
 
 ## Schedules view
 
-The Web page **Schedules** (`/schedules`) lists every automation of the
-signed-in account: in relay mode across all of the account's own devices
-(devices shared with you are left out: their schedules belong to their owner),
-in local mode those of this device. It is in the account menu, on the desktop
-rail after Devices, and in local mode's navigation menu.
+The Web **Schedules** view (`SchedulesContent`, `pages/SchedulesPage.tsx`) lists
+every automation of the signed-in account: in relay mode across all of the
+account's own devices (devices shared with you are left out: their schedules
+belong to their owner), in local mode those of this device.
+
+- Where it lives:
+  - **Thread right dock** (`ThreadInspector.tsx`): inside any owned thread,
+    Schedules shares the right dock with **Git** and **Isolated environments**
+    behind a single rail entry (**Thread panel**, which reopens the last-used of
+    the three views, defaulting to Git, and closes when pressed again) and a
+    three-way header view switch with icons, names, tooltips, `aria-pressed`,
+    arrow/Home/End keys, and per-view `StatusMark` attention badges (the single
+    rail entry aggregates them into one mark; phone layouts expose the same
+    single entry in Thread tools / More sheet). In the thread dock,
+    `SchedulesContent` opens **scoped to the current thread by default** (**This
+    thread** vs **All devices** / **All threads** one-click switch, hiding
+    redundant thread names and headings in thread scope and offering a one-click
+    switch to all devices when the thread has none yet); **New schedule**
+    preselects the current device and thread. At dock widths (360–900 px) the
+    list switches between stacked three-line cards (< 740 px) and the four-column
+    table (≥ 740 px) by container width, selection mode's action bar sticks to
+    the dock's bottom, and `Esc` exits selection mode before closing the dock.
+  - **Full account-wide page** (`/schedules`): stays reachable from the account
+    menu (`RelayUserMenu`), from the desktop rail on pages without a thread dock
+    (Thread map, Devices, Workspaces, `/schedules`, Account settings, Orgs,
+    Projects — hidden on thread routes where the dock entry replaces it), from
+    local mode's navigation menu (`AppShellNavigationMenu`), and via direct
+    `/schedules` links.
 
 - Data path: the browser asks each online device for `GET /api/automations`
   through the relay, like other per-device pages; the relay stores nothing about

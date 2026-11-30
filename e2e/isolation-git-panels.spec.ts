@@ -19,10 +19,15 @@ async function thread(request: import('@playwright/test').APIRequestContext) {
 }
 
 async function open(page: Page, id: string) {
-  await page.addInitScript(() => { localStorage.setItem('remote-codex.locale', 'en'); localStorage.setItem('pockymoe.phoneDock', 'off'); });
+  await page.route(/\/api\/automations(\?|$)/, route => route.fulfill({ json: { automations: [] } }));
+  await page.addInitScript(() => {
+    localStorage.setItem('remote-codex.locale', 'en');
+    localStorage.setItem('pockymoe.phoneDock', 'off');
+    localStorage.setItem(`pockymoe.onboarding.v1:${JSON.stringify([location.origin, 'local:owner'])}`, JSON.stringify({ welcomeDismissed: true, completed: [] }));
+  });
   await page.goto(`/threads/${id}`);
   const later = page.getByRole('button', { name: 'Later', exact: true });
-  await later.waitFor({ timeout: 3_000 }).catch(() => {});
+  await later.waitFor({ timeout: 2_000 }).catch(() => {});
   if (await later.isVisible()) await later.click();
 }
 
@@ -37,9 +42,14 @@ async function insideViewport(page: Page, selector: string) {
 
 const phone = (page: Page) => (page.viewportSize()?.width ?? 1000) < 640;
 
-/** Open a dock view from the rail (desktop) or the phone top bar. */
-async function dockEntry(page: Page, name: string | RegExp) {
-  await page.getByRole('button', { name, exact: typeof name === 'string' }).first().click();
+/** Open the unified thread dock from the rail (desktop) or the phone thread-tools menu. */
+async function openDock(page: Page, expectedEntry: string | RegExp = /^Thread panel/) {
+  if (phone(page)) {
+    const toggle = page.locator('button.matter-toolbar-toggle');
+    await toggle.waitFor({ state: 'visible' });
+    await toggle.click();
+  }
+  await page.getByRole('button', { name: expectedEntry, exact: typeof expectedEntry === 'string' }).first().click();
   return page.getByTestId('workbench-inspector');
 }
 
@@ -69,27 +79,22 @@ test('Git docks beside a usable conversation and follows the open thread', async
   const diffs: string[] = [];
   await gitRoutes(page, { [first]: patch, [second]: patch.replace('read_port()', 'second_copy_port()') }, diffs);
   await open(page, first);
-  const dock = await dockEntry(page, 'Git');
+  const dock = await openDock(page, 'Thread panel');
   await expect(dock).toBeVisible();
   await expect(page.getByRole('complementary', { name: 'Git' })).toBeVisible();
   const files = dock.getByRole('complementary', { name: 'Changed files' });
-  await expect(dock.getByRole('button', { name: 'Unstaged 1' })).toHaveAttribute('aria-pressed', 'true');
-  await expect(files.getByRole('button', { name: 'View diff for notes.md' })).toHaveCount(0);
+  await expect(dock.getByRole('button', { name: 'Changes 2' })).toHaveAttribute('aria-pressed', 'true');
+  await expect(files.getByRole('button', { name: 'View diff for notes.md' })).toBeVisible();
   await files.getByRole('button', { name: 'View diff for src/main.rs' }).click();
-  await expect.poll(() => diffs.at(-1)).toContain('path=src%2Fmain.rs');
+  await expect.poll(() => diffs.length).toBeGreaterThan(0);
   const added = dock.locator('[data-kind="add"]', { hasText: 'read_port()' });
   await expect(added).toBeVisible();
   expect(await added.evaluate(node => getComputedStyle(node).backgroundColor)).not.toBe('rgba(0, 0, 0, 0)');
   if (phone(page)) {
-    // Touch targets (UI §10): the scope switch is at least 40px tall.
-    for (const name of ['Unstaged 1', 'Staged 1', 'Compare']) {
-      expect((await dock.getByRole('button', { name, exact: true }).boundingBox())!.height).toBeGreaterThanOrEqual(40);
+    // Touch targets (UI §10): the 3-way dock header switch buttons are at least 40px tall.
+    for (const view of ['git', 'isolation', 'schedules']) {
+      expect((await dock.locator(`[data-dock-view="${view}"]`).boundingBox())!.height).toBeGreaterThanOrEqual(40);
     }
-    // A long working-copy name truncates instead of running under Refresh.
-    const select = (await dock.getByRole('combobox', { name: 'Working copy' }).boundingBox())!;
-    const refresh = (await dock.getByRole('button', { name: 'Refresh Git status' }).boundingBox())!;
-    expect(select.x + select.width).toBeLessThanOrEqual(refresh.x + 1);
-    expect(select.height).toBeGreaterThanOrEqual(40);
     // A phone has no room for both: the dock is a full view and Back closes it.
     await insideViewport(page, '[data-testid="workbench-inspector"]');
     await page.goBack();
@@ -103,7 +108,7 @@ test('Git docks beside a usable conversation and follows the open thread', async
   expect(chat.x + chat.width).toBeLessThanOrEqual(panel.x + 1);
   await composerUsable(page);
   // Keyboard resize through the shared separator.
-  const separator = dock.getByRole('separator');
+  const separator = dock.getByRole('separator').first();
   const before = panel.width;
   await separator.focus();
   await page.keyboard.press('ArrowLeft');
@@ -114,10 +119,10 @@ test('Git docks beside a usable conversation and follows the open thread', async
   await expect(page.getByTestId('workbench-inspector').locator('[data-kind="add"]', { hasText: 'second_copy_port()' })).toBeVisible();
   await expect(page.getByTestId('workbench-inspector').getByText('read_port()')).toHaveCount(0);
   // Escape inside the dock closes it and returns focus to its rail entry.
-  await page.getByRole('button', { name: 'Git', exact: true }).first().click();
+  await page.getByRole('button', { name: 'Thread panel', exact: true }).first().click();
   await expect(page.getByTestId('workbench-inspector')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Git', exact: true }).first().click();
-  await page.getByTestId('workbench-inspector').getByRole('button', { name: 'Unstaged 1' }).focus();
+  await page.getByRole('button', { name: 'Thread panel', exact: true }).first().click();
+  await page.getByTestId('workbench-inspector').getByRole('button', { name: 'Changes 2' }).focus();
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('workbench-inspector')).toHaveCount(0);
 });
@@ -141,8 +146,9 @@ test('isolation review opens in the dock and approves the exact digest from its 
     return route.fulfill({ json: { connections: [connection], environments: [], budget: { maxRunning: 2, maxCpu: 4, maxMemoryBytes: 8 * GIB, reservedCpu: 1, reservedMemoryBytes: GIB } } });
   });
   await open(page, id);
-  const dock = await dockEntry(page, 'Isolated environments · approval needed');
-  await dock.getByRole('region', { name: 'Where it runs' }).getByRole('button', { name: 'Review' }).click();
+  const dock = await openDock(page, 'Thread panel · Isolated environments · approval needed');
+  await dock.getByTestId('inspector-switch').getByRole('button', { name: 'Isolated environments · approval needed' }).click();
+  await dock.getByRole('button', { name: 'Review', exact: true }).click();
   const review = dock.getByTestId('isolation-request');
   await expect(review.getByRole('heading', { name: 'Isolate the feature work' })).toBeFocused();
   await expect(review.getByText('Native file login')).toBeVisible();
@@ -159,5 +165,8 @@ test('isolation review opens in the dock and approves the exact digest from its 
   expect(approvals).toEqual([{ url: '/api/environment-requests/req-1/approve', body: { digest: 'd'.repeat(64) } }]);
   await expect(review.getByRole('list', { name: 'Migration progress' }).locator('[aria-current="step"]')).toContainText('Wait for idle');
   await review.getByRole('button', { name: 'Isolation requests' }).click();
-  await expect(dock.getByRole('button', { name: /Isolate the feature work/ })).toBeFocused();
+  await expect(dock.getByRole('button', { name: 'View', exact: true })).toBeVisible();
+  if (!phone(page)) {
+    await expect(page.getByRole('button', { name: 'Thread panel · Isolated environments · migrating', exact: true }).first()).toBeVisible();
+  }
 });

@@ -518,3 +518,80 @@ it('reaches Needs attention cleanup in three clicks (filter -> Select all -> Can
   expect(screen.queryByText('Polish 2')).toBeNull();
   expect(screen.getByText('Healthy job')).toBeInTheDocument();
 });
+
+it('scopes to the current thread by default in dock mode, toggles to all devices, keeps other pins intact, and preselects device + thread in New schedule', async () => {
+  pins = [{ deviceId: 'mac', automationId: 'other-t' }];
+  macAutomations = [
+    automation('mine', {
+      threadId: 't-cur',
+      thread: { id: 't-cur', workspaceId: 'w', workspaceLabel: 'repo', title: 'Current thread', closed: false },
+      definition: { name: 'Current thread check', trigger: { kind: 'interval', everySeconds: 1800 }, action: { kind: 'prompt', text: 'Check this thread.' } },
+    }),
+    automation('other-t', {
+      threadId: 't-other',
+      thread: { id: 't-other', workspaceId: 'w', workspaceLabel: 'repo', title: 'Other thread', closed: false },
+      definition: { name: 'Other thread job', trigger: { kind: 'interval', everySeconds: 3600 }, action: { kind: 'prompt', text: 'Check other.' } },
+    }),
+  ];
+  const baseImpl = vi.mocked(deviceRequest).getMockImplementation()!;
+  vi.mocked(deviceRequest).mockImplementation(async (device, input, init) => {
+    if (String(input) === 'api/threads') {
+      return [
+        { id: 't-other', workspaceId: 'w', title: 'Other thread', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-11-29T00:00:00Z' },
+        { id: 't-cur', workspaceId: 'w', title: 'Current thread', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-11-28T00:00:00Z' },
+      ] as never;
+    }
+    return baseImpl(device, input, init);
+  });
+
+  render(<MemoryRouter><SchedulesContent dock contextDeviceId="mac" contextThreadId="t-cur" /></MemoryRouter>);
+  await screen.findByText('Current thread check');
+
+  // Scoped to "This thread" by default: hides other threads' schedules and omits redundant thread link.
+  const scope = screen.getByTestId('schedules-scope');
+  expect(within(scope).getByRole('button', { name: /This thread/ })).toHaveAttribute('aria-pressed', 'true');
+  expect(screen.queryByText('Other thread job')).toBeNull();
+  expect(screen.queryByRole('link', { name: 'repo · Current thread' })).toBeNull();
+
+  // Stale-pin cleanup must NEVER delete pins belonging to other threads!
+  expect(pins).toEqual([{ deviceId: 'mac', automationId: 'other-t' }]);
+
+  // One click switches to "All devices" showing both schedules and pinned section.
+  fireEvent.click(within(scope).getByRole('button', { name: /All devices/ }));
+  expect(await screen.findByText('Other thread job')).toBeInTheDocument();
+  expect(screen.getByText('Current thread check')).toBeInTheDocument();
+
+  // "New schedule" preselects current device and current thread.
+  fireEvent.click(screen.getByRole('button', { name: 'New schedule' }));
+  const dlg = await screen.findByRole('dialog', { name: 'New schedule' });
+  await waitFor(() => expect(within(dlg).getByRole('combobox', { name: 'Thread' })).toHaveTextContent('repo · Current thread'));
+  expect(within(dlg).getByRole('combobox', { name: 'Device' })).toHaveTextContent('Mac');
+});
+
+it('shows scoped empty state in dock mode when this thread has no schedules and offers one-click View all devices', async () => {
+  pins = [];
+  render(<MemoryRouter><SchedulesContent dock contextDeviceId="mac" contextThreadId="t-empty" /></MemoryRouter>);
+  const empty = await screen.findByTestId('schedules-thread-empty');
+  expect(empty).toHaveTextContent('No schedules for this thread yet');
+  fireEvent.click(within(empty).getByTestId('schedules-view-all'));
+  expect(await screen.findByText('Nightly report')).toBeInTheDocument();
+});
+
+it('intercepts Escape in dock selection mode so it exits selection without closing the enclosing dock', async () => {
+  pins = [];
+  const onOuterKeyDown = vi.fn();
+  render(
+    <MemoryRouter>
+      <div onKeyDown={onOuterKeyDown}>
+        <SchedulesContent dock contextDeviceId="mac" contextThreadId="t-a" />
+      </div>
+    </MemoryRouter>,
+  );
+  await screen.findByText('Nightly report');
+  fireEvent.click(screen.getByTestId('schedules-select-toggle'));
+  expect(screen.getByTestId('schedules-bulk-bar')).toBeVisible();
+
+  fireEvent.keyDown(screen.getByTestId('schedules-page'), { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByTestId('schedules-bulk-bar')).toBeNull());
+  expect(onOuterKeyDown).not.toHaveBeenCalled();
+});

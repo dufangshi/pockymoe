@@ -43,6 +43,7 @@ import {
   controlAutomation,
   errorText,
   isBatchUnsupportedError,
+  notifySchedulesChanged,
   runAutomationNow,
   useScheduleLoads,
   useSchedulePins,
@@ -71,6 +72,7 @@ import {
   rangeSelectKeys,
   runStateLabel,
   scheduleCounts,
+  scopeLoadsToThread,
   timeTrigger,
   triggerZone,
   visibleSelectableRows,
@@ -106,8 +108,9 @@ function TriggerSummary({ row, nowMs }: { row: ScheduleRow; nowMs: number }) {
   const trigger = row.automation.definition.trigger;
   if (trigger.kind === 'cron') {
     const parts = describeCronParts(trigger.expression);
+    const full = `${parts.text} · ${trigger.timeZone}`;
     return (
-      <span className="schedule-row-trigger">
+      <span className="schedule-row-trigger" title={full}>
         {parts.isRawExpression ? <code className="schedule-mono">{parts.text}</code> : parts.text}
         {' · '}
         {trigger.timeZone}
@@ -115,13 +118,11 @@ function TriggerSummary({ row, nowMs }: { row: ScheduleRow; nowMs: number }) {
     );
   }
   if (trigger.kind === 'at') {
-    return (
-      <span className="schedule-row-trigger">
-        {translate('schedules.onceShort', { value1: formatShortInZone(trigger.at, undefined, nowMs) })}
-      </span>
-    );
+    const text = translate('schedules.onceShort', { value1: formatShortInZone(trigger.at, undefined, nowMs) });
+    return <span className="schedule-row-trigger" title={text}>{text}</span>;
   }
-  return <span className="schedule-row-trigger">{describeTrigger(trigger)}</span>;
+  const text = describeTrigger(trigger);
+  return <span className="schedule-row-trigger" title={text}>{text}</span>;
 }
 
 interface SectionSelectAll {
@@ -221,6 +222,7 @@ function SkeletonRows({ count = 3 }: { count?: number }) {
 function ScheduleRowView({
   row,
   showDevice,
+  hideThread = false,
   pins,
   nowMs,
   refreshTick,
@@ -238,6 +240,8 @@ function ScheduleRowView({
 }: {
   row: ScheduleRow;
   showDevice: boolean;
+  /** Omit the thread link on line 2 when already scoped to this thread in its dock. */
+  hideThread?: boolean;
   pins: Pins;
   nowMs: number;
   refreshTick: number;
@@ -549,10 +553,14 @@ function ScheduleRowView({
           </button>
           <div className="schedule-row-sub">
             <TriggerSummary row={row} nowMs={nowMs} />
-            <span className="schedule-sep" aria-hidden="true">·</span>
-            {href && !row.stale
-              ? <Link to={href} className="schedule-thread-link inline-flex items-center gap-1" data-opening={isOpening || undefined} aria-busy={isOpening || undefined} onClick={event => { if (href && isOpeningThread(href)) event.preventDefault(); }} title={threadLabel}>{isOpening ? <span className="thread-opening-ring" aria-hidden="true" /> : null}{threadLabel}</Link>
-              : <span className="schedule-thread-muted" title={threadLabel}>{threadLabel}</span>}
+            {(!hideThread || !a.thread) ? (
+              <>
+                <span className="schedule-sep" aria-hidden="true">·</span>
+                {href && !row.stale
+                  ? <Link to={href} className="schedule-thread-link inline-flex items-center gap-1" data-opening={isOpening || undefined} aria-busy={isOpening || undefined} onClick={event => { if (href && isOpeningThread(href)) event.preventDefault(); }} title={threadLabel}>{isOpening ? <span className="thread-opening-ring" aria-hidden="true" /> : null}{threadLabel}</Link>
+                  : <span className="schedule-thread-muted" title={threadLabel}>{threadLabel}</span>}
+              </>
+            ) : null}
             {showDevice ? (
               <>
                 <span className="schedule-sep" aria-hidden="true">·</span>
@@ -744,11 +752,36 @@ function groupNote(group: DeviceGroup) {
   }
 }
 
-export function SchedulesContent() {
+function hasOpenOverlay() {
+  return Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [role="menu"]')).some(el =>
+    !el.hasAttribute('inert')
+    && el.getAttribute('aria-hidden') !== 'true'
+    && el.getClientRects().length > 0
+    && getComputedStyle(el).visibility !== 'hidden',
+  );
+}
+
+export interface SchedulesContentProps {
+  /** Compact dock layout inside a thread's right dock (360–900 px). */
+  dock?: boolean;
+  /** Device holding the open thread when rendered inside a thread dock. */
+  contextDeviceId?: string | null | undefined;
+  /** Current thread ID when rendered inside a thread dock; scopes to "This thread" by default. */
+  contextThreadId?: string | null | undefined;
+}
+
+export function SchedulesContent({ dock = false, contextDeviceId, contextThreadId }: SchedulesContentProps = {}) {
   useI18n();
   const { loads, error, refresh, refreshDevice, refreshTick } = useScheduleLoads();
   const pins = useSchedulePins();
   const nowMs = useVisibleClock(true, 60_000);
+  const hasThreadScope = Boolean(dock && contextThreadId);
+  const targetDeviceKey = contextDeviceId ?? 'local';
+  const [scope, setScope] = useState<'thread' | 'all'>(() => (hasThreadScope ? 'thread' : 'all'));
+  useEffect(() => {
+    setScope(hasThreadScope ? 'thread' : 'all');
+  }, [hasThreadScope, targetDeviceKey, contextThreadId]);
+
   const [dialog, setDialog] = useState<{ duplicate: ScheduleRow | null } | null>(null);
   const [filter, setFilter] = useState<ScheduleFilter>('all');
   const [search, setSearch] = useState('');
@@ -771,8 +804,23 @@ export function SchedulesContent() {
   }, []);
 
   const relay = relayModeActive();
-  const view = useMemo(() => buildScheduleView(loads ?? [], pins.pins), [loads, pins.pins]);
+  const fullView = useMemo(() => buildScheduleView(loads ?? [], pins.pins), [loads, pins.pins]);
+  const fullCounts = useMemo(() => scheduleCounts(fullView), [fullView]);
+  const threadLoads = useMemo(
+    () => (hasThreadScope && contextThreadId ? scopeLoadsToThread(loads ?? [], targetDeviceKey, contextThreadId) : []),
+    [hasThreadScope, contextThreadId, loads, targetDeviceKey],
+  );
+  const threadView = useMemo(() => {
+    if (!hasThreadScope) return null;
+    const raw = buildScheduleView(threadLoads, pins.pins);
+    // Missing pins from other devices/threads belong in the full account view, not "This thread".
+    return { ...raw, pinned: raw.pinned.filter(item => !isMissingPin(item)) };
+  }, [hasThreadScope, threadLoads, pins.pins]);
+  const threadCounts = useMemo(() => (threadView ? scheduleCounts(threadView) : null), [threadView]);
+  const threadScoped = hasThreadScope && scope === 'thread';
+  const view = threadScoped && threadView ? threadView : fullView;
   const counts = useMemo(() => scheduleCounts(view), [view]);
+  const otherAttention = Math.max(0, fullCounts.attention - (threadCounts?.attention ?? 0));
 
   // If the selected filter drops to zero rows (e.g. last paused rule enabled), fall back to All.
   const activeFilter: ScheduleFilter =
@@ -786,9 +834,14 @@ export function SchedulesContent() {
     [view, activeFilter, search],
   );
 
-  // A pin whose automation its device no longer lists was cancelled elsewhere.
-  const stale = view.stalePins.map(pin => `${pin.deviceId}:${pin.automationId}`).join();
-  useEffect(() => { if (view.stalePins.length) void pins.remove(view.stalePins); }, [stale]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Stale-pin cleanup ALWAYS runs against the full account view, never a thread-scoped subset.
+  const stale = fullView.stalePins.map(pin => `${pin.deviceId}:${pin.automationId}`).join();
+  useEffect(() => { if (fullView.stalePins.length) void pins.remove(fullView.stalePins); }, [stale]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const refreshDeviceAndNotify = useCallback(async (key: string) => {
+    await refreshDevice(key);
+    notifySchedulesChanged(key === 'local' ? null : key);
+  }, [refreshDevice]);
 
   const visibleSelectable = useMemo(() => visibleSelectableRows(filtered), [filtered]);
   const visibleSelectableKeys = useMemo(() => visibleSelectable.map(row => row.key), [visibleSelectable]);
@@ -841,7 +894,7 @@ export function SchedulesContent() {
     if (!selecting) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== 'Escape' || bulkBusy) return;
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"]')) return;
+      if (hasOpenOverlay()) return;
       if (document.activeElement?.classList.contains('schedules-search-input') && search) return;
       event.preventDefault();
       exitSelection(true);
@@ -1002,7 +1055,7 @@ export function SchedulesContent() {
       const devicesToRefresh = [...byDevice.values()]
         .filter(({ rows }) => rows.some(r => succeededKeys.has(r.key)))
         .map(({ device }) => device.key);
-      await Promise.all(devicesToRefresh.map(key => refreshDevice(key)));
+      await Promise.all(devicesToRefresh.map(key => refreshDeviceAndNotify(key)));
     }
 
     const failedKeys = Object.keys(failedByKey);
@@ -1026,13 +1079,26 @@ export function SchedulesContent() {
       exitSelection(true);
     }
     setBulkBusy(false);
-  }, [bulkBusy, exitSelection, pins, refreshDevice]);
+  }, [bulkBusy, exitSelection, pins, refreshDeviceAndNotify]);
 
   const devices: ScheduleDevice[] = (loads ?? []).map(load => load.device);
   const manyDevices = devices.length > 1;
   const hasOnlineDevice = devices.some(device => device.online);
   const initialLoading = loads === null && !error;
-  const allLoadedEmpty = Boolean(loads && loads.length && view.total === 0 && loads.every(load => load.status === 'ok'));
+  const allLoadedEmpty = Boolean(loads && loads.length && fullView.total === 0 && loads.every(load => load.status === 'ok'));
+  const threadGroup = threadScoped ? (filtered.groups[0] ?? view.groups[0] ?? null) : null;
+  const threadRows = useMemo(
+    () => (threadScoped
+      ? [
+          ...filtered.pinned.filter((row): row is ScheduleRow => !isMissingPin(row)),
+          ...filtered.groups.flatMap(group => group.rows),
+        ]
+      : []),
+    [threadScoped, filtered],
+  );
+  const threadEmptyWithOthers = Boolean(
+    threadScoped && !initialLoading && (threadView?.total ?? 0) === 0 && fullView.total > 0 && threadGroup?.load.status === 'ok',
+  );
   const hideSingleLocalHeading = !relay && devices.length <= 1;
 
   const segments: Array<{ id: ScheduleFilter; label: string; count: number }> = [
@@ -1059,105 +1125,208 @@ export function SchedulesContent() {
 
   const pinnedRealRows = filtered.pinned.filter((row): row is ScheduleRow => !isMissingPin(row));
   const pinnedSelectAll = buildSectionSelectAll(pinnedRealRows, translate('schedules.selectAllOnDevice', { value1: translate('schedules.pinned') }));
+  const threadSelectAll = buildSectionSelectAll(threadRows, translate('schedules.scopeThisThread'));
   const showSuggestionBar = !selecting && (orphans.length > 0 || (activeFilter === 'attention' && visibleSelectable.length > 0));
 
   return (
-    <div className="schedules-page" data-testid="schedules-page" data-selecting={selecting || undefined}>
+    <div
+      className={dock ? 'schedules-page is-dock' : 'schedules-page'}
+      data-testid="schedules-page"
+      data-dock={dock || undefined}
+      data-scope={hasThreadScope ? scope : undefined}
+      data-selecting={selecting || undefined}
+      onKeyDown={event => {
+        // Inside the thread dock, Escape exits selection mode before closing the dock (UI §4).
+        if (event.key !== 'Escape' || !selecting || bulkBusy) return;
+        if (hasOpenOverlay()) return;
+        if (document.activeElement?.classList.contains('schedules-search-input') && search) return;
+        event.preventDefault();
+        event.stopPropagation();
+        exitSelection(true);
+      }}
+    >
       <span className="sr-only" role="status" aria-live="polite">{bulkAnnouncement}</span>
-      <div className="schedules-toolbar">
-        <div className="schedules-toolbar-left">
-          {view.total > 0 ? (
-            <div className="product-segmented is-compact schedules-filter" role="group" aria-label={translate('schedules.filterLabel')}>
-              {segments.map(item => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className="product-segment"
-                  aria-pressed={activeFilter === item.id}
-                  data-filter={item.id}
-                  onClick={() => setFilter(item.id)}
-                >
-                  <span>{item.label}</span>
-                  <span className={`schedules-filter-count${item.id === 'attention' ? ' is-attention' : ''}`}>{item.count}</span>
-                </button>
-              ))}
-            </div>
-          ) : null}
-          {view.total > 5 ? (
-            <div className="schedules-search">
-              <Search size={14} className="schedules-search-icon" aria-hidden="true" />
-              <input
-                type="search"
-                className="relay-input schedules-search-input"
-                value={search}
-                aria-label={translate('schedules.searchLabel')}
-                placeholder={translate('schedules.searchPlaceholder')}
-                onChange={event => setSearch(event.target.value)}
-                onKeyDown={event => {
-                  if (event.key === 'Escape' && search) {
-                    event.stopPropagation();
-                    setSearch('');
+      {hasThreadScope ? (
+        <div className="schedules-dock-top">
+          <div
+            className="product-segmented is-compact schedules-scope"
+            role="group"
+            aria-label={translate('schedules.scopeLabel')}
+            data-testid="schedules-scope"
+          >
+            <button
+              type="button"
+              className="product-segment"
+              aria-pressed={scope === 'thread'}
+              data-scope-option="thread"
+              onClick={() => setScope('thread')}
+            >
+              <span>{translate('schedules.scopeThisThread')}</span>
+              {loads !== null ? (
+                <span className={`schedules-filter-count${(threadCounts?.attention ?? 0) > 0 ? ' is-attention' : ''}`}>
+                  {threadView?.total ?? 0}
+                </span>
+              ) : null}
+            </button>
+            <button
+              type="button"
+              className="product-segment"
+              aria-pressed={scope === 'all'}
+              data-scope-option="all"
+              onClick={() => setScope('all')}
+            >
+              <span>{translate(relay ? 'schedules.scopeAllDevices' : 'schedules.scopeAllLocal')}</span>
+              {loads !== null ? (
+                <span className={`schedules-filter-count${scope === 'thread' && otherAttention > 0 ? ' is-attention' : ''}`}>
+                  {fullView.total}
+                </span>
+              ) : null}
+            </button>
+          </div>
+          <div className="schedules-toolbar-right">
+            {!filtered.pinned.length && pins.error ? <ErrorMark message={pins.error} /> : null}
+            {anySelectableInView ? (
+              <button
+                ref={selectButtonRef}
+                type="button"
+                className="relay-button-secondary schedules-select-btn"
+                aria-pressed={selecting}
+                data-testid="schedules-select-toggle"
+                disabled={bulkBusy}
+                onClick={() => {
+                  if (selecting) exitSelection(false);
+                  else {
+                    setSelecting(true);
+                    setExpandedKey(null);
+                    setBulkErrors({});
                   }
                 }}
-              />
-              {search ? (
+              >
+                <CheckSquare size={14} aria-hidden="true" />
+                <span>{translate(selecting ? 'schedules.exitSelect' : 'schedules.select')}</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="schedule-icon-button schedules-refresh-button"
+              aria-label={translate('schedules.refresh')}
+              title={translate('schedules.refresh')}
+              onClick={() => void refresh()}
+            >
+              <RefreshCw aria-hidden="true" />
+            </button>
+            <button
+              ref={newButtonRef}
+              type="button"
+              className="relay-button-primary schedules-new-btn inline-flex items-center gap-1.5 text-sm"
+              disabled={!hasOnlineDevice}
+              onClick={() => setDialog({ duplicate: null })}
+            >
+              <CalendarPlus aria-hidden="true" className="h-4 w-4" />
+              <span>{translate('schedules.new')}</span>
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {(!hasThreadScope || view.total > 0) ? (
+        <div className="schedules-toolbar">
+          <div className="schedules-toolbar-left">
+            {view.total > 0 ? (
+              <div className="product-segmented is-compact schedules-filter" role="group" aria-label={translate('schedules.filterLabel')}>
+                {segments.map(item => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className="product-segment"
+                    aria-pressed={activeFilter === item.id}
+                    data-filter={item.id}
+                    onClick={() => setFilter(item.id)}
+                  >
+                    <span>{item.label}</span>
+                    <span className={`schedules-filter-count${item.id === 'attention' ? ' is-attention' : ''}`}>{item.count}</span>
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            {view.total > 5 ? (
+              <div className="schedules-search">
+                <Search size={14} className="schedules-search-icon" aria-hidden="true" />
+                <input
+                  type="search"
+                  className="relay-input schedules-search-input"
+                  value={search}
+                  aria-label={translate('schedules.searchLabel')}
+                  placeholder={translate('schedules.searchPlaceholder')}
+                  onChange={event => setSearch(event.target.value)}
+                  onKeyDown={event => {
+                    if (event.key === 'Escape' && search) {
+                      event.stopPropagation();
+                      setSearch('');
+                    }
+                  }}
+                />
+                {search ? (
+                  <button
+                    type="button"
+                    className="schedules-search-clear"
+                    aria-label={translate('schedules.clearSearch')}
+                    title={translate('schedules.clearSearch')}
+                    onClick={() => setSearch('')}
+                  >
+                    <X size={14} aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
+          {!hasThreadScope ? (
+            <div className="schedules-toolbar-right">
+              {!filtered.pinned.length && pins.error ? <ErrorMark message={pins.error} /> : null}
+              {anySelectableInView ? (
                 <button
+                  ref={selectButtonRef}
                   type="button"
-                  className="schedules-search-clear"
-                  aria-label={translate('schedules.clearSearch')}
-                  title={translate('schedules.clearSearch')}
-                  onClick={() => setSearch('')}
+                  className="relay-button-secondary schedules-select-btn"
+                  aria-pressed={selecting}
+                  data-testid="schedules-select-toggle"
+                  disabled={bulkBusy}
+                  onClick={() => {
+                    if (selecting) exitSelection(false);
+                    else {
+                      setSelecting(true);
+                      setExpandedKey(null);
+                      setBulkErrors({});
+                    }
+                  }}
                 >
-                  <X size={14} aria-hidden="true" />
+                  <CheckSquare size={15} aria-hidden="true" />
+                  <span>{translate(selecting ? 'schedules.exitSelect' : 'schedules.select')}</span>
                 </button>
               ) : null}
+              <button
+                type="button"
+                className="schedule-icon-button schedules-refresh-button"
+                aria-label={translate('schedules.refresh')}
+                title={translate('schedules.refresh')}
+                onClick={() => void refresh()}
+              >
+                <RefreshCw aria-hidden="true" />
+              </button>
+              <button
+                ref={newButtonRef}
+                type="button"
+                className="relay-button-primary inline-flex min-h-10 items-center gap-2 px-4 text-sm"
+                disabled={!hasOnlineDevice}
+                onClick={() => setDialog({ duplicate: null })}
+              >
+                <CalendarPlus aria-hidden="true" className="h-4 w-4" />
+                {translate('schedules.new')}
+              </button>
             </div>
           ) : null}
         </div>
-        <div className="schedules-toolbar-right">
-          {!filtered.pinned.length && pins.error ? <ErrorMark message={pins.error} /> : null}
-          {anySelectableInView ? (
-            <button
-              ref={selectButtonRef}
-              type="button"
-              className="relay-button-secondary schedules-select-btn"
-              aria-pressed={selecting}
-              data-testid="schedules-select-toggle"
-              disabled={bulkBusy}
-              onClick={() => {
-                if (selecting) exitSelection(false);
-                else {
-                  setSelecting(true);
-                  setExpandedKey(null);
-                  setBulkErrors({});
-                }
-              }}
-            >
-              <CheckSquare size={15} aria-hidden="true" />
-              <span>{translate(selecting ? 'schedules.exitSelect' : 'schedules.select')}</span>
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="schedule-icon-button schedules-refresh-button"
-            aria-label={translate('schedules.refresh')}
-            title={translate('schedules.refresh')}
-            onClick={() => void refresh()}
-          >
-            <RefreshCw aria-hidden="true" />
-          </button>
-          <button
-            ref={newButtonRef}
-            type="button"
-            className="relay-button-primary inline-flex min-h-10 items-center gap-2 px-4 text-sm"
-            disabled={!hasOnlineDevice}
-            onClick={() => setDialog({ duplicate: null })}
-          >
-            <CalendarPlus aria-hidden="true" className="h-4 w-4" />
-            {translate('schedules.new')}
-          </button>
-        </div>
-      </div>
+      ) : null}
 
       {showSuggestionBar ? (
         <div className="schedules-orphan-banner" data-testid="schedules-orphan-banner">
@@ -1237,6 +1406,33 @@ export function SchedulesContent() {
         </div>
       ) : null}
 
+      {threadEmptyWithOthers ? (
+        <div className="schedules-empty" data-testid="schedules-thread-empty">
+          <span className="schedules-empty-icon" aria-hidden="true"><CalendarClock size={22} /></span>
+          <strong>{translate('schedules.threadEmpty')}</strong>
+          <p>{translate(relay ? 'schedules.threadEmptyHint' : 'schedules.threadEmptyHintLocal', { count: fullView.total })}</p>
+          <div className="schedules-empty-actions">
+            <button
+              type="button"
+              className="relay-button-primary schedules-new-btn inline-flex items-center gap-1.5 text-sm"
+              disabled={!hasOnlineDevice}
+              onClick={() => setDialog({ duplicate: null })}
+            >
+              <CalendarPlus aria-hidden="true" className="h-4 w-4" />
+              <span>{translate('schedules.new')}</span>
+            </button>
+            <button
+              type="button"
+              className="relay-button-secondary schedules-empty-secondary"
+              data-testid="schedules-view-all"
+              onClick={() => setScope('all')}
+            >
+              {translate(relay ? 'schedules.viewAllDevices' : 'schedules.viewAllLocal', { count: fullView.total })}
+            </button>
+          </div>
+        </div>
+      ) : null}
+
       {filtered.filtering && filtered.matchedCount === 0 ? (
         <div className="schedules-empty" data-testid="schedules-no-match">
           <span className="schedules-empty-icon" aria-hidden="true"><Search size={20} /></span>
@@ -1251,106 +1447,30 @@ export function SchedulesContent() {
         </div>
       ) : null}
 
-      {filtered.pinned.length > 0 ? (
-        <section className="schedules-section" aria-labelledby="schedules-pinned">
-          <h2 id="schedules-pinned" className="schedules-section-head">
-            <Pin size={14} aria-hidden="true" />
-            <span>{translate('schedules.pinned')}</span>
-            <ScheduleInfoMark text={pinScopeText} label={translate('schedules.pinScopeInfo')} />
-            {pins.error ? <ErrorMark message={pins.error} /> : null}
-            {selecting && !pinnedSelectAll.disabled ? (
-              <button
-                type="button"
-                className="schedules-section-select-btn"
-                onClick={pinnedSelectAll.onToggle}
-              >
-                {translate(pinnedSelectAll.checked ? 'schedules.deselectAll' : 'schedules.selectAll')}
-              </button>
-            ) : null}
-          </h2>
-          <ScheduleListShell testId="schedules-pinned" selecting={selecting} selectAll={pinnedSelectAll}>
-            {filtered.pinned.map(row => isMissingPin(row)
-              ? <MissingPinRow key={row.key} row={row} pins={pins} selecting={selecting} />
-              : (
-                <ScheduleRowView
-                  key={row.key}
-                  row={row}
-                  showDevice={manyDevices}
-                  pins={pins}
-                  nowMs={nowMs}
-                  refreshTick={refreshTick}
-                  expanded={expandedKey === row.key}
-                  selecting={selecting}
-                  selected={selectedKeys.has(row.key)}
-                  bulkError={bulkErrors[row.key] ?? null}
-                  onSelectClick={handleSelectClick}
-                  onLongPressSelect={handleLongPressSelect}
-                  onClearBulkError={clearBulkError}
-                  onToggleExpand={() => toggleRow(row.key)}
-                  onDuplicate={target => setDialog({ duplicate: target })}
-                  onChanged={key => refreshDevice(key)}
-                  registerCheckbox={registerCheckbox}
-                />
-              ))}
-          </ScheduleListShell>
-        </section>
-      ) : null}
-
-      {filtered.groups.map(group => {
-        const note = groupNote(group);
-        const count = group.rows.length + group.pinnedCount;
-        // Every device keeps its section, even with nothing to list (an offline device never disappears).
-        if (view.total === 0 && group.load.status === 'ok' && !note) return null;
-        // Local mode has one device: omit the redundant "This device · N schedules" heading.
-        const showHeading = !hideSingleLocalHeading;
-        const headingId = `schedules-device-${group.device.key}`;
-        const groupSelectAll = buildSectionSelectAll(
-          group.rows,
-          translate('schedules.selectAllOnDevice', { value1: group.device.name }),
-        );
-        return (
-          <section
-            key={group.device.key}
-            className="schedules-section"
-            aria-labelledby={showHeading ? headingId : undefined}
-            aria-label={showHeading ? undefined : group.device.name}
-            data-device={group.device.key}
-          >
-            {showHeading ? (
-              <h2 id={headingId} className="schedules-section-head">
-                <span>{group.device.name}</span>
-                {relay ? <DeviceStateMark state={group.device.online ? 'online' : 'offline'} /> : null}
-                {group.load.status === 'ok' || group.cachedAt
-                  ? <span className="schedules-count">{translate('schedules.count', { count })}</span>
-                  : null}
-                {selecting && group.rows.length > 0 && !groupSelectAll.disabled ? (
-                  <button
-                    type="button"
-                    className="schedules-section-select-btn"
-                    onClick={groupSelectAll.onToggle}
-                  >
-                    {translate(groupSelectAll.checked ? 'schedules.deselectAll' : 'schedules.selectAll')}
-                  </button>
-                ) : null}
-              </h2>
-            ) : null}
-            {note && !(group.load.status === 'loading' && !group.rows.length) ? (
-              <p className="schedules-section-note">
-                {note}
-                {group.load.status === 'failed' && group.load.error
-                  ? <ErrorMark message={group.load.error} onRetry={() => void refreshDevice(group.device.key)} />
-                  : null}
-              </p>
-            ) : null}
-            {group.load.status === 'loading' && !group.rows.length ? (
+      {threadScoped ? (
+        threadGroup ? (
+          <section className="schedules-section" aria-label={translate('schedules.scopeThisThread')} data-testid="schedules-thread-list">
+            {(() => {
+              const note = groupNote(threadGroup);
+              return note && !(threadGroup.load.status === 'loading' && !threadRows.length) ? (
+                <p className="schedules-section-note">
+                  {note}
+                  {threadGroup.load.status === 'failed' && threadGroup.load.error
+                    ? <ErrorMark message={threadGroup.load.error} onRetry={() => void refreshDeviceAndNotify(threadGroup.device.key)} />
+                    : null}
+                </p>
+              ) : null;
+            })()}
+            {threadGroup.load.status === 'loading' && !threadRows.length ? (
               <SkeletonRows count={3} />
-            ) : group.rows.length > 0 ? (
-              <ScheduleListShell selecting={selecting} selectAll={groupSelectAll}>
-                {group.rows.map(row => (
+            ) : threadRows.length > 0 ? (
+              <ScheduleListShell selecting={selecting} selectAll={threadSelectAll}>
+                {threadRows.map(row => (
                   <ScheduleRowView
                     key={row.key}
                     row={row}
                     showDevice={false}
+                    hideThread={true}
                     pins={pins}
                     nowMs={nowMs}
                     refreshTick={refreshTick}
@@ -1363,17 +1483,141 @@ export function SchedulesContent() {
                     onClearBulkError={clearBulkError}
                     onToggleExpand={() => toggleRow(row.key)}
                     onDuplicate={target => setDialog({ duplicate: target })}
-                    onChanged={key => refreshDevice(key)}
+                    onChanged={refreshDeviceAndNotify}
                     registerCheckbox={registerCheckbox}
                   />
                 ))}
               </ScheduleListShell>
-            ) : group.load.status === 'ok' && !group.pinnedCount && !filtered.filtering ? (
-              <p className="schedules-section-note">{translate('schedules.deviceEmpty')}</p>
             ) : null}
           </section>
-        );
-      })}
+        ) : null
+      ) : (
+        <>
+          {filtered.pinned.length > 0 ? (
+            <section className="schedules-section" aria-labelledby="schedules-pinned">
+              <h2 id="schedules-pinned" className="schedules-section-head">
+                <Pin size={14} aria-hidden="true" />
+                <span>{translate('schedules.pinned')}</span>
+                <ScheduleInfoMark text={pinScopeText} label={translate('schedules.pinScopeInfo')} />
+                {pins.error ? <ErrorMark message={pins.error} /> : null}
+                {selecting && !pinnedSelectAll.disabled ? (
+                  <button
+                    type="button"
+                    className="schedules-section-select-btn"
+                    onClick={pinnedSelectAll.onToggle}
+                  >
+                    {translate(pinnedSelectAll.checked ? 'schedules.deselectAll' : 'schedules.selectAll')}
+                  </button>
+                ) : null}
+              </h2>
+              <ScheduleListShell testId="schedules-pinned" selecting={selecting} selectAll={pinnedSelectAll}>
+                {filtered.pinned.map(row => isMissingPin(row)
+                  ? <MissingPinRow key={row.key} row={row} pins={pins} selecting={selecting} />
+                  : (
+                    <ScheduleRowView
+                      key={row.key}
+                      row={row}
+                      showDevice={manyDevices}
+                      pins={pins}
+                      nowMs={nowMs}
+                      refreshTick={refreshTick}
+                      expanded={expandedKey === row.key}
+                      selecting={selecting}
+                      selected={selectedKeys.has(row.key)}
+                      bulkError={bulkErrors[row.key] ?? null}
+                      onSelectClick={handleSelectClick}
+                      onLongPressSelect={handleLongPressSelect}
+                      onClearBulkError={clearBulkError}
+                      onToggleExpand={() => toggleRow(row.key)}
+                      onDuplicate={target => setDialog({ duplicate: target })}
+                      onChanged={refreshDeviceAndNotify}
+                      registerCheckbox={registerCheckbox}
+                    />
+                  ))}
+              </ScheduleListShell>
+            </section>
+          ) : null}
+
+          {filtered.groups.map(group => {
+            const note = groupNote(group);
+            const count = group.rows.length + group.pinnedCount;
+            // Every device keeps its section, even with nothing to list (an offline device never disappears).
+            if (view.total === 0 && group.load.status === 'ok' && !note) return null;
+            // Local mode has one device: omit the redundant "This device · N schedules" heading.
+            const showHeading = !hideSingleLocalHeading;
+            const headingId = `schedules-device-${group.device.key}`;
+            const groupSelectAll = buildSectionSelectAll(
+              group.rows,
+              translate('schedules.selectAllOnDevice', { value1: group.device.name }),
+            );
+            return (
+              <section
+                key={group.device.key}
+                className="schedules-section"
+                aria-labelledby={showHeading ? headingId : undefined}
+                aria-label={showHeading ? undefined : group.device.name}
+                data-device={group.device.key}
+              >
+                {showHeading ? (
+                  <h2 id={headingId} className="schedules-section-head">
+                    <span>{group.device.name}</span>
+                    {relay ? <DeviceStateMark state={group.device.online ? 'online' : 'offline'} /> : null}
+                    {group.load.status === 'ok' || group.cachedAt
+                      ? <span className="schedules-count">{translate('schedules.count', { count })}</span>
+                      : null}
+                    {selecting && group.rows.length > 0 && !groupSelectAll.disabled ? (
+                      <button
+                        type="button"
+                        className="schedules-section-select-btn"
+                        onClick={groupSelectAll.onToggle}
+                      >
+                        {translate(groupSelectAll.checked ? 'schedules.deselectAll' : 'schedules.selectAll')}
+                      </button>
+                    ) : null}
+                  </h2>
+                ) : null}
+                {note && !(group.load.status === 'loading' && !group.rows.length) ? (
+                  <p className="schedules-section-note">
+                    {note}
+                    {group.load.status === 'failed' && group.load.error
+                      ? <ErrorMark message={group.load.error} onRetry={() => void refreshDeviceAndNotify(group.device.key)} />
+                      : null}
+                  </p>
+                ) : null}
+                {group.load.status === 'loading' && !group.rows.length ? (
+                  <SkeletonRows count={3} />
+                ) : group.rows.length > 0 ? (
+                  <ScheduleListShell selecting={selecting} selectAll={groupSelectAll}>
+                    {group.rows.map(row => (
+                      <ScheduleRowView
+                        key={row.key}
+                        row={row}
+                        showDevice={false}
+                        pins={pins}
+                        nowMs={nowMs}
+                        refreshTick={refreshTick}
+                        expanded={expandedKey === row.key}
+                        selecting={selecting}
+                        selected={selectedKeys.has(row.key)}
+                        bulkError={bulkErrors[row.key] ?? null}
+                        onSelectClick={handleSelectClick}
+                        onLongPressSelect={handleLongPressSelect}
+                        onClearBulkError={clearBulkError}
+                        onToggleExpand={() => toggleRow(row.key)}
+                        onDuplicate={target => setDialog({ duplicate: target })}
+                        onChanged={refreshDeviceAndNotify}
+                        registerCheckbox={registerCheckbox}
+                      />
+                    ))}
+                  </ScheduleListShell>
+                ) : group.load.status === 'ok' && !group.pinnedCount && !filtered.filtering ? (
+                  <p className="schedules-section-note">{translate('schedules.deviceEmpty')}</p>
+                ) : null}
+              </section>
+            );
+          })}
+        </>
+      )}
 
       {selecting ? (
         <div
@@ -1441,12 +1685,14 @@ export function SchedulesContent() {
       {dialog ? (
         <ScheduleCreateDialog
           devices={devices}
+          initialDeviceKey={hasThreadScope ? targetDeviceKey : undefined}
+          initialThreadId={hasThreadScope ? contextThreadId : undefined}
           duplicateFrom={dialog.duplicate}
           onClose={() => setDialog(null)}
           onCreated={(device, id, pin) => {
             setDialog(null);
             // Pin once the device lists it: a pin its device does not list is dropped as cancelled.
-            void refreshDevice(device.key).then(() => { if (pin) void pins.add({ deviceId: device.key, automationId: id }); });
+            void refreshDeviceAndNotify(device.key).then(() => { if (pin) void pins.add({ deviceId: device.key, automationId: id }); });
           }}
         />
       ) : null}

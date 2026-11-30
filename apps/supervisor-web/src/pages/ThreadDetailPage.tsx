@@ -1167,13 +1167,14 @@ export function ThreadDetailPage() {
     return () => controller.abort();
   }, [detail?.thread.id, detail?.thread.updatedAt, relayRouteDeviceId, relayThreadReadsLinkedFiles]);
   const gitOpenFileRef = useRef<((path: string) => void) | null>(null);
-  // Git and isolation dock at the right of the conversation (ThreadInspector).
+  // Git, isolation and schedules dock at the right of the conversation (ThreadInspector).
   const threadInspector = useThreadInspector({
     onAskAgent: prompt => setChatDraft(draft => ({ ...draft, prompt: draft.prompt ? `${draft.prompt}\n\n${prompt}` : prompt })),
     onReviewQuote: quote => gitQuoteScope.current?.insert(quote) ?? false,
     onOpenFile: path => gitOpenFileRef.current?.(path),
     thread: detail?.thread, deviceId: relayRouteDeviceId, canManage: relayThreadIsOwner,
     gitAvailable: !hostScope && relayThreadReadsLinkedFiles, isolationAvailable: !hostScope,
+    schedulesAvailable: !hostScope && relayThreadIsOwner,
     webPanels: visibleWebPanels({ panels: plugins.getWebPanels?.() ?? [], phone: phoneWidth, owner: relayThreadIsOwner, relayDevice: !hostScope && relayDeviceRouteActive }),
     filesOpen: workbenchPresentation.value.mode === 'files',
     closeFiles: () => changePresentation(closeFilesPatch(workbenchPresentation.value)),
