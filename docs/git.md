@@ -10,64 +10,99 @@ sheet) docks a Git inspector at the right of the conversation, which
 stays usable beside it; Files and the isolation inspector share that dock. It
 follows the open thread and shows that thread's title.
 
-One line says where the view is: the working copy (a switch listing each copy's
-branch, directory and whether it is the primary one, when there are several;
-otherwise the branch), the short HEAD ID with a copy of the full ID, a
-**Details** toggle and refresh. Details shows the copy's absolute path, whether
-it is the primary copy and how it was found (a configured checkout is not
-labelled), the path and time of a recent operation elsewhere, and that
-selecting a copy changes this view only. When the latest tool location is in
-another working copy, one line names that copy and the time, with **View**
-(`View that copy`) to switch to it; while that copy is shown the line says the
-latest operation was here.
+The header uses two lines:
 
-Below it one row picks the view: **Unstaged** (including untracked) and
-**Staged** with their file counts, **Turn** (checkpoint changes for a selected turn), **Compare** (from a revision's merge base;
-a base field and Compare button appear) and **Commits**. The file list starts
-with the file count and the lines added and removed. Each row
-is one line: change letter, name, directory (shortened from its start) and the
-file's counts (`+3`, not `+3 −0`), or "Binary". A clean tree, an empty index or
-a comparison without differences says so in one line. In the default dock
-width the list (at most 40% of the area, scrolling on its own when longer) sits
-above the scope's combined diff in one scroll, so a short list leaves the rest
-to the diff. Selecting a file, in the list or by its heading in the combined
-diff, shows that file alone, with Back, the path, previous and next file and
-Copy patch; Back returns to its row. A dock dragged wider (720px or more) shows
-the list beside the diff, which starts with all files; All diffs returns to
-them there.
+1. **Location line:** when a thread has several working copies, a working-copy
+   switch lists each copy's branch, directory and role; otherwise (and beside
+   the copy switch for owners) a searchable branch picker shows the current
+   branch, lets owners filter branches (`current` / `remote` / `default` badges
+   and `↑n ↓n` ahead/behind counts) and create a new branch inline. Next sit
+   the short HEAD ID with a copy button, **Details** (`ⓘ`) and refresh. Details
+   shows the copy's absolute path, whether it is the primary copy and how it
+   was found (a configured checkout is not labelled), the path and time of a
+   recent operation elsewhere, and that selecting a copy changes this view
+   only. When the latest tool location is in another working copy, one line
+   names that copy and the time, with **View** (`View that copy`) to switch to
+   it; while that copy is shown the line says the latest operation was here.
+2. **Action line (owners):** one context-aware labelled split button chosen
+   from repository state — **Commit…** (or **Commit** when a message is filled)
+   for a dirty tree, **Publish branch** when clean without an upstream,
+   **Pull ↓n** when behind, **Push ↑n** when ahead, **Sync ↓n ↑m** (fast-forward
+   pull then push, stopping on a pull failure) when diverged, **Up to date**
+   (disabled, with last fetch time when known) when clean and synced, or
+   disabled with an `ErrorMark` reason when detached or not a Git repository.
+   Its `▾` menu (`useMenuKeyboard`) lists every named action (**Fetch**,
+   **Pull**, **Push** / **Publish branch**, **Stash changes**, **Pop stash
+   (n)**, **New branch…**), keeping unavailable actions visible, dimmed and
+   paired with `ErrorMark kind="unavailable"` reasons. Progress, brief success
+   confirmation and failure `ErrorMark`s stay on the action line.
 
-The diff is split per file with added and removed lines colored (tint plus an
-edge bar). Git's header lines become words in the file's heading and a note: a
-new or deleted file, a binary file (whose contents are not shown as text), an
-empty file and a rename (`Renamed from …`). Untracked files appear in the
-whole-scope diff as new files within the same output limit, each under its own
-name. Commits are paginated (the pager shows only when there is more than one
-page); each row shows the subject, short ID, author and date. Selecting a commit
-shows what it changed against its first parent, headed by its short ID (with a
-copy of the full ID) and subject, with Back to the commit list. Owners can stage, unstage or discard a file or a complete hunk. Discard always
-asks for confirmation; writes during a running turn ask once while that turn is
-running. The Staged view has a commit message box, one-shot message generation,
-amend, and Commit; with an empty index it explicitly stages all files before
-committing. Branch selection, creation, fetch, fast-forward pull, push and stash
-controls sit beside the location. Shares retain read-only inspection.
+Below the header, a three-way segmented control (`product-segmented`) picks
+between **Changes** (default), **History** and **PR** (only when the PR slot is
+provided). Inside **Changes**, a scope dropdown chooses **Uncommitted
+changes**, **Latest turn**, earlier turns (**Turn N**, each with 24-hour time
+and `+a −b`), or **Compare with \<base\>** (showing a base field and Compare
+button). Arriving from a turn's **View in Git** selects that turn.
 
-Turn view offers before/after restore with a preview list, confirmation and Undo.
-A completed turn's file-count chip opens this view. Edit from here under a user
-message rewinds the conversation, optionally restoring files, then returns the
-prompt and downloadable attachments to the composer. Replacing an existing draft
-asks first; queued messages require an explicit discard choice. A file rewind
-returns an Undo notice. External effects remain. A restore refusal disables the
-file option and explains why.
+In **Uncommitted changes**, one file list holds two collapsible groups —
+**Staged Changes (n)** (with bulk Unstage all) and **Changes (n)** (including
+untracked files, with bulk Stage all and Discard all…). Each file takes one
+line: status letter, middle-truncated name (`MiddleName`), dimmed folder,
+`+a −d` (or "Binary"), and icon actions (open file, discard, stage/unstage,
+plus `ManagedObjectMenu` `⋯` / context menu) revealed on hover or keyboard
+focus on a computer and always visible on touch. Arrow keys move through rows,
+Enter opens the diff and Space stages or unstages. The commit box sits with the
+list outside its scroll (above it at dock widths of 720px or more, pinned at
+the bottom on narrow docks and phones): a message textarea with an embedded
+one-shot **Generate** button (`git/commitMessage`, passing `all: true` when
+nothing is staged) and a split submit button (**Commit N files**, **Commit all
+N files** when nothing is staged, or **Amend last commit**, with **Commit &
+push** and **Amend** in `▾`), disabled with an explicit reason when there are
+no changes or no message. Discard always asks for confirmation; writes during a
+running turn ask once while that turn is running. Shares retain read-only
+inspection.
 
-Diff preferences (unified/split, ignore whitespace, and default file folding) are
-remembered in this browser. Split applies at dock widths of at least 720px.
-Find in diff (Ctrl/Cmd+F within the patch) opens matching files; Enter and
-Shift+Enter move between matches. Hunk writes are hidden for whitespace-filtered
-or truncated diffs. Select lines on one side of a diff and choose Comment to
-collect file review chips in the normal composer; several comments send together
-using the existing `<pockymoe-quotes>` format with path, line range and comment.
-The panel provides an optional PR view slot for the source-control integration.
-It refreshes when opened, on thread updates and on request; it does not poll.
+In a narrow desktop dock (under 720px), the file list caps at 40% height (with
+a collapse toggle and drag-resize handle) above the combined diff, and picking
+a file opens it full-pane with Back; on a phone (under 640px), the list and
+bottom commit box appear first and choosing a file opens its diff with Back;
+from 720px, the commit box and file list sit beside the diff (**All diffs**
+returns to the combined diff).
+
+The diff area (shared across every scope) has a one-line sticky toolbar:
+the file's `PathChip` and `+a −d` on the left, and icon toggles on the right —
+previous/next file and open file on desktop, a two-state **Unified / Split**
+toggle, **Wrap long lines** (default on in narrow docks under 720px), **Find in
+diff** (inline bar with match count and prev/next, also `Ctrl/Cmd+F`), and a
+`⚙` menu (`Ignore whitespace`, `Collapse files by default`, `Copy patch`, and
+`Open file`). Diff preferences stay in `pockymoe.git.diff`. Multi-file diffs
+use a sticky per-file header (collapse chevron, status letter, path, `+a −d` or
+Binary, copy path, open file). Hunk `@@` headers stay quiet with small
+stage/unstage and discard icon buttons at the right end (revealed on hover or
+keyboard focus on desktop, always visible on touch; hidden for
+whitespace-filtered or truncated diffs). With wrap off, long lines scroll
+inside the diff box without horizontal page scroll. Select lines on one side of
+a diff and choose **Comment** to collect file review chips in the normal
+composer (`<pockymoe-quotes>`).
+
+**History** lists paginated commits (subject, short ID, author and relative
+time); selecting one opens its files and diff in place with Back.
+
+In a **Turn** scope, a single **Restore…** button opens a modal dialog
+explaining both restore points (**Restore before this turn** and **Restore
+after this turn**) with a live preview of affected files, confirmation and
+Undo. A turn without a recorded snapshot shows a translated explanation without
+a load error. A turn's file changes are shown in one place — the turn's work
+line in the conversation — where unfolding the file list offers a quiet
+**View in Git** button to jump to that turn here. **Edit from here** under a
+user message rewinds the conversation, optionally restoring files, then returns
+the prompt and downloadable attachments to the composer. Replacing an existing
+draft asks first; queued messages require an explicit discard choice. A file
+rewind returns an Undo notice. External effects remain. A restore refusal
+disables the file option and explains why.
+
+The panel refreshes when opened, on thread updates and on request; it does not
+poll.
 
 The endpoints are `GET /api/threads/{id}/working-context` and
 `GET /api/threads/{id}/git/{status|diff|commits}`. `diff` takes `area`

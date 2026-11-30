@@ -565,8 +565,17 @@ between them as one counted line; tapping it opens that stretch alone, under the
 line (its narration, its last run open), while the rest of the turn stays folded.
 A folded turn shows the prompts that started it above its work line and the
 prompts added while it worked below it, so opening or folding the turn never
-moves what is above the line, and every toggle stays where it was clicked. The file counts on the work line open only the
-changed files. Command and tool output never opens by itself, and a row loads its
+moves what is above the line, and every toggle stays where it was clicked. The file counts on the work line are the single place a turn's file changes
+appear (no separate pill under the turn). When a completed turn has an
+available Git checkpoint with changed files, the work line uses the
+checkpoint's totals (so edits made through commands or sub-agents are included,
+even without a harness `fileChange` item) and lazily loads the checkpoint file
+list and per-file diffs only when unfolded or opened, with a skeleton and an
+`ErrorMark` retry on failure; otherwise it uses the harness's `fileChange`
+items. Clicking the file count unfolds the files in place (showing status
+letters, renames and "Binary" where applicable, with the first few small diffs
+open), and a quiet **View in Git** button at the end of the first row opens the
+Git dock on that turn. Command and tool output never opens by itself, and a row loads its
 output only when clicked. An opened command row shows the whole command (up to
 five lines, then it scrolls) whenever its title was cut. Clicking an output, diff
 or code block opens it in a floating viewer, and command rows carry a copy button;
