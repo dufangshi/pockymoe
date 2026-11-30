@@ -2,7 +2,8 @@
 //! harness's catalog sign-in command (`codex login --device-auth`). The reader
 //! completes the flow there; when the command ends, or the window closes and
 //! terminates it, the harness is checked again. The VS Code tunnel signs in
-//! the same way (`agentId: "vscode-tunnel"` with a `provider`, docs/vscode.md).
+//! the same way (`agentId: "vscode-tunnel"` with a `provider`, docs/vscode.md),
+//! and so does the GitHub CLI (`agentId: "github-cli"`, docs/source-control.md).
 use axum::{extract::State, http::StatusCode, Json};
 use pockymoe_runtime::acp::AcpAgentDef;
 use serde::Deserialize;
@@ -55,6 +56,9 @@ pub(crate) async fn create(
             "bad_request",
             "Only the VS Code tunnel signs in with a provider.",
         ));
+    }
+    if body.agent_id == pockymoe_runtime::source_control::git_state::GITHUB_CLI {
+        return start_github_cli(&state, body.cols, body.rows).map(Json);
     }
     let def = pockymoe_runtime::acp::builtin_agents(state.config.acp_command.as_deref())
         .into_iter()
@@ -110,6 +114,72 @@ pub(crate) fn start_vscode_tunnel(
     Ok(json!({
         "agentId": vscode_tunnel::JOB,
         "command": command,
+        "shell": shell,
+    }))
+}
+
+/// The GitHub CLI's device-code sign-in, `gh auth login --web --git-protocol
+/// https`, in the git-state HOME (`GitTools`). gh prints the one-time code and
+/// URL in the terminal and then configures itself as git's HTTPS credential
+/// helper. When it ends, `gh auth status` decides the `github-cli` job.
+pub(crate) fn start_github_cli(
+    state: &AppState,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<Value, ApiErr> {
+    use pockymoe_runtime::source_control::git_state::{
+        github_cli_signed_in, GITHUB_CLI, GITHUB_CLI_SIGN_IN_ARGS,
+    };
+    let tools = state.git_tools();
+    let program = tools.gh_program().ok_or_else(|| {
+        err(
+            StatusCode::CONFLICT,
+            "not_installed",
+            "The GitHub CLI (gh) is not installed on this device.",
+        )
+    })?;
+    let (cols, rows) = size(cols, rows)?;
+    let runtime = tokio::runtime::Handle::current();
+    let checker = state.clone();
+    let check_tools = tools.clone();
+    let on_exit = Box::new(move || {
+        let running = json!({"state":"running","action":"signIn"});
+        checker
+            .management_jobs
+            .lock()
+            .unwrap()
+            .insert(GITHUB_CLI.into(), running);
+        runtime.spawn(async move {
+            let value = if github_cli_signed_in(&check_tools).await {
+                json!({"state":"completed","action":"signIn","signedIn":true})
+            } else {
+                json!({"state":"completed","action":"signIn","signedIn":false,
+                    "message":"The GitHub CLI is not signed in."})
+            };
+            checker
+                .management_jobs
+                .lock()
+                .unwrap()
+                .insert(GITHUB_CLI.into(), value);
+        });
+    });
+    let (_, shell) = crate::shells::hub()
+        .create_sign_in(
+            crate::shells::ShellProgram {
+                program: program.to_string_lossy().into_owned(),
+                args: GITHUB_CLI_SIGN_IN_ARGS.map(String::from).to_vec(),
+                env: tools.env(),
+                sign_in: GITHUB_CLI.into(),
+            },
+            &tools.home.to_string_lossy(),
+            cols,
+            rows,
+            on_exit,
+        )
+        .map_err(map_err)?;
+    Ok(json!({
+        "agentId": GITHUB_CLI,
+        "command": format!("gh {}", GITHUB_CLI_SIGN_IN_ARGS.join(" ")),
         "shell": shell,
     }))
 }
@@ -414,6 +484,67 @@ mod tests {
                 .lock()
                 .unwrap()
                 .get("vscode-tunnel")
+                .cloned()?;
+            (job["state"] != "running").then_some(job)
+        });
+        assert_eq!(job["action"], "signIn", "{job}");
+        assert_eq!(job["signedIn"], true, "{job}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_github_cli_signs_in_with_gh_auth_login_in_the_git_home() {
+        use pockymoe_runtime::source_control::git_state::GitTools;
+        let (_dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
+        let home = _dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        // Not installed: refused before a terminal opens.
+        state.set_git_tools(GitTools::new(home.clone(), "/nonexistent/gh"));
+        let (status, body) = post(&state, json!({"agentId": "github-cli"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "not_installed");
+        // No provider, and no command line from the client.
+        let (status, _) = post(
+            &state,
+            json!({"agentId": "github-cli", "provider": "github"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let gh = _dir.path().join("gh");
+        std::fs::write(
+            &gh,
+            "#!/bin/sh\nif [ \"$1 $2\" = \"auth status\" ]; then\n  if [ -f \"$HOME/ok\" ]; then echo '{\"hosts\":{\"github.com\":[{\"state\":\"success\",\"login\":\"octo\"}]}}'; else echo '{\"hosts\":{}}'; fi; exit 0\nfi\nprintf 'gh:%s home:%s\\n' \"$*\" \"$HOME\"\nread code\ntouch \"$HOME/ok\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        state.set_git_tools(GitTools::new(home.clone(), gh.to_string_lossy()));
+        let (status, started) = post(&state, json!({"agentId": "github-cli"})).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        assert_eq!(
+            started["command"],
+            "gh auth login --web --git-protocol https"
+        );
+        assert_eq!(started["shell"]["signIn"], "github-cli");
+        let id = started["shell"]["id"].as_str().unwrap().to_string();
+        let hub = crate::shells::hub();
+        let output = wait(|| {
+            let (replay, _) = hub.replay(&id).ok()?;
+            replay.contains("gh:").then_some(replay)
+        });
+        assert!(
+            output.contains(&format!(
+                "gh:auth login --web --git-protocol https home:{}",
+                home.display()
+            )),
+            "{output:?}"
+        );
+        hub.write(&id, "done\r").unwrap();
+        let job = wait(|| {
+            let job = state
+                .management_jobs
+                .lock()
+                .unwrap()
+                .get("github-cli")
                 .cloned()?;
             (job["state"] != "running").then_some(job)
         });

@@ -216,6 +216,11 @@ account is not covered by automated tests.
 The VS Code tunnel signs in through the same window and endpoint, with
 `{agentId: "vscode-tunnel", provider: "github" | "microsoft"}`, running
 `code tunnel user login --provider <provider>` ([VS Code](vscode.md)).
+The GitHub CLI signs in the same way with `{agentId: "github-cli"}`, running
+`gh auth login --web --git-protocol https` (checked against gh 2.98.0) in the
+Supervisor's HOME; it needs `gh` on the device (`not_installed` otherwise), and
+`gh auth status` decides the `github-cli` job afterwards. Git identity, SSH keys
+and pasted tokens are in [source control](source-control.md#git-identity-keys-and-sign-in).
 
 When an agent answers a new or resumed session with ACP's `auth_required` error
 (code -32000, "Authentication required"), starting a thread or listing its models
