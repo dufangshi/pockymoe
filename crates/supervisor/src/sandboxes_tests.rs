@@ -656,7 +656,9 @@ async fn the_assignees_delete_stops_and_closes_and_keeps_the_volumes() {
     lab.wait(SandboxResourceState::Deleted).await;
     assert!(lab.volumes().is_empty());
     let states = lab.states();
-    assert!(states.iter().any(|f| f["state"] == "deleted"), "{states:?}");
+    let closed = states.iter().position(|f| f["state"] == "closed");
+    let deleted = states.iter().position(|f| f["state"] == "deleted");
+    assert!(closed.is_some() && closed < deleted, "{states:?}");
 }
 
 #[tokio::test]
@@ -1057,4 +1059,55 @@ async fn a_reassignment_token_waits_for_its_record_in_either_order() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(acks, [delivery]);
+}
+
+#[tokio::test]
+async fn the_relays_member_list_is_authoritative_for_hand_off_targets() {
+    let (lab, _admin, bob) = Lab::running().await;
+    let r1 = lab.held().history[0].clone();
+    let member = |name: &str| {
+        let a = account(name);
+        json!({"userId": a.user_id, "accountKeyId": a.account_key_id, "accountPublicKey": a.account_public_key})
+    };
+    // The relay's list names dave (and a forged entry, which is dropped).
+    let mut forged = member("erin");
+    forged["accountKeyId"] = json!(kid("dave"));
+    let (status, body) = push(
+        &lab.env,
+        json!({"orgs": [{"orgId": ORG, "members": [member("bob"), member("dave"), forged]}]}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // A certificate no longer vouches for someone the list leaves out.
+    let carol_member = membership("carol", ProjectRole::Contributor, "admin2", 1, T0 + 10);
+    let (status, body) = lab
+        .call(
+            &bob,
+            "PUT",
+            &path("/record"),
+            json!({"record": next(&r1, "carol", "bob"), "memberships": [carol_member]}),
+        )
+        .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("sandbox_assignee_not_member")),
+        "{body}"
+    );
+    let (status, body) = lab
+        .call(
+            &bob,
+            "PUT",
+            &path("/record"),
+            json!({"record": next(&r1, "dave", "bob")}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["reassigning"], true);
+    // Another device's org state carries no list for P's org.
+    let (_, body) = push(
+        &lab.env,
+        json!({"orgId": "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a", "members": []}),
+    )
+    .await;
+    assert_eq!(body["refusedCount"], 0, "{body}");
 }

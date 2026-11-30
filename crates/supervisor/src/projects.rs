@@ -83,6 +83,12 @@ pub(crate) struct OrgStateInput {
     pub sandbox_revocations: Vec<Value>,
     #[serde(default)]
     pub provisioner_revocations: Vec<Value>,
+    /// The org a state object is for, and its live members with confirmed
+    /// keys (`sandboxes::ingest_members`).
+    #[serde(default)]
+    pub org_id: Option<String>,
+    #[serde(default)]
+    pub members: Option<Vec<Value>>,
 }
 
 /// Body of `PUT /api/transport/project-attachments/{attachmentId}`.
@@ -816,6 +822,8 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
     if input.orgs.len() > MAX_PUSH_ITEMS {
         return owner_trust::reject(429, "org_state_limit");
     }
+    let input_orgs: Vec<&OrgStateInput> = std::iter::once(input).chain(input.orgs.iter()).collect();
+    let input_orgs = &input_orgs[..];
     let input = &input.flattened();
     let sizes = [
         input.rosters.len(),
@@ -861,6 +869,7 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
         report.ignored = true;
         return Ok(report);
     }
+    crate::sandboxes::ingest_members(&tx, input_orgs, now)?;
     crate::sandboxes::bootstrap_chain(&tx, &rosters, &mut report, now)?;
     let mut orgs = known_orgs(&tx)?;
     for r in &rosters {

@@ -187,6 +187,7 @@ protocol functions above; the relay only routes and delivers.
 | --- | --- |
 | `sandbox_provisioner` | The delegation this device accepted from its owner and the Dokploy connection it deploys through. One org per provisioner |
 | `provisioned_sandboxes` | P's sandboxes: the held history (oldest first, from the newest admin-signed revision), the freeze flag, `closed_at`, a pending `close` or `delete`, whether the volumes are gone, the relay URL, Web origin and name it deploys with, and whether it waits for a device token (`create` or `reassign`, with `keepWork`). Device tokens are not stored here. The Dokploy resource ID is the hex of the sandbox ID's 16 bytes, since resource names allow only lowercase letters, digits and `-` |
+| `sandbox_org_members` | The org's live members with confirmed keys, as the relay last delivered them in org state (`members`) |
 | `sandbox_identity` | Sandbox mode: the device's sandbox, org and device ID, the held history, its head and the freeze flag |
 
 Tombstones are `sandbox` and `provisioner` rows of `org_revocations`, like the
@@ -253,11 +254,14 @@ the protocol's codes.
 history that no longer verifies because its admin was removed takes a newer
 admin-signed revision that verifies on its own as a new history. An admin
 revision must name this device as its provisioner. A hand-off must give the
-sandbox to an account P can vouch for (`check_hand_off_target`,
-`sandbox_assignee_not_member`): an admin of the head, the assignee of an
+sandbox to a live member with the key an admin confirmed
+(`check_hand_off_target`, `sandbox_assignee_not_member`). Once the relay has
+delivered `members` in P's org state, that list is authoritative (entries whose
+key ID is not their key's hash are dropped). Before any list arrived, P accepts
+accounts it can vouch for itself: an admin of the head, the assignee of an
 admin-signed record P holds, or a member named by a membership certificate of
 the org that verifies and is not revoked, stored or brought in `memberships`.
-The relay checks the target against its member list first. A validly signed
+A validly signed
 rival hand-off at a held revision sets the freeze flag (`409
 sandbox_record_conflict`) and keeps the held record; the flag is stored with
 the history and cleared only by an admin revision that advances it.
@@ -307,8 +311,9 @@ Dokploy spec without redeploying.
 
 **Frames.** P sends `relay.sandbox-state` `{sandboxId, state, error, operation}`
 after create (`stopped`), each start, stop, rebuild and reassignment (the
-outcome, or `error` with the message), and after a close (`stopped`) or a
-volume deletion (`deleted`), both with `operation: "delete"`. A relay that is
+outcome, or `error` with the message), and after an assignee's close
+(`closed`: stopped, volumes kept) or a volume deletion (`deleted`), both with
+`operation: "delete"`. A relay that is
 not connected misses them; the state is in the next answer to
 `GET /api/transport/sandboxes`.
 

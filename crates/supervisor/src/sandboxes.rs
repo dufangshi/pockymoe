@@ -453,6 +453,17 @@ fn known_members(
     brought: &[Value],
     now: i64,
 ) -> Result<Vec<OrgAccount>> {
+    // The relay's member list is authoritative once one arrived.
+    let listed: Option<String> = c
+        .query_row(
+            "SELECT members_json FROM sandbox_org_members WHERE org_id=?1",
+            [p.org_id()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(listed) = listed {
+        return Ok(serde_json::from_str(&listed).unwrap_or_default());
+    }
     let mut members: Vec<OrgAccount> = p.chain.head().admins.clone();
     for h in held_all(c)? {
         if let Some(first) = h.history.first() {
@@ -600,6 +611,48 @@ fn store_offer(
 
 // ---------------------------------------------------------------------------
 // Org state (`projects::ingest`)
+
+/// `members` of the provisioner's org state: `[{userId, accountKeyId,
+/// accountPublicKey}]`, the org's live members whose current key an admin
+/// confirmed, which replace the held list. Entries whose key ID is not the
+/// hash of their key are dropped.
+pub(crate) fn ingest_members(
+    c: &Connection,
+    states: &[&projects::OrgStateInput],
+    now: i64,
+) -> Result<()> {
+    let Some((d, _)) = delegation_row(c)? else {
+        return Ok(());
+    };
+    for state in states {
+        let (Some(org_id), Some(members)) = (&state.org_id, &state.members) else {
+            continue;
+        };
+        if *org_id != d.org_id {
+            continue;
+        }
+        let accounts: Vec<OrgAccount> = members
+            .iter()
+            .take(projects::MAX_PUSH_ITEMS)
+            .filter_map(|m| {
+                let account = OrgAccount {
+                    user_id: m["userId"].as_str()?.to_owned(),
+                    label: String::new(),
+                    account_key_id: m["accountKeyId"].as_str()?.to_owned(),
+                    account_public_key: m["accountPublicKey"].as_str()?.to_owned(),
+                };
+                (org::account_key_id(&account.account_public_key).ok()? == account.account_key_id
+                    && !account.user_id.is_empty())
+                .then_some(account)
+            })
+            .collect();
+        c.execute(
+            "INSERT INTO sandbox_org_members(org_id,members_json,received_at) VALUES(?1,?2,?3) ON CONFLICT(org_id) DO UPDATE SET members_json=excluded.members_json,received_at=excluded.received_at",
+            params![org_id, serde_json::to_string(&accounts)?, now],
+        )?;
+    }
+    Ok(())
+}
 
 /// One entry of the relay's `sandboxRecords`.
 #[derive(Deserialize)]
@@ -2084,7 +2137,15 @@ pub(crate) async fn reconcile(state: &Supervisor) {
                     )?;
                     Ok(())
                 });
-                send_state(state, &sandbox_id, &dto, "delete");
+                if action == "close" && !deleted {
+                    // An assignee's close: stopped, volumes kept.
+                    crate::peer_link::send_to_relay(
+                        state,
+                        json!({"type": "relay.sandbox-state", "sandboxId": sandbox_id, "state": "closed", "error": null, "operation": "delete"}),
+                    );
+                } else {
+                    send_state(state, &sandbox_id, &dto, "delete");
+                }
             }
             Err(error) => {
                 tracing::warn!(%sandbox_id, error = %format!("{error:#}"), "sandbox close or delete failed; retried later");

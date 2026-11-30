@@ -37,6 +37,14 @@ CREATE TABLE IF NOT EXISTS provisioned_sandboxes (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+-- The org's live members with the key an admin confirmed, as the relay last
+-- delivered them (org state `members`): hand-off targets are checked against
+-- this list once one arrived.
+CREATE TABLE IF NOT EXISTS sandbox_org_members (
+  org_id TEXT PRIMARY KEY,
+  members_json TEXT NOT NULL,
+  received_at INTEGER NOT NULL
+);
 -- Sandbox mode: the device is an org sandbox. Installed from the record the
 -- container keeper saved at first boot (local authority), then advanced by
 -- verified revisions. `head_json` repeats the history's last revision.
