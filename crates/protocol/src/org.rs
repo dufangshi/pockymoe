@@ -1460,8 +1460,10 @@ pub fn provisioner_revoked(tombstones: &[OrgRevocation], org_id: &str, hash: &st
     })
 }
 
-/// The org's one provisioner among the delegations this verifier admitted:
-/// the newest that still verifies, that no admitted `provisioner` revocation
+/// The org's one provisioner: the newest delegation that verifies with
+/// `admission` (`New` for delegations from elsewhere, such as the relay, so
+/// the `createdAt` clock bound applies; `Stored` for ones this verifier
+/// admitted before), that no admitted `provisioner` revocation
 /// (`tombstones`) ends and whose device `certified` accepts (the caller checks
 /// the device certificate under the owner's key). So designating another
 /// device replaces the previous one. Equal `createdAt` falls back to the lower
@@ -1470,13 +1472,14 @@ pub fn current_provisioner<'a>(
     chain: &VerifiedChain,
     delegations: &'a [ProvisionerDelegation],
     tombstones: &[OrgRevocation],
+    admission: Admission,
     now: i64,
     certified: impl Fn(&ProvisionerDelegation, &OrgAccount) -> bool,
 ) -> Option<&'a ProvisionerDelegation> {
     delegations
         .iter()
         .filter_map(|d| {
-            let owner = verify_provisioner(chain, d, Admission::Stored, now).ok()?;
+            let owner = verify_provisioner(chain, d, admission, now).ok()?;
             let hash = provisioner_hash(d);
             (!provisioner_revoked(tombstones, &d.org_id, &hash) && certified(d, owner))
                 .then_some((d, hash))

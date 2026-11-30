@@ -191,9 +191,10 @@ describe('provisioners and sandboxes', () => {
     const newer = await sign('device-2', delegation.createdAt + 1);
     const future = await sign('device-3', now + skew + 1);
     expect(await code(org.verifyProvisionerIn(c, future, 'new', now))).toBe('org_record_future');
-    // Delegations reach the selection after admission, which applies the clock check.
     expect(await org.currentProvisioner(c, [delegation, newer, byMember], [], now)).toEqual(newer);
-    expect(await code(org.verifyProvisionerIn(c, future, 'stored', now))).toBe('ok');
+    // Relay-supplied delegations get the clock bound by default; stored ones are not checked against the clock.
+    expect(await org.currentProvisioner(c, [delegation, future], [], now)).toEqual(delegation);
+    expect(await org.currentProvisioner(c, [delegation, future], [], now, () => true, 'stored')).toEqual(future);
     expect(await org.currentProvisioner(c, [delegation, newer], [], now, (d) => d.deviceId !== 'device-2')).toEqual(delegation);
     expect(await code(org.verifyProvisionerRevocationIn(c, ended, 'new', now))).toBe('ok');
     expect(await org.currentProvisioner(c, [delegation], [ended], now)).toBeNull();

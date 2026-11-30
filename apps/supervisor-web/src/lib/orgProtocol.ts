@@ -398,15 +398,18 @@ export const provisionerRevoked = (tombstones: OrgRevocation[], orgId: string, h
   tombstones.some((r) => r.kind === 'provisioner' && r.orgId === orgId && r.subjectId === hash);
 
 /**
- * The org's one provisioner among admitted delegations: the newest that still verifies, that no admitted tombstone
- * ends and whose device `certified` accepts (its certificate under the owner's key); equal times take the lower hash.
+ * The org's one provisioner: the newest delegation that verifies with `admission` (`'new'`, the default, for
+ * delegations from the relay, so the `createdAt` clock bound applies; `'stored'` for ones admitted before), that no
+ * admitted tombstone ends and whose device `certified` accepts (its certificate under the owner's key); equal times
+ * take the lower hash.
  */
 export async function currentProvisioner(chain: VerifiedChain, delegations: ProvisionerDelegation[], tombstones: OrgRevocation[] = [],
-  now = Date.now(), certified: (d: ProvisionerDelegation, owner: OrgAccount) => boolean | Promise<boolean> = () => true) {
+  now = Date.now(), certified: (d: ProvisionerDelegation, owner: OrgAccount) => boolean | Promise<boolean> = () => true,
+  admission: 'new' | 'stored' = 'new') {
   let best: { d: ProvisionerDelegation; hash: string } | null = null;
   for (const d of delegations) {
     let owner: OrgAccount;
-    try { owner = await verifyProvisionerIn(chain, d, 'stored', now); } catch { continue; }
+    try { owner = await verifyProvisionerIn(chain, d, admission, now); } catch { continue; }
     const h = await provisionerHash(d);
     if (provisionerRevoked(tombstones, d.orgId, h) || !await certified(d, owner)) continue;
     if (!best || d.createdAt > best.d.createdAt || (d.createdAt === best.d.createdAt && h < best.hash)) best = { d, hash: h };

@@ -79,7 +79,8 @@ as for an attachment the device owner signs.
 revision and of the chain's head, and the chain must contain the pin. A
 provisioner therefore acts for the org only while its owner is an admin. The
 check returns the owner's roster entry. An org has one provisioner: among the
-delegations the verifier admitted that still verify, that no admitted
+delegations that verify (with the clock bound for delegations from elsewhere,
+such as the relay; without it for ones the verifier stored), that no admitted
 `provisioner` revocation ends and whose device certificate verifies under the
 owner's key (the verifier supplies that check), the one with the highest
 `createdAt`, and on a tie the lower `provisionerHash`. Designating another
@@ -125,6 +126,12 @@ revision is offered, so a history whose admin was removed takes no hand-off.
 - takes a higher admin-signed revision on its own, even if it skips revisions
   or names another branch, starts a new history with it and lifts a freeze;
 - otherwise takes a hand-off that directly follows the head.
+
+The provisioner and the device store the freeze flag with the history and
+clear it only when an update returns `Advanced` with `handOffsFrozen: false`
+for an admin revision. A residual, low risk remains: a former assignee who
+sends rival hand-offs to different verifiers can leave them holding different
+heads until an admin signs a newer revision.
 
 Admin tooling always signs the head's revision plus one and never re-signs a
 revision it already signed. Two admin records with one revision then come only

@@ -1870,23 +1870,36 @@ fn the_newest_live_certified_delegation_is_the_provisioner() {
     newer.device_id = "device-provisioner-2".into();
     newer.signature = sign("admin2", &provisioner_signing_input(&newer));
     let removed = delegation("founder", 2, T0 + 99_000);
-    // Delegations are admitted (with the clock check) before they get here.
     let all = [old.clone(), removed, newer.clone()];
+    // Delegations from elsewhere get the clock bound with `Admission::New`.
+    let future = delegation("admin2", 3, NOW + MAX_CLOCK_SKEW_MS + 1);
+    let from_relay = [old.clone(), future.clone()];
     assert_eq!(
-        current_provisioner(&chain, &all, &[], NOW, any),
+        current_provisioner(&chain, &from_relay, &[], Admission::New, NOW, any),
+        Some(&old)
+    );
+    assert_eq!(
+        current_provisioner(&chain, &from_relay, &[], Admission::Stored, NOW, any),
+        Some(&future)
+    );
+    assert_eq!(
+        current_provisioner(&chain, &all, &[], Admission::Stored, NOW, any),
         Some(&newer)
     );
     assert_eq!(
-        current_provisioner(&chain, &all[..2], &[], NOW, any),
+        current_provisioner(&chain, &all[..2], &[], Admission::Stored, NOW, any),
         Some(&old)
     );
-    assert_eq!(current_provisioner(&chain, &all[1..2], &[], NOW, any), None);
+    assert_eq!(
+        current_provisioner(&chain, &all[1..2], &[], Admission::Stored, NOW, any),
+        None
+    );
     // A delegation whose device certificate does not verify is skipped.
     let only_old = |d: &ProvisionerDelegation, owner: &OrgAccount| {
         d.device_id == PROVISIONER_DEVICE && owner.account_key_id == kid("admin2")
     };
     assert_eq!(
-        current_provisioner(&chain, &all, &[], NOW, only_old),
+        current_provisioner(&chain, &all, &[], Admission::Stored, NOW, only_old),
         Some(&old)
     );
     // A provisioner revocation ends one delegation.
@@ -1899,14 +1912,21 @@ fn the_newest_live_certified_delegation_is_the_provisioner() {
     );
     verify_provisioner_revocation(&chain, &end, Admission::New, NOW).unwrap();
     assert_eq!(
-        current_provisioner(&chain, &all, std::slice::from_ref(&end), NOW, any),
+        current_provisioner(
+            &chain,
+            &all,
+            std::slice::from_ref(&end),
+            Admission::Stored,
+            NOW,
+            any
+        ),
         Some(&old)
     );
     // Tombstones are keyed by org and delegation hash.
     let mut elsewhere = end.clone();
     elsewhere.org_id = OTHER_ORG.into();
     assert_eq!(
-        current_provisioner(&chain, &all, &[elsewhere], NOW, any),
+        current_provisioner(&chain, &all, &[elsewhere], Admission::Stored, NOW, any),
         Some(&newer)
     );
     assert!(provisioner_revoked(
@@ -1931,8 +1951,15 @@ fn the_newest_live_certified_delegation_is_the_provisioner() {
     tie.device_id = "device-provisioner-3".into();
     tie.signature = sign("admin2", &provisioner_signing_input(&tie));
     assert_eq!(
-        current_provisioner(&chain, &[newer.clone(), tie.clone()], &[], NOW, any),
-        current_provisioner(&chain, &[tie, newer], &[], NOW, any),
+        current_provisioner(
+            &chain,
+            &[newer.clone(), tie.clone()],
+            &[],
+            Admission::Stored,
+            NOW,
+            any
+        ),
+        current_provisioner(&chain, &[tie, newer], &[], Admission::Stored, NOW, any),
     );
 }
 
