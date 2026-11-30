@@ -458,6 +458,18 @@ function unpack(clear: ArrayBuffer) {
 }
 const aesKey = (bytes: ArrayBuffer, usages: KeyUsage[]) =>
   crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, usages);
+// Requests that carry a secret (a pasted GitHub token): they travel only inside
+// the encrypted device channel. Without a device key, or for a path that is not
+// a device route, they fail instead of going out in plain text
+// (docs/source-control.md#git-identity-keys-and-sign-in).
+const encryptedOnly = new WeakSet<Request>();
+export function requireEncryption(request: Request) {
+  encryptedOnly.add(request);
+  return request;
+}
+export const isEncryptionRequired = (request: Request) => encryptedOnly.has(request);
+const encryptionRequired = () => new TransportError('encryption_required', translate('sandboxes.error.encryption_required'));
+
 export async function exchange(
   request: Request,
   scope?: string,
@@ -496,6 +508,8 @@ export async function exchange(
   }
   const url = new URL(request.url),
     route = deviceRoute(url);
+  const secret = encryptedOnly.has(request);
+  if (secret && (!route || request.headers.has('x-rcd-key') || request.method === 'HEAD')) throw encryptionRequired();
   if (!route || request.headers.has('x-rcd-key'))
     return { response: await nativeFetch(request) };
   let key: Key | null;
@@ -523,6 +537,7 @@ export async function exchange(
     throw error;
   }
   if (!key) {
+    if (secret) throw encryptionRequired();
     if (route.path.split('?')[0] === supervisorPath('api/transport/bind'))
       throw new TransportError('transport_unavailable', translate('devices.remoteProtectionFailed'));
     const response = await nativeFetch(request);
@@ -642,14 +657,15 @@ export async function exchange(
     // The device rejects this before dispatch, so a single retry is safe even
     // for mutations. Renewal or another key still requires an explicit click.
     await forgetBrowserRegistration(owner, route.deviceId);
+    const again = new Request(request.url, {
+      method: request.method,
+      headers: request.headers,
+      credentials: request.credentials,
+      signal: request.signal,
+      ...(hasBody ? { body: buffer(body) } : {}),
+    });
     return exchange(
-      new Request(request.url, {
-        method: request.method,
-        headers: request.headers,
-        credentials: request.credentials,
-        signal: request.signal,
-        ...(hasBody ? { body: buffer(body) } : {}),
-      }),
+      secret ? requireEncryption(again) : again,
       scope,
       beforeEncrypt,
       socketKeys,

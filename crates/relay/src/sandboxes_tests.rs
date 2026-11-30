@@ -2015,7 +2015,7 @@ async fn manual_sandboxes_and_owner_attachments_of_sandboxes_are_refused() {
 }
 
 #[tokio::test]
-async fn state_frames_follow_the_designation_and_skip_deleted_sandboxes() {
+async fn state_frames_follow_the_designation_and_only_closed_or_deleted_after_deletion() {
     let w = World::new("sbx-l1").await;
     w.sandbox(1, "member").await;
     // The column names P, but the frame counts because P is designated.
@@ -2041,8 +2041,25 @@ async fn state_frames_follow_the_designation_and_skip_deleted_sandboxes() {
         Some(json!({"revocation": v(&r)})),
     )
     .await;
+    // A deleted sandbox takes no other state from P...
     state_frame(&w.f.state, P, &frame("stopped")).await;
     assert_eq!(read().await["sandbox"]["providerState"], "running");
+    // ...nor closed or deleted from a device that does not provision the org...
+    state_frame(&w.f.state, "not-the-provisioner", &frame("closed")).await;
+    assert_eq!(read().await["sandbox"]["providerState"], "running");
+    // ...but its provisioner's last word: closed (volumes kept), then deleted.
+    state_frame(&w.f.state, P, &frame("closed")).await;
+    assert_eq!(read().await["sandbox"]["providerState"], "closed");
+    state_frame(&w.f.state, P, &frame("starting")).await;
+    assert_eq!(read().await["sandbox"]["providerState"], "closed");
+    state_frame(&w.f.state, P, &frame("deleted")).await;
+    let after = read().await;
+    assert_eq!(after["sandbox"]["providerState"], "deleted");
+    assert!(after["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["event"] == "sandbox.state" && e["detail"]["state"] == "deleted"));
 }
 
 #[tokio::test]

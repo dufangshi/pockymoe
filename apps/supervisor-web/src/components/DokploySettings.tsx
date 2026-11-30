@@ -1,7 +1,10 @@
 import { useState } from 'react';
 import { Plus, RefreshCw } from 'lucide-react';
 import { ErrorMark } from '@pockymoe/thread-ui';
-import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
+import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
+import { relayModeActive } from '../lib/api';
+import type { OrgSummary } from '../lib/orgApi';
+import { DesignateProvisionerDialog, useAdminOrgs } from './sandboxes/SandboxDialogs';
 import { useSettingsDevice } from '../lib/settingsDevice';
 import { testEnvironmentConnection, type EnvironmentConnectionDto, type EnvironmentDto } from '../lib/environmentApi';
 import { environmentText as t } from '../lib/environmentI18n';
@@ -31,6 +34,9 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
   const { snapshot, setSnapshot, loading, refreshing, error, refresh } = useEnvironmentSnapshot(deviceId);
   const [editing, setEditing] = useState<EnvironmentConnectionDto | 'new' | null>(null);
   const [editBudget, setEditBudget] = useState(false);
+  // An org admin's own relay device can provision that org's sandboxes (docs/sandboxes.md#web).
+  const adminOrgs = useAdminOrgs(!!deviceId && relayModeActive());
+  const [designating, setDesignating] = useState<EnvironmentConnectionDto | null>(null);
   const [saved, setSaved] = useState(false);
   const environments = snapshot?.environments.slice().sort(byLiveness) ?? [];
   const running = environments.filter(env => env.state === 'running' || env.state === 'starting').length;
@@ -54,7 +60,8 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
           <button type="button" className="env-button" aria-label={t('addConnection')} title={t('addConnection')} onClick={() => setEditing('new')}><Plus aria-hidden="true" />{t('add')}</button>
         </SectionHeading>
         {!snapshot.connections.length ? <p className="env-empty">{t('noConnections')}</p>
-          : <div className="env-group env-list">{snapshot.connections.map(connection => <ConnectionRow key={connection.id} connection={connection} deviceId={deviceId} onEdit={() => setEditing(connection)} />)}</div>}
+          : <div className="env-group env-list">{snapshot.connections.map(connection => <ConnectionRow key={connection.id} connection={connection} deviceId={deviceId} onEdit={() => setEditing(connection)}
+            sandboxOrgs={adminOrgs} onDesignate={() => setDesignating(connection)} />)}</div>}
       </section>
       <section className="env-section" aria-label={t('budget')}>
         <SectionHeading title={t('budget')}>
@@ -80,13 +87,15 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
     {editing && <ConnectionEditor connection={editing === 'new' ? null : editing} deviceId={deviceId} onClose={() => setEditing(null)} onSaved={next => {
       setSnapshot(current => current && { ...current, connections: [...current.connections.filter(value => value.id !== next.id), next] }); setEditing(null); setSaved(true);
     }} />}
+    {designating && deviceId && <DesignateProvisionerDialog deviceId={deviceId} connection={designating} orgs={adminOrgs}
+      onClose={changed => { setDesignating(null); if (changed) { setSaved(true); void refresh(); } }} />}
     {editBudget && budget && <BudgetEditor budget={budget} deviceId={deviceId} onClose={() => setEditBudget(false)} onSaved={next => {
       setSnapshot(current => current && { ...current, budget: next }); setEditBudget(false); setSaved(true);
     }} />}
   </div>;
 }
 
-function ConnectionRow({ connection, deviceId, onEdit }: { connection: EnvironmentConnectionDto; deviceId: string | null; onEdit(): void }) {
+function ConnectionRow({ connection, deviceId, onEdit, sandboxOrgs, onDesignate }: { connection: EnvironmentConnectionDto; deviceId: string | null; onEdit(): void; sandboxOrgs: OrgSummary[]; onDesignate(): void }) {
   const [busy, setBusy] = useState(false);
   const [success, setSuccess] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -107,12 +116,16 @@ function ConnectionRow({ connection, deviceId, onEdit }: { connection: Environme
           <span>{egress ? t('egressCount', { n: formatNumber(egress) }) : t('noEgress')}</span></span>
       </span>
       <Tag tone={connection.configured ? 'success' : 'warning'}>{t(connection.configured ? 'configured' : 'unconfigured')}</Tag>
+      {connection.purposes?.includes('sandboxes') ? <Tag tone="accent">{translate('sandboxes.purposeTag')}</Tag> : null}
       <div className="env-lifecycle">
         {success && <span role="status" className="env-ok">{t('tested')}</span>}
         {error && <ErrorMark message={error} onRetry={() => void test()} />}
         <button type="button" className="env-button" onClick={() => void test()} disabled={busy || !connection.configured}>{t(busy ? 'testing' : 'test')}</button>
         {!connection.configured && <ErrorMark kind="unavailable" message={t('unconfigured')} />}
         <button type="button" className="env-button" onClick={onEdit} disabled={busy}>{t('edit')}</button>
+        {/* Only for an admin of an org, on their own relay device (design §6). */}
+        {deviceId && sandboxOrgs.length && connection.configured ? <button type="button" className="env-button" onClick={onDesignate} disabled={busy}>
+          {sandboxOrgs.length === 1 ? translate('sandboxes.useForOrg', { org: sandboxOrgs[0]!.name }) : translate('sandboxes.useForSandboxes')}</button> : null}
       </div>
     </div>
   </article>;

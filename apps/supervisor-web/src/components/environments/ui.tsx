@@ -48,9 +48,9 @@ export function ThreadRef({ threadId, title }: { threadId: string; title?: strin
 
 /** Environment lifecycle mark (docs/ui-principles.md §6, «隔离环境状态»): its own
     shapes, never a thread status, always followed by the state's name. */
-export function EnvironmentStateMark({ state }: { state: EnvironmentState | string }) {
+export function EnvironmentStateMark({ state, label }: { state: EnvironmentState | string; /** Another lifecycle's word for this shape (a sandbox's). */ label?: string }) {
   const key = environmentStateKey(state);
-  return <span className="env-state" data-state={key}><span className="env-state-mark" aria-hidden="true" />{t(key)}</span>;
+  return <span className="env-state" data-state={key}><span className="env-state-mark" aria-hidden="true" />{label ?? t(key)}</span>;
 }
 
 export function SectionHeading({ id, title, count, children }: { id?: string; title: string; count?: number | undefined; children?: ReactNode }) {

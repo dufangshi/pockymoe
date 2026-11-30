@@ -13,6 +13,8 @@ import type {
 } from '@pockymoe/thread-ui';
 import { ApiError, isInvisibleThreadError, relayModeActive, request } from '../lib/api';
 import { threadHref, threadsHref } from '../lib/relayRoutes';
+import { devicePageHref } from '../lib/devicesRoute';
+import { useMySandboxes } from '../lib/sandboxSetup';
 import { useOpeningThread } from '../lib/openingThread';
 import { isTourDevice, tourStateKey } from '../lib/tourSandbox/tourDevice';
 import { displayThreadTitle, threadThemeAgentKey } from '@pockymoe/thread-ui';
@@ -229,6 +231,7 @@ export function useWorkbenchNavigation(
   threadsRef.current = threads;
   useI18n();
   const relay = !hostScope && !tour && relayModeActive();
+  const mySandboxes = useMySandboxes(relay && enabled);
   // Thread switches remount the page: start from the last navigation state seen
   // in this browser scope (favorites, read marks, statuses) until it refreshes.
   const cacheKey = `${relay ? 'relay' : 'local'}:${storageKey}`;
@@ -644,7 +647,12 @@ export function useWorkbenchNavigation(
           occurredAt: t.lastTurnCompletedAt!,
         }))
         .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt));
-  const rawNotifications = [...(relay ? snapshot.notifications : localNotifications)]
+  // An org sandbox waiting for me to finish its setup is in the bell too (design §4.3).
+  const sandboxNotices: WorkbenchNotification[] = relay ? mySandboxes.sandboxes.filter((s) => s.setup).map((s) => ({
+    id: `sandbox-setup:${s.view.id}`, kind: 'sandboxSetup' as const, href: devicePageHref(s.view.deviceId, 'sandbox'), occurredAt: s.view.createdAt,
+    title: translate('sandboxes.setupBanner', { org: s.orgName, name: s.view.name }),
+  })) : [];
+  const rawNotifications = [...(relay ? snapshot.notifications : localNotifications), ...sandboxNotices]
     .sort((a, b) => Date.parse(b.occurredAt) - Date.parse(a.occurredAt))
     .slice(0, 10);
   const notificationKey = JSON.stringify(rawNotifications.map(n => [n.id, n.href, n.occurredAt]));
@@ -679,6 +687,7 @@ export function useWorkbenchNavigation(
   // A notification from an agent thread is shown inside its conversation.
   const notifications = rawNotifications.map(n => {
     // Someone joined a project a device is attached to: worded here, in the reader's language.
+    if (n.kind === 'sandboxSetup') return n;
     if ((n as { kind?: string }).kind === 'projectMember') return { ...n, kind: 'projectMember' as const, title: projectMemberTitle(n as ProjectMemberNotification) };
     const match = n.href.match(/^\/devices\/([^/]+)\/threads\/([^/?#]+)$/) ?? n.href.match(/^\/threads\/([^/?#]+)$/);
     const [device, id] = match?.length === 3 ? [match[1]!, match[2]!] : [deviceId ?? 'local', match?.[1]];

@@ -753,6 +753,7 @@ function SupervisorRoutes({
         <Route path="/schedules" element={<SchedulesPage />} />
         <Route path="/desktop/orgs" element={<OrgsPage />} />
         <Route path="/desktop/orgs/:orgId" element={<OrgsPage />} />
+        <Route path="/desktop/orgs/:orgId/sandboxes/:sandboxId" element={<OrgsPage />} />
         <Route path="/desktop/projects/:projectId" element={<ProjectPage />} />
         <Route path="/relay-devices" element={<DevicesEntryRoute />} />
         <Route path={SHARE_PENDING_PATH} element={<SharePendingPage />} />

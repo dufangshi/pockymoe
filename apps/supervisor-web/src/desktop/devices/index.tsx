@@ -4,7 +4,7 @@ import { sharedItems } from '../../components/sharedAccess/model';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, ArrowRight, CheckCircle2, Monitor, RefreshCw, Timer } from 'lucide-react';
-import { useI18n } from '@pockymoe/thread-ui/i18n';
+import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { Select, SettingsPanels, useVisibleClock } from '@pockymoe/thread-ui';
 import { useDesktopSelector, useDesktopStore, type DesktopDevice } from '../data';
 import { DeviceManagement, DeviceStatusLine } from '../../components/DeviceManagement';
@@ -22,6 +22,8 @@ import { devicePageHref, deviceSettingsHref, type DevicePageTab } from '../../li
 import { workspacesHref } from '../../lib/relayRoutes';
 import { useMediaQuery } from '../../lib/useMediaQuery';
 import { DeviceCard } from './DeviceCard';
+import { SandboxPanel } from '../../components/sandboxes/SandboxPanel';
+import { SandboxDeviceLabel } from '../../components/sandboxes/SandboxDeviceLabel';
 import { HourlyActivityChart, TurnsChart, UsageChart, type ChartSource } from './Charts';
 import { Info, UsagePanel } from './UsagePanel';
 import { UsageChartsSkeleton, type UsageLoadingInfo } from './UsageSkeleton';
@@ -32,6 +34,8 @@ import './devices.css';
 import { UsageColors } from './UsageColors';
 
 const DEVICE_TABS: readonly DevicePageTab[] = ['overview', 'settings', 'access'];
+/** An org sandbox assigned to me also has its Sandbox tab, after Overview (design §6, ui-principles §15). */
+const SANDBOX_TABS: readonly DevicePageTab[] = ['overview', 'sandbox', 'settings', 'access'];
 
 export interface DevicesPageProps { onRevealDevice?(deviceId: string): void }
 /**
@@ -72,7 +76,10 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   const scoped = useMemo(() => devices.filter(d => !selected || d.id === selected), [devices, selected]);
   const current = devices.find(d => d.id === selected);
   const isolated = useIsolated(current, isolationRevision);
-  const tab: DevicePageTab = params.get('tab') === 'settings' ? 'settings' : params.get('tab') === 'access' || params.get('tab') === 'shared' ? 'access' : 'overview';
+  const requestedTab = params.get('tab');
+  const tab: DevicePageTab = requestedTab === 'settings' ? 'settings' : requestedTab === 'access' || requestedTab === 'shared' ? 'access'
+    : requestedTab === 'sandbox' && current?.sandbox ? 'sandbox' : 'overview';
+  const pageTabs = current?.sandbox ? SANDBOX_TABS : DEVICE_TABS;
   const saved = (id: string, r: StatsRange) => {
     const value = metrics[id]?.summaries[r];
     return r === 'today' && value?.daily[0]?.date !== dateKey(now, timeZone) ? undefined : value;
@@ -176,22 +183,26 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
         </div>
       </header>
       {portalDevice ? <DeviceStatusLine device={portalDevice} portal={portal} isolated={isolated} /> : <div className="device-status-line"><DeviceStateMark state={current.connected ? 'online' : 'offline'} /></div>}
-      <div className="devices-page-tabs pd-device-tabs" role="tablist" aria-label={t('desktopDevices.devicePage')}>{DEVICE_TABS.map(id => <button key={id} type="button" role="tab" id={`device-page-tab-${id}`} aria-selected={tab === id} aria-controls="device-page-panel" tabIndex={tab === id ? 0 : -1} onClick={() => chooseTab(id)} onKeyDown={event => {
+      {current.sandbox ? <SandboxDeviceLabel device={current} onSandboxTab={tab === 'sandbox'} /> : null}
+      <div className="devices-page-tabs pd-device-tabs" role="tablist" aria-label={t('desktopDevices.devicePage')}>{pageTabs.map(id => <button key={id} type="button" role="tab" id={`device-page-tab-${id}`} aria-selected={tab === id} aria-controls="device-page-panel" tabIndex={tab === id ? 0 : -1} onClick={() => chooseTab(id)} onKeyDown={event => {
         if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
         event.preventDefault();
-        const at = DEVICE_TABS.indexOf(tab);
-        const next = event.key === 'Home' ? DEVICE_TABS[0]! : event.key === 'End' ? DEVICE_TABS.at(-1)! : DEVICE_TABS[(at + (event.key === 'ArrowRight' ? 1 : DEVICE_TABS.length - 1)) % DEVICE_TABS.length]!;
+        const at = pageTabs.indexOf(tab);
+        const next = event.key === 'Home' ? pageTabs[0]! : event.key === 'End' ? pageTabs.at(-1)! : pageTabs[(at + (event.key === 'ArrowRight' ? 1 : pageTabs.length - 1)) % pageTabs.length]!;
         chooseTab(next); document.getElementById(`device-page-tab-${next}`)?.focus();
-      }}>{t(id === 'overview' ? 'desktopDevices.tabOverview' : id === 'settings' ? 'desktopDevices.tabSettings' : 'desktopDevices.access')}</button>)}</div>
+      }}>{t(id === 'overview' ? 'desktopDevices.tabOverview' : id === 'sandbox' ? 'sandboxes.deviceTab' : id === 'settings' ? 'desktopDevices.tabSettings' : 'desktopDevices.access')}</button>)}</div>
       <div role="tabpanel" id="device-page-panel" aria-labelledby={`device-page-tab-${tab}`} className="pd-device-panel">
         {tab === 'overview' ? <>
           <section className="pd-device-grid is-detail" aria-label={t('desktopDevices.overview')}>{card(current, true)}</section>
           {statistics}
-        </> : tab === 'settings' ? <DeviceSettingsTab deviceId={current.id} online={current.connected} onRenamed={() => { setNameSaved(true); void store.refresh(); }} />
+        </> : tab === 'sandbox' && current.sandbox ? <SandboxPanel key={current.sandbox.sandboxId} sandboxId={current.sandbox.sandboxId} context="device" />
+        : tab === 'settings' ? <DeviceSettingsTab deviceId={current.id} online={current.connected} onRenamed={() => { setNameSaved(true); void store.refresh(); }} />
         : <>
           {/* Projects the device is attached to come first, then its shares (issue #193). */}
-          <DeviceProjectsPanel key={`projects:${current.id}`} device={current} />
-          <DeviceManagement key={current.id} pane="access" deviceId={current.id} />
+          <DeviceProjectsPanel key={`projects:${current.id}`} device={current} sandbox={!!current.sandbox} />
+          {/* The relay refuses shares and grants of an org sandbox (`409 sandbox_device`): projects are how others reach it. */}
+          {current.sandbox ? <p className="settings-note" data-testid="sandbox-no-shares">{translate('sandboxes.noShares')}</p>
+            : <DeviceManagement key={current.id} pane="access" deviceId={current.id} />}
         </>}
       </div>
       {management.windows}

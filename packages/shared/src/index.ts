@@ -154,6 +154,8 @@ export interface RelayDeviceDto {
   createdAt: string;
   /** Someone else can control its agents, so it cannot reach the owner's other devices. Absent from older relays. */
   sharedControl?: boolean;
+  /** An org sandbox assigned to the owner (docs/sandboxes.md#peers-and-the-device-list). */
+  sandbox?: { sandboxId: string; orgId: string; orgName: string } | null;
 }
 
 export interface RelayAdminUserDto extends RelayUserDto {
