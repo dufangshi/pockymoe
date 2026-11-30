@@ -52,11 +52,15 @@ created by older Supervisors; selecting or adopting a checkout later does not
 grant that ownership.
 
 Git inspection, checkpoints, multi-branch commit graph and writes are described in [Git](git.md).
+The UI uses consistent terms across the Git panel header and commit graph: **Repository** (`仓库`, the main checkout's directory), **Working directory** (`工作目录`, one checkout/worktree of that repository), and **Branch** (`分支`, the checked-out ref or detached HEAD).
 The Git panel's commit graph shows a branch overview strip of the repository's
 working copies on the device (with the active thread, agent mark, running state,
 ahead/behind and dirty file count for each checkout) above a topological graph
-across branches; thread visibility in those cards follows the caller's existing
+across branches; choosing to view a working copy's changes selects that same
+working directory through the panel header's control; thread visibility in those cards follows the caller's existing
 permission checks.
+
+`GET /api/threads/{id}/working-context` reports each associated checkout's `repositoryPath`, `repositoryName`, `defaultBranch`, and `exists` flag. Directories that no longer exist on disk are flagged `exists: false` and owners can remove stale DB associations (without touching disk) via `POST /api/threads/{id}/git/forgetWorkingCopy`.
 
 ## Location observations
 

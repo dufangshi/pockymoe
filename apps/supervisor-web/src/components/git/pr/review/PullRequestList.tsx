@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Bookmark, RefreshCw, Search, X } from 'lucide-react';
 import { ErrorMark, Select, confirmAsync } from '@pockymoe/thread-ui';
-import { useI18n } from '@pockymoe/thread-ui/i18n';
+import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
 import { FormDialog } from '../../../FormDialog';
 import { activeFilters, DEFAULT_QUERY, filterPulls, matchingView } from './listModel';
 import type { ListQuery, PageResponse, PullSummary, SavedView } from './reviewApi';
@@ -32,6 +32,10 @@ export function PullRequestList({ page, loading, error, query, onQuery, views, o
   const set = <K extends keyof ListQuery>(key: K, value: ListQuery[K]) => onQuery({ ...query, [key]: value });
   const current = matchingView(views, query);
   const filters = activeFilters(query);
+  const stateFilterLabel = query.state === 'open' ? rt('stateOpenFilter') : query.state === 'merged' ? rt('merged') : query.state === 'closed' ? rt('closed') : rt('all');
+  const summaryText = pulls.length === 1
+    ? rt('listSummaryOne', { state: stateFilterLabel })
+    : rt('listSummary', { state: stateFilterLabel, n: formatNumber(pulls.length) });
   const saveNamed = async () => {
     if (!naming?.name.trim()) return;
     const name = naming.name.trim().slice(0, 80);
@@ -55,7 +59,7 @@ export function PullRequestList({ page, loading, error, query, onQuery, views, o
       <button type="button" className="pr-icon" onClick={onRefresh} disabled={loading} aria-label={rt('refresh')} title={rt('refresh')}><RefreshCw aria-hidden="true" className={loading ? 'request-spin' : undefined} /></button>
     </div>
     <div className="pr-pills" role="group" aria-label={rt('filters')}>
-      <Select aria-label={rt('page')} value={query.state} onValueChange={value => set('state', value as ListQuery['state'])} options={[{ value: 'open', label: rt('open') }, { value: 'merged', label: rt('merged') }, { value: 'closed', label: rt('closed') }, { value: 'all', label: rt('all') }]} />
+      <Select aria-label={rt('page')} value={query.state} onValueChange={value => set('state', value as ListQuery['state'])} options={[{ value: 'open', label: rt('stateOpenFilter') }, { value: 'merged', label: rt('merged') }, { value: 'closed', label: rt('closed') }, { value: 'all', label: rt('all') }]} />
       <Select aria-label={rt('involvement')} value={query.involvement} onValueChange={value => set('involvement', value as ListQuery['involvement'])} options={[{ value: 'all', label: rt('anyone') }, { value: 'reviewing', label: rt('reviewing') }, { value: 'authored', label: rt('authored') }]} />
       <Select aria-label={rt('review')} value={query.review} onValueChange={value => set('review', value as ListQuery['review'])} options={[{ value: 'all', label: rt('reviewAll') }, { value: 'approved', label: rt('approved') }, { value: 'changesRequested', label: rt('changesRequested') }, { value: 'reviewRequired', label: rt('reviewRequired') }, { value: 'none', label: rt('noReview') }]} />
       <Select aria-label={rt('checks')} value={query.checks} onValueChange={value => set('checks', value as ListQuery['checks'])} options={[{ value: 'all', label: rt('checksAll') }, { value: 'passed', label: rt('passing') }, { value: 'failed', label: rt('failing') }, { value: 'pending', label: rt('pending') }]} />
@@ -67,6 +71,7 @@ export function PullRequestList({ page, loading, error, query, onQuery, views, o
     {(error || failed.length > 0) && <div className="pr-list-note">
       {error ? <ErrorMark message={error} onRetry={onRefresh} /> : <><span>{rt('repoFailed', { n: failed.length })}</span><ErrorMark message={failed.map(entry => `${entry.repository.owner}/${entry.repository.name}: ${entry.error}`).join('\n')} onRetry={onRefresh} /></>}
     </div>}
+    {page && page.repositories.length > 0 && <p className="pr-list-summary" role="status">{summaryText}</p>}
     {page && !page.repositories.length && <p className="pr-empty">{rt('noRepositories')}</p>}
     {page && page.repositories.length > 0 && !pulls.length && !loading && <p className="pr-empty">{rt('empty')}</p>}
     {!page && loading && <p className="pr-empty" aria-busy="true">{rt('loading')}</p>}

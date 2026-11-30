@@ -12,12 +12,50 @@ const worktreePatch = [
   'index abc..def 100644',
   '--- a/src/main.rs',
   '+++ b/src/main.rs',
-  '@@ -1,3 +1,4 @@',
+  '@@ -1,4 +1,5 @@',
   ' fn main() {',
   '-    old();',
+  '+    let count: usize = 42;',
   '+    new();',
   longLine,
   ' }',
+  'diff --git a/src/panel.ts b/src/panel.ts',
+  'index 111..222 100644',
+  '--- a/src/panel.ts',
+  '+++ b/src/panel.ts',
+  '@@ -1,4 +1,5 @@',
+  ' /* Highlight state across lines',
+  '- * old closing comment */',
+  '+ * still inside comment',
+  '+ * closed here */',
+  ' export function renderPanel(width: number): boolean { return width >= 720; }',
+  'diff --git a/scripts/check.py b/scripts/check.py',
+  'index 333..444 100644',
+  '--- a/scripts/check.py',
+  '+++ b/scripts/check.py',
+  '@@ -1,3 +1,4 @@',
+  ' def summarize(items: list[str]) -> int:',
+  '-    return len(items)',
+  '+    # count non-empty items',
+  '+    return sum(1 for item in items if item.strip())',
+  'diff --git a/styles/diff.css b/styles/diff.css',
+  'index 555..666 100644',
+  '--- a/styles/diff.css',
+  '+++ b/styles/diff.css',
+  '@@ -1,3 +1,4 @@',
+  ' .diff-view {',
+  '-  color: inherit;',
+  '+  color: var(--theme-fg);',
+  '+  background: var(--theme-panel);',
+  ' }',
+  'diff --git a/docs/notes.md b/docs/notes.md',
+  'index 777..888 100644',
+  '--- a/docs/notes.md',
+  '+++ b/docs/notes.md',
+  '@@ -1,2 +1,3 @@',
+  ' # Git Panel Notes',
+  '-Plain diff rendering',
+  '+Syntax-highlighted diffs with `shiki` and **theme tokens**.',
   'diff --git a/assets/icon.png b/assets/icon.png',
   'new file mode 100644',
   'Binary files /dev/null and b/assets/icon.png differ',
@@ -53,6 +91,10 @@ function statusFor(scenario: MockScenario) {
       files: [
         { path: 'src/parser.rs', originalPath: 'src/old_parser.rs', indexStatus: 'R', worktreeStatus: ' ' },
         { path: 'src/main.rs', indexStatus: ' ', worktreeStatus: 'M' },
+        { path: 'src/panel.ts', indexStatus: ' ', worktreeStatus: 'M' },
+        { path: 'scripts/check.py', indexStatus: ' ', worktreeStatus: 'M' },
+        { path: 'styles/diff.css', indexStatus: ' ', worktreeStatus: 'M' },
+        { path: 'docs/notes.md', indexStatus: ' ', worktreeStatus: 'M' },
         { path: 'assets/icon.png', indexStatus: '?', worktreeStatus: '?' },
       ],
       truncated: false,
@@ -113,7 +155,144 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
 
   let scenario: MockScenario = 'dirty';
   let graphSupported = true;
+  let includeMissingCopy = true;
   const writes: { path: string; body: Record<string, unknown> }[] = [];
+  const prActions: { action: string; body: Record<string, unknown> }[] = [];
+
+  const longPrBody = [
+    '## Release Highlights',
+    '',
+    'This pull request consolidates the Git inspector, diff syntax highlighting, and PR dock scrolling.',
+    '',
+    ...Array.from({ length: 24 }, (_, i) => `- Verification item ${i + 1}: ensure long PR details stay inside one scroll region without clipping the bottom composer.`),
+    '',
+    '```rust',
+    'pub fn verify_scroll() -> bool { true }',
+    '```',
+  ].join('\n');
+
+  await page.route(/\/api\/source-control\//, async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/source-control/settings')) {
+      return route.fulfill({
+        json: {
+          hosts: [{ host: 'github.com', kind: 'github', enabled: true, hasToken: true, authenticated: true }],
+          writingInstructions: '',
+          generation: { source: 'auto', resolved: { kind: 'codex' } },
+        },
+      });
+    }
+    if (url.pathname.endsWith('/source-control/pull-requests')) {
+      const state = url.searchParams.get('state') ?? 'open';
+      return route.fulfill({
+        json: {
+          state,
+          fetchedAt: '2026-11-30T05:00:00Z',
+          viewers: { 'github.com': 'dev' },
+          repositories: [{ repository: { host: 'github.com', owner: 'dufangshi', name: 'pockymoe', kind: 'github' }, workspaceId: workspace.id, workspaceLabel: 'pockymoe' }],
+          pulls: [
+            {
+              url: 'https://github.com/dufangshi/pockymoe/pull/218',
+              number: 218,
+              title: 'Git panel highlighting, commit clarity, and scrollable PR view',
+              state: state === 'merged' ? 'merged' : state === 'closed' ? 'closed' : 'open',
+              draft: false,
+              author: { login: 'dev' },
+              repository: { host: 'github.com', owner: 'dufangshi', name: 'pockymoe', kind: 'github' },
+              headRef: 'agent/git-panel3',
+              baseRef: 'main',
+              headSha: 'abc123456789',
+              createdAt: '2026-11-29T10:00:00Z',
+              updatedAt: '2026-11-30T04:00:00Z',
+              checks: 'passed',
+              reviewDecision: 'approved',
+              requestedReviewers: [],
+              additions: 120,
+              deletions: 18,
+              changedFiles: 6,
+              comments: 3,
+              labels: [{ name: 'ui', color: '0e8a16' }],
+            },
+          ],
+        },
+      });
+    }
+    if (url.pathname.endsWith('/source-control/pull-request-views')) {
+      return route.fulfill({ json: { views: [] } });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  await page.route(/\/api\/threads\/[^/]+\/(pull-requests|source-control\/)/, async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname.endsWith('/pull-requests') && route.request().method() === 'GET') {
+      return route.fulfill({
+        json: {
+          links: [
+            {
+              url: 'https://github.com/dufangshi/pockymoe/pull/218',
+              number: 218,
+              kind: 'pr',
+              repository: { host: 'github.com', owner: 'dufangshi', name: 'pockymoe', kind: 'github' },
+            },
+          ],
+        },
+      });
+    }
+    const action = url.pathname.split('/source-control/')[1] ?? '';
+    const body = (route.request().postDataJSON?.() ?? {}) as Record<string, unknown>;
+    prActions.push({ action, body });
+    if (action === 'list') {
+      const state = String(body.state ?? 'open');
+      if (state === 'merged') {
+        return route.fulfill({
+          json: {
+            data: [
+              { number: 217, title: 'Schedules bulk cleanup', state: 'closed', merged_at: '2026-11-29T08:00:00Z', html_url: 'https://github.com/dufangshi/pockymoe/pull/217', user: { login: 'dev' } },
+              { number: 216, title: 'Commit graph polish', state: 'closed', merged_at: '2026-11-28T12:00:00Z', html_url: 'https://github.com/dufangshi/pockymoe/pull/216', user: { login: 'alice' } },
+            ],
+          },
+        });
+      }
+      return route.fulfill({
+        json: {
+          data: [
+            { number: 218, title: 'Git panel highlighting, commit clarity, and scrollable PR view', state: 'open', html_url: 'https://github.com/dufangshi/pockymoe/pull/218', user: { login: 'dev' } },
+          ],
+        },
+      });
+    }
+    if (action === 'show') {
+      return route.fulfill({
+        json: {
+          data: {
+            number: 218,
+            title: 'Git panel highlighting, commit clarity, and scrollable PR view',
+            body: longPrBody,
+            state: 'open',
+            mergeable: true,
+            node_id: 'PR_kwDO218',
+            head: { sha: 'abc123456789' },
+          },
+        },
+      });
+    }
+    if (action === 'watchStatus') return route.fulfill({ json: { state: { active: false } } });
+    if (action === 'comments') {
+      return route.fulfill({
+        json: {
+          data: [
+            { user: { login: 'reviewer' }, body: 'Looks clean — checking scroll at narrow dock width.' },
+            { user: { login: 'dev' }, body: 'Added Shiki highlighting across TS, Rust, Python, CSS, and Markdown.' },
+          ],
+        },
+      });
+    }
+    if (action === 'checks') {
+      return route.fulfill({ json: { data: { check_runs: [{ name: 'vitest + cargo test', conclusion: 'success' }] } } });
+    }
+    return route.fulfill({ json: { data: [] } });
+  });
 
   await page.route(/\/api\/threads\/[^/]+\/(working-context|git\/|checkpoints)/, async route => {
     const url = new URL(route.request().url());
@@ -124,22 +303,132 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
         return route.fulfill({ json: { files: [{ path: 'src/main.rs', change: 'modified' }], patch: worktreePatch } });
       }
       if (url.pathname.endsWith('/git/commitMessage')) {
-        return route.fulfill({ json: { message: 'Refactor parser module' } });
+        return route.fulfill({ json: { message: 'Refactor parser module', source: { kind: 'codex' } } });
+      }
+      if (url.pathname.endsWith('/git/forgetWorkingCopy')) {
+        if (body.workingCopyId === 'wt-missing') includeMissingCopy = false;
+        return route.fulfill({ json: { removed: true, workingCopyId: body.workingCopyId } });
       }
       return route.fulfill({ json: { status: statusFor(scenario), restored: true, undoId: 'undo-1' } });
     }
     if (url.pathname.endsWith('/working-context')) {
+      const repoMainPath = '/home/ubuntu/dev/remoteCodex';
+      const workingCopies = [
+        {
+          id: 'main',
+          repositoryId: 'r',
+          repositoryPath: repoMainPath,
+          repositoryName: 'remoteCodex',
+          path: `${repoMainPath}.worktrees/schedules-ui`,
+          branch: statusFor(scenario).branch,
+          head: 'abcdef0123456789',
+          defaultBranch: 'main',
+          managed: true,
+          source: 'configured',
+          lastObservedAt: null,
+          exists: true,
+        },
+        {
+          id: 'wt-main',
+          repositoryId: 'r',
+          repositoryPath: repoMainPath,
+          repositoryName: 'remoteCodex',
+          path: repoMainPath,
+          branch: 'main',
+          head: '1111111111111111',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T03:00:00Z',
+          exists: true,
+        },
+        {
+          id: 'wt-detached',
+          repositoryId: 'r',
+          repositoryPath: repoMainPath,
+          repositoryName: 'remoteCodex',
+          path: `${repoMainPath}.worktrees/audit-wt`,
+          branch: null,
+          head: '9876543210abcdef',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T04:00:00Z',
+          exists: true,
+        },
+        ...(includeMissingCopy ? [{
+          id: 'wt-missing',
+          repositoryId: 'r',
+          repositoryPath: repoMainPath,
+          repositoryName: 'remoteCodex',
+          path: '/tmp/audit-thread-ui',
+          branch: null,
+          head: null,
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T01:00:00Z',
+          exists: false,
+        }] : []),
+        {
+          id: 'ext-t3',
+          repositoryId: 'repo-t3',
+          repositoryPath: `${repoMainPath}/.scratch/t3code`,
+          repositoryName: 't3code',
+          path: `${repoMainPath}/.scratch/t3code`,
+          branch: 'main',
+          head: '2222222222222222',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T02:00:00Z',
+          exists: true,
+        },
+      ];
       return route.fulfill({
         json: {
           primaryWorkingCopyId: 'main',
-          configuredCwd: root,
+          configuredCwd: `${repoMainPath}.worktrees/schedules-ui`,
           observations: [],
-          workingCopies: [{ id: 'main', repositoryId: 'r', path: root, branch: statusFor(scenario).branch, head: 'abcdef0123456789', managed: false, source: 'configured' }],
+          workingCopies,
         },
       });
     }
     if (url.pathname.endsWith('/git/status')) {
-      return route.fulfill({ json: statusFor(scenario) });
+      const wcId = url.searchParams.get('workingCopyId') ?? 'main';
+      if (wcId === 'ext-t3') {
+        return route.fulfill({
+          json: {
+            workingCopyId: 'ext-t3',
+            branch: 'main',
+            head: '2222222222222222',
+            upstream: 'origin/main',
+            ahead: 0,
+            behind: 0,
+            stashCount: 0,
+            conflicted: [],
+            files: [{ path: 'README.md', indexStatus: ' ', worktreeStatus: 'M' }],
+            truncated: false,
+          },
+        });
+      }
+      if (wcId === 'wt-detached') {
+        return route.fulfill({
+          json: {
+            workingCopyId: 'wt-detached',
+            branch: null,
+            head: '9876543210abcdef',
+            upstream: null,
+            ahead: 0,
+            behind: 0,
+            stashCount: 0,
+            conflicted: [],
+            files: [],
+            truncated: false,
+          },
+        });
+      }
+      return route.fulfill({ json: { ...statusFor(scenario), workingCopyId: wcId } });
     }
     if (url.pathname.endsWith('/git/branches')) {
       return route.fulfill({
@@ -217,11 +506,15 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
 
   await page.setViewportSize({ width: 1440, height: 1000 });
   await page.addInitScript(() => {
-    localStorage.setItem('remote-codex.locale', 'en');
-    localStorage.setItem('pockymoe-theme-preset', 'classic');
-    localStorage.setItem('remote-codex-theme-mode', 'light');
-    localStorage.setItem('pockymoe.workbench.inspector', 'git');
-    localStorage.setItem('pockymoe.phoneDock', 'off');
+    if (!localStorage.getItem('remote-codex.locale')) localStorage.setItem('remote-codex.locale', 'en');
+    if (!localStorage.getItem('pockymoe-theme-preset')) localStorage.setItem('pockymoe-theme-preset', 'classic');
+    if (!localStorage.getItem('remote-codex-theme-mode')) localStorage.setItem('remote-codex-theme-mode', 'light');
+    if (!localStorage.getItem('pockymoe.workbench.inspector')) localStorage.setItem('pockymoe.workbench.inspector', 'git');
+    if (!localStorage.getItem('pockymoe.phoneDock')) localStorage.setItem('pockymoe.phoneDock', 'off');
+    const tourKey = `pockymoe.onboarding.v1:${JSON.stringify([window.location.origin, 'local:owner'])}`;
+    if (!localStorage.getItem(tourKey)) {
+      localStorage.setItem(tourKey, JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} }));
+    }
   });
   await page.goto(`/threads/${id}`);
 
@@ -239,6 +532,19 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect(files.getByRole('button', { name: 'View diff for assets/icon.png' })).toContainText('Binary');
   await expect(dock.getByRole('button', { name: 'Commit…', exact: true })).toBeVisible();
   await expect(dock.getByText('+    new();', { exact: false })).toBeVisible();
+
+  // Syntax highlighting present in diffs (Shiki tokens with color styles across languages, preserving add/del lines).
+  await expect(dock.locator('pre[data-highlighted="true"]').first()).toBeVisible();
+  const coloredTokenCount = await dock.locator('.thread-git-tok').evaluateAll(
+    nodes => nodes.filter(node => Boolean((node as HTMLElement).style.color)).length,
+  );
+  expect(coloredTokenCount).toBeGreaterThan(5);
+
+  // Self-explanatory commit box: scope text, placeholder, visible empty reason, resolved ✨ tooltip, post-gen attribution + Change link.
+  await expect(dock.getByRole('button', { name: 'Changes scope' })).toContainText('Uncommitted changes (working copy)');
+  await expect(dock.getByPlaceholder('Commit message — describe these changes; leave blank to generate with ✨')).toBeVisible();
+  await expect(dock.getByText('Write a commit message first')).toBeVisible();
+  await expect(dock.getByRole('button', { name: 'Generate commit message with Codex' })).toBeVisible();
 
   // No horizontal page scroll even with a very long line (wrap is default ON on narrow dock).
   const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
@@ -261,9 +567,13 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect.poll(() => writes.some(w => w.path.endsWith('/git/branchCreate'))).toBe(true);
   await expect.poll(() => writes.some(w => w.path.endsWith('/git/checkout'))).toBe(true);
 
-  // Generate commit message and commit staged file.
-  await dock.getByRole('button', { name: 'Generate commit message' }).click();
+  // Generate commit message, verify attribution & Change -> Source control settings, then commit staged file.
+  await dock.getByRole('button', { name: 'Generate commit message with Codex' }).click();
   await expect(dock.getByRole('textbox', { name: 'Commit message' })).toHaveValue('Refactor parser module');
+  await expect(dock.getByText('Generated by Codex')).toBeVisible();
+  await dock.getByRole('button', { name: 'Change', exact: true }).click();
+  await expect(page.getByRole('dialog').getByText('Source control').first()).toBeVisible();
+  await page.keyboard.press('Escape');
   await dock.getByRole('button', { name: 'Commit 1 file' }).click();
   await expect.poll(() => writes.some(w => w.path.endsWith('/git/commit'))).toBe(true);
 
@@ -354,23 +664,167 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   }
   await page.keyboard.press('Escape');
 
-  // 4. Visual sweep across themes & modes at desktop & phone widths.
+  // 4. PR view: state filter + persistence, All PRs stays in dock + explicit Open in new page,
+  // tidied detail (Merge split, ⋯ menu, body preview + Edit, tabs), and long detail scrolls to its last control.
+  await dock.getByRole('button', { name: 'PR', exact: true }).click();
+  await expect(dock.getByRole('link', { name: 'Open in new page' })).toHaveAttribute('href', '/pull-requests');
+
+  // State filter defaults to Open, switches to Merged, persists per browser, sends state to host API, and shows count.
+  await dock.getByRole('combobox', { name: 'State filter' }).click();
+  await page.getByRole('option', { name: 'Merged' }).click();
+  expect(await page.evaluate(() => localStorage.getItem('pockymoe.pr.listState'))).toBe('merged');
+  await dock.getByRole('button', { name: 'Browse', exact: true }).click();
+  await expect(dock.getByText('Merged · 2 pull requests')).toBeVisible();
+  expect(prActions.some(entry => entry.action === 'list' && entry.body.state === 'merged')).toBe(true);
+
+  // Clicking "All pull requests" stays inside the dock (URL stays on /threads/:id) and shows explicit "Open in new page".
+  await dock.getByRole('button', { name: 'All pull requests' }).click();
+  const dockAll = dock.getByTestId('pr-dock-all');
+  await expect(dockAll).toBeVisible();
+  expect(page.url()).toContain(`/threads/${id}`);
+  await expect(dockAll.getByRole('link', { name: 'Open in new page' })).toHaveAttribute('href', '/pull-requests');
+  await expect(dockAll.getByText('Open · 1 pull request')).toBeVisible();
+  await dockAll.getByRole('button', { name: 'Back' }).click();
+
+  // Open a long PR detail at a compact viewport height and assert the scroll container reaches its very last control.
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await dock.getByRole('button', { name: 'dufangshi/pockymoe · PR #218' }).click();
+  const detailCard = dock.getByTestId('pr-detail-card');
+  await expect(detailCard.getByRole('heading', { name: /#218 Git panel highlighting/ })).toBeVisible();
+  await expect(detailCard.getByRole('button', { name: /Merge · Squash/ })).toBeVisible();
+  await expect(detailCard.getByRole('button', { name: 'Auto-merge' })).toBeVisible();
+  await expect(detailCard.getByRole('button', { name: 'Edit' })).toBeVisible();
+  await expect(detailCard.getByRole('tab', { name: 'Comments' })).toHaveAttribute('aria-selected', 'true');
+
+  // Switch to Checks tab and back to Comments.
+  await detailCard.getByRole('tab', { name: 'Checks' }).click();
+  await expect(detailCard.getByText('vitest + cargo test')).toBeVisible();
+  await detailCard.getByRole('tab', { name: 'Comments' }).click();
+
+  // Verify the single scroll container actually overflows and scrolls down to the final Comment submit button.
+  const scrollContainer = dock.getByTestId('pr-dock-scroll');
+  const scrollMetrics = await scrollContainer.evaluate(el => ({
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  }));
+  expect(scrollMetrics.scrollHeight).toBeGreaterThan(scrollMetrics.clientHeight);
+  const lastSubmit = detailCard.getByRole('button', { name: 'Comment', exact: true });
+  await lastSubmit.scrollIntoViewIfNeeded();
+  const reached = await Promise.all([scrollContainer.boundingBox(), lastSubmit.boundingBox()]);
+  expect(reached[0]).toBeTruthy();
+  expect(reached[1]).toBeTruthy();
+  expect(reached[1]!.y + reached[1]!.height).toBeLessThanOrEqual(reached[0]!.y + reached[0]!.height + 2);
+  await detailCard.getByRole('textbox', { name: 'Comment' }).fill('Reached bottom control cleanly');
+  await lastSubmit.click();
+  await expect.poll(() => prActions.some(entry => entry.action === 'comment' && entry.body.body === 'Reached bottom control cleanly')).toBe(true);
+
+  // 4b. Repository & Working directory menus: verify separated menus, badges, missing remove, and no endless spinner on switch (including PR view).
   scenario = 'dirty';
-  for (const theme of ['classic', 'plum-pocket', 'terminal']) {
-    for (const mode of ['light', 'dark']) {
-      await page.evaluate(({ theme, mode }) => {
+  await dock.getByRole('button', { name: 'Refresh Git status' }).click();
+  await expect(dock.getByRole('button', { name: 'Refresh Git status' })).toBeEnabled();
+  await dock.getByTestId('git-working-dir-trigger').click();
+  const dirMenu = page.getByRole('menu', { name: 'Switch working directory' });
+  await expect(dirMenu.getByText('This thread')).toBeVisible();
+  await expect(dirMenu.getByText('Default branch')).toBeVisible();
+  await expect(dirMenu.getByText('Detached HEAD 9876543')).toBeVisible();
+  await expect(dirMenu.getByText('Directory missing')).toBeVisible();
+  await expect(dirMenu.getByText('t3code')).toHaveCount(0);
+  await dirMenu.getByRole('menuitem', { name: /Remove missing directory entry/ }).click();
+  await expect.poll(() => writes.some(w => w.path.endsWith('/git/forgetWorkingCopy'))).toBe(true);
+  await expect(dirMenu.getByText('Directory missing')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Switch repository while on PR tab -> must not spin forever, and switching back works cleanly.
+  await dock.getByTestId('git-repo-trigger').click();
+  const repoMenu = page.getByRole('menu', { name: 'Switch repository' });
+  await expect(repoMenu.getByText('Workspace')).toBeVisible();
+  await expect(repoMenu.getByText('Also touched by this thread')).toBeVisible();
+  await repoMenu.getByRole('menuitemradio', { name: /t3code/ }).click();
+  await expect(dock.getByTestId('git-repo-trigger')).toContainText('t3code');
+  await expect(dock.getByRole('button', { name: 'Refresh Git status' })).toBeEnabled();
+  await expect(dock.getByRole('button', { name: 'Refresh Git status' }).locator('.request-spin')).toHaveCount(0);
+
+  // Switch back to remoteCodex before visual sweep (and re-enable missing copy for menu screenshots).
+  includeMissingCopy = true;
+  await dock.getByTestId('git-repo-trigger').click();
+  await page.getByRole('menu', { name: 'Switch repository' }).getByRole('menuitemradio', { name: /^remoteCodex/ }).click();
+  await dock.getByRole('button', { name: /改动|Changes/ }).first().click();
+
+  // 5. Visual sweep across themes, modes, 560px/900px docks, and phone (Changes diffs + menus + PR view).
+  scenario = 'dirty';
+  const captureFullMatrix = process.env.E2E_GIT_FULL_SHOTS === '1';
+  const themes = ['classic', 'plum-pocket', 'terminal'] as const;
+  const modes = ['light', 'dark'] as const;
+  for (const theme of themes) {
+    for (const mode of modes) {
+      await page.evaluate(({ theme, mode, locale }) => {
+        localStorage.setItem('remote-codex.locale', locale);
         localStorage.setItem('pockymoe-theme-preset', theme);
         localStorage.setItem('remote-codex-theme-mode', mode);
-      }, { theme, mode });
+        localStorage.setItem('remote-codex.explorer-width', '560');
+      }, { theme, mode, locale: captureFullMatrix ? 'zh-CN' : 'en' });
       await page.reload();
-      const dismiss = page.getByRole('button', { name: 'Later', exact: true });
+      await expect.poll(() => page.evaluate(() => ({
+        preset: document.documentElement.getAttribute('data-theme-preset') ?? 'classic',
+        effective: document.documentElement.getAttribute('data-theme-effective'),
+      }))).toEqual({ preset: theme, effective: mode });
+      const dismiss = page.getByRole('button', { name: /Later|稍后/ });
       if (await dismiss.isVisible().catch(() => false)) await dismiss.click();
-      for (const viewport of [{ width: 1440, height: 1000, tag: 'desktop' }, { width: 390, height: 844, tag: 'phone' }]) {
-        await page.setViewportSize({ width: viewport.width, height: viewport.height });
-        await expect(files.getByRole('button', { name: 'View diff for src/main.rs' })).toBeVisible();
+
+      const targets = captureFullMatrix
+        ? [
+          { width: 1440, height: 900, dockWidth: 560, tag: 'dock560' },
+          { width: 1600, height: 1080, dockWidth: 900, tag: 'dock900' },
+          { width: 390, height: 844, dockWidth: 560, tag: 'phone' },
+        ]
+        : [
+          { width: 1440, height: 1000, dockWidth: 560, tag: 'desktop' },
+          { width: 390, height: 844, dockWidth: 560, tag: 'phone' },
+        ];
+
+      for (const vp of targets) {
+        await page.setViewportSize({ width: vp.width, height: vp.height });
+        if (captureFullMatrix && vp.dockWidth !== 560) {
+          await page.evaluate(w => localStorage.setItem('remote-codex.explorer-width', String(w)), vp.dockWidth);
+          await page.reload();
+          await expect.poll(() => page.evaluate(() => ({
+            preset: document.documentElement.getAttribute('data-theme-preset') ?? 'classic',
+            effective: document.documentElement.getAttribute('data-theme-effective'),
+          }))).toEqual({ preset: theme, effective: mode });
+          const dismiss2 = page.getByRole('button', { name: /Later|稍后/ });
+          if (await dismiss2.isVisible().catch(() => false)) await dismiss2.click();
+        }
+        if (vp.width >= 640) {
+          await expect(dock.locator('pre[data-highlighted="true"]').first()).toBeVisible({ timeout: 8000 });
+        } else {
+          await expect(dock.getByRole('complementary', { name: /更改的文件|Changed files/ })).toBeVisible({ timeout: 8000 });
+        }
         const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
         expect(pageOverflow).toBeLessThanOrEqual(1);
-        await page.screenshot({ path: `${shots}/${theme}-${mode}-${viewport.tag}.png` });
+        await page.screenshot({ path: `${shots}/changes-${theme}-${mode}-${vp.tag}.png` });
+
+        if (captureFullMatrix && vp.tag === 'dock560') {
+          await dock.getByTestId('git-working-dir-trigger').click();
+          await expect(page.getByRole('menu', { name: /切换工作目录|Switch working directory/ })).toBeVisible();
+          await page.screenshot({ path: `${shots}/menu-dir-${theme}-${mode}.png` });
+          await page.keyboard.press('Escape');
+
+          await dock.getByTestId('git-repo-trigger').click();
+          await expect(page.getByRole('menu', { name: /切换仓库|Switch repository/ })).toBeVisible();
+          await page.screenshot({ path: `${shots}/menu-repo-${theme}-${mode}.png` });
+          await page.keyboard.press('Escape');
+        }
+
+        if (captureFullMatrix) {
+          await dock.getByRole('button', { name: 'PR', exact: true }).click();
+          await dock.getByRole('button', { name: 'dufangshi/pockymoe · PR #218' }).click();
+          await expect(dock.getByTestId('pr-detail-card')).toBeVisible();
+          const prOverflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+          expect(prOverflow).toBeLessThanOrEqual(1);
+          await page.screenshot({ path: `${shots}/pr-${theme}-${mode}-${vp.tag}.png` });
+          // Return to Changes before next viewport
+          await dock.getByRole('button', { name: /改动|Changes/ }).first().click();
+        }
       }
     }
   }

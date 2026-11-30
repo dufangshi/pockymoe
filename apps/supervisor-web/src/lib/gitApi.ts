@@ -3,12 +3,16 @@ import { ApiError, deviceRequest } from './api';
 export interface WorkingCopy {
   id: string;
   repositoryId: string;
+  repositoryPath?: string | undefined;
+  repositoryName?: string | undefined;
   path: string;
   branch: string | null;
   head: string | null;
+  defaultBranch?: string | null | undefined;
   managed: boolean;
   source: 'configured' | 'created' | 'adopted' | 'observed';
   lastObservedAt: string | null;
+  exists?: boolean | undefined;
 }
 export interface WorkingObservation {
   workingCopyId: string;
@@ -157,6 +161,14 @@ export function fetchCheckpoints(id: string, deviceId?: string | null, signal?: 
 }
 export function fetchGitBranches(id: string, workingCopyId: string, deviceId?: string | null) {
   return deviceRequest<GitBranches>(deviceId, `${threadPath(id)}/git/branches?${new URLSearchParams({ workingCopyId })}`, {}, id);
+}
+export function forgetMissingWorkingCopy(id: string, workingCopyId: string, deviceId?: string | null) {
+  return deviceRequest<{ removed: boolean; workingCopyId: string }>(
+    deviceId,
+    `${threadPath(id)}/git/forgetWorkingCopy`,
+    { method: 'POST', body: JSON.stringify({ workingCopyId }) },
+    id,
+  );
 }
 export async function gitWrite<T = { status: GitStatus }>(id: string, action: string, input: Record<string, unknown>, deviceId?: string | null) {
   const send = () => deviceRequest<T>(deviceId, `${threadPath(id)}/${action}`, { method: 'POST', body: JSON.stringify(input) }, id);

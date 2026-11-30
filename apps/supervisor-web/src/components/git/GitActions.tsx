@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Archive,
@@ -439,6 +439,9 @@ export interface CommitBoxProps {
   generating: boolean;
   canPush: boolean;
   pushDisabledReason?: string | undefined;
+  generationSourceLabel?: string | undefined;
+  generatedBy?: string | null | undefined;
+  onOpenGenerationSettings?: (() => void) | undefined;
   onGenerate: () => void;
   onSubmit: (overrideMode?: CommitMode) => Promise<void>;
 }
@@ -459,10 +462,14 @@ export function CommitBox({
   generating,
   canPush,
   pushDisabledReason,
+  generationSourceLabel,
+  generatedBy,
+  onOpenGenerationSettings,
   onGenerate,
   onSubmit,
 }: CommitBoxProps) {
   useI18n();
+  const reasonId = useId();
   const [menuOpen, setMenuOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -474,6 +481,11 @@ export function CommitBox({
 
   const commitState = resolveCommitButton({ stagedCount, unstagedCount, message, mode, busy: busy || generating });
   const hasAnyFiles = stagedCount > 0 || unstagedCount > 0;
+  const generateLabel = generationSourceLabel
+    ? gt('generateMessageWith', { source: generationSourceLabel })
+    : gt('generateMessage');
+  const needsMessageHint = commitState.disabled && !busy && !generating && !message.trim() && (hasAnyFiles || mode === 'amend');
+  const showUnavailableMark = commitState.disabled && Boolean(commitState.disabledReason) && !busy && !generating && !needsMessageHint;
 
   return (
     <form
@@ -488,7 +500,7 @@ export function CommitBox({
           ref={textareaRef}
           rows={2}
           aria-label={gt('commitMessage')}
-          placeholder={gt('commitMessage')}
+          placeholder={gt('commitMessagePlaceholder')}
           value={message}
           onChange={event => onMessageChange(event.target.value)}
           onKeyDown={event => {
@@ -501,8 +513,8 @@ export function CommitBox({
         <button
           type="button"
           className="thread-git-generate-btn"
-          aria-label={gt('generateMessage')}
-          title={hasAnyFiles ? gt('generateMessage') : gt('noChangesToCommit')}
+          aria-label={generateLabel}
+          title={hasAnyFiles ? generateLabel : gt('noChangesToCommit')}
           disabled={busy || generating || !hasAnyFiles}
           aria-busy={generating || undefined}
           onClick={onGenerate}
@@ -517,6 +529,7 @@ export function CommitBox({
             type="submit"
             className="thread-git-commit-submit"
             disabled={commitState.disabled}
+            aria-describedby={needsMessageHint ? reasonId : undefined}
             title={commitState.disabledReason}
           >
             <span>{commitState.label}</span>
@@ -535,10 +548,30 @@ export function CommitBox({
             <ChevronDown size={14} aria-hidden="true" />
           </button>
         </div>
-        {commitState.disabled && commitState.disabledReason && !busy && !generating ? (
+        {showUnavailableMark && commitState.disabledReason ? (
           <ErrorMark kind="unavailable" announce={false} message={commitState.disabledReason} />
         ) : null}
       </div>
+
+      {needsMessageHint && commitState.disabledReason ? (
+        <p id={reasonId} className="thread-git-commit-reason">
+          {commitState.disabledReason}
+        </p>
+      ) : null}
+
+      {generatedBy ? (
+        <p className="thread-git-commit-meta-line">
+          <span>{gt('generatedBy', { source: generatedBy })}</span>
+          {onOpenGenerationSettings ? (
+            <>
+              <span aria-hidden="true">·</span>
+              <button type="button" className="thread-git-commit-change-link" onClick={onOpenGenerationSettings}>
+                {gt('changeGenerationSource')}
+              </button>
+            </>
+          ) : null}
+        </p>
+      ) : null}
 
       {menuOpen && pos && createPortal(
         <div

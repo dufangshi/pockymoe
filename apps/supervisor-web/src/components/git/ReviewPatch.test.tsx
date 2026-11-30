@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { hunkPatches, ReviewPatch } from './ReviewPatch';
@@ -63,4 +63,34 @@ it('keeps selected lines when pointer events bubble from the comment dialog', ()
   fireEvent.mouseUp(add);
   fireEvent.click(add);
   expect(insert).toHaveBeenCalledWith(expect.objectContaining({ path: 'a.rs', startLine: 1, endLine: 1, text: 'new', comment: 'Handle malformed input.' }));
+});
+
+it('highlights visible code files with syntax tokens and skips oversized diffs with a note', async () => {
+  setLocale('en');
+  const rsPatch = 'diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-pub fn old_value() -> u32 { 1 }\n+pub fn new_value() -> u32 { 2 }\n';
+  const { container } = render(
+    <ReviewPatch patch={rsPatch} parsed={parsePatch(rsPatch)} single={false} onSelect={() => {}} split={false} collapsed={false} area="worktree" write={undefined} busy={false} />,
+  );
+  await waitFor(() => expect(container.querySelector('pre[data-highlighted="true"]')).toBeTruthy());
+  const tokens = container.querySelectorAll('.thread-git-tok');
+  expect(tokens.length).toBeGreaterThan(2);
+  expect(Array.from(tokens).some(el => Boolean((el as HTMLElement).style.color))).toBe(true);
+
+  const bigPatch = `diff --git a/src/big.ts b/src/big.ts\n--- /dev/null\n+++ b/src/big.ts\n@@ -0,0 +1,5 @@\n${Array.from({ length: 5 }, (_, i) => `+export const n${i} = ${i};`).join('\n')}\n`;
+  const big = render(
+    <ReviewPatch
+      patch={bigPatch}
+      parsed={parsePatch(bigPatch)}
+      single={false}
+      onSelect={() => {}}
+      split={false}
+      collapsed={false}
+      area="worktree"
+      write={undefined}
+      busy={false}
+      highlightLimits={{ maxLines: 2, maxChars: 1000, maxLineLength: 200 }}
+    />,
+  );
+  expect(big.getByText('Syntax highlighting skipped for this large diff.')).toBeVisible();
+  expect(big.container.querySelector('pre[data-highlighted="true"]')).toBeNull();
 });

@@ -3,6 +3,26 @@ const messages = {
   setupFailed: ['工作副本已创建，初始化失败', 'Worktree created; setup failed'], setupComplete: ['工作副本初始化完成', 'Worktree setup completed'],
   linkedItems: ['关联的 PR 与议题', 'Linked PRs and issues'],
   open: ['开放', 'Open'], closed: ['已关闭', 'Closed'], merged: ['已合并', 'Merged'],
+  stateFilter: ['状态筛选', 'State filter'],
+  stateOpen: ['打开', 'Open'], stateMerged: ['已合并', 'Merged'], stateClosed: ['已关闭', 'Closed'], stateAll: ['全部', 'All'],
+  openInNewPage: ['在新页面打开', 'Open in new page'],
+  openInBrowser: ['在浏览器打开', 'Open in browser'],
+  edit: ['编辑', 'Edit'],
+  moreActions: ['更多操作', 'More actions'],
+  back: ['返回', 'Back'],
+  linkedSection: ['已关联', 'Linked'],
+  browseResults: ['浏览结果', 'Browse results'],
+  noItems: ['没有符合条件的条目', 'No matching items'],
+  noComments: ['暂无评论', 'No comments yet'],
+  noChecks: ['暂无检查', 'No checks yet'],
+  noReviews: ['暂无评审', 'No reviews yet'],
+  noCommits: ['暂无提交', 'No commits'],
+  noFiles: ['暂无文件', 'No files'],
+  listSummaryPr: ['{state} · {n} 个拉取请求', '{state} · {n} pull requests'],
+  listSummaryPrOne: ['{state} · 1 个拉取请求', '{state} · 1 pull request'],
+  listSummaryIssue: ['{state} · {n} 个议题', '{state} · {n} issues'],
+  listSummaryIssueOne: ['{state} · 1 个议题', '{state} · 1 issue'],
+  mergeUnavailable: ['此拉取请求当前不可合并', 'This pull request cannot be merged in its current state'],
   conflicts: ['存在合并冲突', 'Merge conflicts'], mergeable: ['可以合并', 'Mergeable'], search: ['搜索', 'Search'],
   cleanup: ['清理建议', 'Cleanup suggestions'], removeWorktree: ['移除工作副本', 'Remove worktree'], removeWorktreeBody: ['仅在没有线程使用且没有未提交文件时移除此工作副本。', 'Remove this worktree only after checking that no threads use it and it has no uncommitted files.'],
   generationSource: ['文本生成方式', 'Text generation'], automatic: ['自动', 'Automatic'], runningConfirm: ['线程正在运行，推送可能与智能体的改动同时进行。继续创建？', 'The thread is running. Pushing may overlap the agent’s changes. Continue creating?'],
@@ -26,4 +46,7 @@ const messages = {
   signedIn: ['已登录', 'Signed in'], signedOut: ['尚未登录', 'Not signed in'], details: ['详情', 'Details'], close: ['关闭', 'Close'],
   result: ['操作完成', 'Operation completed'], generate: ['生成标题与正文', 'Generate title and body'],
 } as const;
-export function prText(key: keyof typeof messages) { return messages[key][getLocale() === 'zh-CN' ? 0 : 1]; }
+export function prText(key: keyof typeof messages, vars?: Record<string, string | number>) {
+  const text: string = messages[key][getLocale() === 'zh-CN' ? 0 : 1];
+  return vars ? text.replace(/\{(\w+)\}/g, (match, name: string) => name in vars ? String(vars[name]) : match) : text;
+}

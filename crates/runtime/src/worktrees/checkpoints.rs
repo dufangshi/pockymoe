@@ -328,6 +328,9 @@ impl Supervisor {
             return Ok(());
         };
         for entry in copies {
+            if entry["exists"] == false {
+                continue;
+            }
             let Some(id) = entry["id"].as_str() else {
                 continue;
             };

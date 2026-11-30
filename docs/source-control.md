@@ -13,12 +13,22 @@ private atomic file writer; API responses contain only `hasToken`, never tokens.
 authentication and Git SSH/HTTPS transport credentials are separate.
 
 Thread tools → Linked PRs and issues shows the thread's links and watch status.
-The Git panel's PR view lists linked PRs and issues, accepts manual links, browses
-host items and creates PRs or issues. PR creation pushes the current branch if it
-has no upstream. Detail actions read checks, comments, reviews, commits and files;
-update title/body, comment, ready-for-review, auto-merge and guarded merge depend
-on the host. A merge requires the head SHA the caller reviewed. GitHub, GitLab
-and Forgejo receive the expected SHA in the host write itself.
+The Git panel's PR view uses a fixed header and browse toolbar above one
+scrollable dock body (at every dock width and on phones). It lists linked PRs
+and issues, accepts manual links, browses host items with a per-browser state
+filter (`open`, `merged`, `closed`, `all`; default `open`, showing the active
+state and item count) and creates PRs or issues. The "All pull requests" list
+icon opens the device-wide PR list in place inside the dock without leaving the
+thread; opening the standalone `/pull-requests` page is an explicit "Open in
+new page" control with an external-page icon. PR creation pushes the current
+branch if it has no upstream. PR detail groups primary merge controls (a Merge
+split button with method selection and Auto-merge), secondary actions in a `⋯`
+menu (Ready for review, Watch/Unwatch, Create worktree, Review, Open in
+browser), a rendered Markdown body preview with an Edit toggle, and
+Comments/Checks/Reviews/Commits/Files tabs. Update title/body, comment,
+ready-for-review, auto-merge and guarded merge depend on the host. A merge
+requires the head SHA the caller reviewed. GitHub, GitLab and Forgejo receive
+the expected SHA in the host write itself.
 
 GitHub and GitLab support issue list/search/show/create/comment. Forgejo supports
 basic issues. Unsupported operations return an error instead of guessing a host
@@ -240,6 +250,8 @@ All routes below require the owner; local agents use the restricted CLI bridge.
   link/unlink, scan, watch/unwatch/watchStatus, workOn, generate, publish, cleanup and removeWorktree.
 
 PR/issue operations use `number`, optional `kind: "issue"`, and optional
-`workingCopyId`. `url` selects an item already linked to this thread. Merge takes
+`workingCopyId`. `list` accepts `state: "open" | "merged" | "closed" | "all"`
+(default `"open"`) across GitHub (REST and search qualifiers), GitLab, and
+Forgejo (filtering merged vs unmerged closed PRs on REST hosts). `url` selects an item already linked to this thread. Merge takes
 `expectedHead` and `method: "merge" | "squash" | "rebase"`. Host response payloads
 are under `data`; links and watch state use their own fields.

@@ -123,6 +123,14 @@ mod tests {
         let result=s.save_source_control_settings(&json!({"host":"github.com","kind":"github","token":"fixture-token-never-returned"})).unwrap();
         assert!(!result.to_string().contains("fixture-token-never-returned"));
         assert_eq!(result["hosts"][0]["hasToken"], true);
+        let codex = s
+            .save_source_control_settings(&json!({"generation":{"source":"codex"}}))
+            .unwrap();
+        assert_eq!(codex["generation"]["resolved"]["kind"], "codex");
+        let claude = s
+            .save_source_control_settings(&json!({"generation":{"source":"claude"}}))
+            .unwrap();
+        assert_eq!(claude["generation"]["resolved"]["kind"], "claude");
         let url = "https://github.com/dufangshi/pockymoe/pull/165";
         s.source_link(&own, url, false).unwrap();
         s.source_link(&own, url, false).unwrap();

@@ -4,11 +4,15 @@ import type { GitStatus, TurnCheckpoint } from '../../lib/gitApi';
 import {
   branchRowBadge,
   buildGitActionMenuItems,
+  buildWorkingCopyGroups,
   detectDefaultBranch,
   formatCheckpointUnavailableReason,
+  formatCopyBranchLabel,
+  formatGenerationSourceLabel,
   formatGitTime,
   formatTurnScopeLabel,
   groupWorkingTreeFiles,
+  relativePathToRepoParent,
   resolveCommitButton,
   resolvePrimaryGitAction,
 } from './gitModel';
@@ -287,5 +291,141 @@ describe('branch badges, checkpoint reasons, and scope formatting', () => {
     const older = formatTurnScopeLabel(turn, 'wc-1', false, now);
     expect(older.primary).toBe('第 2 轮');
     expect(formatGitTime('2026-11-29T09:05:00', now)).toBe('09:05');
+  });
+
+  it('formats resolved text generation sources for Codex, Claude, upstream connections, and fallback', () => {
+    setLocale('zh-CN');
+    expect(formatGenerationSourceLabel({ source: 'auto', resolved: { kind: 'codex' } })).toBe('Codex');
+    expect(formatGenerationSourceLabel({ source: 'claude', resolved: { kind: 'claude' } })).toBe('Claude');
+    expect(formatGenerationSourceLabel({
+      source: 'upstream',
+      resolved: { kind: 'upstream', connectionName: 'OpenRouter', model: 'gpt-5-mini' },
+    })).toBe('OpenRouter (gpt-5-mini)');
+    expect(formatGenerationSourceLabel({ source: 'auto' })).toBe('Codex / Claude');
+    expect(formatGenerationSourceLabel({ source: 'upstream' })).toBe('已保存的模型连接');
+    expect(formatGenerationSourceLabel(undefined)).toBe('');
+  });
+
+  it('formats relative paths and detached HEAD labels for working directories', () => {
+    setLocale('zh-CN');
+    expect(relativePathToRepoParent('/home/ubuntu/dev/remoteCodex', '/home/ubuntu/dev/remoteCodex')).toBe('remoteCodex');
+    expect(relativePathToRepoParent('/home/ubuntu/dev/remoteCodex.worktrees/schedules-ui', '/home/ubuntu/dev/remoteCodex')).toBe('remoteCodex.worktrees/schedules-ui');
+    expect(relativePathToRepoParent('/tmp/audit-thread-ui', '/home/ubuntu/dev/remoteCodex')).toBe('/tmp/audit-thread-ui');
+
+    expect(formatCopyBranchLabel({ branch: 'main', head: 'abc1234567' })).toEqual({ label: 'main', detached: false });
+    expect(formatCopyBranchLabel({ branch: null, head: 'abc1234567' })).toEqual({ label: '游离 HEAD abc1234', detached: true });
+    expect(formatCopyBranchLabel({ branch: null, head: null })).toEqual({ label: '游离 HEAD', detached: true });
+  });
+
+  it('groups working copies by repository with workspace first, primary first, last-use order, and missing last', () => {
+    setLocale('en');
+    const groups = buildWorkingCopyGroups(
+      {
+        configuredCwd: '/home/ubuntu/dev/remoteCodex.worktrees/schedules-ui',
+        primaryWorkingCopyId: 'wc-primary',
+        workingCopies: [
+          {
+            id: 'wc-ext',
+            repositoryId: 'repo-ext',
+            repositoryPath: '/home/ubuntu/dev/remoteCodex/.scratch/t3code',
+            repositoryName: 't3code',
+            path: '/home/ubuntu/dev/remoteCodex/.scratch/t3code',
+            branch: 'main',
+            head: '9999999',
+            defaultBranch: 'main',
+            managed: false,
+            source: 'observed',
+            lastObservedAt: '2026-11-30T04:00:00Z',
+            exists: true,
+          },
+          {
+            id: 'wc-missing',
+            repositoryId: 'repo-main',
+            repositoryPath: '/home/ubuntu/dev/remoteCodex',
+            repositoryName: 'remoteCodex',
+            path: '/home/ubuntu/dev/remoteCodex.worktrees/old-deleted',
+            branch: null,
+            head: null,
+            defaultBranch: 'main',
+            managed: false,
+            source: 'observed',
+            lastObservedAt: '2026-11-30T05:00:00Z',
+            exists: false,
+          },
+          {
+            id: 'wc-main',
+            repositoryId: 'repo-main',
+            repositoryPath: '/home/ubuntu/dev/remoteCodex',
+            repositoryName: 'remoteCodex',
+            path: '/home/ubuntu/dev/remoteCodex',
+            branch: 'main',
+            head: '1111111',
+            defaultBranch: 'main',
+            managed: false,
+            source: 'observed',
+            lastObservedAt: '2026-11-30T01:00:00Z',
+            exists: true,
+          },
+          {
+            id: 'wc-recent',
+            repositoryId: 'repo-main',
+            repositoryPath: '/home/ubuntu/dev/remoteCodex',
+            repositoryName: 'remoteCodex',
+            path: '/home/ubuntu/dev/remoteCodex.worktrees/settings-polish',
+            branch: null,
+            head: 'abc1234999',
+            defaultBranch: 'main',
+            managed: false,
+            source: 'observed',
+            lastObservedAt: '2026-11-30T03:00:00Z',
+            exists: true,
+          },
+          {
+            id: 'wc-primary',
+            repositoryId: 'repo-main',
+            repositoryPath: '/home/ubuntu/dev/remoteCodex',
+            repositoryName: 'remoteCodex',
+            path: '/home/ubuntu/dev/remoteCodex.worktrees/schedules-ui',
+            branch: 'agent/git-panel3',
+            head: '2222222',
+            defaultBranch: 'main',
+            managed: true,
+            source: 'configured',
+            lastObservedAt: null,
+            exists: true,
+          },
+        ],
+        observations: [],
+      },
+      {
+        dirtyCounts: new Map([['wc-primary', 4]]),
+        includeMissing: true,
+      },
+    );
+
+    expect(groups.map(g => g.name)).toEqual(['remoteCodex', 't3code']);
+    expect(groups[0]!.isWorkspace).toBe(true);
+    expect(groups[1]!.isWorkspace).toBe(false);
+    expect(groups[0]!.copies.map(c => c.copy.id)).toEqual(['wc-primary', 'wc-recent', 'wc-main', 'wc-missing']);
+    expect(groups[0]!.copies[0]!.isPrimary).toBe(true);
+    expect(groups[0]!.copies[0]!.uncommittedFiles).toBe(4);
+    expect(groups[0]!.copies[1]!.branchLabel).toBe('Detached HEAD abc1234');
+    expect(groups[0]!.copies[2]!.isDefaultBranch).toBe(true);
+    expect(groups[0]!.copies[3]!.exists).toBe(false);
+
+    // When includeMissing is false (read-only / older device without forget), missing entries are hidden.
+    const hidden = buildWorkingCopyGroups(
+      {
+        configuredCwd: '/home/ubuntu/dev/remoteCodex',
+        primaryWorkingCopyId: 'wc-main',
+        workingCopies: [
+          { id: 'wc-main', repositoryId: 'repo-main', path: '/home/ubuntu/dev/remoteCodex', branch: 'main', head: '111', managed: false, source: 'configured', lastObservedAt: null, exists: true },
+          { id: 'wc-gone', repositoryId: 'repo-main', path: '/tmp/gone', branch: null, head: null, managed: false, source: 'observed', lastObservedAt: null, exists: false },
+        ],
+        observations: [],
+      },
+      { includeMissing: false },
+    );
+    expect(hidden[0]!.copies.map(c => c.copy.id)).toEqual(['wc-main']);
   });
 });

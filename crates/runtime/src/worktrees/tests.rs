@@ -1472,3 +1472,104 @@ async fn checkpoint_preview_ignores_claims_and_loaded_harnesses_without_creating
         .await
         .is_err());
 }
+
+#[tokio::test]
+async fn worktree_context_reports_repositories_missing_dirs_and_forgets_missing_copy() {
+    let f = Fixture::new().await;
+    let linked = f.create("linked");
+    // Observe a second independent repository that is later removed from disk.
+    let other_dir = f._dir.path().join("external-clone");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    run_git(&other_dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(other_dir.join("readme.md"), "hello\n").unwrap();
+    run_git(&other_dir, &["add", "readme.md"]);
+    run_git(
+        &other_dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "init external",
+        ],
+    );
+    f.state
+        .observe_worktree_location(
+            &f.thread,
+            other_dir.to_str().unwrap(),
+            "commandCwd",
+            "tool-ext",
+            "",
+        )
+        .unwrap();
+
+    // Before deleting: both repositories report repositoryPath, repositoryName, defaultBranch, exists=true.
+    let before = f.state.worktree_context(&f.thread).unwrap();
+    let copies = before["workingCopies"].as_array().unwrap();
+    assert_eq!(copies.len(), 3);
+    let primary_entry = copies
+        .iter()
+        .find(|c| c["id"] == before["primaryWorkingCopyId"])
+        .unwrap();
+    let linked_entry = copies.iter().find(|c| c["id"] == linked.id).unwrap();
+    let ext_entry = copies
+        .iter()
+        .find(|c| c["repositoryName"] == "external-clone")
+        .unwrap();
+    let ext_id = ext_entry["id"].as_str().unwrap().to_owned();
+    assert_eq!(primary_entry["exists"], true);
+    assert_eq!(linked_entry["exists"], true);
+    assert_eq!(
+        linked_entry["repositoryPath"],
+        primary_entry["repositoryPath"]
+    );
+    assert_eq!(
+        linked_entry["repositoryName"],
+        primary_entry["repositoryName"]
+    );
+    assert_eq!(ext_entry["exists"], true);
+    assert_eq!(ext_entry["defaultBranch"], "main");
+    assert_ne!(ext_entry["repositoryId"], primary_entry["repositoryId"]);
+
+    // Forgetting an existing checkout on disk must be rejected.
+    let still_exists = f
+        .state
+        .worktree_forget_missing(&f.thread, &ext_id)
+        .unwrap_err();
+    assert!(still_exists.to_string().contains("still exists"));
+
+    // Delete the external clone on disk: context now marks it exists=false, status fails fast with working_copy_missing.
+    std::fs::remove_dir_all(&other_dir).unwrap();
+    let after_delete = f.state.worktree_context(&f.thread).unwrap();
+    let missing_entry = after_delete["workingCopies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == ext_id)
+        .unwrap();
+    assert_eq!(missing_entry["exists"], false);
+    assert_eq!(missing_entry["repositoryName"], "external-clone");
+
+    let status_err = f
+        .state
+        .worktree_git_status(&f.thread, Some(&ext_id))
+        .unwrap_err();
+    assert!(
+        status_err.to_string().contains("working_copy_missing"),
+        "{status_err}"
+    );
+
+    // Forgetting the missing entry succeeds and removes it from working-context.
+    let forgotten = f.state.worktree_forget_missing(&f.thread, &ext_id).unwrap();
+    assert_eq!(forgotten["removed"], true);
+    let after_forget = f.state.worktree_context(&f.thread).unwrap();
+    assert!(after_forget["workingCopies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["id"] != ext_id));
+}

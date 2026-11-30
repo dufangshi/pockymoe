@@ -4,6 +4,9 @@ import { getLocale } from '@pockymoe/thread-ui/i18n';
 const messages = {
   page: ['拉取请求', 'Pull requests'],
   open: ['开放', 'Open'], closed: ['已关闭', 'Closed'], merged: ['已合并', 'Merged'], all: ['全部', 'All'], draftState: ['草稿', 'Draft'],
+  stateOpenFilter: ['打开', 'Open'],
+  listSummary: ['{state} · {n} 个拉取请求', '{state} · {n} pull requests'],
+  listSummaryOne: ['{state} · 1 个拉取请求', '{state} · 1 pull request'],
   search: ['搜索标题、编号、分支、作者', 'Search title, number, branch, author'],
   searchLabel: ['搜索拉取请求', 'Search pull requests'],
   filters: ['筛选', 'Filters'], sort: ['排序', 'Sort'], views: ['视图', 'Views'],

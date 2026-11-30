@@ -12,18 +12,34 @@ follows the open thread and shows that thread's title.
 
 The header uses two lines:
 
-1. **Location line:** when a thread has several working copies, a working-copy
-   switch lists each copy's branch, directory and role; otherwise (and beside
-   the copy switch for owners) a searchable branch picker shows the current
-   branch, lets owners filter branches (`current` / `remote` / `default` badges
-   and `↑n ↓n` ahead/behind counts) and create a new branch inline. Next sit
-   the short HEAD ID with a copy button, **Details** (`ⓘ`) and refresh. Details
-   shows the copy's absolute path, whether it is the primary copy and how it
-   was found (a configured checkout is not labelled), the path and time of a
-   recent operation elsewhere, and that selecting a copy changes this view
-   only. When the latest tool location is in another working copy, one line
-   names that copy and the time, with **View** (`View that copy`) to switch to
-   it; while that copy is shown the line says the latest operation was here.
+1. **Location line:** explicitly names **Repository** (the main checkout's
+   directory name — a menu when the thread has touched more than one
+   repository, with the workspace's repository first and marked, and other
+   repositories under "Also touched by this thread" / "此线程还在这些仓库里工作过"
+   with their paths) and **Working directory** (which checkout of that
+   repository the panel inspects and acts on — a menu scoped to that repository
+   when it has more than one checkout, showing bold branch or "Detached HEAD
+   \<sha\>" / "游离 HEAD \<sha\>", a middle-truncated path chip relative to the
+   repository's parent, and "This thread" / "Default branch" / uncommitted count
+   badges, sorted primary first then by last use; directories that no longer
+   exist appear last, greyed, labelled "Directory missing" with a **Remove**
+   action when the owner can forget them via `POST .../git/forgetWorkingCopy`,
+   or hidden when read-only). When a thread has one repository and one checkout,
+   neither is a menu: just the labelled names. Beside them sit the searchable
+   branch picker (`current` / `remote` / `default` badges, `↑n ↓n` counts,
+   inline branch creation), short HEAD ID with a copy button, **Details** (`ⓘ`)
+   and refresh. Switching checkouts immediately updates the header, shows a
+   list/diff skeleton, keeps the active view (**Changes** / **History** /
+   **PR**) while rebinding PR/History to the new checkout, resets the Changes
+   scope to **Uncommitted changes (working copy)**, and surfaces any failure or
+   timeout as an inline error with **Retry** (never an endless spinner). Details
+   shows the repository name, the copy's absolute path, whether it is the
+   primary copy and how it was found (a configured checkout is not labelled),
+   the path and time of a recent operation elsewhere, and that selecting a copy
+   changes this view only. When the latest tool location is in another working
+   copy, one line names that copy and the time, with **View** (`View that copy`)
+   to switch to it; while that copy is shown the line says the latest operation
+   was here.
 2. **Action line (owners):** one context-aware labelled split button chosen
    from repository state — **Commit…** (or **Commit** when a message is filled)
    for a dirty tree, **Publish branch** when clean without an upstream,
@@ -40,11 +56,11 @@ The header uses two lines:
 Below the header, a three-way segmented control (`product-segmented`) picks
 between **Changes** (default), **History** and **PR** (only when the PR slot is
 provided). Inside **Changes**, a scope dropdown chooses **Uncommitted
-changes**, **Latest turn**, earlier turns (**Turn N**, each with 24-hour time
+changes (working copy)**, **Latest turn**, earlier turns (**Turn N**, each with 24-hour time
 and `+a −b`), or **Compare with \<base\>** (showing a base field and Compare
 button). Arriving from a turn's **View in Git** selects that turn.
 
-In **Uncommitted changes**, one file list holds two collapsible groups —
+In **Uncommitted changes (working copy)**, one file list holds two collapsible groups —
 **Staged Changes (n)** (with bulk Unstage all) and **Changes (n)** (including
 untracked files, with bulk Stage all and Discard all…). Each file takes one
 line: status letter, middle-truncated name (`MiddleName`), dimmed folder,
@@ -53,14 +69,20 @@ plus `ManagedObjectMenu` `⋯` / context menu) revealed on hover or keyboard
 focus on a computer and always visible on touch. Arrow keys move through rows,
 Enter opens the diff and Space stages or unstages. The commit box sits with the
 list outside its scroll (above it at dock widths of 720px or more, pinned at
-the bottom on narrow docks and phones): a message textarea with an embedded
-one-shot **Generate** button (`git/commitMessage`, passing `all: true` when
-nothing is staged) and a split submit button (**Commit N files**, **Commit all
-N files** when nothing is staged, or **Amend last commit**, with **Commit &
-push** and **Amend** in `▾`), disabled with an explicit reason when there are
-no changes or no message. Discard always asks for confirmation; writes during a
-running turn ask once while that turn is running. Shares retain read-only
-inspection.
+the bottom on narrow docks and phones): a self-explanatory message textarea
+("Commit message — describe these changes; leave blank to generate with ✨")
+with an embedded one-shot **Generate** (`✨`) button whose tooltip and accessible
+name state the resolved generation source from `GET /api/source-control/settings`
+(`Codex`, `Claude`, or the configured upstream connection and model; `git/commitMessage`
+passes `all: true` when nothing is staged and returns `{message, source, status}`),
+and a split submit button (**Commit N files**, **Commit all N files** when
+nothing is staged, or **Amend last commit**, with **Commit & push** and
+**Amend** in `▾`). When the message is empty, the reason ("Write a commit
+message first") is shown as visible text below the button; after generating, a
+quiet line shows which source generated it ("Generated by …") with a **Change**
+link that opens Device settings → **Source control**. Discard always asks for
+confirmation; writes during a running turn ask once while that turn is running.
+Shares retain read-only inspection.
 
 In a narrow desktop dock (under 720px), the file list caps at 40% height (with
 a collapse toggle and drag-resize handle) above the combined diff, and picking
@@ -75,7 +97,13 @@ previous/next file and open file on desktop, a two-state **Unified / Split**
 toggle, **Wrap long lines** (default on in narrow docks under 720px), **Find in
 diff** (inline bar with match count and prev/next, also `Ctrl/Cmd+F`), and a
 `⚙` menu (`Ignore whitespace`, `Collapse files by default`, `Copy patch`, and
-`Open file`). Diff preferences stay in `pockymoe.git.diff`. Multi-file diffs
+`Open file`). Diff lines are syntax-highlighted with the shared Shiki
+highlighter and theme palette (`syntaxThemeFor`, honoring CSS syntax tokens for
+theme packs), inferred from each file's extension and tokenized per hunk across
+old and new sides separately so multi-line constructs keep accurate grammar
+state while added/removed backgrounds stay intact; visible files highlight first
+and oversized file diffs (>800 lines or >80 KB) are skipped with a note. Diff
+preferences stay in `pockymoe.git.diff`. Multi-file diffs
 use a sticky per-file header (collapse chevron, status letter, path, `+a −d` or
 Binary, copy path, open file). Hunk `@@` headers stay quiet with small
 stage/unstage and discard icon buttons at the right end (revealed on hover or
@@ -190,7 +218,8 @@ are retained.
 `POST .../git/{action}` supports stage, unstage and discard (`paths` or `patch`),
 commit (`message`, `amend`, `all`), branchCreate and checkout (`name`), fetch,
 pull (`mode`: `ffOnly`, `rebase`, `merge`), push (`setUpstream`, `forceWithLease`),
-stashPush (`message?`) and stashPop (`index?`). Writes return `{status}` and emit
+stashPush (`message?`), stashPop (`index?`) and forgetWorkingCopy (`workingCopyId`,
+owner-only cleanup of a stale DB association whose directory no longer exists on disk). Writes return `{status}` and emit
 `ThreadUpdated` with reason `gitChanged`. A running thread requires
 `confirmRunning: true`. No force push is inferred. Network commands disable
 interactive credential prompts and use a 120-second deadline; local commands
@@ -200,7 +229,7 @@ Status includes upstream, ahead/behind, conflicted paths, the current operation
 and stash count. `GET .../git/branches` lists local and remote branches;
 `GET .../git/stashes` lists stash entries for the owner.
 
-`POST .../git/commitMessage` returns `{message,status}` from a one-shot generator.
+`POST .../git/commitMessage` returns `{message,source,status}` from a one-shot generator.
 It uses staged changes, or a disposable index when `all: true` and nothing is
 staged, plus recent subjects as conventions. It never prompts the thread's session.
 `GET`/`POST .../git/textSettings` reads/saves device settings: `source` (`auto`,
