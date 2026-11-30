@@ -467,6 +467,14 @@ impl Mapper {
                 }
             }
         }
+        // Mark the end of this API response after releasing any running tools:
+        // if no tool paused the clock (e.g. text-only reply before a wake or
+        // tools that already returned in background), the tracker starts the
+        // next request cleanly instead of merging two responses into one decode.
+        updates.push(MappedUpdate {
+            timing: vec![TimingSignal::RequestEnd],
+            ..Default::default()
+        });
     }
 
     fn message(&mut self, message: &Value, parent: Option<&str>, updates: &mut Vec<MappedUpdate>) {

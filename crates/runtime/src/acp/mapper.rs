@@ -11,6 +11,7 @@ use crate::actor::GoalState;
 pub enum TimingSignal {
     AnswerDelta { bytes: u64 },
     Wait { id: String, running: bool },
+    RequestEnd,
 }
 
 #[derive(Debug, Default)]

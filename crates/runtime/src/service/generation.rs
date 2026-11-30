@@ -462,6 +462,13 @@ impl Tracker {
         }
     }
 
+    fn request_end(&mut self, at: i64) {
+        self.advance(at);
+        if !self.paused() && self.request.first.is_some() {
+            self.begin_request(at);
+        }
+    }
+
     fn begin_request(&mut self, at: i64) {
         self.begin_request_with_sent(at, true);
     }
@@ -1020,6 +1027,10 @@ impl Supervisor {
                         };
                         let running = event.payload["running"].as_bool().unwrap_or(false);
                         tracker.wait(at, id, running);
+                    }
+                    Some("requestEnd") => {
+                        tracker.request_end(at);
+                        return Ok(());
                     }
                     _ => return Ok(()),
                 },
@@ -2034,5 +2045,50 @@ mod tests {
         assert!(decode_ms <= llm_ms);
         assert!(decode_tokens <= parent_output);
         assert!(prefill_tokens <= 1500);
+    }
+
+    #[test]
+    fn request_end_separates_consecutive_responses_without_tool_pause() {
+        let mut t = Tracker::new(0);
+        // Response 1 streams 1s..2s, ends with no blocking tool (e.g. background launch
+        // or text-only reply before a wake), then its usage arrives at 2.1s.
+        t.output_bytes(1000, true, 300);
+        t.output_bytes(2000, true, 300);
+        t.request_end(2000);
+        t.usage_update(
+            2100,
+            UsageUpdate {
+                parent_output: 200,
+                parent_uncached_input: Some(1000),
+                parent_requests: Some(1),
+                report: report(5000, 4000, 200, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_1".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        // Response 2 starts after 3s of TTFT/hidden thinking (at 5s) and streams 1s..6s.
+        t.output_bytes(5000, true, 400);
+        t.output_bytes(6000, true, 400);
+        t.request_end(6000);
+        t.usage_update(
+            6100,
+            UsageUpdate {
+                parent_output: 400,
+                parent_uncached_input: Some(2000),
+                parent_requests: Some(2),
+                report: report(6000, 5000, 200, 0),
+                scope: Some(ReportScope::Request),
+                request_id: Some("msg_2".into()),
+                ..UsageUpdate::default()
+            },
+        );
+        let s = t.snapshot(6100, false);
+        assert_eq!(s["llmRequests"], 2);
+        assert_eq!(s["firstTokenRequests"], 2);
+        assert_eq!(s["firstTokenMs"], 2000.0);
+        assert_eq!(s["decodeTokens"], 400);
+        assert_eq!(s["decodeMs"], 2000);
+        assert_eq!(s["decodeTokensPerSecond"], 200.0);
     }
 }

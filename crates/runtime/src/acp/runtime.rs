@@ -5513,6 +5513,9 @@ pub(crate) fn emit_mapped(
             crate::acp::mapper::TimingSignal::Wait { id, running } => {
                 json!({ "turnId": turn_id, "kind": "wait", "id": id, "running": running })
             }
+            crate::acp::mapper::TimingSignal::RequestEnd => {
+                json!({ "turnId": turn_id, "kind": "requestEnd" })
+            }
         };
         bus.emit(ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::RuntimeTimingUpdated,
