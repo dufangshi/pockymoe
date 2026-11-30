@@ -305,6 +305,8 @@ fn connection(base_url: &str, root: &Path) -> UpdateEnvironmentConnectionRequest
         memory_limit_bytes: 256 * 1024 * 1024,
         pids_limit: 128,
         nofile_limit: 1024,
+        purposes: None,
+        dokploy_server_id: None,
     }
 }
 

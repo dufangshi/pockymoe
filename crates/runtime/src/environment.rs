@@ -518,9 +518,30 @@ impl EnvironmentManager {
             );
             id.to_owned()
         };
-        let roots = storage::allowed_roots(&input.allowed_roots)?;
         self.write(|store| {
             let old = store.connections.get(&id);
+            let purposes = connection_purposes(input, old.map(|v| &v.public))?;
+            let serves_environments = purposes.contains(&ConnectionPurpose::Environments);
+            if serves_environments || !input.image.is_empty() {
+                validate_worker_image(&input.image)?;
+            }
+            // A sandbox-only connection mounts no host storage.
+            let roots = if serves_environments || !input.allowed_roots.is_empty() {
+                storage::allowed_roots(&input.allowed_roots)?
+            } else {
+                Vec::new()
+            };
+            let server_id = match &input.dokploy_server_id {
+                None => old.and_then(|v| v.public.dokploy_server_id.clone()),
+                Some(id) if id.is_empty() => None,
+                Some(id) => {
+                    ensure!(
+                        id.len() <= 256 && !id.contains(|c: char| c.is_control() || c.is_whitespace()),
+                        "invalid Dokploy server identity"
+                    );
+                    Some(id.clone())
+                }
+            };
             let key = input
                 .api_key
                 .as_ref()
@@ -553,19 +574,31 @@ impl EnvironmentManager {
                 memory_limit_bytes: input.memory_limit_bytes,
                 pids_limit: input.pids_limit,
                 nofile_limit: input.nofile_limit,
+                purposes,
+                dokploy_server_id: server_id,
             };
             if let Some(old) = old {
-                let mut before = serde_json::to_value(&old.public)?;
-                let mut after = serde_json::to_value(&public)?;
-                before["name"] = serde_json::Value::Null;
-                after["name"] = serde_json::Value::Null;
+                let owns_environments = store
+                    .environments
+                    .values()
+                    .any(|e| e.dto.connection_id == id && e.dto.state != "destroyed");
+                // Purposes and the sandbox server do not affect environments;
+                // adding the sandbox purpose is allowed while environments exist.
+                let environment_view = |dto: &EnvironmentConnectionDto| {
+                    let mut value = serde_json::to_value(dto)?;
+                    for field in ["name", "purposes", "dokployServerId"] {
+                        value[field] = serde_json::Value::Null;
+                    }
+                    Ok::<_, anyhow::Error>(value)
+                };
                 ensure!(
-                    before == after
-                        || !store
-                            .environments
-                            .values()
-                            .any(|e| e.dto.connection_id == id && e.dto.state != "destroyed"),
+                    environment_view(&old.public)? == environment_view(&public)?
+                        || !owns_environments,
                     "connection storage, image and limits are immutable while it owns environments"
+                );
+                ensure!(
+                    public.serves(ConnectionPurpose::Environments) || !owns_environments,
+                    "the environments purpose cannot be removed while the connection owns environments"
                 );
             }
             store.connections.insert(
@@ -581,6 +614,7 @@ impl EnvironmentManager {
 
     pub async fn test_connection(&self, id: &str) -> Result<TestEnvironmentConnectionResponse> {
         let connection = self.connection(id)?;
+        let serves_environments = connection.public.serves(ConnectionPurpose::Environments);
         let result = async {
             let api = environment_client(&connection)?;
             let projects = api.projects().await?;
@@ -588,13 +622,27 @@ impl EnvironmentManager {
                 has_environment(&projects, &connection.public.dokploy_environment_id),
                 "configured Dokploy environment was not found in project.all"
             );
-            let docker = self.driver()?;
-            docker.host_info(&self.context(id)?).await?;
+            if connection.public.serves(ConnectionPurpose::Sandboxes) {
+                let environment = api
+                    .environment(&connection.public.dokploy_environment_id)
+                    .await?;
+                ensure!(
+                    environment["environmentId"]
+                        == connection.public.dokploy_environment_id.as_str(),
+                    "Dokploy environment identity differs"
+                );
+            }
+            // Sandboxes run on the Dokploy server and need no local Docker.
+            if serves_environments {
+                let docker = self.driver()?;
+                docker.host_info(&self.context(id)?).await?;
+            }
             Ok::<_, anyhow::Error>(())
         }
         .await;
         Ok(match result {
-            Ok(()) => TestEnvironmentConnectionResponse { ok:true,detail:"Dokploy authentication and local Linux Docker resource inspection succeeded; storage is verified per environment before deployment".into() },
+            Ok(()) if serves_environments => TestEnvironmentConnectionResponse { ok:true,detail:"Dokploy authentication and local Linux Docker resource inspection succeeded; storage is verified per environment before deployment".into() },
+            Ok(()) => TestEnvironmentConnectionResponse { ok:true,detail:"Dokploy authentication and environment access succeeded".into() },
             Err(error) => TestEnvironmentConnectionResponse { ok:false,detail:public_error(&error,&connection.api_key) },
         })
     }
@@ -657,6 +705,10 @@ impl EnvironmentManager {
             "invalid thread identity"
         );
         let connection = self.connection(&input.connection_id)?;
+        ensure!(
+            connection.public.serves(ConnectionPurpose::Environments),
+            "this Dokploy connection is not configured for execution environments"
+        );
         let workspace = storage::canonical_directory(trusted_workspace)?;
         let working = storage::canonical_directory(trusted_working)?;
         let roots = storage::allowed_roots(&connection.public.allowed_roots)?;
@@ -1388,23 +1440,6 @@ fn validate_connection(input: &UpdateEnvironmentConnectionRequest) -> Result<()>
             && !input.dokploy_environment_id.contains(['\0', '\r', '\n']),
         "invalid Dokploy environment identity"
     );
-    ensure!(
-        !input.image.is_empty()
-            && input.image.len() <= 512
-            && !input
-                .image
-                .contains(|c: char| c.is_whitespace() || matches!(c, '$' | '\0')),
-        "configure an explicit compatible Linux worker image"
-    );
-    ensure!(
-        input.image.contains('@')
-            || input
-                .image
-                .rsplit('/')
-                .next()
-                .is_some_and(|part| part.contains(':') && !part.ends_with(":latest")),
-        "worker image must have an explicit version tag or digest"
-    );
     docker::validate_docker_host(input.docker_host.as_deref())?;
     ensure!(
         input.allowed_egress_hosts.len() <= 128
@@ -1429,6 +1464,42 @@ fn validate_connection(input: &UpdateEnvironmentConnectionRequest) -> Result<()>
         pids: input.pids_limit,
         nofile: input.nofile_limit,
     })
+}
+
+fn connection_purposes(
+    input: &UpdateEnvironmentConnectionRequest,
+    old: Option<&EnvironmentConnectionDto>,
+) -> Result<Vec<ConnectionPurpose>> {
+    let mut purposes = match (&input.purposes, old) {
+        (Some(purposes), _) => purposes.clone(),
+        (None, Some(old)) => old.purposes.clone(),
+        (None, None) => default_connection_purposes(),
+    };
+    purposes.sort();
+    purposes.dedup();
+    ensure!(
+        !purposes.is_empty(),
+        "a Dokploy connection needs at least one purpose"
+    );
+    Ok(purposes)
+}
+
+fn validate_worker_image(image: &str) -> Result<()> {
+    ensure!(
+        !image.is_empty()
+            && image.len() <= 512
+            && !image.contains(|c: char| c.is_whitespace() || matches!(c, '$' | '\0')),
+        "configure an explicit compatible Linux worker image"
+    );
+    ensure!(
+        image.contains('@')
+            || image
+                .rsplit('/')
+                .next()
+                .is_some_and(|part| part.contains(':') && !part.ends_with(":latest")),
+        "worker image must have an explicit version tag or digest"
+    );
+    Ok(())
 }
 
 fn validate_limits(limits: &EnvironmentLimitsDto) -> Result<()> {
