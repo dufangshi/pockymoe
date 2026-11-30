@@ -1,12 +1,12 @@
 //! Indexed turn summaries; never load transcript/tool payloads or contact a harness.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{bail, Result};
 use chrono::{
     DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone,
     Timelike, Utc,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -756,8 +756,130 @@ struct EfficiencyAcc {
     completed: u64,
     failed: u64,
     interrupted: u64,
+    stopped: u64,
     durations: Vec<u64>,
     speed: SpeedAcc,
+}
+
+struct SessionModelTurn {
+    started: Option<DateTime<Utc>>,
+    model: String,
+}
+
+fn extract_concrete_model_from_usage(raw: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let cand = crate::usage::reported_parent_model(&val).or_else(|| {
+        val.get("model")
+            .and_then(Value::as_str)
+            .map(crate::usage::model_name)
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty() && m != "<synthetic>")
+    })?;
+    (cand != "unknown" && crate::usage::model_alias_tier(&cand).is_none()).then_some(cand)
+}
+
+fn resolve_session_concrete_model(
+    c: &Connection,
+    cache: &mut HashMap<String, Vec<SessionModelTurn>>,
+    thread_id: &str,
+    alias: &str,
+    turn_start: Option<DateTime<Utc>>,
+) -> Result<Option<String>> {
+    if !cache.contains_key(thread_id) {
+        let mut stmt = c.prepare_cached(
+            "SELECT started_at, model, pricing_model_key, token_usage_json
+             FROM all_turn_accounting
+             WHERE thread_id=?1 AND history_copy_of IS NULL
+             ORDER BY julianday(started_at) ASC, id ASC",
+        )?;
+        let mut rows = stmt.query([thread_id])?;
+        let mut list = Vec::new();
+        while let Some(r) = rows.next()? {
+            let started_raw: Option<String> = r.get(0)?;
+            let model: Option<String> = r.get(1)?;
+            let price_model: Option<String> = r.get(2)?;
+            let usage_raw: Option<String> = r.get(3)?;
+            let mut candidate =
+                crate::usage::prefer_concrete_model(price_model.as_deref(), model.as_deref());
+            if candidate
+                .as_deref()
+                .is_none_or(|m| m == "unknown" || crate::usage::model_alias_tier(m).is_some())
+            {
+                if let Some(raw) = usage_raw.as_deref() {
+                    candidate = extract_concrete_model_from_usage(raw);
+                }
+            }
+            if let Some(concrete) = candidate.filter(|m| {
+                !m.is_empty()
+                    && m != "<synthetic>"
+                    && m != "unknown"
+                    && crate::usage::model_alias_tier(m).is_none()
+            }) {
+                let started = started_raw
+                    .as_deref()
+                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                    .map(|d| d.with_timezone(&Utc));
+                list.push(SessionModelTurn {
+                    started,
+                    model: concrete,
+                });
+            }
+        }
+        cache.insert(thread_id.to_owned(), list);
+    }
+    let Some(list) = cache.get(thread_id) else {
+        return Ok(None);
+    };
+    let matching: Vec<&SessionModelTurn> = list
+        .iter()
+        .filter(|entry| crate::usage::concrete_model_matches_alias(alias, &entry.model))
+        .collect();
+    if matching.is_empty() {
+        return Ok(None);
+    }
+    if let Some(ts) = turn_start {
+        if let Some(prior) = matching
+            .iter()
+            .rev()
+            .find(|entry| entry.started.is_some_and(|s| s <= ts))
+        {
+            return Ok(Some(prior.model.clone()));
+        }
+        if let Some(later) = matching
+            .iter()
+            .find(|entry| entry.started.is_some_and(|s| s > ts))
+        {
+            return Ok(Some(later.model.clone()));
+        }
+    }
+    Ok(matching.last().map(|entry| entry.model.clone()))
+}
+
+fn is_owner_stopped_before_output(
+    c: &Connection,
+    thread_id: &str,
+    turn_id: &str,
+    status: &str,
+    origin: &str,
+    output_tokens: u64,
+) -> Result<bool> {
+    if status != "interrupted" || origin != "owner" || output_tokens > 0 {
+        return Ok(false);
+    }
+    let mut err_stmt = c.prepare_cached("SELECT error FROM thread_turns WHERE id=?1")?;
+    let Some(error): Option<Option<String>> =
+        err_stmt.query_row([turn_id], |r| r.get(0)).optional()?
+    else {
+        return Ok(false);
+    };
+    if error.as_deref().is_some_and(|e| !e.trim().is_empty()) {
+        return Ok(false);
+    }
+    let mut item_stmt = c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM thread_history_items WHERE thread_id=?1 AND turn_id=?2 AND item_id <> (?2 || ':user'))",
+    )?;
+    let has_non_user_item: bool = item_stmt.query_row(params![thread_id, turn_id], |r| r.get(0))?;
+    Ok(!has_non_user_item)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1101,16 +1223,17 @@ fn summarize_origin_bounds(
     let mut activity = [[0u64; 24]; 7];
 
     let mut totals = Bucket::empty();
-    let (mut completed, mut interrupted, mut undated) = (0u64, 0u64, 0u64);
+    let (mut completed, mut interrupted, mut stopped, mut undated) = (0u64, 0u64, 0u64, 0u64);
     let mut durations = Vec::new();
     let mut total_speed = SpeedAcc::default();
 
     let mut prev_totals = Bucket::empty();
-    let (mut prev_completed, mut prev_interrupted) = (0u64, 0u64);
+    let (mut prev_completed, mut prev_interrupted, mut prev_stopped) = (0u64, 0u64, 0u64);
     let mut prev_durations = Vec::new();
     let mut prev_speed = SpeedAcc::default();
     let mut prev_by_family: BTreeMap<&'static str, PrevGroupSum> = BTreeMap::new();
     let mut prev_by_model: BTreeMap<String, PrevGroupSum> = BTreeMap::new();
+    let mut session_models: HashMap<String, Vec<SessionModelTurn>> = HashMap::new();
 
     // Keep a bounded range scan on the expression index for finite ranges.
     let bounds = if is_finite {
@@ -1122,7 +1245,7 @@ fn summarize_origin_bounds(
         "SELECT tt.status,tt.started_at,tt.completed_at,tt.model,tt.token_usage_json,
         tt.pricing_model_key,tt.pricing_tier_key,tt.thread_id,t.id,t.title,
         t.workspace_id,w.label,tt.origin,t.provider,t.agent_id,
-        t.parent_thread_id,t.root_thread_id
+        t.parent_thread_id,t.root_thread_id,tt.id,COALESCE(t.fast_mode,0)
         FROM all_turn_accounting tt
         LEFT JOIN threads t ON t.id=tt.thread_id
         LEFT JOIN workspaces w ON w.id=t.workspace_id
@@ -1163,14 +1286,76 @@ fn summarize_origin_bounds(
         let raw: Option<String> = row.get(4)?;
         let price_model: Option<String> = row.get(5)?;
         let tier: Option<String> = row.get(6)?;
+        let raw_thread_id: String = row.get(7)?;
+        let turn_origin: String = row.get(12)?;
+        let turn_id: String = row.get(17)?;
+        let thread_fast_mode: i64 = row.get(18)?;
+
+        // Resolve NULL pricing keys on read using live catalog + thread tier rules,
+        // and fold picker aliases (e.g. `fable`, `opus[1m]`, `default`) under the
+        // concrete model reported by the harness in this turn or session.
+        let mut fallback =
+            crate::usage::prefer_concrete_model(price_model.as_deref(), model.as_deref());
+        if let Some(alias) = fallback
+            .as_deref()
+            .filter(|m| crate::usage::model_alias_tier(m).is_some())
+            .map(str::to_owned)
+        {
+            let from_turn = raw
+                .as_deref()
+                .and_then(extract_concrete_model_from_usage)
+                .filter(|m| crate::usage::concrete_model_matches_alias(&alias, m));
+            if let Some(concrete) = from_turn {
+                fallback = Some(concrete);
+            } else if let Some(concrete) = resolve_session_concrete_model(
+                c,
+                &mut session_models,
+                &raw_thread_id,
+                &alias,
+                start,
+            )? {
+                fallback = Some(concrete);
+            }
+        }
+        let effective_tier = tier
+            .as_deref()
+            .filter(|t| matches!(*t, "standard" | "fast"))
+            .or(if thread_fast_mode != 0 {
+                Some("fast")
+            } else {
+                Some("standard")
+            });
         let parsed = pricing.parse_turn_usage(
             raw.as_deref(),
-            price_model.as_deref().or(model.as_deref()),
-            tier.as_deref(),
+            fallback.as_deref(),
+            effective_tier,
             started.as_deref(),
         );
-        let parts = parsed.parts;
+        let mut parts = parsed.parts;
+        let output_tokens: u64 = parts
+            .iter()
+            .filter_map(|p| p.tokens.as_ref().map(|t| t.output_tokens))
+            .sum();
+        let is_stopped = is_owner_stopped_before_output(
+            c,
+            &raw_thread_id,
+            &turn_id,
+            &status,
+            &turn_origin,
+            output_tokens,
+        )?;
+        // An owner-stopped turn cancelled before any output has zero usage (not
+        // missing/partial usage), so folding it under its concrete model must not
+        // degrade that model's cost to a lower bound.
+        if is_stopped && raw.is_none() {
+            for part in &mut parts {
+                part.tokens = Some(crate::usage::Tokens::default());
+                part.usage_complete = true;
+                part.requests_complete = true;
+            }
+        }
         let failed = status == "failed";
+        let is_interrupted = status == "interrupted" && !is_stopped;
         let finish = end
             .as_deref()
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -1186,7 +1371,8 @@ fn summarize_origin_bounds(
 
         if in_previous {
             prev_completed += u64::from(status == "completed");
-            prev_interrupted += u64::from(status == "interrupted");
+            prev_interrupted += u64::from(is_interrupted);
+            prev_stopped += u64::from(is_stopped);
             prev_totals.add(failed, &parts);
             if let Some(ms) = term_ms {
                 prev_durations.push(ms);
@@ -1213,12 +1399,10 @@ fn summarize_origin_bounds(
         if local.is_none() {
             undated += 1;
         }
-        let raw_thread_id: String = row.get(7)?;
         let live_thread_id: Option<String> = row.get(8)?;
         let title: Option<String> = row.get(9)?;
         let workspace: Option<String> = row.get(10)?;
         let label: Option<String> = row.get(11)?;
-        let turn_origin: String = row.get(12)?;
         let provider: Option<String> = row.get(13)?;
         let agent_id: Option<String> = row.get(14)?;
         let parent_thread_id: Option<String> = row.get(15)?;
@@ -1230,7 +1414,8 @@ fn summarize_origin_bounds(
             .map(|d| d.to_rfc3339());
 
         completed += u64::from(status == "completed");
-        interrupted += u64::from(status == "interrupted");
+        interrupted += u64::from(is_interrupted);
+        stopped += u64::from(is_stopped);
         totals.add(failed, &parts);
         if let Some(sp) = parsed.speed {
             total_speed.add(sp);
@@ -1395,7 +1580,8 @@ fn summarize_origin_bounds(
         eff.turns += 1;
         eff.completed += u64::from(status == "completed");
         eff.failed += u64::from(failed);
-        eff.interrupted += u64::from(status == "interrupted");
+        eff.interrupted += u64::from(is_interrupted);
+        eff.stopped += u64::from(is_stopped);
         if let Some(ms) = term_ms {
             eff.durations.push(ms);
         }
@@ -1708,6 +1894,7 @@ fn summarize_origin_bounds(
     let mut total = serde_json::to_value(&totals)?;
     total["completed"] = json!(completed);
     total["interrupted"] = json!(interrupted);
+    total["stopped"] = json!(stopped);
     total["avgDurationMs"] = json!(avg);
     total["p50DurationMs"] = json!(p50);
     total["durationSamples"] = json!(durations.len());
@@ -1726,6 +1913,7 @@ fn summarize_origin_bounds(
         let mut prev = serde_json::to_value(&prev_totals)?;
         prev["completed"] = json!(prev_completed);
         prev["interrupted"] = json!(prev_interrupted);
+        prev["stopped"] = json!(prev_stopped);
         prev["avgDurationMs"] = json!(p_avg);
         prev["p50DurationMs"] = json!(p_p50);
         prev["durationSamples"] = json!(prev_durations.len());
@@ -1778,6 +1966,7 @@ fn summarize_origin_bounds(
                 "completed": eff.completed,
                 "failed": eff.failed,
                 "interrupted": eff.interrupted,
+                "stopped": eff.stopped,
                 "durationSamples": eff.durations.len(),
                 "avgDurationMs": e_avg,
                 "p50DurationMs": e_p50,
@@ -2973,6 +3162,311 @@ mod tests {
                 )?;
                 assert_eq!(res["seriesGranularity"], expected_gran, "{start}..{end}");
             }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stats_null_pricing_keys_resolve_on_read_without_inventing_unknown_prices() -> Result<()> {
+        let (_dir, db) = db();
+        let mut catalog = crate::usage::pricing().clone();
+        catalog["models"]["claude-fable-5-2"] = json!({
+            "inputUsdPerMillion": 15.0,
+            "cachedInputUsdPerMillion": 1.5,
+            "cacheWriteInputUsdPerMillion": 18.75,
+            "outputUsdPerMillion": 75.0,
+            "supportsFastMode": true,
+            "fastMultiplier": 2.0
+        });
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO threads(id,workspace_id,provider,title,created_at,updated_at,status,fast_mode)
+                 VALUES ('fast-thread','ws','claude','Fast','now','now','idle',1)",
+                [],
+            )?;
+            // 1. Live turn with pricing keys populated.
+            let live_usage = json!({
+                "source": "claudeRollout",
+                "total": {"inputTokens": 1000, "outputTokens": 200},
+                "last": {"inputTokens": 1000, "outputTokens": 200},
+                "requests": [{
+                    "messageId": "live-1",
+                    "model": "claude-fable-5-2",
+                    "parent": true,
+                    "observedAt": "2026-11-30T10:00:00Z",
+                    "total": {"inputTokens": 1000, "outputTokens": 200},
+                    "last": {"inputTokens": 1000, "outputTokens": 200}
+                }]
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('live-turn','thread','completed','2026-11-30T10:00:00Z','2026-11-30T10:00:10Z',1,'claude-fable-5-2','claude-fable-5-2','standard',?1,'owner')",
+                [live_usage.to_string()],
+            )?;
+            // 2. Existing recovered scheduled turn with BOTH pricing keys NULL.
+            let sched_usage = json!({
+                "source": "claudeScheduledImport",
+                "total": {"inputTokens": 1000, "outputTokens": 200},
+                "last": {"inputTokens": 1000, "outputTokens": 200},
+                "requests": [{
+                    "messageId": "sched-1",
+                    "model": "claude-fable-5-2",
+                    "parent": true,
+                    "observedAt": "2026-11-30T11:00:00Z",
+                    "total": {"inputTokens": 1000, "outputTokens": 200},
+                    "last": {"inputTokens": 1000, "outputTokens": 200}
+                }]
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('thread:scheduled:uuid-1','thread','completed','2026-11-30T11:00:00Z','2026-11-30T11:00:05Z',2,'claude-fable-5-2',NULL,NULL,?1,'automation')",
+                [sched_usage.to_string()],
+            )?;
+            // 3. Fast-mode thread turn with NULL pricing keys must inherit fast tier on read.
+            let fast_usage = json!({
+                "total": {"inputTokens": 1000, "outputTokens": 200},
+                "last": {"inputTokens": 1000, "outputTokens": 200}
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('fast-null-turn','fast-thread','completed','2026-11-30T11:30:00Z','2026-11-30T11:30:05Z',1,'claude-fable-5-2',NULL,NULL,?1,'automation')",
+                [fast_usage.to_string()],
+            )?;
+            // 4. Unknown model not in catalog stays unpriced with unpricedTokens > 0.
+            let unk_usage = json!({
+                "total": {"inputTokens": 500, "outputTokens": 100},
+                "last": {"inputTokens": 500, "outputTokens": 100}
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('unk-turn','thread','completed','2026-11-30T11:45:00Z','2026-11-30T11:45:05Z',3,'unlisted-lab-model',NULL,NULL,?1,'owner')",
+                [unk_usage.to_string()],
+            )?;
+
+            let now: DateTime<Utc> = "2026-11-30T12:00:00Z".parse()?;
+            let summary = summarize(c, "24h", "UTC", now, &catalog)?;
+            let by_model = summary["byModel"].as_array().unwrap();
+            let fable = by_model
+                .iter()
+                .find(|r| r["model"] == "claude-fable-5-2")
+                .unwrap();
+            // 1000 in ($0.015) + 200 out ($0.015) = $0.03 standard; fast = $0.06; total = $0.12.
+            assert_eq!(fable["turns"], 3);
+            assert_eq!(fable["usageTurns"], 3);
+            assert_eq!(fable["partialUsageTurns"], 0);
+            assert_eq!(fable["unpricedTokens"], 0);
+            assert!((fable["costUsd"].as_f64().unwrap() - 0.12).abs() < 1e-9);
+
+            let unk = by_model
+                .iter()
+                .find(|r| r["model"] == "unlisted-lab-model")
+                .unwrap();
+            assert!(unk["costUsd"].is_null());
+            assert_eq!(unk["unpricedTokens"], 600);
+            assert_eq!(summary["totals"]["unpricedTokens"], 600);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stats_alias_resolution_and_owner_stopped_turns_match_live_fable_scenario() -> Result<()> {
+        let (_dir, db) = db();
+        let mut catalog = crate::usage::pricing().clone();
+        catalog["models"]["claude-fable-5-2"] = json!({
+            "inputUsdPerMillion": 15.0,
+            "cachedInputUsdPerMillion": 1.5,
+            "cacheWriteInputUsdPerMillion": 18.75,
+            "outputUsdPerMillion": 75.0
+        });
+        db.with(|c| {
+            for (tid, title) in [
+                ("t-fable", "Fable session"),
+                ("t-opus", "Opus session"),
+                ("t-mismatch", "Mismatch session"),
+                ("t-default", "Default session"),
+                ("t-failures", "Failure checks"),
+            ] {
+                c.execute(
+                    "INSERT INTO threads(id,workspace_id,provider,title,created_at,updated_at,status)
+                     VALUES (?1,'ws','claude',?2,'now','now','idle')",
+                    params![tid, title],
+                )?;
+            }
+
+            let fable_usage = json!({
+                "source": "claudeRollout",
+                "total": {"inputTokens": 1000, "outputTokens": 200},
+                "last": {"inputTokens": 1000, "outputTokens": 200},
+                "requests": [{
+                    "messageId": "f1",
+                    "model": "claude-fable-5-2",
+                    "parent": true,
+                    "observedAt": "2026-11-30T10:00:00Z",
+                    "total": {"inputTokens": 1000, "outputTokens": 200},
+                    "last": {"inputTokens": 1000, "outputTokens": 200}
+                }]
+            });
+            // Thread t-fable: concrete turn outside 24h window + concrete turn inside 24h + owner-stopped `fable` turn with NULL usage.
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('fable-old','t-fable','completed','2026-11-28T10:00:00Z','2026-11-28T10:00:10Z',1,'claude-fable-5-2','claude-fable-5-2','standard',?1,'owner')",
+                [fable_usage.to_string()],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('fable-live','t-fable','completed','2026-11-30T10:00:00Z','2026-11-30T10:00:12Z',2,'claude-fable-5-2','claude-fable-5-2','standard',?1,'owner')",
+                [fable_usage.to_string()],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,error,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('fable-stopped','t-fable','interrupted',NULL,'2026-11-30T10:05:00Z','2026-11-30T10:05:08Z',3,'fable','fable','standard',NULL,'owner')",
+                [],
+            )?;
+            // Only the user prompt item exists for the stopped turn.
+            c.execute(
+                "INSERT INTO thread_history_items(id,thread_id,turn_id,item_id,item_json,created_at,updated_at)
+                 VALUES ('i1','t-fable','fable-stopped','fable-stopped:user','{}','2026-11-30T10:05:00Z','2026-11-30T10:05:00Z')",
+                [],
+            )?;
+
+            // Thread t-opus: `opus[1m]` folds into `claude-opus-5-5` reported earlier in the session (outside 24h window).
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('opus-old','t-opus','completed','2026-11-28T09:00:00Z','2026-11-28T09:00:05Z',1,'claude-opus-5-5','claude-opus-5-5','standard',NULL,'owner')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,error,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('opus-stopped','t-opus','interrupted',NULL,'2026-11-30T10:10:00Z','2026-11-30T10:10:04Z',2,'opus[1m]','opus[1m]','standard',NULL,'owner')",
+                [],
+            )?;
+
+            // Thread t-mismatch: session only ever ran `claude-opus-5-5`; a `fable` turn must NOT fold into opus and keeps its own row.
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('mm-old','t-mismatch','completed','2026-11-28T09:00:00Z','2026-11-28T09:00:05Z',1,'claude-opus-5-5','claude-opus-5-5','standard',NULL,'owner')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,error,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('mm-fable','t-mismatch','interrupted',NULL,'2026-11-30T10:15:00Z','2026-11-30T10:15:08Z',2,'fable','fable','standard',NULL,'owner')",
+                [],
+            )?;
+
+            // Thread t-default: first turn (`default`) stopped, second turn ran `claude-sonnet-4-6` -> folds forward into sonnet.
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,error,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('def-stopped','t-default','interrupted',NULL,'2026-11-30T10:20:00Z','2026-11-30T10:20:02Z',1,'default','default','standard',NULL,'owner')",
+                [],
+            )?;
+            let sonnet_usage = json!({"total":{"inputTokens":100,"outputTokens":20},"last":{"inputTokens":100,"outputTokens":20}});
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('def-run','t-default','completed','2026-11-30T10:25:00Z','2026-11-30T10:25:10Z',2,'claude-sonnet-4-6','claude-sonnet-4-6','standard',?1,'owner')",
+                [sonnet_usage.to_string()],
+            )?;
+
+            // Thread t-failures: verify restart-abandoned, failed, non-owner interrupted, and post-output interrupted all STAY failures.
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,error,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('fail-err','t-failures','failed','boom','2026-11-30T10:30:00Z','2026-11-30T10:30:05Z',1,'gpt-6.1-sol','gpt-6.1-sol','standard',NULL,'owner')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,error,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('fail-restart','t-failures','interrupted','Interrupted by supervisor restart','2026-11-30T10:31:00Z','2026-11-30T10:31:05Z',2,'gpt-6.1-sol','gpt-6.1-sol','standard',NULL,'owner')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,error,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('fail-agent','t-failures','interrupted',NULL,'2026-11-30T10:32:00Z','2026-11-30T10:32:05Z',3,'gpt-6.1-sol','gpt-6.1-sol','standard',NULL,'agent')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,error,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('fail-after-item','t-failures','interrupted',NULL,'2026-11-30T10:33:00Z','2026-11-30T10:33:05Z',4,'gpt-6.1-sol','gpt-6.1-sol','standard',NULL,'owner')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO thread_history_items(id,thread_id,turn_id,item_id,item_json,created_at,updated_at)
+                 VALUES ('i2','t-failures','fail-after-item','fail-after-item:agent:1','{}','2026-11-30T10:33:02Z','2026-11-30T10:33:02Z')",
+                [],
+            )?;
+            let partial_out = json!({"total":{"inputTokens":100,"outputTokens":12},"last":{"inputTokens":100,"outputTokens":12}});
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,error,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('fail-after-tok','t-failures','interrupted',NULL,'2026-11-30T10:34:00Z','2026-11-30T10:34:05Z',5,'gpt-6.1-sol','gpt-6.1-sol','standard',?1,'owner')",
+                [partial_out.to_string()],
+            )?;
+
+            let now: DateTime<Utc> = "2026-11-30T12:00:00Z".parse()?;
+            let summary = summarize(c, "24h", "UTC", now, &catalog)?;
+            let by_model = summary["byModel"].as_array().unwrap();
+            let eff = summary["efficiency"].as_array().unwrap();
+
+            // `claude-fable-5-2` absorbed `fable-stopped` with complete usage/cost and 0 interrupted/failed.
+            let fable_row = by_model
+                .iter()
+                .find(|r| r["model"] == "claude-fable-5-2")
+                .unwrap();
+            assert_eq!(fable_row["turns"], 2);
+            assert_eq!(fable_row["usageTurns"], 2);
+            assert_eq!(fable_row["partialUsageTurns"], 0);
+            assert_eq!(fable_row["unpricedTokens"], 0);
+            assert!((fable_row["costUsd"].as_f64().unwrap() - 0.03).abs() < 1e-9);
+            let fable_eff = eff
+                .iter()
+                .find(|r| r["model"] == "claude-fable-5-2")
+                .unwrap();
+            assert_eq!(fable_eff["turns"], 2);
+            assert_eq!(fable_eff["completed"], 1);
+            assert_eq!(fable_eff["failed"], 0);
+            assert_eq!(fable_eff["interrupted"], 0);
+            assert_eq!(fable_eff["stopped"], 1);
+
+            // `opus[1m]` folded into `claude-opus-5-5`, no stray `opus[1m]` row.
+            assert!(!by_model.iter().any(|r| r["model"] == "opus[1m]"));
+            let opus_eff = eff
+                .iter()
+                .find(|r| r["model"] == "claude-opus-5-5")
+                .unwrap();
+            assert_eq!(opus_eff["turns"], 1);
+            assert_eq!(opus_eff["stopped"], 1);
+            assert_eq!(opus_eff["interrupted"], 0);
+
+            // `default` folded forward into `claude-sonnet-4-6`, no stray `default` row.
+            assert!(!by_model.iter().any(|r| r["model"] == "default"));
+            let sonnet_eff = eff
+                .iter()
+                .find(|r| r["model"] == "claude-sonnet-4-6")
+                .unwrap();
+            assert_eq!(sonnet_eff["turns"], 2);
+            assert_eq!(sonnet_eff["completed"], 1);
+            assert_eq!(sonnet_eff["stopped"], 1);
+            assert_eq!(sonnet_eff["interrupted"], 0);
+
+            // Unmatched `fable` in `t-mismatch` kept its own row with `costUsd: null` and `stopped: 1`.
+            let stray_fable = by_model.iter().find(|r| r["model"] == "fable").unwrap();
+            assert_eq!(stray_fable["turns"], 1);
+            assert!(stray_fable["costUsd"].is_null());
+            let stray_eff = eff.iter().find(|r| r["model"] == "fable").unwrap();
+            assert_eq!(stray_eff["stopped"], 1);
+            assert_eq!(stray_eff["interrupted"], 0);
+            assert_eq!(stray_eff["failed"], 0);
+
+            // All 5 non-stopped failure/interrupted turns on `gpt-6.1-sol` remain failures.
+            let gpt_eff = eff.iter().find(|r| r["model"] == "gpt-6.1-sol").unwrap();
+            assert_eq!(gpt_eff["turns"], 5);
+            assert_eq!(gpt_eff["failed"], 1);
+            assert_eq!(gpt_eff["interrupted"], 4);
+            assert_eq!(gpt_eff["stopped"], 0);
+
+            // Overall totals reconcile: 2 completed, 1 failed, 4 interrupted, 4 stopped = 11 turns.
+            assert_eq!(summary["totals"]["turns"], 11);
+            assert_eq!(summary["totals"]["completed"], 2);
+            assert_eq!(summary["totals"]["failed"], 1);
+            assert_eq!(summary["totals"]["interrupted"], 4);
+            assert_eq!(summary["totals"]["stopped"], 4);
             Ok(())
         })
     }

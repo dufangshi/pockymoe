@@ -25,6 +25,140 @@ pub(crate) fn model_name(raw: &str) -> String {
     pockymoe_protocol::pricing::model_id(raw).into_owned()
 }
 
+/// Picker model aliases sent before a harness reports the concrete model ID
+/// (e.g. `fable`, `opus`, `sonnet`, `haiku`, `mythos`, `opus[1m]`, `default`).
+pub(crate) fn model_alias_tier(raw: &str) -> Option<&'static str> {
+    let unwrapped = model_name(raw);
+    let base = unwrapped
+        .rsplit('/')
+        .next()
+        .unwrap_or(&unwrapped)
+        .trim()
+        .to_ascii_lowercase();
+    let stem = base.split('[').next().unwrap_or(&base).trim();
+    match stem {
+        "fable" => Some("fable"),
+        "opus" => Some("opus"),
+        "sonnet" => Some("sonnet"),
+        "haiku" => Some("haiku"),
+        "mythos" => Some("mythos"),
+        "default" => Some("default"),
+        _ => None,
+    }
+}
+
+/// True when `concrete` is a concrete harness-reported model ID that can resolve `alias`.
+pub(crate) fn concrete_model_matches_alias(alias: &str, concrete: &str) -> bool {
+    let Some(tier) = model_alias_tier(alias) else {
+        return false;
+    };
+    let unwrapped = model_name(concrete);
+    let trimmed = unwrapped.trim();
+    if trimmed.is_empty()
+        || trimmed == "<synthetic>"
+        || trimmed == "unknown"
+        || model_alias_tier(trimmed).is_some()
+    {
+        return false;
+    }
+    if tier == "default" {
+        return true;
+    }
+    let tail = trimmed
+        .rsplit('/')
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    tail.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|segment| segment == tier)
+}
+
+/// Choose the better model label between two persisted candidates, preferring
+/// any concrete harness-reported model over an unresolved picker alias.
+pub(crate) fn prefer_concrete_model(
+    primary: Option<&str>,
+    secondary: Option<&str>,
+) -> Option<String> {
+    let clean = |raw: Option<&str>| {
+        raw.map(model_name)
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty() && m != "<synthetic>")
+    };
+    match (clean(primary), clean(secondary)) {
+        (Some(p), Some(s)) => {
+            if model_alias_tier(&p).is_some() && model_alias_tier(&s).is_none() {
+                Some(s)
+            } else {
+                Some(p)
+            }
+        }
+        (Some(p), None) => Some(p),
+        (None, Some(s)) => Some(s),
+        (None, None) => None,
+    }
+}
+
+/// Extract the latest concrete parent request model from a persisted usage payload.
+pub(crate) fn reported_parent_model(usage: &Value) -> Option<String> {
+    let requests = usage.get("requests").and_then(Value::as_array)?;
+    let mut fallback = None;
+    for req in requests.iter().rev() {
+        let Some(raw) = req.get("model").and_then(Value::as_str) else {
+            continue;
+        };
+        let cleaned = model_name(raw);
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() || trimmed == "<synthetic>" {
+            continue;
+        }
+        if req.get("parent").and_then(Value::as_bool) == Some(true) {
+            if model_alias_tier(trimmed).is_none() {
+                return Some(trimmed.to_owned());
+            }
+            if fallback.is_none() {
+                fallback = Some(trimmed.to_owned());
+            }
+        }
+    }
+    fallback
+}
+
+/// Resolve persisted turn model, `pricing_model_key`, `pricing_tier_key`, and
+/// optional `priceEstimate` using the same rules as live turns.
+pub(crate) fn resolve_persisted_turn_pricing(
+    usage: Option<&mut Value>,
+    model: Option<&str>,
+    existing_pricing_model: Option<&str>,
+    fast_mode: bool,
+    existing_tier: Option<&str>,
+    catalog: &Value,
+    at: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let from_usage = usage.as_deref().and_then(reported_parent_model);
+    let resolved_model = prefer_concrete_model(
+        from_usage.as_deref().or(model),
+        model.or(existing_pricing_model),
+    );
+    let pricing_model_key =
+        prefer_concrete_model(resolved_model.as_deref(), existing_pricing_model);
+    let tier = existing_tier
+        .filter(|t| matches!(*t, "standard" | "fast"))
+        .unwrap_or(if fast_mode { "fast" } else { "standard" })
+        .to_owned();
+    if let Some(usage_val) = usage {
+        if let Some(price) = estimate_price_with_catalog(
+            usage_val,
+            pricing_model_key.as_deref(),
+            Some(tier.as_str()),
+            catalog,
+            at,
+        ) {
+            usage_val["priceEstimate"] = price;
+        }
+    }
+    (resolved_model, pricing_model_key, Some(tier))
+}
+
 /// Coarse provider/model family used for grouped statistics and cache hit-rate
 /// curves (`gpt`, `claude`, `gemini`, `deepseek`, `grok`, `other`).
 pub(crate) fn model_family(raw: &str) -> &'static str {
@@ -371,9 +505,15 @@ pub(crate) fn estimate_price_with_catalog(
         let (mut priced, mut unpriced) = (false, 0u64);
         let mut models = std::collections::BTreeSet::new();
         for request in crate::usage_accounting::request_snapshots(requests) {
+            let req_model = request["model"].as_str().filter(|m| !m.is_empty());
+            let eff_model = match (req_model, model) {
+                (Some(rm), Some(fb)) if concrete_model_matches_alias(rm, fb) => Some(fb),
+                (Some(rm), _) => Some(rm),
+                (None, fb) => fb,
+            };
             let price = estimate_price_with_catalog(
                 request,
-                request["model"].as_str().or(model),
+                eff_model,
                 tier,
                 catalog,
                 request["observedAt"].as_str().or(at),
@@ -912,6 +1052,51 @@ mod tests {
         ] {
             assert_eq!(model_family(raw), expected, "raw {raw}");
         }
+    }
+
+    #[test]
+    fn model_alias_helpers_match_tiers_and_prefer_concrete_models() {
+        for (raw, expected) in [
+            ("fable", Some("fable")),
+            ("fable[1m]", Some("fable")),
+            ("anthropic/Fable[200k]", Some("fable")),
+            ("opus", Some("opus")),
+            ("opus[1m]", Some("opus")),
+            ("sonnet", Some("sonnet")),
+            ("haiku", Some("haiku")),
+            ("mythos", Some("mythos")),
+            ("default", Some("default")),
+            ("claude-fable-5-2", None),
+            ("claude-opus-5-5", None),
+            ("<synthetic>", None),
+        ] {
+            assert_eq!(model_alias_tier(raw), expected, "alias {raw}");
+        }
+
+        assert!(concrete_model_matches_alias("fable", "claude-fable-5-2"));
+        assert!(concrete_model_matches_alias(
+            "fable[1m]",
+            "anthropic/claude-fable-5-2"
+        ));
+        assert!(concrete_model_matches_alias("opus[1m]", "claude-opus-5-5"));
+        assert!(concrete_model_matches_alias("default", "claude-sonnet-4-6"));
+        assert!(!concrete_model_matches_alias("fable", "claude-opus-5-5"));
+        assert!(!concrete_model_matches_alias("fable", "fable[1m]"));
+        assert!(!concrete_model_matches_alias("default", "<synthetic>"));
+        assert!(!concrete_model_matches_alias("default", "unknown"));
+
+        assert_eq!(
+            prefer_concrete_model(Some("fable"), Some("claude-fable-5-2")).as_deref(),
+            Some("claude-fable-5-2")
+        );
+        assert_eq!(
+            prefer_concrete_model(Some("claude-sonnet-4-6"), Some("claude-opus-4-6")).as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(
+            prefer_concrete_model(Some("<synthetic>"), Some("claude-fable-5-2")).as_deref(),
+            Some("claude-fable-5-2")
+        );
     }
 }
 
