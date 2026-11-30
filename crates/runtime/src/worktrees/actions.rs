@@ -72,6 +72,14 @@ impl Supervisor {
                 None
             }
         );
+        let head_subject = git_text(root, &["log", "-1", "--format=%s"])
+            .ok()
+            .filter(|s| !s.is_empty());
+        let head_message = git_text(root, &["log", "-1", "--format=%B"])
+            .ok()
+            .filter(|s| !s.is_empty());
+        status["headSubject"] = json!(head_subject);
+        status["headMessage"] = json!(head_message);
         Ok(())
     }
     pub fn worktree_git_stashes(&self, thread: &str, id: Option<&str>) -> Result<Value> {
@@ -84,15 +92,159 @@ impl Supervisor {
         let stashes:Vec<_>=fields.chunks(4).filter(|r|r.len()==4&&!r[0].is_empty()).map(|r|json!({"oid":String::from_utf8_lossy(r[0]),"name":String::from_utf8_lossy(r[1]),"subject":String::from_utf8_lossy(r[2]),"createdAt":String::from_utf8_lossy(r[3])})).collect();
         Ok(json!({"workingCopyId":copy.id,"stashes":stashes,"truncated":out.truncated}))
     }
+    fn other_worktree_branches(
+        &self,
+        copy: &WorkingCopy,
+    ) -> std::collections::HashMap<String, Value> {
+        let mut map = std::collections::HashMap::new();
+        let Ok(raw) = git_text(Path::new(&copy.path), &["worktree", "list", "--porcelain"]) else {
+            return map;
+        };
+        let current_canon =
+            std::fs::canonicalize(&copy.path).unwrap_or_else(|_| PathBuf::from(&copy.path));
+        let mut path: Option<String> = None;
+        let mut branch: Option<String> = None;
+        let mut bare = false;
+        let mut prunable = false;
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let flush = |entries: &mut Vec<(String, String)>,
+                     path: &mut Option<String>,
+                     branch: &mut Option<String>,
+                     bare: &mut bool,
+                     prunable: &mut bool| {
+            if let (Some(p), Some(b)) = (path.take(), branch.take()) {
+                if !*bare && !*prunable {
+                    entries.push((b, p));
+                }
+            } else {
+                path.take();
+                branch.take();
+            }
+            *bare = false;
+            *prunable = false;
+        };
+        for line in raw.lines() {
+            if line.trim().is_empty() {
+                flush(
+                    &mut entries,
+                    &mut path,
+                    &mut branch,
+                    &mut bare,
+                    &mut prunable,
+                );
+            } else if let Some(p) = line.strip_prefix("worktree ") {
+                flush(
+                    &mut entries,
+                    &mut path,
+                    &mut branch,
+                    &mut bare,
+                    &mut prunable,
+                );
+                path = Some(p.to_owned());
+            } else if let Some(b) = line.strip_prefix("branch ") {
+                branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_owned());
+            } else if line == "detached" {
+                branch = None;
+            } else if line == "bare" {
+                bare = true;
+            } else if line.starts_with("prunable") {
+                prunable = true;
+            }
+        }
+        flush(
+            &mut entries,
+            &mut path,
+            &mut branch,
+            &mut bare,
+            &mut prunable,
+        );
+
+        for (branch_name, wt_path) in entries {
+            let wt_canon =
+                std::fs::canonicalize(&wt_path).unwrap_or_else(|_| PathBuf::from(&wt_path));
+            if wt_canon == current_canon {
+                continue;
+            }
+            let wt_str = wt_canon.to_string_lossy().into_owned();
+            let dir_name = wt_canon
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| wt_str.clone());
+            let (wc_id, thread_id, thread_title) = self
+                .db
+                .with(|c| {
+                    let wc: Option<(String, Option<String>)> = c
+                        .query_row(
+                            "SELECT id, owner_thread_id FROM working_copies WHERE root=?1",
+                            [&wt_str],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let primary_thread: Option<(String, String)> = c
+                        .query_row(
+                            "SELECT id, title FROM threads WHERE worktree_path=?1 ORDER BY updated_at DESC LIMIT 1",
+                            [&wt_str],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let fallback_thread = if primary_thread.is_none() {
+                        if let Some(owner_id) = wc.as_ref().and_then(|(_, o)| o.as_deref()) {
+                            c.query_row(
+                                "SELECT id, title FROM threads WHERE id=?1",
+                                [owner_id],
+                                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                            )
+                            .optional()?
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let thread_info = primary_thread.or(fallback_thread);
+                    Ok((
+                        wc.map(|(id, _)| id),
+                        thread_info.as_ref().map(|(id, _)| id.clone()),
+                        thread_info.map(|(_, title)| title),
+                    ))
+                })
+                .unwrap_or((None, None, None));
+            map.insert(
+                branch_name,
+                json!({
+                    "path": wt_str,
+                    "directoryName": dir_name,
+                    "workingCopyId": wc_id,
+                    "threadId": thread_id,
+                    "threadTitle": thread_title,
+                }),
+            );
+        }
+        map
+    }
     pub fn worktree_git_branches(&self, thread: &str, id: Option<&str>) -> Result<Value> {
         let copy = self.selected_copy(thread, id)?;
-        let out = git_text(Path::new(&copy.path), &["for-each-ref", "--format=%(refname:short)%09%(upstream:short)%09%(committerdate:iso-strict)%09%(refname)", "refs/heads", "refs/remotes"])?;
+        let out = git_text(
+            Path::new(&copy.path),
+            &[
+                "for-each-ref",
+                "--format=%(refname:short)%09%(upstream:short)%09%(committerdate:iso-strict)%09%(refname)%09%(symref)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )?;
+        let other_worktrees = self.other_worktree_branches(&copy);
         let mut branches = Vec::new();
         for line in out.lines() {
             let f: Vec<_> = line.split('\t').collect();
-            if f.len() != 4 {
+            if f.len() != 5 {
                 continue;
             }
+            // Skip symbolic refs like refs/remotes/origin/HEAD (which shorten to bare "origin").
+            if !f[4].is_empty() || f[3].ends_with("/HEAD") {
+                continue;
+            }
+            let is_remote = f[3].starts_with("refs/remotes/");
             let counts = if f[1].is_empty() {
                 String::new()
             } else {
@@ -110,7 +262,20 @@ impl Supervisor {
             let mut counts = counts
                 .split_whitespace()
                 .filter_map(|s| s.parse::<u64>().ok());
-            branches.push(json!({"name":f[0],"upstream":if f[1].is_empty(){None}else{Some(f[1])},"ahead":counts.next().unwrap_or(0),"behind":counts.next().unwrap_or(0),"lastCommitAt":f[2],"remote":f[3].starts_with("refs/remotes/")}));
+            let checked_out_in = if is_remote {
+                None
+            } else {
+                other_worktrees.get(f[0]).cloned()
+            };
+            branches.push(json!({
+                "name": f[0],
+                "upstream": if f[1].is_empty() { None } else { Some(f[1]) },
+                "ahead": counts.next().unwrap_or(0),
+                "behind": counts.next().unwrap_or(0),
+                "lastCommitAt": f[2],
+                "remote": is_remote,
+                "checkedOutIn": checked_out_in,
+            }));
         }
         Ok(json!({"current":copy.branch,"detached":copy.branch.is_none(),"branches":branches}))
     }
@@ -209,15 +374,42 @@ impl Supervisor {
                 let name = text("name").or_else(|_| text("branch"))?;
                 ensure!(!name.starts_with('-'), "invalid branch");
                 git(root, &["check-ref-format", "--branch", name])?;
-                args.push(
-                    if action == "branchCreate" {
-                        "branch"
-                    } else {
-                        "switch"
+                if action == "branchCreate" {
+                    let base = input["base"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(start_point) = base {
+                        ensure!(
+                            !start_point.starts_with('-') && !start_point.contains('\0'),
+                            "invalid base branch"
+                        );
+                        git(
+                            root,
+                            &[
+                                "rev-parse",
+                                "--verify",
+                                "--quiet",
+                                &format!("{start_point}^{{commit}}"),
+                            ],
+                        )
+                        .with_context(|| format!("base branch not found: {start_point}"))?;
                     }
-                    .into(),
-                );
-                args.push(name.into());
+                    if flag("checkout") {
+                        args.push("switch".into());
+                        args.push("-c".into());
+                        args.push(name.into());
+                    } else {
+                        args.push("branch".into());
+                        args.push(name.into());
+                    }
+                    if let Some(start_point) = base {
+                        args.push(start_point.into());
+                    }
+                } else {
+                    args.push("switch".into());
+                    args.push(name.into());
+                }
             }
             "fetch" => args.extend(["fetch", "--prune"].map(str::to_owned)),
             "pull" => {
@@ -255,17 +447,34 @@ impl Supervisor {
                     args.push(format!("stash@{{{n}}}"));
                 }
             }
+            "stashApply" => {
+                args.extend(["stash", "apply"].map(str::to_owned));
+                if let Some(n) = input["index"].as_u64() {
+                    args.push(format!("stash@{{{n}}}"));
+                }
+            }
+            "stashDrop" => {
+                args.extend(["stash", "drop"].map(str::to_owned));
+                if let Some(n) = input["index"].as_u64() {
+                    args.push(format!("stash@{{{n}}}"));
+                }
+            }
             _ => bail!("unknown Git write action"),
         }
-        git_within(
-            root,
-            &args.iter().map(String::as_str).collect::<Vec<_>>(),
-            Duration::from_secs(if matches!(action, "fetch" | "pull" | "push") {
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let timeout =
+            Duration::from_secs(if matches!(action, "commit" | "fetch" | "pull" | "push") {
                 120
             } else {
                 15
-            }),
-        )?;
+            });
+        // User-initiated commit (including amend) and push run repository hooks;
+        // every other Git command keeps hooks disabled.
+        if matches!(action, "commit" | "push") {
+            git_with_hooks(root, &arg_refs, timeout)?;
+        } else {
+            git_within(root, &arg_refs, timeout)?;
+        }
         self.git_changed(thread, "gitChanged");
         Ok(json!({"status":self.worktree_git_status(thread,Some(&copy.id))?}))
     }

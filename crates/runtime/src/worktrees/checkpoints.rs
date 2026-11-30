@@ -246,6 +246,119 @@ pub(crate) fn restore(root: &Path, oid: &str) -> Result<()> {
     );
     Ok(())
 }
+/// Restores only the requested relative paths from checkpoint `oid` without
+/// touching other files in the working tree. Paths absent from `oid` are
+/// removed from disk; paths present in `oid` are materialized from its tree.
+pub(crate) fn restore_paths(root: &Path, oid: &str, paths: &[String]) -> Result<()> {
+    ensure!(
+        !paths.is_empty() && paths.len() <= 1000,
+        "select 1 to 1000 paths to restore"
+    );
+    for path in paths {
+        actions::relative(path)?;
+    }
+    if crate::execution::file_request(
+        "gitCheckpointRestore",
+        root,
+        "",
+        json!({"oid": oid, "paths": paths}),
+    )?
+    .is_some()
+    {
+        return Ok(());
+    }
+    let mut ls_args = vec!["ls-tree", "-z", "-r", "--name-only", oid, "--"];
+    ls_args.extend(paths.iter().map(String::as_str));
+    let present_out = git(root, &ls_args)?;
+    ensure!(!present_out.truncated, "restore path lookup exceeds limit");
+    let present: std::collections::HashSet<String> = present_out
+        .bytes
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| String::from_utf8_lossy(p).into_owned())
+        .collect();
+
+    let mut to_checkout: Vec<&str> = Vec::new();
+    let mut to_remove: Vec<&str> = Vec::new();
+    for path in paths {
+        if present.contains(path.as_str()) {
+            to_checkout.push(path.as_str());
+        } else {
+            to_remove.push(path.as_str());
+        }
+    }
+
+    for path in &to_remove {
+        let target = root.join(path);
+        if target
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() || m.file_type().is_symlink())
+        {
+            ensure!(
+                target
+                    .parent()
+                    .context("invalid restore path")?
+                    .canonicalize()?
+                    .starts_with(root),
+                "restore path escapes checkout"
+            );
+            std::fs::remove_file(&target)?;
+            let mut parent = target.parent();
+            while let Some(dir) = parent {
+                if dir == root || std::fs::remove_dir(dir).is_err() {
+                    break;
+                }
+                parent = dir.parent();
+            }
+        }
+        ensure!(
+            target.symlink_metadata().is_err(),
+            "restore verification failed: could not remove {path}"
+        );
+    }
+
+    if !to_checkout.is_empty() {
+        let temp = tempfile::tempdir()?;
+        let index = temp.path().join("index");
+        let index_str = index.to_str().context("invalid index path")?;
+        indexed(root, &index, &["read-tree", oid])?;
+
+        use std::io::{Seek, SeekFrom, Write};
+        let mut stdin_paths = tempfile::tempfile()?;
+        for path in &to_checkout {
+            stdin_paths.write_all(path.as_bytes())?;
+            stdin_paths.write_all(&[0])?;
+        }
+        stdin_paths.seek(SeekFrom::Start(0))?;
+        git_options_input(
+            root,
+            &["checkout-index", "--force", "--stdin", "-z"],
+            Duration::from_secs(5),
+            &[("GIT_INDEX_FILE", index_str)],
+            Some(stdin_paths),
+        )?;
+
+        let mut verify_args = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "--",
+        ];
+        verify_args.extend(to_checkout.iter().copied());
+        let verify = git_options(
+            root,
+            &verify_args,
+            Duration::from_secs(5),
+            &[("GIT_INDEX_FILE", index_str)],
+        )?;
+        ensure!(
+            verify.bytes.is_empty(),
+            "restore verification failed: restored paths differ from checkpoint"
+        );
+    }
+    Ok(())
+}
 // T3 attribution rule: dirty changes at either boundary and locally authored
 // commits belong to the turn. Imported history and clean merge contributions do
 // not. Remerge diffs retain conflict resolutions made by a local merge.
@@ -534,8 +647,39 @@ impl Supervisor {
             let path = fields.next().unwrap_or("");
             files.push(json!({"path":path,"change":changes.get(path),"additions":a.parse::<u64>().unwrap_or(0),"deletions":d.parse::<u64>().unwrap_or(0),"binary":a=="-"}));
         }
+        // Files edited after this turn ended that restoring this snapshot will overwrite.
+        let mut later_edits = Vec::new();
+        if let Ok(end_oid) = self.checkpoint_oid(thread, turn, &copy.id, "end") {
+            if let Ok(later) = git(
+                root,
+                &[
+                    "diff",
+                    "--name-status",
+                    "--no-renames",
+                    "-z",
+                    &end_oid,
+                    &current,
+                    "--",
+                ],
+            ) {
+                if !later.truncated {
+                    let mut later_fields = later.bytes.split(|b| *b == 0);
+                    while let (Some(change), Some(path)) =
+                        (later_fields.next(), later_fields.next())
+                    {
+                        let path_str = String::from_utf8_lossy(path).into_owned();
+                        if !path_str.is_empty() && changes.contains_key(&path_str) {
+                            later_edits.push(json!({
+                                "path": path_str,
+                                "change": String::from_utf8_lossy(change).into_owned(),
+                            }));
+                        }
+                    }
+                }
+            }
+        }
         Ok(
-            json!({"files":files,"patch":String::from_utf8_lossy(&diff.bytes),"truncated":diff.truncated}),
+            json!({"files":files,"laterEdits":later_edits,"patch":String::from_utf8_lossy(&diff.bytes),"truncated":diff.truncated}),
         )
     }
     pub async fn checkpoint_restore(
@@ -600,6 +744,23 @@ impl Supervisor {
         let _guard = MUTATION.lock().unwrap_or_else(|e| e.into_inner());
         let turn = input["turnId"].as_str().context("turnId required")?;
         let phase = input["phase"].as_str().unwrap_or("start");
+        let requested_paths: Option<Vec<String>> = match input.get("paths") {
+            Some(Value::Array(items)) => {
+                ensure!(
+                    !items.is_empty() && items.len() <= 1000,
+                    "select 1 to 1000 paths to restore"
+                );
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let path = item.as_str().context("invalid restore path")?;
+                    actions::relative(path)?;
+                    out.push(path.to_owned());
+                }
+                Some(out)
+            }
+            Some(Value::Null) | None => None,
+            Some(_) => bail!("paths must be an array of relative paths"),
+        };
         let oid = self.checkpoint_oid(thread, turn, &copy.id, phase)?;
         let root = Path::new(&copy.path);
         let undo = uuid::Uuid::new_v4().to_string();
@@ -610,7 +771,11 @@ impl Supervisor {
         let before = snapshot(root, &reference)?;
         let result = (|| {
             self.db.with(|c|{c.execute("INSERT INTO turn_checkpoints(thread_id,turn_id,copy_id,phase,commit_oid,status,created_at) VALUES(?1,?2,?3,?4,?5,'available',?6)",params![thread,turn,copy.id,format!("undo-{undo}"),before["commit"].as_str(),now_rfc3339()])?;Ok(())})?;
-            if let Err(error) = restore(root, &oid) {
+            let apply_res = match &requested_paths {
+                Some(paths) => restore_paths(root, &oid, paths),
+                None => restore(root, &oid),
+            };
+            if let Err(error) = apply_res {
                 restore(
                     root,
                     before["commit"]

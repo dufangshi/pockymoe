@@ -57,6 +57,11 @@ fn git(root: &Path, args: &[&str]) -> Result<GitOutput> {
 fn git_within(root: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput> {
     git_options(root, args, timeout, &[])
 }
+/// Runs a user-initiated Git command (`commit`, `push`, amend commit) with the
+/// repository's own hooks enabled instead of overriding `core.hooksPath`.
+fn git_with_hooks(root: &Path, args: &[&str], timeout: Duration) -> Result<GitOutput> {
+    git_options_input_hooks(root, args, timeout, &[], None, true)
+}
 fn git_options(
     root: &Path,
     args: &[&str],
@@ -81,7 +86,17 @@ fn git_options_input(
     args: &[&str],
     timeout: Duration,
     env: &[(&str, &str)],
+    input: Option<std::fs::File>,
+) -> Result<GitOutput> {
+    git_options_input_hooks(root, args, timeout, env, input, false)
+}
+fn git_options_input_hooks(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    env: &[(&str, &str)],
     mut input: Option<std::fs::File>,
+    allow_hooks: bool,
 ) -> Result<GitOutput> {
     ensure!(
         input.is_none() || crate::execution::current().is_none(),
@@ -91,7 +106,7 @@ fn git_options_input(
         "git",
         root,
         "",
-        json!({"args":args,"timeoutSecs":timeout.as_secs(),"env":env}),
+        json!({"args":args,"timeoutSecs":timeout.as_secs(),"env":env,"allowHooks":allow_hooks}),
     )? {
         use base64::Engine;
         return Ok(GitOutput {
@@ -116,11 +131,14 @@ fn git_options_input(
         None
     };
     let mut cmd = git_command(input_file.as_ref().map(|file| file.path()));
-    let hooks = tempfile::tempdir()?;
+    let hooks = (!allow_hooks).then(tempfile::tempdir).transpose()?;
     cmd.current_dir(root)
-        .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"])
-        .arg("-c")
-        .arg(format!("core.hooksPath={}", hooks.path().display()))
+        .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"]);
+    if let Some(hooks) = &hooks {
+        cmd.arg("-c")
+            .arg(format!("core.hooksPath={}", hooks.path().display()));
+    }
+    cmd
         // stash uses internal wildcard pathspecs to remove saved untracked files.
         .args(if args.first() == Some(&"stash") {
             Vec::<&str>::new()
@@ -198,11 +216,21 @@ fn git_options_input(
     let (bytes, truncated) = out.context("Git reader failed")?;
     let (errors, _) = errors.context("Git reader failed")?;
     ensure!(status.is_some(), "Git operation timed out");
-    ensure!(
-        status.unwrap().success(),
-        "Git operation failed: {}",
-        String::from_utf8_lossy(&errors)
-    );
+    if !status.unwrap().success() {
+        let stderr_text = String::from_utf8_lossy(&errors);
+        let stdout_text = String::from_utf8_lossy(&bytes);
+        // Hooks often write diagnostic details to stdout as well as stderr.
+        let combined = if allow_hooks && !stdout_text.trim().is_empty() {
+            if stderr_text.trim().is_empty() {
+                stdout_text.into_owned()
+            } else {
+                format!("{stderr_text}\n{stdout_text}")
+            }
+        } else {
+            stderr_text.into_owned()
+        };
+        bail!("Git operation failed: {combined}");
+    }
     Ok(GitOutput { bytes, truncated })
 }
 fn git_text(root: &Path, args: &[&str]) -> Result<String> {

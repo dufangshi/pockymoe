@@ -743,34 +743,41 @@ fn operation(input: Value) -> Result<Value> {
             input["reference"].as_str().context("reference required")?,
         ),
         "gitCheckpointRestore" => {
-            crate::worktrees::checkpoints::restore(
-                root,
-                input["oid"].as_str().context("oid required")?,
-            )?;
+            let oid = input["oid"].as_str().context("oid required")?;
+            if let Some(paths) = input["paths"].as_array() {
+                let paths: Vec<String> = paths
+                    .iter()
+                    .map(|p| {
+                        p.as_str()
+                            .map(str::to_owned)
+                            .context("invalid restore path")
+                    })
+                    .collect::<Result<_>>()?;
+                crate::worktrees::checkpoints::restore_paths(root, oid, &paths)?;
+            } else {
+                crate::worktrees::checkpoints::restore(root, oid)?;
+            }
             Ok(json!({"restored":true}))
         }
         "git" => {
             let args: Vec<String> = serde_json::from_value(input["args"].clone())?;
+            let allow_hooks = input["allowHooks"].as_bool().unwrap_or(false);
             let mut git = std::process::Command::new("git");
             git.current_dir(root)
-                .args([
-                    "-c",
-                    "core.fsmonitor=false",
-                    "-c",
-                    "core.pager=cat",
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                ])
-                .args(if args.first().map(String::as_str) == Some("stash") {
-                    Vec::<&str>::new()
-                } else {
-                    vec!["--literal-pathspecs"]
-                })
-                .args(args)
-                .env_clear()
-                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-                .env("HOME", "/pockymoe/state")
-                .env("GIT_TERMINAL_PROMPT", "0");
+                .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"]);
+            if !allow_hooks {
+                git.args(["-c", "core.hooksPath=/dev/null"]);
+            }
+            git.args(if args.first().map(String::as_str) == Some("stash") {
+                Vec::<&str>::new()
+            } else {
+                vec!["--literal-pathspecs"]
+            })
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", "/pockymoe/state")
+            .env("GIT_TERMINAL_PROMPT", "0");
             git.env("GIT_ASKPASS", "")
                 .env("SSH_ASKPASS", "")
                 .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
