@@ -19,15 +19,15 @@ export function ComposerShortcutSettings() {
     </p>
   );
   return (
-    <fieldset className="settings-shortcuts py-5">
-      <legend className="text-sm font-semibold">{translate("settings.messageShortcuts")}</legend>
+    <fieldset className="settings-shortcuts settings-section">
+      <legend className="settings-section-title">{translate("settings.messageShortcuts")}</legend>
       {/* Where the choice is saved (§15): the account, or this browser in local
           mode. A note, never hidden by a pack. */}
-      <p className="settings-note mt-1 text-xs leading-5 text-[var(--theme-fg-muted)]">
+      <p className="settings-note settings-section-desc">
         {translate(nav?.sendShortcutScope === 'browser' ? "settings.savedInThisBrowserShortcut" : "settings.savedToYourAccountAndAppliedAcross",
           // The keys are written as this platform has them (§19); send takes Ctrl or ⌘ on both.
           { keys: translate(isMacPlatform() ? "settings.sendKeysOnMac" : "settings.sendKeysElsewhere") })}</p>
-      <div className="settings-choice-group mt-3 space-y-2">
+      <div className="settings-choice-group space-y-2">
         {(
           [
             {
@@ -47,7 +47,7 @@ export function ComposerShortcutSettings() {
           <label
             key={option.value}
             // A choice that cannot change right now looks it (§11), not only its radio.
-            className="settings-choice flex min-h-11 items-start gap-3 rounded-md border border-[var(--theme-border)] p-3 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60"
+            className="settings-choice flex min-h-11 items-start gap-3 rounded-lg border border-[var(--theme-border)] p-3 has-[:disabled]:cursor-not-allowed has-[:disabled]:opacity-60"
           >
             <input
               type="radio"
@@ -58,11 +58,11 @@ export function ComposerShortcutSettings() {
               onChange={() => {
                 void nav?.setSendShortcut?.(option.value);
               }}
-              className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--theme-accent-solid)]"
+              className="mt-0.5 shrink-0"
             />
             <span>
-              <span className="block text-sm font-medium">{option.label}</span>
-              <span className="settings-hint mt-1 block text-xs text-[var(--theme-fg-muted)]">
+              <span className="block text-[13px] font-medium">{option.label}</span>
+              <span className="settings-hint mt-0.5 block text-xs text-[var(--theme-fg-muted)]">
                 {option.description}
               </span>
             </span>
@@ -71,7 +71,7 @@ export function ComposerShortcutSettings() {
       </div>
       {/* The mark sits beside the hint, not inside it: some themes hide hints visually. */}
       {nav?.sendShortcutError ? (
-        <div className="mt-2 flex items-center gap-1">
+        <div className="flex items-center gap-1">
           {status('')}
           <ErrorMark
             message={nav.sendShortcutError}
@@ -81,7 +81,7 @@ export function ComposerShortcutSettings() {
             retryLabel={translate("settings.retry")}
           />
         </div>
-      ) : status('mt-2 ')}
+      ) : status('')}
     </fieldset>
   );
 }

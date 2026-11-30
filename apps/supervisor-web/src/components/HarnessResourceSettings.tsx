@@ -70,6 +70,7 @@ export function HarnessResourceSettings({ deviceId: explicitDeviceId }: { device
     says so in place, and goes back to the saved value when saving fails. It stays
     enabled while saving, so keyboard focus is not dropped from the switch. */
 export function ContextInspectionSetting({ deviceId }: { deviceId: string | null }) {
+  const switchId = useId();
   const resource = useDeviceResource<{ enabled: boolean }>(
     deviceId,
     'context-inspection/settings',
@@ -114,19 +115,19 @@ export function ContextInspectionSetting({ deviceId }: { deviceId: string | null
     }
   };
   return (
-    <div className="pm-res-card">
-      <div className="pm-res-row" data-testid="context-inspection-setting" data-off={!enabled || undefined}>
-        <label className="pm-res-label">
-          <input type="checkbox" role="switch" checked={enabled ?? false} aria-busy={busy || undefined} disabled={enabled === null || unsupported}
-            onChange={event => void change(event.target.checked)} />
-          <span>{translate('settings.contextInspection')}</span>
-        </label>
-        <span className="pm-res-value">
+    <div className="pm-res-card settings-card-rows">
+      <div className="settings-row is-toggle" data-testid="context-inspection-setting" data-off={!enabled || undefined}>
+        <div className="settings-row-copy">
+          <label htmlFor={switchId} className="settings-row-label cursor-pointer">{translate('settings.contextInspection')}</label>
+          <p id={`${switchId}-hint`} className="settings-row-desc">{translate('settings.contextInspectionHint')}</p>
+        </div>
+        <span className="settings-row-control">
           {saved && !error ? <span role="status" className="pm-res-saved">{translate('settings.resourcesSaved')}</span> : null}
           {unsupported ? <ErrorMark kind="unavailable" announce={false} message={translate('settings.contextInspectionUnavailable')} /> : null}
           {error ? <ErrorMark message={error.message} onRetry={error.retry} /> : null}
+          <input id={switchId} type="checkbox" role="switch" aria-describedby={`${switchId}-hint`} checked={enabled ?? false} aria-busy={busy || undefined} disabled={enabled === null || unsupported}
+            onChange={event => void change(event.target.checked)} />
         </span>
-        <p className="pm-res-hint">{translate('settings.contextInspectionHint')}</p>
       </div>
     </div>
   );

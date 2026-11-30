@@ -361,25 +361,31 @@ export function ConnectionForm({
         }
       >
         <div>
-          <label className={label}>
-            {translate(
-              form.protocol === 'plane_api'
-                ? 'settings.connPlaneApiKey'
-                : form.protocol === 'plane_feed'
-                  ? 'settings.connPlaneFeedToken'
-                  : 'settings.connApiKey',
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <label htmlFor={`${id}-api-key`} className={label}>
+              {translate(
+                form.protocol === 'plane_api'
+                  ? 'settings.connPlaneApiKey'
+                  : form.protocol === 'plane_feed'
+                    ? 'settings.connPlaneFeedToken'
+                    : 'settings.connApiKey',
+              )}
+            </label>
+            {saved && base?.hasApiKey && !endpointChanged && (
+              <span className="settings-secret-badge">{translate('files.saved_c0ae8f')}</span>
             )}
-            <input
-              className={field}
-              type="password"
-              autoComplete="new-password"
-              required={needsKey}
-              placeholder={needsKey ? '' : translate('settings.connApiKeyKeep')}
-              value={form.apiKey}
-              aria-describedby={`${id}-key`}
-              onChange={(e) => update({ apiKey: e.target.value })}
-            />
-          </label>
+          </div>
+          <input
+            id={`${id}-api-key`}
+            className={field}
+            type="password"
+            autoComplete="new-password"
+            required={needsKey}
+            placeholder={needsKey ? '' : translate('settings.connApiKeyKeep')}
+            value={form.apiKey}
+            aria-describedby={`${id}-key`}
+            onChange={(e) => update({ apiKey: e.target.value })}
+          />
           {saved && base?.hasApiKey && endpointChanged && (
             <p
               id={`${id}-key`}

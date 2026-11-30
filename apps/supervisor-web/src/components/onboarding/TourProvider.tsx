@@ -717,22 +717,28 @@ export function TourSettingsEntry() {
   const tour = useTour();
   if (!tour) return null;
   return (
-    <fieldset className="py-5">
-      <legend className="text-sm font-semibold text-[var(--theme-fg)]">{translate('tour.entry')}</legend>
-      <p className="settings-hint mt-1 text-xs leading-5 text-[var(--theme-fg-muted)]">{translate('tour.settingsHint')}</p>
-      <button
-        type="button"
-        className="relay-button-secondary mt-3 inline-flex min-h-10 items-center gap-2 px-3"
-        onClick={(event) => {
-          event.currentTarget
-            .closest('[role="dialog"]')
-            ?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
-          tour.openHub();
-        }}
-      >
-        <CircleHelp aria-hidden="true" className="h-4 w-4" />
-        {translate('tour.openHub')}
-      </button>
-    </fieldset>
+    <section className="settings-section">
+      <div className="settings-row">
+        <div className="settings-row-copy">
+          <span className="settings-section-title">{translate('tour.entry')}</span>
+          <p className="settings-hint settings-row-desc">{translate('tour.settingsHint')}</p>
+        </div>
+        <div className="settings-row-control">
+          <button
+            type="button"
+            className="relay-button-secondary inline-flex min-h-10 items-center gap-2 px-3"
+            onClick={(event) => {
+              event.currentTarget
+                .closest('[role="dialog"]')
+                ?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+              tour.openHub();
+            }}
+          >
+            <CircleHelp aria-hidden="true" className="h-4 w-4" />
+            {translate('tour.openHub')}
+          </button>
+        </div>
+      </div>
+    </section>
   );
 }
