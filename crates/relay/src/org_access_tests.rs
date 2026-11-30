@@ -1229,6 +1229,19 @@ async fn attached_device_owners_read_the_org_state_and_are_told_who_was_added() 
         mine["notifications"][0]["href"],
         format!("/desktop/projects/{}", w.project)
     );
+    // The parts, for the Web to word the entry in the reader's language.
+    let entry = mine["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["memberUsername"] == "member")
+        .unwrap();
+    assert_eq!(entry["kind"], "projectMember");
+    assert_eq!(entry["projectName"], "Web");
+    assert_eq!(entry["actorUsername"], "founder");
+    assert_eq!(entry["role"], "contributor");
+    assert_eq!(entry["deviceNames"], json!(["mac"]));
+    assert_eq!(entry["approvalRequired"], false);
     let theirs = f
         .ok(Method::GET, "/relay/account/workbench", "member", None)
         .await;
@@ -2117,4 +2130,55 @@ async fn an_expired_attachment_answers_no_org_state_request() {
     assert!(org_state_request(&w.f.state, DEVICE, &ask).await.is_some());
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(org_state_request(&w.f.state, DEVICE, &ask).await.is_none());
+}
+
+#[tokio::test]
+async fn a_workspace_project_member_reads_the_device_owner_key() {
+    let w = World::new("project-owner-account", true).await;
+    let f = &w.f;
+    let path = format!("/relay/devices/{DEVICE}/owner-account");
+    let first = w.add("member", ProjectRole::Contributor).await;
+    let a = attachment(
+        &w.org,
+        &w.project,
+        "outsider",
+        1,
+        Some("ws-api"),
+        ("control", "write", true),
+        true,
+        &w.genesis,
+    );
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    // Waiting for the owner's approval gives nothing, not even the key.
+    assert_eq!(
+        f.call(Method::GET, &path, "member", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    f.ok(
+        Method::PUT,
+        &format!("/relay/attachments/{}/approvals", a.attachment_id),
+        "outsider",
+        Some(json!({"approvals": [v(&approval(&a, &first, "outsider"))]})),
+    )
+    .await;
+    // A member with only a workspace-scope row reads the owner's public key.
+    let (status, body) = f.call(Method::GET, &path, "member", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accountKeyId"], kid("outsider"));
+    // An org member outside the project, and anyone once it is detached, get nothing.
+    assert_eq!(
+        f.call(Method::GET, &path, "admin2", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    f.ok(
+        Method::DELETE,
+        &format!("/relay/attachments/{}", a.attachment_id),
+        "outsider",
+        None,
+    )
+    .await;
+    assert_eq!(
+        f.call(Method::GET, &path, "member", None).await.0,
+        StatusCode::NOT_FOUND
+    );
 }

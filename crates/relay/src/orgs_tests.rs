@@ -214,6 +214,8 @@ impl Fixture {
             .merge(crate::org_access::routes())
             .merge(crate::admin::routes())
             .merge(crate::workbench::routes())
+            // The device owner's public key (`owner-account`), which a project member's browser reads.
+            .merge(crate::account::routes())
             .route("/relay/access", get(crate::relay_access))
             .route("/relay/portal", get(crate::portal))
             .route("/relay/devices", get(crate::list_devices))

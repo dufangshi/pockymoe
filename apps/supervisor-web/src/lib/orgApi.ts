@@ -73,6 +73,7 @@ export const orgApi = {
   putProjectMember: (projectId: string, userId: string, body: { role: 'viewer' | 'contributor'; certificate: MembershipCertificate; revocation?: OrgRevocation }) => relay<{ certificate: MembershipCertificate }>(`projects/${id(projectId)}/members/${id(userId)}`, json('PUT', body)),
   removeProjectMember: (projectId: string, userId: string, revocation: OrgRevocation) => relay<{ ok: true }>(`projects/${id(projectId)}/members/${id(userId)}`, json('DELETE', { revocation })),
   revocations: (orgId: string, revocations: OrgRevocation[]) => relay<{ stored: number }>(`orgs/${id(orgId)}/revocations`, json('POST', { revocations })),
+  detachAttachment: (attachmentId: string, revocation: OrgRevocation) => relay<{ id: string; revokedAt: string }>(`attachments/${id(attachmentId)}`, json('DELETE', { revocation })),
   audit: (orgId: string, before?: number) => relay<{ items: AuditItem[] }>(`orgs/${id(orgId)}/audit${before ? `?before=${before}` : ''}`),
 };
 

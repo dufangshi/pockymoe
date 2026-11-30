@@ -485,7 +485,10 @@ subscribed browsers and apps and an entry in their notifications
 (`GET /relay/account/workbench`), for example "alice (admin) joined project
 Web as a contributor. The project can use mac." The entry links to
 `/desktop/projects/{projectId}`, says when new members need the owner's
-approval, and is not muted by turn preferences. The person who made the change
+approval, and is not muted by turn preferences. Besides its English `title` it
+carries its parts (`projectId`, `projectName`, `actorUsername`,
+`memberUsername`, `role`, `approvalRequired`, `deviceNames`), so the Web words
+it in the reader's language. The person who made the change
 and the person added are not told about their own devices.
 
 ### What each person sees
@@ -839,7 +842,12 @@ Code: `apps/supervisor-web/src/lib/orgActions.ts` (verification against the
 pin, signing and sending, the admin-removal plan; tests in
 `orgActions.test.ts`), `lib/orgApi.ts` (the relay calls) and `pages/orgs/`
 (the pages; tests in `OrgsPage.test.tsx`), with the E2E run in
-`e2e/orgs-web.spec.ts`.
+`e2e/orgs-web.spec.ts`. Devices in projects: `lib/projectActions.ts`
+(attachments, approvals, detaching and fork resolution; tests in
+`projectActions.test.ts`), `lib/projectApi.ts`, `components/projects/` (the
+attach window and review, the Access tab, project marks; tests in
+`projects.test.tsx`) and `pages/projects/` (the project page; tests in
+`ProjectPage.test.tsx`), with the E2E run in `e2e/projects-web.spec.ts`.
 
 ### Where it appears
 
@@ -861,8 +869,9 @@ Every page verifies the org state from revision 1 (`VerifiedChain`), offers the
 fork evidence to it and compares it with the pin in the reader's vault body
 (`orgPins`, [vault format](account-key-trust.md#vault-format)), which the relay
 cannot change or roll back. The pin is set when the first admin signs the
-genesis, when an invitee accepts, and whenever the reader signs a roster
-revision; it only moves forward. A chain that ends below the pin, holds another
+genesis, when an invitee accepts, whenever the reader signs a roster
+revision and when a device owner signs an attachment over a newer head; it
+only moves forward. A chain that ends below the pin, holds another
 revision at it or does not verify shows a warning ("Do not sign anything for
 this organization") and the browser signs nothing for that org.
 
@@ -933,9 +942,112 @@ A frozen org shows a banner: two admin lists were signed for revision n; nobody
 can be added to a project, promoted or demoted; removals, closing projects and
 other revocations still work; devices keep only memberships both lists' admins
 signed; and each device owner chooses which list to follow when they attach the
-device again (`resolveFork`, which the attach dialog will offer), with a link to
+device again (`resolveFork`, on the device's Access tab, below), with a link to
 [forks](#forks). Controls that would need a new grant or roster revision are
 greyed with that reason.
+
+### Attaching a device
+
+A device's menu (its card, its page's ⋯, the map) has **Add to project…** after
+**Share…**, only for an account in an org; the device page's **Access** tab has
+the same button above its shares. The window asks for:
+
+- the project, among the open projects of the orgs the reader is in, grouped by
+  org. When the device already serves another org (the relay's
+  `GET /relay/devices/{id}/attachments` `orgId`), that org's projects are greyed
+  and a line says so (`device_in_other_org`); a frozen org's projects are greyed
+  too. When the device did not report the `projects` capability, a line says to
+  update it first, with a link to its settings (`device_update_required`), and
+  nothing can be reviewed;
+- the scope: the whole device, or workspaces of it (one attachment each);
+- the ceiling: conversations **Read** or **Work** (`threadAccess`), files
+  **None**, **Read** or **Write**, and **Members may start threads** (only with
+  Work);
+- **New members need my approval** (`requireApproval`, off by default) and an
+  optional end (in 1, 7, 30 or 90 days).
+
+**Review** then says, before anything is signed: everyone the org's admins add
+to the project (and how many people that is now, when the reader may see the
+members) can read, or read and work in, the conversations of that scope on the
+device, and what files they get; that attaching means trusting the org's
+admins, named from the head this browser verified, who can add anyone,
+themselves included, and those people then get this access; whether new
+members wait for the owner's approval; that previews and terminals follow the
+existing rules; that a device with a control ceiling can no longer reach the
+owner's other devices; that a device serves one org; when it ends; and, for an
+unbound device, that the relay alone decides who gets in. **Sign and attach**
+is the only button that signs.
+
+Signing loads the org state, verifies it from revision 1 against the vault's
+pin and signs nothing on a chain that does not verify, ends below the pin,
+holds another revision at it, is frozen or is closed. The attachment pins the
+verified head; the owner's account key (the same one the relay and the device
+know) signs it under a new random ID. The browser then sends it with
+`POST /relay/projects/{id}/attachments` and, on a bound device, sends the
+relay's `deviceInstall` with the record it signed itself to
+`PUT /api/transport/project-attachments/{id}`, then the org state with
+`PUT /api/transport/org-state` (the device also asks the relay). If the device
+refuses, the browser detaches on the relay again (`DELETE`) and says so with the
+device's reason. An unbound device holds no records, so nothing is installed
+on it. A pin the vault held lower moves forward to the head just signed over.
+
+### The device's Access tab
+
+The Access tab lists the device's attachments above its shares: project and
+org, scope, ceiling, whether new members need approval, when it ends, and the
+members the relay lists for it, each with their role, the access the ceiling
+leaves them and whether they get in: has access, waiting for your approval,
+signed by a former admin, or no access now. **Approve** (and **Approve all**
+for several) signs an owner approval for the member's exact certificate: the
+browser verifies the certificate against the verified chain, checks that its
+signer still counts, that it names this project, member and role, and that its
+hash is the `certificateHash` the relay lists, and approves nothing else. The
+attachment's ⋯ has **Open project**, **Change access…** and **Detach…**.
+
+**Change access…** opens the same window for the same project: another scope
+(the whole device or one workspace), ceiling, approval setting or end. The
+review says when the change widens anything, since members approved before
+then need approving again. It signs a new record under the same ID, sends it
+with `PATCH /relay/attachments/{id}` and installs the relay's `deviceInstall`.
+**Detach…** (after a confirmation) detaches on the relay, which stops
+forwarding at once, then removes the record from the device.
+
+On a bound, online device the tab also reads what the device holds
+(`GET /api/transport/project-attachments`): a live attachment the device lacks
+or holds in another version offers **Install on the device**; one the relay
+detached that the device still holds offers **Remove from the device**.
+
+When the device or the relay reports the org frozen, the tab shows both admin
+lists signed at the fork revision, each verified from revision 1 in this
+browser and named by its admins, with **Follow this list**. Following one
+signs every live attachment of the org on the device again, pinned on that
+list, and installs them with that list's chain, the first with
+`resolveFork: true`; the relay gets the new records too when the list is the
+relay's.
+
+### Using projects
+
+- The device switcher lists the devices the reader reaches through projects
+  (`projectDevices`), one group per project, after those shared with them,
+  each marked with project, org and owner; one waiting for its owner's
+  approval is not listed. A workspace attachment opens that workspace. Past
+  three projects the group is one **Projects…** entry.
+- The Devices page lists them under **Through projects**, each "via Web ·
+  Acme" with its owner and the reader's access, and **Open**; one waiting for
+  approval says only that a device waits for its owner.
+- `/desktop/projects/{projectId}` shows the project, its org, the reader's
+  role, its attached devices (device, owner, scope, ceiling, the reader's own
+  access and **Open**; for the reader's own devices a link to their Access tab)
+  and its members, as the visibility rules allow: an org member outside the
+  project sees only its name. Admins also get **Detach…** on others' devices
+  (their signed `attachment` revocation) and a link to manage members. The
+  relay's member-added notifications link here; the notification bell shows
+  them with a project icon instead of a thread status mark, worded in the
+  reader's language from the entry's parts.
+- A thread header shows the project: a member sees the project they reach the
+  device through (`via` in `GET /relay/access`), and the device's owner sees
+  each project whose live attachment covers the thread's workspace, so the
+  owner always knows others can read it.
 
 ### The relay operator
 

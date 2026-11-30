@@ -199,9 +199,14 @@ fn snapshot(conn: &Connection, user: &str) -> Result<Value> {
             // An org admin let someone onto one of the user's devices: only
             // the device owner gets it, and it names no thread.
             if event["kind"] == "projectMember" {
+                // The parts as well as the English sentence, so the Web can
+                // word it in the reader's language (absent from older events).
                 return Some(
                     json!({"id":id,"title":event["body"].as_str()?,"href":event["url"].as_str()?,
                     "kind":"projectMember",
+                    "projectId":event["projectId"],"projectName":event["projectName"],
+                    "actorUsername":event["actorUsername"],"memberUsername":event["memberUsername"],
+                    "role":event["role"],"approvalRequired":event["approvalRequired"],"deviceNames":event["deviceNames"],
                     "occurredAt":chrono::DateTime::from_timestamp_millis(at)?.to_rfc3339()}),
                 );
             }

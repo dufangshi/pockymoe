@@ -1290,7 +1290,17 @@ async fn owner_account(
 ) -> ApiResult {
     let conn = state.store.conn.lock().await;
     let (user, _) = auth(&conn, &state, &headers)?;
-    if !crate::auth_api::certificates::can_read(&conn, &user.id, &id)? {
+    // The owner's public key is not secret: anyone with a live access row to
+    // the device (share, grant or project, any scope) may read it to verify
+    // the device. A workspace-scope project row matches no device-wide
+    // context, so project rows are asked for directly; one waiting for the
+    // owner's approval gives nothing yet.
+    let project = || {
+        crate::org_access::project_rows(&conn, &user.id, Some(&id))
+            .iter()
+            .any(|row| row.approved)
+    };
+    if !crate::auth_api::certificates::can_read(&conn, &user.id, &id)? && !project() {
         return Err(failure(
             StatusCode::NOT_FOUND,
             "not_found",

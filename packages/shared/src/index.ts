@@ -367,6 +367,41 @@ export interface RelayEffectiveAccessDto {
   workspaceId: string | null;
   workspaceScope?: RelayWorkspaceScopeDto | null;
   canCreateThreads?: boolean;
+  /** Where the access comes from; `project` names the project in `via`. Absent from older relays. */
+  source?: 'owner' | 'share' | 'grant' | 'project';
+  projectId?: string | null;
+  via?: RelayProjectViaDto | null;
+}
+
+/** The project a device row comes from (docs/orgs-and-projects.md#project-access). */
+export interface RelayProjectViaDto {
+  orgId: string;
+  orgName: string;
+  projectId: string;
+  projectName: string;
+  attachmentId: string;
+}
+
+/**
+ * A device the account reaches through a project (`projectDevices`). While the
+ * owner's approval is pending, only the project and the role are named.
+ */
+export interface RelayProjectDeviceDto {
+  attachmentId: string;
+  role: 'viewer' | 'contributor';
+  approvalPending: boolean;
+  via: RelayProjectViaDto;
+  deviceId?: string;
+  deviceName?: string;
+  ownerUserId?: string;
+  ownerUsername?: string;
+  scope?: 'device' | 'workspace';
+  workspaceId?: string | null;
+  workspaceLabel?: string | null;
+  threadAccess?: RelayThreadAccessDto;
+  workspaceAccess?: RelayWorkspaceAccessDto;
+  canCreateThreads?: boolean;
+  deviceConnected?: boolean;
 }
 
 export interface RelaySessionDto {
@@ -404,6 +439,8 @@ export interface RelayPortalSummaryDto {
   sharedDevicesWithMe?: RelayAccessGrantDto[];
   sharedThreadsWithMe?: RelayAccessGrantDto[];
   grantsByMe?: RelayAccessGrantDto[];
+  /** Devices reached through projects; listed there, not as shared. Absent from older relays. */
+  projectDevices?: RelayProjectDeviceDto[];
 }
 
 export interface RelayAdminSummaryDto {

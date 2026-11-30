@@ -53,7 +53,7 @@ export async function loadOrgTrust(orgId: string) {
 }
 
 /** A pin I may sign over: the chain the relay served extends what my vault holds. */
-const trusted = (trust: OrgTrust) => trust.chain && (trust.pinStatus === 'pinned' || trust.pinStatus === 'ahead' || trust.pinStatus === 'unpinned');
+export const trusted = (trust: OrgTrust) => !!trust.chain && (trust.pinStatus === 'pinned' || trust.pinStatus === 'ahead' || trust.pinStatus === 'unpinned');
 const fail = (code: string) => Object.assign(new Error(code), { code });
 
 /** The account named in a record, from what the relay says about a member, after checking it. */
@@ -336,6 +336,16 @@ export async function revokeProjectMember(orgId: string, projectId: string, row:
   const revocation = await signRevocation(ctx.me, { orgId, kind: 'membership', subjectId: membershipSubject(projectId, key), revokedAt: after(row.certificate?.issuedAt), rosterRevision: ctx.chain.head.revision });
   if (row.removedAt) return done(await orgApi.revocations(orgId, [revocation]));
   return done(await orgApi.removeProjectMember(projectId, row.userId, revocation));
+}
+
+/**
+ * An admin detaches a device from a project: their signed `attachment`
+ * revocation, which the relay stores and every device applies.
+ */
+export async function revokeAttachment(orgId: string, attachmentId: string) {
+  const ctx = await adminContext(orgId);
+  const revocation = await signRevocation(ctx.me, { orgId, kind: 'attachment', subjectId: attachmentId, revokedAt: Date.now(), rosterRevision: ctx.chain.head.revision });
+  return done(await orgApi.detachAttachment(attachmentId, revocation));
 }
 
 export const confirmMemberKey = async (orgId: string, member: OrgMember, code: string) => done(await orgApi.confirmMember(orgId, member.userId, code));

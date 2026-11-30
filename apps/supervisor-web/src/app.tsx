@@ -56,6 +56,7 @@ import { LoginPage } from './pages/LoginPage';
 import { RelayAccountPage } from './pages/RelayAccountPage';
 import { SchedulesPage } from './pages/SchedulesPage';
 import { OrgsPage } from './pages/orgs/OrgsPage';
+import { ProjectPage } from './pages/projects/ProjectPage';
 import { SharePendingPage } from './pages/SharePendingPage';
 import { onSharePending, SHARE_PENDING_PATH, sharePendingHref } from './lib/sharePending';
 import { DevicesEntryRoute } from './pages/DevicesEntryRoute';
@@ -331,7 +332,7 @@ function AppShell({
     media.addEventListener('change', update);
     return () => media.removeEventListener('change', update);
   }, []);
-  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (location.pathname.startsWith('/desktop/devices') || location.pathname === '/relay-account' || location.pathname === '/schedules' || location.pathname.startsWith('/desktop/orgs') || isThreadWorkspaceRoute || isWorkspacesRoute || isPullRequestsRoute);
+  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (location.pathname.startsWith('/desktop/devices') || location.pathname === '/relay-account' || location.pathname === '/schedules' || location.pathname.startsWith('/desktop/orgs') || location.pathname.startsWith('/desktop/projects') || isThreadWorkspaceRoute || isWorkspacesRoute || isPullRequestsRoute);
   const isNativeApp =
     new URLSearchParams(location.search).get('nativeApp') === '1';
 
@@ -707,6 +708,7 @@ function SupervisorRoutes({
         <Route path="/schedules" element={<SchedulesPage />} />
         <Route path="/desktop/orgs" element={<OrgsPage />} />
         <Route path="/desktop/orgs/:orgId" element={<OrgsPage />} />
+        <Route path="/desktop/projects/:projectId" element={<ProjectPage />} />
         <Route path="/relay-devices" element={<DevicesEntryRoute />} />
         <Route path={SHARE_PENDING_PATH} element={<SharePendingPage />} />
         <Route path="/relay-settings" element={<RelaySettingsPage />} />

@@ -1,8 +1,10 @@
-import { ChevronDown, LayoutGrid, Settings } from 'lucide-react';
+import { ChevronDown, FolderKanban, LayoutGrid, Settings } from 'lucide-react';
+import type { RelayProjectDeviceDto } from '@pockymoe/shared';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { DeviceStateMark } from './DeviceStateMark';
 import { ManagedObjectMenu, type ManagedAction } from './managed/ManagedObjectMenu';
 import { deviceSettingsHref } from '../lib/devicesRoute';
+import { threadsHref, workspacesHref } from '../lib/relayRoutes';
 import { useContext, useMemo } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { DesktopStoreContext } from '../desktop/data/context';
@@ -17,6 +19,33 @@ export interface SwitcherDevice {
   sharedBy?: string | undefined;
 }
 
+/** A device reached through a project: listed in its project's group, only to open (issue #193). */
+export interface SwitcherProjectDevice {
+  id: string; name: string; connected: boolean;
+  projectId: string; projectName: string; orgName: string; owner: string;
+  /** A workspace attachment opens that workspace; the device's list is not the member's. */
+  workspaceId?: string | null | undefined;
+}
+
+/** More projects than this fold into one "Projects…" entry (ui-principles §15). */
+export const SWITCHER_PROJECT_GROUPS = 3;
+
+/** The approved entries of `projectDevices`, one per device and project. */
+export function switcherProjectDevices(entries: readonly RelayProjectDeviceDto[] | undefined): SwitcherProjectDevice[] {
+  const rows = new Map<string, SwitcherProjectDevice>();
+  for (const e of entries ?? []) {
+    if (e.approvalPending || !e.deviceId) continue;
+    const key = `${e.via.projectId}:${e.deviceId}:${e.scope === 'workspace' ? e.workspaceId ?? '' : ''}`;
+    if (rows.has(key)) continue;
+    rows.set(key, { id: e.deviceId, name: e.deviceName || e.deviceId.slice(0, 8), connected: e.deviceConnected === true, projectId: e.via.projectId, projectName: e.via.projectName,
+      orgName: e.via.orgName, owner: e.ownerUsername ?? '', workspaceId: e.scope === 'workspace' ? e.workspaceId ?? null : null });
+  }
+  return [...rows.values()].sort((a, b) => a.projectName.localeCompare(b.projectName) || Number(b.connected) - Number(a.connected) || a.name.localeCompare(b.name));
+}
+
+/** Where a project device opens: its attached workspace, or its workspaces. */
+export const projectDeviceHref = (device: Pick<SwitcherProjectDevice, 'id' | 'workspaceId'>) => device.workspaceId ? threadsHref(device.workspaceId, device.id) : workspacesHref(device.id);
+
 /**
  * The one device switcher, at the top of the thread, workspace and device
  * sidebars (issue #115): the current device with its connection state; the menu
@@ -24,8 +53,10 @@ export interface SwitcherDevice {
  * "Manage this device…" (its settings on its own page) and "All devices".
  * Choosing a device goes where this surface goes for a device (`hrefFor`).
  */
-export function DeviceSwitcher({ devices, currentId, hrefFor, navigate, className = '' }: {
+export function DeviceSwitcher({ devices, projects = [], currentId, hrefFor, navigate, className = '' }: {
   devices: readonly SwitcherDevice[];
+  /** Devices reached through projects: one group per project, after those shared with me. */
+  projects?: readonly SwitcherProjectDevice[];
   /** Null on a page about every device (the devices overview). */
   currentId: string | null;
   hrefFor(deviceId: string): string;
@@ -33,8 +64,24 @@ export function DeviceSwitcher({ devices, currentId, hrefFor, navigate, classNam
   className?: string;
 }) {
   useI18n();
-  const current = devices.find(device => device.id === currentId);
+  const own = devices.find(device => device.id === currentId);
+  const viaProject = own ? undefined : projects.find(device => device.id === currentId);
+  const current = own ?? (viaProject ? { id: viaProject.id, name: viaProject.name, connected: viaProject.connected, sharedBy: viaProject.owner } : undefined);
   const name = current?.name ?? (currentId ? currentId.slice(0, 8) : translate('desktopDevices.allDevices'));
+  const groups = [...new Set(projects.map(device => device.projectId))];
+  // One group per project, "Web · Acme", its devices marked by owner; with many projects, one entry instead.
+  const projectItems: ManagedAction[] = groups.length > SWITCHER_PROJECT_GROUPS
+    ? [{ id: 'projects', label: translate('projects.switcherProjects'), icon: <FolderKanban />, separator: devices.length > 0, detail: translate('projects.switcherProjectsCount', { count: groups.length }), onSelect: () => navigate('/desktop/orgs') }]
+    : projects.map((device, index) => ({
+      id: `project:${device.projectId}:${device.id}:${device.workspaceId ?? ''}`,
+      label: device.name,
+      icon: <DeviceStateMark showLabel={false} state={device.connected ? 'online' : 'offline'} />,
+      detail: translate('projects.switcherVia', { project: device.projectName, org: device.orgName, owner: device.owner }),
+      checked: device.id === currentId,
+      // A line before each project's group, except at the very top of the menu.
+      separator: index === 0 ? devices.length > 0 : projects[index - 1]!.projectId !== device.projectId,
+      onSelect: () => navigate(projectDeviceHref(device)),
+    }));
   const items: ManagedAction[] = [
     ...devices.map(device => ({
       id: `device:${device.id}`,
@@ -44,6 +91,7 @@ export function DeviceSwitcher({ devices, currentId, hrefFor, navigate, classNam
       checked: device.id === currentId,
       onSelect: () => navigate(hrefFor(device.id)),
     })),
+    ...projectItems,
     // A shared device is managed by its owner: here it is only opened.
     ...(current && current.sharedBy === undefined ? [{ id: 'manage', label: translate('devices.manageThisDevice'), icon: <Settings />, separator: true, onSelect: () => navigate(deviceSettingsHref(current.id)) }] : []),
     { id: 'all', label: translate('desktopDevices.allDevices'), icon: <LayoutGrid />, separator: !(current && current.sharedBy === undefined), onSelect: () => navigate('/desktop/devices') },
@@ -60,7 +108,7 @@ export function DeviceSwitcher({ devices, currentId, hrefFor, navigate, classNam
         content: <>
           {state ? <DeviceStateMark showLabel={false} state={state} /> : null}
           <span className="managed-menu-switch-name">{name}</span>
-          {current?.sharedBy !== undefined ? <span className="managed-menu-switch-shared">{translate('devices.sharedMark')}</span> : null}
+          {current?.sharedBy !== undefined ? <span className="managed-menu-switch-shared">{viaProject ? viaProject.projectName : translate('devices.sharedMark')}</span> : null}
           <ChevronDown aria-hidden="true" />
         </>,
       }}
@@ -77,9 +125,11 @@ function IndexedSwitcher({ currentId, hrefFor, className }: { currentId: string 
   const navigate = useNavigate();
   const owned = useDesktopSelector(index => index.devices);
   const shared = useDesktopSelector(index => index.sharedDevices);
+  const viaProjects = useDesktopSelector(index => index.projectDevices);
+  const projects = useMemo(() => switcherProjectDevices(viaProjects), [viaProjects]);
   const devices = useMemo<SwitcherDevice[]>(() => [
     ...[...owned].sort((a, b) => Number(b.connected) - Number(a.connected) || a.name.localeCompare(b.name)).map(({ id, name, connected }) => ({ id, name, connected })),
     ...(shared ?? []).map(({ id, name, connected, ownerName }) => ({ id, name, connected, sharedBy: ownerName })),
   ], [owned, shared]);
-  return <DeviceSwitcher devices={devices} currentId={currentId} hrefFor={hrefFor} navigate={navigate} {...(className ? { className } : {})} />;
+  return <DeviceSwitcher devices={devices} projects={projects} currentId={currentId} hrefFor={hrefFor} navigate={navigate} {...(className ? { className } : {})} />;
 }
