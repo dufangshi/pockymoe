@@ -56,10 +56,20 @@ zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# Measured on the release runners (2026-11-30). Whole-program thin LTO was the
+# last 3-5 minutes of every native build and bought no size: without it the
+# executable is 5% smaller. The two largest crates each took minutes on one
+# core, so they use four units; `lto = false` still optimizes across the units
+# of one crate. Four units with thin LTO made macOS slower (17.5 min, from 13).
 [profile.release]
 codegen-units = 1
-lto = "thin"
+lto = false
 strip = "symbols"
+
+[profile.release.package.pockymoe-runtime]
+codegen-units = 4
+[profile.release.package.pockymoe-supervisor]
+codegen-units = 4
 
 # Tests hash passwords and sign with production parameters. Unoptimized,
 # scrypt alone took 20-65 s per account test; optimizing only the crypto
