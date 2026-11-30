@@ -32,6 +32,7 @@ mod owner_lock;
 pub mod plugins;
 pub mod publications;
 pub mod restart;
+pub mod sandbox;
 pub mod service;
 pub mod thread_images;
 pub mod upstreams;

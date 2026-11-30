@@ -26,10 +26,11 @@ use docker::{
     QuiesceTarget,
 };
 
+/// Shared with sandboxes: one credential store for every Dokploy purpose.
 #[derive(Clone, Serialize, Deserialize)]
-struct ConnectionRecord {
-    public: EnvironmentConnectionDto,
-    api_key: String,
+pub(crate) struct ConnectionRecord {
+    pub(crate) public: EnvironmentConnectionDto,
+    pub(crate) api_key: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -66,14 +67,19 @@ struct EnvironmentRecord {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Store {
+pub(crate) struct Store {
     version: u32,
-    connections: BTreeMap<String, ConnectionRecord>,
+    pub(crate) connections: BTreeMap<String, ConnectionRecord>,
     environments: BTreeMap<String, EnvironmentRecord>,
     bindings: BTreeMap<String, String>,
     budget: EnvironmentBudgetDto,
     #[serde(default)]
     requests: BTreeMap<String, requests::RequestRecord>,
+    /// Provisioned sandboxes (`crate::sandbox`), additive to version 1.
+    #[serde(default)]
+    pub(crate) sandboxes: BTreeMap<String, crate::sandbox::SandboxResource>,
+    #[serde(default)]
+    pub(crate) sandbox_budget: SandboxBudgetDto,
 }
 
 impl Default for Store {
@@ -85,6 +91,8 @@ impl Default for Store {
             bindings: BTreeMap::new(),
             budget: EnvironmentBudgetDto::default(),
             requests: BTreeMap::new(),
+            sandboxes: BTreeMap::new(),
+            sandbox_budget: SandboxBudgetDto::default(),
         }
     }
 }
@@ -95,7 +103,8 @@ pub struct EnvironmentManager {
     directory: PathBuf,
     store: Mutex<std::result::Result<Store, String>>,
     _process_lock: Option<crate::owner_lock::OwnerLock>,
-    operation: tokio::sync::Mutex<()>,
+    /// Serializes environment and sandbox provider operations.
+    pub(crate) operation: tokio::sync::Mutex<()>,
     docker: RwLock<Arc<dyn EnvironmentDocker>>,
 }
 
@@ -143,7 +152,7 @@ impl EnvironmentManager {
             .clone())
     }
 
-    fn read<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let guard = self
             .store
             .lock()
@@ -154,7 +163,7 @@ impl EnvironmentManager {
         }
     }
 
-    fn write<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+    pub(crate) fn write<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
         let mut guard = self
             .store
             .lock()
@@ -392,7 +401,7 @@ impl EnvironmentManager {
         })
     }
 
-    fn connection(&self, id: &str) -> Result<ConnectionRecord> {
+    pub(crate) fn connection(&self, id: &str) -> Result<ConnectionRecord> {
         self.read(|store| {
             store
                 .connections
@@ -600,6 +609,7 @@ impl EnvironmentManager {
                     public.serves(ConnectionPurpose::Environments) || !owns_environments,
                     "the environments purpose cannot be removed while the connection owns environments"
                 );
+                crate::sandbox::ensure_connection_change_allowed(store, &old.public, &public)?;
             }
             store.connections.insert(
                 id.clone(),
@@ -1393,7 +1403,7 @@ fn expected(record: &EnvironmentRecord) -> ExpectedContainer<'_> {
     }
 }
 
-fn public_error(error: &anyhow::Error, key: &str) -> String {
+pub(crate) fn public_error(error: &anyhow::Error, key: &str) -> String {
     let message = error.to_string();
     if key.is_empty() {
         message
@@ -1402,7 +1412,7 @@ fn public_error(error: &anyhow::Error, key: &str) -> String {
     }
 }
 
-fn has_environment(value: &serde_json::Value, id: &str) -> bool {
+pub(crate) fn has_environment(value: &serde_json::Value, id: &str) -> bool {
     match value {
         serde_json::Value::Object(map) => {
             value["environmentId"] == id || map.values().any(|value| has_environment(value, id))
@@ -1484,7 +1494,7 @@ fn connection_purposes(
     Ok(purposes)
 }
 
-fn validate_worker_image(image: &str) -> Result<()> {
+pub(crate) fn validate_worker_image(image: &str) -> Result<()> {
     ensure!(
         !image.is_empty()
             && image.len() <= 512
@@ -1502,7 +1512,7 @@ fn validate_worker_image(image: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_limits(limits: &EnvironmentLimitsDto) -> Result<()> {
+pub(crate) fn validate_limits(limits: &EnvironmentLimitsDto) -> Result<()> {
     ensure!(
         limits.cpu.is_finite() && (0.1..=1024.0).contains(&limits.cpu),
         "CPU limit must be finite and between 0.1 and 1024"
@@ -1654,6 +1664,7 @@ fn open_store(directory: &Path) -> Result<(Store, crate::owner_lock::OwnerLock)>
         Store::default()
     };
     ensure!(store.version == 1, "unsupported environment store version");
+    crate::sandbox::recover_after_restart(&mut store.sandboxes);
     for record in store.environments.values_mut() {
         if matches!(
             record.dto.state.as_str(),
@@ -1695,4 +1706,4 @@ fn persist(directory: &Path, store: &Store) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
