@@ -6,10 +6,11 @@ provisioner, holds the Dokploy connection and manages its container. The
 assignee signs in to harnesses with their own accounts. The org attaches the
 sandbox to its projects.
 
-**Partly available.** The signed records, the provisioner's Dokploy provider,
-the sandbox image, the relay's side ([wire contract](#relay-and-device-wire-contract))
-and the Supervisor's side ([on a device](#on-a-device)) exist. No Web page
-creates sandboxes yet.
+**Partly available.** Dokploy sandboxes work end to end: the signed records,
+the provisioner's Dokploy provider, the sandbox image, the relay's side
+([wire contract](#relay-and-device-wire-contract)), the Supervisor's side
+([on a device](#on-a-device)) and [the Web](#web). Bare-metal (`manual`)
+sandboxes and an end-to-end browser test are not there yet.
 
 ## Records
 
@@ -866,6 +867,110 @@ escrowed secret; starting, stopping or deleting it again reconciles it.
 caller to release to the assignee only. `mark_enrolled` drops it and removes
 `POCKYMOE_ENROLL_SECRET` from the Dokploy spec with `compose.update`, without
 redeploying the running container.
+
+## Web
+
+Code: `apps/supervisor-web/src/lib/sandboxActions.ts` (every signed step; tests
+in `sandboxActions.test.ts`), `lib/sandboxApi.ts` (the relay's and P's routes),
+`lib/sandboxSetup.ts` (my assigned sandboxes, for the notices),
+`components/sandboxes/` (`SandboxPanel`, the windows, the state mark) and
+`pages/orgs/SandboxesTab.tsx`. Strings are `sandboxes.*` in the shared UI.
+
+**Where it appears.**
+
+- The org page's **Sandboxes** tab, for admins always and for a member while
+  one is assigned to them. Above the table, the provisioner line
+  ("Provisioner: build-server · online", with its owner and connection, and
+  for admins **Remove provisioner…**); without one, a line that says how an
+  admin designates one. The table lists name, assignee, state, size and
+  projects (a list on phones); closed and deleted sandboxes follow under their
+  own heading. Each row has the managed object menu: Open, Start or Stop,
+  Rebuild…, Reassign… (admins) or Hand off… (the assignee), then Close… (the
+  assignee) or Delete… (admins). Admins open a sandbox at
+  `/desktop/orgs/:orgId/sandboxes/:sandboxId`; the assignee's Open goes to the
+  device's page.
+- The assignee's sandbox is one of their devices, labelled "Sandbox · Acme" on
+  its card, its page and in the device switcher. Its page has a **Sandbox** tab
+  after Overview. Sharing it is not offered (the relay refuses shares and
+  grants of a sandbox), nor adding it to a project or removing it from the
+  account; the Access tab shows its projects and says why there are no shares.
+- **Finish setup** appears while the assignee has not enrolled it: in the
+  bell ("Acme assigned you sandbox api-bob."), on the Sandboxes tab, on the
+  device card and at the top of the Sandbox tab.
+
+**The panel** (`SandboxPanel`, the same for both): the state (lifecycle mark,
+connection, size and limit chips, provisioner line, Start or Stop as the
+primary button, Rebuild… with a confirmation, and Close… or Delete… in the
+danger color), the assignment (assignee, creator, record revision, Reassign…
+or Hand off…, and the activity for admins), the project approvals (assignee
+only, below), the sign-ins and git state, and the note that whoever controls
+the Dokploy connection controls the sandbox. Admins see the sign-ins and git
+state only as the sandbox's coarse `sandboxStatus`; the assignee gets **Sign
+in** per harness (the existing sign-in window), and the live git state from the
+sandbox: identity, GitHub CLI accounts and **Sign in with GitHub CLI** (the
+same window with `github-cli`), a pasted GitHub token, SSH keys with **Copy
+public key** and **Generate SSH key** / **Replace key…**, and the repositories
+with their branch and state. While P is offline or waits for the device token,
+the lifecycle buttons are greyed with the reason. If P does not hold a sandbox
+the relay has, admins get **Send to provisioner**, which sends its history.
+
+**Signing.** Every record is built in the browser from the reader's choices
+and signed over the roster head this browser verified against its pin
+(`signableChain`):
+
+- **Designating.** On the admin's own device, Settings → Isolated environments,
+  a configured Dokploy connection offers "Use for sandboxes of Acme…". The
+  window reviews what it means; **Sign and designate** adds the `sandboxes`
+  purpose to the connection if needed, sends the delegation to the device
+  (`PUT /api/transport/sandbox-provisioner`) and then to the relay, and takes it
+  back from the device if the relay refuses. The connection form has **Sandbox
+  image repositories**; the official image is always allowed.
+- **Creating.** **New sandbox**: name, assignee (only members with a confirmed
+  key; others are listed as needing confirmation), size, projects (View or
+  Work, "Members may start conversations", the assignee's approval) and image
+  (the newest sandbox's image, or the one of the provisioner's runtime version
+  when the admin owns it). A review step, then **Sign and create**: the relay
+  allocates the device, the admin signs revision 1 and stores it, and P gets it.
+  Progress shows in place; creating needs a recent sign-in, asked in place.
+- **Reassigning and handing off.** The admin signs the next revision with
+  another member (whose key an admin confirmed); the assignee signs a hand-off
+  to a member whose key an admin certified in a membership certificate (the
+  relay gives members' keys only to admins). Both windows choose between
+  **Start fresh** (the default) and **Keep repositories**, with its warning
+  about uncommitted work and credentials in `.git/config` or `.env`.
+- **Closing and deleting.** The assignee's **Close…** signs a `sandbox`
+  revocation: it stops and the data stays. An admin's **Delete…** removes the
+  container and both volumes; for a sandbox its assignee closed, admins get
+  **Delete data…**. A revocation goes to the relay and to P; an offline P takes
+  it from org state later.
+
+**Talking to P.** The browser sends lifecycle, record and enrolment requests to
+P through the ordinary encrypted device API. Before that it verifies P's
+delegation against the chain and pins its owner's account key for P, so the
+transport accepts P's device certificate only under that key. The relay
+forwards only P's key, browser registration and `/api/transport/sandboxes…` to
+admins and assignees, so the browser does not deliver its account's browser
+revocations to a P it does not own (`markProvisionerDevice`).
+
+**Finish setup** (the design's §4.3): the browser checks that the verified head
+names this account and the device, asks P for the escrowed secret
+(`GET …/{id}/enrollment`), runs the existing enrolment with it (MAC check, the
+device certificate, one password prompt if needed; a sandbox that comes back
+with a new identity asks the usual reinstall confirmation), and then tells P
+(`POST …/{id}/enrolled`).
+
+**Project approvals.** The assignee's Sandbox tab lists the org-managed
+attachments with their members. Access above read (control, file writes or
+starting conversations) needs the assignee's approval of each member whatever
+`requireApproval` says, so those members wait for **Approve** there. The
+assignee cannot add or change these projects; they may detach one.
+
+**The GitHub token** travels only inside the encrypted device channel:
+`encryptedDeviceRequest` marks the request (`requireEncryption`), and the
+transport refuses it (`encryption_required`) instead of falling back to plain
+text for a device without the encrypted transport, for a request that is not a
+device route, and in local mode. `githubTokenChannel.test.ts` checks that no
+other code names the route.
 
 ## Decisions
 

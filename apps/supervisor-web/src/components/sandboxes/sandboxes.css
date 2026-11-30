@@ -1,0 +1,122 @@
+/* Org sandboxes (components/sandboxes, pages/orgs/SandboxesTab). Theme tokens only;
+   theme packs restyle, never hide meaning (docs/theme-packs.md). */
+.sandbox-panel { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.sandbox-section { display: flex; flex-direction: column; gap: 10px; min-width: 0; padding: 14px; border: 1px solid var(--theme-border); border-radius: 10px; background: var(--theme-panel); }
+.sandbox-section-head { font-size: 13px; font-weight: 600; color: var(--theme-fg); }
+.sandbox-state-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; min-width: 0; font-size: 13px; }
+.sandbox-limits { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.sandbox-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.sandbox-actions button, .sandbox-inline-actions button, .sandbox-new { display: inline-flex; align-items: center; gap: 6px; }
+.sandbox-actions-gap { flex: 1 1 0; min-width: 8px; }
+.sandbox-inline-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.sandbox-error { display: flex; align-items: center; gap: 6px; font-size: 12px; }
+/* A danger action in a card: red outline, never the card's solid button (ui-principles §15). */
+.sandbox-danger-button { border-color: color-mix(in oklab, var(--status-danger-fg) 55%, var(--theme-border)) !important; color: var(--status-danger-fg) !important; }
+.sandbox-danger-button:active:not(:disabled) { background: var(--status-danger-bg); }
+@media (hover: hover) { .sandbox-danger-button:hover:not(:disabled) { background: var(--status-danger-bg); } }
+
+.sandbox-facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; margin: 0; font-size: 13px; }
+.sandbox-fact { display: contents; }
+.sandbox-fact dt { color: var(--theme-fg-muted); }
+.sandbox-fact dd { margin: 0; min-width: 0; color: var(--theme-fg); overflow-wrap: anywhere; }
+
+.sandbox-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; border: 1px solid var(--theme-border); border-radius: 8px; background: var(--theme-surface); overflow: hidden; }
+.sandbox-list > li + li { border-top: 1px solid var(--theme-border); }
+.sandbox-list-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 44px; padding: 6px 10px; font-size: 13px; }
+.sandbox-list-name { flex: 1 1 8rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--theme-fg); }
+.sandbox-signin { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--theme-fg-muted); white-space: nowrap; }
+.sandbox-signin::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%; border: 1.5px dashed var(--theme-fg-muted); box-sizing: border-box; }
+.sandbox-signin[data-state='signedIn'] { color: var(--status-success-fg); }
+.sandbox-signin[data-state='signedIn']::before { border: 0; background: var(--status-success-fg); }
+.sandbox-signin[data-state='needed'] { color: var(--status-warning-fg); }
+.sandbox-signin[data-state='needed']::before { border: 1.5px solid var(--status-warning-fg); border-radius: 1px; transform: rotate(45deg); }
+.sandbox-fingerprint { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--theme-fg-muted); }
+.sandbox-key .copy-button { flex: none; }
+.sandbox-repo { display: flex; flex-direction: column; gap: 4px; padding: 8px 10px; min-width: 0; }
+.sandbox-repo-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-width: 0; font-size: 13px; }
+.sandbox-repo-open { margin-left: auto; }
+
+.sandbox-git { display: flex; flex-direction: column; gap: 16px; }
+.sandbox-subsection { display: flex; flex-direction: column; gap: 8px; }
+.sandbox-subsection h4 { font-size: 12px; font-weight: 600; color: var(--theme-fg-soft); }
+.sandbox-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 10px; }
+.sandbox-form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: var(--theme-fg-soft); }
+.sandbox-form .relay-input { min-height: 40px; width: 100%; }
+.sandbox-form .settings-note, .sandbox-form-actions, .sandbox-form .sandbox-field-error { grid-column: 1 / -1; }
+.sandbox-form-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.sandbox-field-error { font-size: 12px; color: var(--status-danger-fg); }
+.sandbox-token > summary { min-height: 36px; font-size: 13px; color: var(--theme-fg-soft); cursor: pointer; }
+.sandbox-token[open] > summary { margin-bottom: 8px; }
+.sandbox-activity > summary { min-height: 36px; font-size: 13px; color: var(--theme-fg-soft); cursor: pointer; }
+.sandbox-activity[open] > summary { margin-bottom: 8px; }
+.sandbox-authority { display: flex; align-items: flex-start; gap: 8px; }
+.sandbox-authority > svg { flex: none; margin-top: 2px; }
+
+/* A condition of the whole area, with what to do (ui-principles §11). */
+.sandbox-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 12px; border: 1px solid var(--theme-border); border-radius: 10px; background: var(--theme-panel); font-size: 13px; line-height: 1.45; color: var(--theme-fg-soft); overflow-wrap: anywhere; }
+.sandbox-notice > svg { flex: none; color: var(--theme-fg-muted); }
+.sandbox-notice > span:first-of-type { flex: 1 1 14rem; min-width: 0; }
+.sandbox-notice[data-tone='warn'] { border-color: color-mix(in oklab, var(--status-warning-fg) 45%, var(--theme-border)); background: color-mix(in oklab, var(--status-warning-fg) 7%, var(--theme-panel)); }
+.sandbox-notice[data-tone='warn'] > svg { color: var(--status-warning-fg); }
+.sandbox-notice-action { display: inline-flex; align-items: center; gap: 6px; }
+
+/* The Sandboxes tab: the provisioner line and the table (a list on phones, ui-principles §4). */
+.sandbox-tab-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.sandbox-tab-head > :first-child { flex: 1 1 18rem; min-width: 0; }
+.sandbox-provisioner { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 13px; color: var(--theme-fg-soft); }
+.sandbox-provisioner-label { color: var(--theme-fg-muted); }
+.sandbox-provisioner-name { font-weight: 600; color: var(--theme-fg); }
+.sandbox-table { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; border: 1px solid var(--theme-border); border-radius: 10px; background: var(--theme-panel); overflow: hidden; }
+.sandbox-table > li + li { border-top: 1px solid var(--theme-border); }
+.sandbox-row { display: grid; grid-template-columns: minmax(8rem, 1.2fr) minmax(5rem, .8fr) minmax(10rem, 1.6fr) minmax(7rem, 1fr) minmax(5rem, 1fr) 40px; align-items: center; gap: 10px; min-height: 52px; padding: 6px 8px 6px 12px; font-size: 13px; color: var(--theme-fg-soft); }
+.sandbox-row-head { min-height: 32px; font-size: 11px; font-weight: 600; color: var(--theme-fg-muted); background: var(--theme-surface); }
+.sandbox-cell { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sandbox-cell-name { display: flex; align-items: center; gap: 6px; }
+.sandbox-row-link { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--theme-fg); }
+@media (hover: hover) { .sandbox-row-link:hover { text-decoration: underline; text-underline-offset: 2px; } }
+.sandbox-row-link:focus-visible { outline: 2px solid var(--theme-accent-ring, var(--theme-accent)); outline-offset: 2px; }
+.sandbox-cell-state { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; white-space: normal; }
+.sandbox-cell-menu { display: flex; justify-content: flex-end; align-items: center; gap: 4px; overflow: visible; }
+.sandbox-setup-chip { display: inline-flex; align-items: center; min-height: 20px; padding: 0 8px; border: 1px solid color-mix(in oklab, var(--status-warning-fg) 50%, var(--theme-border)); border-radius: 999px; font-size: 11px; font-weight: 600; color: var(--status-warning-fg); white-space: nowrap; }
+
+/* "Sandbox · Acme" on a device card and its page. */
+.sandbox-device-label { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 12px; color: var(--theme-fg-soft); }
+.sandbox-device-label-link { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; color: var(--theme-fg-soft); }
+@media (hover: hover) { .sandbox-device-label-link:hover { color: var(--theme-fg); text-decoration: underline; text-underline-offset: 2px; } }
+.sandbox-device-label-link:focus-visible { outline: 2px solid var(--theme-accent-ring, var(--theme-accent)); outline-offset: 2px; }
+.pd-card-sandbox { display: flex; align-items: center; min-width: 0; padding: 0 2px; }
+
+/* The New sandbox window. */
+.sandbox-projects { margin: 0; padding: 0; border: 0; }
+.sandbox-project-choice { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--theme-border); border-radius: 8px; }
+.sandbox-project-choice + .sandbox-project-choice { margin-top: 6px; }
+.sandbox-project-options { display: flex; flex-direction: column; gap: 6px; padding-left: 26px; }
+.sandbox-progress { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0; list-style: none; font-size: 13px; }
+.sandbox-progress li { display: flex; align-items: center; gap: 8px; color: var(--theme-fg-muted); }
+.sandbox-progress li[data-state='active'] { color: var(--theme-fg); font-weight: 600; }
+.sandbox-progress li[data-state='done'] { color: var(--status-success-fg); }
+/* A static open ring for the running step: no animation (ui-principles §6). */
+.sandbox-progress-dot { flex: none; width: 12px; height: 12px; border-radius: 50%; border: 1.5px dashed var(--theme-fg-muted); box-sizing: border-box; }
+.sandbox-progress li[data-state='active'] .sandbox-progress-dot { border: 1.5px solid var(--theme-accent-solid, var(--theme-accent)); border-right-color: transparent; }
+.sandbox-inline-icon { display: inline; margin-right: 6px; vertical-align: -2px; color: var(--status-warning-fg); }
+
+@media (max-width: 639px) {
+  .sandbox-section { padding: 12px; }
+  .sandbox-row { grid-template-columns: minmax(0, 1fr) 40px; grid-template-areas: 'name menu' 'state state' 'assignee assignee' 'size size' 'projects projects'; row-gap: 4px; padding: 10px 8px 10px 12px; }
+  .sandbox-row-head { display: none; }
+  .sandbox-cell-name { grid-area: name; }
+  .sandbox-cell-menu { grid-area: menu; }
+  .sandbox-cell-state { grid-area: state; }
+  .sandbox-row > .sandbox-cell[data-label] { white-space: normal; }
+  .sandbox-row > .sandbox-cell[data-label]:not(.sandbox-cell-state)::before { content: attr(data-label) ' · '; color: var(--theme-fg-muted); }
+  .sandbox-row > .sandbox-cell:nth-child(2) { grid-area: assignee; }
+  .sandbox-row > .sandbox-cell:nth-child(4) { grid-area: size; }
+  .sandbox-row > .sandbox-cell:nth-child(5) { grid-area: projects; }
+  .sandbox-actions > button { flex: 1 1 auto; min-height: 44px; }
+  .sandbox-actions-gap { display: none; }
+  .sandbox-facts { grid-template-columns: 1fr; gap: 2px; }
+  .sandbox-fact dd { margin-bottom: 6px; }
+}
+:root[data-theme-preset='terminal'] :is(.sandbox-section, .sandbox-list, .sandbox-table, .sandbox-notice, .sandbox-project-choice, .sandbox-setup-chip) { border-radius: 0; }
+.sandbox-cell-name > svg { flex: none; }
+:is(.sandbox-panel, .orgs-tab) :is(.settings-hint, .settings-note) { font-size: 12px; line-height: 1.5; }

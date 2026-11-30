@@ -170,6 +170,23 @@ describe('device menus and the switcher', () => {
     expect(rows).toEqual([null, 'true', 'true', null]);
   });
 
+  it('labels an org sandbox of mine "Sandbox · Acme", in the menu and on the switcher', async () => {
+    setLocale('en', false);
+    render(<DeviceSwitcher devices={[{ id: 'sbx', name: 'api-bob', connected: true, sandboxOrg: 'Acme' }, { id: 'own', name: 'laptop', connected: true }]} currentId="sbx" hrefFor={(id) => id} navigate={vi.fn()} />);
+    expect(screen.getByRole('button', { name: /api-bob/ })).toHaveTextContent('Sandbox · Acme');
+    fireEvent.click(screen.getByRole('button', { name: /api-bob/ }));
+    const items = await screen.findAllByRole('menuitemradio');
+    expect(items.map((i) => `${i.querySelector('.managed-menu-label')!.textContent}|${i.querySelector('.managed-menu-detail')?.textContent ?? ''}`)).toEqual(['api-bob|Sandbox · Acme', 'laptop|']);
+  });
+
+  it('a sandbox device offers no share, project or removal from the account, each with its reason', () => {
+    setLocale('en', false);
+    const items = deviceActions({ id: 'sbx', name: 'api-bob', connected: true, sandbox: { sandboxId: 's', orgId: 'o', orgName: 'Acme' } }, { navigate: vi.fn(), manage: vi.fn(), addToProject: vi.fn() });
+    expect(items.map((i) => i.id)).not.toContain('project');
+    expect(items.find((i) => i.id === 'share')).toMatchObject({ disabled: true, disabledReason: expect.stringContaining('cannot be shared') });
+    expect(items.find((i) => i.id === 'remove')).toMatchObject({ disabled: true, disabledReason: expect.stringContaining('Close…') });
+  });
+
   it('folds many projects into "Projects…"', async () => {
     const navigate = vi.fn();
     const projects = switcherProjectDevices(['A', 'B', 'C', 'D'].map((p) => entry(p, 'mac')));

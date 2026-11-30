@@ -99,7 +99,7 @@ it('an admin sees New project, Activity, invitations and member menus', async ()
   h.invitations = [{ id: 'i1', login: 'carol', role: 'member', projects: [], status: 'sent', createdAt: '', acceptedAt: null, approvedAt: null, verifiedAt: null, inviteeVerifiedAt: null, expiresAt: '', invitedByUsername: 'alice', userId: null, username: null }];
   renderAt('/desktop/orgs/org-1?tab=members');
   await screen.findByRole('heading', { name: 'Acme', level: 1 });
-  expect(screen.getAllByRole('tab').map((t) => t.textContent)).toEqual(['Projects', 'Members', 'Activity']);
+  expect(screen.getAllByRole('tab').map((t) => t.textContent)).toEqual(['Projects', 'Members', 'Sandboxes', 'Activity']);
   expect(await screen.findByTestId('org-invite-form')).toBeInTheDocument();
   expect(screen.getByTestId('org-invitation-row')).toHaveTextContent('carol');
   fireEvent.click(screen.getByRole('button', { name: 'More actions for boss' }));

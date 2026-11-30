@@ -17,6 +17,8 @@ export interface SwitcherDevice {
   connected: boolean;
   /** Someone else's device: who shared it. Only opening it is offered here. */
   sharedBy?: string | undefined;
+  /** An org sandbox assigned to me: the org's name, for "Sandbox · Acme" (ui-principles §15). */
+  sandboxOrg?: string | undefined;
 }
 
 /** A device reached through a project: listed in its project's group, only to open (issue #193). */
@@ -87,7 +89,8 @@ export function DeviceSwitcher({ devices, projects = [], currentId, hrefFor, nav
       id: `device:${device.id}`,
       label: device.name,
       icon: <DeviceStateMark showLabel={false} state={device.connected ? 'online' : 'offline'} />,
-      ...(device.sharedBy !== undefined ? { detail: device.sharedBy ? translate('devices.sharedBy', { owner: device.sharedBy }) : translate('devices.sharedMark') } : {}),
+      ...(device.sharedBy !== undefined ? { detail: device.sharedBy ? translate('devices.sharedBy', { owner: device.sharedBy }) : translate('devices.sharedMark') }
+        : device.sandboxOrg ? { detail: translate('sandboxes.deviceLabel', { org: device.sandboxOrg }) } : {}),
       checked: device.id === currentId,
       onSelect: () => navigate(hrefFor(device.id)),
     })),
@@ -108,7 +111,8 @@ export function DeviceSwitcher({ devices, projects = [], currentId, hrefFor, nav
         content: <>
           {state ? <DeviceStateMark showLabel={false} state={state} /> : null}
           <span className="managed-menu-switch-name">{name}</span>
-          {current?.sharedBy !== undefined ? <span className="managed-menu-switch-shared">{viaProject ? viaProject.projectName : translate('devices.sharedMark')}</span> : null}
+          {current?.sharedBy !== undefined ? <span className="managed-menu-switch-shared">{viaProject ? viaProject.projectName : translate('devices.sharedMark')}</span>
+            : own?.sandboxOrg ? <span className="managed-menu-switch-shared">{translate('sandboxes.deviceLabel', { org: own.sandboxOrg })}</span> : null}
           <ChevronDown aria-hidden="true" />
         </>,
       }}
@@ -128,7 +132,7 @@ function IndexedSwitcher({ currentId, hrefFor, className }: { currentId: string 
   const viaProjects = useDesktopSelector(index => index.projectDevices);
   const projects = useMemo(() => switcherProjectDevices(viaProjects), [viaProjects]);
   const devices = useMemo<SwitcherDevice[]>(() => [
-    ...[...owned].sort((a, b) => Number(b.connected) - Number(a.connected) || a.name.localeCompare(b.name)).map(({ id, name, connected }) => ({ id, name, connected })),
+    ...[...owned].sort((a, b) => Number(b.connected) - Number(a.connected) || a.name.localeCompare(b.name)).map(({ id, name, connected, sandbox }) => ({ id, name, connected, ...(sandbox ? { sandboxOrg: sandbox.orgName } : {}) })),
     ...(shared ?? []).map(({ id, name, connected, ownerName }) => ({ id, name, connected, sharedBy: ownerName })),
   ], [owned, shared]);
   return <DeviceSwitcher devices={devices} projects={projects} currentId={currentId} hrefFor={hrefFor} navigate={navigate} {...(className ? { className } : {})} />;

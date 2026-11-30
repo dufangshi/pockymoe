@@ -196,7 +196,8 @@ Owner-only, like every `/api/source-control/` route:
 
 ## Git identity, keys and sign-in
 
-Device-level git state, for any device (a sandbox shows it on its own page).
+Device-level git state, for any device (a sandbox shows it on its own page:
+the Git section of its Sandbox tab, [sandboxes](sandboxes.md#web)).
 Everything runs as the Supervisor's user in its HOME. `GH_TOKEN`,
 `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GH_HOST` and
 `GH_CONFIG_DIR` are removed from every `gh` and `git` run here and from the

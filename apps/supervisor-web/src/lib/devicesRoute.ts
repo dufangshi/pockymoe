@@ -8,8 +8,8 @@ export function devicesHref(query = '') {
   return `/desktop/devices${query}`;
 }
 
-/** The tabs of a device's page. */
-export type DevicePageTab = 'overview' | 'settings' | 'access';
+/** The tabs of a device's page; `sandbox` only on an org sandbox assigned to me. */
+export type DevicePageTab = 'overview' | 'sandbox' | 'settings' | 'access';
 
 export function devicePageHref(deviceId: string, tab: DevicePageTab = 'overview', section?: string) {
   const query = new URLSearchParams();

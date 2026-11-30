@@ -1,0 +1,51 @@
+// What a sandbox window's review step says before anything is signed
+// (design §6, worded like the attach review in attachReview.ts).
+import { getLocale, translate } from '@pockymoe/thread-ui/i18n';
+import type { Ceiling, SandboxPreset } from '../../lib/orgProtocol';
+import type { ReviewLine } from '../projects/attachReview';
+import { sizeLabel } from './parts';
+import { SANDBOX_PRESETS } from '../../lib/sandboxActions';
+
+const list = (items: string[]) => new Intl.ListFormat(getLocale(), { style: 'long', type: 'conjunction' }).format(items);
+
+export interface CreateReviewInput {
+  name: string; assignee: string; org: string;
+  projects: { name: string; ceiling: Ceiling; requireApproval: boolean }[];
+  preset: SandboxPreset; image: string;
+  provisioner: string; connection: string;
+}
+
+/** The ceiling as one of the two choices the window offers. */
+export const accessKind = (c: Ceiling) => c.threadAccess === 'control' ? 'work' : 'view';
+
+export function createReview(input: CreateReviewInput): ReviewLine[] {
+  const lines: ReviewLine[] = [
+    { id: 'who', text: translate('sandboxes.review.who', { assignee: input.assignee, name: input.name }) },
+  ];
+  if (!input.projects.length) lines.push({ id: 'projects', text: translate('sandboxes.review.noProjects', { assignee: input.assignee }) });
+  for (const p of input.projects) {
+    const access = translate(accessKind(p.ceiling) === 'work'
+      ? p.ceiling.canCreateThreads ? 'sandboxes.review.projectWorkCreate' : 'sandboxes.review.projectWork'
+      : 'sandboxes.review.projectView', { project: p.name });
+    lines.push({ id: `project:${p.name}`, text: p.requireApproval ? `${access} ${translate('sandboxes.review.projectApproval', { assignee: input.assignee })}` : access });
+  }
+  lines.push({ id: 'size', text: translate('sandboxes.review.size', { size: sizeLabel({ preset: input.preset, ...SANDBOX_PRESETS[input.preset] }), provisioner: input.provisioner, connection: input.connection }) });
+  lines.push({ id: 'image', text: translate('sandboxes.review.image', { image: input.image }) });
+  lines.push({ id: 'authority', text: translate('sandboxes.localAuthority'), tone: 'warn' });
+  lines.push({ id: 'admins', text: translate('sandboxes.review.admins', { org: input.org }) });
+  lines.push({ id: 'setup', text: translate('sandboxes.review.setup', { assignee: input.assignee }) });
+  return lines;
+}
+
+export function reassignReview(input: { name: string; from: string | null; to: string; keepWorkspace: boolean; handOff: boolean }): ReviewLine[] {
+  const lines: ReviewLine[] = [
+    { id: 'who', text: translate('sandboxes.review.reassignWho', { name: input.name, to: input.to }) },
+    { id: 'fresh', text: translate('sandboxes.review.fresh', { from: input.from ?? translate('orgs.someone') }) },
+    { id: 'workspace', text: translate(input.keepWorkspace ? 'sandboxes.review.keepRepositories' : 'sandboxes.review.dropRepositories'), ...(input.keepWorkspace ? { tone: 'warn' as const } : {}) },
+    { id: 'access', text: translate(input.handOff ? 'sandboxes.review.handOffAccess' : 'sandboxes.review.reassignAccess', { from: input.from ?? translate('orgs.someone') }) },
+    { id: 'setup', text: translate('sandboxes.review.setup', { assignee: input.to }) },
+  ];
+  return lines;
+}
+
+export const listNames = list;
