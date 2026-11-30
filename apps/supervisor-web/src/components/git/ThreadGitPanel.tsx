@@ -48,6 +48,7 @@ import { BranchPicker } from './BranchPicker';
 import { CommitBox, GitSplitAction, useGitWrite } from './GitActions';
 import { GroupedFileList, ReadOnlyFileList, type FlatFileEntry } from './GitFileList';
 import { GitGraph } from './GitGraph';
+import { HorizontalScrollStrip } from './HorizontalScrollStrip';
 import {
   formatGitRelative,
   formatTurnScopeLabel,
@@ -960,7 +961,14 @@ export function ThreadGitPanel({
         <>
           {/* Three top-level views: Changes · History · (PR) */}
           <div className="thread-git-nav-bar">
-            <div className="product-segmented is-compact thread-git-top-views" role="group" aria-label={translate('workbench.gitScope')}>
+            <HorizontalScrollStrip
+              size="compact"
+              className="thread-git-views-strip"
+              trackClassName="product-segmented is-compact thread-git-top-views"
+              role="group"
+              ariaLabel={translate('workbench.gitScope')}
+              watchDeps={[Boolean(renderPullRequests), status?.files.length ?? 0]}
+            >
               <button
                 type="button"
                 className="product-segment"
@@ -990,7 +998,7 @@ export function ThreadGitPanel({
                   <span>{gt('prView')}</span>
                 </button>
               ) : null}
-            </div>
+            </HorizontalScrollStrip>
 
             {topView === 'changes' ? (
               <button
@@ -1175,6 +1183,7 @@ export function ThreadGitPanel({
                   selectedOid={commit?.oid ?? lastCommitOid}
                   onSelectCommit={openGraphCommit}
                   onOpenChanges={handleOpenGraphChanges}
+                  onOpenThread={onOpenThread}
                   onWorkingCopiesChange={handleGraphWorkingCopies}
                   onUnsupported={handleGraphUnsupported}
                 />

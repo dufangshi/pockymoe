@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { ApiError } from '../../lib/api';
 import type { GitGraphQuery, GitGraphResponse } from '../../lib/gitApi';
+import { WORKTREE_LIST_OPEN_STORAGE_KEY } from './gitWorktreeListModel';
 import { GitGraph } from './GitGraph';
 
 function makeFixtureResponse(overrides: Partial<GitGraphResponse> = {}): GitGraphResponse {
@@ -11,6 +12,7 @@ function makeFixtureResponse(overrides: Partial<GitGraphResponse> = {}): GitGrap
   return {
     workingCopyId: 'wc-main',
     repositoryId: 'repo-1',
+    repositoryRoot: '/repo',
     defaultBranch: 'main',
     refsFilter: 'all',
     includeRemotes: false,
@@ -23,10 +25,12 @@ function makeFixtureResponse(overrides: Partial<GitGraphResponse> = {}): GitGrap
     ],
     refs: [
       { name: 'HEAD', kind: 'head', oid: '8cd7cce111111111111111111111111111111111', current: true, upstream: null, ahead: 0, behind: 0, isDefault: false },
-      { name: 'feat/settings-polish', kind: 'local', oid: '8cd7cce111111111111111111111111111111111', current: true, upstream: 'origin/feat/settings-polish', ahead: 3, behind: 0, aheadOfDefault: 15, behindDefault: 0, isDefault: false, committerDate: iso(3) },
+      { name: 'feat/settings-polish', kind: 'local', oid: '8cd7cce111111111111111111111111111111111', current: true, upstream: 'origin/feat/settings-polish', ahead: 3, behind: 0, aheadOfDefault: 15, behindDefault: 2, isDefault: false, committerDate: iso(3) },
       { name: 'agent/token-stats', kind: 'local', oid: 'b644a01333333333333333333333333333333333', current: false, upstream: null, ahead: 0, behind: 0, aheadOfDefault: 8, behindDefault: 0, isDefault: false, committerDate: iso(12) },
-      { name: 'main', kind: 'local', oid: '176601d555555555555555555555555555555555', current: false, upstream: 'origin/main', ahead: 0, behind: 0, isDefault: true, committerDate: iso(300) },
+      { name: 'feat/manual-orphan', kind: 'local', oid: '073a425444444444444444444444444444444444', current: false, upstream: null, ahead: 0, behind: 0, aheadOfDefault: 1, behindDefault: 0, isDefault: false, committerDate: iso(60) },
+      { name: 'main', kind: 'local', oid: '176601d555555555555555555555555555555555', current: false, upstream: 'origin/main', ahead: 0, behind: 1, isDefault: true, committerDate: iso(300) },
       { name: 'origin/main', kind: 'remote', oid: '176601d555555555555555555555555555555555', current: false, upstream: null, ahead: 0, behind: 0, isDefault: true, committerDate: iso(300) },
+      { name: 'agent/branch-only', kind: 'local', oid: '176601d555555555555555555555555555555555', current: false, upstream: null, ahead: 0, behind: 0, aheadOfDefault: 0, behindDefault: 0, isDefault: false, committerDate: iso(310) },
     ],
     workingCopies: [
       {
@@ -45,6 +49,14 @@ function makeFixtureResponse(overrides: Partial<GitGraphResponse> = {}): GitGrap
         dirty: null,
         threads: [{ id: 'th-token', title: 'token-stats', agentId: 'antigravity', provider: 'acp', status: 'running' }],
       },
+      {
+        id: 'wc-orphan',
+        path: '/repo.worktrees/manual-orphan',
+        branch: 'feat/manual-orphan',
+        head: '073a425444444444444444444444444444444444',
+        dirty: null,
+        threads: [],
+      },
     ],
     nextCursor: null,
     hasMore: false,
@@ -54,6 +66,7 @@ function makeFixtureResponse(overrides: Partial<GitGraphResponse> = {}): GitGrap
 }
 
 beforeEach(() => {
+  localStorage.clear();
   setLocale('zh-CN');
 });
 
@@ -63,10 +76,11 @@ afterEach(() => {
 });
 
 describe('GitGraph', () => {
-  it('renders branch cards, agent chips, uncommitted row, decorative SVGs, and commit badges', async () => {
+  it('renders the worktree-led strip with comparison base header, distinct labelled figures, legend, and stacked ref badges', async () => {
     const loadGraph = vi.fn(async () => makeFixtureResponse());
     const onSelectCommit = vi.fn();
     const onOpenChanges = vi.fn();
+    const onOpenThread = vi.fn();
 
     render(
       <GitGraph
@@ -74,56 +88,148 @@ describe('GitGraph', () => {
         loadGraph={loadGraph}
         onSelectCommit={onSelectCommit}
         onOpenChanges={onOpenChanges}
+        onOpenThread={onOpenThread}
       />,
     );
 
     await screen.findByText('未提交的改动 · 7 个文件');
 
-    // Branch overview cards show thread title, agent mark, status, distance and dirty count.
-    const overview = screen.getByRole('region', { name: '分支总览' });
-    expect(within(overview).getByText('feat/settings-polish')).toBeInTheDocument();
-    expect(within(overview).getByText('thread ui优化')).toBeInTheDocument();
-    expect(within(overview).getByText('↑3 ↓0')).toBeInTheDocument();
-    expect(within(overview).getByText('7 处改动')).toBeInTheDocument();
+    const overview = screen.getByRole('region', { name: '工作目录 (worktree)' });
+    expect(within(overview).getByText('工作目录 (worktree) · 3 个')).toBeInTheDocument();
+    // Default branch appears once in the top comparison base pill, NOT as a fake worktree card.
+    const baseBtn = within(overview).getByRole('button', { name: /基准分支 main/ });
+    expect(baseBtn).toBeInTheDocument();
+    expect(within(baseBtn).getByText('↑0 ↓1')).toBeInTheDocument();
 
-    expect(within(overview).getByText('agent/token-stats')).toBeInTheDocument();
-    expect(within(overview).getByText('token-stats')).toBeInTheDocument();
-    expect(within(overview).getByText('运行中')).toBeInTheDocument();
-    expect(within(overview).getByText('main +8')).toBeInTheDocument();
-    expect(within(overview).getByText('干净')).toBeInTheDocument();
+    expect(
+      within(overview).getByText('改动：未提交的文件，相对该工作目录的 HEAD · 相对 main：提交数 · 上游：与远程分支的差'),
+    ).toBeInTheDocument();
 
-    // Shared AgentChip marks are rendered inside cards.
+    // Strictly the 3 live worktrees — neither `main` nor `agent/branch-only` is a card.
+    const cards = within(overview).getAllByRole('listitem');
+    expect(cards).toHaveLength(3);
+
+    // Card 0: viewer's own worktree (`repo`), highlighted and badged "本线程", with labelled metrics.
+    expect(cards[0]).toHaveAttribute('data-worktree', 'repo');
+    expect(cards[0]).toHaveAttribute('data-branch', 'feat/settings-polish');
+    expect(cards[0]).toHaveAttribute('data-viewer', 'true');
+    expect(within(cards[0]!).getByText('本线程')).toBeInTheDocument();
+    expect(within(cards[0]!).getByRole('button', { name: 'thread ui优化' })).toBeInTheDocument();
+    expect(within(cards[0]!).getByText('相对 main')).toBeInTheDocument();
+    expect(within(cards[0]!).getByText('+15 / −2')).toBeInTheDocument();
+    expect(within(cards[0]!).getByText('上游')).toBeInTheDocument();
+    expect(within(cards[0]!).getByText('↑3 ↓0')).toBeInTheDocument();
+    expect(within(cards[0]!).getByText('未提交')).toBeInTheDocument();
+    expect(within(cards[0]!).getByText('7 个文件')).toBeInTheDocument();
+
+    // Card 1: delegate worktree (`token-stats`), NOT badged "本线程", shows its own running thread.
+    expect(cards[1]).toHaveAttribute('data-worktree', 'token-stats');
+    expect(cards[1]).toHaveAttribute('data-branch', 'agent/token-stats');
+    expect(cards[1]).not.toHaveAttribute('data-viewer');
+    expect(within(cards[1]!).queryByText('本线程')).toBeNull();
+    expect(within(cards[1]!).getByRole('button', { name: 'token-stats' })).toBeInTheDocument();
+    expect(within(cards[1]!).getByText('+8')).toBeInTheDocument();
+    expect(within(cards[1]!).getByText('未发布')).toBeInTheDocument();
+    expect(within(cards[1]!).getByText('干净')).toBeInTheDocument();
+
+    // Card 2: orphan worktree (`manual-orphan`) shows "无线程".
+    expect(cards[2]).toHaveAttribute('data-worktree', 'manual-orphan');
+    expect(within(cards[2]!).getByText('无线程')).toBeInTheDocument();
+
+    // Shared AgentChip marks render inside cards.
     expect(overview.querySelectorAll('.thread-map-agent').length).toBe(2);
+
+    // Clicking a thread link opens that thread.
+    fireEvent.click(within(cards[1]!).getByRole('button', { name: 'token-stats' }));
+    expect(onOpenThread).toHaveBeenCalledWith('th-token');
+
+    // Clicking the uncommitted row or a worktree card's uncommitted count opens Changes.
+    const uncommittedRow = screen.getByRole('option', { name: /未提交的改动/ });
+    fireEvent.click(uncommittedRow);
+    expect(onOpenChanges).toHaveBeenCalledWith('wc-main');
+
+    fireEvent.click(within(cards[0]!).getByRole('button', { name: '打开 feat/settings-polish 的未提交改动' }));
+    expect(onOpenChanges).toHaveBeenCalledTimes(2);
+    expect(onOpenChanges).toHaveBeenLastCalledWith('wc-main');
+
+    // Commit with 3 refs stacks them horizontally without "+2" hiding them silently.
+    const baseCommitRow = screen.getByRole('option', { name: /Merge pull request #209/ });
+    expect(baseCommitRow).toHaveAttribute('data-stacked', 'true');
+    expect(within(baseCommitRow).getByTitle('main')).toBeInTheDocument();
+    expect(within(baseCommitRow).getByTitle('origin/main')).toBeInTheDocument();
+    expect(within(baseCommitRow).getByTitle('agent/branch-only')).toBeInTheDocument();
+    expect(within(baseCommitRow).queryByText(/^\+\d+$/)).toBeNull();
 
     // Every graph SVG wrapper is decorative.
     const svgWrappers = document.querySelectorAll('.git-graph-lanes-wrap');
     expect(svgWrappers.length).toBeGreaterThanOrEqual(6);
     svgWrappers.forEach(node => expect(node).toHaveAttribute('aria-hidden', 'true'));
 
-    // Clicking the uncommitted row or a branch card's dirty count opens Changes for its working copy.
-    const uncommittedRow = screen.getByRole('option', { name: /未提交的改动/ });
-    fireEvent.click(uncommittedRow);
-    expect(onOpenChanges).toHaveBeenCalledWith('wc-main');
-
-    fireEvent.click(within(overview).getByRole('button', { name: '打开 feat/settings-polish 的未提交改动' }));
-    expect(onOpenChanges).toHaveBeenCalledTimes(2);
-    expect(onOpenChanges).toHaveBeenLastCalledWith('wc-main');
-
-    // Commit row carries accessible name with subject, branch badge, and relative time, and opens commit diff on click.
+    // Commit row opens commit diff on click.
     const tipRow = screen.getByRole('option', { name: /E2E: wait for the settings tab transition, feat\/settings-polish,/ });
     fireEvent.click(tipRow);
     expect(onSelectCommit).toHaveBeenCalledWith(expect.objectContaining({ oid: '8cd7cce111111111111111111111111111111111' }));
   });
 
-  it('focuses a branch card to dim unrelated commits and toggles focus back off', async () => {
+  it('persists collapsed state, opens full-name worktree card, and offers valid ⋯ menu actions', async () => {
+    const loadGraph = vi.fn(async () => makeFixtureResponse());
+    const onOpenThread = vi.fn();
+    const onOpenChanges = vi.fn();
+
+    const { unmount } = render(
+      <GitGraph
+        threadId="th-lead"
+        loadGraph={loadGraph}
+        onOpenThread={onOpenThread}
+        onOpenChanges={onOpenChanges}
+      />,
+    );
+    await screen.findByText('未提交的改动 · 7 个文件');
+
+    const overview = screen.getByRole('region', { name: '工作目录 (worktree)' });
+    const cards = within(overview).getAllByRole('listitem');
+
+    // Inspect button pins the detail card with full selectable/copyable branch name and absolute path.
+    fireEvent.click(within(cards[0]!).getByRole('button', { name: '查看完整分支名与路径' }));
+    const detailDialog = await screen.findByRole('dialog', { name: 'feat/settings-polish' });
+    expect(within(detailDialog).getByText('feat/settings-polish')).toBeInTheDocument();
+    expect(within(detailDialog).getByRole('button', { name: '复制分支名' })).toBeInTheDocument();
+
+    // Card 1 (`token-stats`) ⋯ menu offers Copy branch name, Copy absolute path, Open thread, View changes.
+    fireEvent.click(within(cards[1]!).getByRole('button', { name: 'token-stats 的更多操作' }));
+    const tokenMenu = await screen.findByRole('menu', { name: 'token-stats 的更多操作' });
+    expect(within(tokenMenu).getByRole('menuitem', { name: '复制分支名' })).toBeInTheDocument();
+    expect(within(tokenMenu).getByRole('menuitem', { name: '在 Git 中查看改动' })).toBeInTheDocument();
+    fireEvent.click(within(tokenMenu).getByRole('menuitem', { name: '打开线程' }));
+    expect(onOpenThread).toHaveBeenCalledWith('th-token');
+
+    // Card 2 (`manual-orphan`, no thread) omits Open thread.
+    fireEvent.click(within(cards[2]!).getByRole('button', { name: 'manual-orphan 的更多操作' }));
+    const orphanMenu = await screen.findByRole('menu', { name: 'manual-orphan 的更多操作' });
+    expect(within(orphanMenu).queryByRole('menuitem', { name: '打开线程' })).toBeNull();
+    fireEvent.click(within(orphanMenu).getByRole('menuitem', { name: '在 Git 中查看改动' }));
+    expect(onOpenChanges).toHaveBeenCalledWith('wc-orphan');
+
+    // Collapsing remembers its state in localStorage across remounts.
+    fireEvent.click(within(overview).getByRole('button', { name: '收起工作目录列表' }));
+    expect(localStorage.getItem(WORKTREE_LIST_OPEN_STORAGE_KEY)).toBe('0');
+    expect(within(overview).queryAllByRole('listitem')).toHaveLength(0);
+
+    unmount();
+    render(<GitGraph threadId="th-lead" loadGraph={loadGraph} />);
+    await screen.findByText('未提交的改动 · 7 个文件');
+    expect(within(screen.getByRole('region', { name: '工作目录 (worktree)' })).queryAllByRole('listitem')).toHaveLength(0);
+  });
+
+  it('focuses a worktree card or the comparison base pill to dim unrelated commits and toggles focus off', async () => {
     const loadGraph = vi.fn(async () => makeFixtureResponse());
     render(<GitGraph threadId="th-lead" loadGraph={loadGraph} />);
     await screen.findByText('未提交的改动 · 7 个文件');
 
-    const tokenCard = screen.getByRole('button', { name: '聚焦分支 agent/token-stats' });
-    fireEvent.click(tokenCard);
+    const tokenBtn = screen.getByRole('button', { name: '聚焦分支 agent/token-stats' });
+    fireEvent.click(tokenBtn);
 
-    expect(tokenCard).toHaveAttribute('aria-pressed', 'true');
+    expect(tokenBtn).toHaveAttribute('aria-pressed', 'true');
     const leadTipRow = screen.getByRole('option', { name: /E2E: wait for the settings tab transition/ });
     const tokenTipRow = screen.getByRole('option', { name: /Emit RequestEnd at Claude message_delta/ });
     expect(leadTipRow).toHaveAttribute('data-dimmed', 'true');
@@ -131,6 +237,42 @@ describe('GitGraph', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '取消聚焦分支 agent/token-stats' }));
     expect(leadTipRow).not.toHaveAttribute('data-dimmed');
+
+    // Focusing the header's "基准分支 main" pill dims feature tips and keeps main reachable.
+    const baseBtn = screen.getByRole('button', { name: /基准分支 main/ });
+    fireEvent.click(baseBtn);
+    expect(baseBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(leadTipRow).toHaveAttribute('data-dimmed', 'true');
+    expect(screen.getByRole('option', { name: /Merge pull request #209/ })).not.toHaveAttribute('data-dimmed');
+  });
+
+  it('renders a "工作目录 (N)" button opening a bottom sheet on phone viewports', async () => {
+    vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: query.includes('639px') || query.includes('640px'),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+
+    const loadGraph = vi.fn(async () => makeFixtureResponse());
+    render(<GitGraph threadId="th-lead" loadGraph={loadGraph} />);
+    await screen.findByText('未提交的改动 · 7 个文件');
+
+    expect(screen.queryByRole('region', { name: '工作目录 (worktree)' })).toBeNull();
+    const trigger = screen.getByRole('button', { name: '工作目录 (3)' });
+    fireEvent.click(trigger);
+
+    const sheet = await screen.findByRole('dialog', { name: '工作目录 (worktree) · 3 个' });
+    expect(within(sheet).getAllByRole('listitem')).toHaveLength(3);
+    expect(within(sheet).getByRole('button', { name: /基准分支 main/ })).toBeInTheDocument();
+
+    fireEvent.click(within(sheet).getByRole('button', { name: '聚焦分支 agent/token-stats' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '工作目录 (worktree) · 3 个' })).toBeNull());
+    expect(screen.getByRole('option', { name: /E2E: wait for the settings tab transition/ })).toHaveAttribute('data-dimmed', 'true');
   });
 
   it('supports keyboard navigation (ArrowDown, ArrowUp, End, Home, Enter) and detail popover with CopyButton', async () => {
@@ -152,7 +294,6 @@ describe('GitGraph', () => {
     fireEvent.keyDown(listbox, { key: 'ArrowDown' });
     fireEvent.keyDown(listbox, { key: 'ArrowUp' });
 
-    // Open detail popover via the row's inspect button (touch/click accessible).
     const inspectButtons = screen.getAllByRole('button', { name: '查看提交详情' });
     fireEvent.click(inspectButtons[0]!);
     const dialog = await screen.findByRole('dialog');
@@ -180,18 +321,15 @@ describe('GitGraph', () => {
     render(<GitGraph threadId="th-lead" loadGraph={loadGraph} />);
     await screen.findByText('未提交的改动 · 7 个文件');
 
-    // Page 2 loads incrementally and appends the older commit.
     await screen.findByText('CLI: read-only device projects');
     expect(loadGraph).toHaveBeenCalledWith(expect.objectContaining({ cursor: 'page-2' }), undefined);
 
-    // Filter chips reload with expected refs/remotes query params.
     fireEvent.click(screen.getByRole('button', { name: '仅当前分支' }));
     await waitFor(() => expect(loadGraph).toHaveBeenCalledWith(expect.objectContaining({ refs: 'current', remotes: false }), expect.any(AbortSignal)));
 
     fireEvent.click(screen.getByRole('button', { name: '含远程' }));
     await waitFor(() => expect(loadGraph).toHaveBeenCalledWith(expect.objectContaining({ refs: 'all', remotes: true }), expect.any(AbortSignal)));
 
-    // Find filters by author, subject, or hash.
     fireEvent.click(screen.getByRole('button', { name: '查找提交' }));
     const input = screen.getByRole('searchbox', { name: '查找提交' });
     fireEvent.change(input, { target: { value: 'Bob' } });

@@ -85,17 +85,36 @@ inside the diff box without horizontal page scroll. Select lines on one side of
 a diff and choose **Comment** to collect file review chips in the normal
 composer (`<pockymoe-quotes>`).
 
-**History** renders the multi-branch commit graph (`GitGraph`: horizontal branch
-overview cards with thread/agent marks and dirty counts, branch scope filters,
-inline find, and virtualised SVG lanes). Clicking a commit opens its files and
-diff in place with a Back button, keeping the graph mounted underneath so its
-scroll position and selected commit highlight return intact. Clicking an
-uncommitted row or a branch card's dirty count opens **Changes → Uncommitted
-changes** for that working copy when it belongs to this thread, or displays a
-banner naming the other working copy with an **Open thread** link. Against older
-Supervisors that do not serve `/git/graph`, **History** falls back cleanly to
-the flat paginated commit list without an error mark. Committing, pushing,
-pulling, syncing or switching branches refreshes the graph.
+**History** renders the multi-branch commit graph (`GitGraph`): a collapsible
+worktree overview (**Working directories (worktrees) · N**, persisted in
+`pockymoe.git.worktreeList.open`, opening as a bottom sheet from **Worktrees
+(N)** on phones under 640px), scope filters, inline find, and virtualised SVG
+lanes. The header bar shows the repository's default branch once as a clickable
+comparison-base pill (**Base branch \<default\>** with upstream counts) rather
+than mixing worktree-less branches into the worktree strip. Each worktree card
+is led by its directory name and checked-out branch (`MiddleName` with hover/tap
+full-name and `PathChip` detail card), highlights only the viewing thread's
+working copy as **This thread**, shows the thread(s) actually working there
+(`AgentChip` link + static `StatusMark`, or **No thread**), labels all three
+comparison figures explicitly (**vs \<default\>**, **Upstream**, and
+**Uncommitted**), offers a `⋯` menu (**Copy branch name**, **Copy absolute
+path**, **Open thread**, **View changes in Git**), and explains the bases in a
+one-line legend underneath. Horizontally scrolling strips in the Git panel
+(worktree cards, filter chips, multi-ref commit badges, and narrow view tabs)
+share `useHorizontalWheelScroll` / `HorizontalScrollStrip`, translating vertical
+mouse-wheel motion into horizontal scroll while passing wheel events through at
+the ends, with theme-token fade edges and `‹ ›` arrow buttons when overflowing.
+Graph ref badges on multi-ref commits stack on a dedicated strip above the
+subject rather than hiding refs behind `+N`, and show full names on hover and
+focus. Clicking a commit opens its files and diff in place with a Back button,
+keeping the graph mounted underneath so its scroll position and selected commit
+highlight return intact. Clicking an uncommitted row or a worktree card's
+uncommitted file count opens **Changes → Uncommitted changes** for that working
+copy when it belongs to this thread, or displays a banner naming the other
+working copy with an **Open thread** link. Against older Supervisors that do not
+serve `/git/graph`, **History** falls back cleanly to the flat paginated commit
+list without an error mark. Committing, pushing, pulling, syncing or switching
+branches refreshes the graph.
 
 In a **Turn** scope, a single **Restore…** button opens a modal dialog
 explaining both restore points (**Restore before this turn** and **Restore
@@ -131,11 +150,15 @@ token for incremental paging). Commits (`oid`, `parents`, `subject`, `author`,
 their children, excluding hidden `refs/pockymoe/` checkpoint refs). `refs`
 lists `HEAD`, local branches, relevant remote-tracking refs, and peeled tags
 with `oid`, `current`, `upstream`, `ahead`/`behind`, `isDefault`, and distance
-from the default branch. `workingCopies` lists the repository's live worktrees
-on the device with `id`, `path`, `branch`, `head`, uncommitted `dirty` counts
-(`files`, `additions`, `deletions`), and the visible threads working in each
-checkout; threads are filtered through the caller's existing read permissions so
-share recipients never learn of other threads or private worktrees. When a
+from the default branch. `workingCopies` lists the repository's live worktrees on the device with `id`,
+`path`, `branch`, `head`, uncommitted `dirty` counts (`files`, `additions`,
+`deletions`), and the visible threads actually working in each checkout (from
+each thread's `worktreePath`, dominant working-context observations when unset,
+or managed/adopted worktree ownership — never defaulting to the viewing thread
+for unrelated worktrees); `repositoryRoot` gives the main worktree path (scoped
+to visible worktrees for share recipients) so the UI can display repo-relative
+directories. Threads are filtered through the caller's existing read permissions
+so share recipients never learn of other threads or private worktrees. When a
 device does not implement `/git/graph` (404/501/unknown action), the Web UI
 falls back to the flat `/git/commits` list.
 
