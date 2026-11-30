@@ -48,6 +48,8 @@ export interface SandboxSpec { preset: SandboxPreset; cpuMillis: number; memoryB
 export interface SandboxRecord {
   version: 1; orgId: string; sandboxId: string; deviceId: string; provisionerDeviceId: string | null; revision: number; prevHash: string | null;
   rosterPin: RosterPin; assignee: OrgAccount; projects: SandboxProject[]; spec: SandboxSpec | null;
+  /** A reassignment to this assignee keeps the repositories volume; `false` starts it fresh. A hand-off may change it. */
+  keepWorkspace: boolean;
   issuedAt: number; signerAccountKeyId: string; signature: string;
 }
 
@@ -98,7 +100,7 @@ export const orgInputs = {
     r.assignee.accountPublicKey, r.projects.length,
     ...r.projects.flatMap((p) => [p.attachmentId, p.projectId, p.ceiling.threadAccess, p.ceiling.workspaceAccess, p.ceiling.canCreateThreads, p.requireApproval]),
     ...(r.spec ? [r.spec.preset, r.spec.cpuMillis, r.spec.memoryBytes, r.spec.pids, r.spec.nofile, r.spec.image] : ['-']),
-    r.issuedAt, r.signerAccountKeyId),
+    r.keepWorkspace, r.issuedAt, r.signerAccountKeyId),
 };
 
 export const rosterHash = (r: Unsigned<Roster>) => hash64(utf8(orgInputs.roster(r)));
@@ -349,7 +351,7 @@ function exactKeys(o: unknown, names: string[]) {
 const RECORD_KEYS = {
   provisioner: ['version', 'orgId', 'deviceId', 'ownerAccountKeyId', 'rosterPin', 'connectionLabel', 'createdAt', 'signature'],
   sandbox: ['version', 'orgId', 'sandboxId', 'deviceId', 'provisionerDeviceId', 'revision', 'prevHash', 'rosterPin', 'assignee', 'projects',
-    'spec', 'issuedAt', 'signerAccountKeyId', 'signature'],
+    'spec', 'keepWorkspace', 'issuedAt', 'signerAccountKeyId', 'signature'],
   revocation: ['version', 'orgId', 'kind', 'subjectId', 'revokedAt', 'rosterRevision', 'signerAccountKeyId', 'signature'],
   account: ['userId', 'label', 'accountKeyId', 'accountPublicKey'],
   project: ['attachmentId', 'projectId', 'ceiling', 'requireApproval'],
@@ -434,6 +436,7 @@ async function checkSandboxShape(r: SandboxRecord, admission: 'new' | 'stored', 
   field(validUuid(r.orgId) && validB64(r.sandboxId, 16) && validToken(r.deviceId));
   field(r.provisionerDeviceId === null ? r.spec === null : validToken(r.provisionerDeviceId) && r.spec !== null && specShape(r.spec));
   field(Number.isSafeInteger(r.revision) && r.revision >= 1);
+  field(typeof r.keepWorkspace === 'boolean');
   field(r.revision === 1 ? r.prevHash === null : r.prevHash !== null && validB64(r.prevHash, 32));
   field(pinShape(r.rosterPin));
   await checkAccount(r.assignee);
@@ -466,7 +469,7 @@ async function recordInner(chain: VerifiedChain, r: SandboxRecord, admission: 'n
   await verifyAdminSigned(chain, r.rosterPin.revision, r.signerAccountKeyId, orgInputs.sandbox(r), r.signature, true);
 }
 
-/** Gives the sandbox to another account key and changes nothing else (beyond the fields every revision changes). */
+/** Gives the sandbox to another account key and changes nothing else (beyond the fields every revision changes and `keepWorkspace`). */
 function onlyAssigneeDiffers(prev: SandboxRecord, next: SandboxRecord) {
   const rest = (r: SandboxRecord) => JSON.stringify([r.provisionerDeviceId, r.rosterPin.revision, r.rosterPin.rosterHash,
     r.projects.map((p) => [p.attachmentId, p.projectId, p.ceiling.threadAccess, p.ceiling.workspaceAccess, p.ceiling.canCreateThreads, p.requireApproval]),
@@ -680,10 +683,10 @@ export async function signSandboxRecord(signer: OrgSigner, fields: Omit<Unsigned
   return { version: 1, ...r, signature: await signer.sign(orgInputs.sandbox(r)) };
 }
 /** The assignee's hand-off: the next revision of `held` (named in `prevHash`) with only another assignee. */
-export async function handOffSandbox(signer: OrgSigner, held: SandboxRecord, assignee: OrgAccount, now = Date.now()) {
+export async function handOffSandbox(signer: OrgSigner, held: SandboxRecord, assignee: OrgAccount, now = Date.now(), keepWorkspace = false) {
   const { orgId, sandboxId, deviceId, provisionerDeviceId, rosterPin, projects, spec } = held;
   return signSandboxRecord(signer, { orgId, sandboxId, deviceId, provisionerDeviceId, revision: held.revision + 1, prevHash: await sandboxRecordHash(held),
-    rosterPin, assignee, projects, spec, issuedAt: Math.max(now, held.issuedAt) });
+    rosterPin, assignee, projects, spec, keepWorkspace, issuedAt: Math.max(now, held.issuedAt) });
 }
 /** A new sandbox or attachment ID: B64 of 16 random bytes (a detached ID is never reused). */
 export const newAttachmentId = () => encode64(crypto.getRandomValues(new Uint8Array(16)));

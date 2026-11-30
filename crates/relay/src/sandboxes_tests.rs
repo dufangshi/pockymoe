@@ -7,8 +7,8 @@ use crate::orgs::tests::{
     account, certificate, code_of, kid, revocation, roster, sign, uid, v, Fixture,
 };
 use pockymoe_protocol::org::{
-    provisioner_signing_input, sandbox_signing_input, Ceiling, ProjectRole, Roster, RosterPin,
-    SandboxPreset, SandboxProject, SandboxSpec, ThreadAccess, WorkspaceAccess,
+    provisioner_signing_input, sandbox_signing_input, Ceiling, MembershipCertificate, ProjectRole,
+    Roster, RosterPin, SandboxPreset, SandboxProject, SandboxSpec, ThreadAccess, WorkspaceAccess,
 };
 use reqwest::Method;
 
@@ -68,6 +68,8 @@ struct World {
     genesis: Roster,
     /// Revision 2: founder and admin2.
     r2: Roster,
+    /// member's contributor certificate of "Web".
+    membership: MembershipCertificate,
     project: String,
 }
 
@@ -129,6 +131,7 @@ impl World {
             genesis,
             r2,
             project,
+            membership: c,
         };
         let d = delegation(&w.org, P, "founder", &w.genesis, now_ms());
         w.f.ok(
@@ -209,6 +212,7 @@ impl World {
                 require_approval: false,
             }],
             spec: Some(spec()),
+            keep_workspace: false,
             issued_at: prev.map_or(now_ms(), |p| p.issued_at.max(now_ms())),
             signer_account_key_id: kid(signer),
             signature: String::new(),
@@ -728,6 +732,35 @@ async fn a_record_must_name_the_allocated_device_the_provisioner_and_a_member() 
     assert_eq!(body["reassigned"], true, "outsider instead of member");
     assert!(body.get("deviceToken").is_none());
     assert_eq!(w.put(1, "founder", &r).await.1["update"], "unchanged");
+    // A control ceiling needs the assignee's approval of each member, though
+    // the record does not ask for it.
+    let (status, access) = w.access("member", &device).await;
+    assert_eq!(
+        (status, code_of(&access)),
+        (StatusCode::FORBIDDEN, Some("owner_approval_pending"))
+    );
+    let mut approval = pockymoe_protocol::org::OwnerApproval {
+        version: 1,
+        attachment_id: b64(101),
+        org_id: w.org.clone(),
+        project_id: w.project.clone(),
+        member_account_key_id: kid("member"),
+        certificate_hash: records::membership_hash(&w.membership),
+        approved_at: now_ms(),
+        owner_account_key_id: kid("outsider"),
+        signature: String::new(),
+    };
+    approval.signature = sign(
+        "outsider",
+        &pockymoe_protocol::org::approval_signing_input(&approval),
+    );
+    w.f.ok(
+        Method::PUT,
+        &format!("/relay/attachments/{}/approvals", b64(101)),
+        "outsider",
+        Some(json!({"approvals": [v(&approval)]})),
+    )
+    .await;
     let (status, access) = w.access("member", &device).await;
     assert_eq!(status, StatusCode::OK, "{access}");
     assert_eq!(access["source"], "project");
@@ -832,6 +865,48 @@ async fn the_sandbox_source_reaches_only_the_provisioners_sandbox_paths() {
             .await,
         StatusCode::FORBIDDEN
     );
+    // Their browser revocations, encrypted only, for the assignee and admins.
+    for who in ["member", "admin2"] {
+        assert_eq!(
+            w.device(who, P, Method::PUT, "/api/transport/revocations", true)
+                .await,
+            StatusCode::OK,
+            "{who}"
+        );
+        assert_eq!(
+            w.device(who, P, Method::PUT, "/api/transport/revocations", false)
+                .await,
+            StatusCode::FORBIDDEN,
+            "{who}"
+        );
+    }
+    {
+        // The `sandbox` source itself grants it only to admins and assignees.
+        let conn = w.f.state.store.conn.lock().await;
+        for (who, granted) in [
+            ("member", true),
+            ("admin2", true),
+            ("outsider", true),
+            ("nokey", false),
+        ] {
+            assert_eq!(
+                provisioner_access(
+                    &conn,
+                    &if who == "nokey" {
+                        who.to_string()
+                    } else {
+                        uid(who)
+                    },
+                    P,
+                    "PUT",
+                    "/api/transport/revocations"
+                )
+                .is_some(),
+                granted,
+                "{who}"
+            );
+        }
+    }
     // Nothing else on P, not even what any share may read.
     for who in ["member", "admin2"] {
         for (method, path) in [
@@ -1397,7 +1472,8 @@ async fn org_state_and_frames_reach_the_provisioner_and_the_sandbox_only() {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["history"][0], v(&r1));
         assert_eq!(frame["orgs"][0]["provisioner"]["delegation"]["deviceId"], P);
-        assert_eq!(frame["orgs"][0]["members"].as_array().unwrap().len(), 4);
+        // A sandbox takes no hand-offs: no member list.
+        assert_eq!(frame["orgs"][0]["members"], json!([]));
         let request = json!({"type": "relay.org-state.request", "orgId": w.org});
         drop(conn);
         assert!(
@@ -1630,6 +1706,11 @@ fn sandbox_paths_are_literal() {
         !path_allowed("POST", "/api/transport/browser"),
         "registration only through the encrypted check"
     );
+    assert!(
+        !path_allowed("PUT", "/api/transport/revocations"),
+        "revocation pushes only through the encrypted check"
+    );
+    assert!(!path_allowed("POST", "/api/transport/revocations"));
 }
 
 #[tokio::test]
@@ -2112,4 +2193,328 @@ async fn hand_offs_and_redeliveries_are_rate_limited_and_the_state_is_capped() {
         .await;
     assert_eq!(state["sandboxRecordsTruncated"], true);
     assert!(state["sandboxRecords"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_read_ceiling_needs_no_approval_and_anything_more_does() {
+    let w = World::new("sbx-approval").await;
+    let (device, _) = w.create(1, "outsider").await;
+    let mut r = w.record(1, &device, 1, None, "outsider", "founder");
+    r.projects[0].ceiling = Ceiling {
+        thread_access: ThreadAccess::Read,
+        workspace_access: WorkspaceAccess::Read,
+        can_create_threads: false,
+    };
+    World::resign(&mut r, "founder");
+    assert_eq!(w.put(1, "founder", &r).await.0, StatusCode::OK);
+    assert_eq!(w.access("member", &device).await.1["source"], "project");
+    // File writes alone need approval: the row says so too.
+    for (thread, workspace, create) in [
+        (ThreadAccess::Read, WorkspaceAccess::Write, false),
+        (ThreadAccess::Control, WorkspaceAccess::None, false),
+        (ThreadAccess::Control, WorkspaceAccess::Read, true),
+    ] {
+        let prev = w.put(1, "founder", &r).await.1["sandbox"]["record"].clone();
+        let prev: SandboxRecord = serde_json::from_value(prev).unwrap();
+        let mut next = w.record(
+            1,
+            &device,
+            prev.revision + 1,
+            Some(&prev),
+            "outsider",
+            "founder",
+        );
+        next.projects[0].ceiling = Ceiling {
+            thread_access: thread,
+            workspace_access: workspace,
+            can_create_threads: create,
+        };
+        World::resign(&mut next, "founder");
+        assert_eq!(w.put(1, "founder", &next).await.0, StatusCode::OK);
+        let (status, body) = w.access("member", &device).await;
+        assert_eq!(
+            (status, code_of(&body)),
+            (StatusCode::FORBIDDEN, Some("owner_approval_pending")),
+            "{thread:?} {workspace:?} {create}"
+        );
+        let required: bool =
+            w.f.sql("SELECT require_approval FROM relay_project_attachments")
+                .await;
+        assert!(required);
+        r = next;
+    }
+}
+
+/// A second provisioner device, owned by `owner`, with the capability.
+async fn second_provisioner(w: &World, id: &str, owner: &str) {
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        conn.execute(
+            "INSERT INTO relay_devices(id,owner_user_id,name,token_hash,token_preview,created_at)
+             VALUES (?1,?2,?1,?3,'test','now')",
+            params![id, uid(owner), format!("h-{id}")],
+        )
+        .unwrap();
+    }
+    crate::org_access::record_capabilities(&w.f.state, id, &json!([PROVISIONER_CAPABILITY])).await;
+}
+
+#[tokio::test]
+async fn deleting_the_provisioner_device_retires_it_and_rotates_its_tokens() {
+    let w = World::new("sbx-p-deleted").await;
+    let (device, token, _) = w.sandbox(1, "member").await;
+    // Its owner deletes P: the designation goes in the same transaction,
+    // with every token rotated.
+    let (status, value) =
+        w.f.call(
+            Method::DELETE,
+            &format!("/relay/devices/{P}"),
+            "founder",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let rotated = w.held_token(&device).await;
+    assert_ne!(rotated, token);
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        assert_eq!(token_device(&conn, &token), None);
+        assert!(designation(&conn, &w.org).is_none());
+    }
+    assert!(w
+        .audit_events()
+        .await
+        .iter()
+        .any(|e| e == "provisioner.lapsed"));
+    // A new designation gets the tokens rotated for it.
+    second_provisioner(&w, "p2", "admin2").await;
+    let d2 = delegation(&w.org, "p2", "admin2", &w.r2, now_ms() + 10);
+    w.f.ok(
+        Method::PUT,
+        &format!("/relay/orgs/{}/provisioner", w.org),
+        "admin2",
+        Some(json!({"delegation": v(&d2)})),
+    )
+    .await;
+    assert_ne!(w.held_token(&device).await, rotated);
+}
+
+#[tokio::test]
+async fn a_designation_that_vanished_by_cascade_is_rotated_by_the_next_one() {
+    let w = World::new("sbx-p-cascade").await;
+    let (device, token, _) = w.sandbox(1, "member").await;
+    // The row disappears without the relay's code (a cascade elsewhere).
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        conn.execute("DELETE FROM relay_devices WHERE id=?1", [P])
+            .unwrap();
+        assert!(designation(&conn, &w.org).is_none());
+        assert_eq!(
+            token_device(&conn, &token).as_deref(),
+            Some(device.as_str())
+        );
+    }
+    second_provisioner(&w, "p2", "admin2").await;
+    let d2 = delegation(&w.org, "p2", "admin2", &w.r2, now_ms() + 10);
+    w.f.ok(
+        Method::PUT,
+        &format!("/relay/orgs/{}/provisioner", w.org),
+        "admin2",
+        Some(json!({"delegation": v(&d2)})),
+    )
+    .await;
+    let conn = w.f.state.store.conn.lock().await;
+    assert_eq!(token_device(&conn, &token), None, "the copy P held is dead");
+    let minted_for: String = conn
+        .query_row(
+            "SELECT provisioner_device_id FROM relay_org_sandbox_token_deliveries WHERE sandbox_id=?1",
+            [b64(1)],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(minted_for, "p2");
+}
+
+#[tokio::test]
+async fn deleting_the_owners_account_retires_their_provisioner() {
+    let w = World::new("sbx-p-owner-deleted").await;
+    let (device, _, _) = w.sandbox(1, "member").await;
+    second_provisioner(&w, "p2", "admin2").await;
+    let d2 = delegation(&w.org, "p2", "admin2", &w.r2, now_ms() + 10);
+    w.f.ok(
+        Method::PUT,
+        &format!("/relay/orgs/{}/provisioner", w.org),
+        "admin2",
+        Some(json!({"delegation": v(&d2)})),
+    )
+    .await;
+    let token = w.held_token(&device).await;
+    let conn = w.f.state.store.conn.lock().await;
+    let tx = conn.unchecked_transaction().unwrap();
+    let retired = retire_devices(&tx, &w.f.state.store.session_secret, &["p2".into()]).unwrap();
+    tx.execute("DELETE FROM relay_users WHERE id=?1", [uid("admin2")])
+        .unwrap();
+    tx.commit().unwrap();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(token_device(&conn, &token), None);
+    assert!(device_tokens::get_or_create(&conn, &w.f.state.store.session_secret, &device).is_ok());
+}
+
+#[tokio::test]
+async fn an_admin_revision_naming_a_new_provisioner_requeues_the_token_for_it() {
+    let w = World::new("sbx-p-requeue").await;
+    let (device, _, r1) = w.sandbox(1, "member").await;
+    second_provisioner(&w, "p2", "admin2").await;
+    let d2 = delegation(&w.org, "p2", "admin2", &w.r2, now_ms() + 10);
+    w.f.ok(
+        Method::PUT,
+        &format!("/relay/orgs/{}/provisioner", w.org),
+        "admin2",
+        Some(json!({"delegation": v(&d2)})),
+    )
+    .await;
+    let mut r2 = w.record(1, &device, 2, Some(&r1), "member", "founder");
+    r2.provisioner_device_id = Some("p2".into());
+    World::resign(&mut r2, "founder");
+    let (status, value) = w.put(1, "founder", &r2).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    assert_eq!(value["reassigned"], false);
+    let conn = w.f.state.store.conn.lock().await;
+    let (hash, minted_for): (String, String) = conn
+        .query_row(
+            "SELECT record_hash,provisioner_device_id FROM relay_org_sandbox_token_deliveries WHERE sandbox_id=?1",
+            [b64(1)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(hash, records::sandbox_record_hash(&r2));
+    assert_eq!(minted_for, "p2");
+}
+
+#[tokio::test]
+async fn sandbox_devices_are_never_deleted_directly_and_get_no_member_list() {
+    let w = World::new("sbx-l1").await;
+    let (device, _, _) = w.sandbox(1, "member").await;
+    for who in ["member", "founder"] {
+        let (status, value) =
+            w.f.call(
+                Method::DELETE,
+                &format!("/relay/devices/{device}"),
+                who,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{who}: {value}");
+        assert_eq!(code_of(&value), Some("sandbox_device"));
+    }
+    let conn = w.f.state.store.conn.lock().await;
+    let frame: Value = serde_json::from_str(
+        &crate::org_access::device_frame(&conn, &device)
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(frame["orgs"][0]["members"], json!([]));
+    let frame: Value =
+        serde_json::from_str(&crate::org_access::device_frame(&conn, P).unwrap().unwrap()).unwrap();
+    assert!(!frame["orgs"][0]["members"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_disabled_owners_provisioner_is_not_honoured() {
+    let w = World::new("sbx-l6").await;
+    let conn = w.f.state.store.conn.lock().await;
+    assert!(designation(&conn, &w.org).is_some());
+    conn.execute(
+        "UPDATE relay_users SET enabled=0 WHERE id=?1",
+        [uid("founder")],
+    )
+    .unwrap();
+    assert!(designation(&conn, &w.org).is_none());
+}
+
+#[tokio::test]
+async fn a_stale_session_spends_no_hand_off_allowance() {
+    let w = World::new("sbx-l6-rate").await;
+    let (device, _, r1) = w.sandbox(1, "member").await;
+    let hand_off = w.record(1, &device, 2, Some(&r1), "outsider", "member");
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        conn.execute("UPDATE relay_auth_sessions SET strong_auth_at=0", [])
+            .unwrap();
+    }
+    for _ in 0..(HAND_OFFS_PER_HOUR + 2) {
+        let (status, value) = w.put(1, "member", &hand_off).await;
+        assert_eq!(
+            code_of(&value),
+            Some("reauthentication_required"),
+            "{status}"
+        );
+    }
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        conn.execute(
+            "UPDATE relay_auth_sessions SET strong_auth_at=?1",
+            [now_ms()],
+        )
+        .unwrap();
+    }
+    let (status, value) = w.put(1, "member", &hand_off).await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+}
+
+#[tokio::test]
+async fn a_replaced_provisioner_gets_the_stand_down_again_when_it_connects() {
+    let w = World::new("sbx-l3").await;
+    second_provisioner(&w, "p2", "admin2").await;
+    let d2 = delegation(&w.org, "p2", "admin2", &w.r2, now_ms() + 10);
+    w.f.ok(
+        Method::PUT,
+        &format!("/relay/orgs/{}/provisioner", w.org),
+        "admin2",
+        Some(json!({"delegation": v(&d2)})),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // P was offline; it connects later.
+    let (_, mut frames) = fake_device(&w.f.state, P).await;
+    {
+        let conn = w.f.state.store.conn.lock().await;
+        resend_stand_down(&w.f.state, &conn, P);
+    }
+    let frame = frame_of(&mut frames, "relay.org-state").await;
+    assert_eq!(
+        frame["orgs"][0]["provisioner"]["delegation"]["deviceId"],
+        "p2"
+    );
+}
+
+#[tokio::test]
+async fn org_managed_attachments_carry_no_project_messaging() {
+    let w = World::new("sbx-l7").await;
+    let (device, _, _) = w.sandbox(1, "member").await;
+    let conn = w.f.state.store.conn.lock().await;
+    assert!(crate::project_peer::endpoints(&conn, Some(&device), None).is_empty());
+}
+
+#[tokio::test]
+async fn a_removed_assignee_cannot_detach_the_org_managed_attachment() {
+    let w = World::new("sbx-l2").await;
+    let (_, _, _) = w.sandbox(1, "outsider").await;
+    w.f.ok(
+        Method::DELETE,
+        &format!("/relay/orgs/{}/members/{}", w.org, uid("outsider")),
+        "founder",
+        Some(json!({})),
+    )
+    .await;
+    let (status, value) =
+        w.f.call(
+            Method::DELETE,
+            &format!("/relay/attachments/{}", b64(101)),
+            "outsider",
+            Some(json!({})),
+        )
+        .await;
+    assert!(!status.is_success(), "{status} {value}");
 }

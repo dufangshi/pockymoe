@@ -1590,6 +1590,9 @@ async fn confirm_member(
         Some(&user_id),
         json!({"verified": verified}),
     );
+    // A provisioner's owner confirmed under another key no longer holds the
+    // delegation's key: the push retires it (`sandboxes::retire_stale`).
+    crate::org_access::schedule_org_push(&state, &org.id);
     ok(json!({"userId": user_id, "accountKeyId": key}))
 }
 

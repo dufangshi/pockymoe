@@ -224,6 +224,10 @@ impl Fixture {
             .route("/relay/portal", get(crate::portal))
             .route("/relay/devices", get(crate::list_devices))
             .route(
+                "/relay/devices/{device_id}",
+                axum::routing::delete(crate::delete_device),
+            )
+            .route(
                 "/relay/devices/{device_id}/api/{*rest}",
                 axum::routing::any(crate::device_api),
             )

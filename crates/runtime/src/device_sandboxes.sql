@@ -34,9 +34,9 @@ CREATE TABLE IF NOT EXISTS provisioned_sandboxes (
   web_origin TEXT,
   name TEXT,
   -- Waiting for the relay's device token (`relay.sandbox-token`): `create`
-  -- deploys the sandbox, `reassign` gives it to the head's assignee.
+  -- deploys the sandbox, `reassign` gives it to the head's assignee (keeping
+  -- the work volume as the head record's `keepWorkspace` says).
   awaiting_token TEXT CHECK (awaiting_token IS NULL OR awaiting_token IN ('create', 'reassign')),
-  keep_work INTEGER NOT NULL DEFAULT 0 CHECK (keep_work IN (0, 1)),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );

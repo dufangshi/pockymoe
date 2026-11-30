@@ -1508,7 +1508,10 @@ async fn detach(
     let conn = state.store.conn.lock().await;
     let caller = caller(&conn, &state, &headers)?;
     let stored = load(&conn, &id)?.ok_or_else(|| not_found("Attachment"))?;
-    let owner = stored.owner_user_id == caller.user.id;
+    // The raw owner of a sandbox's device (its assignee) detaches only while
+    // the relay still lets them use it (`owns_device`).
+    let owner = stored.owner_user_id == caller.user.id
+        && crate::owns_device(&conn, &stored.device_id, &caller.user.id);
     let admin = orgs::membership(&conn, &stored.org_id, &caller.user.id)
         .is_some_and(|m| !m.removed && m.role == "admin");
     let tx = conn.unchecked_transaction().map_err(sql)?;

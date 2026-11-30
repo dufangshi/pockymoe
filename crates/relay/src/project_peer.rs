@@ -337,7 +337,7 @@ async fn revoke_channel(
 /// A live attachment whose owner is a live member of its project: what lets a
 /// device send as, or receive as, that project.
 #[derive(Clone, Debug)]
-struct Endpoint {
+pub(crate) struct Endpoint {
     attachment_id: String,
     org_id: String,
     project_id: String,
@@ -360,7 +360,11 @@ struct Endpoint {
 /// with a genesis, enabled, open and not frozen; the owner enabled, in the org
 /// and a member of the project with a counting certificate naming their
 /// current key that no revocation ends.
-fn endpoints(conn: &Connection, device: Option<&str>, org: Option<&str>) -> Vec<Endpoint> {
+pub(crate) fn endpoints(
+    conn: &Connection,
+    device: Option<&str>,
+    org: Option<&str>,
+) -> Vec<Endpoint> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT a.id,a.org_id,a.project_id,p.name,a.device_id,d.name,a.owner_user_id,ou.username,
                 a.scope,a.workspace_id,pm.certificate_json,a.require_approval
@@ -377,6 +381,9 @@ fn endpoints(conn: &Connection, device: Option<&str>, org: Option<&str>) -> Vec<
            AND pm.account_key_id=a.owner_account_key_id
          WHERE (?1 IS NULL OR a.device_id=?1) AND (?2 IS NULL OR a.org_id=?2)
            AND a.revoked_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>?3)
+           -- Org-managed attachments of sandboxes carry no owner signature a
+           -- receiving device could check: no project messaging in v1.
+           AND NOT EXISTS (SELECT 1 FROM relay_org_sandbox_attachments sa WHERE sa.attachment_id=a.id)
            AND NOT EXISTS (SELECT 1 FROM relay_org_revocations r WHERE r.org_id=a.org_id AND (
              (r.kind='attachment' AND r.subject_id=a.id)
              OR (r.kind='project' AND r.subject_id=a.project_id)

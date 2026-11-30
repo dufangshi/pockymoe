@@ -919,7 +919,7 @@ pub(crate) fn ingest_records(
                     if matches!(outcome, Ok(Offered::Advanced)) {
                         // A new assignee: stop the container now and wait
                         // for the rotated token (`reconcile`).
-                        if mark_reassignment(c, &h, None, now)? {
+                        if mark_reassignment(c, &h, now)? {
                             report.sandbox_actions = true;
                         }
                     }
@@ -966,11 +966,10 @@ pub(crate) fn ingest_records(
 
 /// After `h`'s history advanced: when its head now names another assignee
 /// than the revision before, the container waits for the rotated token
-/// (`awaiting_token = 'reassign'`) and is stopped by `reconcile`. The work
-/// volume is kept unless an admin's request chose otherwise (`keep_work`
-/// `Some(false)`); a later request never lowers it. Answers whether a
-/// reassignment is now pending.
-fn mark_reassignment(c: &Connection, h: &Held, keep_work: Option<bool>, now: i64) -> Result<bool> {
+/// (`awaiting_token = 'reassign'`) and is stopped by `reconcile`. Whether the
+/// work volume stays is the head record's signed `keepWorkspace`. Answers
+/// whether a reassignment is now pending.
+fn mark_reassignment(c: &Connection, h: &Held, now: i64) -> Result<bool> {
     let Some(after) = held(c, &h.sandbox_id)? else {
         return Ok(false);
     };
@@ -980,20 +979,14 @@ fn mark_reassignment(c: &Connection, h: &Held, keep_work: Option<bool>, now: i64
     if before.assignee.account_key_id == head.assignee.account_key_id && after.awaiting.is_none() {
         return Ok(false);
     }
-    set_reassignment(c, &h.sandbox_id, keep_work, now)?;
+    set_reassignment(c, &h.sandbox_id, now)?;
     Ok(true)
 }
 
-fn set_reassignment(
-    c: &Connection,
-    sandbox_id: &str,
-    keep_work: Option<bool>,
-    now: i64,
-) -> Result<()> {
-    let keep = keep_work.unwrap_or(true);
+fn set_reassignment(c: &Connection, sandbox_id: &str, now: i64) -> Result<()> {
     c.execute(
-        "UPDATE provisioned_sandboxes SET keep_work=CASE WHEN awaiting_token='reassign' THEN MAX(keep_work,?2) ELSE ?2 END, awaiting_token=CASE WHEN awaiting_token='create' THEN 'create' ELSE 'reassign' END, updated_at=?3 WHERE sandbox_id=?1",
-        params![sandbox_id, keep, now],
+        "UPDATE provisioned_sandboxes SET awaiting_token=CASE WHEN awaiting_token='create' THEN 'create' ELSE 'reassign' END, updated_at=?2 WHERE sandbox_id=?1",
+        params![sandbox_id, now],
     )?;
     Ok(())
 }
@@ -1747,10 +1740,6 @@ pub(crate) struct RecordInput {
     pub record: Value,
     #[serde(default)]
     pub rosters: Vec<Value>,
-    /// Only an admin's request for an admin-signed reassignment may say
-    /// `false` (start fresh); otherwise the work volume is kept.
-    #[serde(default)]
-    pub keep_workspace: Option<bool>,
     /// Membership certificates naming a hand-off's new assignee.
     #[serde(default)]
     pub memberships: Vec<Value>,
@@ -1798,19 +1787,16 @@ pub(crate) async fn put_record(
             set_frozen(&tx, id)?;
         }
         tx.commit()?;
-        // Only an admin reassigning with an admin-signed record may start
-        // the work volume fresh; a hand-off always keeps it.
-        let keep_work = !(admin && admin_record && input.keep_workspace == Some(false));
         match outcome {
             Ok(Offered::Fork) => org_reject(OrgError::SandboxConflict {
                 hand_off_fork: true,
             }),
             Ok(Offered::ImageNotAllowed) => owner_trust::reject(409, "sandbox_image_not_allowed"),
-            Ok(o) => Ok((matches!(o, Offered::Advanced), h, keep_work)),
+            Ok(o) => Ok((matches!(o, Offered::Advanced), h)),
             Err(e) => org_reject(e),
         }
     })?;
-    let (advanced, h, keep_work) = outcome;
+    let (advanced, h) = outcome;
     let h = state.db.with(|c| held(c, id))?.unwrap_or(h);
     let head = h.history.last().cloned().context("empty sandbox history")?;
     let manager = state.environments.sandboxes();
@@ -1828,9 +1814,7 @@ pub(crate) async fn put_record(
     if dto.account_key != head.assignee.account_public_key {
         // The old assignee's container stops now; a fresh state for the new
         // one once the relay delivers the rotated token (`reconcile`).
-        state
-            .db
-            .with(|c| set_reassignment(c, &h.sandbox_id, Some(keep_work), now))?;
+        state.db.with(|c| set_reassignment(c, &h.sandbox_id, now))?;
         return Ok((
             json!({"sandbox": dto, "update": update, "reassigning": true}),
             Some(Job::Reconcile),
@@ -2163,14 +2147,14 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
     };
     let row = state.db.with(|c| {
         Ok(c.query_row(
-            "SELECT awaiting_token,name,keep_work,closed_at IS NOT NULL FROM provisioned_sandboxes WHERE sandbox_id=?1",
+            "SELECT awaiting_token,name,closed_at IS NOT NULL FROM provisioned_sandboxes WHERE sandbox_id=?1",
             [sandbox_id],
-            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?)),
         )
         .optional()?)
     });
     // Not held yet: the create will use it.
-    let Ok(Some((awaiting, name, keep_work, closed))) = row else {
+    let Ok(Some((awaiting, name, closed))) = row else {
         return;
     };
     let Ok((h, head)) = head_of(state, sandbox_id) else {
@@ -2184,12 +2168,17 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
         tokens().remove(&token_key(state, sandbox_id));
         return;
     }
-    if delivery
-        .record_hash
-        .as_ref()
-        .is_some_and(|hash| *hash != org::sandbox_record_hash(&head))
-    {
-        // Minted for a head P does not hold yet.
+    // Minted for a revision P holds with the head's device and assignee key
+    // (after a provisioner change the relay may have minted it for a revision
+    // that still named the previous provisioner); otherwise for a head P does
+    // not hold yet, so it waits.
+    if delivery.record_hash.as_ref().is_some_and(|hash| {
+        !h.history.iter().any(|r| {
+            org::sandbox_record_hash(r) == *hash
+                && r.device_id == head.device_id
+                && r.assignee.account_key_id == head.assignee.account_key_id
+        })
+    }) {
         return;
     }
     let manager = state.environments.sandboxes();
@@ -2207,7 +2196,12 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
             return;
         }
         // The relay rotated the token (a new provisioner, a re-delivery):
-        // redeploy the running container with it, volumes and state kept.
+        // redeploy the running container with it, volumes and state kept,
+        // only with an image the owner allows.
+        if let Err(error) = deployable(state, &head) {
+            send_failed(state, sandbox_id, &error, "start");
+            return;
+        }
         match manager.rotate_token(&h.resource_id, &delivery.token).await {
             Ok(dto) => {
                 ack_token(state, sandbox_id, &delivery.delivery_id);
@@ -2267,7 +2261,8 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
                     &h.resource_id,
                     &ReassignSandboxResourceRequest {
                         deployment,
-                        keep_work,
+                        // The head record's signed choice.
+                        keep_work: head.keep_workspace,
                     },
                 )
                 .await?;

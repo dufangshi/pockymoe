@@ -260,7 +260,11 @@ describe('provisioners and sandboxes', () => {
     const spec = sb[0].spec!;
     const missing: Partial<org.SandboxRecord> = { ...sb[0] };
     delete missing.prevHash;
+    const noKeep: Partial<org.SandboxRecord> = { ...sb[0] };
+    delete noKeep.keepWorkspace;
     for (const bad of [
+      noKeep,
+      { ...sb[0], keepWorkspace: 'yes' },
       { ...sb[0], spec: null },
       { ...sb[0], provisionerDeviceId: null },
       { ...sb[0], spec: { ...spec, cpuMillis: 99 } },
@@ -278,6 +282,8 @@ describe('provisioners and sandboxes', () => {
       { ...sb[0], assignee: { ...sb[0].assignee, label: 'a\ud800b' } },
       { ...sb[0], assignee: { ...sb[0].assignee, label: '\udc00' } },
     ]) expect(await code(org.verifySandboxRecordIn(c, bad as org.SandboxRecord, 'new', now))).toBe('org_record_invalid');
+    // keepWorkspace is signed: flipping it breaks the signature.
+    expect(await code(org.verifySandboxRecordIn(c, { ...sb[0], keepWorkspace: !sb[0].keepWorkspace }, 'new', now))).toBe('org_bad_signature');
     // A well-formed pair is fine (and Rust parses it too).
     expect(await code(org.verifySandboxRecordIn(c, { ...sb[0], assignee: { ...sb[0].assignee, label: '😀' } }, 'new', now))).toBe('org_bad_signature');
     expect(await code(org.verifySandboxRecordIn(c, { ...sb[0], issuedAt: now + skew + 1 }, 'new', now))).toBe('org_record_future');

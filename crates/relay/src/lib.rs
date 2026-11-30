@@ -3074,7 +3074,7 @@ async fn rename_device(
     }
 }
 
-async fn delete_device(
+pub(crate) async fn delete_device(
     Path(device_id): Path<String>,
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
@@ -3088,9 +3088,8 @@ async fn delete_device(
         return unauthorized();
     };
     let conn = state.store.conn.lock().await;
-    let owned_sandbox =
-        sandboxes::is_sandbox_device(&conn, &device_id) && owns_device(&conn, &device_id, &user.id);
-    if owned_sandbox {
+    // A sandbox device is deleted only through its sandbox, whoever asks.
+    if sandboxes::is_sandbox_device(&conn, &device_id) {
         return (
             StatusCode::CONFLICT,
             Json(ApiError::new(
@@ -3101,12 +3100,43 @@ async fn delete_device(
             .into_response();
     }
     // A failed delete is not "not found": the device would stay listed while
-    // the page said it was gone.
-    let deleted = match conn.execute(
-        "DELETE FROM relay_devices WHERE id=?1 AND owner_user_id=?2",
-        params![device_id, user.id],
-    ) {
-        Ok(deleted) => deleted,
+    // the page said it was gone. A provisioner's designation is retired in
+    // the same transaction, rotating the sandbox tokens it holds.
+    let deleted = match (|| -> std::result::Result<(usize, Vec<sandboxes::Retired>), String> {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let owned: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM relay_devices WHERE id=?1 AND owner_user_id=?2)",
+                params![device_id, user.id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let retired = if owned {
+            sandboxes::retire_devices(
+                &tx,
+                &state.store.session_secret,
+                std::slice::from_ref(&device_id),
+            )
+            .map_err(|_| "retire".to_string())?
+        } else {
+            Vec::new()
+        };
+        let deleted = tx
+            .execute(
+                "DELETE FROM relay_devices WHERE id=?1 AND owner_user_id=?2",
+                params![device_id, user.id],
+            )
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok((deleted, retired))
+    })() {
+        Ok((deleted, retired)) => {
+            for (org, former, rotated) in retired {
+                sandboxes::after_retired(&state, &org, former, rotated);
+                org_access::schedule_org_push(&state, &org);
+            }
+            deleted
+        }
         Err(error) => {
             tracing::error!(%error, "could not delete a device");
             return (
@@ -4634,8 +4664,10 @@ async fn handle_supervisor_with_timeout(
             return;
         }
     }
-    // Sandbox device tokens this device, a provisioner, has not acknowledged.
+    // Sandbox device tokens this device, a provisioner, has not acknowledged,
+    // and the stand-down of an org it stopped provisioning for meanwhile.
     sandboxes::schedule_device_tokens(&state, &device_id);
+    sandboxes::resend_stand_down(&state, &*state.store.conn.lock().await, &device_id);
     // A device reports `capabilities` in the first heartbeat of a connection.
     let mut capabilities_recorded = false;
     let mut last_received = tokio::time::Instant::now();
