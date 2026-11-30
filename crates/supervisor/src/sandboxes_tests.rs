@@ -1270,6 +1270,14 @@ async fn the_signed_record_decides_whether_the_work_volume_stays() {
     lab.deliver("rcd_carol", Some(&to_carol)).unwrap();
     lab.wait_assignee("carol").await;
     assert!(!work_removed(&lab));
+    let inherited = || async {
+        let (_, body) = owner_call(&lab.env, "GET", "/api/transport/sandboxes", json!({})).await;
+        body["sandboxes"][0]["workspaceInheritedFrom"].clone()
+    };
+    assert_eq!(
+        inherited().await,
+        json!({"userId": "user-bob", "accountKeyId": account("bob").account_key_id})
+    );
     // An admin's reassignment that does not keep it starts fresh (the default).
     lab.acks();
     let to_dave = next_keeping(lab.held().history.last().unwrap(), "dave", "owner", false);
@@ -1284,6 +1292,12 @@ async fn the_signed_record_decides_whether_the_work_volume_stays() {
     lab.deliver("rcd_dave", Some(&to_dave)).unwrap();
     lab.wait_assignee("dave").await;
     assert!(work_removed(&lab));
+    let (_, body) = owner_call(&lab.env, "GET", "/api/transport/sandboxes", json!({})).await;
+    assert_eq!(
+        body["sandboxes"][0]["workspaceInheritedFrom"],
+        Value::Null,
+        "cleared when fresh"
+    );
 }
 
 #[tokio::test]

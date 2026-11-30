@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS provisioned_sandboxes (
   -- Waiting for the relay's device token (`relay.sandbox-token`): `create`
   -- deploys the sandbox, `reassign` gives it to the head's assignee (keeping
   -- the work volume as the head record's `keepWorkspace` says).
+  -- `{userId, accountKeyId}` of the assignee whose repositories the work
+  -- volume kept at the last reassignment; NULL after a fresh one.
+  workspace_inherited_from TEXT,
   awaiting_token TEXT CHECK (awaiting_token IS NULL OR awaiting_token IN ('create', 'reassign')),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
