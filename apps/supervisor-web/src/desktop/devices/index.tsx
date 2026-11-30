@@ -22,6 +22,7 @@ import { useMediaQuery } from '../../lib/useMediaQuery';
 import { DeviceCard } from './DeviceCard';
 import { HourlyActivityChart, TurnsChart, UsageChart, type ChartSource } from './Charts';
 import { Info, UsagePanel } from './UsagePanel';
+import { UsageChartsSkeleton, type UsageLoadingInfo } from './UsageSkeleton';
 import { age, aggregate, aggregateHourly, calendarDays, dateKey, deviceCounts, duration, partialSummary, runtimeHours, supportsHourly, type TurnOrigin, type StatsRange } from './model';
 import { useDeviceStats } from './useDeviceStats';
 import './devices.css';
@@ -74,11 +75,26 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
     return r === 'today' && value?.daily[0]?.date !== dateKey(now, timeZone) ? undefined : value;
   };
   const summary = (id: string, r: StatsRange) => saved(id, r) ?? partialSummary(index, id, r, timeZone, now);
-  const sources: ChartSource[] = scoped.map(d => ({ deviceId: d.id, name: d.name, summary: summary(d.id, range) }));
+  const usageSources = scoped.map(device => ({ deviceId: device.id, name: device.name, summary: origin ? (() => { const value = metrics[device.id]?.originSummaries?.[origin]?.[range]; return range === 'today' && value?.daily[0]?.date !== dateKey(now, timeZone) ? undefined : value; })() : saved(device.id, range), activity: index.activity[device.id] }));
+  const connectedScoped = scoped.filter(d => d.connected);
+  const pendingScoped = connectedScoped.filter(d => stats.pendingIds.has(d.id));
+  const refreshingIds = new Set(usageSources.filter(s => stats.pendingIds.has(s.deviceId) && Boolean(s.summary)).map(s => s.deviceId));
+  const usageLoading: UsageLoadingInfo = {
+    total: connectedScoped.length,
+    done: connectedScoped.length - pendingScoped.length,
+    pendingIds: stats.pendingIds,
+    pendingNames: pendingScoped.map(d => d.name),
+    refreshingIds,
+  };
+  const anyUsableStats = usageSources.some(s => Boolean(s.summary) || Boolean(!s.summary && s.activity && range === 'all' && !origin));
+  const isReadingStats = usageLoading.total > 0 && usageLoading.done < usageLoading.total;
+  const showChartsSkeleton = isReadingStats && !anyUsableStats;
+  const chartScoped = isReadingStats ? scoped.filter(d => !stats.pendingIds.has(d.id) || Boolean(saved(d.id, range))) : scoped;
+  const sources: ChartSource[] = chartScoped.map(d => ({ deviceId: d.id, name: d.name, summary: summary(d.id, range) }));
   const total = aggregate(sources);
   const hourly = range === 'today';
   const hasHourly = sources.some(source => supportsHourly(source.summary));
-  const hourlyExcluded = scoped.filter(device => {
+  const hourlyExcluded = chartScoped.filter(device => {
     const value = saved(device.id, 'today');
     // A known empty range is not excluded. Missing/offline data is not evidence
     // of an old runtime; only a successful legacy response or capability probe is.
@@ -88,10 +104,9 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
     ? supportsHourly(source.summary) ? [{ deviceId: source.deviceId, name: source.name, values: Array.from({ length: 24 }, (_, hour) => source.summary.hourly!.find(row => row.hour === hour)!.turns) }] : []
     : [{ deviceId: source.deviceId, name: source.name, values: runtimeHours(index.activity[source.deviceId], timeZone, now) }]);
   const usage = hourly ? aggregateHourly(sources).map(row => ({ ...row, date: `${String(row.hour).padStart(2, '0')}:00–${String(row.hour + 1).padStart(2, '0')}:00`, tokens: row.tokens, costUsd: row.costUsd })) : total.daily;
-  const partial = scoped.some(d => metrics[d.id]?.partial || !saved(d.id, range));
+  const partial = scoped.some(d => metrics[d.id]?.partial || (!stats.pendingIds.has(d.id) && !saved(d.id, range)));
   const cached = scoped.filter(d => !d.connected || metrics[d.id]?.unavailable || (metrics[d.id]?.partial && saved(d.id, range)));
-  const tokenUnknown = scoped.some(d => !saved(d.id, range));
-  const usageSources = scoped.map(device => ({ deviceId: device.id, name: device.name, summary: origin ? (() => { const value = metrics[device.id]?.originSummaries?.[origin]?.[range]; return range === 'today' && value?.daily[0]?.date !== dateKey(now, timeZone) ? undefined : value; })() : saved(device.id, range), activity: index.activity[device.id] }));
+  const tokenUnknown = chartScoped.some(d => !saved(d.id, range));
   // An older link may still name a window with ?action=; it opens here, over the
   // device page, and the parameter goes. Settings (and "update") are a tab now.
   const linkedAction = params.get('action');
@@ -124,9 +139,9 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   const statsControlsInHeader = !selected && !narrow;
   const statistics = scoped.length > 0 ? <>
     {statsControlsInHeader ? null : <div className="pd-stats-toolbar">{scopeControl}{rangeControls}</div>}
-    <UsagePanel sources={usageSources} index={index} range={range} metric={mode} onMetric={setMode} origin={origin} onShowAll={() => setParams(value => { const next = new URLSearchParams(value); next.set('range', 'all'); return next; }, { replace: true })} filters={<div className="pd-origin-filter"><Select className="pd-select" aria-label={t('desktopDevices.origin')} value={origin} options={[{ value: '', label: t('desktopDevices.allOrigins') }, ...(['owner', 'guest', 'agent', 'automation', 'unknown'] as const).map(value => ({ value, label: t(`desktopDevices.${value}Origin`) }))]} onValueChange={value => setParams(previous => { const next = new URLSearchParams(previous); if (value) next.set('origin', value); else next.delete('origin'); return next; })} />{!usageSources.every(source => source.summary?.byOrigin) ? <Info message={t('desktopDevices.originUnavailable')} /> : null}</div>} />
+    <UsagePanel sources={usageSources} index={index} range={range} metric={mode} onMetric={setMode} origin={origin} loading={usageLoading} onShowAll={() => setParams(value => { const next = new URLSearchParams(value); next.set('range', 'all'); return next; }, { replace: true })} filters={<div className="pd-origin-filter"><Select className="pd-select" aria-label={t('desktopDevices.origin')} value={origin} options={[{ value: '', label: t('desktopDevices.allOrigins') }, ...(['owner', 'guest', 'agent', 'automation', 'unknown'] as const).map(value => ({ value, label: t(`desktopDevices.${value}Origin`) }))]} onValueChange={value => setParams(previous => { const next = new URLSearchParams(previous); if (value) next.set('origin', value); else next.delete('origin'); return next; })} />{!usageSources.every(source => source.summary?.byOrigin) && !isReadingStats ? <Info message={t('desktopDevices.originUnavailable')} /> : null}</div>} />
     <section className="pd-statistics" aria-label={t('desktopDevices.statistics')}><header className="pd-usage-header"><h2>{t('desktopDevices.statistics')}</h2><Info message={`${t('desktopDevices.dateBasis', { timeZone })} ${t('desktopDevices.footnote')}`} /><div className="pd-stat-summary"><span title={t('desktopDevices.successDefinition')} aria-label={t('desktopDevices.successRate')}><CheckCircle2 size={12} aria-hidden />{total.successRate == null ? '—' : `${(total.successRate * 100).toFixed(1)}%`}</span><span title={t('desktopDevices.durationDefinition')} aria-label={t('desktopDevices.averageDuration')}><Timer size={12} aria-hidden />{duration(total.avgDurationMs)}</span></div></header>
-    <div className="pd-charts-grid"><section className="pd-chart-panel"><header><h3>{hourly ? hasHourly ? t('desktopDevices.hourlyTurns') : t('desktopDevices.hourlyRuntime') : t('desktopDevices.dailyTurns')}</h3></header>{hourly ? <HourlyActivityChart excluded={hasHourly ? hourlyExcluded : []} sources={hourlySources} runtime={!hasHourly} /> : <TurnsChart sources={sources} dates={range === 'all' ? total.daily.map(day => day.date) : calendarDays(range, timeZone, now)} />}</section><section className="pd-chart-panel"><header><h3>{t(hourly ? mode === 'tokens' ? 'desktopDevices.hourlyTokens' : 'desktopDevices.hourlyCost' : mode === 'tokens' ? 'desktopDevices.dailyTokens' : 'desktopDevices.dailyCost')}</h3></header>{!hourly && tokenUnknown && !total.tokens ? <div className="pd-chart-empty">{t('desktopDevices.noRangeUsage')}</div> : <UsageChart excluded={hourly ? hourlyExcluded : []} daily={usage} mode={mode} hourly={hourly} />}</section></div>
+    {showChartsSkeleton ? <UsageChartsSkeleton /> : <div className="pd-charts-grid"><section className="pd-chart-panel"><header><h3>{hourly ? hasHourly ? t('desktopDevices.hourlyTurns') : t('desktopDevices.hourlyRuntime') : t('desktopDevices.dailyTurns')}</h3></header>{hourly ? <HourlyActivityChart excluded={hasHourly ? hourlyExcluded : []} sources={hourlySources} runtime={!hasHourly} /> : <TurnsChart sources={sources} dates={range === 'all' ? total.daily.map(day => day.date) : calendarDays(range, timeZone, now)} />}</section><section className="pd-chart-panel"><header><h3>{t(hourly ? mode === 'tokens' ? 'desktopDevices.hourlyTokens' : 'desktopDevices.hourlyCost' : mode === 'tokens' ? 'desktopDevices.dailyTokens' : 'desktopDevices.dailyCost')}</h3></header>{!hourly && tokenUnknown && !total.tokens ? <div className="pd-chart-empty">{t('desktopDevices.noRangeUsage')}</div> : <UsageChart excluded={hourly ? hourlyExcluded : []} daily={usage} mode={mode} hourly={hourly} />}</section></div>}
     </section>
   </> : null;
   const colours = (children: ReactNode) => <UsageColors deviceIds={index.devices.map(device => device.id)} metrics={metrics}>{children}</UsageColors>;

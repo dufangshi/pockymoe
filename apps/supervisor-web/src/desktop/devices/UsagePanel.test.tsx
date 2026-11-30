@@ -81,3 +81,34 @@ it('makes a full long model name readable from its Info mark', () => {
   fireEvent.click(screen.getByRole('button', { name: 'Full model name' }));
   expect(screen.getByRole('dialog', { name: 'Full model name' })).toHaveTextContent(name);
 });
+it('shows skeleton and determinate progress while first answers are pending', () => {
+  render(panel([{ deviceId: 'a', name: 'Alpha' }, { deviceId: 'b', name: 'Beta' }], {
+    loading: { total: 2, done: 0, pendingIds: new Set(['a', 'b']), pendingNames: ['Alpha', 'Beta'], refreshingIds: new Set() },
+  }));
+  expect(screen.getByTestId('usage-skeleton')).toBeVisible();
+  const bar = screen.getByRole('progressbar', { name: 'Loading device statistics' });
+  expect(bar).toHaveAttribute('aria-valuenow', '0');
+  expect(bar).toHaveAttribute('aria-valuemax', '2');
+  expect(screen.getByText('Reading 2 devices · 0 returned')).toBeVisible();
+  expect(document.querySelector('.pd-usage-missing')).toBeNull();
+});
+it('shows answered and cached devices immediately with Updating dim state while remaining devices load', () => {
+  const cached = usageSource('a', 5000);
+  cached.summary.byModel = [{ model: 'gpt-6.1-sol', turns: 2, tokens: 5000, costUsd: 1 }];
+  render(panel([cached, { deviceId: 'b', name: 'Beta' }], {
+    loading: { total: 2, done: 0, pendingIds: new Set(['a', 'b']), pendingNames: ['Device a', 'Beta'], refreshingIds: new Set(['a']) },
+  }));
+  expect(screen.queryByTestId('usage-skeleton')).toBeNull();
+  expect(document.querySelector('.pd-account-models')).toHaveAttribute('data-refreshing', 'true');
+  expect(document.querySelector('.pd-usage-device[data-refreshing="true"]')).not.toBeNull();
+  expect(screen.getAllByText('Updating').length).toBeGreaterThanOrEqual(1);
+  expect(document.querySelector('.pd-usage-missing')).toBeNull();
+});
+it('shows a distinct worded empty state when settled devices have zero usage in the range', () => {
+  const empty = usageSource('a', 0);
+  render(panel([empty], {
+    loading: { total: 1, done: 1, pendingIds: new Set(), pendingNames: [], refreshingIds: new Set() },
+  }));
+  expect(screen.getByTestId('usage-empty')).toBeVisible();
+  expect(screen.getByTestId('usage-empty')).toHaveTextContent('No recorded usage in this range');
+});

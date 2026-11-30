@@ -6,6 +6,7 @@ import { ErrorMark, MiddleName } from '@pockymoe/thread-ui';
 import { useI18n } from '@pockymoe/thread-ui/i18n';
 import { compact, exact, type StatsRange, type TurnOrigin } from './model';
 import { accountUsage, costLabel, metricValue, type UsageMetric, type UsageRow, type UsageSource } from './usage';
+import { UsageBreakdownSkeleton, UsageProgressBar, type UsageLoadingInfo } from './UsageSkeleton';
 import type { DesktopIndex } from '../data/types';
 
 export function Info({ message, label }: { message: string; label?: string | undefined }) {
@@ -13,11 +14,18 @@ export function Info({ message, label }: { message: string; label?: string | und
 }
 /** Devices per page in the usage list. */
 const DEVICES_PER_PAGE = 8;
-export function UsagePanel({ sources, index, range, metric, onMetric, origin, filters, onShowAll }: {
-  sources: UsageSource[]; index: DesktopIndex; range: StatsRange; metric: UsageMetric; onMetric(value: UsageMetric): void; origin: TurnOrigin | ''; filters?: ReactNode; onShowAll?(): void;
+export function UsagePanel({ sources, index, range, metric, onMetric, origin, filters, onShowAll, loading }: {
+  sources: UsageSource[]; index: DesktopIndex; range: StatsRange; metric: UsageMetric; onMetric(value: UsageMetric): void; origin: TurnOrigin | ''; filters?: ReactNode; onShowAll?(): void; loading?: UsageLoadingInfo | undefined;
 }) {
   const { t, formatNumber } = useI18n();
-  const data = accountUsage(sources, index, range, metric, origin);
+  const isLoading = Boolean(loading && loading.total > 0 && loading.done < loading.total);
+  const hasUsableData = sources.some(source => Boolean(source.summary) || Boolean(!source.summary && source.activity && range === 'all' && !origin));
+  const showSkeleton = isLoading && !hasUsableData;
+  // In-flight devices without cached data stay out of "missing" until they settle.
+  const activeSources = isLoading && loading
+    ? sources.filter(source => Boolean(source.summary) || Boolean(!source.summary && source.activity && range === 'all' && !origin) || !loading.pendingIds.has(source.deviceId))
+    : sources;
+  const data = accountUsage(activeSources, index, range, metric, origin);
   const { deviceColor, usageColor } = useUsageColors(index.devices.map(device => device.id).concat(sources.map(source => source.deviceId)), data.models.map(row => row.id));
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const anchor = useRef<{ element: HTMLElement; top: number } | null>(null);
@@ -52,10 +60,27 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
   const missing = data.devices.filter(row => row.unknown).length;
   const pages = Math.max(1, Math.ceil(used.length / DEVICES_PER_PAGE)), shownPage = Math.min(page, pages - 1);
   const visible = used.slice(shownPage * DEVICES_PER_PAGE, (shownPage + 1) * DEVICES_PER_PAGE);
+  const cachedSummaries = activeSources.filter(source => Boolean(source.summary));
+  const allShownRefreshing = isLoading && Boolean(loading) && cachedSummaries.length > 0 && cachedSummaries.every(source => loading!.refreshingIds.has(source.deviceId));
+  const isEmptyRange = !isLoading && !data.total.unknown && data.total.turns === 0 && data.models.length === 0;
   let offset = 0;
   return <section className="pd-account-usage" aria-label={t('desktopDevices.accountUsage')}>
-    <header className="pd-usage-header"><h2>{t('desktopDevices.accountUsage')}</h2><Info message={`${t('desktopDevices.usageDefinition')} ${originHint}${data.partial ? ` ${t('desktopDevices.usagePartial')}` : ''}`} /><div className="pd-usage-filters">{filters}<div className="pd-segment" role="group" aria-label={t('desktopDevices.usageMetric')}><button aria-pressed={metric === 'tokens'} onClick={() => onMetric('tokens')}>{t('desktopDevices.byTokens')}</button><button aria-pressed={metric === 'cost'} onClick={() => onMetric('cost')}>{t('desktopDevices.byCost')}</button></div></div></header>
-    <div className="pd-account-models">
+    <header className="pd-usage-header">
+      <h2>{t('desktopDevices.accountUsage')}</h2>
+      <Info message={`${t('desktopDevices.usageDefinition')} ${originHint}${data.partial ? ` ${t('desktopDevices.usagePartial')}` : ''}`} />
+      {isLoading && loading ? <span className="pd-reading-status" role="status">{t('desktopDevices.readingDevices', { count: loading.total, done: loading.done })}</span> : null}
+      {allShownRefreshing ? <span className="pd-updating-badge" title={t('desktopDevices.cachedUpdatingNote')}>{t('desktopDevices.updating')}</span> : null}
+      <div className="pd-usage-filters">{filters}<div className="pd-segment" role="group" aria-label={t('desktopDevices.usageMetric')}><button aria-pressed={metric === 'tokens'} onClick={() => onMetric('tokens')}>{t('desktopDevices.byTokens')}</button><button aria-pressed={metric === 'cost'} onClick={() => onMetric('cost')}>{t('desktopDevices.byCost')}</button></div></div>
+    </header>
+    {isLoading && loading ? <UsageProgressBar total={loading.total} done={loading.done} /> : null}
+    {showSkeleton ? <UsageBreakdownSkeleton pendingNames={loading?.pendingNames ?? []} /> : isEmptyRange ? <>
+      <div className="pd-usage-empty" data-testid="usage-empty">
+        <strong>{t('desktopDevices.noUsage')}</strong>
+        <p>{t('desktopDevices.emptyRangeHint')}</p>
+      </div>
+      {missing ? <footer className="pd-usage-footer"><span className="pd-usage-missing">{t('desktopDevices.usageMissingDevices', { count: missing })}<Info message={t('desktopDevices.usageMissingHint')} /></span></footer> : null}
+    </> : <>
+    <div className="pd-account-models" data-refreshing={allShownRefreshing || undefined}>
       <div className="pd-donut-wrap"><svg className="pd-donut" viewBox="0 0 180 180" role="group" aria-label={t('desktopDevices.models')} onMouseLeave={() => setFocused(null)}>
         <circle cx="90" cy="90" r="64" fill="none" stroke="var(--theme-hover)" strokeWidth="22" />
         {data.models.filter(row => metricValue(row, metric) > 0).map(row => {
@@ -72,21 +97,26 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
       </tbody><tfoot><tr><th scope="row">{t('desktopDevices.total')}</th><td data-label={t('desktopDevices.turnsColumn')} title={originHint}>{data.total.unknown ? '—' : compact(data.total.turns)}</td><td data-label={t('desktopDevices.tokens')} title={exact(data.total.tokens)}>{usageNumber(data.total.unknown || data.total.tokenUnknown && !data.total.tokens ? '—' : compact(data.total.tokens))}</td><td data-label={t('desktopDevices.cost')} title={exactCost(data.total)}>{usageNumber(costLabel(data.total), data.total.unpricedTokens || data.total.partial || data.total.costUsd == null ? <Info message={priceInfo(data.total)} /> : null)}</td><td /></tr></tfoot></table>
     </div>
     <section className="pd-device-usage" aria-label={t('desktopDevices.usageByDevice')}><header><h3>{t('desktopDevices.usageByDevice')}</h3>{data.partial ? <Info message={t('desktopDevices.usagePartial')} /> : null}</header>
-      {!used.length && !missing ? <p className="pd-row-empty">{t('desktopDevices.usageNoneInRange')}</p> : null}
-      {visible.map(device => <div className="pd-usage-device" key={device.id}>
-        <button className="pd-usage-device-row" aria-expanded={expanded.has(device.id)} aria-label={`${device.label} · ${fullValue(device)}`} title={`${device.label} · ${fullValue(device)}`} onClick={event => { anchor.current = { element: event.currentTarget, top: event.currentTarget.getBoundingClientRect().top }; setExpanded(previous => { const next = new Set(previous); if (next.has(device.id)) next.delete(device.id); else next.add(device.id); return next; }); }}>
-          {expanded.has(device.id) ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}<span className="pd-usage-label" title={device.label}>{device.label}</span><span className="pd-horizontal-track"><i style={{ width: `${metricValue(device, metric) / maximum * 100}%`, background: deviceColor(device.id) }} /></span><b>{value(device)}</b></button>
-        {expanded.has(device.id) ? <div className="pd-device-details">
-          <section aria-label={`${device.label} · ${t('desktopDevices.model')}`}>{!device.modelHistory || !device.models.length ? <h4>{t('desktopDevices.model')}</h4> : null}
-            {device.modelHistory ? device.models.length ? <table className="pd-usage-table pd-device-models"><thead><tr><th scope="col">{t('desktopDevices.model')}</th><th scope="col">{t('desktopDevices.turnsColumn')}</th><th scope="col" aria-sort={metric === 'tokens' ? 'descending' : 'none'}>{t('desktopDevices.tokens')}</th><th scope="col" aria-sort={metric === 'cost' ? 'descending' : 'none'}>{t('desktopDevices.cost')}</th></tr></thead><tbody>{device.models.map(row => <tr key={row.id}><th scope="row" aria-label={row.label}>{modelName(row)}</th>{modelNumbers(row)}</tr>)}</tbody></table> : <p className="pd-row-empty">{t('desktopDevices.noModels')}</p> : <p className="pd-row-empty">{t('desktopDevices.noDeviceModels')}</p>}
-          </section>
-          <section className="pd-workspace-usage" aria-label={`${device.label} · ${t('desktopDevices.workspaceUsage')}`}><h4>{t('desktopDevices.workspace')}</h4>{device.workspaces.map(workspace => <Link key={workspace.id} to={`/devices/${encodeURIComponent(device.id)}/threads?workspaceId=${encodeURIComponent(workspace.id)}`}><span title={workspace.label}>{workspace.label}</span><span className="pd-horizontal-track"><i style={{ width: `${metricValue(workspace, metric) / maximum * 100}%`, background: deviceColor(device.id) }} /></span><b title={fullValue(workspace)}>{value(workspace)}</b></Link>)}{!device.workspaces.length ? <span className="pd-row-empty">{t('desktopDevices.noWorkspaces')}</span> : null}</section>
-        </div> : null}
-      </div>)}
+      {!used.length && !missing && !isLoading ? <p className="pd-row-empty">{t('desktopDevices.usageNoneInRange')}</p> : null}
+      {visible.map(device => {
+        const refreshing = Boolean(loading?.refreshingIds.has(device.id));
+        return <div className={`pd-usage-device${refreshing ? ' is-refreshing' : ''}`} key={device.id} data-refreshing={refreshing || undefined}>
+          <button className="pd-usage-device-row" aria-expanded={expanded.has(device.id)} aria-label={`${device.label} · ${fullValue(device)}`} title={`${device.label} · ${fullValue(device)}`} onClick={event => { anchor.current = { element: event.currentTarget, top: event.currentTarget.getBoundingClientRect().top }; setExpanded(previous => { const next = new Set(previous); if (next.has(device.id)) next.delete(device.id); else next.add(device.id); return next; }); }}>
+            {expanded.has(device.id) ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}<span className="pd-usage-label" title={device.label}>{device.label}{refreshing ? <span className="pd-updating-badge">{t('desktopDevices.updating')}</span> : null}</span><span className="pd-horizontal-track"><i style={{ width: `${metricValue(device, metric) / maximum * 100}%`, background: deviceColor(device.id) }} /></span><b>{value(device)}</b></button>
+          {expanded.has(device.id) ? <div className="pd-device-details">
+            <section aria-label={`${device.label} · ${t('desktopDevices.model')}`}>{!device.modelHistory || !device.models.length ? <h4>{t('desktopDevices.model')}</h4> : null}
+              {device.modelHistory ? device.models.length ? <table className="pd-usage-table pd-device-models"><thead><tr><th scope="col">{t('desktopDevices.model')}</th><th scope="col">{t('desktopDevices.turnsColumn')}</th><th scope="col" aria-sort={metric === 'tokens' ? 'descending' : 'none'}>{t('desktopDevices.tokens')}</th><th scope="col" aria-sort={metric === 'cost' ? 'descending' : 'none'}>{t('desktopDevices.cost')}</th></tr></thead><tbody>{device.models.map(row => <tr key={row.id}><th scope="row" aria-label={row.label}>{modelName(row)}</th>{modelNumbers(row)}</tr>)}</tbody></table> : <p className="pd-row-empty">{t('desktopDevices.noModels')}</p> : <p className="pd-row-empty">{t('desktopDevices.noDeviceModels')}</p>}
+            </section>
+            <section className="pd-workspace-usage" aria-label={`${device.label} · ${t('desktopDevices.workspaceUsage')}`}><h4>{t('desktopDevices.workspace')}</h4>{device.workspaces.map(workspace => <Link key={workspace.id} to={`/devices/${encodeURIComponent(device.id)}/threads?workspaceId=${encodeURIComponent(workspace.id)}`}><span title={workspace.label}>{workspace.label}</span><span className="pd-horizontal-track"><i style={{ width: `${metricValue(workspace, metric) / maximum * 100}%`, background: deviceColor(device.id) }} /></span><b title={fullValue(workspace)}>{value(workspace)}</b></Link>)}{!device.workspaces.length ? <span className="pd-row-empty">{t('desktopDevices.noWorkspaces')}</span> : null}</section>
+          </div> : null}
+        </div>;
+      })}
       {pages > 1 || missing ? <footer className="pd-usage-footer">
         {missing ? <span className="pd-usage-missing">{t('desktopDevices.usageMissingDevices', { count: missing })}<Info message={t('desktopDevices.usageMissingHint')} /></span> : <span />}
         {pages > 1 ? <span className="pd-pager"><button aria-label={t('desktopDevices.usagePrevious')} title={t('desktopDevices.usagePrevious')} disabled={shownPage === 0} onClick={() => setPage(shownPage - 1)}><ChevronLeft size={13} aria-hidden /></button><span>{t('desktopDevices.usagePage', { page: shownPage + 1, pages })}</span><button aria-label={t('desktopDevices.usageNext')} title={t('desktopDevices.usageNext')} disabled={shownPage === pages - 1} onClick={() => setPage(shownPage + 1)}><ChevronRight size={13} aria-hidden /></button></span> : null}
       </footer> : null}
+      {isLoading && loading && loading.pendingNames.length > 0 ? <p className="pd-loading-devices-note">{t('desktopDevices.readingPendingDevices', { devices: loading.pendingNames.join(' · ') })}</p> : null}
     </section>
+    </>}
   </section>;
 }
