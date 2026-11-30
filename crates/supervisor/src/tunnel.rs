@@ -28,7 +28,7 @@ const RELAY_RECONNECT_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const RELAY_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(3);
 const TUNNEL_MESSAGE_LIMIT: usize = 128 * 1024 * 1024;
 
-struct RelayClientSession {
+pub(crate) struct RelayClientSession {
     socket: crate::socket::SocketSession,
     bridge: tokio::task::JoinHandle<()>,
     crypto: Option<(
@@ -201,9 +201,14 @@ async fn run_connected_tunnel_with_deadline(
     let mut activity = state.bus.subscribe();
 
     // `capabilities` tells the relay this device verifies project records
-    // itself and accepts `relay.org-state` (docs/orgs-and-projects.md).
+    // itself and accepts `relay.org-state` (docs/orgs-and-projects.md), and
+    // whether it can provision sandboxes or is one (docs/sandboxes.md).
+    let mut first = json!({ "type": "relay.heartbeat", "timestamp": now_rfc3339(), "capabilities":crate::sandboxes::capabilities(&state), "threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state), "portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state) });
+    if let Some(status) = crate::sandboxes::heartbeat_status(&state).await {
+        first["sandboxStatus"] = status;
+    }
     outgoing
-        .send(json!({ "type": "relay.heartbeat", "timestamp": now_rfc3339(), "capabilities":["projects"], "threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state), "portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state) }))
+        .send(first)
         .map_err(|_| anyhow!("relay tunnel writer closed"))?;
     // Consume the interval's immediate first tick because the initial heartbeat
     // was queued explicitly above.
@@ -260,6 +265,10 @@ async fn run_connected_tunnel_with_deadline(
                                 public_base_url: message["publicBaseUrl"].as_str().map(str::to_owned),
                             });
                             peer_connection.connected(identity);
+                            // Org state for the provisioner's or the sandbox's
+                            // org, and any close or delete a tombstone left.
+                            crate::sandboxes::request_org_state(&state);
+                            crate::sandboxes::spawn(&state, Some(crate::sandboxes::Job::Reconcile));
                             let sync_state=state.clone(); let sync_out=outgoing.clone();
                             tokio::task::spawn_blocking(move || {
                                 if let Ok(frame)=sync_state.model_pricing_sync(true,None) { let _=sync_out.send(frame); }
@@ -309,11 +318,15 @@ async fn run_connected_tunnel_with_deadline(
                 // TCP writes can succeed after a network change even though the
                 // peer is unreachable. A WebSocket ping requires a return path.
                 tokio::time::timeout(RELAY_RECEIVE_TIMEOUT, sink.send(Message::Ping(Vec::new().into()))).await??;
-                if outgoing.send(json!({
+                let mut beat = json!({
                     "type": "relay.heartbeat",
                     "timestamp": now_rfc3339(),
                     "threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state), "portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state)
-                })).is_err() {
+                });
+                if let Some(status) = crate::sandboxes::heartbeat_status(&state).await {
+                    beat["sandboxStatus"] = status;
+                }
+                if outgoing.send(beat).is_err() {
                     return Err(writer_closed(&outbound));
                 }
             }
@@ -451,7 +464,7 @@ fn resumed_after_pause(previous: SystemTime, now: SystemTime) -> bool {
         .is_ok_and(|gap| gap > RELAY_HEARTBEAT_INTERVAL + RELAY_RECEIVE_TIMEOUT)
 }
 
-fn handle_relay_message(
+pub(crate) fn handle_relay_message(
     state: Arc<Supervisor>,
     clients: &mut HashMap<String, RelayClientSession>,
     outgoing: &mpsc::Sender<Value>,
@@ -473,6 +486,9 @@ fn handle_relay_message(
             if let Ok(input) = serde_json::from_value::<crate::projects::OrgStateInput>(message) {
                 match crate::projects::apply(&state, &input) {
                     Ok(report) if report.changed => {
+                        if report.sandbox_actions {
+                            crate::sandboxes::spawn(&state, Some(crate::sandboxes::Job::Reconcile));
+                        }
                         close_unauthorized_clients(&state, clients, outgoing)
                     }
                     Ok(_) => {}
@@ -496,6 +512,12 @@ fn handle_relay_message(
                     let _ = outgoing.send(json!({"type":"relay.response","requestId":request_id,"payload":relay_error_response(403,"Invalid peer identity")}));
                     return;
                 };
+                // A sandbox is outside its assignee's same-owner peer mesh
+                // (docs/sandboxes.md, "Peers and the device list").
+                if crate::sandboxes::sandbox_mode(&state) {
+                    let _ = outgoing.send(json!({"type":"relay.response","requestId":request_id,"payload":crate::owner_trust::error(403,"sandbox_peer_refused")}));
+                    return;
+                }
                 Some(peer)
             } else {
                 None

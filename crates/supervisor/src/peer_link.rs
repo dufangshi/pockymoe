@@ -250,6 +250,17 @@ async fn exchange(
         .map_err(Into::into)
 }
 
+/// A sandbox never calls its assignee's other devices (docs/sandboxes.md,
+/// "Peers and the device list"); project messaging is separate.
+fn not_a_sandbox(state: &Supervisor) -> Result<()> {
+    if crate::sandboxes::sandbox_mode(state) {
+        anyhow::bail!(
+            "This device is an org sandbox: it does not reach its assignee's other devices."
+        );
+    }
+    Ok(())
+}
+
 /// None until the tunnel has connected once in this process.
 pub(crate) fn relay_identity(state: &Supervisor) -> Option<RelayIdentity> {
     link(state).state.lock().unwrap().identity.clone()
@@ -258,6 +269,7 @@ pub(crate) fn relay_identity(state: &Supervisor) -> Option<RelayIdentity> {
 /// Devices owned by this device's relay owner, including this one (`self: true`):
 /// `[{deviceId, name, online, self}]`.
 pub(crate) async fn directory(state: &Supervisor) -> Result<Vec<Value>> {
+    not_a_sandbox(state)?;
     pockymoe_runtime::host_mode::require_feature(
         state.host_capabilities.device_peer,
         "devicePeer",
@@ -282,6 +294,7 @@ pub(crate) async fn relay_request(
     device_id: &str,
     payload: Value,
 ) -> Result<Value> {
+    not_a_sandbox(state)?;
     pockymoe_runtime::host_mode::require_feature(
         state.host_capabilities.device_peer,
         "devicePeer",
@@ -305,6 +318,7 @@ pub(crate) async fn request(
     content_type: Option<&str>,
     body: Vec<u8>,
 ) -> Result<PeerResponse> {
+    not_a_sandbox(state)?;
     pockymoe_runtime::host_mode::require_feature(
         state.host_capabilities.device_peer,
         "devicePeer",
@@ -609,6 +623,7 @@ pub(crate) mod tests {
 
 /// Public metadata only; does not authorize credential transfers.
 pub(crate) async fn upstream_directory(state: &Supervisor) -> Result<Vec<Value>> {
+    not_a_sandbox(state)?;
     let result = exchange(
         state,
         json!({"type":"upstream.directory"}),

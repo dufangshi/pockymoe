@@ -6,11 +6,10 @@ provisioner, holds the Dokploy connection and manages its container. The
 assignee signs in to harnesses with their own accounts. The org attaches the
 sandbox to its projects.
 
-**Not available yet.** Only the signed records, the provisioner's Dokploy
-provider and the sandbox image below exist. No Relay route, device endpoint, HTTP API or Web page
-creates, stores or acts on them. The relay refuses `sandbox` and `provisioner`
-revocations (`400 bad_request`), and a device refuses them
-(`org_record_invalid`).
+**Partly available.** The signed records, the provisioner's Dokploy provider,
+the sandbox image and the Supervisor's side ([on a device](#on-a-device)) exist.
+No Web page creates sandboxes yet. A relay without the sandbox routes refuses
+`sandbox` and `provisioner` revocations (`400 bad_request`).
 
 ## Records
 
@@ -174,6 +173,176 @@ The records cannot prove these, so whoever takes a record checks them:
   the volumes. It deletes the volumes only for an admin's `sandbox`
   revocation, or when an admin confirms the deletion. So an assignee's
   "Delete" stops and closes the sandbox, and removing its data needs an admin.
+
+## On a device
+
+Code: `crates/supervisor/src/sandboxes.rs` (tests in `sandboxes_tests.rs`),
+tables in `crates/runtime/src/device_sandboxes.sql`. A device verifies every
+record, revocation and role itself, against its own roster chain, with the
+protocol functions above; the relay only routes and delivers.
+
+### Tables
+
+| Table | Holds |
+| --- | --- |
+| `sandbox_provisioner` | The delegation this device accepted from its owner and the Dokploy connection it deploys through. One org per provisioner |
+| `provisioned_sandboxes` | P's sandboxes: the held history (oldest first, from the newest admin-signed revision), the freeze flag, `closed_at`, a pending `close` or `delete`, whether the volumes are gone, and the relay URL and Web origin a reassignment deploys again. The Dokploy resource ID is the hex of the sandbox ID's 16 bytes, since resource names allow only lowercase letters, digits and `-` |
+| `sandbox_identity` | Sandbox mode: the device's sandbox, org and device ID, the held history, its head and the freeze flag |
+
+Tombstones are `sandbox` and `provisioner` rows of `org_revocations`, like the
+other org revocations; they outlive `pockymoe bind --reset` and are never
+evicted for space. A reset drops the delegation (its owner key is gone) and
+keeps the rest.
+
+### The provisioner
+
+**Designating it.** The owner's browser signs a delegation and sends
+`PUT /api/transport/sandbox-provisioner` `{delegation, rosters, connectionId}`
+(owner only). The device checks that the owner signed it for this device
+(`attachment_wrong_owner`, `attachment_wrong_device`), that the connection has
+the `sandboxes` purpose (`404 connection_not_found`, `409
+connection_not_for_sandboxes`), takes the chain as for an attachment (the
+stored one extended by `rosters`, or `rosters` from revision 1, which must
+contain the pin) and verifies it with `verify_provisioner` (`Admission::New`)
+and against the stored `provisioner` tombstones. It refuses on a sandbox
+(`409 sandbox_device`) and while another org's sandboxes still have volumes
+(`409 provisioner_in_use`). `DELETE` removes the delegation; the sandboxes and
+their resources stay, and designating this device again resumes them. The
+device then asks the relay for the org's state (`relay.org-state.request`).
+
+The delegation counts while it verifies against the stored chain
+(`Admission::Stored`): its owner is the bound account and an admin of the head,
+it names this device, and no admitted `provisioner` revocation ends it. A
+`provisioner` revocation arrives in `provisionerRevocations`; only one that
+names this device's delegation and verifies with `Admission::New` is kept.
+Then no sandbox principal is left, and only the owner reaches the routes. P
+does not learn from org state that another device was designated: it cannot
+verify that device's certificate, so it ignores the `provisioner` key; the
+relay stops forwarding to it.
+
+**Sandbox principals.** A browser registers on P (`POST
+/api/transport/browser`) as a grantee when its account key is an admin of the
+head of P's org, or the assignee of the verified head of a sandbox P holds
+that is not closed (`grants::live_account`). Such a principal reaches only
+`/api/transport/sandboxes` and below (`403 sandbox_forbidden` there without
+the role, `owner_required` on owner paths, `grant_denied` elsewhere). It loses
+its registration as soon as it no longer qualifies: an admin removed from the
+roster, an assignee replaced or a sandbox closed.
+
+**Endpoints.** All are encrypted and signed browser requests. Operations on
+Dokploy run after the answer and are reported with `relay.sandbox-state`.
+
+| Endpoint | Who | Body → answer |
+| --- | --- | --- |
+| `GET /api/transport/sandboxes` | owner: all; admin: the org's; assignee: theirs | → `{provisioner, sandboxes: [{sandboxId, orgId, resourceId, record, verified, history, handOffsFrozen, closed, closedAt, pendingAction, volumesDeleted, resource}]}`; `resource` is the `SandboxResourceDto` (no token, no secret) |
+| `POST /api/transport/sandboxes` | admin | `{record, rosters?, deviceToken, relayUrl, webOrigin?, name?}` → `{sandbox}`, then a start. The record must verify on its own (`verify_sandbox_record`, `Admission::New`), name this device as its provisioner and have a spec (`409 provisioner_mismatch`); a tombstoned sandbox is refused (`org_revoked`); the same record again answers the existing one, another one `409 sandbox_exists` |
+| `POST /api/transport/sandboxes/{id}/start` · `/stop` · `/rebuild` | admin, assignee | `{}` → `{sandbox}`. Start and rebuild deploy the head record's limits and image (`SandboxManager::respec` first); a rebuild names no other image (`400 sandbox_image_not_in_record`): a newer one needs an admin's new record |
+| `PUT /api/transport/sandboxes/{id}/record` | admin for an admin revision; the head's assignee for a hand-off | `{record, rosters?, deviceToken?, keepWorkspace?, memberships?}` → `{sandbox, update: "advanced" \| "unchanged", reassigning}`. See below |
+| `DELETE /api/transport/sandboxes/{id}` | admin, assignee | `{revocation?, deleteVolumes?}` → the sandbox. See below |
+| `GET /api/transport/sandboxes/{id}/enrollment` | the head's assignee | → `{deviceId, enrollSecret}`; `404 enrollment_missing` once enrolled |
+| `POST /api/transport/sandboxes/{id}/enrolled` | the head's assignee | → `{sandbox}` |
+
+A sandbox P does not hold answers `404 sandbox_not_found`; a delegation that no
+longer counts, `409 provisioner_inactive`; a Dokploy failure,
+`502 sandbox_provider_error` with its (redacted) message. Record errors answer
+the protocol's codes.
+
+**Records.** P offers a record to its held history with
+`verify_sandbox_update` (`Admission::New`) and its stored freeze flag. A held
+history that no longer verifies because its admin was removed takes a newer
+admin-signed revision that verifies on its own as a new history. An admin
+revision must name this device as its provisioner. A hand-off must give the
+sandbox to an account P can vouch for (`check_hand_off_target`,
+`sandbox_assignee_not_member`): an admin of the head, the assignee of an
+admin-signed record P holds, or a member named by a membership certificate of
+the org that verifies and is not revoked, stored or brought in `memberships`.
+The relay checks the target against its member list first. A validly signed
+rival hand-off at a held revision sets the freeze flag (`409
+sandbox_record_conflict`) and keeps the held record; the flag is stored with
+the history and cleared only by an admin revision that advances it.
+
+When the head gives the sandbox to another key than the one its state volume
+is bound to, P reassigns the container (a fresh state volume, the work volume
+only with `keepWorkspace`) with `deviceToken`, the token the relay rotated
+(`400 sandbox_device_token_required` without it). Otherwise P respecs the
+resource to the head, which a later start or rebuild deploys. The relay ends
+the previous assignee's access to P with the reassignment, so when P already
+holds a hand-off from org state the previous assignee cannot complete it; the
+new assignee or an admin does, with a token from
+`POST /relay/sandboxes/{id}/device-token` and the same record (`update:
+"unchanged"`).
+
+**Deleting.** A `sandbox` revocation is checked with
+`verify_sandbox_revocation` (`Admission::New`) against P's held history and
+kept as a tombstone keyed by `(orgId, sandboxId)`. From then on the sandbox is
+closed: its assignee is no longer a principal, and start, stop, rebuild and
+new records answer `409 org_revoked`. The assignee's revocation stops the
+container and keeps both volumes; an admin's deletes them
+(`SandboxManager::delete`). An admin confirms deleting the volumes of a sandbox
+the assignee closed with `{deleteVolumes: true}` (only an admin may). Without
+a revocation, an open sandbox answers `400 sandbox_revocation_required`. The
+same applies to a revocation in `sandboxRevocations`. A close or delete that
+fails stays pending and is tried again at the next org state or relay
+connection.
+
+**Enrolment escrow.** The secret goes only to a browser whose account key is
+the head record's assignee key, the key it registered under (not to the owner
+or an admin). `enrolled` drops it and removes `POCKYMOE_ENROLL_SECRET` from the
+Dokploy spec without redeploying.
+
+**Frames.** P sends `relay.sandbox-state` `{sandboxId, state, error, operation}`
+after create (`stopped`), each start, stop, rebuild and reassignment (the
+outcome, or `error` with the message), and after a close (`stopped`) or a
+volume deletion (`deleted`), both with `operation: "delete"`. A relay that is
+not connected misses them; the state is in the next answer to
+`GET /api/transport/sandboxes`.
+
+### Sandbox mode
+
+**Installing the record.** At start, a Supervisor that finds
+`~/.remote-codex/sandbox-record.pending.json` (beside its database, written by
+`container-run` at first boot) installs the record into `sandbox_identity` and
+removes the file. The record came through the container environment, which
+only local authority sets, so it names the sandbox, its org and its device
+without a chain, but its assignee must be the account the database is bound to
+(`sandbox_assignee_mismatch`; the file is then kept and the error logged).
+A device that already is another sandbox ignores it.
+
+**Org state.** The device takes the org state of its sandbox's org without an
+attachment. The first rosters must verify from revision 1 and contain the pin
+of the installed record; they become the chain, and that pin the owner pin.
+Later revisions of its own sandbox in `sandboxRecords` are offered with
+`verify_sandbox_update` like on P (no hand-off target check), and a tombstone
+in `sandboxRevocations` is checked against the held history.
+
+**Org-managed attachments.** Each project of the head record is a whole-device
+attachment of the org, with the record's `attachmentId`, ceiling and
+`requireApproval`, while the history verifies against the stored chain
+(`Admission::Stored`: the signer still an admin of the head), no tombstone ends
+it, the record names this device and its assignee is the bound account.
+Project members get access from them as from an owner-signed attachment: the
+newest valid certificate, the owner's (assignee's) approval when asked, and no
+`attachment` or `project` revocation. The device belongs to the sandbox's org:
+owner attachments of another org are refused (`device_in_other_org`) and
+those stored before give nothing; one with an org-managed attachment's ID is
+refused (`409 sandbox_attachment`). The owner cannot detach an org-managed
+attachment on the device; an admin revokes it. Project messaging does not use
+them yet: it needs an owner-signed attachment.
+
+**Peers.** A sandbox answers same-owner peer requests with
+`403 sandbox_peer_refused` and makes none (directory, requests, upstream
+catalog). Project messaging is separate.
+
+**Heartbeat.** The device reports `capabilities: ["projects", "sandbox"]`
+(other devices `["projects", "sandbox-provisioner"]`) and `sandboxStatus`
+`{enrolled, harnesses: [{id, signIn}], git: {identity, credentials,
+repositories}}`. `signIn` is `signedIn` or `needed` from the last sign-in check
+(or a harness's sign-in error), otherwise `unknown`; `git` is the cheap summary
+of [source control](source-control.md) (`GitStateSummary`). It is computed at
+most once a minute.
+
+**`GET /api/sandbox`** (owner only) answers `{sandboxId, orgId, record,
+history, handOffsFrozen, revoked, chainHeld, enrolled, orgManagedAttachments}`.
 
 ## Dokploy provider
 
