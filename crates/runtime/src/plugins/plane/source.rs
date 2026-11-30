@@ -11,6 +11,9 @@ use serde_json::{json, Value};
 pub enum ErrorKind {
     /// 401/403: stop until the owner reconnects.
     Unauthorized,
+    /// A 403 on one Plane project: that project is skipped and reported; the
+    /// source keeps polling the others. Elsewhere it counts as Unauthorized.
+    Forbidden,
     /// 410: the cursor is older than retention.
     CursorExpired,
     /// 409: the cursor is beyond the head (log recreated, or another log).

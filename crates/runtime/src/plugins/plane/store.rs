@@ -20,6 +20,7 @@ pub const RECENT_EVENTS: usize = 200;
 pub const JOURNAL_COMPACT_LINES: usize = 5000;
 pub const JOURNAL_KEEP_SECONDS: f64 = 30.0 * 86400.0;
 pub const MAX_ERRORS: usize = 20;
+pub const JOURNAL_COMPACT_INTERVAL: f64 = 3600.0;
 
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     let dir = path.parent().context("no parent directory")?;
@@ -115,8 +116,16 @@ pub fn default_state() -> Value {
     })
 }
 
+struct JournalCache {
+    size: u64,
+    lines: usize,
+    map: HashMap<String, Value>,
+    last_compact: Option<f64>,
+}
+
 pub struct Store {
     pub dir: PathBuf,
+    journal: std::sync::Mutex<Option<JournalCache>>,
 }
 
 impl Store {
@@ -127,7 +136,10 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
-        Ok(Self { dir: dir.into() })
+        Ok(Self {
+            dir: dir.into(),
+            journal: std::sync::Mutex::new(None),
+        })
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
@@ -160,30 +172,69 @@ impl Store {
         Ok(data.to_vec())
     }
 
-    /// key -> record.
+    /// key -> record. Parsed once and kept while the file is only appended to
+    /// through this store (its size is the check).
     pub fn journal(&self) -> HashMap<String, Value> {
-        read_lines(&self.path("journal.jsonl"))
+        let path = self.path("journal.jsonl");
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mut cache = self.journal.lock().unwrap();
+        if let Some(c) = cache.as_ref().filter(|c| c.size == size) {
+            return c.map.clone();
+        }
+        let records = read_lines(&path);
+        let lines = records.len();
+        let map: HashMap<String, Value> = records
             .into_iter()
             .filter_map(|r| Some((r.get("k")?.as_str()?.to_string(), r)))
-            .collect()
+            .collect();
+        let last_compact = cache.as_ref().and_then(|c| c.last_compact);
+        *cache = Some(JournalCache {
+            size,
+            lines,
+            map: map.clone(),
+            last_compact,
+        });
+        map
     }
 
     pub fn append_journal(&self, records: &[Value]) -> Result<()> {
-        append_lines(&self.path("journal.jsonl"), records)
+        let path = self.path("journal.jsonl");
+        let before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        append_lines(&path, records)?;
+        let after = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let mut cache = self.journal.lock().unwrap();
+        match cache.as_mut() {
+            Some(c) if c.size == before => {
+                c.size = after;
+                c.lines += records.len();
+                for r in records {
+                    if let Some(k) = r.get("k").and_then(Value::as_str) {
+                        c.map.insert(k.to_string(), r.clone());
+                    }
+                }
+            }
+            Some(c) => c.size = u64::MAX, // reload on next read
+            None => {}
+        }
+        Ok(())
     }
 
     /// Drop delivery records older than 30 days and behind the cursor once the
-    /// journal is long; `once` records are kept forever.
-    pub fn compact_journal(&self, cursor: Option<i64>, now: f64) -> Result<()> {
-        let path = self.path("journal.jsonl");
-        let lines = std::fs::read(&path)
-            .map(|d| d.split(|b| *b == b'\n').filter(|l| !l.is_empty()).count())
-            .unwrap_or(0);
-        if lines < JOURNAL_COMPACT_LINES {
-            return Ok(());
+    /// journal is long; `once` records are kept forever. At most hourly, and
+    /// only when a quarter of the lines can go: a journal of `once` records
+    /// alone is never rewritten again and again.
+    pub fn compact_journal(&self, cursor: Option<i64>, now: f64) -> Result<bool> {
+        let map = self.journal();
+        let (lines, last) = {
+            let cache = self.journal.lock().unwrap();
+            let c = cache.as_ref().expect("journal() fills the cache");
+            (c.lines, c.last_compact)
+        };
+        if lines < JOURNAL_COMPACT_LINES || last.is_some_and(|t| now - t < JOURNAL_COMPACT_INTERVAL)
+        {
+            return Ok(false);
         }
-        let mut keep: Vec<Value> = self
-            .journal()
+        let mut keep: Vec<Value> = map
             .into_values()
             .filter(|r| {
                 let old = now - r.get("ts").and_then(Value::as_f64).unwrap_or(0.0)
@@ -192,6 +243,12 @@ impl Store {
                 r.get("t").and_then(Value::as_str) == Some("once") || !(old && behind)
             })
             .collect();
+        if let Some(c) = self.journal.lock().unwrap().as_mut() {
+            c.last_compact = Some(now);
+        }
+        if (lines - keep.len()) * 4 < lines {
+            return Ok(false);
+        }
         keep.sort_by(|a, b| {
             a["ts"]
                 .as_f64()
@@ -199,11 +256,22 @@ impl Store {
                 .total_cmp(&b["ts"].as_f64().unwrap_or(0.0))
         });
         let mut data = Vec::new();
-        for r in keep {
-            data.extend(serde_json::to_vec(&r)?);
+        for r in &keep {
+            data.extend(serde_json::to_vec(r)?);
             data.push(b'\n');
         }
-        atomic_write(&path, &data)
+        let path = self.path("journal.jsonl");
+        atomic_write(&path, &data)?;
+        *self.journal.lock().unwrap() = Some(JournalCache {
+            size: data.len() as u64,
+            lines: keep.len(),
+            map: keep
+                .into_iter()
+                .filter_map(|r| Some((r.get("k")?.as_str()?.to_string(), r)))
+                .collect(),
+            last_compact: Some(now),
+        });
+        Ok(true)
     }
 
     pub fn recent(&self) -> Vec<Value> {

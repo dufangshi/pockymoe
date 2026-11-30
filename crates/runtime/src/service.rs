@@ -5156,8 +5156,14 @@ impl Supervisor {
         } else {
             ""
         };
+        // Mail from a plugin is not from a peer.
+        let noun = if digest.iter().any(|(kind, _)| kind == "plugin") {
+            "inbox message"
+        } else {
+            "peer message"
+        };
         Some(format!(
-            "[remoteCodex: {count} unread peer message{}.{urgency} Passive - handle at a natural \
+            "[remoteCodex: {count} unread {noun}{}.{urgency} Passive - handle at a natural \
              checkpoint with `pockymoe inbox`, and acknowledge only what you have actually \
              dealt with.\n{listed}{tail}]",
             if count == 1 { "" } else { "s" }

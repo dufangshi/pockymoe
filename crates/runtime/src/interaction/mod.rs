@@ -296,7 +296,9 @@ impl Supervisor {
             id,
             input,
             SendMode {
-                consult_host: true,
+                // Delivered on this device: a host's messaging (Treer) has no
+                // plugin attribution, and the mail must keep `fromPlugin`.
+                consult_host: false,
                 plugin: Some(plugin),
                 ..Default::default()
             },

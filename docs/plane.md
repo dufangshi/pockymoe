@@ -34,8 +34,10 @@ when the list is empty):
 
 1. `GET /api/v1/workspaces/{workspace}/projects/{project}/work-items/?order_by=-updated_at&expand=state,labels,assignees,project,created_by&per_page=50`,
    following `next_cursor` while `next_page_results` is true, until the items are
-   older than the project's watermark minus a 120 s overlap (at most 20 pages a
-   cycle).
+   older than the project's watermark minus a 120 s overlap. At most 20 pages are
+   read a cycle; a longer sweep continues from where it stopped on the next
+   cycle, and the watermark moves only once the sweep reached it, so no changed
+   item is passed over (status: "catching up on many changes").
 2. For each changed item: `…/work-items/{id}/activities/?order_by=-created_at&expand=actor`
    and `…/work-items/{id}/comments/?expand=created_by,actor`, rows newer than the
    same threshold. Plane's activity list omits comments, so comments come from
@@ -52,7 +54,7 @@ when the list is empty):
 | a comment created after the threshold | `comment.created` |
 | a comment whose `updated_at` is later than its `created_at` | `comment.updated` |
 
-Keys come from Plane's own ids: `plane-api:activity:{first row id}`,
+Keys come from Plane's own ids: `plane-api:activity:{smallest row id of the save}`,
 `plane-api:comment:{id}` and `plane-api:comment:{id}:{edited ms}`. Re-reading the
 overlap therefore finds the same keys, which the log and the journal skip, and the
 no-resend guarantee is the same as for the bridge. An item only read again because
@@ -78,6 +80,11 @@ What the API source fills differently from the bridge:
   characters with `descriptionTruncated` / `textTruncated`.
 - Deleted work items produce no event (their activities are gone with them).
 - The item's URL is `{Plane URL}/{workspace}/browse/{PROJ-12}/`.
+
+A 403 on one project (the key's user is not a member) skips that project and
+lists it in the status; the other projects keep polling. A 401, or a 403 on the
+workspace itself, stops polling until the key is replaced (`needs_reauth`). The
+project list is read page by page.
 
 The first connect starts at "now": the first cycle only records each project's
 watermark (no backlog). "Start from the oldest" replays the last 24 hours.
@@ -164,7 +171,7 @@ a version with different checks) is skipped and reported; the others keep runnin
 | `deliver.thread` | Thread id (preferred), or the name or title of exactly one open thread. |
 | `deliver.mode` | `inbox` (default) or `task`. |
 | `deliver.kind` | `status` (default), `result`, `question` or `task`; always `task` with `mode: task`. |
-| `deliver.subject` | Template, flattened to one line of at most 120 characters. |
+| `deliver.subject` | Template, flattened to one line of at most 120 characters. Default `Plane {identifier}: {event}`: no free text unless you add it. |
 | `deliver.body` | Template: your instruction to the thread, at most 4000 characters. |
 | `deliver.once` | Send each work item to this thread at most once for this rule. |
 
@@ -226,10 +233,20 @@ enrichment note, changes, description and comment (quoted with `| `).
 - A retried message is byte-identical (same salt, rule and event), so the
   Supervisor's request-id de-duplication holds.
 
+Text from the issue never reaches a prompt outside the fenced block. The
+unread-mail notice at the start of a turn, the delayed inbox reminder and mail
+wakes show plugin mail only as `Plane PROJ-12 (plugin mail; subject not shown…)`:
+not its subject (which a rule may fill with the title) nor its text. Plugin mail
+is not called a peer message, and its kind never makes it a question someone is
+waiting on. The subject still appears in `pockymoe inbox list`, which is why the
+default subject has no free text.
+
 The message is attributed to the plugin, not to a thread: inbox mail carries
 `fromPlugin: "pockymoe.plane"` and no `fromThreadId`; a queued task has no
 `[Pockymoe … from …]` header and counts as an automation prompt, not the owner's
-words (thread summaries). The preface is the provenance marker: tell the
+words (thread summaries). Plugin messages are always delivered on this device,
+never through a host's messaging (Treer), so they keep this attribution. The
+preface is the provenance marker: tell the
 receiving thread how to handle Plane issues. Inbox mail and queued tasks follow
 the usual [delivery semantics](thread-interaction.md#0-12-32-delivery-and-inbox-revision).
 
@@ -254,7 +271,9 @@ the usual [delivery semantics](thread-interaction.md#0-12-32-delivery-and-inbox-
 - `once` remembers (rule, work item, thread) for good. A later event for the same
   item waits while an earlier one for it is still being retried.
 - Journal delivery records are pruned after 30 days once the journal has 5000
-  lines; `once` records are kept.
+  lines, at most hourly and only when a quarter of the lines can go; `once`
+  records are kept. The journal is parsed once and kept in memory while the
+  plugin only appends to it.
 
 ## Background loop
 
@@ -298,13 +317,16 @@ Owner-only, `POST /api/plugins/pockymoe.plane/actions/{action}` (or
 | `connect` | `{startFrom?: "now" \| "oldest" \| "keep"}` | `{connected, source, head, oldest, startFrom, cursor}` |
 | `projects` | `{connectionId?, workspace?}` | `{projects: [{id, identifier, name}]}` |
 | `test` | `{event}` or `{identifier}`, optionally `rules` | `{source, event, invalidRules, results, sent: false}` |
-| `import` | `{}` | see [migration](#migration) |
+| `import` | `{}`, or `{"force": true}` to import again | see [migration](#migration) |
 
 ## Migration
 
 When the external plugin `matterlab.plane-issues` is installed, or its data
 directory (`<database>.plugin-data/matterlab.plane-issues/`) exists, the settings
 offer **Import from the Plane issue push plugin**. `import`:
+
+Everything is read and checked first: rules (invalid, duplicate, and any beyond
+the first 50 are listed and skipped) and the settings they make. Only then:
 
 1. turns the external plugin off and waits up to 20 s for a poll it is running;
 2. reads its effective settings (device settings, with the keys its `configure`
@@ -319,6 +341,12 @@ offer **Import from the Plane issue push plugin**. `import`:
    epoch, high-water mark, rule counters, pending retries and errors from
    `state.json`;
 5. turns this plugin on if the external one was on.
+
+The settings are saved with the revision read at the start, before any file is
+copied: if they changed meanwhile, or a step fails, the import stops, a feed
+connection it created is removed, and the external plugin is turned back on.
+A second import is refused (it would replace rules edited since and move the
+position back) unless the input is `{"force": true}`.
 
 Nothing is sent twice: journaled events are skipped, `once` records hold, and an
 event the external plugin sent but had not journaled is retried with the same

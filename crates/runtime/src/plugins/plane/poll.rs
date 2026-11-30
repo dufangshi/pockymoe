@@ -119,6 +119,10 @@ fn rule_stats<'a>(state: &'a mut Value, name: &str) -> &'a mut Value {
         .unwrap()
         .entry(name.to_string())
         .or_insert_with(|| json!({}));
+    // A corrupt or hand-edited (imported) entry must not crash every cycle.
+    if !stats.is_object() {
+        *stats = json!({});
+    }
     for k in [
         "matched",
         "delivered",
@@ -135,6 +139,30 @@ fn rule_stats<'a>(state: &'a mut Value, name: &str) -> &'a mut Value {
 
 fn bump(stats: &mut Value, key: &str) {
     stats[key] = json!(stats[key].as_u64().unwrap_or(0) + 1);
+}
+
+/// Give every container field of the saved state its expected shape, so an
+/// imported or corrupt `state.json` degrades to empty values instead of a panic.
+pub fn normalize(state: &mut Value) {
+    if !state.is_object() {
+        *state = super::store::default_state();
+    }
+    for key in ["rules", "pending"] {
+        if !state[key].is_object() {
+            state[key] = json!({});
+        }
+    }
+    if !state["errors"].is_array() {
+        state["errors"] = json!([]);
+    }
+    if let Some(pending) = state["pending"].as_object_mut() {
+        pending.retain(|_, v| v.is_object());
+    }
+    for key in ["cursor", "highWater"] {
+        if !state[key].is_null() && !state[key].is_i64() {
+            state[key] = Value::Null;
+        }
+    }
 }
 
 /// Identity of what the cursor belongs to: a different source restarts at
@@ -230,6 +258,7 @@ impl<'a> Poller<'a> {
             // connection revision or Connect clears this.
             return Ok(Outcome::NeedsReauth);
         }
+        normalize(&mut state);
         if state["generation"].as_str() != Some(self.generation.id.as_str()) {
             if state["sourceKey"].as_str() != Some(self.generation.source.as_str()) {
                 for k in ["cursor", "epoch", "highWater"] {

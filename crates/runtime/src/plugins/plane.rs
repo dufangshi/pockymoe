@@ -258,6 +258,7 @@ fn build_source(supervisor: &Supervisor, settings: &Value, clock: Clock) -> Resu
                         .as_u64()
                         .unwrap_or(api::DEFAULT_REQUESTS_PER_MINUTE),
                     dir: data_dir(supervisor),
+                    max_pages: api::MAX_ITEM_PAGES,
                 },
                 clock,
             )?;
@@ -353,6 +354,8 @@ struct Inner {
     cache: Mutex<Option<(String, Arc<dyn EventSource>)>>,
     /// What the loop is doing: `{state, until?, error?}`.
     activity: Mutex<Value>,
+    /// One store for the data directory, so its journal stays parsed.
+    store: Mutex<Option<Arc<Store>>>,
 }
 
 #[derive(Default)]
@@ -361,6 +364,19 @@ pub struct PlanePlugin {
 }
 
 impl Inner {
+    fn store(&self, supervisor: &Supervisor) -> Result<Arc<Store>> {
+        let mut store = self.store.lock().unwrap();
+        let dir = data_dir(supervisor);
+        if let Some(existing) = store.as_ref().filter(|s| s.dir == dir) {
+            return Ok(existing.clone());
+        }
+        let opened = Arc::new(Store::open(&dir)?);
+        *store = Some(opened.clone());
+        Ok(opened)
+    }
+
+    /// The source the loop polls with (and owns): built or reused under
+    /// `lock`. Only the loop calls this, so one instance writes the API state.
     fn source(
         &self,
         supervisor: &Supervisor,
@@ -386,6 +402,30 @@ impl Inner {
         Ok((built.source, generation))
     }
 
+    /// A source for reading only (the dry run): the loop's own instance when
+    /// it matches, else a new one that is not kept and writes nothing.
+    fn read_source(
+        &self,
+        supervisor: &Supervisor,
+        settings: &Value,
+    ) -> Result<Arc<dyn EventSource>> {
+        let built = build_source(supervisor, settings, poll::system_clock())?;
+        let fingerprint = json!([
+            built.generation_id,
+            built.source_key,
+            settings["projects"],
+            settings["apiPollSeconds"],
+            settings["apiRequestsPerMinute"]
+        ])
+        .to_string();
+        if let Some((f, source)) = self.cache.lock().unwrap().as_ref() {
+            if *f == fingerprint {
+                return Ok(source.clone());
+            }
+        }
+        Ok(built.source)
+    }
+
     fn set_activity(&self, value: Value) {
         *self.activity.lock().unwrap() = value;
     }
@@ -407,32 +447,32 @@ impl Inner {
             if !s.plugin_enabled(PLANE_PLUGIN_ID, false) {
                 return;
             }
+            let started = std::time::Instant::now();
+            // Settings are read and the source chosen under the lock, so connect
+            // and import (which hold it) never race a cycle that started before.
+            let guard = self.lock.lock().await;
             let settings = s
                 .plugin_settings(PLANE_PLUGIN_ID)
                 .map(|p| p.values)
                 .unwrap_or_else(|_| default_settings());
-            let sleep = match self.source(&s, &settings) {
+            let prepared = self
+                .source(&s, &settings)
+                .and_then(|(source, generation)| Ok((source, generation, self.store(&s)?)));
+            let sleep = match prepared {
                 Err(e) => {
+                    drop(guard);
                     let message = e.to_string();
                     let message = message.strip_prefix("notConfigured: ").unwrap_or(&message);
                     self.set_activity(json!({"state": "notConfigured", "error": message}));
                     Duration::from_secs(5)
                 }
-                Ok((source, generation)) => {
-                    let started = std::time::Instant::now();
+                Ok((source, generation, store)) => {
                     let outcome = {
-                        let _guard = self.lock.lock().await;
-                        let Ok(store) = Store::open(&data_dir(&s)) else {
-                            self.set_activity(json!({"state": "error", "error": "the plugin data directory cannot be created"}));
-                            drop(_guard);
-                            tokio::time::sleep(Duration::from_secs(30)).await;
-                            continue;
-                        };
                         let sender = SupervisorDeliver {
                             supervisor: s.clone(),
                         };
                         self.set_activity(json!({"state": "polling"}));
-                        Poller::new(
+                        let outcome = Poller::new(
                             &store,
                             source.as_ref(),
                             &sender,
@@ -441,7 +481,9 @@ impl Inner {
                             poll::system_clock(),
                         )
                         .run()
-                        .await
+                        .await;
+                        drop(guard);
+                        outcome
                     };
                     match outcome {
                         Ok(Outcome::Ok(out)) => {
@@ -486,14 +528,11 @@ impl Inner {
     }
 }
 
-fn store_for(supervisor: &Supervisor) -> Result<Store> {
-    Store::open(&data_dir(supervisor))
-}
-
 impl PlanePlugin {
     fn status(&self, s: &Supervisor) -> Result<Value> {
-        let store = store_for(s)?;
-        let state = store.state()?;
+        let store = self.inner.store(s)?;
+        let mut state = store.state()?;
+        poll::normalize(&mut state);
         let settings = s.plugin_settings(PLANE_PLUGIN_ID)?.values;
         let mut warnings = Vec::new();
         poll::settings_number(
@@ -601,8 +640,9 @@ impl PlanePlugin {
         })?;
         let _guard = self.inner.pause().await;
         *self.inner.cache.lock().unwrap() = None;
-        let store = store_for(s)?;
+        let store = self.inner.store(s)?;
         let mut state = store.state()?;
+        poll::normalize(&mut state);
         let same = state["sourceKey"].as_str() == Some(built.source_key.as_str())
             && state["cursor"].is_i64();
         let start = match start {
@@ -647,7 +687,7 @@ impl PlanePlugin {
     }
 
     async fn dry_run(&self, s: &Arc<Supervisor>, input: &Value) -> Result<Value> {
-        let store = store_for(s)?;
+        let store = self.inner.store(s)?;
         let mut settings = s.plugin_settings(PLANE_PLUGIN_ID)?.values;
         if let Some(rules) = input.get("rules") {
             settings["rules"] = rules.clone();
@@ -669,7 +709,7 @@ impl PlanePlugin {
                 });
                 source_name = "cache";
                 if event.is_none() {
-                    let (source, _) = self.inner.source(s, &settings).map_err(|_| {
+                    let source = self.inner.read_source(s, &settings).map_err(|_| {
                         anyhow::anyhow!(
                             "{ident} is not in the local cache and the plugin is not connected"
                         )
@@ -757,6 +797,7 @@ impl PlanePlugin {
                 poll_seconds: api::DEFAULT_POLL_SECONDS,
                 requests_per_minute: 600,
                 dir: data_dir(s),
+                max_pages: api::MAX_ITEM_PAGES,
             },
             poll::system_clock(),
         )?;
@@ -768,27 +809,23 @@ impl PlanePlugin {
     }
 
     /// Import the external plugin's rules, cursor, `once` records and journal,
-    /// then turn it off (docs/plane.md#migration).
-    async fn import(&self, s: &Arc<Supervisor>) -> Result<Value> {
+    /// then turn it off (docs/plane.md#migration). Everything is checked before
+    /// anything changes; if a later step fails the external plugin is turned
+    /// back on. A second import needs `{"force": true}`: it would replace rules
+    /// edited since and move the cursor back.
+    async fn import(&self, s: &Arc<Supervisor>, input: &Value) -> Result<Value> {
         let legacy_dir = super::external::data_dir(&s.config.database_url, LEGACY_PLUGIN_ID);
         let installed = s.plugin_module(LEGACY_PLUGIN_ID).is_ok();
         ensure!(
             installed || legacy_dir.is_dir(),
             "the Plane issue push plugin ({LEGACY_PLUGIN_ID}) is not installed and left no data"
         );
-        let was_enabled = installed && s.plugin_enabled(LEGACY_PLUGIN_ID, false);
-        // Off first, so no new run starts; a run already polling may finish.
-        if was_enabled {
-            s.set_plugin_enabled(LEGACY_PLUGIN_ID, false)?;
-            if let Ok(module) = s.plugin_module(LEGACY_PLUGIN_ID) {
-                module.enabled_changed(s, false).await;
-            }
-        }
-        for _ in 0..40 {
-            if !s.external_action_running(LEGACY_PLUGIN_ID, "poll") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+        let store = self.inner.store(s)?;
+        if let Some(at) = store.state()?["importedFrom"]["at"].as_str() {
+            ensure!(
+                input["force"] == true,
+                "already imported at {at}; importing again replaces the rules edited since and moves the position back. Run it with {{\"force\": true}} to do that anyway"
+            );
         }
         let read = |name: &str| store::read_json(&legacy_dir.join(name)).ok().flatten();
         // Its effective settings: `configure` keys replace device settings.
@@ -816,6 +853,9 @@ impl PlanePlugin {
         {
             let (rule, errors) = rules::parse_rule(raw);
             match rule {
+                Some(_) if imported_rules.len() >= rules::MAX_RULES => skipped.push(
+                    json!({"index": index, "name": raw["name"], "errors": [format!("only the first {} rules are used", rules::MAX_RULES)]}),
+                ),
                 Some(rule) if names.insert(rule.name.to_lowercase()) => {
                     imported_rules.push(raw.clone())
                 }
@@ -827,44 +867,142 @@ impl PlanePlugin {
                 }
             }
         }
+        let feed = read("connection.json").and_then(|conn| {
+            Some((
+                source::validate_origin(conn["feedUrl"].as_str()?, false).ok()?,
+                conn["token"].as_str()?.to_string(),
+            ))
+        });
+        // The settings as they will be saved, checked now (with a stand-in id
+        // for a connection not created yet).
+        let current = s.plugin_settings(PLANE_PLUGIN_ID)?;
+        let mut values = current.values.clone();
+        for key in ["pollWaitSeconds", "maxAttempts"] {
+            let v = &legacy_settings[key];
+            let range = if key == "pollWaitSeconds" {
+                0..=50
+            } else {
+                1..=20
+            };
+            if v.as_u64().is_some_and(|n| range.contains(&n)) {
+                values[key] = v.clone();
+            }
+        }
+        values["rules"] = json!(imported_rules);
+        if feed.is_some() {
+            values["source"] = json!("bridge");
+            values["connectionId"] = json!(uuid::Uuid::nil().to_string());
+        }
+        validate_settings(&values)?;
+
+        let was_enabled = installed && s.plugin_enabled(LEGACY_PLUGIN_ID, false);
+        let set_legacy = |enabled: bool| async move {
+            if s.set_plugin_enabled(LEGACY_PLUGIN_ID, enabled).is_ok() {
+                if let Ok(module) = s.plugin_module(LEGACY_PLUGIN_ID) {
+                    module.enabled_changed(s, enabled).await;
+                }
+            }
+        };
+        // Off first, so no new run starts; a run already polling may finish.
+        if was_enabled {
+            set_legacy(false).await;
+        }
+        for _ in 0..40 {
+            if !s.external_action_running(LEGACY_PLUGIN_ID, "poll") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let result = self
+            .import_apply(s, &store, &legacy_dir, feed, values, current.revision)
+            .await;
+        let (connection_id, journal_lines, cursor) = match result {
+            Ok(done) => done,
+            Err(error) => {
+                if was_enabled {
+                    set_legacy(true).await;
+                }
+                return Err(error);
+            }
+        };
+        let mut state = store.state()?;
+        poll::normalize(&mut state);
+        state["importedFrom"] = json!({"pluginId": LEGACY_PLUGIN_ID, "at": pockymoe_protocol::now_rfc3339(),
+            "rules": imported_rules.len(), "skipped": skipped.len(), "journalLines": journal_lines});
+        store.save_state(&state)?;
+        if was_enabled {
+            s.set_plugin_enabled(PLANE_PLUGIN_ID, true)?;
+        }
+        Ok(json!({
+            "imported": true,
+            "rules": imported_rules.len(),
+            "skippedRules": skipped,
+            "connectionId": connection_id,
+            "cursor": cursor,
+            "journalLines": journal_lines,
+            "legacyDisabled": was_enabled,
+            "enabled": s.plugin_enabled(PLANE_PLUGIN_ID, false),
+        }))
+    }
+
+    /// The changing half of `import`: the connection, the settings (with the
+    /// revision read before, so an edit made meanwhile wins), then the files.
+    async fn import_apply(
+        &self,
+        s: &Arc<Supervisor>,
+        store: &Store,
+        legacy_dir: &std::path::Path,
+        feed: Option<(String, String)>,
+        mut values: Value,
+        revision: u64,
+    ) -> Result<(Option<String>, usize, Value)> {
         // The credential becomes a saved connection; it never enters settings.
-        let mut connection_id = None;
-        if let Some(conn) = read("connection.json") {
-            if let (Some(url), Some(token)) = (conn["feedUrl"].as_str(), conn["token"].as_str()) {
-                let dir = crate::upstreams::directory(&s.config.database_url);
+        let dir = crate::upstreams::directory(&s.config.database_url);
+        let mut created = None;
+        let connection_id = match &feed {
+            None => None,
+            Some((url, token)) => {
                 let existing = crate::upstreams::connections::with_all(&dir)?
                     .into_iter()
                     .find(|c| {
                         c.protocol == "plane_feed"
-                            && c.base_url.trim_end_matches('/') == url.trim_end_matches('/')
-                            && c.api_key == token
+                            && c.base_url.trim_end_matches('/') == url
+                            && &c.api_key == token
                     });
-                let id = match existing {
+                Some(match existing {
                     Some(c) => c.id,
                     None => {
                         let saved = crate::upstreams::connections::upsert(
                             &dir,
                             serde_json::from_value(json!({
                                 "name": "Plane bridge feed", "protocol": "plane_feed",
-                                "baseUrl": url.trim_end_matches('/'), "apiKey": token, "authType": "bearer",
+                                "baseUrl": url, "apiKey": token, "authType": "bearer",
                             }))?,
                         )?;
-                        saved["id"].as_str().unwrap_or("").to_string()
+                        let id = saved["id"].as_str().unwrap_or("").to_string();
+                        created = Some(id.clone());
+                        id
                     }
-                };
-                connection_id = Some(id);
+                })
             }
+        };
+        if let Some(id) = &connection_id {
+            values["connectionId"] = json!(id);
         }
         let _guard = self.inner.pause().await;
         *self.inner.cache.lock().unwrap() = None;
-        let store = store_for(s)?;
-        let mut journal_lines = 0;
+        if let Err(error) =
+            s.save_plugin_settings(PLANE_PLUGIN_ID, super::PluginSettings { revision, values })
+        {
+            if let Some(id) = created {
+                let _ = crate::upstreams::connections::remove(&dir, &id);
+            }
+            return Err(error);
+        }
+        let read = |name: &str| store::read_json(&legacy_dir.join(name)).ok().flatten();
         let legacy_journal = store::read_lines(&legacy_dir.join("journal.jsonl"));
         let ours_empty = store.journal().is_empty();
-        if !legacy_journal.is_empty() {
-            journal_lines = legacy_journal.len();
-            store.append_journal(&legacy_journal)?;
-        }
+        store.append_journal(&legacy_journal)?;
         // The same salt keeps a retried message byte-identical, so the
         // Supervisor's request-id de-duplication covers the hand-over.
         if ours_empty {
@@ -875,10 +1013,10 @@ impl PlanePlugin {
             }
         }
         if store.recent().is_empty() {
-            let recent = store::read_lines(&legacy_dir.join("recent.jsonl"));
-            store.remember(&recent)?;
+            store.remember(&store::read_lines(&legacy_dir.join("recent.jsonl")))?;
         }
         let mut state = store.state()?;
+        poll::normalize(&mut state);
         if let Some(Value::Object(old)) = read("state.json") {
             for key in [
                 "cursor",
@@ -897,7 +1035,7 @@ impl PlanePlugin {
                 }
             }
         }
-        let mut values = s.plugin_settings(PLANE_PLUGIN_ID)?;
+        poll::normalize(&mut state);
         if let Some(id) = &connection_id {
             let c = connection(s, id)?;
             state["generation"] = json!(format!("{}:{}", c.id, c.revision));
@@ -905,41 +1043,12 @@ impl PlanePlugin {
                 "bridge|{}",
                 source::validate_origin(&c.base_url, false)?
             ));
-            values.values["source"] = json!("bridge");
-            values.values["connectionId"] = json!(id);
         }
         let object = state.as_object_mut().unwrap();
         object.remove("authFailedFor");
         object.remove("start");
-        state["importedFrom"] = json!({"pluginId": LEGACY_PLUGIN_ID, "at": pockymoe_protocol::now_rfc3339(),
-            "rules": imported_rules.len(), "skipped": skipped.len(), "journalLines": journal_lines});
         store.save_state(&state)?;
-        for key in ["pollWaitSeconds", "maxAttempts"] {
-            let v = &legacy_settings[key];
-            let range = if key == "pollWaitSeconds" {
-                0..=50
-            } else {
-                1..=20
-            };
-            if v.as_u64().is_some_and(|n| range.contains(&n)) {
-                values.values[key] = v.clone();
-            }
-        }
-        values.values["rules"] = json!(imported_rules);
-        s.save_plugin_settings(PLANE_PLUGIN_ID, values)?;
-        if was_enabled {
-            s.set_plugin_enabled(PLANE_PLUGIN_ID, true)?;
-        }
-        Ok(json!({
-            "imported": true,
-            "rules": imported_rules.len(),
-            "skippedRules": skipped,
-            "connectionId": connection_id,
-            "cursor": state["cursor"],
-            "journalLines": journal_lines,
-            "legacyDisabled": was_enabled,
-            "enabled": s.plugin_enabled(PLANE_PLUGIN_ID, false),
-        }))
+        Ok((connection_id, legacy_journal.len(), state["cursor"].clone()))
     }
 }
 
@@ -976,6 +1085,25 @@ impl BuiltinPlugin for PlanePlugin {
     fn validate_settings(&self, values: &Value) -> Result<()> {
         validate_settings(values)
     }
+    fn check_references(&self, s: &Supervisor, values: &Value) -> Result<()> {
+        let Some(id) = values["connectionId"].as_str().filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        if let Ok(c) = connection(s, id) {
+            let wanted = if values["source"] == "bridge" {
+                "plane_feed"
+            } else {
+                "plane_api"
+            };
+            ensure!(
+                c.protocol == wanted,
+                "the {} source needs a {wanted} connection, not {}",
+                values["source"].as_str().unwrap_or("api"),
+                c.protocol
+            );
+        }
+        Ok(())
+    }
     fn device_actions(&self) -> &'static [&'static str] {
         &["status", "connect", "test", "projects", "import"]
     }
@@ -990,7 +1118,7 @@ impl BuiltinPlugin for PlanePlugin {
             "connect" => self.connect(s, &input).await,
             "test" => self.dry_run(s, &input).await,
             "projects" => self.projects(s, &input).await,
-            "import" => self.import(s).await,
+            "import" => self.import(s, &input).await,
             _ => bail!("plugin action not found"),
         }
     }

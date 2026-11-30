@@ -48,6 +48,9 @@ pub struct ApiConfig {
     pub requests_per_minute: u64,
     /// Where `api-log.jsonl` and `api-state.json` live.
     pub dir: PathBuf,
+    /// Work item pages read per project and cycle (`MAX_ITEM_PAGES`); a longer
+    /// sweep continues on the next cycle.
+    pub max_pages: usize,
 }
 
 #[derive(Default)]
@@ -219,6 +222,12 @@ impl PlaneApi {
             .flatten()
             .filter(Value::is_object)
             .unwrap_or_else(|| json!({}));
+        if !inner.state["projects"].is_object() {
+            inner.state["projects"] = json!({});
+        }
+        if let Some(projects) = inner.state["projects"].as_object_mut() {
+            projects.retain(|_, v| v.is_object());
+        }
         if inner.state["source"].as_str() != Some(self.source_key.as_str()) {
             inner.state["source"] = json!(self.source_key);
             inner.state["projects"] = json!({});
@@ -327,7 +336,7 @@ impl PlaneApi {
         let mut error = match status {
             401 => SourceError::new(ErrorKind::Unauthorized, "Plane rejected the API key (401)"),
             403 => SourceError::new(
-                ErrorKind::Unauthorized,
+                ErrorKind::Forbidden,
                 "Plane refused access (403): check the key's workspace and project membership",
             ),
             404 => SourceError::new(ErrorKind::NotFound, "not found in Plane (404)"),
@@ -387,13 +396,25 @@ impl PlaneApi {
     }
 
     async fn list_projects_with(&self, inner: &mut Inner) -> Result<Vec<Value>, SourceError> {
-        let body = self
-            .get(inner, "/projects/", &[("per_page", "100".into())])
-            .await?;
-        Ok(results(&body)
-            .iter()
-            .map(|p| json!({"id": p["id"], "identifier": p["identifier"], "name": p["name"]}))
-            .collect())
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_ITEM_PAGES {
+            let mut query = vec![("per_page", "100".to_string())];
+            if let Some(c) = &cursor {
+                query.push(("cursor", c.clone()));
+            }
+            let body = self.get(inner, "/projects/", &query).await?;
+            out.extend(
+                results(&body).iter().map(
+                    |p| json!({"id": p["id"], "identifier": p["identifier"], "name": p["name"]}),
+                ),
+            );
+            if body["next_page_results"] != json!(true) {
+                break;
+            }
+            cursor = body["next_cursor"].as_str().map(str::to_string);
+        }
+        Ok(out)
     }
 
     /// The workspace's projects, for the settings' allowlist.
@@ -553,7 +574,15 @@ impl PlaneApi {
                     .unwrap_or_else(|| json!({"id": id, "name": null, "email": null})),
                 _ => Value::Null,
             };
-            let key = format!("plane-api:activity:{}", first["id"].as_str().unwrap_or(""));
+            // The smallest row id of the group: rows written in the same request
+            // can come back in any order, the key must not.
+            let key = format!(
+                "plane-api:activity:{}",
+                rows.iter()
+                    .filter_map(|r| r["id"].as_str())
+                    .min()
+                    .unwrap_or("")
+            );
             let created = rows.iter().any(|r| {
                 r["verb"].as_str() == Some("created")
                     && r["field"].as_str().is_none_or(str::is_empty)
@@ -780,106 +809,29 @@ impl PlaneApi {
         inner.used_last_cycle = 0;
         let started = self.now();
         let projects = self.project_ids(inner).await?;
-        let mut members: Option<HashMap<String, Value>> = None;
-        let mut members_tried = false;
+        let mut members = MembersCache::default();
         for project in projects {
-            let watermark = parse_time(inner.state["projects"][&project].get("watermark"));
-            let since_all = parse_time(inner.state.get("since"));
-            let threshold = watermark
-                .map(|w| w - chrono::Duration::seconds(OVERLAP_SECONDS))
-                .or(since_all);
-            let mut changed: Vec<Value> = Vec::new();
-            let mut newest: Option<DateTime<Utc>> = None;
-            let mut cursor: Option<String> = None;
-            for _ in 0..MAX_ITEM_PAGES {
-                let mut query = vec![
-                    ("order_by", "-updated_at".to_string()),
-                    ("expand", EXPAND_ITEM.to_string()),
-                    ("per_page", ITEM_PAGE.to_string()),
-                ];
-                if let Some(c) = &cursor {
-                    query.push(("cursor", c.clone()));
-                }
-                let body = match self
-                    .get(inner, &format!("/projects/{project}/work-items/"), &query)
-                    .await
-                {
-                    Ok(body) => body,
-                    // A project removed from Plane must not stop the others.
-                    Err(e) if e.kind == ErrorKind::NotFound => break,
-                    Err(e) => return Err(e),
-                };
-                let items = results(&body);
-                let mut older = false;
-                for item in items {
-                    let Some(updated) = parse_time(item.get("updated_at")) else {
-                        continue;
-                    };
-                    newest = Some(newest.map_or(updated, |n| n.max(updated)));
-                    match threshold {
-                        Some(t) if updated >= t => changed.push(item),
-                        Some(_) => older = true,
-                        // First poll: start at "now", nothing is old news.
-                        None => older = true,
-                    }
-                }
-                if older || body["next_page_results"] != json!(true) {
-                    break;
-                }
-                cursor = body["next_cursor"].as_str().map(str::to_string);
+            if !inner.state["projects"][&project].is_object() {
+                inner.state["projects"][&project] = json!({});
             }
-            let Some(threshold) = threshold else {
-                let start = newest.unwrap_or_else(Utc::now);
-                inner.state["projects"][&project] = json!({"watermark": start.to_rfc3339()});
-                self.save_state(inner)?;
-                continue;
-            };
-            // Items read again only because of the overlap cost nothing: each
-            // item's last handled `updated_at` inside the window is remembered.
-            let seen = inner.state["projects"][&project]["seen"].clone();
-            changed.retain(|i| {
-                let id = i["id"].as_str().unwrap_or("");
-                seen[id].as_str() != i["updated_at"].as_str()
-            });
-            changed.sort_by_key(|i| parse_time(i.get("updated_at")));
-            let mut mark = watermark;
-            for item in changed {
-                let id = item["id"].as_str().unwrap_or("").to_string();
-                let updated = parse_time(item.get("updated_at")).unwrap();
-                let activities = self
-                    .rows(inner, &project, &id, "activities", threshold)
-                    .await;
-                let comments = self.rows(inner, &project, &id, "comments", threshold).await;
-                let (activities, comments) = match (activities, comments) {
-                    (Ok(a), Ok(c)) => (a, c),
-                    // Deleted since it was listed.
-                    (Err(e), _) | (_, Err(e)) if e.kind == ErrorKind::NotFound => (vec![], vec![]),
-                    (Err(e), _) | (_, Err(e)) => {
-                        // The watermark stays before this item; it is read again.
-                        self.record_watermark(inner, &project, mark)?;
-                        return Err(e);
-                    }
-                };
-                let needs_members = activities
-                    .iter()
-                    .any(|r| r["field"].as_str() == Some("assignees") || r["actor"].is_string());
-                if needs_members && !members_tried {
-                    members_tried = true;
-                    members = self.members(inner).await;
+            match self.poll_project(inner, &project, &mut members).await {
+                Ok(()) => {
+                    inner.state["projects"][&project]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("error");
                 }
-                let events =
-                    self.events_for(&item, &activities, &comments, threshold, members.as_ref());
-                self.append(inner, events)?;
-                mark = Some(mark.map_or(updated, |m| m.max(updated)));
-                if !inner.state["projects"][&project].is_object() {
-                    inner.state["projects"][&project] = json!({});
+                // One project the key may not read is skipped and reported;
+                // the others keep their deliveries.
+                Err(e) if e.kind == ErrorKind::Forbidden => {
+                    inner.state["projects"][&project]["error"] = json!(e.message);
                 }
-                if !inner.state["projects"][&project]["seen"].is_object() {
-                    inner.state["projects"][&project]["seen"] = json!({});
+                Err(e) => {
+                    self.save_state(inner)?;
+                    return Err(e);
                 }
-                inner.state["projects"][&project]["seen"][&id] = item["updated_at"].clone();
             }
-            self.record_watermark(inner, &project, mark)?;
+            self.save_state(inner)?;
         }
         inner.state["since"] = Value::Null;
         self.save_state(inner)?;
@@ -892,24 +844,160 @@ impl PlaneApi {
         Ok(())
     }
 
-    fn record_watermark(
+    /// One project. A sweep that needs more than `MAX_ITEM_PAGES` pages to
+    /// reach the watermark continues from where it stopped on the next cycle,
+    /// and the watermark moves only once the sweep is complete: no changed item
+    /// is ever passed over. (Items updated meanwhile move to the front, so they
+    /// are seen again rather than skipped.)
+    async fn poll_project(
         &self,
         inner: &mut Inner,
         project: &str,
-        mark: Option<DateTime<Utc>>,
+        members: &mut MembersCache,
     ) -> Result<(), SourceError> {
-        if let Some(mark) = mark {
-            let floor = mark - chrono::Duration::seconds(OVERLAP_SECONDS);
-            let mut seen = inner.state["projects"][project]["seen"]
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
-            seen.retain(|_, at| parse_time(Some(at)).is_some_and(|t| t >= floor));
-            inner.state["projects"][project] =
-                json!({"watermark": mark.to_rfc3339(), "seen": seen});
+        let watermark = parse_time(inner.state["projects"][project].get("watermark"));
+        let since_all = parse_time(inner.state.get("since"));
+        let threshold = watermark
+            .map(|w| w - chrono::Duration::seconds(OVERLAP_SECONDS))
+            .or(since_all);
+        let sweep = inner.state["projects"][project]["sweep"].clone();
+        let mut cursor: Option<String> =
+            threshold.and_then(|_| sweep["cursor"].as_str().map(str::to_string));
+        let mut sweep_max = parse_time(sweep.get("max"));
+        let mut changed: Vec<Value> = Vec::new();
+        let mut newest: Option<DateTime<Utc>> = None;
+        let mut complete = false;
+        for _ in 0..self.config.max_pages.max(1) {
+            let mut query = vec![
+                ("order_by", "-updated_at".to_string()),
+                ("expand", EXPAND_ITEM.to_string()),
+                ("per_page", ITEM_PAGE.to_string()),
+            ];
+            if let Some(c) = &cursor {
+                query.push(("cursor", c.clone()));
+            }
+            let body = match self
+                .get(inner, &format!("/projects/{project}/work-items/"), &query)
+                .await
+            {
+                Ok(body) => body,
+                // A project removed from Plane must not stop the others.
+                Err(e) if e.kind == ErrorKind::NotFound => {
+                    complete = true;
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
+            let mut older = false;
+            for item in results(&body) {
+                let Some(updated) = parse_time(item.get("updated_at")) else {
+                    continue;
+                };
+                newest = Some(newest.map_or(updated, |n| n.max(updated)));
+                match threshold {
+                    Some(t) if updated >= t => changed.push(item),
+                    // First poll: start at "now", nothing is old news.
+                    _ => older = true,
+                }
+            }
+            if older || body["next_page_results"] != json!(true) {
+                complete = true;
+                break;
+            }
+            cursor = body["next_cursor"].as_str().map(str::to_string);
         }
-        self.save_state(inner)
+        let Some(threshold) = threshold else {
+            let start = newest.unwrap_or_else(Utc::now);
+            inner.state["projects"][project] = json!({"watermark": start.to_rfc3339()});
+            return Ok(());
+        };
+        // Items read again only because of the overlap cost nothing: each
+        // item's last handled `updated_at` inside the window is remembered.
+        let seen = inner.state["projects"][project]["seen"].clone();
+        changed
+            .retain(|i| seen[i["id"].as_str().unwrap_or("")].as_str() != i["updated_at"].as_str());
+        changed.sort_by_key(|i| parse_time(i.get("updated_at")));
+        let mut failure = None;
+        for item in changed {
+            let id = item["id"].as_str().unwrap_or("").to_string();
+            let updated = parse_time(item.get("updated_at")).unwrap();
+            let rows = async {
+                let activities = self
+                    .rows(inner, project, &id, "activities", threshold)
+                    .await?;
+                let comments = self
+                    .rows(inner, project, &id, "comments", threshold)
+                    .await?;
+                Ok::<_, SourceError>((activities, comments))
+            }
+            .await;
+            let (activities, comments) = match rows {
+                Ok(rows) => rows,
+                // Deleted since it was listed.
+                Err(e) if e.kind == ErrorKind::NotFound => (vec![], vec![]),
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            };
+            let needs_members = activities
+                .iter()
+                .any(|r| r["field"].as_str() == Some("assignees") || r["actor"].is_string());
+            if needs_members && !members.tried {
+                members.tried = true;
+                members.map = self.members(inner).await;
+            }
+            let events = self.events_for(
+                &item,
+                &activities,
+                &comments,
+                threshold,
+                members.map.as_ref(),
+            );
+            self.append(inner, events)?;
+            sweep_max = Some(sweep_max.map_or(updated, |m| m.max(updated)));
+            if !inner.state["projects"][project]["seen"].is_object() {
+                inner.state["projects"][project]["seen"] = json!({});
+            }
+            inner.state["projects"][project]["seen"][&id] = item["updated_at"].clone();
+        }
+        let state = &mut inner.state["projects"][project];
+        if complete && failure.is_none() {
+            // The sweep reached the watermark: everything newer is handled.
+            if let Some(mark) = sweep_max.filter(|m| watermark.is_none_or(|w| *m > w)) {
+                let floor = mark - chrono::Duration::seconds(OVERLAP_SECONDS);
+                if let Some(seen) = state["seen"].as_object_mut() {
+                    seen.retain(|_, at| parse_time(Some(at)).is_some_and(|t| t >= floor));
+                }
+                state["watermark"] = json!(mark.to_rfc3339());
+            }
+            state.as_object_mut().unwrap().remove("sweep");
+        } else if failure.is_none() {
+            state["sweep"] = json!({"cursor": cursor, "max": sweep_max.map(|m| m.to_rfc3339())});
+        } else {
+            // Read again from the same place: processed items are in `seen`.
+            state["sweep"] =
+                json!({"cursor": sweep["cursor"], "max": sweep_max.map(|m| m.to_rfc3339())});
+        }
+        match failure {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
+}
+
+#[derive(Default)]
+struct MembersCache {
+    tried: bool,
+    map: Option<HashMap<String, Value>>,
+}
+
+/// Outside a project, a refused key means the whole source needs a new one.
+fn unauthorized(mut e: SourceError) -> SourceError {
+    if e.kind == ErrorKind::Forbidden {
+        e.kind = ErrorKind::Unauthorized;
+    }
+    e
 }
 
 #[async_trait]
@@ -950,7 +1038,7 @@ impl EventSource for PlaneApi {
             }
             let now = self.now();
             if now >= inner.next_poll {
-                let result = self.poll_plane(&mut inner).await;
+                let result = self.poll_plane(&mut inner).await.map_err(unauthorized);
                 inner.next_poll = self.now() + inner.interval;
                 result?;
                 let page = Self::page(&inner, after, limit);
@@ -977,7 +1065,8 @@ impl EventSource for PlaneApi {
         let mut inner = self.inner.lock().await;
         self.load(&mut inner);
         self.get(&mut inner, "/projects/", &[("per_page", "1".into())])
-            .await?;
+            .await
+            .map_err(unauthorized)?;
         Ok(Self::page(&inner, i64::MAX, 0))
     }
 
@@ -1028,6 +1117,10 @@ impl EventSource for PlaneApi {
 
     async fn restart(&self, start: StartFrom) -> Result<(), SourceError> {
         let mut inner = self.inner.lock().await;
+        // Read the state as the loop left it: an earlier probe on this instance
+        // loaded it before the loop was stopped, and writing that back would
+        // undo the loop's newer watermarks and log ids.
+        inner.loaded = false;
         self.load(&mut inner);
         if start == StartFrom::Keep {
             return Ok(());
@@ -1057,6 +1150,10 @@ impl EventSource for PlaneApi {
             "nextPollAt": at(inner.next_poll),
             "backoffUntil": (inner.backoff_until > self.now()).then(|| super::store::now_iso(inner.backoff_until)),
             "projects": if self.config.projects.is_empty() { json!("all") } else { json!(self.config.projects.len()) },
+            "projectErrors": inner.state["projects"].as_object().map(|p| p.iter()
+                .filter_map(|(id, v)| Some(json!({"project": id, "error": v["error"].as_str()?})))
+                .collect::<Vec<_>>()).unwrap_or_default(),
+            "sweeping": inner.state["projects"].as_object().is_some_and(|p| p.values().any(|v| v["sweep"].is_object())),
         })
     }
 }

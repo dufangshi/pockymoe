@@ -69,10 +69,13 @@ impl Supervisor {
                     "SELECT EXISTS(SELECT 1 FROM kv INDEXED BY mailbox_open_idx WHERE {UNSEEN} AND julianday(json_extract(value,'$.remindAfter')) <= julianday(?2))"
                 ), params![mailbox, now], |r| r.get(0))?;
                 if !due { return Ok(false); }
-                let summaries = mail.iter().take(5).map(|m| format!("- {}: {}",
-                    m["kind"].as_str().unwrap_or("status"),
-                    m["subject"].as_str().unwrap_or("Inbox message").chars().take(120).collect::<String>()
-                )).collect::<Vec<_>>().join("\n");
+                let summaries = mail.iter().take(5).map(|m| match crate::interaction::inbox::plugin_mail_label(m) {
+                    // A plugin's subject can carry text other people wrote.
+                    Some(label) => format!("- plugin: {label}"),
+                    None => format!("- {}: {}",
+                        m["kind"].as_str().unwrap_or("status"),
+                        m["subject"].as_str().unwrap_or("Inbox message").chars().take(120).collect::<String>()),
+                }).collect::<Vec<_>>().join("\n");
                 let prompt = format!(
                     "[Pockymoe inbox reminder: unread mail has waited at least 10 minutes]\n{} messages are waiting in your inbox.\n{summaries}\n\nRead them with `pockymoe inbox` and `pockymoe inbox read MESSAGE_ID`. Handle questions and results within your existing task scope; acknowledge only messages you have handled. Reading is not acknowledgement. This is one batched reminder, not a new assignment.", mail.len()
                 );

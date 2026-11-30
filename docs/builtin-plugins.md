@@ -16,7 +16,8 @@ remain unchanged for compatibility.
 
 The trait supplies the descriptor, default enabled state, default settings,
 settings validation, declared actions, input validation and asynchronous action
-handler. Typed validation belongs to the plugin. Descriptors report availability;
+handler. `check_references` checks saved settings against the device when they
+are saved (Content Quality and Plane refuse a saved connection of the wrong kind). Typed validation belongs to the plugin. Descriptors report availability;
 unavailable plugins cannot be enabled or invoked.
 
 Settings have device defaults and optional per-thread overrides. They must not

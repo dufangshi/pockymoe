@@ -33,7 +33,9 @@ pub const CHANGES_MAX: usize = 20;
 pub const BODY_MAX: usize = 4000;
 pub const DATA_MAX: usize = 12000;
 
-pub const DEFAULT_SUBJECT: &str = "Plane {identifier}: {title}";
+/// No free text by default: a subject is shown outside the data fence (inbox
+/// listings). A rule can still add `{title}` and the other subject fields.
+pub const DEFAULT_SUBJECT: &str = "Plane {identifier}: {event}";
 pub const DEFAULT_BODY: &str =
     "Plane work item {identifier} matched rule \"{rule}\" ({event}). Link: {url}";
 

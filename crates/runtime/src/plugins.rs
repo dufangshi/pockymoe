@@ -212,6 +212,11 @@ pub trait BuiltinPlugin: Send + Sync {
     }
     /// After the device switch changed.
     async fn enabled_changed(&self, _supervisor: &Arc<Supervisor>, _enabled: bool) {}
+    /// Checks of settings against the device (a referenced saved connection's
+    /// kind), run when settings are saved. `validate_settings` stays pure.
+    fn check_references(&self, _supervisor: &Supervisor, _values: &Value) -> Result<()> {
+        Ok(())
+    }
     /// `capabilities.scopes`. A device-only plugin (`["device"]`) has no
     /// per-conversation switch or settings.
     fn scopes(&self) -> &'static [&'static str] {
@@ -640,6 +645,7 @@ impl Supervisor {
     ) -> Result<PluginSettings> {
         let plugin = self.plugins.get(id)?;
         validate_settings(plugin.as_ref(), &settings.values)?;
+        plugin.check_references(self, &settings.values)?;
         let available = self.plugins.availability(self);
         self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -698,6 +704,7 @@ impl Supervisor {
         let plugin = self.plugins.get(id)?;
         if let Some(values) = &input.values {
             validate_settings(plugin.as_ref(), values)?;
+            plugin.check_references(self, values)?;
         }
         let available = self.plugins.availability(self);
         self.db.with(|conn| {

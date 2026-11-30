@@ -163,7 +163,7 @@ test('connect, write rules in the form, and deliver Plane changes as mail and a 
 
     await expect.poll(async () => (await cli(request, { operation: 'inbox', threadId: mail, all: true })).messages.length, { timeout: 60_000 }).toBe(2);
     const messages = (await cli(request, { operation: 'inbox', threadId: mail, all: true })).messages as Array<Record<string, string>>;
-    expect(messages.map(m => m.subject)).toEqual(['Plane PROJ-2: Crash 2 when saving', 'Plane PROJ-2: Crash 2 when saving']);
+    expect(messages.map(m => m.subject).sort()).toEqual(['Plane PROJ-2: commented', 'Plane PROJ-2: created']);
     expect(messages.every(m => m.fromPlugin === 'pockymoe.plane')).toBe(true);
     // The task started a turn in the work thread, with the provenance preface.
     await page.goto(`/threads/${work}`);

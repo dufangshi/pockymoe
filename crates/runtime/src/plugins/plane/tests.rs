@@ -1442,3 +1442,63 @@ async fn a_different_source_restarts_at_now() {
     assert_eq!(c.sender.count(), 1, "events before the switch are not sent");
     assert_eq!(c.state()["cursor"], 2);
 }
+
+#[tokio::test]
+async fn a_corrupt_state_does_not_crash_the_loop() {
+    let c = Case::new();
+    let mut state = c.state();
+    state["rules"] = json!({"bugs": "garbage"});
+    state["pending"] = json!({"x": 7});
+    state["errors"] = json!("nope");
+    c.store.save_state(&state).unwrap();
+    c.source.add(vec![created(1)]);
+    let out = c.ok().await;
+    assert_eq!(out["delivered"], 1);
+    assert_eq!(c.state()["rules"]["bugs"]["delivered"], 1);
+}
+
+#[test]
+fn the_journal_is_compacted_only_when_worth_it_and_at_most_hourly() {
+    use super::store::{JOURNAL_COMPACT_INTERVAL, JOURNAL_COMPACT_LINES, JOURNAL_KEEP_SECONDS};
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let now = 2_000_000_000.0;
+    // Only `once` records: nothing can go, so the file is never rewritten.
+    let once: Vec<Value> = (0..JOURNAL_COMPACT_LINES)
+        .map(|i| json!({"k": format!("o{i}"), "t": "once", "ts": 1.0}))
+        .collect();
+    store.append_journal(&once).unwrap();
+    let modified = std::fs::metadata(store.path("journal.jsonl"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(!store.compact_journal(Some(10), now).unwrap());
+    assert_eq!(
+        std::fs::metadata(store.path("journal.jsonl"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        modified
+    );
+    // Old delivery records behind the cursor: compacted, but not again within the hour.
+    let old: Vec<Value> = (0..JOURNAL_COMPACT_LINES).map(|i| json!({"k": format!("d{i}"), "t": "delivered", "eventId": 1, "ts": now - JOURNAL_KEEP_SECONDS - 10.0})).collect();
+    store.append_journal(&old).unwrap();
+    assert!(
+        !store.compact_journal(Some(10), now + 1.0).unwrap(),
+        "within the hour of the last check"
+    );
+    assert!(store
+        .compact_journal(Some(10), now + JOURNAL_COMPACT_INTERVAL + 1.0)
+        .unwrap());
+    assert_eq!(
+        store.journal().len(),
+        JOURNAL_COMPACT_LINES,
+        "the once records stay"
+    );
+    // A write from elsewhere (another store) is seen: the cache follows the file.
+    Store::open(dir.path())
+        .unwrap()
+        .append_journal(&[json!({"k": "x", "t": "once", "ts": 1.0})])
+        .unwrap();
+    assert!(store.journal().contains_key("x"));
+}
