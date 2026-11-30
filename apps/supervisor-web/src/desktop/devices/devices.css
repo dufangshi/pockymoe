@@ -317,7 +317,7 @@
 .pd-group-segment { flex-wrap: wrap; }
 .pd-search-box { display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 8px; margin-left: auto; border: 1px solid var(--theme-border); border-radius: var(--pd-radius); background: var(--theme-panel); color: var(--theme-fg-muted); min-width: 150px; max-width: 240px; }
 .pd-search-box:has(input:focus) { border-color: var(--theme-accent-solid); color: var(--theme-fg); }
-.pd-search-box input { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--theme-fg); font: inherit; font-size: 11px; outline: none; }
+.pd-search-box input:not([type='checkbox']):not([type='radio']) { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--theme-fg); font: inherit; font-size: 11px; outline: none; }
 .pd-search-box input::placeholder { color: var(--theme-fg-muted); }
 .pd-search-clear { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; border: 0; border-radius: 3px; background: transparent; color: var(--theme-fg-muted); }
 .pd-fleet-notice { margin-bottom: 10px; padding: 6px 10px; border: 1px solid var(--theme-border); border-radius: var(--pd-radius); background: var(--theme-panel); color: var(--theme-fg-muted); font-size: 11px; }

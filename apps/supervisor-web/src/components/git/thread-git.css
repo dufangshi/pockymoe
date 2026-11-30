@@ -26,7 +26,7 @@
 
 .thread-git-panel code,
 .thread-git-patch pre,
-.thread-git-base input {
+.thread-git-base input:not([type='checkbox']):not([type='radio']) {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
 }
 
@@ -300,7 +300,7 @@
   color: var(--theme-fg-muted);
 }
 
-.thread-git-popover-search input {
+.thread-git-popover-search input:not([type='checkbox']):not([type='radio']) {
   flex: 1;
   min-width: 0;
   height: 26px;
@@ -599,7 +599,7 @@
 .thread-git-commit-bar-subject { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .thread-git-base label { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; color: var(--theme-fg-muted); }
 
-.thread-git-base input {
+.thread-git-base input:not([type='checkbox']):not([type='radio']) {
   flex: 1;
   width: 100%;
   min-width: 0;
@@ -1387,7 +1387,7 @@
   color: var(--theme-fg-muted);
 }
 
-.thread-git-find-bar input {
+.thread-git-find-bar input:not([type='checkbox']):not([type='radio']) {
   flex: 1 1 auto;
   min-width: 80px;
   height: 26px;
@@ -1891,7 +1891,7 @@
   .thread-git-top-views .product-segment { min-height: 40px; font-size: 13px; }
   .thread-git-recent { min-height: 40px; }
   .thread-git-link, .thread-git-all, .thread-git-button { min-height: 40px; }
-  .thread-git-base input { min-height: 40px; font-size: 16px; }
+  .thread-git-base input:not([type='checkbox']):not([type='radio']) { min-height: 40px; font-size: 16px; }
   .thread-git-commit-field textarea { font-size: 16px; }
   .thread-git-commit-submit, .thread-git-commit-caret { min-height: 40px; }
   .thread-git-commit-caret { width: 40px; }

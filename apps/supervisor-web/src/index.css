@@ -55,7 +55,7 @@
 .workbench-search { position: relative; min-width: 0; width: 100%; }
 .workbench-search-field { display: flex; align-items: center; gap: 8px; padding-left: 10px; height: 34px; border: 1px solid var(--theme-border-strong); border-radius: 8px; background: var(--theme-surface); color: var(--theme-fg-muted); }
 .workbench-search-field:has(:focus-visible, input:focus, textarea:focus, select:focus, [contenteditable="true"]:focus) { border-color: var(--theme-accent-solid); }
-.workbench-search-field input { flex: 1; min-width: 0; width: 100%; outline: none; border: 0; background: transparent; color: var(--theme-fg); font-size: 14px; }
+.workbench-search-field input:not([type='checkbox']):not([type='radio']) { flex: 1; min-width: 0; width: 100%; outline: none; border: 0; background: transparent; color: var(--theme-fg); font-size: 14px; }
 .thread-ui-shell .matter-workbench .workbench-search-field button { width: 30px; height: 30px; flex-shrink: 0; }
 /* Scope: our own small menu at the field's start, inside its rounded edge. */
 .workbench-search-scope-picker { position: relative; flex-shrink: 0; align-self: stretch; display: flex; margin-left: -10px; }
