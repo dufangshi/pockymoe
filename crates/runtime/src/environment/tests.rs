@@ -2,18 +2,42 @@ use super::*;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+/// In-process Dokploy v0.30.6. Shared with `crate::sandbox` tests, which use
+/// the `supervisor` service shape, named volumes and `composeStatus`.
 #[derive(Default)]
-struct FixtureState {
-    compose: Option<Value>,
+pub(crate) struct FixtureState {
+    pub(crate) compose: Option<Value>,
     container: Option<Value>,
-    calls: Vec<(String, Value)>,
+    pub(crate) calls: Vec<(String, Value)>,
     ignore_lifecycle: bool,
-    lose_create_response: bool,
-    hide_compose: bool,
+    pub(crate) lose_create_response: bool,
+    pub(crate) hide_compose: bool,
     ignore_quiesce: bool,
     daemon_id: Option<String>,
     quiesce_calls: Vec<QuiesceTarget>,
     hold_next_deploy_response: bool,
+    /// Docker named volumes on the fixture's server.
+    pub(crate) volumes: std::collections::BTreeSet<String>,
+    /// Environment of the running `supervisor` service (sandboxes).
+    pub(crate) sandbox_running: Option<Value>,
+    /// The next deployment job ends with `composeStatus: error`.
+    pub(crate) fail_next_deploy: bool,
+}
+
+fn declared_volumes(compose: &Value) -> Vec<String> {
+    let yaml: Value = compose["composeFile"]
+        .as_str()
+        .and_then(|v| serde_yaml::from_str(v).ok())
+        .unwrap_or(Value::Null);
+    yaml["volumes"]
+        .as_object()
+        .map(|volumes| {
+            volumes
+                .values()
+                .filter_map(|v| v["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 struct FixtureDocker(Arc<Mutex<FixtureState>>);
@@ -127,7 +151,7 @@ impl EnvironmentDocker for FixtureDocker {
     }
 }
 
-async fn api_fixture() -> (
+pub(crate) async fn api_fixture() -> (
     String,
     Arc<Mutex<FixtureState>>,
     tokio::task::JoinHandle<()>,
@@ -220,23 +244,40 @@ async fn api_fixture() -> (
                         }
                         "/api/compose.deploy" => {
                             hold_response = std::mem::take(&mut state.hold_next_deploy_response);
-                            let command = state.compose.as_ref().unwrap()["command"]
-                                .as_str()
-                                .unwrap_or("")
-                                .to_owned();
-                            if command.ends_with(" down --remove-orphans") {
+                            let failed = std::mem::take(&mut state.fail_next_deploy);
+                            let compose = state.compose.as_mut().unwrap();
+                            compose["composeStatus"] = json!(if failed { "error" } else { "done" });
+                            let command = compose["command"].as_str().unwrap_or("").to_owned();
+                            if failed {
+                                // A failed job leaves the server as it was.
+                            } else if let Some(names) = command.strip_prefix("volume rm -f ") {
+                                for name in names.split(' ') {
+                                    state.volumes.remove(name);
+                                }
+                            } else if command.ends_with(" down --remove-orphans") {
+                                state.sandbox_running = None;
                                 if !state.ignore_lifecycle {
                                     state.container = None;
                                 }
                             } else if command.ends_with(" stop") {
+                                state.sandbox_running = None;
                                 if !state.ignore_lifecycle {
                                     if let Some(container) = &mut state.container {
                                         container["State"]["Running"] = json!(false);
                                     }
                                 }
                             } else {
-                                state.container =
-                                    Some(container_fixture(state.compose.as_ref().unwrap()));
+                                let compose = state.compose.clone().unwrap();
+                                let yaml: Value =
+                                    serde_yaml::from_str(compose["composeFile"].as_str().unwrap())
+                                        .unwrap();
+                                if yaml["services"]["supervisor"].is_object() {
+                                    state.volumes.extend(declared_volumes(&compose));
+                                    state.sandbox_running =
+                                        Some(yaml["services"]["supervisor"]["environment"].clone());
+                                } else {
+                                    state.container = Some(container_fixture(&compose));
+                                }
                             }
                             json!(true)
                         }
@@ -249,6 +290,16 @@ async fn api_fixture() -> (
                             json!(true)
                         }
                         "/api/compose.delete" => {
+                            if payload["deleteVolumes"] == true {
+                                for name in state
+                                    .compose
+                                    .as_ref()
+                                    .map(declared_volumes)
+                                    .unwrap_or_default()
+                                {
+                                    state.volumes.remove(&name);
+                                }
+                            }
                             state.compose = None;
                             state.container = None;
                             json!(true)
@@ -305,6 +356,8 @@ fn connection(base_url: &str, root: &Path) -> UpdateEnvironmentConnectionRequest
         memory_limit_bytes: 256 * 1024 * 1024,
         pids_limit: 128,
         nofile_limit: 1024,
+        purposes: None,
+        dokploy_server_id: None,
     }
 }
 
