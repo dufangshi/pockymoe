@@ -942,10 +942,14 @@ impl Supervisor {
                 |row| Ok((row.get::<_, Option<String>>(0)?,row.get::<_, Option<String>>(1)?,row.get::<_, Option<String>>(2)?,row.get::<_, Option<String>>(3)?,row.get::<_, Option<String>>(4)?)),
             ).optional()?;
             let Some((model, effort, previous, pricing_model, tier)) = row else { return Ok(None); };
-            let reported_model = raw.get("model").and_then(Value::as_str).filter(|model| !model.is_empty());
-            let model = reported_model.map(crate::usage::model_name).or(model);
+            let reported_model = raw
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|model| !model.is_empty() && *model != "<synthetic>");
+            let model = crate::usage::prefer_concrete_model(reported_model, model.as_deref());
             let effort = raw.get("reasoningEffort").and_then(Value::as_str).map(str::to_string).or(effort);
-            let pricing_model = reported_model.map(crate::usage::model_name).or(pricing_model);
+            let pricing_model =
+                crate::usage::prefer_concrete_model(reported_model, pricing_model.as_deref());
             let tier = raw.get("pricingTierKey").and_then(Value::as_str).filter(|tier| matches!(*tier,"standard" | "fast")).map(str::to_string).or(tier);
             let previous = previous.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
             if let Some(speed) = previous.as_ref().and_then(|v| v.get("generationSpeed")) {
@@ -1513,7 +1517,7 @@ impl Supervisor {
                               CASE WHEN tt.status='inProgress'
                                    AND t.status='running' THEN ?2 END), ?2))
                          - julianday(?1)) * 86400000,
-                        tt.token_usage_json, COALESCE(tt.pricing_model_key, tt.model),
+                        tt.token_usage_json, tt.pricing_model_key, tt.model,
                         tt.pricing_tier_key, tt.started_at, tt.origin
                  FROM thread_turns tt JOIN threads t ON t.id = tt.thread_id
                  WHERE tt.history_copy_of IS NULL
@@ -1555,10 +1559,12 @@ impl Supervisor {
                 let sum = sums.last_mut().expect("pushed above");
                 sum.entry.turns += 1;
                 let usage=row.get::<_,Option<String>>(3)?.and_then(|raw|serde_json::from_str::<Value>(&raw).ok());
-                let model=row.get::<_,Option<String>>(4)?;
-                let tier=row.get::<_,Option<String>>(5)?;
-                let at=row.get::<_,Option<String>>(6)?;
-                let origin:String=row.get(7)?;
+                let pricing_model=row.get::<_,Option<String>>(4)?;
+                let raw_model=row.get::<_,Option<String>>(5)?;
+                let model=crate::usage::prefer_concrete_model(pricing_model.as_deref(),raw_model.as_deref());
+                let tier=row.get::<_,Option<String>>(6)?;
+                let at=row.get::<_,Option<String>>(7)?;
+                let origin:String=row.get(8)?;
                 *sum.by_origin.entry(origin).or_default()+=1;
                 let parts=crate::usage_accounting::components(usage.as_ref(),model.as_deref(),tier.as_deref(),&catalog,at.as_deref());
                 sum.usage_sum.add_turn(&parts);
@@ -2336,6 +2342,7 @@ impl Supervisor {
             return Ok(());
         }
         let now = now_rfc3339();
+        let catalog = self.model_pricing();
         self.db.with(|conn| {
             let transaction = conn.unchecked_transaction()?;
             for (index, turn) in session.turns.iter().enumerate() {
@@ -2349,16 +2356,24 @@ impl Supervisor {
                     .iter()
                     .find(|item| item.kind == "userMessage")
                     .map(|item| item.text.as_str());
-                let token_usage_json = turn
-                    .token_usage
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?;
+                let mut usage_val = turn.token_usage.clone();
+                let (resolved_model, pricing_model_key, pricing_tier_key) =
+                    crate::usage::resolve_persisted_turn_pricing(
+                        usage_val.as_mut(),
+                        turn.model.as_deref(),
+                        None,
+                        false,
+                        None,
+                        &catalog,
+                        turn.started_at.as_deref(),
+                    );
+                let token_usage_json = usage_val.as_ref().map(serde_json::to_string).transpose()?;
                 transaction.execute(
                     "INSERT INTO thread_turns(
                        id, thread_id, status, error, model, reasoning_effort,
-                       token_usage_json, display_prompt, started_at, ordinal, completed_at
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                       token_usage_json, pricing_model_key, pricing_tier_key,
+                       display_prompt, started_at, ordinal, completed_at
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
                     params![
                         turn_id,
                         thread_id,
@@ -2368,9 +2383,11 @@ impl Supervisor {
                             turn.status.to_string()
                         },
                         turn.error.clone(),
-                        turn.model.clone(),
+                        resolved_model.as_deref().or(turn.model.as_deref()),
                         turn.reasoning_effort.clone(),
                         token_usage_json,
+                        pricing_model_key,
+                        pricing_tier_key,
                         display_prompt,
                         turn.started_at.clone(),
                         (index as i64) + 1,
@@ -2381,7 +2398,7 @@ impl Supervisor {
                     &transaction,
                     thread_id,
                     &turn_id,
-                    turn.model.as_deref(),
+                    resolved_model.as_deref().or(turn.model.as_deref()),
                     turn.reasoning_effort.as_deref(),
                     display_prompt,
                     turn.started_at.as_deref(),
@@ -2778,6 +2795,7 @@ impl Supervisor {
                 .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
                 .map(|t| t.timestamp_millis())
         };
+        let catalog = self.model_pricing();
         for turn in turns.iter_mut().filter(|turn| {
             turn.status != "inProgress"
                 && usage_needs_hydration(turn)
@@ -2812,26 +2830,52 @@ impl Supervisor {
             let Some(source) = source.filter(|source| source.token_usage.is_some()) else {
                 continue;
             };
-            let usage = source.token_usage.as_ref().unwrap();
-            turn.model = source.model.clone().or(turn.model.take());
+            let mut usage = source.token_usage.clone().unwrap();
+            let (existing_pricing_model, existing_tier): (Option<String>, Option<String>) = self
+                .db
+                .with(|conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT pricing_model_key, pricing_tier_key FROM thread_turns WHERE id=?1 AND thread_id=?2",
+                            params![turn.id, thread.id],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?
+                        .unwrap_or((None, None)))
+                })?;
+            let (resolved_model, pricing_model_key, pricing_tier_key) =
+                crate::usage::resolve_persisted_turn_pricing(
+                    Some(&mut usage),
+                    source.model.as_deref().or(turn.model.as_deref()),
+                    existing_pricing_model.as_deref(),
+                    thread.fast_mode,
+                    existing_tier.as_deref(),
+                    &catalog,
+                    turn.started_at.as_deref(),
+                );
+            turn.model = resolved_model.or(turn.model.take());
             turn.reasoning_effort = source
                 .reasoning_effort
                 .clone()
                 .or(turn.reasoning_effort.take());
-            turn.price_estimate = if grok {
-                crate::usage::estimate_price_with_catalog(
-                    usage,
-                    turn.model.as_deref(),
-                    None,
-                    &self.model_pricing(),
-                    turn.started_at.as_deref(),
-                )
-            } else {
-                source.price_estimate.clone()
-            };
-            turn.token_usage = crate::usage::public_usage(usage);
+            turn.price_estimate = usage
+                .get("priceEstimate")
+                .cloned()
+                .or_else(|| (!grok).then(|| source.price_estimate.clone()).flatten());
+            turn.token_usage = crate::usage::public_usage(&usage);
             self.db.with(|conn| {
-                conn.execute("UPDATE thread_turns SET token_usage_json=?1,model=COALESCE(?2,model),reasoning_effort=COALESCE(?3,reasoning_effort) WHERE id=?4 AND thread_id=?5 AND (token_usage_json IS NULL OR (json_extract(token_usage_json,'$.total.totalTokens')<json_extract(token_usage_json,'$.last.totalTokens')))",params![serde_json::to_string(usage)?,turn.model,turn.reasoning_effort,turn.id,thread.id])?;
+                conn.execute(
+                    "UPDATE thread_turns SET token_usage_json=?1,model=COALESCE(?2,model),reasoning_effort=COALESCE(?3,reasoning_effort),pricing_model_key=COALESCE(?4,pricing_model_key),pricing_tier_key=COALESCE(pricing_tier_key,?5) WHERE id=?6 AND thread_id=?7 AND (token_usage_json IS NULL OR (json_extract(token_usage_json,'$.total.totalTokens')<json_extract(token_usage_json,'$.last.totalTokens')))",
+                    params![
+                        serde_json::to_string(&usage)?,
+                        turn.model,
+                        turn.reasoning_effort,
+                        pricing_model_key,
+                        pricing_tier_key,
+                        turn.id,
+                        thread.id
+                    ],
+                )?;
                 Ok(())
             })?;
         }
@@ -4286,6 +4330,7 @@ impl Supervisor {
         let new_id = Uuid::new_v4().to_string();
         let now = now_rfc3339();
         let title = format!("{} / fork", detail.thread.title);
+        let catalog = self.model_pricing();
         self.db.with(|conn| {
             conn.execute(
                 "INSERT INTO threads(id, workspace_id, provider, agent_id, provider_session_id, source, title, model,
@@ -4318,24 +4363,49 @@ impl Supervisor {
                     .iter()
                     .find(|item| item.kind == "userMessage")
                     .map(|item| item.text.as_str());
-                let token_usage_json = turn
-                    .token_usage
-                    .as_ref()
-                    .map(serde_json::to_string)
-                    .transpose()?;
+                let (source_usage, source_pricing_model, source_pricing_tier): (
+                    Option<String>,
+                    Option<String>,
+                    Option<String>,
+                ) = conn
+                    .query_row(
+                        "SELECT token_usage_json, pricing_model_key, pricing_tier_key FROM thread_turns WHERE id=?1",
+                        params![turn.id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?
+                    .unwrap_or((None, None, None));
+                let mut usage_val = source_usage
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .or_else(|| turn.token_usage.clone());
+                let (resolved_model, pricing_model_key, pricing_tier_key) =
+                    crate::usage::resolve_persisted_turn_pricing(
+                        usage_val.as_mut(),
+                        turn.model.as_deref(),
+                        source_pricing_model.as_deref(),
+                        detail.thread.fast_mode,
+                        source_pricing_tier.as_deref(),
+                        &catalog,
+                        turn.started_at.as_deref(),
+                    );
+                let token_usage_json = usage_val.as_ref().map(serde_json::to_string).transpose()?;
                 conn.execute(
                     "INSERT INTO thread_turns(
                        id, thread_id, status, error, model, reasoning_effort,
-                       token_usage_json, display_prompt, started_at, ordinal, completed_at, history_copy_of
-                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                       token_usage_json, pricing_model_key, pricing_tier_key,
+                       display_prompt, started_at, ordinal, completed_at, history_copy_of
+                     ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
                     params![
                         new_turn_id,
                         new_id,
                         turn.status.as_str(),
                         turn.error,
-                        turn.model,
+                        resolved_model.as_deref().or(turn.model.as_deref()),
                         turn.reasoning_effort,
                         token_usage_json,
+                        pricing_model_key,
+                        pricing_tier_key,
                         display_prompt,
                         turn.started_at,
                         ordinal as i64 + 1,
@@ -4896,7 +4966,10 @@ fn turn_meta_row(row: &rusqlite::Row<'_>, catalog: &Value) -> rusqlite::Result<T
         .get::<_, Option<String>>(5)?
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
     let model = row.get::<_, Option<String>>(3)?;
-    let pricing_model = row.get::<_, Option<String>>(8)?.or(model.clone());
+    let pricing_model = crate::usage::prefer_concrete_model(
+        row.get::<_, Option<String>>(8)?.as_deref(),
+        model.as_deref(),
+    );
     let tier = row.get::<_, Option<String>>(9)?;
     let price_estimate = stored_usage.as_ref().and_then(|usage| {
         crate::usage::estimate_price_with_catalog(

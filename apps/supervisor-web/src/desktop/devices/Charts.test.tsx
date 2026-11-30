@@ -8,7 +8,10 @@ import type { StatsSummary } from './model';
 import type { DesktopIndex } from '../data/types';
 import type { UsageSource } from './usage';
 
-afterEach(() => setLocale('en', false));
+afterEach(() => {
+  window.sessionStorage.clear();
+  setLocale('en', false);
+});
 
 const emptyIndex: DesktopIndex = {
   accountId: 'a',
@@ -217,22 +220,39 @@ it('renders stacked trends, cache hit curve with zero-input gaps, activity heatm
   fireEvent.click(trendPanel.querySelector('[aria-label="Stack by"] button:nth-child(3)')!);
   expect(screen.getByTestId('trend-stacked-legend')).toHaveTextContent('Main polish');
 
-  // Cache hit rate curve splits Claude into 2 path segments across the zero-input gap day (2026-11-27).
+  // Cache hit rate curve splits Claude into 2 distinct SVG path elements across the zero-input gap day (2026-11-27).
   const cachePanel = screen.getByTestId('cache-hit-panel');
   const claudeGroup = cachePanel.querySelector('[data-cache-series="claude"]');
   expect(claudeGroup).toHaveAttribute('data-segment-count', '2');
+  expect(claudeGroup?.querySelectorAll('path')).toHaveLength(2);
   // No point marker rendered on gap bucket index 2 for Claude.
   expect(cachePanel.querySelector('[data-cache-point="claude:2"]')).toBeNull();
   // Point marker IS rendered on bucket index 2 for Gemini (single isolated point, 0 path segments).
   expect(cachePanel.querySelector('[data-cache-point="gemini:2"]')).not.toBeNull();
   expect(cachePanel.querySelector('[data-cache-series="gemini"]')).toHaveAttribute('data-segment-count', '0');
 
-  // Hovering gap bucket displays crosshair and "No input" for Claude while showing Gemini's rate.
+  // Hovering gap bucket displays crosshair, "No input" for Claude, and Gemini's rate + sample count + low-sample mark.
   const hitTargets = cachePanel.querySelectorAll('svg rect[role="button"]');
   fireEvent.mouseEnter(hitTargets[2]!);
   expect(screen.getByTestId('cache-crosshair')).toBeVisible();
   expect(screen.getByTestId('cache-hit-readout')).toHaveTextContent('No input');
   expect(screen.getByTestId('cache-hit-readout')).toHaveTextContent('60.0%');
+  expect(screen.getByTestId('cache-hit-readout')).toHaveTextContent('2 turns');
+  expect(screen.getByTestId('cache-hit-readout')).toHaveTextContent('low sample');
+  // Low-sample point is drawn hollow with data-low-sample="true", and no colliding SVG end labels are rendered.
+  expect(cachePanel.querySelector('[data-cache-point="gemini:2"]')).toHaveAttribute('data-low-sample', 'true');
+  expect(cachePanel.querySelector('.pd-end-label-text')).toBeNull();
+
+  // Cache-hit legend highlights and toggles series visibility.
+  const cacheLegend = screen.getByTestId('cache-hit-legend');
+  const geminiLegendBtn = cacheLegend.querySelector('[data-legend-id="gemini"]') as HTMLButtonElement;
+  fireEvent.mouseEnter(geminiLegendBtn);
+  expect(cachePanel.querySelector('[data-cache-series="gemini"]')).toHaveAttribute('data-highlighted', 'true');
+  expect(cachePanel.querySelector('[data-cache-series="claude"]')).toHaveAttribute('data-dimmed', 'true');
+  fireEvent.click(geminiLegendBtn);
+  expect(cachePanel.querySelector('[data-cache-series="gemini"]')).toBeNull();
+  fireEvent.click(cacheLegend.querySelector('.pd-legend-reset')!);
+  expect(cachePanel.querySelector('[data-cache-series="gemini"]')).not.toBeNull();
 
   // Side summary table shows whole-range hit rate and neutral delta vs previous period.
   expect(cachePanel.querySelector('.pd-cache-side-table')).toHaveTextContent('85.0%'); // 6800 / 8000
@@ -244,20 +264,75 @@ it('renders stacked trends, cache hit curve with zero-input gaps, activity heatm
   fireEvent.click(cachePanel.querySelector('.pd-table-toggle')!);
   expect(cachePanel.querySelector('.pd-chart-data-table')).toBeVisible();
 
-  // Activity heatmap renders 7x24=168 accessible cells and updates readout on click.
+  // Activity heatmap renders 7x24=168 accessible cells, interactive intensity legend, and updates readout on click.
   const heatmap = screen.getByTestId('activity-heatmap-panel');
   const cells = heatmap.querySelectorAll('.pd-heatmap-cell');
   expect(cells).toHaveLength(168);
   const mon14 = heatmap.querySelector('[aria-label="Mon 14:00 — 5 turns"]')!;
   fireEvent.click(mon14);
   expect(screen.getByTestId('heatmap-readout')).toHaveTextContent('Mon 14:00 — 5 turns');
+  const actLegend = screen.getByTestId('activity-legend');
+  const zeroBandBtn = actLegend.querySelector('[data-legend-id="level-0"]') as HTMLButtonElement;
+  fireEvent.focus(zeroBandBtn);
+  expect(mon14).toHaveAttribute('data-dimmed', 'true');
+  fireEvent.blur(zeroBandBtn);
 
-  // Efficiency table displays speed & TTFT only for models with trustworthy snapshots.
-  const eff = screen.getByTestId('efficiency-panel');
-  expect(eff).toHaveTextContent('80 tok/s'); // 2000 * 1000 / 25000
-  expect(eff).toHaveTextContent('1.2 s'); // 3600 / 3
-  const rows = eff.querySelectorAll('tbody tr');
-  expect(rows[1]).toHaveTextContent('—'); // gemini has speedTurns = 0
+  // Separate efficiency table is merged into the model breakdown table and no longer duplicated in UsageTrends.
+  expect(screen.queryByTestId('efficiency-panel')).toBeNull();
+});
+
+it('lists folded models in the Other tooltip and toggles stacked trend series via legend', () => {
+  setLocale('en', false);
+  // Create 14 distinct models so models past the 12-slot palette fold into "__other__".
+  const modelEntries = Array.from({ length: 14 }, (_, i) => ({
+    model: `m-${String(i).padStart(2, '0')}-model`,
+    turns: 1,
+    tokens: 1000 * (14 - i),
+    inputTokens: 800 * (14 - i),
+    cachedTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 200 * (14 - i),
+    costUsd: 0.1 * (14 - i),
+    unpricedTokens: 0,
+  }));
+  const summary: StatsSummary = {
+    ...makeTrendSummary(),
+    byModel: modelEntries,
+    series: [{
+      key: '2026-11-29',
+      turns: 14,
+      tokens: modelEntries.reduce((s, m) => s + m.tokens, 0),
+      inputTokens: modelEntries.reduce((s, m) => s + m.inputTokens, 0),
+      cachedTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: modelEntries.reduce((s, m) => s + m.outputTokens, 0),
+      costUsd: 10,
+      unpricedTokens: 0,
+      byModel: modelEntries,
+      byFamily: [],
+    }],
+  };
+  const source: UsageSource = { deviceId: 'u', name: 'Mac', summary };
+  render(
+    <UsageColors deviceIds={['u']} metrics={{ u: { summaries: { '7d': summary }, unavailable: false, partial: false } }}>
+      <UsageTrends sources={[source]} index={emptyIndex} range="7d" metric="tokens" origin="" timeZone="UTC" />
+    </UsageColors>,
+  );
+
+  const legend = screen.getByTestId('trend-stacked-legend');
+  const otherBtn = legend.querySelector('[data-legend-id="__other__"]') as HTMLButtonElement;
+  expect(otherBtn).not.toBeNull();
+  fireEvent.focus(otherBtn);
+  expect(screen.getByRole('tooltip')).toHaveTextContent('Includes 3 items:');
+  expect(screen.getByRole('tooltip')).toHaveTextContent('m-11-model');
+  expect(screen.getByRole('tooltip')).toHaveTextContent('m-12-model');
+  expect(screen.getByRole('tooltip')).toHaveTextContent('m-13-model');
+
+  // Toggle top model off and confirm its bar segment disappears.
+  const firstBtn = legend.querySelector('[data-legend-id="m-00-model"]') as HTMLButtonElement;
+  expect(document.querySelector('[data-trend-segment="m-00-model"]')).not.toBeNull();
+  fireEvent.click(firstBtn);
+  expect(document.querySelector('[data-trend-segment="m-00-model"]')).toBeNull();
 });
 
 it('renders single-row activity strip, Now tick and partial last bucket for rolling 24h and 1h windows', () => {

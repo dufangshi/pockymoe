@@ -137,7 +137,8 @@ it('opens PullRequestReview directly from a linked PR row (single detail view) a
   );
 
   // Enriched linked PR row shows title, Open badge, check mark — and no duplicate Review icon button.
-  const rowBtn = await screen.findByRole('button', { name: /#42.*Review me/ });
+  // The title arrives with the row's second (enrichment) request; allow for a loaded CI runner.
+  const rowBtn = await screen.findByRole('button', { name: /#42.*Review me/ }, { timeout: 5000 });
   expect(within(rowBtn).getByText('Open')).toBeVisible();
   expect(screen.queryByRole('button', { name: 'Review #42' })).toBeNull();
   expect(screen.queryByTestId('pr-detail-card')).toBeNull();

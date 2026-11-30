@@ -4,6 +4,13 @@ import { Download, LogIn, RefreshCw, RotateCw } from 'lucide-react';
 import { ErrorMark, useVisibleClock } from '@pockymoe/thread-ui';
 import { ApiError, request } from '../lib/api';
 import { fetchHarnessesManagement, fetchSupervisorManagement } from '../lib/deviceSettingsPrefetch';
+import {
+  FAILED_SUPERVISOR_JOB_PHASES,
+  isSupervisorJobActive,
+  supervisorJobText,
+  type SupervisorManagementJob,
+  type SupervisorManagementStatus,
+} from '../lib/supervisorManagement';
 import { useSettingsDevice } from '../lib/settingsDevice';
 import { onDeviceResourceCacheClear, useDeviceResource } from '../lib/useDeviceResource';
 import { FormDialog } from './FormDialog';
@@ -87,65 +94,12 @@ function managerLabel(manager?: string) {
       return manager;
   }
 }
-type Supervisor = {
-  runningVersion?: string;
-  installedVersion?: string;
-  latestVersion?: string;
-  canUpdate: boolean;
-  canRestart?: boolean;
-  /** Running from the retired npm package; Update moves it to the native runtime. */
-  nativeMigration?: boolean;
-  startedAt?: string;
-  uptimeSeconds?: number;
-  observedAt?: number;
-  reason?: string;
-  job?: Job | undefined;
-};
-const active = (job?: Job) =>
-  [
-    'running',
-    'scheduled',
-    'preparing',
-    'installing',
-    'restarting',
-    'verifying',
-  ].includes(job?.state ?? job?.phase ?? '');
-function supervisorJobText(job: Job) {
-  const operation = job.action === 'restart' ? translate("devices.restart_b134bd") : translate("devices.update");
-  // Mid-sentence the operation is lower case where the language has case.
-  const lower = operation.toLowerCase();
-  const reason = job.error ?? translate("devices.checkTheDeviceLogs");
-  if (job.rollingBack && active(job))
-    return translate("devices.failedRestoringThePreviousService", { value1: operation });
-  switch (job.phase) {
-    case 'scheduled':
-      return translate('devices.jobRequested', { value1: operation });
-    case 'preparing':
-      return translate('devices.jobPreparing', { value1: lower });
-    case 'installing':
-      return translate("devices.installingSupervisorUpdate");
-    case 'restarting':
-      return translate("devices.restartingSupervisor");
-    case 'verifying':
-      return translate("devices.supervisorStartedVerifyingItsConnection");
-    case 'completed':
-      return translate('devices.jobCompleted', { value1: operation });
-    case 'recovered':
-      return translate("devices.supervisorRecovered");
-    case 'failed':
-      return translate('devices.jobFailed', { value1: lower, value2: reason });
-    case 'rolled-back':
-      return translate('devices.jobRolledBack', { value1: lower, value2: job.error ?? '' });
-    case 'rollback-failed':
-      return translate('devices.jobRollbackFailed', { value1: lower, value2: reason });
-    default:
-      return job.error ?? job.phase;
-  }
-}
+type Supervisor = SupervisorManagementStatus & { job?: Job | undefined };
+const active = (job?: Job) => isSupervisorJobActive(job as SupervisorManagementJob | undefined);
 const button =
   'host-secondary-button inline-flex min-h-9 items-center justify-center gap-1.5 rounded-md border px-2.5 text-xs disabled:opacity-50';
 // A Supervisor job that ended without doing its work.
-const failedPhases = ['failed', 'rolled-back', 'rollback-failed'];
+const failedPhases: readonly string[] = FAILED_SUPERVISOR_JOB_PHASES;
 // Remembered per device for the session so reopening the tab keeps the same harness.
 const selectedHarnessByDevice = new Map<string, string>();
 onDeviceResourceCacheClear(() => {

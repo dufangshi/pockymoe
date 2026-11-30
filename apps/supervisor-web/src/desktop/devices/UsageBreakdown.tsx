@@ -4,10 +4,12 @@ import { ArrowUpRight, ChevronDown, ChevronRight, Search, X } from 'lucide-react
 import { AgentChip, ErrorMark, MiddleName, themeAgentKey, useAgentArt } from '@pockymoe/thread-ui';
 import { useI18n } from '@pockymoe/thread-ui/i18n';
 import { threadHref } from '../../lib/relayRoutes';
+import { ChartLegend, useChartSeriesState, type ChartLegendItem } from './ChartLegend';
 import {
   age,
   cacheHitRate,
   compact,
+  duration,
   exact,
   formatPercent,
   money,
@@ -25,6 +27,7 @@ import {
   modelLabel,
   shortModelLabel,
   type BreakdownDimension,
+  type MergedEfficiencyRow,
   type ThreadTreeNode,
   type UsageMetric,
   type UsageRow,
@@ -37,11 +40,16 @@ import {
   type BucketMeta,
 } from './windowing';
 
-export type SortColumn = 'name' | 'turns' | 'tokens' | 'cost' | 'share' | 'last';
+export type SortColumn = 'name' | 'turns' | 'tokens' | 'cost' | 'speed' | 'share' | 'last';
 export type SortDirection = 'asc' | 'desc';
 
 function Info({ message, label }: { message: string; label?: string | undefined }) {
   return <ErrorMark className="pd-info" kind="unavailable" message={message} label={label ?? message} announce={false} />;
+}
+
+function formatTtft(ms: number): string {
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  return `${(ms / 1000).toFixed(1)} s`;
 }
 
 export function CompositionBar({ row, compactBar = false }: { row: UsageValues; compactBar?: boolean }) {
@@ -210,7 +218,7 @@ function ThreadDetailCard({
   );
 }
 
-function RowDetailInline({ row }: { row: UsageRow }) {
+function RowDetailInline({ row, shareText }: { row: UsageRow; shareText: string }) {
   const { t } = useI18n();
   const seg = compositionSegments(row);
   const hit = cacheHitRate(row.cachedTokens, row.inputTokens);
@@ -218,12 +226,156 @@ function RowDetailInline({ row }: { row: UsageRow }) {
     <div className="pd-row-inline-detail">
       <span>{t('desktopDevices.turnsColumn')}: <b>{exact(row.turns)}</b></span>
       <span>{t('desktopDevices.cost')}: <b>{costLabel(row)}</b></span>
+      <span>{t('desktopDevices.share')}: <b>{shareText}</b></span>
       <span>{t('desktopDevices.cacheHitRate')}: <b>{formatPercent(hit)}</b></span>
       <span>{t('desktopDevices.compUncachedInput')}: <b>{compact(seg.uncachedInput)}</b></span>
       <span>{t('desktopDevices.compCacheRead')}: <b>{compact(seg.cacheRead)}</b></span>
       <span>{t('desktopDevices.compCacheWrite')}: <b>{compact(seg.cacheWrite)}</b></span>
       <span>{t('desktopDevices.compOutput')}: <b>{compact(seg.output)}</b></span>
+      {seg.reasoning > 0 ? <span>{t('desktopDevices.compReasoning')}: <b>{compact(seg.reasoning)}</b></span> : null}
       {row.lastActivityAt ? <span>{t('desktopDevices.lastActivityColumn')}: <b>{age(row.lastActivityAt)}</b></span> : null}
+    </div>
+  );
+}
+
+function ModelRowDetail({
+  row,
+  eff,
+  shareText,
+}: {
+  row: UsageRow;
+  eff: MergedEfficiencyRow | undefined;
+  shareText: string;
+}) {
+  const { t } = useI18n();
+  const seg = compositionSegments(row);
+  const hit = cacheHitRate(row.cachedTokens, row.inputTokens);
+
+  const exclusionParts: string[] = [];
+  if (eff?.hasExclusionBreakdown) {
+    if (eff.excludedSubagentTurns > 0) exclusionParts.push(t('desktopDevices.speedExcludedSubagent', { count: exact(eff.excludedSubagentTurns) }));
+    if (eff.excludedToolOrEmptyTurns > 0) exclusionParts.push(t('desktopDevices.speedExcludedTools', { count: exact(eff.excludedToolOrEmptyTurns) }));
+    if (eff.excludedUntrustedTurns > 0) exclusionParts.push(t('desktopDevices.speedExcludedUntrusted', { count: exact(eff.excludedUntrustedTurns) }));
+    if (eff.excludedNoSampleTurns > 0) exclusionParts.push(t('desktopDevices.speedExcludedNoSample', { count: exact(eff.excludedNoSampleTurns) }));
+  }
+
+  const measuredParts: string[] = [];
+  if (eff) {
+    measuredParts.push(t('desktopDevices.speedMeasuredSummary', { turns: exact(eff.speedTurns) }));
+    if (eff.llmRequests > 0) measuredParts.push(t('desktopDevices.speedMeasuredRequests', { requests: exact(eff.llmRequests) }));
+  }
+  const excludedCount = eff ? eff.excludedTurns : 0;
+
+  return (
+    <div className="pd-model-detail" data-testid={`model-detail-${row.id}`}>
+      <div className="pd-model-detail-section">
+        <span className="pd-detail-subhead">{t('desktopDevices.speedDetailsHeading')}</span>
+        {eff ? (
+          <>
+            <dl className="pd-model-detail-grid">
+              <div>
+                <dt>{t('desktopDevices.combinedOutputSpeed')}</dt>
+                <dd>
+                  <b>{eff.combinedSpeedTokPerSec != null ? t('desktopDevices.tokPerSec', { value: Math.round(eff.combinedSpeedTokPerSec) }) : '—'}</b>
+                  {eff.speedTurns > 0 ? (
+                    <small>{t('desktopDevices.speedOutputTokensLabel')}: {compact(eff.speedOutputTokens)} · {duration(eff.speedOutputTimeMs)}</small>
+                  ) : (
+                    <small>{t('desktopDevices.insufficientSpeedSamples')}</small>
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>{t('desktopDevices.firstTokenTime')}</dt>
+                <dd>
+                  <b>{eff.avgFirstTokenMs != null ? formatTtft(eff.avgFirstTokenMs) : '—'}</b>
+                  {eff.firstTokenRequests > 0 ? (
+                    <small>{t('desktopDevices.ttftSampleDetail', { requests: exact(eff.firstTokenRequests) })}</small>
+                  ) : (
+                    <small>{t('desktopDevices.notRecorded')}</small>
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>{t('desktopDevices.prefillSpeed')}</dt>
+                <dd>
+                  <b>{eff.prefillSpeedTokPerSec != null ? t('desktopDevices.tokPerSec', { value: Math.round(eff.prefillSpeedTokPerSec) }) : '—'}</b>
+                  {eff.prefillTokens > 0 && eff.prefillSpeedTokPerSec != null ? (
+                    <small>{compact(eff.prefillTokens)} tokens</small>
+                  ) : (
+                    <small>{t('desktopDevices.notRecorded')}</small>
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>{t('desktopDevices.decodeSpeed')}</dt>
+                <dd>
+                  <b>{eff.decodeSpeedTokPerSec != null ? t('desktopDevices.tokPerSec', { value: Math.round(eff.decodeSpeedTokPerSec) }) : '—'}</b>
+                  {eff.decodeTokens > 0 && eff.decodeSpeedTokPerSec != null ? (
+                    <small>{compact(eff.decodeTokens)} tokens</small>
+                  ) : (
+                    <small>{t('desktopDevices.notRecorded')}</small>
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>{t('desktopDevices.successRate')}</dt>
+                <dd>
+                  <b>{formatPercent(eff.successRate)}</b>
+                  <small>{t('desktopDevices.turnOutcomes', { completed: exact(eff.completed), failed: exact(eff.failed), interrupted: exact(eff.interrupted) })}</small>
+                </dd>
+              </div>
+              <div>
+                <dt>{t('desktopDevices.avgTurn')}</dt>
+                <dd>
+                  <b>{duration(eff.avgDurationMs)}</b>
+                  {eff.p50DurationMs != null ? (
+                    <small>{t('desktopDevices.medianDuration', { duration: duration(eff.p50DurationMs) })}</small>
+                  ) : null}
+                </dd>
+              </div>
+            </dl>
+            <div className="pd-model-detail-meta">
+              <div className="pd-model-detail-line">
+                <span className="pd-model-detail-key">{t('desktopDevices.speedSamplesHeading')}</span>
+                <span>
+                  {measuredParts.join(' · ')}
+                  {excludedCount > 0 ? (
+                    <>
+                      {' · '}
+                      {t('desktopDevices.speedExcludedSummary', { turns: exact(excludedCount) })}
+                      {exclusionParts.length > 0 ? ` (${exclusionParts.join(' · ')})` : ''}
+                    </>
+                  ) : null}
+                  {eff.burstRequests > 0 ? ` · ${t('desktopDevices.speedBurstExcluded', { count: exact(eff.burstRequests) })}` : ''}
+                  {eff.subagentOutputTokens > 0 ? ` · ${t('desktopDevices.speedSubagentTokensExcluded', { tokens: compact(eff.subagentOutputTokens) })}` : ''}
+                </span>
+              </div>
+              <div className="pd-model-detail-line">
+                <span className="pd-model-detail-key">{t('desktopDevices.speedMethodLabel')}</span>
+                <span>{t('desktopDevices.speedMethodParentStreamed')}</span>
+              </div>
+            </div>
+          </>
+        ) : (
+          <p className="pd-row-empty">{t('desktopDevices.insufficientSpeedSamples')}</p>
+        )}
+      </div>
+
+      <div className="pd-model-detail-section">
+        <span className="pd-detail-subhead">{t('desktopDevices.tokenDetailsHeading')}</span>
+        <div className="pd-row-inline-detail is-embedded">
+          <span>{t('desktopDevices.turnsColumn')}: <b>{exact(row.turns)}</b></span>
+          <span>{t('desktopDevices.cost')}: <b>{costLabel(row)}</b></span>
+          <span>{t('desktopDevices.share')}: <b>{shareText}</b></span>
+          <span>{t('desktopDevices.cacheHitRate')}: <b>{formatPercent(hit)}</b></span>
+          <span>{t('desktopDevices.compUncachedInput')}: <b>{compact(seg.uncachedInput)}</b></span>
+          <span>{t('desktopDevices.compCacheRead')}: <b>{compact(seg.cacheRead)}</b></span>
+          <span>{t('desktopDevices.compCacheWrite')}: <b>{compact(seg.cacheWrite)}</b></span>
+          <span>{t('desktopDevices.compOutput')}: <b>{compact(seg.output)}</b></span>
+          {seg.reasoning > 0 ? <span>{t('desktopDevices.compReasoning')}: <b>{compact(seg.reasoning)}</b></span> : null}
+          {row.lastActivityAt ? <span>{t('desktopDevices.lastActivityColumn')}: <b>{age(row.lastActivityAt)}</b></span> : null}
+        </div>
+      </div>
     </div>
   );
 }
@@ -237,6 +389,8 @@ export interface UsageBreakdownProps {
   metric: UsageMetric;
   range: StatsRange;
   models: UsageRow[];
+  efficiencyByModel?: ReadonlyMap<string, MergedEfficiencyRow>;
+  totalSpeedTokPerSec?: number | null;
   threads: ThreadTreeNode[];
   workspaces: UsageRow[];
   devices: UsageRow[];
@@ -280,6 +434,8 @@ export function UsageBreakdown({
   metric,
   range,
   models,
+  efficiencyByModel,
+  totalSpeedTokPerSec = null,
   threads,
   workspaces,
   devices,
@@ -310,7 +466,6 @@ export function UsageBreakdown({
   const [search, setSearch] = useState('');
   const [sortCol, setSortCol] = useState<SortColumn | null>(null);
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
-  const [focused, setFocused] = useState<string | null>(null);
   const [expandedThreads, setExpandedThreads] = useState<Set<string>>(new Set());
   const [detailKey, setDetailKey] = useState<string | null>(null);
   const anchor = useRef<{ element: HTMLElement; top: number } | null>(null);
@@ -331,8 +486,14 @@ export function UsageBreakdown({
     }
   }, [expandedThreads]);
 
-  const activeSortCol: SortColumn = sortCol ?? (metric === 'cost' ? 'cost' : 'tokens');
-  const activeSortDir: SortDirection = sortCol ? sortDir : 'desc';
+  const isModelDim = dimension === 'model';
+  const effectiveSortCol: SortColumn = sortCol && (sortCol !== 'speed' || isModelDim)
+    ? sortCol
+    : metric === 'cost'
+      ? 'cost'
+      : 'tokens';
+  const activeSortCol: SortColumn = effectiveSortCol;
+  const activeSortDir: SortDirection = sortCol && (sortCol !== 'speed' || isModelDim) ? sortDir : 'desc';
 
   const toggleSort = (col: SortColumn) => {
     if (activeSortCol === col && sortCol !== null) {
@@ -380,13 +541,19 @@ export function UsageBreakdown({
         case 'turns': cmp = a.turns - b.turns; break;
         case 'tokens': cmp = a.tokens - b.tokens; break;
         case 'cost': cmp = (a.costUsd ?? -1) - (b.costUsd ?? -1); break;
+        case 'speed': {
+          const sa = efficiencyByModel?.get(a.id)?.combinedSpeedTokPerSec ?? -1;
+          const sb = efficiencyByModel?.get(b.id)?.combinedSpeedTokPerSec ?? -1;
+          cmp = sa - sb;
+          break;
+        }
         case 'share': cmp = metricValue(a, metric) - metricValue(b, metric); break;
         case 'last': cmp = (a.lastActivityAt ?? '').localeCompare(b.lastActivityAt ?? ''); break;
       }
       return (activeSortDir === 'desc' ? -cmp : cmp) || a.label.localeCompare(b.label);
     });
     return sorted;
-  }, [activeSortCol, activeSortDir, agents, devices, dimension, families, metric, models, originRows, query, workspaces]);
+  }, [activeSortCol, activeSortDir, agents, devices, dimension, efficiencyByModel, families, metric, models, originRows, query, workspaces]);
 
   const filteredThreads: ThreadTreeNode[] = useMemo(() => {
     if (dimension !== 'thread') return [];
@@ -410,6 +577,7 @@ export function UsageBreakdown({
         case 'turns': cmp = a.total.turns - b.total.turns; break;
         case 'tokens': cmp = a.total.tokens - b.total.tokens; break;
         case 'cost': cmp = (a.total.costUsd ?? -1) - (b.total.costUsd ?? -1); break;
+        case 'speed': cmp = 0; break;
         case 'share': cmp = metricValue(a.total, metric) - metricValue(b.total, metric); break;
         case 'last': cmp = (a.lastActivityAt ?? '').localeCompare(b.lastActivityAt ?? ''); break;
       }
@@ -417,7 +585,7 @@ export function UsageBreakdown({
     });
   }, [activeSortCol, activeSortDir, dimension, metric, query, threads]);
 
-  // Donut follows the active dimension.
+  // Donut follows the active dimension and shares legend highlight/toggle state.
   const donutItems = useMemo(() => {
     if (dimension === 'thread') {
       return filteredThreads.map(node => ({
@@ -436,22 +604,48 @@ export function UsageBreakdown({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dimension, filteredThreads, flatRows]);
 
+  const donutIds = useMemo(() => donutItems.map(i => i.id), [donutItems]);
+  const donutState = useChartSeriesState(`breakdown-donut-${dimension}`, donutIds);
+  const visibleDonutItems = useMemo(
+    () => donutItems.filter(item => !donutState.isHidden(item.id)),
+    [donutItems, donutState],
+  );
   const dimTotalMetric = donutItems.reduce((sum, item) => sum + metricValue(item.row, metric), 0);
-  const focusedItem = donutItems.find(item => item.id === focused);
+  const visibleDonutMetric = visibleDonutItems.reduce((sum, item) => sum + metricValue(item.row, metric), 0);
+  const focusedItem = donutItems.find(item => item.id === donutState.highlightedId);
   const exactCost = (row: UsageRow) => row.costUsd == null ? '—' : `${row.unpricedTokens || row.partial ? '≥ ' : ''}$${formatNumber(row.costUsd, { maximumSignificantDigits: 12 })}`;
   const priceInfo = (row: UsageRow) => row.costUsd == null ? t('desktopDevices.priceUnknown') : row.unpricedTokens ? t('desktopDevices.priceCoverage', { tokens: exact(row.unpricedTokens) }) : t('desktopDevices.unpricedUnknown');
   const breakdownInfo = (row: UsageRow) => row.tokenUnknown && !row.tokens ? t('desktopDevices.unknownUsage') : t('desktopDevices.usageBreakdown', { input: row.inputTokens == null ? '—' : exact(row.inputTokens), read: row.cachedTokens == null ? '—' : exact(row.cachedTokens), write: row.cacheWriteTokens == null ? '—' : exact(row.cacheWriteTokens), output: row.outputTokens == null ? '—' : exact(row.outputTokens), reasoning: row.reasoningTokens == null ? '—' : exact(row.reasoningTokens) });
   const originHint = t('desktopDevices.turnOrigins', Object.fromEntries(Object.entries(origins).map(([key, count]) => [key, exact(count)])));
-  const totalValueText = total.unknown || (metric === 'tokens' && total.tokenUnknown && !total.tokens) ? '—' : metric === 'tokens' ? compact(total.tokens) : costLabel(total);
-  const emptyDonutNote = dimTotalMetric
-    ? null
-    : metric === 'cost' && total.costUsd == null
-      ? t('desktopDevices.priceUnknown')
-      : total.tokenUnknown
-        ? t('desktopDevices.unknownUsage')
-        : !donutItems.length
-          ? t('desktopDevices.noModels')
-          : null;
+  const totalValueText = donutState.hiddenCount > 0
+    ? (metric === 'tokens' ? compact(visibleDonutMetric) : money(visibleDonutMetric))
+    : (total.unknown || (metric === 'tokens' && total.tokenUnknown && !total.tokens) ? '—' : metric === 'tokens' ? compact(total.tokens) : costLabel(total));
+  const emptyDonutNote = donutState.allHidden
+    ? t('desktopDevices.allSeriesHidden')
+    : visibleDonutMetric
+      ? null
+      : metric === 'cost' && total.costUsd == null
+        ? t('desktopDevices.priceUnknown')
+        : total.tokenUnknown
+          ? t('desktopDevices.unknownUsage')
+          : !donutItems.length
+            ? t('desktopDevices.noModels')
+            : null;
+
+  const donutLegendItems: ChartLegendItem[] = useMemo(
+    () => donutItems.slice(0, 10).map(item => {
+      const short = dimension === 'model' ? shortModelLabel(item.id) : item.label;
+      return {
+        id: item.id,
+        label: short,
+        color: item.color,
+        ...(item.label !== short ? { detail: item.label } : {}),
+        shape: 'dot' as const,
+        truncate: true,
+      };
+    }),
+    [donutItems, dimension],
+  );
 
   const usageNumber = (content: ReactNode, info?: ReactNode) => (
     <span className="pd-usage-number"><span>{content}</span><span>{info}</span></span>
@@ -470,6 +664,8 @@ export function UsageBreakdown({
     </th>
   );
 
+  const colCount = isModelDim ? 8 : 7;
+
   const renderThreadNode = (node: ThreadTreeNode, depth: number): ReactNode => {
     const isExpanded = expandedThreads.has(node.key);
     const hasKids = node.children.length > 0;
@@ -478,6 +674,8 @@ export function UsageBreakdown({
       ? `${(metricValue(rowData, metric) / dimTotalMetric * 100).toFixed(1)}%`
       : '—';
     const isDetailOpen = detailKey === node.key;
+    const isHighlighted = donutState.isHighlighted(node.key);
+    const isDimmed = donutState.isDimmed(node.key);
     const toggleExpand = (event: React.MouseEvent<HTMLButtonElement>) => {
       event.stopPropagation();
       anchor.current = { element: event.currentTarget, top: event.currentTarget.getBoundingClientRect().top };
@@ -498,10 +696,11 @@ export function UsageBreakdown({
       <Fragment key={node.key}>
         <tr
           className={`pd-thread-row${depth > 0 ? ' is-child' : ''}${isDetailOpen ? ' is-selected' : ''}`}
-          data-active={focused === node.key || isDetailOpen || undefined}
+          data-active={isHighlighted || isDetailOpen || undefined}
+          data-dimmed={isDimmed || undefined}
           data-depth={depth}
-          onMouseEnter={() => setFocused(node.key)}
-          onMouseLeave={() => setFocused(null)}
+          onMouseEnter={() => { if (!donutState.isHidden(node.key)) donutState.setHighlighted(node.key); }}
+          onMouseLeave={() => donutState.setHighlighted(null)}
           onClick={toggleDetail}
           onKeyDown={event => {
             if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
@@ -574,7 +773,7 @@ export function UsageBreakdown({
         </tr>
         {isDetailOpen ? (
           <tr className="pd-detail-row">
-            <td colSpan={7}>
+            <td colSpan={colCount}>
               <ThreadDetailCard
                 node={node}
                 buckets={buckets ?? bucketKeys.map(key => ({ key }))}
@@ -603,7 +802,7 @@ export function UsageBreakdown({
         <span className="pd-bar-label">{t('desktopDevices.groupBy')}</span>
         <div className="pd-segment pd-group-segment" role="group" aria-label={t('desktopDevices.groupBy')}>
           {DIMENSIONS.map(dim => (
-            <button key={dim} type="button" aria-pressed={dimension === dim} onClick={() => { onDimension(dim); setFocused(null); setDetailKey(null); }}>
+            <button key={dim} type="button" aria-pressed={dimension === dim} onClick={() => { onDimension(dim); donutState.setHighlighted(null); setDetailKey(null); }}>
               {t(dimensionLabelKey(dim))}
             </button>
           ))}
@@ -649,34 +848,40 @@ export function UsageBreakdown({
         renderMap({ rows: flatRows, threads: filteredThreads, totalMetric: dimTotalMetric })
       ) : (
         <>
-          <div className={`pd-account-models${isThreadDim ? ' is-threads' : ''}`} data-refreshing={refreshing || undefined}>
+          <div className={`pd-account-models${isThreadDim ? ' is-threads' : ''}${isModelDim ? ' is-models' : ''}`} data-refreshing={refreshing || undefined}>
             <div className="pd-donut-wrap">
               {/* UI principles §18 exception: retains the existing overview donut alongside the 5-part composition bars and full numeric table. */}
-              <svg className="pd-donut" viewBox="0 0 180 180" role="group" aria-label={t('desktopDevices.models')} onMouseLeave={() => setFocused(null)}>
+              <svg className="pd-donut" viewBox="0 0 180 180" role="group" aria-label={t('desktopDevices.models')} onMouseLeave={() => donutState.setHighlighted(null)}>
                 <circle cx="90" cy="90" r="64" fill="none" stroke="var(--theme-hover)" strokeWidth="22" />
-                {donutItems.filter(item => metricValue(item.row, metric) > 0).map(item => {
-                  const share = metricValue(item.row, metric) / dimTotalMetric;
+                {visibleDonutItems.filter(item => metricValue(item.row, metric) > 0).map(item => {
+                  const share = visibleDonutMetric > 0 ? metricValue(item.row, metric) / visibleDonutMetric : 0;
                   const start = offset;
                   offset += share;
                   const label = `${item.label} · ${metric === 'tokens' ? exact(item.row.tokens) : exactCost(item.row)} · ${(share * 100).toFixed(1)}%`;
+                  const highlighted = donutState.isHighlighted(item.id);
+                  const dimmed = donutState.isDimmed(item.id);
                   return (
                     <circle
                       key={item.id}
+                      data-donut-slice={item.id}
+                      data-highlighted={highlighted || undefined}
+                      data-dimmed={dimmed || undefined}
                       cx="90"
                       cy="90"
                       r="64"
                       fill="none"
                       stroke={item.color}
-                      strokeWidth={focused === item.id ? 26 : 22}
+                      strokeOpacity={dimmed ? 0.22 : 1}
+                      strokeWidth={highlighted ? 27 : 22}
                       pathLength="1"
                       strokeDasharray={`${share} ${1 - share}`}
                       strokeDashoffset={-start}
                       transform="rotate(-90 90 90)"
                       tabIndex={0}
                       aria-label={label}
-                      onFocus={() => setFocused(item.id)}
-                      onBlur={() => setFocused(null)}
-                      onMouseEnter={() => setFocused(item.id)}
+                      onFocus={() => donutState.setHighlighted(item.id)}
+                      onBlur={() => donutState.setHighlighted(null)}
+                      onMouseEnter={() => donutState.setHighlighted(item.id)}
                     >
                       <title>{label}</title>
                     </circle>
@@ -691,10 +896,20 @@ export function UsageBreakdown({
                 </div>
               ) : null}
               {emptyDonutNote ? <span className="pd-donut-empty">{emptyDonutNote}</span> : null}
+              {donutLegendItems.length > 1 ? (
+                <ChartLegend
+                  items={donutLegendItems}
+                  state={donutState}
+                  compact
+                  className="pd-donut-legend"
+                  ariaLabel={`${t('desktopDevices.models')} · ${t('desktopDevices.chartLegend')}`}
+                  testId="donut-legend"
+                />
+              ) : null}
             </div>
 
             <div className="pd-table-wrap">
-              <table className={`pd-usage-table pd-breakdown-table${isThreadDim ? ' is-threads' : ''}`}>
+              <table className={`pd-usage-table pd-breakdown-table${isThreadDim ? ' is-threads' : ''}${isModelDim ? ' is-models' : ''}`}>
                 <thead>
                   <tr>
                     {sortHeader('name', colNameLabel, 'pd-col-name')}
@@ -702,6 +917,7 @@ export function UsageBreakdown({
                     {sortHeader('tokens', t('desktopDevices.tokens'), 'pd-col-tokens')}
                     <th scope="col" className="pd-col-comp">{t('desktopDevices.compositionColumn')}</th>
                     {sortHeader('cost', t('desktopDevices.cost'), 'pd-col-cost')}
+                    {isModelDim ? sortHeader('speed', t('desktopDevices.outputSpeed'), 'pd-col-speed') : null}
                     {sortHeader('share', t('desktopDevices.share'), 'pd-col-share')}
                     {sortHeader('last', t('desktopDevices.lastActivityColumn'), 'pd-col-last')}
                   </tr>
@@ -715,17 +931,46 @@ export function UsageBreakdown({
                           ? `${(metricValue(row, metric) / dimTotalMetric * 100).toFixed(1)}%`
                           : '—';
                         const agentKey = dimension === 'agent' ? themeAgentKey(row.id) : undefined;
+                        const eff = isModelDim ? efficiencyByModel?.get(row.id) : undefined;
+                        const speedText = eff?.combinedSpeedTokPerSec != null
+                          ? t('desktopDevices.tokPerSec', { value: Math.round(eff.combinedSpeedTokPerSec) })
+                          : '—';
+                        const speedTitle = eff && eff.speedTurns > 0
+                          ? t('desktopDevices.speedSampleDetail', { turns: exact(eff.speedTurns), tokens: compact(eff.speedOutputTokens) })
+                          : t('desktopDevices.insufficientSpeedSamples');
+                        const isHighlighted = donutState.isHighlighted(row.id);
+                        const isDimmed = donutState.isDimmed(row.id);
+                        const isHiddenInDonut = donutState.isHidden(row.id);
+                        const toggleOpen = () => setDetailKey(prev => (prev === row.id ? null : row.id));
                         return (
                           <Fragment key={row.id}>
                             <tr
-                              data-active={focused === row.id || isOpen || undefined}
+                              data-active={isHighlighted || isOpen || undefined}
+                              data-dimmed={isDimmed || undefined}
+                              data-hidden-in-chart={isHiddenInDonut || undefined}
                               className={isOpen ? 'is-selected' : undefined}
-                              onMouseEnter={() => setFocused(row.id)}
-                              onMouseLeave={() => setFocused(null)}
-                              onClick={() => setDetailKey(prev => (prev === row.id ? null : row.id))}
+                              tabIndex={0}
+                              aria-expanded={isOpen}
+                              onMouseEnter={() => { if (!isHiddenInDonut) donutState.setHighlighted(row.id); }}
+                              onMouseLeave={() => donutState.setHighlighted(null)}
+                              onFocus={() => { if (!isHiddenInDonut) donutState.setHighlighted(row.id); }}
+                              onBlur={() => donutState.setHighlighted(null)}
+                              onClick={event => {
+                                if ((event.target as HTMLElement).closest('button, a')) return;
+                                toggleOpen();
+                              }}
+                              onKeyDown={event => {
+                                if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) {
+                                  event.preventDefault();
+                                  toggleOpen();
+                                }
+                              }}
                             >
                               <th scope="row" aria-label={row.label}>
                                 <span className="pd-model-name" data-muted={row.id === '<synthetic>' || undefined}>
+                                  <span className="pd-row-chevron" aria-hidden="true">
+                                    {isOpen ? <ChevronDown size={11} /> : <ChevronRight size={11} />}
+                                  </span>
                                   {agentKey ? <AgentChip agent={agentKey} /> : <i style={{ background: swatchColor(dimension, row.id) }} />}
                                   <MiddleName name={row.label || t('desktopDevices.unknownModel')} />
                                   {dimension === 'workspace' && multiDevice && row.deviceName ? (
@@ -744,6 +989,11 @@ export function UsageBreakdown({
                               <td className="pd-col-cost" data-label={t('desktopDevices.cost')} title={exactCost(row)}>
                                 {usageNumber(costLabel(row), row.costUsd == null || row.unpricedTokens || row.partial ? <Info message={priceInfo(row)} /> : null)}
                               </td>
+                              {isModelDim ? (
+                                <td className="pd-col-speed" data-col="speed" data-label={t('desktopDevices.outputSpeed')} title={speedTitle}>
+                                  {speedText}
+                                </td>
+                              ) : null}
                               <td className="pd-col-share" data-col="share" data-label={t('desktopDevices.share')}>{shareText}</td>
                               <td className="pd-col-last" data-label={t('desktopDevices.lastActivityColumn')} title={row.lastActivityAt ?? ''}>
                                 {row.lastActivityAt ? age(row.lastActivityAt) : '—'}
@@ -751,7 +1001,13 @@ export function UsageBreakdown({
                             </tr>
                             {isOpen ? (
                               <tr className="pd-detail-row">
-                                <td colSpan={7}><RowDetailInline row={row} /></td>
+                                <td colSpan={colCount}>
+                                  {isModelDim ? (
+                                    <ModelRowDetail row={row} eff={eff} shareText={shareText} />
+                                  ) : (
+                                    <RowDetailInline row={row} shareText={shareText} />
+                                  )}
+                                </td>
                               </tr>
                             ) : null}
                           </Fragment>
@@ -759,7 +1015,7 @@ export function UsageBreakdown({
                       })}
                   {rowCount === 0 ? (
                     <tr>
-                      <td colSpan={7} className="pd-table-empty">
+                      <td colSpan={colCount} className="pd-table-empty">
                         {query
                           ? t('desktopDevices.noMatchingRows')
                           : t(total.unknown ? 'desktopDevices.usageNeedsUpdate' : total.turns ? 'desktopDevices.noModels' : 'desktopDevices.noUsage')}
@@ -782,7 +1038,12 @@ export function UsageBreakdown({
                     <td className="pd-col-cost" data-label={t('desktopDevices.cost')} title={exactCost(total)}>
                       {usageNumber(costLabel(total), total.unpricedTokens || total.partial || total.costUsd == null ? <Info message={priceInfo(total)} /> : null)}
                     </td>
-                    <td className="pd-col-share" />
+                    {isModelDim ? (
+                      <td className="pd-col-speed" data-col="speed" data-label={t('desktopDevices.outputSpeed')}>
+                        {totalSpeedTokPerSec != null ? t('desktopDevices.tokPerSec', { value: Math.round(totalSpeedTokPerSec) }) : '—'}
+                      </td>
+                    ) : null}
+                    <td className="pd-col-share" data-label={t('desktopDevices.share')} />
                     <td className="pd-col-last" />
                   </tr>
                 </tfoot>

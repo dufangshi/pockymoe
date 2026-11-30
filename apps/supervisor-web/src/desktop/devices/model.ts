@@ -83,6 +83,19 @@ export interface ModelEfficiencyRow {
   speedOutputTimeMs: number;
   firstTokenMsSum: number;
   firstTokenRequests: number;
+  llmRequests?: number;
+  burstRequests?: number;
+  subagentOutputTokens?: number;
+  llmTimeMs?: number;
+  prefillTokens?: number;
+  prefillTimeMs?: number;
+  decodeTokens?: number;
+  decodeTimeMs?: number;
+  excludedUntrustedTurns?: number;
+  excludedToolOrEmptyTurns?: number;
+  excludedSubagentTurns?: number;
+  excludedNoSampleTurns?: number;
+  method?: string | null;
 }
 export interface PreviousSummary {
   turns: number;
@@ -174,9 +187,15 @@ export function formatPercent(ratio: number | null | undefined, digits = 1): str
   if (ratio == null || !Number.isFinite(ratio)) return '—';
   return `${(ratio * 100).toFixed(digits)}%`;
 }
-export function formatDeltaPct(current: number | null | undefined, previous: number | null | undefined): { arrow: '↑' | '↓' | '→'; text: string } | null {
+export function formatDeltaPct(
+  current: number | null | undefined,
+  previous: number | null | undefined,
+  options?: { minBase?: number; maxPct?: number },
+): { arrow: '↑' | '↓' | '→'; text: string } | null {
   if (current == null || previous == null || !Number.isFinite(current) || !Number.isFinite(previous) || previous <= 0) return null;
+  if (options?.minBase != null && previous < options.minBase) return null;
   const pct = ((current - previous) / previous) * 100;
+  if (options?.maxPct != null && Math.abs(pct) > options.maxPct) return null;
   if (Math.abs(pct) < 0.5) return { arrow: '→', text: '0%' };
   const abs = Math.abs(pct);
   return { arrow: pct > 0 ? '↑' : '↓', text: `${abs >= 100 ? Math.round(abs) : abs.toFixed(1)}%` };

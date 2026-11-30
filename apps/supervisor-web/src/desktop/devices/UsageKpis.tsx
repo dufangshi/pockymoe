@@ -13,6 +13,16 @@ import {
 import { costLabel, type MergedKpis } from './usage';
 import { Info } from './UsagePanel';
 
+/** Minimum prior-window bases and max displayable percentage to avoid noisy deltas from near-zero baselines. */
+const MIN_PRIOR_TOKENS = 10_000;
+const MIN_PRIOR_COST_USD = 0.5;
+const MIN_PRIOR_TURNS = 5;
+const MIN_PRIOR_DURATION_SAMPLES = 3;
+const MIN_PRIOR_DURATION_MS = 1_000;
+const MIN_PRIOR_SPEED_TURNS = 2;
+const MIN_CACHE_INPUT_TOKENS = 5_000;
+const MAX_DISPLAY_DELTA_PCT = 500;
+
 function priorPeriodLabel(range: StatsRange, t: ReturnType<typeof useI18n>['t']): string | null {
   if (range === '1h') return t('desktopDevices.vsPrior1h');
   if (range === '24h') return t('desktopDevices.vsPrior24h');
@@ -26,12 +36,22 @@ function priorPeriodLabel(range: StatsRange, t: ReturnType<typeof useI18n>['t'])
 function DeltaText({
   delta,
   period,
+  isNew = false,
 }: {
   delta: { arrow: '↑' | '↓' | '→'; text: string } | null;
   period: string | null;
+  isNew?: boolean;
 }) {
   const { t } = useI18n();
-  if (!delta || !period) return null;
+  if (!period) return null;
+  if (isNew) {
+    return (
+      <span className="pd-kpi-new" title={t('desktopDevices.kpiNewHint', { period })}>
+        {t('desktopDevices.kpiNew')}
+      </span>
+    );
+  }
+  if (!delta) return null;
   return (
     <span className="pd-kpi-delta">
       {t('desktopDevices.deltaVsPeriod', { arrow: delta.arrow, value: delta.text, period })}
@@ -51,16 +71,33 @@ export function UsageKpis({
   const { t, formatNumber } = useI18n();
   const period = kpis.previous.hasData ? priorPeriodLabel(range, t) : null;
 
-  const tokenDelta = period ? formatDeltaPct(kpis.tokens, kpis.previous.tokens) : null;
-  const costDelta = period ? formatDeltaPct(kpis.costUsd, kpis.previous.costUsd) : null;
-  const turnsDelta = period ? formatDeltaPct(kpis.turns, kpis.previous.turns) : null;
+  const tokenIsNew = Boolean(period && kpis.previous.tokens === 0 && kpis.tokens > 0);
+  const tokenDelta = period
+    ? formatDeltaPct(kpis.tokens, kpis.previous.tokens, { minBase: MIN_PRIOR_TOKENS, maxPct: MAX_DISPLAY_DELTA_PCT })
+    : null;
+
+  const costIsNew = Boolean(period && (kpis.previous.costUsd == null || kpis.previous.costUsd === 0) && kpis.previous.turns === 0 && kpis.costUsd != null && kpis.costUsd > 0);
+  const costDelta = period
+    ? formatDeltaPct(kpis.costUsd, kpis.previous.costUsd, { minBase: MIN_PRIOR_COST_USD, maxPct: MAX_DISPLAY_DELTA_PCT })
+    : null;
+
+  const turnsIsNew = Boolean(period && kpis.previous.turns === 0 && kpis.turns > 0);
+  const turnsDelta = period
+    ? formatDeltaPct(kpis.turns, kpis.previous.turns, { minBase: MIN_PRIOR_TURNS, maxPct: MAX_DISPLAY_DELTA_PCT })
+    : null;
 
   const curHit = cacheHitRate(kpis.cachedTokens, kpis.inputTokens);
   const prevHit = kpis.previous.hasData ? cacheHitRate(kpis.previous.cachedTokens, kpis.previous.inputTokens) : null;
-  const hitDelta = period ? formatDeltaPoints(curHit, prevHit) : null;
+  const hitDelta = period && kpis.inputTokens >= MIN_CACHE_INPUT_TOKENS && kpis.previous.inputTokens >= MIN_CACHE_INPUT_TOKENS
+    ? formatDeltaPoints(curHit, prevHit)
+    : null;
 
-  const durDelta = period ? formatDeltaPct(kpis.avgDurationMs, kpis.previous.avgDurationMs) : null;
-  const speedDelta = period ? formatDeltaPct(kpis.combinedSpeedTokPerSec, kpis.previous.combinedSpeedTokPerSec) : null;
+  const durDelta = period && kpis.previous.durationSamples >= MIN_PRIOR_DURATION_SAMPLES
+    ? formatDeltaPct(kpis.avgDurationMs, kpis.previous.avgDurationMs, { minBase: MIN_PRIOR_DURATION_MS, maxPct: MAX_DISPLAY_DELTA_PCT })
+    : null;
+  const speedDelta = period && kpis.previous.speedTurns >= MIN_PRIOR_SPEED_TURNS
+    ? formatDeltaPct(kpis.combinedSpeedTokPerSec, kpis.previous.combinedSpeedTokPerSec, { minBase: 1, maxPct: MAX_DISPLAY_DELTA_PCT })
+    : null;
 
   const costRowLike = {
     turns: kpis.turns,
@@ -97,8 +134,8 @@ export function UsageKpis({
         <span className="pd-kpi-label">{t('desktopDevices.tokens')}</span>
         <strong className="pd-kpi-value" title={exact(kpis.tokens)}>{compact(kpis.tokens)}</strong>
         <span className="pd-kpi-sub">
-          {tokenDelta && period ? (
-            <DeltaText delta={tokenDelta} period={period} />
+          {period && (tokenDelta || tokenIsNew) ? (
+            <DeltaText delta={tokenDelta} period={period} isNew={tokenIsNew} />
           ) : kpis.cachedTokens > 0 ? (
             <span>{t('desktopDevices.cachedInputHint', { value: compact(kpis.cachedTokens) })}</span>
           ) : (
@@ -114,7 +151,11 @@ export function UsageKpis({
         </span>
         <strong className="pd-kpi-value" title={exactCostText}>{costText}</strong>
         <span className="pd-kpi-sub">
-          {costDelta && period ? <DeltaText delta={costDelta} period={period} /> : <span>{t('desktopDevices.noCostGuess')}</span>}
+          {period && (costDelta || costIsNew) ? (
+            <DeltaText delta={costDelta} period={period} isNew={costIsNew} />
+          ) : (
+            <span>{t('desktopDevices.noCostGuess')}</span>
+          )}
         </span>
       </article>
 
@@ -123,7 +164,7 @@ export function UsageKpis({
         <strong className="pd-kpi-value">{exact(kpis.turns)}</strong>
         <span className="pd-kpi-sub">
           {kpis.successRate != null ? <span>{t('desktopDevices.succeededRate', { pct: formatPercent(kpis.successRate) })}</span> : null}
-          {turnsDelta && period ? <DeltaText delta={turnsDelta} period={period} /> : null}
+          {period && (turnsDelta || turnsIsNew) ? <DeltaText delta={turnsDelta} period={period} isNew={turnsIsNew} /> : null}
         </span>
       </article>
 

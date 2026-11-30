@@ -11,9 +11,12 @@ import { DeviceStateMark } from '../../components/DeviceStateMark';
 import { IsolationMark } from '../../components/managed/IsolationMark';
 import { ManagedObjectMenu, useManagedObjectMenu, type ManagedAction } from '../../components/managed/ManagedObjectMenu';
 import type { DesktopDevice } from '../data/types';
+import type { SupervisorManagementStatus } from '../../lib/supervisorManagement';
 import { SandboxDeviceLabel } from '../../components/sandboxes/SandboxDeviceLabel';
 import { Info } from './UsagePanel';
 import { Sparkline } from './Charts';
+import { DeviceCardUpdateStatus } from './UpdateAllDevices';
+import type { BatchDeviceProgress } from './batchUpdate';
 import { compact, newerVersion, type DeviceMetrics, type StatsSummary } from './model';
 
 export interface DeviceCardProps {
@@ -38,8 +41,14 @@ export interface DeviceCardProps {
   bare?: boolean;
   /** Label describing the active statistics window for the turn count tooltip. */
   rangeLabel?: string;
+  /** Latest management check status for this device, keeping card badges aligned with batch updates. */
+  checkedStatus?: SupervisorManagementStatus | undefined;
+  /** Inline progress when this device is part of an active or recent batch update. */
+  batchProgress?: BatchDeviceProgress | undefined;
+  /** Retry callback when this device's batch update failed. */
+  onRetryBatch?: (() => void) | undefined;
 }
-export function DeviceCard({ device, metric, today, history, counts, cacheLabel, partial, loading, skeleton, onUpdate, menuItems, isolationRevision = 0, protectionPending = false, bare = false, rangeLabel }: DeviceCardProps) {
+export function DeviceCard({ device, metric, today, history, counts, cacheLabel, partial, loading, skeleton, onUpdate, menuItems, isolationRevision = 0, protectionPending = false, bare = false, rangeLabel, checkedStatus, batchProgress, onRetryBatch }: DeviceCardProps) {
   const { t } = useI18n();
   // Isolation is the device's own setting, read from it while it is online; a
   // device shared with you (owner only) or an older one shows no mark.
@@ -54,15 +63,19 @@ export function DeviceCard({ device, metric, today, history, counts, cacheLabel,
   // The same menu from the ⋯ key, a right click and a long press on the card (§3).
   const menu = useManagedObjectMenu();
   const unstable = (device as DesktopDevice & { unstable?: boolean }).unstable;
-  const update = newerVersion(metric?.version, metric?.latestVersion);
-  const updateBadge = update ? <button className="pd-update-badge" disabled={!device.connected} onClick={onUpdate} aria-label={t('desktopDevices.updateAvailable', { version: metric?.latestVersion })} title={t('desktopDevices.updateAvailable', { version: metric?.latestVersion })}>{metric?.version}<ArrowUpRight size={10} aria-hidden /></button> : null;
-  return <article className={`pd-device-card ${device.connected ? '' : 'is-offline'} ${bare ? 'is-bare' : ''}`} aria-label={device.name} {...(bare ? {} : menu.rowProps)}>
+  const runningVersion = checkedStatus?.runningVersion ?? metric?.version;
+  const latestVersion = checkedStatus?.latestVersion ?? metric?.latestVersion;
+  const canShowUpdateBadge = checkedStatus ? checkedStatus.canUpdate : true;
+  const update = canShowUpdateBadge && newerVersion(runningVersion, latestVersion) && (!batchProgress || batchProgress.phase === 'done');
+  const updateBadge = update ? <button className="pd-update-badge" disabled={!device.connected} onClick={onUpdate} aria-label={t('desktopDevices.updateAvailable', { version: latestVersion })} title={t('desktopDevices.updateAvailable', { version: latestVersion })}>{runningVersion}<ArrowUpRight size={10} aria-hidden /></button> : null;
+  const showBatchInline = Boolean(!bare && batchProgress);
+  return <article className={`pd-device-card ${device.connected ? '' : 'is-offline'} ${bare ? 'is-bare' : ''} ${showBatchInline ? 'has-batch-update' : ''}`} aria-label={device.name} {...(bare ? {} : menu.rowProps)}>
     {bare ? (protectionPending && device.connected) || update ? <header className="pd-card-heading">
       {protectionPending && device.connected ? <FinishProtectionButton compact deviceId={device.id} /> : null}
       {updateBadge}
     </header> : null : <header className="pd-card-heading">
       <DeviceStateMark showLabel={false} state={!device.connected ? 'offline' : unstable ? 'unstable' : 'online'} label={!device.connected ? t('desktopDevices.offline') : unstable ? t('desktopDevices.unstable') : t('desktopDevices.online')} />
-      <Link to={`/desktop/devices/${encodeURIComponent(device.id)}`} className="pd-device-title" title={`${device.name} · Pockymoe ${metric?.version ?? '—'}`}><strong>{device.name}</strong></Link>
+      <Link to={`/desktop/devices/${encodeURIComponent(device.id)}`} className="pd-device-title" title={`${device.name} · Pockymoe ${runningVersion ?? '—'}`}><strong>{device.name}</strong></Link>
       {isolated ? <IsolationMark kind="device" /> : null}
       {protectionPending && device.connected ? <FinishProtectionButton compact deviceId={device.id} /> : null}
       <span className="pd-presence">{device.connected && metric?.latencyMs != null ? <small>{metric.latencyMs}ms</small> : null}</span>
@@ -74,5 +87,6 @@ export function DeviceCard({ device, metric, today, history, counts, cacheLabel,
     {!bare && device.sandbox ? <div className="pd-card-sandbox"><SandboxDeviceLabel compact device={device} /></div> : null}
     <div className="pd-card-readings"><div className="pd-counts"><span title={t('desktopDevices.running')}><StatusMark status={counts.running ? 'running' : 'idle'} label={counts.running ? t('desktopDevices.running') : t('desktopDevices.noneRunning')} /><b>{counts.running}</b></span><span title={t('desktopDevices.needsYou')}><StatusMark status={counts.attention ? 'waiting' : 'idle'} label={counts.attention ? t('desktopDevices.needsYou') : t('desktopDevices.noneWaiting')} /><b>{counts.attention}</b></span><span title={t('desktopDevices.workspaces', { count: counts.workspaces })}><Folder size={11} aria-hidden /><b>{counts.workspaces}</b><span className="sr-only">{t('desktopDevices.workspaces', { count: counts.workspaces })}</span></span><span title={t('desktopDevices.threads', { count: counts.threads })}><List size={11} aria-hidden /><b>{counts.threads}</b><span className="sr-only">{t('desktopDevices.threads', { count: counts.threads })}</span></span></div><div className="pd-monitor">{device.connected ? <DeviceMonitor key={device.id} deviceId={device.id} /> : null}</div></div>
     <div className="pd-card-bottom"><Sparkline days={history} color={deviceColor(device.id)} label={t('desktopDevices.deviceActivity14d', { device: device.name })} />{loading ? <span className={`pd-today ${skeleton ? 'pd-skeleton' : ''}`} aria-label={t('desktopDevices.loadingToday')} /> : <span className="pd-today" title={rangeLabel ?? t('desktopDevices.today')}><b>{compact(today.totals.turns)}</b>{t('desktopDevices.turnUnit', { count: today.totals.turns })}</span>}{metric?.partial ? <button className="pd-icon-button pd-update-required" aria-label={t('desktopDevices.updateRequired')} title={t('desktopDevices.updateRequired')} disabled={!device.connected} onClick={onUpdate}><ArrowUpCircle size={13} aria-hidden /></button> : null}{cacheLabel || partial ? <Info label={cacheLabel || t('desktopDevices.partialRecent')} message={cacheLabel || t('desktopDevices.partialNote')} /> : null}</div>
+    {showBatchInline && batchProgress ? <DeviceCardUpdateStatus progress={batchProgress} onRetry={onRetryBatch} /> : null}
   </article>;
 }

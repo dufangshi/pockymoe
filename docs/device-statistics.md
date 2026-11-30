@@ -89,8 +89,13 @@ other orphan rows are never fabricated. No unrelated devices are included; the c
 fall-back hours share their clock-hour bucket; a skipped spring-forward hour stays
 zero. Fractional offsets use the local clock hour. Other ranges omit `hourly`.
 
-`completed`, `failed`, `interrupted` are terminal subsets of `turns`; running and
-recovering turns remain in the total. `durationSamples` counts terminal executions
+`completed`, `failed`, `interrupted` and `stopped` are terminal subsets of `turns`;
+running and recovering turns remain in the total. An owner-initiated turn interrupted
+before producing any output (empty `error`, zero output tokens, no non-user history
+items) is counted in `stopped` rather than `interrupted` so owner cancellations before
+output do not count as failures in the success rate (`completed ÷ (completed + failed +
+interrupted)`), while failed turns, supervisor-restart/abandoned turns and post-output
+interruptions remain failures. `durationSamples` counts terminal executions
 with valid, ordered start/end timestamps. Average and median p50 use only those
 samples; p50 averages the middle pair for even samples. No valid durations means
 null, not zero. Duration is wall time including tools, user input and waits, not
@@ -114,8 +119,12 @@ to it**. Repeated snapshots of one `messageId`/`requestId` retain the largest fi
 output counter and count once. Parent and native subagent snapshots are grouped
 under their actual reported models and priced at their observation times. Native
 subagent calls are requests inside the owning execution, not extra thread turns.
-Models are canonicalized with this device's existing pricing catalog and aliases;
-ambiguous labels without an explicit alias are not guessed from current settings.
+Models are canonicalized with this device's existing pricing catalog and aliases.
+When a turn's recorded model is a picker alias (`fable`, `opus`, `sonnet`, `haiku`,
+`mythos`, `default`, including context-window suffixes such as `opus[1m]`), summary
+aggregation counts it under the matching concrete model reported by the harness in
+that turn or session; aliases with no matching concrete model in the session keep
+their own row and are never guessed from unrelated models.
 
 - `tokens` = recorded input plus output. Token source counters are normalized
   through the existing harness adapter, including session-counter deltas/resets.
@@ -169,9 +178,14 @@ ambiguous labels without an explicit alias are not guessed from current settings
   trustworthy `generationSpeed` snapshots where `splitMethod == "parentStreamedRequests"`
   (see [turn token speed](turn-token-speed.md)). The API returns raw sums
   (`speedOutputTokens`, `speedOutputTimeMs`, `firstTokenMsSum`, `firstTokenRequests`,
-  `speedTurns`) so clients divide total tokens by total time across devices instead
-  of averaging averages. When no trustworthy snapshots exist, speed and first-token
-  time stay unavailable (`—`) with the sample count shown in Info.
+  `speedTurns`, plus additive `speedRequests`, `burstRequests`, `subagentOutputTokens`,
+  `llmTimeMs`, `prefillTokens`, `prefillTimeMs`, `decodeTokens`, `decodeTimeMs`,
+  per-reason exclusion counts `excludedSubagentTurns`, `excludedNoOutputTurns`,
+  `excludedUntrustedTurns`, `excludedMissingTurns`, and `speedMethod`) so clients
+  divide total tokens by total time across devices instead of averaging averages.
+  When no trustworthy snapshots exist, speed and first-token time stay unavailable
+  (`—`) while sample counts and exclusion reasons remain inspectable in the expanded
+  model row.
 - **Activity heatmap (`activity`)** returns a `7 × 24` matrix (Monday `0` through
   Sunday `6`, local clock hours `0..23`) of turn counts in the requested timezone.
   In the Web UI, the `7 × 24` weekday × hour heatmap renders for windows of 7 days
@@ -185,9 +199,13 @@ ambiguous labels without an explicit alias are not guessed from current settings
   hit-rate deltas.
 
 Live Claude native usage includes observed parent and child snapshots once.
-Claude imports/scheduled recovery retain parent request models and usage, but do
-not claim to have backfilled every child log: their request/usage coverage stays
-partial. Codex uses rollout turn totals in preference to a late ACP final-request
+Native Claude scheduled-turn recovery (`claudeScheduledImport`) resolves pricing
+keys with the same catalog and tier rules as live turns and scans companion
+`subagents/agent-*.jsonl` logs alongside the session transcript so recovered
+scheduled turns report complete usage and pricing. External Claude transcript
+imports (`claudeImport`) retain parent request models and usage, but do not claim
+to have backfilled every child log: their request/usage coverage stays partial.
+Codex uses rollout turn totals in preference to a late ACP final-request
 fallback, and subtracts cumulative baselines across resumed processes. Generic
 ACP and Grok can report totals without request IDs: tokens remain usable while
 request counts stay null. Context-window occupancy is never billable usage.
@@ -196,6 +214,13 @@ request counts stay null. Context-window occupancy is never billable usage.
 
 Costs reuse this Supervisor's existing pricing helper, saved user overrides,
 per-request models/times, fast mode, cache durations and long-context rates.
+Historical rows whose `pricing_model_key` or `pricing_tier_key` is `NULL` are
+resolved on read against the live pricing catalog (including Relay-synced
+catalogs and local overrides) and thread fast-mode tier; models absent from the
+catalog remain unpriced (`unpricedTokens > 0`, lower-bound `≥`) and never receive
+invented prices. An owner-stopped turn with no recorded output contributes zero
+usage rather than missing/partial usage so folding it under its session's
+concrete model does not mark that model's cost incomplete.
 `costUsd` is the **known priced subtotal**. An unpriced model does not erase priced
 siblings or earlier turns. `unpricedTokens` counts known tokens lacking a usable
 price. Entirely unpriceable nonempty groups have null cost; empty groups cost zero.
@@ -291,6 +316,7 @@ export interface StatsSummary {
     completed: number;
     failed: number;
     interrupted: number;
+    stopped?: number;
     durationSamples: number;
     avgDurationMs: number | null;
     p50DurationMs: number | null;
@@ -355,6 +381,7 @@ export interface StatsSummary {
     completed: number;
     failed: number;
     interrupted: number;
+    stopped?: number;
     durationSamples: number;
     avgDurationMs: number | null;
     p50DurationMs: number | null;
@@ -363,6 +390,19 @@ export interface StatsSummary {
     speedOutputTimeMs: number;
     firstTokenMsSum: number;
     firstTokenRequests: number;
+    speedRequests?: number;
+    burstRequests?: number;
+    subagentOutputTokens?: number;
+    llmTimeMs?: number;
+    prefillTokens?: number;
+    prefillTimeMs?: number;
+    decodeTokens?: number;
+    decodeTimeMs?: number;
+    excludedSubagentTurns?: number;
+    excludedNoOutputTurns?: number;
+    excludedUntrustedTurns?: number;
+    excludedMissingTurns?: number;
+    speedMethod?: string | null;
   }>;
   activity?: number[][];
   previous?: {
@@ -370,6 +410,7 @@ export interface StatsSummary {
     completed: number;
     failed: number;
     interrupted: number;
+    stopped?: number;
     tokens: number;
     inputTokens: number;
     cachedTokens: number;
@@ -513,12 +554,13 @@ toggles and row labels keep every view readable without relying on colour.
   365 days ending now) and remembers the choice per browser (`localStorage` key
   `pockymoe.statsWindow.v1`, overridden by explicit `?range=` URL params including
   legacy `?range=today`). Every statistics block—device cards, key figures,
-  breakdown, usage map, trends, cache hit rate curve, activity panel, efficiency
-  table and "Usage by device"—uses the same window. When an older device rejects a
-  rolling or custom range with HTTP 400, the client falls back to the nearest
-  calendar range (`today` for `1h`/`24h`/`custom ≤ 36h`, `7d` for `≤ 14d`, `30d`
-  for `≤ 60d`, `all` otherwise) and reports the affected devices once in the
-  top-level fleet notice.
+  breakdown, usage map, trends, cache hit rate curve, activity panel and "Usage by
+  device"—uses the same window. When an older device rejects a rolling or custom
+  range with HTTP 400, the client falls back to the nearest calendar range (`today`
+  for `1h`/`24h`/`custom ≤ 36h`, `7d` for `≤ 14d`, `30d` for `≤ 60d`, `all`
+  otherwise). Older devices that need updating or fell back are deduplicated into a
+  single compact top-level banner with a count, disclosure toggle, and per-device
+  update links (`/desktop/devices/:id?tab=settings&section=device`).
 - **Loading state**: while the first answers for a range/origin load, each statistics
   block renders a final-shape skeleton reusing `.product-skeleton` (no shimmer under
   `prefers-reduced-motion`) with a thin determinate progress bar (`Reading N devices ·
@@ -529,26 +571,50 @@ toggles and row labels keep every view readable without relying on colour.
 - **Key figures row**: six summary cards (Tokens, Equivalent cost with `≥` when
   unpriced/partial, Turns with success rate, Cache hit rate with savings estimate when
   computable, Average & median turn duration, Parent-agent combined output speed)
-  each show neutral-colour deltas against `previous` (omitted for `all`).
+  each show neutral-colour deltas against `previous` (omitted for `all`). When the
+  previous window had zero activity while the current window is non-zero, the tile
+  shows a `"New"` badge; tiny prior baselines or extreme percentage spikes (`> 500%`)
+  hide the noisy percentage delta rather than printing misleading jumps.
 - **Breakdown & Usage map**: a "Group by" control switches the donut and sortable
-  seven-column table (including the 5-segment token composition bar and search filter)
-  across Model, Thread, Workspace, Device, Agent, Family and Origin. Thread rows roll
+  table (including the 5-segment token composition bar and search filter) across
+  Model, Thread, Workspace, Device, Agent, Family and Origin. The **Model** grouping
+  absorbs per-model efficiency directly (replacing the former separate bottom
+  efficiency section): desktop (`1440 px`) displays eight columns including sortable
+  **Output speed**, medium widths (`≤ 900 px`) drop Turns and Composition into the
+  expanded row, and phone (`≤ 560 px`) renders labelled two-line cards keeping Model,
+  Tokens, Cost and Output speed visible. Expanding a model row displays combined
+  output speed, first-token time (TTFT), prefill and decode speeds where recorded,
+  success rate, average/median turn duration, measured vs excluded turns/requests
+  (sub-agents, tools/no output, untrusted samples, no record, burst requests, excluded
+  sub-agent output), the measurement method, and token composition. Thread rows roll
   up delegates under their root thread with `AgentChip`, coloured model chips (up to
   three + `+n`), recursive expansion, clickable titles and an inline detail card. A
   "Table / Map" toggle renders a squarified treemap reusing shared UI `squarify`,
   nesting delegates inside their root block (replaced by the ranked list on phone).
   The "Usage by device" list remains immediately below the breakdown.
+- **Interactive chart legends (`useChartSeriesState` + `ChartLegend`)**: every chart
+  on the page (stacked usage bars, cache hit rate trend, activity strip/heatmap,
+  device usage list and breakdown donut) shares one legend hook and component.
+  Hovering or keyboard-focusing a legend item or chart mark emphasises that series
+  and dims siblings (using non-colour cues plus `:focus-visible` outlines); clicking
+  toggles series visibility and persists hidden IDs per chart for the session in
+  `sessionStorage`. Legends wrap cleanly across lines, and folded `"Other"` buckets
+  list their constituent items in both a hover/focus tooltip and a touch-accessible
+  Info popover.
 - **Trends, partial buckets & older-device fallback**: when at least one device provides
   `series[]`, the Trends section shows stacked bars (by Model, Family, top-6 Threads +
   Other, or Device) aligned left = oldest → right = Now (`现在`) with empty buckets
   retained, date boundaries shown where sub-day windows cross midnight, and the
   in-progress final bucket marked with a dashed outline; the cache hit rate curve per
   family or per model (0–100% axis, 2 px lines, point markers, explicit gaps on
-  zero-input buckets, dashed final segment + open dot into partial buckets,
-  collision-avoided end labels, crosshair readout and summary side table); the
-  activity panel (7×24 weekday × hour heatmap for `7d` and longer; single-row bucket
-  intensity strip in the same grid slot for `1h`, `24h`, `today` and shorter custom
-  windows); and the per-model efficiency table — each with a reachable data-table
-  view. Mixed fleets display data from updated devices with one top-level notice and
+  zero-input buckets, hollow circles with dashed connectors and sample size in the
+  readout for low-sample buckets with `< 2` turns or `< 5,000` input tokens, dashed
+  final segment + open dot into partial buckets, crosshair readout, wrapping legend
+  instead of colliding inline end labels, and a summary side table that stacks below
+  the chart at medium/narrow widths to prevent clipping); and the activity panel
+  (7×24 weekday × hour heatmap for `7d` and longer; single-row bucket intensity strip
+  in the same grid slot for `1h`, `24h`, `today` and shorter custom windows, with an
+  interactive intensity-band legend) — each with a reachable data-table view. Mixed
+  fleets display data from updated devices with the single top-level banner and
   compact per-panel Info marks for omitted older devices; fleets where no device
   supplies `series[]` fall back cleanly to the legacy hourly/daily charts.

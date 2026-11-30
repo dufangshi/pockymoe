@@ -944,6 +944,7 @@ export interface MergedEfficiencyRow {
   successRate: number | null;
   durationSamples: number;
   avgDurationMs: number | null;
+  p50DurationMs: number | null;
   speedTurns: number;
   speedOutputTokens: number;
   speedOutputTimeMs: number;
@@ -951,6 +952,23 @@ export interface MergedEfficiencyRow {
   firstTokenMsSum: number;
   firstTokenRequests: number;
   avgFirstTokenMs: number | null;
+  llmRequests: number;
+  burstRequests: number;
+  subagentOutputTokens: number;
+  llmTimeMs: number;
+  prefillTokens: number;
+  prefillTimeMs: number;
+  prefillSpeedTokPerSec: number | null;
+  decodeTokens: number;
+  decodeTimeMs: number;
+  decodeSpeedTokPerSec: number | null;
+  excludedTurns: number;
+  hasExclusionBreakdown: boolean;
+  excludedUntrustedTurns: number;
+  excludedToolOrEmptyTurns: number;
+  excludedSubagentTurns: number;
+  excludedNoSampleTurns: number;
+  method: string | null;
 }
 
 export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigin | '' = '') {
@@ -958,9 +976,14 @@ export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigi
   let supportedCount = 0;
   const map = new Map<string, {
     turns: number; completed: number; failed: number; interrupted: number;
-    durationSamples: number; durationSum: number;
+    durationSamples: number; durationSum: number; p50DurationMs: number | null; p50Sources: number;
     speedTurns: number; speedOutputTokens: number; speedOutputTimeMs: number;
     firstTokenMsSum: number; firstTokenRequests: number;
+    llmRequests: number; burstRequests: number; subagentOutputTokens: number; llmTimeMs: number;
+    prefillTokens: number; prefillTimeMs: number; decodeTokens: number; decodeTimeMs: number;
+    hasExclusionBreakdown: boolean;
+    excludedUntrustedTurns: number; excludedToolOrEmptyTurns: number; excludedSubagentTurns: number; excludedNoSampleTurns: number;
+    method: string | null;
   }>();
   for (const source of sources) {
     const summary = source.summary && (!origin || source.summary.origin === origin) ? source.summary : undefined;
@@ -974,9 +997,14 @@ export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigi
       const id = normalizeModelName(row.model);
       const cur = map.get(id) ?? {
         turns: 0, completed: 0, failed: 0, interrupted: 0,
-        durationSamples: 0, durationSum: 0,
+        durationSamples: 0, durationSum: 0, p50DurationMs: null, p50Sources: 0,
         speedTurns: 0, speedOutputTokens: 0, speedOutputTimeMs: 0,
         firstTokenMsSum: 0, firstTokenRequests: 0,
+        llmRequests: 0, burstRequests: 0, subagentOutputTokens: 0, llmTimeMs: 0,
+        prefillTokens: 0, prefillTimeMs: 0, decodeTokens: 0, decodeTimeMs: 0,
+        hasExclusionBreakdown: false,
+        excludedUntrustedTurns: 0, excludedToolOrEmptyTurns: 0, excludedSubagentTurns: 0, excludedNoSampleTurns: 0,
+        method: null,
       };
       cur.turns += row.turns;
       cur.completed += row.completed;
@@ -985,17 +1013,43 @@ export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigi
       if (row.avgDurationMs != null && row.durationSamples > 0) {
         cur.durationSamples += row.durationSamples;
         cur.durationSum += row.avgDurationMs * row.durationSamples;
+        if (row.p50DurationMs != null) {
+          cur.p50Sources += 1;
+          cur.p50DurationMs = cur.p50Sources === 1 ? row.p50DurationMs : null;
+        }
       }
       cur.speedTurns += row.speedTurns;
       cur.speedOutputTokens += row.speedOutputTokens;
       cur.speedOutputTimeMs += row.speedOutputTimeMs;
       cur.firstTokenMsSum += row.firstTokenMsSum;
       cur.firstTokenRequests += row.firstTokenRequests;
+      cur.llmRequests += row.llmRequests ?? 0;
+      cur.burstRequests += row.burstRequests ?? 0;
+      cur.subagentOutputTokens += row.subagentOutputTokens ?? 0;
+      cur.llmTimeMs += row.llmTimeMs ?? 0;
+      cur.prefillTokens += row.prefillTokens ?? 0;
+      cur.prefillTimeMs += row.prefillTimeMs ?? 0;
+      cur.decodeTokens += row.decodeTokens ?? 0;
+      cur.decodeTimeMs += row.decodeTimeMs ?? 0;
+      if (
+        row.excludedUntrustedTurns !== undefined
+        || row.excludedToolOrEmptyTurns !== undefined
+        || row.excludedSubagentTurns !== undefined
+        || row.excludedNoSampleTurns !== undefined
+      ) {
+        cur.hasExclusionBreakdown = true;
+        cur.excludedUntrustedTurns += row.excludedUntrustedTurns ?? 0;
+        cur.excludedToolOrEmptyTurns += row.excludedToolOrEmptyTurns ?? 0;
+        cur.excludedSubagentTurns += row.excludedSubagentTurns ?? 0;
+        cur.excludedNoSampleTurns += row.excludedNoSampleTurns ?? 0;
+      }
+      if (row.method && !cur.method) cur.method = row.method;
       map.set(id, cur);
     }
   }
   const rows: MergedEfficiencyRow[] = [...map.entries()].map(([model, v]) => {
     const terminal = v.completed + v.failed + v.interrupted;
+    const excludedTurns = Math.max(0, v.turns - v.speedTurns);
     return {
       model,
       label: modelLabel(model),
@@ -1006,6 +1060,7 @@ export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigi
       successRate: terminal > 0 ? v.completed / terminal : null,
       durationSamples: v.durationSamples,
       avgDurationMs: v.durationSamples > 0 ? v.durationSum / v.durationSamples : null,
+      p50DurationMs: v.p50DurationMs,
       speedTurns: v.speedTurns,
       speedOutputTokens: v.speedOutputTokens,
       speedOutputTimeMs: v.speedOutputTimeMs,
@@ -1013,6 +1068,23 @@ export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigi
       firstTokenMsSum: v.firstTokenMsSum,
       firstTokenRequests: v.firstTokenRequests,
       avgFirstTokenMs: v.firstTokenRequests > 0 && v.firstTokenMsSum > 0 ? v.firstTokenMsSum / v.firstTokenRequests : null,
+      llmRequests: v.llmRequests,
+      burstRequests: v.burstRequests,
+      subagentOutputTokens: v.subagentOutputTokens,
+      llmTimeMs: v.llmTimeMs,
+      prefillTokens: v.prefillTokens,
+      prefillTimeMs: v.prefillTimeMs,
+      prefillSpeedTokPerSec: v.prefillTokens > 0 && v.prefillTimeMs > 0 ? (v.prefillTokens * 1000) / v.prefillTimeMs : null,
+      decodeTokens: v.decodeTokens,
+      decodeTimeMs: v.decodeTimeMs,
+      decodeSpeedTokPerSec: v.decodeTokens > 0 && v.decodeTimeMs > 0 ? (v.decodeTokens * 1000) / v.decodeTimeMs : null,
+      excludedTurns,
+      hasExclusionBreakdown: v.hasExclusionBreakdown,
+      excludedUntrustedTurns: v.excludedUntrustedTurns,
+      excludedToolOrEmptyTurns: v.excludedToolOrEmptyTurns,
+      excludedSubagentTurns: v.excludedSubagentTurns,
+      excludedNoSampleTurns: v.excludedNoSampleTurns,
+      method: v.method ?? (v.speedTurns > 0 || v.firstTokenRequests > 0 ? 'parentStreamedRequests' : null),
     };
   }).sort((a, b) => b.turns - a.turns || a.model.localeCompare(b.model));
   return { rows, unsupported, supportedCount };
