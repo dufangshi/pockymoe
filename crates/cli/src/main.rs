@@ -549,7 +549,9 @@ enum PasscodeAction {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Propose isolated execution; the owner approves immutable permissions in Web.
+    /// Create, inspect, and control isolated environments.
+    #[command(alias = "env")]
+    #[command(after_long_help = r#"More: pockymoe guide environments"#)]
     Environment {
         #[command(subcommand)]
         command: environments::EnvironmentCommand,

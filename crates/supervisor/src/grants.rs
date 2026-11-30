@@ -323,6 +323,92 @@ pub(crate) fn effective_access(
         ))
     })
 }
+/// True if any turn in `thread`'s lineage came from a guest (share recipient or
+/// project member), or if any live share, grant, or verified project membership
+/// grants control or thread creation over `thread`, any ancestor, or any of
+/// their workspaces. Used to ensure direct agent environment creation is
+/// restricted to the device owner's own threads.
+pub(crate) fn lineage_has_external_control(state: &Supervisor, thread: &str) -> Result<bool> {
+    state.db.with(|c| {
+        let ancestors: Vec<String> = c
+            .prepare("WITH RECURSIVE ancestors(id,depth) AS (SELECT parent_thread_id,1 FROM threads WHERE id=?1 UNION ALL SELECT t.parent_thread_id,a.depth+1 FROM threads t JOIN ancestors a ON t.id=a.id WHERE a.depth<16) SELECT id FROM ancestors WHERE id IS NOT NULL ORDER BY depth")?
+            .query_map([thread], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in std::iter::once(thread).chain(ancestors.iter().map(String::as_str)) {
+            let has_guest_turn: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM thread_turns WHERE thread_id=?1 AND origin='guest')",
+                [id],
+                |r| r.get(0),
+            )?;
+            if has_guest_turn {
+                return Ok(true);
+            }
+        }
+        let workspaces = thread_workspaces(c, thread, &ancestors)?;
+        let now = owner_trust::now();
+        let can_drive = |a: &EffectiveAccess| {
+            a.thread_access == "control" || a.can_create_threads
+        };
+        let rows = live_rows(c, now)?;
+        let shares: Vec<EffectiveAccess> = rows
+            .iter()
+            .filter(|r| r.grant.relay_ref.kind == "share")
+            .map(|r| row_access(&r.grant))
+            .filter(can_drive)
+            .collect();
+        let mut grants: Vec<EffectiveAccess> = rows
+            .iter()
+            .filter(|r| r.grant.relay_ref.kind == "grant")
+            .map(|r| row_access(&r.grant))
+            .filter(can_drive)
+            .collect();
+        grants.extend(
+            crate::projects::all_member_access(c, now)?
+                .into_iter()
+                .filter(can_drive),
+        );
+        for target in std::iter::once(thread).chain(ancestors.iter().map(String::as_str)) {
+            if shares
+                .iter()
+                .chain(grants.iter())
+                .any(|a| a.thread_id.as_deref() == Some(target))
+            {
+                return Ok(true);
+            }
+        }
+        for target_ws in &workspaces {
+            if grants.iter().any(|g| {
+                access::effective_access_from_rows_in(
+                    false,
+                    &[],
+                    std::slice::from_ref(g),
+                    Some(thread),
+                    Some(target_ws),
+                    &ancestors,
+                    &workspaces,
+                )
+                .is_some_and(|a| can_drive(&a))
+            }) {
+                return Ok(true);
+            }
+        }
+        if grants.iter().any(|g| {
+            access::effective_access_from_rows_in(
+                false,
+                &[],
+                std::slice::from_ref(g),
+                Some(thread),
+                workspaces.first().map(String::as_str),
+                &ancestors,
+                &workspaces,
+            )
+            .is_some_and(|a| can_drive(&a))
+        }) {
+            return Ok(true);
+        }
+        Ok(false)
+    })
+}
 pub(crate) fn owner_only(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     (path.starts_with("/api/threads/") && path.ends_with("/environment"))

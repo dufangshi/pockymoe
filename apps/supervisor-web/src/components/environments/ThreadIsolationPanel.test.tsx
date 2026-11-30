@@ -4,11 +4,20 @@ import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { ThreadIsolationPanel } from './ThreadIsolationPanel';
 import { ApiError } from '../../lib/api';
 import * as api from '../../lib/environmentApi';
-import { environmentsFixture, isolatedEnvironment, requestFixture } from '../../test/environmentFixtures';
+import {
+  dokployStatusFixture,
+  environmentConnection,
+  environmentsFixture,
+  isolatedEnvironment,
+  requestFixture,
+  signInOptionsFixture,
+} from '../../test/environmentFixtures';
 vi.mock('../../lib/environmentApi', async original => ({ ...await original<typeof import('../../lib/environmentApi')>(),
-  fetchEnvironments: vi.fn(), fetchEnvironmentRequests: vi.fn(), fetchThreadEnvironment: vi.fn(), createEnvironment: vi.fn(), bindThreadEnvironment: vi.fn(),
+  fetchEnvironments: vi.fn(), fetchDokployStatus: vi.fn(), connectDokploy: vi.fn(), fetchSignInOptions: vi.fn(),
+  validateEnvironmentPath: vi.fn(), allowEnvironmentRoot: vi.fn(),
+  fetchEnvironmentRequests: vi.fn(), fetchThreadEnvironment: vi.fn(), createEnvironment: vi.fn(), bindThreadEnvironment: vi.fn(),
   actOnEnvironment: vi.fn(), decideEnvironmentRequest: vi.fn() }));
-const thread = { id: 'thread-one', status: 'idle' as const, provider: 'codex' as const, agentId: 'codex', providerSessionId: 'native-session', updatedAt: '2026-11-07' };
+const thread = { id: 'thread-one', workspaceId: 'workspace-one', status: 'idle' as const, provider: 'codex' as const, agentId: 'codex', providerSessionId: 'native-session', updatedAt: '2026-11-07' };
 const created = { ...isolatedEnvironment, id: 'created-env', name: 'New environment' };
 const binding = (environment: api.EnvironmentDto | null = null, extra: Partial<api.ThreadEnvironmentDto> = {}): api.ThreadEnvironmentDto =>
   ({ environment, supportedHarnesses: ['codex'], limitations: [], ownerAuthorized: true, ...extra });
@@ -18,6 +27,9 @@ beforeEach(() => {
   vi.clearAllMocks(); setLocale('en', false);
   vi.mocked(api.fetchEnvironmentRequests).mockResolvedValue([]);
   vi.mocked(api.fetchEnvironments).mockResolvedValue(bare());
+  vi.mocked(api.fetchDokployStatus).mockResolvedValue(dokployStatusFixture({ state: 'notInstalled', connected: false, localUrl: null }));
+  vi.mocked(api.connectDokploy).mockResolvedValue(environmentConnection);
+  vi.mocked(api.fetchSignInOptions).mockResolvedValue(signInOptionsFixture());
   vi.mocked(api.fetchThreadEnvironment).mockResolvedValue(binding());
   vi.mocked(api.createEnvironment).mockResolvedValue(created);
   vi.mocked(api.bindThreadEnvironment).mockResolvedValue(binding(created));
@@ -31,19 +43,20 @@ async function open(props: Partial<Parameters<typeof ThreadIsolationPanel>[0]> =
   return region;
 }
 
-it('marks where the thread runs, creates once after one session confirmation, binds and starts on the captured device', async () => {
+it('marks where the thread runs, creates once via the shared create dialog after one session confirmation, binds and starts on the captured device', async () => {
   const region = await open();
   expect(region.getByRole('listitem', { current: true })).toHaveTextContent('This device');
   fireEvent.click(await region.findByRole('button', { name: /New isolated environment/ }));
-  fireEvent.change(region.getByRole('textbox', { name: 'Environment name (optional)' }), { target: { value: 'New environment' } });
-  fireEvent.click(region.getByRole('button', { name: 'Create and switch' }));
+  const dialog = within(await screen.findByRole('dialog', { name: 'New isolated environment' }));
+  fireEvent.change(dialog.getByLabelText('Name (optional)'), { target: { value: 'New environment' } });
+  fireEvent.click(dialog.getByRole('button', { name: 'Create and switch' }));
   const confirm = within(await screen.findByRole('dialog', { name: 'Switch where this thread runs?' }));
   expect(confirm.getByText(/starts a fresh session on New environment/)).toBeVisible();
   expect(api.createEnvironment).not.toHaveBeenCalled();
   fireEvent.click(confirm.getByRole('button', { name: 'Cancel' }));
-  expect(region.getByRole('textbox', { name: 'Environment name (optional)' })).toHaveValue('New environment');
-  fireEvent.click(region.getByRole('button', { name: 'Create and switch' }));
-  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Switch' }));
+  expect(dialog.getByLabelText('Name (optional)')).toHaveValue('New environment');
+  fireEvent.click(dialog.getByRole('button', { name: 'Create and switch' }));
+  fireEvent.click(within(await screen.findByRole('dialog', { name: 'Switch where this thread runs?' })).getByRole('button', { name: 'Switch' }));
   await region.findByText('Switched');
   expect(api.createEnvironment).toHaveBeenCalledExactlyOnceWith({ threadId: 'thread-one', connectionId: 'dokploy-local', name: 'New environment' }, 'device-a');
   expect(api.bindThreadEnvironment).toHaveBeenCalledExactlyOnceWith('thread-one', 'created-env', 'device-a', true);
@@ -72,7 +85,8 @@ it('keeps a created environment as the place to switch to after binding fails, w
   vi.mocked(api.bindThreadEnvironment).mockRejectedValueOnce(new Error('upstream failure'));
   const region = await open({ thread: { ...thread, providerSessionId: null } });
   fireEvent.click(await region.findByRole('button', { name: /New isolated environment/ }));
-  fireEvent.click(region.getByRole('button', { name: 'Create and switch' }));
+  const dialog = within(await screen.findByRole('dialog', { name: 'New isolated environment' }));
+  fireEvent.click(dialog.getByRole('button', { name: 'Create and switch' }));
   const retry = await region.findByRole('button', { name: 'Run on New environment' });
   expect(region.queryByRole('button', { name: /New isolated environment/ })).toBeNull();
   fireEvent.click(retry);
@@ -88,16 +102,37 @@ it('explains an exhausted budget and a second environment without showing the up
     .mockRejectedValueOnce(new ApiError(400, { code: 'bad_request', message: 'thread already owns an environment' }));
   const region = await open({ thread: { ...thread, providerSessionId: null } });
   fireEvent.click(await region.findByRole('button', { name: /New isolated environment/ }));
-  fireEvent.click(region.getByRole('button', { name: 'Create and switch' }));
-  fireEvent.click(await region.findByRole('button', { name: 'Why it failed' }));
+  const dialog = within(await screen.findByRole('dialog', { name: 'New isolated environment' }));
+  fireEvent.click(dialog.getByRole('button', { name: 'Create and switch' }));
+  fireEvent.click(await dialog.findByRole('button', { name: 'Why it failed' }));
   expect(within(await screen.findByRole('dialog', { name: 'Why it failed' })).getByText('The resource budget is exhausted. Adjust it or stop another environment, then retry.')).toBeVisible();
   expect(screen.queryByText(/raw upstream response/)).toBeNull();
   fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' });
-  fireEvent.click(region.getByRole('button', { name: 'Create and switch' }));
+  fireEvent.click(dialog.getByRole('button', { name: 'Create and switch' }));
   await waitFor(() => expect(api.createEnvironment).toHaveBeenCalledTimes(2));
-  fireEvent.click(await region.findByRole('button', { name: 'Why it failed' }));
+  fireEvent.click(await dialog.findByRole('button', { name: 'Why it failed' }));
   expect((await screen.findAllByText('This thread already has an environment.'))[0]).toBeVisible();
   expect(api.bindThreadEnvironment).not.toHaveBeenCalled();
+});
+
+it('offers one-click connect right in the dock when local Dokploy is running but not connected yet', async () => {
+  vi.mocked(api.fetchEnvironments).mockResolvedValue({ ...bare(), connections: [] });
+  vi.mocked(api.fetchDokployStatus).mockResolvedValue(
+    dokployStatusFixture({ state: 'running', connected: false, connectedConnectionId: null }),
+  );
+  const region = await open();
+  expect(await region.findByText(/Dokploy is running on this device/)).toBeVisible();
+  fireEvent.click(region.getByRole('button', { name: 'Connect' }));
+  const dialog = within(await screen.findByRole('dialog', { name: 'Connect local Dokploy' }));
+  fireEvent.change(dialog.getByLabelText(/Dokploy API key/), { target: { value: 'dock-connect-key' } });
+  fireEvent.click(dialog.getByRole('button', { name: 'Connect' }));
+  await waitFor(() =>
+    expect(api.connectDokploy).toHaveBeenCalledWith(
+      { apiKey: 'dock-connect-key', baseUrl: 'http://127.0.0.1:3000' },
+      'device-a',
+    ),
+  );
+  await waitFor(() => expect(region.getByRole('button', { name: /New isolated environment/ })).toBeEnabled());
 });
 
 it.each(['running', 'recovering'] as const)('says in one line why a %s thread cannot switch, in the reader’s language', async status => {
