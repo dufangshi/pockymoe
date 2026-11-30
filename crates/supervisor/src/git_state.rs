@@ -122,25 +122,61 @@ struct GithubTokenBody {
     hostname: Option<String>,
 }
 
-/// `POST /api/source-control/github-token`. Through the Relay only as an
-/// encrypted device request, so the Relay never sees the token; a local
-/// request (loopback or this Supervisor's own sign-in) never crosses it.
+/// The channel a secret body may arrive on, checked before the body is read:
+/// through the Relay only inside the encrypted device envelope (so the Relay
+/// sees ciphertext), and directly only from a loopback peer that is not a
+/// proxy (this Supervisor serves plain HTTP; it has no TLS of its own).
+pub(crate) struct SecretChannel;
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for SecretChannel {
+    type Rejection = ApiErr;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let relayed = parts
+            .extensions
+            .get::<crate::auth::TrustedRelayForward>()
+            .is_some();
+        if relayed {
+            if parts.extensions.get::<EncryptedOwnerRequest>().is_none() {
+                return Err(err(
+                    StatusCode::FORBIDDEN,
+                    "encryption_required",
+                    "A token is accepted through the Relay only over the encrypted device channel.",
+                ));
+            }
+            return Ok(Self);
+        }
+        let loopback = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .is_some_and(|peer| peer.0.ip().is_loopback());
+        let proxied = ["forwarded", "x-forwarded-for", "x-real-ip"]
+            .iter()
+            .any(|name| parts.headers.contains_key(*name));
+        if !loopback || proxied {
+            return Err(err(
+                StatusCode::FORBIDDEN,
+                "encryption_required",
+                "A token is accepted only on this device itself (loopback) or over the encrypted device channel.",
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+/// `POST /api/source-control/github-token`. `SecretChannel` decides where the
+/// token may come from before the body is read.
 async fn github_token(
     State(s): State<AppState>,
     principal: Option<Extension<BrowserPrincipal>>,
     scope: Option<Extension<crate::treer::Scope>>,
-    relay: Option<Extension<crate::auth::TrustedRelayForward>>,
-    encrypted: Option<Extension<EncryptedOwnerRequest>>,
+    _channel: SecretChannel,
     Json(body): Json<GithubTokenBody>,
 ) -> Result<Json<Value>, ApiErr> {
     Caller { principal, scope }.require_owner()?;
-    if relay.is_some() && encrypted.is_none() {
-        return Err(err(
-            StatusCode::FORBIDDEN,
-            "encryption_required",
-            "A token is accepted through the Relay only over the encrypted device channel.",
-        ));
-    }
     s.save_github_token(&body.token, body.hostname.as_deref())
         .await
         .map(Json)

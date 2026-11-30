@@ -25,6 +25,7 @@ case "$1 $2" in
     if [ "$token" = "bad" ]; then echo "error validating token: HTTP 401: Bad credentials (bad)" >&2; exit 1; fi
     mkdir -p "$XDG_CONFIG_HOME/gh"
     printf '{"hosts":{"%s":[{"state":"success","active":true,"host":"%s","login":"octo","tokenSource":"%s","scopes":"repo","gitProtocol":"https"}]}}' "$4" "$4" "$state" > "$state"
+    printf '%s:\n    user: octo\n' "$4" > "$XDG_CONFIG_HOME/gh/hosts.yml"
     printf '%s' "$token" > "$HOME/stored-token" ;;
   "auth setup-git")
     git config --global "credential.https://$4.helper" '!/usr/bin/gh auth git-credential' ;;
@@ -166,7 +167,7 @@ async fn a_pasted_github_token_goes_to_gh_on_stdin_and_is_never_returned() {
     assert_eq!(before["githubCli"]["installed"], true);
     assert_eq!(before["githubCli"]["signInAgentId"], "github-cli");
     assert_eq!(before["githubCli"]["accounts"], json!([]));
-    assert!(!github_cli_signed_in(&tools).await);
+    assert!(working_accounts(&tools).await.is_empty());
 
     let token = "ghp_secretsecretsecret";
     let answer = state.save_github_token(token, None).await.unwrap();
@@ -184,7 +185,7 @@ async fn a_pasted_github_token_goes_to_gh_on_stdin_and_is_never_returned() {
     assert!(!answer.to_string().contains(token));
     assert_eq!(answer["accounts"][0]["login"], "octo");
     assert_eq!(answer["accounts"][0]["tokenSource"], "file");
-    assert!(github_cli_signed_in(&tools).await);
+    assert!(!working_accounts(&tools).await.is_empty());
 
     let full = state.git_state().await.unwrap();
     assert!(!full.to_string().contains(token));
@@ -265,7 +266,8 @@ async fn repositories_come_from_workspaces_and_the_workspace_root_once_each() {
             clone.to_str().unwrap(),
         ],
     );
-    // One commit ahead and two changed entries.
+    // One commit ahead, one changed tracked file and an untracked one, which
+    // the status does not count.
     std::fs::write(clone.join("b"), "b").unwrap();
     sh(&clone, &home, &["add", "b"]);
     sh(&clone, &home, &["commit", "-qm", "two"]);
@@ -300,7 +302,7 @@ async fn repositories_come_from_workspaces_and_the_workspace_root_once_each() {
         (repo["ahead"].as_u64(), repo["behind"].as_u64()),
         (Some(1), Some(0))
     );
-    assert_eq!(repo["dirty"], 2);
+    assert_eq!(repo["dirty"], 1);
     assert!(repo["lastCommitAt"].is_string());
     assert_eq!(answer["repositoriesTruncated"], false);
 
@@ -326,6 +328,9 @@ async fn the_admin_summary_holds_kinds_and_counts_only() {
             repositories: 0,
         }
     );
+    // After a full scan the summary comes from it, the same.
+    state.git_state().await.unwrap();
+    assert_eq!(state.git_state_summary().await.unwrap(), summary);
     let wire = serde_json::to_value(&summary).unwrap();
     assert_eq!(
         wire,
@@ -340,4 +345,146 @@ fn helper_kinds_never_carry_the_helper_text() {
     assert_eq!(helper_kind("cache --timeout 3600"), "cache");
     assert_eq!(helper_kind("!f() { echo password=hunter2; }; f"), "other");
     assert_eq!(helper_kind(""), "reset");
+}
+
+#[test]
+fn helper_scopes_lose_their_user_information() {
+    assert_eq!(
+        scope_without_userinfo("https://octo:ghp_secret@github.com/org/repo"),
+        "https://github.com/org/repo"
+    );
+    assert_eq!(
+        scope_without_userinfo("https://github.com"),
+        "https://github.com"
+    );
+    assert_eq!(
+        scope_without_userinfo("user@example.com/x"),
+        "example.com/x"
+    );
+    // An `@` in the path is not user information.
+    assert_eq!(
+        scope_without_userinfo("https://host/a@b"),
+        "https://host/a@b"
+    );
+}
+
+#[tokio::test]
+async fn helper_scopes_in_the_state_carry_no_user_information() {
+    let (_dir, state, tools) = fixture();
+    sh(
+        &tools.home,
+        &tools.home,
+        &[
+            "config",
+            "--global",
+            "credential.https://octo:ghp_secret@example.com.helper",
+            "store",
+        ],
+    );
+    let answer = state.git_state().await.unwrap();
+    assert_eq!(
+        answer["credentialHelpers"],
+        json!([{"url": "https://example.com", "kind": "store"}])
+    );
+    assert!(!answer.to_string().contains("ghp_secret"));
+}
+
+#[tokio::test]
+async fn the_aggregate_is_cached_briefly_and_a_change_clears_it() {
+    let (_dir, state, tools) = fixture();
+    let first = state.git_state().await.unwrap();
+    assert!(first["identity"]["name"].is_null());
+    // A change outside Pockymoe shows after the cache expires, not at once.
+    sh(
+        &tools.home,
+        &tools.home,
+        &["config", "--global", "user.name", "Outside"],
+    );
+    assert!(state.git_state().await.unwrap()["identity"]["name"].is_null());
+    // A change through Pockymoe clears it.
+    state
+        .set_git_identity(None, Some("ada@example.com"))
+        .await
+        .unwrap();
+    let after = state.git_state().await.unwrap();
+    assert_eq!(after["identity"]["name"], "Outside");
+}
+
+#[tokio::test]
+async fn the_summary_without_a_recent_scan_reads_only_local_state() {
+    let (_dir, state, tools) = fixture();
+    state
+        .set_git_identity(Some("Ada"), Some("ada@example.com"))
+        .await
+        .unwrap();
+    // gh is not asked (its status would fail): only its hosts file counts.
+    state.set_git_tools(GitTools::new(tools.home.clone(), "/nonexistent/gh"));
+    assert_eq!(
+        state.git_state_summary().await.unwrap(),
+        GitStateSummary {
+            identity: true,
+            credentials: vec![],
+            repositories: 0
+        }
+    );
+    std::fs::create_dir_all(tools.home.join(".config/gh")).unwrap();
+    std::fs::write(
+        tools.home.join(".config/gh/hosts.yml"),
+        "github.com:\n    user: octo\n    git_protocol: https\n",
+    )
+    .unwrap();
+    assert_eq!(
+        state.git_state_summary().await.unwrap().credentials,
+        vec!["githubCli"]
+    );
+}
+
+#[tokio::test]
+async fn concurrent_key_requests_make_one_key() {
+    if crate::acp::resolve_executable("ssh-keygen").is_none() {
+        return;
+    }
+    let (_dir, state, tools) = fixture();
+    let (a, b) = tokio::join!(
+        state.generate_ssh_key(Some("a"), false),
+        state.generate_ssh_key(Some("b"), false)
+    );
+    assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1, "{a:?} {b:?}");
+    let kept = if a.is_ok() { a } else { b }.unwrap();
+    let public = std::fs::read_to_string(tools.home.join(".ssh/id_ed25519.pub")).unwrap();
+    assert_eq!(public.trim(), kept["publicKey"].as_str().unwrap());
+}
+
+#[test]
+fn installing_never_clobbers_and_a_failed_replace_restores_the_old_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let (staged, staged_public) = (dir.path().join("new"), dir.path().join("new.pub"));
+    let (private, public) = (dir.path().join("key"), dir.path().join("key.pub"));
+    std::fs::write(&staged, "new").unwrap();
+    std::fs::write(&staged_public, "new pub").unwrap();
+    // A public key that appeared meanwhile wins; the private half is undone.
+    std::fs::write(&public, "other pub").unwrap();
+    let error = install_new(&staged, &private, &staged_public, &public).unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<GitStateError>(),
+        Some(GitStateError::KeyExists)
+    ));
+    assert!(!private.exists());
+    assert_eq!(std::fs::read_to_string(&public).unwrap(), "other pub");
+
+    // Replace with a staged private key missing: the move fails, the old pair
+    // is back.
+    std::fs::write(&private, "old").unwrap();
+    std::fs::write(&public, "old pub").unwrap();
+    let backup = dir.path().join("backup");
+    std::fs::create_dir(&backup).unwrap();
+    let missing = dir.path().join("missing");
+    assert!(install_replacing(&backup, &missing, &private, &staged_public, &public).is_err());
+    assert_eq!(std::fs::read_to_string(&private).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(&public).unwrap(), "old pub");
+    // And a good replace swaps both (the failed one used the staged .pub).
+    std::fs::write(&staged_public, "new pub").unwrap();
+    install_replacing(&backup, &staged, &private, &staged_public, &public).unwrap();
+    assert_eq!(std::fs::read_to_string(&private).unwrap(), "new");
+    assert_eq!(std::fs::read_to_string(&public).unwrap(), "new pub");
 }

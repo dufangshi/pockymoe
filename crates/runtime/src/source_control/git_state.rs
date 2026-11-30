@@ -28,6 +28,27 @@ const SSH_KEY: &str = ".ssh/id_ed25519";
 const MAX_REPOSITORIES: usize = 100;
 const MAX_SSH_KEYS: usize = 32;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
+/// `gh auth status` validates over the network; it gets less.
+const GH_STATUS_TIMEOUT: Duration = Duration::from_secs(8);
+/// One repository's probes, all repositories, and how many run at once.
+const REPOSITORY_TIMEOUT: Duration = Duration::from_secs(4);
+const SCAN_DEADLINE: Duration = Duration::from_secs(15);
+const REPOSITORY_PARALLELISM: usize = 8;
+/// How long an aggregate answers repeated reads, and how old one the admin
+/// summary still uses before it falls back to the cheap local summary.
+const STATE_TTL: Duration = Duration::from_secs(10);
+const SUMMARY_MAX_AGE: Duration = Duration::from_secs(600);
+/// Environment that would make gh use another token, host or configuration
+/// than the one it saved: removed from every tool run here and from the
+/// sign-in terminal. `githubCli.environment` names the ones the Supervisor has.
+pub const GH_ENVIRONMENT: [&str; 6] = [
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GH_HOST",
+    "GH_CONFIG_DIR",
+];
 
 /// Where git, ssh-keygen and gh run: the Supervisor's HOME and the `gh` on its
 /// PATH. Tests and embedders point it elsewhere (`set_git_tools`); an override
@@ -58,8 +79,23 @@ impl GitTools {
     pub fn gh_program(&self) -> Option<PathBuf> {
         crate::acp::resolve_executable(&self.gh)
     }
+    /// gh's `hosts.yml` (gh's own `GH_CONFIG_DIR` is removed, see
+    /// `GH_ENVIRONMENT`).
+    fn gh_hosts_file(&self) -> PathBuf {
+        let config = if self.isolated {
+            None
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        config
+            .unwrap_or_else(|| self.home.join(".config"))
+            .join("gh")
+            .join("hosts.yml")
+    }
     /// Extra environment for a child that should see this HOME (the sign-in
-    /// terminal uses it too).
+    /// terminal uses it too, and removes `GH_ENVIRONMENT`).
     pub fn env(&self) -> Vec<(String, String)> {
         let mut env = vec![("HOME".into(), self.home.to_string_lossy().into_owned())];
         if self.isolated {
@@ -112,6 +148,14 @@ pub struct GitStateSummary {
     pub repositories: usize,
 }
 
+/// The last aggregate (single flight: one scan at a time) and the gate that
+/// serializes changes (identity, key, token), held by the Supervisor.
+#[derive(Default)]
+pub struct GitStateCell {
+    last: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
+    writes: tokio::sync::Mutex<()>,
+}
+
 /// The output of one tool run.
 struct Run {
     ok: bool,
@@ -125,6 +169,17 @@ async fn run(
     args: &[&str],
     cwd: &Path,
     input: Option<&[u8]>,
+) -> Result<Run> {
+    run_with(tools, program, args, cwd, input, COMMAND_TIMEOUT).await
+}
+
+async fn run_with(
+    tools: &GitTools,
+    program: &Path,
+    args: &[&str],
+    cwd: &Path,
+    input: Option<&[u8]>,
+    timeout: Duration,
 ) -> Result<Run> {
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args)
@@ -158,7 +213,11 @@ async fn run(
         "GIT_CONFIG_PARAMETERS",
         "GIT_CONFIG_COUNT",
         "GIT_CONFIG_GLOBAL",
-    ] {
+        "GIT_EXTERNAL_DIFF",
+    ]
+    .into_iter()
+    .chain(GH_ENVIRONMENT)
+    {
         cmd.env_remove(key);
     }
     let mut child = cmd
@@ -168,7 +227,7 @@ async fn run(
         stdin.write_all(input).await?;
         drop(stdin);
     }
-    let output = tokio::time::timeout(COMMAND_TIMEOUT, child.wait_with_output())
+    let output = tokio::time::timeout(timeout, child.wait_with_output())
         .await
         .map_err(|_| anyhow!("{} timed out", program.display()))??;
     Ok(Run {
@@ -186,6 +245,10 @@ async fn git(tools: &GitTools, cwd: &Path, args: &[&str]) -> Result<Run> {
         "core.hooksPath=",
         "-c",
         "core.pager=cat",
+        "-c",
+        "diff.external=",
+        "-c",
+        "core.untrackedCache=false",
     ]
     .iter()
     .chain(args)
@@ -227,6 +290,26 @@ fn helper_kind(helper: &str) -> &'static str {
     }
 }
 
+/// A credential helper's URL scope without user information (`user:token@`):
+/// scheme, host and path only.
+fn scope_without_userinfo(scope: &str) -> String {
+    let (scheme, rest) = match scope.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, scope),
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    match scheme {
+        Some(scheme) => format!("{scheme}://{host}{path}"),
+        None => format!("{host}{path}"),
+    }
+}
+
 /// A one-line text with no control characters and at most `max` bytes.
 fn single_line(field: &str, value: &str, max: usize) -> Result<String, GitStateError> {
     let value = value.trim();
@@ -257,25 +340,42 @@ impl Supervisor {
     /// Point the git-state routes at another HOME and `gh` (tests, embedders).
     pub fn set_git_tools(&self, tools: GitTools) {
         *self.git_tools.write().unwrap() = Some(tools);
+        if let Ok(mut last) = self.git_state.last.try_lock() {
+            *last = None;
+        }
     }
 
-    /// `GET /api/source-control/git-state`.
+    /// `GET /api/source-control/git-state`. One scan at a time; a scan less
+    /// than `STATE_TTL` old answers again, and a change clears it.
     pub async fn git_state(&self) -> Result<Value> {
+        let mut last = self.git_state.last.lock().await;
+        if let Some((at, value)) = last.as_ref() {
+            if at.elapsed() < STATE_TTL {
+                return Ok(value.clone());
+            }
+        }
+        let value = self.scan_git_state().await?;
+        *last = Some((std::time::Instant::now(), value.clone()));
+        Ok(value)
+    }
+
+    async fn forget_git_state(&self) {
+        *self.git_state.last.lock().await = None;
+    }
+
+    async fn scan_git_state(&self) -> Result<Value> {
         let tools = self.git_tools();
-        let identity = json!({
-            "name": global_config(&tools, "user.name").await,
-            "email": global_config(&tools, "user.email").await,
-        });
-        let helpers = credential_helpers(&tools).await;
-        let github = github_cli(&tools).await;
-        let ssh = ssh_keys(&tools).await;
-        let saved = load(self)?
-            .hosts
-            .iter()
-            .filter(|(_, host)| !host.token.is_empty())
-            .map(|(host, settings)| json!({"host": host, "kind": settings.kind}))
-            .collect::<Vec<_>>();
-        let (repositories, truncated) = self.known_repositories(&tools).await?;
+        let saved = saved_tokens(self)?;
+        let (name, email, helpers, github, ssh, repositories) = tokio::join!(
+            global_config(&tools, "user.name"),
+            global_config(&tools, "user.email"),
+            credential_helpers(&tools),
+            github_cli(&tools),
+            ssh_keys(&tools),
+            self.known_repositories(&tools),
+        );
+        let identity = json!({"name": name, "email": email});
+        let (repositories, truncated) = repositories?;
         Ok(json!({
             "identity": identity,
             "githubCli": github,
@@ -287,14 +387,46 @@ impl Supervisor {
         }))
     }
 
-    /// The coarse summary of `git_state` for org admins (§7.3).
+    /// The coarse summary for org admins (§7.3), cheap enough for every
+    /// heartbeat: the last aggregate when it is under `SUMMARY_MAX_AGE` old,
+    /// otherwise (or while a scan runs) local reads only: no network, no
+    /// repository status.
     pub async fn git_state_summary(&self) -> Result<GitStateSummary> {
-        Ok(summarize(&self.git_state().await?))
+        if let Ok(last) = self.git_state.last.try_lock() {
+            if let Some((at, value)) = last.as_ref() {
+                if at.elapsed() < SUMMARY_MAX_AGE {
+                    return Ok(summarize(value));
+                }
+            }
+        }
+        let tools = self.git_tools();
+        let (name, email, helpers, ssh) = tokio::join!(
+            global_config(&tools, "user.name"),
+            global_config(&tools, "user.email"),
+            credential_helpers(&tools),
+            ssh_keys(&tools),
+        );
+        // gh keeps the account name in hosts.yml whether the token is in the
+        // keyring or the file; this reads it without asking GitHub.
+        let github = std::fs::read_to_string(tools.gh_hosts_file())
+            .is_ok_and(|hosts| hosts.lines().any(|l| l.trim_start().starts_with("user:")));
+        let repositories = self.repository_candidates().map_or(0, |c| c.len());
+        let light = json!({
+            "identity": {"name": name, "email": email},
+            "githubCli": {"accounts": if github { json!([{"state": "success"}]) } else { json!([]) }},
+            "credentialHelpers": helpers,
+            "savedTokens": saved_tokens(self)?,
+            "sshKeys": ssh,
+            "repositories": vec![Value::Null; repositories.min(MAX_REPOSITORIES)],
+        });
+        Ok(summarize(&light))
     }
 
     /// `PUT /api/source-control/identity {name, email}`: `git config --global`.
     /// An empty value unsets it; an absent one leaves it.
     pub async fn set_git_identity(&self, name: Option<&str>, email: Option<&str>) -> Result<Value> {
+        let _write = self.git_state.writes.lock().await;
+        self.forget_git_state().await;
         let tools = self.git_tools();
         let name = name.map(|v| single_line("The name", v, 200)).transpose()?;
         let email = email
@@ -338,9 +470,13 @@ impl Supervisor {
 
     /// `POST /api/source-control/ssh-key {comment?, replace?}`: an ed25519 key
     /// without a passphrase at `~/.ssh/id_ed25519`. Only the public half is
-    /// returned. An existing key stays unless `replace` is true; a failure
-    /// leaves the old key in place (the new pair is made aside, then moved).
+    /// returned. The pair is generated aside; without `replace` it is linked
+    /// into place without overwriting (a key that appears meanwhile wins);
+    /// with `replace` the old pair is kept as a backup until both new files
+    /// are in place, and put back if a move fails.
     pub async fn generate_ssh_key(&self, comment: Option<&str>, replace: bool) -> Result<Value> {
+        let _write = self.git_state.writes.lock().await;
+        self.forget_git_state().await;
         let tools = self.git_tools();
         let comment = comment
             .map(|v| single_line("The comment", v, 200))
@@ -351,6 +487,9 @@ impl Supervisor {
         if !replace && (private.exists() || public.exists()) {
             return Err(GitStateError::KeyExists.into());
         }
+        let Some(keygen) = crate::acp::resolve_executable("ssh-keygen") else {
+            return Err(GitStateError::NotInstalled("ssh-keygen").into());
+        };
         let directory = private.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&directory)?;
         #[cfg(unix)]
@@ -362,14 +501,12 @@ impl Supervisor {
             .prefix(".pockymoe-keygen-")
             .tempdir_in(&directory)?;
         let staged = staging.path().join("id_ed25519");
+        let staged_public = staged.with_extension("pub");
         let staged_text = staged.to_string_lossy().into_owned();
         let mut args = vec!["-q", "-t", "ed25519", "-N", "", "-f", &staged_text];
         if let Some(comment) = comment.as_deref() {
             args.extend(["-C", comment]);
         }
-        let Some(keygen) = crate::acp::resolve_executable("ssh-keygen") else {
-            return Err(GitStateError::NotInstalled("ssh-keygen").into());
-        };
         let out = run(&tools, &keygen, &args, &tools.home, None).await?;
         if !out.ok {
             return Err(GitStateError::Failed(format!(
@@ -378,8 +515,11 @@ impl Supervisor {
             ))
             .into());
         }
-        std::fs::rename(&staged, &private)?;
-        std::fs::rename(staged.with_extension("pub"), &public)?;
+        if replace {
+            install_replacing(staging.path(), &staged, &private, &staged_public, &public)?;
+        } else {
+            install_new(&staged, &private, &staged_public, &public)?;
+        }
         describe_key(&tools, &public)
             .await
             .ok_or_else(|| anyhow!("The new key could not be read"))
@@ -390,6 +530,8 @@ impl Supervisor {
     /// then `gh auth setup-git` so git uses it over HTTPS. Returns the GitHub
     /// CLI state, never the token.
     pub async fn save_github_token(&self, token: &str, hostname: Option<&str>) -> Result<Value> {
+        let _write = self.git_state.writes.lock().await;
+        self.forget_git_state().await;
         let tools = self.git_tools();
         let token = token.trim();
         if token.is_empty() || token.len() > 1024 || !token.chars().all(|c| c.is_ascii_graphic()) {
@@ -447,13 +589,14 @@ impl Supervisor {
         Ok(github_cli(&tools).await)
     }
 
-    /// Registered workspaces and the git checkouts directly under the
-    /// workspace root, each once (by top level).
-    async fn known_repositories(&self, tools: &GitTools) -> Result<(Vec<Value>, bool)> {
-        let mut candidates: Vec<(PathBuf, Option<(String, String)>)> = self
+    /// Registered workspaces first, then the git checkouts directly under the
+    /// workspace root.
+    fn repository_candidates(&self) -> Result<Vec<Candidate>> {
+        let mut candidates: Vec<Candidate> = self
             .list_workspaces()?
             .into_iter()
             .map(|w| (PathBuf::from(&w.abs_path), Some((w.id, w.label))))
+            .filter(|(path, _)| path.is_dir())
             .collect();
         if let Ok(entries) = std::fs::read_dir(&self.config.workspace_root) {
             let mut found = entries
@@ -464,25 +607,63 @@ impl Supervisor {
             found.sort();
             candidates.extend(found.into_iter().map(|p| (p, None)));
         }
+        Ok(candidates)
+    }
+
+    /// The candidates' status, each repository once (by top level), at most
+    /// `MAX_REPOSITORIES`, `REPOSITORY_PARALLELISM` at a time, each within
+    /// `REPOSITORY_TIMEOUT` and all within `SCAN_DEADLINE`. One that runs out
+    /// of time shows as `readable: false`; one not reached sets `truncated`.
+    async fn known_repositories(&self, tools: &GitTools) -> Result<(Vec<Value>, bool)> {
+        use futures_util::StreamExt;
+        let candidates = self.repository_candidates()?;
+        let deadline = tokio::time::Instant::now() + SCAN_DEADLINE;
+        let probes = futures_util::stream::iter(candidates)
+            .map(|(path, workspace)| async move {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    return (path, workspace, None);
+                }
+                let until = deadline.min(now + REPOSITORY_TIMEOUT);
+                let probe = async {
+                    let top = git(tools, &path, &["rev-parse", "--show-toplevel"])
+                        .await
+                        .ok()?;
+                    let top = top.stdout.trim().to_string();
+                    if top.is_empty() {
+                        return None;
+                    }
+                    let status =
+                        tokio::time::timeout_at(until, repository_status(tools, Path::new(&top)))
+                            .await
+                            .unwrap_or_else(|_| json!({"readable": false, "timedOut": true}));
+                    Some((top, status))
+                };
+                // Dropping a probe kills its git (`kill_on_drop`).
+                let probed = tokio::time::timeout_at(until, probe).await;
+                (path, workspace, Some(probed.ok().flatten()))
+            })
+            .buffered(REPOSITORY_PARALLELISM)
+            .collect::<Vec<_>>()
+            .await;
         let mut seen = std::collections::HashSet::new();
         let mut repositories = Vec::new();
         let mut truncated = false;
-        for (path, workspace) in candidates {
-            if !path.is_dir() {
+        for (_, workspace, probed) in probes {
+            let Some(probed) = probed else {
+                truncated = true;
+                continue;
+            };
+            let Some((top, mut repository)) = probed else {
+                continue;
+            };
+            if !seen.insert(top.clone()) {
                 continue;
             }
             if repositories.len() == MAX_REPOSITORIES {
                 truncated = true;
                 break;
             }
-            let Ok(top) = git(tools, &path, &["rev-parse", "--show-toplevel"]).await else {
-                continue;
-            };
-            let top = top.stdout.trim().to_string();
-            if top.is_empty() || !seen.insert(top.clone()) {
-                continue;
-            }
-            let mut repository = repository_status(tools, Path::new(&top)).await;
             repository["path"] = json!(top);
             if let Some((id, label)) = workspace {
                 repository["workspaceId"] = json!(id);
@@ -500,6 +681,77 @@ impl Supervisor {
     }
 }
 
+/// A repository to probe: its path and, for a workspace, its id and label.
+type Candidate = (PathBuf, Option<(String, String)>);
+
+/// Saved host tokens, by host and kind only.
+fn saved_tokens(state: &Supervisor) -> Result<Vec<Value>> {
+    Ok(load(state)?
+        .hosts
+        .iter()
+        .filter(|(_, host)| !host.token.is_empty())
+        .map(|(host, settings)| json!({"host": host, "kind": settings.kind}))
+        .collect())
+}
+
+/// Link a new pair into place without overwriting anything: a key that
+/// appeared since the check wins, and the half linked so far is removed.
+fn install_new(staged: &Path, private: &Path, staged_public: &Path, public: &Path) -> Result<()> {
+    let exists = |error: std::io::Error| -> anyhow::Error {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            GitStateError::KeyExists.into()
+        } else {
+            error.into()
+        }
+    };
+    std::fs::hard_link(staged, private).map_err(exists)?;
+    if let Err(error) = std::fs::hard_link(staged_public, public) {
+        let _ = std::fs::remove_file(private);
+        return Err(exists(error));
+    }
+    Ok(())
+}
+
+/// Replace the pair, keeping the old one in `backup` until both new files are
+/// in place; a failed move puts the old pair back.
+fn install_replacing(
+    backup: &Path,
+    staged: &Path,
+    private: &Path,
+    staged_public: &Path,
+    public: &Path,
+) -> Result<()> {
+    let old_private = backup.join("old");
+    let old_public = backup.join("old.pub");
+    let had_private = private.exists();
+    let had_public = public.exists();
+    if had_private {
+        std::fs::rename(private, &old_private)?;
+    }
+    if had_public {
+        if let Err(error) = std::fs::rename(public, &old_public) {
+            if had_private {
+                let _ = std::fs::rename(&old_private, private);
+            }
+            return Err(error.into());
+        }
+    }
+    let moved =
+        std::fs::rename(staged_public, public).and_then(|()| std::fs::rename(staged, private));
+    if let Err(error) = moved {
+        let _ = std::fs::remove_file(public);
+        let _ = std::fs::remove_file(private);
+        if had_private {
+            let _ = std::fs::rename(&old_private, private);
+        }
+        if had_public {
+            let _ = std::fs::rename(&old_public, public);
+        }
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 /// Branch, upstream, ahead/behind, changed entries and last commit time of one
 /// checkout, from `git status --porcelain=v2 --branch`.
 async fn repository_status(tools: &GitTools, root: &Path) -> Value {
@@ -510,7 +762,8 @@ async fn repository_status(tools: &GitTools, root: &Path) -> Value {
             "status",
             "--porcelain=v2",
             "--branch",
-            "--untracked-files=normal",
+            // Tracked changes only: an untracked scan of a large tree is slow.
+            "--untracked-files=no",
         ],
     )
     .await;
@@ -581,8 +834,12 @@ async fn credential_helpers(tools: &GitTools) -> Vec<Value> {
                 .strip_suffix("helper")?
                 .trim_end_matches('.');
             let kind = helper_kind(helper);
-            (kind != "reset")
-                .then(|| json!({"url": (!scope.is_empty()).then_some(scope), "kind": kind}))
+            (kind != "reset").then(|| {
+                json!({
+                    "url": (!scope.is_empty()).then(|| scope_without_userinfo(scope)),
+                    "kind": kind,
+                })
+            })
         })
         .collect()
 }
@@ -590,15 +847,23 @@ async fn credential_helpers(tools: &GitTools) -> Vec<Value> {
 /// `gh auth status --json hosts`, reduced to host, account, state and where
 /// the token is kept (`keyring`, `file` or `environment`), never the token.
 async fn github_cli(tools: &GitTools) -> Value {
+    // Removed from every gh run here; named so the owner knows other tools
+    // of the Supervisor (such as `gh api` for host features) may use them.
+    let environment = GH_ENVIRONMENT
+        .iter()
+        .filter(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+        .collect::<Vec<_>>();
     let Some(gh) = tools.gh_program() else {
-        return json!({"installed": false, "signInAgentId": GITHUB_CLI, "accounts": []});
+        return json!({"installed": false, "signInAgentId": GITHUB_CLI, "accounts": [],
+            "environment": environment});
     };
-    let out = run(
+    let out = run_with(
         tools,
         &gh,
         &["auth", "status", "--json", "hosts"],
         &tools.home,
         None,
+        GH_STATUS_TIMEOUT,
     )
     .await;
     let parsed = out
@@ -635,14 +900,71 @@ async fn github_cli(tools: &GitTools) -> Value {
         "signInAgentId": GITHUB_CLI,
         "statusReadable": parsed.is_some(),
         "accounts": accounts,
+        "environment": environment,
     })
 }
 
-/// Whether the GitHub CLI has a working account (the sign-in job's result).
-pub async fn github_cli_signed_in(tools: &GitTools) -> bool {
+/// The GitHub CLI's working accounts and when gh last wrote `hosts.yml`,
+/// taken before the sign-in terminal opens.
+#[derive(Clone, Debug, Default)]
+pub struct GithubCliSnapshot {
+    accounts: std::collections::BTreeSet<(String, String)>,
+    written: Option<std::time::SystemTime>,
+}
+
+async fn working_accounts(tools: &GitTools) -> std::collections::BTreeSet<(String, String)> {
     github_cli(tools).await["accounts"]
         .as_array()
-        .is_some_and(|a| a.iter().any(|a| a["state"] == "success"))
+        .into_iter()
+        .flatten()
+        .filter(|a| a["state"] == "success")
+        .map(|a| {
+            (
+                a["host"].as_str().unwrap_or("").to_string(),
+                a["login"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect()
+}
+
+fn hosts_written(tools: &GitTools) -> Option<std::time::SystemTime> {
+    std::fs::metadata(tools.gh_hosts_file())
+        .and_then(|m| m.modified())
+        .ok()
+}
+
+impl GithubCliSnapshot {
+    /// The modification time now; the accounts when `accounts` finishes.
+    pub fn written_now(tools: &GitTools) -> Self {
+        Self {
+            accounts: Default::default(),
+            written: hosts_written(tools),
+        }
+    }
+    pub async fn with_accounts(mut self, tools: &GitTools) -> Self {
+        self.accounts = working_accounts(tools).await;
+        self
+    }
+}
+
+/// The `github-cli` sign-in job after the terminal ends: signed in only when
+/// gh now has a working account that is new, or gh rewrote its hosts file (a
+/// fresh login of the same account). An abandoned login is not a success,
+/// even when an earlier account still works.
+pub async fn github_cli_sign_in_result(tools: &GitTools, before: &GithubCliSnapshot) -> Value {
+    let after = working_accounts(tools).await;
+    let rewritten = hosts_written(tools).is_some_and(|now| Some(now) != before.written);
+    let fresh =
+        after.iter().any(|a| !before.accounts.contains(a)) || (rewritten && !after.is_empty());
+    if fresh {
+        json!({"state":"completed","action":"signIn","signedIn":true})
+    } else if after.is_empty() {
+        json!({"state":"completed","action":"signIn","signedIn":false,
+            "message":"The GitHub CLI is not signed in."})
+    } else {
+        json!({"state":"completed","action":"signIn","signedIn":false,
+            "message":"The sign-in did not finish; the GitHub CLI keeps its earlier account."})
+    }
 }
 
 async fn ssh_keys(tools: &GitTools) -> Vec<Value> {

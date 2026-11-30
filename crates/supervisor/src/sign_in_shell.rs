@@ -103,6 +103,7 @@ pub(crate) fn start_vscode_tunnel(
                 program,
                 args,
                 env: vec![],
+                env_remove: vec![],
                 sign_in: vscode_tunnel::JOB.into(),
             },
             &home.to_string_lossy(),
@@ -128,7 +129,8 @@ pub(crate) fn start_github_cli(
     rows: Option<u16>,
 ) -> Result<Value, ApiErr> {
     use pockymoe_runtime::source_control::git_state::{
-        github_cli_signed_in, GITHUB_CLI, GITHUB_CLI_SIGN_IN_ARGS,
+        github_cli_sign_in_result, GithubCliSnapshot, GH_ENVIRONMENT, GITHUB_CLI,
+        GITHUB_CLI_SIGN_IN_ARGS,
     };
     let tools = state.git_tools();
     let program = tools.gh_program().ok_or_else(|| {
@@ -140,6 +142,11 @@ pub(crate) fn start_github_cli(
     })?;
     let (cols, rows) = size(cols, rows)?;
     let runtime = tokio::runtime::Handle::current();
+    // What gh had before, so an abandoned login is not taken for a new one:
+    // the hosts file's time now, its working accounts in the background.
+    let snapshot = GithubCliSnapshot::written_now(&tools);
+    let snapshot_tools = tools.clone();
+    let before = runtime.spawn(async move { snapshot.with_accounts(&snapshot_tools).await });
     let checker = state.clone();
     let check_tools = tools.clone();
     let on_exit = Box::new(move || {
@@ -150,12 +157,8 @@ pub(crate) fn start_github_cli(
             .unwrap()
             .insert(GITHUB_CLI.into(), running);
         runtime.spawn(async move {
-            let value = if github_cli_signed_in(&check_tools).await {
-                json!({"state":"completed","action":"signIn","signedIn":true})
-            } else {
-                json!({"state":"completed","action":"signIn","signedIn":false,
-                    "message":"The GitHub CLI is not signed in."})
-            };
+            let before = before.await.unwrap_or_default();
+            let value = github_cli_sign_in_result(&check_tools, &before).await;
             checker
                 .management_jobs
                 .lock()
@@ -169,6 +172,7 @@ pub(crate) fn start_github_cli(
                 program: program.to_string_lossy().into_owned(),
                 args: GITHUB_CLI_SIGN_IN_ARGS.map(String::from).to_vec(),
                 env: tools.env(),
+                env_remove: GH_ENVIRONMENT.map(String::from).to_vec(),
                 sign_in: GITHUB_CLI.into(),
             },
             &tools.home.to_string_lossy(),
@@ -239,6 +243,7 @@ pub(crate) fn start(
                 program,
                 args,
                 env,
+                env_remove: vec![],
                 sign_in: def.id.clone(),
             },
             &home.to_string_lossy(),
@@ -550,6 +555,33 @@ mod tests {
         });
         assert_eq!(job["action"], "signIn", "{job}");
         assert_eq!(job["signedIn"], true, "{job}");
+
+        // Already signed in, then a login abandoned by closing the window:
+        // not a success, and it says the earlier account stays.
+        let (status, started) = post(&state, json!({"agentId": "github-cli"})).await;
+        assert_eq!(status, StatusCode::OK, "{started}");
+        let id = started["shell"]["id"].as_str().unwrap().to_string();
+        wait(|| {
+            let (replay, _) = hub.replay(&id).ok()?;
+            replay.contains("gh:").then_some(())
+        });
+        // Let the snapshot of the earlier account finish first.
+        std::thread::sleep(Duration::from_millis(300));
+        hub.terminate(&id).unwrap();
+        let job = wait(|| {
+            let job = state
+                .management_jobs
+                .lock()
+                .unwrap()
+                .get("github-cli")
+                .cloned()?;
+            (job["state"] != "running" && job.get("message").is_some()).then_some(job)
+        });
+        assert_eq!(job["signedIn"], false, "{job}");
+        assert!(
+            job["message"].as_str().unwrap().contains("earlier account"),
+            "{job}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

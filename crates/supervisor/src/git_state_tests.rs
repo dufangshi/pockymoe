@@ -223,3 +223,64 @@ async fn a_token_through_the_relay_in_plain_text_is_refused() {
     .await;
     assert_eq!(response["statusCode"], 200, "{response}");
 }
+
+/// A direct (not relayed) token request, as from the given peer.
+async fn direct_token(
+    state: &Arc<Supervisor>,
+    peer: Option<&str>,
+    forwarded: bool,
+) -> (StatusCode, Value) {
+    let login = crate::auth::login(&state.config, "admin", "secret123")
+        .unwrap()
+        .0;
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/api/source-control/github-token")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {login}"));
+    if forwarded {
+        request = request.header("x-forwarded-for", "203.0.113.9");
+    }
+    let mut request = request
+        .body(Body::from(json!({"token": "ghp_direct"}).to_string()))
+        .unwrap();
+    if let Some(peer) = peer {
+        request
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo::<std::net::SocketAddr>(
+                peer.parse().unwrap(),
+            ));
+    }
+    let response = crate::router(state.clone()).oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn a_direct_token_is_accepted_only_from_loopback_and_not_through_a_proxy() {
+    let (dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
+    let tools = temp_tools(dir.path());
+    state.set_git_tools(tools.clone());
+    for (peer, forwarded) in [
+        (None, false),
+        (Some("192.0.2.4:5000"), false),
+        (Some("127.0.0.1:5000"), true),
+    ] {
+        let (status, body) = direct_token(&state, peer, forwarded).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{peer:?}: {body}");
+        assert_eq!(body["code"], "encryption_required");
+        assert!(!tools.home.join("stored-token").exists());
+    }
+    let (status, body) = direct_token(&state, Some("127.0.0.1:5000"), false).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        std::fs::read_to_string(tools.home.join("stored-token")).unwrap(),
+        "ghp_direct"
+    );
+}

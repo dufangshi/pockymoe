@@ -361,6 +361,7 @@ pub struct Supervisor {
     /// Where the git-state routes run (`source_control::git_state::GitTools`);
     /// `None` is the Supervisor's own HOME and PATH.
     pub(crate) git_tools: std::sync::RwLock<Option<crate::source_control::git_state::GitTools>>,
+    pub(crate) git_state: crate::source_control::git_state::GitStateCell,
     pub upstream_gate: Arc<tokio::sync::Mutex<()>>,
     pub harness_install_gate: Arc<tokio::sync::Mutex<()>>,
     pub interaction: crate::interaction::InteractionState,
@@ -520,6 +521,7 @@ impl Supervisor {
             external_runs: Default::default(),
             upstream_homes: Default::default(),
             git_tools: Default::default(),
+            git_state: Default::default(),
             upstream_gate: Default::default(),
             harness_install_gate: Default::default(),
             started_at: now_rfc3339(),
