@@ -18,7 +18,7 @@ function unsafeCss(source: string) {
   const css = source.replace(/\/\*[\s\S]*?\*\//g, '');
   // These two classes are native text inputs. Everything else must name its
   // typing element explicitly, including inside :has().
-  const textTarget = /(?:\b(?:input|textarea|select)|\[contenteditable=["']true["']\]|\.thread-goal-compose-input|\.thread-graph-create-thread-input|:where\(input,\s*textarea,\s*select\))$/;
+  const textTarget = /(?:\b(?:input(?::not\(\[type=['"]?(?:checkbox|radio)['"]?\]\))*|textarea|select)|\[contenteditable=["']true["']\]|\.thread-goal-compose-input|\.thread-graph-create-thread-input|:where\(input(?::not\(\[type=['"]?(?:checkbox|radio)['"]?\]\))*,\s*textarea,\s*select\))$/;
   return [...css.matchAll(/:focus(?:-within)?(?![\w-])/g)]
     .filter(match => match[0] === ':focus-within' || !textTarget.test(css.slice(0, match.index)))
     .map(match => css.slice(Math.max(0, css.lastIndexOf('}', match.index) + 1), match.index + match[0].length).trim());

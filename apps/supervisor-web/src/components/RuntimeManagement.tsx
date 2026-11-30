@@ -574,7 +574,7 @@ function DeviceRuntimeManagement({
   if (ownerDenied)
     return (
       <section className="py-5" aria-label={translate("devices.runtimeManagement")}>
-        <h3 className="text-sm font-semibold">Supervisor</h3>
+        <h3 className="settings-section-title">Supervisor</h3>
         <p className="mt-2 text-xs text-[var(--theme-fg-muted)]">
           {translate("devices.onlyTheDeviceOwnerCanManageOr")}</p>
       </section>
@@ -612,7 +612,7 @@ function DeviceRuntimeManagement({
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <div className="flex items-center gap-1">
-                <h3 className="text-sm font-semibold">Supervisor</h3>
+                <h3 className="settings-section-title">Supervisor</h3>
                 {supervisorLoadError && (
                   <ErrorMark message={supervisorLoadError} onRetry={reloadSupervisor} />
                 )}

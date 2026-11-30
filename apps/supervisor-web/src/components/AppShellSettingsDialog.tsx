@@ -90,49 +90,67 @@ export function AppShellSettingsDialog({
       >
         {/* An owner that names the device already shows it; otherwise say which device this is. */}
         {deviceSection && deviceId === undefined ? <SettingsDeviceBar /> : null}
-        <div className="divide-y divide-[var(--theme-border)]">
+        <div className="settings-sections">
           {section === 'notifications' && !hostScope && <NotificationSettings />}
-          {section === 'preferences' && <fieldset className="py-5"><LanguageSwitcher /><p className="settings-hint mt-1 text-xs text-[var(--theme-fg-muted)]">{translate("files.chooseTheInterfaceLanguageForThisBrowser")}</p></fieldset>}
+          {section === 'preferences' && (
+            <section className="settings-section">
+              <div className="settings-row">
+                <div className="settings-row-copy">
+                  <span className="settings-section-title">{translate("common.language")}</span>
+                  <p className="settings-hint settings-row-desc">{translate("files.chooseTheInterfaceLanguageForThisBrowser")}</p>
+                </div>
+                <div className="settings-row-control">
+                  <LanguageSwitcher hideLabel />
+                </div>
+              </div>
+            </section>
+          )}
           {section === 'preferences' && !hostScope && <ComposerShortcutSettings />}
           {section === 'preferences' && !hostScope && <TourSettingsEntry />}
           {section === 'preferences' ? (
-            <fieldset className="py-5">
-              <legend className="text-sm font-semibold text-[var(--theme-fg)]">
+            <fieldset className="settings-section">
+              <legend className="settings-section-title">
                 {translate("files.appearance")}</legend>
               <ThemePresetSettings />
-              <p className="mt-5 flex items-center gap-2 text-xs font-semibold text-[var(--theme-fg)]">
-                {translate("files.colorMode")}
-                {fixedThemeMode ? (
-                  <span className="theme-mode-fixed" data-testid="theme-mode-fixed">
-                    {translate(fixedThemeMode === 'light' ? "files.themeLightOnly" : "files.themeDarkOnly")}
+              <div className="settings-row mt-2">
+                <div className="settings-row-copy">
+                  <span className="settings-row-label">
+                    {translate("files.colorMode")}
+                    {fixedThemeMode ? (
+                      <span className="theme-mode-fixed" data-testid="theme-mode-fixed">
+                        {translate(fixedThemeMode === 'light' ? "files.themeLightOnly" : "files.themeDarkOnly")}
+                      </span>
+                    ) : null}
                   </span>
-                ) : null}
-              </p>
-              <p className="settings-hint mt-1 text-xs leading-5 text-[var(--theme-fg-muted)]">
-                {translate("files.colorModeShowing", { value1: translate(effectiveTheme === 'light' ? 'files.light' : 'files.dark') })}
-              </p>
-              <div className="product-segmented mt-3 grid w-full grid-cols-3 sm:w-auto">
-                {themeOptions.map((option) => {
-                  return (
-                    <label
-                      className="product-segment min-h-11 flex-1 cursor-pointer"
-                      key={option.value}
-                    >
-                      <input
-                        checked={(fixedThemeMode ?? selectedThemeMode) === option.value}
-                        className="sr-only"
-                        disabled={Boolean(fixedThemeMode)}
-                        name="settings-theme"
-                        onChange={() => shellNav?.setThemeMode(option.value)}
-                        type="radio"
-                        value={option.value}
-                      />
-                      <span>{option.label}</span>
-                    </label>
-                  );
-                })}
+                  <p className="settings-hint settings-row-desc">
+                    {translate("files.colorModeShowing", { value1: translate(effectiveTheme === 'light' ? 'files.light' : 'files.dark') })}
+                  </p>
+                </div>
+                <div className="settings-row-control">
+                  <div className="product-segmented grid w-full grid-cols-3 sm:w-auto">
+                    {themeOptions.map((option) => {
+                      return (
+                        <label
+                          className="product-segment min-h-10 flex-1 cursor-pointer"
+                          key={option.value}
+                        >
+                          <input
+                            checked={(fixedThemeMode ?? selectedThemeMode) === option.value}
+                            className="sr-only"
+                            disabled={Boolean(fixedThemeMode)}
+                            name="settings-theme"
+                            onChange={() => shellNav?.setThemeMode(option.value)}
+                            type="radio"
+                            value={option.value}
+                          />
+                          <span>{option.label}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
               </div>
-              {fixedThemeMode ? null : <p className="settings-hint mt-2 text-xs leading-5 text-[var(--theme-fg-muted)]">
+              {fixedThemeMode ? null : <p className="settings-hint settings-section-desc">
                 {
                   themeOptions.find(
                     (option) => option.value === selectedThemeMode,
@@ -143,29 +161,33 @@ export function AppShellSettingsDialog({
           ) : null}
 
           {section === 'preferences' && (
-            <section className="py-5">
-              <label htmlFor="settings-font-size" className="block text-sm font-semibold">{translate("files.textSize")}</label>
-              <p className="settings-hint mt-1 text-xs text-[var(--theme-fg-muted)]">{translate("files.adjustConversationComposerAndActivityTextChanges")}</p>
-              <div className="mt-3 flex items-center gap-4">
-                <input id="settings-font-size" aria-label={translate("files.textSize")} type="range" min="12" max="22" step="1" value={fontSize} onChange={(event) => setFontSize(Number(event.currentTarget.value))} className="w-48 accent-[var(--theme-accent-solid)]" />
-                <output htmlFor="settings-font-size" className="text-sm tabular-nums">{fontSize}px</output>
-                <button type="button" onClick={() => setFontSize(16)} className="relay-button-secondary">{translate("files.reset")}</button>
+            <section className="settings-section">
+              <div className="settings-row">
+                <div className="settings-row-copy">
+                  <label htmlFor="settings-font-size" className="settings-section-title">{translate("files.textSize")}</label>
+                  <p className="settings-hint settings-row-desc">{translate("files.adjustConversationComposerAndActivityTextChanges")}</p>
+                </div>
+                <div className="settings-row-control flex-wrap">
+                  <input id="settings-font-size" aria-label={translate("files.textSize")} type="range" min="12" max="22" step="1" value={fontSize} onChange={(event) => setFontSize(Number(event.currentTarget.value))} className="w-40 accent-[var(--theme-accent-solid)] sm:w-44" />
+                  <output htmlFor="settings-font-size" className="min-w-[2.5rem] text-right text-sm tabular-nums">{fontSize}px</output>
+                  <button type="button" onClick={() => setFontSize(16)} className="relay-button-secondary">{translate("files.reset")}</button>
+                </div>
               </div>
             </section>
           )}
           {section === 'preferences' && shellNav?.setPhoneDock && (
-            <section className="py-5">
-              <label className="flex min-h-11 items-center justify-between gap-4">
-                <span>
-                  <span className="block text-sm font-semibold">{translate("workbench.phoneDockSetting")}</span>
-                  <span className="settings-hint mt-1 block text-xs text-[var(--theme-fg-muted)]">{translate("workbench.phoneDockSettingHint")}</span>
+            <section className="settings-section">
+              <label className="settings-row is-toggle">
+                <span className="settings-row-copy">
+                  <span className="settings-section-title">{translate("workbench.phoneDockSetting")}</span>
+                  <span className="settings-hint settings-row-desc">{translate("workbench.phoneDockSettingHint")}</span>
                 </span>
                 <input
                   type="checkbox"
+                  data-switch=""
                   aria-label={translate("workbench.phoneDockSettingToggle")}
                   checked={shellNav.phoneDock ?? true}
                   onChange={(e) => shellNav.setPhoneDock?.(e.currentTarget.checked)}
-                  className="h-5 w-5 accent-[var(--theme-accent-solid)]"
                 />
               </label>
               {shellNav.setPhoneHand && (shellNav.phoneDock ?? true) && (
@@ -173,54 +195,53 @@ export function AppShellSettingsDialog({
               )}
             </section>
           )}
-          {section === 'preferences' &&
-            shellNav?.setAutoCollapseCompletedTurns && (
-              <section className="py-5">
-                <label className="flex min-h-11 items-center justify-between gap-4">
-                  <span>
-                    <span className="block text-sm font-semibold">
-                      {translate("files.threadTimeline")}</span>
-                    <span className="settings-hint mt-1 block text-xs text-[var(--theme-fg-muted)]">
-                      {translate("files.collapseCompletedTurnsToKeepConversationsEasy")}</span>
+          {section === 'preferences' && (
+            <section className="settings-section">
+              <div className="settings-rows">
+                {shellNav?.setAutoCollapseCompletedTurns && (
+                  <label className="settings-row is-toggle">
+                    <span className="settings-row-copy">
+                      <span className="settings-section-title">
+                        {translate("files.threadTimeline")}</span>
+                      <span className="settings-hint settings-row-desc">
+                        {translate("files.collapseCompletedTurnsToKeepConversationsEasy")}</span>
+                    </span>
+                    <input
+                      type="checkbox"
+                      data-switch=""
+                      aria-label={translate("files.autoCollapse")}
+                      checked={autoCollapseCompletedTurns}
+                      onChange={(e) =>
+                        shellNav.setAutoCollapseCompletedTurns?.(
+                          e.currentTarget.checked,
+                        )
+                      }
+                    />
+                  </label>
+                )}
+                <label className="settings-row is-toggle">
+                  <span className="settings-row-copy">
+                    <span className="settings-section-title">
+                      {translate("files.showAgentStatusSummaries")}</span>
+                    <span className="settings-hint settings-row-desc">
+                      {translate("files.showIntermediateThinkingSummariesWithTheirOwn")}
+                      {relayModeActive() ? ` ${translate("settings.savedToAccount")}` : null}</span>
                   </span>
                   <input
                     type="checkbox"
-                    aria-label={translate("files.autoCollapse")}
-                    checked={autoCollapseCompletedTurns}
-                    onChange={(e) =>
-                      shellNav.setAutoCollapseCompletedTurns?.(
-                        e.currentTarget.checked,
+                    data-switch=""
+                    checked={shellNav?.showReasoningSummaries ?? false}
+                    onChange={(event) =>
+                      shellNav?.setShowReasoningSummaries?.(
+                        event.currentTarget.checked,
                       )
                     }
-                    className="h-5 w-5 accent-[var(--theme-accent-solid)]"
                   />
                 </label>
-              </section>
-            )}
-          {section === 'plugins' && !target.missing && <PluginsSettings deviceId={target.deviceId} />}
-          {section === 'preferences' && (
-            <section className="py-5">
-              <label className="flex min-h-11 items-center justify-between gap-4">
-                <span>
-                  <span className="block text-sm font-semibold">
-                    {translate("files.showAgentStatusSummaries")}</span>
-                  <span className="settings-hint mt-1 block text-xs text-[var(--theme-fg-muted)]">
-                    {translate("files.showIntermediateThinkingSummariesWithTheirOwn")}
-                    {relayModeActive() ? ` ${translate("settings.savedToAccount")}` : null}</span>
-                </span>
-                <input
-                  type="checkbox"
-                  checked={shellNav?.showReasoningSummaries ?? false}
-                  onChange={(event) =>
-                    shellNav?.setShowReasoningSummaries?.(
-                      event.currentTarget.checked,
-                    )
-                  }
-                  className="h-5 w-5 accent-[var(--theme-accent-solid)]"
-                />
-              </label>
+              </div>
             </section>
           )}
+          {section === 'plugins' && !target.missing && <PluginsSettings deviceId={target.deviceId} />}
           {section === 'preferences' && !hostScope && !relayModeActive() && (
             <details className="settings-detail">
               <summary>{translate("files.modelPricing")}</summary>

@@ -1,6 +1,6 @@
 import { useId, useState } from 'react';
 import { ErrorMark } from '@pockymoe/thread-ui';
-import { useI18n } from '@pockymoe/thread-ui/i18n';
+import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { saveEnvironmentConnection, type EnvironmentConnectionDto } from '../../lib/environmentApi';
 import { environmentText as t, type EnvironmentMessage } from '../../lib/environmentI18n';
 import { EnvironmentWindow } from './EnvironmentWindow';
@@ -52,11 +52,20 @@ export function ConnectionEditor({ connection, deviceId, onClose, onSaved }: {
     } catch (cause) { setError(environmentError(cause)); }
     finally { setBusy(false); }
   };
-  const textField = (field: keyof typeof draft, label: EnvironmentMessage, type = 'text', hint?: EnvironmentMessage, wide = false) => <label className={wide ? 'is-wide' : undefined}>
-    <span>{t(label)}</span><input className="relay-input" type={type} value={draft[field]} disabled={busy}
-      autoComplete={field === 'apiKey' ? 'new-password' : 'off'} spellCheck={false} onChange={event => change(field, event.target.value)} />
-    {hint && <small className="env-note">{t(hint)}</small>}
-  </label>;
+  const textField = (field: keyof typeof draft, label: EnvironmentMessage, type = 'text', hint?: EnvironmentMessage, wide = false) => {
+    const savedSecret = field === 'apiKey' && Boolean(connection?.configured);
+    const inputId = `${formId}-${field}`;
+    return <div className={`grid min-w-0 gap-[5px] text-[12.5px] text-[var(--theme-fg-soft)]${wide ? ' is-wide' : ''}`}>
+      <div className="settings-form-label">
+        <label htmlFor={inputId}>{t(label)}</label>
+        {savedSecret && <span className="settings-secret-badge">{translate('files.saved_c0ae8f')}</span>}
+      </div>
+      <input id={inputId} className="relay-input" type={type} value={draft[field]} disabled={busy}
+        placeholder={savedSecret ? translate('settings.connApiKeyKeep') : undefined}
+        autoComplete={field === 'apiKey' ? 'new-password' : 'off'} spellCheck={false} onChange={event => change(field, event.target.value)} />
+      {hint && <small className="env-note">{t(hint)}</small>}
+    </div>;
+  };
   return <EnvironmentWindow wide title={t(connection ? 'editConnection' : 'addConnection')} dirty={dirty} busy={busy} onClose={onClose}
     footer={close => <div className="env-form-actions">
       {attempted && !valid && <p className="env-validation" role="status">{t('invalidConnection')}</p>}

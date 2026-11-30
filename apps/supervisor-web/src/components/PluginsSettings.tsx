@@ -169,23 +169,23 @@ function PluginList() {
     <SettingsSkeleton rows={3} label={translate('files.loading')} className="mt-3" />
   ) : (
     <>
-      <div className="mt-3 divide-y divide-[var(--theme-border)] border-y border-[var(--theme-border)]">
+      <div className="settings-card mt-3 divide-y divide-[var(--theme-border)]">
         {plugins.plugins.map((plugin) => {
           const unavailable = unavailablePluginReason(plugin);
           const toggleId = `plugin-enabled-${plugin.id}`;
           return (
             // The gear is a sibling of the label so opening settings never toggles the plugin.
-            <div key={plugin.id} className="py-3">
-            <div className="flex min-h-11 items-start gap-2">
+            <div key={plugin.id} className="px-3.5 py-3">
+            <div className="flex min-h-10 items-center gap-3">
               <label htmlFor={toggleId} className="min-w-0 flex-1 cursor-pointer">
-                <span className="block text-sm font-medium text-[var(--theme-fg)]">
+                <span className="block text-[13px] font-medium text-[var(--theme-fg)]">
                   {pluginName(plugin)}
                 </span>
                 {/* What the plugin does decides whether to turn it on: a note, never hidden by a pack. */}
-                <span className="settings-note mt-1 block text-xs leading-5 text-[var(--theme-fg-muted)]">
+                <span className="settings-note mt-0.5 block text-xs leading-5 text-[var(--theme-fg-muted)]">
                   {pluginDescription(plugin)}
                 </span>
-                <span className="settings-hint mt-1 block text-[11px] leading-5 text-[var(--theme-fg-muted)]">
+                <span className="settings-hint mt-0.5 block text-[11px] leading-5 text-[var(--theme-fg-muted)]">
                   {[
                     [...new Set([
                       ...plugin.capabilities.artifactTypes.map((type) => type.type),
@@ -202,10 +202,11 @@ function PluginList() {
                 </span>
               </label>
               <PluginSettingsButton plugin={plugin} />
-              <span className="grid h-8 w-8 shrink-0 place-items-center">
+              <span className="grid shrink-0 place-items-center">
                 <input
                   id={toggleId}
-                  className="h-5 w-5 accent-[var(--theme-accent-solid)] disabled:cursor-not-allowed disabled:opacity-50"
+                  data-switch=""
+                  className="disabled:cursor-not-allowed disabled:opacity-50"
                   checked={plugin.enabled}
                   disabled={unavailable !== null}
                   aria-label={translate("files.enabled", { value1: pluginName(plugin) })}
@@ -244,7 +245,7 @@ function PluginList() {
           );
         })}
         {plugins.plugins.length === 0 && (
-          <p className="py-4 text-xs text-[var(--theme-fg-muted)]">
+          <p className="px-3.5 py-4 text-xs text-[var(--theme-fg-muted)]">
             {translate("files.noPluginsAreRegistered")}</p>
         )}
       </div>

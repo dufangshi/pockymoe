@@ -245,7 +245,7 @@
   background: var(--theme-surface-strong);
   color: var(--theme-fg-muted);
 }
-.admin-global-search input {
+.admin-global-search input:not([type='checkbox']):not([type='radio']) {
   flex: 1;
   min-width: 0;
   border: 0;
@@ -518,7 +518,7 @@
   background: var(--theme-surface-strong);
   color: var(--theme-fg-muted);
 }
-.admin-search input { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--theme-fg); font-size: 13.5px; outline: none; }
+.admin-search input:not([type='checkbox']):not([type='radio']) { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--theme-fg); font-size: 13.5px; outline: none; }
 .admin-search:has(input:focus-visible) { border-color: var(--theme-accent-border); }
 
 /* Tables */

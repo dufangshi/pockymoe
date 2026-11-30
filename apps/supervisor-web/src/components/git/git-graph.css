@@ -335,7 +335,7 @@
   color: var(--theme-fg-muted);
 }
 
-.git-graph-find input {
+.git-graph-find input:not([type='checkbox']):not([type='radio']) {
   flex: 1;
   min-width: 0;
   height: 26px;

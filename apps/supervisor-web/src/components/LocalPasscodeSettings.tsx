@@ -52,40 +52,46 @@ export function LocalPasscodeSettings() {
   }
 
   return (
-    <section className="local-passcode-settings space-y-3 rounded-lg border border-[var(--theme-border)] p-4" aria-labelledby="local-passcode-title">
-      <div>
-        <h3 className="text-sm font-semibold text-[var(--theme-fg)]" id="local-passcode-title">{translate('settings.passcodeTitle')}</h3>
-        <p className="mt-1 text-sm text-[var(--theme-fg-muted)]">
+    <section className="local-passcode-settings settings-section" aria-labelledby="local-passcode-title">
+      <div className="settings-section-head">
+        <h3 className="settings-section-title" id="local-passcode-title">{translate('settings.passcodeTitle')}</h3>
+        <p className="settings-section-desc">
           {translate(enabled ? 'settings.passcodeOnDescription' : 'settings.passcodeOffDescription')}
         </p>
       </div>
-      <form className="flex flex-wrap items-end gap-2" onSubmit={save}>
-        <label className="min-w-[12rem] flex-1">
-          <span className="text-xs font-medium text-[var(--theme-fg-soft)]">
-            {translate(enabled ? 'settings.passcodeNewLabel' : 'settings.passcodeLabel')}
-          </span>
-          <input
-            autoComplete="new-password"
-            className="host-input mt-1 h-10 w-full rounded-md border px-3 text-sm"
-            disabled={busy}
-            onChange={event => { setDraft(event.target.value); setError(null); setTooShort(false); }}
-            type="password"
-            value={draft}
-          />
-        </label>
-        <button className="relay-button-primary min-h-10 rounded-md px-4" disabled={busy || !draft} type="submit">
-          {translate(enabled ? 'settings.passcodeChange' : 'settings.passcodeEnable')}
-        </button>
-        {enabled && (
-          <button className="host-secondary-button min-h-10 rounded-md border px-3 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={disable} type="button">
-            {translate('settings.passcodeDisable')}
+      <form className="settings-card" onSubmit={save}>
+        <div className="settings-card-body">
+          <div className="settings-form-field">
+            <div className="settings-form-label">
+              <label htmlFor="local-passcode-input">{translate(enabled ? 'settings.passcodeNewLabel' : 'settings.passcodeLabel')}</label>
+              {enabled && <span className="settings-secret-badge">{translate('files.saved_c0ae8f')}</span>}
+            </div>
+            <input
+              id="local-passcode-input"
+              autoComplete="new-password"
+              className="host-input h-10 w-full rounded-md border px-3 text-sm"
+              disabled={busy}
+              onChange={event => { setDraft(event.target.value); setError(null); setTooShort(false); }}
+              type="password"
+              value={draft}
+            />
+          </div>
+          {tooShort && <p className="text-xs text-[var(--status-danger-fg)]" role="alert">{translate('settings.passcodeTooShort')}</p>}
+          {enabled && <p className="settings-note text-xs text-[var(--theme-fg-muted)]">{translate('settings.passcodeForgot')}</p>}
+        </div>
+        <div className="settings-form-footer">
+          {message && <span className="settings-form-footer-note is-success" role="status">{message}</span>}
+          {error && <ErrorMark message={error} />}
+          {enabled && (
+            <button className="host-secondary-button min-h-9 rounded-md border px-3 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-50" disabled={busy} onClick={disable} type="button">
+              {translate('settings.passcodeDisable')}
+            </button>
+          )}
+          <button className="relay-button-primary min-h-9 rounded-md px-4" disabled={busy || !draft} type="submit">
+            {translate(enabled ? 'settings.passcodeChange' : 'settings.passcodeEnable')}
           </button>
-        )}
-        {error && <span className="flex min-h-10 items-center"><ErrorMark message={error} /></span>}
+        </div>
       </form>
-      {tooShort && <p className="text-sm text-[var(--status-danger-fg)]" role="alert">{translate('settings.passcodeTooShort')}</p>}
-      {message && <p className="text-sm text-[var(--status-success-fg)]" role="status">{message}</p>}
-      {enabled && <p className="text-xs text-[var(--theme-fg-muted)]">{translate('settings.passcodeForgot')}</p>}
     </section>
   );
 }

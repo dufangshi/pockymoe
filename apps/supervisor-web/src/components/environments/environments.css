@@ -160,7 +160,7 @@ ul.env-list > li + li { border-top: 1px solid var(--theme-border); }
 .env-create .env-note { margin: 0; }
 .env-create-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .env-create label, .env-form label { display: grid; gap: 5px; min-width: 0; font-size: 12.5px; color: var(--theme-fg-soft); }
-.env-create .pm-select, .env-create input, .env-form input, .env-form textarea { width: 100%; min-width: 0; }
+.env-create .pm-select, .env-create input:not([type='checkbox']):not([type='radio']), .env-form input:not([type='checkbox']):not([type='radio']), .env-form textarea { width: 100%; min-width: 0; }
 .env-form-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .env-form-actions .env-validation { margin-right: auto; }
 
@@ -258,7 +258,7 @@ details.env-technical, details.env-more { min-width: 0; }
 .env-fieldset > legend + * { clear: left; }
 .env-fieldset > label.is-wide, .env-fieldset > label:has(textarea) { grid-column: 1 / -1; }
 .env-fieldset.is-limits { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.env-form input, .env-form textarea { min-height: 38px; padding: 7px 10px; border-radius: 7px; font-size: 13px; color: var(--theme-fg); }
+.env-form input:not([type='checkbox']):not([type='radio']), .env-form textarea { min-height: 38px; padding: 7px 10px; border-radius: 7px; font-size: 13px; color: var(--theme-fg); }
 .env-form textarea { min-height: 76px; resize: vertical; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12.5px; line-height: 1.5; }
 .env-form label > span { color: var(--theme-fg-soft); }
 .env-form [aria-invalid='true'] { border-color: var(--status-danger-border); }
@@ -296,7 +296,7 @@ body:has(.environment-confirmation-focus) > div:has(> [role='dialog'][aria-label
   .env-fact { grid-template-columns: minmax(0, 1fr); gap: 3px; }
   .env-create-fields, .env-fieldset, .env-fieldset.is-limits { grid-template-columns: minmax(0, 1fr); }
   .env-fieldset.is-limits, .env-fieldset.is-budget { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .env-form input, .env-form textarea, .env-create input { min-height: 44px; font-size: 16px; }
+  .env-form input:not([type='checkbox']):not([type='radio']), .env-form textarea, .env-create input:not([type='checkbox']):not([type='radio']) { min-height: 44px; font-size: 16px; }
   .env-button, .env-switch button, .env-form-actions button, .env-decision-actions button, .env-active button { min-height: 40px; }
   .env-icon-button { width: 40px; min-height: 40px; }
   .env-decision-actions > button { flex: 1 1 140px; min-height: 44px; }
@@ -447,7 +447,7 @@ button.env-target:focus-visible { outline: 2px solid var(--theme-accent-solid); 
 .env-target-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0; padding: 0 12px 9px 44px; color: var(--status-warning-fg); font-size: 12px; line-height: 1.45; }
 .env-target-note > span { flex: 1 1 160px; min-width: 0; }
 .env-targets .env-create { gap: 8px; padding: 10px 12px; border: 0; border-radius: 0; background: var(--theme-surface); }
-.env-create-name input { width: 100%; min-height: 36px; padding: 6px 10px; border-radius: 7px; font-size: 13px; }
+.env-create-name input:not([type='checkbox']):not([type='radio']) { width: 100%; min-height: 36px; padding: 6px 10px; border-radius: 7px; font-size: 13px; }
 .env-create-note { margin: 0; color: var(--theme-fg-muted); font-size: 12px; line-height: 1.45; }
 .env-targets .env-create .pm-select { width: 100%; }
 .env-scope > .env-facts { margin: 2px 0 0 20px; }
@@ -461,6 +461,6 @@ button.env-target:focus-visible { outline: 2px solid var(--theme-accent-solid); 
   .env-target { min-height: 52px; }
   .env-button.is-small { min-height: 36px; }
   .env-icon-button.is-quiet { width: 40px; min-height: 40px; }
-  .env-create-name input { min-height: 44px; font-size: 16px; }
+  .env-create-name input:not([type='checkbox']):not([type='radio']) { min-height: 44px; font-size: 16px; }
   .env-targets .env-create .env-form-actions > button { flex: 1 1 120px; min-height: 44px; }
 }

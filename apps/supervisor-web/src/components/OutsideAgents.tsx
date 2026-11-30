@@ -69,27 +69,42 @@ export function OutsideAgentsSettings({ deviceId = null }: { deviceId?: string |
   const callClient = (call: Call) => call.clientName ?? (call.client === 'local-stdio' ? text('stdioClient') : text('revokedClient'));
   const setup = setupCommands(data?.endpoint);
   const rows = (list: SetupCommand[]) => list.map(([app, command]) => <div key={app}><b>{app}</b><div className="flex items-start gap-2"><code className="min-w-0 whitespace-pre-wrap break-all text-xs">{command}</code><CopyButton value={command} label={text('copy')} /></div></div>);
-  return <section className="space-y-4 min-w-0">
-    <div className="flex items-center justify-between gap-3"><p className="settings-note min-w-0 text-sm">{text('note')}</p><span className="flex shrink-0 items-center gap-2">{error && <ErrorMark message={error} />}<button className="relay-button-secondary px-3 py-2" onClick={() => void load()}>{text('refresh')}</button></span></div>
-    <details><summary>{text('setup')}</summary><div className="space-y-3 py-3">
-      <h4 className="text-xs font-semibold">{text('local')}</h4>{rows(setup.local)}<p className="settings-note text-xs">{text('flags')}</p>
-      {data && <><h4 className="text-xs font-semibold">{text('http')}</h4><div className="flex gap-2"><code className="min-w-0 break-all text-xs">{data.endpoint}</code><CopyButton value={data.endpoint} label={text('copy')} /></div>{rows(setup.http)}</>}
-    </div></details>
-    <h3 className="text-[13px] font-semibold">{text('clients')}</h3>
-    {resource.loading && !data ? (
-      <SettingsSkeleton rows={2} label={text('loading')} />
-    ) : (
-      <>
-        {data?.clients.length === 0 && <p>{text('empty')}</p>}
-        {data?.clients.map(client => <div key={client.id} className="flex items-center gap-3 rounded border border-[var(--theme-border)] px-3 py-2">
-          <div className="min-w-0 flex-1"><b className="block truncate" title={client.clientName}>{client.clientName}</b>
-            <p className="settings-note text-xs">{text(client.access)} · {client.workspaces?.map(id => workspaceNames[id] ?? id).join(', ') ?? text('all')} · {text('lastUse')} {time(client.lastUsedAt)}</p></div>
-          <button className="relay-button-secondary shrink-0 px-3 py-2 text-[var(--status-danger-fg)]" onClick={() => void revoke(client)}>{text('revoke')}</button>
-        </div>)}
-      </>
-    )}
-    <details><summary>{text('calls')}</summary><div>{data?.calls.map((call, index) => <div key={index} className="border-b border-[var(--theme-border)] py-2 text-xs"><p className="break-all"><b>{call.tool.replace(/^pockymoe_/, '')}</b> · {call.result} · {callClient(call)}</p><p className="settings-note">{time(call.time)}{call.target && <> · <span className="break-all">{call.target}</span></>}</p></div>)}</div></details>
-  </section>;
+  return <div className="settings-sections min-w-0">
+    <section className="settings-section">
+      <div className="settings-section-head-row">
+        <p className="settings-note settings-section-desc min-w-0 flex-1">{text('note')}</p>
+        <span className="flex shrink-0 items-center gap-2">
+          {error && <ErrorMark message={error} />}
+          <button type="button" className="relay-button-secondary min-h-9 px-3 text-xs" onClick={() => void load()}>{text('refresh')}</button>
+        </span>
+      </div>
+      <details className="settings-detail"><summary>{text('setup')}</summary><div className="space-y-3">
+        <h4 className="text-xs font-semibold">{text('local')}</h4>{rows(setup.local)}<p className="settings-note text-xs text-[var(--theme-fg-muted)]">{text('flags')}</p>
+        {data && <><h4 className="text-xs font-semibold">{text('http')}</h4><div className="flex gap-2"><code className="min-w-0 break-all text-xs">{data.endpoint}</code><CopyButton value={data.endpoint} label={text('copy')} /></div>{rows(setup.http)}</>}
+      </div></details>
+    </section>
+    <section className="settings-section">
+      <h3 className="settings-section-title">{text('clients')}</h3>
+      {resource.loading && !data ? (
+        <SettingsSkeleton rows={2} label={text('loading')} />
+      ) : data?.clients.length === 0 ? (
+        <p className="text-xs text-[var(--theme-fg-muted)]">{text('empty')}</p>
+      ) : data?.clients.length ? (
+        <div className="settings-card settings-card-rows">
+          {data.clients.map(client => <div key={client.id} className="settings-row">
+            <div className="settings-row-copy">
+              <span className="settings-row-label truncate" title={client.clientName}>{client.clientName}</span>
+              <p className="settings-note settings-row-desc">{text(client.access)} · {client.workspaces?.map(id => workspaceNames[id] ?? id).join(', ') ?? text('all')} · {text('lastUse')} {time(client.lastUsedAt)}</p>
+            </div>
+            <div className="settings-row-control">
+              <button type="button" className="relay-button-secondary shrink-0 min-h-9 px-3 text-xs text-[var(--status-danger-fg)]" onClick={() => void revoke(client)}>{text('revoke')}</button>
+            </div>
+          </div>)}
+        </div>
+      ) : null}
+      <details className="settings-detail"><summary>{text('calls')}</summary><div>{data?.calls.map((call, index) => <div key={index} className="border-b border-[var(--theme-border)] py-2 text-xs last:border-b-0"><p className="break-all"><b>{call.tool.replace(/^pockymoe_/, '')}</b> · {call.result} · {callClient(call)}</p><p className="settings-note text-[var(--theme-fg-muted)]">{time(call.time)}{call.target && <> · <span className="break-all">{call.target}</span></>}</p></div>)}</div></details>
+    </section>
+  </div>;
 }
 
 type Consent = { client: { client_name: string }; query: { redirect_uri: string }; requestedAccess: Access };

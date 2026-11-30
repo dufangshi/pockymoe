@@ -11,7 +11,7 @@
 .shared-panel-count { min-width: 20px; padding: 0 6px; border-radius: 9px; font-size: 11.5px; line-height: 18px; text-align: center; background: var(--theme-muted); color: var(--theme-fg-soft, var(--theme-fg-muted)); }
 .shared-panel-search { margin-left: auto; display: flex; align-items: center; gap: 7px; min-width: 0; width: min(240px, 100%); height: 36px; padding: 0 10px; border-radius: 9px; border: 1px solid var(--theme-border); background: var(--theme-panel); color: var(--theme-fg-muted); }
 .shared-panel-search:has(input:focus-visible) { border-color: var(--theme-accent); }
-.shared-panel-search input { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--theme-fg); font-size: 13px; outline: none; }
+.shared-panel-search input:not([type='checkbox']):not([type='radio']) { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--theme-fg); font-size: 13px; outline: none; }
 .shared-panel-search input::-webkit-search-cancel-button { display: none; }
 .shared-panel-search button { display: grid; place-items: center; width: 24px; height: 24px; border-radius: 6px; }
 .shared-panel-filters { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
