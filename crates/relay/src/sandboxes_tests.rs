@@ -639,7 +639,7 @@ async fn creating_a_sandbox_allocates_a_device_the_assignee_owns() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    // The device list marks it.
+    // The device list marks it; the operator sees counts only.
     let devices = w.f.ok(Method::GET, "/relay/devices", "member", None).await;
     let listed = devices["devices"]
         .as_array()
@@ -649,6 +649,10 @@ async fn creating_a_sandbox_allocates_a_device_the_assignee_owns() {
         .unwrap()
         .clone();
     assert_eq!(listed["sandbox"]["orgName"], "Acme");
+    let orgs = w.f.ok(Method::GET, "/relay/admin/orgs", "op", None).await;
+    assert_eq!(orgs["items"][0]["sandboxCount"], 1);
+    assert_eq!(orgs["items"][0]["provisionerDesignated"], true);
+    assert!(orgs["items"][0].get("sandboxes").is_none());
 }
 
 #[tokio::test]
