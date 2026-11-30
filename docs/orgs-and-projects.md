@@ -495,7 +495,7 @@ and the person added are not told about their own devices.
 
 | Who | Sees |
 | --- | --- |
-| Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, their own certificates and the revocations that name no member or are about their own projects or key (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role), and those projects' attached devices |
+| Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, their own certificates and the revocations that name no member or are about their own projects or key (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role), and those projects' attached devices, and the live channels of those projects |
 | Org admin | Also members' confirmed account keys and the key each member's vault holds now with its public key (`GET /relay/orgs/{orgId}/members`: `accountKeyId`, `currentAccountKeyId`, `accountPublicKey`), which admins' browsers sign into certificates and roster revisions after checking it hashes to the confirmed key; invitations, closed projects and member counts, every certificate and owner approval, attachment records, and the audit |
 | Owner of an attached device | As a member, also every certificate and membership revocation of the projects their devices are attached to and the approvals of their attachments; their devices' attachments and members. An owner who left the org gets only their live attachments (in the org state's `attachments`, everything else empty, and without members in the device's attachment list) to detach them; their attachments give nobody access any more |
 | Anyone else | Nothing: org and project routes answer `404` |
@@ -513,8 +513,8 @@ accepted (and whether the invitee checked a code), declined, cancelled and
 approved (and whether the admin checked a code); members added, removed, leaving
 and confirmed; projects created, renamed and closed; project members added,
 changed and removed (and whether an admin added themselves); revocations
-stored; attachments created, changed, detached (and whether by an admin) and
-approvals stored. Entries hold IDs, roles, revisions and booleans only, never safety
+stored; attachments created, changed, detached (and whether by an admin),
+approvals stored and channels opened. Entries hold IDs, roles, revisions and booleans only, never safety
 codes, signatures, keys or email addresses. Each also goes to the relay's
 security audit as an `org.*` event that names only the org's ID.
 
@@ -534,6 +534,7 @@ security audit as an `org.*` event that names only the org's ID.
 | `relay_project_attachments` | Owner-signed attachments, verbatim, with their scope, ceiling, approval setting, expiry and when and by whom they were detached |
 | `relay_project_approvals` | Owner approvals, verbatim, per attachment and certificate hash |
 | `relay_device_capabilities` | What each device reported in the first heartbeat of its latest connection |
+| `relay_project_channels` | Admin-signed channels between projects, verbatim, with who opened them ([project messaging](#channels-on-the-relay)) |
 
 They are created when missing and change no existing table. User and device
 references cascade or are set to null, so deleting an account or a device
@@ -1068,7 +1069,18 @@ It is a separate path from the same-owner [cross-device peer](cross-device-peer.
 its own tunnel frames, its own route prefix `/api/project-peer/`, its own
 caller identity (`projectPeer`, never `peer`), and none of the same-owner
 rules or exemptions (peer access, `peer_source_shared`'s handshake and export
-exemptions, the reply contact) apply to it.
+exemptions, the reply contact) apply to it. On the device such a request never
+reaches the HTTP router; the tunnel hands it to the project messaging handler,
+which knows only the three routes below. The attachment is the owner's opt-in;
+the same-owner peer access switch does not apply.
+
+Code: `pockymoe_protocol::org::{verify_project_sender, project_route}` (the
+records half of the check; tests in `org_tests.rs`), `crates/relay/src/project_peer.rs`
+(channels, directory and routing; tests in `project_peer_tests.rs`),
+`crates/supervisor/src/project_peer.rs` (receiving, the target check and
+sending; tests in `project_peer_tests.rs`), `projects::messaging_view` (the
+device's verified records), `secure_transport::client::Route` (the encrypted
+transport on either path) and `crates/cli/src/{threads,projects}.rs`.
 
 ### Who takes part
 
@@ -1110,9 +1122,10 @@ The sending device asks its relay with the tunnel frame
 `project-peer.directory.result`:
 
 ```json
-{"projects": [{"projectId", "projectName", "scope", "workspaceId"}],
+{"projects": [{"projectId", "projectName", "orgId", "attachmentId", "scope", "workspaceId"}],
  "routes": [{"deviceId", "deviceName", "ownerUsername", "online",
-             "projectId", "projectName", "fromProjectId", "fromProjectName", "channelId"}]}
+             "projectId", "projectName", "fromProjectId", "fromProjectName", "channelId"}],
+ "sourceShared": false}
 ```
 
 `projects` are its own live attachments it may send as; `routes` are the other
@@ -1120,7 +1133,7 @@ devices it may reach, one per (sending project, receiving project). The thread
 list itself comes from each online target, end to end encrypted: an encrypted
 `POST /api/project-peer/threads {fromProjectId}` answers
 `{"threads": [{"threadId", "title", "workspaceId", "workspaceLabel", "projectId"}]}`,
-the target's open threads (at most 200, newest first) in workspaces its
+the target's open top-level threads (no delegates; at most 200, newest first) in workspaces its
 attachments to the reachable projects cover. Nothing else about them is
 exposed: no status, history, paths or files.
 
@@ -1165,10 +1178,12 @@ reach Q; and the source is not shared for control through shares or access
 grants (`project_peer_source_shared`; project contributors do not count, they
 are the project). Limits per source device: 60 requests a minute
 (`429 rate_limited`), 20 directory frames a minute, 32 in flight, bodies of at
-most 256 KiB (`413`). Refusals: `404 project_peer_unreachable` (no such route,
-including other orgs, other owners' unattached devices and missing channels),
-`503 device_offline`, `504 timeout`, `403 project_peer_forbidden` (path,
-method, plaintext).
+most 256 KiB (`413 payload_too_large`). Refusals: `404 project_peer_unreachable`
+(no such route, including other orgs, other owners' unattached devices and
+missing or revoked channels), `503 device_offline`, `504 timeout`,
+`403 project_peer_forbidden` (path, method, plaintext, a disabled owner) and
+`403 project_peer_source_shared`. The directory reports `sourceShared` so a
+sender can tell why it may list but not send.
 
 ### How the sender proves who it is
 
@@ -1203,8 +1218,16 @@ itself, §5.6 of the design:
    the size limits, and at most 30 messages a minute and 300 an hour from one
    sending device (`429 rate_limited`).
 
-Any failure answers `403 project_peer_refused` with the failed condition's
-code. An unbound sender has no proof, so a strict device refuses it; a bound
+Refusals, all `403` unless noted: `project_peer_proof_required` (no proof),
+`project_peer_refused` (conditions 1 to 5; the message carries the protocol
+code, such as `project_peer_member_mismatch`, `org_signer_not_admin`,
+`org_revoked`, `org_mismatch` or `org_frozen`), `project_peer_not_attached`
+(this device has no live attachment), `project_peer_no_channel` (6),
+`project_peer_workspace_not_attached` and `peer_access_disabled` (7, isolation
+included), `project_peer_operation_forbidden` (8: another delivery, a task,
+notifications, attachments or any other field), `400 project_peer_invalid`
+(sizes, missing fields), `404 thread_not_found` and `429 rate_limited`. A
+refusal stores nothing. An unbound sender has no proof, so a strict device refuses it; a bound
 sender verifies the target the same way (the descriptor of
 `GET /api/project-peer/transport/key` carries `certificate` and `projectProof`
 `{attachments, memberships}` for the projects in `targets`) and refuses an
