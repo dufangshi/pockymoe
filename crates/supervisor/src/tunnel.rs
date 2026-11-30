@@ -500,6 +500,18 @@ fn handle_relay_message(
             } else {
                 None
             };
+            // Project messaging has its own identity, never a same-owner peer's,
+            // and never reaches the router (`project_peer::forward`).
+            let project = match message.get("projectPeer") {
+                Some(value) => match crate::project_peer::caller(value) {
+                    Some(caller) if peer.is_none() => Some(caller),
+                    _ => {
+                        let _ = outgoing.send(json!({"type":"relay.response","requestId":request_id,"payload":relay_error_response(403,"Invalid project peer identity")}));
+                        return;
+                    }
+                },
+                None => None,
+            };
             static REQUESTS: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
                 std::sync::OnceLock::new();
             static HANDSHAKES: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
@@ -540,11 +552,22 @@ fn handle_relay_message(
                 let mappings_changed = payload["path"]
                     .as_str()
                     .is_some_and(|p| p.starts_with("/api/port-mappings"));
-                let payload = bounded_forward(
-                    forward_local(&state, payload, peer),
-                    Duration::from_secs(60),
-                )
-                .await;
+                let payload = match project {
+                    Some(project) => {
+                        bounded_forward(
+                            crate::project_peer::forward(&state, payload, project),
+                            Duration::from_secs(60),
+                        )
+                        .await
+                    }
+                    None => {
+                        bounded_forward(
+                            forward_local(&state, payload, peer),
+                            Duration::from_secs(60),
+                        )
+                        .await
+                    }
+                };
                 if mappings_changed {
                     // Announce the committed permission before returning the API
                     // result, so the owner's immediate Open request can resolve it.

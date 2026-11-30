@@ -160,7 +160,20 @@ async fn intercept_remote(
             return Ok(Some(json!({"deviceId":device.id,"reset":true})));
         }
         "outbox" => return Ok(Some(json!(outbox_records(state)?))),
+        // Project messaging: another account's devices, its own path.
+        "projectThreads" => {
+            return Ok(Some(
+                crate::project_peer::threads(state, caller, input).await?,
+            ))
+        }
         _ => {}
+    }
+    if input.get("projectDeviceId").is_some() {
+        ensure!(
+            operation == "send",
+            "{operation} is not available for project threads: project messaging only delivers inbox mail (thread send)"
+        );
+        return Ok(Some(crate::project_peer::send(state, caller, input).await?));
     }
     let Some(target) = input["deviceId"].as_str() else {
         ensure!(

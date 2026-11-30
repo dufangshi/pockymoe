@@ -1,6 +1,44 @@
 //! Peer HTTP uses the browser packets, account certificates when bound, and TOFU otherwise.
 use super::{now, pack, random, unpack, Kem, INFO, LIMIT};
 use crate::peer_link::{relay_request, PeerError, PeerResponse};
+
+/// Which device-to-device path a request takes: the same-owner peer path
+/// (`/api/peer/*`), or project messaging (`/api/project-peer/*`, sent as
+/// project `from`). Each has its own frames, pins, signing domain and target
+/// check (docs/orgs-and-projects.md, "Project messaging").
+#[derive(Clone, Debug)]
+pub(crate) enum Route {
+    Peer,
+    Project { from: String },
+}
+impl Route {
+    fn prefix(&self) -> &'static str {
+        match self {
+            Self::Peer => "/api/peer/",
+            Self::Project { .. } => crate::project_peer::PREFIX,
+        }
+    }
+    fn cache_key(&self, device: &str) -> String {
+        match self {
+            Self::Peer => device.to_string(),
+            Self::Project { from } => format!("project:{from}:{device}"),
+        }
+    }
+    fn pin_key(&self, device: &str) -> String {
+        match self {
+            Self::Peer => format!("peer:pin:{device}"),
+            Self::Project { .. } => format!("project-peer:pin:{device}"),
+        }
+    }
+    async fn send(&self, state: &Supervisor, device: &str, payload: Value) -> Result<Value> {
+        match self {
+            Self::Peer => relay_request(state, device, payload).await,
+            Self::Project { from } => {
+                crate::peer_link::project_relay_request(state, device, from, payload).await
+            }
+        }
+    }
+}
 use aes_gcm::{
     aead::{Aead, Payload},
     Aes256Gcm, KeyInit, Nonce,
@@ -104,7 +142,7 @@ impl Client {
             .clone()
     }
     pub(crate) fn reset_pin(&self, state: &Supervisor, device_id: &str) -> Result<()> {
-        let device = self.device(device_id);
+        let device = self.device(&Route::Peer.cache_key(device_id));
         let mut descriptor = device.descriptor.lock().unwrap();
         state.db.with(|conn| {
             conn.execute(
@@ -116,8 +154,13 @@ impl Client {
         *descriptor = None;
         Ok(())
     }
-    async fn descriptor(&self, state: &Supervisor, device_id: &str) -> Result<Descriptor> {
-        let device = self.device(device_id);
+    async fn descriptor(
+        &self,
+        state: &Supervisor,
+        route: &Route,
+        device_id: &str,
+    ) -> Result<Descriptor> {
+        let device = self.device(&route.cache_key(device_id));
         // Bound callers never authenticate from a cached descriptor: a target
         // may have been reset without rotating its transport identity or key.
         if !crate::owner_trust::bound(state) {
@@ -133,12 +176,13 @@ impl Client {
         }
         let challenge = Uuid::new_v4().to_string();
         let started = now();
-        let payload = relay_request(
-            state,
-            device_id,
-            json!({"method":"GET","path":format!("/api/peer/transport/key?challenge={challenge}"),"headers":{}}),
-        )
-        .await?;
+        let payload = route
+            .send(
+                state,
+                device_id,
+                json!({"method":"GET","path":format!("{}transport/key?challenge={challenge}", route.prefix()),"headers":{}}),
+            )
+            .await?;
         let received = now();
         let response = plain_response(&payload)?;
         if !(200..300).contains(&response.status) {
@@ -146,11 +190,16 @@ impl Client {
         }
         let value: Value = serde_json::from_slice(&response.body)?;
         let (descriptor, identity) = verify_descriptor(&value, &challenge, started, received)?;
-        verify_target(state, device_id, &value, &identity)?;
+        match route {
+            Route::Peer => verify_target(state, device_id, &value, &identity)?,
+            Route::Project { from } => {
+                crate::project_peer::verify_target(state, from, device_id, &value, &identity)?
+            }
+        }
         let bound = crate::owner_trust::bound(state);
         // Pin and publish under one lock, so a trust reset also invalidates the cache.
         let mut cached = device.descriptor.lock().unwrap();
-        let pin_key = format!("peer:pin:{device_id}");
+        let pin_key = route.pin_key(device_id);
         if let Some(pin) = state.db.get_kv(&pin_key)? {
             let pin: Value = serde_json::from_str(&pin)?;
             ensure!(pin["identityKey"].is_string(), "invalid peer identity pin");
@@ -171,9 +220,11 @@ impl Client {
         };
         Ok(descriptor)
     }
+    #[allow(clippy::too_many_arguments)]
     async fn one(
         &self,
         state: &Supervisor,
+        route: &Route,
         device_id: &str,
         method: &str,
         path_and_query: &str,
@@ -181,13 +232,15 @@ impl Client {
         body: &[u8],
     ) -> Result<Reply> {
         let mut refreshed = false;
-        let mut registered = false;
-        let mut descriptor = self.descriptor(state, device_id).await?;
+        // Project messaging carries its proof in every request; it registers nothing.
+        let mut registered = matches!(route, Route::Project { .. });
+        let mut descriptor = self.descriptor(state, route, device_id).await?;
         loop {
             let mut sealed = seal(&descriptor, method, path_and_query, content_type, body)?;
-            sign_peer(state, &mut sealed)?;
-            let payload =
-                relay_request(state, device_id, std::mem::take(&mut sealed.payload)).await?;
+            sign_peer(state, route, &mut sealed)?;
+            let payload = route
+                .send(state, device_id, std::mem::take(&mut sealed.payload))
+                .await?;
             let reply = if payload["headers"]["x-rcd-encrypted"] == "1" {
                 open(&sealed, &payload)?
             } else {
@@ -200,9 +253,10 @@ impl Client {
             if !refreshed
                 && matches!(&error, PeerError::Remote { status: 409, code, .. } if code == "transport_reconnect_required")
             {
-                self.device(device_id).invalidate(&descriptor.key_id);
+                self.device(&route.cache_key(device_id))
+                    .invalidate(&descriptor.key_id);
                 refreshed = true;
-                descriptor = self.descriptor(state, device_id).await?;
+                descriptor = self.descriptor(state, route, device_id).await?;
                 continue;
             }
             if !registered
@@ -219,7 +273,7 @@ impl Client {
                     Some("application/json"),
                     &body,
                 )?;
-                sign_peer(state, &mut registration)?;
+                sign_peer(state, route, &mut registration)?;
                 let payload =
                     relay_request(state, device_id, std::mem::take(&mut registration.payload))
                         .await?;
@@ -231,9 +285,10 @@ impl Client {
                     if !refreshed
                         && matches!(&error, PeerError::Remote { status: 409, code, .. } if code == "transport_reconnect_required")
                     {
-                        self.device(device_id).invalidate(&descriptor.key_id);
+                        self.device(&route.cache_key(device_id))
+                            .invalidate(&descriptor.key_id);
                         refreshed = true;
-                        descriptor = self.descriptor(state, device_id).await?;
+                        descriptor = self.descriptor(state, route, device_id).await?;
                         continue;
                     }
                     ensure!(
@@ -264,6 +319,28 @@ impl Client {
         content_type: Option<&str>,
         body: &[u8],
     ) -> Result<PeerResponse> {
+        self.request_via(
+            state,
+            &Route::Peer,
+            device_id,
+            method,
+            path_and_query,
+            content_type,
+            body,
+        )
+        .await
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn request_via(
+        &self,
+        state: &Supervisor,
+        route: &Route,
+        device_id: &str,
+        method: &str,
+        path_and_query: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> Result<PeerResponse> {
         ensure!(!device_id.is_empty(), "missing peer device id");
         ensure!(
             matches!(method, "GET" | "POST" | "PUT"),
@@ -271,7 +348,7 @@ impl Client {
         );
         let path = path_and_query.split('?').next().unwrap_or("");
         ensure!(
-            path.starts_with("/api/peer/") && !path_and_query.contains('#'),
+            path.starts_with(route.prefix()) && !path_and_query.contains('#'),
             "invalid peer path"
         );
         let uri: axum::http::Uri = path_and_query.parse()?;
@@ -281,19 +358,33 @@ impl Client {
         );
         ensure_body_size(body.len())?;
         let mut reply = self
-            .one(state, device_id, method, path_and_query, content_type, body)
+            .one(
+                state,
+                route,
+                device_id,
+                method,
+                path_and_query,
+                content_type,
+                body,
+            )
             .await?;
+        ensure!(
+            reply.next.is_none() || matches!(route, Route::Peer),
+            "invalid peer download continuation"
+        );
         let mut seen = HashSet::new();
         while let Some(next) = reply.next.take() {
-            let route = next.split('?').next().unwrap_or("");
+            let stream = next.split('?').next().unwrap_or("");
             ensure!(
-                route.starts_with("/api/peer/transport/stream/")
+                stream.starts_with("/api/peer/transport/stream/")
                     && !next.contains('#')
                     && seen.len() < MAX_STREAM_CHUNKS
                     && seen.insert(next.clone()),
                 "invalid peer download continuation"
             );
-            let chunk = self.one(state, device_id, "GET", &next, None, b"").await?;
+            let chunk = self
+                .one(state, route, device_id, "GET", &next, None, b"")
+                .await?;
             if !(200..300).contains(&chunk.response.status) {
                 return Err(handler_error(&chunk.response).into());
             }
@@ -371,15 +462,21 @@ fn verify_target(state: &Supervisor, device: &str, value: &Value, identity: &str
     }
     Ok(())
 }
-fn sign_peer(state: &Supervisor, sealed: &mut Sealed) -> Result<()> {
+fn sign_peer(state: &Supervisor, route: &Route, sealed: &mut Sealed) -> Result<()> {
     if !crate::owner_trust::bound(state) {
         return Ok(());
     }
     let certificate = crate::owner_trust::device_certificate(state)?
         .ok_or_else(|| anyhow!("missing local peer device certificate"))?;
     let ciphertext = STANDARD.decode(sealed.payload["body"].as_str().unwrap())?;
-    let input =
-        crate::owner_trust::peer_signing_input(&certificate.device_id, &sealed.aad, &ciphertext);
+    let input = match route {
+        Route::Peer => {
+            crate::owner_trust::peer_signing_input(&certificate.device_id, &sealed.aad, &ciphertext)
+        }
+        Route::Project { .. } => {
+            crate::project_peer::signing_input(&certificate.device_id, &sealed.aad, &ciphertext)
+        }
+    };
     let signature: Signature = super::transport(state)?.identity.sign(input.as_bytes());
     sealed.payload["headers"]["x-rcd-peer-device"] = json!(certificate.device_id);
     sealed.payload["headers"]["x-rcd-peer-signature"] = json!(B64.encode(signature.to_bytes()));

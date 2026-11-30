@@ -92,6 +92,7 @@ enum ReplyKind {
     Request,
     Directory,
     Upstreams,
+    ProjectDirectory,
 }
 struct Pending {
     kind: ReplyKind,
@@ -157,7 +158,10 @@ impl TunnelConnection {
     }
     pub(crate) fn receive(&self, message: &Value) {
         let (kind, value) = match message["type"].as_str() {
-            Some("peer.response") => (ReplyKind::Request, &message["payload"]),
+            Some("peer.response" | "project-peer.response") => {
+                (ReplyKind::Request, &message["payload"])
+            }
+            Some("project-peer.directory.result") => (ReplyKind::ProjectDirectory, message),
             Some("peer.directory.result") => (ReplyKind::Directory, &message["devices"]),
             Some("upstream.directory.result") => (ReplyKind::Upstreams, &message["connections"]),
             _ => return,
@@ -335,6 +339,83 @@ pub(crate) async fn request_json(
         serde_json::to_vec(body)?,
     )
     .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(
+            PeerError::from_reply(response.status, &response.body, "request failed").into(),
+        );
+    }
+    Ok(serde_json::from_slice(&response.body)?)
+}
+
+/// One project messaging frame (`project-peer.request`), sent as project
+/// `from`; the relay routes it only within that project or over a channel.
+pub(crate) async fn project_relay_request(
+    state: &Supervisor,
+    device_id: &str,
+    from: &str,
+    payload: Value,
+) -> Result<Value> {
+    pockymoe_runtime::host_mode::require_feature(
+        state.host_capabilities.device_peer,
+        "devicePeer",
+    )?;
+    exchange(
+        state,
+        json!({"type":"project-peer.request","targetDeviceId":device_id,"fromProjectId":from,"payload":payload}),
+        ReplyKind::Request,
+        device_id,
+    )
+    .await
+}
+
+/// The relay's project messaging directory for this device:
+/// `{projects, routes, sourceShared}` (docs/orgs-and-projects.md, "Directory").
+pub(crate) async fn project_directory(state: &Supervisor) -> Result<Value> {
+    pockymoe_runtime::host_mode::require_feature(
+        state.host_capabilities.device_peer,
+        "devicePeer",
+    )?;
+    let response = exchange(
+        state,
+        json!({"type":"project-peer.directory"}),
+        ReplyKind::ProjectDirectory,
+        "project directory",
+    )
+    .await?;
+    if response.get("statusCode").is_some() {
+        return Err(
+            crate::secure_transport::client::relay_error("project directory", &response)?.into(),
+        );
+    }
+    Ok(response)
+}
+
+/// One encrypted project messaging request (POST JSON) to `device_id` as
+/// project `from`. A non-2xx reply becomes `PeerError::Remote`.
+pub(crate) async fn project_request(
+    state: &Supervisor,
+    device_id: &str,
+    from: &str,
+    path: &str,
+    body: &Value,
+) -> Result<Value> {
+    pockymoe_runtime::host_mode::require_feature(
+        state.host_capabilities.device_peer,
+        "devicePeer",
+    )?;
+    let route = crate::secure_transport::client::Route::Project { from: from.into() };
+    let response = link(state)
+        .client
+        .request_via(
+            state,
+            &route,
+            device_id,
+            "POST",
+            path,
+            Some("application/json"),
+            &serde_json::to_vec(body)?,
+        )
+        .await?;
     if !(200..300).contains(&response.status) {
         return Err(
             PeerError::from_reply(response.status, &response.body, "request failed").into(),

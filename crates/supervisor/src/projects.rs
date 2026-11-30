@@ -1595,6 +1595,82 @@ pub(crate) fn member_label(c: &Connection, user_id: &str) -> Result<Option<Strin
 }
 
 // ---------------------------------------------------------------------------
+// Project messaging (docs/orgs-and-projects.md, "Project messaging")
+
+/// What project messaging checks against: this device's own verified records
+/// for the org of its live attachments. Everything is verified again here.
+pub(crate) struct MessagingView {
+    pub chain: VerifiedChain,
+    pub revocations: Revocations,
+    pub channels: Vec<ProjectChannel>,
+    /// This device's live attachments (all of one org).
+    pub attachments: Vec<Attachment>,
+    /// The owner's own membership certificates in the org, newest first.
+    pub owner_memberships: Vec<MembershipCertificate>,
+}
+
+/// `None` on an unbound device, or one with no live attachment (or live
+/// attachments of two orgs, which give nothing).
+pub(crate) fn messaging_view(c: &Connection, now: i64) -> Result<Option<MessagingView>> {
+    let Some(owner) = owner_key(c)? else {
+        return Ok(None);
+    };
+    let Ok(device) = owner_trust::device_id(c) else {
+        return Ok(None);
+    };
+    let stored = attachments(c)?;
+    let mut org_ids: Vec<String> = stored.iter().map(|(a, _, _)| a.org_id.clone()).collect();
+    org_ids.sort_unstable();
+    org_ids.dedup();
+    let mut found = None;
+    for id in org_ids {
+        let Some(org) = load_org(c, &id)? else {
+            continue;
+        };
+        let revocations = Revocations::verified(&org.chain, &revocations_of(c, &id)?);
+        let live: Vec<Attachment> = stored
+            .iter()
+            .map(|(a, _, _)| a)
+            .filter(|a| {
+                a.org_id == id
+                    && attachment_status(
+                        Some(&org.chain),
+                        Some(&revocations),
+                        a,
+                        &owner,
+                        &device,
+                        now,
+                    ) == "live"
+            })
+            .cloned()
+            .collect();
+        if live.is_empty() {
+            continue;
+        }
+        if found.is_some() {
+            return Ok(None);
+        }
+        let channels = json_rows(
+            c,
+            "SELECT record_json FROM project_channels WHERE org_id=?1 ORDER BY channel_id",
+            &id,
+        )?;
+        let owner_memberships = memberships_of(c, &id)?
+            .into_iter()
+            .filter(|m| m.member.account_key_id == owner.account_key_id)
+            .collect();
+        found = Some(MessagingView {
+            chain: org.chain,
+            revocations,
+            channels,
+            attachments: live,
+            owner_memberships,
+        });
+    }
+    Ok(found)
+}
+
+// ---------------------------------------------------------------------------
 // Status (owner trust view, `pockymoe bind --status`)
 
 /// What this device will honour, independent of the relay.
