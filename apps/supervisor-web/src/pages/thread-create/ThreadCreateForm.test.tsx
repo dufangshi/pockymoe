@@ -426,3 +426,19 @@ it('a scoped agent interface explains the sign-in but cannot open a terminal', a
   expect(copilot).toHaveTextContent('Run copilot login --device-code in a terminal on this device to sign in, then try again.');
   expect(screen.queryByRole('button', { name: /^Sign in to / })).toBeNull();
 });
+it('excludes sandbox-only connections from the New Thread execution environment selector', async () => {
+  vi.mocked(environmentApi.fetchEnvironments).mockResolvedValue({
+    ...environmentsFixture(),
+    connections: [{
+      ...environmentsFixture().connections[0]!,
+      id: 'dokploy-sandbox',
+      name: 'Org Sandboxes',
+      purposes: ['sandboxes'],
+    }],
+  });
+  mount();
+  const combo = await screen.findByRole('combobox', { name: 'Execution environment' });
+  await waitFor(() => expect(combo).toBeEnabled());
+  fireEvent.click(combo);
+  expect(screen.queryByRole('option', { name: 'Org Sandboxes' })).toBeNull();
+});

@@ -38,7 +38,7 @@ import {
 } from '../../lib/api';
 import { workspaceShare } from '../../lib/shareRules';
 import { currentRelayDeviceIdFromPath, currentRelayScopedPath } from '../../lib/relayRoutes';
-import { actOnEnvironment, fetchEnvironments, fetchThreadEnvironment, notifyEnvironmentChanged, type EnvironmentConnectionDto } from '../../lib/environmentApi';
+import { actOnEnvironment, fetchEnvironments, fetchThreadEnvironment, notifyEnvironmentChanged, servesEnvironments, type EnvironmentConnectionDto } from '../../lib/environmentApi';
 import { environmentText as environmentLabel } from '../../lib/environmentI18n';
 import { environmentError } from '../../components/environments/model';
 import { worktreeNameFromTitle, worktreePathPreview, worktreeText } from '../../lib/worktreeI18n';
@@ -278,7 +278,7 @@ export function ThreadCreateForm({
     const controller = new AbortController();
     setEnvironmentLoading(true); setEnvironmentLoadError(null);
     void fetchEnvironments(environmentDeviceId, controller.signal).then(snapshot => {
-      if (!controller.signal.aborted) setEnvironmentConnections(snapshot.connections.filter(connection => connection.configured));
+      if (!controller.signal.aborted) setEnvironmentConnections(snapshot.connections.filter(connection => connection.configured && servesEnvironments(connection)));
     }).catch(cause => { if (!controller.signal.aborted) setEnvironmentLoadError(environmentError(cause, 'loadFailed')); })
       .finally(() => { if (!controller.signal.aborted) setEnvironmentLoading(false); });
     return () => controller.abort();

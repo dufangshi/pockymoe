@@ -8,6 +8,7 @@ import { useSettingsDevice } from '../lib/settingsDevice';
 import {
   createEnvironment,
   pullDokployImage,
+  servesEnvironments,
   testEnvironmentConnection,
   type CreateEnvironmentInput,
   type EnvironmentConnectionDto,
@@ -89,7 +90,8 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
   }, [createOpen, deviceId]);
 
   const environments = snapshot?.environments.slice().sort(byLiveness) ?? [];
-  const configuredConnections = snapshot?.connections.filter(c => c.configured) ?? [];
+  const environmentConnections = snapshot?.connections.filter(servesEnvironments) ?? [];
+  const configuredConnections = environmentConnections.filter(c => c.configured);
   const running = environments.filter(env => env.state === 'running' || env.state === 'starting').length;
   const budget = snapshot?.budget;
   const threadTitles = useThreadTitles(deviceId, environments.length > 0);
@@ -290,7 +292,7 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
               )}
 
               <section className="env-section" aria-label={t('connections')}>
-                <SectionHeading title={t('connections')} count={snapshot.connections.length}>
+                <SectionHeading title={t('connections')} count={environmentConnections.length}>
                   <button
                     type="button"
                     className="env-button"
@@ -302,11 +304,11 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
                     {t('add')}
                   </button>
                 </SectionHeading>
-                {!snapshot.connections.length ? (
+                {!environmentConnections.length ? (
                   <p className="env-empty">{t('noConnections')}</p>
                 ) : (
                   <div className="env-group env-list">
-                    {snapshot.connections.map(connection => (
+                    {environmentConnections.map(connection => (
                       <ConnectionRow
                         key={connection.id}
                         connection={connection}

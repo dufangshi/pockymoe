@@ -1450,3 +1450,165 @@ async fn simplified_create_supports_blank_fields_partial_limits_extra_mounts_and
     assert_eq!(listed[0].id, agent_env.id);
     task.abort();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn one_step_connect_never_overwrites_sandbox_connection_and_status_ignores_sandbox_only() {
+    let root = tempfile::tempdir().unwrap();
+    let workspace_root = root.path().join("dev/projects");
+    let extra_dir = root.path().join("extra");
+    std::fs::create_dir_all(&workspace_root).unwrap();
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    let (url, _fixture, task) = api_fixture().await;
+    let manager = EnvironmentManager::new(&root.path().join("db"));
+
+    // Save a sandbox-only connection occupying the default "dokploy-local" ID
+    // and matching the local Dokploy URL.
+    let sandbox_req = UpdateEnvironmentConnectionRequest {
+        name: "Org sandboxes".into(),
+        base_url: url.clone(),
+        api_key: Some("sandbox-only-key".into()),
+        dokploy_environment_id: "env-sandboxes-only".into(),
+        image: String::new(),
+        storage_node: "local".into(),
+        docker_host: None,
+        allowed_roots: Vec::new(),
+        allowed_egress_hosts: Vec::new(),
+        cpu_limit: 2.0,
+        memory_limit_bytes: 512 * 1024 * 1024,
+        pids_limit: 512,
+        nofile_limit: 1024,
+        purposes: Some(vec![ConnectionPurpose::Sandboxes]),
+        dokploy_server_id: Some("srv-sandboxes".into()),
+        sandbox_image_repositories: Some(vec!["ghcr.io/org/custom-sandbox".into()]),
+    };
+    let sandbox_conn = manager
+        .save_connection("dokploy-local", &sandbox_req)
+        .await
+        .unwrap();
+    assert_eq!(sandbox_conn.id, "dokploy-local");
+    assert_eq!(sandbox_conn.purposes, [ConnectionPurpose::Sandboxes]);
+
+    // Status detection must NOT count a sandbox-only connection as connected for environments.
+    let before = manager.snapshot().await.unwrap();
+    assert!(
+        detect::select_connected_environment_connection(&before.connections, Some(&url)).is_none()
+    );
+    // allow_root must reject sandbox-only connections.
+    assert!(manager
+        .allow_root(&sandbox_conn.id, &extra_dir.to_string_lossy())
+        .await
+        .is_err());
+
+    // One-step connect must allocate a separate connection instead of overwriting
+    // the sandbox-only connection.
+    let connected = manager
+        .connect_local_dokploy(
+            &ConnectDokployRequest {
+                api_key: "env-connect-key".into(),
+                base_url: None,
+                name: None,
+                allowed_roots: None,
+                image: None,
+            },
+            Some(&url),
+            &[workspace_root.to_string_lossy().into_owned()],
+            detect::default_limits_for_host(Some(4.0), Some(8 * 1024 * 1024 * 1024)),
+        )
+        .await
+        .unwrap();
+    assert_ne!(connected.id, "dokploy-local");
+    assert_eq!(connected.purposes, [ConnectionPurpose::Environments]);
+    assert_eq!(connected.dokploy_environment_id, "env-pockymoe");
+
+    let after = manager.snapshot().await.unwrap();
+    let kept_sandbox = after
+        .connections
+        .iter()
+        .find(|c| c.id == "dokploy-local")
+        .unwrap();
+    assert_eq!(kept_sandbox.name, "Org sandboxes");
+    assert_eq!(kept_sandbox.dokploy_environment_id, "env-sandboxes-only");
+    assert_eq!(kept_sandbox.purposes, [ConnectionPurpose::Sandboxes]);
+    assert_eq!(
+        kept_sandbox.dokploy_server_id.as_deref(),
+        Some("srv-sandboxes")
+    );
+    assert_eq!(
+        kept_sandbox.sandbox_image_repositories,
+        vec!["ghcr.io/org/custom-sandbox"]
+    );
+    // Status detection now selects the environments connection.
+    assert_eq!(
+        detect::select_connected_environment_connection(&after.connections, Some(&url))
+            .map(|c| c.id.as_str()),
+        Some(connected.id.as_str())
+    );
+
+    // Calling one-step connect again reuses the environments-only connection
+    // rather than creating duplicates, and still never touches the sandbox connection.
+    let reconnected = manager
+        .connect_local_dokploy(
+            &ConnectDokployRequest {
+                api_key: "env-connect-key-2".into(),
+                base_url: None,
+                name: Some("Local Dokploy Updated".into()),
+                allowed_roots: None,
+                image: None,
+            },
+            Some(&url),
+            &[workspace_root.to_string_lossy().into_owned()],
+            detect::default_limits_for_host(Some(4.0), Some(8 * 1024 * 1024 * 1024)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reconnected.id, connected.id);
+    assert_eq!(reconnected.name, "Local Dokploy Updated");
+
+    // Also verify a dual-purpose connection (environments + sandboxes) is never overwritten.
+    let dual_manager = EnvironmentManager::new(&root.path().join("db-dual"));
+    let mut dual_req = sandbox_req;
+    dual_req.name = "Shared Dokploy".into();
+    dual_req.image = detect::DEFAULT_HARNESS_IMAGE.into();
+    dual_req.allowed_roots = vec![workspace_root.to_string_lossy().into_owned()];
+    dual_req.purposes = Some(vec![
+        ConnectionPurpose::Environments,
+        ConnectionPurpose::Sandboxes,
+    ]);
+    let dual = dual_manager
+        .save_connection("dokploy-local", &dual_req)
+        .await
+        .unwrap();
+    let env_only = dual_manager
+        .connect_local_dokploy(
+            &ConnectDokployRequest {
+                api_key: "env-connect-key-3".into(),
+                base_url: None,
+                name: None,
+                allowed_roots: None,
+                image: None,
+            },
+            Some(&url),
+            &[workspace_root.to_string_lossy().into_owned()],
+            detect::default_limits_for_host(Some(4.0), Some(8 * 1024 * 1024 * 1024)),
+        )
+        .await
+        .unwrap();
+    assert_ne!(env_only.id, dual.id);
+    let dual_after = dual_manager.snapshot().await.unwrap();
+    let kept_dual = dual_after
+        .connections
+        .iter()
+        .find(|c| c.id == dual.id)
+        .unwrap();
+    assert_eq!(kept_dual.name, "Shared Dokploy");
+    assert_eq!(kept_dual.dokploy_environment_id, "env-sandboxes-only");
+    assert_eq!(
+        kept_dual.purposes,
+        [
+            ConnectionPurpose::Environments,
+            ConnectionPurpose::Sandboxes
+        ]
+    );
+    task.abort();
+}

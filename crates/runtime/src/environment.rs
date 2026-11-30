@@ -587,7 +587,12 @@ impl EnvironmentManager {
             .read(|store| {
                 let conn = connection_id
                     .and_then(|id| store.connections.get(id))
-                    .or_else(|| store.connections.values().find(|c| c.public.configured));
+                    .filter(|c| c.public.serves(ConnectionPurpose::Environments))
+                    .or_else(|| {
+                        store.connections.values().find(|c| {
+                            c.public.configured && c.public.serves(ConnectionPurpose::Environments)
+                        })
+                    });
                 Ok(conn
                     .map(|c| c.public.allowed_roots.clone())
                     .unwrap_or_default())
@@ -639,6 +644,10 @@ impl EnvironmentManager {
                 .connections
                 .get_mut(connection_id)
                 .context("environment connection not found")?;
+            ensure!(
+                record.public.serves(ConnectionPurpose::Environments),
+                "connection does not serve thread environments"
+            );
             if !record.public.allowed_roots.iter().any(|r| r == &text) {
                 ensure!(
                     record.public.allowed_roots.len() < 64,
@@ -691,14 +700,6 @@ impl EnvironmentManager {
             .await
             .map_err(|error| anyhow::anyhow!("{}", public_error(&error, key)))?;
 
-        let existing_id = self.read(|store| {
-            Ok(store
-                .connections
-                .values()
-                .find(|c| c.public.base_url.trim_end_matches('/') == base_url)
-                .map(|c| c.public.id.clone()))
-        })?;
-        let id = existing_id.unwrap_or_else(|| "dokploy-local".into());
         let roots_input = input
             .allowed_roots
             .as_ref()
@@ -722,6 +723,31 @@ impl EnvironmentManager {
             .to_owned();
 
         self.write(|store| {
+            // Never overwrite a connection that serves sandboxes (whether
+            // sandbox-only or shared): reuse only an existing environments-only
+            // connection at this base URL, or allocate a fresh non-colliding ID.
+            let id = store
+                .connections
+                .values()
+                .find(|c| {
+                    c.public.base_url.trim_end_matches('/') == base_url
+                        && c.public.serves(ConnectionPurpose::Environments)
+                        && !c.public.serves(ConnectionPurpose::Sandboxes)
+                })
+                .map(|c| c.public.id.clone())
+                .unwrap_or_else(|| {
+                    if !store.connections.contains_key("dokploy-local") {
+                        "dokploy-local".into()
+                    } else {
+                        let mut candidate = "dokploy-local-env".to_owned();
+                        let mut index = 2usize;
+                        while store.connections.contains_key(&candidate) {
+                            candidate = format!("dokploy-local-env-{index}");
+                            index += 1;
+                        }
+                        candidate
+                    }
+                });
             let has_active_envs = store
                 .environments
                 .values()
@@ -751,7 +777,7 @@ impl EnvironmentManager {
                     memory_limit_bytes: default_limits.memory_bytes,
                     pids_limit: default_limits.pids,
                     nofile_limit: default_limits.nofile,
-                    purposes: None,
+                    purposes: Some(default_connection_purposes()),
                     dokploy_server_id: None,
                     sandbox_image_repositories: None,
                 };
@@ -771,22 +797,9 @@ impl EnvironmentManager {
                     memory_limit_bytes: default_limits.memory_bytes,
                     pids_limit: default_limits.pids,
                     nofile_limit: default_limits.nofile,
-                    // One-step connect makes an execution-environment connection;
-                    // an existing one keeps what the owner configured.
-                    purposes: store
-                        .connections
-                        .get(&id)
-                        .map(|old| old.public.purposes.clone())
-                        .unwrap_or_else(pockymoe_protocol::default_connection_purposes),
-                    dokploy_server_id: store
-                        .connections
-                        .get(&id)
-                        .and_then(|old| old.public.dokploy_server_id.clone()),
-                    sandbox_image_repositories: store
-                        .connections
-                        .get(&id)
-                        .map(|old| old.public.sandbox_image_repositories.clone())
-                        .unwrap_or_default(),
+                    purposes: default_connection_purposes(),
+                    dokploy_server_id: None,
+                    sandbox_image_repositories: Vec::new(),
                 }
             };
             store.connections.insert(

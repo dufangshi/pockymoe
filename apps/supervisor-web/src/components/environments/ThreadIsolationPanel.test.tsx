@@ -260,3 +260,21 @@ it('shows the current environment as one status block with labelled limits and w
   await waitFor(() => expect(api.actOnEnvironment).toHaveBeenCalledWith('env-one', 'start', 'device-a'));
   expect(region.getByRole('button', { name: 'Run on this device' })).toBeEnabled();
 });
+
+it('ignores sandbox-only connections in the thread dock and offers Connect instead', async () => {
+  vi.mocked(api.fetchEnvironments).mockResolvedValue({
+    ...bare(),
+    connections: [{
+      ...environmentsFixture().connections[0]!,
+      id: 'dokploy-sandbox',
+      name: 'Org Sandboxes',
+      purposes: ['sandboxes'],
+    }],
+  });
+  vi.mocked(api.fetchDokployStatus).mockResolvedValue(
+    dokployStatusFixture({ connected: false, connectedConnectionId: null }),
+  );
+  const region = await open();
+  expect(region.queryByText('Org Sandboxes')).toBeNull();
+  expect(await region.findByRole('button', { name: 'Connect' })).toBeVisible();
+});

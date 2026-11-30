@@ -30,7 +30,11 @@ without asking the owner for URLs, environment IDs or image names:
   finds or creates a dedicated `Pockymoe` project/environment in Dokploy, and
   saves sensible defaults (pinned image `pockymoe-environment-api:2026-11-07`,
   local socket, host-sized CPU/memory defaults, default `allowedRoots`, empty
-  outbound egress). The API key is write-only and never returned or logged.
+  outbound egress, `purposes: ["environments"]`). One-step connect never
+  overwrites a connection that serves `sandboxes`; when the default ID or local
+  URL is already used by a sandbox connection, it allocates a separate
+  environments-only connection ID. The API key is write-only and never returned
+  or logged.
 - **Management jobs**: owner-only endpoints run fixed commands and report
   status/logs on `dokploy/status`: Linux-only official installation
   (`POST /api/environments/dokploy/install`), validated Swarm service update
@@ -61,8 +65,10 @@ the `environments` purpose can create environments, and that purpose cannot be
 removed while it owns environments. Adding `sandboxes` is always allowed. The
 optional `dokployServerId` applies to [sandboxes](sandboxes.md#dokploy-provider) only;
 environments always deploy with `serverId: null`. A connection without the
-`environments` purpose needs no worker image or `allowedRoots`, and its test
-calls only `project.all` and `environment.one`, without local Docker.
+`environments` purpose needs no worker image or `allowedRoots`, is hidden from
+Settings → Isolated environments, the thread isolation dock, New thread and
+`dokploy/status` connection detection, and its test calls only `project.all`
+and `environment.one`, without local Docker.
 
 Environments and sandboxes share the Dokploy REST client
 (`crates/runtime/src/dokploy.rs`), the connection store in the private sidecar

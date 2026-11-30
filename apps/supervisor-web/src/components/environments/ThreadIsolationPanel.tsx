@@ -4,7 +4,7 @@ import { ErrorMark, MiddleName, PathChip, StatusMark, getDirtyWorkspaceDocumentC
 import { formatNumber, getLocale, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { ThreadDto } from '@pockymoe/shared';
 import {
-  actOnEnvironment, bindThreadEnvironment, createEnvironment, fetchDokployStatus, fetchEnvironmentRequests, fetchThreadEnvironment, notifyEnvironmentChanged,
+  actOnEnvironment, bindThreadEnvironment, createEnvironment, fetchDokployStatus, fetchEnvironmentRequests, fetchThreadEnvironment, notifyEnvironmentChanged, servesEnvironments,
   type CreateEnvironmentInput, type DokployStatusDto, type EnvironmentConnectionDto, type EnvironmentDto, type EnvironmentRequestDto, type ThreadEnvironmentDto,
 } from '../../lib/environmentApi';
 import { environmentText as t, type EnvironmentMessage } from '../../lib/environmentI18n';
@@ -96,7 +96,7 @@ export function ThreadIsolationPanel({ thread, deviceId, canManage }: Props) {
     return () => controller.abort();
   }, [thread.id, deviceId, thread.updatedAt, revision]);
 
-  const connections = snapshot?.connections.filter(value => value.configured) ?? [];
+  const connections = snapshot?.connections.filter(value => value.configured && servesEnvironments(value)) ?? [];
   useEffect(() => {
     if (!snapshot || connections.length > 0) {
       setDokployStatus(null);
