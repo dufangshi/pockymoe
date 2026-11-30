@@ -41,6 +41,7 @@ mod ports;
 mod preview_cookie;
 mod project_peer;
 mod projects;
+mod sandboxes;
 mod secure_transport;
 mod shells;
 mod sign_in_shell;

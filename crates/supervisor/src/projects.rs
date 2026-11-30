@@ -75,6 +75,20 @@ pub(crate) struct OrgStateInput {
     pub revocations: Vec<Value>,
     #[serde(default)]
     pub channels: Vec<Value>,
+    /// Sandbox records (docs/sandboxes.md, "Frames"):
+    /// `[{sandboxId, history, handOffsFrozen, handOffForks}]`.
+    #[serde(default)]
+    pub sandbox_records: Vec<Value>,
+    #[serde(default)]
+    pub sandbox_revocations: Vec<Value>,
+    #[serde(default)]
+    pub provisioner_revocations: Vec<Value>,
+    /// The org a state object is for, and its live members with confirmed
+    /// keys (`sandboxes::ingest_members`).
+    #[serde(default)]
+    pub org_id: Option<String>,
+    #[serde(default)]
+    pub members: Option<Vec<Value>>,
 }
 
 /// Body of `PUT /api/transport/project-attachments/{attachmentId}`.
@@ -119,10 +133,14 @@ pub(crate) struct IngestReport {
     pub frozen: Vec<String>,
     #[serde(skip)]
     pub changed: bool,
+    /// A sandbox tombstone asks the provisioner to stop or delete a container
+    /// (`sandboxes::reconcile`).
+    #[serde(skip)]
+    pub sandbox_actions: bool,
 }
 
 impl IngestReport {
-    fn refuse(&mut self, kind: &'static str, org_id: Option<&str>, code: &'static str) {
+    pub(crate) fn refuse(&mut self, kind: &'static str, org_id: Option<&str>, code: &'static str) {
         tracing::info!(kind, org_id, code, "org state item refused");
         self.refused_count += 1;
         if self.refused.len() < MAX_REPORTED_REFUSALS {
@@ -133,13 +151,13 @@ impl IngestReport {
             });
         }
     }
-    fn accept(&mut self) {
+    pub(crate) fn accept(&mut self) {
         self.accepted += 1;
         self.changed = true;
     }
 }
 
-fn record<T: OrgRecord>(value: &Value) -> org::OrgResult<T> {
+pub(crate) fn record<T: OrgRecord>(value: &Value) -> org::OrgResult<T> {
     org::parse(&serde_json::to_string(value).map_err(|e| OrgError::Malformed(e.to_string()))?)
 }
 
@@ -156,14 +174,14 @@ fn status_of(e: &OrgError) -> u16 {
     }
 }
 
-fn org_reject<T>(e: OrgError) -> Result<T> {
+pub(crate) fn org_reject<T>(e: OrgError) -> Result<T> {
     owner_trust::reject(status_of(&e), e.code())
 }
 
 // ---------------------------------------------------------------------------
 // Storage
 
-fn owner_key(c: &Connection) -> Result<Option<AccountKey>> {
+pub(crate) fn owner_key(c: &Connection) -> Result<Option<AccountKey>> {
     Ok(c.query_row(
         "SELECT account_key_id,account_public_key FROM device_owner_trust WHERE singleton=1 AND account_key_id IS NOT NULL",
         [],
@@ -173,13 +191,13 @@ fn owner_key(c: &Connection) -> Result<Option<AccountKey>> {
 
 /// An org's stored chain, verified again from revision 1, with its fork state
 /// and the highest roster pin the owner signed.
-struct StoredOrg {
-    chain: VerifiedChain,
+pub(crate) struct StoredOrg {
+    pub chain: VerifiedChain,
     fork: Option<Value>,
     owner_pin: Option<RosterPin>,
 }
 
-fn load_org(c: &Connection, org_id: &str) -> Result<Option<StoredOrg>> {
+pub(crate) fn load_org(c: &Connection, org_id: &str) -> Result<Option<StoredOrg>> {
     let rows = c
         .prepare("SELECT roster_json FROM org_rosters WHERE org_id=?1 ORDER BY revision")?
         .query_map([org_id], |r| r.get::<_, String>(0))?
@@ -279,7 +297,7 @@ fn fork_safe(chain: &VerifiedChain, fork: Option<&Roster>, signer: &str) -> bool
     admin(chain.roster_at(at - 1)) && admin(chain.roster_at(at)) && admin(fork)
 }
 
-fn store_roster(c: &Connection, r: &Roster) -> Result<()> {
+pub(crate) fn store_roster(c: &Connection, r: &Roster) -> Result<()> {
     c.execute(
         "INSERT INTO org_rosters(org_id,revision,roster_hash,roster_json) VALUES(?1,?2,?3,?4) ON CONFLICT(org_id,revision) DO UPDATE SET roster_hash=excluded.roster_hash,roster_json=excluded.roster_json",
         params![r.org_id, r.revision, org::roster_hash(r), serde_json::to_string(r)?],
@@ -318,7 +336,7 @@ fn store_fork(c: &Connection, r: &Roster, revision: u64, now: i64) -> Result<boo
     Ok(true)
 }
 
-fn store_owner_pin(
+pub(crate) fn store_owner_pin(
     c: &Connection,
     org_id: &str,
     pin: &RosterPin,
@@ -336,6 +354,15 @@ fn store_owner_pin(
 /// Everything stored for an org except its tombstones, which outlive it like
 /// account revocations do.
 fn purge_org(c: &Connection, org_id: &str) -> Result<()> {
+    // The provisioner's org and a sandbox's own org keep their chain.
+    if crate::sandboxes::held_orgs(c)?.iter().any(|o| o == org_id) {
+        c.execute(
+            "DELETE FROM project_approvals WHERE attachment_id IN (SELECT attachment_id FROM project_attachments WHERE org_id=?1)",
+            [org_id],
+        )?;
+        c.execute("DELETE FROM project_attachments WHERE org_id=?1", [org_id])?;
+        return Ok(());
+    }
     c.execute(
         "DELETE FROM project_approvals WHERE attachment_id IN (SELECT attachment_id FROM project_attachments WHERE org_id=?1)",
         [org_id],
@@ -354,7 +381,7 @@ fn purge_org(c: &Connection, org_id: &str) -> Result<()> {
 
 /// Delete every org record except tombstones (`pockymoe bind --reset`).
 pub(crate) fn reset_in(c: &Connection) -> Result<()> {
-    c.execute_batch("DELETE FROM project_approvals; DELETE FROM project_attachments; DELETE FROM org_rosters; DELETE FROM org_trust_state; DELETE FROM project_memberships; DELETE FROM project_channels;")?;
+    c.execute_batch("DELETE FROM project_approvals; DELETE FROM project_attachments; DELETE FROM org_rosters; DELETE FROM org_trust_state; DELETE FROM project_memberships; DELETE FROM project_channels; DELETE FROM sandbox_provisioner;")?;
     Ok(())
 }
 
@@ -384,14 +411,14 @@ fn json_rows<T: serde::de::DeserializeOwned>(
         .collect())
 }
 
-fn memberships_of(c: &Connection, org_id: &str) -> Result<Vec<MembershipCertificate>> {
+pub(crate) fn memberships_of(c: &Connection, org_id: &str) -> Result<Vec<MembershipCertificate>> {
     json_rows(
         c,
         "SELECT certificate_json FROM project_memberships WHERE org_id=?1 ORDER BY issued_at DESC",
         org_id,
     )
 }
-fn revocations_of(c: &Connection, org_id: &str) -> Result<Vec<OrgRevocation>> {
+pub(crate) fn revocations_of(c: &Connection, org_id: &str) -> Result<Vec<OrgRevocation>> {
     json_rows(
         c,
         "SELECT revocation_json FROM org_revocations WHERE org_id=?1",
@@ -399,9 +426,10 @@ fn revocations_of(c: &Connection, org_id: &str) -> Result<Vec<OrgRevocation>> {
     )
 }
 fn approvals_of(c: &Connection, org_id: &str) -> Result<Vec<OwnerApproval>> {
+    // Approvals of org-managed attachments name the sandbox record's IDs.
     json_rows(
         c,
-        "SELECT p.approval_json FROM project_approvals p JOIN project_attachments a ON a.attachment_id=p.attachment_id WHERE a.org_id=?1",
+        "SELECT p.approval_json FROM project_approvals p WHERE p.attachment_id IN (SELECT attachment_id FROM project_attachments WHERE org_id=?1) OR json_extract(p.approval_json,'$.orgId')=?1 AND EXISTS(SELECT 1 FROM sandbox_identity s WHERE s.org_id=?1)",
         org_id,
     )
 }
@@ -467,7 +495,70 @@ fn offer_roster(
     Ok(())
 }
 
-fn parse_rosters(values: &[Value]) -> org::OrgResult<Vec<Roster>> {
+/// Offer rosters to an org's stored chain (newer revisions extend it; the
+/// rest is ignored). For callers that bring the chain with a request.
+pub(crate) fn offer_rosters(
+    c: &Connection,
+    org_id: &str,
+    values: &[Value],
+    now: i64,
+) -> Result<()> {
+    let Some(mut stored) = load_org(c, org_id)? else {
+        return Ok(());
+    };
+    let Ok(rosters) = parse_rosters(values) else {
+        return Ok(());
+    };
+    let mut report = IngestReport::default();
+    let mut budget = Budget::default();
+    for r in rosters.iter().filter(|r| r.org_id == org_id) {
+        offer_roster(c, &mut stored, r, &mut report, true, &mut budget, now)?;
+    }
+    Ok(())
+}
+
+/// The chain of an org as a record signed by the owner pins it: the stored
+/// chain, extended by `rosters`, or `rosters` from revision 1 when none is
+/// stored. The pin must be in it, and is kept as the owner's pin.
+pub(crate) fn chain_for(
+    c: &Connection,
+    org_id: &str,
+    rosters: &[Roster],
+    pin: &RosterPin,
+    now: i64,
+) -> Result<VerifiedChain> {
+    let chain = match load_org(c, org_id)? {
+        None => {
+            let chain = VerifiedChain::verify(rosters, Some(pin)).or_else(org_reject)?;
+            if chain.org_id() != org_id {
+                return org_reject(OrgError::OrgMismatch);
+            }
+            for r in chain.revisions() {
+                store_roster(c, r)?;
+            }
+            store_owner_pin(c, org_id, pin, now, true)?;
+            return Ok(chain);
+        }
+        Some(mut stored) => {
+            let mut report = IngestReport::default();
+            let mut budget = Budget::default();
+            for r in rosters.iter().filter(|r| r.org_id == org_id) {
+                offer_roster(c, &mut stored, r, &mut report, true, &mut budget, now)?;
+            }
+            stored.chain
+        }
+    };
+    if let Err(e) = chain.check_pin(pin) {
+        if let Some(revision) = chain.forked_at() {
+            return org_reject(OrgError::RosterFork { revision });
+        }
+        return org_reject(e);
+    }
+    store_owner_pin(c, org_id, pin, now, false)?;
+    Ok(chain)
+}
+
+pub(crate) fn parse_rosters(values: &[Value]) -> org::OrgResult<Vec<Roster>> {
     let mut rosters = values
         .iter()
         .map(record::<Roster>)
@@ -497,6 +588,12 @@ impl OrgStateInput {
             all.approvals.extend(org.approvals.iter().cloned());
             all.revocations.extend(org.revocations.iter().cloned());
             all.channels.extend(org.channels.iter().cloned());
+            all.sandbox_records
+                .extend(org.sandbox_records.iter().cloned());
+            all.sandbox_revocations
+                .extend(org.sandbox_revocations.iter().cloned());
+            all.provisioner_revocations
+                .extend(org.provisioner_revocations.iter().cloned());
         }
         all
     }
@@ -544,10 +641,13 @@ fn records<T: OrgRecord>(
 }
 
 fn known_orgs(c: &Connection) -> Result<BTreeMap<String, StoredOrg>> {
-    let known: Vec<String> = c
+    let mut known: Vec<String> = c
         .prepare("SELECT DISTINCT org_id FROM project_attachments")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    known.extend(crate::sandboxes::held_orgs(c)?);
+    known.sort_unstable();
+    known.dedup();
     let mut orgs = BTreeMap::new();
     for id in known {
         if let Some(stored) = load_org(c, &id)? {
@@ -611,7 +711,9 @@ fn revocation_code(e: &OrgError) -> &'static str {
 const UNHELD: &str = "NOT ((r.kind='project' AND EXISTS(SELECT 1 FROM project_attachments a WHERE a.org_id=r.org_id AND a.project_id=r.subject_id)) \
     OR (r.kind='attachment' AND EXISTS(SELECT 1 FROM project_attachments a WHERE a.org_id=r.org_id AND a.attachment_id=r.subject_id)) \
     OR (r.kind='membership' AND EXISTS(SELECT 1 FROM project_memberships m WHERE m.org_id=r.org_id AND m.project_id||'/'||m.account_key_id=r.subject_id)) \
-    OR (r.kind='channel' AND EXISTS(SELECT 1 FROM project_channels ch WHERE ch.org_id=r.org_id AND ch.channel_id=r.subject_id)))";
+    OR (r.kind='channel' AND EXISTS(SELECT 1 FROM project_channels ch WHERE ch.org_id=r.org_id AND ch.channel_id=r.subject_id)) \
+    OR r.kind IN ('sandbox','provisioner') \
+    OR (r.kind IN ('attachment','project') AND EXISTS(SELECT 1 FROM sandbox_identity s, json_each(s.head_json,'$.projects') p WHERE s.org_id=r.org_id AND ((r.kind='attachment' AND json_extract(p.value,'$.attachmentId')=r.subject_id) OR (r.kind='project' AND json_extract(p.value,'$.projectId')=r.subject_id)))))";
 const SIGNER: &str = "IFNULL(json_extract(r.revocation_json,'$.signerAccountKeyId'),'')";
 
 /// Delete the oldest unheld tombstone matching `who`; whether one went.
@@ -676,12 +778,17 @@ fn revocation_held(
         )
     };
     Ok(match r.kind {
-        RevocationKind::Project => attached_project(&r.subject_id)?,
-        RevocationKind::Attachment => exists(
-            c,
-            "SELECT EXISTS(SELECT 1 FROM project_attachments WHERE org_id=?1 AND attachment_id=?2)",
-            params![r.org_id, r.subject_id],
-        )?,
+        RevocationKind::Project => {
+            attached_project(&r.subject_id)?
+                || crate::sandboxes::managed(c, &r.org_id, Some(&r.subject_id), None)?
+        }
+        RevocationKind::Attachment => {
+            exists(
+                c,
+                "SELECT EXISTS(SELECT 1 FROM project_attachments WHERE org_id=?1 AND attachment_id=?2)",
+                params![r.org_id, r.subject_id],
+            )? || crate::sandboxes::managed(c, &r.org_id, None, Some(&r.subject_id))?
+        }
         RevocationKind::Membership => {
             r.subject_id.split_once('/').is_some_and(|(project, key)| {
                 incoming_members.contains(&(project.to_string(), key.to_string()))
@@ -699,8 +806,8 @@ fn revocation_held(
                     params![r.org_id, r.subject_id],
                 )?
         }
-        // No sandbox identity or provisioner is held on a device yet, and
-        // `admit_revocation` refuses both kinds (docs/sandboxes.md).
+        // They come in their own keys (`sandboxes::ingest_revocations`);
+        // `admit_revocation` refuses both kinds here.
         RevocationKind::Sandbox | RevocationKind::Provisioner => false,
     })
 }
@@ -715,6 +822,8 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
     if input.orgs.len() > MAX_PUSH_ITEMS {
         return owner_trust::reject(429, "org_state_limit");
     }
+    let input_orgs: Vec<&OrgStateInput> = std::iter::once(input).chain(input.orgs.iter()).collect();
+    let input_orgs = &input_orgs[..];
     let input = &input.flattened();
     let sizes = [
         input.rosters.len(),
@@ -737,6 +846,16 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
         records(&input.memberships, "membership", &mut report);
     let approvals: Vec<OwnerApproval> = records(&input.approvals, "approval", &mut report);
     let channels: Vec<ProjectChannel> = records(&input.channels, "channel", &mut report);
+    if input.sandbox_records.len() > MAX_PUSH_ITEMS
+        || input.sandbox_revocations.len() > MAX_PUSH_ITEMS
+        || input.provisioner_revocations.len() > MAX_PUSH_ITEMS
+    {
+        return owner_trust::reject(429, "org_state_limit");
+    }
+    let sandbox_revocations: Vec<OrgRevocation> =
+        records(&input.sandbox_revocations, "revocation", &mut report);
+    let provisioner_revocations: Vec<OrgRevocation> =
+        records(&input.provisioner_revocations, "revocation", &mut report);
     let incoming_members: std::collections::HashSet<(String, String)> = memberships
         .iter()
         .map(|m| (m.project_id.clone(), m.member.account_key_id.clone()))
@@ -750,6 +869,8 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
         report.ignored = true;
         return Ok(report);
     }
+    crate::sandboxes::ingest_members(&tx, input_orgs, now)?;
+    crate::sandboxes::bootstrap_chain(&tx, &rosters, &mut report, now)?;
     let mut orgs = known_orgs(&tx)?;
     for r in &rosters {
         match orgs.get_mut(&r.org_id) {
@@ -849,6 +970,14 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
         }
         report.accept();
     }
+    crate::sandboxes::ingest_revocations(
+        &tx,
+        &orgs,
+        &sandbox_revocations,
+        &provisioner_revocations,
+        &mut report,
+        now,
+    )?;
     if report.changed {
         crate::grants::revoke_orphans(&tx, now)?;
     }
@@ -861,12 +990,12 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
     };
     let orgs = known_orgs(&tx)?;
     let mut changed = false;
-    let attached = |org_id: &str, project: &str| {
-        exists(
+    let attached = |org_id: &str, project: &str| -> Result<bool> {
+        Ok(exists(
             &tx,
             "SELECT EXISTS(SELECT 1 FROM project_attachments WHERE org_id=?1 AND project_id=?2)",
             params![org_id, project],
-        )
+        )? || crate::sandboxes::managed(&tx, org_id, Some(project), None)?)
     };
     let mut revoked: HashMap<String, Revocations> = HashMap::new();
     for m in &memberships {
@@ -956,7 +1085,9 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if held != Some((p.org_id.clone(), p.project_id.clone())) {
+        let managed =
+            crate::sandboxes::managed(&tx, &p.org_id, Some(&p.project_id), Some(&p.attachment_id))?;
+        if !managed && held != Some((p.org_id.clone(), p.project_id.clone())) {
             report.refuse("approval", Some(&p.org_id), "attachment_unknown");
             continue;
         }
@@ -1057,6 +1188,9 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
         changed = true;
     }
 
+    let before = report.accepted;
+    crate::sandboxes::ingest_records(&tx, &orgs, &input.sandbox_records, &mut report, now)?;
+    changed |= report.accepted > before || report.changed;
     if changed {
         // A replaced certificate may narrow (a lower role, a missing approval).
         crate::grants::revoke_orphans(&tx, now)?;
@@ -1154,6 +1288,16 @@ fn install(
         return owner_trust::reject(409, "device_not_bound");
     };
     let device = owner_trust::device_id(&tx)?;
+    // A sandbox belongs to its org (docs/sandboxes.md); its org-managed
+    // attachments are replaced only by an admin's new record.
+    if let Some(org) = crate::sandboxes::identity_org(&tx)? {
+        if org != a.org_id {
+            return org_reject(OrgError::OtherOrg);
+        }
+        if crate::sandboxes::managed(&tx, &a.org_id, None, Some(id))? {
+            return owner_trust::reject(409, "sandbox_attachment");
+        }
+    }
     let existing: Option<i64> = tx
         .query_row(
             "SELECT created_at FROM project_attachments WHERE attachment_id=?1",
@@ -1374,6 +1518,8 @@ struct Snapshot {
     /// The next attachment expiry: access is computed again from then on.
     valid_until: i64,
     attachments: Vec<Attachment>,
+    /// A sandbox's org-managed attachments (`sandboxes::managed_attachments`).
+    managed: Vec<Attachment>,
     orgs: Vec<LoadedOrg>,
     members: Mutex<HashMap<MemberKey, Arc<Vec<ProjectAccess>>>>,
 }
@@ -1418,8 +1564,14 @@ fn snapshot(c: &Connection, now: i64) -> Result<Arc<Snapshot>> {
             }
         }
     }
-    let attachments: Vec<Attachment> = attachments(c)?.into_iter().map(|(a, _, _)| a).collect();
+    let mut attachments: Vec<Attachment> = attachments(c)?.into_iter().map(|(a, _, _)| a).collect();
+    // One org per device: a sandbox honours only its own org's attachments.
+    let sandbox_org = crate::sandboxes::identity_org(c)?;
+    if let Some(org) = &sandbox_org {
+        attachments.retain(|a| &a.org_id == org);
+    }
     let mut org_ids: Vec<&str> = attachments.iter().map(|a| a.org_id.as_str()).collect();
+    org_ids.extend(sandbox_org.as_deref());
     org_ids.sort_unstable();
     org_ids.dedup();
     let mut orgs = Vec::new();
@@ -1440,6 +1592,15 @@ fn snapshot(c: &Connection, now: i64) -> Result<Arc<Snapshot>> {
             });
         }
     }
+    let managed = match (&sandbox_org, &owner, &device) {
+        (Some(org), Some(owner), Some(device)) => {
+            match orgs.iter().find(|o| o.chain.org_id() == org) {
+                Some(o) => crate::sandboxes::managed_attachments(c, &o.chain, owner, device, now)?,
+                None => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
     let valid_until = attachments
         .iter()
         .filter_map(|a| a.expires_at)
@@ -1452,6 +1613,7 @@ fn snapshot(c: &Connection, now: i64) -> Result<Arc<Snapshot>> {
         device,
         valid_until,
         attachments,
+        managed,
         orgs,
         members: Mutex::default(),
     });
@@ -1499,6 +1661,14 @@ fn rows_for(
                         break;
                     }
                 }
+                rows.extend(crate::sandboxes::managed_access(
+                    &OrgState {
+                        attachments: &snap.managed,
+                        ..state
+                    },
+                    owner,
+                    member,
+                ));
             }
         }
     }
@@ -1841,7 +2011,12 @@ pub(crate) async fn org_state_endpoint(
         input
             .map_err(|_| anyhow::anyhow!("Invalid org state"))
             .and_then(|Json(input)| apply(&state, &input))
-            .and_then(|report| Ok(serde_json::to_value(report)?)),
+            .and_then(|report| {
+                if report.sandbox_actions {
+                    crate::sandboxes::spawn(&state, Some(crate::sandboxes::Job::Reconcile));
+                }
+                Ok(serde_json::to_value(report)?)
+            }),
     )
 }
 

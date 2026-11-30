@@ -687,6 +687,11 @@ Org state reaches the device in two ways, with one body:
   registration (`access::grantee_registration_allowed`), for callers with
   access to the device.
 
+A sandbox provisioner and a sandbox device also take the state of their org
+without an attachment, including its `sandboxRecords`, `sandboxRevocations` and
+`provisionerRevocations` ([sandboxes](sandboxes.md#on-a-device)); other
+devices ignore those keys.
+
 `state` is exactly the relay's `GET /relay/orgs/{orgId}/state` object
 `{orgId, state, frozenAtRevision, rosters, forks, revocations, memberships}`,
 optionally with `approvals` (owner approvals) and `channels`. The device ignores
