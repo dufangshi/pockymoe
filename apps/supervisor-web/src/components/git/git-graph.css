@@ -577,8 +577,8 @@
   height: 13px;
 }
 
-.git-graph-row:hover .git-graph-inspect-btn,
-.git-graph-row:focus-within .git-graph-inspect-btn,
+.git-graph-row:focus-visible .git-graph-inspect-btn,
+.git-graph-row:has(:focus-visible) .git-graph-inspect-btn,
 .git-graph-inspect-btn:focus-visible {
   width: 22px;
   margin-left: 4px;
@@ -587,6 +587,13 @@
 }
 
 @media (hover: hover) {
+  .git-graph-row:hover .git-graph-inspect-btn {
+    width: 22px;
+    margin-left: 4px;
+    opacity: 1;
+    overflow: visible;
+  }
+
   .git-graph-inspect-btn:hover {
     background: var(--theme-surface-strong, var(--theme-muted));
     color: var(--theme-fg);

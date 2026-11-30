@@ -14,7 +14,7 @@ import {
   GitCommitHorizontal,
   Sparkles,
 } from 'lucide-react';
-import { confirmAsync, ErrorMark, useMenuKeyboard } from '@pockymoe/thread-ui';
+import { confirmAsync, ErrorMark, matchesSendModKey, useMenuKeyboard } from '@pockymoe/thread-ui';
 import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
 import { gitWrite, type GitStatus } from '../../lib/gitApi';
 import { gitText as gt } from '../../lib/gitI18n';
@@ -492,7 +492,7 @@ export function CommitBox({
           value={message}
           onChange={event => onMessageChange(event.target.value)}
           onKeyDown={event => {
-            if ((event.metaKey || event.ctrlKey) && event.key === 'Enter' && !commitState.disabled) {
+            if (matchesSendModKey(event) && event.key === 'Enter' && !event.nativeEvent.isComposing && !commitState.disabled) {
               event.preventDefault();
               void onSubmit();
             }
