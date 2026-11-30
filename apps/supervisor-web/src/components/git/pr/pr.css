@@ -849,7 +849,9 @@
 /* On a phone (< 640px), opening a PR collapses the outer Git header to one back bar. */
 @media (max-width: 639px) {
   .thread-git-panel[data-pr-detail='true'] > .thread-git-where,
+  .thread-git-panel[data-pr-detail='true'] > .git-sync-wrap,
   .thread-git-panel[data-pr-detail='true'] > .thread-git-action-line,
+  .thread-git-panel[data-pr-detail='true'] > .git-notice,
   .thread-git-panel[data-pr-detail='true'] > .thread-git-details,
   .thread-git-panel[data-pr-detail='true'] > .thread-git-recent,
   .thread-git-panel[data-pr-detail='true'] > .thread-git-nav-bar {

@@ -5,6 +5,7 @@ import {
   branchRowBadge,
   buildGitActionMenuItems,
   buildWorkingCopyGroups,
+  conflictedPathsFromStatus,
   detectDefaultBranch,
   formatCheckpointUnavailableReason,
   formatCopyBranchLabel,
@@ -12,6 +13,7 @@ import {
   formatGitTime,
   formatTurnScopeLabel,
   groupWorkingTreeFiles,
+  isConflictedStatus,
   relativePathToRepoParent,
   resolveCommitButton,
   resolvePrimaryGitAction,
@@ -244,6 +246,79 @@ describe('groupWorkingTreeFiles', () => {
       ['worktree:both.ts', 'modified', 2],
       ['worktree:new.ts', 'untracked', 8],
     ]);
+  });
+
+  it('disables commit and primary actions when conflicted or offline', () => {
+    setLocale('zh-CN');
+    expect(isConflictedStatus('U', 'U')).toBe(true);
+    expect(isConflictedStatus('A', 'A')).toBe(true);
+    expect(isConflictedStatus('D', 'D')).toBe(true);
+    expect(isConflictedStatus('M', 'M')).toBe(false);
+
+    const conflictedStatus = status({
+      operation: 'merge',
+      conflicted: ['conflict.ts'],
+      files: [
+        { path: 'conflict.ts', indexStatus: 'U', worktreeStatus: 'U' },
+        { path: 'other.ts', indexStatus: 'M', worktreeStatus: ' ' },
+      ],
+    });
+    expect(conflictedPathsFromStatus(conflictedStatus)).toEqual(['conflict.ts']);
+    const primaryConflicted = resolvePrimaryGitAction({ hasRepository: true, status: conflictedStatus });
+    expect(primaryConflicted.disabled).toBe(true);
+    expect(primaryConflicted.reason).toContain('冲突');
+
+    const primaryOffline = resolvePrimaryGitAction({
+      hasRepository: true,
+      status: status({ ahead: 2 }),
+      offline: true,
+    });
+    expect(primaryOffline.disabled).toBe(true);
+    expect(primaryOffline.reason).toContain('离线');
+
+    const offlineItems = buildGitActionMenuItems({ hasRepository: true, status: status({ ahead: 2 }), offline: true });
+    expect(offlineItems.every(item => item.disabled && item.disabledReason?.includes('离线'))).toBe(true);
+
+    expect(resolveCommitButton({
+      stagedCount: 1,
+      unstagedCount: 0,
+      conflictedCount: 1,
+      message: 'merge',
+      mode: 'commit',
+    })).toMatchObject({ disabled: true, disabledReason: '还有 1 个冲突文件未解决，暂不可提交。' });
+
+    expect(resolveCommitButton({
+      stagedCount: 1,
+      unstagedCount: 0,
+      message: 'fix',
+      mode: 'commit',
+      offline: true,
+    })).toMatchObject({ disabled: true, disabledReason: '设备已离线，暂不可执行此操作。' });
+  });
+
+  it('keeps conflicted UU/AA/DD files strictly in conflicted group and out of staged/unstaged', () => {
+    const patchStat = (path: string, additions: number): PatchFile => ({
+      path, binary: false, created: false, removed: false, additions, deletions: 0, lines: [],
+    });
+    const result = groupWorkingTreeFiles(
+      status({
+        operation: 'merge',
+        conflicted: ['a.ts', 'b.ts'],
+        files: [
+          { path: 'a.ts', indexStatus: 'U', worktreeStatus: 'U' },
+          { path: 'b.ts', indexStatus: 'A', worktreeStatus: 'A' },
+          { path: 'c.ts', indexStatus: 'D', worktreeStatus: 'D' },
+          { path: 'staged.ts', indexStatus: 'M', worktreeStatus: ' ' },
+          { path: 'unstaged.ts', indexStatus: ' ', worktreeStatus: 'M' },
+        ],
+      }),
+      new Map([['staged.ts', patchStat('staged.ts', 3)]]),
+      new Map([['unstaged.ts', patchStat('unstaged.ts', 4)]]),
+    );
+    expect(result.conflicted.map(f => f.path)).toEqual(['a.ts', 'b.ts', 'c.ts']);
+    expect(result.staged.map(f => f.path)).toEqual(['staged.ts']);
+    expect(result.unstaged.map(f => f.path)).toEqual(['unstaged.ts']);
+    expect(result.totalUnique).toBe(5);
   });
 });
 

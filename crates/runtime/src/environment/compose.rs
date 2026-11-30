@@ -60,6 +60,8 @@ mod tests {
             connection_id: "c".into(),
             provider: "dokploy".into(),
             thread_id: "t".into(),
+            workspace_id: None,
+            created_by: "owner".into(),
             generation: 1,
             state: "stopped".into(),
             container_id: None,
@@ -71,6 +73,8 @@ mod tests {
                 target: "/work/$HOME:hello".into(),
                 read_only: false,
             }],
+            extra_mounts: vec![],
+            sign_in_mounts: vec![],
             limits: EnvironmentLimitsDto {
                 cpu: 1.0,
                 memory_bytes: 536870912,

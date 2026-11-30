@@ -1,6 +1,19 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
-import { saveEnvironmentConnection, bindThreadEnvironment, fetchThreadEnvironment, createEnvironment } from './environmentApi';
+import {
+  allowEnvironmentRoot,
+  bindThreadEnvironment,
+  connectDokploy,
+  createEnvironment,
+  fetchDokployStatus,
+  fetchSignInOptions,
+  fetchThreadEnvironment,
+  installDokploy,
+  pullDokployImage,
+  saveEnvironmentConnection,
+  updateDokploy,
+  validateEnvironmentPath,
+} from './environmentApi';
 import { environmentConnection } from '../test/environmentFixtures';
 import { createThread, fetchWorkspaceDocument, saveWorkspaceDocument, fetchWorkspaceSaveOperation, createWorkspaceFile, fetchWorkspaceFileTree, fetchWorkspaceFilePreview, uploadWorkspaceFile, renameWorkspaceNode, deleteWorkspaceNode, downloadWorkspaceFile, buildWorkspaceRawFileUrl } from './api';
 
@@ -56,4 +69,35 @@ it('preserves thread context on every workspace file endpoint without changing t
   for (const call of calls) expect(new URL(call.url, location.origin).searchParams.get('threadId')).toBe('thread one');
   expect(new URL(buildWorkspaceRawFileUrl('w', { path: 'a.md' }, null, 'thread one'), location.origin).searchParams.get('threadId')).toBe('thread one');
   expect(JSON.parse(String(calls[3]!.init!.body))).toEqual(save);
+});
+it('calls Dokploy detection, one-step connect, jobs, path validation, allow-root and sign-in options endpoints', async () => {
+  await fetchDokployStatus(null);
+  await connectDokploy({ apiKey: 'synthetic-connect-key', baseUrl: 'http://127.0.0.1:3000' }, null);
+  await installDokploy(null);
+  await updateDokploy('v0.30.6', null);
+  await pullDokployImage('pockymoe-environment-api:2026-11-07', null);
+  await validateEnvironmentPath('/srv/data', 'dokploy-local', null);
+  await allowEnvironmentRoot('dokploy-local', '/srv/data', null);
+  await fetchSignInOptions(null);
+  expect(calls.map(call => new URL(call.url, location.origin).pathname)).toEqual([
+    '/api/environments/dokploy/status',
+    '/api/environments/dokploy/connect',
+    '/api/environments/dokploy/install',
+    '/api/environments/dokploy/update',
+    '/api/environments/dokploy/pull-image',
+    '/api/environments/validate-path',
+    '/api/environments/connections/dokploy-local/allow-root',
+    '/api/environments/sign-in-options',
+  ]);
+  expect(JSON.parse(String(calls[1]!.init!.body))).toEqual({
+    apiKey: 'synthetic-connect-key',
+    baseUrl: 'http://127.0.0.1:3000',
+  });
+  expect(calls[1]!.url).not.toContain('synthetic-connect-key');
+  expect(JSON.stringify(localStorage)).not.toContain('synthetic-connect-key');
+  expect(JSON.parse(String(calls[5]!.init!.body))).toEqual({
+    path: '/srv/data',
+    connectionId: 'dokploy-local',
+  });
+  expect(JSON.parse(String(calls[6]!.init!.body))).toEqual({ path: '/srv/data' });
 });

@@ -26,32 +26,74 @@ The header uses two lines:
    action when the owner can forget them via `POST .../git/forgetWorkingCopy`,
    or hidden when read-only). When a thread has one repository and one checkout,
    neither is a menu: just the labelled names. Beside them sit the searchable
-   branch picker (`current` / `remote` / `default` badges, `↑n ↓n` counts,
-   inline branch creation), short HEAD ID with a copy button, **Details** (`ⓘ`)
-   and refresh. Switching checkouts immediately updates the header, shows a
+   branch picker (`combobox` via `useMenuKeyboard`; excludes symbolic remote
+   `HEAD` refs like `origin` / `origin/HEAD`; shows `current` / `remote` /
+   `default` badges and `↑n ↓n` counts; marks branches already checked out in
+   another working directory as non-switchable with direct **Open thread** or
+   **Switch directory** actions; warns on dirty-tree checkout with **Bring
+   changes along** vs **Stash & switch**; and pins **New branch…** with a
+   base-branch selector at the bottom), short HEAD ID with a copy button,
+   **Details** (`ⓘ`) and refresh. On phones under 640px, the location line
+   arranges into two compact rows — Row 1 holds compact Repository and Working
+   directory controls beside **Details** (`ⓘ`) and refresh, while Row 2 gives
+   the branch picker the full width and moves the short HEAD ID + copy into the
+   Details drawer so neither repository nor branch names collapse into cramped
+   fragments. Switching checkouts immediately updates the header, shows a
    list/diff skeleton, keeps the active view (**Changes** / **History** /
    **PR**) while rebinding PR/History to the new checkout, resets the Changes
    scope to **Uncommitted changes (working copy)**, and surfaces any failure or
    timeout as an inline error with **Retry** (never an endless spinner). Details
-   shows the repository name, the copy's absolute path, whether it is the
+   shows the repository name, the copy's absolute path, HEAD commit ID with a
+   copy button, whether it is the
    primary copy and how it was found (a configured checkout is not labelled),
-   the path and time of a recent operation elsewhere, and that selecting a copy
-   changes this view only. When the latest tool location is in another working
+   the path and time of a recent operation elsewhere, and — honestly — that for
+   owners, Git views and actions apply to the selected working directory without
+   changing where the agent runs (read-only shares still note view-only
+   inspection). When the latest tool location is in another working
    copy, one line names that copy and the time, with **View** (`View that copy`)
    to switch to it; while that copy is shown the line says the latest operation
    was here.
-2. **Action line (owners):** one context-aware labelled split button chosen
-   from repository state — **Commit…** (or **Commit** when a message is filled)
-   for a dirty tree, **Publish branch** when clean without an upstream,
-   **Pull ↓n** when behind, **Push ↑n** when ahead, **Sync ↓n ↑m** (fast-forward
-   pull then push, stopping on a pull failure) when diverged, **Up to date**
-   (disabled, with last fetch time when known) when clean and synced, or
-   disabled with an `ErrorMark` reason when detached or not a Git repository.
-   Its `▾` menu (`useMenuKeyboard`) lists every named action (**Fetch**,
-   **Pull**, **Push** / **Publish branch**, **Stash changes**, **Pop stash
-   (n)**, **New branch…**), keeping unavailable actions visible, dimmed and
-   paired with `ErrorMark kind="unavailable"` reasons. Progress, brief success
-   confirmation and failure `ErrorMark`s stay on the action line.
+2. **Action line (owners):** one context-aware labelled split button dedicated
+   strictly to remote sync (never a duplicate Commit control), keeping
+   ahead/behind state visible even when the working tree is dirty alongside a
+   quiet uncommitted-file hint — **Publish branch** when no upstream exists,
+   **Pull ↓n** when behind, **Push ↑n** when ahead, **Sync ↓n ↑m** when
+   diverged, **Up to date** (disabled, with last fetch time when known) when
+   synced, or disabled with a clear reason when offline, conflicted, detached,
+   or not a Git repository. Clicking **Sync ↓n ↑m** on a diverged branch opens
+   a strategy dialog choosing **Merge**, **Rebase**, or **Fetch only** (each
+   explained in one sentence). Pulling on a dirty tree offers **Stash, pull,
+   restore** and leaves the stash intact if the pull stops with conflicts so
+   nothing is silently lost. Its `▾` menu (`useMenuKeyboard`) lists every named
+   action (**Fetch**, **Pull (fast-forward)**, **Pull (merge)**, **Pull
+   (rebase)**, **Push** / **Publish branch**, confirmed **Force push
+   (--force-with-lease)** when diverged or amended after push, **Stash
+   changes**, **Stashes (n)…** opening a list dialog with **Apply**, **Pop**,
+   and confirmed **Drop**, and **New branch…**), keeping unavailable actions
+   visible, dimmed and paired with `ErrorMark kind="unavailable"` reasons. After
+   any write succeeds, the panel applies the server-returned `status`
+   immediately, refreshes diffs once without racing a redundant
+   `working-context` fetch, and renders brief success confirmation beside the
+   split button so it never covers the next action (such as **Publish branch**);
+   manual refresh clears stale feedback.
+3. **Prioritized notice slot (`GitNotice`, 0 px when healthy):** directly below
+   the header, at most one banner appears in strict priority order: (1) device
+   offline (disables all write controls, clears loading state immediately,
+   preserves cached state, offers **Retry connection**, and auto-recovers on
+   reconnect), (2) working directory missing (with `PathChip` and Remove /
+   Back to primary / Retry), (3) merge, rebase, or cherry-pick in progress or
+   unresolved conflicts (with **Ask agent to resolve** and owner-only **Abort
+   merge / rebase / cherry-pick** confirmed via `ConfirmDialog`), (4) detached
+   HEAD (with **Create branch here** — single notice and CTA shared with the
+   commit box, which demotes commit to a confirmed warning action without
+   duplicating the notice), and (5) the last failed Git action as plain-language
+   text with recovery actions (such as choosing merge/rebase, **Stash, pull,
+   restore**, or confirmed `--force-with-lease`), collapsible **Details** (raw
+   stderr + copy), and dismiss `×`, cleared automatically on copy/branch switch,
+   conflict takeover, or refresh. Commit, hook-rejection (expanded by default so
+   hook output is immediately readable), and message-generation failures
+   (including partial commit-succeeded / push-rejected outcomes) render inline
+   inside the commit box via the same `GitNotice` component.
 
 Below the header, a three-way segmented control (`product-segmented`) picks
 between **Changes** (default), **History** and **PR** (only when the PR slot is
@@ -60,29 +102,53 @@ changes (working copy)**, **Latest turn**, earlier turns (**Turn N**, each with 
 and `+a −b`), or **Compare with \<base\>** (showing a base field and Compare
 button). Arriving from a turn's **View in Git** selects that turn.
 
-In **Uncommitted changes (working copy)**, one file list holds two collapsible groups —
-**Staged Changes (n)** (with bulk Unstage all) and **Changes (n)** (including
-untracked files, with bulk Stage all and Discard all…). Each file takes one
+In **Uncommitted changes (working copy)**, one file list separates conflicted
+files (`U*`, `*U`, `AA`, `DD`) into a dedicated top **Merge conflicts · resolve
+first** group (never duplicating them into Staged or Changes, with per-file
+**Open file** and **Mark as resolved** via `git/stage`), followed by two
+collapsible groups — **Staged Changes (n)** (with bulk Unstage all) and
+**Changes (n)** (including untracked files, with bulk Stage all and Discard
+all…). While unresolved conflicts exist, committing is disabled with a visible
+reason. Combined conflict diffs (`diff --cc` / `diff --combined`) render as
+structured **Current change (HEAD)** vs **Incoming change** cards
+(`ConflictDiffView`) rather than green additions. When viewing **All diffs**
+with uncommitted changes, the diff pane keeps both staged and unstaged patches
+and renders labelled sections (**Merge conflicts**, **Staged changes · Included
+in the next commit**, and **Unstaged changes · Not included in the next
+commit**) whose counts match the header totals. Each file takes one
 line: status letter, middle-truncated name (`MiddleName`), dimmed folder,
 `+a −d` (or "Binary"), and icon actions (open file, discard, stage/unstage,
 plus `ManagedObjectMenu` `⋯` / context menu) revealed on hover or keyboard
 focus on a computer and always visible on touch. Arrow keys move through rows,
-Enter opens the diff and Space stages or unstages. The commit box sits with the
-list outside its scroll, mounted in visual DOM order (before the file list at
-dock widths of 720px or more, and after the diff at narrow docks and phones,
-without CSS `order` reordering): a self-explanatory message textarea
+Enter opens the diff and Space stages or unstages. The commit box is the sole
+commit control and sits with the list outside its scroll, mounted in visual DOM
+order (before the file list at dock widths of 720px or more, and after the diff
+on narrow docks and phones, without CSS `order` reordering). When the working
+tree is clean, it collapses to a single compact bar with a quick **Amend**
+toggle. When open, it shows a self-explanatory message textarea
 ("Commit message — describe these changes; leave blank to generate with ✨")
 with an embedded one-shot **Generate** (`✨`) button whose tooltip and accessible
 name state the resolved generation source from `GET /api/source-control/settings`
 (`Codex`, `Claude`, or the configured upstream connection and model; `git/commitMessage`
 passes `all: true` when nothing is staged and returns `{message, source, status}`),
 and a split submit button (**Commit N files**, **Commit all N files** when
-nothing is staged, or **Amend last commit**, with **Commit & push** and
-**Amend** in `▾`). When the message is empty, the reason ("Write a commit
-message first") is shown as visible text below the button; after generating, a
-quiet line shows which source generated it ("Generated by …") with a **Change**
-link that opens Device settings → **Source control**. Discard always asks for
-confirmation; working-tree writes during a running turn ask per action kind,
+nothing is staged, or **Amend last commit**). Its `▾` menu visibly separates
+**Modes** (`menuitemradio` — Commit / Amend last commit, switching mode without
+submitting) from **Actions** (`menuitem` — **Commit & push** / **Amend & force
+push (--force-with-lease)**, running immediately). Toggling **Amend** pre-fills
+the last commit's full message (`headMessage`), displays the rewritten commit's
+short SHA and subject, and warns when that commit is already pushed to upstream
+(requiring explicit dangerous confirmation before `--force-with-lease`). On a
+detached `HEAD`, an inline warning explains that new commits belong to no branch,
+offers **Create a branch here** first, and demotes commit to a confirmed warning
+action. If a repository Git hook rejects the commit, its output is displayed in
+a readable block right next to the commit box. When the message is empty, the
+reason ("Write a commit message first") is shown as visible text below the
+button; after generating, a quiet line shows which source generated it
+("Generated by …") with a **Change** link that opens Device settings → **Source
+control**. Discard always asks for confirmation naming the exact file or diff
+hunk and its line counts, using distinct permanent-deletion wording for
+untracked files; working-tree writes during a running turn ask per action kind,
 naming both the working directory and the action (skipping remote-only `Fetch`
 and never caching destructive `Discard`). Shares retain read-only inspection.
 
@@ -148,11 +214,16 @@ serve `/git/graph`, **History** falls back cleanly to the flat paginated commit
 list without an error mark. Committing, pushing, pulling, syncing or switching
 branches refreshes the graph.
 
-In a **Turn** scope, a single **Restore…** button opens a modal dialog
-explaining both restore points (**Restore before this turn** and **Restore
-after this turn**) with a live preview of affected files, confirmation and
-Undo. A turn without a recorded snapshot shows a translated explanation without
-a load error. A turn's file changes are shown in one place — the turn's work
+In a **Turn** scope, a **Restore…** button opens a modal dialog explaining both
+restore points (**Restore before this turn** and **Restore after this turn**)
+with a live preview of affected files, per-file **Restore file** buttons, and
+Undo. When a single file is selected in the turn view, a **Restore this file…**
+button restores just that file without overwriting the rest of the working
+directory. Whole-directory restore is styled as a dangerous action (warning
+banner, destructive primary button, cancel focused by default) and lists any
+files modified after the turn (`laterEdits`) that restoring would overwrite. A
+turn without a recorded snapshot shows a translated explanation without a load
+error. A turn's file changes are shown in one place — the turn's work
 line in the conversation — where unfolding the file list offers a quiet
 **View in Git** button to jump to that turn here. **Edit from here** under a
 user message rewinds the conversation, optionally restoring files, then returns
@@ -216,12 +287,15 @@ merge changes do not. Merge conflict resolutions use Git's remerge diff.
 Every diff area accepts `ignoreWhitespace=1`.
 
 `POST .../checkpoints/preview` accepts `{turnId, phase: "start" | "end",
-workingCopyId?}` and returns a file list plus a patch. Preview hashes the current
-files with a disposable index; it takes no thread claims and creates no commit,
-undo ref or safety snapshot. It remains available while harnesses are loaded or
-busy. `restore` accepts the same
-body, captures a safety snapshot first, then restores tracked and untracked
-nonignored files. It returns `undoId`; `undo` accepts `{undoId}`. Undo itself
+workingCopyId?}` and returns a file list, a patch, and `laterEdits` (paths
+modified in the working tree after the turn's `end` snapshot that a restore
+would overwrite). Preview hashes the current files with a disposable index; it
+takes no thread claims and creates no commit, undo ref or safety snapshot. It
+remains available while harnesses are loaded or busy. `restore` accepts the same
+body plus an optional `paths: string[]` to restore only selected files instead
+of the whole working directory, captures a safety snapshot first, then restores
+tracked and untracked nonignored files (or only the requested `paths`). It
+returns `undoId`; `undo` accepts `{undoId}`. Undo itself
 creates another safety snapshot. Restoring never changes the user's index.
 Restores refuse an active thread or another running/loaded thread using the copy.
 If a harness operation still holds the current thread, restore and undo return
@@ -240,21 +314,37 @@ backend returns `unsupported_rewind`. With files, the start checkpoint is restor
 and `undoId` is returned. External effects such as pushes, messages and delegates
 are retained.
 
-## Git writes and generated messages
+## Git writes, hooks, and generated messages
 
 `POST .../git/{action}` supports stage, unstage and discard (`paths` or `patch`),
-commit (`message`, `amend`, `all`), branchCreate and checkout (`name`), fetch,
+commit (`message`, `amend`, `all`), branchCreate (`name`, optional `base`,
+optional `checkout`), checkout (`name`), fetch,
 pull (`mode`: `ffOnly`, `rebase`, `merge`), push (`setUpstream`, `forceWithLease`),
-stashPush (`message?`), stashPop (`index?`) and forgetWorkingCopy (`workingCopyId`,
+stashPush (`message?`), stashApply (`index?`), stashPop (`index?`), stashDrop
+(`index?`), abort (owner-only cancellation of an in-progress merge, rebase,
+cherry-pick, or revert), and forgetWorkingCopy (`workingCopyId`,
 owner-only cleanup of a stale DB association whose directory no longer exists on disk). Writes return `{status}` and emit
 `ThreadUpdated` with reason `gitChanged`. A running thread requires
-`confirmRunning: true`. No force push is inferred. Network commands disable
-interactive credential prompts and use a 120-second deadline; local commands
-use 15 seconds and cap output at 512 KiB. Hunk writes require current patch context.
+`confirmRunning: true`. No force push is inferred. Network commands and
+hook-enabled user commits/pushes disable interactive credential prompts and use
+a 120-second deadline; other local commands use 15 seconds and cap output at
+512 KiB. Hunk writes require current patch context.
 
-Status includes upstream, ahead/behind, conflicted paths, the current operation
-and stash count. `GET .../git/branches` lists local and remote branches;
-`GET .../git/stashes` lists stash entries for the owner.
+**Git hooks policy:** Commands the user initiates on purpose — `commit`
+(including the commit step of `amend`) and `push` — run the repository's own Git
+hooks (with stdout and stderr combined and returned on rejection so the UI can
+display the hook output beside the commit box). Every other Git command run by
+the Supervisor (`status`, `diff`, `log`, checkpoints, `worktree add`,
+`checkout`/`switch`, `stash`, `fetch`, `pull`, `merge`, `rebase`, `add`,
+`restore`, `clean`, `branch`) keeps hooks disabled via an isolated empty
+`core.hooksPath` so background reads, checkpoints, and branch switches never run
+arbitrary repository hooks silently.
+
+Status includes upstream, ahead/behind, `headSubject`/`headMessage`, conflicted
+paths, the current operation and stash count. `GET .../git/branches` lists local
+and remote branches (filtering out symbolic remote `HEAD` refs and attaching
+`checkedOutIn` worktree/thread info when a branch is checked out in another
+working directory); `GET .../git/stashes` lists stash entries for the owner.
 
 `POST .../git/commitMessage` returns `{message,source,status}` from a one-shot generator.
 It uses staged changes, or a disposable index when `all: true` and nothing is

@@ -98,6 +98,18 @@ Refusals are `403 forbidden` with a message naming the isolated workspace or
 device. Listings (`thread list`, `device workspaces`) leave out what the caller
 cannot reach.
 
+Direct isolated-environment creation (`pockymoe env create`, see
+[environments.md](environments.md)) enforces the same boundaries:
+
+- An extra directory mount (`--mount`) that overlaps an isolated workspace (or
+  a parent directory containing one) is refused for threads outside that
+  workspace.
+- Threads whose lineage contains a `guest` turn, or whose thread, ancestor, or
+  workspace is covered by a live controllable share, grant, or verified project
+  membership (`threadAccess: "control"` or `canCreateThreads`), cannot create
+  or control isolated environments. Remote peers and threads already running
+  inside an isolated environment are also refused.
+
 ## Limits
 
 Isolation governs how agents use Pockymoe; it is not a sandbox. Agents run as

@@ -9,7 +9,7 @@ export default defineConfig({
   use: { baseURL: `http://localhost:${port}`, actionTimeout: 10000, trace: 'retain-on-failure' },
   webServer: {
     cwd: repo,
-    command: `corepack pnpm --filter @pockymoe/supervisor-web exec vite --host localhost --port ${port} --strictPort`,
+    command: `corepack pnpm --filter @pockymoe/supervisor-web exec vite --force --host localhost --port ${port} --strictPort`,
     env: { VITE_API_PROXY_TARGET: 'http://127.0.0.1:1', VITE_WS_PROXY_TARGET: 'ws://127.0.0.1:1' },
     url: `http://localhost:${port}`, reuseExistingServer: false, timeout: 60000,
   },

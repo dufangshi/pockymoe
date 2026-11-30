@@ -41,11 +41,37 @@ export interface PrimaryActionInput {
   status: GitStatus | null;
   commitMessage?: string | undefined;
   busy?: boolean | undefined;
+  offline?: boolean | undefined;
+}
+
+/** True when a porcelain v1 status pair indicates an unmerged/conflicted path (`U*`, `*U`, `AA`, `DD`). */
+export function isConflictedStatus(indexStatus: string, worktreeStatus: string): boolean {
+  const pair = `${indexStatus}${worktreeStatus}`;
+  return pair.includes('U') || pair === 'AA' || pair === 'DD';
+}
+
+export function conflictedPathsFromStatus(status: GitStatus | null): string[] {
+  if (!status) return [];
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const path of status.conflicted ?? []) {
+    if (path && !seen.has(path)) {
+      seen.add(path);
+      list.push(path);
+    }
+  }
+  for (const file of status.files) {
+    if (isConflictedStatus(file.indexStatus, file.worktreeStatus) && !seen.has(file.path)) {
+      seen.add(file.path);
+      list.push(file.path);
+    }
+  }
+  return list;
 }
 
 /**
  * Pure decision table for the Git header's single primary split button:
- * - No repository or detached HEAD -> disabled with reason
+ * - No repository, offline, conflicts, or detached HEAD -> disabled with reason
  * - Changes to commit -> "Commit…" (or "Commit" when message is filled)
  * - Clean and no upstream -> "Publish branch"
  * - Clean and behind (not ahead) -> "Pull ↓n"
@@ -53,13 +79,31 @@ export interface PrimaryActionInput {
  * - Clean and both -> "Sync ↓n ↑m"
  * - Clean and up to date -> "Up to date" (disabled)
  */
+function conflictBlockedMessage(count: number): string {
+  return count === 1
+    ? gt('commitBlockedByConflictOne')
+    : gt('commitBlockedByConflicts', { n: formatNumber(count) });
+}
+
 export function resolvePrimaryGitAction(input: PrimaryActionInput): GitPrimaryAction {
-  const { hasRepository, status, commitMessage = '', busy = false } = input;
+  const { hasRepository, status, commitMessage = '', busy = false, offline = false } = input;
   if (!hasRepository) {
     return { kind: 'disabled', label: gt('upToDate'), disabled: true, reason: gt('reasonNoRepo') };
   }
+  if (offline) {
+    return { kind: 'disabled', label: gt('upToDate'), disabled: true, reason: gt('offlineReason') };
+  }
   if (!status) {
     return { kind: 'disabled', label: gt('upToDate'), disabled: true };
+  }
+  const conflictCount = conflictedPathsFromStatus(status).length;
+  if (conflictCount > 0) {
+    return {
+      kind: 'disabled',
+      label: gt('commit'),
+      disabled: true,
+      reason: conflictBlockedMessage(conflictCount),
+    };
   }
   if (!status.branch) {
     return { kind: 'disabled', label: gt('detachedHead'), disabled: true, reason: gt('reasonDetached') };
@@ -122,30 +166,48 @@ export function buildGitActionMenuItems(input: {
   hasRepository: boolean;
   status: GitStatus | null;
   busy?: boolean | undefined;
+  offline?: boolean | undefined;
 }): GitActionMenuEntry[] {
-  const { hasRepository, status, busy = false } = input;
+  const { hasRepository, status, busy = false, offline = false } = input;
   const detached = Boolean(status && !status.branch);
   const ahead = status?.ahead ?? 0;
   const behind = status?.behind ?? 0;
   const stashCount = status?.stashCount ?? 0;
+  const conflictCount = conflictedPathsFromStatus(status).length;
+  const hasConflicts = conflictCount > 0;
+  const conflictReason = hasConflicts ? conflictBlockedMessage(conflictCount) : undefined;
   const dirty = (status?.files.length ?? 0) > 0;
   const hasUpstream = Boolean(status?.upstream);
 
-  const repoOrBusy = !hasRepository ? gt('reasonNoRepo') : busy ? gt('reasonBusy') : undefined;
+  const repoOrBusy = !hasRepository
+    ? gt('reasonNoRepo')
+    : offline
+      ? gt('offlineReason')
+      : busy
+        ? gt('reasonBusy')
+        : undefined;
 
   const fetchDisabledReason = repoOrBusy;
   const pullDisabledReason = repoOrBusy
-    ?? (detached ? gt('reasonDetached') : !hasUpstream ? gt('reasonNoUpstream') : undefined);
+    ?? (conflictReason
+      ?? (detached
+        ? gt('reasonDetached')
+        : !hasUpstream
+          ? gt('reasonNoUpstream')
+          : undefined));
   const pushDisabledReason = repoOrBusy
-    ?? (detached
-      ? gt('reasonDetached')
-      : hasUpstream && behind > 0
-        ? gt('reasonBehind')
-        : hasUpstream && ahead === 0
-          ? gt('reasonNoLocalCommits')
-          : undefined);
-  const stashPushDisabledReason = repoOrBusy ?? (!dirty ? gt('reasonNothingToStash') : undefined);
-  const stashPopDisabledReason = repoOrBusy ?? (stashCount <= 0 ? gt('reasonNoStash') : undefined);
+    ?? (conflictReason
+      ?? (detached
+        ? gt('reasonDetached')
+        : hasUpstream && behind > 0
+          ? gt('reasonBehind')
+          : hasUpstream && ahead === 0
+            ? gt('reasonNoLocalCommits')
+            : undefined));
+  const stashPushDisabledReason = repoOrBusy
+    ?? (conflictReason ?? (!dirty ? gt('reasonNothingToStash') : undefined));
+  const stashPopDisabledReason = repoOrBusy
+    ?? (conflictReason ?? (stashCount <= 0 ? gt('reasonNoStash') : undefined));
   const newBranchDisabledReason = repoOrBusy;
 
   return [
@@ -210,11 +272,21 @@ export interface CommitButtonState {
 export function resolveCommitButton(input: {
   stagedCount: number;
   unstagedCount: number;
+  conflictedCount?: number | undefined;
   message: string;
   mode: CommitMode;
   busy?: boolean | undefined;
+  offline?: boolean | undefined;
 }): CommitButtonState {
-  const { stagedCount, unstagedCount, message, mode, busy = false } = input;
+  const {
+    stagedCount,
+    unstagedCount,
+    conflictedCount = 0,
+    message,
+    mode,
+    busy = false,
+    offline = false,
+  } = input;
   const totalCount = stagedCount > 0 ? stagedCount : unstagedCount;
   const willStageAll = stagedCount === 0 && unstagedCount > 0;
   const hasAnyFiles = stagedCount > 0 || unstagedCount > 0;
@@ -238,6 +310,17 @@ export function resolveCommitButton(input: {
     label = gt('commit');
   }
 
+  if (offline) {
+    return { label, disabled: true, disabledReason: gt('offlineReason'), willStageAll };
+  }
+  if (conflictedCount > 0) {
+    return {
+      label,
+      disabled: true,
+      disabledReason: conflictBlockedMessage(conflictedCount),
+      willStageAll,
+    };
+  }
   if (busy) {
     return { label, disabled: true, disabledReason: gt('reasonBusy'), willStageAll };
   }
@@ -250,6 +333,16 @@ export function resolveCommitButton(input: {
   return { label, disabled: false, willStageAll };
 }
 
+export interface ConflictedFileEntry {
+  key: string;
+  path: string;
+  area: 'conflicted';
+  change: 'conflicted';
+  indexStatus: string;
+  worktreeStatus: string;
+  stat?: PatchFile | undefined;
+}
+
 export interface GroupedFileEntry {
   key: string;
   path: string;
@@ -259,16 +352,42 @@ export interface GroupedFileEntry {
   stat?: PatchFile | undefined;
 }
 
-/** Split `git/status` files into collapsible Staged (`index`) and Changes (`worktree`, including untracked) groups. */
+/**
+ * Split `git/status` files into Conflicts (`U*`, `*U`, `AA`, `DD`), Staged (`index`),
+ * and Unstaged (`worktree`, including untracked). Conflicted paths stay strictly in
+ * `conflicted` so they never duplicate into Staged and Unstaged.
+ */
 export function groupWorkingTreeFiles(
   status: GitStatus | null,
   stagedStats: ReadonlyMap<string, PatchFile>,
   unstagedStats: ReadonlyMap<string, PatchFile>,
-): { staged: GroupedFileEntry[]; unstaged: GroupedFileEntry[]; totalUnique: number } {
-  if (!status) return { staged: [], unstaged: [], totalUnique: 0 };
+): {
+  conflicted: ConflictedFileEntry[];
+  staged: GroupedFileEntry[];
+  unstaged: GroupedFileEntry[];
+  totalUnique: number;
+} {
+  if (!status) return { conflicted: [], staged: [], unstaged: [], totalUnique: 0 };
+  const conflictedSet = new Set(status.conflicted ?? []);
+  const conflicted: ConflictedFileEntry[] = [];
   const staged: GroupedFileEntry[] = [];
   const unstaged: GroupedFileEntry[] = [];
+  const seenConflicted = new Set<string>();
+
   for (const file of status.files) {
+    if (conflictedSet.has(file.path) || isConflictedStatus(file.indexStatus, file.worktreeStatus)) {
+      seenConflicted.add(file.path);
+      conflicted.push({
+        key: `conflicted:${file.path}`,
+        path: file.path,
+        area: 'conflicted',
+        change: 'conflicted',
+        indexStatus: file.indexStatus,
+        worktreeStatus: file.worktreeStatus,
+        stat: unstagedStats.get(file.path) ?? stagedStats.get(file.path),
+      });
+      continue;
+    }
     if (file.indexStatus !== ' ' && file.indexStatus !== '?') {
       staged.push({
         key: `index:${file.path}`,
@@ -290,7 +409,25 @@ export function groupWorkingTreeFiles(
       });
     }
   }
-  return { staged, unstaged, totalUnique: status.files.length };
+  for (const path of status.conflicted ?? []) {
+    if (path && !seenConflicted.has(path)) {
+      seenConflicted.add(path);
+      conflicted.push({
+        key: `conflicted:${path}`,
+        path,
+        area: 'conflicted',
+        change: 'conflicted',
+        indexStatus: 'U',
+        worktreeStatus: 'U',
+        stat: unstagedStats.get(path) ?? stagedStats.get(path),
+      });
+    }
+  }
+  const uniquePaths = new Set<string>([
+    ...status.files.map(f => f.path),
+    ...seenConflicted,
+  ]);
+  return { conflicted, staged, unstaged, totalUnique: uniquePaths.size };
 }
 
 export type BranchBadge = 'current' | 'remote' | 'default' | null;

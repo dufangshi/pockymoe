@@ -44,14 +44,63 @@ pub struct CredentialMountProposal {
     pub environment: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExtraMountSpec {
+    pub source: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SignInPickSpec {
+    pub harness: String,
+    /// `None` selects the harness's safe default (read-only where possible,
+    /// writable only when the harness must write session files there).
+    #[serde(default)]
+    pub read_only: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvironmentSignInMountDto {
+    pub harness: String,
+    pub source: String,
+    pub target: String,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PartialEnvironmentLimitsDto {
+    #[serde(default)]
+    pub cpu: Option<f64>,
+    #[serde(default)]
+    pub memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_bytes: Option<u64>,
+    #[serde(default)]
+    pub pids: Option<u32>,
+    #[serde(default)]
+    pub nofile: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProposeEnvironmentRequest {
+    #[serde(default)]
     pub connection_id: String,
     #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub limits: Option<EnvironmentLimitsDto>,
+    #[serde(default)]
+    pub partial_limits: Option<PartialEnvironmentLimitsDto>,
+    #[serde(default)]
+    pub extra_mounts: Vec<ExtraMountSpec>,
+    #[serde(default)]
+    pub sign_in_picks: Vec<SignInPickSpec>,
     #[serde(default)]
     pub egress_hosts: Vec<String>,
     #[serde(default)]
@@ -78,6 +127,8 @@ pub struct EnvironmentRequestSpec {
     pub reasoning_effort: Option<String>,
     pub name: String,
     pub limits: EnvironmentLimitsDto,
+    #[serde(default)]
+    pub extra_mounts: Vec<ExtraMountSpec>,
     pub egress_hosts: Vec<String>,
     pub authentication: EnvironmentAuthentication,
     pub credential_mounts: Vec<CredentialMountProposal>,
@@ -140,6 +191,10 @@ pub struct EnvironmentMountDto {
     pub read_only: bool,
 }
 
+fn default_created_by() -> String {
+    "owner".into()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentDto {
@@ -148,6 +203,10 @@ pub struct EnvironmentDto {
     pub connection_id: String,
     pub provider: String,
     pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default = "default_created_by")]
+    pub created_by: String,
     pub generation: u64,
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +217,10 @@ pub struct EnvironmentDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
     pub mounts: Vec<EnvironmentMountDto>,
+    #[serde(default)]
+    pub extra_mounts: Vec<ExtraMountSpec>,
+    #[serde(default)]
+    pub sign_in_mounts: Vec<EnvironmentSignInMountDto>,
     pub limits: EnvironmentLimitsDto,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_limits: Option<EnvironmentLimitsDto>,
@@ -259,13 +322,158 @@ pub struct TestEnvironmentConnectionResponse {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateEnvironmentRequest {
+    #[serde(default)]
     pub connection_id: String,
+    #[serde(default)]
     pub thread_id: String,
     #[serde(default)]
+    pub workspace_id: Option<String>,
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub limits: Option<PartialEnvironmentLimitsDto>,
+    #[serde(default)]
+    pub extra_mounts: Vec<ExtraMountSpec>,
+    #[serde(default)]
+    pub sign_in_picks: Vec<SignInPickSpec>,
+    #[serde(default)]
+    pub egress_hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DokployJobDto {
+    pub state: String,
+    pub action: String,
+    pub command: String,
+    pub logs: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DokployStatusDto {
+    pub state: String,
+    pub docker_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docker_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_driver: Option<String>,
+    pub disk_quota_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_cpus: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_memory_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub supported_version_range: String,
+    pub recommended_version: String,
+    pub update_available: bool,
+    pub detected_via: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
+    pub connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connected_connection_id: Option<String>,
+    pub default_image: String,
+    pub default_image_pulled: bool,
+    pub default_allowed_roots: Vec<String>,
+    pub default_limits: EnvironmentLimitsDto,
+    pub can_install: bool,
+    pub install_command: String,
+    pub can_update: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_command: Option<String>,
+    pub pull_image_command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<DokployJobDto>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ConnectDokployRequest {
+    /// Write-only API key; never serialized or logged.
+    #[serde(skip_serializing)]
+    pub api_key: String,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub allowed_roots: Option<Vec<String>>,
+    #[serde(default)]
+    pub image: Option<String>,
+}
+
+impl std::fmt::Debug for ConnectDokployRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectDokployRequest")
+            .field("base_url", &self.base_url)
+            .field("name", &self.name)
+            .field("api_key", &"[redacted]")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AllowEnvironmentRootRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ValidateEnvironmentPathRequest {
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateEnvironmentPathResponse {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_path: Option<String>,
+    pub can_allow_root: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessSignInOptionDto {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub supported: bool,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_path: Option<String>,
+    pub read_only_sufficient: bool,
+    pub read_only_mode: bool,
+    pub read_only_option_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_source_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_target_path: Option<String>,
+    pub environment_variables: Vec<String>,
+    pub egress_hosts: Vec<String>,
+    pub in_default_image: bool,
+    pub note_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,65 +1,72 @@
-# Isolated execution by owner-approved request
+# Isolated environments
 
-`pockymoe environment connections` discovers the available Dokploy connections,
-resource ceilings and supported modes for your authenticated thread. Submit a
-metadata-only JSON file with `pockymoe environment request --spec FILE --request-id ID`.
-The command returns a durable receipt immediately; finish the current turn so the
-owner-approved request can drain it and migrate. Inspect with `requests` or
-`show ID`; `cancel ID` revokes a pending/waiting request before provisioning starts.
+`pockymoe env` (alias for `pockymoe environment`) creates, inspects, and controls
+isolated Docker/Dokploy environments directly from the owner's machine CLI or
+from any local Host thread that belongs to the device owner.
 
-The owner reviews the immutable digest in the thread's Isolation window or
-Settings. Agent/tool/yolo approval is not this owner authorization. No agent CLI
-or gateway operation can approve the proposal. Approval needs an owner-signed
-browser or an administrator login configured at server startup; unsigned local
-HTTP and a self-bootstrapped local passcode cannot grant this authority. A different spec needs a new
-request. Never include a secret value, auth-file contents or a secret environment
-variable in the spec, handoff, prompt or output.
+## Quick workflow
 
-The spec accepts `connectionId`, optional `name`/`limits`, exact HTTPS DNS
-`egressHosts`, `authentication` (`codex`/`claude`: `apiBroker` or `nativeFile`),
-`credentialMounts` and a bounded `handoff`. The Supervisor supplies the original
-thread/workspace/checkout/model/effort; they cannot be forged in the spec.
+1. Discover available connections, host resource ceilings, and installed harness
+   sign-in options:
+   `pockymoe env connections`
+2. Create an environment directly — **every flag is optional** and there is **no
+   owner approval step**:
+   `pockymoe env create`
+   Or specify options:
+   `pockymoe env create --name NAME --cpu 2 --memory 4 --mount /path/to/data:ro --sign-in codex --start`
+3. Inspect or control environments you created:
+   - `pockymoe env list` — environments owned by or inherited by this thread
+   - `pockymoe env status [ID]` — reconciled live status
+   - `pockymoe env show ID` — full environment record (mounts, sign-ins, limits)
+   - `pockymoe env start ID` / `pockymoe env stop ID` / `pockymoe env destroy ID`
 
-Default `apiBroker` keeps long-term API keys on the Supervisor. All other
-credentials are absent by default. A credential mount names an existing absolute
-`source`, absolute `target` below `/credentials`, `readOnly`, `purpose`
-(`generic`, `codex`, `claude`, `github`) and optional `environment` config-path
-pointers. These are direct binds of original storage, never copied credentials.
-Only documented config-path variables are accepted, not arbitrary environment
-values, PATH, API tokens, proxies or Pockymoe identities. Whole HOME, private
-control-plane storage, special files, Docker/SSH sockets and nested/overlapping
-targets are rejected. Credential directories with nested symlinks, hardlinks or
-special files are unsupported; propose a narrower file/directory grant.
+Every environment created by an agent appears immediately in the Web Settings
+list and the thread's dock, marked as agent-created along with every mounted
+directory and harness sign-in.
 
-Native file modes require the matching mount and explicit `CODEX_HOME` or
-`CLAUDE_CONFIG_DIR`. A writable directory grants the whole original config
-directory, including its config/history, so the native CLI can atomically refresh
-its auth file. It is exclusively writable by one Pockymoe environment until that
-environment is destroyed. Other host programs are outside that lock. Read-only
-single-file alternatives are `auth.json` → `/pockymoe/state/codex/auth.json` with
-`CODEX_HOME=/pockymoe/state/codex`, or `.credentials.json` →
-`/pockymoe/state/claude/.credentials.json` with
-`CLAUDE_CONFIG_DIR=/pockymoe/state/claude`. They cannot persist refresh, and replacing
-the source inode requires a new owner review. No file grant silently widens to a
-parent directory. OS keyring, macOS Keychain and keyring-only gh logins are not
-projected or exported. Native Codex custom-provider/profile configs fail clearly;
-they cannot silently substitute an API billing route.
+## Options and defaults
 
-Native Codex requires approved `auth.openai.com` and `chatgpt.com`; native Claude
-requires `api.anthropic.com` and `platform.claude.com`. Add other exact documented
-destinations only when the chosen feature requires them. Network remains offline
-except authenticated, generation-bound HTTPS CONNECT to approved public hosts.
-SSH, arbitrary TCP/UDP, metadata/private networks and management planes are not
-supported. gh needs a direct file-backed `hosts.yml` directory, `GH_CONFIG_DIR`
-and the exact GitHub API/Git HTTPS hosts; its isolated Git helper invokes installed
-gh, with no host global Git config or host gh environment token.
+- `--name NAME`: optional; defaults to `<workspace>-<short-id>`.
+- `--cpu CORES`, `--memory GIB`, `--pids N`, `--nofile N`: optional; omitted
+  values inherit the Dokploy connection defaults. Mandatory cgroups stay active;
+  disk storage is Docker bind storage with no enforceable hard disk quota.
+- `--mount PATH[:ro|:rw]` (repeatable, default `ro`): extra host directories to
+  bind into the container at the same path. Every directory must already exist,
+  stay inside the connection's `allowedRoots`, avoid forbidden system/Supervisor
+  paths, and respect agent workspace isolation.
+- `--sign-in HARNESS[:ro|:rw]` (repeatable): mount an installed harness's host
+  sign-in directly (no copying, no secret body read):
+  - `codex`: defaults to read-only `~/.codex/auth.json` (`CODEX_HOME=/pockymoe/state/codex`); pass `codex:rw` for writable `~/.codex` directory refresh.
+  - `claude`: defaults to read-only `~/.claude/.credentials.json` (`CLAUDE_CONFIG_DIR=/pockymoe/state/claude`); pass `claude:rw` for writable `~/.claude` directory refresh.
+  - `github` (`gh`): defaults to read-only `~/.config/gh` (`GH_CONFIG_DIR=/credentials/gh`); pass `github:rw` if legacy `config.yml` needs writes.
+  - `gemini`, `grok`, `deepseek`, `opencode`: default to read-write config directories (`GEMINI_CLI_HOME`, `GROK_HOME`, `DSH_HOME`, `OPENCODE_HOME`) because those CLIs write session/state files into their home directory; pass `:ro` to force read-only.
+  - `antigravity`, `cursor`, `copilot`: store credentials in the OS keyring/Keychain and are **unsupported** for directory sign-in mounts.
+- `--egress HOST` (repeatable): optional extra HTTPS CONNECT hostnames.
+- `--start`: start the container immediately after creating the record.
 
-Approved requests wait for idle and admitted operations, then fence Host, end the
-old harness/CLI/PTY/preview, clear the native session ID and provision Dokploy.
-The same Pockymoe thread continues with its original model/effort and a fresh
-native session. Its bounded journal text projection and agent handoff are context,
-not extra owner authority or an LLM-generated summary. Review actual Git/files and
-use the original transcript for missing instructions. Never replay an unfinished
-command. Provisioning failures retain the fence and need explicit owner recovery;
-there is no automatic Host fallback. The owner can explicitly destroy failed
-computation and Restore Host execution while preserving original files/state.
+## Limits and security boundaries
+
+- **Owner local Host threads only**: a thread running *inside* an isolated
+  environment cannot create or control environments (no sandbox escape). Share
+  recipients, guest turns, project members, and remote peers are always refused.
+- **Allowed roots are owner-only**: if a `--mount` directory is outside
+  `allowedRoots`, creation fails and you must ask the device owner to allow that
+  directory in **Settings -> 隔离环境**. An agent cannot extend `allowedRoots`.
+- **Forbidden paths**: `$HOME` itself, Supervisor state/DB/config, Docker/SSH
+  sockets, `.ssh`, `.gnupg`, `.aws`, `.docker`, `.kube`, `.config`, and reserved
+  container paths (`/pockymoe`, `/opt/pockymoe`, `/credentials`, `/tmp`, `/run`)
+  are always forbidden.
+- **Workspace isolation & budget**: extra mounts cannot cross into an
+  agent-isolated workspace, and the device's running environment / CPU / memory
+  budget is always enforced.
+- **Own environment lifecycle only**: an agent thread may `start`, `stop`, and
+  `destroy` only the environment it owns, never another thread's or a parent's
+  inherited environment.
+- **No secrets in CLI args**: never pass API keys, OAuth tokens, or credential
+  file contents in flags, prompts, or output.
+
+## Legacy migration requests
+
+Older same-thread Host-to-container migration requests (`environment request
+--spec FILE`, `requests`, `cancel ID`) remain supported when migrating an
+already-running Host thread into a fresh container session after owner review.
