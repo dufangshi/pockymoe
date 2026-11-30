@@ -309,3 +309,63 @@ it('highlights visible code files with syntax tokens and skips oversized diffs w
   expect(big.getByText('Syntax highlighting skipped for this large diff.')).toBeVisible();
   expect(big.container.querySelector('pre[data-highlighted="true"]')).toBeNull();
 });
+
+it('sizes line-number columns to the largest line number in each file across 4, 5, and 6 digits (G2-06)', () => {
+  setLocale('en');
+  const multiScalePatch = [
+    'diff --git a/small.ts b/small.ts',
+    '--- a/small.ts',
+    '+++ b/small.ts',
+    '@@ -10,2 +10,2 @@',
+    '-const a = 1;',
+    '+const a = 2;',
+    'diff --git a/mid.ts b/mid.ts',
+    '--- a/mid.ts',
+    '+++ b/mid.ts',
+    '@@ -4990,2 +4990,2 @@',
+    '-const mid = 1;',
+    '+const mid = 2;',
+    'diff --git a/big.ts b/big.ts',
+    '--- a/big.ts',
+    '+++ b/big.ts',
+    '@@ -12000,2 +12000,2 @@',
+    '-const big = 1;',
+    '+const big = 2;',
+    'diff --git a/huge.ts b/huge.ts',
+    '--- a/huge.ts',
+    '+++ b/huge.ts',
+    '@@ -120000,2 +120000,2 @@',
+    '-const huge = 1;',
+    '+const huge = 2;',
+    '',
+  ].join('\n');
+
+  for (const split of [false, true]) {
+    const view = render(
+      <ReviewPatch
+        patch={multiScalePatch}
+        parsed={parsePatch(multiScalePatch)}
+        single={false}
+        onSelect={() => {}}
+        split={split}
+        collapsed={false}
+        area="worktree"
+        write={undefined}
+        busy={false}
+      />,
+    );
+    const digitsByFile = Object.fromEntries(
+      Array.from(view.container.querySelectorAll<HTMLElement>('section[data-patch-file]')).map(sec => {
+        const pre = sec.querySelector<HTMLElement>('pre')!;
+        return [sec.dataset.patchFile!, [pre.dataset.lineDigits, pre.style.getPropertyValue('--git-line-num-digits')]];
+      }),
+    );
+    expect(digitsByFile).toEqual({
+      'small.ts': ['3', '3'],
+      'mid.ts': ['4', '4'],
+      'big.ts': ['5', '5'],
+      'huge.ts': ['6', '6'],
+    });
+    view.unmount();
+  }
+});

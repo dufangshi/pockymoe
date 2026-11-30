@@ -321,6 +321,7 @@ export function ThreadGitPanel({
   const [diff, setDiff] = useState<GitDiff | null>(null);
   const [stagedDiff, setStagedDiff] = useState<GitDiff | null>(null);
   const [unstagedDiff, setUnstagedDiff] = useState<GitDiff | null>(null);
+  const [diffTarget, setDiffTarget] = useState('');
   const [diffArea, setDiffArea] = useState<GitDiffArea>('worktree');
   const [commits, setCommits] = useState<GitCommits | null>(null);
   const [stagedStats, setStagedStats] = useState<Map<string, PatchFile>>(() => new Map());
@@ -347,6 +348,7 @@ export function ThreadGitPanel({
   const showFailure = useRef(true);
   const loadedScope = useRef('');
   const loadedStatusKey = useRef('');
+  const loadedDiffTargetKey = useRef('');
   const statusRef = useRef<GitStatus | null>(null);
   statusRef.current = status;
   const returnFocus = useRef<string | null>(null);
@@ -703,6 +705,11 @@ export function ThreadGitPanel({
       : null
   ), [effectiveContext]);
 
+  const buildDiffTargetKey = (file: SelectedFileTarget | null) => JSON.stringify([
+    selected, topView, scope, commit?.oid ?? '', file?.area ?? '', file?.path ?? '', offset, graphUnsupported,
+  ]);
+  const diffTargetKey = buildDiffTargetKey(selectedFile);
+
   useEffect(() => {
     const clearLoading = () => {
       contentLoadingRef.current = false;
@@ -741,24 +748,27 @@ export function ThreadGitPanel({
       threadId, deviceId ?? '', selected, revision, dataRefreshToken, topView, scope, commit?.oid ?? '', offset, graphUnsupported,
     ]);
     const diffOnlyChange = statusKey === loadedStatusKey.current && Boolean(statusRef.current) && !justWrittenStatusRef.current;
+    const sameDiffTarget = diffOnlyChange && diffTargetKey === loadedDiffTargetKey.current;
     contentLoadingRef.current = true;
     setContentLoading(true);
-    setDiffRefreshing(diffOnlyChange);
+    setDiffRefreshing(sameDiffTarget);
     setError(null);
     const requestKey = JSON.stringify([
       selected, topView, scope, commit?.oid ?? '', selectedFile?.area ?? '', selectedFile?.path ?? '', offset, preferences.whitespace, graphUnsupported,
     ]);
     const scopeChanged = requestKey !== loadedScope.current;
     if (scopeChanged) {
-      if (!diffOnlyChange) {
+      if (!sameDiffTarget) {
         setDiff(null);
         setStagedDiff(null);
         setUnstagedDiff(null);
+        setDiffTarget('');
       }
       if (topView === 'history' && !commit && graphUnsupported) setCommits(null);
       showFailure.current = true;
     }
     loadedScope.current = requestKey;
+    loadedDiffTargetKey.current = diffTargetKey;
 
     const takeStatus = async (): Promise<GitStatus> => {
       const preloaded = justWrittenStatusRef.current;
@@ -842,6 +852,7 @@ export function ThreadGitPanel({
           setDiff(singleDiff);
           setStagedDiff(null);
           setUnstagedDiff(null);
+          setDiffTarget(buildDiffTargetKey(effectiveTarget));
           setDiffArea(targetArea);
           return;
         }
@@ -852,6 +863,7 @@ export function ThreadGitPanel({
           setStagedDiff(null);
           setUnstagedDiff(null);
           setDiff({ workingCopyId: selected, area: 'worktree', patch: '', truncated: false });
+          setDiffTarget(buildDiffTargetKey(null));
           setDiffArea('worktree');
           return;
         }
@@ -883,6 +895,7 @@ export function ThreadGitPanel({
           setDiff({ workingCopyId: selected, area: 'worktree', patch: '', truncated: false });
           setDiffArea('worktree');
         }
+        setDiffTarget(buildDiffTargetKey(null));
         return;
       }
 
@@ -901,6 +914,7 @@ export function ThreadGitPanel({
           setDiff(null);
           setStagedDiff(null);
           setUnstagedDiff(null);
+          setDiffTarget(diffTargetKey);
           setDiffArea('turn');
           setReadonlyScopeFiles({ key: readonlyScopeKey, files: [] });
           return;
@@ -916,6 +930,7 @@ export function ThreadGitPanel({
           const nextDiff = await fetchThreadGitDiff(threadId, selected, diffInput, deviceId, controller.signal);
           if (controller.signal.aborted) return;
           setDiff(nextDiff);
+          setDiffTarget(diffTargetKey);
           setDiffArea(activeReadonlyArea);
           if (!selectedFile?.path) {
             setReadonlyScopeFiles({ key: readonlyScopeKey, files: parsePatch(nextDiff.patch).files });
@@ -934,6 +949,7 @@ export function ThreadGitPanel({
         setDiff(nextDiff);
         setStagedDiff(null);
         setUnstagedDiff(null);
+        setDiffTarget(diffTargetKey);
         setDiffArea(activeReadonlyArea);
         if (!selectedFile?.path) {
           setReadonlyScopeFiles({ key: readonlyScopeKey, files: parsePatch(nextDiff.patch).files });
@@ -1022,11 +1038,13 @@ export function ThreadGitPanel({
     setScope({ kind: 'uncommitted' });
     setCustomCompareBase(null);
     loadedStatusKey.current = '';
+    loadedDiffTargetKey.current = '';
     statusRef.current = null;
     setStatus(null);
     setDiff(null);
     setStagedDiff(null);
     setUnstagedDiff(null);
+    setDiffTarget('');
     setCommits(null);
     setStagedStats(new Map());
     setUnstagedStats(new Map());
@@ -1144,11 +1162,15 @@ export function ThreadGitPanel({
     return readonlyFiles;
   }, [isUncommitted, grouped.conflicted, grouped.staged, grouped.unstaged, readonlyFiles]);
 
+  const diffMatchesTarget = diffTarget === diffTargetKey;
+  const activeDiff = diffMatchesTarget ? diff : null;
+  const activeStagedDiff = diffMatchesTarget ? stagedDiff : null;
+  const activeUnstagedDiff = diffMatchesTarget ? unstagedDiff : null;
   const fileCount = isUncommitted ? grouped.totalUnique : readonlyFiles.length;
   const listReady = isUncommitted ? Boolean(status) : Boolean(knownReadonly);
-  const parsed = useMemo(() => diff ? parsePatch(diff.patch) : null, [diff]);
-  const parsedStaged = useMemo(() => stagedDiff ? parsePatch(stagedDiff.patch) : null, [stagedDiff]);
-  const parsedUnstaged = useMemo(() => unstagedDiff ? parsePatch(unstagedDiff.patch) : null, [unstagedDiff]);
+  const parsed = useMemo(() => activeDiff ? parsePatch(activeDiff.patch) : null, [activeDiff]);
+  const parsedStaged = useMemo(() => activeStagedDiff ? parsePatch(activeStagedDiff.patch) : null, [activeStagedDiff]);
+  const parsedUnstaged = useMemo(() => activeUnstagedDiff ? parsePatch(activeUnstagedDiff.patch) : null, [activeUnstagedDiff]);
   const conflictPatchFiles = useMemo(
     () => (parsedUnstaged?.files ?? []).filter(file => file.combined || conflictedPathSet.has(file.path)),
     [parsedUnstaged, conflictedPathSet],
@@ -1738,20 +1760,29 @@ export function ThreadGitPanel({
     : gt('generatingDefault');
 
   const combinedCopyPatch = isUncommitted && !selectedFile
-    ? [stagedDiff?.patch, unstagedDiff?.patch].filter(Boolean).join('\n')
-    : (diff?.patch ?? '');
+    ? [activeStagedDiff?.patch, activeUnstagedDiff?.patch].filter(Boolean).join('\n')
+    : (activeDiff?.patch ?? '');
 
   const showAllChangesSections = isUncommitted && !selectedFile;
   const hasStagedSection = Boolean(
-    stagedDiff && parsedStaged && (parsedStaged.files.length > 0 || parsedStaged.preamble.length > 0),
+    activeStagedDiff && parsedStaged && (parsedStaged.files.length > 0 || parsedStaged.preamble.length > 0),
   );
   const hasUnstagedSection = Boolean(
-    unstagedDiff && (regularUnstagedFiles.length > 0 || (parsedUnstaged?.preamble.length ?? 0) > 0),
+    activeUnstagedDiff && (regularUnstagedFiles.length > 0 || (parsedUnstaged?.preamble.length ?? 0) > 0),
   );
   const hasConflictSection = grouped.conflicted.length > 0;
   const singleFileIsConflicted = Boolean(
     selectedFile && (selectedFile.area === 'conflicted' || parsed?.files.some(file => file.combined)),
   );
+  const diffPendingTarget = Boolean(selected)
+    && visible
+    && contextReady
+    && !selectedCopyMissing
+    && topView !== 'pr'
+    && !(topView === 'history' && !commit)
+    && !(activeReadonlyArea === 'turn' && !readonlyTurnId)
+    && !diffMatchesTarget;
+  const showingDiffSkeleton = !activeDiff && !error && !isOffline && (contentLoading || diffPendingTarget);
 
   return (
     <div
@@ -2626,22 +2657,21 @@ export function ThreadGitPanel({
                   document.body,
                 )}
 
-                {(diff?.truncated || stagedDiff?.truncated || unstagedDiff?.truncated) && (
+                {(activeDiff?.truncated || activeStagedDiff?.truncated || activeUnstagedDiff?.truncated) && (
                   <p role="status" className="thread-git-hint thread-git-note">{translate('workbench.gitTruncated')}</p>
                 )}
 
-                {!diff && contentLoading && !error && !isOffline ? (
-                  <div className="thread-git-skeleton-diff" data-testid="git-diff-skeleton" aria-hidden="true">
-                    <span className="product-skeleton thread-git-skel-head" />
-                    <span className="product-skeleton thread-git-skel-line" style={{ width: '90%' }} />
-                    <span className="product-skeleton thread-git-skel-line" style={{ width: '74%' }} />
-                    <span className="product-skeleton thread-git-skel-line" style={{ width: '82%' }} />
-                    <span className="product-skeleton thread-git-skel-line" style={{ width: '66%' }} />
-                    <span className="product-skeleton thread-git-skel-line" style={{ width: '78%' }} />
+                {showingDiffSkeleton ? (
+                  <div className="thread-git-skeleton-diff" data-testid="git-diff-skeleton" role="status" aria-live="polite">
+                    <p className="thread-git-loading-label">{gt('loadingDiff')}</p>
+                    <span className="product-skeleton thread-git-skel-head" aria-hidden="true" />
+                    <span className="product-skeleton thread-git-skel-line" style={{ width: '90%' }} aria-hidden="true" />
+                    <span className="product-skeleton thread-git-skel-line" style={{ width: '74%' }} aria-hidden="true" />
+                    <span className="product-skeleton thread-git-skel-line" style={{ width: '82%' }} aria-hidden="true" />
+                    <span className="product-skeleton thread-git-skel-line" style={{ width: '66%' }} aria-hidden="true" />
+                    <span className="product-skeleton thread-git-skel-line" style={{ width: '78%' }} aria-hidden="true" />
                   </div>
-                ) : null}
-
-                {!diff && error && !contentLoading && !isOffline ? (
+                ) : !activeDiff && error && !contentLoading && !isOffline ? (
                   <div className="thread-git-error-state" role="alert" data-testid="git-diff-error-state">
                     <strong>{errorMessage}</strong>
                     {error instanceof Error && error.message && error.message !== errorMessage ? (
@@ -2653,9 +2683,7 @@ export function ThreadGitPanel({
                       </button>
                     </div>
                   </div>
-                ) : null}
-
-                {showAllChangesSections ? (
+                ) : showAllChangesSections ? (
                   (hasConflictSection || hasStagedSection || hasUnstagedSection) ? (
                     <div className="thread-git-all-sections" data-testid="git-all-changes">
                       {hasConflictSection ? (
@@ -2681,7 +2709,7 @@ export function ThreadGitPanel({
                         </div>
                       ) : null}
 
-                      {hasStagedSection && stagedDiff && parsedStaged ? (
+                      {hasStagedSection && activeStagedDiff && parsedStaged ? (
                         <div className="thread-git-all-section" data-testid="git-all-staged-section">
                           <div className="thread-git-all-section-head" data-section="staged">
                             <strong>
@@ -2692,7 +2720,7 @@ export function ThreadGitPanel({
                             <span>{gt('allChangesStagedHint')}</span>
                           </div>
                           <ReviewPatch
-                            patch={stagedDiff.patch}
+                            patch={activeStagedDiff.patch}
                             parsed={parsedStaged}
                             single={false}
                             onSelect={path => chooseFromPatch(path, 'index')}
@@ -2707,10 +2735,10 @@ export function ThreadGitPanel({
                             onFindOpenChange={setFindOpen}
                             findTriggerRef={findButtonRef}
                             area="index"
-                            write={canWriteNow && !preferences.whitespace && !stagedDiff.truncated ? write : undefined}
+                            write={canWriteNow && !preferences.whitespace && !activeStagedDiff.truncated ? write : undefined}
                             hunkActionsDisabledReason={
                               canWriteNow
-                                ? (preferences.whitespace ? 'whitespace' : stagedDiff.truncated ? 'truncated' : undefined)
+                                ? (preferences.whitespace ? 'whitespace' : activeStagedDiff.truncated ? 'truncated' : undefined)
                                 : undefined
                             }
                             onDisableIgnoreWhitespace={preferences.whitespace ? () => togglePreference('whitespace') : undefined}
@@ -2720,7 +2748,7 @@ export function ThreadGitPanel({
                         </div>
                       ) : null}
 
-                      {hasUnstagedSection && unstagedDiff && parsedUnstaged ? (
+                      {hasUnstagedSection && activeUnstagedDiff && parsedUnstaged ? (
                         <div className="thread-git-all-section" data-testid="git-all-unstaged-section">
                           <div className="thread-git-all-section-head" data-section="unstaged">
                             <strong>
@@ -2731,7 +2759,7 @@ export function ThreadGitPanel({
                             <span>{gt('allChangesUnstagedHint')}</span>
                           </div>
                           <ReviewPatch
-                            patch={unstagedDiff.patch}
+                            patch={activeUnstagedDiff.patch}
                             parsed={{ preamble: parsedUnstaged.preamble, files: regularUnstagedFiles }}
                             single={false}
                             onSelect={path => chooseFromPatch(path, 'worktree')}
@@ -2746,10 +2774,10 @@ export function ThreadGitPanel({
                             onFindOpenChange={setFindOpen}
                             findTriggerRef={findButtonRef}
                             area="worktree"
-                            write={canWriteNow && !preferences.whitespace && !unstagedDiff.truncated ? write : undefined}
+                            write={canWriteNow && !preferences.whitespace && !activeUnstagedDiff.truncated ? write : undefined}
                             hunkActionsDisabledReason={
                               canWriteNow
-                                ? (preferences.whitespace ? (!hasStagedSection ? 'whitespace' : undefined) : unstagedDiff.truncated ? 'truncated' : undefined)
+                                ? (preferences.whitespace ? (!hasStagedSection ? 'whitespace' : undefined) : activeUnstagedDiff.truncated ? 'truncated' : undefined)
                                 : undefined
                             }
                             onDisableIgnoreWhitespace={preferences.whitespace && !hasStagedSection ? () => togglePreference('whitespace') : undefined}
@@ -2759,7 +2787,7 @@ export function ThreadGitPanel({
                         </div>
                       ) : null}
                     </div>
-                  ) : diff ? (
+                  ) : activeDiff ? (
                     <p className="thread-git-empty">{gt('noDiff')}</p>
                   ) : null
                 ) : singleFileIsConflicted && selectedFile ? (
@@ -2773,9 +2801,9 @@ export function ThreadGitPanel({
                     onMarkResolved={path => { void handleMarkResolved(path); }}
                     onOpenFile={onOpenFile}
                   />
-                ) : diff && (parsed && (parsed.files.length || parsed.preamble.length) ? (
+                ) : activeDiff && (parsed && (parsed.files.length || parsed.preamble.length) ? (
                   <ReviewPatch
-                    patch={diff.patch}
+                    patch={activeDiff.patch}
                     parsed={parsed}
                     single={Boolean(selectedFile)}
                     onSelect={chooseFromPatch}
@@ -2790,10 +2818,10 @@ export function ThreadGitPanel({
                     onFindOpenChange={setFindOpen}
                     findTriggerRef={findButtonRef}
                     area={diffArea}
-                    write={canWriteNow && isUncommitted && !preferences.whitespace && !diff.truncated ? write : undefined}
+                    write={canWriteNow && isUncommitted && !preferences.whitespace && !activeDiff.truncated ? write : undefined}
                     hunkActionsDisabledReason={
                       canWriteNow && isUncommitted
-                        ? (preferences.whitespace ? 'whitespace' : diff.truncated ? 'truncated' : undefined)
+                        ? (preferences.whitespace ? 'whitespace' : activeDiff.truncated ? 'truncated' : undefined)
                         : undefined
                     }
                     onDisableIgnoreWhitespace={preferences.whitespace ? () => togglePreference('whitespace') : undefined}

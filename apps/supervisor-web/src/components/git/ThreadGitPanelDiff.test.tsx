@@ -36,6 +36,8 @@ const pending = <T,>() => {
 const PATCH_A = 'diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,2 +1,2 @@\n-const a = 1;\n+const a = 2;\n';
 const PATCH_B = 'diff --git a/src/b.ts b/src/b.ts\n--- a/src/b.ts\n+++ b/src/b.ts\n@@ -1,2 +1,2 @@\n-const b = 1;\n+const b = 2;\n';
 
+const PATCH_BINARY = 'diff --git a/assets/logo.png b/assets/logo.png\nnew file mode 100644\nBinary files /dev/null and b/assets/logo.png differ\n';
+
 beforeEach(() => {
   vi.clearAllMocks();
   clearDeviceResourceCache();
@@ -124,7 +126,7 @@ beforeEach(() => {
 });
 
 describe('ThreadGitPanel Round 2 diff, compare & merge history flows', () => {
-  it('keeps previous diff visible without extra git/status calls when selecting a file or toggling ignore whitespace (G1-17)', async () => {
+  it('clears the previous file and shows loading text when switching files, while keeping same-file ignore-whitespace refreshes inline (G2-12, G1-17)', async () => {
     const slowFileB = pending<git.GitDiff>();
     const slowWsDiff = pending<git.GitDiff>();
     vi.mocked(git.fetchThreadGitDiff).mockImplementation(async (_id, copy, input) => {
@@ -137,24 +139,28 @@ describe('ThreadGitPanel Round 2 diff, compare & merge history flows', () => {
     await waitFor(() => expect(document.querySelector('[data-text="const a = 2;"]')).toBeTruthy());
     expect(git.fetchThreadGitStatus).toHaveBeenCalledTimes(1);
 
-    // Click src/b.ts: previous diff stays visible (no white flash / skeleton), zero extra git/status call
+    // Click src/b.ts: previous file's diff clears immediately, loading skeleton + text shows, zero extra git/status call
     fireEvent.click(screen.getByRole('button', { name: 'View diff for src/b.ts' }));
-    expect(document.querySelector('[data-text="const a = 2;"]')).toBeVisible();
-    expect(screen.queryByTestId('git-diff-skeleton')).toBeNull();
-    expect(document.querySelector('.thread-git-review')).toHaveAttribute('data-refreshing', 'true');
+    expect(document.querySelector('[data-text="const a = 2;"]')).toBeNull();
+    const skeleton = screen.getByTestId('git-diff-skeleton');
+    expect(skeleton).toBeVisible();
+    expect(skeleton).toHaveAttribute('role', 'status');
+    expect(skeleton).toHaveTextContent('Loading diff…');
     expect(git.fetchThreadGitStatus).toHaveBeenCalledTimes(1);
 
     await act(async () => {
       slowFileB.resolve({ workingCopyId: 'wc-1', area: 'worktree', patch: PATCH_B, truncated: false });
     });
     await waitFor(() => expect(document.querySelector('[data-text="const b = 2;"]')).toBeTruthy());
+    expect(screen.queryByTestId('git-diff-skeleton')).toBeNull();
     expect(git.fetchThreadGitStatus).toHaveBeenCalledTimes(1);
 
-    // Toggle Ignore whitespace: previous diff stays visible, zero extra git/status call, then reason bar appears
+    // Toggle Ignore whitespace on the SAME file: current diff stays visible, zero extra git/status call, then reason bar appears
     fireEvent.click(screen.getByRole('button', { name: 'Diff options' }));
     fireEvent.click(await screen.findByRole('menuitemcheckbox', { name: 'Ignore whitespace' }));
     expect(document.querySelector('[data-text="const b = 2;"]')).toBeVisible();
     expect(screen.queryByTestId('git-diff-skeleton')).toBeNull();
+    expect(document.querySelector('.thread-git-review')).toHaveAttribute('data-refreshing', 'true');
     expect(git.fetchThreadGitStatus).toHaveBeenCalledTimes(1);
 
     await act(async () => {
@@ -168,6 +174,57 @@ describe('ThreadGitPanel Round 2 diff, compare & merge history flows', () => {
     fireEvent.click(within(notice).getByRole('button', { name: 'Turn off ignore whitespace' }));
     await waitFor(() => expect(screen.queryByTestId('git-hunk-disabled-notice')).toBeNull());
     expect(git.fetchThreadGitStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it('never leaves a binary placeholder under a newly selected large text file while loading (G2-12)', async () => {
+    vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({
+      workingCopyId: 'wc-1',
+      branch: 'feat/diff',
+      head: 'abc1234000',
+      upstream: 'origin/feat/diff',
+      ahead: 1,
+      behind: 0,
+      stashCount: 0,
+      files: [
+        { path: 'assets/logo.png', indexStatus: '?', worktreeStatus: '?' },
+        { path: 'data/big-table.ts', indexStatus: ' ', worktreeStatus: 'M' },
+      ],
+      truncated: false,
+    });
+    const slowBig = pending<git.GitDiff>();
+    vi.mocked(git.fetchThreadGitDiff).mockImplementation(async (_id, copy, input) => {
+      if (input.path === 'assets/logo.png') {
+        return { workingCopyId: copy, area: input.area, patch: PATCH_BINARY, truncated: false };
+      }
+      if (input.path === 'data/big-table.ts') return slowBig.promise;
+      return { workingCopyId: copy, area: input.area, patch: `${PATCH_BINARY}${PATCH_B.replaceAll('src/b.ts', 'data/big-table.ts')}`, truncated: false };
+    });
+
+    render(<ThreadGitPanel threadId="t1" canWrite />);
+    await waitFor(() => expect(document.querySelector('[data-file-key="worktree:assets/logo.png"]')).toBeTruthy());
+
+    // Open binary file first and confirm its binary notice renders
+    fireEvent.click(document.querySelector('[data-file-key="worktree:assets/logo.png"]')!);
+    await waitFor(() => expect(screen.getByText(/New binary file/i)).toBeVisible());
+
+    // Switch to slow large text file: binary notice must vanish immediately and loading text must show
+    fireEvent.click(document.querySelector('[data-file-key="worktree:data/big-table.ts"]')!);
+    expect(screen.queryByText(/New binary file/i)).toBeNull();
+    const skeleton = screen.getByTestId('git-diff-skeleton');
+    expect(skeleton).toBeVisible();
+    expect(skeleton).toHaveTextContent('Loading diff…');
+    expect(document.querySelector('.thread-git-diff-title')).toHaveTextContent('data/big-table.ts');
+
+    await act(async () => {
+      slowBig.resolve({
+        workingCopyId: 'wc-1',
+        area: 'worktree',
+        patch: PATCH_B.replaceAll('src/b.ts', 'data/big-table.ts'),
+        truncated: false,
+      });
+    });
+    await waitFor(() => expect(document.querySelector('[data-text="const b = 2;"]')).toBeTruthy());
+    expect(screen.queryByTestId('git-diff-skeleton')).toBeNull();
   });
 
   it('defaults Compare scope to the default branch and switches base via the searchable branch picker (G1-19)', async () => {

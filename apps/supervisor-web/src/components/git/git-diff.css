@@ -12,6 +12,13 @@
   transition: opacity 120ms ease;
 }
 
+.thread-git-loading-label {
+  margin: 0 0 6px;
+  color: var(--theme-fg-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
 .thread-git-diff-notice,
 .thread-git-quote-notice,
 .thread-git-rename-banner {
@@ -151,9 +158,11 @@
 .thread-git-line-num {
   display: inline-block;
   flex: none;
-  width: 3.4ch;
-  padding-right: 0.65ch;
+  width: calc(var(--git-line-num-digits, 4) * 1ch + 1.25ch);
+  padding-right: 0.75ch;
+  box-sizing: border-box;
   text-align: right;
+  white-space: nowrap;
   color: var(--theme-fg-muted);
   opacity: 0.82;
   user-select: none;
@@ -819,8 +828,8 @@
 /* Phone sizing adjustments */
 @media (max-width: 639px) {
   .thread-git-line-num {
-    width: 3.4ch;
-    padding-right: 0.5ch;
+    width: calc(var(--git-line-num-digits, 4) * 1ch + 1ch);
+    padding-right: 0.6ch;
     font-size: 11px;
   }
 
