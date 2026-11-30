@@ -1092,7 +1092,19 @@ by the receiving device's live attachment to Q. P may reach Q when P = Q, or a
 live channel lets P reach Q: `both` either way, `aToB` only from `projectA` to
 `projectB`. A one-way channel carries no answers back; admins open `both` for
 conversations. Isolated devices and workspaces ([agent isolation](agent-isolation.md))
-receive nothing.
+receive nothing; an isolated device does not even answer the key handshake.
+
+**Owner approval.** "New members need my approval" (`requireApproval`) is the
+receiving owner's control over who reaches their device, so it applies to the
+attachment that would receive: such an attachment takes mail only from a
+member of its own project whose exact current certificate the owner approved
+for it (an [owner approval](#records)), and nothing over a channel, since an
+approval names a certificate of the attachment's own project. The sending
+attachment's setting does not apply to what it sends (it governs who reaches
+that device); an answer coming back is checked against it as the receiving
+attachment. The relay leaves such routes out of the directory and does not
+route them; a bound device checks the approval itself
+(`project_peer_approval_required`).
 
 ### Channels on the relay
 
@@ -1127,6 +1139,11 @@ The sending device asks its relay with the tunnel frame
              "projectId", "projectName", "fromProjectId", "fromProjectName", "channelId"}],
  "sourceShared": false}
 ```
+
+Within one project a route names the device's owner and whether it is online,
+as the project's members already see. Across a channel it names only the
+device and the project (no `ownerUsername`, no `online`): the people of a
+linked project are not members of the sender's.
 
 `projects` are its own live attachments it may send as; `routes` are the other
 devices it may reach, one per (sending project, receiving project). The thread
@@ -1212,21 +1229,28 @@ itself, §5.6 of the design:
 5. the device certificate verifies under the same key and its identity key
    verifies the request signature;
 6. P = Q, or a channel it holds verifies, is not revoked and lets P reach Q;
-7. its own attachment to Q is live and covers the target thread's workspace,
-   which is not isolated;
+7. its own attachment to Q is live, covers the target thread's workspace and,
+   with `requireApproval`, approves the sender (above); the thread is one the
+   directory would list: open, top-level, its workspace not isolated;
 8. for `send`: inbox only, the kinds above, no notification or attachments,
-   the size limits, and at most 30 messages a minute and 300 an hour from one
-   sending device (`429 rate_limited`).
+   a sending thread ID of letters, digits, `-` and `_` (at most 128), the size
+   limits, at most 30 messages a minute and 300 an hour from one sending device
+   (`429 rate_limited`), and at most 200 unread project messages in the thread
+   and 50 from one sender there (`429 project_peer_mailbox_full`). The limits
+   are counted from the stored mail, so a restart does not reset them.
 
 Refusals, all `403` unless noted: `project_peer_proof_required` (no proof),
 `project_peer_refused` (conditions 1 to 5; the message carries the protocol
 code, such as `project_peer_member_mismatch`, `org_signer_not_admin`,
 `org_revoked`, `org_mismatch` or `org_frozen`), `project_peer_not_attached`
 (this device has no live attachment), `project_peer_no_channel` (6),
-`project_peer_workspace_not_attached` and `peer_access_disabled` (7, isolation
-included), `project_peer_operation_forbidden` (8: another delivery, a task,
-notifications, attachments or any other field), `400 project_peer_invalid`
-(sizes, missing fields), `404 thread_not_found` and `429 rate_limited`. A
+`project_peer_approval_required` (7), `404 thread_not_found` for every thread
+the directory would not list (unknown, closed, a delegate, an unattached or
+isolated workspace: one answer, so a sender learns nothing more),
+`peer_access_disabled` (an isolated device), `project_peer_operation_forbidden`
+(8: another delivery, a task, notifications, attachments or any other field),
+`400 project_peer_invalid` (sizes, missing or malformed fields),
+`429 rate_limited` and `429 project_peer_mailbox_full`. A
 refusal stores nothing. An unbound sender has no proof, so a strict device refuses it; a bound
 sender verifies the target the same way (the descriptor of
 `GET /api/project-peer/transport/key` carries `certificate` and `projectProof`
@@ -1241,14 +1265,56 @@ workspace is one of `targets`, that nothing is isolated, and the send rules.
 
 ### Attribution and replies
 
-The message is stored with `fromDeviceId`, `fromDeviceName`, `fromThreadId`,
-`replyTo: "project:{deviceId}/{threadId}"` and `fromProject`
-`{orgId, projectId, userId, label, verified}`. On a strict device `label` and
-`userId` come from the verified membership certificate (`verified: true`); on an
-unbound one from the relay (`verified: false`). The agent and the owner see who
-sent it as `DEVICE/THREAD (device "NAME", LABEL in project PROJECT_ID)`. The
-receiver replies the same way, to the message's `replyTo`, which works when its
-own project may reach the sender's (`both` channels, or the same project).
+The message is stored with `fromDeviceId`, `fromDeviceName` (the relay's name
+for the device, without control characters, quotes or brackets, at most 64
+characters), `fromThreadId: "project:{deviceId}/{threadId}"`, the same
+`replyTo`, and `fromProject` `{orgId, projectId, userId, label, verified}`. On
+a strict device `label` and `userId` come from the verified membership
+certificate (`verified: true`); on an unbound one from the relay
+(`verified: false`). A sender line reads
+`DEVICE/THREAD (device "NAME", LABEL in project PROJECT_ID)`, with
+`, unverified: named by the relay` for `verified: false`. The receiver replies
+the same way, to the message's `replyTo`, which works when its own project may
+reach the sender's (`both` channels, or the same project).
+
+### In the inbox
+
+Mail from another account is read when the receiving agent reads its inbox,
+and only then. The inbox was built for one owner's threads, so project mail is
+kept apart:
+
+- **No turn by itself.** It is never enrolled in inbox reminders and never
+  queues a continuation. A reminder that runs for the owner's own mail neither
+  counts nor quotes it.
+- **No text in prompts.** The unread notice added to a turn and mail-wake
+  previews show its kind and where to read it, never its subject or text.
+- **Its own sender ID.** `fromThreadId` is the namespaced
+  `project:DEVICE/THREAD`, which never equals a thread of this device, and the
+  retry keys are `cli:request:{targetThread}:project:{device}:{senderThread}:{key}`. So it
+  never satisfies a wait, wake, ask, supersede, filter or retry keyed on a
+  local thread.
+- **Waits and wakes see it only by name.** `inbox wait` and `--wake` match it
+  only when their filter names its sender (`--from-thread project:DEVICE/THREAD`,
+  the message's `replyTo`) or `--in-reply-to` a message that is in no local
+  mailbox (the question this thread sent to a project thread). Unfiltered or
+  kind-only waits ignore it, and it never answers a local question.
+- **Bounded.** The caps above, and unread project mail is deleted after 14
+  days (acknowledged mail follows the usual 30-day retention).
+
+### Known limits
+
+- **Device revocations of the sending account are not in the org state.** A
+  device its owner removed ("Remove device") keeps its device certificate, and
+  bound receiving devices accept it until an admin revokes its attachment
+  (an `attachment` revocation) or the relay stops routing it. The relay does
+  stop at once for a device it deleted. (Follow-up issue.)
+- **The device ID is the relay's word.** The signature binds a request to the
+  device certificate the proof carries, and the membership names the account,
+  but the device ID in that certificate is whatever its owner signed: a relay
+  colluding with a project member can deliver that member's mail with any
+  device ID and name. `fromProject.label` and
+  `userId` (on a bound device) are verified; `fromDeviceId` and
+  `fromDeviceName` are not more than the relay's claim.
 
 ### Command line
 
