@@ -35,7 +35,9 @@ export async function diagnoseChatImage(src: string): Promise<string | null> {
   console.info('chat-image-failure', { status, contentType, pathHash, workerControlled, workerHandled });
   if (status === 401) return translate('chat.imageSessionExpired');
   if (status === 404 || missing) return translate('chat.imageFileMissing');
-  if (['device_offline', 'device_unresponsive'].includes(code)) return translate('chat.imageDeviceOffline');
+  if (status === 429) return translate('chat.imageDeviceBusy');
+  if (status === 504 || code === 'timeout') return translate('chat.imageTimedOut');
+  if (['device_offline', 'device_unresponsive'].includes(code) || status === 503) return translate('chat.imageDeviceOffline');
   if (status === 403) return translate('chat.imageAccessDenied');
   if (status >= 200 && status < 300 && contentType.startsWith('image/')) return translate('chat.imageCannotDisplay');
   return null;
