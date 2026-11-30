@@ -255,6 +255,11 @@ impl Supervisor {
                     args.push(format!("stash@{{{n}}}"));
                 }
             }
+            "abort" => {
+                abort_in_progress_operation(root)?;
+                self.git_changed(thread, "gitChanged");
+                return Ok(json!({"status":self.worktree_git_status(thread,Some(&copy.id))?}));
+            }
             _ => bail!("unknown Git write action"),
         }
         git_within(
@@ -388,4 +393,251 @@ pub(crate) fn apply_hunk(root: &Path, action: &str, patch: &str) -> Result<()> {
     args.retain(|a| *a != "--check");
     git(root, &args)?;
     Ok(())
+}
+
+/// Abort an interrupted merge, rebase, cherry-pick, or revert in `root`.
+/// Kept in its own helper so callers never synthesize arbitrary abort commands.
+fn abort_in_progress_operation(root: &Path) -> Result<()> {
+    let has_git_path = |rel: &str| -> bool {
+        git_text(root, &["rev-parse", "--git-path", rel])
+            .ok()
+            .map(|resolved| {
+                let candidate = Path::new(&resolved);
+                if candidate.is_absolute() {
+                    candidate.exists()
+                } else {
+                    root.join(candidate).exists()
+                }
+            })
+            .unwrap_or(false)
+    };
+    if git(root, &["rev-parse", "--verify", "MERGE_HEAD"]).is_ok() {
+        git(root, &["merge", "--abort"])?;
+        return Ok(());
+    }
+    if git(root, &["rev-parse", "--verify", "REBASE_HEAD"]).is_ok()
+        || has_git_path("rebase-merge")
+        || has_git_path("rebase-apply")
+    {
+        git(root, &["rebase", "--abort"])?;
+        return Ok(());
+    }
+    if git(root, &["rev-parse", "--verify", "CHERRY_PICK_HEAD"]).is_ok() {
+        git(root, &["cherry-pick", "--abort"])?;
+        return Ok(());
+    }
+    if git(root, &["rev-parse", "--verify", "REVERT_HEAD"]).is_ok() {
+        git(root, &["revert", "--abort"])?;
+        return Ok(());
+    }
+    bail!("no merge, rebase, or cherry-pick in progress")
+}
+
+#[cfg(test)]
+mod abort_tests {
+    use super::*;
+    use crate::{fake::FakeRuntime, local_sessions::LocalSessionHomes, Database, RuntimeConfig};
+    use pockymoe_protocol::{CreateThreadInput, CreateWorkspaceInput, Mode, Provider};
+    use std::sync::Arc;
+
+    fn run_git_cmd(root: &Path, args: &[&str]) -> std::process::Output {
+        Command::new("git")
+            .current_dir(root)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_CONFIG_COUNT")
+            .args([
+                "-c",
+                "core.hooksPath=",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "merge.ff=true",
+                "-c",
+                "user.name=Abort Test",
+                "-c",
+                "user.email=abort@example.invalid",
+            ])
+            .args(args)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .unwrap()
+    }
+
+    fn run_git_ok(root: &Path, args: &[&str]) -> String {
+        let out = run_git_cmd(root, args);
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    async fn setup_conflict_repo() -> (tempfile::TempDir, PathBuf, Arc<Supervisor>, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("conflict-repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repo = std::fs::canonicalize(repo).unwrap();
+        run_git_ok(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("guide.md"), "# Guide\nbase line\n").unwrap();
+        run_git_ok(&repo, &["add", "guide.md"]);
+        run_git_ok(&repo, &["commit", "-qm", "base"]);
+
+        run_git_ok(&repo, &["checkout", "-qb", "incoming"]);
+        std::fs::write(repo.join("guide.md"), "# Guide\nincoming line\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "incoming change"]);
+
+        run_git_ok(&repo, &["checkout", "-q", "main"]);
+        std::fs::write(repo.join("guide.md"), "# Guide\ncurrent line\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "current change"]);
+
+        let config = RuntimeConfig {
+            treer_enabled: false,
+            host_mode: Default::default(),
+            mode: Mode::Local,
+            host: "127.0.0.1".into(),
+            port: 0,
+            workspace_root: dir.path().into(),
+            database_url: dir.path().join("state.sqlite"),
+            app_name: "test".into(),
+            app_version: "test".into(),
+            environment: "test".into(),
+            auth_required: false,
+            admin_username: None,
+            admin_password: None,
+            session_secret: None,
+            relay_server_url: None,
+            web_origin: None,
+            relay_agent_token: None,
+            enabled_providers: vec![Provider::Codex],
+            acp_command: None,
+            acp_startup_timeout_ms: 1000,
+            fake_runtime: true,
+            supervisor_restart_strategy: Default::default(),
+        };
+        let db = Database::open(&config.database_url).unwrap();
+        let state = Arc::new(
+            Supervisor::new(
+                config,
+                db,
+                vec![Arc::new(FakeRuntime::new(Provider::Codex))],
+            )
+            .with_local_session_homes(LocalSessionHomes {
+                codex_home: dir.path().join("codex"),
+                grok_home: dir.path().join("grok"),
+                claude_home: dir.path().join("claude"),
+            }),
+        );
+        let ws = state
+            .create_workspace(CreateWorkspaceInput {
+                abs_path: Some(repo.to_string_lossy().into_owned()),
+                git_url: None,
+                label: Some("Conflict Repo".into()),
+            })
+            .unwrap();
+        let thread = state
+            .create_thread(CreateThreadInput {
+                workspace_id: ws.id,
+                provider: Some(Provider::Codex),
+                agent_id: None,
+                model: "ios-e2e-stream".into(),
+                reasoning_effort: None,
+                approval_mode: "yolo".into(),
+                title: Some("Conflict Test".into()),
+                parent_thread_id: None,
+            })
+            .await
+            .unwrap();
+        (dir, repo, state, thread.id)
+    }
+
+    #[tokio::test]
+    async fn abort_action_cancels_merge_rebase_and_cherry_pick_conflicts() {
+        let (_dir, repo, state, thread) = setup_conflict_repo().await;
+
+        // 1. No operation in progress -> returns an error.
+        let none_err = state
+            .worktree_git_write(&thread, "abort", &json!({}))
+            .unwrap_err();
+        assert!(
+            none_err.to_string().contains("no merge"),
+            "unexpected error: {none_err}"
+        );
+
+        // 2. Merge conflict -> abort restores clean tree and clears operation + conflicted list.
+        let merge = run_git_cmd(&repo, &["merge", "--no-ff", "incoming"]);
+        assert!(
+            !merge.status.success(),
+            "expected merge conflict, stdout={} stderr={}",
+            String::from_utf8_lossy(&merge.stdout),
+            String::from_utf8_lossy(&merge.stderr)
+        );
+        let conflicted = state.worktree_git_status(&thread, None).unwrap();
+        assert_eq!(
+            conflicted["operation"],
+            "merge",
+            "merge stdout={} stderr={} status={conflicted}",
+            String::from_utf8_lossy(&merge.stdout),
+            String::from_utf8_lossy(&merge.stderr)
+        );
+        assert_eq!(conflicted["conflicted"], json!(["guide.md"]));
+
+        let aborted = state
+            .worktree_git_write(&thread, "abort", &json!({}))
+            .unwrap();
+        assert!(aborted["status"]["operation"].is_null());
+        assert_eq!(aborted["status"]["conflicted"], json!([]));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("guide.md")).unwrap(),
+            "# Guide\ncurrent line\n"
+        );
+
+        // 3. Rebase conflict -> abort restores clean tree.
+        let rebase = run_git_cmd(&repo, &["rebase", "incoming"]);
+        assert!(
+            !rebase.status.success(),
+            "expected rebase conflict, stdout={} stderr={}",
+            String::from_utf8_lossy(&rebase.stdout),
+            String::from_utf8_lossy(&rebase.stderr)
+        );
+        let rebase_status = state.worktree_git_status(&thread, None).unwrap();
+        assert_eq!(
+            rebase_status["operation"],
+            "rebase",
+            "rebase stdout={} stderr={} status={rebase_status}",
+            String::from_utf8_lossy(&rebase.stdout),
+            String::from_utf8_lossy(&rebase.stderr)
+        );
+        let aborted_rebase = state
+            .worktree_git_write(&thread, "abort", &json!({}))
+            .unwrap();
+        assert!(aborted_rebase["status"]["operation"].is_null());
+        assert_eq!(aborted_rebase["status"]["conflicted"], json!([]));
+
+        // 4. Cherry-pick conflict -> abort restores clean tree.
+        let incoming_sha = run_git_ok(&repo, &["rev-parse", "incoming"]);
+        let pick = run_git_cmd(&repo, &["cherry-pick", &incoming_sha]);
+        assert!(
+            !pick.status.success(),
+            "expected cherry-pick conflict, stdout={} stderr={}",
+            String::from_utf8_lossy(&pick.stdout),
+            String::from_utf8_lossy(&pick.stderr)
+        );
+        let pick_status = state.worktree_git_status(&thread, None).unwrap();
+        assert_eq!(
+            pick_status["operation"],
+            "cherryPick",
+            "pick stdout={} stderr={} status={pick_status}",
+            String::from_utf8_lossy(&pick.stdout),
+            String::from_utf8_lossy(&pick.stderr)
+        );
+        let aborted_pick = state
+            .worktree_git_write(&thread, "abort", &json!({}))
+            .unwrap();
+        assert!(aborted_pick["status"]["operation"].is_null());
+        assert_eq!(aborted_pick["status"]["conflicted"], json!([]));
+    }
 }
