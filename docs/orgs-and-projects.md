@@ -60,7 +60,7 @@ the public key.
 | Attachment | Device owner's account key | `{version, attachmentId, deviceId, ownerAccountKeyId, orgId, projectId, rosterPin: {revision, rosterHash}, scope: "device" \| "workspace", workspaceId, ceiling: {threadAccess: "read" \| "control", workspaceAccess: "none" \| "read" \| "write", canCreateThreads}, requireApproval, createdAt, expiresAt, signature}` |
 | Membership certificate | An admin | `{version, orgId, projectId, member, role: "viewer" \| "contributor", issuedAt, rosterRevision, signerAccountKeyId, signature}` |
 | Owner approval | Device owner's account key | `{version, attachmentId, orgId, projectId, memberAccountKeyId, certificateHash, approvedAt, ownerAccountKeyId, signature}` |
-| Org revocation | An admin | `{version, orgId, kind: "membership" \| "attachment" \| "project" \| "channel", subjectId, revokedAt, rosterRevision, signerAccountKeyId, signature}` |
+| Org revocation | An admin | `{version, orgId, kind: "membership" \| "attachment" \| "project" \| "channel" \| "sandbox" \| "provisioner", subjectId, revokedAt, rosterRevision, signerAccountKeyId, signature}` |
 | Project channel | An admin | `{version, channelId, orgId, projectA, projectB, direction: "both" \| "aToB", createdAt, rosterRevision, signerAccountKeyId, signature}` |
 
 `rosterRevision` is the roster revision that the signing admin's browser held.
@@ -158,7 +158,10 @@ certificate for the same member, including a role change, needs a new approval.
 
 **Revocation subjects.** `membership`: `{projectId}/{accountKeyId}`;
 `attachment`: `attachmentId`; `project`: `projectId` (the project is closed, and
-all of its attachments, memberships and channels end); `channel`: `channelId`.
+all of its attachments, memberships and channels end); `channel`: `channelId`;
+`sandbox`: `{sandboxId}/{revision}`, which the sandbox's assignee may also
+sign; `provisioner`: the delegation's hash. Both have their own rules
+([sandboxes](sandboxes.md#verification-rules)).
 
 **Channels** join two different projects of the same org. `both` is two-way and
 lists the projects in ascending order, so a pair has one form; `aToB` lets only

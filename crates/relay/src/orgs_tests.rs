@@ -2230,3 +2230,32 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
         .unwrap();
     assert_eq!(attachments, 0);
 }
+
+#[tokio::test]
+async fn sandbox_revocations_are_refused_until_the_relay_serves_sandboxes() {
+    let f = Fixture::new("orgs-sandbox-revocation").await;
+    let (org, _) = f.org().await;
+    for (kind, subject) in [
+        (RevocationKind::Sandbox, "CQkJCQkJCQkJCQkJCQkJCQ/1"),
+        (
+            RevocationKind::Provisioner,
+            "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+        ),
+    ] {
+        let r = revocation(&org, kind, subject, now_ms(), "founder", 1);
+        let (status, body) = f
+            .call(
+                Method::POST,
+                &format!("/relay/orgs/{org}/revocations"),
+                "founder",
+                Some(json!({"revocations": [v(&r)]})),
+            )
+            .await;
+        assert_eq!(
+            (status, code_of(&body)),
+            (StatusCode::BAD_REQUEST, Some("bad_request"))
+        );
+    }
+    let stored: i64 = f.sql("SELECT COUNT(*) FROM relay_org_revocations").await;
+    assert_eq!(stored, 0);
+}
