@@ -1745,8 +1745,26 @@ fn head_of(state: &Supervisor, id: &str) -> Result<(Held, SandboxRecord)> {
 // ---------------------------------------------------------------------------
 // Device tokens (`relay.sandbox-token`)
 
-type Tokens = std::sync::Mutex<std::collections::HashMap<(String, String), String>>;
+/// One `relay.sandbox-token` delivery. Never logged or answered.
+#[derive(Clone)]
+struct Delivery {
+    delivery_id: String,
+    org_id: String,
+    device_id: String,
+    token: String,
+    record_hash: Option<String>,
+}
+
+type Tokens = std::sync::Mutex<std::collections::HashMap<(String, String), Delivery>>;
 static TOKENS: std::sync::OnceLock<Tokens> = std::sync::OnceLock::new();
+/// Deliveries kept per database for sandboxes P does not hold yet (a token
+/// can arrive before the browser's create).
+const MAX_PENDING_DELIVERIES: usize = 256;
+
+fn tokens() -> std::sync::MutexGuard<'static, std::collections::HashMap<(String, String), Delivery>>
+{
+    TOKENS.get_or_init(Default::default).lock().unwrap()
+}
 
 fn token_key(state: &Supervisor, sandbox_id: &str) -> (String, String) {
     (
@@ -1755,59 +1773,88 @@ fn token_key(state: &Supervisor, sandbox_id: &str) -> (String, String) {
     )
 }
 
-/// The one way a device token reaches this provisioner: the relay sends it
-/// over P's tunnel, never through a browser. It is kept in memory until a
-/// create or reassignment hands it to `SandboxManager` (which keeps it in the
-/// private sidecar), and acknowledged only then, so the relay delivers it again
-/// after a restart. Answers whether the frame named a sandbox P holds.
+/// The one way a device token reaches this provisioner: the relay's
+/// `relay.sandbox-token` over P's tunnel, never a browser request. The newest
+/// delivery per sandbox replaces older ones. It is kept in memory, also for a
+/// sandbox whose create has not arrived yet, until a create or reassignment
+/// hands it to `SandboxManager` (which keeps it in the private sidecar), and
+/// acknowledged only then; the relay sends unacknowledged deliveries again on
+/// every reconnect. Answers whether the delivery was kept.
 pub(crate) fn accept_token(state: &Arc<Supervisor>, message: &Value) -> bool {
-    let (Some(sandbox_id), Some(token)) = (
-        message["sandboxId"].as_str(),
-        message["deviceToken"].as_str(),
+    let text = |key: &str| {
+        message[key]
+            .as_str()
+            .filter(|v| !v.is_empty() && v.len() <= 4096)
+            .map(str::to_owned)
+    };
+    let (Some(delivery_id), Some(org_id), Some(sandbox_id), Some(device_id), Some(token)) = (
+        text("deliveryId"),
+        text("orgId"),
+        text("sandboxId"),
+        text("deviceId"),
+        text("token"),
     ) else {
         return false;
     };
-    let held = state
-        .db
-        .with(|c| held(c, sandbox_id))
-        .ok()
-        .flatten()
-        .is_some();
-    if !held || token.is_empty() || token.len() > 4096 {
+    if resource_id(&sandbox_id).is_err() || !token.bytes().all(|b| b.is_ascii_graphic()) {
         return false;
     }
-    TOKENS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .insert(token_key(state, sandbox_id), token.to_owned());
-    spawn(state, Some(Job::Token(sandbox_id.to_owned())));
+    let record_hash = text("recordHash");
+    let ours = state
+        .db
+        .with(|c| Ok(delegation_row(c)?.is_some_and(|(d, _)| d.org_id == org_id)))
+        .unwrap_or(false);
+    if !ours {
+        return false;
+    }
+    let key = token_key(state, &sandbox_id);
+    {
+        let mut all = tokens();
+        let pending = all.keys().filter(|(db, _)| *db == key.0).count();
+        if !all.contains_key(&key) && pending >= MAX_PENDING_DELIVERIES {
+            return false;
+        }
+        all.insert(
+            key,
+            Delivery {
+                delivery_id,
+                org_id,
+                device_id,
+                token,
+                record_hash,
+            },
+        );
+    }
+    spawn(state, Some(Job::Token(sandbox_id)));
     true
 }
 
-fn ack_token(state: &Supervisor, sandbox_id: &str) {
-    TOKENS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .remove(&token_key(state, sandbox_id));
+/// Acknowledge a delivery once its token is kept (or not needed), unless a
+/// newer one superseded it meanwhile.
+fn ack_token(state: &Supervisor, sandbox_id: &str, delivery_id: &str) {
+    {
+        let mut all = tokens();
+        let key = token_key(state, sandbox_id);
+        if all.get(&key).is_some_and(|d| d.delivery_id == delivery_id) {
+            all.remove(&key);
+        }
+    }
     crate::peer_link::send_to_relay(
         state,
-        json!({"type": "relay.sandbox-token.ack", "sandboxId": sandbox_id}),
+        json!({"type": "relay.sandbox-token.ack", "deliveryId": delivery_id}),
     );
 }
 
-/// Deploy what waits for a token: a new sandbox, or a reassignment to the
-/// head's assignee. A token for a sandbox that waits for none is acknowledged
-/// and dropped (the running container keeps the one it has).
+/// Deploy what waits for a token: a new sandbox (the browser's create, before
+/// or after the delivery), or a reassignment to the head's assignee (the
+/// browser's record request, before or after it). A delivery with a
+/// `recordHash` serves only that head; until P holds it, the delivery waits.
+/// A delivery the sandbox no longer needs (its container already runs for the
+/// head's assignee) is acknowledged and dropped.
 async fn use_token(state: &Supervisor, sandbox_id: &str) {
-    let Some(token) = TOKENS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .get(&token_key(state, sandbox_id))
-        .cloned()
-    else {
+    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = ONE.lock().await;
+    let Some(delivery) = tokens().get(&token_key(state, sandbox_id)).cloned() else {
         return;
     };
     let row = state.db.with(|c| {
@@ -1818,16 +1865,47 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
         )
         .optional()?)
     });
+    // Not held yet: the create will use it.
     let Ok(Some((awaiting, name, keep_work, closed))) = row else {
         return;
     };
     let Ok((h, head)) = head_of(state, sandbox_id) else {
         return;
     };
-    if closed || awaiting.is_none() {
-        ack_token(state, sandbox_id);
+    if delivery.org_id != h.org_id || delivery.device_id != head.device_id {
+        tracing::warn!(
+            sandbox_id,
+            "a device token delivery names another org or device; ignored"
+        );
+        tokens().remove(&token_key(state, sandbox_id));
         return;
     }
+    if delivery
+        .record_hash
+        .as_ref()
+        .is_some_and(|hash| *hash != org::sandbox_record_hash(&head))
+    {
+        // Minted for a head P does not hold yet.
+        return;
+    }
+    let manager = state.environments.sandboxes();
+    if closed {
+        ack_token(state, sandbox_id, &delivery.delivery_id);
+        return;
+    }
+    if awaiting.is_none() {
+        let current = manager
+            .get(&h.resource_id)
+            .is_ok_and(|d| d.account_key == head.assignee.account_public_key);
+        if current {
+            ack_token(state, sandbox_id, &delivery.delivery_id);
+        }
+        // Otherwise the browser's record request (with its keepWorkspace
+        // choice) has not arrived yet; it runs this again.
+        return;
+    }
+    let token = delivery.token.clone();
+    let delivery_id = delivery.delivery_id.clone();
     let connection = state
         .db
         .with(|c| Ok(delegation_row(c)?.map(|(_, connection)| connection)));
@@ -1859,7 +1937,7 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
             send_state(state, sandbox_id, &created, "create");
             // The token is in the sidecar now.
             clear_awaiting(state, sandbox_id)?;
-            ack_token(state, sandbox_id);
+            ack_token(state, sandbox_id, &delivery_id);
             manager.start(&h.resource_id).await
         }
         .await;
@@ -1883,7 +1961,7 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
             // Only now is the token in the sidecar; a failure keeps it here
             // and the request pending for another attempt.
             clear_awaiting(state, sandbox_id)?;
-            ack_token(state, sandbox_id);
+            ack_token(state, sandbox_id, &delivery_id);
             Ok(reassigned)
         }
         .await;

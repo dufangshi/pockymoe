@@ -213,12 +213,30 @@ impl Lab {
         )
         .await
     }
-    /// The relay delivers a device token over P's tunnel.
-    fn token(&self, token: &str) -> bool {
+    /// The relay delivers a device token over P's tunnel, for `head` (or at
+    /// creation, `None`). Answers the delivery ID when P kept it.
+    fn deliver(&self, token: &str, head: Option<&SandboxRecord>) -> Option<String> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        let id = format!(
+            "00000000-0000-4000-8000-{:012}",
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        );
         accept_token(
             &self.env.state,
-            &json!({"type": "relay.sandbox-token", "sandboxId": sandbox_id(), "deviceToken": token}),
+            &json!({"type": "relay.sandbox-token", "deliveryId": id, "orgId": ORG,
+                "sandboxId": sandbox_id(), "deviceId": SANDBOX_DEVICE, "token": token,
+                "recordHash": head.map(org::sandbox_record_hash)}),
         )
+        .then_some(id)
+    }
+    fn token(&self, token: &str) -> bool {
+        self.deliver(token, None).is_some()
+    }
+    fn acks(&mut self) -> Vec<String> {
+        self.frames_of("relay.sandbox-token.ack")
+            .iter()
+            .map(|f| f["deliveryId"].as_str().unwrap().to_owned())
+            .collect()
     }
     fn resource(&self) -> Option<SandboxResourceDto> {
         self.env
@@ -467,7 +485,7 @@ async fn a_removed_admin_and_a_former_assignee_are_refused() {
         lab.resource().unwrap().account_key,
         account("bob").account_public_key
     );
-    assert!(lab.token("rcd_carol-token"));
+    assert!(lab.deliver("rcd_carol-token", Some(&r2)).is_some());
     // Fresh state for carol: the reassignment deploys her key and token.
     lab.wait_assignee("carol").await;
     let deployed = lab.running_env().unwrap();
@@ -535,7 +553,7 @@ async fn hand_offs_check_the_target_and_a_fork_freezes_them_until_an_admin_signs
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["reassigning"], true);
-    assert!(lab.token("rcd_carol"));
+    assert!(lab.deliver("rcd_carol", Some(&to_carol)).is_some());
     assert_eq!(lab.held().history.len(), 2);
     assert!(!lab.held().frozen);
     lab.wait_assignee("carol").await;
@@ -932,33 +950,111 @@ async fn the_heartbeat_summary_is_coarse_and_only_on_a_sandbox() {
 #[tokio::test]
 async fn device_tokens_come_only_from_the_relay_frame_and_are_acknowledged_once_kept() {
     let (mut lab, _admin, _bob) = Lab::running().await;
-    // The token reached the container and P acknowledged it.
+    // The token reached the container and P acknowledged that delivery.
     assert_eq!(
         lab.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
         TOKEN
     );
     let acks = lab.frames_of("relay.sandbox-token.ack");
     assert_eq!(acks.len(), 1, "{acks:?}");
-    assert_eq!(acks[0]["sandboxId"], sandbox_id());
+    assert!(acks[0]["deliveryId"].is_string());
     assert!(!acks[0].to_string().contains(TOKEN));
-    // A token for a sandbox P does not hold is ignored.
+    let (_, body) = owner_call(&lab.env, "GET", "/api/transport/sandboxes", json!({})).await;
+    assert!(!body.to_string().contains(TOKEN), "never answered");
+    // A delivery for another org is not P's.
     assert!(!accept_token(
         &lab.env.state,
-        &json!({"type": "relay.sandbox-token", "sandboxId": B64.encode([6u8; 16]), "deviceToken": "x"}),
+        &json!({"type": "relay.sandbox-token", "deliveryId": "d", "orgId": "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a",
+            "sandboxId": sandbox_id(), "deviceId": SANDBOX_DEVICE, "token": "x", "recordHash": null}),
     ));
-    // One for a sandbox that waits for none is acknowledged and dropped.
-    assert!(lab.token("rcd_unused"));
-    let mut acked = false;
+    // A re-delivery for the running head is acknowledged and changes nothing.
+    let head = lab.held().history.last().cloned().unwrap();
+    let again = lab.deliver("rcd_redelivered", Some(&head)).unwrap();
+    let mut acked = Vec::new();
     for _ in 0..100 {
-        if !lab.frames_of("relay.sandbox-token.ack").is_empty() {
-            acked = true;
+        acked.extend(lab.acks());
+        if !acked.is_empty() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
-    assert!(acked);
+    assert_eq!(acked, [again]);
     assert_eq!(
         lab.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
         TOKEN
     );
+}
+
+#[tokio::test]
+async fn a_token_that_arrives_before_the_create_waits_and_the_newest_delivery_wins() {
+    let mut lab = Lab::new().await;
+    assert_eq!(lab.designate().await.0, 200);
+    let (admin, _) = lab.browser("admin2").await;
+    // Two deliveries before the browser's create: the second supersedes.
+    let old = lab.deliver("rcd_old", None).unwrap();
+    let newest = lab.deliver("rcd_newest", None).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(lab.resource().is_none());
+    assert!(
+        lab.acks().is_empty(),
+        "nothing is acknowledged before it is kept"
+    );
+    let (status, body) = lab
+        .create(
+            &admin,
+            &record("bob", "admin2", SANDBOX_DEVICE, Some(DEVICE)),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    lab.wait(SandboxResourceState::Running).await;
+    assert_eq!(
+        lab.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
+        "rcd_newest"
+    );
+    let acks = lab.acks();
+    assert_eq!(acks, [newest], "only the current delivery: {acks:?}");
+    assert!(!acks.contains(&old));
+}
+
+#[tokio::test]
+async fn a_reassignment_token_waits_for_its_record_in_either_order() {
+    let (mut lab, _admin, _bob) = Lab::running().await;
+    lab.acks();
+    let r1 = lab.held().history[0].clone();
+    let r2 = next(&r1, "carol", "owner");
+    // The rotated token first, minted for r2, which P does not hold yet.
+    let delivery = lab.deliver("rcd_carol_first", Some(&r2)).unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        lab.resource().unwrap().account_key,
+        account("bob").account_public_key
+    );
+    assert!(lab.acks().is_empty());
+    // Then the record, with the keepWorkspace choice.
+    let (status, body) = owner_call(
+        &lab.env,
+        "PUT",
+        &path("/record"),
+        json!({"record": r2, "keepWorkspace": true}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    lab.wait_assignee("carol").await;
+    assert_eq!(
+        lab.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
+        "rcd_carol_first"
+    );
+    assert!(
+        lab.volumes().iter().any(|v| v.ends_with("-work")),
+        "the work volume was kept"
+    );
+    let mut acks = Vec::new();
+    for _ in 0..100 {
+        acks.extend(lab.acks());
+        if !acks.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(acks, [delivery]);
 }

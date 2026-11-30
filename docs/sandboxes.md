@@ -271,14 +271,21 @@ does not matter whether the record reached P through the browser or through
 org state first.
 
 **Device tokens.** A browser never carries a sandbox's device token. The relay
-sends it to P over P's tunnel, `{"type": "relay.sandbox-token", "sandboxId",
-"deviceToken"}`, and P acknowledges with `{"type":
-"relay.sandbox-token.ack", "sandboxId"}` once `SandboxManager` holds it in the
-private sidecar: after the create, or after a successful reassignment. Until
-then P keeps it in memory only; a failure keeps the request pending and the
-token unacknowledged, so the relay delivers it again. A token for a sandbox P
-does not hold is ignored; one for a sandbox that waits for none is acknowledged
-and dropped. `accept_token` is the only intake.
+sends it to P over P's tunnel (`relay.sandbox-token` `{deliveryId, orgId,
+sandboxId, deviceId, token, recordHash}`, see the relay contract) and P answers
+`{"type": "relay.sandbox-token.ack", deliveryId}` once `SandboxManager` holds
+the token in the private sidecar: after the create, or after a successful
+reassignment. Until then P keeps the newest delivery per sandbox in memory
+only (a newer one replaces an older one, which is never acknowledged), at most
+256 for sandboxes it does not hold yet; the relay sends unacknowledged
+deliveries again on every reconnect. P takes a delivery only for the org it
+provisions, and uses it only when its `deviceId` is the head's and its
+`recordHash` is `null` (creation) or the hash of the head P holds; a token
+minted for a newer head waits until that record arrives. So the token and the
+browser's create or record request may come in either order. A delivery the
+sandbox no longer needs (its container already runs for the head's assignee,
+or it is closed) is acknowledged and dropped. `accept_token` is the only
+intake; the token is never logged or answered.
 
 **Deleting.** A `sandbox` revocation is checked with
 `verify_sandbox_revocation` (`Admission::New`) against P's held history and
