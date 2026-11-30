@@ -2,7 +2,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Result};
-use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, Timelike, Utc};
+use chrono::{
+    DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone,
+    Timelike, Utc,
+};
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -48,23 +51,97 @@ impl Zone {
             Self::Offset(zone) => at.with_timezone(zone).weekday().num_days_from_monday() as usize,
         }
     }
+
+    fn local_dt(&self, at: DateTime<Utc>) -> NaiveDateTime {
+        match self {
+            Self::Iana(zone) => at.with_timezone(zone).naive_local(),
+            Self::Offset(zone) => at.with_timezone(zone).naive_local(),
+        }
+    }
+
+    /// Resolve a civil local `(date, hour:00:00)` to a UTC instant.
+    /// Uses `.earliest()` on DST fall-back repeats and advances minute-by-minute
+    /// across a nonexistent spring-forward gap.
+    fn civil_hour_to_utc(&self, date: NaiveDate, hour: u32) -> DateTime<Utc> {
+        let naive = date.and_hms_opt(hour, 0, 0).unwrap();
+        match self {
+            Self::Offset(off) => off
+                .from_local_datetime(&naive)
+                .single()
+                .unwrap()
+                .with_timezone(&Utc),
+            Self::Iana(tz) => match tz.from_local_datetime(&naive) {
+                chrono::LocalResult::Single(dt) => dt.with_timezone(&Utc),
+                chrono::LocalResult::Ambiguous(first, _) => first.with_timezone(&Utc),
+                chrono::LocalResult::None => {
+                    let mut probe = naive + Duration::minutes(1);
+                    for _ in 0..180 {
+                        if let Some(dt) = tz.from_local_datetime(&probe).earliest() {
+                            return dt.with_timezone(&Utc);
+                        }
+                        probe += Duration::minutes(1);
+                    }
+                    naive.and_utc()
+                }
+            },
+        }
+    }
 }
 
 const ORIGINS: [&str; 5] = ["owner", "guest", "agent", "automation", "unknown"];
 const MAX_THREADS: usize = 300;
+pub const CUSTOM_MIN_SECS: i64 = 5 * 60;
+pub const CUSTOM_MAX_SECS: i64 = 365 * 86_400;
 
-fn days(range: &str) -> Result<i64> {
-    match range {
-        "today" => Ok(1),
-        "7d" => Ok(7),
-        "30d" => Ok(30),
-        "all" => Ok(0),
-        _ => bail!("range must be today, 7d, 30d or all"),
+fn parse_custom_bounds(
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<(DateTime<Utc>, DateTime<Utc>)> {
+    let Some(start_raw) = start else {
+        bail!("range=custom requires start and end RFC 3339 timestamps");
+    };
+    let Some(end_raw) = end else {
+        bail!("range=custom requires start and end RFC 3339 timestamps");
+    };
+    let start_dt = DateTime::parse_from_rfc3339(start_raw)
+        .map_err(|_| anyhow::anyhow!("start must be a valid RFC 3339 timestamp"))?
+        .with_timezone(&Utc);
+    let end_dt = DateTime::parse_from_rfc3339(end_raw)
+        .map_err(|_| anyhow::anyhow!("end must be a valid RFC 3339 timestamp"))?
+        .with_timezone(&Utc);
+    let span = end_dt - start_dt;
+    if span < Duration::seconds(CUSTOM_MIN_SECS) || span > Duration::seconds(CUSTOM_MAX_SECS) {
+        bail!("custom window must be between 5 minutes and 365 days");
     }
+    Ok((start_dt, end_dt))
 }
+
+fn is_standard_range(range: &str) -> bool {
+    matches!(range, "1h" | "24h" | "7d" | "30d" | "all" | "today")
+}
+
 pub fn validate_query(range: &str, tz: &str) -> Result<()> {
-    days(range)?;
+    validate_query_bounds(range, tz, None, None)
+}
+
+pub fn validate_query_bounds(
+    range: &str,
+    tz: &str,
+    start: Option<&str>,
+    end: Option<&str>,
+) -> Result<()> {
     Zone::parse(tz)?;
+    if range == "custom" {
+        parse_custom_bounds(start, end)?;
+        return Ok(());
+    }
+    if start.is_some() || end.is_some() {
+        bail!("start and end are only valid when range=custom");
+    }
+    anyhow::ensure!(
+        is_standard_range(range),
+        "range must be 1h, 24h, 7d, 30d, all, today or custom"
+    );
     Ok(())
 }
 pub fn validate_origin(origin: &str) -> Result<()> {
@@ -73,6 +150,398 @@ pub fn validate_origin(origin: &str) -> Result<()> {
         "origin must be all, owner, guest, agent, automation or unknown"
     );
     Ok(())
+}
+
+#[derive(Clone)]
+struct BucketSpec {
+    key: String,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+    partial: bool,
+}
+
+struct WindowPlan {
+    kind: &'static str,
+    granularity: &'static str,
+    window_start: Option<DateTime<Utc>>,
+    window_end: DateTime<Utc>,
+    prev_start: Option<DateTime<Utc>>,
+    prev_end: Option<DateTime<Utc>>,
+    buckets: Vec<BucketSpec>,
+}
+
+fn iso_utc(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+fn prev_6h_slot(date: NaiveDate, hour: u32) -> (NaiveDate, u32) {
+    if hour >= 6 {
+        (date, hour - 6)
+    } else {
+        (date - Duration::days(1), 18)
+    }
+}
+
+fn next_6h_slot(date: NaiveDate, hour: u32) -> (NaiveDate, u32) {
+    if hour < 18 {
+        (date, hour + 6)
+    } else {
+        (date + Duration::days(1), 0)
+    }
+}
+
+fn next_month(year: i32, month: u32) -> (i32, u32) {
+    if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    }
+}
+
+fn floor_5m_utc(zone: &Zone, at: DateTime<Utc>) -> DateTime<Utc> {
+    let local = zone.local_dt(at);
+    let rem = Duration::seconds(((local.minute() % 5) * 60 + local.second()) as i64)
+        + Duration::nanoseconds(local.nanosecond() as i64);
+    at - rem
+}
+
+fn floor_hour_utc(zone: &Zone, at: DateTime<Utc>) -> DateTime<Utc> {
+    let local = zone.local_dt(at);
+    let rem = Duration::seconds((local.minute() * 60 + local.second()) as i64)
+        + Duration::nanoseconds(local.nanosecond() as i64);
+    at - rem
+}
+
+fn build_custom_buckets(
+    zone: &Zone,
+    start_dt: DateTime<Utc>,
+    end_dt: DateTime<Utc>,
+) -> (&'static str, Vec<BucketSpec>) {
+    let span = end_dt - start_dt;
+    let granularity = if span <= Duration::hours(2) {
+        "5m"
+    } else if span <= Duration::hours(48) {
+        "hour"
+    } else if span <= Duration::days(10) {
+        "6h"
+    } else if span <= Duration::days(45) {
+        "day"
+    } else if span <= Duration::days(210) {
+        "week"
+    } else {
+        "month"
+    };
+
+    let mut buckets = Vec::new();
+    match granularity {
+        "5m" | "hour" => {
+            let step = if granularity == "5m" {
+                Duration::minutes(5)
+            } else {
+                Duration::hours(1)
+            };
+            let mut cur = if granularity == "5m" {
+                floor_5m_utc(zone, start_dt)
+            } else {
+                floor_hour_utc(zone, start_dt)
+            };
+            while cur < end_dt {
+                let full_end = cur + step;
+                let eff_start = cur.max(start_dt);
+                let eff_end = full_end.min(end_dt);
+                let partial = eff_start > cur || eff_end < full_end;
+                buckets.push(BucketSpec {
+                    key: iso_utc(cur),
+                    start: eff_start,
+                    end: eff_end,
+                    partial,
+                });
+                cur = full_end;
+            }
+        }
+        "6h" => {
+            let local_start = zone.local_dt(start_dt);
+            let mut slot = (local_start.date(), (local_start.hour() / 6) * 6);
+            loop {
+                let cur = zone.civil_hour_to_utc(slot.0, slot.1);
+                if cur >= end_dt {
+                    break;
+                }
+                let next = next_6h_slot(slot.0, slot.1);
+                let full_end = zone.civil_hour_to_utc(next.0, next.1);
+                let eff_start = cur.max(start_dt);
+                let eff_end = full_end.min(end_dt);
+                let partial = eff_start > cur || eff_end < full_end;
+                buckets.push(BucketSpec {
+                    key: iso_utc(cur),
+                    start: eff_start,
+                    end: eff_end,
+                    partial,
+                });
+                slot = next;
+            }
+        }
+        "day" => {
+            let mut d = zone.date(start_dt);
+            loop {
+                let cur = zone.civil_hour_to_utc(d, 0);
+                if cur >= end_dt {
+                    break;
+                }
+                let next_d = d + Duration::days(1);
+                let full_end = zone.civil_hour_to_utc(next_d, 0);
+                let eff_start = cur.max(start_dt);
+                let eff_end = full_end.min(end_dt);
+                let partial = eff_start > cur || eff_end < full_end;
+                buckets.push(BucketSpec {
+                    key: d.to_string(),
+                    start: eff_start,
+                    end: eff_end,
+                    partial,
+                });
+                d = next_d;
+            }
+        }
+        "week" => {
+            let mut d = week_monday(zone.date(start_dt));
+            loop {
+                let cur = zone.civil_hour_to_utc(d, 0);
+                if cur >= end_dt {
+                    break;
+                }
+                let next_d = d + Duration::days(7);
+                let full_end = zone.civil_hour_to_utc(next_d, 0);
+                let eff_start = cur.max(start_dt);
+                let eff_end = full_end.min(end_dt);
+                let partial = eff_start > cur || eff_end < full_end;
+                buckets.push(BucketSpec {
+                    key: d.to_string(),
+                    start: eff_start,
+                    end: eff_end,
+                    partial,
+                });
+                d = next_d;
+            }
+        }
+        _ => {
+            let sd = zone.date(start_dt);
+            let (mut y, mut m) = (sd.year(), sd.month());
+            loop {
+                let cur_d = NaiveDate::from_ymd_opt(y, m, 1).unwrap();
+                let cur = zone.civil_hour_to_utc(cur_d, 0);
+                if cur >= end_dt {
+                    break;
+                }
+                let (ny, nm) = next_month(y, m);
+                let next_d = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap();
+                let full_end = zone.civil_hour_to_utc(next_d, 0);
+                let eff_start = cur.max(start_dt);
+                let eff_end = full_end.min(end_dt);
+                let partial = eff_start > cur || eff_end < full_end;
+                buckets.push(BucketSpec {
+                    key: format!("{y:04}-{m:02}"),
+                    start: eff_start,
+                    end: eff_end,
+                    partial,
+                });
+                y = ny;
+                m = nm;
+            }
+        }
+    }
+    (granularity, buckets)
+}
+
+fn build_window_plan(
+    range: &str,
+    zone: &Zone,
+    now: DateTime<Utc>,
+    custom_bounds: Option<(DateTime<Utc>, DateTime<Utc>)>,
+) -> Result<WindowPlan> {
+    match range {
+        "1h" => {
+            let floored = floor_5m_utc(zone, now);
+            let (last_start, last_partial) = if floored == now {
+                (now - Duration::minutes(5), false)
+            } else {
+                (floored, true)
+            };
+            let buckets: Vec<BucketSpec> = (0..12)
+                .map(|i| {
+                    let b_start = last_start - Duration::minutes(5 * (11 - i));
+                    let full_end = b_start + Duration::minutes(5);
+                    let partial = i == 11 && last_partial;
+                    BucketSpec {
+                        key: iso_utc(b_start),
+                        start: b_start,
+                        end: full_end.min(now),
+                        partial,
+                    }
+                })
+                .collect();
+            let ws = buckets[0].start;
+            let elapsed = now - ws;
+            Ok(WindowPlan {
+                kind: "rolling",
+                granularity: "5m",
+                window_start: Some(ws),
+                window_end: now,
+                prev_start: Some(ws - elapsed),
+                prev_end: Some(ws),
+                buckets,
+            })
+        }
+        "24h" => {
+            let floored = floor_hour_utc(zone, now);
+            let (last_start, last_partial) = if floored == now {
+                (now - Duration::hours(1), false)
+            } else {
+                (floored, true)
+            };
+            let buckets: Vec<BucketSpec> = (0..24)
+                .map(|i| {
+                    let b_start = last_start - Duration::hours(23 - i);
+                    let full_end = b_start + Duration::hours(1);
+                    let partial = i == 23 && last_partial;
+                    BucketSpec {
+                        key: iso_utc(b_start),
+                        start: b_start,
+                        end: full_end.min(now),
+                        partial,
+                    }
+                })
+                .collect();
+            let ws = buckets[0].start;
+            let elapsed = now - ws;
+            Ok(WindowPlan {
+                kind: "rolling",
+                granularity: "hour",
+                window_start: Some(ws),
+                window_end: now,
+                prev_start: Some(ws - elapsed),
+                prev_end: Some(ws),
+                buckets,
+            })
+        }
+        "7d" => {
+            let local_now = zone.local_dt(now);
+            let cur_slot = (local_now.date(), (local_now.hour() / 6) * 6);
+            let cur_utc = zone.civil_hour_to_utc(cur_slot.0, cur_slot.1);
+            let (last_slot, last_partial) = if cur_utc == now {
+                (prev_6h_slot(cur_slot.0, cur_slot.1), false)
+            } else {
+                (cur_slot, true)
+            };
+            let mut slots = Vec::with_capacity(28);
+            let mut s = last_slot;
+            for _ in 0..28 {
+                slots.push(s);
+                s = prev_6h_slot(s.0, s.1);
+            }
+            slots.reverse();
+            let buckets: Vec<BucketSpec> = slots
+                .into_iter()
+                .enumerate()
+                .map(|(i, (d, h))| {
+                    let b_start = zone.civil_hour_to_utc(d, h);
+                    let ns = next_6h_slot(d, h);
+                    let full_end = zone.civil_hour_to_utc(ns.0, ns.1);
+                    let partial = i == 27 && last_partial;
+                    BucketSpec {
+                        key: iso_utc(b_start),
+                        start: b_start,
+                        end: full_end.min(now),
+                        partial,
+                    }
+                })
+                .collect();
+            let ws = buckets[0].start;
+            let elapsed = now - ws;
+            Ok(WindowPlan {
+                kind: "rolling",
+                granularity: "6h",
+                window_start: Some(ws),
+                window_end: now,
+                prev_start: Some(ws - elapsed),
+                prev_end: Some(ws),
+                buckets,
+            })
+        }
+        "30d" => {
+            let today = zone.date(now);
+            let today_utc = zone.civil_hour_to_utc(today, 0);
+            let (last_day, last_partial) = if today_utc == now {
+                (today - Duration::days(1), false)
+            } else {
+                (today, true)
+            };
+            let buckets: Vec<BucketSpec> = (0..30)
+                .map(|i| {
+                    let d = last_day - Duration::days(29 - i);
+                    let b_start = zone.civil_hour_to_utc(d, 0);
+                    let full_end = zone.civil_hour_to_utc(d + Duration::days(1), 0);
+                    let partial = i == 29 && last_partial;
+                    BucketSpec {
+                        key: d.to_string(),
+                        start: b_start,
+                        end: full_end.min(now),
+                        partial,
+                    }
+                })
+                .collect();
+            let ws = buckets[0].start;
+            let elapsed = now - ws;
+            Ok(WindowPlan {
+                kind: "rolling",
+                granularity: "day",
+                window_start: Some(ws),
+                window_end: now,
+                prev_start: Some(ws - elapsed),
+                prev_end: Some(ws),
+                buckets,
+            })
+        }
+        "today" => {
+            let today = zone.date(now);
+            let yesterday = today - Duration::days(1);
+            let ws = zone.civil_hour_to_utc(today, 0);
+            let ps = zone.civil_hour_to_utc(yesterday, 0);
+            Ok(WindowPlan {
+                kind: "calendar",
+                granularity: "hour",
+                window_start: Some(ws),
+                window_end: now,
+                prev_start: Some(ps),
+                prev_end: Some(ws),
+                buckets: Vec::new(),
+            })
+        }
+        "all" => Ok(WindowPlan {
+            kind: "all",
+            granularity: "day",
+            window_start: None,
+            window_end: now,
+            prev_start: None,
+            prev_end: None,
+            buckets: Vec::new(),
+        }),
+        "custom" => {
+            let (start_dt, end_dt) =
+                custom_bounds.ok_or_else(|| anyhow::anyhow!("missing custom window bounds"))?;
+            let (granularity, buckets) = build_custom_buckets(zone, start_dt, end_dt);
+            let span = end_dt - start_dt;
+            Ok(WindowPlan {
+                kind: "custom",
+                granularity,
+                window_start: Some(start_dt),
+                window_end: end_dt,
+                prev_start: Some(start_dt - span),
+                prev_end: Some(start_dt),
+                buckets,
+            })
+        }
+        _ => bail!("range must be 1h, 24h, 7d, 30d, all, today or custom"),
+    }
 }
 
 #[derive(Serialize)]
@@ -214,13 +683,28 @@ impl SeriesBucketAcc {
         }
     }
 
-    fn into_json(self, key: String) -> Value {
+    fn into_json(
+        self,
+        key: String,
+        start: Option<DateTime<Utc>>,
+        end: Option<DateTime<Utc>>,
+        partial: bool,
+    ) -> Value {
         let mut by_model: Vec<_> = self.by_model.into_iter().collect();
         by_model.sort_by(|a, b| b.1.tokens.cmp(&a.1.tokens).then_with(|| a.0.cmp(&b.0)));
         let mut by_family: Vec<_> = self.by_family.into_iter().collect();
         by_family.sort_by(|a, b| b.1.tokens.cmp(&a.1.tokens).then_with(|| a.0.cmp(b.0)));
         let mut v = json!(self.totals);
         v["key"] = json!(key);
+        if let Some(s) = start {
+            v["start"] = json!(iso_utc(s));
+        }
+        if let Some(e) = end {
+            v["end"] = json!(iso_utc(e));
+        }
+        if partial {
+            v["partial"] = json!(true);
+        }
         v["byModel"] = json!(by_model
             .into_iter()
             .map(|(model, entry)| {
@@ -276,33 +760,12 @@ struct EfficiencyAcc {
     speed: SpeedAcc,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum RawBucketKey {
+    Index(usize),
     Hour(u32),
     Date(NaiveDate),
 }
-
-impl Ord for RawBucketKey {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (self, other) {
-            (Self::Hour(a), Self::Hour(b)) => a.cmp(b),
-            (Self::Date(a), Self::Date(b)) => a.cmp(b),
-            (Self::Hour(_), Self::Date(_)) => std::cmp::Ordering::Less,
-            (Self::Date(_), Self::Hour(_)) => std::cmp::Ordering::Greater,
-        }
-    }
-}
-impl PartialOrd for RawBucketKey {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl PartialEq for RawBucketKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other) == std::cmp::Ordering::Equal
-    }
-}
-impl Eq for RawBucketKey {}
 
 #[derive(Default, Clone)]
 struct ThreadBucketVal {
@@ -424,7 +887,7 @@ impl ThreadAcc {
         }
     }
 
-    fn into_json(self, granularity: &str) -> Value {
+    fn into_json(self, granularity: &str, specs: &[BucketSpec]) -> Value {
         let mut models: Vec<_> = self.models.into_iter().collect();
         models.sort_by(|a, b| b.1 .0.cmp(&a.1 .0).then_with(|| a.0.cmp(&b.0)));
         if self.is_others {
@@ -432,7 +895,7 @@ impl ThreadAcc {
         }
         let mut collapsed: BTreeMap<String, ThreadBucketVal> = BTreeMap::new();
         for (raw_key, val) in self.buckets {
-            let key = format_bucket_key(raw_key, granularity);
+            let key = format_bucket_key(raw_key, granularity, specs);
             collapsed.entry(key).or_default().merge_from(&val);
         }
         let mut v = json!(self.usage);
@@ -508,8 +971,9 @@ fn week_monday(date: NaiveDate) -> NaiveDate {
     date - Duration::days(date.weekday().num_days_from_monday() as i64)
 }
 
-fn format_bucket_key(raw: RawBucketKey, granularity: &str) -> String {
+fn format_bucket_key(raw: RawBucketKey, granularity: &str, specs: &[BucketSpec]) -> String {
     match raw {
+        RawBucketKey::Index(i) => specs[i].key.clone(),
         RawBucketKey::Hour(h) => format!("{h:02}"),
         RawBucketKey::Date(d) => match granularity {
             "week" => week_monday(d).to_string(),
@@ -521,14 +985,25 @@ fn format_bucket_key(raw: RawBucketKey, granularity: &str) -> String {
 
 impl Supervisor {
     pub fn stats_summary(&self, range: &str, tz: &str) -> Result<Value> {
-        self.stats_summary_with_origin(range, tz, "all")
+        self.stats_summary_with_bounds(range, tz, "all", None, None)
     }
     pub fn stats_summary_with_origin(&self, range: &str, tz: &str, origin: &str) -> Result<Value> {
-        validate_query(range, tz)?;
+        self.stats_summary_with_bounds(range, tz, origin, None, None)
+    }
+    pub fn stats_summary_with_bounds(
+        &self,
+        range: &str,
+        tz: &str,
+        origin: &str,
+        start: Option<&str>,
+        end: Option<&str>,
+    ) -> Result<Value> {
+        validate_query_bounds(range, tz, start, end)?;
         validate_origin(origin)?;
         let catalog = self.model_pricing();
-        self.db
-            .with(|c| summarize_origin(c, range, tz, origin, Utc::now(), &catalog))
+        self.db.with(|c| {
+            summarize_origin_bounds(c, range, tz, origin, start, end, Utc::now(), &catalog)
+        })
     }
 }
 #[cfg(test)]
@@ -539,8 +1014,9 @@ fn summarize(
     now: DateTime<Utc>,
     catalog: &Value,
 ) -> Result<Value> {
-    summarize_origin(c, range, tz, "all", now, catalog)
+    summarize_origin_bounds(c, range, tz, "all", None, None, now, catalog)
 }
+#[cfg(test)]
 fn summarize_origin(
     c: &Connection,
     range: &str,
@@ -549,36 +1025,64 @@ fn summarize_origin(
     now: DateTime<Utc>,
     catalog: &Value,
 ) -> Result<Value> {
+    summarize_origin_bounds(c, range, tz, origin, None, None, now, catalog)
+}
+#[allow(clippy::too_many_arguments)]
+fn summarize_origin_bounds(
+    c: &Connection,
+    range: &str,
+    tz: &str,
+    origin: &str,
+    custom_start: Option<&str>,
+    custom_end: Option<&str>,
+    now: DateTime<Utc>,
+    catalog: &Value,
+) -> Result<Value> {
+    validate_query_bounds(range, tz, custom_start, custom_end)?;
     validate_origin(origin)?;
     let zone = Zone::parse(tz)?;
+    let custom_bounds = if range == "custom" {
+        Some(parse_custom_bounds(custom_start, custom_end)?)
+    } else {
+        None
+    };
+    let plan = build_window_plan(range, &zone, now, custom_bounds)?;
+    let is_finite = plan.window_start.is_some();
+    let has_prebuilt = !plan.buckets.is_empty();
     let today = zone.date(now);
-    let count = days(range)?;
-    let first = (count > 0).then(|| today - Duration::days(count - 1));
-    let prev_first = first.map(|f| f - Duration::days(count));
     // Include the preceding period of equal length in the same bounded index scan.
-    let lower = prev_first
-        .map(|d| (d.and_hms_opt(0, 0, 0).unwrap().and_utc() - Duration::days(1)).to_rfc3339());
+    // Pad SQL bounds by ±1 minute to absorb julianday floating-point rounding; Rust checks exact instants.
+    let lower = plan
+        .prev_start
+        .map(|t| (t - Duration::minutes(1)).to_rfc3339());
+    let upper = (plan.window_end + Duration::minutes(1)).to_rfc3339();
     let mut pricing = CatalogPricing::new(catalog, now);
 
     let mut daily: BTreeMap<String, Bucket> = BTreeMap::new();
-    if let Some(first) = first {
-        for day in 0..count {
-            daily.insert((first + Duration::days(day)).to_string(), Bucket::empty());
+    if range == "today" {
+        daily.insert(today.to_string(), Bucket::empty());
+    } else if let Some(ws) = plan.window_start {
+        let start_d = zone.date(ws);
+        let end_d = zone.date((plan.window_end - Duration::nanoseconds(1)).max(ws));
+        let mut d = start_d;
+        while d <= end_d {
+            daily.insert(d.to_string(), Bucket::empty());
+            d += Duration::days(1);
         }
     }
     let mut hourly =
         (range == "today").then(|| (0..24).map(|_| Bucket::empty()).collect::<Vec<_>>());
+    let mut series_vec: Vec<SeriesBucketAcc> = if has_prebuilt {
+        (0..plan.buckets.len())
+            .map(|_| SeriesBucketAcc::empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut series_raw: BTreeMap<RawBucketKey, SeriesBucketAcc> = BTreeMap::new();
     if range == "today" {
         for hour in 0..24 {
             series_raw.insert(RawBucketKey::Hour(hour), SeriesBucketAcc::empty());
-        }
-    } else if let Some(first) = first {
-        for day in 0..count {
-            series_raw.insert(
-                RawBucketKey::Date(first + Duration::days(day)),
-                SeriesBucketAcc::empty(),
-            );
         }
     }
 
@@ -609,7 +1113,7 @@ fn summarize_origin(
     let mut prev_by_model: BTreeMap<String, PrevGroupSum> = BTreeMap::new();
 
     // Keep a bounded range scan on the expression index for finite ranges.
-    let bounds = if count > 0 {
+    let bounds = if is_finite {
         "julianday(tt.started_at)>=julianday(?1) AND julianday(tt.started_at)<=julianday(?2)"
     } else {
         "(julianday(tt.started_at) IS NULL OR julianday(tt.started_at)<=julianday(?2)) AND ?1 IS NULL"
@@ -625,7 +1129,7 @@ fn summarize_origin(
         WHERE tt.history_copy_of IS NULL AND (?3='all' OR tt.origin=?3) AND {bounds}"
     );
     let mut stmt = c.prepare_cached(&sql)?;
-    let mut query = stmt.query(params![lower, now.to_rfc3339(), origin])?;
+    let mut query = stmt.query(params![lower, upper, origin])?;
     while let Some(row) = query.next()? {
         let started: Option<String> = row.get(1)?;
         let start = started
@@ -633,13 +1137,23 @@ fn summarize_origin(
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|d| d.with_timezone(&Utc));
         let local = start.map(|s| zone.date(s));
-        let in_previous = if count > 0 {
-            let Some(d) = local else { continue };
-            if d > today || d < prev_first.unwrap() {
+        let in_previous = if let Some(ws) = plan.window_start {
+            let Some(s) = start else { continue };
+            if s > plan.window_end {
                 continue;
             }
-            d < first.unwrap()
+            if let Some(ps) = plan.prev_start {
+                if s < ps {
+                    continue;
+                }
+            }
+            s < ws
         } else {
+            if let Some(s) = start {
+                if s > plan.window_end {
+                    continue;
+                }
+            }
             false
         };
 
@@ -730,10 +1244,20 @@ fn summarize_origin(
             per_family.entry(fam).or_default().push(part.clone());
         }
 
-        let bucket_key = match (range, local, start) {
-            ("today", Some(_), Some(s)) => Some(RawBucketKey::Hour(zone.hour(s))),
-            (_, Some(d), _) => Some(RawBucketKey::Date(d)),
-            _ => None,
+        let bucket_key = if has_prebuilt {
+            start.map(|s| {
+                let idx = plan
+                    .buckets
+                    .partition_point(|b| b.start <= s)
+                    .saturating_sub(1);
+                RawBucketKey::Index(idx)
+            })
+        } else {
+            match (range, local, start) {
+                ("today", Some(_), Some(s)) => Some(RawBucketKey::Hour(zone.hour(s))),
+                (_, Some(d), _) => Some(RawBucketKey::Date(d)),
+                _ => None,
+            }
         };
 
         if let Some(local_date) = local {
@@ -746,10 +1270,17 @@ fn summarize_origin(
             }
         }
         if let Some(bk) = bucket_key {
-            series_raw
-                .entry(bk)
-                .or_insert_with(SeriesBucketAcc::empty)
-                .add_turn(&parts, &per_model, &per_family);
+            match bk {
+                RawBucketKey::Index(idx) => {
+                    series_vec[idx].add_turn(&parts, &per_model, &per_family);
+                }
+                _ => {
+                    series_raw
+                        .entry(bk)
+                        .or_insert_with(SeriesBucketAcc::empty)
+                        .add_turn(&parts, &per_model, &per_family);
+                }
+            }
         }
         if let Some(s) = start {
             activity[zone.weekday(s)][zone.hour(s) as usize] += 1;
@@ -874,24 +1405,45 @@ fn summarize_origin(
     }
 
     // Determine series granularity and build zero-filled series buckets.
-    let (series_granularity, series_json) = if range == "today" {
+    let (series_granularity, series_json) = if has_prebuilt {
+        let out: Vec<Value> = series_vec
+            .into_iter()
+            .zip(plan.buckets.iter())
+            .map(|(acc, spec)| {
+                acc.into_json(
+                    spec.key.clone(),
+                    Some(spec.start),
+                    Some(spec.end),
+                    spec.partial,
+                )
+            })
+            .collect();
+        (plan.granularity, out)
+    } else if range == "today" {
+        let cur_hour = zone.hour(now);
+        let cur_partial = floor_hour_utc(&zone, now) < now;
         let out: Vec<Value> = series_raw
             .into_iter()
-            .map(|(k, acc)| acc.into_json(format_bucket_key(k, "hour")))
+            .map(|(k, acc)| {
+                let h = match k {
+                    RawBucketKey::Hour(h) => h,
+                    _ => 0,
+                };
+                acc.into_json(
+                    format_bucket_key(k, "hour", &plan.buckets),
+                    None,
+                    None,
+                    cur_partial && h == cur_hour,
+                )
+            })
             .collect();
         ("hour", out)
-    } else if count > 0 {
-        let out: Vec<Value> = series_raw
-            .into_iter()
-            .map(|(k, acc)| acc.into_json(format_bucket_key(k, "day")))
-            .collect();
-        ("day", out)
     } else {
         let dates: Vec<NaiveDate> = series_raw
             .keys()
             .filter_map(|k| match k {
                 RawBucketKey::Date(d) => Some(*d),
-                RawBucketKey::Hour(_) => None,
+                _ => None,
             })
             .collect();
         if let (Some(&min_d), Some(&max_d)) = (dates.first(), dates.last()) {
@@ -903,12 +1455,18 @@ fn summarize_origin(
             } else {
                 "month"
             };
+            let mut bucket_specs: Vec<(String, DateTime<Utc>, DateTime<Utc>, bool)> = Vec::new();
             let mut buckets: BTreeMap<String, SeriesBucketAcc> = BTreeMap::new();
             match gran {
                 "day" => {
                     let mut d = min_d;
                     while d <= max_d {
-                        buckets.insert(d.to_string(), SeriesBucketAcc::empty());
+                        let b_start = zone.civil_hour_to_utc(d, 0);
+                        let full_end = zone.civil_hour_to_utc(d + Duration::days(1), 0);
+                        let partial = b_start <= now && now < full_end;
+                        let key = d.to_string();
+                        bucket_specs.push((key.clone(), b_start, full_end.min(now), partial));
+                        buckets.insert(key, SeriesBucketAcc::empty());
                         d += Duration::days(1);
                     }
                 }
@@ -916,7 +1474,12 @@ fn summarize_origin(
                     let mut d = week_monday(min_d);
                     let end = week_monday(max_d);
                     while d <= end {
-                        buckets.insert(d.to_string(), SeriesBucketAcc::empty());
+                        let b_start = zone.civil_hour_to_utc(d, 0);
+                        let full_end = zone.civil_hour_to_utc(d + Duration::days(7), 0);
+                        let partial = b_start <= now && now < full_end;
+                        let key = d.to_string();
+                        bucket_specs.push((key.clone(), b_start, full_end.min(now), partial));
+                        buckets.insert(key, SeriesBucketAcc::empty());
                         d += Duration::days(7);
                     }
                 }
@@ -924,26 +1487,33 @@ fn summarize_origin(
                     let (mut y, mut m) = (min_d.year(), min_d.month());
                     let (ey, em) = (max_d.year(), max_d.month());
                     while (y, m) <= (ey, em) {
-                        buckets.insert(format!("{y:04}-{m:02}"), SeriesBucketAcc::empty());
-                        if m == 12 {
-                            y += 1;
-                            m = 1;
-                        } else {
-                            m += 1;
-                        }
+                        let cur_d = NaiveDate::from_ymd_opt(y, m, 1).unwrap();
+                        let (ny, nm) = next_month(y, m);
+                        let next_d = NaiveDate::from_ymd_opt(ny, nm, 1).unwrap();
+                        let b_start = zone.civil_hour_to_utc(cur_d, 0);
+                        let full_end = zone.civil_hour_to_utc(next_d, 0);
+                        let partial = b_start <= now && now < full_end;
+                        let key = format!("{y:04}-{m:02}");
+                        bucket_specs.push((key.clone(), b_start, full_end.min(now), partial));
+                        buckets.insert(key, SeriesBucketAcc::empty());
+                        y = ny;
+                        m = nm;
                     }
                 }
             }
             for (k, acc) in series_raw {
-                let key = format_bucket_key(k, gran);
+                let key = format_bucket_key(k, gran, &plan.buckets);
                 buckets
                     .entry(key)
                     .or_insert_with(SeriesBucketAcc::empty)
                     .merge_from(acc);
             }
-            let out: Vec<Value> = buckets
+            let out: Vec<Value> = bucket_specs
                 .into_iter()
-                .map(|(key, acc)| acc.into_json(key))
+                .map(|(key, b_start, b_end, partial)| {
+                    let acc = buckets.remove(&key).unwrap_or_else(SeriesBucketAcc::empty);
+                    acc.into_json(key, Some(b_start), Some(b_end), partial)
+                })
                 .collect();
             (gran, out)
         } else {
@@ -1067,7 +1637,7 @@ fn summarize_origin(
     }
     let by_thread_json: Vec<Value> = kept_threads
         .into_iter()
-        .map(|t| t.into_json(series_granularity))
+        .map(|t| t.into_json(series_granularity, &plan.buckets))
         .collect();
 
     let (avg, p50) = duration_stats(&mut durations);
@@ -1147,7 +1717,7 @@ fn summarize_origin(
     total["firstTokenMsSum"] = json!(total_speed.first_token_ms_sum);
     total["firstTokenRequests"] = json!(total_speed.first_token_requests);
 
-    let previous_json = if count > 0 {
+    let previous_json = if is_finite {
         let (p_avg, p_p50) = duration_stats(&mut prev_durations);
         let mut pf: Vec<_> = prev_by_family.into_iter().collect();
         pf.sort_by(|a, b| b.1.tokens.cmp(&a.1.tokens).then_with(|| a.0.cmp(b.0)));
@@ -1175,10 +1745,20 @@ fn summarize_origin(
         Value::Null
     };
 
+    let window_json = json!({
+        "kind": plan.kind,
+        "start": plan.window_start.map(iso_utc),
+        "end": iso_utc(plan.window_end),
+        "previousStart": plan.prev_start.map(iso_utc),
+        "previousEnd": plan.prev_end.map(iso_utc),
+        "timeZone": tz,
+    });
+
     let mut summary = json!({
         "range": range,
         "origin": origin,
         "generatedAt": now.to_rfc3339(),
+        "window": window_json,
         "totals": total,
         "daily": daily.into_iter().map(|(date, b)| { let mut v = json!(b); v["date"] = json!(date); v }).collect::<Vec<_>>(),
         "byModel": by_model.into_iter().map(|(model, (b, last))| { let mut v = json!(b); v["model"] = json!(model); v["lastActivityAt"] = json!(last); v }).collect::<Vec<_>>(),
@@ -1219,7 +1799,7 @@ fn summarize_origin(
             "missingUsageTurns": totals.usage.turns - totals.usage.usage_turns,
             "unknownOriginTurns": origins["unknown"].0.turns,
             "undatedTurns": undated,
-            "excludedUndatedTurns": if count > 0 { excluded_undated } else { 0 },
+            "excludedUndatedTurns": if is_finite { excluded_undated } else { 0 },
             "excludedHistoryCopies": excluded_copies
         }
     });
@@ -1283,15 +1863,50 @@ mod tests {
             assert_eq!(stats["totals"]["durationSamples"], 0);
             assert!(stats["totals"]["avgDurationMs"].is_null());
             assert!(stats["totals"]["p50DurationMs"].is_null());
-            assert_eq!(stats["daily"].as_array().unwrap().len(), 7);
-            assert_eq!(stats["daily"][0]["date"], "2026-10-26");
+            assert_eq!(stats["seriesGranularity"], "6h");
+            assert_eq!(stats["series"].as_array().unwrap().len(), 28);
+            assert_eq!(stats["daily"].as_array().unwrap().len(), 8);
+            assert_eq!(stats["daily"][0]["date"], "2026-10-25");
             assert_eq!(stats["byModel"], json!([]));
             assert_eq!(stats["activeThreads"], 0);
             Ok(())
         })?;
-        for (range, tz) in [("1d", "UTC"), ("7d", "invalid"), ("today", "841")] {
+        for (range, tz) in [
+            ("1d", "UTC"),
+            ("7d", "invalid"),
+            ("today", "841"),
+            ("custom", "UTC"),
+        ] {
             assert!(validate_query(range, tz).is_err());
         }
+        assert!(validate_query_bounds(
+            "custom",
+            "UTC",
+            Some("2026-11-01T10:00:00Z"),
+            Some("2026-11-01T10:04:59Z")
+        )
+        .is_err());
+        assert!(validate_query_bounds(
+            "custom",
+            "UTC",
+            Some("2025-01-01T00:00:00Z"),
+            Some("2026-01-02T00:00:01Z")
+        )
+        .is_err());
+        assert!(validate_query_bounds(
+            "24h",
+            "UTC",
+            Some("2026-11-01T00:00:00Z"),
+            Some("2026-11-02T00:00:00Z")
+        )
+        .is_err());
+        assert!(validate_query_bounds(
+            "custom",
+            "America/Toronto",
+            Some("2026-11-01T10:00:00Z"),
+            Some("2026-11-01T16:00:00Z")
+        )
+        .is_ok());
         Ok(())
     }
 
@@ -1735,10 +2350,62 @@ mod tests {
             let stats = summarize(conn,"30d","America/Toronto","2026-11-01T12:00:00Z".parse()?,crate::usage::pricing())?;
             let elapsed = start.elapsed();
             eprintln!("5000-turn summary: {elapsed:?}");
-            assert_eq!(stats["totals"]["turns"],5000);
-            assert!(elapsed < std::time::Duration::from_millis(150),"{elapsed:?}");
+            assert_eq!(stats["totals"]["turns"], 5000);
+            assert!(elapsed < std::time::Duration::from_millis(150), "{elapsed:?}");
             Ok(())
         })
+    }
+
+    #[test]
+    #[ignore = "real database copy benchmark: set STATS_BENCH_DB and run with --release --ignored --nocapture"]
+    fn stats_rolling_windows_real_db_benchmark() -> Result<()> {
+        let Some(path) = std::env::var_os("STATS_BENCH_DB") else {
+            return Ok(());
+        };
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        let now: DateTime<Utc> = "2026-11-30T01:25:00Z".parse()?;
+        // Warm SQLite page cache once.
+        let _ = summarize(&conn, "1h", "America/Toronto", now, crate::usage::pricing())?;
+        for (label, range, start, end) in [
+            ("1h", "1h", None, None),
+            ("24h", "24h", None, None),
+            ("7d", "7d", None, None),
+            ("30d", "30d", None, None),
+            ("all", "all", None, None),
+            ("today", "today", None, None),
+            (
+                "custom-6h",
+                "custom",
+                Some("2026-11-29T20:00:00Z"),
+                Some("2026-11-30T01:25:00Z"),
+            ),
+        ] {
+            let t0 = std::time::Instant::now();
+            let res = summarize_origin_bounds(
+                &conn,
+                range,
+                "America/Toronto",
+                "all",
+                start,
+                end,
+                now,
+                crate::usage::pricing(),
+            )?;
+            let elapsed = t0.elapsed();
+            let bytes = serde_json::to_vec(&res)?.len();
+            eprintln!(
+                "bench {label:10}: {:>7.2} ms | turns={:<5} | gran={:<5} | buckets={:<3} | payload={:.1} KB",
+                elapsed.as_secs_f64() * 1000.0,
+                res["totals"]["turns"],
+                res["seriesGranularity"].as_str().unwrap_or("-"),
+                res["series"].as_array().map_or(0, Vec::len),
+                bytes as f64 / 1024.0,
+            );
+        }
+        Ok(())
     }
 
     #[test]
@@ -1965,6 +2632,347 @@ mod tests {
             assert_eq!(others["othersCount"], 5);
             // Bottom 5 threads: 50 + 40 + 30 + 20 + 10 = 150 tokens
             assert_eq!(others["tokens"], 150);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stats_rolling_1h_and_24h_cross_midnight_partial_last_and_previous_window() -> Result<()> {
+        let (_dir, db) = db();
+        db.with(|c| {
+            // 2026-11-30 00:07:23 EST (America/Toronto, UTC-5) = 2026-11-30T05:07:23Z
+            let now: DateTime<Utc> = "2026-11-30T05:07:23Z".parse()?;
+
+            // --- 1h window: [23:10 EST, 00:07:23 EST] = [04:10:00Z, 05:07:23Z], elapsed = 57m23s ---
+            // Previous 1h window: [03:12:37Z, 04:10:00Z)
+            add(
+                c,
+                "too-old-1h",
+                "completed",
+                "2026-11-30T03:12:36Z",
+                None,
+                "gpt-6.1-sol",
+            )?;
+            add(
+                c,
+                "prev-1h",
+                "completed",
+                "2026-11-30T03:30:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?;
+            add(
+                c,
+                "cur-1h-first",
+                "completed",
+                "2026-11-30T04:10:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?; // 23:10 EST (bucket 0)
+            add(
+                c,
+                "cur-1h-midnight",
+                "completed",
+                "2026-11-30T05:01:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?; // 00:00 EST (bucket 10)
+            add(
+                c,
+                "cur-1h-partial",
+                "completed",
+                "2026-11-30T05:06:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?; // 00:05 EST (bucket 11, partial)
+            add(
+                c,
+                "future",
+                "completed",
+                "2026-11-30T05:08:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?;
+
+            let one_h = summarize(c, "1h", "America/Toronto", now, crate::usage::pricing())?;
+            assert_eq!(one_h["range"], "1h");
+            assert_eq!(one_h["window"]["kind"], "rolling");
+            assert_eq!(one_h["window"]["start"], "2026-11-30T04:10:00Z");
+            assert_eq!(one_h["window"]["end"], "2026-11-30T05:07:23Z");
+            assert_eq!(one_h["window"]["previousStart"], "2026-11-30T03:12:37Z");
+            assert_eq!(one_h["window"]["previousEnd"], "2026-11-30T04:10:00Z");
+            assert_eq!(one_h["seriesGranularity"], "5m");
+            let s1h = one_h["series"].as_array().unwrap();
+            assert_eq!(s1h.len(), 12);
+            assert_eq!(s1h[0]["key"], "2026-11-30T04:10:00Z");
+            assert_eq!(s1h[0]["turns"], 1);
+            assert!(s1h[0].get("partial").is_none());
+            assert_eq!(s1h[10]["key"], "2026-11-30T05:00:00Z");
+            assert_eq!(s1h[10]["turns"], 1);
+            assert_eq!(s1h[11]["key"], "2026-11-30T05:05:00Z");
+            assert_eq!(s1h[11]["end"], "2026-11-30T05:07:23Z");
+            assert_eq!(s1h[11]["partial"], true);
+            assert_eq!(s1h[11]["turns"], 1);
+            assert_eq!(one_h["totals"]["turns"], 3);
+            assert_eq!(one_h["previous"]["turns"], 1);
+            // Thread series keys match global series keys.
+            let t_series = one_h["byThread"][0]["series"].as_array().unwrap();
+            assert_eq!(t_series.len(), 3);
+            assert_eq!(t_series[0]["key"], "2026-11-30T04:10:00Z");
+            assert_eq!(t_series[2]["key"], "2026-11-30T05:05:00Z");
+
+            // --- 24h window: [Nov 29 01:00 EST, Nov 30 00:07:23 EST] = [2026-11-29T06:00:00Z, 2026-11-30T05:07:23Z] ---
+            // Previous 24h window: [2026-11-28T06:52:37Z, 2026-11-29T06:00:00Z)
+            add(
+                c,
+                "prev-24h",
+                "completed",
+                "2026-11-28T12:00:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?;
+            add(
+                c,
+                "too-old-24h",
+                "completed",
+                "2026-11-28T06:50:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?;
+            add(
+                c,
+                "yest-24h",
+                "completed",
+                "2026-11-29T18:30:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?; // 13:30 EST
+
+            let day = summarize(c, "24h", "America/Toronto", now, crate::usage::pricing())?;
+            assert_eq!(day["seriesGranularity"], "hour");
+            let s24 = day["series"].as_array().unwrap();
+            assert_eq!(s24.len(), 24);
+            assert_eq!(s24[0]["key"], "2026-11-29T06:00:00Z");
+            assert_eq!(s24[22]["key"], "2026-11-30T04:00:00Z"); // 23:00 EST (has cur-1h-first)
+            assert_eq!(s24[22]["turns"], 1);
+            assert!(s24[22].get("partial").is_none());
+            assert_eq!(s24[23]["key"], "2026-11-30T05:00:00Z"); // 00:00 EST (partial, has midnight + partial)
+            assert_eq!(s24[23]["turns"], 2);
+            assert_eq!(s24[23]["partial"], true);
+            assert_eq!(day["totals"]["turns"], 6); // too-old-1h + prev-1h + cur-1h-first + midnight + partial + yest-24h
+            assert_eq!(day["previous"]["turns"], 1);
+            assert!(day.get("hourly").is_none());
+
+            // Exact boundary now (05:00:00Z = 00:00:00 EST): last bucket is full [04:00Z, 05:00Z], not partial.
+            let exact_now: DateTime<Utc> = "2026-11-30T05:00:00Z".parse()?;
+            let exact_24 = summarize(
+                c,
+                "24h",
+                "America/Toronto",
+                exact_now,
+                crate::usage::pricing(),
+            )?;
+            let exact_s = exact_24["series"].as_array().unwrap();
+            assert_eq!(exact_s.len(), 24);
+            assert_eq!(exact_s[23]["key"], "2026-11-30T04:00:00Z");
+            assert_eq!(exact_s[23]["end"], "2026-11-30T05:00:00Z");
+            assert!(exact_s[23].get("partial").is_none());
+
+            // Legacy `today` still works as calendar day.
+            let legacy_today =
+                summarize(c, "today", "America/Toronto", now, crate::usage::pricing())?;
+            assert_eq!(legacy_today["window"]["kind"], "calendar");
+            assert_eq!(legacy_today["totals"]["turns"], 2); // only Nov 30 turns (midnight + partial)
+            assert_eq!(legacy_today["hourly"].as_array().unwrap().len(), 24);
+            assert_eq!(legacy_today["series"][0]["key"], "00");
+            assert_eq!(legacy_today["series"][0]["partial"], true);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stats_rolling_dst_transitions_in_toronto_for_24h_and_7d() -> Result<()> {
+        let (_dir, db) = db();
+        db.with(|c| {
+            // Fall-back day: 2026-11-01 in America/Toronto (01:00 EDT = 05:00Z, 01:00 EST = 06:00Z).
+            add(
+                c,
+                "fb-edt",
+                "completed",
+                "2026-11-01T05:30:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?; // 01:30 EDT
+            add(
+                c,
+                "fb-est",
+                "completed",
+                "2026-11-01T06:30:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?; // 01:30 EST
+            add(
+                c,
+                "fb-late",
+                "completed",
+                "2026-11-01T17:15:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?; // 12:15 EST
+            let fb_now: DateTime<Utc> = "2026-11-01T17:30:00Z".parse()?; // 12:30 EST
+
+            let fb_24h = summarize(c, "24h", "America/Toronto", fb_now, crate::usage::pricing())?;
+            let s = fb_24h["series"].as_array().unwrap();
+            assert_eq!(s.len(), 24);
+            // Both 01:xx hours occupy distinct chronological UTC hourly buckets!
+            let b_edt = s
+                .iter()
+                .find(|b| b["key"] == "2026-11-01T05:00:00Z")
+                .unwrap();
+            let b_est = s
+                .iter()
+                .find(|b| b["key"] == "2026-11-01T06:00:00Z")
+                .unwrap();
+            assert_eq!(b_edt["turns"], 1);
+            assert_eq!(b_est["turns"], 1);
+            assert_eq!(s[23]["key"], "2026-11-01T17:00:00Z");
+            assert_eq!(s[23]["partial"], true);
+            assert_eq!(s[23]["turns"], 1);
+            assert_eq!(fb_24h["totals"]["turns"], 3);
+
+            // 7d across fall-back: 28 civil 6h buckets; 2026-11-01 00:00..06:00 spans 7 real hours (04:00Z..11:00Z).
+            let fb_7d = summarize(c, "7d", "America/Toronto", fb_now, crate::usage::pricing())?;
+            assert_eq!(fb_7d["seriesGranularity"], "6h");
+            let s7 = fb_7d["series"].as_array().unwrap();
+            assert_eq!(s7.len(), 28);
+            let b_midnight = s7
+                .iter()
+                .find(|b| b["key"] == "2026-11-01T04:00:00Z")
+                .unwrap();
+            assert_eq!(b_midnight["end"], "2026-11-01T11:00:00Z");
+            assert_eq!(b_midnight["turns"], 2); // both 01:30 EDT and 01:30 EST land here
+            assert_eq!(s7[27]["key"], "2026-11-01T17:00:00Z");
+            assert_eq!(s7[27]["partial"], true);
+            assert_eq!(s7[27]["turns"], 1);
+
+            // Spring-forward day: 2026-03-08 in America/Toronto (01:59 EST -> 03:00 EDT; 06:00Z = 01:00 EST, 07:00Z = 03:00 EDT).
+            add(
+                c,
+                "sf-est",
+                "completed",
+                "2026-03-08T06:30:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?; // 01:30 EST
+            add(
+                c,
+                "sf-edt",
+                "completed",
+                "2026-03-08T07:15:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?; // 03:15 EDT
+            let sf_now: DateTime<Utc> = "2026-03-08T09:20:00Z".parse()?; // 05:20 EDT
+
+            let sf_24h = summarize(c, "24h", "America/Toronto", sf_now, crate::usage::pricing())?;
+            let ss = sf_24h["series"].as_array().unwrap();
+            assert_eq!(ss.len(), 24);
+            let idx_est = ss
+                .iter()
+                .position(|b| b["key"] == "2026-03-08T06:00:00Z")
+                .unwrap();
+            let idx_edt = ss
+                .iter()
+                .position(|b| b["key"] == "2026-03-08T07:00:00Z")
+                .unwrap();
+            assert_eq!(idx_edt, idx_est + 1); // adjacent real hours, no phantom 02:00 gap
+            assert_eq!(ss[idx_est]["turns"], 1);
+            assert_eq!(ss[idx_edt]["turns"], 1);
+
+            // 7d across spring-forward: 2026-03-08 00:00..06:00 spans 5 real hours (05:00Z..10:00Z), clamped to 09:20Z (partial).
+            let sf_7d = summarize(c, "7d", "America/Toronto", sf_now, crate::usage::pricing())?;
+            let ss7 = sf_7d["series"].as_array().unwrap();
+            assert_eq!(ss7.len(), 28);
+            assert_eq!(ss7[27]["key"], "2026-03-08T05:00:00Z");
+            assert_eq!(ss7[27]["end"], "2026-03-08T09:20:00Z");
+            assert_eq!(ss7[27]["partial"], true);
+            assert_eq!(ss7[27]["turns"], 2);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stats_custom_window_granularities_partial_bounds_and_previous() -> Result<()> {
+        let (_dir, db) = db();
+        db.with(|c| {
+            add(
+                c,
+                "prev",
+                "completed",
+                "2026-11-29T13:00:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?;
+            add(
+                c,
+                "cur1",
+                "completed",
+                "2026-11-29T18:30:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?;
+            add(
+                c,
+                "cur2",
+                "completed",
+                "2026-11-30T00:05:00Z",
+                None,
+                "gpt-6.1-sol",
+            )?;
+            let now: DateTime<Utc> = "2026-11-30T00:10:00Z".parse()?;
+
+            // 6h custom window aligned on start, partial on end: [18:00Z, 00:10Z] (6h10m -> hour granularity, 7 buckets).
+            let custom_6h = summarize_origin_bounds(
+                c,
+                "custom",
+                "UTC",
+                "all",
+                Some("2026-11-29T18:00:00Z"),
+                Some("2026-11-30T00:10:00Z"),
+                now,
+                crate::usage::pricing(),
+            )?;
+            assert_eq!(custom_6h["range"], "custom");
+            assert_eq!(custom_6h["window"]["kind"], "custom");
+            assert_eq!(custom_6h["seriesGranularity"], "hour");
+            let s6 = custom_6h["series"].as_array().unwrap();
+            assert_eq!(s6.len(), 7);
+            assert!(s6[0].get("partial").is_none());
+            assert_eq!(s6[6]["partial"], true);
+            assert_eq!(s6[6]["end"], "2026-11-30T00:10:00Z");
+            assert_eq!(custom_6h["totals"]["turns"], 2);
+            assert_eq!(custom_6h["previous"]["turns"], 1);
+
+            // Granularity escalation by span length: 45m -> 5m, 4d -> 6h, 20d -> day, 90d -> week, 300d -> month.
+            for (start, end, expected_gran) in [
+                ("2026-11-29T23:25:00Z", "2026-11-30T00:10:00Z", "5m"),
+                ("2026-11-26T00:00:00Z", "2026-11-30T00:00:00Z", "6h"),
+                ("2026-11-10T00:00:00Z", "2026-11-30T00:00:00Z", "day"),
+                ("2026-09-01T00:00:00Z", "2026-11-30T00:00:00Z", "week"),
+                ("2026-02-01T00:00:00Z", "2026-11-30T00:00:00Z", "month"),
+            ] {
+                let res = summarize_origin_bounds(
+                    c,
+                    "custom",
+                    "UTC",
+                    "all",
+                    Some(start),
+                    Some(end),
+                    now,
+                    crate::usage::pricing(),
+                )?;
+                assert_eq!(res["seriesGranularity"], expected_gran, "{start}..{end}");
+            }
             Ok(())
         })
     }

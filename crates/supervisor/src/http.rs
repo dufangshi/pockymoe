@@ -3770,6 +3770,8 @@ struct StatsQuery {
     origin: Option<String>,
     range: Option<String>,
     tz: Option<String>,
+    start: Option<String>,
+    end: Option<String>,
 }
 
 async fn stats_summary(
@@ -3786,20 +3788,25 @@ async fn stats_summary(
     }
     let range = query.range.unwrap_or_else(|| "today".into());
     let tz = query.tz.unwrap_or_else(|| "UTC".into());
-    pockymoe_runtime::stats::validate_query(&range, &tz).map_err(map_err)?;
+    let start = query.start;
+    let end = query.end;
+    pockymoe_runtime::stats::validate_query_bounds(&range, &tz, start.as_deref(), end.as_deref())
+        .map_err(map_err)?;
     let origin = query.origin.unwrap_or_else(|| "all".into());
     pockymoe_runtime::stats::validate_origin(&origin).map_err(map_err)?;
-    tokio::task::spawn_blocking(move || state.stats_summary_with_origin(&range, &tz, &origin))
-        .await
-        .map_err(|_| {
-            err(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "stats",
-                "Unable to compute statistics",
-            )
-        })?
-        .map(Json)
-        .map_err(map_err)
+    tokio::task::spawn_blocking(move || {
+        state.stats_summary_with_bounds(&range, &tz, &origin, start.as_deref(), end.as_deref())
+    })
+    .await
+    .map_err(|_| {
+        err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "stats",
+            "Unable to compute statistics",
+        )
+    })?
+    .map(Json)
+    .map_err(map_err)
 }
 
 async fn fixture_event(
