@@ -2,6 +2,8 @@ pub mod access;
 pub mod environments;
 pub mod org;
 pub use environments::*;
+pub mod sandbox_provider;
+pub use sandbox_provider::*;
 mod notifications;
 pub mod pricing;
 pub use notifications::*;
