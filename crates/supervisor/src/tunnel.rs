@@ -265,7 +265,7 @@ async fn run_connected_tunnel_with_deadline(
                                 if let Ok(frame)=sync_state.model_pricing_sync(true,None) { let _=sync_out.send(frame); }
                             });
                         }
-                        if matches!(message["type"].as_str(), Some("peer.response" | "peer.directory.result" | "upstream.directory.result")) {
+                        if matches!(message["type"].as_str(), Some("peer.response" | "peer.directory.result" | "upstream.directory.result" | "project-peer.response" | "project-peer.directory.result")) {
                             peer_connection.receive(&message);
                             continue;
                         }
@@ -1618,6 +1618,40 @@ pub(crate) mod tests {
         assert_eq!(request["targetDeviceId"], "remote-device");
         relay.send(Message::Text(json!({"type":"peer.response","requestId":request["requestId"],"payload":{"statusCode":503,"headers":{},"body":"offline"}}).to_string().into())).await.unwrap();
         assert_eq!(pending.await.unwrap().unwrap()["statusCode"], 503);
+        // Project messaging frames and answers take the same tunnel.
+        let projects = tokio::spawn({
+            let state = state.clone();
+            async move { crate::peer_link::project_directory(&state).await }
+        });
+        let request = relay_frame(&mut relay, "project-peer.directory").await;
+        relay.send(Message::Text(json!({"type":"project-peer.directory.result","requestId":request["requestId"],"projects":[],"routes":[{"deviceId":"remote-device"}]}).to_string().into())).await.unwrap();
+        assert_eq!(
+            projects.await.unwrap().unwrap()["routes"][0]["deviceId"],
+            "remote-device"
+        );
+        let pending = tokio::spawn({
+            let state = state.clone();
+            async move {
+                crate::peer_link::project_relay_request(
+                    &state,
+                    "remote-device",
+                    "project-web",
+                    json!({"method":"GET","path":"/api/project-peer/transport/key"}),
+                )
+                .await
+            }
+        });
+        let request = relay_frame(&mut relay, "project-peer.request").await;
+        assert_eq!(request["fromProjectId"], "project-web");
+        relay.send(Message::Text(json!({"type":"project-peer.response","requestId":request["requestId"],"payload":{"statusCode":404,"headers":{},"body":"unreachable"}}).to_string().into())).await.unwrap();
+        assert_eq!(pending.await.unwrap().unwrap()["statusCode"], 404);
+        // A request carrying both identities is refused.
+        relay.send(Message::Text(json!({"type":"relay.request","requestId":"both","peer":{"deviceId":"source","deviceName":"Source","userId":"owner"},
+            "projectPeer":{"deviceId":"source","deviceName":"Source","userId":"u","ownerUsername":"a","orgId":"o","fromProjectId":"p","targets":[]},
+            "payload":{"method":"GET","path":"/api/project-peer/transport/key?challenge=abcdefgh"}}).to_string().into())).await.unwrap();
+        let response = relay_frame(&mut relay, "relay.response").await;
+        assert_eq!(response["requestId"], "both");
+        assert_eq!(response["payload"]["statusCode"], 403);
         let pending = tokio::spawn({
             let state = state.clone();
             async move { crate::peer_link::directory(&state).await }
