@@ -214,6 +214,9 @@ impl Split {
 #[derive(Default)]
 struct Request {
     sent: Option<i64>,
+    /// False when the request began via stale-tool eviction so we did not
+    /// observe when prefill started (avoid emitting a bogus 0ms TTFT).
+    sent_known: bool,
     /// Its first and latest output of any kind, thoughts included.
     first: Option<i64>,
     last: Option<i64>,
@@ -319,11 +322,13 @@ impl Request {
                     }
                 }
             }
-            split.first_token_ms = wait;
-            split.first_token_requests = 1;
-            split.prefill_ms = wait;
-            split.prefill_tokens = report.input.saturating_sub(report.cached);
-            split.prefill_cached_tokens = report.cached.min(report.input);
+            if self.sent_known {
+                split.first_token_ms = wait;
+                split.first_token_requests = 1;
+                split.prefill_ms = wait;
+                split.prefill_tokens = report.input.saturating_sub(report.cached);
+                split.prefill_cached_tokens = report.cached.min(report.input);
+            }
             if let Some((start, end)) = window.filter(|(start, end)| end - start >= MIN_STREAM_MS) {
                 // Only count decode when visibly streamed bytes plausibly cover the
                 // claimed decode tokens (>= 1 UTF-8 byte/token); otherwise hidden
@@ -362,6 +367,7 @@ impl Tracker {
             latest_at: None,
             request: Request {
                 sent: Some(at),
+                sent_known: true,
                 ..Request::default()
             },
             previous: None,
@@ -404,7 +410,9 @@ impl Tracker {
             }
         }
         if was_paused && !self.paused() {
-            self.begin_request(at);
+            // We did not observe when the model actually started prefill after
+            // a backgrounded or abandoned tool; resume timing without inventing a 0ms TTFT.
+            self.begin_request_with_sent(at, false);
         }
         self.record_output(at, answer, bytes);
     }
@@ -455,10 +463,15 @@ impl Tracker {
     }
 
     fn begin_request(&mut self, at: i64) {
+        self.begin_request_with_sent(at, true);
+    }
+
+    fn begin_request_with_sent(&mut self, at: i64, sent_known: bool) {
         let request = std::mem::replace(
             &mut self.request,
             Request {
                 sent: Some(at),
+                sent_known,
                 ..Request::default()
             },
         );
@@ -1726,6 +1739,9 @@ mod tests {
         assert_eq!(s["outputTokens"], 600);
         assert_eq!(s["decodeTokens"], 600);
         assert_eq!(s["decodeMs"], 6000);
+        // Req 2 began via stale-tool eviction so it must not dilute Req 1's 1s TTFT with 0ms.
+        assert_eq!(s["firstTokenRequests"], 1);
+        assert_eq!(s["firstTokenMs"], 1000.0);
     }
 
     #[test]
