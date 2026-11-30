@@ -1,12 +1,55 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, ExternalLink, Minus, Plus, Search, Undo2, X } from 'lucide-react';
-import { CopyButton, MiddleName, PathChip, type PromptQuote, matchesModKey } from '@pockymoe/thread-ui';
+import { CopyButton, MiddleName, PathChip, type PromptQuote, matchesModKey, useAppShellNav, useThemeFeature } from '@pockymoe/thread-ui';
 import { formatNumber, translate } from '@pockymoe/thread-ui/i18n';
 import { FormDialog } from '../FormDialog';
 import { gitText as gt } from '../../lib/gitI18n';
+import {
+  checkDiffHighlightEligibility,
+  DEFAULT_DIFF_HIGHLIGHT_LIMITS,
+  getGraphChatHighlighter,
+  highlightPatchFile,
+  syntaxThemeFor,
+  type DiffHighlightLimits,
+  type DiffLineTokens,
+  type DiffTokenSpan,
+} from './diffHighlight';
 import { CHANGE_LETTER } from './GitFileList';
 import { parsePatch, type FileChange, type ParsedPatch, type PatchFile, type PatchLine } from './patch';
 import type { Write } from './GitActions';
+
+const EAGER_HIGHLIGHT_FILES = 4;
+
+function subscribeEffectiveTheme(onChange: () => void) {
+  if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return () => {};
+  const observer = new MutationObserver(onChange);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme-effective'] });
+  return () => observer.disconnect();
+}
+
+function readDocumentEffectiveTheme(): 'light' | 'dark' {
+  if (typeof document === 'undefined') return 'dark';
+  return document.documentElement.dataset.themeEffective === 'light' ? 'light' : 'dark';
+}
+
+function useDiffSyntaxTheme(): string {
+  const navTheme = useAppShellNav()?.effectiveTheme;
+  const docTheme = useSyncExternalStore(subscribeEffectiveTheme, readDocumentEffectiveTheme, () => 'dark');
+  const cssPalette = useThemeFeature('code.cssSyntaxPalette');
+  const effective = navTheme ?? docTheme;
+  return syntaxThemeFor(effective === 'dark', cssPalette);
+}
+
+function renderTokenSpan(token: DiffTokenSpan, key: number) {
+  const style: CSSProperties = {};
+  if (token.color) style.color = token.color;
+  if (token.fontStyle) {
+    if (token.fontStyle & 1) style.fontStyle = 'italic';
+    if (token.fontStyle & 2) style.fontWeight = 600;
+    if (token.fontStyle & 4) style.textDecoration = 'underline';
+  }
+  return <span key={key} className="thread-git-tok" style={style}>{token.content}</span>;
+}
 
 /** Keep Git's exact file header and one complete hunk, including newline markers. */
 export function hunkPatches(patch: string): Map<string, string[]> {
@@ -66,6 +109,8 @@ export interface ReviewPatchExtras {
   onFindOpenChange?: ((open: boolean) => void) | undefined;
   /** Open the file in the workspace editor / file viewer from a multi-file diff header. */
   onOpenFile?: ((path: string) => void) | undefined;
+  /** Optional size limits for syntax highlighting (primarily for tests). */
+  highlightLimits?: DiffHighlightLimits | undefined;
 }
 
 export function ReviewPatch({
@@ -90,6 +135,7 @@ export function ReviewPatch({
   findOpen,
   onFindOpenChange,
   onOpenFile,
+  highlightLimits = DEFAULT_DIFF_HIGHLIGHT_LIMITS,
 }: {
   single: boolean;
   onSelect(path: string): void;
@@ -121,8 +167,133 @@ export function ReviewPatch({
   const [comment, setComment] = useState('');
   const hunks = useMemo(() => hunkPatches(patch), [patch]);
   const [overrides, setOverrides] = useState<Record<string, boolean>>({});
+  const shikiTheme = useDiffSyntaxTheme();
+  const [visiblePaths, setVisiblePaths] = useState<Set<string>>(() => new Set());
+  const [tokensByKey, setTokensByKey] = useState<Record<string, DiffLineTokens>>({});
+  const sectionNodes = useRef(new Map<string, HTMLElement>());
+  const observerRef = useRef<IntersectionObserver | null>(null);
+
+  const eligibilityByPath = useMemo(() => {
+    const map = new Map<string, ReturnType<typeof checkDiffHighlightEligibility>>();
+    for (const file of parsed.files) {
+      map.set(file.path, checkDiffHighlightEligibility(file, highlightLimits));
+    }
+    return map;
+  }, [parsed.files, highlightLimits]);
 
   useEffect(() => { setOverrides({}); }, [collapsed, patch]);
+
+  // Eagerly seed the first visible open files so initial paint highlights right away
+  // even when IntersectionObserver has not fired yet (or in test environments).
+  useEffect(() => {
+    const initial = new Set<string>();
+    for (const file of parsed.files) {
+      if (initial.size >= EAGER_HIGHLIGHT_FILES && !single) break;
+      const showFileHeader = !single || Boolean(fileHeader);
+      const isOpen = !showFileHeader
+        ? true
+        : (defaultClosed ? !defaultClosed(file.path) : !collapsed);
+      if (isOpen && eligibilityByPath.get(file.path)?.eligible) {
+        initial.add(file.path);
+      }
+    }
+    setVisiblePaths(initial);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [patch, parsed.files, single, collapsed]);
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      entries => {
+        const revealed: string[] = [];
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const filePath = (entry.target as HTMLElement).dataset.patchFile;
+          if (filePath) revealed.push(filePath);
+        }
+        if (revealed.length > 0) {
+          setVisiblePaths(current => {
+            let changed = false;
+            for (const item of revealed) {
+              if (!current.has(item)) { changed = true; break; }
+            }
+            if (!changed) return current;
+            const next = new Set(current);
+            for (const item of revealed) next.add(item);
+            return next;
+          });
+        }
+      },
+      { rootMargin: '360px 0px', threshold: 0 },
+    );
+    observerRef.current = observer;
+    for (const node of sectionNodes.current.values()) {
+      observer.observe(node);
+    }
+    return () => {
+      observer.disconnect();
+      observerRef.current = null;
+    };
+  }, [patch]);
+
+  const registerSection = useCallback((filePath: string) => (node: HTMLElement | null) => {
+    const previous = sectionNodes.current.get(filePath);
+    if (previous && observerRef.current) observerRef.current.unobserve(previous);
+    if (node) {
+      sectionNodes.current.set(filePath, node);
+      if (observerRef.current) observerRef.current.observe(node);
+    } else {
+      sectionNodes.current.delete(filePath);
+    }
+  }, []);
+
+  const tokenKeyPrefix = `${shikiTheme}\0`;
+  const pendingFiles = useMemo(() => {
+    const list: { file: PatchFile; lang: string; key: string }[] = [];
+    for (const file of parsed.files) {
+      const eligibility = eligibilityByPath.get(file.path);
+      if (!eligibility?.eligible) continue;
+      const hasMatch = Boolean(query) && file.lines.some(line => line.kind !== 'meta' && line.kind !== 'hunk' && line.text.toLocaleLowerCase().includes(query.toLocaleLowerCase()));
+      const showFileHeader = !single || Boolean(fileHeader);
+      const isOpen = !showFileHeader
+        ? true
+        : (hasMatch || (overrides[file.path] ?? (defaultClosed ? !defaultClosed(file.path) : !collapsed)));
+      if (!isOpen) continue;
+      if (!single && !visiblePaths.has(file.path)) continue;
+      const key = `${tokenKeyPrefix}${file.path}`;
+      if (tokensByKey[key]) continue;
+      list.push({ file, lang: eligibility.lang, key });
+    }
+    return list;
+  }, [parsed.files, eligibilityByPath, query, single, fileHeader, overrides, defaultClosed, collapsed, visiblePaths, tokenKeyPrefix, tokensByKey]);
+
+  useEffect(() => {
+    setTokensByKey({});
+  }, [patch]);
+
+  useEffect(() => {
+    if (pendingFiles.length === 0) return;
+    let active = true;
+    const langs = [...new Set(pendingFiles.map(item => item.lang))];
+    void getGraphChatHighlighter(langs).then(highlighter => {
+      if (!active) return;
+      const queue = [...pendingFiles];
+      const processChunk = () => {
+        if (!active || queue.length === 0) return;
+        const batch = queue.splice(0, 3);
+        const computed: Record<string, DiffLineTokens> = {};
+        for (const item of batch) {
+          computed[item.key] = highlightPatchFile(highlighter, item.file, item.lang, shikiTheme, highlightLimits);
+        }
+        setTokensByKey(current => ({ ...current, ...computed }));
+        if (queue.length > 0 && active) {
+          window.setTimeout(processChunk, 0);
+        }
+      };
+      processChunk();
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [pendingFiles, shikiTheme, highlightLimits]);
 
   useEffect(() => {
     if (finding) queueMicrotask(() => search.current?.focus());
@@ -249,10 +420,12 @@ export function ReviewPatch({
           ? true
           : (hasMatch || (overrides[file.path] ?? (defaultClosed ? !defaultClosed(file.path) : !collapsed)));
         const change = patchFileChange(file);
+        const eligibility = eligibilityByPath.get(file.path);
+        const fileTokens = tokensByKey[`${tokenKeyPrefix}${file.path}`];
         let hunk = -1;
 
         return (
-          <section key={file.path} className="thread-git-patch-file">
+          <section key={file.path} ref={registerSection(file.path)} data-patch-file={file.path} className="thread-git-patch-file">
             {showFileHeader ? (
               <div className="thread-git-patch-file-head">
                 <button
@@ -260,7 +433,18 @@ export function ReviewPatch({
                   className="thread-git-patch-collapse"
                   aria-expanded={open}
                   aria-label={`${open ? gt('collapseFiles') : gt('expandFiles')}: ${file.path}`}
-                  onClick={() => setOverrides(value => ({ ...value, [file.path]: !open }))}
+                  onClick={() => {
+                    const nextOpen = !open;
+                    setOverrides(value => ({ ...value, [file.path]: nextOpen }));
+                    if (nextOpen) {
+                      setVisiblePaths(current => {
+                        if (current.has(file.path)) return current;
+                        const next = new Set(current);
+                        next.add(file.path);
+                        return next;
+                      });
+                    }
+                  }}
                 >
                   {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
                 </button>
@@ -310,8 +494,12 @@ export function ReviewPatch({
             {file.oldPath && <p className="thread-git-file-note">{gt(file.lines.some(line => line.kind === 'hunk') ? 'renamedFrom' : 'renamedOnly', { path: file.oldPath })}</p>}
             {!file.binary && file.created && !file.lines.some(line => line.kind === 'hunk') && <p className="thread-git-file-note">{gt('emptyFile')}</p>}
 
+            {open && eligibility && !eligibility.eligible && eligibility.reason === 'tooLarge' ? (
+              <p className="thread-git-file-note" data-highlight-skipped="tooLarge">{gt('highlightSkippedLarge')}</p>
+            ) : null}
+
             {open && file.lines.some(line => line.kind !== 'meta') ? (
-              <pre>
+              <pre data-highlighted={Boolean(fileTokens) || undefined} data-lang={eligibility?.eligible ? eligibility.lang : undefined}>
                 {numbered(file.lines).map((line, index) => {
                   if (line.kind === 'meta') return null;
                   if (line.kind === 'hunk') {
@@ -365,6 +553,8 @@ export function ReviewPatch({
                   }
                   const hit = !!needle && line.text.toLocaleLowerCase().includes(needle);
                   const side = line.kind === 'del' ? 'old' : 'new';
+                  const spans = (line.kind === 'ctx' || line.kind === 'add' || line.kind === 'del') ? fileTokens?.get(index) : undefined;
+                  const sign = line.text.slice(0, 1);
                   const row = (
                     <span
                       key={index}
@@ -377,7 +567,12 @@ export function ReviewPatch({
                       data-side={side}
                       data-text={line.text.slice(1)}
                     >
-                      {line.text || ' '}{'\n'}
+                      {spans ? (
+                        <>
+                          <span className="thread-git-line-sign">{sign}</span>
+                          {spans.map(renderTokenSpan)}
+                        </>
+                      ) : (line.text || ' ')}{'\n'}
                     </span>
                   );
                   const note = !split && annotation && ['ctx', 'add', 'del'].includes(line.kind) ? annotation(file.path, side, line.number) : null;

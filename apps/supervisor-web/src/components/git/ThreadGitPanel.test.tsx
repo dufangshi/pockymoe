@@ -1,9 +1,21 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { AppShellNavContext, type AppShellNavContextValue } from '@pockymoe/thread-ui';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
-import { ApiError } from '../../lib/api';
+import * as api from '../../lib/api';
+import { clearDeviceResourceCache } from '../../lib/useDeviceResource';
 import { ThreadGitPanel } from './ThreadGitPanel';
 import * as git from '../../lib/gitApi';
+
+const { ApiError } = api;
+
+vi.mock('../../lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/api')>();
+  return {
+    ...actual,
+    request: vi.fn(),
+  };
+});
 
 vi.mock('../../lib/gitApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/gitApi')>();
@@ -17,6 +29,7 @@ vi.mock('../../lib/gitApi', async (importOriginal) => {
     fetchThreadGitDiff: vi.fn(),
     fetchThreadGitCommits: vi.fn(),
     fetchThreadGitGraph: vi.fn(),
+    forgetMissingWorkingCopy: vi.fn().mockResolvedValue({ removed: true, workingCopyId: '' }),
   };
 });
 
@@ -38,10 +51,16 @@ const pending = <T,>() => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  clearDeviceResourceCache();
   localStorage.clear();
   sessionStorage.clear();
   setLocale('en');
   Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
+  vi.mocked(api.request).mockResolvedValue({
+    hosts: [],
+    writingInstructions: '',
+    generation: { source: 'auto', resolved: { kind: 'codex' } },
+  });
   vi.mocked(git.fetchCheckpoints).mockResolvedValue({ turns: [] });
   vi.mocked(git.fetchThreadWorkingContext).mockResolvedValue(context);
   vi.mocked(git.fetchThreadGitStatus).mockImplementation(async (_id, copy) => ({
@@ -126,9 +145,9 @@ describe('thread Git inspection', () => {
     const first = pending<git.GitDiff>();
     vi.mocked(git.fetchThreadGitDiff).mockImplementationOnce(() => first.promise);
     render(<ThreadGitPanel threadId="thread" />);
-    const selector = await screen.findByRole('combobox', { name: 'Working copy' });
+    const selector = await screen.findByTestId('git-working-dir-trigger');
     fireEvent.click(selector);
-    fireEvent.click(await screen.findByRole('option', { name: 'feature/b · b' }));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /feature\/b/ }));
     await screen.findByText('diff b');
     await act(async () => first.resolve({ workingCopyId: 'a', area: 'worktree', patch: 'stale patch from a', truncated: false }));
     expect(screen.queryByText('stale patch from a')).not.toBeInTheDocument();
@@ -258,8 +277,14 @@ describe('thread Git inspection', () => {
 
     fireEvent.click(files.getByRole('button', { name: 'View diff for src/app.rs' }));
     await waitFor(() => expect(git.fetchThreadGitDiff).toHaveBeenLastCalledWith('thread', 'a', { area: 'index', path: 'src/app.rs' }, undefined, expect.any(AbortSignal)));
-    expect((await screen.findByText('+new line')).closest('[data-kind]')).toHaveAttribute('data-kind', 'add');
-    expect(screen.getByText('-old line').closest('[data-kind]')).toHaveAttribute('data-kind', 'del');
+    await waitFor(() => {
+      const addLine = document.querySelector('[data-kind="add"][data-text="new line"]');
+      const delLine = document.querySelector('[data-kind="del"][data-text="old line"]');
+      expect(addLine).toBeTruthy();
+      expect(delLine).toBeTruthy();
+      expect(addLine?.textContent?.trim()).toBe('+new line');
+      expect(delLine?.textContent?.trim()).toBe('-old line');
+    });
   });
 
   it('jumps to the working copy of a recent operation without changing the thread', async () => {
@@ -267,7 +292,7 @@ describe('thread Git inspection', () => {
     await screen.findByText('diff a');
     fireEvent.click(screen.getByRole('button', { name: 'View that copy' }));
     await screen.findByText('diff b');
-    expect(screen.getByRole('combobox', { name: 'Working copy' })).toHaveTextContent('feature/b');
+    expect(screen.getByTestId('git-working-dir-trigger')).toHaveTextContent('b');
     expect(screen.queryByRole('button', { name: 'View that copy' })).toBeNull();
     expect(screen.getByRole('note')).toHaveTextContent('Latest operation was here');
     expect(git.fetchThreadGitStatus).toHaveBeenLastCalledWith('thread', 'b', undefined, expect.any(AbortSignal));
@@ -403,26 +428,43 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/checkout', { workingCopyId: 'a', branch: 'feat/polish', confirmRunning: false }, undefined));
   });
 
-  it('generates commit messages with all:true when nothing is staged and commits via CommitBox', async () => {
+  it('explains the commit box, shows resolved generation source, and opens Source control settings on Change', async () => {
+    const openSettingsSection = vi.fn();
     vi.mocked(git.gitWrite).mockImplementation(async (_tid, action) => {
-      if (action === 'git/commitMessage') return { message: 'Update app logic' };
+      if (action === 'git/commitMessage') return { message: 'Update app logic', source: { kind: 'codex' } };
       return { ok: true };
     });
-    render(<ThreadGitPanel threadId="thread" canWrite />);
+    render(
+      <AppShellNavContext.Provider value={{ openSettingsSection } as unknown as AppShellNavContextValue}>
+        <ThreadGitPanel threadId="thread" deviceId="dev-1" canWrite />
+      </AppShellNavContext.Provider>,
+    );
     await screen.findByRole('button', { name: 'View diff for src/app.rs' });
+
+    // Scope trigger names working copy explicitly; commit box has self-explanatory placeholder and visible empty reason
+    expect(screen.getByRole('button', { name: 'Changes scope' })).toHaveTextContent('Uncommitted changes (working copy)');
+    expect(screen.getByPlaceholderText('Commit message — describe these changes; leave blank to generate with ✨')).toBeVisible();
+    expect(screen.getByText('Write a commit message first')).toBeVisible();
 
     // Primary split action focuses commit box when dirty and empty, and shows status hint
     expect(screen.getByText('1 changed file')).toBeVisible();
     fireEvent.click(screen.getByRole('button', { name: 'Commit…' }));
     await waitFor(() => expect(screen.getByRole('textbox', { name: 'Commit message' })).toHaveFocus());
 
-    // Generate button passes all: true because nothing is staged
-    fireEvent.click(screen.getByRole('button', { name: 'Generate commit message' }));
-    await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/commitMessage', { workingCopyId: 'a', all: true }, undefined));
+    // Generate button names the resolved source and passes all: true because nothing is staged
+    const generateBtn = await screen.findByRole('button', { name: 'Generate commit message with Codex' });
+    fireEvent.click(generateBtn);
+    await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/commitMessage', { workingCopyId: 'a', all: true }, 'dev-1'));
     expect(screen.getByRole('textbox', { name: 'Commit message' })).toHaveValue('Update app logic');
+    expect(screen.queryByText('Write a commit message first')).toBeNull();
+    expect(await screen.findByText('Generated by Codex')).toBeVisible();
+
+    // "Change" link opens Device settings -> Source control for this device
+    fireEvent.click(screen.getByRole('button', { name: 'Change' }));
+    expect(openSettingsSection).toHaveBeenCalledWith('sourceControl', 'dev-1');
 
     fireEvent.click(screen.getByRole('button', { name: 'Commit all 1 file' }));
-    await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/commit', { workingCopyId: 'a', message: 'Update app logic', amend: false, all: true, confirmRunning: false }, undefined));
+    await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/commit', { workingCopyId: 'a', message: 'Update app logic', amend: false, all: true, confirmRunning: false }, 'dev-1'));
   });
 
   it('runs Sync (ffOnly pull then push) and stops before pushing if pull fails', async () => {
@@ -457,5 +499,327 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     fireEvent.click(screen.getByRole('button', { name: 'More Git actions' }));
     fireEvent.click(await screen.findByRole('menuitem', { name: 'Fetch' }));
     await waitFor(() => expect(vi.mocked(git.fetchThreadGitGraph).mock.calls.length).toBeGreaterThan(callsBefore));
+  });
+
+  it('shows static Repository and Working directory names (no menus) for a single repo and single checkout', async () => {
+    vi.mocked(git.fetchThreadWorkingContext).mockResolvedValue({
+      configuredCwd: '/home/ubuntu/dev/remoteCodex',
+      primaryWorkingCopyId: 'only',
+      workingCopies: [
+        {
+          id: 'only',
+          repositoryId: 'repo-main',
+          repositoryPath: '/home/ubuntu/dev/remoteCodex',
+          repositoryName: 'remoteCodex',
+          path: '/home/ubuntu/dev/remoteCodex',
+          branch: 'main',
+          head: 'abcdef1234',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'configured',
+          lastObservedAt: null,
+          exists: true,
+        },
+      ],
+      observations: [],
+    });
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+    await screen.findByText('diff only');
+    expect(screen.getByTestId('git-repo-static')).toHaveTextContent('RepositoryremoteCodex');
+    expect(screen.getByTestId('git-working-dir-static')).toHaveTextContent('Working directoryremoteCodex');
+    expect(screen.queryByTestId('git-repo-trigger')).toBeNull();
+    expect(screen.queryByTestId('git-working-dir-trigger')).toBeNull();
+  });
+
+  it('separates Repository and Working directory menus, shows badges and missing remove, resets scope, and shows skeleton while switching', async () => {
+    const multiContext: git.ThreadWorkingContext = {
+      configuredCwd: '/home/ubuntu/dev/remoteCodex.worktrees/schedules-ui',
+      primaryWorkingCopyId: 'wc-main-wt',
+      workingCopies: [
+        {
+          id: 'wc-main-wt',
+          repositoryId: 'repo-main',
+          repositoryPath: '/home/ubuntu/dev/remoteCodex',
+          repositoryName: 'remoteCodex',
+          path: '/home/ubuntu/dev/remoteCodex.worktrees/schedules-ui',
+          branch: 'agent/git-panel3',
+          head: '1111111abc',
+          defaultBranch: 'main',
+          managed: true,
+          source: 'configured',
+          lastObservedAt: null,
+          exists: true,
+        },
+        {
+          id: 'wc-detached',
+          repositoryId: 'repo-main',
+          repositoryPath: '/home/ubuntu/dev/remoteCodex',
+          repositoryName: 'remoteCodex',
+          path: '/home/ubuntu/dev/remoteCodex.worktrees/audit-wt',
+          branch: null,
+          head: 'abc1234999',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T03:00:00Z',
+          exists: true,
+        },
+        {
+          id: 'wc-gone',
+          repositoryId: 'repo-main',
+          repositoryPath: '/home/ubuntu/dev/remoteCodex',
+          repositoryName: 'remoteCodex',
+          path: '/home/ubuntu/dev/remoteCodex.worktrees/deleted-wt',
+          branch: null,
+          head: null,
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T02:00:00Z',
+          exists: false,
+        },
+        {
+          id: 'wc-other-repo',
+          repositoryId: 'repo-t3',
+          repositoryPath: '/home/ubuntu/dev/remoteCodex/.scratch/t3code',
+          repositoryName: 't3code',
+          path: '/home/ubuntu/dev/remoteCodex/.scratch/t3code',
+          branch: 'main',
+          head: '9999999fff',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T04:00:00Z',
+          exists: true,
+        },
+      ],
+      observations: [],
+    };
+    vi.mocked(git.fetchThreadWorkingContext).mockResolvedValue(multiContext);
+    const slowStatus = pending<git.GitStatus>();
+    vi.mocked(git.fetchThreadGitStatus).mockImplementation(async (_id, copy) => {
+      if (copy === 'wc-other-repo') return slowStatus.promise;
+      return {
+        workingCopyId: copy,
+        branch: copy === 'wc-detached' ? null : 'agent/git-panel3',
+        head: copy === 'wc-detached' ? 'abc1234999' : '1111111abc',
+        files: [{ path: 'src/app.rs', indexStatus: ' ', worktreeStatus: 'M' }],
+        truncated: false,
+      };
+    });
+
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+    await screen.findByText('diff wc-main-wt');
+
+    // Switch scope away from Uncommitted to Compare first, so we verify switching copy resets scope back to Uncommitted.
+    fireEvent.click(screen.getByRole('button', { name: 'Changes scope' }));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /Compare with base/ }));
+    expect(screen.getByRole('button', { name: 'Changes scope' })).toHaveTextContent('Compare with HEAD');
+
+    // Open Working directory menu: scoped strictly to remoteCodex (no t3code), with badges and missing entry last.
+    fireEvent.click(screen.getByTestId('git-working-dir-trigger'));
+    const dirMenu = await screen.findByRole('menu', { name: 'Switch working directory' });
+    expect(within(dirMenu).getByText('This thread')).toBeVisible();
+    expect(within(dirMenu).getByText('1 uncommitted')).toBeVisible();
+    expect(within(dirMenu).getByText('Detached HEAD abc1234')).toBeVisible();
+    expect(within(dirMenu).getByText('Directory missing')).toBeVisible();
+    expect(within(dirMenu).queryByText('t3code')).toBeNull();
+
+    // Remove the missing entry via forgetMissingWorkingCopy.
+    fireEvent.click(within(dirMenu).getByRole('menuitem', { name: /Remove missing directory entry/ }));
+    await waitFor(() => expect(git.forgetMissingWorkingCopy).toHaveBeenCalledWith('thread', 'wc-gone', undefined));
+
+    // Open Repository menu: Workspace repo first, then other touched repositories under heading.
+    fireEvent.click(screen.getByTestId('git-repo-trigger'));
+    const repoMenu = await screen.findByRole('menu', { name: 'Switch repository' });
+    expect(within(repoMenu).getByText('Workspace')).toBeVisible();
+    expect(within(repoMenu).getByText('Also touched by this thread')).toBeVisible();
+
+    // Switch to t3code: header updates immediately, scope resets to Uncommitted, and skeleton shows while loading.
+    fireEvent.click(within(repoMenu).getByRole('menuitemradio', { name: /t3code/ }));
+    expect(screen.getByTestId('git-repo-trigger')).toHaveTextContent('t3code');
+    expect(screen.getByRole('button', { name: 'Changes scope' })).toHaveTextContent('Uncommitted changes (working copy)');
+    expect(await screen.findByTestId('git-list-skeleton')).toBeVisible();
+    expect(screen.getByTestId('git-diff-skeleton')).toBeVisible();
+
+    // Resolve slow status: skeleton clears and t3code diff renders cleanly.
+    await act(async () => {
+      slowStatus.resolve({
+        workingCopyId: 'wc-other-repo',
+        branch: 'main',
+        head: '9999999fff',
+        files: [{ path: 'README.md', indexStatus: ' ', worktreeStatus: 'M' }],
+        truncated: false,
+      });
+    });
+    await screen.findByText('diff wc-other-repo');
+    expect(screen.queryByTestId('git-list-skeleton')).toBeNull();
+  });
+
+  it('never leaves an endless spinner when switching working copy or refreshing on the PR view', async () => {
+    const renderedProps: Array<{ workingCopyId?: string | undefined }> = [];
+    render(
+      <ThreadGitPanel
+        threadId="thread"
+        canWrite
+        renderPullRequests={props => {
+          renderedProps.push({ workingCopyId: props.workingCopyId });
+          return <div data-testid="mock-pr-view">PR for {props.workingCopyId}</div>;
+        }}
+      />,
+    );
+    await screen.findByText('diff a');
+    fireEvent.click(screen.getByRole('button', { name: 'PR' }));
+    expect(await screen.findByTestId('mock-pr-view')).toHaveTextContent('PR for a');
+
+    // Switch working directory while on PR view: stays on PR view, rebinds workingCopyId, and refresh stops spinning.
+    fireEvent.click(screen.getByTestId('git-working-dir-trigger'));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /feature\/b/ }));
+    expect(await screen.findByTestId('mock-pr-view')).toHaveTextContent('PR for b');
+    const refreshBtn = screen.getByRole('button', { name: 'Refresh Git status' });
+    await waitFor(() => expect(refreshBtn).not.toBeDisabled());
+    expect(refreshBtn.querySelector('.request-spin')).toBeNull();
+
+    // Manual refresh while on PR view also settles cleanly (no endless spinner).
+    fireEvent.click(refreshBtn);
+    await waitFor(() => expect(refreshBtn).not.toBeDisabled());
+    expect(refreshBtn.querySelector('.request-spin')).toBeNull();
+    expect(renderedProps.at(-1)?.workingCopyId).toBe('b');
+  });
+
+  it('surfaces a visible error with Retry and Back to thread working directory when switching fails (deleted directory or error)', async () => {
+    vi.mocked(git.fetchThreadGitStatus).mockImplementation(async (_id, copy) => {
+      if (copy === 'b') {
+        throw new ApiError(400, { code: 'bad_request', message: 'working_copy_missing: directory no longer exists: /repo.worktrees/b' });
+      }
+      return {
+        workingCopyId: copy,
+        branch: 'feature/a',
+        head: 'abc',
+        files: [{ path: 'src/app.rs', indexStatus: ' ', worktreeStatus: 'M' }],
+        truncated: false,
+      };
+    });
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+    await screen.findByText('diff a');
+
+    fireEvent.click(screen.getByTestId('git-working-dir-trigger'));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /feature\/b/ }));
+
+    // Stops spinning and shows explicit missing-directory error with Remove, Back, and Retry actions.
+    const missingBox = await screen.findByTestId('git-missing-state');
+    expect(within(missingBox).getByText('This working directory no longer exists')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Refresh Git status' })).not.toBeDisabled();
+
+    // User can jump right back to the thread's working directory.
+    fireEvent.click(within(missingBox).getByRole('button', { name: 'Back to thread working directory' }));
+    await screen.findByText('diff a');
+  });
+
+  it('stops spinning with a timeout error and Retry when a switched working copy request never settles', async () => {
+    vi.mocked(git.fetchThreadGitStatus).mockImplementation(async (_id, copy) => {
+      if (copy === 'b') return new Promise<git.GitStatus>(() => {});
+      return {
+        workingCopyId: copy,
+        branch: 'feature/a',
+        head: 'abc',
+        files: [{ path: 'src/app.rs', indexStatus: ' ', worktreeStatus: 'M' }],
+        truncated: false,
+      };
+    });
+    render(<ThreadGitPanel threadId="thread" canWrite requestTimeoutMs={80} />);
+    await screen.findByText('diff a');
+
+    fireEvent.click(screen.getByTestId('git-working-dir-trigger'));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /feature\/b/ }));
+
+    const errorBox = await screen.findByTestId('git-error-state', {}, { timeout: 2000 });
+    expect(within(errorBox).getByText('Timed out reading this working directory.')).toBeVisible();
+    expect(within(errorBox).getByRole('button', { name: 'Retry' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Refresh Git status' })).not.toBeDisabled();
+  });
+
+  it('does not abort and loop a slow large-repo switch when background refreshKey updates arrive', async () => {
+    const slowLarge = pending<git.GitStatus>();
+    let statusCallsForB = 0;
+    vi.mocked(git.fetchThreadGitStatus).mockImplementation(async (_id, copy, _dev, signal) => {
+      if (copy === 'b') {
+        statusCallsForB += 1;
+        return new Promise<git.GitStatus>((resolve, reject) => {
+          signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')));
+          void slowLarge.promise.then(resolve, reject);
+        });
+      }
+      return {
+        workingCopyId: copy,
+        branch: 'feature/a',
+        head: 'abc',
+        files: [{ path: 'src/app.rs', indexStatus: ' ', worktreeStatus: 'M' }],
+        truncated: false,
+      };
+    });
+    const { rerender } = render(<ThreadGitPanel threadId="thread" canWrite refreshKey="rev-1" />);
+    await screen.findByText('diff a');
+
+    fireEvent.click(screen.getByTestId('git-working-dir-trigger'));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /feature\/b/ }));
+    await waitFor(() => expect(statusCallsForB).toBe(1));
+
+    // Simulate active thread events arriving while the large repo is still loading.
+    rerender(<ThreadGitPanel threadId="thread" canWrite refreshKey="rev-2" />);
+    rerender(<ThreadGitPanel threadId="thread" canWrite refreshKey="rev-3" />);
+    await waitFor(() => expect(git.fetchThreadWorkingContext).toHaveBeenCalledTimes(3));
+
+    // Must NOT have aborted and restarted status for 'b'.
+    expect(statusCallsForB).toBe(1);
+
+    await act(async () => {
+      slowLarge.resolve({
+        workingCopyId: 'b',
+        branch: 'feature/b',
+        head: 'bbbbbbb',
+        files: [{ path: 'src/large.rs', indexStatus: ' ', worktreeStatus: 'M' }],
+        truncated: false,
+      });
+    });
+    await screen.findByText('diff b');
+    expect(screen.getByRole('button', { name: 'Refresh Git status' })).not.toBeDisabled();
+  });
+
+  it('recovers via Retry when switching to a detached-HEAD checkout fails with a transient 500 error', async () => {
+    let attempts = 0;
+    vi.mocked(git.fetchThreadGitStatus).mockImplementation(async (_id, copy) => {
+      if (copy === 'b') {
+        attempts += 1;
+        if (attempts === 1) throw new ApiError(500, { code: 'service_unavailable', message: 'Git status failed' });
+        return {
+          workingCopyId: 'b',
+          branch: null,
+          head: 'def987654321',
+          files: [{ path: 'src/detached.rs', indexStatus: ' ', worktreeStatus: 'M' }],
+          truncated: false,
+        };
+      }
+      return {
+        workingCopyId: copy,
+        branch: 'feature/a',
+        head: 'abc',
+        files: [{ path: 'src/app.rs', indexStatus: ' ', worktreeStatus: 'M' }],
+        truncated: false,
+      };
+    });
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+    await screen.findByText('diff a');
+
+    fireEvent.click(screen.getByTestId('git-working-dir-trigger'));
+    fireEvent.click(await screen.findByRole('menuitemradio', { name: /feature\/b/ }));
+
+    const errorBox = await screen.findByTestId('git-error-state');
+    expect(within(errorBox).getByText('Git status failed')).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Refresh Git status' })).not.toBeDisabled();
+
+    fireEvent.click(within(errorBox).getByRole('button', { name: 'Retry' }));
+    await screen.findByText('diff b');
+    expect(screen.queryByTestId('git-error-state')).toBeNull();
   });
 });

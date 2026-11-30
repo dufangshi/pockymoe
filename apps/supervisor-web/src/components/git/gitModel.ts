@@ -1,6 +1,7 @@
 import { formatNumber, getLocale } from '@pockymoe/thread-ui/i18n';
-import type { GitBranches, GitStatus, TurnCheckpoint } from '../../lib/gitApi';
+import type { GitBranches, GitStatus, ThreadWorkingContext, TurnCheckpoint, WorkingCopy } from '../../lib/gitApi';
 import { gitText as gt } from '../../lib/gitI18n';
+import type { ResolvedGenerationSource, SourceSettings } from './pr/api';
 import { fileChange, type FileChange, type PatchFile } from './patch';
 
 export type GitTopView = 'changes' | 'history' | 'pr';
@@ -381,4 +382,260 @@ export function formatTurnScopeLabel(
     files: copy?.available ? copy.files : 0,
     available: Boolean(copy?.available),
   };
+}
+
+/**
+ * Human-readable label for the text-generation source backing the commit-message
+ * ✨ button (matches `crates/runtime/src/service/text_generation.rs`).
+ */
+export function formatGenerationSourceLabel(
+  generation?: SourceSettings['generation'] | null,
+  overrideResolved?: ResolvedGenerationSource | null,
+): string {
+  const resolved = overrideResolved ?? generation?.resolved;
+  if (resolved?.kind === 'codex') return 'Codex';
+  if (resolved?.kind === 'claude') return 'Claude';
+  if (resolved?.kind === 'upstream') {
+    const name = resolved.connectionName?.trim() ?? '';
+    const model = (resolved.model ?? generation?.model ?? '').trim();
+    if (name && model) return `${name} (${model})`;
+    if (model) return model;
+    if (name) return name;
+    return gt('savedConnection');
+  }
+  const configured = generation?.source;
+  if (configured === 'codex') return 'Codex';
+  if (configured === 'claude') return 'Claude';
+  if (configured === 'upstream') {
+    return generation?.model?.trim() || gt('savedConnection');
+  }
+  if (configured === 'auto') return gt('autoSourceFallback');
+  return '';
+}
+
+export interface WorkingCopyEntry {
+  copy: WorkingCopy;
+  exists: boolean;
+  isPrimary: boolean;
+  isDefaultBranch: boolean;
+  branchLabel: string;
+  detached: boolean;
+  relativePath: string;
+  uncommittedFiles: number | null;
+  lastUsedMs: number;
+}
+
+export interface RepositoryGroup {
+  repositoryId: string;
+  name: string;
+  path: string;
+  isWorkspace: boolean;
+  hasExisting: boolean;
+  copies: WorkingCopyEntry[];
+  existingCopies: WorkingCopyEntry[];
+  missingCopies: WorkingCopyEntry[];
+  lastUsedMs: number;
+}
+
+export function pathBaseName(raw: string): string {
+  const trimmed = raw.replace(/[\\/]+$/, '');
+  const parts = trimmed.split(/[\\/]/);
+  return parts.at(-1) || raw;
+}
+
+export function pathParentDir(raw: string): string {
+  const trimmed = raw.replace(/[\\/]+$/, '');
+  const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (slash <= 0) return '';
+  return trimmed.slice(0, slash);
+}
+
+/**
+ * Format a checkout path relative to the repository's parent directory
+ * (e.g. `/home/ubuntu/dev/remoteCodex.worktrees/schedules-ui` -> `remoteCodex.worktrees/schedules-ui`
+ * when the main repo is `/home/ubuntu/dev/remoteCodex`). Falls back to the full path if unrelated.
+ */
+export function relativePathToRepoParent(copyPath: string, repoPath: string): string {
+  const parent = pathParentDir(repoPath);
+  if (!parent) return copyPath;
+  const normParent = parent.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normCopy = copyPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const prefix = `${normParent}/`;
+  if (normCopy.startsWith(prefix) && normCopy.length > prefix.length) {
+    return normCopy.slice(prefix.length);
+  }
+  return copyPath;
+}
+
+/** Branch label for a checkout row: branch name, or "游离 HEAD abc1234" / "Detached HEAD abc1234". */
+export function formatCopyBranchLabel(copy: Pick<WorkingCopy, 'branch' | 'head'>): { label: string; detached: boolean } {
+  if (copy.branch) return { label: copy.branch, detached: false };
+  if (copy.head) return { label: gt('detachedHeadShort', { sha: copy.head.slice(0, 7) }), detached: true };
+  return { label: gt('detachedHeadLabel'), detached: true };
+}
+
+export function isMissingWorkingCopyError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /working_copy_missing|directory no longer exists|no such file or directory|enoent/i.test(message);
+}
+
+function inferRepositoryMainPath(copies: readonly WorkingCopy[]): { path: string; name: string } {
+  const explicit = copies.find(c => c.repositoryPath);
+  if (explicit?.repositoryPath) {
+    return {
+      path: explicit.repositoryPath,
+      name: explicit.repositoryName || pathBaseName(explicit.repositoryPath),
+    };
+  }
+  // Fallback for older devices that omit `repositoryPath`:
+  // 1. Prefer a checkout not inside a `.worktrees/` directory.
+  const mainLike = [...copies]
+    .filter(c => !/[\\/][^\\/]+\.worktrees[\\/]/.test(c.path))
+    .sort((a, b) => a.path.length - b.path.length)[0];
+  if (mainLike) {
+    return { path: mainLike.path, name: mainLike.repositoryName || pathBaseName(mainLike.path) };
+  }
+  // 2. If all known copies live under `<parent>/<repo>.worktrees/<name>`, derive `<parent>/<repo>`.
+  const first = copies[0]!;
+  const wtMatch = /^(.*)[\\/]([^\\/]+)\.worktrees[\\/][^\\/]+$/.exec(first.path.replace(/[\\/]+$/, ''));
+  if (wtMatch) {
+    const inferred = `${wtMatch[1]}/${wtMatch[2]}`;
+    return { path: inferred, name: wtMatch[2]! };
+  }
+  return { path: first.path, name: first.repositoryName || pathBaseName(first.path) };
+}
+
+function parseTimestampMs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * Group a thread's working copies by repository for the explicit Repository /
+ * Working directory header controls:
+ * - Workspace's repository first (marked), other repositories after by recency.
+ * - Inside each repository: thread's default checkout first, then by last use;
+ *   checkouts whose directory no longer exists go last (or are hidden when
+ *   `includeMissing` is false).
+ */
+export function buildWorkingCopyGroups(
+  context: ThreadWorkingContext | null,
+  options: {
+    dirtyCounts?: ReadonlyMap<string, number> | undefined;
+    lastSelectedAt?: ReadonlyMap<string, number> | undefined;
+    graphDefaultBranch?: { repositoryId: string; branch: string | null } | null | undefined;
+    includeMissing?: boolean | undefined;
+  } = {},
+): RepositoryGroup[] {
+  if (!context || context.workingCopies.length === 0) return [];
+  const {
+    dirtyCounts,
+    lastSelectedAt,
+    graphDefaultBranch,
+    includeMissing = true,
+  } = options;
+
+  const latestObservationMs = new Map<string, number>();
+  for (const obs of context.observations) {
+    const ms = parseTimestampMs(obs.observedAt);
+    if (ms > (latestObservationMs.get(obs.workingCopyId) ?? 0)) {
+      latestObservationMs.set(obs.workingCopyId, ms);
+    }
+  }
+
+  const byRepo = new Map<string, WorkingCopy[]>();
+  for (const copy of context.workingCopies) {
+    const list = byRepo.get(copy.repositoryId);
+    if (list) list.push(copy);
+    else byRepo.set(copy.repositoryId, [copy]);
+  }
+
+  const primaryCopy = context.primaryWorkingCopyId
+    ? context.workingCopies.find(c => c.id === context.primaryWorkingCopyId)
+    : undefined;
+  const normConfigured = context.configuredCwd.replace(/\\/g, '/').replace(/\/+$/, '');
+  const workspaceRepoId = primaryCopy?.repositoryId
+    ?? context.workingCopies.find(c => {
+      const normPath = c.path.replace(/\\/g, '/').replace(/\/+$/, '');
+      return normConfigured === normPath || normConfigured.startsWith(`${normPath}/`);
+    })?.repositoryId
+    ?? context.workingCopies[0]?.repositoryId
+    ?? '';
+
+  const groups: RepositoryGroup[] = [];
+  for (const [repositoryId, rawCopies] of byRepo) {
+    const repoInfo = inferRepositoryMainPath(rawCopies);
+    const repoDefaultBranch = rawCopies.find(c => c.defaultBranch)?.defaultBranch
+      ?? (graphDefaultBranch?.repositoryId === repositoryId ? graphDefaultBranch.branch : null)
+      ?? null;
+
+    const entries: WorkingCopyEntry[] = [];
+    for (const copy of rawCopies) {
+      const exists = copy.exists !== false;
+      if (!exists && !includeMissing) continue;
+      const isPrimary = copy.id === context.primaryWorkingCopyId;
+      const { label: branchLabel, detached } = formatCopyBranchLabel(copy);
+      const lastUsedMs = Math.max(
+        lastSelectedAt?.get(copy.id) ?? 0,
+        parseTimestampMs(copy.lastObservedAt),
+        latestObservationMs.get(copy.id) ?? 0,
+      );
+      entries.push({
+        copy,
+        exists,
+        isPrimary,
+        isDefaultBranch: Boolean(exists && copy.branch && repoDefaultBranch && copy.branch === repoDefaultBranch),
+        branchLabel,
+        detached,
+        relativePath: relativePathToRepoParent(copy.path, repoInfo.path),
+        uncommittedFiles: exists ? (dirtyCounts?.get(copy.id) ?? null) : null,
+        lastUsedMs,
+      });
+    }
+
+    if (entries.length === 0) continue;
+
+    const existingCopies = entries
+      .filter(entry => entry.exists)
+      .sort((a, b) => {
+        if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+        if (a.lastUsedMs !== b.lastUsedMs) return b.lastUsedMs - a.lastUsedMs;
+        const aMain = a.copy.path === repoInfo.path;
+        const bMain = b.copy.path === repoInfo.path;
+        if (aMain !== bMain) return aMain ? -1 : 1;
+        return a.copy.path.localeCompare(b.copy.path);
+      });
+
+    const missingCopies = entries
+      .filter(entry => !entry.exists)
+      .sort((a, b) => {
+        if (a.lastUsedMs !== b.lastUsedMs) return b.lastUsedMs - a.lastUsedMs;
+        return a.copy.path.localeCompare(b.copy.path);
+      });
+
+    const ordered = [...existingCopies, ...missingCopies];
+    const groupLastUsed = ordered.reduce((max, item) => Math.max(max, item.lastUsedMs), 0);
+
+    groups.push({
+      repositoryId,
+      name: repoInfo.name,
+      path: repoInfo.path,
+      isWorkspace: repositoryId === workspaceRepoId,
+      hasExisting: existingCopies.length > 0,
+      copies: ordered,
+      existingCopies,
+      missingCopies,
+      lastUsedMs: groupLastUsed,
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.isWorkspace !== b.isWorkspace) return a.isWorkspace ? -1 : 1;
+    if (a.hasExisting !== b.hasExisting) return a.hasExisting ? -1 : 1;
+    if (a.lastUsedMs !== b.lastUsedMs) return b.lastUsedMs - a.lastUsedMs;
+    return a.name.localeCompare(b.name);
+  });
+
+  return groups;
 }

@@ -215,18 +215,79 @@ fn git_text(root: &Path, args: &[&str]) -> Result<String> {
 fn hash(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
+fn default_exists() -> bool {
+    true
+}
+fn repository_main_path(common_dir: &str) -> String {
+    let path = Path::new(common_dir);
+    if path.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        if let Some(parent) = path.parent() {
+            return parent.to_string_lossy().into_owned();
+        }
+    }
+    common_dir.to_owned()
+}
+fn repository_base_name(repo_path: &str) -> Option<String> {
+    Path::new(repo_path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+}
+fn detect_repo_default_branch(repo_root: &Path) -> Option<String> {
+    if let Ok(sym) = git_text(
+        repo_root,
+        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
+    ) {
+        if let Some(name) = sym.strip_prefix("refs/remotes/origin/") {
+            if !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    if let Ok(refs) = git_text(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/heads/main",
+            "refs/heads/master",
+        ],
+    ) {
+        let mut found_master = false;
+        for line in refs.lines().map(str::trim) {
+            if line == "main" {
+                return Some("main".to_owned());
+            }
+            if line == "master" {
+                found_master = true;
+            }
+        }
+        if found_master {
+            return Some("master".to_owned());
+        }
+    }
+    None
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkingCopy {
     pub id: String,
     pub repository_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_name: Option<String>,
     pub path: String,
     pub branch: Option<String>,
     pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
     pub managed: bool,
     pub source: String,
     pub last_observed_at: Option<String>,
+    #[serde(default = "default_exists")]
+    pub exists: bool,
     #[serde(skip)]
     common_dir: String,
     #[serde(skip)]
@@ -239,32 +300,46 @@ fn probe(path: &Path) -> Result<WorkingCopy> {
     } else {
         path.parent().context("path has no parent")?.into()
     };
-    let root = std::fs::canonicalize(git_text(&cwd, &["rev-parse", "--show-toplevel"])?)?;
+    let rev = git_text(
+        &cwd,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+        ],
+    )?;
+    let mut lines = rev.lines();
+    let root = std::fs::canonicalize(lines.next().context("missing toplevel")?)?;
     let path = root.to_string_lossy().into_owned();
     ensure!(
         !path.contains(['\r', '\n']),
         "Git paths with newlines are unsupported"
     );
-    let dirs = git_text(&root, &["rev-parse", "--git-dir", "--git-common-dir"])?;
-    let mut dirs = dirs.lines();
     let resolve = |v: &str| -> Result<String> {
-        Ok(std::fs::canonicalize(root.join(v))?
+        Ok(std::fs::canonicalize(cwd.join(v))?
             .to_string_lossy()
             .into_owned())
     };
-    let git_dir = resolve(dirs.next().context("missing gitdir")?)?;
-    let common_dir = resolve(dirs.next().context("missing common gitdir")?)?;
+    let git_dir = resolve(lines.next().context("missing gitdir")?)?;
+    let common_dir = resolve(lines.next().context("missing common gitdir")?)?;
+    let repository_path = repository_main_path(&common_dir);
+    let repository_name = repository_base_name(&repository_path);
     let branch = git_text(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok();
     let head = git_text(&root, &["rev-parse", "--verify", "HEAD"]).ok();
     Ok(WorkingCopy {
         id: hash(&format!("{common_dir}\0{path}")),
         repository_id: hash(&common_dir),
+        repository_path: Some(repository_path),
+        repository_name,
         path,
         branch,
         head,
+        default_branch: None,
         managed: false,
         source: "observed".into(),
         last_observed_at: None,
+        exists: true,
         common_dir,
         git_dir,
     })
@@ -362,6 +437,10 @@ impl Supervisor {
         let (root,source,managed,last): (String,String,bool,Option<String>) = self.db.with(|c| Ok(c.query_row(
             "SELECT w.root,t.source,w.owner_thread_id IS NOT NULL,(SELECT MAX(observed_at) FROM working_copy_observations WHERE thread_id=?1 AND copy_id=w.id)
             FROM working_copies w JOIN thread_working_copies t ON t.copy_id=w.id WHERE t.thread_id=?1 AND w.id=?2",params![thread,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.context("working copy is not associated with this thread")?))?;
+        ensure!(
+            Path::new(&root).exists(),
+            "working_copy_missing: directory no longer exists: {root}"
+        );
         let mut copy = probe(Path::new(&root))?;
         ensure!(
             copy.id == id,
@@ -372,6 +451,54 @@ impl Supervisor {
         copy.last_observed_at = last;
         Ok(copy)
     }
+    pub fn worktree_forget_missing(&self, thread: &str, id: &str) -> Result<Value> {
+        let _guard = MUTATION.lock().unwrap_or_else(|e| e.into_inner());
+        let target = self.get_thread(thread)?;
+        let session_cwd = self.session_cwd(&target);
+        let root: String = self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT w.root FROM working_copies w JOIN thread_working_copies t ON t.copy_id=w.id WHERE t.thread_id=?1 AND w.id=?2",
+                params![thread, id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .context("working copy is not associated with this thread")?)
+        })?;
+        ensure!(
+            session_cwd.as_deref() != Some(root.as_str()),
+            "conflict: cannot forget the thread's configured directory"
+        );
+        if let Ok(live) = probe(Path::new(&root)) {
+            ensure!(live.id != id, "conflict: working copy still exists on disk");
+        }
+        self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM working_copy_observations WHERE thread_id=?1 AND copy_id=?2",
+                params![thread, id],
+            )?;
+            tx.execute(
+                "DELETE FROM thread_working_copies WHERE thread_id=?1 AND copy_id=?2",
+                params![thread, id],
+            )?;
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM thread_working_copies WHERE copy_id=?1",
+                [id],
+                |r| r.get(0),
+            )?;
+            if remaining == 0 {
+                tx.execute(
+                    "DELETE FROM kv WHERE key LIKE 'legacy-worktree-owner:%' AND value=?1",
+                    [&root],
+                )?;
+                tx.execute("DELETE FROM working_copies WHERE id=?1", [id])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        self.emit_worktree_changed(thread);
+        Ok(json!({"removed": true, "workingCopyId": id}))
+    }
     pub fn worktree_context(&self, thread: &str) -> Result<Value> {
         let target = self.get_thread(thread)?;
         let cwd = self
@@ -380,19 +507,85 @@ impl Supervisor {
         let primary = probe(Path::new(&cwd))
             .ok()
             .and_then(|c| self.remember_copy(thread, c, "configured", false).ok());
-        let ids: Vec<String> = self.db.with(|c| {
-            let mut q = c.prepare(
-                "SELECT copy_id FROM thread_working_copies WHERE thread_id=?1 ORDER BY rowid",
-            )?;
-            let rows = q
-                .query_map([thread], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok(rows)
-        })?;
-        let copies: Vec<_> = ids
-            .iter()
-            .filter_map(|id| self.worktree_copy(thread, id).ok())
-            .collect();
+        let rows: Vec<(String, String, String, String, bool, Option<String>)> =
+            self.db.with(|c| {
+                let mut q = c.prepare(
+                    "SELECT w.id, w.root, w.common_dir, t.source, w.owner_thread_id IS NOT NULL,
+                    (SELECT MAX(observed_at) FROM working_copy_observations WHERE thread_id=?1 AND copy_id=w.id)
+                    FROM working_copies w JOIN thread_working_copies t ON t.copy_id=w.id
+                    WHERE t.thread_id=?1 ORDER BY t.rowid",
+                )?;
+                let mapped = q
+                    .query_map([thread], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(mapped)
+            })?;
+        let mut default_branches: std::collections::HashMap<String, Option<String>> =
+            std::collections::HashMap::new();
+        let mut copies = Vec::with_capacity(rows.len());
+        for (id, root, common_dir, source, managed, last_observed_at) in rows {
+            let repo_path = repository_main_path(&common_dir);
+            let repo_name = repository_base_name(&repo_path);
+            let default_branch_for =
+                |cache: &mut std::collections::HashMap<String, Option<String>>,
+                 key: &str,
+                 probe_dir: &Path| {
+                    cache
+                        .entry(key.to_owned())
+                        .or_insert_with(|| {
+                            if probe_dir.exists() {
+                                detect_repo_default_branch(probe_dir)
+                            } else {
+                                None
+                            }
+                        })
+                        .clone()
+                };
+            match self.worktree_copy(thread, &id) {
+                Ok(mut copy) => {
+                    let default_branch = default_branch_for(
+                        &mut default_branches,
+                        &copy.common_dir,
+                        Path::new(&copy.path),
+                    );
+                    copy.default_branch = default_branch;
+                    copy.exists = true;
+                    copies.push(copy);
+                }
+                Err(_) => {
+                    let default_branch = default_branch_for(
+                        &mut default_branches,
+                        &common_dir,
+                        Path::new(&repo_path),
+                    );
+                    copies.push(WorkingCopy {
+                        id,
+                        repository_id: hash(&common_dir),
+                        repository_path: Some(repo_path),
+                        repository_name: repo_name,
+                        path: root,
+                        branch: None,
+                        head: None,
+                        default_branch,
+                        managed,
+                        source,
+                        last_observed_at,
+                        exists: false,
+                        common_dir,
+                        git_dir: String::new(),
+                    });
+                }
+            }
+        }
         let observations: Vec<Value> = self.db.with(|c| { let mut q=c.prepare("SELECT copy_id,cwd,source,tool_id,agent_id,observed_at FROM working_copy_observations WHERE thread_id=?1 ORDER BY observed_at DESC LIMIT 64")?;
             let rows=q.query_map([thread],|r| Ok(json!({"workingCopyId":r.get::<_,String>(0)?,"cwd":r.get::<_,String>(1)?,"source":r.get::<_,String>(2)?,"toolCallId":r.get::<_,String>(3)?,"agentId":r.get::<_,String>(4)?,"observedAt":r.get::<_,String>(5)?})))?.collect::<rusqlite::Result<_>>()?; Ok(rows) })?;
         Ok(

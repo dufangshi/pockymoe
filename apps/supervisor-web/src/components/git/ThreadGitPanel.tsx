@@ -22,15 +22,18 @@ import {
   WrapText,
   X,
 } from 'lucide-react';
-import { CopyButton, ErrorMark, PathChip, Select, formatShortTimestamp, useMenuKeyboard } from '@pockymoe/thread-ui';
+import { CopyButton, ErrorMark, PathChip, formatShortTimestamp, useAppShellNav, useMenuKeyboard } from '@pockymoe/thread-ui';
 import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { ApiError } from '../../lib/api';
+import { ApiError, request } from '../../lib/api';
+import { useDeviceResource } from '../../lib/useDeviceResource';
+import { sourceRoot, type ResolvedGenerationSource, type SourceSettings } from './pr/api';
 import {
   fetchCheckpoints,
   fetchThreadGitCommits,
   fetchThreadGitDiff,
   fetchThreadGitStatus,
   fetchThreadWorkingContext,
+  forgetMissingWorkingCopy,
   gitWrite,
   type GitCommit,
   type GitCommits,
@@ -50,9 +53,12 @@ import { GroupedFileList, ReadOnlyFileList, type FlatFileEntry } from './GitFile
 import { GitGraph } from './GitGraph';
 import { HorizontalScrollStrip } from './HorizontalScrollStrip';
 import {
+  buildWorkingCopyGroups,
+  formatGenerationSourceLabel,
   formatGitRelative,
   formatTurnScopeLabel,
   groupWorkingTreeFiles,
+  isMissingWorkingCopyError,
   type CommitMode,
   type GitChangeScope,
   type GitTopView,
@@ -61,6 +67,7 @@ import {
 import { parsePatch, type PatchFile } from './patch';
 import { ReviewPatch } from './ReviewPatch';
 import { TurnControls } from './TurnControls';
+import { WorkingCopySelectors } from './WorkingCopySelectors';
 import './thread-git.css';
 
 export interface ThreadGitPanelProps {
@@ -78,7 +85,18 @@ export interface ThreadGitPanelProps {
   deviceId?: string | null | undefined;
   /** Existing thread updates invalidate the open panel; no polling is started. */
   refreshKey?: string | undefined;
+  /** Hard timeout (ms) for Git read requests so an unsettled request never spins forever. */
+  requestTimeoutMs?: number | undefined;
 }
+
+class GitRequestTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'GitRequestTimeoutError';
+  }
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 25_000;
 
 interface DiffPreferences {
   split?: boolean;
@@ -202,8 +220,10 @@ export function ThreadGitPanel({
   onOpenThread,
   onAskAgent,
   initialPullRequest,
+  requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
 }: ThreadGitPanelProps) {
   useI18n();
+  const shellNav = useAppShellNav();
   const detailsId = useId();
   const panelRef = useRef<HTMLDivElement>(null);
   const changesRef = useRef<HTMLDivElement>(null);
@@ -247,6 +267,7 @@ export function ThreadGitPanel({
   const [commitMessage, setCommitMessage] = useState('');
   const [commitMode, setCommitMode] = useState<CommitMode>('commit');
   const [generating, setGenerating] = useState(false);
+  const [generatedBy, setGeneratedBy] = useState<string | null>(null);
 
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [diff, setDiff] = useState<GitDiff | null>(null);
@@ -257,13 +278,25 @@ export function ThreadGitPanel({
   const [readonlyScopeFiles, setReadonlyScopeFiles] = useState<{ key: string; files: PatchFile[] } | null>(null);
 
   const [offset, setOffset] = useState(0);
-  const [loading, setLoading] = useState(true);
+  const [contextLoading, setContextLoading] = useState(true);
+  const [contentLoading, setContentLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [revision, setRevision] = useState(0);
+  const [dataRefreshToken, setDataRefreshToken] = useState(0);
   const [visible, setVisible] = useState(document.visibilityState !== 'hidden');
+  const [dirtyCounts, setDirtyCounts] = useState<Map<string, number>>(() => new Map());
+  const [lastSelectedAt, setLastSelectedAt] = useState<Map<string, number>>(() => new Map());
+  const [runtimeMissingIds, setRuntimeMissingIds] = useState<Set<string>>(() => new Set());
+  const [forgettingId, setForgettingId] = useState<string | null>(null);
+  const [forgetUnsupported, setForgetUnsupported] = useState(false);
   const showFailure = useRef(true);
   const loadedScope = useRef('');
   const returnFocus = useRef<string | null>(null);
+  const contentLoadingRef = useRef(false);
+  const hasContentRef = useRef(false);
+  const pendingRefreshRef = useRef(false);
+  const prevRefreshKeyRef = useRef(refreshKey);
+  const loading = contextLoading || contentLoading;
 
   const refresh = useCallback(() => {
     showFailure.current = true;
@@ -274,6 +307,12 @@ export function ThreadGitPanel({
     setGraphUnsupported(false);
     setOtherWcNotice(null);
     setLastCommitOid(null);
+    setGeneratedBy(null);
+    setDirtyCounts(new Map());
+    setLastSelectedAt(new Map());
+    setRuntimeMissingIds(new Set());
+    setForgettingId(null);
+    setForgetUnsupported(false);
   }, [threadId, deviceId]);
 
   const handleGraphUnsupported = useCallback(() => {
@@ -282,6 +321,18 @@ export function ThreadGitPanel({
 
   const handleGraphWorkingCopies = useCallback((copies: GitGraphWorkingCopy[]) => {
     graphWorkingCopiesRef.current = copies;
+    setDirtyCounts(prev => {
+      let changed = false;
+      const next = new Map(prev);
+      for (const item of copies) {
+        const count = item.dirty?.files ?? 0;
+        if (next.get(item.id) !== count) {
+          next.set(item.id, count);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }, []);
 
   // Measure dock width to decide default line-wrap and narrow/wide interactions.
@@ -321,27 +372,74 @@ export function ThreadGitPanel({
     return () => document.removeEventListener('visibilitychange', update);
   }, []);
 
+  // Keep ref in sync so background `refreshKey` updates never abort an in-flight slow/large repo load.
   useEffect(() => {
-    if (!visible) return;
+    if (prevRefreshKeyRef.current === refreshKey) return;
+    prevRefreshKeyRef.current = refreshKey;
+    if (contentLoadingRef.current) {
+      pendingRefreshRef.current = true;
+      return;
+    }
+    setDataRefreshToken(value => value + 1);
+  }, [refreshKey]);
+
+  useEffect(() => {
+    if (!visible) {
+      setContextLoading(false);
+      return;
+    }
     const controller = new AbortController();
+    let timedOut = false;
+    const timer = requestTimeoutMs > 0
+      ? window.setTimeout(() => {
+        if (controller.signal.aborted) return;
+        timedOut = true;
+        controller.abort();
+        setContextLoading(false);
+        setError(new GitRequestTimeoutError(gt('loadTimedOut')));
+      }, requestTimeoutMs)
+      : null;
     setError(null);
-    setLoading(true);
+    setContextLoading(true);
     void fetchThreadWorkingContext(threadId, deviceId, controller.signal).then(value => {
-      if (controller.signal.aborted) return;
+      if (timedOut || controller.signal.aborted) return;
       setContext(value);
-      setSelected(current =>
-        value.workingCopies.some(copy => copy.id === current)
-          ? current
-          : value.primaryWorkingCopyId ?? value.workingCopies[0]?.id ?? '',
-      );
+      setRuntimeMissingIds(prev => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        for (const copy of value.workingCopies) {
+          if (copy.exists !== false) next.delete(copy.id);
+        }
+        return next;
+      });
+      setSelected(current => {
+        if (current && value.workingCopies.some(copy => copy.id === current)) return current;
+        const primary = value.primaryWorkingCopyId
+          ? value.workingCopies.find(copy => copy.id === value.primaryWorkingCopyId && copy.exists !== false)
+          : undefined;
+        if (primary) return primary.id;
+        return value.workingCopies.find(copy => copy.exists !== false)?.id
+          ?? value.primaryWorkingCopyId
+          ?? value.workingCopies[0]?.id
+          ?? '';
+      });
     }).catch(caught => {
-      if (!controller.signal.aborted) {
-        if (showFailure.current) setError(caught);
-        setLoading(false);
+      if (timedOut || controller.signal.aborted) return;
+      if (!context || showFailure.current) {
+        setError(caught);
+      }
+    }).finally(() => {
+      if (timer !== null) window.clearTimeout(timer);
+      if (!timedOut && !controller.signal.aborted) {
+        setContextLoading(false);
       }
     });
-    return () => controller.abort();
-  }, [threadId, deviceId, revision, refreshKey, visible]);
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      controller.abort();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [threadId, deviceId, revision, refreshKey, visible, requestTimeoutMs]);
 
   const gitWriteState = useGitWrite(threadId, selected, deviceId, running, refresh);
   const { write, busy } = gitWriteState;
@@ -362,6 +460,14 @@ export function ThreadGitPanel({
   }, [scope, turns]);
 
   const isUncommitted = topView === 'changes' && scope.kind === 'uncommitted';
+  const showCommitBox = isUncommitted && canWrite;
+  const sourceSettings = useDeviceResource<SourceSettings>(
+    deviceId ?? null,
+    'source-control/settings',
+    () => request<SourceSettings>(`${sourceRoot(deviceId)}/source-control/settings`),
+    { enabled: showCommitBox },
+  );
+  const generationSourceLabel = formatGenerationSourceLabel(sourceSettings.data?.generation);
   const activeReadonlyArea: GitDiffArea | null =
     topView === 'pr'
       ? null
@@ -380,19 +486,96 @@ export function ThreadGitPanel({
   const turnSnapshotUnavailable = Boolean(activeReadonlyArea === 'turn' && activeTurnCopy && !activeTurnCopy.available);
   const readonlyScopeKey = JSON.stringify([selected, activeReadonlyArea, activeReadonlyArea === 'turn' ? readonlyTurnId : readonlyBase]);
 
+  const effectiveContext = useMemo<ThreadWorkingContext | null>(() => {
+    if (!context) return null;
+    if (runtimeMissingIds.size === 0) return context;
+    return {
+      ...context,
+      workingCopies: context.workingCopies.map(copy => (
+        runtimeMissingIds.has(copy.id) ? { ...copy, exists: false } : copy
+      )),
+    };
+  }, [context, runtimeMissingIds]);
+
+  const canForgetMissing = canWrite && !forgetUnsupported;
+  const repoGroups = useMemo(
+    () => buildWorkingCopyGroups(effectiveContext, {
+      dirtyCounts,
+      lastSelectedAt,
+      includeMissing: canForgetMissing,
+    }),
+    [effectiveContext, dirtyCounts, lastSelectedAt, canForgetMissing],
+  );
+
+  const workingCopy = effectiveContext?.workingCopies.find(copy => copy.id === selected);
+  const selectedCopyMissing = Boolean(workingCopy && workingCopy.exists === false);
+  const contextReady = Boolean(effectiveContext);
+  const activeRepo = useMemo(() => (
+    repoGroups.find(group => group.copies.some(entry => entry.copy.id === selected))
+      ?? repoGroups[0]
+      ?? null
+  ), [repoGroups, selected]);
+  const activeEntry = useMemo(() => (
+    activeRepo?.copies.find(entry => entry.copy.id === selected)
+      ?? activeRepo?.existingCopies[0]
+      ?? activeRepo?.copies[0]
+      ?? null
+  ), [activeRepo, selected]);
+  const primaryExistingCopy = useMemo(() => (
+    effectiveContext?.primaryWorkingCopyId
+      ? effectiveContext.workingCopies.find(copy => copy.id === effectiveContext.primaryWorkingCopyId && copy.exists !== false) ?? null
+      : null
+  ), [effectiveContext]);
+
+  const recordDirtyCount = useCallback((copyId: string, count: number) => {
+    setDirtyCounts(prev => {
+      if (prev.get(copyId) === count) return prev;
+      const next = new Map(prev);
+      next.set(copyId, count);
+      return next;
+    });
+  }, []);
+
   useEffect(() => {
-    if (!visible || !context || topView === 'pr') return;
-    if (activeReadonlyArea === 'turn' && !readonlyTurnId) { setLoading(false); return; }
-    if (!selected) { setLoading(false); return; }
+    const clearLoading = () => {
+      contentLoadingRef.current = false;
+      setContentLoading(false);
+    };
+    if (!visible || !contextReady || topView === 'pr') {
+      clearLoading();
+      return;
+    }
+    if (activeReadonlyArea === 'turn' && !readonlyTurnId) {
+      clearLoading();
+      return;
+    }
+    if (!selected || selectedCopyMissing) {
+      clearLoading();
+      return;
+    }
 
     const controller = new AbortController();
-    setLoading(true);
+    let timedOut = false;
+    const timer = requestTimeoutMs > 0
+      ? window.setTimeout(() => {
+        if (controller.signal.aborted) return;
+        timedOut = true;
+        controller.abort();
+        contentLoadingRef.current = false;
+        setContentLoading(false);
+        setError(new GitRequestTimeoutError(gt('loadTimedOut')));
+      }, requestTimeoutMs)
+      : null;
+
+    contentLoadingRef.current = true;
+    setContentLoading(true);
     setError(null);
     const ignoreWs = preferences.whitespace ? { ignoreWhitespace: true } : {};
     const requestKey = JSON.stringify([
       selected, topView, scope, commit?.oid ?? '', selectedFile?.area ?? '', selectedFile?.path ?? '', offset, preferences.whitespace, graphUnsupported,
     ]);
-    if (requestKey !== loadedScope.current) {
+    const scopeChanged = requestKey !== loadedScope.current;
+    if (scopeChanged) {
       setDiff(null);
       if (topView === 'history' && !commit && graphUnsupported) setCommits(null);
       showFailure.current = true;
@@ -405,6 +588,7 @@ export function ThreadGitPanel({
           const nextStatus = await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
           if (controller.signal.aborted) return;
           setStatus(nextStatus);
+          recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
           return;
         }
         const [nextStatus, nextCommits] = await Promise.all([
@@ -413,6 +597,7 @@ export function ThreadGitPanel({
         ]);
         if (controller.signal.aborted) return;
         setStatus(nextStatus);
+        recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
         setCommits(nextCommits);
         return;
       }
@@ -421,6 +606,7 @@ export function ThreadGitPanel({
         const nextStatus = await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
         if (controller.signal.aborted) return;
         setStatus(nextStatus);
+        recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
 
         const nextStaged = nextStatus.files.filter(f => f.indexStatus !== ' ' && f.indexStatus !== '?');
         const nextUnstaged = nextStatus.files.filter(f => f.worktreeStatus !== ' ');
@@ -488,6 +674,7 @@ export function ThreadGitPanel({
           const nextStatus = await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
           if (controller.signal.aborted) return;
           setStatus(nextStatus);
+          recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
           setDiff(null);
           setDiffArea('turn');
           setReadonlyScopeFiles({ key: readonlyScopeKey, files: [] });
@@ -506,6 +693,7 @@ export function ThreadGitPanel({
         ]);
         if (controller.signal.aborted) return;
         setStatus(nextStatus);
+        recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
         setDiff(nextDiff);
         setDiffArea(activeReadonlyArea);
         if (!selectedFile?.path) {
@@ -515,24 +703,55 @@ export function ThreadGitPanel({
     };
 
     void run()
-      .catch(caught => { if (!controller.signal.aborted && showFailure.current) setError(caught); })
-      .finally(() => { if (!controller.signal.aborted) { setLoading(false); showFailure.current = false; } });
+      .catch(caught => {
+        if (timedOut || controller.signal.aborted) return;
+        if (isMissingWorkingCopyError(caught)) {
+          setRuntimeMissingIds(prev => {
+            const next = new Set(prev);
+            next.add(selected);
+            return next;
+          });
+        }
+        if (!hasContentRef.current || scopeChanged || showFailure.current) {
+          setError(caught);
+        }
+      })
+      .finally(() => {
+        if (timer !== null) window.clearTimeout(timer);
+        if (!timedOut && !controller.signal.aborted) {
+          contentLoadingRef.current = false;
+          setContentLoading(false);
+          showFailure.current = false;
+          if (pendingRefreshRef.current) {
+            pendingRefreshRef.current = false;
+            if (selected === effectiveContext?.primaryWorkingCopyId) {
+              setDataRefreshToken(value => value + 1);
+            }
+          }
+        }
+      });
 
-    return () => controller.abort();
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      controller.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threadId, deviceId, selected, context, topView, scope, commit, selectedFile, offset, visible, preferences.whitespace, turnSnapshotUnavailable, graphUnsupported]);
+  }, [threadId, deviceId, selected, contextReady, selectedCopyMissing, revision, dataRefreshToken, topView, scope, commit, selectedFile, offset, visible, preferences.whitespace, turnSnapshotUnavailable, graphUnsupported, requestTimeoutMs]);
 
-  const workingCopy = context?.workingCopies.find(copy => copy.id === selected);
-  const manyCopies = (context?.workingCopies.length ?? 0) > 1;
-  const latestObservation = context?.observations.filter(item => !item.agentId).sort((a, b) => b.observedAt.localeCompare(a.observedAt))[0];
-  const observedOutside = latestObservation && latestObservation.workingCopyId !== context?.primaryWorkingCopyId ? latestObservation : undefined;
-  const observedCopy = observedOutside && context?.workingCopies.find(copy => copy.id === observedOutside.workingCopyId);
+  const manyCopies = (effectiveContext?.workingCopies.length ?? 0) > 1;
+  const latestObservation = effectiveContext?.observations.filter(item => !item.agentId).sort((a, b) => b.observedAt.localeCompare(a.observedAt))[0];
+  const observedOutside = latestObservation && latestObservation.workingCopyId !== effectiveContext?.primaryWorkingCopyId ? latestObservation : undefined;
+  const observedCopy = observedOutside && effectiveContext?.workingCopies.find(copy => copy.id === observedOutside.workingCopyId && copy.exists !== false);
   const unavailable = error instanceof ApiError && [403, 404, 501].includes(error.statusCode);
-  const errorMessage = error instanceof ApiError && error.statusCode === 403
-    ? translate('workbench.gitAccessUnavailable')
-    : unavailable
-      ? translate('workbench.gitUnavailable')
-      : translate('workbench.gitLoadFailed');
+  const errorMessage = error instanceof GitRequestTimeoutError
+    ? gt('loadTimedOut')
+    : isMissingWorkingCopyError(error)
+      ? gt('missingCopyTitle')
+      : error instanceof ApiError && error.statusCode === 403
+        ? translate('workbench.gitAccessUnavailable')
+        : unavailable
+          ? translate('workbench.gitUnavailable')
+          : translate('workbench.gitLoadFailed');
 
   const togglePreference = (key: keyof DiffPreferences) => {
     setPreferences(current => {
@@ -545,7 +764,71 @@ export function ThreadGitPanel({
   const effectiveWrap = preferences.wrap ?? !isWide;
 
   const resetFile = useCallback(() => { setSelectedFile(null); setOpened(false); }, []);
-  const selectCopy = (id: string) => { setSelected(id); setStatus(null); setCommit(null); setLastCommitOid(null); setOtherWcNotice(null); setOffset(0); resetFile(); };
+  const selectCopy = useCallback((id: string) => {
+    if (id === selected) return;
+    setLastSelectedAt(prev => {
+      const next = new Map(prev);
+      next.set(id, Date.now());
+      return next;
+    });
+    setSelected(id);
+    setScope({ kind: 'uncommitted' });
+    setStatus(null);
+    setDiff(null);
+    setCommits(null);
+    setStagedStats(new Map());
+    setUnstagedStats(new Map());
+    setReadonlyScopeFiles(null);
+    setCommit(null);
+    setLastCommitOid(null);
+    setOtherWcNotice(null);
+    setGeneratedBy(null);
+    setError(null);
+    setOffset(0);
+    resetFile();
+    showFailure.current = true;
+  }, [selected, resetFile]);
+  const handleForgetMissing = useCallback(async (targetId: string) => {
+    if (forgettingId) return;
+    setForgettingId(targetId);
+    try {
+      await forgetMissingWorkingCopy(threadId, targetId, deviceId);
+      setRuntimeMissingIds(prev => {
+        if (!prev.has(targetId)) return prev;
+        const next = new Set(prev);
+        next.delete(targetId);
+        return next;
+      });
+      setContext(prev => {
+        if (!prev) return prev;
+        const remaining = prev.workingCopies.filter(copy => copy.id !== targetId);
+        return {
+          ...prev,
+          workingCopies: remaining,
+          observations: prev.observations.filter(item => item.workingCopyId !== targetId),
+        };
+      });
+      if (targetId === selected) {
+        const fallback = primaryExistingCopy?.id
+          ?? effectiveContext?.workingCopies.find(copy => copy.id !== targetId && copy.exists !== false)?.id
+          ?? '';
+        if (fallback) selectCopy(fallback);
+        else setSelected('');
+      }
+      refresh();
+    } catch (caught) {
+      if (
+        caught instanceof ApiError
+        && (caught.statusCode === 404 || caught.statusCode === 501 || (caught.statusCode === 400 && /unknown git action/i.test(caught.message)))
+      ) {
+        setForgetUnsupported(true);
+      } else {
+        setError(caught);
+      }
+    } finally {
+      setForgettingId(null);
+    }
+  }, [forgettingId, threadId, deviceId, selected, primaryExistingCopy, effectiveContext, selectCopy, refresh]);
   const selectTopView = (next: GitTopView) => { setTopView(next); setCommit(null); setOtherWcNotice(null); resetFile(); };
   const selectScope = (next: GitChangeScope) => { setTopView('changes'); setScope(next); setCommit(null); setOtherWcNotice(null); resetFile(); };
   const openCommit = useCallback((next: GitCommit) => {
@@ -558,19 +841,21 @@ export function ThreadGitPanel({
     openCommit({ oid: next.oid, subject: next.subject, author: next.author, authoredAt: next.authoredAt });
   }, [openCommit]);
   const handleOpenGraphChanges = useCallback((targetWcId: string) => {
-    const owned = context?.workingCopies.some(copy => copy.id === targetWcId) ?? false;
+    const owned = effectiveContext?.workingCopies.some(copy => copy.id === targetWcId && copy.exists !== false) ?? false;
     if (owned || targetWcId === selected) {
-      if (targetWcId !== selected) setSelected(targetWcId);
+      if (targetWcId !== selected) selectCopy(targetWcId);
+      else {
+        setScope({ kind: 'uncommitted' });
+        setCommit(null);
+        setOtherWcNotice(null);
+        resetFile();
+      }
       setTopView('changes');
-      setScope({ kind: 'uncommitted' });
-      setCommit(null);
-      setOtherWcNotice(null);
-      resetFile();
       return;
     }
     const found = graphWorkingCopiesRef.current.find(copy => copy.id === targetWcId);
     if (found) setOtherWcNotice(found);
-  }, [context?.workingCopies, selected, resetFile]);
+  }, [effectiveContext?.workingCopies, selected, selectCopy, resetFile]);
 
   const grouped = useMemo(
     () => groupWorkingTreeFiles(status, stagedStats, unstagedStats),
@@ -596,6 +881,9 @@ export function ThreadGitPanel({
   const fileCount = isUncommitted ? grouped.totalUnique : readonlyFiles.length;
   const listReady = isUncommitted ? Boolean(status) : Boolean(knownReadonly);
   const parsed = useMemo(() => diff ? parsePatch(diff.patch) : null, [diff]);
+  hasContentRef.current = topView === 'history' && !commit
+    ? Boolean(status) && (!graphUnsupported || Boolean(commits))
+    : Boolean(listReady || diff);
 
   const scopeTotals = useMemo(() => {
     const source = isUncommitted
@@ -689,18 +977,29 @@ export function ThreadGitPanel({
     });
   };
 
+  const handleCommitMessageChange = (next: string) => {
+    setCommitMessage(next);
+    if (!next.trim()) setGeneratedBy(null);
+  };
+
   const handleGenerateMessage = async () => {
     if (generating || !selected) return;
     setGenerating(true);
     gitWriteState.clearError();
     try {
-      const res = await gitWrite<{ message?: string }>(
+      const res = await gitWrite<{ message?: string; source?: ResolvedGenerationSource }>(
         threadId,
         'git/commitMessage',
         { workingCopyId: selected, all: grouped.staged.length === 0 },
         deviceId,
       );
-      if (res?.message) setCommitMessage(res.message);
+      if (res?.message) {
+        setCommitMessage(res.message);
+        const used = formatGenerationSourceLabel(sourceSettings.data?.generation, res.source)
+          || generationSourceLabel
+          || gt('autoSourceFallback');
+        setGeneratedBy(used);
+      }
     } catch (caught) {
       gitWriteState.setFailed(caught);
     } finally {
@@ -716,6 +1015,7 @@ export function ThreadGitPanel({
     const committed = await write('git/commit', { message: trimmed, amend: activeMode === 'amend', all }).catch(() => null);
     if (!committed) return;
     setCommitMessage('');
+    setGeneratedBy(null);
     if (activeMode === 'commitAndPush') {
       const pushed = await write('git/push', status?.upstream ? {} : { setUpstream: true }).catch(() => null);
       if (pushed) gitWriteState.setFeedback(gt('doneCommitPush'));
@@ -785,7 +1085,6 @@ export function ThreadGitPanel({
       : gt('noFiles');
 
   const showChangesWorkspace = (topView === 'changes') || (topView === 'history' && Boolean(commit));
-  const showCommitBox = isUncommitted && canWrite;
   const graphRefreshKey = `${refreshKey ?? ''}:${revision}`;
   const activeHead = status?.head ?? workingCopy?.head ?? null;
   const activeBranch = status?.branch ?? workingCopy?.branch ?? null;
@@ -806,45 +1105,45 @@ export function ThreadGitPanel({
       data-opened={opened || undefined}
       data-list-collapsed={listCollapsed || undefined}
     >
-      {/* Header line 1: branch picker (or working-copy switcher), short HEAD + copy, details & refresh. */}
+      {/* Header line 1: explicit Repository & Working directory selectors, branch picker, short HEAD + copy, details & refresh. */}
       {(workingCopy || !!error) && (
         <div className="thread-git-where">
-          {workingCopy && manyCopies && context ? (
-            <div className="thread-git-copy">
-              <Select
-                aria-label={translate('workbench.gitWorkingCopy')}
-                value={selected}
-                onValueChange={selectCopy}
-                options={context.workingCopies.map(copy => ({
-                  value: copy.id,
-                  label: canWrite
-                    ? <span className="thread-git-option">{baseName(copy.path)}</span>
-                    : <CopyOption copy={copy} primary={copy.id === context.primaryWorkingCopyId} />,
-                }))}
+          <div className="thread-git-where-main">
+            {activeRepo && activeEntry ? (
+              <WorkingCopySelectors
+                groups={repoGroups}
+                activeRepo={activeRepo}
+                activeEntry={activeEntry}
+                canForgetMissing={canForgetMissing}
+                forgettingId={forgettingId}
+                onSelectCopy={selectCopy}
+                onForgetMissing={canForgetMissing ? (copyId => { void handleForgetMissing(copyId); }) : undefined}
               />
-            </div>
-          ) : null}
+            ) : null}
 
-          {workingCopy && (!manyCopies || canWrite) ? (
-            <BranchPicker
-              threadId={threadId}
-              workingCopyId={selected}
-              deviceId={deviceId}
-              branch={activeBranch}
-              canWrite={canWrite}
-              busy={busy}
-              openRequest={branchPickerReq}
-              onCheckout={handleCheckout}
-              onCreateBranch={handleCreateBranch}
-            />
-          ) : null}
+            {workingCopy && !selectedCopyMissing ? (
+              <div className="thread-git-ref-group">
+                <BranchPicker
+                  threadId={threadId}
+                  workingCopyId={selected}
+                  deviceId={deviceId}
+                  branch={activeBranch}
+                  canWrite={canWrite}
+                  busy={busy}
+                  openRequest={branchPickerReq}
+                  onCheckout={handleCheckout}
+                  onCreateBranch={handleCreateBranch}
+                />
 
-          {workingCopy && activeHead ? (
-            <span className="thread-git-head" title={activeHead}>
-              <code>{shortOid(activeHead)}</code>
-              <CopyButton value={activeHead} label={gt('copyHead')} />
-            </span>
-          ) : null}
+                {activeHead ? (
+                  <span className="thread-git-head" title={activeHead}>
+                    <code>{shortOid(activeHead)}</code>
+                    <CopyButton value={activeHead} label={gt('copyHead')} />
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+          </div>
 
           <span className="thread-git-where-end">
             {error ? (
@@ -883,9 +1182,9 @@ export function ThreadGitPanel({
       )}
 
       {/* Header line 2: one context-aware split action button + full actions menu. */}
-      {canWrite && (workingCopy || (!loading && !error && context && !context.workingCopies.length)) ? (
+      {canWrite && ((workingCopy && !selectedCopyMissing) || (!loading && !error && effectiveContext && !effectiveContext.workingCopies.length)) ? (
         <GitSplitAction
-          hasRepository={Boolean(workingCopy)}
+          hasRepository={Boolean(workingCopy && !selectedCopyMissing)}
           status={status}
           commitMessage={commitMessage}
           gitWriteState={gitWriteState}
@@ -901,6 +1200,12 @@ export function ThreadGitPanel({
 
       {workingCopy && detailsOpen && (
         <dl className="thread-git-details" id={detailsId} aria-label={gt('details')}>
+          {activeRepo ? (
+            <>
+              <dt>{gt('repoLabel')}</dt>
+              <dd>{activeRepo.name}</dd>
+            </>
+          ) : null}
           <dt>{gt('path')}</dt>
           <dd><PathChip path={workingCopy.path} label={translate('workbench.gitCopyAbsolutePath')} /></dd>
           {(manyCopies || workingCopy.source !== 'configured') && (
@@ -908,8 +1213,8 @@ export function ThreadGitPanel({
               <dt>{gt('kind')}</dt>
               <dd className="thread-git-tags">
                 {manyCopies && (
-                  <span className="thread-git-tag" data-primary={workingCopy.id === context?.primaryWorkingCopyId || undefined}>
-                    {workingCopy.id === context?.primaryWorkingCopyId ? translate('workbench.gitPrimary') : translate('workbench.gitViewing')}
+                  <span className="thread-git-tag" data-primary={workingCopy.id === effectiveContext?.primaryWorkingCopyId || undefined}>
+                    {workingCopy.id === effectiveContext?.primaryWorkingCopyId ? translate('workbench.gitPrimary') : translate('workbench.gitViewing')}
                   </span>
                 )}
                 {workingCopy.source !== 'configured' && (
@@ -1135,6 +1440,38 @@ export function ThreadGitPanel({
           )}
 
           <div className="thread-git-body">
+            {selectedCopyMissing ? (
+              <div className="thread-git-error-state" role="alert" data-testid="git-missing-state">
+                <strong>{gt('missingCopyTitle')}</strong>
+                <PathChip path={workingCopy.path} label={translate('workbench.gitCopyAbsolutePath')} />
+                <p className="thread-git-error-detail">{gt('missingCopyHint')}</p>
+                <div className="thread-git-error-actions">
+                  {canForgetMissing ? (
+                    <button
+                      type="button"
+                      className="thread-git-button"
+                      disabled={forgettingId === workingCopy.id}
+                      onClick={() => { void handleForgetMissing(workingCopy.id); }}
+                    >
+                      {gt('removeMissing')}
+                    </button>
+                  ) : null}
+                  {primaryExistingCopy && primaryExistingCopy.id !== workingCopy.id ? (
+                    <button
+                      type="button"
+                      className="thread-git-button"
+                      onClick={() => selectCopy(primaryExistingCopy.id)}
+                    >
+                      {gt('backToPrimaryDir')}
+                    </button>
+                  ) : null}
+                  <button type="button" className="thread-git-button" onClick={refresh}>
+                    {gt('retry')}
+                  </button>
+                </div>
+              </div>
+            ) : (
+            <>
             {topView === 'history' && !graphUnsupported && (
               <section
                 className="thread-git-history is-graph"
@@ -1211,6 +1548,27 @@ export function ThreadGitPanel({
 
             {topView === 'pr' ? (
               renderPullRequests?.({ threadId, workingCopyId: selected, initialUrl: initialPullRequest })
+            ) : showChangesWorkspace && error && !listReady && !diff ? (
+              <div className="thread-git-error-state" role="alert" data-testid="git-error-state">
+                <strong>{errorMessage}</strong>
+                {error instanceof Error && error.message && error.message !== errorMessage ? (
+                  <p className="thread-git-error-detail">{error.message}</p>
+                ) : null}
+                <div className="thread-git-error-actions">
+                  <button type="button" className="thread-git-button" onClick={refresh}>
+                    {gt('retry')}
+                  </button>
+                  {primaryExistingCopy && primaryExistingCopy.id !== selected ? (
+                    <button
+                      type="button"
+                      className="thread-git-button"
+                      onClick={() => selectCopy(primaryExistingCopy.id)}
+                    >
+                      {gt('backToPrimaryDir')}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
             ) : showChangesWorkspace ? (
               <div
                 ref={changesRef}
@@ -1226,7 +1584,7 @@ export function ThreadGitPanel({
                     stagedCount={grouped.staged.length}
                     unstagedCount={grouped.unstaged.length}
                     message={commitMessage}
-                    onMessageChange={setCommitMessage}
+                    onMessageChange={handleCommitMessageChange}
                     mode={commitMode}
                     onModeChange={setCommitMode}
                     textareaRef={commitTextareaRef}
@@ -1234,6 +1592,9 @@ export function ThreadGitPanel({
                     generating={generating}
                     canPush={canPushCommit}
                     pushDisabledReason={pushCommitDisabledReason}
+                    generationSourceLabel={generationSourceLabel || undefined}
+                    generatedBy={generatedBy}
+                    onOpenGenerationSettings={shellNav?.openSettingsSection ? () => shellNav.openSettingsSection!('sourceControl', deviceId) : undefined}
                     onGenerate={() => { void handleGenerateMessage(); }}
                     onSubmit={handleCommit}
                   />
@@ -1271,6 +1632,15 @@ export function ThreadGitPanel({
 
                 {!listCollapsed && (
                   <div className="thread-git-files-scroll">
+                    {contentLoading && !listReady ? (
+                      <div className="thread-git-skeleton-list" data-testid="git-list-skeleton" aria-label={gt('loadingCheckout')}>
+                        <span className="product-skeleton thread-git-skel-row" style={{ width: '78%' }} />
+                        <span className="product-skeleton thread-git-skel-row" style={{ width: '62%' }} />
+                        <span className="product-skeleton thread-git-skel-row" style={{ width: '86%' }} />
+                        <span className="product-skeleton thread-git-skel-row" style={{ width: '54%' }} />
+                      </div>
+                    ) : null}
+
                     {listReady && fileCount > 0 && isUncommitted ? (
                       <GroupedFileList
                         staged={grouped.staged}
@@ -1531,6 +1901,31 @@ export function ThreadGitPanel({
                   <p role="status" className="thread-git-hint thread-git-note">{translate('workbench.gitTruncated')}</p>
                 )}
 
+                {!diff && contentLoading && !error ? (
+                  <div className="thread-git-skeleton-diff" data-testid="git-diff-skeleton" aria-hidden="true">
+                    <span className="product-skeleton thread-git-skel-head" />
+                    <span className="product-skeleton thread-git-skel-line" style={{ width: '90%' }} />
+                    <span className="product-skeleton thread-git-skel-line" style={{ width: '74%' }} />
+                    <span className="product-skeleton thread-git-skel-line" style={{ width: '82%' }} />
+                    <span className="product-skeleton thread-git-skel-line" style={{ width: '66%' }} />
+                    <span className="product-skeleton thread-git-skel-line" style={{ width: '78%' }} />
+                  </div>
+                ) : null}
+
+                {!diff && error && !contentLoading ? (
+                  <div className="thread-git-error-state" role="alert" data-testid="git-diff-error-state">
+                    <strong>{errorMessage}</strong>
+                    {error instanceof Error && error.message && error.message !== errorMessage ? (
+                      <p className="thread-git-error-detail">{error.message}</p>
+                    ) : null}
+                    <div className="thread-git-error-actions">
+                      <button type="button" className="thread-git-button" onClick={refresh}>
+                        {gt('retry')}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+
                 {diff && (parsed && (parsed.files.length || parsed.preamble.length) ? (
                   <ReviewPatch
                     patch={diff.patch}
@@ -1558,6 +1953,26 @@ export function ThreadGitPanel({
             </div>
             ) : graphUnsupported ? (
               <section className="thread-git-history" aria-label={translate('workbench.gitCommits')}>
+                {error && !commits ? (
+                  <div className="thread-git-error-state" role="alert" data-testid="git-history-error-state">
+                    <strong>{errorMessage}</strong>
+                    {error instanceof Error && error.message && error.message !== errorMessage ? (
+                      <p className="thread-git-error-detail">{error.message}</p>
+                    ) : null}
+                    <div className="thread-git-error-actions">
+                      <button type="button" className="thread-git-button" onClick={refresh}>
+                        {gt('retry')}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+                {contentLoading && !commits && !error ? (
+                  <div className="thread-git-skeleton-list" data-testid="git-history-skeleton" aria-hidden="true">
+                    <span className="product-skeleton thread-git-skel-row" style={{ width: '82%' }} />
+                    <span className="product-skeleton thread-git-skel-row" style={{ width: '68%' }} />
+                    <span className="product-skeleton thread-git-skel-row" style={{ width: '75%' }} />
+                  </div>
+                ) : null}
                 {commits && !!commits.commits.length && (
                   <ol className="thread-git-commits">
                     {commits.commits.map(item => (
@@ -1612,6 +2027,8 @@ export function ThreadGitPanel({
                 )}
               </section>
             ) : null}
+            </>
+            )}
           </div>
         </>
       )}
@@ -1621,16 +2038,6 @@ export function ThreadGitPanel({
 
 /** A working copy's short name: its branch, or its directory when detached. */
 function copyName(copy: WorkingCopy) { return copy.branch ?? baseName(copy.path); }
-
-/** A working copy in the read-only switch: the branch, then (in the list only) its directory and role. */
-function CopyOption({ copy, primary }: { copy: WorkingCopy; primary: boolean }) {
-  return (
-    <span className="thread-git-option" data-detached={!copy.branch || undefined}>
-      <span className="thread-git-option-branch">{copy.branch ?? translate('workbench.gitDetached')}</span>
-      <span className="thread-git-option-meta"> · {baseName(copy.path)}{primary ? ` · ${gt('primaryShort')}` : ''}</span>
-    </span>
-  );
-}
 
 /** Lines added and removed; a side with none is left out, not shown as a red 0. */
 function Stat({ file }: { file: Pick<PatchFile, 'additions' | 'deletions'> }) {
