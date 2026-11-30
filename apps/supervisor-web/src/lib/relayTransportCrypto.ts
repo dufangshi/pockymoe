@@ -104,10 +104,14 @@ const keys = new Map<string, Promise<Key | null>>();
  * seconds. Failures back off from one minute to thirty.
  */
 const registrationFailures = new Map<string, { until: number; code: string; count: number }>();
+const inFlightRegistrations = new Map<string, Promise<void>>();
 
-export function clearAllTransportKeys() { keys.clear(); resetBrowserTransport(); }
+export function clearAllTransportKeys() { keys.clear(); inFlightRegistrations.clear(); registrationFailures.clear(); resetBrowserTransport(); }
 export function clearTransportKeyCache(deviceId: string) {
   keys.delete(deviceId);
+  for (const key of inFlightRegistrations.keys()) {
+    if (key.endsWith(`\n${deviceId}`)) inFlightRegistrations.delete(key);
+  }
 }
 async function identityStore() {
   return new Promise<IDBDatabase>((done, fail) => {
@@ -554,27 +558,49 @@ export async function exchange(
       const failureKey = `${route.deviceId}\n${owner.browserId}`;
       const previous = registrationFailures.get(failureKey);
       if (previous && previous.until > Date.now()) throw new AccountTrustError(previous.code);
-      const registered = await exchange(new Request(new URL(relayUrl(`relay/devices/${encodeURIComponent(route.deviceId)}/api/transport/browser`), url.origin), {
-        method: 'POST', credentials: request.credentials, signal: request.signal,
-        headers: { 'content-type': 'application/json' }, body: JSON.stringify(owner.certificate),
-      }));
-      if (!registered.response.ok) {
-        const failure = await registered.response.clone().json().catch(() => null) as { code?: string } | null;
-        if (registered.authenticated && registered.trustedIdentity && registered.response.status === 401 && failure?.code === 'browser_revoked') {
-          await handleBrowserRevoked(owner.browserId);
-          reportTransport({ deviceId: route.deviceId, state: 'unlock-required', paired: true, bound: true, unlockReason: 'browser_revoked',
-            unlockCause: unlockCause('browser-removed', { deviceId: route.deviceId, method: 'POST', path: supervisorPath('api/transport/browser'), code: 'browser_revoked' }) });
-        }
-        const code = failure?.code ?? 'accountRegistrationFailed';
-        const count = (previous?.count ?? 0) + 1;
-        registrationFailures.set(failureKey, { code, count, until: Date.now() + Math.min(30 * 60_000, 60_000 * 2 ** (count - 1)) });
-        throw new AccountTrustError(code);
+      const inFlightKey = `${owner.accountKeyId}\n${owner.browserId}\n${route.deviceId}`;
+      let registrationTask = inFlightRegistrations.get(inFlightKey);
+      if (!registrationTask) {
+        registrationTask = (async () => {
+          // Do not tie shared browser registration to one caller's abort signal.
+          const regSignal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+            ? AbortSignal.timeout(15_000) : undefined;
+          const registered = await exchange(new Request(new URL(relayUrl(`relay/devices/${encodeURIComponent(route.deviceId)}/api/transport/browser`), url.origin), {
+            method: 'POST', credentials: request.credentials, ...(regSignal ? { signal: regSignal } : {}),
+            headers: { 'content-type': 'application/json' }, body: JSON.stringify(owner.certificate),
+          }));
+          if (!registered.response.ok) {
+            const failure = await registered.response.clone().json().catch(() => null) as { code?: string } | null;
+            if (registered.authenticated && registered.trustedIdentity && registered.response.status === 401 && failure?.code === 'browser_revoked') {
+              await handleBrowserRevoked(owner.browserId);
+              reportTransport({ deviceId: route.deviceId, state: 'unlock-required', paired: true, bound: true, unlockReason: 'browser_revoked',
+                unlockCause: unlockCause('browser-removed', { deviceId: route.deviceId, method: 'POST', path: supervisorPath('api/transport/browser'), code: 'browser_revoked' }) });
+            }
+            const code = failure?.code ?? 'accountRegistrationFailed';
+            // Transient capacity/gateway errors must not lock the device out for 60s;
+            // deterministic rejections (including 429 browser_limit) keep backoff.
+            const transient = [408, 500, 502, 503, 504].includes(registered.response.status) ||
+              (registered.response.status === 429 && failure?.code !== 'browser_limit');
+            if (!transient) {
+              const latest = registrationFailures.get(failureKey);
+              const count = (latest?.count ?? 0) + 1;
+              registrationFailures.set(failureKey, { code, count, until: Date.now() + Math.min(30 * 60_000, 60_000 * 2 ** (count - 1)) });
+            }
+            throw new AccountTrustError(code);
+          }
+          registrationFailures.delete(failureKey);
+          const registration = await registered.response.json() as { browserId: string; role: 'owner' | 'grantee' };
+          if (registration.browserId !== owner.browserId || registration.role !== (key.grantee ? 'grantee' : 'owner')) throw new AccountTrustError('accountCertificateInvalid');
+          key.grantee = registration.role === 'grantee';
+          markBrowserRegistered(owner, route.deviceId);
+        })();
+        inFlightRegistrations.set(inFlightKey, registrationTask);
+        const cleanup = () => {
+          if (inFlightRegistrations.get(inFlightKey) === registrationTask) inFlightRegistrations.delete(inFlightKey);
+        };
+        registrationTask.then(cleanup, cleanup);
       }
-      registrationFailures.delete(failureKey);
-      const registration = await registered.response.json() as { browserId: string; role: 'owner' | 'grantee' };
-      if (registration.browserId !== owner.browserId || registration.role !== (key.grantee ? 'grantee' : 'owner')) throw new AccountTrustError('accountCertificateInvalid');
-      key.grantee = registration.role === 'grantee';
-      markBrowserRegistered(owner, route.deviceId);
+      await registrationTask;
     }
   }
   const requestId = `${crypto.randomUUID()}.${Math.floor(Date.now() + key.offset)}`;

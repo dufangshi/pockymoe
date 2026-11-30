@@ -99,6 +99,7 @@ export async function trustDeviceIdentity(deviceId: string, identityKey: string,
   });
 }
 let workerReady: Promise<void> | undefined;
+let workerHandshake: Promise<void> | undefined;
 let workerPageReset = false;
 export async function ensureRelayWorker() {
   if (!navigator.serviceWorker || !window.isSecureContext)
@@ -135,18 +136,22 @@ export async function ensureRelayWorker() {
   })();
   try {
     await workerReady;
-    {
-      // A worker restart loses per-page configuration. Acknowledge it before
-      // media/download reads can start, even if registration was already ready.
+    // Coalesce concurrent startup handshakes while still re-acknowledging after
+    // a worker restart once the previous handshake finishes.
+    workerHandshake ??= (async () => {
       await new Promise<void>((resolve, reject) => {
         const channel = new MessageChannel();
         const timeout = setTimeout(() => { channel.port1.close(); reject(new Error(translate('auth.unableToLoadTheRelayPortal'))); }, 10000);
         channel.port1.onmessage = () => { clearTimeout(timeout); channel.port1.close(); resolve(); };
         navigator.serviceWorker.controller!.postMessage({ type: 'pockymoe-page-relay', origin: relayOrigin() }, [channel.port2]);
       });
-    }
-    if (!workerPageReset) { navigator.serviceWorker.controller?.postMessage({ type: 'pockymoe-account-reset' }); workerPageReset = true; }
-    navigator.serviceWorker.controller?.postMessage({ type: 'remote-codex-locale', locale: getLocale() });
+      if (!workerPageReset) {
+        workerPageReset = true;
+        navigator.serviceWorker.controller?.postMessage({ type: 'pockymoe-account-reset' });
+      }
+      navigator.serviceWorker.controller?.postMessage({ type: 'remote-codex-locale', locale: getLocale() });
+    })().finally(() => { workerHandshake = undefined; });
+    await workerHandshake;
     return await navigator.serviceWorker.ready;
   } catch (e) {
     workerReady = undefined;

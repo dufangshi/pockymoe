@@ -94,7 +94,7 @@ function headerList(headers: Headers) {
 function fetchThroughPage(client: Client, request: Request): Promise<Response> {
   return new Promise((resolve, reject) => {
     const channel = new MessageChannel();
-    const timer = setTimeout(() => { channel.port1.close(); reject(new Error('page fetch timed out')); }, 15_000);
+    const timer = setTimeout(() => { channel.port1.close(); reject(new Error('page fetch timed out')); }, 30_000);
     channel.port1.onmessage = (event) => {
       clearTimeout(timer);
       channel.port1.close();

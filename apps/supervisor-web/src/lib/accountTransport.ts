@@ -6,6 +6,7 @@ import { signRequest } from './accountCrypto';
 import { accountStore } from './accountStore';
 export { AccountTrustError };
 const registered = new Set<string>(), delivered = new Set<string>(), revokedBrowsers = new Set<string>();
+const inFlightRevocationSyncs = new Map<string, Promise<void>>();
 export async function browserRequestHeaders(browser: BrowserIdentity | null | undefined, aad: string, sealed: Uint8Array) {
   if (!browser) return {};
   if (revokedBrowsers.has(browser.browserId)) throw new AccountTrustError('browser_revoked');
@@ -15,7 +16,7 @@ export const registrationKey = (b: BrowserIdentity, deviceId: string) => `${b.ac
 export const isBrowserRegistered = (b: BrowserIdentity, deviceId: string) => registered.has(registrationKey(b, deviceId));
 export const markBrowserRegistered = (b: BrowserIdentity, deviceId: string) => { registered.add(registrationKey(b, deviceId)); };
 export const forgetBrowserRegistration = (b: BrowserIdentity, deviceId: string) => { registered.delete(registrationKey(b, deviceId)); };
-export function resetBrowserTransport() { registered.clear(); delivered.clear(); }
+export function resetBrowserTransport() { registered.clear(); delivered.clear(); inFlightRevocationSyncs.clear(); }
 export async function handleBrowserRevoked(browserId: string) {
   revokedBrowsers.add(browserId); await clearBrowser(browserId); resetBrowserTransport();
 }
@@ -34,13 +35,21 @@ export async function syncDeviceRevocations(deviceId: string, send: (revocations
   const owned = (await boundDevices()).includes(deviceId) || !!await accountStore(`device-certificate:${a.accountKeyId}:${deviceId}`);
   if (!owned && !await accountStore(`protected-device:${a.accountKeyId}:${deviceId}`)) return;
   const key = `${a.accountKeyId}:${deviceId}`; if (delivered.has(key)) return;
-  const all = await accountRevocations(true), list = owned ? all : all.filter(r => r.kind === 'browser');
-  await send(list); delivered.add(key);
-  if (list.some(r => r.kind === 'device' && r.subjectId === deviceId)) throw new AccountTrustError('accountDeviceRevoked');
-  const b = await currentBrowser();
-  if (b && list.some(r => r.kind === 'browser' && r.subjectId === b.browserId)) {
-    await handleBrowserRevoked(b.browserId); throw new AccountTrustError('browser_revoked');
-  }
+  const pending = inFlightRevocationSyncs.get(key);
+  if (pending) return pending;
+  const task = (async () => {
+    const all = await accountRevocations(true), list = owned ? all : all.filter(r => r.kind === 'browser');
+    await send(list); delivered.add(key);
+    if (list.some(r => r.kind === 'device' && r.subjectId === deviceId)) throw new AccountTrustError('accountDeviceRevoked');
+    const b = await currentBrowser();
+    if (b && list.some(r => r.kind === 'browser' && r.subjectId === b.browserId)) {
+      await handleBrowserRevoked(b.browserId); throw new AccountTrustError('browser_revoked');
+    }
+  })();
+  inFlightRevocationSyncs.set(key, task);
+  const cleanup = () => { if (inFlightRevocationSyncs.get(key) === task) inFlightRevocationSyncs.delete(key); };
+  task.then(cleanup, cleanup);
+  return task;
 }
 export async function verifyTransportDevice(deviceId: string, identityKey: string, certificate: DeviceCertificate | null | undefined,
   hint?: { bound?: boolean; accountKeyId?: string }, enrollment = false) {

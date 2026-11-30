@@ -1,18 +1,22 @@
 import { useHandoffModelNames } from '../pages/useHandoffModelNames';
 import { TurnNotification } from './TurnNotification';
 import { useMemo } from 'react';
-import { GraphChatThreadChatPanel, ThreadLoadingIndicator, createWorkspacePathResolver, type ThreadComposerProps, type ThreadContextInspector } from '@pockymoe/thread-ui';
+import { GraphChatThreadChatPanel, ThreadLoadingIndicator, createWorkspacePathResolver, localFileHref, relativeWorkspacePath, type ThreadComposerProps, type ThreadContextInspector } from '@pockymoe/thread-ui';
 import { composerAgentLabel } from '../pages/threadAgentLabel';
 import { translate as t, useI18n } from '@pockymoe/thread-ui/i18n';
 import {
+  buildLinkedFileUrl,
   buildThreadImageAssetUrl,
+  buildWorkspaceRawFileUrl,
   canReadLinkedFiles,
   fetchThreadHistoryItemDetail,
   fetchThreadTurnDetail,
   fetchWorkspaceFileTree,
   fetchLinkedFile,
   fetchThreadContext, fetchThreadContextSteps,
+  relayModeActive,
 } from '../lib/api';
+import { filesConfinedToWorkspace } from '../lib/shareRules';
 import type { useWorkbenchReference } from '../pages/useWorkbenchReference';
 import { resolveThreadContextUsage } from '../pages/threadDetailModel';
 
@@ -40,6 +44,18 @@ export function WorkbenchReferencePane({
     load: options => fetchThreadContext(threadId, options, controller.deviceId),
     loadSteps: () => fetchThreadContextSteps(threadId, controller.deviceId),
   } : null, [threadId, controller.canControl, controller.deviceId]);
+  const relayReference = controller.deviceId !== 'local' && relayModeActive();
+  const referenceWorkspaceAccess = !relayReference || controller.access?.kind === 'owner'
+    ? 'write'
+    : controller.access?.kind === 'shared' &&
+        ((controller.access.scope === 'device' && controller.access.workspaceScope !== 'selected') ||
+          controller.access.workspaceId === detail?.workspace.id)
+      ? controller.access.workspaceAccess
+      : 'none';
+  const referenceAllowsLinkedFiles =
+    !relayReference || controller.access?.kind === 'owner' || canReadLinkedFiles(controller.access);
+  const referenceConfined = filesConfinedToWorkspace(controller.access, relayReference);
+  const referenceAccessPending = relayReference && !controller.accessReady;
   const adapter = useMemo(
     () => ({
       getImageAssetUrl: ({
@@ -51,6 +67,18 @@ export function WorkbenchReferencePane({
         path: string;
         variant?: 'thumbnail';
       }) => buildThreadImageAssetUrl(threadId, { path, variant }, controller.deviceId),
+      resolveHref: (href: string) => {
+        const path = localFileHref(href, typeof window === 'undefined' ? undefined : window.location.origin);
+        if (!path) return href;
+        if (!detail || referenceWorkspaceAccess === 'none') return '';
+        const relative = relativeWorkspacePath(path, detail.workspace.absPath);
+        if (relative === null) {
+          if (!referenceAllowsLinkedFiles || referenceConfined) return '';
+          return buildLinkedFileUrl(detail.thread.id, path, controller.deviceId);
+        }
+        return buildWorkspaceRawFileUrl(detail.workspace.id, { path: relative }, controller.deviceId, detail.thread.id);
+      },
+      ...(referenceAccessPending ? { resolveHrefPending: true } : {}),
       onLoadHistoryItemDetail: (itemId: string) =>
         fetchThreadHistoryItemDetail(threadId!, itemId, controller.deviceId),
       onLoadTurnDetail: (turnId: string) =>
@@ -63,7 +91,7 @@ export function WorkbenchReferencePane({
         ...(controller.deviceId === 'local' || canReadLinkedFiles(controller.access) ? { statLinkedFile: (input: {threadId: string; path: string}) => fetchLinkedFile(input.threadId, input.path, controller.deviceId) } : {}),
       }, { threadId: detail.thread.id, workspaceId: detail.workspace.id }, detail.workspace.absPath) } : {}),
     }),
-    [threadId, onOpenThread, controller.deviceId, onOpenWorkspaceFile, detail?.workspace.absPath, detail?.workspace.id, controller.access],
+    [threadId, onOpenThread, controller.deviceId, onOpenWorkspaceFile, detail, controller.access, referenceWorkspaceAccess, referenceAllowsLinkedFiles, referenceConfined, referenceAccessPending],
   );
   return (
     <>

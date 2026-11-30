@@ -260,7 +260,36 @@ const EMPTY_ANSWERED_REQUEST_NOTES: NonNullable<
 const EMPTY_ACTIVITY_NOTES: NonNullable<ThreadDetailDto['activityNotes']> = [];
 const EMPTY_PENDING_STEERS: NonNullable<ThreadDetailDto['pendingSteers']> = [];
 const RECENT_PREPARE_ERROR_TTL_MS = 5_000;
+const RELAY_ACCESS_RETRY_DELAYS_MS = [500, 1_500, 4_000] as const;
 export { hasPreparedThread } from './threadCaches';
+
+function loadRelayAccess(
+  caches: ReturnType<typeof getThreadCaches>,
+  deviceId: string,
+  threadId: string,
+): Promise<RelayEffectiveAccessDto> {
+  const key = `${deviceId}:${threadId}`;
+  let pending = caches.pendingRelayAccess.get(key);
+  if (!pending) {
+    pending = fetchRelayAccess({ deviceId, threadId })
+      .then(access => {
+        caches.recentRelayAccess.set(key, access);
+        return access;
+      })
+      .catch(caught => {
+        caches.recentRelayAccess.delete(key);
+        throw caught;
+      })
+      .finally(() => {
+        if (caches.pendingRelayAccess.get(key) === pending) {
+          caches.pendingRelayAccess.delete(key);
+        }
+      });
+    caches.pendingRelayAccess.set(key, pending);
+  }
+  return pending;
+}
+
 /** Prime the existing bounded detail cache before revealing an unseen thread.
  * Bounded callers commit early if this takes longer than the 200ms threshold;
  * failures are recorded once so an early-settled error reaches the error view
@@ -269,6 +298,9 @@ export function prepareDesktopThread(threadId: string, deviceId: string | null) 
   const caches = getThreadCaches();
   const { recentThreadDetails, pendingThreadDetails, navigationPreparedKeys, recentPrepareErrors } = caches;
   const key = `${deviceId ?? 'local'}:${threadId}`;
+  if (deviceId && relaySharingActive() && !caches.recentRelayAccess.has(key)) {
+    void loadRelayAccess(caches, deviceId, threadId).catch(() => {});
+  }
   if (recentThreadDetails.has(key)) {
     recentPrepareErrors.delete(key);
     return Promise.resolve();
@@ -816,15 +848,24 @@ export function ThreadDetailPage() {
     setError,
     setThreads,
   });
-  const [relayAccessState, setRelayAccessState] = useState<{
+  const relayAccessScopeKey =
+    relaySharingActive() && relayRouteDeviceId && id
+      ? `${relayRouteDeviceId}:${id}`
+      : 'local';
+  const knownRelayAccess =
+    relayAccessScopeKey === 'local' ? undefined : recentRelayAccess.get(relayAccessScopeKey);
+  const [relayAccessState, setRelayAccessState] = useScopedState<{
     status: 'idle' | 'loading' | 'ready' | 'failed';
     access: RelayEffectiveAccessDto | null;
     error: string | null;
-  }>({
-    status: 'idle',
-    access: null,
-    error: null,
-  });
+  }>(
+    relayAccessScopeKey,
+    relayAccessScopeKey === 'local'
+      ? { status: 'idle', access: null, error: null }
+      : knownRelayAccess
+        ? { status: 'ready', access: knownRelayAccess, error: null }
+        : { status: 'loading', access: null, error: null },
+  );
   const workbenchNavigation = useWorkbenchNavigation(detail, threads, relayRouteDeviceId, id, { sharesDeviceThreads: true });
   const desktopWorkbench = useDesktopWorkbench(workbenchNavigation);
   const desktopSurface = useDesktopSurface();
@@ -863,6 +904,9 @@ export function ThreadDetailPage() {
   const relayDeviceRouteActive =
     relaySharingActive() && Boolean(relayRouteDeviceId);
   const relayAccess = relayAccessState.access;
+  const relayAccessPending =
+    relayDeviceRouteActive &&
+    (relayAccessState.status === 'idle' || relayAccessState.status === 'loading');
   const relayThreadIsOwner =
     !hostScope && (!relayDeviceRouteActive || relayAccess?.kind === 'owner');
   const relayThreadCanControl =
@@ -1199,10 +1243,10 @@ export function ThreadDetailPage() {
       void loadThreadShares();
     }
   }, [detail?.thread.id, relayThreadCanShare, exportDialogOpen, loadThreadShares]);
+  const accessThreadId = detail?.thread.id ?? id;
   useEffect(() => {
-    const currentDetail = detailRef.current;
-    const deviceId = currentRelayDeviceIdFromPath();
-    if (!relaySharingActive() || !currentDetail || !deviceId) {
+    const deviceId = relayRouteDeviceId ?? currentRelayDeviceIdFromPath();
+    if (!relaySharingActive() || !deviceId || !accessThreadId) {
       setRelayAccessState({
         status: 'idle',
         access: null,
@@ -1212,42 +1256,80 @@ export function ThreadDetailPage() {
     }
 
     let cancelled = false;
-    const accessKey = `${deviceId}:${currentDetail.thread.id}`;
+    let retryTimer: number | null = null;
+    let inFlight = false;
+    let failedState = false;
+    const accessKey = `${deviceId}:${accessThreadId}`;
     const known = recentRelayAccess.get(accessKey);
-    setRelayAccessState((current) => known
+    setRelayAccessState(known
       ? { status: 'ready', access: known, error: null }
-      : { ...current, status: 'loading', error: null });
-    fetchRelayAccess({
-      deviceId,
-      threadId: currentDetail.thread.id,
-    })
-      .then((access) => {
-        recentRelayAccess.set(accessKey, access);
-        if (cancelled) {
-          return;
-        }
-        setRelayAccessState({
-          status: 'ready',
-          access,
-          error: null,
+      : { status: 'loading', access: null, error: null });
+
+    const run = (retryIndex: number) => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      failedState = false;
+      void loadRelayAccess(caches, deviceId, accessThreadId)
+        .then((access) => {
+          inFlight = false;
+          if (cancelled) return;
+          setRelayAccessState({
+            status: 'ready',
+            access,
+            error: null,
+          });
+        })
+        .catch((caught) => {
+          inFlight = false;
+          if (cancelled) return;
+          const nextDelay = RELAY_ACCESS_RETRY_DELAYS_MS[retryIndex];
+          if (nextDelay !== undefined) {
+            setRelayAccessState((current) =>
+              current.status === 'ready'
+                ? current
+                : { status: 'loading', access: null, error: null },
+            );
+            retryTimer = window.setTimeout(() => {
+              retryTimer = null;
+              run(retryIndex + 1);
+            }, nextDelay);
+            return;
+          }
+          failedState = true;
+          setRelayAccessState({
+            status: 'failed',
+            access: null,
+            error: actionErrorMessage(caught, translate("workbench.unableToVerifyRelayPermissions")),
+          });
         });
-      })
-      .catch((caught) => {
-        recentRelayAccess.delete(accessKey);
-        if (cancelled) {
-          return;
-        }
-        setRelayAccessState({
-          status: 'failed',
-          access: null,
-          error: actionErrorMessage(caught, translate("workbench.unableToVerifyRelayPermissions")),
-        });
-      });
+    };
+
+    const retryOnRecovery = () => {
+      if (cancelled || !failedState) return;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      setRelayAccessState({ status: 'loading', access: null, error: null });
+      run(0);
+    };
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') retryOnRecovery();
+    };
+    window.addEventListener('online', retryOnRecovery);
+    window.addEventListener('pockymoe-images-reconnected', retryOnRecovery);
+    document.addEventListener('visibilitychange', onVisible);
+
+    run(0);
 
     return () => {
       cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      window.removeEventListener('online', retryOnRecovery);
+      window.removeEventListener('pockymoe-images-reconnected', retryOnRecovery);
+      document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [detail?.thread.id, detail?.workspace.id, detailRef]);
+  }, [relayRouteDeviceId, accessThreadId, caches, recentRelayAccess, setRelayAccessState]);
   // One list for the page, its tabs and the workbench navigation. Other
   // threads' socket events refresh it; the fallback covers renames and deletes.
   const threadList = useThreadListPolling({
@@ -4230,6 +4312,7 @@ export function ThreadDetailPage() {
       getImageAssetUrl: getCurrentThreadImageAssetUrl,
       openWorkspaceFile: handleOpenWorkspaceFile,
       workspace: primaryWorkspaceAdapter,
+      workspacePending: relayAccessPending,
       ...(terminalAvailable ? { shell: localShellAdapter } : {}),
     }),
     [
@@ -4257,6 +4340,7 @@ export function ThreadDetailPage() {
       relayThreadIsOwner,
       hostScope,
       primaryWorkspaceAdapter,
+      relayAccessPending,
       newThreadsAllowed,
       terminalAvailable,
     ],

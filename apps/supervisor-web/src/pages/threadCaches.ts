@@ -15,6 +15,7 @@ function createCaches() {
     navigationPreparedKeys: new Set<string>(),
     recentPrepareErrors: cacheMap<{ error: unknown; at: number }>(revision),
     recentRelayAccess: cacheMap<RelayEffectiveAccessDto>(revision),
+    pendingRelayAccess: cacheMap<Promise<RelayEffectiveAccessDto>>(revision),
     lastThreadLists: cacheMap<ThreadDto[]>(revision),
   };
 }
@@ -23,7 +24,7 @@ function invalidateIfChanged() {
   if (caches.isCurrent()) return;
   caches.recentThreadDetails.clear(); caches.pendingThreadDetails.clear();
   caches.navigationPreparedKeys.clear(); caches.recentPrepareErrors.clear();
-  caches.recentRelayAccess.clear(); caches.lastThreadLists.clear();
+  caches.recentRelayAccess.clear(); caches.pendingRelayAccess.clear(); caches.lastThreadLists.clear();
   caches = createCaches();
 }
 subscribeSessionActor(invalidateIfChanged);
