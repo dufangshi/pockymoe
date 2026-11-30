@@ -17,6 +17,12 @@ on:
         default: auto
         type: choice
         options: [auto, full]
+      relay:
+        description: Deploy the relay before publishing (auto = only when relay code changed since the deployed commit)
+        required: true
+        default: auto
+        type: choice
+        options: [auto, deploy, skip]
       channel:
         description: Verify artifacts only, or publish a stable GitHub Release
         required: true
@@ -289,6 +295,40 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # A device may update the moment the release exists, so a release whose relay
+  # code changed deploys the relay first, from the executable built above, and
+  # publishes only after that succeeded.
+  relay_plan:
+    name: Decide whether the relay needs deploying
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      deploy: ${{ steps.plan.outputs.deploy }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Test the relay change detector
+        run: python3 scripts/relay-deployed.test.py
+      - name: Compare with the deployed relay commit
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELAY: ${{ inputs.relay }}
+          CHANNEL: ${{ inputs.channel }}
+        run: python3 scripts/relay-deployed.py --repository dufangshi/pockymoe --head "$GITHUB_SHA" --mode "$RELAY" --channel "$CHANNEL" --github-output "$GITHUB_OUTPUT"
+
+  relay:
+    name: Relay
+    needs: [relay_plan, verify, native]
+    if: needs.relay_plan.outputs.deploy == 'true'
+    uses: ./.github/workflows/relay-deploy.yml
+    with:
+      prebuilt_artifact: linux-x64-gnu
+      deploy: true
+      allow_unchecked_ci: ${{ inputs.allow_unchecked_ci }}
+    secrets: inherit
+
   package:
     name: Assemble complete native release
     needs: [verify, native, web]
@@ -321,9 +361,11 @@ jobs:
           retention-days: 14
 
   release:
-    if: inputs.channel == 'latest'
+    # Publishes after the relay step, whether it deployed or was not needed;
+    # a failed or cancelled relay deployment or plan blocks publication.
+    if: ${{ always() && inputs.channel == 'latest' && needs.package.result == 'success' && needs.relay_plan.result == 'success' && (needs.relay.result == 'success' || (needs.relay.result == 'skipped' && needs.relay_plan.outputs.deploy != 'true')) }}
     name: Publish immutable GitHub runtime release
-    needs: package
+    needs: [package, relay_plan, relay]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     outputs:

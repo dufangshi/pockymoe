@@ -1,6 +1,22 @@
 name: Relay Deploy
 
+# Runs by hand, or as the relay step of a runtime release (`workflow_call`),
+# which passes the Linux x64 executable it already built: the relay is the
+# same `pockymoe` binary, so a release does not build it a second time.
 on:
+  workflow_call:
+    inputs:
+      allow_unchecked_ci:
+        required: false
+        type: string
+      deploy:
+        type: boolean
+        default: true
+      prebuilt_artifact:
+        description: Artifact of the calling run that holds the Linux x64 `pockymoe` executable
+        required: false
+        type: string
+        default: ''
   workflow_dispatch:
     inputs:
       allow_unchecked_ci:
@@ -22,7 +38,7 @@ concurrency:
 
 jobs:
   native:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && !inputs.prebuilt_artifact
     name: Build relay native
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -64,9 +80,12 @@ jobs:
           retention-days: 3
 
   deploy-rust-rewrite:
-    if: github.ref == 'refs/heads/main'
+    # `native` is skipped when the caller brings the executable.
+    if: ${{ always() && github.ref == 'refs/heads/main' && (needs.native.result == 'success' || (needs.native.result == 'skipped' && inputs.prebuilt_artifact != '')) }}
     needs: [native]
-    name: Deploy Rust relay
+    # scripts/relay-deployed.py finds the deployed commit by this job name: a
+    # build-only run must not look like a deployment.
+    name: ${{ inputs.deploy && 'Deploy Rust relay' || 'Package Rust relay (build only)' }}
     runs-on: ubuntu-24.04
     environment: relay-rust-canary
     timeout-minutes: 60
@@ -134,9 +153,24 @@ jobs:
             sudo systemctl cat remote-codex-rust-relay.service | grep -Fq 'ExecStart=/opt/remote-codex-rust-relay/remote-codex relay'
 
       - uses: actions/download-artifact@v4
+        if: ${{ !inputs.prebuilt_artifact }}
         with:
           name: relay-native
           path: rust-relay-artifact
+      - uses: actions/download-artifact@v4
+        if: ${{ inputs.prebuilt_artifact }}
+        with:
+          name: ${{ inputs.prebuilt_artifact }}
+          path: prebuilt-relay
+      - name: Use the release's Linux x64 executable
+        if: ${{ inputs.prebuilt_artifact }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p rust-relay-artifact
+          cp prebuilt-relay/pockymoe rust-relay-artifact/remote-codex
+          chmod 0755 rust-relay-artifact/remote-codex
+          rust-relay-artifact/remote-codex version
       - name: Package Rust relay artifacts
         shell: bash
         run: |
