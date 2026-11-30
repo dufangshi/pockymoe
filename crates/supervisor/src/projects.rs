@@ -89,6 +89,14 @@ pub(crate) struct OrgStateInput {
     pub org_id: Option<String>,
     #[serde(default)]
     pub members: Option<Vec<Value>>,
+    /// `{delegation}` or `null` (present): the org's designated provisioner.
+    #[serde(default, deserialize_with = "present_value")]
+    pub provisioner: Option<Value>,
+}
+
+/// A field that may be `null`: absent is `None`, `null` is `Some(Null)`.
+fn present_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Ok(Some(Value::deserialize(d)?))
 }
 
 /// Body of `PUT /api/transport/project-attachments/{attachmentId}`.
@@ -381,7 +389,7 @@ fn purge_org(c: &Connection, org_id: &str) -> Result<()> {
 
 /// Delete every org record except tombstones (`pockymoe bind --reset`).
 pub(crate) fn reset_in(c: &Connection) -> Result<()> {
-    c.execute_batch("DELETE FROM project_approvals; DELETE FROM project_attachments; DELETE FROM org_rosters; DELETE FROM org_trust_state; DELETE FROM project_memberships; DELETE FROM project_channels; DELETE FROM sandbox_provisioner;")?;
+    c.execute_batch("DELETE FROM project_approvals; DELETE FROM project_attachments; DELETE FROM org_rosters; DELETE FROM org_trust_state; DELETE FROM project_memberships; DELETE FROM project_channels; DELETE FROM sandbox_provisioner; DELETE FROM sandbox_identity; DELETE FROM sandbox_org_members;")?;
     Ok(())
 }
 
@@ -819,6 +827,17 @@ fn revocation_held(
 /// a bad record) can keep a revocation from taking effect. A record over a
 /// stored limit is refused alone.
 pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<IngestReport> {
+    ingest_with(c, input, now, &[])
+}
+
+/// `ingest` with the image repositories a provisioner's owner allowed besides
+/// the published sandbox image (`sandboxes::allowed_images`).
+pub(crate) fn ingest_with(
+    c: &Connection,
+    input: &OrgStateInput,
+    now: i64,
+    images: &[String],
+) -> Result<IngestReport> {
     if input.orgs.len() > MAX_PUSH_ITEMS {
         return owner_trust::reject(429, "org_state_limit");
     }
@@ -870,6 +889,7 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
         return Ok(report);
     }
     crate::sandboxes::ingest_members(&tx, input_orgs, now)?;
+    crate::sandboxes::ingest_designation(&tx, input_orgs, &mut report)?;
     crate::sandboxes::bootstrap_chain(&tx, &rosters, &mut report, now)?;
     let mut orgs = known_orgs(&tx)?;
     for r in &rosters {
@@ -1189,7 +1209,7 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
     }
 
     let before = report.accepted;
-    crate::sandboxes::ingest_records(&tx, &orgs, &input.sandbox_records, &mut report, now)?;
+    crate::sandboxes::ingest_records(&tx, &orgs, &input.sandbox_records, images, &mut report, now)?;
     changed |= report.accepted > before || report.changed;
     if changed {
         // A replaced certificate may narrow (a lower role, a missing approval).
@@ -1206,7 +1226,10 @@ pub(crate) fn ingest(c: &Connection, input: &OrgStateInput, now: i64) -> Result<
 /// without access are already gone; secure channels of invalid principals are
 /// closed, and the tunnel's sweep closes relay clients (`tunnel.rs`).
 pub(crate) fn apply(state: &Supervisor, input: &OrgStateInput) -> Result<IngestReport> {
-    let report = state.db.with(|c| ingest(c, input, owner_trust::now()))?;
+    let images = crate::sandboxes::allowed_images(state);
+    let report = state
+        .db
+        .with(|c| ingest_with(c, input, owner_trust::now(), &images))?;
     if report.changed {
         crate::ports::close_unauthorized(state);
         crate::secure_transport::invalidate_unauthorized_channels(state);
@@ -2010,7 +2033,17 @@ pub(crate) async fn org_state_endpoint(
     owner_trust::response(
         input
             .map_err(|_| anyhow::anyhow!("Invalid org state"))
-            .and_then(|Json(input)| apply(&state, &input))
+            .and_then(|Json(mut input)| {
+                // `members` is unsigned: only the relay's own frame
+                // (`relay.org-state` over the tunnel) may deliver it.
+                input.members = None;
+                input.provisioner = None;
+                for org in &mut input.orgs {
+                    org.members = None;
+                    org.provisioner = None;
+                }
+                apply(&state, &input)
+            })
             .and_then(|report| {
                 if report.sandbox_actions {
                     crate::sandboxes::spawn(&state, Some(crate::sandboxes::Job::Reconcile));

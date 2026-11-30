@@ -10,7 +10,10 @@ CREATE TABLE IF NOT EXISTS sandbox_provisioner (
   org_id TEXT NOT NULL,
   delegation_json TEXT NOT NULL,
   connection_id TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  created_at INTEGER NOT NULL,
+  -- The relay's org state says another device (or none) is the org's
+  -- provisioner: this one stands down until it names this delegation again.
+  superseded INTEGER NOT NULL DEFAULT 0 CHECK (superseded IN (0, 1))
 );
 -- The provisioner's sandboxes: the held history (oldest first, from the
 -- newest admin-signed revision), the hand-off freeze flag, and what a

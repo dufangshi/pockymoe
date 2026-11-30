@@ -113,6 +113,16 @@ fn record(assignee: &str, signer: &str, device: &str, provisioner: Option<&str>)
     r.signature = sign(signer, &org::sandbox_signing_input(&r));
     r
 }
+/// `r` with a read-only ceiling, signed again by `signer`.
+fn read_only(mut r: SandboxRecord, signer: &str) -> SandboxRecord {
+    r.projects[0].ceiling = Ceiling {
+        thread_access: ThreadAccess::Read,
+        workspace_access: WorkspaceAccess::Read,
+        can_create_threads: false,
+    };
+    r.signature = sign(signer, &org::sandbox_signing_input(&r));
+    r
+}
 /// The next revision after `prev`, giving the sandbox to `assignee`, signed by
 /// `signer`: an admin's revision, or the previous assignee's hand-off.
 fn next(prev: &SandboxRecord, assignee: &str, signer: &str) -> SandboxRecord {
@@ -138,7 +148,8 @@ fn sandbox_revocation(revision: u64, signer: &str, roster_revision: u64) -> OrgR
 struct Lab {
     env: Env,
     fixture: Arc<Mutex<FixtureState>>,
-    _task: tokio::task::JoinHandle<()>,
+    url: String,
+    _task: Option<tokio::task::JoinHandle<()>>,
     connection: String,
     frames: crate::bounded_channel::Receiver<Value>,
     _tunnel: crate::peer_link::TunnelConnection,
@@ -150,6 +161,12 @@ impl Lab {
     async fn new() -> Self {
         let env = env().await;
         let (url, fixture, task) = api_fixture().await;
+        let mut lab = Self::sharing(env, fixture, &url).await;
+        lab._task = Some(task);
+        lab
+    }
+    /// A provisioner database with a connection to `url`'s Dokploy.
+    async fn sharing(env: Env, fixture: Arc<Mutex<FixtureState>>, url: &str) -> Self {
         let connection = env
             .state
             .environments
@@ -157,7 +174,7 @@ impl Lab {
                 "new",
                 &UpdateEnvironmentConnectionRequest {
                     name: "sandboxes".into(),
-                    base_url: url,
+                    base_url: url.into(),
                     api_key: Some("fixture-secret-should-not-escape".into()),
                     dokploy_environment_id: "fixture-env".into(),
                     image: String::new(),
@@ -171,6 +188,7 @@ impl Lab {
                     nofile_limit: 1024,
                     purposes: Some(vec![ConnectionPurpose::Sandboxes]),
                     dokploy_server_id: Some("srv-1".into()),
+                    sandbox_image_repositories: Some(vec!["registry.example/org/sandbox".into()]),
                 },
             )
             .await
@@ -180,7 +198,8 @@ impl Lab {
         Self {
             env,
             fixture,
-            _task: task,
+            url: url.into(),
+            _task: None,
             connection,
             frames,
             _tunnel: tunnel,
@@ -770,6 +789,32 @@ async fn a_provisioner_revocation_ends_every_sandbox_principal() {
 // ---------------------------------------------------------------------------
 // Sandbox mode
 
+/// The assignee's (the owner's) approval of `c` for the org-managed attachment.
+fn approval_for(c: &MembershipCertificate) -> pockymoe_protocol::org::OwnerApproval {
+    let mut a = pockymoe_protocol::org::OwnerApproval {
+        version: 1,
+        attachment_id: attachment_id(),
+        org_id: ORG.into(),
+        project_id: PROJECT.into(),
+        member_account_key_id: c.member.account_key_id.clone(),
+        certificate_hash: org::membership_hash(c),
+        approved_at: T0 + 20,
+        owner_account_key_id: kid("owner"),
+        signature: String::new(),
+    };
+    a.signature = sign("owner", &org::approval_signing_input(&a));
+    a
+}
+
+/// Org state as the relay's own `relay.org-state` frame delivers it.
+async fn relay_frame(env: &Env, mut frame: Value) {
+    frame["type"] = json!("relay.org-state");
+    let (outgoing, _outbound) = crate::bounded_channel::channel();
+    let mut clients = std::collections::HashMap::new();
+    crate::tunnel::handle_relay_message(env.state.clone(), &mut clients, &outgoing, frame);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
 fn write_pending(env: &Env, r: &SandboxRecord) -> std::path::PathBuf {
     let path = pending_path(&env.state);
     std::fs::write(&path, json!({"record": r, "receivedAt": 1}).to_string()).unwrap();
@@ -790,13 +835,13 @@ async fn sandbox_mode_installs_the_pending_record_and_its_org_managed_attachment
     let env = env().await;
     // A record for someone else than the bound account is not installed.
     let path = write_pending(&env, &record("bob", "admin2", DEVICE, Some("prov")));
-    assert!(install_pending(&env.state).is_err());
+    assert!(install_pending_file(&env.state).is_err());
     assert!(!sandbox_mode(&env.state));
     std::fs::remove_file(&path).unwrap();
 
     let r1 = record("owner", "admin2", DEVICE, Some("prov"));
     let path = write_pending(&env, &r1);
-    assert!(install_pending(&env.state).unwrap());
+    assert!(install_pending_file(&env.state).unwrap());
     assert!(!path.exists(), "the pending file is consumed");
     assert!(sandbox_mode(&env.state));
     assert_eq!(capabilities(&env.state), json!(["projects", "sandbox"]));
@@ -807,12 +852,18 @@ async fn sandbox_mode_installs_the_pending_record_and_its_org_managed_attachment
     assert!(member_rows(&env, "member").is_empty());
 
     // The relay brings the chain (without any attachment here) and the member.
+    let certificate = membership("member", ProjectRole::Contributor, "admin2", 1, T0 + 10);
     let (status, body) = push(
         &env,
-        json!({"rosters": [genesis()], "memberships": [membership("member", ProjectRole::Contributor, "admin2", 1, T0 + 10)]}),
+        json!({"rosters": [genesis()], "memberships": [certificate]}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    // The ceiling is above read: sessions run on the assignee's own
+    // subscriptions, so the assignee approves each member first.
+    assert!(member_rows(&env, "member").is_empty());
+    let (_, body) = push(&env, json!({"approvals": [approval_for(&certificate)]})).await;
+    assert_eq!(body["accepted"], 1, "{body}");
     let rows = member_rows(&env, "member");
     assert_eq!(rows.len(), 1, "{body}");
     assert_eq!(rows[0].scope, "device");
@@ -855,9 +906,10 @@ async fn sandbox_mode_installs_the_pending_record_and_its_org_managed_attachment
 #[tokio::test]
 async fn a_sandbox_tombstone_ends_the_org_managed_attachments() {
     let env = env().await;
-    let r1 = record("owner", "admin2", DEVICE, Some("prov"));
+    // A read-only ceiling needs no approval of the assignee.
+    let r1 = read_only(record("owner", "admin2", DEVICE, Some("prov")), "admin2");
     write_pending(&env, &r1);
-    install_pending(&env.state).unwrap();
+    install_pending_file(&env.state).unwrap();
     push(
         &env,
         json!({"rosters": [genesis()], "memberships": [membership("member", ProjectRole::Viewer, "admin2", 1, T0 + 10)]}),
@@ -872,23 +924,18 @@ async fn a_sandbox_tombstone_ends_the_org_managed_attachments() {
     .await;
     assert_eq!(body["accepted"], 1, "{body}");
     assert!(member_rows(&env, "member").is_empty());
-    // A record for another device grants nothing either.
+    // A record for another device is not installed.
     let env = crate::projects::tests::env().await;
     write_pending(&env, &record("owner", "admin2", "elsewhere", Some("prov")));
-    install_pending(&env.state).unwrap();
-    push(
-        &env,
-        json!({"rosters": [genesis()], "memberships": [membership("member", ProjectRole::Viewer, "admin2", 1, T0 + 10)]}),
-    )
-    .await;
-    assert!(member_rows(&env, "member").is_empty());
+    assert!(install_pending_file(&env.state).is_err());
+    assert!(!sandbox_mode(&env.state));
 }
 
 #[tokio::test]
 async fn a_sandbox_refuses_same_owner_peers_both_ways() {
     let env = env().await;
     write_pending(&env, &record("owner", "admin2", DEVICE, Some("prov")));
-    install_pending(&env.state).unwrap();
+    install_pending_file(&env.state).unwrap();
     // As a caller.
     let error = crate::peer_link::directory(&env.state).await.unwrap_err();
     assert!(error.to_string().contains("org sandbox"), "{error}");
@@ -927,7 +974,7 @@ async fn the_heartbeat_summary_is_coarse_and_only_on_a_sandbox() {
         json!(["projects", "sandbox-provisioner"])
     );
     write_pending(&env, &record("owner", "admin2", DEVICE, Some("prov")));
-    install_pending(&env.state).unwrap();
+    install_pending_file(&env.state).unwrap();
     let status = heartbeat_status(&env.state).await.unwrap();
     assert_eq!(status["enrolled"], false);
     let harnesses = status["harnesses"].as_array().unwrap();
@@ -969,7 +1016,9 @@ async fn device_tokens_come_only_from_the_relay_frame_and_are_acknowledged_once_
         &json!({"type": "relay.sandbox-token", "deliveryId": "d", "orgId": "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a",
             "sandboxId": sandbox_id(), "deviceId": SANDBOX_DEVICE, "token": "x", "recordHash": null}),
     ));
-    // A re-delivery for the running head is acknowledged and changes nothing.
+    // A rotated token for the running head (a new provisioner, a
+    // re-delivery) redeploys the container with it, volumes kept.
+    let volumes = lab.volumes();
     let head = lab.held().history.last().cloned().unwrap();
     let again = lab.deliver("rcd_redelivered", Some(&head)).unwrap();
     let mut acked = Vec::new();
@@ -983,8 +1032,9 @@ async fn device_tokens_come_only_from_the_relay_frame_and_are_acknowledged_once_
     assert_eq!(acked, [again]);
     assert_eq!(
         lab.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
-        TOKEN
+        "rcd_redelivered"
     );
+    assert_eq!(lab.volumes(), volumes);
 }
 
 #[tokio::test]
@@ -1061,53 +1111,406 @@ async fn a_reassignment_token_waits_for_its_record_in_either_order() {
     assert_eq!(acks, [delivery]);
 }
 
+async fn hand_off(
+    lab: &Lab,
+    bob: &Browser,
+    r1: &SandboxRecord,
+    to: &str,
+    certificates: Vec<MembershipCertificate>,
+) -> (u64, Value) {
+    let r = next(r1, to, "bob");
+    lab.call(
+        bob,
+        "PUT",
+        &path("/record"),
+        json!({"record": r, "memberships": certificates}),
+    )
+    .await
+}
+
+fn member(name: &str) -> Value {
+    let a = account(name);
+    json!({"userId": a.user_id, "accountKeyId": a.account_key_id, "accountPublicKey": a.account_public_key})
+}
+
 #[tokio::test]
-async fn the_relays_member_list_is_authoritative_for_hand_off_targets() {
+async fn the_relays_member_list_only_narrows_signed_evidence_and_comes_only_over_the_tunnel() {
     let (lab, _admin, bob) = Lab::running().await;
     let r1 = lab.held().history[0].clone();
-    let member = |name: &str| {
-        let a = account(name);
-        json!({"userId": a.user_id, "accountKeyId": a.account_key_id, "accountPublicKey": a.account_public_key})
+    let stored = || {
+        lab.env
+            .state
+            .db
+            .with(|c| {
+                Ok(
+                    c.query_row("SELECT count(*) FROM sandbox_org_members", [], |r| {
+                        r.get::<_, u64>(0)
+                    })?,
+                )
+            })
+            .unwrap()
     };
-    // The relay's list names dave (and a forged entry, which is dropped).
+    // An encrypted org-state push from anyone cannot set it.
+    push(
+        &lab.env,
+        json!({"orgs": [{"orgId": ORG, "members": [member("dave")]}]}),
+    )
+    .await;
+    assert_eq!(stored(), 0);
+    // The relay's frame does (a forged entry is dropped).
     let mut forged = member("erin");
     forged["accountKeyId"] = json!(kid("dave"));
-    let (status, body) = push(
+    relay_frame(
         &lab.env,
         json!({"orgs": [{"orgId": ORG, "members": [member("bob"), member("dave"), forged]}]}),
     )
     .await;
-    assert_eq!(status, 200, "{body}");
-    // A certificate no longer vouches for someone the list leaves out.
-    let carol_member = membership("carol", ProjectRole::Contributor, "admin2", 1, T0 + 10);
-    let (status, body) = lab
-        .call(
-            &bob,
-            "PUT",
-            &path("/record"),
-            json!({"record": next(&r1, "carol", "bob"), "memberships": [carol_member]}),
-        )
-        .await;
+    assert_eq!(stored(), 1);
+    // On the list but without signed evidence: refused.
+    let (status, body) = hand_off(&lab, &bob, &r1, "dave", vec![]).await;
     assert_eq!(
         (status, body["code"].as_str()),
         (400, Some("sandbox_assignee_not_member")),
         "{body}"
     );
+    // Signed evidence but not on the list: refused.
+    let carol = membership("carol", ProjectRole::Contributor, "admin2", 1, T0 + 10);
+    let (status, body) = hand_off(&lab, &bob, &r1, "carol", vec![carol]).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("sandbox_assignee_not_member")),
+        "{body}"
+    );
+    // Both: taken.
+    let dave = membership("dave", ProjectRole::Viewer, "admin2", 1, T0 + 10);
+    let (status, body) = hand_off(&lab, &bob, &r1, "dave", vec![dave]).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["reassigning"], true);
+}
+
+#[tokio::test]
+async fn only_allowed_images_are_deployed() {
+    let lab = Lab::new().await;
+    lab.designate().await;
+    let (admin, _) = lab.browser("admin2").await;
+    let with_image = |mut r: SandboxRecord, image: &str| {
+        r.spec.as_mut().unwrap().image = image.into();
+        r.signature = sign("admin2", &org::sandbox_signing_input(&r));
+        r
+    };
+    let base = record("bob", "admin2", SANDBOX_DEVICE, Some(DEVICE));
+    let (status, body) = lab
+        .create(&admin, &with_image(base.clone(), "evil.example/x:1"))
+        .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("sandbox_image_not_allowed"))
+    );
+    // The owner's allowlist on the connection, any tag or digest.
+    let allowed = with_image(base, "registry.example/org/sandbox@sha256:0123");
+    let (status, body) = lab.create(&admin, &allowed).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(lab.token(TOKEN));
+    lab.wait(SandboxResourceState::Running).await;
+    // An admin's new revision with another image is refused; the image stays.
+    let r2 = next(&allowed, "bob", "admin2");
+    let r2 = with_image(r2, "evil.example/x:2");
+    let (status, body) = lab
+        .call(&admin, "PUT", &path("/record"), json!({"record": r2}))
+        .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("sandbox_image_not_allowed"))
+    );
+    let (_, body) = push(
+        &lab.env,
+        json!({"sandboxRecords": [{"sandboxId": sandbox_id(), "history": [r2], "handOffsFrozen": false, "handOffForks": []}]}),
+    )
+    .await;
+    assert_eq!(
+        body["refused"][0]["code"], "sandbox_image_not_allowed",
+        "{body}"
+    );
+    assert_eq!(lab.held().history.len(), 1);
+    assert_eq!(
+        lab.resource().unwrap().image,
+        "registry.example/org/sandbox@sha256:0123"
+    );
+}
+
+#[tokio::test]
+async fn hand_offs_keep_the_work_volume_and_only_an_admin_starts_it_fresh() {
+    let (mut lab, _admin, bob) = Lab::running().await;
+    let r1 = lab.held().history[0].clone();
+    let carol = membership("carol", ProjectRole::Viewer, "admin2", 1, T0 + 10);
+    let to_carol = next(&r1, "carol", "bob");
+    // A hand-off asking to drop the work volume keeps it anyway.
     let (status, body) = lab
         .call(
             &bob,
             "PUT",
             &path("/record"),
-            json!({"record": next(&r1, "dave", "bob")}),
+            json!({"record": to_carol, "keepWorkspace": false, "memberships": [carol]}),
         )
         .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["reassigning"], true);
-    // Another device's org state carries no list for P's org.
-    let (_, body) = push(
+    lab.deliver("rcd_carol", Some(&to_carol)).unwrap();
+    lab.wait_assignee("carol").await;
+    assert!(lab.volumes().iter().any(|v| v.ends_with("-work")));
+    let removed = |lab: &Lab| {
+        lab.fixture
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter_map(|(_, b)| b["command"].as_str().map(str::to_owned))
+            .filter(|c| c.starts_with("volume rm"))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        removed(&lab).iter().all(|c| !c.contains("-work")),
+        "{:?}",
+        removed(&lab)
+    );
+    // An admin's reassignment that explicitly starts fresh drops it.
+    lab.acks();
+    let to_dave = next(lab.held().history.last().unwrap(), "dave", "owner");
+    let (status, body) = owner_call(
         &lab.env,
-        json!({"orgId": "5d4c3b2a-1f0e-4d9c-8b7a-6f5e4d3c2b1a", "members": []}),
+        "PUT",
+        &path("/record"),
+        json!({"record": to_dave, "keepWorkspace": false}),
     )
     .await;
-    assert_eq!(body["refusedCount"], 0, "{body}");
+    assert_eq!(status, 200, "{body}");
+    lab.deliver("rcd_dave", Some(&to_dave)).unwrap();
+    lab.wait_assignee("dave").await;
+    assert!(
+        removed(&lab).iter().any(|c| c.contains("-work")),
+        "{:?}",
+        removed(&lab)
+    );
+}
+
+#[tokio::test]
+async fn a_reassignment_from_org_state_stops_the_container_and_waits_for_the_token() {
+    let (lab, _admin, bob) = Lab::running().await;
+    let r1 = lab.held().history[0].clone();
+    let r2 = next(&r1, "carol", "admin2");
+    let (_, body) = push(
+        &lab.env,
+        json!({"sandboxRecords": [{"sandboxId": sandbox_id(), "history": [r2], "handOffsFrozen": false, "handOffForks": []}]}),
+    )
+    .await;
+    assert_eq!(body["accepted"], 1, "{body}");
+    // The previous assignee's container stops at once.
+    lab.wait(SandboxResourceState::Stopped).await;
+    assert_eq!(lab.held().awaiting.as_deref(), Some("reassign"));
+    let (carol, _) = lab.browser("carol").await;
+    for (who, method, suffix) in [
+        (&carol, "POST", "/start"),
+        (&carol, "POST", "/rebuild"),
+        (&carol, "GET", "/enrollment"),
+        (&carol, "POST", "/enrolled"),
+    ] {
+        let (status, body) = lab.call(who, method, &path(suffix), json!({})).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (409, Some("sandbox_awaiting_token")),
+            "{suffix}"
+        );
+    }
+    assert_ne!(
+        lab.call(&bob, "POST", &path("/start"), json!({})).await.0,
+        200
+    );
+    lab.deliver("rcd_carol", Some(&r2)).unwrap();
+    lab.wait_assignee("carol").await;
+    assert!(
+        lab.volumes().iter().any(|v| v.ends_with("-work")),
+        "kept by default"
+    );
+    assert!(lab.held().awaiting.is_none());
+}
+
+#[tokio::test]
+async fn a_closed_sandbox_is_never_started_and_an_admin_can_always_stop() {
+    let (lab, _admin, bob) = Lab::running().await;
+    // Remove admin2, who signed r1: the head no longer verifies.
+    push(&lab.env, json!({"rosters": [genesis(), admin2_removed()]})).await;
+    let (status, _) = lab.call(&bob, "POST", &path("/stop"), json!({})).await;
+    assert_ne!(status, 200);
+    let (status, body) = owner_call(&lab.env, "POST", &path("/stop"), json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    lab.wait(SandboxResourceState::Stopped).await;
+    // A start queued before a close finds it closed inside the lock.
+    lab.env
+        .state
+        .db
+        .with(|c| {
+            c.execute(
+                "UPDATE provisioned_sandboxes SET closed_at=1, pending_action='close'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    run(lab.env.state.clone(), Job::Start(sandbox_id())).await;
+    assert_eq!(lab.resource().unwrap().state, SandboxResourceState::Stopped);
+}
+
+#[tokio::test]
+async fn a_closed_org_stops_and_closes_every_sandbox() {
+    let (lab, _admin, _bob) = Lab::running().await;
+    let mut closing = roster(2, Some(&genesis()), &["owner", "admin2"], "owner");
+    closing.closed = true;
+    closing.signature = sign("owner", &org::roster_signing_input(&closing));
+    let (_, body) = push(&lab.env, json!({"rosters": [genesis(), closing]})).await;
+    assert!(body["accepted"].as_u64().unwrap() >= 1, "{body}");
+    lab.wait(SandboxResourceState::Stopped).await;
+    assert!(lab.held().closed_at.is_some());
+    assert!(!lab.volumes().is_empty(), "volumes kept");
+}
+
+#[tokio::test]
+async fn p_stands_down_when_the_relay_names_another_provisioner() {
+    let (lab, admin, _bob) = Lab::running().await;
+    let mut other = delegation();
+    other.device_id = "new-provisioner".into();
+    other.signature = sign("owner", &org::provisioner_signing_input(&other));
+    // Only the relay's frame can say so.
+    push(
+        &lab.env,
+        json!({"orgs": [{"orgId": ORG, "provisioner": {"delegation": other}}]}),
+    )
+    .await;
+    assert_eq!(
+        lab.call(&admin, "GET", "/api/transport/sandboxes", json!({}))
+            .await
+            .0,
+        200
+    );
+    relay_frame(
+        &lab.env,
+        json!({"orgs": [{"orgId": ORG, "provisioner": {"delegation": other}}]}),
+    )
+    .await;
+    let (status, _) = lab
+        .call(&admin, "GET", "/api/transport/sandboxes", json!({}))
+        .await;
+    assert_eq!(status, 401, "no sandbox principal any more");
+    let (status, body) = owner_call(&lab.env, "POST", &path("/stop"), json!({})).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("provisioner_inactive"))
+    );
+    assert_eq!(
+        lab.resource().unwrap().state,
+        SandboxResourceState::Running,
+        "the container keeps running"
+    );
+    assert!(!lab.token("rcd_ignored"), "no tokens while standing down");
+    // Named again: P resumes.
+    relay_frame(
+        &lab.env,
+        json!({"orgs": [{"orgId": ORG, "provisioner": {"delegation": delegation()}}]}),
+    )
+    .await;
+    let (_, status) = lab.browser("admin2").await;
+    assert_eq!(status, 200);
+    // `null`: no provisioner at all.
+    relay_frame(
+        &lab.env,
+        json!({"orgs": [{"orgId": ORG, "provisioner": null}]}),
+    )
+    .await;
+    let (status, body) = owner_call(&lab.env, "POST", &path("/stop"), json!({})).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("provisioner_inactive"))
+    );
+}
+
+#[tokio::test]
+async fn a_new_provisioner_adopts_an_existing_sandbox_with_the_rotated_token() {
+    let (old, _admin, _bob) = Lab::running().await;
+    let history = old.held().history.clone();
+    let volumes = old.volumes();
+    // Another provisioner database on the same Dokploy environment.
+    let mut new = Lab::sharing(env().await, old.fixture.clone(), &old.url).await;
+    assert_eq!(new.designate().await.0, 200);
+    let (admin, _) = new.browser("admin2").await;
+    let (status, body) = new
+        .call(
+            &admin,
+            "POST",
+            "/api/transport/sandboxes",
+            json!({"record": history.last().unwrap(), "history": history, "relayUrl": "wss://relay.example", "name": "api-bob"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let delivery = new
+        .deliver("rcd_rotated_for_new_p", Some(history.last().unwrap()))
+        .unwrap();
+    new.wait(SandboxResourceState::Running).await;
+    let running = new.running_env().unwrap();
+    assert_eq!(
+        running["POCKYMOE_RELAY_AGENT_TOKEN"],
+        "rcd_rotated_for_new_p"
+    );
+    assert_ne!(running["POCKYMOE_RELAY_AGENT_TOKEN"], TOKEN);
+    assert_eq!(new.volumes(), volumes, "adopted by name: same volumes");
+    let creates = new
+        .fixture
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter(|(r, _)| r == "/api/compose.create")
+        .count();
+    assert_eq!(creates, 1, "no second resource");
+    for _ in 0..100 {
+        if new.acks().contains(&delivery) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the delivery was not acknowledged");
+}
+
+#[tokio::test]
+async fn sandbox_identity_comes_only_from_a_container_and_the_owner_can_remove_it() {
+    let env = env().await;
+    let path = write_pending(&env, &record("owner", "admin2", DEVICE, Some("prov")));
+    // Not a container: the file is ignored.
+    assert!(!install_pending(&env.state).unwrap());
+    assert!(path.exists());
+    assert!(!sandbox_mode(&env.state));
+    // A record for another relay device is refused.
+    std::fs::remove_file(&path).unwrap();
+    write_pending(
+        &env,
+        &record("owner", "admin2", "another-device", Some("prov")),
+    );
+    let error = install_pending_file(&env.state).unwrap_err();
+    assert_eq!(
+        owner_trust::rejection_code(&error).1,
+        "sandbox_device_mismatch"
+    );
+    std::fs::remove_file(pending_path(&env.state)).unwrap();
+    write_pending(&env, &record("owner", "admin2", DEVICE, Some("prov")));
+    assert!(install_pending_file(&env.state).unwrap());
+    // The owner removes it on a device that is not a sandbox container.
+    assert_eq!(
+        owner_trust::rejection_code(&remove_identity(&env.state, true).unwrap_err()).1,
+        "sandbox_container"
+    );
+    let (status, body) = owner_call(&env, "DELETE", "/api/sandbox", json!({})).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(!sandbox_mode(&env.state));
+    // `bind --reset` clears it too.
+    write_pending(&env, &record("owner", "admin2", DEVICE, Some("prov")));
+    install_pending_file(&env.state).unwrap();
+    env.state.db.with(projects::reset_in).unwrap();
+    assert!(!sandbox_mode(&env.state));
 }

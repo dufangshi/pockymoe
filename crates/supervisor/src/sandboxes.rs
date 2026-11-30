@@ -79,6 +79,44 @@ fn limits_of(r: &SandboxRecord) -> Result<(EnvironmentLimitsDto, String)> {
     ))
 }
 
+/// The images a provisioner deploys: any tag or digest of the published
+/// sandbox image, or of a repository the owner allowed on the Dokploy
+/// connection (`sandboxImageRepositories`). Admins choose the image in the
+/// record; this keeps an admin from running another image over the assignee's
+/// volumes.
+fn image_ok(allowed: &[String], image: &str) -> bool {
+    let repository = pockymoe_runtime::sandbox::image_repository(image);
+    repository == pockymoe_runtime::sandbox::SANDBOX_IMAGE_REPOSITORY
+        || allowed.iter().any(|a| a == repository)
+}
+
+/// The owner's allowed repositories for this provisioner's connection.
+pub(crate) fn allowed_images(state: &Supervisor) -> Vec<String> {
+    state
+        .db
+        .with(delegation_row)
+        .ok()
+        .flatten()
+        .and_then(|(_, connection)| state.environments.get_connection(&connection).ok())
+        .map(|c| c.sandbox_image_repositories)
+        .unwrap_or_default()
+}
+
+fn record_image_ok(allowed: &[String], r: &SandboxRecord) -> bool {
+    r.spec.as_ref().is_none_or(|s| image_ok(allowed, &s.image))
+}
+
+/// The limits and image to deploy for `head`, refusing an image the owner did
+/// not allow.
+fn deployable(state: &Supervisor, head: &SandboxRecord) -> Result<(EnvironmentLimitsDto, String)> {
+    let (limits, image) = limits_of(head)?;
+    anyhow::ensure!(
+        image_ok(&allowed_images(state), &image),
+        "the sandbox image is not allowed on this provisioner"
+    );
+    Ok((limits, image))
+}
+
 fn parse_history(json: &str) -> Vec<SandboxRecord> {
     serde_json::from_str(json).unwrap_or_default()
 }
@@ -117,9 +155,11 @@ pub(crate) struct Held {
     pub volumes_deleted: bool,
     relay_url: String,
     web_origin: Option<String>,
+    /// Waiting for the relay's device token: `create` or `reassign`.
+    pub awaiting: Option<String>,
 }
 
-const HELD: &str = "SELECT sandbox_id,org_id,resource_id,history_json,hand_offs_frozen,closed_at,pending_action,volumes_deleted,relay_url,web_origin FROM provisioned_sandboxes";
+const HELD: &str = "SELECT sandbox_id,org_id,resource_id,history_json,hand_offs_frozen,closed_at,pending_action,volumes_deleted,relay_url,web_origin,awaiting_token FROM provisioned_sandboxes";
 
 fn held_row(r: &rusqlite::Row) -> rusqlite::Result<Held> {
     Ok(Held {
@@ -133,6 +173,7 @@ fn held_row(r: &rusqlite::Row) -> rusqlite::Result<Held> {
         volumes_deleted: r.get(7)?,
         relay_url: r.get(8)?,
         web_origin: r.get(9)?,
+        awaiting: r.get(10)?,
     })
 }
 
@@ -222,7 +263,7 @@ pub(crate) fn sandbox_mode(state: &Supervisor) -> bool {
 fn delegation_row(c: &Connection) -> Result<Option<(ProvisionerDelegation, String)>> {
     let row: Option<(String, String)> = c
         .query_row(
-            "SELECT delegation_json,connection_id FROM sandbox_provisioner WHERE singleton=1",
+            "SELECT delegation_json,connection_id FROM sandbox_provisioner WHERE singleton=1 AND superseded=0",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -442,38 +483,18 @@ pub(crate) fn authorize(state: &Supervisor, p: &BrowserPrincipal) -> Result<()> 
 }
 
 /// Accounts this provisioner can vouch for as org members with the key they
-/// confirmed, for hand-off targets (`org::check_hand_off_target`): admins of
-/// the head, assignees of the admin-signed records it holds, and members named
-/// by membership certificates that verify and are not revoked (stored, or
-/// brought with the request). The relay holds the full member list and checks
-/// the same target first.
+/// confirmed, for hand-off targets (`org::check_hand_off_target`): signed
+/// evidence only, admins of the head and members named by membership
+/// certificates that verify and are not revoked (stored, or brought with the
+/// request). The relay's `members` list, delivered over the tunnel, only
+/// narrows it: once one arrived, an account must also be on it.
 fn known_members(
     c: &Connection,
     p: &Provisioner,
     brought: &[Value],
-    now: i64,
+    _now: i64,
 ) -> Result<Vec<OrgAccount>> {
-    // The relay's member list is authoritative once one arrived.
-    let listed: Option<String> = c
-        .query_row(
-            "SELECT members_json FROM sandbox_org_members WHERE org_id=?1",
-            [p.org_id()],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(listed) = listed {
-        return Ok(serde_json::from_str(&listed).unwrap_or_default());
-    }
     let mut members: Vec<OrgAccount> = p.chain.head().admins.clone();
-    for h in held_all(c)? {
-        if let Some(first) = h.history.first() {
-            if h.org_id == p.org_id()
-                && org::verify_sandbox_record(&p.chain, first, Admission::Stored, now).is_ok()
-            {
-                members.push(first.assignee.clone());
-            }
-        }
-    }
     let revocations = Revocations::verified(&p.chain, &projects::revocations_of(c, p.org_id())?);
     let mut certificates = projects::memberships_of(c, p.org_id())?;
     certificates.extend(
@@ -488,6 +509,23 @@ fn known_members(
         {
             members.push(m.member);
         }
+    }
+    let listed: Option<String> = c
+        .query_row(
+            "SELECT members_json FROM sandbox_org_members WHERE org_id=?1",
+            [p.org_id()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(listed) = listed {
+        let listed: Vec<OrgAccount> = serde_json::from_str(&listed).unwrap_or_default();
+        members.retain(|m| {
+            listed.iter().any(|l| {
+                l.user_id == m.user_id
+                    && l.account_key_id == m.account_key_id
+                    && l.account_public_key == m.account_public_key
+            })
+        });
     }
     Ok(members)
 }
@@ -556,6 +594,9 @@ enum Offered {
     Advanced,
     /// A validly signed second hand-off: the freeze flag is now set.
     Fork,
+    /// An admin revision whose image the owner did not allow; the held
+    /// record (and its image) stays.
+    ImageNotAllowed,
 }
 
 /// Offer a record to the provisioner's held sandbox and store the result
@@ -568,11 +609,15 @@ fn offer_held(
     h: &Held,
     next: &SandboxRecord,
     members: &[OrgAccount],
+    images: &[String],
     now: i64,
 ) -> Result<std::result::Result<Offered, OrgError>> {
     let hand_off = !admin_signed(&p.chain, next);
     if !hand_off && next.provisioner_device_id.as_deref() != Some(&p.delegation.device_id) {
         return Ok(Err(OrgError::InvalidField("provisionerDeviceId")));
+    }
+    if !record_image_ok(images, next) {
+        return Ok(Ok(Offered::ImageNotAllowed));
     }
     let mut result = offer(&p.chain, &h.history, next, &p.tombstones, h.frozen, now);
     if hand_off && matches!(result, Ok(SandboxUpdate::Advanced { .. })) {
@@ -616,6 +661,56 @@ fn store_offer(
 /// accountPublicKey}]`, the org's live members whose current key an admin
 /// confirmed, which replace the held list. Entries whose key ID is not the
 /// hash of their key are dropped.
+/// `provisioner` of P's org state (the relay's frame only): `null`, or a
+/// delegation other than this device's, means the org has another (or no)
+/// provisioner. P stands down: no sandbox principal and no request for that
+/// org (`409 provisioner_inactive`), its held tokens dropped; the containers
+/// keep running for the next provisioner. Naming this delegation again
+/// resumes it.
+pub(crate) fn ingest_designation(
+    c: &Connection,
+    states: &[&projects::OrgStateInput],
+    report: &mut IngestReport,
+) -> Result<()> {
+    let row: Option<(String, String)> = c
+        .query_row(
+            "SELECT org_id,delegation_json FROM sandbox_provisioner WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((org_id, json)) = row else {
+        return Ok(());
+    };
+    let Ok(ours) = serde_json::from_str::<ProvisionerDelegation>(&json) else {
+        return Ok(());
+    };
+    for state in states {
+        let (Some(org), Some(designation)) = (&state.org_id, &state.provisioner) else {
+            continue;
+        };
+        if *org != org_id {
+            continue;
+        }
+        let named =
+            serde_json::from_value::<ProvisionerDelegation>(designation["delegation"].clone())
+                .is_ok_and(|d| org::provisioner_hash(&d) == org::provisioner_hash(&ours));
+        let changed = c.execute(
+            "UPDATE sandbox_provisioner SET superseded=?1 WHERE singleton=1 AND superseded<>?1",
+            [!named],
+        )?;
+        if changed > 0 {
+            report.changed = true;
+            if !named {
+                tracing::warn!(org_id = %org, "another device provisions this org's sandboxes now; standing down");
+                let db = c.path().unwrap_or_default().to_owned();
+                tokens().retain(|(path, _), _| *path != db);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn ingest_members(
     c: &Connection,
     states: &[&projects::OrgStateInput],
@@ -723,6 +818,20 @@ pub(crate) fn ingest_revocations(
     now: i64,
 ) -> Result<()> {
     let ours = delegation_row(c)?.map(|(d, _)| (d.org_id.clone(), org::provisioner_hash(&d)));
+    // A closed org ends every sandbox record: P stops and closes its
+    // sandboxes (volumes kept).
+    if let Some((org_id, _)) = &ours {
+        if orgs.get(org_id).is_some_and(|o| o.chain.is_closed()) {
+            let closed = c.execute(
+                "UPDATE provisioned_sandboxes SET closed_at=?2, pending_action=CASE WHEN volumes_deleted THEN NULL ELSE COALESCE(pending_action,'close') END, updated_at=?2 WHERE org_id=?1 AND closed_at IS NULL",
+                params![org_id, now],
+            )?;
+            if closed > 0 {
+                report.changed = true;
+                report.sandbox_actions = true;
+            }
+        }
+    }
     for r in provisioner {
         let Some(stored) = orgs.get(&r.org_id) else {
             report.refuse("revocation", Some(&r.org_id), "org_unknown");
@@ -774,6 +883,7 @@ pub(crate) fn ingest_records(
     c: &Connection,
     orgs: &std::collections::BTreeMap<String, projects::StoredOrg>,
     values: &[Value],
+    images: &[String],
     report: &mut IngestReport,
     now: i64,
 ) -> Result<()> {
@@ -805,7 +915,15 @@ pub(crate) fn ingest_records(
                         continue;
                     };
                     let members = known_members(c, &p, &[], now)?;
-                    offer_held(c, &p, &h, next, &members, now)?
+                    let outcome = offer_held(c, &p, &h, next, &members, images, now)?;
+                    if matches!(outcome, Ok(Offered::Advanced)) {
+                        // A new assignee: stop the container now and wait
+                        // for the rotated token (`reconcile`).
+                        if mark_reassignment(c, &h, None, now)? {
+                            report.sandbox_actions = true;
+                        }
+                    }
+                    outcome
                 } else if let Some(id) = identity(c)?
                     .filter(|i| i.sandbox_id == next.sandbox_id && i.org_id == next.org_id)
                 {
@@ -836,10 +954,47 @@ pub(crate) fn ingest_records(
                     report.changed = true;
                     report.refuse("sandbox", Some(&next.org_id), "sandbox_record_conflict");
                 }
+                Ok(Offered::ImageNotAllowed) => {
+                    report.refuse("sandbox", Some(&next.org_id), "sandbox_image_not_allowed")
+                }
                 Err(e) => report.refuse("sandbox", Some(&next.org_id), e.code()),
             }
         }
     }
+    Ok(())
+}
+
+/// After `h`'s history advanced: when its head now names another assignee
+/// than the revision before, the container waits for the rotated token
+/// (`awaiting_token = 'reassign'`) and is stopped by `reconcile`. The work
+/// volume is kept unless an admin's request chose otherwise (`keep_work`
+/// `Some(false)`); a later request never lowers it. Answers whether a
+/// reassignment is now pending.
+fn mark_reassignment(c: &Connection, h: &Held, keep_work: Option<bool>, now: i64) -> Result<bool> {
+    let Some(after) = held(c, &h.sandbox_id)? else {
+        return Ok(false);
+    };
+    let (Some(before), Some(head)) = (h.history.last(), after.history.last()) else {
+        return Ok(false);
+    };
+    if before.assignee.account_key_id == head.assignee.account_key_id && after.awaiting.is_none() {
+        return Ok(false);
+    }
+    set_reassignment(c, &h.sandbox_id, keep_work, now)?;
+    Ok(true)
+}
+
+fn set_reassignment(
+    c: &Connection,
+    sandbox_id: &str,
+    keep_work: Option<bool>,
+    now: i64,
+) -> Result<()> {
+    let keep = keep_work.unwrap_or(true);
+    c.execute(
+        "UPDATE provisioned_sandboxes SET keep_work=CASE WHEN awaiting_token='reassign' THEN MAX(keep_work,?2) ELSE ?2 END, awaiting_token=CASE WHEN awaiting_token='create' THEN 'create' ELSE 'reassign' END, updated_at=?3 WHERE sandbox_id=?1",
+        params![sandbox_id, keep, now],
+    )?;
     Ok(())
 }
 
@@ -915,6 +1070,20 @@ fn pending_path(state: &Supervisor) -> std::path::PathBuf {
 /// roster chain arrives and it verifies there. Its assignee must be the
 /// account this database is bound to.
 pub(crate) fn install_pending(state: &Supervisor) -> Result<bool> {
+    if !container_mode() {
+        return Ok(false);
+    }
+    install_pending_file(state)
+}
+
+/// Whether this Supervisor runs under `pockymoe container-run`, the only place
+/// a pending sandbox record comes from.
+pub(crate) fn container_mode() -> bool {
+    std::env::var("POCKYMOE_MANAGED_SERVICE").as_deref()
+        == Ok(crate::distribution::service::CONTAINER)
+}
+
+pub(crate) fn install_pending_file(state: &Supervisor) -> Result<bool> {
     let path = pending_path(state);
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Ok(false);
@@ -944,6 +1113,15 @@ pub(crate) fn install_record(c: &Connection, value: &Value, now: i64) -> Result<
     if !bound {
         tracing::warn!("the pending sandbox record names another assignee than the bound account; not installed");
         return owner_trust::reject(409, "sandbox_assignee_mismatch");
+    }
+    let device: Option<String> = c.query_row(
+        "SELECT relay_device_id FROM device_owner_trust WHERE singleton=1",
+        [],
+        |r| r.get(0),
+    )?;
+    if device.is_some_and(|d| !d.is_empty() && d != r.device_id) {
+        tracing::warn!("the pending sandbox record names another device; not installed");
+        return owner_trust::reject(409, "sandbox_device_mismatch");
     }
     let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
     if let Some(existing) = identity(&tx)? {
@@ -1012,13 +1190,23 @@ pub(crate) fn managed_attachments(
             scope: AttachmentScope::Device,
             workspace_id: None,
             ceiling: p.ceiling,
-            require_approval: p.require_approval,
+            // Sessions here run on the assignee's own harness subscriptions:
+            // anything above read needs the assignee's approval.
+            require_approval: p.require_approval || above_read(&p.ceiling),
             created_at: head.issued_at,
             expires_at: None,
             // Not owner-signed: the sandbox record is the authority.
             signature: String::new(),
         })
         .collect())
+}
+
+/// A ceiling that lets members do more than read: control threads, write
+/// files or start conversations.
+pub(crate) fn above_read(c: &org::Ceiling) -> bool {
+    c.thread_access == org::ThreadAccess::Control
+        || c.workspace_access == org::WorkspaceAccess::Write
+        || c.can_create_threads
 }
 
 /// `org::project_access` for org-managed attachments, whose authority is the
@@ -1110,6 +1298,29 @@ fn sandbox_view(state: &Supervisor) -> Result<Value> {
 
 pub(crate) async fn sandbox_endpoint(State(state): State<Arc<Supervisor>>) -> Response {
     owner_trust::response(sandbox_view(&state))
+}
+
+/// Owner-only `DELETE /api/sandbox`: on a device that is not a sandbox
+/// container, forget a sandbox identity (installed by mistake, or left from
+/// a state that is no longer one). Refused inside the container.
+pub(crate) fn remove_identity(state: &Supervisor, container: bool) -> Result<Value> {
+    if container {
+        return owner_trust::reject(409, "sandbox_container");
+    }
+    state.db.with(|c| {
+        c.execute("DELETE FROM sandbox_identity", [])?;
+        crate::grants::revoke_orphans(c, now())?;
+        Ok(json!({}))
+    })
+}
+
+pub(crate) async fn sandbox_delete_endpoint(State(state): State<Arc<Supervisor>>) -> Response {
+    let result = remove_identity(&state, container_mode());
+    if result.is_ok() {
+        crate::ports::close_unauthorized(&state);
+        crate::secure_transport::invalidate_unauthorized_channels(&state);
+    }
+    owner_trust::response(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -1277,7 +1488,7 @@ pub(crate) fn designate(
             return org_reject(OrgError::Revoked);
         }
         tx.execute(
-            "INSERT INTO sandbox_provisioner(singleton,org_id,delegation_json,connection_id,created_at) VALUES(1,?1,?2,?3,?4) ON CONFLICT(singleton) DO UPDATE SET org_id=excluded.org_id,delegation_json=excluded.delegation_json,connection_id=excluded.connection_id,created_at=excluded.created_at",
+            "INSERT INTO sandbox_provisioner(singleton,org_id,delegation_json,connection_id,created_at) VALUES(1,?1,?2,?3,?4) ON CONFLICT(singleton) DO UPDATE SET org_id=excluded.org_id,delegation_json=excluded.delegation_json,connection_id=excluded.connection_id,created_at=excluded.created_at,superseded=0",
             params![d.org_id, serde_json::to_string(&d)?, input.connection_id, now],
         )?;
         let view = provisioner_view(&tx, now)?;
@@ -1345,6 +1556,11 @@ pub(crate) fn list(state: &Supervisor, p: &BrowserPrincipal) -> Result<Value> {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CreateInput {
     pub record: Value,
+    /// The held history ending with `record`, for a sandbox that already
+    /// exists (a new provisioner adopting it); its first revision must be
+    /// admin-signed.
+    #[serde(default)]
+    pub history: Vec<Value>,
     #[serde(default)]
     pub rosters: Vec<Value>,
     pub relay_url: String,
@@ -1386,7 +1602,20 @@ pub(crate) async fn create(
 ) -> Result<(Value, Option<Job>)> {
     let r: SandboxRecord = projects::record(&input.record).or_else(org_reject)?;
     let resource = resource_id(&r.sandbox_id)?;
+    let mut history: Vec<SandboxRecord> = input
+        .history
+        .iter()
+        .take(org::MAX_SANDBOX_HISTORY + 1)
+        .map(|v| projects::record(v).or_else(org_reject))
+        .collect::<Result<_>>()?;
+    if history.is_empty() {
+        history.push(r.clone());
+    }
+    if history.last().map(org::sandbox_record_hash) != Some(org::sandbox_record_hash(&r)) {
+        return org_reject(OrgError::SandboxMismatch);
+    }
     let now = now();
+    let images = allowed_images(state);
     let (connection_id, existing) = state.db.with(|c| {
         let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
         let prov = live_provisioner(&tx, &input.rosters, now)?;
@@ -1402,8 +1631,13 @@ pub(crate) async fn create(
         if org::sandbox_revoked(&prov.tombstones, &r.org_id, &r.sandbox_id) {
             return org_reject(OrgError::Revoked);
         }
-        if let Err(e) = org::verify_sandbox_record(&prov.chain, &r, Admission::New, now) {
+        if let Err(e) =
+            org::verify_sandbox_history(&prov.chain, &history, &prov.tombstones, Admission::New, now)
+        {
             return org_reject(e);
+        }
+        if !record_image_ok(&images, &r) {
+            return owner_trust::reject(409, "sandbox_image_not_allowed");
         }
         if let Some(h) = held(&tx, &r.sandbox_id)? {
             if h.history.last().map(org::sandbox_record_hash) != Some(org::sandbox_record_hash(&r)) {
@@ -1413,7 +1647,7 @@ pub(crate) async fn create(
         }
         tx.execute(
             "INSERT INTO provisioned_sandboxes(sandbox_id,org_id,resource_id,history_json,relay_url,web_origin,name,awaiting_token,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'create',?8,?8)",
-            params![r.sandbox_id, r.org_id, resource, serde_json::to_string(&vec![r.clone()])?, input.relay_url, input.web_origin, input.name, now],
+            params![r.sandbox_id, r.org_id, resource, serde_json::to_string(&history)?, input.relay_url, input.web_origin, input.name, now],
         )?;
         tx.commit()?;
         Ok((prov.connection_id, false))
@@ -1472,17 +1706,25 @@ pub(crate) fn lifecycle(
     input: &RebuildInput,
 ) -> Result<(Value, Option<Job>)> {
     let now = now();
-    let (h, head) = state.db.with(|c| {
-        let (_, h, head, _, _) = authorize_sandbox(c, p, id, now)?;
-        Ok((h, head))
+    let (h, head, admin) = state.db.with(|c| {
+        let (_, h, head, admin, _) = authorize_sandbox(c, p, id, now)?;
+        Ok((h, head, admin))
     })?;
+    // An admin may always stop: without a verified head (its signer removed)
+    // and on a closed sandbox.
+    if action == "stop" && admin {
+        let dto = state.environments.sandboxes().get(&h.resource_id).ok();
+        return Ok((json!({"sandbox": dto}), Some(Job::Stop(h.sandbox_id))));
+    }
     if h.closed_at.is_some() {
         return org_reject(OrgError::Revoked);
     }
     let Some(head) = head else {
         return owner_trust::reject(409, "sandbox_record_unverified");
     };
-    if state.environments.sandboxes().get(&h.resource_id).is_err() {
+    if action != "stop"
+        && (h.awaiting.is_some() || state.environments.sandboxes().get(&h.resource_id).is_err())
+    {
         return owner_trust::reject(409, "sandbox_awaiting_token");
     }
     if let Some(image) = &input.image {
@@ -1505,8 +1747,10 @@ pub(crate) struct RecordInput {
     pub record: Value,
     #[serde(default)]
     pub rosters: Vec<Value>,
+    /// Only an admin's request for an admin-signed reassignment may say
+    /// `false` (start fresh); otherwise the work volume is kept.
     #[serde(default)]
-    pub keep_workspace: bool,
+    pub keep_workspace: Option<bool>,
     /// Membership certificates naming a hand-off's new assignee.
     #[serde(default)]
     pub memberships: Vec<Value>,
@@ -1536,6 +1780,7 @@ pub(crate) async fn put_record(
         return org_reject(OrgError::SandboxMismatch);
     }
     let now = now();
+    let images = allowed_images(state);
     let outcome = state.db.with(|c| {
         let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
         live_provisioner(&tx, &input.rosters, now)?;
@@ -1548,20 +1793,24 @@ pub(crate) async fn put_record(
             return owner_trust::reject(403, "sandbox_forbidden");
         }
         let members = known_members(&tx, &prov, &input.memberships, now)?;
-        let outcome = offer_held(&tx, &prov, &h, &next, &members, now)?;
+        let outcome = offer_held(&tx, &prov, &h, &next, &members, &images, now)?;
         if let Ok(Offered::Fork) = outcome {
             set_frozen(&tx, id)?;
         }
         tx.commit()?;
+        // Only an admin reassigning with an admin-signed record may start
+        // the work volume fresh; a hand-off always keeps it.
+        let keep_work = !(admin && admin_record && input.keep_workspace == Some(false));
         match outcome {
             Ok(Offered::Fork) => org_reject(OrgError::SandboxConflict {
                 hand_off_fork: true,
             }),
-            Ok(o) => Ok((matches!(o, Offered::Advanced), h)),
+            Ok(Offered::ImageNotAllowed) => owner_trust::reject(409, "sandbox_image_not_allowed"),
+            Ok(o) => Ok((matches!(o, Offered::Advanced), h, keep_work)),
             Err(e) => org_reject(e),
         }
     })?;
-    let (advanced, h) = outcome;
+    let (advanced, h, keep_work) = outcome;
     let h = state.db.with(|c| held(c, id))?.unwrap_or(h);
     let head = h.history.last().cloned().context("empty sandbox history")?;
     let manager = state.environments.sandboxes();
@@ -1577,21 +1826,17 @@ pub(crate) async fn put_record(
     };
     let update = update_name(advanced);
     if dto.account_key != head.assignee.account_public_key {
-        // A fresh state for the new assignee once the relay delivers the
-        // rotated token (`accept_token`).
-        state.db.with(|c| {
-            c.execute(
-                "UPDATE provisioned_sandboxes SET awaiting_token='reassign',keep_work=?2,updated_at=?3 WHERE sandbox_id=?1",
-                params![h.sandbox_id, input.keep_workspace, now],
-            )?;
-            Ok(())
-        })?;
+        // The old assignee's container stops now; a fresh state for the new
+        // one once the relay delivers the rotated token (`reconcile`).
+        state
+            .db
+            .with(|c| set_reassignment(c, &h.sandbox_id, Some(keep_work), now))?;
         return Ok((
             json!({"sandbox": dto, "update": update, "reassigning": true}),
-            Some(Job::Token(h.sandbox_id)),
+            Some(Job::Reconcile),
         ));
     }
-    let (limits, image) = limits_of(&head)?;
+    let (limits, image) = deployable(state, &head).map_err(provider_error)?;
     let dto = manager
         .respec(&h.resource_id, &limits, &image, &encode_record(&head)?)
         .await
@@ -1718,7 +1963,14 @@ fn assignee_only(
             return owner_trust::reject(404, "sandbox_not_found");
         };
         match prov.head(&h, now).cloned() {
-            Some(head) if h.closed_at.is_none() && is_assignee(&head, p) => Ok((h, head)),
+            Some(head) if h.closed_at.is_none() && is_assignee(&head, p) => {
+                // While a create or reassignment waits for its token, the
+                // escrow belongs to a state volume that does not exist yet.
+                if h.awaiting.is_some() {
+                    return owner_trust::reject(409, "sandbox_awaiting_token");
+                }
+                Ok((h, head))
+            }
             _ => owner_trust::reject(403, "sandbox_forbidden"),
         }
     })
@@ -1905,8 +2157,7 @@ fn ack_token(state: &Supervisor, sandbox_id: &str, delivery_id: &str) {
 /// A delivery the sandbox no longer needs (its container already runs for the
 /// head's assignee) is acknowledged and dropped.
 async fn use_token(state: &Supervisor, sandbox_id: &str) {
-    static ONE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = ONE.lock().await;
+    let _operation = operation_lock(state, sandbox_id).await;
     let Some(delivery) = tokens().get(&token_key(state, sandbox_id)).cloned() else {
         return;
     };
@@ -1950,11 +2201,20 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
         let current = manager
             .get(&h.resource_id)
             .is_ok_and(|d| d.account_key == head.assignee.account_public_key);
-        if current {
-            ack_token(state, sandbox_id, &delivery.delivery_id);
+        if !current {
+            // The browser's record request (with its keepWorkspace choice)
+            // has not arrived yet; it runs this again.
+            return;
         }
-        // Otherwise the browser's record request (with its keepWorkspace
-        // choice) has not arrived yet; it runs this again.
+        // The relay rotated the token (a new provisioner, a re-delivery):
+        // redeploy the running container with it, volumes and state kept.
+        match manager.rotate_token(&h.resource_id, &delivery.token).await {
+            Ok(dto) => {
+                ack_token(state, sandbox_id, &delivery.delivery_id);
+                send_state(state, sandbox_id, &dto, "start");
+            }
+            Err(error) => send_failed(state, sandbox_id, &error, "start"),
+        }
         return;
     }
     let token = delivery.token.clone();
@@ -1975,7 +2235,7 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
     let (operation, result) = if awaiting.as_deref() == Some("create") {
         let result = async {
             let connection_id = connection?.context("this device is no longer the provisioner")?;
-            let (limits, image) = limits_of(&head)?;
+            let (limits, image) = deployable(state, &head)?;
             let created = manager
                 .create(&CreateSandboxResourceRequest {
                     sandbox_id: h.resource_id.clone(),
@@ -1997,7 +2257,7 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
         ("start", result)
     } else {
         let result = async {
-            let (limits, image) = limits_of(&head)?;
+            let (limits, image) = deployable(state, &head)?;
             let deployment = deployment(&head)?;
             manager
                 .respec(&h.resource_id, &limits, &image, &deployment.sandbox_record)
@@ -2029,6 +2289,38 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
     }
 }
 
+/// P's operation lock of one sandbox: every start, rebuild, create,
+/// reassignment, close and delete of it runs under it, and re-reads whether
+/// the sandbox is closed or waiting inside it.
+async fn operation_lock(state: &Supervisor, sandbox_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    type Locks =
+        std::sync::Mutex<std::collections::HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
+    static LOCKS: std::sync::OnceLock<Locks> = std::sync::OnceLock::new();
+    let lock = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .entry(token_key(state, sandbox_id))
+        .or_default()
+        .clone();
+    lock.lock_owned().await
+}
+
+/// Inside the operation lock, before a start or rebuild: the sandbox is not
+/// closed, has no close or delete pending and waits for no token.
+fn ensure_deployable(state: &Supervisor, sandbox_id: &str) -> Result<(Held, SandboxRecord)> {
+    let (h, head) = head_of(state, sandbox_id)?;
+    anyhow::ensure!(
+        h.closed_at.is_none() && h.pending.is_none(),
+        "the sandbox is closed"
+    );
+    anyhow::ensure!(
+        h.awaiting.is_none(),
+        "the sandbox waits for its device token"
+    );
+    Ok((h, head))
+}
+
 fn clear_awaiting(state: &Supervisor, sandbox_id: &str) -> Result<()> {
     state.db.with(|c| {
         c.execute(
@@ -2047,8 +2339,9 @@ pub(crate) async fn run(state: Arc<Supervisor>, job: Job) {
         Job::Token(id) => return use_token(&state, &id).await,
         Job::Start(id) => {
             let result = async {
-                let (h, head) = head_of(&state, &id)?;
-                let (limits, image) = limits_of(&head)?;
+                let _operation = operation_lock(&state, &id).await;
+                let (h, head) = ensure_deployable(&state, &id)?;
+                let (limits, image) = deployable(&state, &head)?;
                 manager
                     .respec(&h.resource_id, &limits, &image, &encode_record(&head)?)
                     .await?;
@@ -2059,6 +2352,7 @@ pub(crate) async fn run(state: Arc<Supervisor>, job: Job) {
         }
         Job::Stop(id) => {
             let result = async {
+                let _operation = operation_lock(&state, &id).await;
                 let (h, _) = head_of(&state, &id)?;
                 manager.stop(&h.resource_id).await
             }
@@ -2067,8 +2361,9 @@ pub(crate) async fn run(state: Arc<Supervisor>, job: Job) {
         }
         Job::Rebuild(id) => {
             let result = async {
-                let (h, head) = head_of(&state, &id)?;
-                let (limits, image) = limits_of(&head)?;
+                let _operation = operation_lock(&state, &id).await;
+                let (h, head) = ensure_deployable(&state, &id)?;
+                let (limits, image) = deployable(&state, &head)?;
                 manager
                     .respec(&h.resource_id, &limits, &image, &encode_record(&head)?)
                     .await?;
@@ -2112,6 +2407,7 @@ pub(crate) async fn reconcile(state: &Supervisor) {
         .unwrap_or_default();
     let manager = state.environments.sandboxes();
     for (sandbox_id, resource, action) in pending {
+        let _operation = operation_lock(state, &sandbox_id).await;
         let result = if action == "delete" {
             manager.delete(&resource).await
         } else {
@@ -2152,6 +2448,43 @@ pub(crate) async fn reconcile(state: &Supervisor) {
                 send_failed(state, &sandbox_id, &error, "delete");
             }
         }
+    }
+    // Sandboxes waiting for a device token: the previous assignee's
+    // container stops at once; the token, if it is here, is used.
+    let waiting: Vec<(String, String, String)> = state
+        .db
+        .with(|c| {
+            Ok(c.prepare("SELECT sandbox_id,resource_id,awaiting_token FROM provisioned_sandboxes WHERE awaiting_token IS NOT NULL AND closed_at IS NULL ORDER BY updated_at")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<rusqlite::Result<_>>()?)
+        })
+        .unwrap_or_default();
+    for (sandbox_id, resource, awaiting) in waiting {
+        if awaiting == "reassign" {
+            let _operation = operation_lock(state, &sandbox_id).await;
+            // Again inside the lock: the token may have completed the
+            // reassignment meanwhile; never stop the new assignee's container.
+            let still = head_of(state, &sandbox_id).is_ok_and(|(h, head)| {
+                h.awaiting.as_deref() == Some("reassign")
+                    && manager
+                        .get(&resource)
+                        .is_ok_and(|d| d.account_key != head.assignee.account_public_key)
+            });
+            let running = still
+                && manager.get(&resource).is_ok_and(|d| {
+                    !matches!(
+                        d.state,
+                        SandboxResourceState::Stopped | SandboxResourceState::Deleted
+                    )
+                });
+            if running {
+                match manager.stop(&resource).await {
+                    Ok(dto) => send_state(state, &sandbox_id, &dto, "reassign"),
+                    Err(error) => send_failed(state, &sandbox_id, &error, "reassign"),
+                }
+            }
+        }
+        use_token(state, &sandbox_id).await;
     }
 }
 
@@ -2306,7 +2639,10 @@ pub(crate) fn routes() -> axum::Router<Arc<Supervisor>> {
             "/api/transport/sandboxes/{id}/{action}",
             post(action_endpoint),
         )
-        .route("/api/sandbox", get(sandbox_endpoint))
+        .route(
+            "/api/sandbox",
+            get(sandbox_endpoint).delete(sandbox_delete_endpoint),
+        )
 }
 
 #[cfg(test)]

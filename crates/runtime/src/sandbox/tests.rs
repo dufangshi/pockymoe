@@ -23,6 +23,7 @@ fn sandbox_connection(base_url: &str) -> UpdateEnvironmentConnectionRequest {
         nofile_limit: 1024,
         purposes: Some(vec![ConnectionPurpose::Sandboxes]),
         dokploy_server_id: Some("srv-1".into()),
+        sandbox_image_repositories: None,
     }
 }
 
@@ -792,4 +793,43 @@ async fn respec_changes_what_the_next_deploy_uses_within_caps_and_budget() {
         .respec("sbx-respec", &SandboxSize::Large.limits(), image, "eyJ9")
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn a_rotated_token_redeploys_with_the_same_volumes() {
+    let lab = Lab::new().await;
+    let (_, sandboxes, connection) = lab.provisioner("p").await;
+    sandboxes
+        .create(&create_request("sbx-rotate", &connection))
+        .await
+        .unwrap();
+    sandboxes.start("sbx-rotate").await.unwrap();
+    let volumes = lab.volumes();
+    assert!(sandboxes
+        .rotate_token("sbx-rotate", "bad token")
+        .await
+        .is_err());
+    let dto = sandboxes
+        .rotate_token("sbx-rotate", "rcd_rotated")
+        .await
+        .unwrap();
+    assert_eq!(dto.state, SandboxResourceState::Running);
+    assert_eq!(
+        lab.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
+        "rcd_rotated"
+    );
+    assert_eq!(lab.volumes(), volumes);
+    // A stopped sandbox only keeps it for its next start.
+    sandboxes.stop("sbx-rotate").await.unwrap();
+    let deploys = lab.calls("/api/compose.deploy").len();
+    sandboxes
+        .rotate_token("sbx-rotate", "rcd_later")
+        .await
+        .unwrap();
+    assert_eq!(lab.calls("/api/compose.deploy").len(), deploys);
+    sandboxes.start("sbx-rotate").await.unwrap();
+    assert_eq!(
+        lab.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
+        "rcd_later"
+    );
 }

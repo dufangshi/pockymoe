@@ -206,6 +206,11 @@ pub struct EnvironmentConnectionDto {
     /// Environments always run on the Dokploy host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dokploy_server_id: Option<String>,
+    /// Image repositories (without tag or digest) a sandbox provisioner may
+    /// deploy besides `ghcr.io/dufangshi/pockymoe-sandbox`. Set by the device
+    /// owner only (docs/sandboxes.md).
+    #[serde(default)]
+    pub sandbox_image_repositories: Vec<String>,
 }
 
 impl EnvironmentConnectionDto {
@@ -240,6 +245,9 @@ pub struct UpdateEnvironmentConnectionRequest {
     /// Omission keeps the saved server; an empty string selects the Dokploy host.
     #[serde(default)]
     pub dokploy_server_id: Option<String>,
+    /// Omission keeps the saved list.
+    #[serde(default)]
+    pub sandbox_image_repositories: Option<Vec<String>>,
 }
 
 impl std::fmt::Debug for UpdateEnvironmentConnectionRequest {

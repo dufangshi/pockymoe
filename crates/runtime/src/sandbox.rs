@@ -55,6 +55,43 @@ pub fn default_sandbox_image() -> String {
     )
 }
 
+/// The repository of the published sandbox image; any tag or digest of it
+/// may be deployed.
+pub const SANDBOX_IMAGE_REPOSITORY: &str = "ghcr.io/dufangshi/pockymoe-sandbox";
+
+/// An image reference's repository: without `@digest` and without `:tag`.
+pub fn image_repository(image: &str) -> &str {
+    let image = image.split('@').next().unwrap_or(image);
+    match image.rfind(':') {
+        Some(colon) if !image[colon..].contains('/') => &image[..colon],
+        _ => image,
+    }
+}
+
+pub(crate) fn valid_repository(repository: &str) -> bool {
+    (1..=256).contains(&repository.len())
+        && image_repository(repository) == repository
+        && repository.bytes().all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'.' | b'-' | b'_' | b'/' | b':')
+        })
+        && !repository.starts_with('/')
+        && !repository.ends_with('/')
+        && !repository.contains("//")
+}
+
+/// Whether a provisioner may deploy `image` through `connection`: the
+/// published sandbox image, or a repository its owner allowed.
+pub fn image_allowed(image: &str, connection: &EnvironmentConnectionDto) -> bool {
+    let repository = image_repository(image);
+    repository == SANDBOX_IMAGE_REPOSITORY
+        || connection
+            .sandbox_image_repositories
+            .iter()
+            .any(|allowed| allowed == repository)
+}
+
 /// Private record in the environments sidecar. Secrets stay here.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SandboxResource {
@@ -84,6 +121,7 @@ enum Operation {
     Stop,
     Rebuild(Option<String>),
     Reassign(ReassignSandboxResourceRequest),
+    Token(String),
     Delete,
 }
 
@@ -266,6 +304,15 @@ impl SandboxManager {
         self.lifecycle(id, Operation::Delete).await
     }
 
+    /// Replace the relay device token (the relay rotated it, for example for a
+    /// new provisioner). A sandbox that runs, or whose last operation failed,
+    /// is redeployed with it, adopting its Dokploy resource by name if this
+    /// provisioner did not create it; volumes and state stay. A stopped one
+    /// uses it at its next start.
+    pub async fn rotate_token(&self, id: &str, token: &str) -> Result<SandboxResourceDto> {
+        self.lifecycle(id, Operation::Token(token.into())).await
+    }
+
     /// Replace the limits, image and boot record a later start, rebuild or
     /// reassignment deploys (a new admin-signed sandbox record). Nothing is sent
     /// to Dokploy; a running sandbox keeps its container until it is rebuilt.
@@ -402,6 +449,14 @@ impl SandboxManager {
         match &operation {
             Operation::Rebuild(Some(image)) => validate_worker_image(image)?,
             Operation::Reassign(input) => validate_deployment(&input.deployment)?,
+            Operation::Token(token) => {
+                let mut next = record
+                    .deployment
+                    .clone()
+                    .context("sandbox deployment settings are unavailable")?;
+                next.relay_agent_token = token.clone();
+                validate_deployment(&next)?;
+            }
             _ => {}
         }
         let api = client(&connection)?;
@@ -419,6 +474,26 @@ impl SandboxManager {
                 self.start_inner(id, &api, &connection).await
             }
             Operation::Reassign(input) => self.reassign_inner(id, &api, &connection, input).await,
+            Operation::Token(token) => {
+                let redeploy = matches!(
+                    record.dto.state,
+                    SandboxResourceState::Running
+                        | SandboxResourceState::Starting
+                        | SandboxResourceState::Error
+                );
+                self.update(id, |record| {
+                    if let Some(deployment) = &mut record.deployment {
+                        deployment.relay_agent_token = token;
+                    }
+                    record.dto.updated_at = now();
+                    Ok(())
+                })?;
+                if redeploy {
+                    self.start_inner(id, &api, &connection).await
+                } else {
+                    Ok(())
+                }
+            }
             Operation::Delete => self.delete_inner(id, &api, &connection).await,
         };
         if let Err(error) = result {
