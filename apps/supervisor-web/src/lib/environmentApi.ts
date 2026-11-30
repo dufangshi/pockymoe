@@ -17,6 +17,11 @@ export interface EnvironmentConnectionDto {
   memoryLimitBytes: number;
   pidsLimit: number;
   nofileLimit: number;
+  /** What the connection serves (docs/environments.md); absent from older Supervisors, meaning environments. */
+  purposes?: ('environments' | 'sandboxes')[];
+  dokployServerId?: string | null;
+  /** Image repositories a sandbox provisioner may deploy besides the published sandbox image; owner only. */
+  sandboxImageRepositories?: string[];
 }
 export type UpdateEnvironmentConnection = Omit<EnvironmentConnectionDto, 'id' | 'configured'> & { apiKey?: string };
 export interface EnvironmentBudgetDto {

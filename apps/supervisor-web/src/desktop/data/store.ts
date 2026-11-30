@@ -3,7 +3,7 @@ import { connectSupervisorEvents, deviceRequest, fetchRelayPortal, request } fro
 import { SupervisorHeartbeat } from '../../lib/supervisorHeartbeat';
 import { clearIndex, readIndex, writeIndex } from './cache';
 import { mergeRows } from './merge';
-import { entityKey, plainSummary, summarizeRequest, summarizeThread, type DesktopExtra, type DesktopIndex, type DesktopThread, type SharedDesktopDevice } from './types';
+import { entityKey, plainSummary, summarizeRequest, summarizeThread, type DesktopDevice, type DesktopExtra, type DesktopIndex, type DesktopThread, type SharedDesktopDevice } from './types';
 
 const accepted = new Set(['thread.updated', 'thread.turn.started', 'thread.turn.completed', 'thread.turn.failed', 'thread.request.created', 'thread.request.resolved']);
 export const isIndexEvent = (type: string) => accepted.has(type);
@@ -164,7 +164,7 @@ export class DesktopIndexStore {
     const portal = await this.io.portal();
     if (this.stopped || generation !== this.generation) return;
     const old = new Map(this.state.devices.map(device => [device.id, device]));
-    const devices = portal.devices.filter(device => device.ownerUserId === this.accountId).map(({ id, name, connected, lastHeartbeatAt }) => ({ ...old.get(id), id, name, connected, lastHeartbeatAt, missingFromPortal: false }));
+    const devices = portal.devices.filter(device => device.ownerUserId === this.accountId).map(({ id, name, connected, lastHeartbeatAt, sandbox }): DesktopDevice => ({ ...old.get(id), id, name, connected, lastHeartbeatAt, sandbox: sandbox ?? null, missingFromPortal: false }));
     const present = new Set(devices.map(device => device.id));
     // The account no longer lists a device: it was removed, here or in another
     // browser. One poll may still be a list read during a reconnect, so the
