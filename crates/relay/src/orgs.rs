@@ -447,7 +447,7 @@ pub(crate) fn membership(conn: &Connection, org: &str, user: &str) -> Option<Mem
 }
 
 /// The org, if the caller is a live member. Others learn nothing about it.
-fn member_org(
+pub(crate) fn member_org(
     conn: &Connection,
     caller: &Caller,
     org_id: &str,
@@ -459,7 +459,11 @@ fn member_org(
     }
 }
 
-fn admin_org(conn: &Connection, caller: &Caller, org_id: &str) -> std::result::Result<Org, Fail> {
+pub(crate) fn admin_org(
+    conn: &Connection,
+    caller: &Caller,
+    org_id: &str,
+) -> std::result::Result<Org, Fail> {
     let (org, m) = member_org(conn, caller, org_id)?;
     if m.role != "admin" {
         return Err(fail(
@@ -549,6 +553,7 @@ pub(crate) fn audit(
         "member" => "org.member",
         "project" => "org.project",
         "attachment" => "org.attachment",
+        "channel" => "org.channel",
         _ => "org.revocation",
     };
     security::audit(conn, actor, category, Some(org));
@@ -977,6 +982,8 @@ pub(crate) struct StateView<'a> {
     /// key); revocations of other kinds name no member and are always
     /// included. `all` includes every one.
     pub(crate) revocation_projects: Vec<String>,
+    /// Channels with one of these projects at either end (`all`: every one).
+    pub(crate) channel_projects: Vec<String>,
 }
 
 /// The org state browsers verify, pin and push to devices, and the relay sends
@@ -1063,6 +1070,14 @@ pub(crate) fn state_value(
          ORDER BY ap.attachment_id, ap.certificate_hash",
         &[&org.id, &view.all, &view.owner, &view.device, &member_key],
     )?;
+    let channel_projects = serde_json::to_string(&view.channel_projects).map_err(internal)?;
+    let channels = texts(
+        "SELECT record_json FROM relay_project_channels WHERE org_id=?1
+           AND (?2 OR project_a IN (SELECT value FROM json_each(?3))
+                OR project_b IN (SELECT value FROM json_each(?3)))
+         ORDER BY created_at, id",
+        &[&org.id, &view.all, &channel_projects],
+    )?;
     Ok(json!({
         "orgId": org.id,
         "state": org.state(),
@@ -1072,6 +1087,7 @@ pub(crate) fn state_value(
         "revocations": revocations,
         "memberships": memberships,
         "approvals": approvals,
+        "channels": channels,
     }))
 }
 
@@ -1102,7 +1118,7 @@ async fn org_state(
             "orgId": org.id,
             "state": org.state(),
             "frozenAtRevision": org.forked_at,
-            "rosters": [], "forks": [], "revocations": [], "memberships": [], "approvals": [],
+            "rosters": [], "forks": [], "revocations": [], "memberships": [], "approvals": [], "channels": [],
             "attachments": crate::org_access::owner_attachments(&conn, &org.id, &caller.user.id)?,
         }));
     };
@@ -1118,9 +1134,15 @@ async fn org_state(
         .map_err(sql)?;
     let mut revocation_projects = attached.clone();
     revocation_projects.extend(mine);
+    // What the member's own devices verify: membership revocations of the
+    // projects a channel links to theirs (project messaging senders).
+    revocation_projects.extend(crate::project_peer::linked_projects(
+        &conn, &org.id, &attached,
+    ));
     let view = StateView {
         all: member.role == "admin",
         member: Some((caller.user.id.as_str(), member.key.as_deref())),
+        channel_projects: revocation_projects.clone(),
         projects: attached,
         owner: Some(caller.user.id.as_str()),
         device: None,

@@ -23,8 +23,9 @@ pub(crate) fn require_command(state: &Supervisor, input: &Value) -> anyhow::Resu
     let operation = input["operation"].as_str().unwrap_or("");
     if matches!(
         operation,
-        "devices" | "peerAccess" | "peerTrust" | "fsList" | "fsGet" | "outbox"
+        "devices" | "peerAccess" | "peerTrust" | "fsList" | "fsGet" | "outbox" | "projectThreads"
     ) || input["deviceId"].as_str().is_some()
+        || input["projectDeviceId"].as_str().is_some()
     {
         require_feature(caps.device_peer, "devicePeer")?;
     }

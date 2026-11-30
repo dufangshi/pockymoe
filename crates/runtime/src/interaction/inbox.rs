@@ -24,7 +24,8 @@ pub(super) const OPEN_QUESTIONS: &str = "SELECT json_extract(q.value,'$.id'),
           WHERE r.key GLOB 'cli:inbox:*'
             AND json_extract(r.value,'$.threadId')=?1
             AND json_extract(r.value,'$.inReplyTo') IS NOT NULL
-            AND json_extract(r.value,'$.inReplyTo')=json_extract(q.value,'$.id'))";
+            AND json_extract(r.value,'$.inReplyTo')=json_extract(q.value,'$.id')
+            AND json_extract(r.value,'$.fromProject') IS NULL)";
 
 /// Keep handled mail for 30 days for read/--all. Preserve replies that still
 /// resolve an unacknowledged question, or deleting them could re-block a wake.
@@ -50,6 +51,14 @@ pub(crate) fn cleanup_acknowledged(conn: &Connection, now: &str) -> Result<()> {
                  AND json_extract(q.value,'$.fromThreadId')=json_extract(kv.value,'$.threadId')
                  AND json_extract(q.value,'$.id')=json_extract(kv.value,'$.inReplyTo'))",
         [now],
+    )?;
+    // Unread project mail expires; another account cannot fill a mailbox for good.
+    tx.execute(
+        "DELETE FROM kv WHERE key GLOB 'cli:inbox:*'
+           AND json_extract(value,'$.fromProject') IS NOT NULL
+           AND json_extract(value,'$.acknowledgedAt') IS NULL
+           AND julianday(json_extract(value,'$.createdAt')) < julianday(?1)-?2",
+        params![now, super::peer::PROJECT_MAIL_DAYS],
     )?;
     tx.execute(
         "INSERT INTO kv(key,value) VALUES('cli:mailbox-cleanup',?1)
@@ -148,7 +157,16 @@ const FILTERED_UNREAD: &str = "key GLOB ?1
     AND (?2='[]' OR json_extract(value,'$.fromThreadId') IN (SELECT value FROM json_each(?2)))
     AND (?3='[]' OR COALESCE(json_extract(value,'$.kind'),'status') IN (SELECT value FROM json_each(?3)))
     AND json_extract(value,'$.id') NOT IN (SELECT value FROM json_each(?4))
-    AND (?5 IS NULL OR json_extract(value,'$.inReplyTo')=?5)";
+    AND (?5 IS NULL OR json_extract(value,'$.inReplyTo')=?5)
+    AND (json_extract(value,'$.fromProject') IS NULL
+         OR json_extract(value,'$.fromThreadId') IN (SELECT value FROM json_each(?2))
+         OR (?5 IS NOT NULL AND NOT EXISTS (SELECT 1 FROM kv o
+               WHERE o.key GLOB 'cli:inbox:*' AND json_extract(o.value,'$.id')=?5)))";
+// Project mail (another account's, `fromProject`) satisfies a wait or a mail
+// wake only when asked for by name: its namespaced sender in the filter, or an
+// answer to a message that is not in any local mailbox (a question this device
+// sent to a project thread). Unfiltered waits and wakes never see it, and it
+// never answers local mail.
 
 /// What `inbox wait` and a mail wake match: unacknowledged, current mail of a
 /// mailbox, optionally from given threads, of given kinds, or answering one
@@ -302,19 +320,23 @@ pub(super) fn store_from_peer(
         conn,
         thread,
         id,
-        sender.thread_id.as_deref(),
+        sender.sender_id().as_deref(),
         text,
         now,
         envelope,
     )?;
-    let reply_to = sender
-        .thread_id
-        .as_ref()
-        .map(|from| format!("{}/{from}", sender.device_id));
     conn.execute(
         "UPDATE kv SET value=json_set(value,'$.fromDeviceId',?1,'$.fromDeviceName',?2,'$.replyTo',?3) WHERE key=?4",
-        params![sender.device_id, sender.device_name, reply_to, key(thread, id)],
+        params![sender.device_id, sender.device_name, sender.reply_to(), key(thread, id)],
     )?;
+    if let Some(project) = &sender.project {
+        // Another account's mail is read when the agent reads its inbox: it is
+        // never enrolled in reminders, so it starts no turn by itself.
+        conn.execute(
+            "UPDATE kv SET value=json_set(value,'$.fromProject',json(?1),'$.remindAfter',NULL) WHERE key=?2",
+            params![serde_json::to_string(project)?, key(thread, id)],
+        )?;
+    }
     Ok(())
 }
 impl Supervisor {
@@ -341,6 +363,10 @@ impl Supervisor {
                 .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
                 .map(|m| {
                     let kind = m["kind"].as_str().unwrap_or("status").to_string();
+                    // Text another account wrote never goes into a prompt.
+                    if !m["fromProject"].is_null() {
+                        return (kind, "project mail (subject not shown; read it with `pockymoe inbox`)".to_string());
+                    }
                     let subject = m["subject"].as_str().map(str::to_owned).unwrap_or_else(|| {
                         // Pre-envelope mail, and senders that skipped --subject.
                         let text = m["text"].as_str().unwrap_or("");

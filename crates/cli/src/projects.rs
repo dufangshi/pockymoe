@@ -14,6 +14,14 @@ pub enum ProjectCommand {
         /// Project ID, as in `project list`.
         id: String,
     },
+    /// Threads on other people's devices this thread may send inbox mail to:
+    /// in its projects, and in projects an admin opened a channel to.
+    /// Each `target` is what `thread send` takes.
+    Threads {
+        /// Only routes from or to this project.
+        #[arg(long)]
+        project: Option<String>,
+    },
 }
 
 /// The request for an older Supervisor's "unknown CLI operation" says why.
@@ -36,6 +44,9 @@ impl crate::threads::Client {
         let input = match command {
             ProjectCommand::List => json!({"operation":"projectList"}),
             ProjectCommand::Show { id } => json!({"operation":"projectShow","projectId":id}),
+            ProjectCommand::Threads { project } => {
+                json!({"operation":"projectThreads","projectId":project,"fromThreadId":self.from})
+            }
         };
         self.request(input).await.map_err(explain)
     }
@@ -71,6 +82,14 @@ mod tests {
             panic!("expected show")
         };
         assert_eq!(id, "p-1");
+        let cli =
+            Cli::try_parse_from(["pockymoe", "project", "threads", "--project", "p-1"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Commands::Project {
+                command: ProjectCommand::Threads { project: Some(_) }
+            }
+        ));
         for args in [
             vec!["project"],
             vec!["project", "show"],

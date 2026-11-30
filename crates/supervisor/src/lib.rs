@@ -38,6 +38,7 @@ mod peer_shared;
 mod plugins;
 mod ports;
 mod preview_cookie;
+mod project_peer;
 mod projects;
 mod secure_transport;
 mod shells;

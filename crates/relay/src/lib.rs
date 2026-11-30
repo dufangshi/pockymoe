@@ -22,6 +22,7 @@ mod orgs;
 mod peer;
 mod preferences;
 mod preview;
+mod project_peer;
 mod public_links;
 mod route_acl;
 mod security;
@@ -302,6 +303,7 @@ pub async fn serve() -> Result<()> {
         .merge(share_verification::routes())
         .merge(orgs::routes())
         .merge(org_access::routes())
+        .merge(project_peer::routes())
         .route("/relay/devices/{device_id}/api/{*rest}", any(device_api))
         .route("/relay/api/{*rest}", any(relay_api_compat))
         .route("/relay/devices/{device_id}/healthz", get(device_healthz))
@@ -4185,7 +4187,7 @@ async fn forward_device_payload_unmetered(
         "payload": request_payload
     });
     if let Some(caller) = peer.as_ref() {
-        frame["peer"] = caller.identity();
+        frame[caller.frame_key()] = caller.identity();
     }
     let payload = frame.to_string();
     let sent = {
@@ -4527,6 +4529,12 @@ async fn handle_supervisor_with_timeout(
                                 }
                                 Some("peer.directory") => {
                                     peer::directory(&state, &device_id, connection_id, msg).await;
+                                }
+                                Some("project-peer.request") => {
+                                    project_peer::request(state.clone(), device_id.clone(), connection_id, msg);
+                                }
+                                Some("project-peer.directory") => {
+                                    project_peer::directory(&state, &device_id, connection_id, msg).await;
                                 }
                                 Some("relay.response") => {
                                     if let Some(request_id) = msg.get("requestId").and_then(Value::as_str) {

@@ -242,6 +242,11 @@ The JSON facade has `operation` values `info`, `skill`, `list`, `show`, `status`
 
 Optional notification subscriptions and explicit retry receipts use the existing KV table. Retry records store a content hash rather than duplicate prompt text. Subscriptions bind to the consumed turn in the queue-consumption transaction; turn completion and notification enqueue commit together. A lightweight worker resumes pending continuations and checks terminal subscriptions. Harness setup failures leave the accepted prompt queued, expose `lastError` and back off before retrying. An in-progress external operation interrupted by a process crash is not automatically re-executed by this feature.
 
+Threads on **other people's** devices in the same project (or a project an
+admin opened a channel to) take passive inbox mail only, through
+`pockymoe project threads` and `pockymoe thread send project:DEVICE/THREAD`; the
+rules are in [orgs and projects](orgs-and-projects.md#project-messaging).
+
 ## Validation
 
 A Docker end-to-end check lives in [e2e/thread-interaction](../e2e/thread-interaction/README.md). The [skill](../skills/thread-interaction/SKILL.md) teaches discovery, handoff, waiting, creation and progressive reads. `pockymoe skill` fetches the running Supervisor's embedded guide, falling back to the CLI's copy if offline or talking to an older Supervisor.
