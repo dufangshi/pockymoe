@@ -17,7 +17,11 @@ export function UsageColors({ deviceIds, metrics, children }: { deviceIds: strin
     ...(summary.byThread?.flatMap(t => t.models.map(m => normalizeModelName(m.model))) ?? []),
   ]);
   const agents = summaries.flatMap(summary => summary.byAgent?.map(row => row.agent) ?? []);
-  const workspaces = summaries.flatMap(summary => summary.byWorkspace.map(row => row.workspaceId));
+  const workspaces = deviceIds.flatMap(id =>
+    Object.values(metrics[id]?.summaries ?? {})
+      .filter((s): s is NonNullable<typeof s> => Boolean(s))
+      .flatMap(summary => summary.byWorkspace.map(row => `${id}:${row.workspaceId}`)),
+  );
   return (
     <Colors.Provider value={{ devices: deviceIds, models: [...models, 'unknown'], agents, workspaces }}>
       {children}

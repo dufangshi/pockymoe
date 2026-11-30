@@ -383,6 +383,14 @@ function StackedTrendPanel({
                   onFocus={() => setSelected(idx)}
                   onBlur={() => setSelected(prev => (prev === idx ? null : prev))}
                   onClick={() => setSelected(prev => (prev === idx ? null : idx))}
+                  onKeyDown={event => {
+                    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+                    event.preventDefault();
+                    const next = event.key === 'ArrowRight' ? Math.min(buckets.length - 1, idx + 1) : Math.max(0, idx - 1);
+                    setSelected(next);
+                    const target = event.currentTarget.parentElement?.querySelectorAll('g[tabindex]')[next] as SVGElement | undefined;
+                    target?.focus();
+                  }}
                 >
                   <rect
                     x={left + idx * step}
@@ -839,6 +847,14 @@ function CacheHitRatePanel({
                       onFocus={() => setSelectedBucket(idx)}
                       onBlur={() => setSelectedBucket(prev => (prev === idx ? null : prev))}
                       onClick={() => setSelectedBucket(prev => (prev === idx ? null : idx))}
+                      onKeyDown={event => {
+                        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+                        event.preventDefault();
+                        const next = event.key === 'ArrowRight' ? Math.min(buckets.length - 1, idx + 1) : Math.max(0, idx - 1);
+                        setSelectedBucket(next);
+                        const targets = event.currentTarget.ownerSVGElement?.querySelectorAll('rect[role="button"]');
+                        (targets?.[next] as SVGElement | undefined)?.focus();
+                      }}
                     />
                   </g>
                 );
