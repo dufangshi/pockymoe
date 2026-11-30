@@ -402,6 +402,8 @@ export interface GitSplitActionProps {
   openDivergedRequest?: number | undefined;
   /** Increment to trigger dirty-tree "Stash, pull, restore" from GitNotice. */
   stashPullRequest?: number | undefined;
+  /** Increment to programmatically open the Stashes dialog from GitNotice (e.g. stash pop conflict). */
+  openStashesRequest?: number | undefined;
   onClearForcePushSuggestion?: (() => void) | undefined;
   onOpenNewBranch: () => void;
   onRefresh?: (() => void) | undefined;
@@ -427,6 +429,7 @@ export function GitSplitAction({
   forcePushSuggested = false,
   openDivergedRequest = 0,
   stashPullRequest = 0,
+  openStashesRequest = 0,
   onClearForcePushSuggestion,
   onOpenNewBranch,
   onRefresh,
@@ -540,9 +543,11 @@ export function GitSplitAction({
     try {
       await write('git/stashPop', { index: 0 }, { silent: true });
     } catch (caught) {
+      // Preserve raw git stash pop output (stdout/stderr) so formatGitError + GitNotice
+      // shows a plain-language stash-pop-conflict explanation with Open stashes,
+      // and refresh status so conflict state appears immediately (never "working tree clean").
       onRefresh?.();
-      const formatted = formatGitActionError(caught, { action: 'git/stashPop' });
-      setFailed(new Error(`${gt('stashPopConflictAfterPull')}\n${formatted.rawDetail}`), 'git/stashPop');
+      setFailed(caught, 'git/stashPop');
       return;
     }
 
@@ -576,6 +581,13 @@ export function GitSplitAction({
     void executeStashPullRestore(lastPullMode, lastPullPushAfter);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [stashPullRequest]);
+
+  const prevOpenStashesReq = useRef(openStashesRequest);
+  useEffect(() => {
+    if (openStashesRequest === prevOpenStashesReq.current) return;
+    prevOpenStashesReq.current = openStashesRequest;
+    setStashDialogOpen(true);
+  }, [openStashesRequest]);
 
   const startPull = (mode: PullStrategy, pushAfter = false) => {
     if (dirtyCount > 0) {
@@ -704,9 +716,18 @@ export function GitSplitAction({
 
   // Standalone fallback error notice (when ThreadGitPanel is not hosting the unified GitNotice slot).
   const standaloneErrorNotice = !hideInlineError && errorRecord ? (() => {
-    const formatted = formatGitError(errorRecord.error);
+    const formatted = formatGitError(errorRecord.error, {
+      action: errorRecord.action === 'git/stashPop' ? 'stashPop' : undefined,
+    });
     const actions: GitNoticeAction[] = [];
-    if (formatted.kind === 'diverged') {
+    if (formatted.kind === 'stashPopConflict') {
+      actions.push({
+        id: 'open-stashes',
+        label: gt('openStashesAction'),
+        tone: 'primary',
+        onClick: () => setStashDialogOpen(true),
+      });
+    } else if (formatted.kind === 'diverged') {
       actions.push({
         id: 'choose-strategy',
         label: gt('chooseCombineStrategy'),

@@ -124,9 +124,10 @@ export function fetchThreadWorkingContext(id: string, deviceId?: string | null, 
 export function fetchThreadGitStatus(id: string, workingCopyId: string, deviceId?: string | null, signal?: AbortSignal) {
   return deviceRequest<GitStatus>(deviceId, `${threadPath(id)}/git/status?${new URLSearchParams({ workingCopyId })}`, { cache: 'no-store', ...(signal ? { signal } : {}) }, id);
 }
-export function fetchThreadGitDiff(id: string, workingCopyId: string, input: { area: GitDiffArea; path?: string; base?: string; turnId?: string; ignoreWhitespace?: boolean }, deviceId?: string | null, signal?: AbortSignal) {
+export function fetchThreadGitDiff(id: string, workingCopyId: string, input: { area: GitDiffArea; path?: string; originalPath?: string; base?: string; turnId?: string; ignoreWhitespace?: boolean }, deviceId?: string | null, signal?: AbortSignal) {
   const params = new URLSearchParams({ workingCopyId, area: input.area });
   if (input.path) params.set('path', input.path);
+  if (input.originalPath) params.set('originalPath', input.originalPath);
   if (input.base) params.set('base', input.base);
   if (input.turnId) params.set('turnId', input.turnId);
   if (input.ignoreWhitespace) params.set('ignoreWhitespace', '1');

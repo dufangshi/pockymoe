@@ -14,6 +14,7 @@ pub(crate) struct GitQuery {
     area: Option<String>,
     base: Option<String>,
     path: Option<String>,
+    original_path: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     turn_id: Option<String>,
@@ -59,6 +60,7 @@ pub(crate) async fn read_git(
             query.area.as_deref().unwrap_or("worktree"),
             query.base.as_deref(),
             query.path.as_deref(),
+            query.original_path.as_deref(),
             query.ignore_whitespace.as_deref() == Some("1"),
         ),
         "commits" => state.worktree_git_commits(

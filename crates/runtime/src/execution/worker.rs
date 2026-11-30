@@ -807,7 +807,13 @@ fn operation(input: Value) -> Result<Value> {
             let (status, stdout, truncated) =
                 crate::child_process::run_bounded(&mut git, 512 * 1024, deadline)?;
             ensure!(!truncated, "Git output exceeds limit");
-            ensure!(status.success(), "sandbox Git operation failed");
+            if !status.success() {
+                let out_text = String::from_utf8_lossy(&stdout);
+                if out_text.trim().is_empty() {
+                    bail!("sandbox Git operation failed");
+                }
+                bail!("Git operation failed: {}", out_text.trim());
+            }
             Ok(json!({"bytes":STANDARD.encode(stdout),"truncated":false}))
         }
         _ => bail!("unsupported sandbox file operation"),

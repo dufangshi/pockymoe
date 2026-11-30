@@ -918,3 +918,215 @@ async fn graph_thread_attribution_isolates_worktrees_empty_and_viewer() {
         .unwrap();
     assert!(thread_ids(del_manual).is_empty());
 }
+
+#[tokio::test]
+async fn graph_real_delegate_attribution_alpha_beta_gamma_delta() {
+    // Auditor's four delegate cases (G2-02) plus coordinator and orphan worktree:
+    // - Lead coordinator: main checkout
+    // - Alpha: started with its own workspace cwd = wt-del-alpha, works only there
+    // - Beta:  started with its own workspace cwd = wt-del-beta, reads 3 briefs in main repo, then edits wt-del-beta
+    // - Gamma: inherits main checkout workspace, reads main repo, then works in wt-del-gamma (1 read + 1 worktree obs, or later switches to wt-del-gamma)
+    // - Delta: explicit worktree_path registered via `pockymoe worktree use` on wt-del-delta
+    // - Orphan: hand-created worktree with no thread
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("acme-delegates");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo = std::fs::canonicalize(&repo).unwrap();
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    let base = commit_file(&repo, "AGENTS.md", "rules\n", "base", 1_700_008_000);
+    run_git(&repo, &["checkout", "-q", "-b", "feat/lead-coord"]);
+    commit_file(&repo, "COMMON.md", "common\n", "lead brief", 1_700_008_100);
+    commit_file(&repo, "BRIEF.md", "brief\n", "brief file", 1_700_008_120);
+
+    let add_wt = |name: &str, branch: &str| {
+        let wt_dir = dir.path().join(name);
+        run_git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                branch,
+                wt_dir.to_str().unwrap(),
+                &base,
+            ],
+        );
+        let wt = std::fs::canonicalize(&wt_dir).unwrap();
+        commit_file(&wt, &format!("{name}.txt"), "work\n", name, 1_700_008_200);
+        wt
+    };
+
+    let wt_alpha = add_wt("wt-del-alpha", "agent/alpha");
+    let wt_beta = add_wt("wt-del-beta", "agent/beta");
+    let wt_gamma = add_wt("wt-del-gamma", "agent/gamma");
+    let wt_delta = add_wt("wt-del-delta", "agent/delta");
+    let _wt_orphan = add_wt("wt-del-orphan", "feat/orphan-manual");
+
+    let (state, main_ws, lead_thread) = make_state(dir.path(), &repo).await;
+
+    let ws_alpha = state
+        .create_workspace(CreateWorkspaceInput {
+            abs_path: Some(wt_alpha.to_string_lossy().into_owned()),
+            git_url: None,
+            label: Some("wt-del-alpha".into()),
+        })
+        .unwrap()
+        .id;
+    let ws_beta = state
+        .create_workspace(CreateWorkspaceInput {
+            abs_path: Some(wt_beta.to_string_lossy().into_owned()),
+            git_url: None,
+            label: Some("wt-del-beta".into()),
+        })
+        .unwrap()
+        .id;
+
+    let mk_delegate = |ws_id: String, title: &str| {
+        let state = state.clone();
+        let parent = lead_thread.clone();
+        let title = title.to_owned();
+        async move {
+            state
+                .create_thread(CreateThreadInput {
+                    workspace_id: ws_id,
+                    provider: Some(Provider::Codex),
+                    agent_id: Some("codex".into()),
+                    title: Some(title),
+                    model: "ios-e2e-stream".into(),
+                    reasoning_effort: None,
+                    approval_mode: "yolo".into(),
+                    parent_thread_id: Some(parent),
+                })
+                .await
+                .unwrap()
+                .id
+        }
+    };
+
+    // Alpha: own cwd = wt-del-alpha, only operates there.
+    let alpha = mk_delegate(ws_alpha, "Delegate Alpha").await;
+    state
+        .observe_worktree_location(
+            &alpha,
+            &wt_alpha.join("wt-del-alpha.txt").to_string_lossy(),
+            "file",
+            "alpha-1",
+            "",
+        )
+        .unwrap();
+
+    // Beta: own cwd = wt-del-beta, reads 3 briefs in main repo BEFORE editing wt-del-beta.
+    let beta = mk_delegate(ws_beta, "Delegate Beta").await;
+    for (i, f) in ["AGENTS.md", "COMMON.md", "BRIEF.md"].iter().enumerate() {
+        state
+            .observe_worktree_location(
+                &beta,
+                &repo.join(f).to_string_lossy(),
+                "file",
+                &format!("beta-read-{i}"),
+                "",
+            )
+            .unwrap();
+    }
+    state
+        .observe_worktree_location(
+            &beta,
+            &wt_beta.join("wt-del-beta.txt").to_string_lossy(),
+            "file",
+            "beta-edit-1",
+            "",
+        )
+        .unwrap();
+
+    // Gamma: inherits main_ws, reads 1 brief in main repo, then touches wt-del-gamma once.
+    let gamma = mk_delegate(main_ws.clone(), "Delegate Gamma").await;
+    state
+        .observe_worktree_location(
+            &gamma,
+            &repo.join("COMMON.md").to_string_lossy(),
+            "file",
+            "gamma-read-main",
+            "",
+        )
+        .unwrap();
+    state
+        .observe_worktree_location(
+            &gamma,
+            &wt_gamma.join("wt-del-gamma.txt").to_string_lossy(),
+            "file",
+            "gamma-work-1",
+            "",
+        )
+        .unwrap();
+
+    // Delta: inherits main_ws, explicitly sets worktree_path via worktree use.
+    let delta = mk_delegate(main_ws, "Delegate Delta").await;
+    state
+        .db
+        .with(|c| {
+            c.execute(
+                "UPDATE threads SET worktree_path=?2 WHERE id=?1",
+                params![delta, wt_delta.to_string_lossy().as_ref()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let data = state
+        .worktree_git_graph(&lead_thread, &GitGraphQuery::default(), None, false)
+        .unwrap();
+    let wcs = data["workingCopies"].as_array().unwrap();
+    let threads_for = |branch: &str| -> Vec<&str> {
+        wcs.iter()
+            .find(|w| w["branch"].as_str() == Some(branch))
+            .unwrap_or_else(|| panic!("missing worktree for {branch}"))["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect()
+    };
+
+    // Main repo holds ONLY the lead coordinator (never polluted by Beta or Gamma).
+    assert_eq!(threads_for("feat/lead-coord"), vec![lead_thread.as_str()]);
+    assert_eq!(threads_for("agent/alpha"), vec![alpha.as_str()]);
+    assert_eq!(threads_for("agent/beta"), vec![beta.as_str()]);
+    assert_eq!(threads_for("agent/gamma"), vec![gamma.as_str()]);
+    assert_eq!(threads_for("agent/delta"), vec![delta.as_str()]);
+    assert!(threads_for("feat/orphan-manual").is_empty());
+
+    // Even if Gamma later reads main repo twice more and writes/runs a command in wt-del-gamma,
+    // Gamma stays attributed to wt-del-gamma.
+    state
+        .observe_worktree_location(
+            &gamma,
+            &repo.join("AGENTS.md").to_string_lossy(),
+            "file",
+            "gamma-read-2",
+            "",
+        )
+        .unwrap();
+    state
+        .observe_worktree_location(
+            &gamma,
+            &wt_gamma.to_string_lossy(),
+            "command",
+            "gamma-cmd-1",
+            "",
+        )
+        .unwrap();
+    let data2 = state
+        .worktree_git_graph(&lead_thread, &GitGraphQuery::default(), None, false)
+        .unwrap();
+    let wcs2 = data2["workingCopies"].as_array().unwrap();
+    let gamma_threads: Vec<&str> = wcs2
+        .iter()
+        .find(|w| w["branch"].as_str() == Some("agent/gamma"))
+        .unwrap()["threads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(gamma_threads, vec![gamma.as_str()]);
+}

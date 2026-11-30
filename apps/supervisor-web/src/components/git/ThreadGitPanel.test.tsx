@@ -23,6 +23,7 @@ vi.mock('../../lib/gitApi', async (importOriginal) => {
     ...actual,
     fetchCheckpoints: vi.fn().mockResolvedValue({ turns: [] }),
     fetchGitBranches: vi.fn(),
+    fetchGitStashes: vi.fn().mockResolvedValue({ workingCopyId: 'a', stashes: [], truncated: false }),
     gitWrite: vi.fn(),
     fetchThreadWorkingContext: vi.fn(),
     fetchThreadGitStatus: vi.fn(),
@@ -1394,5 +1395,155 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
     await screen.findByTestId('git-working-dir-trigger');
     expect(screen.queryByTestId('git-repo-static')).toBeNull();
     expect(screen.queryByTestId('git-repo-trigger')).toBeNull();
+  });
+
+  it('G2-03: stash, pull, restore with stash pop conflict refreshes real status, shows conflict state and stash-safe notice, never working tree clean', async () => {
+    let stage: 'dirty' | 'conflicted' = 'dirty';
+    vi.mocked(git.fetchThreadGitStatus).mockImplementation(async () => (
+      stage === 'dirty'
+        ? {
+            workingCopyId: 'a',
+            branch: 'feature/a',
+            head: 'aaaa1111',
+            upstream: 'origin/feature/a',
+            ahead: 0,
+            behind: 1,
+            files: [{ path: 'src/app.ts', indexStatus: ' ', worktreeStatus: 'M' }],
+            truncated: false,
+            stashCount: 0,
+          }
+        : {
+            workingCopyId: 'a',
+            branch: 'feature/a',
+            head: 'bbbb2222',
+            upstream: 'origin/feature/a',
+            ahead: 0,
+            behind: 0,
+            files: [{ path: 'src/app.ts', indexStatus: 'U', worktreeStatus: 'U' }],
+            conflicted: ['src/app.ts'],
+            truncated: false,
+            stashCount: 1,
+          }
+    ));
+    vi.mocked(git.fetchThreadGitDiff).mockImplementation(async (_thread, _copy, input) => ({
+      workingCopyId: 'a',
+      area: input.area,
+      patch: stage === 'conflicted'
+        ? 'diff --cc src/app.ts\nindex 111,222..333\n--- a/src/app.ts\n+++ b/src/app.ts\n@@@ -1,1 -1,1 +1,5 @@@\n++<<<<<<< Updated upstream\n +remote\n++=======\n+ local\n++>>>>>>> Stashed changes\n'
+        : 'diff --git a/src/app.ts b/src/app.ts\n@@ -1 +1 @@\n-base\n+local\n',
+      truncated: false,
+    }));
+    vi.mocked(git.fetchGitStashes).mockResolvedValue({
+      workingCopyId: 'a',
+      stashes: [{ oid: 'st1', name: 'stash@{0}', subject: 'On feature/a: Auto-stash before pull', createdAt: '2026-01-01T00:00:00Z' }],
+      truncated: false,
+    });
+    vi.mocked(git.gitWrite).mockImplementation(async (_thread, action) => {
+      if (action === 'git/stashPush') {
+        return {
+          status: {
+            workingCopyId: 'a',
+            branch: 'feature/a',
+            head: 'aaaa1111',
+            upstream: 'origin/feature/a',
+            ahead: 0,
+            behind: 1,
+            files: [],
+            truncated: false,
+            stashCount: 1,
+          },
+        };
+      }
+      if (action === 'git/pull') {
+        return {
+          status: {
+            workingCopyId: 'a',
+            branch: 'feature/a',
+            head: 'bbbb2222',
+            upstream: 'origin/feature/a',
+            ahead: 0,
+            behind: 0,
+            files: [],
+            truncated: false,
+            stashCount: 1,
+          },
+        };
+      }
+      if (action === 'git/stashPop') {
+        stage = 'conflicted';
+        throw new Error('Git operation failed: Auto-merging src/app.ts\nCONFLICT (content): Merge conflict in src/app.ts\nThe stash entry is kept in case you need it again.');
+      }
+      return {};
+    });
+
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+    await screen.findByText('local');
+
+    // Click Pull ↓1 on dirty tree -> opens dirty-pull choice dialog -> click Stash, pull, restore
+    fireEvent.click(screen.getByRole('button', { name: /Pull/ }));
+    const stashBtn = await screen.findByRole('button', { name: /Stash, pull, restore/ });
+    fireEvent.click(stashBtn);
+
+    // Notice explains changes are safe in stash AND applied with conflicts, with Open stashes button
+    const notice = await screen.findByTestId('git-notice-conflicts');
+    expect(notice).toHaveTextContent(/safely kept in the stash/i);
+    expect(within(notice).getByRole('button', { name: 'Open stashes' })).toBeVisible();
+    // Raw stdout conflict details are accessible in Details
+    fireEvent.click(within(notice).getByRole('button', { name: 'Details' }));
+    expect(within(notice).getByText(/CONFLICT \(content\)/)).toBeVisible();
+    // Never falsely says Working tree clean; conflict group is shown
+    expect(screen.queryByText(/Working tree clean/i)).toBeNull();
+    expect(screen.getByTestId('git-conflict-group')).toBeVisible();
+  });
+
+  it('G2-05: passes originalPath when fetching a single-file diff of a staged rename', async () => {
+    const renamePatch = [
+      'diff --git a/src/old_router.ts b/src/router.ts',
+      'similarity index 92%',
+      'rename from src/old_router.ts',
+      'rename to src/router.ts',
+      '--- a/src/old_router.ts',
+      '+++ b/src/router.ts',
+      '@@ -1,2 +1,3 @@',
+      ' const keep = 1;',
+      '-const oldName = true;',
+      '+const newName = true;',
+      '+const extra = 2;',
+    ].join('\n');
+    vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({
+      workingCopyId: 'a',
+      branch: 'feature/a',
+      head: 'aaaa1111',
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+      files: [{ path: 'src/router.ts', indexStatus: 'R', worktreeStatus: ' ', originalPath: 'src/old_router.ts' }],
+      truncated: false,
+    });
+    vi.mocked(git.fetchThreadGitDiff).mockResolvedValue({
+      workingCopyId: 'a',
+      area: 'index',
+      patch: renamePatch,
+      truncated: false,
+    });
+
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+    const [fileBtn] = await screen.findAllByRole('button', { name: 'View diff for src/router.ts' });
+    vi.mocked(git.fetchThreadGitDiff).mockClear();
+
+    fireEvent.click(fileBtn!);
+    await waitFor(() => {
+      expect(git.fetchThreadGitDiff).toHaveBeenCalledWith(
+        'thread',
+        'a',
+        expect.objectContaining({
+          area: 'index',
+          path: 'src/router.ts',
+          originalPath: 'src/old_router.ts',
+        }),
+        undefined,
+        expect.any(AbortSignal),
+      );
+    });
   });
 });

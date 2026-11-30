@@ -597,6 +597,10 @@ const messages = {
   conflictMarkersRemainTitle: ['文件仍包含冲突标记', 'Conflict markers remain'],
   conflictMarkersRemainDesc: ['「{path}」仍包含 <<<<<<< / ======= / >>>>>>> 冲突标记，直接标记会将这些标记暂存进提交。请先打开文件编辑或请智能体解决。', '“{path}” still contains <<<<<<< / ======= / >>>>>>> conflict markers. Marking it resolved now will stage those markers into the commit. Open the file to edit it or ask the agent to resolve it first.'],
   markResolvedAnyway: ['仍然标记', 'Mark anyway'],
+  // Round 3 — stash pop conflict notice (G2-03)
+  stashPopConflictTitle: ['拉取已完成，恢复储藏改动时发生冲突', 'Pull succeeded, but restoring stashed changes conflicted'],
+  stashPopConflictBody: ['你的改动仍安全保留在储藏列表中，同时也已带冲突标记应用到当前工作目录。请解决下方冲突，或在储藏列表中查看备份。', 'Your changes are safely kept in the stash and are now also applied to the working directory with conflicts. Resolve the conflicts below or open Stashes to view the saved backup.'],
+  openStashesAction: ['查看储藏列表', 'Open stashes'],
 } as const;
 
 export type GitMessage = keyof typeof messages;
