@@ -1434,7 +1434,9 @@ impl AgentRuntime for ClaudeRuntime {
         _scope: ReleaseScope,
         process_id: Option<&str>,
     ) -> Result<Vec<LoadedSession>> {
-        let s = self.session(id).await?;
+        let Some(s) = self.sessions.lock().await.get(id).cloned() else {
+            return Ok(Vec::new());
+        };
         let _op = s.operation.try_lock().map_err(|_| TurnRunning)?;
         let load = s.load.lock().await.clone();
         ensure!(
