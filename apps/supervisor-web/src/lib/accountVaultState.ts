@@ -6,11 +6,13 @@ import { accountStore } from './accountStore';
 import { relayUrl } from './relayOrigin';
 import { browserLabel } from './browserLabel';
 import * as c from './accountCrypto';
+import type { RosterPin } from './orgProtocol';
 export interface Vault extends AccountKeyInfo {
   version: 1; kdf: c.Kdf; slots: { password: c.Sealed; recovery: c.Sealed }; body: c.Sealed; revision: number;
 }
-interface Body { version: 1; accountPrivateKey: string; boundDevices: BoundDevice[] | string[]; updatedAt: number }
-interface Cache extends AccountKeyInfo { revision: number; boundDevices: BoundDevice[] | string[] }
+/** `orgPins`: the roster revision this account verified per org (docs/orgs-and-projects.md#pins-in-the-vault). */
+interface Body { version: 1; accountPrivateKey: string; boundDevices: BoundDevice[] | string[]; updatedAt: number; orgPins?: Record<string, RosterPin> }
+interface Cache extends AccountKeyInfo { revision: number; boundDevices: BoundDevice[] | string[]; orgPins?: Record<string, RosterPin> }
 interface WindowState { vault: Vault; body: Body; vdk: Uint8Array; key: CryptoKey | null; expires: number; authKey?: string; recoveryAuthKey?: string }
 let unlocked: WindowState | undefined;
 let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -97,7 +99,7 @@ if (typeof window !== 'undefined') {
 export function isAccountUnlocked() { if (unlocked && unlocked.expires <= Date.now()) closeUnlockWindow(); return !!unlocked; }
 async function cacheVault(v: Vault, body: Body) {
   await accountStore<Cache>(`cache:${v.userId}`, { userId: v.userId, accountKeyId: v.accountKeyId,
-    accountPublicKey: v.accountPublicKey, revision: v.revision, boundDevices: body.boundDevices });
+    accountPublicKey: v.accountPublicKey, revision: v.revision, boundDevices: body.boundDevices, ...(body.orgPins ? { orgPins: body.orgPins } : {}) });
   await accountStore('has-opened-vault', true);
 }
 export async function checkVault(v: Vault, expectedUserId: string) {
@@ -119,7 +121,7 @@ export async function decryptVault(v: Vault, slotKey: Uint8Array, slot: 'passwor
     if (vdk.length !== 32) throw new Error();
     const raw = await c.open(vdk, v.body, bodyAad(v));
     let body: Body; try { body = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw)); } finally { raw.fill(0); }
-    if (body.version !== 1 || !Number.isSafeInteger(body.updatedAt) || body.updatedAt < 0 || !Array.isArray(body.boundDevices) || body.boundDevices.some(d => typeof d !== 'string' && (!d || typeof d.deviceId !== 'string' || typeof d.identityKey !== 'string' || (d.identityKey !== '' && c.decode64(d.identityKey).length !== 65)))) throw new Error();
+    if (body.version !== 1 || !Number.isSafeInteger(body.updatedAt) || body.updatedAt < 0 || !Array.isArray(body.boundDevices) || body.boundDevices.some(d => typeof d !== 'string' && (!d || typeof d.deviceId !== 'string' || typeof d.identityKey !== 'string' || (d.identityKey !== '' && c.decode64(d.identityKey).length !== 65))) || !validOrgPins(body.orgPins)) throw new Error();
     const key = await c.importPrivate(body.accountPrivateKey);
     if (!await c.verify(v.accountPublicKey, await c.sign(key, 'pockymoe-account-key-check-v1'), 'pockymoe-account-key-check-v1')) throw new Error();
     body.boundDevices = await normalizeBoundDevices(body.boundDevices, v);
@@ -196,6 +198,36 @@ export async function verifyDeviceCertificate(cert: DeviceCertificate, account: 
   try { return cert.version === 1 && cert.accountKeyId === account.accountKeyId && cert.deviceId === deviceId &&
     cert.identityKey === identityKey && c.decode64(identityKey).length === 65 && Number.isSafeInteger(cert.createdAt) && cert.createdAt >= 0 &&
     await c.validAccount(account) && await c.verify(account.accountPublicKey, cert.signature, c.inputs.device(cert)); } catch { return false; }
+}
+function validOrgPins(pins: unknown) {
+  if (pins === undefined) return true;
+  if (!pins || typeof pins !== 'object' || Array.isArray(pins)) return false;
+  return Object.values(pins as Record<string, unknown>).every((pin) => {
+    const p = pin as RosterPin | null;
+    try { return !!p && Number.isSafeInteger(p.revision) && p.revision >= 1 && c.decode64(p.rosterHash).length === 32; } catch { return false; }
+  });
+}
+/** The roster pins this browser last saw in the vault (public: revisions and hashes). */
+export async function orgRosterPins(): Promise<Record<string, RosterPin>> {
+  const a = await currentAccount(); if (!a) return {};
+  return (await accountStore<Cache>(`cache:${a.userId}`))?.orgPins ?? {};
+}
+/**
+ * Pin an org's roster in the vault body, which the relay cannot change or roll
+ * back. The caller has verified a chain from revision 1 that contains the old
+ * pin; a pin only moves forward, so a lower revision is ignored.
+ */
+export async function pinOrgRoster(orgId: string, pin: RosterPin, reason: UnlockReason = 'org-sign') {
+  await requireUnlock(reason);
+  if (!validOrgPins({ [orgId]: pin })) throw new AccountTrustError('accountVaultInvalid');
+  const task = serial.then(async () => {
+    const w = windowState();
+    const pins = { ...(w.body.orgPins ?? {}) };
+    const held = pins[orgId];
+    if (held && held.revision >= pin.revision) return;
+    pins[orgId] = { revision: pin.revision, rosterHash: pin.rosterHash };
+    await saveWindow(w, { ...w.body, orgPins: pins, updatedAt: Date.now() });
+  }); serial = task.catch(() => {}); await task;
 }
 export async function safetyCode(accountKeyId: string) {
   return c.base32(await c.hash(c.utf8(`pockymoe-acct-safety-v1\n${accountKeyId}`))).slice(0, 12).match(/.{4}/g)!.join(' ');

@@ -402,6 +402,26 @@ impl Signers {
     }
 }
 
+impl Signers {
+    /// Whether a stored channel still opens anything, by the device's rule
+    /// (`verify_channel` with `Admission::Stored`): its signer is an admin of
+    /// the revision it names and of the head. A frozen org routes nothing.
+    pub(crate) fn channel_counts(
+        &mut self,
+        conn: &Connection,
+        c: &pockymoe_protocol::org::ProjectChannel,
+    ) -> bool {
+        let Some((head, None, _)) = self.org(conn, &c.org_id) else {
+            return false;
+        };
+        let key = c.signer_account_key_id.as_str();
+        lists(
+            self.roster(conn, &c.org_id, c.roster_revision).as_ref(),
+            key,
+        ) && lists(self.roster(conn, &c.org_id, head).as_ref(), key)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Access rows
 
@@ -571,7 +591,7 @@ pub(crate) fn project_rows(conn: &Connection, user: &str, device: Option<&str>) 
 
 /// The owner approved exactly this certificate for this attachment. The
 /// approval's signature was verified when it was stored.
-fn approved(conn: &Connection, attachment: &str, certificate_json: &str) -> bool {
+pub(crate) fn approved(conn: &Connection, attachment: &str, certificate_json: &str) -> bool {
     let Ok(certificate) = records::parse::<MembershipCertificate>(certificate_json) else {
         return false;
     };
@@ -750,8 +770,15 @@ fn org_frame(
                 |row| row.get(0),
             )
             .map_err(sql)?;
+        // A sender in a project a channel links to this device's is checked
+        // against its membership revocations too (project messaging).
+        let mut revocation_projects = projects.clone();
+        revocation_projects.extend(crate::project_peer::linked_projects(
+            conn, &org.id, &projects,
+        ));
         let view = StateView {
-            revocation_projects: projects.clone(),
+            revocation_projects,
+            channel_projects: projects.clone(),
             projects: if owner_in_org { projects } else { Vec::new() },
             device: owner_in_org.then_some(device),
             ..Default::default()
@@ -960,6 +987,11 @@ pub(crate) fn notify_member_added(
             "actorUserId": actor,
             "role": role.as_str(),
             "approvalRequired": require,
+            // For the Web to word the entry in the reader's language.
+            "projectName": project.name,
+            "actorUsername": actor_name,
+            "memberUsername": member_name,
+            "deviceNames": names,
             "occurredAt": now,
         });
         if conn.execute(

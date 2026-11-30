@@ -16,8 +16,10 @@ trusting the relay; whoever delivers them can only withhold, never forge.
 
 Code: `crates/protocol/src/org.rs` (records, signing inputs, chain, fork and
 access rules; tests in `org_tests.rs`) and
-`apps/supervisor-web/src/lib/orgProtocol.ts` (signing inputs, hashes and
-signature checks). Interop vectors are the `org` section of the three shared
+`apps/supervisor-web/src/lib/orgProtocol.ts` (the same signing inputs, hashes,
+chain with pins and forks, admin-signed record rules, revocation state and
+clamp, which the browser applies to everything it shows or signs; tests in
+`orgProtocol.test.ts`). Interop vectors are the `org` section of the three shared
 fixture files listed in [account key trust](account-key-trust.md).
 
 ## Conventions
@@ -124,7 +126,8 @@ current head ([on a device](#org-state-delivery)): a revocation's `revokedAt` is
 chosen by its signer and proves nothing about when they held office. So the
 removing admin also re-signs, in the same step, the removed admin's revocations
 that devices may not have yet (the relay's stored list for the org), just as
-they re-sign the certificates to keep.
+they re-sign the certificates to keep; the Web does both
+([removing an admin](#removing-an-admin)).
 A grant is refused once the org is closed.
 
 **Attachments.** The signature must verify under the device's pinned owner key,
@@ -482,15 +485,18 @@ subscribed browsers and apps and an entry in their notifications
 (`GET /relay/account/workbench`), for example "alice (admin) joined project
 Web as a contributor. The project can use mac." The entry links to
 `/desktop/projects/{projectId}`, says when new members need the owner's
-approval, and is not muted by turn preferences. The person who made the change
+approval, and is not muted by turn preferences. Besides its English `title` it
+carries its parts (`projectId`, `projectName`, `actorUsername`,
+`memberUsername`, `role`, `approvalRequired`, `deviceNames`), so the Web words
+it in the reader's language. The person who made the change
 and the person added are not told about their own devices.
 
 ### What each person sees
 
 | Who | Sees |
 | --- | --- |
-| Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, their own certificates and the revocations that name no member or are about their own projects or key (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role), and those projects' attached devices |
-| Org admin | Also members' confirmed account keys, invitations, closed projects and member counts, every certificate and owner approval, attachment records, and the audit |
+| Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, their own certificates and the revocations that name no member or are about their own projects or key (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role), and those projects' attached devices, and the live channels of those projects |
+| Org admin | Also members' confirmed account keys and the key each member's vault holds now with its public key (`GET /relay/orgs/{orgId}/members`: `accountKeyId`, `currentAccountKeyId`, `accountPublicKey`), which admins' browsers sign into certificates and roster revisions after checking it hashes to the confirmed key; invitations, closed projects and member counts, every certificate and owner approval, attachment records, and the audit |
 | Owner of an attached device | As a member, also every certificate and membership revocation of the projects their devices are attached to and the approvals of their attachments; their devices' attachments and members. An owner who left the org gets only their live attachments (in the org state's `attachments`, everything else empty, and without members in the device's attachment list) to detach them; their attachments give nobody access any more |
 | Anyone else | Nothing: org and project routes answer `404` |
 
@@ -507,8 +513,8 @@ accepted (and whether the invitee checked a code), declined, cancelled and
 approved (and whether the admin checked a code); members added, removed, leaving
 and confirmed; projects created, renamed and closed; project members added,
 changed and removed (and whether an admin added themselves); revocations
-stored; attachments created, changed, detached (and whether by an admin) and
-approvals stored. Entries hold IDs, roles, revisions and booleans only, never safety
+stored; attachments created, changed, detached (and whether by an admin),
+approvals stored and channels opened. Entries hold IDs, roles, revisions and booleans only, never safety
 codes, signatures, keys or email addresses. Each also goes to the relay's
 security audit as an `org.*` event that names only the org's ID.
 
@@ -528,6 +534,7 @@ security audit as an `org.*` event that names only the org's ID.
 | `relay_project_attachments` | Owner-signed attachments, verbatim, with their scope, ceiling, approval setting, expiry and when and by whom they were detached |
 | `relay_project_approvals` | Owner approvals, verbatim, per attachment and certificate hash |
 | `relay_device_capabilities` | What each device reported in the first heartbeat of its latest connection |
+| `relay_project_channels` | Admin-signed channels between projects, verbatim, with who opened them ([project messaging](#channels-on-the-relay)) |
 
 They are created when missing and change no existing table. User and device
 references cascade or are set to null, so deleting an account or a device
@@ -790,18 +797,18 @@ answer `not_bound: …`, since it keeps no records (the relay alone decides ther
 and an older Supervisor without the `projects` capability is reported as such.
 Code: `crates/supervisor/src/projects_cli.rs`, `crates/cli/src/projects.rs`.
 
-### Known gaps
+### Pending revocations of removed admins
 
-Until the Web's admin-removal step re-signs pending revocations
-([verification rules](#verification-rules)):
-
-- A revocation still in flight when its signer is removed is lost on devices
-  that had not stored it, since only current admins add revocations. The
-  remaining admins must re-sign it.
-- Under very heavy revocation volume, eviction can drop an unheld tombstone that
-  still matters (a member whose certificate the device has not seen yet). It
-  evicts only tombstones of subjects with no live certificate here, a former
-  admin's first.
+Only current admins add revocations on a device, so a revocation signed by an
+admin who has since been removed would be lost on devices that had not stored
+it yet, and under heavy revocation volume a former admin's unheld tombstones go
+first. The Web closes both: when an admin is removed (or steps down, or leaves
+and another admin follows up), the removing admin's browser signs again every
+stored revocation whose signer is no longer an admin, with a later `revokedAt`
+([removing an admin](#removing-an-admin)). Each re-signed revocation replaces
+the stored one, comes from a current admin and is pushed to devices like any
+other. Admins also see such revocations in the org page ("signed by former
+admins") and can sign them again at any time.
 
 ### Forks
 
@@ -827,3 +834,566 @@ and ask the owner. Afterwards, attachments pinned on the other branch and
 certificates from admins who are not admins of the chosen head give nothing
 until they are signed again. Detaching every attachment of the org also
 forgets the fork.
+
+## The Web
+
+The org pages, the operator's Organizations section and every record an admin
+or member signs are in the browser; the relay only stores and forwards them.
+Code: `apps/supervisor-web/src/lib/orgActions.ts` (verification against the
+pin, signing and sending, the admin-removal plan; tests in
+`orgActions.test.ts`), `lib/orgApi.ts` (the relay calls) and `pages/orgs/`
+(the pages; tests in `OrgsPage.test.tsx`), with the E2E run in
+`e2e/orgs-web.spec.ts`. Devices in projects: `lib/projectActions.ts`
+(attachments, approvals, detaching and fork resolution; tests in
+`projectActions.test.ts`), `lib/projectApi.ts`, `components/projects/` (the
+attach window and review, the Access tab, project marks; tests in
+`projects.test.tsx`) and `pages/projects/` (the project page; tests in
+`ProjectPage.test.tsx`), with the E2E run in `e2e/projects-web.spec.ts`.
+Project messaging: `pages/orgs/ChannelsSection.tsx` (channels; tests in
+`OrgsPage.test.tsx`), the channel actions in `lib/orgActions.ts` and
+`components/projects/ThreadProjectMail.tsx` (project mail in a thread; tests in
+`ThreadProjectMail.test.tsx`), with the E2E run in `e2e/project-peer-web.spec.ts`.
+
+### Where it appears
+
+The account menu has **Organizations** (`/desktop/orgs`) only for an account
+that is in an org, was named the first admin of one, or has an invitation; for
+everyone else nothing changes. A number on the entry and the avatar's dot count
+what waits for the reader: invitations to answer and a first admin list to
+sign. Invitations are listed there, not in the notification bell: a relay
+notification belongs to a device, and an invitation has none.
+
+`/desktop/orgs/{orgId}` has the tabs **Projects**, **Members** and, for
+admins, **Activity** (the audit), in the URL as `?tab=`. Admin controls appear
+only when the reader's account key is an admin of the roster head the browser
+verified, not because the relay says so.
+
+### Pins in the vault
+
+Every page verifies the org state from revision 1 (`VerifiedChain`), offers the
+fork evidence to it and compares it with the pin in the reader's vault body
+(`orgPins`, [vault format](account-key-trust.md#vault-format)), which the relay
+cannot change or roll back. The pin is set when the first admin signs the
+genesis, when an invitee accepts, whenever the reader signs a roster
+revision and when a device owner signs an attachment over a newer head; it
+only moves forward. A chain that ends below the pin, holds another
+revision at it or does not verify shows a warning ("Do not sign anything for
+this organization") and the browser signs nothing for that org.
+
+### Genesis and invitations
+
+The first admin the operator named sees "Acme is waiting for its first admin
+list" and **Sign as first admin**: the browser signs revision 1 listing only
+them with their account key, checks that the relay's answer names that
+revision, and pins it.
+
+An admin invites by username or email and a role (Member or Admin). The invitee
+sees the invitation with one admin's safety code (a choice when there are
+several), computed in their browser from the key the relay sent, and compares
+it with that admin through a channel they trust (the sharing check, with the
+same "They match, confirm" and "They do not match" choices). Confirming accepts
+with that admin's key, the code and the roster pin shown; the browser verifies
+the chain the answer carries, checks that it ends at that pin and lists that
+admin, and pins it. The invitee then shows their own code. The admin sees the
+accepted invitation with the invitee's code, compares it, and approves; an
+invitation as Admin then also signs the roster revision that promotes them.
+
+### Admin actions
+
+All of these are signed in the admin's browser with their account key, after
+the chain verified against their pin; the unlock prompt says "sign a change to
+an organization".
+
+- Projects: create, rename (relay metadata) and close (a signed `project`
+  revocation, after a confirmation).
+- Project members: add a member as viewer or contributor and change the role
+  (a membership certificate naming the member's confirmed key; lowering a role
+  also signs a revocation dated at the new certificate), and remove them (a
+  revocation). The member's public key comes from the admin's member list and is
+  used only if it hashes to the confirmed key.
+- Admins: **Make admin** signs the next revision with the member added.
+- Members whose account key changed are marked, with their new safety code to
+  compare before they can be added to projects.
+- A member who left the org keeps a certificate devices still count
+  (`revocationPending`): the row says so and offers **Revoke**. A certificate
+  whose signer no longer counts (`signerCurrent: false`, for example signed by
+  a removed admin) offers **Sign again**, which signs the same membership with
+  the reader's key.
+
+### Removing an admin
+
+**Remove as admin…** (and **Remove from organization…** for an admin) asks what
+happens to the project memberships the admin signed, as the owner decided:
+**Keep them** (the default) or **Also revoke what they added**. The browser then,
+in this order, with one time `T` later than every record it follows:
+
+1. with "keep", signs again each live certificate the removed admin signed, at
+   `T`, naming the current revision; with "revoke", signs a membership
+   revocation at `T` for each, including those of members who left;
+2. signs again, at `T`, every stored revocation whose signer will not be an
+   admin of the new revision (the removed admin's, and any earlier former
+   admin's), and signs again at `T` any live certificate such a re-signed
+   membership revocation would otherwise end;
+3. signs the next roster revision without the admin (for a removal from the
+   org, sent with the revocations of the admin's own memberships).
+
+Channels between projects follow the same choice: a channel stops counting when
+its signer is no longer an admin of the head, so with "keep" the browser revokes
+each live channel the removed admin signed and opens the same channel (projects
+and direction) again under a new ID signed by the reader at `T`; with "revoke"
+it only revokes them. A channel cannot be signed again under its own ID, and the
+relay refuses a second live channel with the same projects and direction, so
+for a moment between the two requests that channel is closed. This happens
+after step 1 and before step 2.
+
+Certificates and revocations go first, so nothing kept is ever without a
+counting signer; if a step fails, nothing after it is sent. An admin cannot
+remove the last admin, and the last admin cannot leave or step down.
+
+### A frozen org
+
+A frozen org shows a banner: two admin lists were signed for revision n; nobody
+can be added to a project, promoted or demoted; removals, closing projects and
+other revocations still work; devices keep only memberships both lists' admins
+signed; and each device owner chooses which list to follow when they attach the
+device again (`resolveFork`, on the device's Access tab, below), with a link to
+[forks](#forks). Controls that would need a new grant or roster revision are
+greyed with that reason.
+
+### Attaching a device
+
+A device's menu (its card, its page's ⋯, the map) has **Add to project…** after
+**Share…**, only for an account in an org; the device page's **Access** tab has
+the same button above its shares. The window asks for:
+
+- the project, among the open projects of the orgs the reader is in, grouped by
+  org. When the device already serves another org (the relay's
+  `GET /relay/devices/{id}/attachments` `orgId`), that org's projects are greyed
+  and a line says so (`device_in_other_org`); a frozen org's projects are greyed
+  too. When the device did not report the `projects` capability, a line says to
+  update it first, with a link to its settings (`device_update_required`), and
+  nothing can be reviewed;
+- the scope: the whole device, or workspaces of it (one attachment each);
+- the ceiling: conversations **Read** or **Work** (`threadAccess`), files
+  **None**, **Read** or **Write**, and **Members may start threads** (only with
+  Work);
+- **New members need my approval** (`requireApproval`, off by default) and an
+  optional end (in 1, 7, 30 or 90 days).
+
+**Review** then says, before anything is signed: everyone the org's admins add
+to the project (and how many people that is now, when the reader may see the
+members) can read, or read and work in, the conversations of that scope on the
+device, and what files they get; that attaching means trusting the org's
+admins, named from the head this browser verified, who can add anyone,
+themselves included, and those people then get this access; whether new
+members wait for the owner's approval; that previews and terminals follow the
+existing rules; that a device with a control ceiling can no longer reach the
+owner's other devices; that a device serves one org; when it ends; and, for an
+unbound device, that the relay alone decides who gets in. **Sign and attach**
+is the only button that signs.
+
+Signing loads the org state, verifies it from revision 1 against the vault's
+pin and signs nothing on a chain that does not verify, ends below the pin,
+holds another revision at it, is frozen or is closed. The attachment pins the
+verified head; the owner's account key (the same one the relay and the device
+know) signs it under a new random ID. The browser then sends it with
+`POST /relay/projects/{id}/attachments` and, on a bound device, sends the
+relay's `deviceInstall` with the record it signed itself to
+`PUT /api/transport/project-attachments/{id}`, then the org state with
+`PUT /api/transport/org-state` (the device also asks the relay). If the device
+refuses, the browser detaches on the relay again (`DELETE`) and says so with the
+device's reason. An unbound device holds no records, so nothing is installed
+on it. A pin the vault held lower moves forward to the head just signed over.
+
+### The device's Access tab
+
+The Access tab lists the device's attachments above its shares: project and
+org, scope, ceiling, whether new members need approval, when it ends, and the
+members the relay lists for it, each with their role, the access the ceiling
+leaves them and whether they get in: has access, waiting for your approval,
+signed by a former admin, or no access now. **Approve** (and **Approve all**
+for several) signs an owner approval for the member's exact certificate: the
+browser verifies the certificate against the verified chain, checks that its
+signer still counts, that it names this project, member and role, and that its
+hash is the `certificateHash` the relay lists, and approves nothing else. The
+attachment's ⋯ has **Open project**, **Change access…** and **Detach…**.
+
+**Change access…** opens the same window for the same project: another scope
+(the whole device or one workspace), ceiling, approval setting or end. The
+review says when the change widens anything, since members approved before
+then need approving again. It signs a new record under the same ID, sends it
+with `PATCH /relay/attachments/{id}` and installs the relay's `deviceInstall`.
+**Detach…** (after a confirmation) detaches on the relay, which stops
+forwarding at once, then removes the record from the device.
+
+On a bound, online device the tab also reads what the device holds
+(`GET /api/transport/project-attachments`): a live attachment the device lacks
+or holds in another version offers **Install on the device**; one the relay
+detached that the device still holds offers **Remove from the device**.
+
+When the device or the relay reports the org frozen, the tab shows both admin
+lists signed at the fork revision, each verified from revision 1 in this
+browser and named by its admins, with **Follow this list**. Following one
+signs every live attachment of the org on the device again, pinned on that
+list, and installs them with that list's chain, the first with
+`resolveFork: true`; the relay gets the new records too when the list is the
+relay's.
+
+### Using projects
+
+- The device switcher lists the devices the reader reaches through projects
+  (`projectDevices`), one group per project, after those shared with them,
+  each marked with project, org and owner; one waiting for its owner's
+  approval is not listed. A workspace attachment opens that workspace. Past
+  three projects the group is one **Projects…** entry.
+- The Devices page lists them under **Through projects**, each "via Web ·
+  Acme" with its owner and the reader's access, and **Open**; one waiting for
+  approval says only that a device waits for its owner.
+- `/desktop/projects/{projectId}` shows the project, its org, the reader's
+  role, its attached devices (device, owner, scope, ceiling, the reader's own
+  access and **Open**; for the reader's own devices a link to their Access tab)
+  and its members, as the visibility rules allow: an org member outside the
+  project sees only its name. Admins also get **Detach…** on others' devices
+  (their signed `attachment` revocation) and a link to manage members. The
+  relay's member-added notifications link here; the notification bell shows
+  them with a project icon instead of a thread status mark, worded in the
+  reader's language from the entry's parts.
+- A thread header shows the project: a member sees the project they reach the
+  device through (`via` in `GET /relay/access`), and the device's owner sees
+  each project whose live attachment covers the thread's workspace, so the
+  owner always knows others can read it.
+
+### Channels and project mail
+
+The org's **Projects** tab has **Messaging between projects** below the
+projects. Admins see every channel (live first, then revoked and closed ones)
+and **Open channel…**, greyed with the reason when the org is frozen or has
+fewer than two open projects. The window asks for two projects and a direction:
+**Both ways**, or **Only A → B**, which says that B cannot answer because a
+one-way channel carries no replies. The same project twice, or a live channel
+with the same projects and direction, cannot be signed (the relay's
+`channel_exists`); `channel_limit` and other refusals show on the error mark.
+**Sign and open** signs the [project channel](#records) with the reader's
+account key as an admin of the verified head, naming that revision; `both`
+names the projects in ascending ID order and `aToB` keeps the order chosen.
+Each row's ⋯ has **Revoke channel…**, which signs a `channel` revocation after
+a confirmation. A channel whose signer no longer counts (checked against the
+verified chain, from the org state's `channels`) says so and offers **Sign
+again**, which revokes it and opens the same channel under the reader's key.
+Members see only the live channels of their projects, without controls.
+
+The project page has **Messaging**: which projects this project's threads can
+write to and in which direction ("Both ways with API", "Writes to Docs" or
+"Receives from Ops", one-way ones marked as carrying no replies), from the
+relay's channel list. The threads a thread can reach are not listed in the
+browser: the directory and each target's thread list come from the devices,
+end to end encrypted to the sending device, and `pockymoe project threads` on
+that device shows them. Listing them here would need a new owner route that
+puts other accounts' thread titles in front of the browser for a choice the
+agent makes on the device anyway.
+
+A thread's owner sees **Project mail** in its header when another account's
+thread has written to it: a mail icon with the unread count (only the icon on
+a phone), which opens a window with each message, newest first, from the
+device's owner-only `GET /api/threads/{id}/project-mail` (read-only, at most
+50, the same exposure as `pockymoe inbox` on the device; reading it there
+marks nothing read). Each message is framed apart from everything else in the
+thread and names its kind, subject, time, the sender's label, the device's
+name and the project; `verified: false` (an unbound receiving device, where the
+relay named the sender) shows **Not verified** with what that means. The text
+is plain React text: no Markdown, no links, nothing that navigates. The reply
+address (`project:DEVICE/THREAD`) has a copy button. A project member who
+reaches the thread does not see it (the route is `owner_only`). A mail wake
+names project mail by its sender only ("project mail from DEVICE/THREAD"),
+never quoting it.
+
+### The relay operator
+
+The admin console's Organizations section lists orgs, creates one naming its
+first admin and disables or enables one ([relay admin](relay-admin.md#organizations)).
+
+## Project messaging
+
+Threads on devices attached to the same project can put **passive inbox
+messages** in each other's inboxes, across devices and accounts. Between two
+projects of one org this is off until an admin opens a channel; between orgs it
+never works. Nothing else crosses: no task, queue, direct or steer delivery, no
+completion notifications, no reads of another person's threads, no files. A
+message lands in the target thread's inbox, which its agent reads at its next
+checkpoint ([thread interaction](thread-interaction.md#peer-communication-policy-and-inbox-snapshots)).
+
+It is a separate path from the same-owner [cross-device peer](cross-device-peer.zh.md):
+its own tunnel frames, its own route prefix `/api/project-peer/`, its own
+caller identity (`projectPeer`, never `peer`), and none of the same-owner
+rules or exemptions (peer access, `peer_source_shared`'s handshake and export
+exemptions, the reply contact) apply to it. On the device such a request never
+reaches the HTTP router; the tunnel hands it to the project messaging handler,
+which knows only the three routes below. The attachment is the owner's opt-in;
+the same-owner peer access switch does not apply.
+
+Code: `pockymoe_protocol::org::{verify_project_sender, project_route}` (the
+records half of the check; tests in `org_tests.rs`), `crates/relay/src/project_peer.rs`
+(channels, directory and routing; tests in `project_peer_tests.rs`),
+`crates/supervisor/src/project_peer.rs` (receiving, the target check and
+sending; tests in `project_peer_tests.rs`), `projects::messaging_view` (the
+device's verified records), `secure_transport::client::Route` (the encrypted
+transport on either path) and `crates/cli/src/{threads,projects}.rs`.
+
+### Who takes part
+
+A device takes part in a project when it has a live attachment to it and its
+owner is a live member of that project (viewer or contributor). A thread
+**sends as** project P when its workspace is covered by the sending device's
+live attachment to P; it **receives as** project Q when its workspace is covered
+by the receiving device's live attachment to Q. P may reach Q when P = Q, or a
+live channel lets P reach Q: `both` either way, `aToB` only from `projectA` to
+`projectB`. A one-way channel carries no answers back; admins open `both` for
+conversations. Isolated devices and workspaces ([agent isolation](agent-isolation.md))
+receive nothing; an isolated device does not even answer the key handshake.
+
+**Owner approval.** "New members need my approval" (`requireApproval`) is the
+receiving owner's control over who reaches their device, so it applies to the
+attachment that would receive: such an attachment takes mail only from a
+member of its own project whose exact current certificate the owner approved
+for it (an [owner approval](#records)), and nothing over a channel, since an
+approval names a certificate of the attachment's own project. The sending
+attachment's setting does not apply to what it sends (it governs who reaches
+that device); an answer coming back is checked against it as the receiving
+attachment. The relay leaves such routes out of the directory and does not
+route them; a bound device checks the approval itself
+(`project_peer_approval_required`).
+
+### Channels on the relay
+
+- `POST /relay/orgs/{orgId}/channels {channel}` (an admin): the admin-signed
+  [project channel](#records), signed by the caller's own key as an admin of the
+  roster head and of the revision it names, joining two open projects of this
+  org, in an enabled, open org that is not frozen, under a new `channelId`,
+  dated at most five minutes ahead. An exact repeat of a live channel (same
+  projects and direction) is refused (`channel_exists`); an org holds at most 256.
+- `GET /relay/orgs/{orgId}/channels`: admins get every channel with its record
+  and status (`live`, `revoked`, `closed`); a member gets the live channels of
+  the projects they are in (IDs, project names, direction), nothing more.
+- `DELETE /relay/orgs/{orgId}/channels/{channelId} {revocation}` (an admin) stores
+  their signed `channel` revocation, as `POST /relay/orgs/{orgId}/revocations`
+  does. The relay stops routing over the channel at once.
+- Every change is in the audit (`channel.opened`, `revocation.stored`) and pushes
+  the org state. The org state carries `channels`: to a device, those with one
+  of its attached projects; to a member, those of their projects; to an admin,
+  all. A device's org state also carries the membership revocations of the
+  projects a channel links to its own, so a member removed from a sending
+  project is refused by the receiving device too.
+
+### Directory
+
+The sending device asks its relay with the tunnel frame
+`{"type": "project-peer.directory", "requestId"}` and gets
+`project-peer.directory.result`:
+
+```json
+{"projects": [{"projectId", "projectName", "orgId", "attachmentId", "scope", "workspaceId"}],
+ "routes": [{"deviceId", "deviceName", "ownerUsername", "online",
+             "projectId", "projectName", "fromProjectId", "fromProjectName", "channelId"}],
+ "sourceShared": false}
+```
+
+Within one project a route names the device's owner and whether it is online,
+as the project's members already see. Across a channel it names only the
+device and the project (no `ownerUsername`, no `online`): the people of a
+linked project are not members of the sender's.
+
+`projects` are its own live attachments it may send as; `routes` are the other
+devices it may reach, one per (sending project, receiving project). The thread
+list itself comes from each online target, end to end encrypted: an encrypted
+`POST /api/project-peer/threads {fromProjectId}` answers
+`{"threads": [{"threadId", "title", "workspaceId", "workspaceLabel", "projectId"}]}`,
+the target's open top-level threads (no delegates; at most 200, newest first) in workspaces its
+attachments to the reachable projects cover. Nothing else about them is
+exposed: no status, history, paths or files.
+
+### Sending
+
+`POST /api/project-peer/send` (encrypted to the target):
+
+```json
+{"fromProjectId", "threadId", "fromThreadId", "text", "kind": "status" | "result" | "question",
+ "subject", "inReplyTo", "clientRequestId", "proof"}
+```
+
+Text is at most 16 KiB and the subject 120 characters; delivery is always
+`inbox`. The receipt is the inbox receipt (`delivery: "inbox"`, `messageId`).
+There is no outbox: an offline target or relay fails the send, and the sender
+retries with the same `clientRequestId`.
+
+Relay frames: `{"type": "project-peer.request", "requestId", "targetDeviceId",
+"fromProjectId", "payload"}`, answered by `project-peer.response` like
+`peer.response`; the target receives a `relay.request` with the relay's
+`projectPeer` object instead of `peer`:
+
+```json
+{"deviceId", "deviceName", "userId", "ownerUsername", "orgId", "fromProjectId",
+ "targets": [{"projectId", "attachmentId", "scope", "workspaceId"}]}
+```
+
+`payload.path` must be one of `GET /api/project-peer/transport/key`,
+`POST /api/project-peer/threads` and `POST /api/project-peer/send`, literal,
+encrypted except the key handshake, with the same header filter as peer
+requests.
+
+### What the relay checks
+
+It routes only; for a bound device it can withhold, never widen. For each
+request and directory entry: the source device is the tunnel's own, its owner
+enabled; the source has a live attachment to P and its owner a live membership
+of P (a counting certificate naming their current key, not revoked); the target
+has a live attachment to some Q and its owner a live membership of Q; same org,
+with a genesis, enabled, open and not frozen; P = Q or a live channel lets P
+reach Q; and the source is not shared for control through shares or access
+grants (`project_peer_source_shared`; project contributors do not count, they
+are the project). Limits per source device: 60 requests a minute
+(`429 rate_limited`), 20 directory frames a minute, 32 in flight, bodies of at
+most 256 KiB (`413 payload_too_large`). Refusals: `404 project_peer_unreachable`
+(no such route, including other orgs, other owners' unattached devices and
+missing or revoked channels), `503 device_offline`, `504 timeout`,
+`403 project_peer_forbidden` (path, method, plaintext, a disabled owner) and
+`403 project_peer_source_shared`. The directory reports `sourceShared` so a
+sender can tell why it may list but not send.
+
+### How the sender proves who it is
+
+Every encrypted request of a bound sender carries `proof`
+`{certificate, attachment, membership}`: its device certificate, its
+attachment to P and its owner's membership certificate in P, all signed records
+it already holds, and the headers `x-rcd-peer-device` and
+`x-rcd-peer-signature`, its identity key's signature of
+`pockymoe-project-peer-request-v1\n{deviceId}\n{aad}\n{B64(SHA256(ciphertext))}`.
+
+### What the receiving device checks
+
+A strict (bound) receiving device trusts none of the relay's claims and checks,
+itself, §5.6 of the design:
+
+1. the relay's `projectPeer.deviceId`, the signature header, the device
+   certificate and the attachment name the same device;
+2. it holds a verified roster chain for the attachment's org, the org of its
+   own live attachments, neither closed nor frozen;
+3. the membership certificate verifies against that chain as a new grant (its
+   signer an admin of the head and of the revision it names), names P and the
+   attachment's owner key, and no revocation it holds ends it;
+4. the attachment verifies under that key (the key's ID matches its public
+   key), contains a pin the chain holds, is not expired, and no attachment or
+   project revocation ends it;
+5. the device certificate verifies under the same key and its identity key
+   verifies the request signature;
+6. P = Q, or a channel it holds verifies, is not revoked and lets P reach Q;
+7. its own attachment to Q is live, covers the target thread's workspace and,
+   with `requireApproval`, approves the sender (above); the thread is one the
+   directory would list: open, top-level, its workspace not isolated;
+8. for `send`: inbox only, the kinds above, no notification or attachments,
+   a sending thread ID of letters, digits, `-` and `_` (at most 128), the size
+   limits, at most 30 messages a minute and 300 an hour from one sending device
+   (`429 rate_limited`), and at most 200 unread project messages in the thread
+   and 50 from one sender there (`429 project_peer_mailbox_full`). A sender is
+   the sending device and, on a bound device, also the verified member: mail
+   counts against both, so neither new sending thread IDs nor the member's
+   other devices get past it. The limits are counted from the stored mail, so
+   a restart does not reset them, and counting and storing happen under one
+   lock, so concurrent requests cannot overshoot them.
+
+Refusals, all `403` unless noted: `project_peer_proof_required` (no proof),
+`project_peer_refused` (conditions 1 to 5; the message carries the protocol
+code, such as `project_peer_member_mismatch`, `org_signer_not_admin`,
+`org_revoked`, `org_mismatch` or `org_frozen`), `project_peer_not_attached`
+(this device has no live attachment), `project_peer_no_channel` (6),
+`project_peer_approval_required` (7), `404 thread_not_found` for every thread
+the directory would not list (unknown, closed, a delegate, an unattached or
+isolated workspace: one answer, so a sender learns nothing more),
+`peer_access_disabled` (an isolated device), `project_peer_operation_forbidden`
+(8: another delivery, a task, notifications, attachments or any other field),
+`400 project_peer_invalid` (sizes, missing or malformed fields),
+`429 rate_limited` and `429 project_peer_mailbox_full`. A
+refusal stores nothing. An unbound sender has no proof, so a strict device refuses it; a bound
+sender verifies the target the same way (the descriptor of
+`GET /api/project-peer/transport/key` carries `certificate` and `projectProof`
+`{attachments, memberships}` for the projects in `targets`) and refuses an
+unverifiable or unbound target (`project_peer_target_unverified`). Revocations
+of another account's devices do not reach this device; the relay stops routing
+a removed device, and admins end an attachment everywhere with a revocation.
+
+An **unbound** receiving device holds no records, so the relay decides: it
+accepts the `projectPeer` object as is and only checks that the thread's
+workspace is one of `targets`, that nothing is isolated, and the send rules.
+
+### Attribution and replies
+
+The message is stored with `fromDeviceId`, `fromDeviceName` (the relay's name
+for the device, without control characters, quotes or brackets, at most 64
+characters), `fromThreadId: "project:{deviceId}/{threadId}"`, the same
+`replyTo`, and `fromProject` `{orgId, projectId, userId, label, verified}`. On
+a strict device `label` and `userId` come from the verified membership
+certificate (`verified: true`); on an unbound one from the relay
+(`verified: false`). A sender line reads
+`DEVICE/THREAD (device "NAME", LABEL in project PROJECT_ID)`, with
+`, unverified: named by the relay` for `verified: false`. The receiver replies
+the same way, to the message's `replyTo`, which works when its own project may
+reach the sender's (`both` channels, or the same project).
+
+### In the inbox
+
+Mail from another account is read when the receiving agent reads its inbox,
+and only then. The inbox was built for one owner's threads, so project mail is
+kept apart:
+
+- **No turn by itself.** It is never enrolled in inbox reminders and never
+  queues a continuation. A reminder that runs for the owner's own mail neither
+  counts nor quotes it.
+- **No text in prompts.** The unread notice added to a turn and mail-wake
+  previews show its kind and where to read it, never its subject or text.
+- **Its own sender ID.** `fromThreadId` is the namespaced
+  `project:DEVICE/THREAD`, which never equals a thread of this device, and the
+  retry keys are `cli:request:{targetThread}:project:{device}:{senderThread}:{key}`. So it
+  never satisfies a wait, wake, ask, supersede, filter or retry keyed on a
+  local thread.
+- **Waits and wakes see it only by name.** `inbox wait` and `--wake` match it
+  only when their filter names its sender (`--from-thread project:DEVICE/THREAD`,
+  the message's `replyTo`) or `--in-reply-to` a message that is in no local
+  mailbox (the question this thread sent to a project thread). Unfiltered or
+  kind-only waits ignore it, and it never answers a local question.
+- **Bounded.** The caps above, and unread project mail is deleted after 14
+  days (acknowledged mail follows the usual 30-day retention).
+- **Its owner sees it.** The thread's owner reads it in the Web, read-only,
+  through the owner-only `GET /api/threads/{id}/project-mail`
+  `{threadId, messages: [{id, kind, subject, text, createdAt, readAt, acknowledgedAt, inReplyTo, replyTo, fromThreadId, fromDeviceId, fromDeviceName, fromProject}]}`
+  (newest first, at most 50; [the Web](#channels-and-project-mail)).
+
+### Known limits
+
+- **Device revocations of the sending account are not in the org state.** A
+  device its owner removed ("Remove device") keeps its device certificate, and
+  bound receiving devices accept it until an admin revokes its attachment
+  (an `attachment` revocation) or the relay stops routing it. The relay does
+  stop at once for a device it deleted. (Follow-up issue.)
+- **The device ID is the relay's word.** The signature binds a request to the
+  device certificate the proof carries, and the membership names the account,
+  but the device ID in that certificate is whatever its owner signed: a relay
+  colluding with a project member can deliver that member's mail with any
+  device ID and name. `fromProject.label` and
+  `userId` (on a bound device) are verified; `fromDeviceId` and
+  `fromDeviceName` are not more than the relay's claim.
+- **An answer to a question stored elsewhere is anyone's.** A project reply
+  whose `inReplyTo` names a message in no local mailbox (the question this
+  thread sent to a project thread) satisfies `inbox wait --in-reply-to` from
+  any project sender, not only the thread that was asked. The ID is a random
+  UUID that only the asked device and the asker hold, so it has to leak first;
+  name the sender too (`--from-thread project:DEVICE/THREAD`) to rule it out.
+
+### Command line
+
+| Command | Does |
+| --- | --- |
+| `pockymoe project threads [--project ID]` | The reachable threads: `{threads: [{target, deviceId, deviceName, owner, projectId, projectName, fromProjectId, threadId, title, workspaceLabel}], unreachable: [{deviceId, deviceName, reason}]}`; `target` is what `thread send` takes |
+| `pockymoe thread send project:DEVICE/THREAD --text T [--kind status\|result\|question] [--subject S] [--in-reply-to ID]` | One passive inbox message, from the calling thread (or `--from THREAD` with the machine credential); `--delivery` other than `inbox`, `--attach` and `--notify-on-complete` are refused |
+
+`DEVICE` is the relay device ID or its name in the directory. The sending
+project is the one whose attachment covers the calling thread's workspace and
+reaches the target; `--project ID` on `project threads` limits the listing.

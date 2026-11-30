@@ -126,7 +126,7 @@ export class DesktopIndexStore {
     window.removeEventListener('pockymoe-account-logout', this.logout);
   }
   logout = () => {
-    this.publish({ devices: [], sharedDevices: [], workspaces: [], threads: [], activity: {}, extras: {}, pulseKeys: [], syncedDeviceIds: [], recentThreadKeys: [] });
+    this.publish({ devices: [], sharedDevices: [], projectDevices: [], workspaces: [], threads: [], activity: {}, extras: {}, pulseKeys: [], syncedDeviceIds: [], recentThreadKeys: [] });
     this.stop(); this.details.clear(); this.detailRequests.clear();
     void this.persistence.then(() => clearIndex(this.accountId));
   };
@@ -174,6 +174,7 @@ export class DesktopIndexStore {
     const ids = new Set(devices.map(device => device.id));
     for (const id of old.keys()) if (!ids.has(id)) this.releaseDevice(id);
     this.publish({ devices: mergeRows(this.state.devices, devices, row => row.id), sharedDevices: mergeRows(this.state.sharedDevices ?? [], sharedDevices(portal, this.accountId, ids), row => row.id),
+      projectDevices: mergeRows(this.state.projectDevices ?? [], portal.projectDevices ?? [], row => row.attachmentId),
       workspaces: this.state.workspaces.filter(row => ids.has(row.deviceId)), threads: this.state.threads.filter(row => ids.has(row.deviceId)) });
     for (const [id, { socket }] of this.sockets) if (!this.online(id)) { this.sockets.delete(id); socket.close(); }
     for (const device of devices) {

@@ -1,0 +1,79 @@
+/* Projects on devices (components/projects). Theme tokens only; theme packs restyle, never hide meaning. */
+.projects-form { display: flex; flex-direction: column; gap: 14px; }
+.projects-field { display: flex; flex-direction: column; gap: 6px; min-width: 0; font-size: 13px; color: var(--theme-fg-soft); }
+.projects-label { font-size: 13px; font-weight: 600; color: var(--theme-fg); }
+.projects-sublabel { font-size: 12px; color: var(--theme-fg-muted); }
+.projects-ceiling { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 8px 12px; }
+.projects-ceiling .product-segmented { justify-self: start; }
+.projects-workspaces { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; border: 0; }
+.projects-form .projects-workspaces label, .projects-form .projects-check, .projects-workspaces label, .projects-check { display: flex; flex-direction: row; align-items: center; gap: 8px; min-height: 36px; font-size: 13px; color: var(--theme-fg-soft); }
+.projects-form .projects-check, .projects-check { align-items: flex-start; padding-top: 6px; }
+.projects-check input { margin-top: 2px; flex: none; }
+.projects-check > span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.projects-check b { font-weight: 600; color: var(--theme-fg); }
+.projects-check small { font-size: 12px; line-height: 1.45; color: var(--theme-fg-muted); }
+.projects-notice { display: flex; align-items: flex-start; gap: 6px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--theme-border); border-radius: 8px; font-size: 13px; line-height: 1.45; color: var(--theme-fg-soft); }
+.projects-notice > svg { flex: none; margin-top: 2px; color: var(--status-warning-fg); }
+.projects-notice[data-tone='danger'] { border-color: color-mix(in oklab, var(--status-danger-fg) 45%, var(--theme-border)); }
+.projects-notice[data-tone='danger'] > svg { color: var(--status-danger-fg); }
+.projects-review-title { font-size: 14px; font-weight: 600; color: var(--theme-fg); }
+.projects-review { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 0 0 0 18px; list-style: disc; font-size: 13px; line-height: 1.5; color: var(--theme-fg-soft); overflow-wrap: anywhere; }
+.projects-review li[data-tone='warn'] { color: var(--theme-fg); }
+.projects-review li[data-tone='warn']::marker { color: var(--status-warning-fg); }
+
+.projects-device { margin-bottom: 24px; }
+.projects-head { justify-content: space-between; }
+.projects-head h2 { font-size: 13px; font-weight: 700; color: var(--theme-fg); }
+.projects-head button { display: inline-flex; align-items: center; gap: 6px; }
+.projects-attachments, .projects-branches, .projects-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.projects-attachment { border: 1px solid var(--theme-border); border-radius: 10px; background: var(--theme-panel); overflow: hidden; }
+.projects-attachment .orgs-project-head { padding: 6px 6px 6px 12px; }
+.projects-attachment-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 1; min-width: 0; min-height: 40px; color: var(--theme-fg); }
+.projects-link { color: var(--theme-fg); }
+@media (hover: hover) { .projects-link:hover { text-decoration: underline; text-underline-offset: 2px; } }
+.projects-link:focus-visible { outline: 2px solid var(--theme-accent-ring, var(--theme-accent)); outline-offset: 2px; }
+.projects-summary { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--theme-fg-muted); }
+.projects-member-state { font-size: 12px; color: var(--theme-fg-muted); }
+.projects-member-state[data-state='pending'], .projects-member-state[data-state='signer'] { color: var(--status-warning-fg); }
+.projects-member-state[data-state='live'] { color: var(--theme-fg-soft); }
+.projects-ended { font-size: 13px; color: var(--theme-fg-muted); }
+.projects-ended > ul { margin-top: 8px; }
+
+/* A device reached through a project, in lists and on the project page. */
+.projects-device-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 52px; padding: 8px 12px; border: 1px solid var(--theme-border); border-radius: 10px; background: var(--theme-panel); min-width: 0; }
+.projects-device-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; font-size: 14px; font-weight: 600; color: var(--theme-fg); }
+.projects-device-name > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.projects-device-row[data-state='pending'] .projects-device-name > span { white-space: normal; }
+.projects-via { font-size: 12px; color: var(--theme-fg-muted); overflow-wrap: anywhere; }
+.projects-device-row .projects-open { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+.projects-page .orgs-header h1 { white-space: normal; }
+
+/* The thread header's project mark: others reach this conversation through a project. */
+.thread-project-badge { display: inline-flex; flex: none; align-items: center; gap: 4px; max-width: 12rem; }
+/* On a phone the mark keeps only its icon; the name stays its accessible name (ui-principles §13). */
+@media (max-width: 639px) { .thread-project-badge { position: relative; padding: 4px 6px; } .thread-project-badge > span { display: none; } .thread-project-badge::after { content: ''; position: absolute; inset: -8px -4px; } }
+.thread-project-badge > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Project mail: another account's words in the owner's thread. It looks unlike
+   the owner's own mail and prompts: a dashed frame and a "from another account"
+   head, the text as plain pre-wrapped text. */
+.thread-project-mail { cursor: pointer; }
+.project-mail-dialog { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.project-mail-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.project-mail { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px dashed var(--theme-border-strong); border-left: 3px solid var(--theme-border-strong); border-radius: 8px; background: var(--theme-surface); }
+.project-mail[data-verified='false'] { border-color: color-mix(in oklab, var(--status-warning-fg) 55%, var(--theme-border)); border-left-color: var(--status-warning-fg); }
+.project-mail-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; min-width: 0; }
+.project-mail-kind { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--theme-fg-muted); }
+.project-mail-subject { flex: 1 1 10rem; min-width: 0; font-size: 13px; font-weight: 600; color: var(--theme-fg); overflow-wrap: anywhere; }
+.project-mail-time { margin-left: auto; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--theme-fg-muted); }
+.project-mail-from { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0; font-size: 12px; color: var(--theme-fg-soft); overflow-wrap: anywhere; }
+.project-mail-verified, .project-mail-unverified, .project-mail-state { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+.project-mail-verified { color: var(--theme-fg-muted); }
+.project-mail-unverified { font-weight: 600; color: var(--status-warning-fg); }
+.project-mail-state { color: var(--theme-fg-muted); }
+.project-mail[data-unread] .project-mail-state { font-weight: 600; color: var(--theme-fg); }
+.project-mail-note { margin: 0; font-size: 12px; line-height: 1.45; color: var(--theme-fg-muted); overflow-wrap: anywhere; }
+.project-mail-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; line-height: 1.5; color: var(--theme-fg); }
+.project-mail-reply { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0; font-size: 12px; color: var(--theme-fg-muted); }
+.project-mail-reply code { min-width: 0; font-size: 11px; overflow-wrap: anywhere; color: var(--theme-fg-soft); }
+:root[data-theme-preset='terminal'] .project-mail { border-radius: 0; }

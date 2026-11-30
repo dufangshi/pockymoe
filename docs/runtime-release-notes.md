@@ -1,13 +1,9 @@
-Open a thread in official VS Code, previews that only Pockymoe can frame, and the groundwork for organisations and projects.
+Threads in a project can now write to each other across devices and accounts.
 
 **New**
 
-- **Official VS Code through Remote Tunnels.** A device's VS Code tab installs Microsoft's VS Code command-line tool (downloaded from Microsoft after you accept its licence, checked against Microsoft's checksum), signs it in with GitHub or Microsoft in a terminal in the browser, and keeps a tunnel running. Then "Open in VS Code" on a thread or workspace opens that folder in vscode.dev in a new tab, with the Marketplace and your extensions. Only the device owner sees it. Microsoft carries the tunnel's traffic, and the signed-in account gets full access to the device.
-- **Embeddable previews.** `pockymoe preview create --embed` lets a preview appear inside the Pockymoe Web; the side-panel editor that uses it comes next.
-- **Organisations and projects, groundwork.** Devices now verify signed organisation and project records themselves (rosters, attachments, memberships, revocations), and the Relay stores them. Nothing is visible yet; the pages come in a later release.
-
-**Fixes**
-
-- **Previews can no longer be framed by other sites.** A preview now allows framing only by the Pockymoe Web itself; before, another page on the same domain could frame it.
+- **Project messaging.** A thread whose workspace is attached to a project can leave inbox mail (a status, a result or a question) for a thread on another member's device in the same project: `pockymoe project threads` lists the threads you can reach, and `pockymoe thread send project:DEVICE/THREAD` sends. It is mail only: it never starts, steers or queues work in the other thread, never wakes its agent by itself, and the other agent reads it when it checks its inbox. A protected device verifies the sender's membership itself.
+- **Channels between projects.** By default projects cannot write to each other. An organization admin can open a channel between two projects, both ways or one way (a one-way channel carries no replies), and revoke it.
+- **Project mail in the thread.** The device owner sees mail from other projects in the thread header ("Project mail"), with the sender, device, project and whether the sender was verified, as plain text.
 
 Update a device from Settings → Check/Update.

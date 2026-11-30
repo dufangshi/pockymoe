@@ -25,6 +25,7 @@ delivery state.
 | Split ordered work across delegates | `task add`, `task claim --wait`, `task done` | `guide tasks` |
 | Create or inspect a thread's Git worktrees | `worktree create --name N`, `worktree current`, `worktree list` | `guide worktrees` |
 | Use another device's threads or files | `device list`, `thread ... --device`, `fs` | `guide devices` |
+| Write to a thread on another person's device in your project | `project threads`, then `thread send project:DEVICE/THREAD` | `guide devices` |
 | Read a peer's history, or retry a send safely | `transcript ID`, `--request-id` | `guide transcript` |
 | Consult a thread the prompt names (`pockymoe_session_id: ID` or `DEVICE/ID`) | `transcript ID --view summary`, then `transcript ID --turn TURN_ID --view overview` | `guide transcript` |
 | Schedule a prompt or react to a turn ending | `automation create` | `guide automation` |

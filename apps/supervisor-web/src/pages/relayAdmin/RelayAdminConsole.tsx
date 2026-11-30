@@ -7,6 +7,7 @@ import { useMenuKeyboard, useModalFocus } from '@pockymoe/thread-ui';
 import { getLocale, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import {
   Activity,
+  Building2,
   CalendarRange,
   CircleCheck,
   CircleAlert,
@@ -42,16 +43,17 @@ import { OverviewPage } from './OverviewPage';
 import { UsersPage } from './UsersPage';
 import { DevicesPage } from './DevicesPage';
 import { AccessPage } from './AccessPage';
+import { OrgsPage } from './OrgsPage';
 import { SecurityPage } from './SecurityPage';
 import { SystemPage } from './SystemPage';
 import { ServerPage } from './ServerPage';
 import { SettingsPage } from './SettingsPage';
 import './relay-admin.css';
 
-export type AdminSection = 'overview' | 'users' | 'devices' | 'performance' | 'server' | 'shares' | 'security' | 'system' | 'settings';
-export const ADMIN_SECTIONS: AdminSection[] = ['overview', 'users', 'devices', 'performance', 'server', 'shares', 'security', 'system', 'settings'];
+export type AdminSection = 'overview' | 'users' | 'devices' | 'performance' | 'server' | 'shares' | 'orgs' | 'security' | 'system' | 'settings';
+export const ADMIN_SECTIONS: AdminSection[] = ['overview', 'users', 'devices', 'performance', 'server', 'shares', 'orgs', 'security', 'system', 'settings'];
 const PHONE_TABS: AdminSection[] = ['overview', 'users', 'devices', 'security'];
-const MORE_SECTIONS: AdminSection[] = ['performance', 'server', 'shares', 'system', 'settings'];
+const MORE_SECTIONS: AdminSection[] = ['performance', 'server', 'shares', 'orgs', 'system', 'settings'];
 /** Sections whose charts follow the time range (presets or a custom window). */
 const RANGE_SECTIONS: AdminSection[] = ['overview', 'performance', 'server', 'shares', 'security', 'system'];
 const RANGES: AdminRange[] = ['24h', '7d', '30d', '90d'];
@@ -96,6 +98,7 @@ export function sectionLabel(section: AdminSection) {
     case 'performance': return translate('admin.navPerformance');
     case 'server': return translate('admin.navServer');
     case 'shares': return translate('admin.navShares');
+    case 'orgs': return translate('orgsAdmin.title');
     case 'security': return translate('admin.navSecurity');
     case 'system': return translate('admin.navSystem');
     case 'settings': return translate('admin.navSettings');
@@ -111,6 +114,7 @@ function sectionIcon(section: AdminSection) {
     case 'performance': return <Activity {...props} />;
     case 'server': return <HeartPulse {...props} />;
     case 'shares': return <Share2 {...props} />;
+    case 'orgs': return <Building2 {...props} />;
     case 'security': return <ShieldCheck {...props} />;
     case 'system': return <Server {...props} />;
     case 'settings': return <Settings {...props} />;
@@ -303,6 +307,7 @@ export function RelayAdminConsole({ session, onLogout, onUnauthorized }: {
       case 'performance': return <PerformancePage {...pageProps} />;
       case 'server': return <ServerPage {...pageProps} />;
       case 'shares': return <AccessPage {...pageProps} />;
+      case 'orgs': return <OrgsPage {...pageProps} />;
       case 'security': return <SecurityPage {...pageProps} />;
       case 'system': return <SystemPage {...pageProps} />;
       case 'settings': return <SettingsPage {...pageProps} session={session} />;
@@ -487,6 +492,8 @@ function pageSubtitle(section: AdminSection, nav: AdminOverview | null): ReactNo
       return translate('admin.serverSubtitle');
     case 'shares':
       return translate('admin.sharesSubtitle', { shares: formatCount(nav.shares.active), links: formatCount(nav.publicLinks.total) });
+    case 'orgs':
+      return translate('orgsAdmin.subtitle');
     case 'security':
       return translate('admin.securitySubtitle');
     case 'system':

@@ -10,10 +10,35 @@ pub(super) struct Caller {
     device_name: String,
     user_id: String,
     shared_control: bool,
+    /// A project messaging request: the relay's `projectPeer` object, sent in
+    /// place of `peer` (docs/orgs-and-projects.md, "Project messaging").
+    project: Option<Value>,
 }
 
 impl Caller {
+    pub(super) fn project(device_id: String, connection_id: Uuid, identity: Value) -> Self {
+        Self {
+            device_id,
+            connection_id,
+            device_name: String::new(),
+            user_id: String::new(),
+            shared_control: false,
+            project: Some(identity),
+        }
+    }
+    /// The forwarded `relay.request` field the identity goes in: a project
+    /// caller is never a same-owner `peer`.
+    pub(super) fn frame_key(&self) -> &'static str {
+        if self.project.is_some() {
+            "projectPeer"
+        } else {
+            "peer"
+        }
+    }
     pub(super) fn identity(&self) -> Value {
+        if let Some(project) = &self.project {
+            return project.clone();
+        }
         json!({
             "deviceId": self.device_id,
             "deviceName": self.device_name,
@@ -45,6 +70,17 @@ const PROJECT_CONTROL: &str = "FROM relay_project_attachments a
 /// grants and attachments do not count. Such a device cannot reach the owner's
 /// other devices (docs/cross-device-peer.zh.md §5).
 pub(super) fn device_shared_for_control(conn: &Connection, device_id: &str) -> bool {
+    shared_for_control(conn, device_id, true)
+}
+
+/// Whether a share or access grant (not a project) lets someone other than the
+/// owner drive agents on the device. Project messaging refuses such a source:
+/// project contributors are the project, a share recipient is not.
+pub(super) fn shared_outside_projects(conn: &Connection, device_id: &str) -> bool {
+    shared_for_control(conn, device_id, false)
+}
+
+fn shared_for_control(conn: &Connection, device_id: &str, projects: bool) -> bool {
     conn.query_row(
         &format!(
             "SELECT EXISTS(
@@ -58,12 +94,13 @@ pub(super) fn device_shared_for_control(conn: &Connection, device_id: &str) -> b
              AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?2)
              AND g.pending=0 AND (g.thread_access='control' OR g.can_create_threads=1)
            UNION ALL
-           SELECT 1 {PROJECT_CONTROL})"
+           SELECT 1 {PROJECT_CONTROL} AND ?4)"
         ),
         params![
             device_id,
             now_rfc3339(),
-            chrono::Utc::now().timestamp_millis()
+            chrono::Utc::now().timestamp_millis(),
+            projects
         ],
         |row| row.get(0),
     )
@@ -226,6 +263,7 @@ fn caller(conn: &Connection, device_id: &str, connection_id: Uuid) -> Result<Cal
                 device_name: row.get(0)?,
                 user_id: row.get(1)?,
                 shared_control: false,
+                project: None,
             })
         },
     )

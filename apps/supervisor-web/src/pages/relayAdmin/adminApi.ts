@@ -21,6 +21,7 @@ import type {
   AdminUserDetail,
   AdminUsers,
   AdminAction,
+  AdminOrg,
   AdminPerformance,
   AdminPerformanceDevices,
   AdminReconnectRow,
@@ -92,6 +93,9 @@ export const adminApi = {
   server: (window: WindowParams) => admin<AdminServer>(`server${query(window)}`),
   registrationSettings: () =>
     admin<{ registrationEnabled: boolean; settings: RelayRegistrationSettingsDto }>('settings/registration'),
+  orgs: (params: ListParams) => admin<Paged<AdminOrg>>(`orgs${query(params)}`),
+  createOrg: (input: { name: string; firstAdmin: string }) => admin<AdminOrg>('orgs', { method: 'POST', body: JSON.stringify(input) }),
+  setOrgDisabled: (orgId: string, disabled: boolean) => admin<AdminOrg>(`orgs/${id(orgId)}/${disabled ? 'disable' : 'enable'}`, { method: 'POST' }),
   retention: () => admin<AdminRetention>('settings/retention'),
   updateRetention: (input: Partial<Pick<AdminRetention, 'metricsDays' | 'securityDays'>>) =>
     admin<AdminRetention>('settings/retention', { method: 'PATCH', body: JSON.stringify(input) }),

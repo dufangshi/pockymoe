@@ -18,7 +18,7 @@ pub use ask::clamp_ask_wait;
 pub use coordination::CoordinationTimers;
 pub use inbox::MailFilter;
 pub use isolation::{AgentIsolation, AgentRequester};
-pub use peer::RemoteSender;
+pub use peer::{display_name, ProjectOrigin, RemoteSender, PROJECT_MAIL_DAYS};
 pub use transcript::TranscriptQuery;
 
 use crate::Supervisor;
@@ -416,13 +416,26 @@ impl Supervisor {
         });
         let sender = remote
             .as_ref()
-            .map(|sender| {
-                format!(
+            .map(|sender| match &sender.project {
+                Some(project) => format!(
+                    "{}/{} (device \"{}\", {} in project {}{})",
+                    sender.device_id,
+                    sender.thread_id.as_deref().unwrap_or("local"),
+                    peer::display_name(&sender.device_name),
+                    peer::display_name(&project.label),
+                    project.project_id,
+                    if project.verified {
+                        ""
+                    } else {
+                        ", unverified: named by the relay"
+                    }
+                ),
+                None => format!(
                     "{}/{} (device \"{}\")",
                     sender.device_id,
                     sender.thread_id.as_deref().unwrap_or("local"),
                     sender.device_name
-                )
+                ),
             })
             .or_else(|| {
                 input
@@ -471,7 +484,8 @@ impl Supervisor {
             let retry_key = input.client_request_id.as_ref().map(|key| {
                 match &remote {
                     Some(sender) => format!(
-                        "cli:request:{id}:peer:{}:{}:{key}",
+                        "cli:request:{id}:{}:{}:{}:{key}",
+                        if sender.project.is_some() { "project" } else { "peer" },
                         sender.device_id,
                         sender.thread_id.as_deref().unwrap_or("local")
                     ),

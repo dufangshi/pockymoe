@@ -1067,6 +1067,234 @@ fn channels_open_both_ways_or_one_way() {
 }
 
 // ---------------------------------------------------------------------------
+// Project messaging (#195)
+
+const SENDER_DEVICE: &str = "device-x";
+
+/// The member's own device attached to PROJECT, signed by the member's key.
+fn sender_attachment(edit: impl FnOnce(&mut Attachment)) -> Attachment {
+    let mut a = attachment_with(|a| {
+        a.device_id = SENDER_DEVICE.into();
+        a.owner_account_key_id = kid("member");
+        a.require_approval = false;
+    });
+    edit(&mut a);
+    a.signature = sign("member", &attachment_signing_input(&a));
+    a
+}
+
+fn route(
+    channels: &[ProjectChannel],
+    revocations: &[OrgRevocation],
+    from: &str,
+    to: &str,
+) -> OrgResult<Option<String>> {
+    let chain = chain();
+    project_route(
+        &chain,
+        &Revocations::verified(&chain, revocations),
+        channels,
+        from,
+        to,
+    )
+}
+
+#[test]
+fn project_sender_needs_its_own_attachment_and_a_live_membership() {
+    let chain = chain();
+    let none = Revocations::default();
+    let a = sender_attachment(|_| {});
+    let c = member_cert();
+    let now = T0 + 10_000;
+    let check =
+        |a: &Attachment, c: &MembershipCertificate, revocations: &Revocations, device: &str| {
+            verify_project_sender(
+                &chain,
+                revocations,
+                &ProjectSender {
+                    attachment: a,
+                    membership: c,
+                },
+                device,
+                now,
+            )
+        };
+    let key = check(&a, &c, &none, SENDER_DEVICE).unwrap();
+    assert_eq!(key.account_key_id, kid("member"));
+    // Another device, or the relay naming a different one.
+    assert_eq!(check(&a, &c, &none, DEVICE), Err(OrgError::WrongDevice));
+    // A non-member: the certificate names someone else than the attachment's owner.
+    let other = membership("other", ProjectRole::Contributor, "admin2", 3, T0 + 3000);
+    assert_eq!(
+        check(&a, &other, &none, SENDER_DEVICE),
+        Err(OrgError::MemberMismatch)
+    );
+    // A membership of another project.
+    let mut elsewhere = member_cert();
+    elsewhere.project_id = PROJECT_B.into();
+    let elsewhere = resign_membership(elsewhere, "admin2");
+    assert_eq!(
+        check(&a, &elsewhere, &none, SENDER_DEVICE),
+        Err(OrgError::MemberMismatch)
+    );
+    // The attachment must be signed by the certified key.
+    let mut forged = a.clone();
+    forged.signature = sign("owner", &attachment_signing_input(&forged));
+    assert_eq!(
+        check(&forged, &c, &none, SENDER_DEVICE),
+        Err(OrgError::WrongOwner)
+    );
+    // A certificate the removed founder signed no longer grants.
+    let stale = membership("member", ProjectRole::Viewer, "founder", 2, T0 + 1500);
+    assert_eq!(
+        check(&a, &stale, &none, SENDER_DEVICE),
+        Err(OrgError::SignerNotAdmin)
+    );
+    // Expired attachment.
+    let expired = sender_attachment(|a| a.expires_at = Some(T0 + 9_000));
+    assert_eq!(
+        check(&expired, &c, &none, SENDER_DEVICE),
+        Err(OrgError::Expired)
+    );
+    // Revocations: membership, attachment, project.
+    for r in [
+        revocation(
+            RevocationKind::Membership,
+            &membership_subject(PROJECT, &kid("member")),
+            T0 + 9_000,
+            "admin2",
+            3,
+        ),
+        revocation(
+            RevocationKind::Attachment,
+            &a.attachment_id,
+            T0 + 9_000,
+            "admin2",
+            3,
+        ),
+        revocation(RevocationKind::Project, PROJECT, T0 + 9_000, "admin2", 3),
+    ] {
+        let revoked = Revocations::verified(&chain, &[r.clone()]);
+        assert_eq!(
+            check(&a, &c, &revoked, SENDER_DEVICE),
+            Err(OrgError::Revoked),
+            "{:?}",
+            r.kind
+        );
+    }
+    // A revocation dated before the certificate does not end it.
+    let older = Revocations::verified(
+        &chain,
+        &[revocation(
+            RevocationKind::Membership,
+            &membership_subject(PROJECT, &kid("member")),
+            T0 + 2_500,
+            "admin2",
+            3,
+        )],
+    );
+    assert!(check(&a, &c, &older, SENDER_DEVICE).is_ok());
+    // Another org's chain: cross-org is never allowed.
+    let r1 = {
+        let mut r = roster(1, None, &["founder"], "founder", T0);
+        r.org_id = OTHER_ORG.into();
+        resign_roster(r, "founder")
+    };
+    let foreign_chain = VerifiedChain::verify(&[r1], None).unwrap();
+    assert_eq!(
+        verify_project_sender(
+            &foreign_chain,
+            &none,
+            &ProjectSender {
+                attachment: &a,
+                membership: &c
+            },
+            SENDER_DEVICE,
+            now
+        ),
+        Err(OrgError::OrgMismatch)
+    );
+    // A frozen org opens nothing new.
+    let mut frozen = chain.clone();
+    frozen.mark_forked(3);
+    assert_eq!(
+        verify_project_sender(
+            &frozen,
+            &none,
+            &ProjectSender {
+                attachment: &a,
+                membership: &c
+            },
+            SENDER_DEVICE,
+            now
+        ),
+        Err(OrgError::OrgFrozen)
+    );
+}
+
+#[test]
+fn project_routes_are_the_same_project_or_a_live_channel_in_its_direction() {
+    // Same project: always, without any channel.
+    assert_eq!(route(&[], &[], PROJECT, PROJECT), Ok(None));
+    // Another project: only over a channel.
+    assert_eq!(route(&[], &[], PROJECT, PROJECT_B), Err(OrgError::NoRoute));
+    let both = channel("admin2", 3);
+    assert_eq!(
+        route(&[both.clone()], &[], PROJECT, PROJECT_B),
+        Ok(Some(CHANNEL.into()))
+    );
+    assert_eq!(
+        route(&[both.clone()], &[], PROJECT_B, PROJECT),
+        Ok(Some(CHANNEL.into()))
+    );
+    // One way: B reaches A, A does not reach B.
+    let mut one_way = both.clone();
+    one_way.direction = ChannelDirection::AToB;
+    one_way.project_a = PROJECT_B.into();
+    one_way.project_b = PROJECT.into();
+    one_way.signature = sign("admin2", &channel_signing_input(&one_way));
+    assert!(route(&[one_way.clone()], &[], PROJECT_B, PROJECT).is_ok());
+    assert_eq!(
+        route(&[one_way.clone()], &[], PROJECT, PROJECT_B),
+        Err(OrgError::NoRoute)
+    );
+    // A revoked channel, or one of its projects closed.
+    let revoked = revocation(RevocationKind::Channel, CHANNEL, T0 + 9_000, "admin2", 3);
+    assert_eq!(
+        route(&[both.clone()], &[revoked], PROJECT, PROJECT_B),
+        Err(OrgError::NoRoute)
+    );
+    let closed = revocation(RevocationKind::Project, PROJECT_B, T0 + 9_000, "admin2", 3);
+    assert_eq!(
+        route(&[both.clone()], &[closed.clone()], PROJECT, PROJECT_B),
+        Err(OrgError::Revoked)
+    );
+    assert_eq!(
+        route(&[], &[closed], PROJECT_B, PROJECT_B),
+        Err(OrgError::Revoked)
+    );
+    // A channel the removed founder signed, or a forged one, opens nothing.
+    let stale = channel("founder", 2);
+    assert_eq!(
+        route(&[stale], &[], PROJECT, PROJECT_B),
+        Err(OrgError::NoRoute)
+    );
+    let mut forged = both.clone();
+    forged.signature = sign("outsider", &channel_signing_input(&forged));
+    assert_eq!(
+        route(&[forged], &[], PROJECT, PROJECT_B),
+        Err(OrgError::NoRoute)
+    );
+    // A frozen org routes nothing, not even within one project.
+    let mut frozen = chain();
+    frozen.mark_forked(3);
+    assert_eq!(
+        project_route(&frozen, &Revocations::default(), &[both], PROJECT, PROJECT),
+        Err(OrgError::OrgFrozen)
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Encoding and malformed input
 
 #[test]

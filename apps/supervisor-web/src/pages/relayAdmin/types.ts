@@ -604,3 +604,22 @@ export interface AdminServer {
     AdminSeries
   >;
 }
+
+/** `GET /relay/admin/orgs` (docs/relay-admin.md#organizations). */
+export interface AdminOrg {
+  id: string;
+  name: string;
+  state: 'awaitingGenesis' | 'active' | 'frozen' | 'closed' | 'disabled';
+  firstAdminUserId: string | null;
+  firstAdminUsername: string | null;
+  rosterRevision: number;
+  frozenAtRevision: number | null;
+  adminCount: number;
+  memberCount: number;
+  projectCount: number;
+  pendingInvitations: number;
+  createdAt: string;
+  lastActiveAt: string | null;
+  disabledAt: string | null;
+  closedAt: string | null;
+}

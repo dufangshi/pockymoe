@@ -502,6 +502,7 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
         .route("/api/threads/{id}/models", get(thread_models))
         .route("/api/threads/{id}/group", get(thread_group))
         .route("/api/threads/{id}/watches", get(thread_watches))
+        .route("/api/threads/{id}/project-mail", get(thread_project_mail))
         .route("/api/threads/{id}/subagents", get(thread_subagents))
         .route(
             "/api/threads/{id}/subagents/{agentId}",
@@ -2749,6 +2750,17 @@ async fn thread_watches(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     Ok(Json(state.thread_watches(&id).await.map_err(map_err)?))
+}
+
+/// The thread's project mail for its owner (`owner_only`): what other
+/// accounts' threads left in its inbox through a project, read-only, the same
+/// exposure as `pockymoe inbox` on the device (docs/orgs-and-projects.md#in-the-inbox).
+async fn thread_project_mail(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiErr> {
+    let mail = state.project_mail(&id, 50).map_err(map_err)?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(mail)))
 }
 
 async fn thread_group(

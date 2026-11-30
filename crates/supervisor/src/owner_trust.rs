@@ -270,6 +270,17 @@ pub(crate) fn verify_device_certificate(
     ensure!(!device_revoked(state, device)?, "Device is revoked");
     Ok(())
 }
+/// A device certificate of another account (project messaging): signed by
+/// `account`, naming `device` and `identity`. That account's device
+/// revocations do not reach this device; the relay stops routing a removed one.
+pub(crate) fn verify_device_under(
+    account: &PinnedAccount,
+    c: &DeviceCertificate,
+    device: &str,
+    identity: &str,
+) -> Result<()> {
+    verify_device(account, c, device, identity)
+}
 /// Constructed only after a valid signature over the outer HPKE ciphertext.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BrowserPrincipal {

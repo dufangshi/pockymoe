@@ -616,6 +616,14 @@ async fn thread_lineage_and_route_access_are_local_read_and_control() {
     assert!(authorize_path(&state, &p, "GET", "/api/thread-activity?hours=24").is_err());
     // Nor the device-wide automation list.
     assert!(authorize_path(&state, &p, "GET", "/api/automations").is_err());
+    // Nor another account's project mail in a thread (owner only).
+    assert!(authorize_path(
+        &state,
+        &p,
+        "GET",
+        &format!("/api/threads/{}/project-mail", ids[1])
+    )
+    .is_err());
     g.scope = "workspace".into();
     put(&state.db, &g.grant_id, &g, &owner, owner_trust::now()).unwrap();
     assert!(authorize_path(

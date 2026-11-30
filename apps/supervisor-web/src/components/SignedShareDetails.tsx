@@ -295,7 +295,7 @@ export function SignedShareDetails({
 
 /** The owner compares both displays through a trusted channel and explicitly
     confirms. No software comparison can establish that human check. */
-export function SafetyCodeEntry({ name, expected, busy, unavailable, error, onApprove, onStopSharing }: {
+export function SafetyCodeEntry({ name, expected, busy, unavailable, error, onApprove, onStopSharing, mismatchText, stopLabel }: {
   name: string;
   expected: string;
   busy: boolean;
@@ -303,6 +303,9 @@ export function SafetyCodeEntry({ name, expected, busy, unavailable, error, onAp
   error?: string | undefined;
   onApprove: (confirmedCode: string) => void;
   onStopSharing?: (() => void) | undefined;
+  /** What a mismatch means where the check is used (an invitation rather than a share). */
+  mismatchText?: string | undefined;
+  stopLabel?: string | undefined;
 }) {
   useI18n();
   const [mismatch, setMismatch] = useState(false);
@@ -315,7 +318,7 @@ export function SafetyCodeEntry({ name, expected, busy, unavailable, error, onAp
       <button className={button} type="button" disabled={busy || !expected} onClick={() => setMismatch(true)}>{translate('sharing.codeDisagrees')}</button>
       {unavailable ? <ErrorMark kind="unavailable" message={unavailable} /> : error ? <ErrorMark message={error} /> : null}
     </div>
-    {mismatch ? <div role="alert" className="signed-share-problem"><p>{translate('sharing.codeMismatch', { name })}</p>{onStopSharing ? <button className="signed-share-stop" type="button" disabled={busy} onClick={onStopSharing}>{translate('sharing.stopSharing')}</button> : null}</div> : null}
+    {mismatch ? <div role="alert" className="signed-share-problem"><p>{mismatchText ?? translate('sharing.codeMismatch', { name })}</p>{onStopSharing ? <button className="signed-share-stop" type="button" disabled={busy} onClick={onStopSharing}>{stopLabel ?? translate('sharing.stopSharing')}</button> : null}</div> : null}
   </div>;
 }
 
@@ -429,7 +432,7 @@ export function OrphanDeviceGrants({
 }
 
 /** This account's own safety code, the one people who share with it ask for. */
-export function AccountSafetyCode({ revision }: { revision?: unknown }) {
+export function AccountSafetyCode({ revision, hint }: { revision?: unknown; hint?: string }) {
   useI18n();
   const [code, setCode] = useState('');
   const [error, setError] = useState<string>();
@@ -466,7 +469,7 @@ export function AccountSafetyCode({ revision }: { revision?: unknown }) {
             <code className="signed-share-own-code">{code}</code>
             <CopyButton value={code} label={translate('sharing.copyCode')} />
           </p>
-          <p className="text-xs text-[var(--theme-fg-muted)]">{translate('sharing.yourSafetyCodeHint')}</p>
+          <p className="text-xs text-[var(--theme-fg-muted)]">{hint ?? translate('sharing.yourSafetyCodeHint')}</p>
         </>
       ) : (
         !error && <p>{translate('sharing.accountNotConfigured')}</p>

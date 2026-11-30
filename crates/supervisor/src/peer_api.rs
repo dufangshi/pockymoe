@@ -145,6 +145,7 @@ pub(crate) async fn cli(
         device_id: caller.device_id,
         device_name: caller.device_name,
         thread_id: input["fromThreadId"].as_str().map(str::to_owned),
+        project: None,
     };
     match operation.as_str() {
         "info" => {

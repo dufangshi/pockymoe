@@ -45,7 +45,7 @@ export function DesktopMapPage({ visible, mapVisible, revealKey, onOpen }: { vis
   const revealDevice = useCallback((id: string) => { setScope('all'); setFilter(''); surface?.revealInMap(`device:${id}`); }, [surface?.revealInMap]);
   // A device's menu on the map opens the same windows as its card, over the map (issue #114).
   const management = useDeviceActionHost({ onRemoved: id => store.forgetDevice(id), onClosed: () => { void store.refresh(); } });
-  const { manage, renameSupported: relayRenames } = management;
+  const { manage, renameSupported: relayRenames, addToProject } = management;
   const previous = useRef(new Map<string, ThreadMapDevice>());
   const devices = useMemo(() => index.devices.map(device => {
     const workspaces = index.workspaces.filter(workspace => workspace.deviceId === device.id), threads = index.threads.filter(thread => thread.deviceId === device.id);
@@ -85,12 +85,12 @@ export function DesktopMapPage({ visible, mapVisible, revealKey, onOpen }: { vis
     const { metrics, ...extra } = index.extras[device.id] ?? {}; const counts = deviceCounts(index, device.id);
     const compactMetrics = metrics ? [`CPU ${metrics.cpu.usagePercent?.toFixed(0) ?? '—'}%`, `${translate('desktopShell.memory')} ${metrics.memory.usagePercent?.toFixed(0) ?? '—'}%`, ...(metrics.gpus.length ? [`GPU ${metrics.gpus[0]?.usagePercent?.toFixed(0) ?? '—'}%`] : [])].join(' · ') : undefined;
     const value: MapDeviceExtras = { ...extra, ...(compactMetrics ? { metrics: compactMetrics } : {}), runningCount: counts.running, waitingCount: counts.attention,
-      menuItems: deviceActions(device, { navigate, manage: action => manage(device, action), renameSupported: relayRenames && renameSupported.has(device.id), reveal: () => revealDevice(device.id) }),
+      menuItems: deviceActions(device, { navigate, manage: action => manage(device, action), renameSupported: relayRenames && renameSupported.has(device.id), reveal: () => revealDevice(device.id), addToProject: addToProject && (() => addToProject(device)) }),
     };
     return [device.id, value];
   // translate reads the shared locale store; menu labels must refresh with it.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  })), [index, navigate, manage, relayRenames, renameSupported, revealDevice, locale]);
+  })), [index, navigate, manage, relayRenames, renameSupported, revealDevice, locale, addToProject]);
   const navigateThread = useCallback((href: string) => {
     const path = appPathname(href);
     const targetKey = threadKeyFromHref(path);

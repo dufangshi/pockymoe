@@ -118,7 +118,7 @@ export function WorkspacesPage() {
       ? fetchRelayPortal().then(portal => {
         const owned = portal.devices.find(device => device.id === deviceId);
         return {
-          name: owned?.name ?? portal.sharedDevicesWithMe?.find(grant => grant.deviceId === deviceId)?.deviceName ?? '',
+          name: owned?.name ?? portal.sharedDevicesWithMe?.find(grant => grant.deviceId === deviceId)?.deviceName ?? portal.projectDevices?.find(entry => entry.deviceId === deviceId)?.deviceName ?? '',
           owned: Boolean(owned), connected: owned?.connected,
         };
       })

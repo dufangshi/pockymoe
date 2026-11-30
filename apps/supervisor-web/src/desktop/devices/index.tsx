@@ -13,6 +13,8 @@ import { deviceSettingsSections } from '../../components/AppShellSettingsDialog'
 import { usePendingProtection } from '../../components/DeviceSetupProgress';
 import { deviceActions, type DeviceManageAction } from '../../components/managed/deviceActions';
 import { ManagedObjectMenu } from '../../components/managed/ManagedObjectMenu';
+import { DeviceProjectsPanel } from '../../components/projects/DeviceProjectsPanel';
+import { ProjectDevicesList } from '../../components/projects/ProjectDevicesList';
 import { useDeviceActionHost } from '../../components/managed/useDeviceActionHost';
 import { fetchAgentIsolation } from '../../lib/api';
 import { prefetchDeviceSettings } from '../../lib/deviceSettingsPrefetch';
@@ -139,7 +141,7 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   const card = (d: DesktopDevice, bare = false) => {
     const metric = metrics[d.id];
     const cacheLabel = !d.connected || metric?.unavailable || (metric?.partial && saved(d.id, 'today')) ? t('desktopDevices.cachedAge', { age: age(saved(d.id, 'today')?.generatedAt ?? metric?.checkedAt ?? d.lastHeartbeatAt, +now) }) : '';
-    return <DeviceCard key={d.id} bare={bare} device={d} metric={metric} today={summary(d.id, 'today')} history={(metric?.summaries['30d'] ?? partialSummary(index, d.id, '30d', timeZone, now)).daily.slice(-14)} counts={deviceCounts(index, d.id)} cacheLabel={cacheLabel} partial={!saved(d.id, 'today')} loading={Boolean(d.connected && !metric?.summaries.today && !metric?.partial && !metric?.unavailable)} skeleton={stats.skeleton} onUpdate={() => navigate(deviceSettingsHref(d.id, 'device'))} menuItems={deviceActions(d, { navigate, manage: action => management.manage(d, action), renameSupported: management.renameSupported, reveal: () => reveal(d.id) })} isolationRevision={isolationRevision} protectionPending={pendingProtection.has(d.id)} />;
+    return <DeviceCard key={d.id} bare={bare} device={d} metric={metric} today={summary(d.id, 'today')} history={(metric?.summaries['30d'] ?? partialSummary(index, d.id, '30d', timeZone, now)).daily.slice(-14)} counts={deviceCounts(index, d.id)} cacheLabel={cacheLabel} partial={!saved(d.id, 'today')} loading={Boolean(d.connected && !metric?.summaries.today && !metric?.partial && !metric?.unavailable)} skeleton={stats.skeleton} onUpdate={() => navigate(deviceSettingsHref(d.id, 'device'))} menuItems={deviceActions(d, { navigate, manage: action => management.manage(d, action), renameSupported: management.renameSupported, reveal: () => reveal(d.id), addToProject: management.addToProject && (() => management.addToProject!(d)) })} isolationRevision={isolationRevision} protectionPending={pendingProtection.has(d.id)} />;
   };
   // The statistics' own controls: in their own row, except on a computer's overview,
   // where they sit in the page header as before (no row pushes the statistics down).
@@ -170,7 +172,7 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
           {tab === 'overview' ? <>{statusInfo}{refreshButton}</> : null}
           <Link className="relay-button-primary pd-open-device" to={workspacesHref(current.id)}><ArrowRight size={14} aria-hidden />{t('devices.manageOpen')}</Link>
           {/* The device's one menu on its own page (§3); its page is "Device details" already. */}
-          <ManagedObjectMenu name={current.name} items={deviceActions(current, { navigate, manage: action => management.manage(current, action), renameSupported: management.renameSupported, reveal: () => reveal(current.id), details: false })} className="pd-icon-button pd-device-menu" />
+          <ManagedObjectMenu name={current.name} items={deviceActions(current, { navigate, manage: action => management.manage(current, action), renameSupported: management.renameSupported, reveal: () => reveal(current.id), details: false, addToProject: management.addToProject && (() => management.addToProject!(current)) })} className="pd-icon-button pd-device-menu" />
         </div>
       </header>
       {portalDevice ? <DeviceStatusLine device={portalDevice} portal={portal} isolated={isolated} /> : <div className="device-status-line"><DeviceStateMark state={current.connected ? 'online' : 'offline'} /></div>}
@@ -186,7 +188,11 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
           <section className="pd-device-grid is-detail" aria-label={t('desktopDevices.overview')}>{card(current, true)}</section>
           {statistics}
         </> : tab === 'settings' ? <DeviceSettingsTab deviceId={current.id} online={current.connected} onRenamed={() => { setNameSaved(true); void store.refresh(); }} />
-        : <DeviceManagement key={current.id} pane="access" deviceId={current.id} />}
+        : <>
+          {/* Projects the device is attached to come first, then its shares (issue #193). */}
+          <DeviceProjectsPanel key={`projects:${current.id}`} device={current} />
+          <DeviceManagement key={current.id} pane="access" deviceId={current.id} />
+        </>}
       </div>
       {management.windows}
     </div>);
@@ -199,6 +205,8 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
     <div role="tabpanel" id="devices-page-panel-devices" aria-labelledby="devices-page-tab-devices">
     <header className="pd-page-header"><h1>{t('desktopDevices.devices')}</h1><span className="pd-device-count" title={t('desktopDevices.deviceCount', { online: devices.filter(d => d.connected).length, total: devices.length })}>{devices.filter(d => d.connected).length}/{devices.length}</span>{statsControlsInHeader && scoped.length ? <>{scopeControl}{rangeControls}</> : null}<div className="pd-header-actions"><UnprotectedDevicesButton devices={portal?.devices ?? []} /><button aria-controls="add-device-form" className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button>{nameSaved ? <span role="status">{t('desktopDevices.nameSaved')}</span> : null}{statusInfo}{refreshButton}</div></header>
     <section className="pd-device-grid" aria-label={t('desktopDevices.overview')}>{devices.map(d => card(d))}{!devices.length && index.hydrated && !index.refreshing ? <div className="pd-empty"><Monitor size={28} /><h2>{t('desktopDevices.noDevices')}</h2><p>{t('desktopDevices.noDevicesHint')}</p>{/* An empty list offers its first step, as the workspace list does. */}<button className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button></div> : null}</section>
+    {/* Devices of others the account reaches through projects, each via its project (issue #193). */}
+    <ProjectDevicesList entries={index.projectDevices} />
     {/* A phone shows its devices first; the account's statistics fold away below them (issue #115). */}
     {statistics ? narrow ? <details className="pd-stats-fold"><summary className="settings-summary">{t('desktopDevices.statistics')}</summary>{statistics}</details> : statistics : null}
     </div>

@@ -212,8 +212,11 @@ impl Fixture {
         let app = Router::new()
             .merge(routes())
             .merge(crate::org_access::routes())
+            .merge(crate::project_peer::routes())
             .merge(crate::admin::routes())
             .merge(crate::workbench::routes())
+            // The device owner's public key (`owner-account`), which a project member's browser reads.
+            .merge(crate::account::routes())
             .route("/relay/access", get(crate::relay_access))
             .route("/relay/portal", get(crate::portal))
             .route("/relay/devices", get(crate::list_devices))
@@ -778,6 +781,31 @@ async fn invitations_check_safety_codes_both_ways_and_do_not_reveal_accounts() {
         .collect();
     assert_eq!(names, vec![json!("founder"), json!("member")]);
     assert!(members["members"][0].get("accountKeyId").is_none());
+    assert!(members["members"][0].get("accountPublicKey").is_none());
+    // Admins read the key the member's vault holds now with its public key,
+    // which their browsers sign into certificates and roster revisions.
+    let seen = f
+        .ok(
+            Method::GET,
+            &format!("/relay/orgs/{org}/members"),
+            "founder",
+            None,
+        )
+        .await;
+    let member = seen["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["username"] == "member")
+        .unwrap();
+    assert_eq!(member["accountKeyId"], kid("member"));
+    assert_eq!(member["currentAccountKeyId"], kid("member"));
+    assert_eq!(
+        member["accountPublicKey"]
+            .as_str()
+            .map(records::account_key_id),
+        Some(Ok(kid("member")))
+    );
 
     // A key that changes between accepting and approving is refused.
     f.ok(

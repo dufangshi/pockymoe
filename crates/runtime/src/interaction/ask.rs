@@ -78,7 +78,8 @@ pub(super) fn register(
            AND json_extract(q.value,'$.askDelivery')='prompt'
            AND json_extract(q.value,'$.acknowledgedAt') IS NULL
            AND NOT EXISTS (SELECT 1 FROM kv r WHERE r.key GLOB ?4
-               AND json_extract(r.value,'$.inReplyTo')=json_extract(q.value,'$.id')))",
+               AND json_extract(r.value,'$.inReplyTo')=json_extract(q.value,'$.id')
+               AND json_extract(r.value,'$.fromProject') IS NULL))",
         params![
             format!("cli:inbox:{recipient}:*"),
             asker,

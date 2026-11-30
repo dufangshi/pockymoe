@@ -1,11 +1,11 @@
 import { translate } from '@pockymoe/thread-ui/i18n';
-import { ArrowRight, ChartColumn, LayoutDashboard, Lock, Pencil, Plus, Settings, Share2, Trash2 } from 'lucide-react';
+import { ArrowRight, ChartColumn, FolderKanban, LayoutDashboard, Lock, Pencil, Plus, Settings, Share2, Trash2 } from 'lucide-react';
 import type { ManagedAction } from './ManagedObjectMenu';
 import { devicePageHref, deviceSettingsHref } from '../../lib/devicesRoute';
 
 /** The actions that open a window in place, on the page the reader is on. */
 export type DeviceManageAction = 'rename' | 'share' | 'isolate' | 'remove';
-export type DeviceActionId = 'open' | 'new' | 'details' | 'reveal' | 'settings' | DeviceManageAction;
+export type DeviceActionId = 'open' | 'new' | 'details' | 'reveal' | 'settings' | 'project' | DeviceManageAction;
 
 export interface DeviceActionOptions {
   navigate(path: string): void;
@@ -19,12 +19,18 @@ export interface DeviceActionOptions {
   open?: (() => void) | undefined;
   /** False on the device's own page, which is "Device details" already. */
   details?: boolean;
+  /**
+   * "Add to project…", only for an account in an org (most are in none, so the
+   * item would lead nowhere; docs/ui-principles.md §3). Opens its window in place.
+   */
+  addToProject?: (() => void) | undefined;
 }
 
 /**
  * A device's actions, the same on every surface that lists it (the card, the
  * phone row, the row on its own page, the map), in the order shared with
- * `workspaceActions`: open and start work, then rename / share / isolate, then
+ * `workspaceActions`: open and start work, then rename / share / add to project /
+ * isolate, then
  * settings, and removal last, behind a separator.
  */
 export function deviceActions(device: { id: string; name: string; connected: boolean }, options: DeviceActionOptions): ManagedAction[] {
@@ -39,6 +45,7 @@ export function deviceActions(device: { id: string; name: string; connected: boo
     ...(options.reveal ? [{ id: 'reveal', label: translate('desktopDevices.revealInMap'), icon: <LayoutDashboard />, onSelect: options.reveal }] : []),
     { id: 'rename', label: translate('devices.manageRename'), icon: <Pencil />, onSelect: () => options.manage('rename'), ...unavailable(options.renameSupported === false ? translate('desktopDevices.renameUnsupported') : undefined) },
     { id: 'share', label: translate('devices.manageShare'), icon: <Share2 />, onSelect: () => options.manage('share') },
+    ...(options.addToProject ? [{ id: 'project', label: translate('projects.addToProject'), icon: <FolderKanban />, onSelect: options.addToProject }] : []),
     { id: 'isolate', label: translate('devices.manageIsolate'), icon: <Lock />, onSelect: () => options.manage('isolate') },
     // Settings are the Settings tab of the device's page, its one home (issue #115).
     { id: 'settings', label: translate('devices.manageSettings'), icon: <Settings />, onSelect: () => options.navigate(deviceSettingsHref(device.id)) },

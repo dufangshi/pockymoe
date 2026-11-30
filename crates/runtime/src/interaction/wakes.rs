@@ -89,7 +89,8 @@ fn open_questions_to(
            AND json_extract(q.value,'$.kind')='question'
            AND json_extract(q.value,'$.acknowledgedAt') IS NULL
            AND NOT EXISTS (SELECT 1 FROM kv r WHERE r.key GLOB ?3
-               AND json_extract(r.value,'$.inReplyTo')=json_extract(q.value,'$.id'))
+               AND json_extract(r.value,'$.inReplyTo')=json_extract(q.value,'$.id')
+               AND json_extract(r.value,'$.fromProject') IS NULL)
          ORDER BY json_extract(q.value,'$.createdAt') LIMIT 5",
     )?;
     let rows = stmt
@@ -588,6 +589,18 @@ impl Supervisor {
             }
             let mut lines = Vec::new();
             for message in mail.iter().take(MAIL_PREVIEWS) {
+                // Another account's mail: no subject, text or names in the
+                // prompt, only what it is and where to read it.
+                if !message["fromProject"].is_null() {
+                    lines.push(format!(
+                        "- {} project mail from {} · message {}\n  (written by another account; read it with `pockymoe inbox read {}`)",
+                        message["kind"].as_str().unwrap_or("status"),
+                        message["replyTo"].as_str().unwrap_or("another device"),
+                        message["id"].as_str().unwrap_or(""),
+                        message["id"].as_str().unwrap_or(""),
+                    ));
+                    continue;
+                }
                 let from = message["fromThreadId"].as_str();
                 let sender = match from {
                     Some(thread) => {
@@ -596,7 +609,7 @@ impl Supervisor {
                             Some(remote) => remote.to_string(),
                             None => thread.to_string(),
                         };
-                        match name {
+                        match name.map(|n| super::peer::display_name(&n)) {
                             Some(name) => format!("{name} [{address}]"),
                             None => address,
                         }

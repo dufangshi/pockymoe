@@ -82,6 +82,8 @@ import {
 } from '../../../../packages/shared/src/index';
 import { appSettingsSections, useAppSettingsChrome } from '../components/AppShellSettingsDialog';
 import { IndexedDeviceSwitcher } from '../components/DeviceSwitcher';
+import { ThreadProjectBadge } from '../components/projects/ThreadProjectBadge';
+import { ThreadProjectMail } from '../components/projects/ThreadProjectMail';
 import { DesktopStoreContext } from '../desktop/data/context';
 import { OpenFullPageButton } from '../components/OpenFullPageButton';
 import { useAppShellNav } from '../components/AppShellNavContext';
@@ -3854,8 +3856,12 @@ export function ThreadDetailPage() {
     ? mergeGoalHistory(goalHistory, currentGoal)
     : normalizeGoalHistory(goalHistory);
   const relayAccessBadge = useMemo(
-    () =>
-      relayAccess?.kind === 'shared' ? (
+    () => <>
+      {/* Others reach this conversation through a project: the project says so, for its members and for the owner (issue #193). */}
+      <ThreadProjectBadge access={relayAccess} deviceId={relayRouteDeviceId ?? null} workspaceId={detail?.workspace.id ?? null} />
+      {/* Another account's threads wrote to this one through a project: its owner reads that mail here (issue #195). */}
+      <ThreadProjectMail access={relayAccess} deviceId={relayRouteDeviceId ?? null} threadId={detail?.thread.id ?? null} />
+      {relayAccess?.kind === 'shared' ? (
         <div
           className="host-secondary-button inline-flex max-w-[10rem] items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium sm:max-w-[16rem]"
           title={`${relayThreadAccessLabel(relayAccess.threadAccess)} / ${relayWorkspaceAccessLabel(relayAccess.workspaceAccess)}`}
@@ -3866,8 +3872,9 @@ export function ThreadDetailPage() {
             {relayWorkspaceAccessLabel(relayAccess.workspaceAccess)}
           </span>
         </div>
-      ) : null,
-    [relayAccess, i18nLocale],
+      ) : null}
+    </>,
+    [relayAccess, i18nLocale, relayRouteDeviceId, detail?.workspace.id, detail?.thread.id],
   );
   const threadActionsButton = <div>
     {relayThreadIsOwner && relayRouteDeviceId && <HostFeatureGate feature="previews"><button aria-label={translate("workbench.portMappings")} title={translate("workbench.portMappings")} onClick={() => setPortsOpen(true)}><Network data-icon="ports" /></button></HostFeatureGate>}

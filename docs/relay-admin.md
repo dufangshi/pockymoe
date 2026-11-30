@@ -111,8 +111,12 @@ through); enabling it again allows them. Like revoking a share, it cannot
 remove signed records from devices. Creating, disabling and enabling are admin
 actions in the log.
 
-The console has no Organizations section yet; these are API routes
-(`/relay/admin/orgs`, below).
+The console's **Organizations** section (`?tab=orgs`, under "More" on a
+phone) lists them in the console's table with search and sorting, creates one
+(**Create organization**: a name and the first admin's username or email) and
+disables or enables one from its row's menu, after a confirmation that says
+what disabling does. It uses the API routes below (`/relay/admin/orgs`); code in
+`apps/supervisor-web/src/pages/relayAdmin/OrgsPage.tsx`.
 
 ## Server
 
