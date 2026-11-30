@@ -11,7 +11,7 @@ import { fetchRelayAccess, fetchThreads, fetchWorkspace, fetchWorkspaces, fetchW
 import { newThreadScope, workspaceShare } from '../lib/shareRules';
 import { currentNewThreadHref, currentRelayDeviceIdFromPath, currentWorkspacesHref, relayDeviceIdFromPath, threadIdFromPath } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread, threadKeyFromHref } from '../lib/openingThread';
-import { hasPreparedThread } from './ThreadDetailPage';
+import { hasPreparedThread } from './threadCaches';
 import { useAppShellNav } from '../components/AppShellNavContext';
 import { RecentThreadMenu } from '../components/RecentThreadMenu';
 import { TourLauncherButton } from '../components/onboarding/TourProvider';

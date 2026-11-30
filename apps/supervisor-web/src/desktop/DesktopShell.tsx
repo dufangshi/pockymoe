@@ -7,7 +7,7 @@ import { AppShellNavContext, useAppShellNav } from '../components/AppShellNavCon
 import { appPathname, appUrl } from '../lib/webBase';
 import { relayDeviceIdFromPath, threadHref, threadIdFromPath } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
-import { hasPreparedThread } from '../pages/ThreadDetailPage';
+import { hasPreparedThread } from '../pages/threadCaches';
 import { useDesktopSelector, useDesktopStore } from './data';
 import { ActivitySection } from './ActivitySection';
 import { ClientUpdateButton } from './ClientUpdateButton';

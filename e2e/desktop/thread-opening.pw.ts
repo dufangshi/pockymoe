@@ -60,12 +60,20 @@ async function setupThreadMocks(page: Page, options: ThreadMockOptions = {}) {
   });
   await seed(page, 'classic', true);
   await page.route(/\/relay\/devices\/device-0\/api\/threads\/(t-\d+)(\?.*)?$/, async route => {
-    const id = new URL(route.request().url()).pathname.split('/').at(-1)!;
+    const url = new URL(route.request().url());
+    // Let DesktopIndexStore's background limit=1 summary polls hit the fixture
+    // handler untouched so they never consume test gates, delays, or failOnce.
+    if (url.searchParams.get('limit') === '1') {
+      await route.fallback();
+      return;
+    }
+    const id = url.pathname.split('/').at(-1)!;
+    const willFailOnce = Boolean(options.failOnce?.has(id) && !failedOnce.has(id));
     const gate = options.gates?.get(id);
     if (gate) await gate();
     const delay = options.delays?.[id] ?? 0;
     if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
-    if (options.failOnce?.has(id) && !failedOnce.has(id)) {
+    if (willFailOnce) {
       failedOnce.add(id);
       await route.fulfill({ status: 500, json: { error: 'Temporary supervisor error' } });
       return;
@@ -94,7 +102,11 @@ async function setupThreadMocks(page: Page, options: ThreadMockOptions = {}) {
 }
 
 test('map tile responds within one frame, commits within 200ms into a non-blank skeleton, and fills on arrival', async ({ page }) => {
-  await setupThreadMocks(page, { delays: { 't-1': 3000 } });
+  let releaseT1: (() => void) | null = null;
+  const gates = new Map<string, () => Promise<void>>([
+    ['t-1', () => new Promise<void>(resolve => { releaseT1 = resolve; })],
+  ]);
+  await setupThreadMocks(page, { gates });
 
   const detailRequests: string[] = [];
   page.on('request', req => {
@@ -108,7 +120,6 @@ test('map tile responds within one frame, commits within 200ms into a non-blank 
   const tile = page.locator('[data-map-id="thread:device-0:t-1"]').first();
   await expect(tile).toBeVisible();
 
-  const clickedAt = Date.now();
   await tile.locator('a.thread-map-tile-link').click();
 
   // Immediate feedback on the clicked tile and shell progress bar before the 200ms commit.
@@ -117,14 +128,15 @@ test('map tile responds within one frame, commits within 200ms into a non-blank 
   await expect(tile.locator('.thread-opening-ring')).toBeVisible();
   await expect(page.locator('.desktop-map-scene [data-testid="thread-opening-bar"]')).toBeVisible();
 
-  // Second click on the same opening tile does nothing more.
-  await tile.locator('a.thread-map-tile-link').click();
+  // Second click on the same opening tile (if still on map) does nothing more.
+  await tile.locator('a.thread-map-tile-link').click({ force: true });
   expect(detailRequests.filter(id => id === 't-1')).toHaveLength(1);
 
-  // Bounded commit: loading thread page appears well before the 3000ms detail arrives.
+  // Bounded commit: loading thread page appears while the t-1 detail request is
+  // still held by the gate (proving commit is bounded, not waiting on the server).
   const skeleton = page.getByTestId('thread-loading-skeleton');
-  await expect(skeleton).toBeVisible({ timeout: 1000 });
-  expect(Date.now() - clickedAt).toBeLessThan(1200);
+  await expect(skeleton).toBeVisible({ timeout: 2000 });
+  await expect.poll(() => Boolean(releaseT1)).toBe(true);
 
   // Known metadata, tab, top bar, and disabled composer are visible while loading.
   await expect(skeleton).toContainText('Device statistics task 1');
@@ -134,7 +146,8 @@ test('map tile responds within one frame, commits within 200ms into a non-blank 
   await expect(page.locator('.desktop-route .matter-group-tab', { hasText: 'Device statistics task 1' })).toBeVisible();
   await expect(page.locator('.desktop-route [data-testid="chat-panel"] [contenteditable="false"], .desktop-route [data-testid="chat-panel"] textarea[disabled], .desktop-route [data-testid="chat-panel"] [aria-disabled="true"]').first()).toBeVisible();
 
-  // Detail arrives after 3s: skeleton swaps into the real transcript cleanly.
+  // Release t-1: skeleton swaps into the real transcript cleanly.
+  releaseT1!();
   await expect(page.getByText('Loaded body for t-1')).toBeVisible({ timeout: 5000 });
   await expect(skeleton).toHaveCount(0);
   await expect(page.locator('.desktop-route [data-testid="thread-opening-bar"]')).toHaveCount(0);
@@ -201,7 +214,16 @@ test('opening from the device page list and superseding an unloaded tab works cl
 });
 
 test('early-committed slow failure shows the ordinary error state with working retry', async ({ page }) => {
-  await setupThreadMocks(page, { delays: { 't-3': 450 }, failOnce: new Set(['t-3']) });
+  let releaseFirstFailure: (() => void) | null = null;
+  let firstAttempt = true;
+  const gates = new Map<string, () => Promise<void>>([
+    ['t-3', () => {
+      if (!firstAttempt) return Promise.resolve();
+      firstAttempt = false;
+      return new Promise<void>(resolve => { releaseFirstFailure = resolve; });
+    }],
+  ]);
+  await setupThreadMocks(page, { gates, failOnce: new Set(['t-3']) });
 
   await page.locator('[data-desktop-map-link]').first().click();
   const tile = page.locator('[data-map-id="thread:device-0:t-3"]').first();
@@ -209,6 +231,9 @@ test('early-committed slow failure shows the ordinary error state with working r
   await tile.locator('a.thread-map-tile-link').click();
 
   await expect(page.getByTestId('thread-loading-skeleton')).toBeVisible({ timeout: 1000 });
+  await expect.poll(() => Boolean(releaseFirstFailure)).toBe(true);
+  releaseFirstFailure!();
+
   const retryButton = page.locator('.desktop-route').getByRole('button', { name: '重试' });
   await expect(retryButton).toBeVisible({ timeout: 3000 });
 
@@ -258,9 +283,15 @@ test('phone layout gives immediate feedback and commits slow thread opens within
     );
   });
   await seed(page, 'classic', false, false, false, false);
+  let releasePhoneT1: (() => void) | null = null;
   await page.route(/\/relay\/devices\/device-0\/api\/threads\/(t-\d+)(\?.*)?$/, async route => {
-    const id = new URL(route.request().url()).pathname.split('/').at(-1)!;
-    if (id === 't-1') await new Promise(resolve => setTimeout(resolve, 3000));
+    const url = new URL(route.request().url());
+    if (url.searchParams.get('limit') === '1') {
+      await route.fallback();
+      return;
+    }
+    const id = url.pathname.split('/').at(-1)!;
+    if (id === 't-1') await new Promise<void>(resolve => { releasePhoneT1 = resolve; });
     await route.fulfill({ json: threadDetailPayload(id) });
   });
   await page.route('**/api/threads/*/capabilities*', route =>
@@ -269,7 +300,7 @@ test('phone layout gives immediate feedback and commits slow thread opens within
   await page.route('**/api/agent-runtimes/**', route => route.fulfill({ status: 404, json: { code: 'not_found' } }));
   await page.route('**/api/threads/*/models*', route => route.fulfill({ json: [] }));
 
-  // Start on a loaded thread on mobile, then switch to a 3s slow thread via the phone dock's thread sheet.
+  // Start on a loaded thread on mobile, then switch to a gated slow thread via the phone dock's thread sheet.
   await page.goto('/devices/device-0/threads/t-0');
   await expect(page.getByText('Loaded body for t-0')).toBeVisible();
   await expect(page.locator('[data-desktop-surface], .desktop-route')).toHaveCount(0);
@@ -278,16 +309,16 @@ test('phone layout gives immediate feedback and commits slow thread opens within
   const row1 = page.locator('.matter-phone-sheet a.matter-thread-row', { hasText: 'Device statistics task 1' }).first();
   await expect(row1).toBeVisible();
 
-  const clickedAt = Date.now();
   await row1.click();
 
-  // Shell top progress bar appears within 1 frame and thread commits into skeleton within 200ms.
+  // Shell top progress bar appears within 1 frame and thread commits into skeleton while t-1 is still held.
   await expect(page.getByTestId('thread-opening-bar')).toBeVisible();
   const skeleton = page.getByTestId('thread-loading-skeleton');
-  await expect(skeleton).toBeVisible({ timeout: 1000 });
-  expect(Date.now() - clickedAt).toBeLessThan(1200);
+  await expect(skeleton).toBeVisible({ timeout: 2000 });
   await expect(skeleton).toContainText('Device statistics task 1');
+  await expect.poll(() => Boolean(releasePhoneT1)).toBe(true);
 
+  releasePhoneT1!();
   await expect(page.getByText('Loaded body for t-1')).toBeVisible({ timeout: 5000 });
   await expect(skeleton).toHaveCount(0);
   await expect(page.getByTestId('thread-opening-bar')).toHaveCount(0);

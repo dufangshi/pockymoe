@@ -6,7 +6,7 @@ import { PersistentWorkbenchNavigation } from '@pockymoe/thread-ui';
 import { fetchRelaySession } from '../lib/api';
 import { relayDeviceIdFromPath, threadHref, threadIdFromPath } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
-import { hasPreparedThread } from '../pages/ThreadDetailPage';
+import { hasPreparedThread } from '../pages/threadCaches';
 import { appPathname } from '../lib/webBase';
 import { useAppShellNav } from '../components/AppShellNavContext';
 import { DesktopIndexStore, DesktopStoreContext } from './data';

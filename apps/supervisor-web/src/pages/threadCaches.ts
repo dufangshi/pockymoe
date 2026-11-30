@@ -34,3 +34,8 @@ export function rememberThreadDetail(cache: ReturnType<typeof getThreadCaches>, 
   cache.recentThreadDetails.delete(key); cache.recentThreadDetails.set(key, detail);
   while (cache.recentThreadDetails.size > 12) cache.recentThreadDetails.delete(cache.recentThreadDetails.keys().next().value!);
 }
+/** True when a thread's initial detail page is already warm in the bounded cache. */
+export function hasPreparedThread(threadId: string, deviceId: string | null) {
+  const caches = getThreadCaches();
+  return caches.recentThreadDetails.has(`${deviceId ?? 'local'}:${threadId}`);
+}

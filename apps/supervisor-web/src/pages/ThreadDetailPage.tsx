@@ -8,7 +8,7 @@ import { buildTurnChangesSource } from '../components/git/turnChanges';
 import { RewindDialog } from '../components/git/RewindDialog';
 import { RelayUserMenu } from '../components/RelayUserMenu';
 import { useRetainedRouteActive } from '../desktop/context';
-import { getThreadCaches, rememberThreadDetail } from './threadCaches';
+import { getThreadCaches, hasPreparedThread, rememberThreadDetail } from './threadCaches';
 import { useDesktopSurface, useDesktopWorkbench } from '../desktop/context';
 import { TurnNotification } from '../components/TurnNotification';
 import { useBrowserStateKey } from '../lib/browserStateScope';
@@ -258,12 +258,7 @@ const EMPTY_ANSWERED_REQUEST_NOTES: NonNullable<
 const EMPTY_ACTIVITY_NOTES: NonNullable<ThreadDetailDto['activityNotes']> = [];
 const EMPTY_PENDING_STEERS: NonNullable<ThreadDetailDto['pendingSteers']> = [];
 const RECENT_PREPARE_ERROR_TTL_MS = 5_000;
-/** True when a thread's initial detail page is already warm in the bounded cache. */
-export function hasPreparedThread(threadId: string, deviceId: string | null) {
-  const caches = getThreadCaches();
-  const key = `${deviceId ?? 'local'}:${threadId}`;
-  return caches.recentThreadDetails.has(key);
-}
+export { hasPreparedThread } from './threadCaches';
 /** Prime the existing bounded detail cache before revealing an unseen thread.
  * Bounded callers commit early if this takes longer than the 200ms threshold;
  * failures are recorded once so an early-settled error reaches the error view

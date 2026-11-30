@@ -25,7 +25,7 @@ import { translate } from '@pockymoe/thread-ui/i18n';
 import { relayModeActive, request } from '../lib/api';
 import { relayDeviceIdFromPath, threadHref, threadIdFromPath, threadsHref, workspacesHref } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread, useOpeningThread } from '../lib/openingThread';
-import { hasPreparedThread } from '../pages/ThreadDetailPage';
+import { hasPreparedThread } from '../pages/threadCaches';
 import { appPathname, appUrl } from '../lib/webBase';
 import { workbenchThreadStatus } from '../pages/useWorkbenchNavigation';
 
