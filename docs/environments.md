@@ -10,6 +10,38 @@ proofs, inspection, verified stopping of fenced writers and worker exec stdio.
 Agent work uses the Supervisor worker transport; the worker has no Docker access.
 An unavailable environment never requests host execution.
 
+## Local Dokploy discovery, one-step connect and updates
+
+When Dokploy runs on the same Linux host, Pockymoe discovers it automatically
+through the local Docker CLI/socket (`GET /api/environments/dokploy/status`)
+without asking the owner for URLs, environment IDs or image names:
+
+- **Status detection**: classifies local Dokploy as `notInstalled`, `stopped`,
+  `running`, or `unsupportedVersion` against the validated range
+  (`0.30.x`, i.e. `>=0.30.0, <0.31.0`, validated on `v0.30.6`), preferring the primary Swarm
+  service over unrelated fixture containers, and reports Docker availability,
+  storage driver, whether the default harness image is pulled locally, host CPU
+  and memory defaults, and safe default `allowedRoots` (dev home, workspace root
+  and workspace parents — never `$HOME` itself).
+- **One-step connect (`POST /api/environments/dokploy/connect`)**: Dokploy uses
+  `better-auth` API keys and does not expose unauthenticated local key minting,
+  so the owner pastes one API key (with a link to
+  `${localUrl}/dashboard/settings/profile`). The Supervisor verifies the key,
+  finds or creates a dedicated `Pockymoe` project/environment in Dokploy, and
+  saves sensible defaults (pinned image `pockymoe-environment-api:2026-11-07`,
+  local socket, host-sized CPU/memory defaults, default `allowedRoots`, empty
+  outbound egress). The API key is write-only and never returned or logged.
+- **Management jobs**: owner-only endpoints run fixed commands and report
+  status/logs on `dokploy/status`: Linux-only official installation
+  (`POST /api/environments/dokploy/install`), validated Swarm service update
+  (`POST /api/environments/dokploy/update`, running
+  `docker service update --force --image dokploy/dokploy:<version> <service>`
+  with a confirmation warning that running Dokploy services and isolated
+  environments may restart), and explicit versioned image pull
+  (`POST /api/environments/dokploy/pull-image`). Manual/remote Dokploy URLs,
+  environment IDs, Docker sockets, allowed roots, outbound domains and device
+  budgets remain editable under **Advanced settings**.
+
 ## Connections and storage
 
 A connection selects an existing Dokploy environment, an explicitly versioned
@@ -87,7 +119,28 @@ and memory budgets apply across owned active or uncertain resources, in
 addition to configured host CPU/memory reserves. Limits are inspected on the
 actual container, alongside mounts, ownership labels and security settings,
 before the state becomes `running`. `observedLimits` records that result.
-Ordinary bind storage has no disk hard quota; `diskQuotaSupported` is `false`.
+When creating an environment, name, CPU and memory are all optional: omitting
+name generates `<workspace>-<short-id>`, and omitting CPU or memory inherits
+the connection's defaults without ever disabling mandatory cgroup limits.
+Disk defaults to the maximum available host storage without pre-allocation;
+ordinary Docker bind storage has no enforceable hard disk quota
+(`diskQuotaSupported` is `false`), and explicit `diskBytes` limits are rejected
+rather than silently ignored.
+
+Extra host directories (`extraMounts`) may be attached read-only or read-write
+at their original absolute path. `POST /api/environments/validate-path`
+validates paths live on the device (`exists`, `notFound`, `notDirectory`,
+`outsideAllowedRoots`, `forbidden`, `invalid`). For a valid directory outside
+`allowedRoots`, the owner can confirm a one-click extension
+(`POST /api/environments/connections/{id}/allow-root`) that monotonically adds
+that canonical directory to `allowedRoots`. Forbidden paths (Supervisor
+sidecar/DB/config, `$HOME` itself, `.config`, `.ssh`, `.gnupg`, `.aws`,
+`.docker`, `.kube`, Docker sockets and reserved container paths `/pockymoe`,
+`/opt/pockymoe`, `/credentials`, `/tmp`, `/run`) remain forbidden for everyone.
+Read-only extra mounts verify storage identity by device/inode metadata without
+writing probe files into the source directory. Standalone environments created
+from Settings (`threadId` empty) can later be adopted and bound to an idle
+thread in the same workspace.
 
 ## Lifecycle and recovery
 
@@ -161,23 +214,51 @@ environment HTTP routes, enforces thread authorization and idle/native-session
 changes, and revokes worker capabilities before lifecycle transitions. The
 provider does not register HTTP routes or start the worker gateway itself.
 
-## Thread entry and execution compatibility
+## Thread entry, direct CLI creation and execution compatibility
 
-The default workflow is agent-first. `pockymoe environment connections` discovers
-non-secret connection policy for the authenticated thread. `environment request
---spec FILE --request-id ID` submits metadata and returns immediately; `requests`,
-`show ID` and `cancel ID` inspect/revoke its receipt. The spec includes resources,
-exact HTTPS hosts, optional credential source/target/RO-RW/config pointers and an
-untrusted handoff. Thread, workspace, selected worktree, harness, model and effort
-come from Supervisor records. There is no thread override or agent approve CLI.
-Unknown/secret-value fields are rejected. Proposal validation reads filesystem
-metadata, not credential contents, and does not create a deployed environment.
+The default workflow is direct creation via Web (`新建隔离环境` in Settings or
+the thread dock) or CLI (`pockymoe env`, alias for `pockymoe environment`):
 
-The owner reviews the prepared proposal in the thread's isolation inspector
-(docked beside the conversation, opened from the workbench rail) or Settings →
-Environments and approves/rejects its immutable SHA-256 digest. In the dock the
-request opens in place with its decision pinned at the panel's foot. The
-review states in words where the thread will run, its paths, resources, model,
+- `pockymoe env connections` discovers non-secret connections, device budget and
+  installed harness sign-in options (`signInOptions`).
+- `pockymoe env create [--name N] [--cpu C] [--memory GIB] [--mount PATH[:ro|:rw]] [--sign-in HARNESS[:ro|:rw]] [--egress HOST] [--start]`
+  creates an environment directly with **no owner approval step** when invoked
+  by the owner's machine CLI or by a local Host thread belonging to the device
+  owner. Every flag is optional. Agent-created environments record
+  `createdBy: "agent"` and appear immediately in Settings and the thread dock
+  with every extra mount and sign-in mount visible.
+- `pockymoe env list`, `status [ID]`, `show ID`, `start ID`, `stop ID` and
+  `destroy ID` inspect and control environments. An agent thread sees only
+  environments it owns or inherits, and may start, stop or destroy only its own
+  environment.
+
+Direct agent creation enforces the following boundaries on the device:
+
+1. **No sandbox escape**: threads running inside an isolated environment (or
+   already bound to/inheriting one) cannot create or control environments; the
+   in-container `gateway_cli` allows only read-only `environmentList` and
+   `environmentStatus`.
+2. **Owner lineage only**: remote peers, threads whose lineage contains any
+   `guest` turn, and threads/workspaces reachable by a live share, grant or
+   verified project membership with `threadAccess: "control"` or
+   `canCreateThreads` are refused.
+3. **Owner-only allowed roots & workspace isolation**: extra mounts must exist
+   inside `allowedRoots`, cannot touch forbidden paths, and cannot cross into an
+   agent-isolated workspace. Agents cannot call `allow-root`; an outside-root
+   refusal instructs the agent to ask the owner to allow the directory in
+   Settings.
+4. **Device budget & visibility**: running-count, CPU and memory budgets apply
+   identically to owner and agent creations, and every mounted harness sign-in
+   is recorded in `signInMounts` and displayed in Web.
+
+Older owner-approved same-thread Host-to-container migration requests
+(`pockymoe environment request --spec FILE --request-id ID`, `requests`,
+`cancel ID`) remain supported for migrating an existing Host thread into a fresh
+container session. In that flow, the owner reviews the prepared proposal in the
+thread's isolation inspector or Settings and approves/rejects its immutable
+SHA-256 digest. In the dock the request opens in place with its decision pinned
+at the panel's foot. The review states in words where the thread will run, its
+paths, resources, model,
 per-harness authentication (API broker or native file), every credential
 mapping with its source → target, file/directory and RO/RW, exact HTTPS hosts,
 the migration and the agent's handoff; the full digest and IDs are under
@@ -384,7 +465,25 @@ future remote provider and would require an explicit storage/transport adapter;
 local absolute paths do not become remote mounts.
 
 
-## Optional direct credential grants
+## Harness sign-in mounts (quick picks) and direct credential grants
+
+`GET /api/environments/sign-in-options` inspects installed harnesses on this
+device using filesystem metadata only (never reading credential contents). When
+creating an environment in Web or via `pockymoe env create --sign-in HARNESS`,
+the owner or an owner Host thread can attach installed file-backed sign-ins
+without copying secrets. Every selected mount is stored in `signInMounts` and
+shown on the environment card in Web:
+
+| Harness | Host path | Container target & env pointer | Default mode | Notes |
+| --- | --- | --- | --- | --- |
+| `codex` | `~/.codex/auth.json` (RO) or `~/.codex` (RW) | `/pockymoe/state/codex/auth.json` (`CODEX_HOME=/pockymoe/state/codex`) or `/credentials/codex` (`CODEX_HOME=/credentials/codex`) | **RO** | RO keeps session files in writable `/pockymoe/state/codex` and avoids host daemon sockets/locks; RW enables OAuth refresh when host `~/.codex` has no live sockets. Egress: `auth.openai.com`, `chatgpt.com`. |
+| `claude` | `~/.claude/.credentials.json` (RO) or `~/.claude` (RW) | `/pockymoe/state/claude/.credentials.json` (`CLAUDE_CONFIG_DIR=/pockymoe/state/claude`) or `/credentials/claude` (`CLAUDE_CONFIG_DIR=/credentials/claude`) | **RO** | RO keeps session files in container state; RW enables OAuth refresh. Egress: `api.anthropic.com`, `platform.claude.com`. |
+| `github` (`gh`) | `~/.config/gh` | `/credentials/gh` (`GH_CONFIG_DIR=/credentials/gh`) | **RO** | Requires file-backed `hosts.yml` and `config.yml` schema `version: 1` for RO; optional RW for older schemas. Egress: `github.com`, `api.github.com`. |
+| `gemini` | `~/.gemini` | `/credentials/gemini/.gemini` (`GEMINI_CLI_HOME=/credentials/gemini`) | **RW** | CLI writes session/cache files into its home directory; optional RO toggle supported. Not bundled in the default harness image. |
+| `grok` | `~/.grok` | `/credentials/grok` (`GROK_HOME=/credentials/grok`) | **RW** | Writes session state in its home directory; optional RO toggle supported. Not bundled in the default harness image. |
+| `deepseek` (`dsh`) | `~/.dsh` | `/credentials/deepseek` (`DSH_HOME=/credentials/deepseek`) | **RW** | Writes session state in its home directory; optional RO toggle supported. Not bundled in the default harness image. |
+| `opencode` | `~/.local/share/opencode` | `/credentials/opencode` (`OPENCODE_HOME=/credentials/opencode`) | **RW** | Writes session/storage state in its directory; optional RO toggle supported. Not bundled in the default harness image. |
+| `antigravity`, `cursor`, `copilot` | OS keyring / Keychain | Unsupported | N/A | Credentials live in the OS keyring/Keychain rather than portable files; directory sign-in mounts are rejected and explained plainly in the UI. |
 
 All non-broker credentials are absent by default. Agent proposals may request up
 to 16 existing regular files/directories with exact absolute source/target paths,
