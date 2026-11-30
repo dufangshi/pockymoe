@@ -513,7 +513,30 @@ fn thread_url(value: &str) -> bool {
     value.starts_with("https://") || value.starts_with("http://")
 }
 
+/// `project:DEVICE/THREAD`: a thread on another person's device in a
+/// project (docs/orgs-and-projects.md, "Project messaging"). Only `thread
+/// send` takes it.
+fn project_target(value: &str) -> Result<Option<(String, String)>> {
+    let Some(rest) = value.strip_prefix("project:") else {
+        return Ok(None);
+    };
+    let (device, thread) = rest
+        .split_once('/')
+        .filter(|(device, thread)| !device.is_empty() && !thread.contains('/'))
+        .context("expected project:DEVICE/THREAD with a thread UUID")?;
+    Ok(Some((
+        device.to_owned(),
+        uuid::Uuid::parse_str(thread)
+            .context("project thread target must be a UUID")?
+            .to_string(),
+    )))
+}
+
 fn parse_target(value: &str, device: Option<&str>) -> Result<Option<ThreadTarget>> {
+    ensure!(
+        !value.starts_with("project:"),
+        "project:DEVICE/THREAD targets only take `thread send` (passive inbox mail); see `pockymoe project threads`"
+    );
     ensure!(
         device.is_none_or(|d| !d.trim().is_empty()),
         "device is required"
@@ -791,6 +814,18 @@ impl Client {
         }
         self.request(input).await
     }
+    /// One passive inbox message to a thread on another person's device in a
+    /// project; the Supervisor refuses anything but inbox delivery.
+    async fn project_send(&self, device: &str, thread: &str, body: &Body) -> Result<Value> {
+        let text = body
+            .text()?
+            .context("send requires --text or --text-file")?;
+        self.request(json!({"operation":"send","projectDeviceId":device,"threadId":thread,"text":text,
+            "delivery":body.delivery.as_deref().unwrap_or("inbox"),"fromThreadId":self.from,
+            "notifyOnComplete":body.notify_on_complete,"clientRequestId":body.request_id,"subject":body.subject,
+            "kind":body.kind,"inReplyTo":body.in_reply_to,"interruptReason":body.interrupt_reason,"topicKey":body.topic_key}))
+            .await
+    }
     pub async fn thread(&self, command: ThreadCommand) -> Result<Value> {
         match command {
             ThreadCommand::Rewind{id,turn_id,restore_files,drop_queued}=>self.request(json!({"operation":"threadRewind","threadId":self.id(&id).await?,"turnId":turn_id,"restoreFiles":restore_files,"dropQueued":drop_queued,"fromThreadId":self.from})).await,
@@ -821,7 +856,14 @@ impl Client {
                 if let Some(workspace) = workspace { input["workspaceId"] = json!(workspace); }
                 self.request(input).await
             }
-            ThreadCommand::Send { id, device, attach, body } => self.send(&self.target(&id, device.as_deref()).await?, &attach, &body, "inbox").await,
+            ThreadCommand::Send { id, device, attach, body } => {
+                if let Some((device_id, thread)) = project_target(&id)? {
+                    ensure!(device.is_none(), "--device does not apply to a project:DEVICE/THREAD target");
+                    ensure!(attach.is_empty(), "project messages carry no attachments");
+                    return self.project_send(&device_id, &thread, &body).await;
+                }
+                self.send(&self.target(&id, device.as_deref()).await?, &attach, &body, "inbox").await
+            }
             ThreadCommand::Wait { ids, any, timeout, wake } => {
                 let mut resolved = Vec::new();
                 for id in &ids { resolved.push(self.id(id).await?); }
@@ -1313,6 +1355,25 @@ mod tests {
     }
 
     #[test]
+    fn project_targets_name_a_device_and_a_thread_uuid_and_only_send_takes_them() {
+        assert_eq!(
+            project_target(&format!("project:Desk Top/{THREAD}")).unwrap(),
+            Some(("Desk Top".into(), THREAD.into()))
+        );
+        assert_eq!(project_target(&format!("Desk/{THREAD}")).unwrap(), None);
+        for bad in [
+            "project:",
+            "project:/x",
+            "project:dev/not-a-uuid",
+            "project:dev/a/b",
+        ] {
+            assert!(project_target(bad).is_err(), "{bad}");
+        }
+        let error = parse_target(&format!("project:dev/{THREAD}"), None).unwrap_err();
+        assert!(error.to_string().contains("only take `thread send`"));
+    }
+
+    #[test]
     fn peer_cli_parses_qualified_ids_urls_and_local_names() {
         assert_eq!(
             parse_target(THREAD, None).unwrap().unwrap(),
@@ -1426,6 +1487,61 @@ mod tests {
             },
             task,
         )
+    }
+
+    #[tokio::test]
+    async fn a_project_target_sends_one_inbox_message_from_the_calling_thread() {
+        use clap::Parser;
+        let (client, task) = mock_client(vec![json!({"delivery":"inbox"})]).await;
+        let cli = crate::Cli::try_parse_from([
+            "pockymoe",
+            "thread",
+            "send",
+            &format!("project:Desk/{THREAD}"),
+            "--text",
+            "Is the schema final?",
+            "--kind",
+            "question",
+            "--subject",
+            "Schema",
+        ])
+        .unwrap();
+        let crate::Commands::Thread { command } = cli.command else {
+            panic!("expected thread")
+        };
+        client.thread(command).await.unwrap();
+        let requests = task.await.unwrap();
+        assert_eq!(requests.len(), 1, "no info or resolve round trip");
+        let sent = &requests[0];
+        assert_eq!(sent["operation"], "send");
+        assert_eq!(sent["projectDeviceId"], "Desk");
+        assert_eq!(sent["threadId"], THREAD);
+        assert_eq!(sent["delivery"], "inbox");
+        assert_eq!(sent["fromThreadId"], THREAD);
+        assert_eq!(sent["kind"], "question");
+        assert!(sent.get("deviceId").is_none());
+        // Attachments and --device do not apply.
+        let (client, _task) = mock_client(vec![]).await;
+        let error = client
+            .thread(ThreadCommand::Send {
+                id: format!("project:Desk/{THREAD}"),
+                device: None,
+                attach: vec!["/tmp/x".into()],
+                body: crate::Cli::try_parse_from([
+                    "pockymoe", "thread", "send", "x", "--text", "t",
+                ])
+                .ok()
+                .and_then(|c| match c.command {
+                    crate::Commands::Thread {
+                        command: ThreadCommand::Send { body, .. },
+                    } => Some(body),
+                    _ => None,
+                })
+                .unwrap(),
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no attachments"));
     }
 
     #[tokio::test]
