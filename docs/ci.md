@@ -93,8 +93,9 @@ gates. Do not invoke a release dry-run as a routine check of a CI-only change.
 deployment: a push to `main` that changes the Web, its packages, the setup scripts
 or `thread-ui.sha` builds the static Web UI with the shared UI at that pinned SHA,
 checks it with `scripts/check-static-web.mjs` and publishes it to GitHub Pages. It
-can also be dispatched manually from `main`. `relay-deploy.yml` builds and deploys
-only the relay.
+can also be dispatched manually from `main`. `relay-deploy.yml` deploys only the
+relay: dispatched by hand it builds the executable itself; as the relay step of a
+runtime release it takes the Linux x64 executable that release already built.
 
 The isolated chat-image pipeline has its own config and starts a real API-only
 relay, static Web build and fake-harness Supervisor. Run it with assigned ports
@@ -133,13 +134,40 @@ it does not relink the full Supervisor test binary in release mode. Ancestor,
 four-platform, hash/version, bootstrap, address and immutability gates remain
 mandatory. No npm publication job remains.
 
+A release that changes relay code deploys the relay itself, before publishing.
+`relay=auto` (the default) compares the release with the commit the relay runs,
+which `scripts/relay-deployed.py` reads from the newest run whose `Deploy Rust
+relay` job succeeded, and deploys when `crates/relay`, `crates/protocol`, the
+relay proxy scripts or `relay-deploy.yml` changed, or when that commit cannot be
+found or compared. `relay=deploy` and `relay=skip` force the choice. The relay
+step waits for the test gate and the native builds, runs beside asset assembly,
+and the publish job waits for it: a failed relay deployment publishes nothing.
+
+`scripts/ship.py release` drives the whole release from a branch or from main:
+preflight (no other release in flight, clean tree, shared UI pin on its main),
+merge of main, next free version, notes from `changes/*.md`, pull request with
+auto-merge, the gate, the dispatch, the run, and verification of the published
+assets, checksum and version. It polls every few seconds and stops at the first
+failed check, conflict or failed job. The version, `Cargo.lock`'s own package
+versions and `docs/runtime-release-notes.md` are written only there; pull
+requests describe their user-visible change in a `changes/<name>.md` fragment
+([format](../changes/README.md)).
+
 ## Publication aggregates
 
 Runtime publication and relay deployment require `PR checks complete` on the
 exact final SHA from the trusted main push workflow. Client publication similarly
 requires `Client checks complete` in the client repository. The latest run attempt
-must have a successful aggregate; missing, pending, failed or unqueryable results
-block publication. A separate non-required quarantine failure is ignored by this
+must have a successful aggregate; missing, failed or unqueryable results
+block publication.
+
+While the push run on main has not finished, the aggregate of the pull request
+that was merged as that commit counts instead, when the pull request came from
+this repository, targeted main, and its head has the same tree as the merge
+commit: its checks already saw exactly these files. This holds when the branch
+contained main when it merged, which `ship.py` arranges. A push run that
+finished without a successful aggregate blocks publication whatever the pull
+request reported. A separate non-required quarantine failure is ignored by this
 gate. Branch protection is a repository setting and these workflows do not change it.
 
 An emergency `allow_unchecked_ci` dispatch reason (client CLI:

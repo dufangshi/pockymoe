@@ -32,7 +32,8 @@ checked out at `pockymoe-thread-ui/`. Documentation index: [docs/README.md](docs
 - Follow the [release-runtime skill](.agents/skills/release-runtime/SKILL.md) for runtime releases and installed-version problems. GitHub Releases are authoritative. A release is immutable and contains every platform; do not publish npm packages.
 - The Windows Device Manager is released independently. Bump or release it only when its own UI, installer, tray/startup or self-update behavior changes, never for a runtime fix, and mark its releases `--latest=false`.
 - The public Web UI is a GitHub Pages site that `pages-deploy.yml` builds on pushes to `main` with the shared UI at the SHA in `thread-ui.sha`; the relay is API-only.
-- After a Web or shared UI change, push the shared UI and update `thread-ui.sha` on `main`; after a relay change, dispatch `relay-deploy.yml` from `main`.
+- After a Web or shared UI change, push the shared UI and update `thread-ui.sha` on `main`. A runtime release deploys the relay itself when relay code changed; dispatch `relay-deploy.yml` from `main` only for a relay change that ships without a release.
+- Do not edit the version or `docs/runtime-release-notes.md` in a pull request. Describe a user-visible change in `changes/<name>.md` ([format](changes/README.md)); `python3 scripts/ship.py release` writes the version and the notes when it cuts the release.
 - Update a running Supervisor through its management Check/Update API (Settings), not by replacing its executable or killing it.
 
 ## Documentation and notes

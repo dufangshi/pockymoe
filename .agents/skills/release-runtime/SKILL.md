@@ -17,18 +17,34 @@ GitHub Releases 是 runtime 的权威版本。不要发布新的 runtime/npm 包
 
 记录 runtime 候选提交、稳定版本和共享 UI 的完整已发布 SHA。共享 UI origin 必须为 `dufangshi/pockymoe-thread-ui-rust`。若别人还在修改 checkout，用独立 worktree，不能把未授权的其它改动顺手发布。
 
-核对 GitHub 已有版本，使用 `node scripts/set-version.mjs VERSION` 更新 root/Cargo 版本并同步 Cargo.lock。所有四个平台必须同一不可变版本；不要改 Windows Device Manager 版本或 seed。它的独立 release 必须 `--latest=false`，保留 runtime latest alias。
+版本号和 `docs/runtime-release-notes.md` 只由 `scripts/ship.py release` 在发版时写入：功能分支不改它们，用户可见的改动写成 `changes/<名字>.md` 片段（格式见 `changes/README.md`）。所有四个平台必须同一不可变版本；不要改 Windows Device Manager 版本或 seed。它的独立 release 必须 `--latest=false`，保留 runtime latest alias。
 
 按最终 diff 一次选择相关 crate/测试名、fmt/check、SH/bootstrap/打包脚本及 Web 检查。Web E2E 遵循 focused-e2e，显式 spec/project、隔离数据库和环境。工作流用 actionlint。普通修复不跑全 workspace/全浏览器/跨平台矩阵；已授权的真实 runtime 发布才执行其 release gates。已经通过且源码未变的检查不重复跑。检查通过后在各受影响仓库提交相关文件。
 
 ## 发布与部署
 
-共享 UI 先 push，runtime ref 必须已指向记录的提交：
+共享 UI 先 push 并在 `thread-ui.sha` 固定完整 SHA，相关检查通过并提交后，用一条命令发版：
 
 ```sh
-gh workflow run runtime-release.yml --ref PUSHED_REF \
-  -f channel=latest -f validation=auto -f thread_ui_sha=FULL_PUBLISHED_UI_SHA
-gh run watch RUN_ID --interval 30 --exit-status
+python3 scripts/ship.py check      # 只做前置检查，不改任何东西
+python3 scripts/ship.py release    # 在功能分支上运行：它的 PR 就是这次发版；在 main 上运行：新建 release/X.Y.Z 小 PR
+```
+
+`ship.py release` 依次做：前置检查（没有别的发版在进行、工作区干净、共享 UI 的 pin 在其 main 上）→ 合并 origin/main → 取下一个空闲版本并写入 `package.json`、`Cargo.toml`、`Cargo.lock` → 用 `changes/*.md` 生成发版说明 → 推送、开 PR、开启自动合并 → 等合并 → 等发布门禁 → dispatch `runtime-release.yml` 并跟到结束 → 核对已发布的资产、校验和、版本。需要中继时由发版自己先部署（`relay=auto`：中继代码相对线上提交有变化才部署；`--relay deploy|skip` 可强制），发布步骤等它成功，不要再单独 dispatch `relay-deploy.yml`。
+
+最佳实践：
+
+- **用后台任务运行 `ship.py release`，等它退出，不要设定时去轮询。** 它每几秒查询一次，在第一个失败的检查、冲突或失败的 job 处立即停下并说明下一步；退出码 0 才表示发布且已核对。
+- **发版前不要让 PR 久等。** 版本号在发版那一刻才选，所以别的会话先发版也不会冲突；但 PR 开着的时间越长，合并 main 时的冲突越多。要问用户的事在开始发版前问完。
+- **只有一个会话在发版。** `check` 报告别的发版 PR 或运行时，等它结束再发，不要抢同一个版本号。
+- **停下后先读原因再重跑。** 失败的检查：`gh pr checks N`；失败的发版 job：`gh run view RUN --log-failed`。修复、提交后再次运行 `ship.py release` 即可接着走；已发布的版本不可覆盖，只能发下一个版本。
+- **合并后门禁立即通过的条件**：分支合并时已包含 main（`ship.py` 会先合并 main），这样合并提交和 PR 头的文件完全相同，门禁直接采用 PR 的检查结果，不必等 main 再检查一遍。合并期间 main 又变了时，门禁等 main 自己的检查。
+
+手动 dispatch 仍然可用（例如只重发）：
+
+```sh
+gh workflow run runtime-release.yml --ref main \
+  -f channel=latest -f validation=auto -f relay=auto -f thread_ui_sha=FULL_PUBLISHED_UI_SHA
 ```
 
 `dry-run` 只在用户明确要求或已授权发布需要验证 job/artifact 链路时调用。保存唯一 run ID/headSha，只保留一个 watch 进程，工具单次等待不超过 60 秒。失败先读日志，不盲目重跑或覆盖同版本资产。
@@ -45,6 +61,6 @@ verify 默认 `validation=auto`：从最近可信 runtime release SHA 到最终 
 
 Relay 部署还需 `POCKYMOE_RELAY_SSH_FINGERPRINT`、`POCKYMOE_RELAY_HOSTNAME` 和既有 `REMOTE_CODEX_RELAY_DEPLOY_HOST/USER/PASSWORD/PORT` secrets，先运行 `--mask --relay-host`。此部署已确认在 Cloudflare 后：审计 NPM 是否原样保留 visitor header，再通过运行容器到 Relay 的短暂 TCP 连接和宿主机 socket 表观察实际 peer（不能假设 loopback 或 bridge gateway）。同一原始备份下，仅补齐缺失的 peer 信任/visitor-header 配置，保留已有值与备份。失败只输出固定类别；源站不可绕过这一无法从内部证明的属性只输出 `origin-isolation-unverified` 警告，不能冒充认证或现场验证。转发配置与实际 peer 验证仍然是部署门禁。
 
-发布前最终 main SHA 的 `PR checks complete` 必须已成功，workflow 只接受可信 main push 的最新尝试；写入前再次核对。quarantine 的独立非必需 job 失败不阻塞聚合。紧急 `allow_unchecked_ci` 输入仅覆盖此 CI 聚合，日志记录最终 SHA 与原因摘要，不输出任意事故文本；所有资产/签名/扫描/祖先/不可变门禁仍必需。Relay build-only 和 runtime dry-run 不发布，不需要已有 main 聚合。正式发布/部署不取消写入中的运行。
+发布前最终 main SHA 的 `PR checks complete` 必须已成功：采用可信 main push 的最新尝试；它尚未结束时，采用合并成该提交、来自本仓库且头部文件树与之完全相同的 PR 的聚合结果；main 的运行以非成功结束则一律阻止。写入前再次核对。quarantine 的独立非必需 job 失败不阻塞聚合。紧急 `allow_unchecked_ci` 输入仅覆盖此 CI 聚合，日志记录最终 SHA 与原因摘要，不输出任意事故文本；所有资产/签名/扫描/祖先/不可变门禁仍必需。Relay build-only 和 runtime dry-run 不发布，不需要已有 main 聚合。正式发布/部署不取消写入中的运行。
 
 启用 main 保护后，主仓的版本和 `thread-ui.sha` 更新通过 PR 合并，再从 main dispatch；不要直接 push main。共享 UI 仓仍无必需 CI，保持先推送完整 SHA，再在主仓 PR 更新 pin。
