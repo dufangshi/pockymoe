@@ -227,8 +227,9 @@ test('org sandboxes: designate, create, finish setup, git, stop/start, reassign 
     await close.getByRole('button', { name: 'Close', exact: true }).click();
     // Closing signs a revocation with carol's key: her password, if the window has closed.
     await until(carol.page, carol, async () => !!(await view())?.deletedAt);
-    // P stopped the container and kept both volumes.
+    // P stopped the container and kept both volumes, and told the relay so.
     await expect.poll(() => dokploy.running.size, { timeout: 60_000 }).toBe(0);
+    await expect.poll(async () => (await view()).providerState, { timeout: 60_000 }).toBe('closed');
     expect(await dokploy.files(volumes.work)).toContain('carol-work.txt');
     expect(await dokploy.files(volumes.state)).not.toBeNull();
 
@@ -239,7 +240,9 @@ test('org sandboxes: designate, create, finish setup, git, stop/start, reassign 
     const confirm = page.getByRole('alertdialog', { name: 'Delete the data of api-bob?' }).or(page.getByRole('dialog', { name: 'Delete the data of api-bob?' })).first();
     await confirm.getByRole('button', { name: 'Delete data', exact: true }).click();
     await until(page, admin, async () => (await dokploy.files(volumes.work)) === null && (await dokploy.files(volumes.state)) === null);
+    await expect.poll(async () => (await view()).providerState, { timeout: 60_000 }).toBe('deleted');
     await page.reload();
+    await expect(adminPanel.getByTestId('sandbox-state')).toContainText('Deleted');
     await expect(adminPanel.getByTestId('sandbox-delete-data')).toHaveCount(0, { timeout: 30_000 });
 
     // No browser ever read a device token.

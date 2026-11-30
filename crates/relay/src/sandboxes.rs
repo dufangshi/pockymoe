@@ -2392,8 +2392,8 @@ async fn remove_provisioner(
 // Frames and reports from devices
 
 /// `relay.sandbox-state` from P: accepted only from the org's designated
-/// provisioner for a sandbox that names it, rate-limited; anything else is
-/// ignored.
+/// provisioner for a sandbox of its org, rate-limited; for a deleted sandbox
+/// only `closed` and `deleted`. Anything else is ignored.
 pub(crate) async fn state_frame(state: &Arc<AppState>, device: &str, msg: &Value) {
     let Some(id) = msg["sandboxId"].as_str() else {
         return;
@@ -2430,8 +2430,12 @@ pub(crate) async fn state_frame(state: &Arc<AppState>, device: &str, msg: &Value
     let Some(sandbox) = load(&conn, id) else {
         return;
     };
+    // A deleted sandbox takes only the provisioner's last word on it: the
+    // container stopped with the volumes kept (`closed`, the assignee's close)
+    // or the volumes gone (`deleted`), so admins see what is left.
+    let after_deletion = matches!(provider_state, "closed" | "deleted");
     if provisioner_org(&conn, device).as_deref() != Some(sandbox.org_id.as_str())
-        || sandbox.deleted_at.is_some()
+        || (sandbox.deleted_at.is_some() && !after_deletion)
     {
         tracing::info!(%device, "Sandbox state from a device that does not provision it");
         return;

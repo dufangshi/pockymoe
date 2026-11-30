@@ -631,8 +631,10 @@ close, the container stopped and its volumes kept, distinct from `stopped`
 and `deleted`); `operation`, optional, one of `create`,
 `start`, `stop`, `rebuild`, `reassign`, `delete`; `error`, optional, at most
 500 characters without control characters. The relay accepts it only from the
-org's currently designated (and honoured) provisioner, for a live (not
-deleted) sandbox of that org, at most 60 frames a minute per device, and ignores anything else
+org's currently designated (and honoured) provisioner, for a sandbox of that
+org, at most 60 frames a minute per device; for a deleted sandbox only
+`closed` and `deleted` (the provisioner's last word on what is left), and it
+ignores anything else
 without answering. It stores `providerState`, `providerError` and `operation`
 and writes `sandbox.state` (or `sandbox.failed` for `error`) to the org audit
 when the state changes.
@@ -1032,9 +1034,10 @@ the assignee to P once the sandbox is deleted) and then the relay; only an
 unreachable P means "it acts later", and a refusal is shown. Every request
 for one sandbox goes only to the provisioner its verified head names and
 whose delegation verifies, with no verified `provisioner` revocation of it.
-The relay ignores P's state frames once a sandbox is deleted, so a closed
-sandbox is shown as Closed from its revocation (signed by the assignee), and
-Delete data from what P reports about its volumes.
+After a deletion the relay takes only P's `closed` and `deleted` frames, which
+may come after the Web has loaded the sandbox or not at all (P offline), so the
+Web also shows a deleted sandbox as Closed when its revocation is the
+assignee's, and offers Delete data from what P reports about its volumes.
 
 **The GitHub token** travels only inside the encrypted device channel:
 `encryptedDeviceRequest` marks the request (`requireEncryption`), and the
