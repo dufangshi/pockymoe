@@ -614,8 +614,16 @@ async fn thread_lineage_and_route_access_are_local_read_and_control() {
     assert!(authorize_path(&state, &p, "POST", "/api/e2e/events").is_err());
     // Even a whole-device grant does not see the device's activity map.
     assert!(authorize_path(&state, &p, "GET", "/api/thread-activity?hours=24").is_err());
-    // Nor the device-wide automation list.
+    // Nor the device-wide automation list or bulk controls.
     assert!(authorize_path(&state, &p, "GET", "/api/automations").is_err());
+    for op in ["cancel", "pause", "resume"] {
+        let path = format!("/api/automations/{op}");
+        assert!(authorize_path(&state, &p, "POST", &path).is_err(), "{path}");
+        assert!(
+            authorize_path(&state, &owner, "POST", &path).is_ok(),
+            "{path}"
+        );
+    }
     // Nor another account's project mail in a thread (owner only).
     assert!(authorize_path(
         &state,

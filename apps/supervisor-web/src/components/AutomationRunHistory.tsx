@@ -4,6 +4,7 @@ import type { AutomationDto, AutomationRunDto } from '@pockymoe/shared';
 import { ErrorMark, PluginActionOutput } from '@pockymoe/thread-ui';
 import { useI18n, type TranslationKey } from '@pockymoe/thread-ui/i18n';
 import { deviceRequest, request } from '../lib/api';
+import { automationErrorMessage } from '../lib/schedules/model';
 import './automation-panel.css';
 
 export const KNOWN_AUTOMATION_STATES = new Set([
@@ -133,14 +134,14 @@ export function AutomationRunHistory({
                         the history would be announced as an alert. */}
                     {r.error && (
                       <span className="automation-run-error-preview">
-                        {r.error}
+                        {automationErrorMessage(r.error) ?? r.error}
                       </span>
                     )}
                   </summary>
                   <div className="automation-run-body">
                     {r.error && (
                       <p className="plugin-report-error" role="status">
-                        {r.error}
+                        {automationErrorMessage(r.error) ?? r.error}
                       </p>
                     )}
                     {r.deliveryReceipt &&

@@ -311,3 +311,210 @@ it('gives every row control an accessible name with the schedule name, wires exp
   expect(within(failedRow).getByRole('button', { name: 'Failed job: why this failed' })).toBeInTheDocument();
   expect(within(failedRow).getByText('Every day at 00:00 · UTC')).toBeInTheDocument();
 });
+
+it('cancels an orphaned deleted-thread row via POST /api/automations/cancel, disables its switch, and translates pluginSettingsDisabled', async () => {
+  pins = [];
+  macAutomations = [
+    automation('orphan', {
+      state: 'paused',
+      nextRunAt: null,
+      thread: null,
+      error: 'targetUnavailable',
+      definition: {
+        name: 'Content Quality reply polishing',
+        trigger: { kind: 'threadEnded', sourceThreadId: 't-gone' },
+        action: { kind: 'pluginAction', pluginId: 'content-quality', action: 'polish' },
+      },
+    }),
+    automation('plugin-off', {
+      state: 'paused',
+      nextRunAt: null,
+      error: 'pluginSettingsDisabled',
+      definition: {
+        name: 'Auto polish',
+        trigger: { kind: 'threadEnded', sourceThreadId: 't-live' },
+        action: { kind: 'pluginAction', pluginId: 'content-quality', action: 'polish' },
+      },
+    }),
+    automation('closed-row', {
+      state: 'paused',
+      nextRunAt: null,
+      error: 'targetUnavailable',
+      thread: { id: 't-closed', title: 'Old fix', workspaceId: 'w', workspaceLabel: 'repo', closed: true },
+      definition: {
+        name: 'Closed thread watch',
+        trigger: { kind: 'threadEnded', sourceThreadId: 't-closed' },
+        action: { kind: 'prompt', text: 'Check' },
+      },
+    }),
+  ];
+
+  const baseImpl = vi.mocked(deviceRequest).getMockImplementation()!;
+  vi.mocked(deviceRequest).mockImplementation(async (device, input, init) => {
+    if (String(input) === 'api/automations/cancel' && init?.method === 'POST') {
+      const { ids } = JSON.parse(String(init.body)) as { ids: string[] };
+      macAutomations = macAutomations.filter(item => !ids.includes(item.id));
+      return { results: ids.map(id => ({ id, status: 'cancelled' })) } as never;
+    }
+    return baseImpl(device, input, init);
+  });
+
+  renderPage();
+  await screen.findByText('Content Quality reply polishing');
+
+  // pluginSettingsDisabled is translated, never shown as a raw code.
+  expect(screen.getByText('Paused: plugin setting disabled')).toBeInTheDocument();
+  expect(screen.queryByText(/pluginSettingsDisabled/)).toBeNull();
+
+  // Orphan row and closed-thread paused row have disabled switches with clear unavailable reasons.
+  const orphanRow = document.querySelector('[data-schedule-id="orphan"]') as HTMLElement;
+  expect(within(orphanRow).getByRole('switch')).toBeDisabled();
+  expect(within(orphanRow).getByRole('button', { name: 'Content Quality reply polishing: why this is unavailable' })).toBeInTheDocument();
+
+  const closedRow = document.querySelector('[data-schedule-id="closed-row"]') as HTMLElement;
+  expect(within(closedRow).getByRole('switch')).toBeDisabled();
+
+  // Single-row menu on the deleted-thread row allows Cancel schedule… and uses POST api/automations/cancel.
+  fireEvent.click(within(orphanRow).getByRole('button', { name: 'More actions for Content Quality reply polishing' }));
+  expect(await screen.findByRole('menuitem', { name: 'Run now' })).toBeDisabled();
+  expect(screen.getByRole('menuitem', { name: 'Open thread' })).toBeDisabled();
+  const cancelItem = screen.getByRole('menuitem', { name: 'Cancel schedule…' });
+  expect(cancelItem).not.toBeDisabled();
+  fireEvent.click(cancelItem);
+
+  const confirmDialog = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+  fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Cancel schedule' }));
+
+  await waitFor(() => expect(vi.mocked(deviceRequest)).toHaveBeenCalledWith(
+    'mac',
+    'api/automations/cancel',
+    { method: 'POST', body: JSON.stringify({ ids: ['orphan'] }) },
+  ));
+  await waitFor(() => expect(screen.queryByText('Content Quality reply polishing')).toBeNull());
+});
+
+it('handles bulk selection across two devices, Shift+click range, Esc exit, offline disabled checkboxes, and 404 partial failures', async () => {
+  pins = [];
+  vi.mocked(fetchRelayPortal).mockResolvedValue({
+    user: { id: 'me' },
+    devices: [
+      { id: 'mac', ownerUserId: 'me', name: 'Mac', connected: true },
+      { id: 'old', ownerUserId: 'me', name: 'Old Linux', connected: true },
+      { id: 'pc', ownerUserId: 'me', name: 'Gaming PC', connected: false },
+    ],
+  } as never);
+  localStorage.setItem('pockymoe.schedules.lastSeen.v1', JSON.stringify({
+    me: { pc: { at: '2026-11-29T00:00:00Z', automations: [automation('cached-1', { definition: { name: 'Cached job', trigger: { kind: 'interval', everySeconds: 3600 }, action: { kind: 'prompt', text: '' } } })] } },
+  }));
+
+  let oldAutomations: DeviceAutomationDto[] = [
+    automation('old-1', { state: 'paused', nextRunAt: null, thread: null, definition: { name: 'Legacy orphan', trigger: { kind: 'interval', everySeconds: 3600 }, action: { kind: 'prompt', text: 'x' } } }),
+  ];
+  macAutomations = [
+    automation('m1', { definition: { name: 'Mac one', trigger: { kind: 'interval', everySeconds: 600 }, action: { kind: 'prompt', text: '1' } } }),
+    automation('m2', { definition: { name: 'Mac two', trigger: { kind: 'interval', everySeconds: 1200 }, action: { kind: 'prompt', text: '2' } } }),
+    automation('m3', { state: 'paused', nextRunAt: null, thread: null, definition: { name: 'Mac orphan', trigger: { kind: 'interval', everySeconds: 1800 }, action: { kind: 'prompt', text: '3' } } }),
+  ];
+
+  const { ApiError } = await import('../lib/api');
+  vi.mocked(deviceRequest).mockImplementation(async (device, input, init) => {
+    const path = String(input);
+    if (path === 'api/automations') {
+      return { automations: device === 'mac' ? macAutomations : oldAutomations } as never;
+    }
+    if (path === 'api/automations/cancel' && init?.method === 'POST') {
+      if (device === 'old') throw new ApiError(404, { message: 'Not Found' } as never);
+      const { ids } = JSON.parse(String(init.body)) as { ids: string[] };
+      macAutomations = macAutomations.filter(item => !ids.includes(item.id));
+      return { results: ids.map(id => ({ id, status: 'cancelled' })) } as never;
+    }
+    if (path === 'api/automations/pause' && init?.method === 'POST') {
+      const { ids } = JSON.parse(String(init.body)) as { ids: string[] };
+      macAutomations = macAutomations.map(item => ids.includes(item.id) ? { ...item, state: 'paused', nextRunAt: null } : item);
+      return { results: ids.map(id => ({ id, status: 'paused' })) } as never;
+    }
+    throw new Error(`unexpected ${String(device)} ${path}`);
+  });
+
+  renderPage();
+  await screen.findByText('Mac one');
+  await screen.findByText('Legacy orphan');
+  await screen.findByText('Cached job');
+
+  // Orphan suggestion banner appears with count across online devices (m3 + old-1 = 2).
+  const banner = screen.getByTestId('schedules-orphan-banner');
+  expect(banner).toHaveTextContent("2 schedules' threads no longer exist");
+
+  // Enter selection mode via toolbar Select button.
+  const selectBtn = screen.getByTestId('schedules-select-toggle');
+  fireEvent.click(selectBtn);
+  const toolbar = screen.getByRole('toolbar', { name: 'Bulk schedule actions' });
+  expect(within(toolbar).getByTestId('schedules-selected-count')).toHaveTextContent('0 selected');
+
+  // Offline cached row checkbox is disabled.
+  expect(screen.getByRole('checkbox', { name: 'Select Cached job' })).toBeDisabled();
+
+  // Select m1, then Shift+click m3 -> selects m1, m2, m3 in range!
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Select Mac one' }));
+  const m3Row = document.querySelector('[data-schedule-id="m3"] .schedule-row-bar') as HTMLElement;
+  fireEvent.click(m3Row, { shiftKey: true });
+  expect(within(toolbar).getByTestId('schedules-selected-count')).toHaveTextContent('3 selected');
+
+  // Also select old-1 across the second device.
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Select Legacy orphan' }));
+  expect(within(toolbar).getByTestId('schedules-selected-count')).toHaveTextContent('4 selected');
+
+  // Cancel schedules… shows one shared confirmation listing count and both devices.
+  fireEvent.click(within(toolbar).getByRole('button', { name: 'Cancel schedules…' }));
+  const confirmDialog = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+  expect(confirmDialog).toHaveTextContent('4 schedules across 2 devices (Mac: 3, Old Linux: 1)');
+  fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Cancel 4 schedules' }));
+
+  // Mac's 3 rows succeed and disappear; Old Linux's row fails with 404, stays selected with ErrorMark!
+  await waitFor(() => expect(screen.queryByText('Mac one')).toBeNull());
+  expect(screen.queryByText('Mac two')).toBeNull();
+  expect(screen.queryByText('Mac orphan')).toBeNull();
+  expect(screen.getByText('Legacy orphan')).toBeInTheDocument();
+  expect(screen.getByRole('checkbox', { name: 'Select Legacy orphan' })).toBeChecked();
+  expect(await screen.findByRole('alert')).toHaveTextContent('Update this device to cancel schedules whose thread was deleted.');
+
+  // Esc exits selection mode and restores focus to the Select button.
+  fireEvent.keyDown(window, { key: 'Escape' });
+  await waitFor(() => expect(screen.queryByTestId('schedules-bulk-bar')).toBeNull());
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('schedules-select-toggle')));
+});
+
+it('reaches Needs attention cleanup in three clicks (filter -> Select all -> Cancel schedules)', async () => {
+  pins = [];
+  macAutomations = [
+    automation('ok', { definition: { name: 'Healthy job', trigger: { kind: 'interval', everySeconds: 600 }, action: { kind: 'prompt', text: 'ok' } } }),
+    automation('bad-1', { state: 'paused', nextRunAt: null, error: 'pluginSettingsDisabled', definition: { name: 'Polish 1', trigger: { kind: 'threadEnded', sourceThreadId: 't1' }, action: { kind: 'pluginAction', pluginId: 'content-quality', action: 'polish' } } }),
+    automation('bad-2', { state: 'paused', nextRunAt: null, thread: null, definition: { name: 'Polish 2', trigger: { kind: 'threadEnded', sourceThreadId: 't2' }, action: { kind: 'pluginAction', pluginId: 'content-quality', action: 'polish' } } }),
+  ];
+  const baseImpl = vi.mocked(deviceRequest).getMockImplementation()!;
+  vi.mocked(deviceRequest).mockImplementation(async (device, input, init) => {
+    if (String(input) === 'api/automations/cancel' && init?.method === 'POST') {
+      const { ids } = JSON.parse(String(init.body)) as { ids: string[] };
+      macAutomations = macAutomations.filter(item => !ids.includes(item.id));
+      return { results: ids.map(id => ({ id, status: 'cancelled' })) } as never;
+    }
+    return baseImpl(device, input, init);
+  });
+
+  renderPage();
+  await screen.findByText('Healthy job');
+
+  // Click 1: Needs attention filter.
+  fireEvent.click(within(screen.getByRole('group', { name: 'Filter schedules' })).getByRole('button', { name: /Needs attention/ }));
+  // Click 2: Select all (enters selection mode with all 2 attention rows selected).
+  fireEvent.click(screen.getByTestId('schedules-attention-select-all'));
+  // Click 3: Cancel schedules… opens confirmation.
+  fireEvent.click(within(screen.getByTestId('schedules-bulk-bar')).getByRole('button', { name: 'Cancel schedules…' }));
+  const confirmDialog = await screen.findByRole('alertdialog').catch(() => screen.findByRole('dialog'));
+  expect(confirmDialog).toHaveTextContent('Cancel 2 schedules?');
+  fireEvent.click(within(confirmDialog).getByRole('button', { name: 'Cancel 2 schedules' }));
+
+  await waitFor(() => expect(screen.queryByText('Polish 1')).toBeNull());
+  expect(screen.queryByText('Polish 2')).toBeNull();
+  expect(screen.getByText('Healthy job')).toBeInTheDocument();
+});

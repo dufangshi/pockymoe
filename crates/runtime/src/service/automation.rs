@@ -459,6 +459,33 @@ fn run_value(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
 }
 const RUN_SELECT:&str="SELECT id,automation_id,occurrence_key,state,scheduled_at,observed_at,missed_count,pending_id,turn_id,started_at,completed_at,receipt_json,error,attempt_count,command_id FROM automation_runs";
 
+/// Maximum number of automation IDs accepted in one device-wide batch request.
+pub const MAX_AUTOMATION_BATCH_IDS: usize = 200;
+
+fn classify_resume_preview_error(error: &anyhow::Error) -> &'static str {
+    let message = error.to_string();
+    if message.contains("targetUnavailable") {
+        "targetUnavailable"
+    } else if message.contains("sourceUnavailable")
+        || message.contains("thread not found")
+        || message.contains("source turn not found")
+        || message.contains("source task not found")
+    {
+        "sourceUnavailable"
+    } else if message.contains("plugin is not enabled or unavailable")
+        || message.contains("plugin action not found")
+        || message.contains("plugin not found")
+    {
+        "pluginDisabledOrUnavailable"
+    } else if message.contains("nativeConflict") {
+        "nativeConflict"
+    } else if message.contains("invalidCron") || message.contains("invalidTimeZone") {
+        "invalidTrigger"
+    } else {
+        "resumeRefused"
+    }
+}
+
 impl Supervisor {
     pub fn automation_preview(&self, thread: &str, definition: Definition) -> Result<Value> {
         let target = self.get_thread(thread)?;
@@ -678,6 +705,270 @@ impl Supervisor {
             tx.execute("UPDATE automations SET state=?2,next_run_at=?3,updated_at=?4,event_cursor=?5,error=NULL WHERE id=?1",params![id,state,next,now,cursor])?;tx.commit()?;auto_value(c,id,thread)
         })?;
         self.automation_show(thread, id)
+    }
+    /// Cancel automations by ID regardless of target thread state (live, closed,
+    /// or deleted), atomically in one transaction. Owner only at the HTTP layer.
+    pub fn automation_batch_cancel(&self, ids: &[String]) -> Result<Value> {
+        ensure!(
+            ids.len() <= MAX_AUTOMATION_BATCH_IDS,
+            "at most {MAX_AUTOMATION_BATCH_IDS} automation ids per request"
+        );
+        let now = now_rfc3339();
+        let results = self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let cursor: i64 = tx.query_row(
+                "SELECT coalesce(max(sequence),0) FROM automation_events",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut results = Vec::with_capacity(ids.len());
+            for id in ids {
+                let current: Option<String> = tx
+                    .query_row("SELECT state FROM automations WHERE id=?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                match current.as_deref() {
+                    None => results.push(json!({"id": id, "status": "notFound"})),
+                    Some("cancelled") => {
+                        results.push(json!({"id": id, "status": "alreadyCancelled"}))
+                    }
+                    Some(_) => {
+                        cancelled_pending(&tx, id, &now)?;
+                        tx.execute(
+                            "UPDATE automations SET state='cancelled',next_run_at=NULL,updated_at=?2,event_cursor=?3,error=NULL WHERE id=?1",
+                            params![id, now, cursor],
+                        )?;
+                        results.push(json!({"id": id, "status": "cancelled"}));
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(results)
+        })?;
+        Ok(json!({"results": results}))
+    }
+    /// Pause automations by ID in one transaction. Already-paused rows keep
+    /// their existing pause reason intact; cancelled rows are refused per ID.
+    pub fn automation_batch_pause(&self, ids: &[String]) -> Result<Value> {
+        ensure!(
+            ids.len() <= MAX_AUTOMATION_BATCH_IDS,
+            "at most {MAX_AUTOMATION_BATCH_IDS} automation ids per request"
+        );
+        let now = now_rfc3339();
+        let results = self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let cursor: i64 = tx.query_row(
+                "SELECT coalesce(max(sequence),0) FROM automation_events",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut results = Vec::with_capacity(ids.len());
+            for id in ids {
+                let current: Option<String> = tx
+                    .query_row("SELECT state FROM automations WHERE id=?1", [id], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                match current.as_deref() {
+                    None => results.push(json!({"id": id, "status": "notFound"})),
+                    Some("cancelled") => results.push(json!({
+                        "id": id,
+                        "status": "alreadyCancelled",
+                        "errorCode": "alreadyCancelled",
+                        "error": "cancelled automation cannot pause"
+                    })),
+                    Some("paused") => results.push(json!({"id": id, "status": "alreadyPaused"})),
+                    Some(_) => {
+                        cancelled_pending(&tx, id, &now)?;
+                        tx.execute(
+                            "UPDATE automations SET state='paused',next_run_at=NULL,updated_at=?2,event_cursor=?3,error=NULL WHERE id=?1",
+                            params![id, now, cursor],
+                        )?;
+                        results.push(json!({"id": id, "status": "paused"}));
+                    }
+                }
+            }
+            tx.commit()?;
+            Ok(results)
+        })?;
+        Ok(json!({"results": results}))
+    }
+    /// Resume automations by ID. Each paused row is validated against its
+    /// target thread, action, and trigger; rows whose thread is deleted or
+    /// closed (or whose rule/plugin is invalid) are refused per ID while valid
+    /// rows commit in one transaction.
+    pub fn automation_batch_resume(&self, ids: &[String]) -> Result<Value> {
+        ensure!(
+            ids.len() <= MAX_AUTOMATION_BATCH_IDS,
+            "at most {MAX_AUTOMATION_BATCH_IDS} automation ids per request"
+        );
+        // Snapshot rows first so `automation_preview` can run without holding the DB mutex.
+        let mut unique_ids = Vec::new();
+        let mut seen = HashSet::new();
+        for id in ids {
+            if seen.insert(id.as_str()) {
+                unique_ids.push(id.clone());
+            }
+        }
+        let snapshot: HashMap<String, (String, String, String)> = self.db.with(|c| {
+            let mut map = HashMap::new();
+            let mut q =
+                c.prepare("SELECT thread_id,state,definition_json FROM automations WHERE id=?1")?;
+            for id in &unique_ids {
+                if let Some(row) = q
+                    .query_row([id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .optional()?
+                {
+                    map.insert(id.clone(), row);
+                }
+            }
+            Ok(map)
+        })?;
+        // Per-id validation result for paused rows: Ok(definition) or Err((code, message)).
+        let mut validated: HashMap<
+            String,
+            std::result::Result<Definition, (&'static str, String)>,
+        > = HashMap::new();
+        for (id, (thread_id, state, raw)) in &snapshot {
+            if state != "paused" {
+                continue;
+            }
+            let target = match self.get_thread(thread_id) {
+                Ok(t) => t,
+                Err(_) => {
+                    validated.insert(
+                        id.clone(),
+                        Err(("threadDeleted", "thread not found".into())),
+                    );
+                    continue;
+                }
+            };
+            if target.closed_at.is_some() {
+                validated.insert(
+                    id.clone(),
+                    Err(("threadClosed", "targetUnavailable: thread is closed".into())),
+                );
+                continue;
+            }
+            let d = match definition(raw) {
+                Ok(d) => d,
+                Err(error) => {
+                    validated.insert(id.clone(), Err(("invalidTrigger", error.to_string())));
+                    continue;
+                }
+            };
+            if let Err(error) = self.automation_preview(thread_id, d.clone()) {
+                validated.insert(
+                    id.clone(),
+                    Err((classify_resume_preview_error(&error), error.to_string())),
+                );
+            } else {
+                validated.insert(id.clone(), Ok(d));
+            }
+        }
+        let now = now_rfc3339();
+        let now_dt = date(&now)?;
+        let results = self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let cursor: i64 = tx.query_row(
+                "SELECT coalesce(max(sequence),0) FROM automation_events",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut results = Vec::with_capacity(ids.len());
+            for id in ids {
+                let current: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT thread_id,state FROM automations WHERE id=?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((thread_id, state)) = current else {
+                    results.push(json!({"id": id, "status": "notFound"}));
+                    continue;
+                };
+                match state.as_str() {
+                    "cancelled" => results.push(json!({
+                        "id": id,
+                        "status": "alreadyCancelled",
+                        "errorCode": "alreadyCancelled",
+                        "error": "cancelled automation cannot resume"
+                    })),
+                    "enabled" => results.push(json!({"id": id, "status": "alreadyEnabled"})),
+                    _ => match validated.get(id) {
+                        Some(Err((code, message))) => results.push(json!({
+                            "id": id,
+                            "status": "refused",
+                            "errorCode": code,
+                            "error": message
+                        })),
+                        Some(Ok(d)) => {
+                            // Recheck the target thread inside the write transaction.
+                            let thread_closed: Option<Option<String>> = tx
+                                .query_row(
+                                    "SELECT closed_at FROM threads WHERE id=?1",
+                                    [&thread_id],
+                                    |r| r.get(0),
+                                )
+                                .optional()?;
+                            match thread_closed {
+                                None => {
+                                    results.push(json!({
+                                        "id": id,
+                                        "status": "refused",
+                                        "errorCode": "threadDeleted",
+                                        "error": "thread not found"
+                                    }));
+                                    continue;
+                                }
+                                Some(Some(_)) => {
+                                    results.push(json!({
+                                        "id": id,
+                                        "status": "refused",
+                                        "errorCode": "threadClosed",
+                                        "error": "targetUnavailable: thread is closed"
+                                    }));
+                                    continue;
+                                }
+                                Some(None) => {}
+                            }
+                            match next_time(&d.trigger, now_dt, true) {
+                                Ok(next) => {
+                                    tx.execute(
+                                        "UPDATE automations SET state='enabled',next_run_at=?2,updated_at=?3,event_cursor=?4,error=NULL WHERE id=?1",
+                                        params![id, next, now, cursor],
+                                    )?;
+                                    results.push(json!({"id": id, "status": "resumed"}));
+                                }
+                                Err(error) => results.push(json!({
+                                    "id": id,
+                                    "status": "refused",
+                                    "errorCode": "invalidTrigger",
+                                    "error": error.to_string()
+                                })),
+                            }
+                        }
+                        None => results.push(json!({
+                            "id": id,
+                            "status": "refused",
+                            "errorCode": "resumeRefused",
+                            "error": "automation state changed; try again"
+                        })),
+                    },
+                }
+            }
+            tx.commit()?;
+            Ok(results)
+        })?;
+        Ok(json!({"results": results}))
     }
     /// Run a time rule's action now as one extra occurrence of the ledger. A
     /// rule keeps at most one unexecuted occurrence, so with one already due or
