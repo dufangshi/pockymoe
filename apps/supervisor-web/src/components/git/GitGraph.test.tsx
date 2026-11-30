@@ -331,10 +331,68 @@ describe('GitGraph', () => {
     await waitFor(() => expect(loadGraph).toHaveBeenCalledWith(expect.objectContaining({ refs: 'all', remotes: true }), expect.any(AbortSignal)));
 
     fireEvent.click(screen.getByRole('button', { name: '查找提交' }));
-    const input = screen.getByRole('searchbox', { name: '查找提交' });
+    const input = screen.getByRole('textbox', { name: '查找提交' });
+    expect(input).toHaveAttribute('type', 'text');
     fireEvent.change(input, { target: { value: 'Bob' } });
     expect(screen.getByText('Emit RequestEnd at Claude message_delta')).toBeInTheDocument();
     expect(screen.queryByText('E2E: wait for the settings tab transition')).not.toBeInTheDocument();
+    // Filtered view hides dangling multi-lane SVGs and omits redundant unlabelled match number
+    expect(document.querySelector('.git-graph-find-count')).toBeNull();
+    expect(document.querySelectorAll('.git-graph-lanes-wrap')).toHaveLength(0);
+    expect(document.querySelectorAll('.git-graph-filtered-dot').length).toBeGreaterThan(0);
+    expect(screen.getByText('2 条匹配')).toBeInTheDocument();
+  });
+
+  it('renders lane-colored refs and clickable merge parent links in commit detail popover (G1-25)', async () => {
+    const loadGraph = vi.fn(async () => makeFixtureResponse());
+    const onSelectCommit = vi.fn();
+    render(<GitGraph threadId="th-lead" loadGraph={loadGraph} onSelectCommit={onSelectCommit} />);
+    await screen.findByText('未提交的改动 · 7 个文件');
+
+    // Open popover on the non-lane-0 branch tip (agent/token-stats) and verify ref pill keeps its lane color
+    const tokenRow = screen.getByRole('option', { name: /Emit RequestEnd at Claude message_delta/ });
+    const rowRefColor = (tokenRow.querySelector('.git-graph-ref') as HTMLElement).style.getPropertyValue('--ref-color');
+    fireEvent.click(within(tokenRow).getByRole('button', { name: '查看提交详情' }));
+    const tokenDialog = await screen.findByRole('dialog', { name: 'Emit RequestEnd at Claude message_delta' });
+    const popRefColor = (tokenDialog.querySelector('.git-graph-popover-ref') as HTMLElement).style.getPropertyValue('--ref-color');
+    expect(popRefColor).toBe(rowRefColor);
+    expect(popRefColor).toMatch(/^var\(--git-lane-\d+\)$/);
+
+    // Open popover on the merge commit and click its second parent hash button
+    const mergeRow = screen.getByRole('option', { name: /Merge agent\/token-stats/ });
+    fireEvent.click(within(mergeRow).getByRole('button', { name: '查看提交详情' }));
+    const mergeDialog = await screen.findByRole('dialog', { name: 'Merge agent/token-stats: corrected turn speed' });
+    const parent1Btn = within(mergeDialog).getByRole('button', { name: '跳转到父提交 176601d' });
+    const parent2Btn = within(mergeDialog).getByRole('button', { name: '跳转到父提交 073a425' });
+    expect(parent1Btn).toBeVisible();
+    expect(parent2Btn).toBeVisible();
+    fireEvent.click(parent2Btn);
+    expect(onSelectCommit).toHaveBeenCalledWith(expect.objectContaining({ oid: '073a425444444444444444444444444444444444' }));
+    expect(screen.queryByRole('dialog')).toBeNull();
+  });
+
+  it('uses a two-line row layout on phone viewports so the subject spans full width (G1-23)', async () => {
+    vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => ({
+      matches: query.includes('639px') || query.includes('640px'),
+      media: query,
+      onchange: null,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    const loadGraph = vi.fn(async () => makeFixtureResponse());
+    render(<GitGraph threadId="th-lead" loadGraph={loadGraph} />);
+    await screen.findByText('未提交的改动 · 7 个文件');
+
+    const commitRow = screen.getByRole('option', { name: /E2E: wait for the settings tab transition/ });
+    expect(commitRow).toHaveAttribute('data-phone-row', 'true');
+    const phoneBody = commitRow.querySelector('.git-graph-phone-body');
+    expect(phoneBody?.querySelector('.git-graph-subject')?.textContent).toBe('E2E: wait for the settings tab transition');
+    const phoneSub = phoneBody?.querySelector('.git-graph-phone-sub');
+    expect(phoneSub?.querySelector('.git-graph-meta-hash')?.textContent).toBe('8cd7cce');
+    expect(phoneSub?.querySelector('.git-graph-ref')).toBeTruthy();
   });
 
   it('notifies caller when an older device returns 404 for /git/graph', async () => {

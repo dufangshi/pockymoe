@@ -328,7 +328,7 @@ describe('thread Git inspection', () => {
     expect(within(diagramSection as HTMLElement).getByText('Binary')).toBeVisible();
     expect(diff.getByText('New binary file; contents are not shown as text')).toBeVisible();
     const pid = diff.getByRole('button', { name: 'View diff for sup2.pid' }).closest('section')!;
-    expect(within(pid as HTMLElement).getByText('+1087690')).toBeVisible();
+    expect(pid.querySelector('[data-kind="add"]')?.textContent?.trim()).toBe('+1087690');
     fireEvent.click(diff.getByRole('button', { name: 'View diff for sup2.pid' }));
     expect(screen.getByTestId('thread-git')).toHaveAttribute('data-opened', 'true');
     expect(await screen.findByText('Empty file')).toBeVisible();
@@ -614,7 +614,7 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     // Switch scope away from Uncommitted to Compare first, so we verify switching copy resets scope back to Uncommitted.
     fireEvent.click(screen.getByRole('button', { name: 'Changes scope' }));
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /Compare with base/ }));
-    expect(screen.getByRole('button', { name: 'Changes scope' })).toHaveTextContent('Compare with HEAD');
+    expect(screen.getByRole('button', { name: 'Changes scope' })).toHaveTextContent('Compare with main');
 
     // Open Working directory menu: scoped strictly to remoteCodex (no t3code), with badges and missing entry last.
     fireEvent.click(screen.getByTestId('git-working-dir-trigger'));

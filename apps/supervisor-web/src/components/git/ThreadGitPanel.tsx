@@ -48,8 +48,17 @@ import {
 } from '../../lib/gitApi';
 import { gitText as gt } from '../../lib/gitI18n';
 import { BranchPicker } from './BranchPicker';
+import { CompareBasePicker, resolveDefaultCompareBase } from './CompareBasePicker';
 import { CommitBox, GitSplitAction, useGitWrite } from './GitActions';
-import { GroupedFileList, ReadOnlyFileList, type FlatFileEntry } from './GitFileList';
+import {
+  FileViewToggle,
+  GroupedFileList,
+  ReadOnlyFileList,
+  readFileViewMode,
+  saveFileViewMode,
+  type FileViewMode,
+  type FlatFileEntry,
+} from './GitFileList';
 import { GitGraph } from './GitGraph';
 import { HorizontalScrollStrip } from './HorizontalScrollStrip';
 import {
@@ -69,6 +78,7 @@ import { ReviewPatch } from './ReviewPatch';
 import { TurnControls } from './TurnControls';
 import { WorkingCopySelectors } from './WorkingCopySelectors';
 import './thread-git.css';
+import './git-diff.css';
 
 export interface ThreadGitPanelProps {
   threadId: string;
@@ -77,6 +87,7 @@ export interface ThreadGitPanelProps {
   canWrite?: boolean;
   initialTurnId?: string | undefined;
   onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote) => boolean) | undefined;
+  onViewThread?: (() => void) | undefined;
   onOpenFile?: ((path: string) => void) | undefined;
   onOpenThread?: ((threadId: string) => void) | undefined;
   renderPullRequests?: ((props: { threadId: string; workingCopyId?: string; initialUrl?: string | undefined }) => ReactNode) | undefined;
@@ -216,6 +227,7 @@ export function ThreadGitPanel({
   initialTurnId,
   renderPullRequests,
   onReviewQuote,
+  onViewThread,
   onOpenFile,
   onOpenThread,
   onAskAgent,
@@ -238,6 +250,7 @@ export function ThreadGitPanel({
   const [isWide, setIsWide] = useState(false);
   const [turns, setTurns] = useState<TurnCheckpoint[]>([]);
   const [preferences, setPreferences] = useState<DiffPreferences>(readPreferences);
+  const [fileViewMode, setFileViewMode] = useState<FileViewMode>(readFileViewMode);
   const [findOpen, setFindOpen] = useState(false);
   const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
   const [diffMenuOpen, setDiffMenuOpen] = useState(false);
@@ -254,8 +267,8 @@ export function ThreadGitPanel({
   const [scope, setScope] = useState<GitChangeScope>(
     initialTurnId ? { kind: 'turn', turnId: initialTurnId } : { kind: 'uncommitted' },
   );
-  const [baseDraft, setBaseDraft] = useState('HEAD');
-  const [commit, setCommit] = useState<GitCommit | null>(null);
+  const [customCompareBase, setCustomCompareBase] = useState<string | null>(null);
+  const [commit, setCommit] = useState<(GitCommit & { parents?: string[] | undefined }) | null>(null);
   const [lastCommitOid, setLastCommitOid] = useState<string | null>(null);
   const [graphUnsupported, setGraphUnsupported] = useState(false);
   const [otherWcNotice, setOtherWcNotice] = useState<GitGraphWorkingCopy | null>(null);
@@ -280,6 +293,7 @@ export function ThreadGitPanel({
   const [offset, setOffset] = useState(0);
   const [contextLoading, setContextLoading] = useState(true);
   const [contentLoading, setContentLoading] = useState(false);
+  const [diffRefreshing, setDiffRefreshing] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [revision, setRevision] = useState(0);
   const [dataRefreshToken, setDataRefreshToken] = useState(0);
@@ -291,6 +305,9 @@ export function ThreadGitPanel({
   const [forgetUnsupported, setForgetUnsupported] = useState(false);
   const showFailure = useRef(true);
   const loadedScope = useRef('');
+  const loadedStatusKey = useRef('');
+  const statusRef = useRef<GitStatus | null>(null);
+  statusRef.current = status;
   const returnFocus = useRef<string | null>(null);
   const contentLoadingRef = useRef(false);
   const hasContentRef = useRef(false);
@@ -540,6 +557,7 @@ export function ThreadGitPanel({
     const clearLoading = () => {
       contentLoadingRef.current = false;
       setContentLoading(false);
+      setDiffRefreshing(false);
     };
     if (!visible || !contextReady || topView === 'pr') {
       clearLoading();
@@ -563,20 +581,28 @@ export function ThreadGitPanel({
         controller.abort();
         contentLoadingRef.current = false;
         setContentLoading(false);
+        setDiffRefreshing(false);
         setError(new GitRequestTimeoutError(gt('loadTimedOut')));
       }, requestTimeoutMs)
       : null;
 
+    const ignoreWs = preferences.whitespace ? { ignoreWhitespace: true } : {};
+    const statusKey = JSON.stringify([
+      threadId, deviceId ?? '', selected, revision, dataRefreshToken, topView, scope, commit?.oid ?? '', offset, graphUnsupported,
+    ]);
+    const diffOnlyChange = statusKey === loadedStatusKey.current && Boolean(statusRef.current);
     contentLoadingRef.current = true;
     setContentLoading(true);
+    setDiffRefreshing(diffOnlyChange);
     setError(null);
-    const ignoreWs = preferences.whitespace ? { ignoreWhitespace: true } : {};
     const requestKey = JSON.stringify([
       selected, topView, scope, commit?.oid ?? '', selectedFile?.area ?? '', selectedFile?.path ?? '', offset, preferences.whitespace, graphUnsupported,
     ]);
     const scopeChanged = requestKey !== loadedScope.current;
     if (scopeChanged) {
-      setDiff(null);
+      if (!diffOnlyChange) {
+        setDiff(null);
+      }
       if (topView === 'history' && !commit && graphUnsupported) setCommits(null);
       showFailure.current = true;
     }
@@ -587,6 +613,7 @@ export function ThreadGitPanel({
         if (!graphUnsupported) {
           const nextStatus = await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
           if (controller.signal.aborted) return;
+          loadedStatusKey.current = statusKey;
           setStatus(nextStatus);
           recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
           return;
@@ -596,6 +623,7 @@ export function ThreadGitPanel({
           fetchThreadGitCommits(threadId, selected, offset, deviceId, controller.signal),
         ]);
         if (controller.signal.aborted) return;
+        loadedStatusKey.current = statusKey;
         setStatus(nextStatus);
         recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
         setCommits(nextCommits);
@@ -603,10 +631,15 @@ export function ThreadGitPanel({
       }
 
       if (isUncommitted) {
-        const nextStatus = await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
+        const nextStatus = diffOnlyChange
+          ? statusRef.current!
+          : await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
         if (controller.signal.aborted) return;
-        setStatus(nextStatus);
-        recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
+        if (!diffOnlyChange) {
+          loadedStatusKey.current = statusKey;
+          setStatus(nextStatus);
+          recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
+        }
 
         const nextStaged = nextStatus.files.filter(f => f.indexStatus !== ' ' && f.indexStatus !== '?');
         const nextUnstaged = nextStatus.files.filter(f => f.worktreeStatus !== ' ');
@@ -671,10 +704,15 @@ export function ThreadGitPanel({
 
       if (activeReadonlyArea) {
         if (turnSnapshotUnavailable) {
-          const nextStatus = await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
+          const nextStatus = diffOnlyChange
+            ? statusRef.current!
+            : await fetchThreadGitStatus(threadId, selected, deviceId, controller.signal);
           if (controller.signal.aborted) return;
-          setStatus(nextStatus);
-          recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
+          if (!diffOnlyChange) {
+            loadedStatusKey.current = statusKey;
+            setStatus(nextStatus);
+            recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
+          }
           setDiff(null);
           setDiffArea('turn');
           setReadonlyScopeFiles({ key: readonlyScopeKey, files: [] });
@@ -687,11 +725,22 @@ export function ThreadGitPanel({
           ...(selectedFile?.path ? { path: selectedFile.path } : {}),
           ...(activeReadonlyArea === 'branch' || activeReadonlyArea === 'commit' ? { base: readonlyBase } : {}),
         };
+        if (diffOnlyChange) {
+          const nextDiff = await fetchThreadGitDiff(threadId, selected, diffInput, deviceId, controller.signal);
+          if (controller.signal.aborted) return;
+          setDiff(nextDiff);
+          setDiffArea(activeReadonlyArea);
+          if (!selectedFile?.path) {
+            setReadonlyScopeFiles({ key: readonlyScopeKey, files: parsePatch(nextDiff.patch).files });
+          }
+          return;
+        }
         const [nextStatus, nextDiff] = await Promise.all([
           fetchThreadGitStatus(threadId, selected, deviceId, controller.signal),
           fetchThreadGitDiff(threadId, selected, diffInput, deviceId, controller.signal),
         ]);
         if (controller.signal.aborted) return;
+        loadedStatusKey.current = statusKey;
         setStatus(nextStatus);
         recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
         setDiff(nextDiff);
@@ -721,6 +770,7 @@ export function ThreadGitPanel({
         if (!timedOut && !controller.signal.aborted) {
           contentLoadingRef.current = false;
           setContentLoading(false);
+          setDiffRefreshing(false);
           showFailure.current = false;
           if (pendingRefreshRef.current) {
             pendingRefreshRef.current = false;
@@ -773,6 +823,9 @@ export function ThreadGitPanel({
     });
     setSelected(id);
     setScope({ kind: 'uncommitted' });
+    setCustomCompareBase(null);
+    loadedStatusKey.current = '';
+    statusRef.current = null;
     setStatus(null);
     setDiff(null);
     setCommits(null);
@@ -831,14 +884,14 @@ export function ThreadGitPanel({
   }, [forgettingId, threadId, deviceId, selected, primaryExistingCopy, effectiveContext, selectCopy, refresh]);
   const selectTopView = (next: GitTopView) => { setTopView(next); setCommit(null); setOtherWcNotice(null); resetFile(); };
   const selectScope = (next: GitChangeScope) => { setTopView('changes'); setScope(next); setCommit(null); setOtherWcNotice(null); resetFile(); };
-  const openCommit = useCallback((next: GitCommit) => {
+  const openCommit = useCallback((next: GitCommit & { parents?: string[] | undefined }) => {
     setCommit(next);
     setLastCommitOid(next.oid);
     setOtherWcNotice(null);
     resetFile();
   }, [resetFile]);
   const openGraphCommit = useCallback((next: GitGraphCommit) => {
-    openCommit({ oid: next.oid, subject: next.subject, author: next.author, authoredAt: next.authoredAt });
+    openCommit({ oid: next.oid, subject: next.subject, author: next.author, authoredAt: next.authoredAt, parents: next.parents });
   }, [openCommit]);
   const handleOpenGraphChanges = useCallback((targetWcId: string) => {
     const owned = effectiveContext?.workingCopies.some(copy => copy.id === targetWcId && copy.exists !== false) ?? false;
@@ -871,7 +924,7 @@ export function ThreadGitPanel({
     stat: file,
   })), [knownReadonly]);
 
-  const flatNavigationList: { area: 'index' | 'worktree' | 'readonly'; path: string; change: string; stat?: PatchFile | undefined }[] = useMemo(() => {
+  const flatNavigationList: { area: 'index' | 'worktree' | 'readonly'; path: string; change: string; originalPath?: string | undefined; stat?: PatchFile | undefined }[] = useMemo(() => {
     if (isUncommitted) {
       return [...grouped.staged, ...grouped.unstaged];
     }
@@ -901,6 +954,12 @@ export function ThreadGitPanel({
   const activeFileEntry = currentIdx >= 0 ? flatNavigationList[currentIdx] : null;
   const activeFileStat = activeFileEntry?.stat
     ?? (selectedFile && parsed?.files.length === 1 ? parsed.files[0] : undefined);
+  const activeOldPath = activeFileEntry?.originalPath
+    ?? (selectedFile && parsed?.files.length === 1 ? parsed.files[0]?.oldPath : undefined);
+  const handleFileViewModeChange = (next: FileViewMode) => {
+    setFileViewMode(next);
+    saveFileViewMode(next);
+  };
 
   const chooseUncommitted = (entry: GroupedFileEntry) => {
     setSelectedFile({ area: entry.area, path: entry.path });
@@ -1088,6 +1147,11 @@ export function ThreadGitPanel({
   const graphRefreshKey = `${refreshKey ?? ''}:${revision}`;
   const activeHead = status?.head ?? workingCopy?.head ?? null;
   const activeBranch = status?.branch ?? workingCopy?.branch ?? null;
+  const defaultCompareBase = resolveDefaultCompareBase({
+    defaultBranch: workingCopy?.defaultBranch,
+    currentBranch: activeBranch,
+    upstream: status?.upstream,
+  });
   const canPushCommit = Boolean(workingCopy && status?.branch && (!status.upstream || (status.behind ?? 0) === 0));
   const pushCommitDisabledReason = !workingCopy
     ? gt('reasonNoRepo')
@@ -1387,7 +1451,7 @@ export function ThreadGitPanel({
                   aria-checked={scope.kind === 'compare'}
                   onClick={() => {
                     closeScopeMenu(true);
-                    selectScope({ kind: 'compare', base: baseDraft.trim() || 'HEAD' });
+                    selectScope({ kind: 'compare', base: customCompareBase || defaultCompareBase });
                   }}
                 >
                   <span className="managed-menu-icon" aria-hidden="true"><GitCompareArrows size={13} /></span>
@@ -1415,28 +1479,23 @@ export function ThreadGitPanel({
           )}
 
           {topView === 'changes' && scope.kind === 'compare' && (
-            <form
-              className="thread-git-bar thread-git-base"
-              onSubmit={event => {
-                event.preventDefault();
-                const nextBase = baseDraft.trim() || 'HEAD';
+            <CompareBasePicker
+              threadId={threadId}
+              workingCopyId={selected}
+              deviceId={deviceId}
+              base={scope.base}
+              currentBranch={activeBranch}
+              defaultBranch={workingCopy?.defaultBranch}
+              upstream={status?.upstream}
+              onResolveDefaultBase={!customCompareBase ? (resolved => {
+                setScope(current => (current.kind === 'compare' && current.base !== resolved ? { kind: 'compare', base: resolved } : current));
+              }) : undefined}
+              onSelectBase={nextBase => {
+                setCustomCompareBase(nextBase);
                 setScope({ kind: 'compare', base: nextBase });
                 resetFile();
               }}
-            >
-              <label>
-                <span>{gt('base')}</span>
-                <input
-                  aria-label={translate('workbench.gitBase')}
-                  value={baseDraft}
-                  spellCheck={false}
-                  autoCapitalize="off"
-                  autoCorrect="off"
-                  onChange={event => setBaseDraft(event.target.value)}
-                />
-              </label>
-              <button type="submit" className="thread-git-button">{gt('apply')}</button>
-            </form>
+            />
           )}
 
           <div className="thread-git-body">
@@ -1543,6 +1602,9 @@ export function ThreadGitPanel({
                   <CopyButton value={commit.oid} label={translate('workbench.gitCopyCommit')} />
                 </span>
                 <span className="thread-git-commit-bar-subject" title={commit.subject}>{commit.subject}</span>
+                {commit.parents && commit.parents.length > 1 ? (
+                  <span className="thread-git-commit-bar-parent">{gt('mergeDiffFirstParent', { sha: shortOid(commit.parents[0]!) })}</span>
+                ) : null}
               </div>
             )}
 
@@ -1618,6 +1680,7 @@ export function ThreadGitPanel({
                       {gt(fileCount === 1 ? 'oneFile' : 'files', { n: formatNumber(fileCount) })}
                       <Stat file={scopeTotals} />
                     </span>
+                    <FileViewToggle mode={fileViewMode} onChange={handleFileViewModeChange} />
                     <button
                       type="button"
                       className="thread-git-all"
@@ -1648,6 +1711,7 @@ export function ThreadGitPanel({
                         selectedKey={selectedFile ? `${selectedFile.area}:${selectedFile.path}` : ''}
                         canWrite={canWrite}
                         busy={busy}
+                        viewMode={fileViewMode}
                         onSelect={chooseUncommitted}
                         onStage={paths => { void write('git/stage', { paths }).catch(() => {}); }}
                         onUnstage={paths => { void write('git/unstage', { paths }).catch(() => {}); }}
@@ -1660,6 +1724,7 @@ export function ThreadGitPanel({
                       <ReadOnlyFileList
                         files={readonlyFiles}
                         selectedPath={selectedFile?.path ?? ''}
+                        viewMode={fileViewMode}
                         onSelect={chooseReadonly}
                         onOpenFile={onOpenFile}
                       />
@@ -1933,6 +1998,7 @@ export function ThreadGitPanel({
                     single={Boolean(selectedFile)}
                     onSelect={chooseFromPatch}
                     onReviewQuote={onReviewQuote}
+                    onViewThread={onViewThread}
                     onOpenFile={onOpenFile}
                     split={Boolean(preferences.split)}
                     collapsed={Boolean(preferences.collapsed)}
@@ -1942,6 +2008,14 @@ export function ThreadGitPanel({
                     onFindOpenChange={setFindOpen}
                     area={diffArea}
                     write={canWrite && isUncommitted && !preferences.whitespace && !diff.truncated ? write : undefined}
+                    hunkActionsDisabledReason={
+                      canWrite && isUncommitted
+                        ? (preferences.whitespace ? 'whitespace' : diff.truncated ? 'truncated' : undefined)
+                        : undefined
+                    }
+                    onDisableIgnoreWhitespace={preferences.whitespace ? () => togglePreference('whitespace') : undefined}
+                    renamedFrom={selectedFile ? activeOldPath : undefined}
+                    refreshing={diffRefreshing}
                     busy={busy}
                   />
                 ) : (

@@ -48,6 +48,7 @@ import {
 import { GitWorktreeList } from './GitWorktreeList';
 import { HorizontalScrollStrip } from './HorizontalScrollStrip';
 import './git-graph.css';
+import './git-diff.css';
 
 export interface GitGraphProps {
   threadId: string;
@@ -68,6 +69,7 @@ type FilterMode = 'all' | 'current' | 'remotes';
 interface PopoverState {
   commit: GitGraphCommit;
   refs: GitGraphRef[];
+  colourIndex: number;
   anchorRect: DOMRect;
   pinned: boolean;
 }
@@ -78,8 +80,12 @@ const DESKTOP_ROW_HEIGHT = 30;
 const DESKTOP_STACKED_ROW_HEIGHT = 52;
 const PHONE_ROW_HEIGHT = 44;
 const PHONE_STACKED_ROW_HEIGHT = 60;
+const PHONE_UNCOMMITTED_ROW_HEIGHT = 56;
+const PHONE_COMMIT_ROW_HEIGHT = 66;
+const PHONE_REF_ROW_HEIGHT = 76;
 const NARROW_LANES_WIDTH_PX = 450;
 const NARROW_LIST_WIDTH_PX = 680;
+const PHONE_MAX_LANES = 4;
 const NARROW_MAX_LANES = 5;
 const WIDE_MAX_LANES = 10;
 
@@ -148,15 +154,17 @@ function RowLanesSvg({
   visibleLaneCount,
   maxVisibleLanes,
   narrow,
+  phone = false,
 }: {
   row: GraphDisplayRow;
   rowHeight: number;
   visibleLaneCount: number;
   maxVisibleLanes: number;
   narrow: boolean;
+  phone?: boolean;
 }) {
-  const step = narrow ? 14 : 18;
-  const pad = narrow ? 10 : 12;
+  const step = phone ? 12 : narrow ? 14 : 18;
+  const pad = phone ? 8 : narrow ? 10 : 12;
   const lanes = Math.max(1, Math.min(visibleLaneCount, maxVisibleLanes));
   const width = pad * 2 + (lanes - 1) * step;
   const midY = rowHeight / 2;
@@ -280,12 +288,14 @@ function CommitDetailPopover({
   onMouseEnter,
   onMouseLeave,
   onClose,
+  onJumpToParent,
 }: {
   popover: PopoverState;
   clockNow: number;
   onMouseEnter: () => void;
   onMouseLeave: () => void;
   onClose: () => void;
+  onJumpToParent: (parentOid: string) => void;
 }) {
   const cardRef = useRef<HTMLDivElement>(null);
   const [coords, setCoords] = useState<{ top: number; left: number }>(() => ({
@@ -370,7 +380,7 @@ function CommitDetailPopover({
                   className="git-graph-ref git-graph-popover-ref"
                   data-kind={r.kind}
                   data-style={refBadgeStyle(r)}
-                  style={{ '--ref-color': 'var(--theme-accent-strong, var(--theme-accent-solid))' } as React.CSSProperties}
+                  style={{ '--ref-color': laneColorVar(popover.colourIndex) } as React.CSSProperties}
                 >
                   {r.current && r.kind === 'local' ? `HEAD → ${r.name}` : r.name}
                 </span>
@@ -383,7 +393,16 @@ function CommitDetailPopover({
             <dt>{gt('graphParents')}</dt>
             <dd>
               {commit.parents.map(parent => (
-                <code key={parent}>{shortOid(parent)}</code>
+                <button
+                  key={parent}
+                  type="button"
+                  className="git-graph-parent-link"
+                  aria-label={gt('graphJumpToParent', { sha: shortOid(parent) })}
+                  title={parent}
+                  onClick={() => onJumpToParent(parent)}
+                >
+                  {shortOid(parent)}
+                </button>
               ))}
             </dd>
           </>
@@ -629,8 +648,10 @@ export function GitGraph({
     [allCommits, focusedTipOid],
   );
 
-  // Variable row heights: commits with >= 2 refs stack a single horizontal ref strip above the subject.
-  const maxVisibleLanes = narrowLanes ? NARROW_MAX_LANES : WIDE_MAX_LANES;
+  // Variable row heights: on phone viewports use dedicated 2-line rows; on desktop,
+  // commits with >= 2 refs stack a single horizontal ref strip above the subject.
+  const isFiltered = Boolean(normalizedFind);
+  const maxVisibleLanes = isPhoneViewport ? PHONE_MAX_LANES : narrowLanes ? NARROW_MAX_LANES : WIDE_MAX_LANES;
   const visibleLaneCount = Math.min(Math.max(1, layout.maxLane + 1), maxVisibleLanes);
 
   const rowMetrics = useMemo(() => {
@@ -642,15 +663,25 @@ export function GitGraph({
     for (let i = 0; i < displayRows.length; i += 1) {
       const row = displayRows[i]!;
       tops[i] = y;
-      const isStacked = row.kind === 'commit' && (badgeRefsByOid.get(row.commit.oid)?.length ?? 0) >= 2;
-      const h = isStacked ? stackedRowHeight : baseRowHeight;
-      heights[i] = h;
-      stackedFlags[i] = isStacked;
-      y += h;
+      if (isPhoneViewport) {
+        const hasRefs = row.kind === 'commit' && (badgeRefsByOid.get(row.commit.oid)?.length ?? 0) > 0;
+        const h = row.kind === 'uncommitted'
+          ? PHONE_UNCOMMITTED_ROW_HEIGHT
+          : hasRefs ? PHONE_REF_ROW_HEIGHT : PHONE_COMMIT_ROW_HEIGHT;
+        heights[i] = h;
+        stackedFlags[i] = false;
+        y += h;
+      } else {
+        const isStacked = row.kind === 'commit' && (badgeRefsByOid.get(row.commit.oid)?.length ?? 0) >= 2;
+        const h = isStacked ? stackedRowHeight : baseRowHeight;
+        heights[i] = h;
+        stackedFlags[i] = isStacked;
+        y += h;
+      }
     }
 
     return { heights, tops, stackedFlags, totalHeight: y };
-  }, [displayRows, badgeRefsByOid, baseRowHeight, stackedRowHeight]);
+  }, [displayRows, badgeRefsByOid, baseRowHeight, stackedRowHeight, isPhoneViewport]);
 
   const scrollToRowTarget = useCallback((targetIndex: number) => {
     if (targetIndex < 0) return;
@@ -730,13 +761,14 @@ export function GitGraph({
 
   useEffect(() => () => clearTimers(), [clearTimers]);
 
-  const scheduleHoverOpen = useCallback((commit: GitGraphCommit, anchor: HTMLElement) => {
+  const scheduleHoverOpen = useCallback((commit: GitGraphCommit, colourIndex: number, anchor: HTMLElement) => {
     clearTimers();
     const rect = anchor.getBoundingClientRect();
     hoverTimerRef.current = window.setTimeout(() => {
       setPopover({
         commit,
         refs: refsByOid.get(commit.oid) ?? [],
+        colourIndex,
         anchorRect: rect,
         pinned: false,
       });
@@ -750,13 +782,13 @@ export function GitGraph({
     }, 160);
   }, [clearTimers]);
 
-  const openPinnedPopover = useCallback((commit: GitGraphCommit, anchor: HTMLElement) => {
+  const openPinnedPopover = useCallback((commit: GitGraphCommit, colourIndex: number, anchor: HTMLElement) => {
     clearTimers();
     const rect = anchor.getBoundingClientRect();
     setPopover(prev => (
       prev && prev.commit.oid === commit.oid && prev.pinned
         ? null
-        : { commit, refs: refsByOid.get(commit.oid) ?? [], anchorRect: rect, pinned: true }
+        : { commit, refs: refsByOid.get(commit.oid) ?? [], colourIndex, anchorRect: rect, pinned: true }
     ));
   }, [clearTimers, refsByOid]);
 
@@ -764,6 +796,30 @@ export function GitGraph({
     clearTimers();
     setPopover(null);
   }, [clearTimers]);
+
+  const jumpToParent = useCallback((parentOid: string) => {
+    closePopover();
+    const loadedParent = layout.rows.find(row => row.commit.oid === parentOid);
+    if (loadedParent) {
+      const idxInDisplay = displayRows.findIndex(row => row.kind === 'commit' && row.commit.oid === parentOid);
+      if (idxInDisplay >= 0) {
+        scrollToRowTarget(idxInDisplay);
+      } else {
+        setFindQuery('');
+        const idxAll = unfilteredRows.findIndex(row => row.kind === 'commit' && row.commit.oid === parentOid);
+        if (idxAll >= 0) setActiveIndex(idxAll);
+      }
+      onSelectCommit?.(loadedParent.commit);
+      return;
+    }
+    onSelectCommit?.({
+      oid: parentOid,
+      parents: [],
+      subject: shortOid(parentOid),
+      author: '',
+      authoredAt: '',
+    });
+  }, [closePopover, layout.rows, displayRows, unfilteredRows, scrollToRowTarget, onSelectCommit]);
 
   const activateRow = useCallback((row: GraphDisplayRow) => {
     closePopover();
@@ -925,7 +981,7 @@ export function GitGraph({
           </button>
         </HorizontalScrollStrip>
         <div className="git-graph-filters-end">
-          {summaryText && <span className="git-graph-summary">{summaryText}</span>}
+          {summaryText && <span className="git-graph-summary" data-find={isFiltered || undefined}>{summaryText}</span>}
           {error ? (
             <ErrorMark
               message={gt('graphLoadFailed')}
@@ -953,7 +1009,7 @@ export function GitGraph({
           <input
             ref={findInputRef}
             id={findInputId}
-            type="search"
+            type="text"
             value={findQuery}
             placeholder={gt('graphFindPlaceholder')}
             aria-label={gt('graphFindLabel')}
@@ -972,9 +1028,6 @@ export function GitGraph({
               }
             }}
           />
-          {normalizedFind && (
-            <span className="git-graph-find-count">{formatNumber(displayRows.length)}</span>
-          )}
           <button
             type="button"
             className="git-graph-icon-btn"
@@ -1010,6 +1063,7 @@ export function GitGraph({
             className="git-graph-list"
             role="listbox"
             aria-label={gt('graphCommitHistory')}
+            data-filtered={isFiltered || undefined}
             onKeyDown={onListKeyDown}
           >
             {topSpacerHeight > 0 && <div style={{ height: topSpacerHeight }} aria-hidden="true" />}
@@ -1032,6 +1086,7 @@ export function GitGraph({
                   dirty.additions > 0 ? `+${dirty.additions}` : '',
                   dirty.deletions > 0 ? `−${dirty.deletions}` : '',
                 ].filter(Boolean).join(', ');
+                const treeLabel = wc.id === meta?.workingCopyId ? gt('graphWorkingTree') : wcName;
 
                 return (
                   <div
@@ -1043,6 +1098,7 @@ export function GitGraph({
                     data-row-index={absoluteIdx}
                     data-uncommitted=""
                     data-dimmed={dimmed || undefined}
+                    data-phone-row={isPhoneViewport || undefined}
                     className="git-graph-row"
                     style={{ height: thisRowHeight }}
                     onFocus={() => {
@@ -1054,27 +1110,57 @@ export function GitGraph({
                       activateRow(row);
                     }}
                   >
-                    <RowLanesSvg
-                      row={row}
-                      rowHeight={thisRowHeight}
-                      visibleLaneCount={visibleLaneCount}
-                      maxVisibleLanes={maxVisibleLanes}
-                      narrow={narrowLanes}
-                    />
-                    <span className="git-graph-main">
-                      <span className="git-graph-subject">
-                        {gt('graphUncommitted')} · {fileLabel}
-                        {(dirty.additions > 0 || dirty.deletions > 0) && (
-                          <span className="git-graph-stat">
-                            {dirty.additions > 0 && <ins>+{formatNumber(dirty.additions)}</ins>}
-                            {dirty.deletions > 0 && <del>−{formatNumber(dirty.deletions)}</del>}
-                          </span>
-                        )}
+                    {isFiltered ? (
+                      <span className="git-graph-filtered-dot-wrap" aria-hidden="true">
+                        <span
+                          className="git-graph-filtered-dot"
+                          data-kind="uncommitted"
+                          style={{ '--dot-color': laneColorVar(row.colourIndex) } as React.CSSProperties}
+                        />
                       </span>
-                    </span>
-                    <span className="git-graph-meta">
-                      <span>{wc.id === meta?.workingCopyId ? gt('graphWorkingTree') : wcName}</span>
-                    </span>
+                    ) : (
+                      <RowLanesSvg
+                        row={row}
+                        rowHeight={thisRowHeight}
+                        visibleLaneCount={visibleLaneCount}
+                        maxVisibleLanes={maxVisibleLanes}
+                        narrow={narrowLanes}
+                        phone={isPhoneViewport}
+                      />
+                    )}
+                    {isPhoneViewport ? (
+                      <span className="git-graph-phone-body">
+                        <span className="git-graph-subject">
+                          {gt('graphUncommitted')} · {fileLabel}
+                          {(dirty.additions > 0 || dirty.deletions > 0) && (
+                            <span className="git-graph-stat">
+                              {dirty.additions > 0 && <ins>+{formatNumber(dirty.additions)}</ins>}
+                              {dirty.deletions > 0 && <del>−{formatNumber(dirty.deletions)}</del>}
+                            </span>
+                          )}
+                        </span>
+                        <span className="git-graph-phone-sub">
+                          <span className="git-graph-meta"><span>{treeLabel}</span></span>
+                        </span>
+                      </span>
+                    ) : (
+                      <>
+                        <span className="git-graph-main">
+                          <span className="git-graph-subject">
+                            {gt('graphUncommitted')} · {fileLabel}
+                            {(dirty.additions > 0 || dirty.deletions > 0) && (
+                              <span className="git-graph-stat">
+                                {dirty.additions > 0 && <ins>+{formatNumber(dirty.additions)}</ins>}
+                                {dirty.deletions > 0 && <del>−{formatNumber(dirty.deletions)}</del>}
+                              </span>
+                            )}
+                          </span>
+                        </span>
+                        <span className="git-graph-meta">
+                          <span>{treeLabel}</span>
+                        </span>
+                      </>
+                    )}
                   </div>
                 );
               }
@@ -1112,6 +1198,23 @@ export function GitGraph({
                 </span>
               );
 
+              const inspectButton = (
+                <button
+                  type="button"
+                  className="git-graph-inspect-btn"
+                  tabIndex={-1}
+                  aria-label={gt('graphDetails')}
+                  title={gt('graphDetails')}
+                  onClick={event => {
+                    event.stopPropagation();
+                    const rowEl = event.currentTarget.closest<HTMLElement>('.git-graph-row');
+                    openPinnedPopover(commit, row.colourIndex, rowEl ?? event.currentTarget);
+                  }}
+                >
+                  <Info aria-hidden="true" />
+                </button>
+              );
+
               return (
                 <div
                   key={rowKey(row)}
@@ -1124,9 +1227,10 @@ export function GitGraph({
                   data-selected={isSelected || undefined}
                   data-dimmed={dimmed || undefined}
                   data-stacked={isStacked || undefined}
+                  data-phone-row={isPhoneViewport || undefined}
                   className="git-graph-row"
                   style={{ height: thisRowHeight }}
-                  onMouseEnter={event => scheduleHoverOpen(commit, event.currentTarget)}
+                  onMouseEnter={event => scheduleHoverOpen(commit, row.colourIndex, event.currentTarget)}
                   onMouseLeave={scheduleHoverClose}
                   onFocus={event => {
                     setActiveIndex(absoluteIdx);
@@ -1135,6 +1239,7 @@ export function GitGraph({
                       setPopover({
                         commit,
                         refs,
+                        colourIndex: row.colourIndex,
                         anchorRect: event.currentTarget.getBoundingClientRect(),
                         pinned: false,
                       });
@@ -1145,28 +1250,62 @@ export function GitGraph({
                     activateRow(row);
                   }}
                 >
-                  <RowLanesSvg
-                    row={row}
-                    rowHeight={thisRowHeight}
-                    visibleLaneCount={visibleLaneCount}
-                    maxVisibleLanes={maxVisibleLanes}
-                    narrow={narrowLanes}
-                  />
-                  {isStacked ? (
-                    <span className="git-graph-main is-stacked">
-                      <HorizontalScrollStrip
-                        size="compact"
-                        className="git-graph-refs-strip"
-                        trackClassName="git-graph-refs"
-                        watchDeps={[badgeRefs.length, containerWidth]}
-                      >
-                        {renderBadges()}
-                      </HorizontalScrollStrip>
-                      <span className="git-graph-commit-line">
-                        <span className="git-graph-subject">{commit.subject}</span>
-                        {metaNode}
-                      </span>
+                  {isFiltered ? (
+                    <span className="git-graph-filtered-dot-wrap" aria-hidden="true">
+                      <span
+                        className="git-graph-filtered-dot"
+                        data-kind={commit.parents.length > 1 ? 'merge' : 'commit'}
+                        style={{ '--dot-color': laneColorVar(row.colourIndex) } as React.CSSProperties}
+                      />
                     </span>
+                  ) : (
+                    <RowLanesSvg
+                      row={row}
+                      rowHeight={thisRowHeight}
+                      visibleLaneCount={visibleLaneCount}
+                      maxVisibleLanes={maxVisibleLanes}
+                      narrow={narrowLanes}
+                      phone={isPhoneViewport}
+                    />
+                  )}
+                  {isPhoneViewport ? (
+                    <>
+                      <span className="git-graph-phone-body">
+                        <span className="git-graph-subject">{commit.subject}</span>
+                        <span className="git-graph-phone-sub">
+                          {badgeRefs.length > 0 ? (
+                            <HorizontalScrollStrip
+                              size="compact"
+                              className="git-graph-refs-strip git-graph-phone-refs"
+                              trackClassName="git-graph-refs"
+                              watchDeps={[badgeRefs.length, containerWidth]}
+                            >
+                              {renderBadges()}
+                            </HorizontalScrollStrip>
+                          ) : null}
+                          {metaNode}
+                        </span>
+                      </span>
+                      {inspectButton}
+                    </>
+                  ) : isStacked ? (
+                    <>
+                      <span className="git-graph-main is-stacked">
+                        <HorizontalScrollStrip
+                          size="compact"
+                          className="git-graph-refs-strip"
+                          trackClassName="git-graph-refs"
+                          watchDeps={[badgeRefs.length, containerWidth]}
+                        >
+                          {renderBadges()}
+                        </HorizontalScrollStrip>
+                        <span className="git-graph-commit-line">
+                          <span className="git-graph-subject">{commit.subject}</span>
+                          {metaNode}
+                        </span>
+                      </span>
+                      {inspectButton}
+                    </>
                   ) : (
                     <>
                       <span className="git-graph-main">
@@ -1176,22 +1315,9 @@ export function GitGraph({
                         <span className="git-graph-subject">{commit.subject}</span>
                       </span>
                       {metaNode}
+                      {inspectButton}
                     </>
                   )}
-                  <button
-                    type="button"
-                    className="git-graph-inspect-btn"
-                    tabIndex={-1}
-                    aria-label={gt('graphDetails')}
-                    title={gt('graphDetails')}
-                    onClick={event => {
-                      event.stopPropagation();
-                      const rowEl = event.currentTarget.closest<HTMLElement>('.git-graph-row');
-                      openPinnedPopover(commit, rowEl ?? event.currentTarget);
-                    }}
-                  >
-                    <Info aria-hidden="true" />
-                  </button>
                 </div>
               );
             })}
@@ -1220,6 +1346,7 @@ export function GitGraph({
           onMouseEnter={clearTimers}
           onMouseLeave={scheduleHoverClose}
           onClose={closePopover}
+          onJumpToParent={jumpToParent}
         />
       )}
     </div>

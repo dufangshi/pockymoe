@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
-import { ChevronDown, ChevronRight, ChevronUp, ExternalLink, Minus, Plus, Search, Undo2, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, ChevronUp, ExternalLink, Minus, Plus, Search, Undo2, X } from 'lucide-react';
 import { CopyButton, MiddleName, PathChip, type PromptQuote, matchesModKey, useAppShellNav, useThemeFeature } from '@pockymoe/thread-ui';
 import { formatNumber, translate } from '@pockymoe/thread-ui/i18n';
 import { FormDialog } from '../FormDialog';
@@ -17,8 +17,11 @@ import {
 import { CHANGE_LETTER } from './GitFileList';
 import { parsePatch, type FileChange, type ParsedPatch, type PatchFile, type PatchLine } from './patch';
 import type { Write } from './GitActions';
+import './git-diff.css';
 
 const EAGER_HIGHLIGHT_FILES = 4;
+const LONG_PRESS_MS = 450;
+const LONG_PRESS_MOVE_PX = 10;
 
 function subscribeEffectiveTheme(onChange: () => void) {
   if (typeof MutationObserver === 'undefined' || typeof document === 'undefined') return () => {};
@@ -51,6 +54,17 @@ function renderTokenSpan(token: DiffTokenSpan, key: number) {
   return <span key={key} className="thread-git-tok" style={style}>{token.content}</span>;
 }
 
+/** Format a file + line range concisely: `file:N` for one line, `file:N–M` for a range. */
+export function formatLineRange(path: string, startLine?: number, endLine?: number): string {
+  if (startLine != null && endLine != null && endLine !== startLine) {
+    return `${path}:${startLine}–${endLine}`;
+  }
+  if (startLine != null) {
+    return `${path}:${startLine}`;
+  }
+  return path;
+}
+
 /** Keep Git's exact file header and one complete hunk, including newline markers. */
 export function hunkPatches(patch: string): Map<string, string[]> {
   const result = new Map<string, string[]>();
@@ -71,10 +85,12 @@ function numbered(lines: PatchLine[]) {
     const change = line.kind === 'del' || line.kind === 'add';
     if (!change) { row += Math.max(deleted, added); deleted = 0; added = 0; }
     const gridRow = change ? row + (line.kind === 'del' ? deleted++ : added++) : row++;
+    const oldNumber = (line.kind === 'del' || line.kind === 'ctx') ? old : null;
+    const newNumber = (line.kind === 'add' || line.kind === 'ctx') ? next : null;
     const number = line.kind === 'del' ? old : next;
     if (line.kind === 'del' || line.kind === 'ctx') old++;
     if (line.kind === 'add' || line.kind === 'ctx') next++;
-    return { ...line, number, gridRow };
+    return { ...line, oldNumber, newNumber, number, gridRow };
   });
 }
 
@@ -87,6 +103,13 @@ function patchFileChange(file: PatchFile): FileChange {
 
 /** A comment on selected diff lines, with the side they are on. */
 export interface LineComment { path: string; side: 'old' | 'new'; startLine: number; endLine: number; text: string; comment: string }
+
+interface GutterDragState {
+  file: string;
+  side: 'old' | 'new';
+  startLine: number;
+  endLine: number;
+}
 
 export interface ReviewPatchExtras {
   /** Takes the comment instead of `onReviewQuote` (PR review drafts need the side). */
@@ -111,6 +134,16 @@ export interface ReviewPatchExtras {
   onOpenFile?: ((path: string) => void) | undefined;
   /** Optional size limits for syntax highlighting (primarily for tests). */
   highlightLimits?: DiffHighlightLimits | undefined;
+  /** Reason per-hunk stage/discard buttons are disabled on a writable uncommitted diff. */
+  hunkActionsDisabledReason?: 'whitespace' | 'truncated' | undefined;
+  /** Quick recovery button when `hunkActionsDisabledReason === 'whitespace'`. */
+  onDisableIgnoreWhitespace?: (() => void) | undefined;
+  /** Fallback previous path for single-file renamed diffs when git diff omits rename headers. */
+  renamedFrom?: string | undefined;
+  /** Subtle stale/loading cue while keeping previous diff visible across file/whitespace switches. */
+  refreshing?: boolean | undefined;
+  /** Optional jump back to the conversation composer (primarily for phones after quoting). */
+  onViewThread?: (() => void) | undefined;
 }
 
 export function ReviewPatch({
@@ -136,6 +169,11 @@ export function ReviewPatch({
   onFindOpenChange,
   onOpenFile,
   highlightLimits = DEFAULT_DIFF_HIGHLIGHT_LIMITS,
+  hunkActionsDisabledReason,
+  onDisableIgnoreWhitespace,
+  renamedFrom,
+  refreshing = false,
+  onViewThread,
 }: {
   single: boolean;
   onSelect(path: string): void;
@@ -163,8 +201,18 @@ export function ReviewPatch({
   const [selection, setSelection] = useState<PromptQuote | null>(null);
   const [selectedSide, setSelectedSide] = useState<'old' | 'new'>('new');
   const canComment = !!(onReviewQuote || onLineComment);
+  const isQuoteMode = !onLineComment && !commentLabel;
   const [commenting, setCommenting] = useState(false);
   const [comment, setComment] = useState('');
+  const [quoteNotice, setQuoteNotice] = useState<{ refLabel: string } | null>(null);
+  const [gutterDrag, setGutterDrag] = useState<GutterDragState | null>(null);
+  const gutterDragRef = useRef<GutterDragState | null>(null);
+  const suppressNextAddClickRef = useRef(false);
+  const lastClickedLineRef = useRef<{ file: string; side: 'old' | 'new'; line: number } | null>(null);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const syncingScrollRef = useRef(false);
+
   const hunks = useMemo(() => hunkPatches(patch), [patch]);
   const [overrides, setOverrides] = useState<Record<string, boolean>>({});
   const shikiTheme = useDiffSyntaxTheme();
@@ -182,6 +230,19 @@ export function ReviewPatch({
   }, [parsed.files, highlightLimits]);
 
   useEffect(() => { setOverrides({}); }, [collapsed, patch]);
+
+  useEffect(() => {
+    if (!quoteNotice) return;
+    const timer = window.setTimeout(() => setQuoteNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [quoteNotice]);
+
+  useEffect(() => () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  }, []);
 
   // Eagerly seed the first visible open files so initial paint highlights right away
   // even when IntersectionObserver has not fired yet (or in test environments).
@@ -320,6 +381,57 @@ export function ReviewPatch({
     matches[index]?.scrollIntoView?.({ block: 'center' });
   };
 
+  const openCommentForRange = useCallback((filePath: string, side: 'old' | 'new', rawStart: number, rawEnd: number) => {
+    if (!canComment) return;
+    const start = Math.min(rawStart, rawEnd);
+    const end = Math.max(rawStart, rawEnd);
+    const nodes = Array.from(root.current?.querySelectorAll<HTMLElement>('[data-line]') ?? []).filter(
+      node => node.dataset.file === filePath && node.dataset.side === side && Number(node.dataset.line) >= start && Number(node.dataset.line) <= end,
+    );
+    const text = nodes.map(node => node.dataset.text ?? '').join('\n');
+    setSelectedSide(side);
+    setSelection({ path: filePath, startLine: start, endLine: end, text, from: 'user', turn: null, turnId: null, itemId: null });
+    setCommenting(true);
+  }, [canComment]);
+
+  // Finalize gutter pointer drag selection on mouseup anywhere in the window.
+  useEffect(() => {
+    if (!gutterDrag) return;
+    const onPointerUp = () => {
+      const current = gutterDragRef.current;
+      gutterDragRef.current = null;
+      setGutterDrag(null);
+      if (current) {
+        suppressNextAddClickRef.current = true;
+        window.setTimeout(() => { suppressNextAddClickRef.current = false; }, 0);
+        lastClickedLineRef.current = { file: current.file, side: current.side, line: current.endLine };
+        openCommentForRange(current.file, current.side, current.startLine, current.endLine);
+      }
+    };
+    window.addEventListener('pointerup', onPointerUp, { once: true });
+    window.addEventListener('pointercancel', onPointerUp, { once: true });
+    return () => {
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerUp);
+    };
+  }, [gutterDrag, openCommentForRange]);
+
+  const handleSplitCodeScroll = useCallback((event: React.UIEvent<HTMLSpanElement>) => {
+    if (!split || wrap || syncingScrollRef.current) return;
+    const target = event.currentTarget;
+    const side = target.closest<HTMLElement>('[data-side]')?.dataset.side;
+    const pre = target.closest('pre');
+    if (!side || !pre) return;
+    const left = target.scrollLeft;
+    syncingScrollRef.current = true;
+    for (const peer of Array.from(pre.querySelectorAll<HTMLElement>(`[data-side="${side}"] .thread-git-line-code`))) {
+      if (peer !== target && peer.scrollLeft !== left) {
+        peer.scrollLeft = left;
+      }
+    }
+    syncingScrollRef.current = false;
+  }, [split, wrap]);
+
   const capture = () => {
     // Dialog pointer events bubble through React portals. Keep the selected
     // lines while editing/submitting the comment, even after DOM selection clears.
@@ -328,15 +440,65 @@ export function ReviewPatch({
     if (!selected || selected.isCollapsed || !root.current?.contains(selected.anchorNode) || !root.current.contains(selected.focusNode)) { setSelection(null); return; }
     const parent = (node: Node | null) => (node instanceof Element ? node : node?.parentElement)?.closest<HTMLElement>('[data-line]');
     const a = parent(selected.anchorNode), b = parent(selected.focusNode);
-    if (!a || !b || a.dataset.file !== b.dataset.file || a.dataset.side !== b.dataset.side) return;
-    const start = Math.min(Number(a.dataset.line), Number(b.dataset.line)), end = Math.max(Number(a.dataset.line), Number(b.dataset.line));
-    const text = Array.from(root.current.querySelectorAll<HTMLElement>('[data-line]')).filter(node => node.dataset.file === a.dataset.file && node.dataset.side === a.dataset.side && Number(node.dataset.line) >= start && Number(node.dataset.line) <= end).map(node => node.dataset.text).join('\n');
-    setSelectedSide(a.dataset.side === 'old' ? 'old' : 'new');
+    if (!a || !b || a.dataset.file !== b.dataset.file) return;
+    // PR line reviews require a single diff side; thread quotes allow spanning del+add lines gracefully.
+    if (onLineComment && a.dataset.side !== b.dataset.side) return;
+    const allFileLines = Array.from(root.current.querySelectorAll<HTMLElement>('[data-line]')).filter(
+      node => node.dataset.file === a.dataset.file,
+    );
+    if (a.dataset.side === b.dataset.side) {
+      const start = Math.min(Number(a.dataset.line), Number(b.dataset.line));
+      const end = Math.max(Number(a.dataset.line), Number(b.dataset.line));
+      const text = allFileLines
+        .filter(node => node.dataset.side === a.dataset.side && Number(node.dataset.line) >= start && Number(node.dataset.line) <= end)
+        .map(node => node.dataset.text ?? '')
+        .join('\n');
+      setSelectedSide(a.dataset.side === 'old' ? 'old' : 'new');
+      setSelection({ path: a.dataset.file!, startLine: start, endLine: end, text, from: 'user', turn: null, turnId: null, itemId: null });
+      return;
+    }
+    const idxA = allFileLines.indexOf(a);
+    const idxB = allFileLines.indexOf(b);
+    if (idxA < 0 || idxB < 0) return;
+    const rangeNodes = allFileLines.slice(Math.min(idxA, idxB), Math.max(idxA, idxB) + 1);
+    const newSideNodes = rangeNodes.filter(node => node.dataset.side === 'new');
+    const lineBasis = newSideNodes.length > 0 ? newSideNodes : rangeNodes;
+    const nums = lineBasis.map(node => Number(node.dataset.line)).filter(Number.isFinite);
+    const start = nums.length ? Math.min(...nums) : Number(a.dataset.line);
+    const end = nums.length ? Math.max(...nums) : Number(b.dataset.line);
+    const text = rangeNodes.map(node => node.dataset.text ?? '').join('\n');
+    setSelectedSide('new');
     setSelection({ path: a.dataset.file!, startLine: start, endLine: end, text, from: 'user', turn: null, turnId: null, itemId: null });
+  };
+
+  const submitPrimaryComment = () => {
+    if (!selection || !comment.trim()) return;
+    const trimmed = comment.trim();
+    const done = onLineComment
+      ? onLineComment({ path: selection.path ?? '', side: selectedSide, startLine: selection.startLine ?? 0, endLine: selection.endLine ?? 0, text: selection.text, comment: trimmed })
+      : onReviewQuote?.({ ...selection, comment: trimmed });
+    if (done) {
+      if (isQuoteMode) {
+        setQuoteNotice({ refLabel: formatLineRange(selection.path ?? '', selection.startLine, selection.endLine) });
+      }
+      setComment('');
+      setSelection(null);
+      setCommenting(false);
+    }
   };
 
   const showStandaloneFindButton = !hideFind && findOpen === undefined;
   const activeMatchIndex = totalMatches > 0 ? Math.min(match, totalMatches - 1) : 0;
+  const hasAnyHunks = useMemo(
+    () => parsed.files.some(file => file.lines.some(line => line.kind === 'hunk')),
+    [parsed.files],
+  );
+  const showHunkDisabledReason = Boolean(
+    hunkActionsDisabledReason && !write && (area === 'worktree' || area === 'index') && hasAnyHunks,
+  );
+  const dialogTitle = commentLabel ?? (isQuoteMode ? gt('quoteInThread') : gt('addComment'));
+  const triggerLabel = commentLabel ?? (isQuoteMode ? gt('quoteInThread') : gt('comment'));
+  const submitLabel = commentLabel ?? (isQuoteMode ? gt('addToMessage') : gt('addComment'));
 
   return (
     <div
@@ -344,6 +506,8 @@ export function ReviewPatch({
       className="thread-git-review thread-git-patch"
       data-split={split || undefined}
       data-wrap={wrap || undefined}
+      data-refreshing={refreshing || undefined}
+      aria-busy={refreshing || undefined}
       onMouseUp={capture}
       onTouchEnd={capture}
       onKeyDown={event => {
@@ -373,7 +537,52 @@ export function ReviewPatch({
               className="thread-git-button thread-git-comment-selection"
               onClick={() => setCommenting(true)}
             >
-              {commentLabel ?? gt('comment')}
+              {triggerLabel}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+
+      {quoteNotice ? (
+        <div className="thread-git-quote-notice" role="status" data-testid="git-quote-notice">
+          <Check size={14} aria-hidden="true" className="thread-git-quote-notice-icon" />
+          <span className="thread-git-quote-notice-text">{gt('addedToMessage', { ref: quoteNotice.refLabel })}</span>
+          {onViewThread ? (
+            <button
+              type="button"
+              className="thread-git-diff-notice-action"
+              onClick={() => {
+                setQuoteNotice(null);
+                onViewThread();
+              }}
+            >
+              {gt('viewMessage')}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            className="thread-git-icon"
+            aria-label={gt('closeNotice')}
+            title={gt('closeNotice')}
+            onClick={() => setQuoteNotice(null)}
+          >
+            <X size={13} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
+
+      {showHunkDisabledReason && hunkActionsDisabledReason ? (
+        <div className="thread-git-diff-notice" role="status" data-testid="git-hunk-disabled-notice">
+          <span className="thread-git-diff-notice-text">
+            {gt(hunkActionsDisabledReason === 'whitespace' ? 'whitespaceHunkNotice' : 'truncatedHunkNotice')}
+          </span>
+          {hunkActionsDisabledReason === 'whitespace' && onDisableIgnoreWhitespace ? (
+            <button
+              type="button"
+              className="thread-git-diff-notice-action"
+              onClick={onDisableIgnoreWhitespace}
+            >
+              {gt('turnOffWhitespace')}
             </button>
           ) : null}
         </div>
@@ -419,9 +628,12 @@ export function ReviewPatch({
         const open = !showFileHeader
           ? true
           : (hasMatch || (overrides[file.path] ?? (defaultClosed ? !defaultClosed(file.path) : !collapsed)));
-        const change = patchFileChange(file);
+        const effectiveOldPath = file.oldPath ?? (single && !refreshing && parsed.files.length === 1 && renamedFrom && renamedFrom !== file.path ? renamedFrom : undefined);
+        const change = effectiveOldPath ? 'renamed' : patchFileChange(file);
         const eligibility = eligibilityByPath.get(file.path);
         const fileTokens = tokensByKey[`${tokenKeyPrefix}${file.path}`];
+        const numberedLines = numbered(file.lines);
+        const hasOldLines = numberedLines.some(item => item.oldNumber !== null);
         let hunk = -1;
 
         return (
@@ -454,7 +666,7 @@ export function ReviewPatch({
                     type="button"
                     className="thread-git-patch-file-path"
                     aria-label={translate('workbench.gitViewFile', { path: file.path })}
-                    title={file.oldPath ? `${file.oldPath} → ${file.path}` : file.path}
+                    title={effectiveOldPath ? `${effectiveOldPath} → ${file.path}` : file.path}
                     onClick={() => onSelect(file.path)}
                   >
                     <MiddleName name={file.path} />
@@ -491,7 +703,15 @@ export function ReviewPatch({
             ) : null}
 
             {file.binary && <p className="thread-git-file-note">{gt(file.created ? 'binaryNew' : file.removed ? 'binaryDeleted' : 'binaryChanged')}</p>}
-            {file.oldPath && <p className="thread-git-file-note">{gt(file.lines.some(line => line.kind === 'hunk') ? 'renamedFrom' : 'renamedOnly', { path: file.oldPath })}</p>}
+            {effectiveOldPath ? (
+              <div className="thread-git-rename-banner" data-testid="git-rename-banner">
+                <span className="thread-git-rename-banner-label">
+                  <span>{gt(file.lines.some(line => line.kind === 'hunk') ? 'renamedFrom' : 'renamedOnly', { path: effectiveOldPath })}</span>
+                  <span className="thread-git-rename-banner-arrow" aria-hidden="true">→</span>
+                  <MiddleName name={file.path} className="thread-git-rename-banner-path" />
+                </span>
+              </div>
+            ) : null}
             {!file.binary && file.created && !file.lines.some(line => line.kind === 'hunk') && <p className="thread-git-file-note">{gt('emptyFile')}</p>}
 
             {open && eligibility && !eligibility.eligible && eligibility.reason === 'tooLarge' ? (
@@ -500,7 +720,7 @@ export function ReviewPatch({
 
             {open && file.lines.some(line => line.kind !== 'meta') ? (
               <pre data-highlighted={Boolean(fileTokens) || undefined} data-lang={eligibility?.eligible ? eligibility.lang : undefined}>
-                {numbered(file.lines).map((line, index) => {
+                {numberedLines.map((line, index) => {
                   if (line.kind === 'meta') return null;
                   if (line.kind === 'hunk') {
                     hunk++;
@@ -546,36 +766,158 @@ export function ReviewPatch({
                               </>
                             )}
                           </span>
+                        ) : showHunkDisabledReason && hunkActionsDisabledReason ? (
+                          <span className="thread-git-hunk-reason">
+                            {gt(hunkActionsDisabledReason === 'whitespace' ? 'hunkDisabledWhitespace' : 'hunkDisabledTruncated')}
+                          </span>
                         ) : null}
                         {'\n'}
                       </span>
                     );
                   }
+                  if (line.kind === 'note') {
+                    return (
+                      <span key={index} className="thread-git-row" style={{ gridRow: split ? line.gridRow : undefined }} data-row-kind="note">
+                        <span className="thread-git-gutter" aria-hidden="true" />
+                        <span className="thread-git-line" data-kind="note">{line.text}</span>
+                        {'\n'}
+                      </span>
+                    );
+                  }
                   const hit = !!needle && line.text.toLocaleLowerCase().includes(needle);
-                  const side = line.kind === 'del' ? 'old' : 'new';
+                  const side: 'old' | 'new' = line.kind === 'del' ? 'old' : 'new';
                   const spans = (line.kind === 'ctx' || line.kind === 'add' || line.kind === 'del') ? fileTokens?.get(index) : undefined;
                   const sign = line.text.slice(0, 1);
+                  const code = line.text.slice(1);
+                  const inDragRange = Boolean(
+                    gutterDrag
+                    && gutterDrag.file === file.path
+                    && gutterDrag.side === side
+                    && line.number >= Math.min(gutterDrag.startLine, gutterDrag.endLine)
+                    && line.number <= Math.max(gutterDrag.startLine, gutterDrag.endLine),
+                  );
+                  const showOldCol = split ? line.kind !== 'add' && (line.kind === 'del' || hasOldLines) : hasOldLines;
+                  const showNewCol = split ? line.kind !== 'del' : true;
+                  const lineAddLabel = onLineComment
+                    ? gt('commentLineLabel', { path: file.path, line: line.number })
+                    : gt('quoteLineLabel', { path: file.path, line: line.number });
+
                   const row = (
                     <span
                       key={index}
-                      className="thread-git-line"
+                      className="thread-git-row"
                       style={{ gridRow: split ? line.gridRow : undefined }}
-                      data-kind={line.kind}
-                      data-match={hit || undefined}
-                      data-file={file.path}
-                      data-line={['ctx', 'add', 'del'].includes(line.kind) ? line.number : undefined}
-                      data-side={side}
-                      data-text={line.text.slice(1)}
+                      data-row-kind={line.kind}
+                      data-comment-range={inDragRange || undefined}
+                      onPointerEnter={() => {
+                        const drag = gutterDragRef.current;
+                        if (!drag || drag.file !== file.path || drag.side !== side) return;
+                        if (drag.endLine !== line.number) {
+                          const next = { ...drag, endLine: line.number };
+                          gutterDragRef.current = next;
+                          setGutterDrag(next);
+                        }
+                      }}
+                      onTouchStart={event => {
+                        if (!canComment || event.touches.length !== 1) return;
+                        const touch = event.touches[0]!;
+                        longPressOriginRef.current = { x: touch.clientX, y: touch.clientY };
+                        if (longPressTimerRef.current !== null) window.clearTimeout(longPressTimerRef.current);
+                        longPressTimerRef.current = window.setTimeout(() => {
+                          longPressTimerRef.current = null;
+                          openCommentForRange(file.path, side, line.number, line.number);
+                        }, LONG_PRESS_MS);
+                      }}
+                      onTouchMove={event => {
+                        if (longPressTimerRef.current === null || !longPressOriginRef.current || event.touches.length !== 1) return;
+                        const touch = event.touches[0]!;
+                        const dx = touch.clientX - longPressOriginRef.current.x;
+                        const dy = touch.clientY - longPressOriginRef.current.y;
+                        if (Math.hypot(dx, dy) > LONG_PRESS_MOVE_PX) {
+                          window.clearTimeout(longPressTimerRef.current);
+                          longPressTimerRef.current = null;
+                        }
+                      }}
+                      onTouchEnd={() => {
+                        if (longPressTimerRef.current !== null) {
+                          window.clearTimeout(longPressTimerRef.current);
+                          longPressTimerRef.current = null;
+                        }
+                      }}
+                      onTouchCancel={() => {
+                        if (longPressTimerRef.current !== null) {
+                          window.clearTimeout(longPressTimerRef.current);
+                          longPressTimerRef.current = null;
+                        }
+                      }}
                     >
-                      {spans ? (
-                        <>
-                          <span className="thread-git-line-sign">{sign}</span>
-                          {spans.map(renderTokenSpan)}
-                        </>
-                      ) : (line.text || ' ')}{'\n'}
+                      <span className="thread-git-gutter">
+                        {canComment ? (
+                          <button
+                            type="button"
+                            className="thread-git-line-add"
+                            aria-label={lineAddLabel}
+                            title={triggerLabel}
+                            onPointerDown={event => {
+                              if ((event.button !== undefined && event.button !== 0) || event.pointerType === 'touch') return;
+                              event.preventDefault();
+                              if (event.shiftKey && lastClickedLineRef.current?.file === file.path && lastClickedLineRef.current.side === side) {
+                                const start = lastClickedLineRef.current.line;
+                                suppressNextAddClickRef.current = true;
+                                window.setTimeout(() => { suppressNextAddClickRef.current = false; }, 0);
+                                openCommentForRange(file.path, side, start, line.number);
+                                return;
+                              }
+                              const drag: GutterDragState = { file: file.path, side, startLine: line.number, endLine: line.number };
+                              gutterDragRef.current = drag;
+                              setGutterDrag(drag);
+                            }}
+                            onClick={event => {
+                              if (suppressNextAddClickRef.current) return;
+                              event.stopPropagation();
+                              if (event.shiftKey && lastClickedLineRef.current?.file === file.path && lastClickedLineRef.current.side === side) {
+                                openCommentForRange(file.path, side, lastClickedLineRef.current.line, line.number);
+                                return;
+                              }
+                              lastClickedLineRef.current = { file: file.path, side, line: line.number };
+                              openCommentForRange(file.path, side, line.number, line.number);
+                            }}
+                          >
+                            <Plus aria-hidden="true" />
+                          </button>
+                        ) : null}
+                        {showOldCol ? (
+                          <span className="thread-git-line-num" data-col="old" aria-hidden="true">
+                            {line.oldNumber ?? ''}
+                          </span>
+                        ) : null}
+                        {showNewCol ? (
+                          <span className="thread-git-line-num" data-col="new" aria-hidden="true">
+                            {line.newNumber ?? ''}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span
+                        className="thread-git-line"
+                        data-kind={line.kind}
+                        data-match={hit || undefined}
+                        data-file={file.path}
+                        data-line={line.number}
+                        data-side={side}
+                        data-text={code}
+                      >
+                        <span className="thread-git-line-sign">{sign}</span>
+                        <span
+                          className="thread-git-line-code"
+                          onScroll={split && !wrap ? handleSplitCodeScroll : undefined}
+                        >
+                          {spans ? spans.map(renderTokenSpan) : code}
+                        </span>
+                      </span>
+                      {'\n'}
                     </span>
                   );
-                  const note = !split && annotation && ['ctx', 'add', 'del'].includes(line.kind) ? annotation(file.path, side, line.number) : null;
+                  const note = !split && annotation ? annotation(file.path, side, line.number) : null;
                   return note ? <Fragment key={index}>{row}<span className="thread-git-annotation">{note}</span></Fragment> : row;
                 })}
               </pre>
@@ -585,38 +927,50 @@ export function ReviewPatch({
       })}
 
       {commenting && selection && (
-        <FormDialog secondary title={commentLabel ?? gt('addComment')} onClose={() => setCommenting(false)}>
-          <PathChip path={`${selection.path}:${selection.startLine}–${selection.endLine}`} />
-          <blockquote className="thread-git-comment-quote">{selection.text}</blockquote>
-          <textarea aria-label={gt('comment')} value={comment} onChange={event => setComment(event.target.value)} />
-          <div className="form-dialog-actions">
-            <button type="button" className="relay-button-secondary min-h-10 px-4 text-sm" onClick={() => setCommenting(false)}>{gt('cancel')}</button>
-            {secondaryComment && (
+        <FormDialog secondary title={dialogTitle} onClose={() => setCommenting(false)}>
+          <div className="thread-git-comment-form">
+            <PathChip path={formatLineRange(selection.path ?? '', selection.startLine, selection.endLine)} />
+            {isQuoteMode ? <p className="thread-git-comment-hint">{gt('quoteDestinationHint')}</p> : null}
+            <blockquote className="thread-git-comment-quote">{selection.text}</blockquote>
+            <textarea
+              className="thread-git-comment-input"
+              autoFocus
+              rows={3}
+              aria-label={gt('comment')}
+              placeholder={isQuoteMode ? gt('quoteCommentPlaceholder') : gt('reviewCommentPlaceholder')}
+              value={comment}
+              onChange={event => setComment(event.target.value)}
+              onKeyDown={event => {
+                if (matchesModKey(event) && event.key === 'Enter' && comment.trim()) {
+                  event.preventDefault();
+                  submitPrimaryComment();
+                }
+              }}
+            />
+            <div className="form-dialog-actions">
+              <button type="button" className="relay-button-secondary min-h-10 px-4 text-sm" onClick={() => setCommenting(false)}>{gt('cancel')}</button>
+              {secondaryComment && (
+                <button
+                  type="button"
+                  className="relay-button-secondary min-h-10 px-4 text-sm"
+                  disabled={!comment.trim()}
+                  onClick={() => {
+                    secondaryComment.run({ path: selection.path ?? '', side: selectedSide, startLine: selection.startLine ?? 0, endLine: selection.endLine ?? 0, text: selection.text, comment: comment.trim() });
+                    setComment(''); setSelection(null); setCommenting(false);
+                  }}
+                >
+                  {secondaryComment.label}
+                </button>
+              )}
               <button
                 type="button"
-                className="relay-button-secondary min-h-10 px-4 text-sm"
+                className="relay-button-primary min-h-10 px-4 text-sm"
                 disabled={!comment.trim()}
-                onClick={() => {
-                  secondaryComment.run({ path: selection.path ?? '', side: selectedSide, startLine: selection.startLine ?? 0, endLine: selection.endLine ?? 0, text: selection.text, comment: comment.trim() });
-                  setComment(''); setSelection(null); setCommenting(false);
-                }}
+                onClick={submitPrimaryComment}
               >
-                {secondaryComment.label}
+                {submitLabel}
               </button>
-            )}
-            <button
-              type="button"
-              className="relay-button-primary min-h-10 px-4 text-sm"
-              disabled={!comment.trim()}
-              onClick={() => {
-                const done = onLineComment
-                  ? onLineComment({ path: selection.path ?? '', side: selectedSide, startLine: selection.startLine ?? 0, endLine: selection.endLine ?? 0, text: selection.text, comment: comment.trim() })
-                  : onReviewQuote?.({ ...selection, comment: comment.trim() });
-                if (done) { setComment(''); setSelection(null); setCommenting(false); }
-              }}
-            >
-              {commentLabel ?? gt('addComment')}
-            </button>
+            </div>
           </div>
         </FormDialog>
       )}
