@@ -106,7 +106,8 @@ it('a closed sandbox: no lifecycle for its admin, but Delete data for the kept v
   await screen.findByTestId('sandbox-panel');
   expect(screen.getByTestId('sandbox-state')).toHaveTextContent('Closed');
   expect(screen.queryByTestId('sandbox-lifecycle')).toBeNull();
-  fireEvent.click(screen.getByTestId('sandbox-delete-data'));
+  // The button appears once the provisioner's answer (kept volumes) has arrived.
+  fireEvent.click(await screen.findByTestId('sandbox-delete-data'));
   await waitFor(() => expect(h.actions.deleteSandboxData).toHaveBeenCalled());
 });
 
