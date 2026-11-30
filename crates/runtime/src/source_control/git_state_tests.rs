@@ -1,0 +1,343 @@
+use super::*;
+use std::process::Command;
+
+/// A temp HOME and workspace root, a Supervisor pointed at them, and a fake
+/// `gh` that keeps its sign-in in `$HOME/.config/gh/hosts.json`.
+fn fixture() -> (tempfile::TempDir, std::sync::Arc<Supervisor>, GitTools) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let root = dir.path().join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    let gh = dir.path().join("gh");
+    // `auth login --with-token` reads the token from stdin and fails for "bad";
+    // the arguments are recorded so a test can check the token is not among them.
+    std::fs::write(
+        &gh,
+        r#"#!/bin/sh
+state="$XDG_CONFIG_HOME/gh/hosts.json"
+echo "$*" >> "$HOME/gh-args"
+case "$1 $2" in
+  "auth status")
+    if [ -f "$state" ]; then cat "$state"; else echo '{"hosts":{}}'; fi ;;
+  "auth login")
+    read token
+    if [ "$token" = "bad" ]; then echo "error validating token: HTTP 401: Bad credentials (bad)" >&2; exit 1; fi
+    mkdir -p "$XDG_CONFIG_HOME/gh"
+    printf '{"hosts":{"%s":[{"state":"success","active":true,"host":"%s","login":"octo","tokenSource":"%s","scopes":"repo","gitProtocol":"https"}]}}' "$4" "$4" "$state" > "$state"
+    printf '%s' "$token" > "$HOME/stored-token" ;;
+  "auth setup-git")
+    git config --global "credential.https://$4.helper" '!/usr/bin/gh auth git-credential' ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&gh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let state = crate::service::automation::tests::supervisor(&root);
+    let tools = GitTools::new(home, gh.to_string_lossy());
+    state.set_git_tools(tools.clone());
+    (dir, state, tools)
+}
+
+fn sh(cwd: &Path, home: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+#[tokio::test]
+async fn identity_is_read_set_and_unset_in_the_given_home_only() {
+    let (_dir, state, tools) = fixture();
+    let before = state.git_state().await.unwrap();
+    assert_eq!(before["identity"], json!({"name": null, "email": null}));
+
+    let set = state
+        .set_git_identity(Some(" Ada Lovelace "), Some("ada@example.com"))
+        .await
+        .unwrap();
+    assert_eq!(
+        set,
+        json!({"name": "Ada Lovelace", "email": "ada@example.com"})
+    );
+    let config = std::fs::read_to_string(tools.home.join(".gitconfig")).unwrap();
+    assert!(config.contains("Ada Lovelace") && config.contains("ada@example.com"));
+
+    // Absent leaves a value; empty unsets it.
+    let set = state.set_git_identity(None, Some("")).await.unwrap();
+    assert_eq!(set, json!({"name": "Ada Lovelace", "email": null}));
+    // Unsetting what is not set is not an error.
+    state.set_git_identity(None, Some("")).await.unwrap();
+
+    for (name, email) in [
+        (Some("two\nlines"), None),
+        (Some("Ada <ada@x>"), None),
+        (None, Some(&*"x".repeat(300))),
+    ] {
+        let error = state.set_git_identity(name, email).await.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<GitStateError>(),
+                Some(GitStateError::Invalid(_))
+            ),
+            "{error:#}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_ssh_key_is_generated_once_shows_only_its_public_half_and_is_replaced_on_request() {
+    if crate::acp::resolve_executable("ssh-keygen").is_none() {
+        eprintln!("ssh-keygen is not installed; skipped");
+        return;
+    }
+    let (_dir, state, tools) = fixture();
+    let key = state
+        .generate_ssh_key(Some("sandbox key"), false)
+        .await
+        .unwrap();
+    let private = tools.home.join(".ssh/id_ed25519");
+    let private_text = std::fs::read_to_string(&private).unwrap();
+    assert!(private_text.contains("PRIVATE KEY"));
+    let answer = key.to_string();
+    assert!(!answer.contains("PRIVATE"), "{answer}");
+    assert!(!answer.contains(private_text.lines().nth(1).unwrap()));
+    assert_eq!(key["path"], "~/.ssh/id_ed25519.pub");
+    assert_eq!(key["type"], "ssh-ed25519");
+    assert_eq!(key["comment"], "sandbox key");
+    assert_eq!(key["hasPrivateKey"], true);
+    assert!(key["fingerprint"].as_str().unwrap().starts_with("SHA256:"));
+    assert!(key["publicKey"]
+        .as_str()
+        .unwrap()
+        .starts_with("ssh-ed25519 "));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&private), 0o600);
+        assert_eq!(mode(&tools.home.join(".ssh")), 0o700);
+    }
+
+    // No overwrite without `replace`, and the key is untouched.
+    let error = state.generate_ssh_key(None, false).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<GitStateError>(),
+        Some(GitStateError::KeyExists)
+    ));
+    assert_eq!(std::fs::read_to_string(&private).unwrap(), private_text);
+
+    let replaced = state.generate_ssh_key(None, true).await.unwrap();
+    assert_ne!(replaced["fingerprint"], key["fingerprint"]);
+    assert_ne!(std::fs::read_to_string(&private).unwrap(), private_text);
+    // No staging directory is left behind.
+    let names = std::fs::read_dir(tools.home.join(".ssh"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        names,
+        ["id_ed25519", "id_ed25519.pub"]
+            .map(String::from)
+            .into_iter()
+            .collect()
+    );
+
+    let listed = state.git_state().await.unwrap();
+    assert_eq!(listed["sshKeys"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sshKeys"][0]["fingerprint"], replaced["fingerprint"]);
+    assert!(!listed.to_string().contains("PRIVATE"));
+}
+
+#[tokio::test]
+async fn a_pasted_github_token_goes_to_gh_on_stdin_and_is_never_returned() {
+    let (_dir, state, tools) = fixture();
+    let before = state.git_state().await.unwrap();
+    assert_eq!(before["githubCli"]["installed"], true);
+    assert_eq!(before["githubCli"]["signInAgentId"], "github-cli");
+    assert_eq!(before["githubCli"]["accounts"], json!([]));
+    assert!(!github_cli_signed_in(&tools).await);
+
+    let token = "ghp_secretsecretsecret";
+    let answer = state.save_github_token(token, None).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(tools.home.join("stored-token")).unwrap(),
+        token
+    );
+    let args = std::fs::read_to_string(tools.home.join("gh-args")).unwrap();
+    assert!(
+        args.contains("auth login --with-token --hostname github.com --git-protocol https"),
+        "{args}"
+    );
+    assert!(args.contains("auth setup-git --hostname github.com"));
+    assert!(!args.contains(token), "{args}");
+    assert!(!answer.to_string().contains(token));
+    assert_eq!(answer["accounts"][0]["login"], "octo");
+    assert_eq!(answer["accounts"][0]["tokenSource"], "file");
+    assert!(github_cli_signed_in(&tools).await);
+
+    let full = state.git_state().await.unwrap();
+    assert!(!full.to_string().contains(token));
+    // The helper shows as a kind, never as its command line.
+    assert_eq!(
+        full["credentialHelpers"],
+        json!([{"url": "https://github.com", "kind": "githubCli"}])
+    );
+
+    // A refusal says why, scrubbed of the token.
+    let error = state.save_github_token("bad", None).await.unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("Bad credentials"), "{message}");
+    assert!(!message.contains("(bad)"), "{message}");
+    for (token, host) in [("", None), ("two words", None), ("ok", Some("bad host"))] {
+        let error = state.save_github_token(token, host).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<GitStateError>(),
+            Some(GitStateError::Invalid(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn without_gh_the_state_says_so_and_a_token_is_refused() {
+    let (_dir, state, tools) = fixture();
+    state.set_git_tools(GitTools::new(tools.home.clone(), "/nonexistent/gh"));
+    let answer = state.git_state().await.unwrap();
+    assert_eq!(answer["githubCli"]["installed"], false);
+    let error = state.save_github_token("ghp_x", None).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<GitStateError>(),
+        Some(GitStateError::NotInstalled(_))
+    ));
+}
+
+#[tokio::test]
+async fn repositories_come_from_workspaces_and_the_workspace_root_once_each() {
+    let (dir, state, tools) = fixture();
+    let home = tools.home.clone();
+    let root = dir.path().join("root");
+    // A remote with one commit, cloned under the workspace root.
+    let remote = dir.path().join("remote.git");
+    sh(
+        dir.path(),
+        &home,
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            remote.to_str().unwrap(),
+        ],
+    );
+    let seed = dir.path().join("seed");
+    sh(
+        dir.path(),
+        &home,
+        &["init", "-q", "-b", "main", seed.to_str().unwrap()],
+    );
+    std::fs::write(seed.join("a"), "a").unwrap();
+    sh(&seed, &home, &["add", "a"]);
+    sh(&seed, &home, &["commit", "-qm", "one"]);
+    sh(
+        &seed,
+        &home,
+        &["push", "-q", remote.to_str().unwrap(), "main"],
+    );
+    let clone = root.join("app");
+    sh(
+        dir.path(),
+        &home,
+        &[
+            "clone",
+            "-q",
+            remote.to_str().unwrap(),
+            clone.to_str().unwrap(),
+        ],
+    );
+    // One commit ahead and two changed entries.
+    std::fs::write(clone.join("b"), "b").unwrap();
+    sh(&clone, &home, &["add", "b"]);
+    sh(&clone, &home, &["commit", "-qm", "two"]);
+    std::fs::write(clone.join("a"), "changed").unwrap();
+    std::fs::write(clone.join("new"), "x").unwrap();
+    // Not a repository, and a registered workspace that is a subdirectory.
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+    std::fs::create_dir_all(clone.join("sub")).unwrap();
+    let workspace = state
+        .create_workspace(pockymoe_protocol::CreateWorkspaceInput {
+            abs_path: Some(clone.join("sub").to_string_lossy().into()),
+            git_url: None,
+            label: Some("App".into()),
+        })
+        .unwrap();
+
+    let answer = state.git_state().await.unwrap();
+    let repositories = answer["repositories"].as_array().unwrap();
+    assert_eq!(repositories.len(), 1, "{answer:#}");
+    let repo = &repositories[0];
+    assert_eq!(repo["workspaceId"], workspace.id, "a workspace comes first");
+    assert_eq!(repo["label"], "App");
+    assert_eq!(
+        Path::new(repo["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        clone.canonicalize().unwrap()
+    );
+    assert_eq!(repo["branch"], "main");
+    assert_eq!(repo["upstream"], "origin/main");
+    assert_eq!(
+        (repo["ahead"].as_u64(), repo["behind"].as_u64()),
+        (Some(1), Some(0))
+    );
+    assert_eq!(repo["dirty"], 2);
+    assert!(repo["lastCommitAt"].is_string());
+    assert_eq!(answer["repositoriesTruncated"], false);
+
+    let summary = summarize(&answer);
+    assert_eq!(summary.repositories, 1);
+    assert!(!summary.identity);
+}
+
+#[tokio::test]
+async fn the_admin_summary_holds_kinds_and_counts_only() {
+    let (_dir, state, _tools) = fixture();
+    state
+        .set_git_identity(Some("Ada"), Some("ada@example.com"))
+        .await
+        .unwrap();
+    state.save_github_token("ghp_x", None).await.unwrap();
+    let summary = state.git_state_summary().await.unwrap();
+    assert_eq!(
+        summary,
+        GitStateSummary {
+            identity: true,
+            credentials: vec!["githubCli", "credentialHelper"],
+            repositories: 0,
+        }
+    );
+    let wire = serde_json::to_value(&summary).unwrap();
+    assert_eq!(
+        wire,
+        json!({"identity": true, "credentials": ["githubCli", "credentialHelper"], "repositories": 0})
+    );
+}
+
+#[test]
+fn helper_kinds_never_carry_the_helper_text() {
+    assert_eq!(helper_kind("!/usr/bin/gh auth git-credential"), "githubCli");
+    assert_eq!(helper_kind("store --file ~/.git-credentials"), "store");
+    assert_eq!(helper_kind("cache --timeout 3600"), "cache");
+    assert_eq!(helper_kind("!f() { echo password=hunter2; }; f"), "other");
+    assert_eq!(helper_kind(""), "reset");
+}
