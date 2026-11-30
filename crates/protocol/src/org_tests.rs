@@ -526,6 +526,7 @@ fn org_vectors() -> Value {
             "rosterSignedByRemovedAdmin": removed_admin_revision,
             "membershipSignedByNonAdmin": outsider_cert,
             "sandboxHandOffChangingProjects": widening_hand_off,
+            "sandboxRevocationByFormerAssignee": sandbox_revocation(1, "member", T0 + 12_000),
         },
     })
 }
@@ -615,6 +616,28 @@ fn vectors_reproduce_in_all_three_fixture_files() {
         verify_sandbox_revocation(&chain, &sandbox_id(), &sandboxes, &r, Admission::New, NOW)
             .unwrap();
     }
+    let former: OrgRevocation =
+        parse(&fixture["negative"]["sandboxRevocationByFormerAssignee"].to_string()).unwrap();
+    assert_eq!(
+        verify_sandbox_revocation(
+            &chain,
+            &sandbox_id(),
+            &sandboxes,
+            &former,
+            Admission::New,
+            NOW
+        ),
+        Err(OrgError::SignerNotAdmin)
+    );
+    verify_sandbox_revocation(
+        &chain,
+        &sandbox_id(),
+        &sandboxes[..1],
+        &former,
+        Admission::New,
+        NOW,
+    )
+    .unwrap();
     let negative: SandboxRecord =
         parse(&fixture["negative"]["sandboxHandOffChangingProjects"].to_string()).unwrap();
     assert_eq!(
@@ -2393,7 +2416,7 @@ fn hand_offs_since_the_last_admin_revision_are_capped() {
 }
 
 #[test]
-fn sandbox_revocations_bind_to_a_revision_its_signer_held() {
+fn assignee_revocations_name_the_held_head() {
     let chain = chain();
     let r1 = sandbox();
     let r2 = hand_off(&r1, "outsider", "member");
@@ -2419,29 +2442,30 @@ fn sandbox_revocations_bind_to_a_revision_its_signer_held() {
         Err(OrgError::SignerNotAdmin)
     );
     check(&history, &by_removed, Admission::Stored).unwrap();
-    // The current assignee, also naming an earlier revision it held: a later
-    // admin revision that kept it does not undo the revocation.
+    // The assignee of the held head, naming the head's revision.
     check(
         &history,
         &sandbox_revocation(3, "outsider", T0),
         Admission::New,
     )
     .unwrap();
-    check(
-        &history,
-        &sandbox_revocation(2, "outsider", T0),
-        Admission::New,
-    )
-    .unwrap();
-    // The member handed it off at revision 2: their revocation of revision 1
-    // no longer counts, and they never held revision 2 or 3.
+    // An earlier revision, even one the signer held, does not count.
+    assert_eq!(
+        check(
+            &history,
+            &sandbox_revocation(2, "outsider", T0),
+            Admission::New
+        ),
+        Err(OrgError::SignerNotAdmin)
+    );
+    // Whoever lost the sandbox cannot revoke it: by their own hand-off...
     assert_eq!(
         check(
             &history,
             &sandbox_revocation(1, "member", T0),
             Admission::New
         ),
-        Err(OrgError::HandOff)
+        Err(OrgError::SignerNotAdmin)
     );
     assert_eq!(
         check(
@@ -2451,15 +2475,33 @@ fn sandbox_revocations_bind_to_a_revision_its_signer_held() {
         ),
         Err(OrgError::SignerNotAdmin)
     );
-    // A revision the verifier does not hold cannot be checked.
+    // ...or by an admin's reassignment.
+    let reassigned = admin_next(&a3, |r| r.assignee = account("member"));
+    let after = [a3.clone(), reassigned.clone()];
     assert_eq!(
         check(
-            std::slice::from_ref(&a3),
-            &sandbox_revocation(2, "outsider", T0),
+            &after,
+            &sandbox_revocation(3, "outsider", T0),
             Admission::New
         ),
         Err(OrgError::SignerNotAdmin)
     );
+    assert_eq!(
+        check(
+            &after,
+            &sandbox_revocation(4, "outsider", T0),
+            Admission::New
+        ),
+        Err(OrgError::SignerNotAdmin)
+    );
+    check(&after, &sandbox_revocation(4, "member", T0), Admission::New).unwrap();
+    // Before the hand-off the member held the head and could revoke it.
+    check(
+        std::slice::from_ref(&r1),
+        &sandbox_revocation(1, "member", T0),
+        Admission::New,
+    )
+    .unwrap();
     // The history must verify.
     let later = chain_without_admin2();
     assert_eq!(

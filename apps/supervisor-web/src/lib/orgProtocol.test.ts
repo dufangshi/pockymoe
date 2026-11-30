@@ -276,16 +276,26 @@ describe('provisioners and sandboxes', () => {
     expect(await code(org.verifySandboxRecordIn(c, { ...sb[0], assignee: { ...sb[0].assignee, label: 'x'.repeat(9000) } }, 'new', now))).toBe('org_record_too_large');
   });
 
-  it('binds sandbox revocations to a revision their signer held', async () => {
+  it('takes an assignee revocation only for the held head', async () => {
     expect(await revoke(sb, byAssignee)).toBe('ok');
     expect(await revoke(sb, byAdmin)).toBe('ok');
     expect(await revoke([], byAdmin)).toBe('ok');
     const sign = async (name: 'member' | 'outsider' | 'founder' | 'admin2', revision: number, rosterRevision = 3) =>
       org.signRevocation(await signerOf(name), { orgId: r1.orgId, kind: 'sandbox', subjectId: org.sandboxSubject(sandboxId, revision), revokedAt: 1760000012000, rosterRevision });
-    expect(await revoke(sb, await sign('outsider', 2))).toBe('ok');
-    expect(await revoke(sb, await sign('member', 1))).toBe('sandbox_handoff_invalid');
+    // Only the held head's assignee, naming the head's revision.
+    expect(await revoke(sb, await sign('outsider', 2))).toBe('org_signer_not_admin');
+    expect(await revoke(sb, await sign('member', 1))).toBe('org_signer_not_admin');
     expect(await revoke(sb.slice(0, 1), await sign('member', 1))).toBe('ok');
+    const former = o.negative.sandboxRevocationByFormerAssignee as org.OrgRevocation;
+    expect(await revoke(sb, former)).toBe('org_signer_not_admin');
+    expect(await revoke(sb.slice(0, 1), former)).toBe('ok');
     expect(await revoke(sb, await sign('member', 3))).toBe('org_signer_not_admin');
+    // Reassigned away by an admin: the former assignee can no longer revoke.
+    const reassigned = await org.signSandboxRecord(await signerOf('admin2'), { ...sb[2], revision: 4, prevHash: o.sandbox.records[2]!.recordHash,
+      assignee: keyOf('member') });
+    expect(await revoke([sb[2], reassigned], byAssignee)).toBe('org_signer_not_admin');
+    expect(await revoke([sb[2], reassigned], await sign('outsider', 4))).toBe('org_signer_not_admin');
+    expect(await revoke([sb[2], reassigned], await sign('member', 4))).toBe('ok');
     const byRemoved = await sign('founder', 1, 2);
     expect(await revoke(sb, byRemoved)).toBe('org_signer_not_admin');
     expect(await revoke(sb, byRemoved, 'stored')).toBe('ok');

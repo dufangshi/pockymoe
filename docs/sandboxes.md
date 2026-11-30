@@ -123,15 +123,20 @@ when it is signed:
 
 - by an admin of `rosterRevision`, who must also be an admin of the head when
   the revocation is new, so a removed admin cannot close a sandbox; or
-- by the assignee of the named revision, which the verifier's history (verified
-  against the chain) must hold, unless a later held revision is one in which
-  the signer gave the sandbox to someone else. A later revision that keeps the
-  same assignee does not undo it.
+- by the assignee of the verifier's held head, naming that head's revision
+  (the history is verified against the chain). Whoever lost the sandbox, by
+  their own hand-off or by an admin's reassignment, cannot revoke it.
 
-A verifier that accepts one keeps it as a tombstone for the sandbox ID: it is
-not checked again, and every later revision and history of that sandbox is
-refused (`org_revoked`). The provisioner applies the same check, against its
-own history, before it deletes anything.
+A verifier that accepts one keeps it as a tombstone for the sandbox ID, even if
+a newer revision arrives later: it is not checked again, and every later
+revision and history of that sandbox is refused (`org_revoked`). The
+provisioner applies the same check, against its own history, before it deletes
+anything.
+
+A relay that reorders an assignee's revocation and a concurrent admin
+reassignment can make verifiers disagree: those that saw the revocation first
+keep the tombstone, the others refuse it because its signer no longer holds the
+head. Admins see the tombstone, and can create a new sandbox if they need one.
 
 ## What the relay and the provisioner must also check
 

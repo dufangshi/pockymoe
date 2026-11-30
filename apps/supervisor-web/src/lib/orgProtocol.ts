@@ -534,8 +534,8 @@ export async function verifySandboxUpdate(chain: VerifiedChain, history: Sandbox
 
 /**
  * A `sandbox` revocation, subject `{sandboxId}/{revision}` (`verify_sandbox_revocation`): by an admin (of the head
- * when new), or by the assignee of that revision, which `history` holds, unless a later held revision is one in which
- * the signer gave the sandbox away. Once accepted it is a tombstone.
+ * when new), or by the assignee of the held head, naming its revision. Once accepted it is a tombstone, even after a
+ * newer revision.
  */
 export async function verifySandboxRevocationIn(chain: VerifiedChain, sandboxId: string, history: SandboxRecord[], r: OrgRevocation,
   admission: 'new' | 'stored' = 'new', now = Date.now()) {
@@ -545,16 +545,15 @@ export async function verifySandboxRevocationIn(chain: VerifiedChain, sandboxId:
   const revision = match ? Number(match[2]) : NaN;
   field(!!match && validB64(match[1]!, 16) && Number.isSafeInteger(revision) && match[1] === sandboxId);
   const first = history[0];
-  const held = first ? history[revision - first.revision] : undefined;
-  if (!held || held.assignee.accountKeyId !== r.signerAccountKeyId) return verifyAdminRevocation(chain, r, admission, now);
+  const head = history.at(-1);
+  const held = head && head.revision === revision && head.assignee.accountKeyId === r.signerAccountKeyId ? head : undefined;
+  if (!held) return verifyAdminRevocation(chain, r, admission, now);
   field(exactKeys(r, RECORD_KEYS.revocation) && validUuid(r.orgId) && validRevision(r.rosterRevision));
   notFuture(r.revokedAt, now);
   if (r.orgId !== chain.orgId) throw new OrgError('org_mismatch');
   if (!chain.rosterAt(r.rosterRevision)) throw new OrgError('roster_revision_unknown');
   await verifySandboxHistory(chain, history, [], admission, now);
   if (first!.sandboxId !== sandboxId) throw new OrgError('sandbox_record_mismatch');
-  if (history.some((later) => later.revision > revision && later.signerAccountKeyId === r.signerAccountKeyId
-    && later.assignee.accountKeyId !== r.signerAccountKeyId)) throw new OrgError('sandbox_handoff_invalid');
   await signatureOk(held.assignee.accountPublicKey, orgInputs.revocation(r), r.signature);
 }
 

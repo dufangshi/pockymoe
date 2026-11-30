@@ -1735,12 +1735,15 @@ pub fn verify_sandbox_update(
 ///
 /// - signed by an admin: of `rosterRevision`, and of the head when it is new,
 ///   so a removed admin cannot close a sandbox; or
-/// - signed by the assignee of that revision, which `history` (verified
-///   against the chain) must hold, as long as no later held revision is one
-///   in which the signer gave the sandbox to someone else.
+/// - signed by the assignee of the verifier's held head, naming that head's
+///   revision (`history`, verified against the chain). Someone who lost the
+///   sandbox, by a hand-off or an admin's reassignment, cannot revoke it.
 ///
-/// Once accepted it is a tombstone for the sandbox (`sandbox_revoked`). The
-/// provisioner applies the same check before it deletes anything.
+/// Once accepted it is a tombstone for the sandbox (`sandbox_revoked`), even if
+/// a newer revision arrives later. A relay that reorders an assignee's
+/// revocation and a concurrent reassignment can make verifiers disagree;
+/// admins see the tombstone and can create a new sandbox. The provisioner
+/// applies the same check before it deletes anything.
 pub fn verify_sandbox_revocation(
     chain: &VerifiedChain,
     sandbox_id: &str,
@@ -1766,11 +1769,9 @@ pub fn verify_sandbox_revocation(
     if id != sandbox_id {
         return Err(OrgError::InvalidField("subjectId"));
     }
-    let held = history
-        .first()
-        .and_then(|first| revision.checked_sub(first.revision))
-        .and_then(|i| history.get(i as usize));
-    let by_assignee = held.filter(|h| h.assignee.account_key_id == r.signer_account_key_id);
+    let by_assignee = history.last().filter(|head| {
+        head.revision == revision && head.assignee.account_key_id == r.signer_account_key_id
+    });
     let Some(held) = by_assignee else {
         return verify_admin_revocation(chain, r, admission, now);
     };
@@ -1786,14 +1787,6 @@ pub fn verify_sandbox_revocation(
     verify_sandbox_history(chain, history, &[], admission, now)?;
     if history[0].sandbox_id != sandbox_id {
         return Err(OrgError::SandboxMismatch);
-    }
-    let gave_away = history.iter().any(|later| {
-        later.revision > revision
-            && later.signer_account_key_id == r.signer_account_key_id
-            && later.assignee.account_key_id != r.signer_account_key_id
-    });
-    if gave_away {
-        return Err(OrgError::HandOff);
     }
     verify_signature(
         &held.assignee.account_public_key,
