@@ -77,6 +77,15 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
   const cachedSummaries = activeSources.filter(source => Boolean(source.summary));
   const allShownRefreshing = isLoading && Boolean(loading) && cachedSummaries.length > 0 && cachedSummaries.every(source => loading!.refreshingIds.has(source.deviceId));
   const isEmptyRange = !isLoading && !data.total.unknown && data.total.turns === 0 && data.models.length === 0;
+  // Report mixed older/updated devices once at the top of the statistics section rather than repeating it in every block.
+  const settledSummaries = activeSources.filter(source => Boolean(source.summary && (!origin || source.summary.origin === origin)));
+  const olderFleetDevices = settledSummaries
+    .filter(source => {
+      const s = source.summary!;
+      return !Array.isArray(s.byThread) && !Array.isArray(s.byFamily) && !Array.isArray(s.series) && !Array.isArray(s.activity) && !Array.isArray(s.efficiency);
+    })
+    .map(source => source.name);
+  const updatedFleetCount = settledSummaries.length - olderFleetDevices.length;
   const unsupportedNotice = dimension === 'thread'
     ? { allUnsupported: data.threadsSupported === 0 && data.threadsUnsupported.length > 0, supportedCount: data.threadsSupported, unsupportedDevices: data.threadsUnsupported }
     : dimension === 'agent'
@@ -93,6 +102,14 @@ export function UsagePanel({ sources, index, range, metric, onMetric, origin, fi
       <div className="pd-usage-filters">{filters}<div className="pd-segment" role="group" aria-label={t('desktopDevices.usageMetric')}><button aria-pressed={metric === 'tokens'} onClick={() => onMetric('tokens')}>{t('desktopDevices.byTokens')}</button><button aria-pressed={metric === 'cost'} onClick={() => onMetric('cost')}>{t('desktopDevices.byCost')}</button></div></div>
     </header>
     {isLoading && loading ? <UsageProgressBar total={loading.total} done={loading.done} /> : null}
+    {!showSkeleton && updatedFleetCount > 0 && olderFleetDevices.length > 0 ? (
+      <div className="pd-fleet-notice" role="status" data-testid="fleet-old-devices-notice">
+        {t('desktopDevices.mixedFleetNotice', {
+          updated: updatedFleetCount,
+          devices: olderFleetDevices.join(t('desktopDevices.listSeparator')),
+        })}
+      </div>
+    ) : null}
     {showSkeleton ? <><UsageKpisSkeleton /><UsageBreakdownSkeleton pendingNames={loading?.pendingNames ?? []} /></> : isEmptyRange ? <>
       <div className="pd-usage-empty" data-testid="usage-empty">
         <strong>{t('desktopDevices.noUsage')}</strong>

@@ -134,13 +134,15 @@ it('switches breakdown dimensions, expands rolled-up thread delegates with model
   expect(tableHeaderSort.closest('th')).toHaveAttribute('aria-sort', 'ascending');
   // Switch to Thread view.
   fireEvent.click(screen.getByRole('group', { name: 'Group by' }).querySelectorAll('button')[1]!);
-  // Mixed fleet notice names the old device.
-  expect(screen.getByRole('status')).toHaveTextContent('Device old');
-  // Root thread rolls up delegate and shows both models as chips.
+  // Single mixed fleet notice at the top of the statistics section names the old device.
+  expect(document.querySelectorAll('.pd-fleet-notice')).toHaveLength(1);
+  expect(screen.getByTestId('fleet-old-devices-notice')).toHaveTextContent('Device old');
+  // Root thread rolls up delegate and shows both models as short chips with full ID in title.
   expect(screen.getByText('Main polish')).toBeVisible();
   expect(screen.getByText('incl. 1 delegate')).toBeVisible();
   expect(screen.getByText('gemini-4-neon')).toBeVisible();
-  expect(screen.getByText('claude-fable-5-2')).toBeVisible();
+  const claudeChip = screen.getByText('fable-5-2').closest('.pd-model-chip');
+  expect(claudeChip).toHaveAttribute('title', expect.stringContaining('claude-fable-5-2'));
   // Expand delegate row.
   fireEvent.click(screen.getByRole('button', { name: 'Expand delegates' }));
   expect(screen.getByText('usage-stats')).toBeVisible();

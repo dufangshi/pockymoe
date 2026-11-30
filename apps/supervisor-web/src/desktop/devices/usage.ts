@@ -48,6 +48,15 @@ export function normalizeModelName(raw: string): string {
 export function modelLabel(id: string) {
   return id === '<synthetic>' ? translate('desktopDevices.systemGenerated') : id === 'unknown' ? translate('desktopDevices.unknownModel') : id;
 }
+/** Compact chip label for dense thread rows; callers put the full ID in `title`. */
+export function shortModelLabel(id: string): string {
+  const full = modelLabel(id);
+  if (id === '<synthetic>' || id === 'unknown') return full;
+  let short = (full.split('/').at(-1) ?? full).trim();
+  short = short.replace(/^claude-/i, '');
+  short = short.replace(/-(?:20\d{2}-\d{2}-\d{2}|20\d{6})$/, '');
+  return short || full;
+}
 /** Mirror of Rust `usage::model_family` for client-side grouping and display. */
 export function modelFamily(raw: string): ModelFamily {
   const unwrapped = normalizeModelName(raw);
