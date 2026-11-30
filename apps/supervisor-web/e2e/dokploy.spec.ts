@@ -179,7 +179,9 @@ async function openThreadEnvironment(page: Page, locale: 'en' | 'zh-CN' = 'en', 
   if (mobile) {
     await page.getByRole('button', { name: locale === 'zh-CN' ? '线程工具' : 'Thread tools', exact: true }).click();
   }
-  await page.getByRole('button', { name: locale === 'zh-CN' ? '隔离环境' : 'Isolated environments', exact: true }).first().click();
+  // One rail entry opens the dock; the environments view is chosen in its switch.
+  await page.getByRole('button', { name: locale === 'zh-CN' ? /^线程侧栏/ : /^Thread panel/ }).first().click();
+  await page.getByTestId('inspector-switch').getByRole('button', { name: locale === 'zh-CN' ? /隔离环境/ : /Isolated environments|Environments/ }).click();
   return page.getByTestId('thread-environment');
 }
 async function openNewThread(page: Page) {
