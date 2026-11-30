@@ -45,7 +45,7 @@ Field shapes beyond the shared ones:
 | `revision` (sandbox) | 1 to 2^53 − 1; in a revocation subject, decimal without leading zeros |
 | `prevHash` | `null` for revision 1, otherwise B64 of 32 bytes |
 | `assignee` | An account, `{userId, label, accountKeyId, accountPublicKey}` |
-| `keepWorkspace` | Whether giving the sandbox to this revision's assignee keeps the repositories volume; `false` (the default of the signing tools) starts it fresh. Required |
+| `keepWorkspace` | Whether giving the sandbox to this revision's assignee keeps the repositories volume; `false` (the default of the signing tools) starts it fresh. Required. The interop vectors cover both values (`org.sandbox.keepingHandOff`) |
 | `projects` | At most 16, no repeated `projectId` or `attachmentId`; `canCreateThreads` needs `threadAccess: "control"` |
 | `spec.cpuMillis` | 100 to 1024000 (thousandths of a CPU) |
 | `spec.memoryBytes` | 64 MiB to 1 TiB |
@@ -238,7 +238,7 @@ Dokploy run after the answer and are reported with `relay.sandbox-state`.
 
 | Endpoint | Who | Body → answer |
 | --- | --- | --- |
-| `GET /api/transport/sandboxes` | owner: all; admin: the org's; assignee: theirs | → `{provisioner, sandboxes: [{sandboxId, orgId, resourceId, record, verified, history, handOffsFrozen, closed, closedAt, pendingAction, volumesDeleted, resource}]}`; `resource` is the `SandboxResourceDto` (no token, no secret) |
+| `GET /api/transport/sandboxes` | owner: all; admin: the org's; assignee: theirs | → `{provisioner, sandboxes: [{sandboxId, orgId, resourceId, record, verified, history, handOffsFrozen, closed, closedAt, pendingAction, volumesDeleted, workspaceInheritedFrom, resource}]}`; `resource` is the `SandboxResourceDto` (no token, no secret); `workspaceInheritedFrom` is `{userId, accountKeyId}` of the assignee whose repositories the last reassignment kept (`userId` `null` if no held revision names them), `null` after a fresh one, for the Web's inherited-workspace flag |
 | `POST /api/transport/sandboxes` | admin | `{record, history?, rosters?, relayUrl, webOrigin?, name?}` → `{sandbox: null, awaitingToken: true}`; deployed (or, for an existing sandbox, adopted by its resource names) and started when the relay delivers the device token. `history`, ending with `record`, lets a new provisioner take over a sandbox whose head is a hand-off; without it the record must verify on its own. The history must verify (`verify_sandbox_history`, `Admission::New`), the record name this device as its provisioner and have a spec (`409 provisioner_mismatch`); a tombstoned sandbox is refused (`org_revoked`), an image the owner did not allow too (`409 sandbox_image_not_allowed`); the same record again answers the existing one, another one `409 sandbox_exists` |
 | `POST /api/transport/sandboxes/{id}/start` · `/stop` · `/rebuild` | admin, assignee | `{}` → `{sandbox}`. An admin may stop at any time, also a closed sandbox or one whose head no longer verifies. While a create or reassignment waits for its token, start and rebuild (and the enrolment endpoints) answer `409 sandbox_awaiting_token`. Start and rebuild deploy the head record's limits and image (`SandboxManager::respec` first); a rebuild names no other image (`400 sandbox_image_not_in_record`): a newer one needs an admin's new record |
 | `PUT /api/transport/sandboxes/{id}/record` | admin for an admin revision; the head's assignee for a hand-off | `{record, rosters?, memberships?}` → `{sandbox, update: "advanced" \| "unchanged", reassigning}`. See below |
@@ -276,9 +276,20 @@ When the head gives the sandbox to another key than the one its state volume
 is bound to, whether the record came through the browser or through org state,
 P marks the sandbox as waiting for a token, stops the previous assignee's
 container at once, and reassigns it (a fresh state volume) when the relay
-delivers the rotated token. The work volume stays only if the head record's
-signed `keepWorkspace` says so; no request body changes that, so the browser
-and org-state paths do the same. Otherwise P respecs the resource to the head,
+delivers the rotated token. The work volume holds the repositories of the
+account the state volume is bound to; it stays only if every held revision
+after the last one assigned to that account says `keepWorkspace: true` (every
+held revision, if none is), so an assignee's keeping hand-off cannot pass on
+repositories an admin chose to start fresh. No request body changes that, so
+the browser and org-state paths do the same.
+
+**Accepted risk: kept repositories.** A reassignment or hand-off that keeps the
+work volume passes the previous assignee's repositories to the next one as
+they are: uncommitted work, credentials written into `.git/config` or `.env`
+files, and git hooks or configuration that then run as the new assignee's
+user. The previous assignee (or the admin) chose that by signing
+`keepWorkspace: true`; the Web flags the workspace as inherited and says from
+whom. Otherwise P respecs the resource to the head,
 which a later start or rebuild deploys.
 
 **Images.** P deploys only `ghcr.io/dufangshi/pockymoe-sandbox` (any tag or
@@ -554,7 +565,8 @@ it connects, until it is designated again. Each delivery records the device it
 was minted for; designating a device when none is designated rotates every
 token unless it was last minted for that same device, so a designation that
 vanished any other way leaves no live copy behind. An owner whose account is
-disabled is not honoured either. An admin designates a new provisioner. A
+disabled is not honoured either: disabling the account retires the designation
+at once and rotates the tokens. An admin designates a new provisioner. A
 `provisioner` revocation must name the stored delegation's `provisionerHash`
 (`409 revocation_mismatch`) and verify with `verify_provisioner_revocation`
 (`Admission::New`); removing P also rotates every sandbox token. The relay

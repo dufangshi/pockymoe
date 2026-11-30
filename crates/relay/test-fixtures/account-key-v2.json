@@ -630,6 +630,53 @@
         "recordHash": "H4kkkR0hU62ZZPNLt0QZdx1IwA0T5Ns6NKllz98NT7o",
         "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\ndevice-provisioner\n2\nj9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-admin2\nadmin2\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwdl5b4bmo1lU0lFQFpXyLmKH3S5uV_KZaS66QGqcdnhrnG0kVuM1UcfYs-w0XJLhygeIkhQ1M_9oyEtktkx2Kg\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\ncontrol\nwrite\ntrue\nfalse\nsmall\n1500\n4294967296\n4096\n65536\nghcr.io/dufangshi/pockymoe-sandbox:0.14.10\nfalse\n1760000010000\ngM-2CEKNJ3GJ_JLN_XG3Fc9n4bq4XW7_HBXCI5ZrOes"
       },
+      "keepingHandOff": {
+        "record": {
+          "assignee": {
+            "accountKeyId": "sWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE",
+            "accountPublicKey": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnamVC5X76SxQ0JoVQThkOD3CM_o4mcmMk4krUcAcu1Sgq2hg83RaaXNNeu4cNmGHByRyrH13YLwnjPFSfTk1OQ",
+            "label": "outsider",
+            "userId": "user-outsider"
+          },
+          "deviceId": "device-sandbox",
+          "issuedAt": 1760000010000,
+          "keepWorkspace": true,
+          "orgId": "0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70",
+          "prevHash": "j9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo",
+          "projects": [
+            {
+              "attachmentId": "CwsLCwsLCwsLCwsLCwsLCw",
+              "ceiling": {
+                "canCreateThreads": true,
+                "threadAccess": "control",
+                "workspaceAccess": "write"
+              },
+              "projectId": "3c9d2e14-8a7b-4c6d-a5e4-f30112233445",
+              "requireApproval": false
+            }
+          ],
+          "provisionerDeviceId": "device-provisioner",
+          "revision": 2,
+          "rosterPin": {
+            "revision": 3,
+            "rosterHash": "swvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w"
+          },
+          "sandboxId": "CQkJCQkJCQkJCQkJCQkJCQ",
+          "signature": "15-KmAUEL_axu46F-0H2WcsGUE2a_Q39kZNpzaKOYDXNHKJ6Inl7nswxiCJRPI5LMSoEJHagaLJa8c6ARS1Ykg",
+          "signerAccountKeyId": "sYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA",
+          "spec": {
+            "cpuMillis": 1500,
+            "image": "ghcr.io/dufangshi/pockymoe-sandbox:0.14.10",
+            "memoryBytes": 4294967296,
+            "nofile": 65536,
+            "pids": 4096,
+            "preset": "small"
+          },
+          "version": 1
+        },
+        "recordHash": "yoJ5CUWC9SJlQ2re1wGAkPgr9KIIwri6UyBLbowM3V8",
+        "signingInput": "pockymoe-org-sandbox-v1\n0b6f3a52-6c1e-4d7a-9b1f-2c3d4e5f6a70\nCQkJCQkJCQkJCQkJCQkJCQ\ndevice-sandbox\ndevice-provisioner\n2\nj9nodKexbbk0TV39PEK4a4vTWP1z9niVdx4uu6wHPHo\n3\nswvQOk1gL43jdahQELlIOhPqCupqpS35olBE2tcng1w\nuser-outsider\noutsider\nsWPBKPnp27Z-U__o14HGK_4cwEgYZPxLJxwNj_sHGjE\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEnamVC5X76SxQ0JoVQThkOD3CM_o4mcmMk4krUcAcu1Sgq2hg83RaaXNNeu4cNmGHByRyrH13YLwnjPFSfTk1OQ\n1\nCwsLCwsLCwsLCwsLCwsLCw\n3c9d2e14-8a7b-4c6d-a5e4-f30112233445\ncontrol\nwrite\ntrue\nfalse\nsmall\n1500\n4294967296\n4096\n65536\nghcr.io/dufangshi/pockymoe-sandbox:0.14.10\ntrue\n1760000010000\nsYK5_IN-twnsSxXFXcxWrWtypWBhYdJGgwqDybrU9SA"
+      },
       "now": 1760000100000,
       "records": [
         {

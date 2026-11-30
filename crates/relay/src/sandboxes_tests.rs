@@ -2518,3 +2518,28 @@ async fn a_removed_assignee_cannot_detach_the_org_managed_attachment() {
         .await;
     assert!(!status.is_success(), "{status} {value}");
 }
+
+#[tokio::test]
+async fn disabling_the_provisioners_owner_rotates_the_tokens_at_once() {
+    let w = World::new("sbx-disable").await;
+    let (_, token, _) = w.sandbox(1, "member").await;
+    let (status, value) =
+        w.f.call(
+            Method::PATCH,
+            &format!("/relay/admin/users/{}", uid("founder")),
+            "op",
+            Some(json!({"enabled": false})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{value}");
+    let conn = w.f.state.store.conn.lock().await;
+    assert_eq!(token_device(&conn, &token), None);
+    let raw: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM relay_org_provisioners WHERE org_id=?1)",
+            [&w.org],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!raw, "retired, not just ignored");
+}

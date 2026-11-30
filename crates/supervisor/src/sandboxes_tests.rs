@@ -1270,6 +1270,14 @@ async fn the_signed_record_decides_whether_the_work_volume_stays() {
     lab.deliver("rcd_carol", Some(&to_carol)).unwrap();
     lab.wait_assignee("carol").await;
     assert!(!work_removed(&lab));
+    let inherited = || async {
+        let (_, body) = owner_call(&lab.env, "GET", "/api/transport/sandboxes", json!({})).await;
+        body["sandboxes"][0]["workspaceInheritedFrom"].clone()
+    };
+    assert_eq!(
+        inherited().await,
+        json!({"userId": "user-bob", "accountKeyId": account("bob").account_key_id})
+    );
     // An admin's reassignment that does not keep it starts fresh (the default).
     lab.acks();
     let to_dave = next_keeping(lab.held().history.last().unwrap(), "dave", "owner", false);
@@ -1284,6 +1292,12 @@ async fn the_signed_record_decides_whether_the_work_volume_stays() {
     lab.deliver("rcd_dave", Some(&to_dave)).unwrap();
     lab.wait_assignee("dave").await;
     assert!(work_removed(&lab));
+    let (_, body) = owner_call(&lab.env, "GET", "/api/transport/sandboxes", json!({})).await;
+    assert_eq!(
+        body["sandboxes"][0]["workspaceInheritedFrom"],
+        Value::Null,
+        "cleared when fresh"
+    );
 }
 
 #[tokio::test]
@@ -1608,4 +1622,65 @@ async fn the_org_moves_its_sandbox_to_another_provisioner_device() {
         new.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
         "rcd_for_device_2"
     );
+}
+
+#[test]
+fn a_hand_off_cannot_keep_repositories_an_admin_chose_to_start_fresh() {
+    let a = record("bob", "admin2", SANDBOX_DEVICE, Some(DEVICE));
+    let key = |name: &str| account(name).account_public_key;
+    // bob's volume; the admin gives it to carol fresh, carol hands to dave
+    // keeping: bob's repositories must not reach dave.
+    let to_carol = next_keeping(&a, "carol", "admin2", false);
+    let to_dave = next_keeping(&to_carol, "dave", "carol", true);
+    assert!(!keep_work_for(
+        &[to_carol.clone(), to_dave.clone()],
+        &key("bob")
+    ));
+    // Every revision since bob's keeps them: kept.
+    let keep_carol = next_keeping(&a, "carol", "bob", true);
+    let keep_dave = next_keeping(&keep_carol, "dave", "carol", true);
+    assert!(keep_work_for(
+        &[a.clone(), keep_carol.clone(), keep_dave.clone()],
+        &key("bob")
+    ));
+    // carol's own volume (she was reassigned to before): only what follows her.
+    assert!(keep_work_for(
+        &[a.clone(), keep_carol.clone(), keep_dave],
+        &key("carol")
+    ));
+    // The bound key is not in the history: every held revision must keep.
+    assert!(!keep_work_for(&[a], &key("erin")));
+}
+
+#[tokio::test]
+async fn an_admin_fresh_revision_then_a_keeping_hand_off_still_starts_fresh() {
+    let (lab, _admin, _bob) = Lab::running().await;
+    let r1 = lab.held().history[0].clone();
+    // The admin gives it to carol, fresh; before the token arrives carol
+    // hands it to dave, keeping.
+    let to_carol = next_keeping(&r1, "carol", "admin2", false);
+    let to_dave = next_keeping(&to_carol, "dave", "carol", true);
+    let (status, body) = owner_call(
+        &lab.env,
+        "PUT",
+        &path("/record"),
+        json!({"record": to_carol}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let (carol, status) = lab.browser("carol").await;
+    assert_eq!(status, 200);
+    let dave = membership("dave", ProjectRole::Viewer, "admin2", 1, T0 + 10);
+    let (status, body) = lab
+        .call(
+            &carol,
+            "PUT",
+            &path("/record"),
+            json!({"record": to_dave, "memberships": [dave]}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    lab.deliver("rcd_dave", Some(&to_dave)).unwrap();
+    lab.wait_assignee("dave").await;
+    assert!(work_removed(&lab), "bob's repositories do not reach dave");
 }

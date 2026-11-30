@@ -157,9 +157,11 @@ pub(crate) struct Held {
     web_origin: Option<String>,
     /// Waiting for the relay's device token: `create` or `reassign`.
     pub awaiting: Option<String>,
+    /// Whose repositories the work volume kept at the last reassignment.
+    pub inherited_from: Option<Value>,
 }
 
-const HELD: &str = "SELECT sandbox_id,org_id,resource_id,history_json,hand_offs_frozen,closed_at,pending_action,volumes_deleted,relay_url,web_origin,awaiting_token FROM provisioned_sandboxes";
+const HELD: &str = "SELECT sandbox_id,org_id,resource_id,history_json,hand_offs_frozen,closed_at,pending_action,volumes_deleted,relay_url,web_origin,awaiting_token,workspace_inherited_from FROM provisioned_sandboxes";
 
 fn held_row(r: &rusqlite::Row) -> rusqlite::Result<Held> {
     Ok(Held {
@@ -174,6 +176,9 @@ fn held_row(r: &rusqlite::Row) -> rusqlite::Result<Held> {
         relay_url: r.get(8)?,
         web_origin: r.get(9)?,
         awaiting: r.get(10)?,
+        inherited_from: r
+            .get::<_, Option<String>>(11)?
+            .and_then(|v| serde_json::from_str(&v).ok()),
     })
 }
 
@@ -1516,6 +1521,7 @@ fn view(h: &Held, head: Option<&SandboxRecord>, resource: Option<SandboxResource
         "closedAt": h.closed_at,
         "pendingAction": h.pending,
         "volumesDeleted": h.volumes_deleted,
+        "workspaceInheritedFrom": h.inherited_from,
         "resource": resource,
     })
 }
@@ -2250,6 +2256,12 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
         .await;
         ("start", result)
     } else {
+        let bound_key = manager
+            .get(&h.resource_id)
+            .map(|d| d.account_key)
+            .unwrap_or_default();
+        let keep_work = keep_work_for(&h.history, &bound_key);
+        let inherited = keep_work.then(|| inherited_from(&h.history, &bound_key));
         let result = async {
             let (limits, image) = deployable(state, &head)?;
             let deployment = deployment(&head)?;
@@ -2261,11 +2273,17 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
                     &h.resource_id,
                     &ReassignSandboxResourceRequest {
                         deployment,
-                        // The head record's signed choice.
-                        keep_work: head.keep_workspace,
+                        keep_work,
                     },
                 )
                 .await?;
+            state.db.with(|c| {
+                c.execute(
+                    "UPDATE provisioned_sandboxes SET workspace_inherited_from=?2 WHERE sandbox_id=?1",
+                    params![sandbox_id, inherited.as_ref().map(Value::to_string)],
+                )?;
+                Ok(())
+            })?;
             // Only now is the token in the sidecar; a failure keeps it here
             // and the request pending for another attempt.
             clear_awaiting(state, sandbox_id)?;
@@ -2314,6 +2332,34 @@ fn ensure_deployable(state: &Supervisor, sandbox_id: &str) -> Result<(Held, Sand
         "the sandbox waits for its device token"
     );
     Ok((h, head))
+}
+
+/// Whether a reassignment keeps the work volume, whose repositories belong to
+/// `bound_key`, the account key the state volume is bound to now: only if
+/// every held revision after the last one assigned to that key says
+/// `keepWorkspace: true` (all held revisions, if none is), so one assignee's
+/// hand-off cannot pass on an earlier assignee's repositories that an admin
+/// chose to start fresh. Otherwise the volume starts fresh.
+pub(crate) fn keep_work_for(history: &[SandboxRecord], bound_key: &str) -> bool {
+    let after = history
+        .iter()
+        .rposition(|r| r.assignee.account_public_key == bound_key)
+        .map_or(history, |i| &history[i + 1..]);
+    !after.is_empty() && after.iter().all(|r| r.keep_workspace)
+}
+
+/// `{userId, accountKeyId}` of the account whose repositories a kept work
+/// volume holds: the last held revision assigned to `bound_key`, or only the
+/// key's ID when no held revision names it.
+fn inherited_from(history: &[SandboxRecord], bound_key: &str) -> Value {
+    match history
+        .iter()
+        .rev()
+        .find(|r| r.assignee.account_public_key == bound_key)
+    {
+        Some(r) => json!({"userId": r.assignee.user_id, "accountKeyId": r.assignee.account_key_id}),
+        None => json!({"userId": null, "accountKeyId": org::account_key_id(bound_key).ok()}),
+    }
 }
 
 fn clear_awaiting(state: &Supervisor, sandbox_id: &str) -> Result<()> {
