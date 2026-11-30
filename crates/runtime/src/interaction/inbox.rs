@@ -307,14 +307,16 @@ pub(super) fn store_from_peer(
         now,
         envelope,
     )?;
-    let reply_to = sender
-        .thread_id
-        .as_ref()
-        .map(|from| format!("{}/{from}", sender.device_id));
     conn.execute(
         "UPDATE kv SET value=json_set(value,'$.fromDeviceId',?1,'$.fromDeviceName',?2,'$.replyTo',?3) WHERE key=?4",
-        params![sender.device_id, sender.device_name, reply_to, key(thread, id)],
+        params![sender.device_id, sender.device_name, sender.reply_to(), key(thread, id)],
     )?;
+    if let Some(project) = &sender.project {
+        conn.execute(
+            "UPDATE kv SET value=json_set(value,'$.fromProject',json(?1)) WHERE key=?2",
+            params![serde_json::to_string(project)?, key(thread, id)],
+        )?;
+    }
     Ok(())
 }
 impl Supervisor {

@@ -18,7 +18,7 @@ pub use ask::clamp_ask_wait;
 pub use coordination::CoordinationTimers;
 pub use inbox::MailFilter;
 pub use isolation::{AgentIsolation, AgentRequester};
-pub use peer::RemoteSender;
+pub use peer::{ProjectOrigin, RemoteSender};
 pub use transcript::TranscriptQuery;
 
 use crate::Supervisor;
@@ -416,13 +416,21 @@ impl Supervisor {
         });
         let sender = remote
             .as_ref()
-            .map(|sender| {
-                format!(
+            .map(|sender| match &sender.project {
+                Some(project) => format!(
+                    "{}/{} (device \"{}\", {} in project {})",
+                    sender.device_id,
+                    sender.thread_id.as_deref().unwrap_or("local"),
+                    sender.device_name,
+                    project.label,
+                    project.project_id
+                ),
+                None => format!(
                     "{}/{} (device \"{}\")",
                     sender.device_id,
                     sender.thread_id.as_deref().unwrap_or("local"),
                     sender.device_name
-                )
+                ),
             })
             .or_else(|| {
                 input

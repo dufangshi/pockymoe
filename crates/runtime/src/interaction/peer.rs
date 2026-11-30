@@ -18,6 +18,36 @@ pub struct RemoteSender {
     pub device_id: String,
     pub device_name: String,
     pub thread_id: Option<String>,
+    /// Set for project messaging (another account's device in a project):
+    /// who sent it, as the receiving device knows. Absent for same-owner
+    /// peers, so their retry fingerprints are unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectOrigin>,
+}
+
+/// The sender of a project message (docs/orgs-and-projects.md, "Attribution
+/// and replies"). `verified` when the receiving device checked the sender's
+/// membership certificate itself; otherwise the relay named them.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectOrigin {
+    pub org_id: String,
+    pub project_id: String,
+    pub user_id: String,
+    pub label: String,
+    pub verified: bool,
+}
+
+impl RemoteSender {
+    /// Where an answer goes: `DEVICE/THREAD`, or `project:DEVICE/THREAD` for
+    /// project messaging, which `pockymoe thread send` takes as is.
+    pub fn reply_to(&self) -> Option<String> {
+        let thread = self.thread_id.as_ref()?;
+        Some(match self.project {
+            Some(_) => format!("project:{}/{thread}", self.device_id),
+            None => format!("{}/{thread}", self.device_id),
+        })
+    }
 }
 
 impl Supervisor {
@@ -154,6 +184,7 @@ mod tests {
             device_id: device.into(),
             device_name: "Peer laptop".into(),
             thread_id: thread.map(str::to_owned),
+            project: None,
         }
     }
 
@@ -167,6 +198,46 @@ mod tests {
             input["interruptReason"] = json!("the remote task depends on this now");
         }
         serde_json::from_value(input).unwrap()
+    }
+
+    #[tokio::test]
+    async fn project_mail_names_its_project_sender_and_replies_over_the_project_path() {
+        let (_dir, state) = setup();
+        let target = thread(&state).await;
+        let mut from = sender("device-x", Some("foreign-thread"));
+        from.project = Some(ProjectOrigin {
+            org_id: "org".into(),
+            project_id: "project-web".into(),
+            user_id: "user-alice".into(),
+            label: "alice".into(),
+            verified: true,
+        });
+        let input: SendInput = serde_json::from_value(json!({
+            "text": "hello from the project", "kind": "question", "subject": "Schema",
+        }))
+        .unwrap();
+        let receipt = state
+            .send_to_thread_from_peer(&target, input.clone(), from.clone())
+            .unwrap();
+        assert_eq!(receipt["delivery"], "inbox");
+        let message = state
+            .inbox_read(&target, &json!({"messageId": receipt["messageId"]}))
+            .unwrap();
+        assert_eq!(message["replyTo"], "project:device-x/foreign-thread");
+        assert_eq!(message["fromDeviceId"], "device-x");
+        assert_eq!(
+            message["fromProject"],
+            json!({"orgId":"org","projectId":"project-web","userId":"user-alice","label":"alice","verified":true})
+        );
+        // The same request from a same-owner peer is another sender.
+        let plain = state
+            .send_to_thread_from_peer(&target, input, sender("device-x", Some("foreign-thread")))
+            .unwrap();
+        let plain = state
+            .inbox_read(&target, &json!({"messageId": plain["messageId"]}))
+            .unwrap();
+        assert_eq!(plain["replyTo"], "device-x/foreign-thread");
+        assert!(plain.get("fromProject").is_none());
     }
 
     #[tokio::test]
