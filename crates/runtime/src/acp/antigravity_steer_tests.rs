@@ -337,14 +337,20 @@ async fn antigravity_steers_by_concurrent_prompt_and_emits_both_usages() {
         }
     }
     assert_eq!(completed_statuses, vec!["completed"]);
+    // Each response is one report; the turn's total is their sum (input includes
+    // cache reads: 9264, then 9953 + 32274).
     assert_eq!(
         usages
             .iter()
-            .filter_map(|u| u["inputTokens"].as_u64())
+            .filter_map(|u| u["last"]["inputTokens"].as_u64())
             .collect::<Vec<_>>(),
-        vec![9264, 9953],
+        vec![9264, 42227],
         "both prompt responses must emit usage: {usages:?}"
     );
+    let total = &usages.last().unwrap()["total"];
+    assert_eq!(total["inputTokens"], 51491);
+    assert_eq!(total["outputTokens"], 1296);
+    assert_eq!(usages.last().unwrap()["lastScope"], "turn");
 
     // Zero leaked pending RPC entries and session remains reusable.
     let pending = {
