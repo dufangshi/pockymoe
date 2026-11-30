@@ -119,6 +119,14 @@ pub fn grantee_registration_allowed(method: &str, path: &str, encrypted: bool) -
         )
 }
 
+/// Routes whose request body is a secret (a pasted host token). A browser
+/// sends them only inside the encrypted device envelope; the Relay refuses a
+/// plain request to them before reading its body, and the device refuses a
+/// plain relayed one again (docs/source-control.md).
+pub fn sealed_body_route(path: &str) -> bool {
+    path.split('?').next() == Some("/api/source-control/github-token")
+}
+
 /// Read-only previews of host files a conversation links to outside its workspace
 /// (`/api/threads/{id}/linked-files/*`). A whole-device grant with workspace
 /// write access needs no workspace boundary, so it reads them like the owner.

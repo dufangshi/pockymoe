@@ -35,7 +35,6 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [Relay admin console](relay-admin.md): sections, server health and thresholds, admin actions, recorded statistics, retention and privacy, reads at scale, the admin API
 - [Account key trust](account-key-trust.md): device binding, strict mode, signed sharing, static Web hosting, migration
 - [Orgs and projects](orgs-and-projects.md): signed admin roster chain, attachments, memberships, revocations, channels and project access; project messaging between people's threads; the relay's orgs, invitations and projects; how a bound device verifies and enforces them; the Web's org pages, invitations and admin signing
-- [Sandboxes](sandboxes.md): org-owned devices assigned to one member; provisioner delegations, sandbox records, hand-offs and sandbox revocations (only the records exist so far)
 - [Device web previews through the relay](port-previews.md)
 
 **Features and interfaces**
@@ -48,6 +47,7 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [Worktree management](worktrees.md): thread working copies, actual cwd and controlled execution
 - [Agent isolation](agent-isolation.md): keep agents outside a device or workspace out of it
 - [Dokploy execution environments](environments.md): same-storage mounts, lifecycle, limits and worker isolation
+- [Org sandboxes](sandboxes.md): org-owned devices assigned to one member; provisioner delegations, sandbox records, hand-offs and revocations; the provisioner's Dokploy provider, compose shape, volumes, reassignment and enrolment escrow (not available in the product yet)
 - [Thread event and item schema](thread-event-schema.md)
 - [Thread text summary API](thread-summary.md): compact chronological public prose and context filters
 - [Built-in feature plugins](builtin-plugins.md), [installed plugins](external-plugins.md), [content quality](content-quality.md), [VS Code](vscode.md) and [Plane](plane.md): Plane work items to threads by rules, through the Plane API or the bridge feed

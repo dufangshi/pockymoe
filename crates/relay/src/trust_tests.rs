@@ -246,6 +246,67 @@ async fn browser_device_and_compat_routes_forward_owner_session_headers() {
 }
 
 #[tokio::test]
+async fn a_plain_token_request_is_refused_before_it_is_forwarded() {
+    let fixture = Fixture::new("sealed-token-route").await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    fixture.state.sockets.write().await.insert(
+        "device".into(),
+        DeviceSocket {
+            tx,
+            connection_id: Uuid::new_v4(),
+            connected_at: now_rfc3339(),
+            last_heartbeat_at: now_rfc3339(),
+        },
+    );
+    for path in [
+        "/relay/devices/device/api/source-control/github-token",
+        "/relay/api/source-control/github-token",
+        "/relay/devices/device/api/source-control/github-token?x=1",
+    ] {
+        let response = fixture
+            .request(Method::POST, path, Some("owner"))
+            .header("content-type", "application/json")
+            .body(r#"{"token":"ghp_plain"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["code"], "encryption_required", "{path}");
+        assert!(rx.try_recv().is_err(), "{path} was forwarded");
+    }
+    // The encrypted envelope (its body is ciphertext) is forwarded.
+    let request = fixture
+        .request(
+            Method::POST,
+            "/relay/devices/device/api/source-control/github-token",
+            Some("owner"),
+        )
+        .header("x-rcd-key", "key")
+        .header("x-rcd-request", "request")
+        .header("x-rcd-enc", "enc")
+        .body("ciphertext");
+    let result = tokio::spawn(async move { request.send().await.unwrap() });
+    let raw = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let frame: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(frame["payload"]["path"], "/api/source-control/github-token");
+    fixture
+        .state
+        .pending
+        .lock()
+        .unwrap()
+        .remove(frame["requestId"].as_str().unwrap())
+        .unwrap()
+        .tx
+        .send(json!({"statusCode":200,"body":"ok"}))
+        .unwrap();
+    assert_eq!(result.await.unwrap().status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn certificates_preserve_json_and_enforce_access_and_deletion() {
     let fixture = Fixture::new("certificate-access").await;
     let path = "/relay/devices/device/certificate";

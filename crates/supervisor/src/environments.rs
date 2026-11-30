@@ -1100,6 +1100,8 @@ mod tests {
                     memory_limit_bytes: 536870912,
                     pids_limit: 128,
                     nofile_limit: 1024,
+                    purposes: None,
+                    dokploy_server_id: None,
                 },
             )
             .await

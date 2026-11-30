@@ -2479,6 +2479,48 @@ fn access_source(access: &EffectiveAccess, via: Option<&org_access::ProjectRow>)
     }
 }
 
+/// Refuses a plain (non-envelope) request to a route whose body is a secret
+/// (`access::sealed_body_route`). An extractor, so it runs before the body is
+/// read: the Relay never buffers or forwards such a body in the clear.
+pub(crate) struct SealedSecretBody;
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for SealedSecretBody {
+    type Rejection = axum::response::Response;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let target = parts
+            .uri
+            .path()
+            .split_once("/api/")
+            .map(|(_, rest)| format!("/api/{rest}"));
+        // The sealed body is the request body (or `x-rcd-sealed` without one).
+        let sealed = ["x-rcd-key", "x-rcd-request", "x-rcd-enc"]
+            .iter()
+            .all(|name| {
+                parts
+                    .headers
+                    .get(*name)
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| !value.is_empty())
+            });
+        if target.is_some_and(|path| pockymoe_protocol::access::sealed_body_route(&path)) && !sealed
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ApiError::new(
+                    "encryption_required",
+                    "This request carries a secret and must use the encrypted device channel.",
+                )),
+            )
+                .into_response());
+        }
+        Ok(Self)
+    }
+}
+
 fn grantee_registration_request(method: &Method, path: &str, headers: &HeaderMap) -> bool {
     let encrypted = ["x-rcd-key", "x-rcd-request", "x-rcd-enc"]
         .iter()
@@ -3789,6 +3831,7 @@ async fn device_api(
     Query(query): Query<TokenQuery>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    _sealed: SealedSecretBody,
     body: Bytes,
 ) -> impl IntoResponse {
     let path = relay_api_target_path(&rest, &uri);
@@ -3864,6 +3907,7 @@ async fn relay_api_compat(
     Query(query): Query<TokenQuery>,
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
+    _sealed: SealedSecretBody,
     body: Bytes,
 ) -> impl IntoResponse {
     let path = relay_api_target_path(&rest, &uri);

@@ -194,6 +194,87 @@ Owner-only, like every `/api/source-control/` route:
 - Settings: `review` in `/api/source-control/settings` (`removeAgentCredits`,
   `guideSource`, `guideModel`, `guideInstructions`, `guideWorkspaceInstructions`).
 
+## Git identity, keys and sign-in
+
+Device-level git state, for any device (a sandbox shows it on its own page).
+Everything runs as the Supervisor's user in its HOME. `GH_TOKEN`,
+`GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GH_HOST` and
+`GH_CONFIG_DIR` are removed from every `gh` and `git` run here and from the
+GitHub CLI sign-in terminal, so they act on the account gh saved;
+`githubCli.environment` names those the Supervisor has (other features, such as
+`gh api` for host reads, may still use them).
+
+- **Identity.** `PUT /api/source-control/identity {name?, email?}` runs
+  `git config --global user.name|user.email`. An absent field is left alone, an
+  empty one is unset; one line, no `<` or `>`.
+- **GitHub CLI.** The sign-in terminal ([device setup](device-setup.md#signing-in-to-a-harness))
+  takes `{agentId: "github-cli"}` and runs `gh auth login --web --git-protocol https`:
+  the one-time code and URL appear in the terminal, and gh then becomes git's
+  HTTPS credential helper. When it ends, the `github-cli` job is `signedIn` only
+  if `gh auth status` shows a working account that was not there when the
+  terminal opened, or gh rewrote its `hosts.yml` (a new login of the same
+  account). An abandoned login is not a success, even if an earlier account
+  still works; the job's message says so.
+- **Pasted token.** `POST /api/source-control/github-token {token, hostname?}`
+  (default `github.com`) pipes the token to `gh auth login --with-token
+  --git-protocol https` on standard input, never as an argument, then runs
+  `gh auth setup-git`. gh keeps it (keyring or its own file); Pockymoe does not
+  store, log or return it, and a refusal's message is scrubbed of it. The token
+  must travel only inside the encrypted device channel or on the device itself:
+  - the Relay refuses a request to this route without the encrypted envelope
+    (`x-rcd-key`, `x-rcd-request`, `x-rcd-enc`) before it reads the body, so it
+    never buffers or forwards a plain token (`encryption_required`);
+  - the device refuses a relayed request that is not encrypted, and a direct one
+    that does not come from a loopback peer or carries `Forwarded`,
+    `X-Forwarded-For` or `X-Real-IP` (a proxy). The Supervisor serves plain HTTP
+    and has no TLS of its own, so loopback is the only direct channel accepted;
+  - the Web sends this request only through the encrypted device channel, never
+    as a plain relay or network request.
+
+  Forgejo tokens still go into the host settings above.
+- **SSH key.** `POST /api/source-control/ssh-key {comment?, replace?}` runs
+  `ssh-keygen -t ed25519 -N ""` and puts the pair at `~/.ssh/id_ed25519`
+  (`~/.ssh` is made `0700`). It returns only the public key, its fingerprint and
+  comment; the private key never leaves the device. Requests run one at a time.
+  The pair is generated in a staging directory beside it. Without `replace` it
+  is hard-linked into place, which never overwrites: an existing key, or one that
+  appears meanwhile, is refused with `ssh_key_exists`. With `replace` the old pair
+  is moved to a backup until both new files are in place and is put back if a
+  move fails. The key has no passphrase, so agents can use it; add the public
+  key to the host as a user or deploy key.
+- **State.** `GET /api/source-control/git-state` returns `identity`,
+  `githubCli` (`installed`, `signInAgentId`, `environment`, accounts with host,
+  login, active, state, git protocol and `tokenSource`: `keyring`, `file` or
+  `environment`), `credentialHelpers` (URL scope without user information, and a
+  kind such as `githubCli`, `store`, `cache` or `other`, never the helper's
+  text), `savedTokens` (host and kind of saved host tokens), `sshKeys` (each
+  `~/.ssh/*.pub`: type, comment, fingerprint, public key, `hasPrivateKey`) and
+  `repositories`: each registered workspace and each git checkout directly under
+  the workspace root, once per top level, with branch, upstream, ahead, behind,
+  `dirty` (changed tracked files; untracked files are not scanned) and
+  `lastCommitAt`.
+  - **Bounds.** At most 100 repositories, eight probed at a time, four seconds
+    each and fifteen in all; one that runs out of time is `readable: false`
+    (`timedOut`), and one not reached sets `repositoriesTruncated`. `gh auth
+    status`, which asks GitHub, gets eight seconds. One scan runs at a time and
+    its answer is reused for ten seconds; a change through these routes clears it.
+  - **Repository configuration.** Git runs with `core.fsmonitor=false`,
+    `core.hooksPath=`, `diff.external=`, `core.untrackedCache=false` and no
+    optional locks. A repository's own configuration can still name clean or
+    smudge filters that `git status` may run; that is the same exposure as the
+    thread Git routes, which read the same checkouts.
+- **Admin summary.** `GitStateSummary` (`git_state_summary`) reduces that to
+  `{identity, credentials: ["githubCli","ssh","credentialHelper","savedToken"], repositories}`:
+  kinds and a count, no names, accounts, paths or branches. It is what an org
+  admin may see of a sandbox. It is cheap enough for every heartbeat: it uses the
+  last scan when that is under ten minutes old, otherwise only local reads (git
+  config, `~/.ssh`, gh's `hosts.yml`, a count of candidate repositories), with
+  no network call and no repository status.
+
+These routes are owner-only like the rest of `/api/source-control/`: no share,
+grant, project member or peer reaches them, a local agent's CLI token opens only
+`/api/cli`, and a scoped agent interface is refused.
+
 ## Repository creation
 
 Settings → Source control can clone a Git URL into the configured development
@@ -234,6 +315,8 @@ associated with them and no thread has their path configured. Removal still goes
 All routes below require the owner; local agents use the restricted CLI bridge.
 
 - `GET/PUT /api/source-control/settings`, `POST /api/source-control/scan`
+- `GET /api/source-control/git-state`, `PUT /api/source-control/identity`,
+  `POST /api/source-control/ssh-key`, `POST /api/source-control/github-token`
 - `POST /api/source-control/clone`, `GET /api/source-control/jobs/{id}`
 - `GET/POST /api/threads/{id}/pull-requests` (links / create)
 - `POST /api/threads/{id}/source-control/{action}` for PR/issue operations,
