@@ -30,10 +30,10 @@ it('keeps all Git reads on the selected device and thread scope, encoding paths 
 
 it('recognises older devices that do not serve /git/graph', () => {
   expect(isGitGraphUnsupported(new ApiError(404, { code: 'not_found', message: 'Not found' }))).toBe(true);
-  expect(isGitGraphUnsupported(new ApiError(501, { code: 'not_implemented', message: 'Not implemented' }))).toBe(true);
+  expect(isGitGraphUnsupported(new ApiError(501, { code: 'internal_error', message: 'Not implemented' }))).toBe(true);
   expect(isGitGraphUnsupported(new ApiError(400, { code: 'bad_request', message: 'unknown Git action' }))).toBe(true);
   expect(isGitGraphUnsupported(new ApiError(403, { code: 'forbidden', message: 'Forbidden' }))).toBe(false);
-  expect(isGitGraphUnsupported(new ApiError(500, { code: 'internal', message: 'Boom' }))).toBe(false);
+  expect(isGitGraphUnsupported(new ApiError(500, { code: 'internal_error', message: 'Boom' }))).toBe(false);
 });
 
 
