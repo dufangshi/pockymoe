@@ -266,6 +266,111 @@ test('delayed management/harnesses shows a skeleton with no hard-coded chips, th
   await expect(deviceDialog.getByTestId('settings-skeleton')).toHaveCount(0);
 });
 
+test('with 800ms device latency, prefetch warms Harness with no skeleton, switching away and back is instant, and each endpoint is requested once', async ({ page }) => {
+  await prepare(page);
+
+  // Delay every device API answer on device-0 by 800ms and count GETs per endpoint.
+  let latencyActive = false;
+  const counts = new Map<string, number>();
+  await page.route('**/relay/devices/device-0/api/**', async route => {
+    const url = new URL(route.request().url());
+    const endpoint = url.pathname.replace(/^\/relay\/devices\/device-0\/api\//, '');
+    if (latencyActive) {
+      if (route.request().method() === 'GET') {
+        counts.set(endpoint, (counts.get(endpoint) ?? 0) + 1);
+      }
+      await new Promise(resolve => setTimeout(resolve, 800));
+    }
+    if (endpoint === 'management/harnesses') {
+      await route.fulfill({ json: MOCK_HARNESSES });
+      return;
+    }
+    if (endpoint === 'management/supervisor') {
+      await route.fulfill({ json: { runningVersion: '0.14.6', installedVersion: '0.14.6', latestVersion: '0.14.6', canUpdate: true } });
+      return;
+    }
+    if (endpoint === 'config/workspace-settings') {
+      await route.fulfill({ json: { workspaceRoot: '/root-of-device-0', devHome: '/dev-of-device-0' } });
+      return;
+    }
+    if (endpoint === 'harness-resources/settings') {
+      await route.fulfill({ json: { maxActiveThreads: 8, maxMemoryBytes: 4 * 2 ** 30, idleTtlSeconds: 600, autoPause: true } });
+      return;
+    }
+    if (endpoint === 'context-inspection/settings') {
+      await route.fulfill({ json: { enabled: false } });
+      return;
+    }
+    if (endpoint === 'source-control/settings') {
+      await route.fulfill({ json: { hosts: [], writingInstructions: '' } });
+      return;
+    }
+    await route.fallback();
+  });
+
+  // Full navigation starts with an empty in-memory resource cache on the conversation page.
+  await page.goto('/devices/device-0/threads/t-0?desktopMockHost=1');
+  await expect(page.getByTestId('thread-scroll-container')).toBeVisible();
+  latencyActive = true;
+  counts.clear();
+
+  const harnessesPrefetch = page.waitForResponse(res => res.url().endsWith('/relay/devices/device-0/api/management/harnesses'));
+  const supervisorPrefetch = page.waitForResponse(res => res.url().endsWith('/relay/devices/device-0/api/management/supervisor'));
+  const workspacePrefetch = page.waitForResponse(res => res.url().endsWith('/relay/devices/device-0/api/config/workspace-settings'));
+
+  const dialog = await openSettings(page);
+  await dialog.getByTestId('settings-device-link').click();
+  const deviceDialog = page.getByTestId('deviceSettingsDialog');
+  await expect(deviceDialog).toBeVisible();
+
+  // Wait for the low-priority background prefetch (800ms) to finish while still on General.
+  await Promise.all([
+    harnessesPrefetch.then(res => res.json()),
+    supervisorPrefetch.then(res => res.json()),
+    workspacePrefetch.then(res => res.json()),
+  ]);
+  await page.waitForTimeout(50);
+
+  // Entering Harness after prefetch renders the full list immediately: no skeleton and no new 800ms wait.
+  const harnessStart = Date.now();
+  await deviceDialog.getByRole('tab', { name: 'Harness', exact: true }).click();
+  await expect(deviceDialog.getByRole('button', { name: 'OpenCode', exact: true })).toBeVisible({ timeout: 350 });
+  expect(Date.now() - harnessStart).toBeLessThan(400);
+  await expect(deviceDialog.getByTestId('settings-skeleton')).toHaveCount(0);
+  expect(await deviceDialog.locator('.settings-harness-picker button').count()).toBe(MOCK_HARNESSES.length);
+
+  // Switch away to Supervisor (prefetched) and back to Harness: both show at once.
+  const supervisorStart = Date.now();
+  await deviceDialog.getByRole('tab', { name: 'Supervisor', exact: true }).click();
+  await expect(deviceDialog.getByText('运行中 0.14.6')).toBeVisible({ timeout: 350 });
+  expect(Date.now() - supervisorStart).toBeLessThan(400);
+
+  const returnStart = Date.now();
+  await deviceDialog.getByRole('tab', { name: 'Harness', exact: true }).click();
+  await expect(deviceDialog.getByRole('button', { name: 'OpenCode', exact: true })).toBeVisible({ timeout: 350 });
+  expect(Date.now() - returnStart).toBeLessThan(400);
+  await expect(deviceDialog.getByTestId('settings-skeleton')).toHaveCount(0);
+
+  // Workspace tab was also prefetched and opens with no new wait.
+  const workspaceStart = Date.now();
+  await deviceDialog.getByRole('tab', { name: '工作区', exact: true }).click();
+  await expect(deviceDialog.getByLabel('开发目录')).toHaveValue('/dev-of-device-0', { timeout: 350 });
+  expect(Date.now() - workspaceStart).toBeLessThan(400);
+
+  // Each settings endpoint was requested exactly once for this entry.
+  expect(counts.get('management/harnesses')).toBe(1);
+  expect(counts.get('management/supervisor')).toBe(1);
+  expect(counts.get('config/workspace-settings')).toBe(1);
+  expect(counts.get('harness-resources/settings')).toBe(1);
+  expect(counts.get('context-inspection/settings')).toBe(1);
+  expect(counts.get('source-control/settings')).toBe(1);
+  for (const [endpoint, count] of counts.entries()) {
+    if (/^(management|config|harness-resources|context-inspection|source-control)\//.test(endpoint)) {
+      expect(count, `expected ${endpoint} to be requested once`).toBe(1);
+    }
+  }
+});
+
 test('phone width shows device settings as a bottom sheet without horizontal overflow', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await prepare(page, 'classic', false, false);
