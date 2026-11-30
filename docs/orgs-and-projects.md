@@ -1304,6 +1304,10 @@ kept apart:
   kind-only waits ignore it, and it never answers a local question.
 - **Bounded.** The caps above, and unread project mail is deleted after 14
   days (acknowledged mail follows the usual 30-day retention).
+- **Its owner sees it.** The thread's owner reads it in the Web, read-only,
+  through the owner-only `GET /api/threads/{id}/project-mail`
+  `{threadId, messages: [{id, kind, subject, text, createdAt, readAt, acknowledgedAt, inReplyTo, replyTo, fromThreadId, fromDeviceId, fromDeviceName, fromProject}]}`
+  (newest first, at most 50).
 
 ### Known limits
 
