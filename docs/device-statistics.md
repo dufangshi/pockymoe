@@ -169,9 +169,14 @@ ambiguous labels without an explicit alias are not guessed from current settings
   trustworthy `generationSpeed` snapshots where `splitMethod == "parentStreamedRequests"`
   (see [turn token speed](turn-token-speed.md)). The API returns raw sums
   (`speedOutputTokens`, `speedOutputTimeMs`, `firstTokenMsSum`, `firstTokenRequests`,
-  `speedTurns`) so clients divide total tokens by total time across devices instead
-  of averaging averages. When no trustworthy snapshots exist, speed and first-token
-  time stay unavailable (`—`) with the sample count shown in Info.
+  `speedTurns`, plus additive `speedRequests`, `burstRequests`, `subagentOutputTokens`,
+  `llmTimeMs`, `prefillTokens`, `prefillTimeMs`, `decodeTokens`, `decodeTimeMs`,
+  per-reason exclusion counts `excludedSubagentTurns`, `excludedNoOutputTurns`,
+  `excludedUntrustedTurns`, `excludedMissingTurns`, and `speedMethod`) so clients
+  divide total tokens by total time across devices instead of averaging averages.
+  When no trustworthy snapshots exist, speed and first-token time stay unavailable
+  (`—`) while sample counts and exclusion reasons remain inspectable in the expanded
+  model row.
 - **Activity heatmap (`activity`)** returns a `7 × 24` matrix (Monday `0` through
   Sunday `6`, local clock hours `0..23`) of turn counts in the requested timezone.
   In the Web UI, the `7 × 24` weekday × hour heatmap renders for windows of 7 days
@@ -363,6 +368,19 @@ export interface StatsSummary {
     speedOutputTimeMs: number;
     firstTokenMsSum: number;
     firstTokenRequests: number;
+    speedRequests?: number;
+    burstRequests?: number;
+    subagentOutputTokens?: number;
+    llmTimeMs?: number;
+    prefillTokens?: number;
+    prefillTimeMs?: number;
+    decodeTokens?: number;
+    decodeTimeMs?: number;
+    excludedSubagentTurns?: number;
+    excludedNoOutputTurns?: number;
+    excludedUntrustedTurns?: number;
+    excludedMissingTurns?: number;
+    speedMethod?: string | null;
   }>;
   activity?: number[][];
   previous?: {
@@ -513,12 +531,13 @@ toggles and row labels keep every view readable without relying on colour.
   365 days ending now) and remembers the choice per browser (`localStorage` key
   `pockymoe.statsWindow.v1`, overridden by explicit `?range=` URL params including
   legacy `?range=today`). Every statistics block—device cards, key figures,
-  breakdown, usage map, trends, cache hit rate curve, activity panel, efficiency
-  table and "Usage by device"—uses the same window. When an older device rejects a
-  rolling or custom range with HTTP 400, the client falls back to the nearest
-  calendar range (`today` for `1h`/`24h`/`custom ≤ 36h`, `7d` for `≤ 14d`, `30d`
-  for `≤ 60d`, `all` otherwise) and reports the affected devices once in the
-  top-level fleet notice.
+  breakdown, usage map, trends, cache hit rate curve, activity panel and "Usage by
+  device"—uses the same window. When an older device rejects a rolling or custom
+  range with HTTP 400, the client falls back to the nearest calendar range (`today`
+  for `1h`/`24h`/`custom ≤ 36h`, `7d` for `≤ 14d`, `30d` for `≤ 60d`, `all`
+  otherwise). Older devices that need updating or fell back are deduplicated into a
+  single compact top-level banner with a count, disclosure toggle, and per-device
+  update links (`/desktop/devices/:id?tab=settings&section=device`).
 - **Loading state**: while the first answers for a range/origin load, each statistics
   block renders a final-shape skeleton reusing `.product-skeleton` (no shimmer under
   `prefers-reduced-motion`) with a thin determinate progress bar (`Reading N devices ·
@@ -529,26 +548,50 @@ toggles and row labels keep every view readable without relying on colour.
 - **Key figures row**: six summary cards (Tokens, Equivalent cost with `≥` when
   unpriced/partial, Turns with success rate, Cache hit rate with savings estimate when
   computable, Average & median turn duration, Parent-agent combined output speed)
-  each show neutral-colour deltas against `previous` (omitted for `all`).
+  each show neutral-colour deltas against `previous` (omitted for `all`). When the
+  previous window had zero activity while the current window is non-zero, the tile
+  shows a `"New"` badge; tiny prior baselines or extreme percentage spikes (`> 500%`)
+  hide the noisy percentage delta rather than printing misleading jumps.
 - **Breakdown & Usage map**: a "Group by" control switches the donut and sortable
-  seven-column table (including the 5-segment token composition bar and search filter)
-  across Model, Thread, Workspace, Device, Agent, Family and Origin. Thread rows roll
+  table (including the 5-segment token composition bar and search filter) across
+  Model, Thread, Workspace, Device, Agent, Family and Origin. The **Model** grouping
+  absorbs per-model efficiency directly (replacing the former separate bottom
+  efficiency section): desktop (`1440 px`) displays eight columns including sortable
+  **Output speed**, medium widths (`≤ 900 px`) drop Turns and Composition into the
+  expanded row, and phone (`≤ 560 px`) renders labelled two-line cards keeping Model,
+  Tokens, Cost and Output speed visible. Expanding a model row displays combined
+  output speed, first-token time (TTFT), prefill and decode speeds where recorded,
+  success rate, average/median turn duration, measured vs excluded turns/requests
+  (sub-agents, tools/no output, untrusted samples, no record, burst requests, excluded
+  sub-agent output), the measurement method, and token composition. Thread rows roll
   up delegates under their root thread with `AgentChip`, coloured model chips (up to
   three + `+n`), recursive expansion, clickable titles and an inline detail card. A
   "Table / Map" toggle renders a squarified treemap reusing shared UI `squarify`,
   nesting delegates inside their root block (replaced by the ranked list on phone).
   The "Usage by device" list remains immediately below the breakdown.
+- **Interactive chart legends (`useChartSeriesState` + `ChartLegend`)**: every chart
+  on the page (stacked usage bars, cache hit rate trend, activity strip/heatmap,
+  device usage list and breakdown donut) shares one legend hook and component.
+  Hovering or keyboard-focusing a legend item or chart mark emphasises that series
+  and dims siblings (using non-colour cues plus `:focus-visible` outlines); clicking
+  toggles series visibility and persists hidden IDs per chart for the session in
+  `sessionStorage`. Legends wrap cleanly across lines, and folded `"Other"` buckets
+  list their constituent items in both a hover/focus tooltip and a touch-accessible
+  Info popover.
 - **Trends, partial buckets & older-device fallback**: when at least one device provides
   `series[]`, the Trends section shows stacked bars (by Model, Family, top-6 Threads +
   Other, or Device) aligned left = oldest → right = Now (`现在`) with empty buckets
   retained, date boundaries shown where sub-day windows cross midnight, and the
   in-progress final bucket marked with a dashed outline; the cache hit rate curve per
   family or per model (0–100% axis, 2 px lines, point markers, explicit gaps on
-  zero-input buckets, dashed final segment + open dot into partial buckets,
-  collision-avoided end labels, crosshair readout and summary side table); the
-  activity panel (7×24 weekday × hour heatmap for `7d` and longer; single-row bucket
-  intensity strip in the same grid slot for `1h`, `24h`, `today` and shorter custom
-  windows); and the per-model efficiency table — each with a reachable data-table
-  view. Mixed fleets display data from updated devices with one top-level notice and
+  zero-input buckets, hollow circles with dashed connectors and sample size in the
+  readout for low-sample buckets with `< 2` turns or `< 5,000` input tokens, dashed
+  final segment + open dot into partial buckets, crosshair readout, wrapping legend
+  instead of colliding inline end labels, and a summary side table that stacks below
+  the chart at medium/narrow widths to prevent clipping); and the activity panel
+  (7×24 weekday × hour heatmap for `7d` and longer; single-row bucket intensity strip
+  in the same grid slot for `1h`, `24h`, `today` and shorter custom windows, with an
+  interactive intensity-band legend) — each with a reachable data-table view. Mixed
+  fleets display data from updated devices with the single top-level banner and
   compact per-panel Info marks for omitted older devices; fleets where no device
   supplies `series[]` fall back cleanly to the legacy hourly/daily charts.
