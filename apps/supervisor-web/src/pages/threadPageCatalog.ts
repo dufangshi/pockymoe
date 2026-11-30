@@ -46,3 +46,17 @@ export function requestThreadPageCatalog({ provider, agentId, cwd, threadId, dev
   const statusRequest = hostAllowed.then(allowed => allowed && isCurrent() ? fetchAgentBackendStatus(provider) : null);
   return { modelRequest, agentRequest, statusRequest };
 }
+
+/** Seed page context immediately when a route opens with a warm prepared detail,
+ * so a concurrent auto-resume mutation invalidating loadThreadDetail cannot
+ * drop thread-scoped model and capability loading. */
+export function seedRoutePageContext<T extends { provider: AgentBackendIdDto }>(
+  claimedProvider: { current: AgentBackendIdDto | null },
+  warmThread: T | null | undefined,
+  loadPageContext: (seed: { seedThread: T }) => void,
+): boolean {
+  claimedProvider.current = null;
+  if (!warmThread) return false;
+  loadPageContext({ seedThread: warmThread });
+  return true;
+}

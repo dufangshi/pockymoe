@@ -122,6 +122,7 @@ fn mail(from: &str, delivery: &str, kind: &str, text: &str) -> SendInput {
         interrupt_reason: None,
         topic_key: None,
         retry_failed: false,
+        timing_unspecified: false,
     }
 }
 
@@ -950,4 +951,76 @@ async fn a_wake_on_settled_delegates_reports_now_and_names_a_mailed_task() {
         .wake_or_report(&helper, std::slice::from_ref(&lead))
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn an_untimed_task_for_a_running_thread_is_refused_and_a_queued_one_says_it_waits() {
+    let (_dir, s, _fake) = setup();
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let worker = named(&s, &ws, &lead, "worker").await;
+    let untimed = || SendInput {
+        timing_unspecified: true,
+        ..mail(&lead, "queue", "task", "use the other branch")
+    };
+    // Idle: nothing to choose between, the task just starts.
+    let receipt = s.send_to_thread(&worker, untimed()).unwrap();
+    assert_eq!(receipt["delivery"], "queued");
+    assert!(receipt.get("note").is_none());
+    s.db.with(|c| {
+        c.execute(
+            "DELETE FROM thread_pending_steers WHERE thread_id=?1",
+            [&worker],
+        )?;
+        c.execute("UPDATE threads SET status='running' WHERE id=?1", [&worker])?;
+        Ok(())
+    })
+    .unwrap();
+    add_turn(&s, &worker, 1, "inProgress", None);
+    let error = s
+        .send_to_thread(&worker, untimed())
+        .unwrap_err()
+        .to_string();
+    assert!(error.starts_with("conflict:"), "{error}");
+    assert!(
+        error.contains("--now") && error.contains("--after-turn"),
+        "{error}"
+    );
+    let waiting: i64 =
+        s.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM thread_pending_steers WHERE thread_id=?1",
+                [&worker],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(waiting, 0, "a refused send leaves nothing behind");
+    // Chosen explicitly, the queue is accepted and the receipt says how long it waits.
+    let receipt = s
+        .send_to_thread(&worker, mail(&lead, "queue", "task", "then port the tests"))
+        .unwrap();
+    assert_eq!(receipt["delivery"], "queued");
+    assert!(receipt["waitsForTurn"].is_string());
+    assert!(receipt["note"].as_str().unwrap().contains("--now"));
+}
+
+#[tokio::test]
+async fn a_thread_redirects_its_own_delegate_without_a_reason_but_not_anyone_else() {
+    let (_dir, s, _fake) = setup();
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let worker = named(&s, &ws, &lead, "worker").await;
+    let receipt = s
+        .send_to_thread(
+            &worker,
+            mail(&lead, "direct", "task", "start with the parser"),
+        )
+        .unwrap();
+    assert_eq!(receipt["delivery"], "queued");
+    let error = s
+        .send_to_thread(&lead, mail(&worker, "direct", "task", "do this for me"))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("--interrupt-reason"), "{error}");
 }

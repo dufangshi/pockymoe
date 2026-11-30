@@ -518,6 +518,7 @@ async fn connection_purposes_separate_environments_from_sandboxes() {
                 connection_id: connection.clone(),
                 thread_id: "thread".into(),
                 name: None,
+                ..Default::default()
             },
             &project,
             &project,

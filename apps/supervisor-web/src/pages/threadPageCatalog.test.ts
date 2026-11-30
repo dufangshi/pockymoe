@@ -2,7 +2,7 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { ApiError, fetchAgentBackendAgents, fetchAgentBackendModelsFor, fetchAgentBackendStatus, fetchThreadModels } from '../lib/api';
 import { fetchEnvironments, fetchThreadEnvironment } from '../lib/environmentApi';
 import { environmentsFixture, isolatedEnvironment } from '../test/environmentFixtures';
-import { requestThreadPageCatalog } from './threadPageCatalog';
+import { requestThreadPageCatalog, seedRoutePageContext } from './threadPageCatalog';
 
 vi.mock('../lib/api', async original => ({
   ...await original<typeof import('../lib/api')>(),
@@ -121,5 +121,34 @@ it('does not probe without a trusted thread context', async () => {
   expect(await settle({ threadId: undefined })).toEqual([[], [], null]);
   expect(fetchThreadEnvironment).not.toHaveBeenCalled();
   expect(fetchThreadModels).not.toHaveBeenCalled();
+  expectNoHostDiscovery();
+});
+it('seeds thread-scoped catalog immediately for a warm prepared thread without probing Host or duplicating after detail load', async () => {
+  vi.mocked(fetchThreadModels).mockRejectedValue(apiError(404));
+  const claimed = { current: 'codex' as 'codex' | 'acp' | null };
+  const pending: Promise<unknown>[] = [];
+  const loadPageContext = ({ seedThread }: { seedThread: { id: string; provider: 'acp' } }) => {
+    claimed.current = seedThread.provider;
+    const { modelRequest, agentRequest, statusRequest } = requestThreadPageCatalog({
+      ...input,
+      threadId: seedThread.id,
+      provider: seedThread.provider,
+    });
+    pending.push(Promise.allSettled([modelRequest, agentRequest, statusRequest]));
+  };
+
+  // A cold open clears the claimed provider and leaves loading to loadThreadDetail.
+  expect(seedRoutePageContext(claimed, null, loadPageContext)).toBe(false);
+  expect(claimed.current).toBeNull();
+  expect(fetchThreadModels).not.toHaveBeenCalled();
+
+  // A warm prepared unloaded thread triggers scoped catalog loading immediately,
+  // so an auto-resume mutation invalidating loadThreadDetail cannot drop it.
+  expect(seedRoutePageContext(claimed, { id: 'created-thread', provider: 'acp' }, loadPageContext)).toBe(true);
+  expect(claimed.current).toBe('acp');
+  await Promise.all(pending);
+  expect(fetchThreadModels).toHaveBeenCalledTimes(1);
+  expect(fetchThreadModels).toHaveBeenCalledWith('created-thread');
+  expect(fetchThreadEnvironment).toHaveBeenCalledWith('created-thread', 'device-one');
   expectNoHostDiscovery();
 });

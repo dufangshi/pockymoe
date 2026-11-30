@@ -93,6 +93,7 @@ fn send(from: &str, text: &str, notify: bool, key: &str) -> SendInput {
         interrupt_reason: None,
         topic_key: None,
         retry_failed: false,
+        timing_unspecified: false,
     }
 }
 

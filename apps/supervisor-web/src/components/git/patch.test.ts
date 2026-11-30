@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { fileChange, parsePatch } from './patch';
+import { fileChange, parsePatch, patchFileHasConflictMarkers } from './patch';
 
 it('splits a multi-file patch, counts lines and keeps the text unchanged', () => {
   const patch = [
@@ -79,4 +79,103 @@ it('reads a hunk by its line counts, so header-like content stays content', () =
   expect(parsed.files[1]!.lines.every(line => line.kind === 'meta')).toBe(true);
   expect(parsed.files[1]!.oldPath).toBe('old.txt');
   expect(parsed.files[2]!.lines.map(line => line.kind)).toEqual(['note', 'note']);
+});
+
+it('parses combined diff --cc conflict patches without miscounting conflict blocks as additions', () => {
+  const parsed = parsePatch([
+    'diff --cc docs/guide.md',
+    'index 1111111,2222222..0000000',
+    '--- a/docs/guide.md',
+    '+++ b/docs/guide.md',
+    '@@@ -1,3 -1,3 +1,7 @@@',
+    '  # Guide',
+    '++<<<<<<< HEAD',
+    '+ current branch line',
+    '++=======',
+    ' +incoming branch line',
+    '++>>>>>>> feat/incoming',
+    '  footer',
+    'diff --cc src/app.ts',
+    'index 3333333,4444444..0000000',
+    '--- a/src/app.ts',
+    '+++ b/src/app.ts',
+    '@@@ -1,2 -1,2 +1,8 @@@',
+    '++<<<<<<< HEAD',
+    '+ const mode = "ours";',
+    '++||||||| merged common ancestors',
+    '++const mode = "base";',
+    '++=======',
+    ' +const mode = "theirs";',
+    '++>>>>>>> feat/incoming',
+  ].join('\n'));
+
+  expect(parsed.files.map(f => f.path)).toEqual(['docs/guide.md', 'src/app.ts']);
+  expect(parsed.files[0]!.combined).toBe(true);
+  expect(parsed.files[0]!.additions).toBe(0);
+  expect(parsed.files[0]!.deletions).toBe(0);
+  expect(parsed.files[0]!.conflictBlocks).toEqual([
+    {
+      index: 0,
+      currentLabel: 'HEAD',
+      incomingLabel: 'feat/incoming',
+      currentLines: ['current branch line'],
+      incomingLines: ['incoming branch line'],
+      contextBefore: ['# Guide'],
+      contextAfter: ['footer'],
+    },
+  ]);
+
+  expect(parsed.files[1]!.combined).toBe(true);
+  expect(parsed.files[1]!.conflictBlocks).toEqual([
+    {
+      index: 0,
+      currentLabel: 'HEAD',
+      baseLabel: 'merged common ancestors',
+      incomingLabel: 'feat/incoming',
+      currentLines: ['const mode = "ours";'],
+      baseLines: ['const mode = "base";'],
+      incomingLines: ['const mode = "theirs";'],
+      contextBefore: [],
+      contextAfter: [],
+    },
+  ]);
+});
+
+it('detects remaining conflict markers accurately without flagging deleted markers or resolved diffs', () => {
+  const unresolvedCombined = parsePatch([
+    'diff --cc docs/guide.md',
+    '@@@ -1,2 -1,2 +1,6 @@@',
+    '++<<<<<<< HEAD',
+    '+ ours',
+    '++=======',
+    ' +theirs',
+    '++>>>>>>> feat/x',
+  ].join('\n')).files[0];
+  expect(patchFileHasConflictMarkers(unresolvedCombined)).toBe(true);
+
+  // Partial leftover marker even when the closing >>>>>>> was already deleted
+  const partialLeftover = parsePatch([
+    'diff --git a/docs/guide.md b/docs/guide.md',
+    '--- a/docs/guide.md',
+    '+++ b/docs/guide.md',
+    '@@ -1,2 +1,2 @@',
+    ' keep',
+    '+<<<<<<< HEAD',
+  ].join('\n')).files[0];
+  expect(patchFileHasConflictMarkers(partialLeftover)).toBe(true);
+
+  // Deleting markers during resolution must not false-positive
+  const deletedMarkers = parsePatch([
+    'diff --git a/docs/guide.md b/docs/guide.md',
+    '--- a/docs/guide.md',
+    '+++ b/docs/guide.md',
+    '@@ -1,4 +1,1 @@',
+    '-<<<<<<< HEAD',
+    '-=======',
+    '->>>>>>> feat/x',
+    '+resolved content',
+  ].join('\n')).files[0];
+  expect(patchFileHasConflictMarkers(deletedMarkers)).toBe(false);
+
+  expect(patchFileHasConflictMarkers(undefined)).toBe(false);
 });

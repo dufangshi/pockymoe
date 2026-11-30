@@ -19,6 +19,9 @@
   --action-success-bg: #e8a93a;
   --action-success-bg-hover: #efb54f;
   --action-success-fg: #2e1a35;
+  /* Checked checkboxes, switches and radios need >= 3:1 against cream surfaces (UI §1). */
+  --plum-control-checked: #a96a00;
+  --plum-control-checked-fg: #fffaf1;
   --pc-control-h: 36px;
 }
 :theme[data-theme-effective='dark'] {
@@ -31,6 +34,8 @@
   --action-success-bg: #f0b54a;
   --action-success-bg-hover: #f6c66a;
   --action-success-fg: #2a1530;
+  --plum-control-checked: var(--theme-accent-solid);
+  --plum-control-checked-fg: var(--theme-accent-solid-fg);
 }
 @media (pointer: coarse) {
   :theme { --pc-control-h: 44px; }
@@ -140,13 +145,20 @@
 
 /* Rows: tighter rhythm, one weight for row titles, dashed dividers. */
 :theme .settings-panel :is(fieldset, section, div).py-5 { padding-block: 12px; }
-:theme .settings-panel :is(.divide-y > * + *, .border-t, .border-y) { border-color: color-mix(in srgb, var(--theme-border-strong) 70%, transparent); border-style: dashed; }
-:theme .settings-panel :is(legend, h4, .text-sm.font-semibold, .text-sm.font-medium) { font-size: 13px; font-weight: 700; }
+:theme .settings-panel .settings-section { padding-block: 14px; }
+:theme .settings-panel .settings-section:first-child { padding-top: 2px; }
+:theme .settings-panel :is(.divide-y > * + *, .border-t, .border-y, .settings-section + .settings-section) { border-color: color-mix(in srgb, var(--theme-border-strong) 70%, transparent); border-style: dashed; }
+:theme .settings-panel .settings-card { border-color: var(--pc-edge); border-radius: 14px; background: var(--pc-felt); }
+:theme .settings-panel .pr-settings-intro { border-color: var(--pc-edge); border-radius: 12px; background: color-mix(in srgb, var(--pc-key) 45%, transparent); }
+:theme .settings-panel .settings-form-footer { border-top-style: dashed; background: color-mix(in srgb, var(--pc-key) 45%, transparent); }
+:theme .settings-panel :is(legend, h4, .settings-section-title, .text-sm.font-semibold, .text-sm.font-medium) { font-size: 13px; font-weight: 700; }
 :theme .settings-panel .text-xs.font-semibold { font-size: 12px; font-weight: 700; }
 
 /* Send shortcut: a two-way segmented choice instead of two cards. */
 :theme .settings-choice-group {
   display: inline-flex;
+  justify-self: start;
+  width: fit-content;
   max-width: 100%;
   gap: 2px;
   margin-top: 8px;
@@ -169,7 +181,7 @@
   cursor: pointer;
   white-space: nowrap;
 }
-:theme .settings-choice > input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+:theme .settings-choice > input[type='radio'] { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
 :theme .settings-choice .text-sm { font-size: 12.5px; font-weight: 600; }
 :theme .settings-choice:has(input:checked) { background: var(--pc-felt); color: var(--theme-accent-strong); box-shadow: 0 1px 3px rgb(61 35 73 / 14%); }
 :theme .settings-choice:has(input:focus-visible) { outline: 2px solid var(--pc-focus); outline-offset: 1px; }
@@ -228,31 +240,58 @@
 :theme :is(.settings-detail, .settings-panel details)[open] > summary::after { transform: rotate(180deg); }
 :theme .settings-detail > div { padding: 0 2px 12px; }
 
-/* ── Switches: every settings and dialog checkbox ─────────────────────────── */
+/* ── Checkboxes, radios and switches ─────────────────────────────────────── */
+/* Outside settings/dialogs, checkboxes and radios keep their compact box/circle
+   with the high-contrast amber fill so checked states read at >= 3:1 on cream. */
+:theme input[type='checkbox']:not(.sr-only):checked,
+:theme input[type='checkbox']:not(.sr-only):indeterminate {
+  border-color: var(--plum-control-checked);
+  background: var(--plum-control-checked);
+}
+:theme input[type='checkbox']:not(.sr-only):checked::after { border-color: var(--plum-control-checked-fg); }
+:theme input[type='checkbox']:not(.sr-only):indeterminate::after { background: var(--plum-control-checked-fg); }
+:theme input[type='radio']:not(.sr-only):checked { border-color: var(--plum-control-checked); }
+:theme input[type='radio']:not(.sr-only):checked::after { background: var(--plum-control-checked); }
 
-:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only) {
+/* Switches: every settings/dialog checkbox and any explicit switch. */
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only),
+:theme input[type='checkbox']:is([role='switch'], [data-switch]):not(.sr-only) {
   -webkit-appearance: none;
   appearance: none;
   flex: none;
   width: 34px !important;
   height: 20px !important;
+  min-width: 34px;
+  min-height: 20px;
   margin: 0;
+  border: 0;
   border-radius: 999px;
   background: var(--pc-key) radial-gradient(circle at 10px 50%, var(--theme-fg-muted) 0 6px, transparent 6.5px) no-repeat;
-  box-shadow: inset 0 0 0 1.5px var(--pc-edge);
+  box-shadow: inset 0 0 0 1.5px var(--theme-border-contrast);
   cursor: pointer;
   transition: background-color 150ms ease, background-image 150ms ease;
 }
-:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only):checked {
-  background: var(--theme-accent-solid) radial-gradient(circle at 24px 50%, var(--theme-accent-solid-fg) 0 6px, transparent 6.5px) no-repeat;
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only)::after,
+:theme input[type='checkbox']:is([role='switch'], [data-switch]):not(.sr-only)::after { content: none; }
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only):checked,
+:theme input[type='checkbox']:is([role='switch'], [data-switch]):not(.sr-only):checked {
+  border: 0;
+  background: var(--plum-control-checked) radial-gradient(circle at 24px 50%, var(--plum-control-checked-fg) 0 6px, transparent 6.5px) no-repeat;
   box-shadow: none;
 }
-:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only):checked::after { content: none; }
-:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only):focus-visible { outline: 2px solid var(--pc-focus); outline-offset: 2px; }
-:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only):disabled { cursor: not-allowed; opacity: 0.45; }
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only):indeterminate,
+:theme input[type='checkbox']:is([role='switch'], [data-switch]):not(.sr-only):indeterminate {
+  border: 0;
+  background: var(--plum-control-checked) linear-gradient(var(--plum-control-checked-fg), var(--plum-control-checked-fg)) 50% 50% / 12px 2.5px no-repeat;
+  box-shadow: none;
+}
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only):focus-visible,
+:theme input[type='checkbox']:is([role='switch'], [data-switch]):not(.sr-only):focus-visible { outline: 2px solid var(--pc-focus); outline-offset: 2px; }
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='checkbox']:not(.sr-only):disabled,
+:theme input[type='checkbox']:is([role='switch'], [data-switch]):not(.sr-only):disabled { cursor: not-allowed; opacity: 0.45; }
 /* A row with a switch centres it on the title line. */
 :theme .settings-panel label:has(> input[type='checkbox']) { align-items: center; }
-:theme .settings-panel label:has(> input[type='checkbox']) > input { margin-top: 0 !important; }
+:theme .settings-panel label:has(> input[type='checkbox']) > input[type='checkbox'] { margin-top: 0 !important; }
 
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='radio']:not(.sr-only) {
   -webkit-appearance: none;
@@ -260,11 +299,16 @@
   flex: none;
   width: 18px;
   height: 18px;
+  border: 0;
   border-radius: 50%;
   background: var(--pc-felt);
   box-shadow: inset 0 0 0 1.5px var(--theme-border-contrast);
 }
-:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='radio']:not(.sr-only):checked { background: radial-gradient(circle, var(--theme-accent-strong) 0 4px, var(--pc-felt) 4.5px); box-shadow: inset 0 0 0 1.5px var(--theme-accent-strong); }
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='radio']:not(.sr-only)::after { content: none; }
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='radio']:not(.sr-only):checked {
+  background: radial-gradient(circle, var(--plum-control-checked) 0 4.5px, var(--pc-felt) 5px);
+  box-shadow: inset 0 0 0 1.5px var(--plum-control-checked);
+}
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) input[type='range'] { accent-color: var(--theme-accent-solid); }
 
 /* ── Inputs, selects and text areas ───────────────────────────────────────── */
@@ -295,6 +339,7 @@
   background-size: 14px !important;
 }
 :theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) textarea { padding: 8px 10px; }
+:theme :is(.settings-panel, .host-dialog, .thread-graph-dialog) textarea.pr-long-textarea { min-height: 112px; }
 :theme :is(.relay-input, .host-form-control, .host-input, .settings-panel :is(input, textarea))::placeholder { color: var(--theme-fg-muted); }
 
 /* ── Buttons: small felt keys, sized to their label ───────────────────────── */

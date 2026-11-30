@@ -1,24 +1,26 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ArrowLeft, Box, Check, ChevronRight, Info, Monitor, Plus, RefreshCw, Settings } from 'lucide-react';
-import { ErrorMark, MiddleName, PathChip, Select, StatusMark, getDirtyWorkspaceDocumentCount, useAppShellNav } from '@pockymoe/thread-ui';
+import { ArrowLeft, Box, Check, ChevronRight, Info, Monitor, Plug, Plus, RefreshCw, Settings } from 'lucide-react';
+import { ErrorMark, MiddleName, PathChip, StatusMark, getDirtyWorkspaceDocumentCount, useAppShellNav } from '@pockymoe/thread-ui';
 import { formatNumber, getLocale, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { ThreadDto } from '@pockymoe/shared';
 import {
-  actOnEnvironment, bindThreadEnvironment, createEnvironment, fetchEnvironmentRequests, fetchThreadEnvironment, notifyEnvironmentChanged,
-  type EnvironmentConnectionDto, type EnvironmentDto, type EnvironmentRequestDto, type ThreadEnvironmentDto,
+  actOnEnvironment, bindThreadEnvironment, createEnvironment, fetchDokployStatus, fetchEnvironmentRequests, fetchThreadEnvironment, notifyEnvironmentChanged, servesEnvironments,
+  type CreateEnvironmentInput, type DokployStatusDto, type EnvironmentConnectionDto, type EnvironmentDto, type EnvironmentRequestDto, type ThreadEnvironmentDto,
 } from '../../lib/environmentApi';
 import { environmentText as t, type EnvironmentMessage } from '../../lib/environmentI18n';
 import { environmentRequestText as rt } from '../../lib/environmentRequestI18n';
-import { EnvironmentLifecycle } from './EnvironmentCard';
+import { CreateEnvironmentDialog } from './CreateEnvironmentDialog';
+import { EnvironmentLifecycle, signInDisplayName } from './EnvironmentCard';
 import { EnvironmentConfirmation } from './EnvironmentConfirmation';
+import { OneClickConnectDialog } from './OneClickConnectDialog';
 import { environmentError, environmentHoldsResources, migrationFailure, useEnvironmentSnapshot } from './model';
 import { RequestList, useEnvironmentRequests } from './EnvironmentRequests';
 import { RequestDecisionBar, RequestReviewDetails, RequestStatusLine, requestHasDecision, useRequestDecision } from './RequestReview';
-import { EnvironmentStateMark, Fact, LimitChips, requestMark } from './ui';
+import { EnvironmentStateMark, Fact, LimitChips, Tag, requestMark } from './ui';
 import './environments.css';
 
 type Props = {
-  thread: Pick<ThreadDto, 'id' | 'status' | 'agentId' | 'provider' | 'providerSessionId' | 'updatedAt' | 'parentThreadId'>;
+  thread: Pick<ThreadDto, 'id' | 'status' | 'agentId' | 'provider' | 'providerSessionId' | 'updatedAt' | 'parentThreadId'> & { workspaceId?: string };
   deviceId?: string | null | undefined;
   canManage: boolean;
 };
@@ -66,14 +68,14 @@ type Target = { id: string | null; label: string };
     whether anything waits for the owner (requests). A request opens in place,
     with its decision pinned to the panel's foot. */
 export function ThreadIsolationPanel({ thread, deviceId, canManage }: Props) {
-  useI18n();
+  const { t: tr } = useI18n();
   const { snapshot, setSnapshot, loading, error: snapshotError, refresh } = useEnvironmentSnapshot(deviceId);
   const [binding, setBinding] = useState<ThreadEnvironmentDto | null>(null);
   const [bindingLoading, setBindingLoading] = useState(true);
   const [bindingError, setBindingError] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [connectionId, setConnectionId] = useState('');
-  const [name, setName] = useState('');
+  const [connectOpen, setConnectOpen] = useState(false);
+  const [dokployStatus, setDokployStatus] = useState<DokployStatusDto | null>(null);
   const [step, setStep] = useState<Step | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -82,7 +84,7 @@ export function ThreadIsolationPanel({ thread, deviceId, canManage }: Props) {
   const [sessionReleased, setSessionReleased] = useState(false);
   const [reviewId, setReviewId] = useState<string | null>(null);
   const reload = useCallback(() => { void refresh(); setRevision(value => value + 1); }, [refresh]);
-  const { requests, loading: requestsLoading, error: requestsError, refresh: refreshRequests, update: updateRequest } = useEnvironmentRequests(deviceId, thread.id, reload);
+  const { requests, error: requestsError, refresh: refreshRequests, update: updateRequest } = useEnvironmentRequests(deviceId, thread.id, reload);
   useEffect(() => setSessionReleased(false), [thread.providerSessionId]);
   useEffect(() => {
     const controller = new AbortController();
@@ -93,6 +95,20 @@ export function ThreadIsolationPanel({ thread, deviceId, canManage }: Props) {
       .finally(() => { if (!controller.signal.aborted) setBindingLoading(false); });
     return () => controller.abort();
   }, [thread.id, deviceId, thread.updatedAt, revision]);
+
+  const connections = snapshot?.connections.filter(value => value.configured && servesEnvironments(value)) ?? [];
+  useEffect(() => {
+    if (!snapshot || connections.length > 0) {
+      setDokployStatus(null);
+      return;
+    }
+    const controller = new AbortController();
+    void fetchDokployStatus(deviceId, controller.signal)
+      .then(status => { if (!controller.signal.aborted) setDokployStatus(status); })
+      .catch(() => { if (!controller.signal.aborted) setDokployStatus(null); });
+    return () => controller.abort();
+  }, [snapshot, connections.length, deviceId]);
+
   const updateEnvironment = useCallback((next: EnvironmentDto) => {
     setSnapshot(current => current && { ...current, environments: [...current.environments.filter(env => env.id !== next.id), next] });
     setBinding(current => current?.environment?.id === next.id ? { ...current, environment: next } : current);
@@ -104,8 +120,9 @@ export function ThreadIsolationPanel({ thread, deviceId, canManage }: Props) {
   // refuses a second); when it is not in use it is the other place to run.
   const own = snapshot?.environments.find(env => env.threadId === thread.id && env.state !== 'destroyed' && env.id !== current?.id) ?? null;
   const ownsOne = !!own || (!!current && current.threadId === thread.id && current.state !== 'destroyed');
-  const connections = snapshot?.connections.filter(value => value.configured) ?? [];
-  const chosenConnection = connectionId || connections[0]?.id || '';
+  const unassigned = !ownsOne && !thread.parentThreadId
+    ? (snapshot?.environments.filter(env => env.threadId === '' && env.state !== 'destroyed' && (!thread.workspaceId || !env.workspaceId || env.workspaceId === thread.workspaceId)) ?? [])
+    : [];
   const activeThread = thread.status === 'running' || thread.status === 'recovering';
   const inherited = !!(thread.parentThreadId && binding?.environment && binding.environment.threadId !== thread.id);
   // Custom ACP threads use the existing "acp" provider; the environment API names that family "custom".
@@ -153,13 +170,12 @@ export function ThreadIsolationPanel({ thread, deviceId, canManage }: Props) {
     } catch (cause) { setError(environmentError(cause)); }
     finally { setStep(null); }
   });
-  const create = () => guarded({ id: 'new', label: name.trim() || t('newEnvironment') }, async reset => {
-    if (!chosenConnection) return;
+  const create = (payload: CreateEnvironmentInput) => guarded({ id: 'new', label: payload.name || t('newEnvironment') }, async reset => {
     setStep('creating');
     let created: EnvironmentDto | null = null;
     try {
-      created = await createEnvironment({ connectionId: chosenConnection, threadId: thread.id, ...(name.trim() ? { name: name.trim() } : {}) }, deviceId);
-      updateEnvironment(created); setCreateOpen(false); setName(''); setConnectionId('');
+      created = await createEnvironment({ ...payload, threadId: thread.id }, deviceId);
+      updateEnvironment(created); setCreateOpen(false);
       setStep('switching');
       const next = await bindThreadEnvironment(thread.id, created.id, deviceId, reset || undefined);
       finish(next, reset);
@@ -183,6 +199,7 @@ export function ThreadIsolationPanel({ thread, deviceId, canManage }: Props) {
     onBack={() => { backTo.current = review.id; setReviewId(null); }} />;
 
   const stepLabel = step === 'creating' ? t('stepCreating') : step === 'switching' ? t('stepSwitching') : step === 'starting' ? t('stepStarting') : null;
+  const canOneClickConnect = dokployStatus?.state === 'running' && !dokployStatus.connected && !!dokployStatus.localUrl && canManage && !ownerBlocked;
   return <div className="env-dock" ref={root} data-testid="thread-environment" aria-busy={busy || undefined}>
     <div className="env-dock-scroll">
       <div className="env-panel is-dock">
@@ -213,41 +230,95 @@ export function ThreadIsolationPanel({ thread, deviceId, canManage }: Props) {
               {own && <TargetRow current={false} disabled={disabled || own.state === 'error'} onSelect={() => switchTo(own)} icon={<Box />} title={own.name}
                 meta={<EnvironmentStateMark state={own.state} />} label={t('switchTo', { name: inline(own.name) })}
                 note={environmentHoldsResources(own.state) && own.state !== 'error' ? <OwnLifecycle environment={own} deviceId={deviceId} onUpdate={updateEnvironment} disabled={!!lifecycleReason || busy} /> : undefined} />}
+              {unassigned.map(env => <TargetRow key={env.id} current={false} disabled={disabled || env.state === 'error'} onSelect={() => switchTo(env)} icon={<Box />} title={env.name}
+                meta={<EnvironmentStateMark state={env.state} />} label={t('switchTo', { name: inline(env.name) })} />)}
               {!ownsOne && !inherited && (connections.length
-                ? !createOpen
-                  ? <li><button type="button" className="env-target is-new" disabled={disabled} onClick={() => { setCreateOpen(true); setSaved(false); setError(null); }}>
+                ? <li><button type="button" className="env-target is-new" disabled={disabled} onClick={() => { setCreateOpen(true); setSaved(false); setError(null); }}>
                     <span className="env-target-icon" aria-hidden="true"><Plus /></span>
                     <span className="env-target-main"><span className="env-target-title">{t('newEnvironment')}</span>
                       <span className="env-target-meta">{connections.length === 1 ? connections[0]!.name : t('connection')}</span></span>
                   </button></li>
-                  : <li><CreateForm connections={connections} connectionId={chosenConnection} onConnection={setConnectionId} name={name} onName={setName}
-                    busy={busy} disabled={disabled} onCancel={() => setCreateOpen(false)} onSubmit={create} /></li>
                 : snapshot && <li className="env-target is-missing">
                   <span className="env-target-icon" aria-hidden="true"><Plus /></span>
                   <span className="env-target-main"><span className="env-target-title">{t('newEnvironment')}</span>
-                    <span className="env-target-meta">{t('needsConnection')}</span></span>
-                  <SetUpLink />
+                    <span className="env-target-meta">{canOneClickConnect ? tr('environments.dock.connectLocalHint') : t('needsConnection')}</span></span>
+                  <div className="env-missing-actions">
+                    {canOneClickConnect && <button type="button" className="env-button is-small is-primary" onClick={() => setConnectOpen(true)}>
+                      <Plug aria-hidden="true" />{tr('environments.dokploy.connectAction')}
+                    </button>}
+                    <SetUpLink />
+                  </div>
                 </li>)}
             </ul>
             {(stepLabel || error || saved) && <p className="env-line is-feedback" role="status">
               {stepLabel ? <span className="env-dim">{stepLabel}</span> : saved && !error ? <span className="env-ok"><Check aria-hidden="true" />{t('switched')}</span> : null}
-              {error && <ErrorMark message={error} />}
+              {error && !createOpen && <ErrorMark message={error} />}
             </p>}
           </>}
         </section>
 
-        {/* The request in the banner above is not listed twice; with nothing
-            else, the section is one short line, or gone when the banner says it all. */}
-        {(others.length > 0 || !active || requestsError) && <section className="env-section" aria-labelledby="env-requests">
+        {/* Legacy requests stay reachable when present; normal direct-create threads hide empty approval UI. */}
+        {(others.length > 0 || requestsError) && <section className="env-section" aria-labelledby="env-requests">
           <header className="env-heading">
             <h3 id="env-requests">{rt('requests')}</h3>
             {requestsError && <div className="env-heading-actions"><ErrorMark message={requestsError} onRetry={refreshRequests} /></div>}
           </header>
-          {others.length ? <RequestList requests={others} showThread={false} onOpen={setReviewId} />
-            : !requestsLoading && !requestsError && !active && <p className="env-empty">{rt('empty')}</p>}
+          {others.length > 0 && <RequestList requests={others} showThread={false} onOpen={setReviewId} />}
         </section>}
 
         {binding && <ScopeDetails binding={binding} />}
+
+        {createOpen && connections.length > 0 && (
+          <CreateEnvironmentDialog
+            connections={connections}
+            threadId={thread.id}
+            deviceId={deviceId}
+            submitLabel={t('createAndSwitch')}
+            busy={busy}
+            error={error}
+            onClose={() => {
+              if (!busy) {
+                setCreateOpen(false);
+                setError(null);
+              }
+            }}
+            onConnectionUpdated={updated =>
+              setSnapshot(
+                current =>
+                  current && {
+                    ...current,
+                    connections: current.connections.map(value =>
+                      value.id === updated.id ? updated : value,
+                    ),
+                  },
+              )
+            }
+            onSubmit={create}
+          />
+        )}
+
+        {connectOpen && dokployStatus?.localUrl && (
+          <OneClickConnectDialog
+            localUrl={dokployStatus.localUrl}
+            deviceId={deviceId}
+            onClose={() => setConnectOpen(false)}
+            onConnected={connection => {
+              setSnapshot(
+                current =>
+                  current && {
+                    ...current,
+                    connections: [
+                      ...current.connections.filter(value => value.id !== connection.id),
+                      connection,
+                    ],
+                  },
+              );
+              setDokployStatus(null);
+              setConnectOpen(false);
+            }}
+          />
+        )}
+
         <EnvironmentConfirmation open={confirm !== null} title={t('resetTitle')}
           description={t('resetBody', { target: confirm?.target.id === null ? t('thisDevice') : inline(confirm?.target.label ?? '') })}
           confirmLabel={t('resetConfirm')} tone="primary" busy={busy} busyLabel={stepLabel ?? t('working')}
@@ -264,8 +335,11 @@ function CurrentEnvironment({ environment: env, connection, deviceId, onUpdate, 
   environment: EnvironmentDto; connection: EnvironmentConnectionDto | undefined; deviceId: string | null | undefined;
   onUpdate(env: EnvironmentDto): void; disabledReason: string | undefined;
 }) {
+  const { t: tr } = useI18n();
   const hint: EnvironmentMessage | null = env.state === 'stopped' ? 'stateHintStopped' : env.state === 'interrupted' ? 'stateHintInterrupted'
     : env.state === 'error' ? 'stateHintError' : env.state === 'destroyed' ? 'stateHintDestroyed' : null;
+  const signIns = env.signInMounts ?? [];
+  const extraMounts = env.extraMounts ?? [];
   return <div className="env-now-card" data-state={env.state}>
     <div className="env-now-head" data-kind="isolated">
       <span className="env-now-icon" aria-hidden="true"><Box /></span>
@@ -273,6 +347,14 @@ function CurrentEnvironment({ environment: env, connection, deviceId, onUpdate, 
         <span className="env-now-sub">{connection?.name ?? 'Dokploy'}{connection?.image && <> · <code title={connection.image}><MiddleName name={connection.image} /></code></>}</span></span>
       <EnvironmentStateMark state={env.state} />
     </div>
+    {(env.createdBy === 'agent' || signIns.length > 0) && (
+      <div className="env-now-tags">
+        {env.createdBy === 'agent' && <Tag tone="accent">{tr('environments.card.createdByAgent')}</Tag>}
+        {signIns.map(mount => <Tag key={`${mount.harness}:${mount.source}`} tone={mount.readOnly ? 'neutral' : 'warning'}>
+          {tr('environments.card.signInBadge', { value1: signInDisplayName(mount.harness) })}
+        </Tag>)}
+      </div>
+    )}
     <LimitChips limits={env.limits} observed={env.observedLimits} />
     {hint && <p className="env-line" data-state={env.state}><span>{t(hint)}</span>
       {env.lastError && <ErrorMark message={t('safeError')} detail={env.lastError} announce={false} />}</p>}
@@ -282,6 +364,14 @@ function CurrentEnvironment({ environment: env, connection, deviceId, onUpdate, 
       <dl className="env-facts is-compact">
         <Fact label={t('workspace')}><PathChip path={env.workspacePath} label={t('copyAbsolutePath')} /></Fact>
         {env.worktreePath && env.worktreePath !== env.workspacePath && <Fact label={t('worktree')}><PathChip path={env.worktreePath} label={t('copyAbsolutePath')} /></Fact>}
+        {extraMounts.length > 0 && <Fact label={tr('environments.card.extraMounts')}>
+          <ul className="env-fact-list">
+            {extraMounts.map(mount => <li key={mount.source} className="env-fact-list-item">
+              <PathChip path={mount.source} label={t('copyAbsolutePath')} />
+              <Tag tone={mount.readOnly ? 'neutral' : 'warning'}>{tr(mount.readOnly ? 'environments.create.mountReadOnly' : 'environments.create.mountReadWrite')}</Tag>
+            </li>)}
+          </ul>
+        </Fact>}
         <Fact label={t('observedLimits')}>{env.observedLimits ? <span className="env-ok">{t('observedVerified')}</span> : <span className="env-dim">{t('notObserved')}</span>}</Fact>
         <Fact label={t('generation')}>{formatNumber(env.generation)}</Fact>
       </dl>
@@ -325,28 +415,6 @@ function OwnLifecycle({ environment: env, deviceId, onUpdate, disabled }: { envi
   return <p className="env-target-note"><span>{t('stillRunning')}</span>
     <button type="button" className="env-button is-small" disabled={disabled || busy} onClick={() => void stop()}>{busy ? t('working') : t('stop')}</button>
     {error && <ErrorMark message={error} />}</p>;
-}
-
-function CreateForm({ connections, connectionId, onConnection, name, onName, busy, disabled, onCancel, onSubmit }: {
-  connections: EnvironmentConnectionDto[]; connectionId: string; onConnection(id: string): void; name: string; onName(name: string): void;
-  busy: boolean; disabled: boolean; onCancel(): void; onSubmit(): void;
-}) {
-  const input = useRef<HTMLInputElement>(null);
-  useEffect(() => { input.current?.focus(); }, []);
-  const connection = connections.find(value => value.id === connectionId);
-  return <form className="env-create" aria-label={t('newEnvironment')} onSubmit={event => { event.preventDefault(); onSubmit(); }}
-    onKeyDown={event => { if (event.key === 'Escape' && !busy) { event.stopPropagation(); onCancel(); } }}>
-    <label className="env-create-name"><span className="sr-only">{t('optionalName')}</span>
-      <input ref={input} className="relay-input" value={name} disabled={busy} maxLength={120} placeholder={t('optionalName')} aria-label={t('optionalName')}
-        onChange={event => onName(event.target.value)} /></label>
-    {connections.length > 1 && <Select aria-label={t('connection')} value={connectionId} disabled={busy} onValueChange={onConnection}
-      options={connections.map(value => ({ value: value.id, label: value.name }))} />}
-    {connection && <p className="env-create-note">{t('createHint')}</p>}
-    <div className="env-form-actions">
-      <button type="button" className="relay-button-secondary" disabled={busy} onClick={onCancel}>{t('cancel')}</button>
-      <button type="submit" className="relay-button-primary" disabled={disabled || !connectionId}>{t('createAndSwitch')}</button>
-    </div>
-  </form>;
 }
 
 /** Settings → Isolated environments, where connections are added. */

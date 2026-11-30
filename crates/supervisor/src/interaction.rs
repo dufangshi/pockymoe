@@ -180,6 +180,13 @@ async fn run_as(
             }
         }
         "environmentConnections"
+        | "environmentCreate"
+        | "environmentList"
+        | "environmentStatus"
+        | "environmentShow"
+        | "environmentStart"
+        | "environmentStop"
+        | "environmentDestroy"
         | "environmentRequest"
         | "environmentRequests"
         | "environmentRequestShow"

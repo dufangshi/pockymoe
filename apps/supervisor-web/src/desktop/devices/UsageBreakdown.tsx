@@ -30,6 +30,12 @@ import {
   type UsageRow,
 } from './usage';
 import { useUsageColors } from './UsageColors';
+import {
+  formatBucketFullLabel,
+  formatBucketTick,
+  spansMultipleLocalDates,
+  type BucketMeta,
+} from './windowing';
 
 export type SortColumn = 'name' | 'turns' | 'tokens' | 'cost' | 'share' | 'last';
 export type SortDirection = 'asc' | 'desc';
@@ -99,23 +105,19 @@ function ThreadModelChips({ models, usageColor }: { models: readonly ThreadModel
   );
 }
 
-function formatBucketShort(key: string, granularity: SeriesGranularity): string {
-  if (granularity === 'hour') return `${key}:00`;
-  if (granularity === 'month') return key;
-  return key.slice(5).replace('-', '/');
-}
-
 function ThreadDetailCard({
   node,
-  bucketKeys,
+  buckets,
   granularity,
+  timeZone,
   metric,
   usageColor,
   onClose,
 }: {
   node: ThreadTreeNode;
-  bucketKeys: readonly string[];
+  buckets: readonly BucketMeta[];
   granularity: SeriesGranularity;
+  timeZone: string;
   metric: UsageMetric;
   usageColor: (id: string) => string;
   onClose(): void;
@@ -124,9 +126,10 @@ function ThreadDetailCard({
   const seg = compositionSegments(node.total);
   const hit = cacheHitRate(node.total.cachedTokens, node.total.inputTokens);
   const seriesByKey = new Map(node.series.map(pt => [pt.key, pt]));
-  const keys = bucketKeys.length ? bucketKeys : node.series.map(pt => pt.key);
-  const values = keys.map(key => {
-    const pt = seriesByKey.get(key);
+  const metaList: readonly BucketMeta[] = buckets.length ? buckets : node.series.map(pt => ({ key: pt.key }));
+  const multiDay = spansMultipleLocalDates(metaList, timeZone);
+  const values = metaList.map(b => {
+    const pt = seriesByKey.get(b.key);
     return pt ? (metric === 'tokens' ? pt.tokens : pt.costUsd ?? 0) : 0;
   });
   const maxVal = Math.max(1, ...values);
@@ -162,25 +165,29 @@ function ThreadDetailCard({
         {seg.reasoning > 0 ? <div><span>{t('desktopDevices.compReasoning')}</span><b>{compact(seg.reasoning)}</b></div> : null}
       </div>
       <div className="pd-thread-detail-grid">
-        {keys.length > 0 ? (
+        {metaList.length > 0 ? (
           <div className="pd-thread-detail-chart">
             <span className="pd-detail-subhead">{t('desktopDevices.byTimeBucket')}</span>
             <div className="pd-mini-bars" role="img" aria-label={t('desktopDevices.byTimeBucket')}>
-              {keys.map((key, index) => {
+              {metaList.map((bucket, index) => {
                 const v = values[index]!;
                 const h = v > 0 ? Math.max(8, Math.round((v / maxVal) * 100)) : 0;
-                const label = `${formatBucketShort(key, granularity)}: ${metric === 'tokens' ? exact(v) : money(v)}`;
+                const label = `${formatBucketFullLabel(bucket, granularity, timeZone, t, { multiDay })}: ${metric === 'tokens' ? exact(v) : money(v)}`;
                 return (
-                  <span key={key} className="pd-mini-bar-col" title={label}>
+                  <span key={bucket.key} className={`pd-mini-bar-col${bucket.partial ? ' is-partial' : ''}`} title={label}>
                     <i style={{ height: `${h}%` }} />
                   </span>
                 );
               })}
             </div>
             <div className="pd-mini-bars-axis">
-              <span>{formatBucketShort(keys[0]!, granularity)}</span>
-              {keys.length > 2 ? <span>{formatBucketShort(keys[Math.floor(keys.length / 2)]!, granularity)}</span> : null}
-              {keys.length > 1 ? <span>{formatBucketShort(keys[keys.length - 1]!, granularity)}</span> : null}
+              <span>{formatBucketTick(metaList[0]!, 0, metaList, granularity, timeZone, t)}</span>
+              {metaList.length > 2 ? (
+                <span>{formatBucketTick(metaList[Math.floor(metaList.length / 2)]!, Math.floor(metaList.length / 2), metaList, granularity, timeZone, t)}</span>
+              ) : null}
+              {metaList.length > 1 ? (
+                <span>{formatBucketTick(metaList[metaList.length - 1]!, metaList.length - 1, metaList, granularity, timeZone, t)}</span>
+              ) : null}
             </div>
           </div>
         ) : null}
@@ -242,7 +249,9 @@ export interface UsageBreakdownProps {
   multiDevice: boolean;
   unsupportedNotice: { allUnsupported: boolean; supportedCount: number; unsupportedDevices: string[] };
   bucketKeys: readonly string[];
+  buckets?: readonly BucketMeta[];
   granularity: SeriesGranularity;
+  timeZone?: string;
   refreshing?: boolean;
   onShowAll?(): void;
   renderMap?(data: { rows: UsageRow[]; threads: ThreadTreeNode[]; totalMetric: number }): ReactNode;
@@ -283,7 +292,9 @@ export function UsageBreakdown({
   multiDevice,
   unsupportedNotice,
   bucketKeys,
+  buckets,
   granularity,
+  timeZone = 'UTC',
   refreshing = false,
   onShowAll,
   renderMap,
@@ -566,8 +577,9 @@ export function UsageBreakdown({
             <td colSpan={7}>
               <ThreadDetailCard
                 node={node}
-                bucketKeys={bucketKeys}
+                buckets={buckets ?? bucketKeys.map(key => ({ key }))}
                 granularity={granularity}
+                timeZone={timeZone}
                 metric={metric}
                 usageColor={usageColor}
                 onClose={() => setDetailKey(null)}

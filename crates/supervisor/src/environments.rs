@@ -13,23 +13,126 @@ use axum::{
 use http_body_util::BodyExt;
 use pockymoe_protocol::*;
 use pockymoe_runtime::{
+    environment::{detect, sign_in},
     execution::{self, ExecutionContext},
     Supervisor,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 fn require(condition: bool, message: &str) -> Result<()> {
     ensure!(condition, "{message}");
     Ok(())
 }
 
+static DOKPLOY_JOBS: OnceLock<Mutex<HashMap<PathBuf, DokployJobDto>>> = OnceLock::new();
+
+fn dokploy_jobs() -> &'static Mutex<HashMap<PathBuf, DokployJobDto>> {
+    DOKPLOY_JOBS.get_or_init(Mutex::default)
+}
+
+fn current_dokploy_job(state: &Supervisor) -> Option<DokployJobDto> {
+    dokploy_jobs()
+        .lock()
+        .unwrap()
+        .get(&state.config.database_url)
+        .cloned()
+}
+
+fn begin_dokploy_job(
+    db_key: &PathBuf,
+    action: &str,
+    command: String,
+) -> Result<DokployJobDto, ApiErr> {
+    let mut jobs = dokploy_jobs().lock().unwrap();
+    if jobs.get(db_key).is_some_and(|job| job.state == "running") {
+        return Err(crate::http::err(
+            StatusCode::CONFLICT,
+            "dokploy_job_running",
+            "A Dokploy management job is already running on this device.",
+        ));
+    }
+    let job = DokployJobDto {
+        state: "running".into(),
+        action: action.into(),
+        command,
+        logs: String::new(),
+        error: None,
+        started_at: now_rfc3339(),
+        finished_at: None,
+    };
+    jobs.insert(db_key.clone(), job.clone());
+    Ok(job)
+}
+
+fn finish_dokploy_job(db_key: &PathBuf, result: Result<String>) {
+    let mut jobs = dokploy_jobs().lock().unwrap();
+    if let Some(job) = jobs.get_mut(db_key) {
+        job.finished_at = Some(now_rfc3339());
+        match result {
+            Ok(logs) => {
+                job.state = "succeeded".into();
+                job.logs = logs;
+                job.error = None;
+            }
+            Err(error) => {
+                job.state = "failed".into();
+                let message = error.to_string();
+                if job.logs.is_empty() {
+                    job.logs = message.clone();
+                }
+                job.error = Some(message);
+            }
+        }
+    }
+}
+
+fn allowed_root_candidates(state: &Supervisor) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let dev_home = state.workspace_settings().dev_home;
+    if !dev_home.trim().is_empty() {
+        candidates.push(PathBuf::from(dev_home));
+    }
+    candidates.push(state.config.workspace_root.clone());
+    if let Ok(workspaces) = state.list_workspaces() {
+        for ws in workspaces {
+            let path = PathBuf::from(&ws.abs_path);
+            if let Some(parent) = path.parent() {
+                if !detect::default_allowed_roots(&[parent.to_path_buf()]).is_empty() {
+                    candidates.push(parent.to_path_buf());
+                    continue;
+                }
+            }
+            candidates.push(path);
+        }
+    }
+    candidates
+}
+
 pub(crate) fn routes() -> Router<Arc<Supervisor>> {
     Router::new()
         .merge(crate::environment_requests::routes())
         .route("/api/environments", get(list).post(create))
+        .route("/api/environments/dokploy/status", get(dokploy_status))
+        .route("/api/environments/dokploy/connect", post(dokploy_connect))
+        .route("/api/environments/dokploy/install", post(dokploy_install))
+        .route("/api/environments/dokploy/update", post(dokploy_update))
+        .route(
+            "/api/environments/dokploy/pull-image",
+            post(dokploy_pull_image),
+        )
+        .route("/api/environments/validate-path", post(validate_path))
+        .route("/api/environments/sign-in-options", get(sign_in_options))
         .route("/api/environments/connections/{id}", put(connection))
+        .route(
+            "/api/environments/connections/{id}/allow-root",
+            post(allow_root),
+        )
         .route(
             "/api/environments/connections/{id}/test",
             post(test_connection),
@@ -41,6 +144,201 @@ pub(crate) fn routes() -> Router<Arc<Supervisor>> {
 async fn list(State(state): State<Arc<Supervisor>>) -> Result<Json<EnvironmentsDto>, ApiErr> {
     Ok(Json(
         state.environments.reconcile_all().await.map_err(map_err)?,
+    ))
+}
+async fn dokploy_status(
+    State(state): State<Arc<Supervisor>>,
+) -> Result<Json<DokployStatusDto>, ApiErr> {
+    let snapshot = state.environments.snapshot().await.map_err(map_err)?;
+    let docker_host = snapshot
+        .connections
+        .iter()
+        .find(|c| c.configured && c.serves(pockymoe_protocol::ConnectionPurpose::Environments))
+        .and_then(|c| c.docker_host.as_deref());
+    let candidates = allowed_root_candidates(&state);
+    let status = detect::probe_local_dokploy(
+        docker_host,
+        &snapshot.connections,
+        &candidates,
+        current_dokploy_job(&state),
+    )
+    .await;
+    Ok(Json(status))
+}
+async fn dokploy_connect(
+    State(state): State<Arc<Supervisor>>,
+    Json(input): Json<ConnectDokployRequest>,
+) -> Result<Json<EnvironmentConnectionDto>, ApiErr> {
+    require(
+        !state.config.treer_enabled,
+        "unsupported_host_environment: Treer requires an isolated execution adapter",
+    )
+    .map_err(map_err)?;
+    let snapshot = state.environments.snapshot().await.map_err(map_err)?;
+    let docker_host = snapshot
+        .connections
+        .iter()
+        .find(|c| c.configured && c.serves(pockymoe_protocol::ConnectionPurpose::Environments))
+        .and_then(|c| c.docker_host.as_deref());
+    let candidates = allowed_root_candidates(&state);
+    let status = detect::probe_local_dokploy(
+        docker_host,
+        &snapshot.connections,
+        &candidates,
+        current_dokploy_job(&state),
+    )
+    .await;
+    let connection = state
+        .environments
+        .connect_local_dokploy(
+            &input,
+            status.local_url.as_deref(),
+            &status.default_allowed_roots,
+            status.default_limits,
+        )
+        .await
+        .map_err(map_err)?;
+    Ok(Json(connection))
+}
+async fn dokploy_install(
+    State(state): State<Arc<Supervisor>>,
+) -> Result<(StatusCode, Json<DokployJobDto>), ApiErr> {
+    require(
+        !state.config.treer_enabled,
+        "unsupported_host_environment: Treer requires an isolated execution adapter",
+    )
+    .map_err(map_err)?;
+    require(
+        cfg!(target_os = "linux"),
+        "Dokploy installation is supported on Linux only",
+    )
+    .map_err(map_err)?;
+    let db_key = state.config.database_url.clone();
+    let job = begin_dokploy_job(&db_key, "install", detect::DOKPLOY_INSTALL_COMMAND.into())?;
+    tokio::spawn(async move {
+        let result = detect::run_dokploy_install().await;
+        finish_dokploy_job(&db_key, result);
+    });
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateDokployInput {
+    #[serde(default)]
+    target_version: Option<String>,
+}
+async fn dokploy_update(
+    State(state): State<Arc<Supervisor>>,
+    input: Option<Json<UpdateDokployInput>>,
+) -> Result<(StatusCode, Json<DokployJobDto>), ApiErr> {
+    require(
+        !state.config.treer_enabled,
+        "unsupported_host_environment: Treer requires an isolated execution adapter",
+    )
+    .map_err(map_err)?;
+    let snapshot = state.environments.snapshot().await.map_err(map_err)?;
+    let docker_host = snapshot
+        .connections
+        .iter()
+        .find(|c| c.configured && c.serves(pockymoe_protocol::ConnectionPurpose::Environments))
+        .and_then(|c| c.docker_host.clone());
+    let candidates = allowed_root_candidates(&state);
+    let status = detect::probe_local_dokploy(
+        docker_host.as_deref(),
+        &snapshot.connections,
+        &candidates,
+        current_dokploy_job(&state),
+    )
+    .await;
+    let service_name = status
+        .service_name
+        .as_deref()
+        .context("local Dokploy Swarm service was not detected; update Dokploy on its host")
+        .map_err(map_err)?
+        .to_owned();
+    let target_version = input
+        .and_then(|Json(v)| v.target_version)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(status.recommended_version);
+    let command =
+        detect::dokploy_update_command(&service_name, &target_version).map_err(map_err)?;
+    let db_key = state.config.database_url.clone();
+    let job = begin_dokploy_job(&db_key, "update", command)?;
+    tokio::spawn(async move {
+        let result =
+            detect::run_dokploy_update(docker_host.as_deref(), &service_name, &target_version)
+                .await;
+        finish_dokploy_job(&db_key, result);
+    });
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PullImageInput {
+    #[serde(default)]
+    image: Option<String>,
+}
+async fn dokploy_pull_image(
+    State(state): State<Arc<Supervisor>>,
+    input: Option<Json<PullImageInput>>,
+) -> Result<(StatusCode, Json<DokployJobDto>), ApiErr> {
+    require(
+        !state.config.treer_enabled,
+        "unsupported_host_environment: Treer requires an isolated execution adapter",
+    )
+    .map_err(map_err)?;
+    let snapshot = state.environments.snapshot().await.map_err(map_err)?;
+    let configured = snapshot
+        .connections
+        .iter()
+        .find(|c| c.configured && c.serves(pockymoe_protocol::ConnectionPurpose::Environments));
+    let docker_host = configured.and_then(|c| c.docker_host.clone());
+    let image = input
+        .and_then(|Json(v)| v.image)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            configured
+                .map(|c| c.image.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| detect::DEFAULT_HARNESS_IMAGE.to_owned());
+    let db_key = state.config.database_url.clone();
+    let job = begin_dokploy_job(&db_key, "pullImage", format!("docker image pull {image}"))?;
+    tokio::spawn(async move {
+        let result = detect::run_docker_pull(docker_host.as_deref(), &image).await;
+        finish_dokploy_job(&db_key, result);
+    });
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+async fn validate_path(
+    State(state): State<Arc<Supervisor>>,
+    Json(input): Json<ValidateEnvironmentPathRequest>,
+) -> Result<Json<ValidateEnvironmentPathResponse>, ApiErr> {
+    Ok(Json(state.environments.validate_path(
+        input.connection_id.as_deref(),
+        &input.path,
+    )))
+}
+async fn sign_in_options(
+    State(state): State<Arc<Supervisor>>,
+) -> Result<Json<Vec<HarnessSignInOptionDto>>, ApiErr> {
+    Ok(Json(sign_in::discover_sign_in_options(
+        state.config.acp_command.as_deref(),
+    )))
+}
+async fn allow_root(
+    State(state): State<Arc<Supervisor>>,
+    Path(id): Path<String>,
+    Json(input): Json<AllowEnvironmentRootRequest>,
+) -> Result<Json<EnvironmentConnectionDto>, ApiErr> {
+    Ok(Json(
+        state
+            .environments
+            .allow_root(&id, &input.path)
+            .await
+            .map_err(map_err)?,
     ))
 }
 async fn connection(
@@ -82,29 +380,68 @@ async fn budget(
 }
 async fn create(
     State(state): State<Arc<Supervisor>>,
-    Json(input): Json<CreateEnvironmentRequest>,
+    Json(mut input): Json<CreateEnvironmentRequest>,
 ) -> Result<Json<EnvironmentDto>, ApiErr> {
     require(
         !state.config.treer_enabled,
         "unsupported_host_environment: Treer requires an isolated execution adapter",
     )
     .map_err(map_err)?;
-    let thread = state.get_thread(&input.thread_id).map_err(map_err)?;
-    let workspace = state.get_workspace(&thread.workspace_id).map_err(map_err)?;
-    let cwd = state
-        .session_cwd(&thread)
-        .unwrap_or_else(|| workspace.abs_path.clone());
-    Ok(Json(
-        state
-            .environments
-            .create(
-                &input,
-                std::path::Path::new(&workspace.abs_path),
-                std::path::Path::new(&cwd),
+    let (workspace_id, workspace_path, cwd) = if !input.thread_id.trim().is_empty() {
+        let thread = state.get_thread(&input.thread_id).map_err(map_err)?;
+        let workspace = state.get_workspace(&thread.workspace_id).map_err(map_err)?;
+        let cwd = state
+            .session_cwd(&thread)
+            .unwrap_or_else(|| workspace.abs_path.clone());
+        (Some(workspace.id), workspace.abs_path, cwd)
+    } else if let Some(ws_id) = input
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let workspace = state.get_workspace(ws_id).map_err(map_err)?;
+        (
+            Some(workspace.id),
+            workspace.abs_path.clone(),
+            workspace.abs_path,
+        )
+    } else {
+        let workspaces = state.list_workspaces().map_err(map_err)?;
+        if let Some(workspace) = workspaces.into_iter().next() {
+            (
+                Some(workspace.id),
+                workspace.abs_path.clone(),
+                workspace.abs_path,
             )
-            .await
-            .map_err(map_err)?,
-    ))
+        } else {
+            let root = state.config.workspace_root.to_string_lossy().into_owned();
+            (None, root.clone(), root)
+        }
+    };
+    input.workspace_id = workspace_id;
+    let env = state
+        .environments
+        .create_with_options(
+            &input,
+            std::path::Path::new(&workspace_path),
+            std::path::Path::new(&cwd),
+            "owner",
+        )
+        .await
+        .map_err(map_err)?;
+    if !env.thread_id.is_empty() {
+        state.bus.emit(ThreadEventEnvelope {
+            event_type: ThreadEventType::ThreadUpdated,
+            thread_id: env.thread_id.clone(),
+            timestamp: now_rfc3339(),
+            payload: json!({
+                "reason": "environment_created",
+                "environmentId": env.id,
+            }),
+        });
+    }
+    Ok(Json(env))
 }
 async fn action(
     State(state): State<Arc<Supervisor>>,
@@ -121,19 +458,18 @@ async fn action(
         .await
         .map_err(|_| map_err(anyhow::anyhow!("environment action was interrupted")))?
 }
-async fn run_action(
+pub(crate) async fn run_action_raw(
     state: Arc<Supervisor>,
     id: String,
     action: EnvironmentAction,
-) -> Result<Json<EnvironmentDto>, ApiErr> {
-    let env = state.environments.get(&id).map_err(map_err)?;
+) -> Result<EnvironmentDto> {
+    let env = state.environments.get(&id)?;
     let mut release = Vec::new();
     if action != EnvironmentAction::Start {
-        for thread in state.list_threads(None, true).map_err(map_err)? {
+        for thread in state.list_threads(None, true)? {
             if state
                 .environments
-                .for_thread(&thread.id)
-                .map_err(map_err)?
+                .for_thread(&thread.id)?
                 .is_some_and(|bound| bound.id == env.id)
             {
                 release.push(thread.id);
@@ -157,11 +493,20 @@ async fn run_action(
             tracing::warn!(thread_id = %thread, "environment harness cleanup remains pending after lifecycle action");
         }
     }
-    let env = result.map_err(map_err)?;
+    let env = result?;
     if env.state == "running" {
-        ensure_gateway(state.clone(), &env).map_err(map_err)?;
+        ensure_gateway(state.clone(), &env)?;
     }
-    Ok(Json(env))
+    Ok(env)
+}
+async fn run_action(
+    state: Arc<Supervisor>,
+    id: String,
+    action: EnvironmentAction,
+) -> Result<Json<EnvironmentDto>, ApiErr> {
+    Ok(Json(
+        run_action_raw(state, id, action).await.map_err(map_err)?,
+    ))
 }
 async fn thread(
     State(state): State<Arc<Supervisor>>,
@@ -264,13 +609,30 @@ async fn bind(
         "inherited_environment_required: child threads cannot change or remove their environment",
     )
     .map_err(map_err)?;
+    let mut adopt_unassigned: Option<(String, String)> = None;
     if let Some(environment) = &input.environment_id {
         let env = state.environments.get(environment).map_err(map_err)?;
-        require(
-            env.thread_id == id,
-            "forbidden: environment belongs to another thread",
-        )
-        .map_err(map_err)?;
+        if env.thread_id.is_empty() {
+            let workspace = state.get_workspace(&thread.workspace_id).map_err(map_err)?;
+            let expected = std::path::Path::new(&workspace.abs_path)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(&workspace.abs_path));
+            let actual = std::path::Path::new(&env.workspace_path)
+                .canonicalize()
+                .unwrap_or_else(|_| PathBuf::from(&env.workspace_path));
+            require(
+                expected == actual,
+                "forbidden: environment belongs to another workspace",
+            )
+            .map_err(map_err)?;
+            adopt_unassigned = Some((workspace.abs_path, environment.clone()));
+        } else {
+            require(
+                env.thread_id == id,
+                "forbidden: environment belongs to another thread",
+            )
+            .map_err(map_err)?;
+        }
     }
     if thread.provider_session_id.is_some() {
         require(
@@ -302,6 +664,12 @@ async fn bind(
         .terminate_thread_checked(&id)
         .map_err(map_err)?;
     state.revoke_cli_thread_token(&id);
+    if let Some((workspace_path, environment_id)) = adopt_unassigned {
+        state
+            .environments
+            .adopt_unassigned_environment(&id, &workspace_path, &environment_id)
+            .map_err(map_err)?;
+    }
     state
         .environments
         .bind_thread(&id, input.environment_id.as_deref())
@@ -441,6 +809,8 @@ async fn gateway_cli(
             op,
             "info"
                 | "environmentConnections"
+                | "environmentList"
+                | "environmentStatus"
                 | "environmentRequest"
                 | "environmentRequests"
                 | "environmentRequestShow"
@@ -1114,6 +1484,9 @@ mod tests {
                     connection_id: connection.id,
                     name: None,
                     limits: None,
+                    partial_limits: None,
+                    extra_mounts: vec![],
+                    sign_in_picks: vec![],
                     egress_hosts: vec![],
                     authentication: Default::default(),
                     credential_mounts: vec![],
@@ -1216,5 +1589,114 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn new_environment_write_routes_require_owner_and_allow_unassigned_adoption() {
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let lab = crate::isolation_tests::setup().await;
+        let s = &lab.state;
+        let thread_open = crate::isolation_tests::thread(s, &lab.open).await;
+        let ws_open = s.get_workspace(&lab.open).unwrap();
+        let extra_root = tempfile::tempdir().unwrap();
+
+        // Unsigned loopback cannot call any of the new POST write routes.
+        for (uri, body) in [
+            (
+                "/api/environments/validate-path",
+                json!({"path": extra_root.path().to_string_lossy()}).to_string(),
+            ),
+            (
+                "/api/environments/connections/local/allow-root",
+                json!({"path": extra_root.path().to_string_lossy()}).to_string(),
+            ),
+            (
+                "/api/environments/dokploy/connect",
+                json!({"apiKey": "secret"}).to_string(),
+            ),
+            ("/api/environments/dokploy/install", "{}".into()),
+            ("/api/environments/dokploy/update", "{}".into()),
+            ("/api/environments/dokploy/pull-image", "{}".into()),
+        ] {
+            let response = crate::http::router(s.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{uri} should require owner authorization"
+            );
+        }
+
+        // Read-only sign-in options endpoint returns JSON array.
+        let response = crate::http::router(s.clone())
+            .oneshot(
+                Request::builder()
+                    .uri("/api/environments/sign-in-options")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let list: Vec<HarnessSignInOptionDto> = serde_json::from_slice(&bytes).unwrap();
+        assert!(list.iter().all(|o| !o.id.is_empty()));
+
+        // Create an unassigned environment in `open` workspace and adopt it on thread bind.
+        let conn = s
+            .environments
+            .save_connection(
+                "local",
+                &UpdateEnvironmentConnectionRequest {
+                    name: "Local".into(),
+                    base_url: "http://127.0.0.1:1".into(),
+                    api_key: Some(uuid::Uuid::new_v4().to_string()),
+                    dokploy_environment_id: "env-1".into(),
+                    image: "pockymoe-environment-api:2026-11-07".into(),
+                    storage_node: "local".into(),
+                    docker_host: None,
+                    allowed_roots: vec![ws_open.abs_path.clone()],
+                    allowed_egress_hosts: vec![],
+                    cpu_limit: 1.0,
+                    memory_limit_bytes: 512 * 1024 * 1024,
+                    pids_limit: 128,
+                    nofile_limit: 1024,
+                    purposes: None,
+                    dokploy_server_id: None,
+                    sandbox_image_repositories: None,
+                },
+            )
+            .await
+            .unwrap();
+        let unassigned = s
+            .environments
+            .create_with_options(
+                &CreateEnvironmentRequest {
+                    connection_id: conn.id.clone(),
+                    workspace_id: Some(lab.open.clone()),
+                    ..Default::default()
+                },
+                std::path::Path::new(&ws_open.abs_path),
+                std::path::Path::new(&ws_open.abs_path),
+                "owner",
+            )
+            .await
+            .unwrap();
+        assert!(unassigned.thread_id.is_empty());
+        s.environments
+            .adopt_unassigned_environment(&thread_open, &ws_open.abs_path, &unassigned.id)
+            .unwrap();
+        let adopted = s.environments.get(&unassigned.id).unwrap();
+        assert_eq!(adopted.thread_id, thread_open);
     }
 }

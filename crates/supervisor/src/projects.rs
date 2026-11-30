@@ -1714,6 +1714,25 @@ pub(crate) fn member_access(
         .collect())
 }
 
+/// All live project-access rows held by any non-owner project member on this device.
+pub(crate) fn all_member_access(c: &Connection, now: i64) -> Result<Vec<EffectiveAccess>> {
+    let snap = snapshot(c, now)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for org in &snap.orgs {
+        for m in &org.memberships {
+            if seen.insert((m.member.user_id.clone(), m.member.account_key_id.clone())) {
+                out.extend(
+                    rows_for(&snap, &m.member.user_id, &m.member.account_key_id, now)
+                        .iter()
+                        .map(|p| p.access.clone()),
+                );
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The account of a member with live project access here, from their newest
 /// certificate: the project half of `grants::live_account`.
 pub(crate) fn live_member(

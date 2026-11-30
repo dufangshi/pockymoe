@@ -7,18 +7,23 @@ Create, wait for, close and clean up delegates; outcomes, stalls and retries; li
 For an existing peer, choose by what must change **in its current turn**, before
 calling something a task:
 
-- Stop, replace, reprioritize or correct its active work: use `steer` (or `direct`
-  when its state is uncertain) with the concrete wasted work/harm in
-  `--interrupt-reason`. Do not queue “use the existing implementation instead,”
-  “switch the primary strategy,” or “stop launching work under the old grant.”
-- Give it distinct work that can wait until its current turn ends: use `queue`.
-  Queue waits for the **entire turn**, not the next tool result, checkpoint or
-  compute batch. A long-running turn can defer that instruction for hours.
+- Stop, replace, reprioritize, correct or add to its active work: `--kind task --now`.
+  It is delivered into the running turn (or starts a turn if the peer is idle). Do not
+  send “use the existing implementation instead,” “switch the primary strategy,” or
+  “one more requirement for what you are building” with `--after-turn`. To your own
+  delegate no reason is needed; to any other thread add `--interrupt-reason` with the
+  concrete wasted work or harm.
+- Give it distinct work that can wait until its current turn ends: `--kind task
+  --after-turn`. It waits for the **entire turn**, not the next tool result, checkpoint
+  or compute batch. A long-running turn can defer that instruction for hours.
+- A task with neither flag starts at once on an idle peer and is refused on a running
+  one: choose, then send again.
 - Provide ready inputs, results, adoption notices or report-only updates: use
   `inbox`. “Already received,” “task complete” and “no action needed” are not tasks.
 
-When another peer needs a running worker's output now, split the request: steer
-the minimal unblock/correction, and queue any independent later work. A waiting
+When another peer needs a running worker's output now, split the request: send
+the minimal unblock/correction with `--now`, and any independent later work with
+`--after-turn`. A waiting
 consumer should collect ready inputs through inbox in its existing turn.
 
 Most delegation is this, and every step is one command:

@@ -16,7 +16,7 @@ delivery state.
 
 | Goal | Start with | Details |
 | --- | --- | --- |
-| Request isolated execution with optional credential mappings | `environment connections`, then `environment request --spec FILE` | `guide environments` |
+| Create and manage an isolated environment | `env connections`, then `env create [--mount P] [--sign-in H] [--start]`, `env list`, `env status` | `guide environments` |
 | Show the user a local web app | `preview create --port P` **before** starting the server; give the user `openUrl` | `guide preview` |
 | Delegate work and collect it | `thread create --name N --kind task --subject S --text-file F`, then `thread wait N`, then `thread close N` | `guide delegate` |
 | Send a peer a result, question, task or correction | `thread send ID --kind K --subject S` | `guide messaging` |
@@ -37,21 +37,25 @@ delivery state.
 
 Choosing a delivery for an existing peer:
 
-- Stopping, replacing, reprioritizing or correcting its **active** work: `--delivery steer`
-  (or `direct` when its state is uncertain) with `--interrupt-reason` naming the concrete
-  harm or wasted work. Never queue a correction: queue waits for its entire turn.
+- A task for a peer takes a timing. Ask: does it change what the peer is doing **now**?
+  Yes (a correction, an addition to the brief, a replacement, a stop): `--kind task --now`.
+  It reaches the running turn. No, it is separate work for afterwards:
+  `--kind task --after-turn`, which waits for the peer's **entire** turn. With neither,
+  a task to a running peer is refused and nothing is sent.
+- `--now` to a thread that is not your delegate also needs `--interrupt-reason` naming
+  the concrete harm or wasted work.
 - A delegate of yours that is on the wrong path and that steering does not turn:
   `thread stop NAME --reason "..."`, with `--clear-queue` to withdraw what you queued
   behind it, then send the new instructions. `thread queue NAME` lists what waits for
   it; `thread unqueue NAME MESSAGE_ID...` withdraws messages you sent (`guide messaging`).
-- Distinct work that can wait for the peer's whole current turn: `--kind task` (queued by
-  default; `--delivery inbox` would only mail it, and mailed tasks never run).
+- `--delivery inbox` only mails a task, and mailed tasks never run.
 - Results, progress, ready inputs, ordinary questions and acknowledgements: the default
   passive inbox. "Important", "urgent" or "the peer is idle" is not a reason to use
   direct, and a report is never relabeled as a task.
 - Label every message with `--subject` and `--kind` (`task`, `question`, `result`,
   `status`). Use `question` only when you are blocked, and `--in-reply-to` when answering.
-- Read the whole JSON receipt: `queued` means accepted, not executed; `steered` means the
+- Read the whole JSON receipt: `queued` means accepted, not executed, and its `note` says
+  when the peer is busy and will read it only after its turn; `steered` means the
   backend acknowledged, not that the agent complied; `held` needs inspection, not retries.
 
 Collaborating:

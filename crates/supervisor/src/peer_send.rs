@@ -527,6 +527,7 @@ fn remove_record(state: &Supervisor, record: &OutboxRecord, failure: Option<&str
                     interrupt_reason: None,
                     topic_key: None,
                     retry_failed: false,
+                    timing_unspecified: false,
                 },
             )?;
         }

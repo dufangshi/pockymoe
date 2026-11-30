@@ -10,7 +10,7 @@
 }
 .pm-res-heading {
   font-size: 13px;
-  font-weight: 600;
+  font-weight: 700;
   color: var(--theme-fg);
 }
 .pm-res-card {
@@ -45,7 +45,7 @@
   font-weight: 500;
   color: var(--theme-fg);
 }
-.pm-res-label input[type='checkbox'] {
+.pm-res-label input[type='checkbox']:not([role='switch']):not([data-switch]) {
   width: 16px;
   height: 16px;
   flex: none;

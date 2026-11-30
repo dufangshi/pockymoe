@@ -1660,23 +1660,29 @@ function DeviceGeneralSettings({ device, controlShares, renameSupported, onRenam
     </button>
   );
   return (
-    <div className="device-settings-general divide-y divide-[var(--theme-border)]">
-      <section aria-labelledby="device-settings-name" className="py-5 first:pt-0">
-        <h3 className="text-sm font-semibold text-[var(--theme-fg)]" id="device-settings-name">{translate('devices.settingsName')}</h3>
-        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-2">
-          <span className="min-w-0 truncate text-sm text-[var(--theme-fg)]" title={device.name}>{device.name}</span>
-          <button className="relay-button-secondary inline-flex min-h-11 items-center gap-2 px-3 text-sm sm:min-h-10" disabled={!renameSupported} onClick={onRename} type="button">
-            <Pencil aria-hidden="true" className="h-4 w-4" />
-            {translate('devices.manageRename')}
-          </button>
-          {renameSupported ? null : <ErrorMark kind="unavailable" message={translate('desktopDevices.renameUnsupported')} />}
+    <div className="device-settings-general settings-sections">
+      <section aria-labelledby="device-settings-name" className="settings-section">
+        <h3 className="settings-section-title" id="device-settings-name">{translate('devices.settingsName')}</h3>
+        <div className="settings-row">
+          <div className="settings-row-copy">
+            <span className="min-w-0 truncate text-[13px] text-[var(--theme-fg)]" title={device.name}>{device.name}</span>
+          </div>
+          <div className="settings-row-control">
+            <button className="relay-button-secondary inline-flex min-h-10 items-center gap-2 px-3 text-sm sm:min-h-9" disabled={!renameSupported} onClick={onRename} type="button">
+              <Pencil aria-hidden="true" className="h-4 w-4" />
+              {translate('devices.manageRename')}
+            </button>
+            {renameSupported ? null : <ErrorMark kind="unavailable" message={translate('desktopDevices.renameUnsupported')} />}
+          </div>
         </div>
       </section>
-      <section aria-labelledby="device-settings-connection" className="py-5">
-        <h3 className="text-sm font-semibold text-[var(--theme-fg)]" id="device-settings-connection">{translate('devices.settingsConnection')}</h3>
-        <p className="settings-hint mt-1 text-xs leading-5 text-[var(--theme-fg-muted)]">{translate('devices.settingsConnectionHint')}</p>
+      <section aria-labelledby="device-settings-connection" className="settings-section">
+        <div className="settings-section-head">
+          <h3 className="settings-section-title" id="device-settings-connection">{translate('devices.settingsConnection')}</h3>
+          <p className="settings-hint settings-section-desc">{translate('devices.settingsConnectionHint')}</p>
+        </div>
         {device.tokenPreview ? (
-          <p className="mt-2 flex min-w-0 items-center gap-2 text-xs text-[var(--theme-fg-muted)]">
+          <p className="flex min-w-0 items-center gap-2 text-xs text-[var(--theme-fg-muted)]">
             <span className="shrink-0">{translate('devices.settingsToken')}</span>
             <code className="min-w-0 truncate font-mono text-[var(--theme-fg)]">{device.tokenPreview}</code>
           </p>
@@ -1684,25 +1690,27 @@ function DeviceGeneralSettings({ device, controlShares, renameSupported, onRenam
         {/* An org sandbox: its token goes only to the provisioner, and the relay refuses
             setup commands and token replacement for it (`409 sandbox_device`, docs/sandboxes.md). */}
         {device.sandbox ? <p className="settings-note mt-3" data-testid="sandbox-connection-note">{translate('sandboxes.connectionManaged')}</p> : <>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           {copyButton('unix', translate("devices.copySetupForMacOSLinux"))}
           {copyButton('windows', translate("devices.copySetupForWindows"))}
           {copyError ? <ErrorMark message={copyError} /> : null}
-          <span className="basis-full text-xs text-[var(--status-success-fg)]" role="status">{copied ? translate("devices.setupCommandCopied") : ''}</span>
+          {copied ? <span className="basis-full text-xs text-[var(--status-success-fg)]" role="status">{translate("devices.setupCommandCopied")}</span> : <span className="sr-only" role="status" />}
         </div>
         {children}
-        <div className="mt-3 flex items-center gap-2">
+        <div className="flex items-center gap-2">
           {/* Replacing the token cuts the device off until it is set up again: it looks dangerous before it is pressed (§11). */}
-          <button className="device-danger-button inline-flex min-h-11 items-center gap-2 rounded-md border px-3 text-sm font-medium sm:min-h-10" onClick={onRotate} type="button">
+          <button className="device-danger-button inline-flex min-h-10 items-center gap-2 rounded-md border px-3 text-sm font-medium sm:min-h-9" onClick={onRotate} type="button">
             <KeyRound aria-hidden="true" className="h-4 w-4" />
             {translate("devices.replaceDeviceToken_268410")}
           </button>
         </div>
         </>}
       </section>
-      <section aria-labelledby="device-settings-isolation" className="py-5">
-        <h3 className="text-sm font-semibold text-[var(--theme-fg)]" id="device-settings-isolation">{translate('devices.agentIsolation')}</h3>
-        <p className="settings-hint mt-1 text-xs leading-5 text-[var(--theme-fg-muted)]">{translate('devices.deviceIsolationDescription')}</p>
+      <section aria-labelledby="device-settings-isolation" className="settings-section">
+        <div className="settings-section-head">
+          <h3 className="settings-section-title" id="device-settings-isolation">{translate('devices.agentIsolation')}</h3>
+          <p className="settings-hint settings-section-desc">{translate('devices.deviceIsolationDescription')}</p>
+        </div>
         <DeviceIsolationControl device={device} controlShares={controlShares} />
       </section>
     </div>
@@ -1792,21 +1800,25 @@ function DeviceIsolationControl({ device, controlShares, onChange, onBusy }: {
     : unsupported ? translate('devices.deviceIsolationUpdate') : null;
 
   return (
-    <div className="mt-4 text-sm">
+    <div className="text-sm">
       {!reason && isolated === null && !error ? (
         <p className="text-[var(--theme-fg-muted)]">{translate('devices.deviceIsolationLoading')}</p>
       ) : (
         <div className="flex items-center gap-2">
-          <label className={`flex min-h-11 min-w-0 flex-1 items-center gap-3 rounded-md border border-[var(--theme-border)] px-3 py-2 ${isolated === null ? 'opacity-60' : 'cursor-pointer'}`}>
-            <input
-              checked={isolated ?? false}
-              className="h-4 w-4"
-              disabled={busy || isolated === null}
-              onChange={(event) => void toggle(event.target.checked)}
-              type="checkbox"
-            />
-            <span className="font-medium text-[var(--theme-fg)]">{translate('devices.isolateDevice')}</span>
-          </label>
+          <div className="settings-card settings-card-rows flex-1">
+            <label className={`settings-row is-toggle ${isolated === null ? 'opacity-60' : ''}`}>
+              <span className="settings-row-copy">
+                <span className="settings-row-label">{translate('devices.isolateDevice')}</span>
+              </span>
+              <input
+                checked={isolated ?? false}
+                data-switch=""
+                disabled={busy || isolated === null}
+                onChange={(event) => void toggle(event.target.checked)}
+                type="checkbox"
+              />
+            </label>
+          </div>
           {reason ? <ErrorMark kind="unavailable" message={reason} />
             : error && isolated === null ? <ErrorMark message={error} onRetry={() => setAttempt((value) => value + 1)} />
             : toggleError ? <ErrorMark message={toggleError} /> : null}

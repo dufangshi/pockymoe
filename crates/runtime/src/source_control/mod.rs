@@ -140,8 +140,9 @@ impl Supervisor {
     }
     pub fn source_control_settings(&self) -> Result<Value> {
         let settings = load(self)?;
+        let generation = self.text_generation_settings_view()?;
         Ok(
-            json!({"hosts":settings.hosts.iter().map(|(host,s)|json!({"host":host,"kind":s.kind,"enabled":s.enabled,"hasToken":!s.token.is_empty()})).collect::<Vec<_>>(),"writingInstructions":self.text_generation_settings()?["instructions"],"generation":self.text_generation_settings()?,"review":review_settings(&settings)}),
+            json!({"hosts":settings.hosts.iter().map(|(host,s)|json!({"host":host,"kind":s.kind,"enabled":s.enabled,"hasToken":!s.token.is_empty()})).collect::<Vec<_>>(),"writingInstructions":generation["instructions"],"generation":generation,"review":review_settings(&settings)}),
         )
     }
     pub fn save_source_control_settings(&self, input: &Value) -> Result<Value> {
@@ -391,9 +392,16 @@ impl Supervisor {
                 self.worktree_git_write(thread,"push",&json!({"workingCopyId":input["workingCopyId"],"setUpstream":true,"confirmRunning":input["confirmRunning"]}))?;
             }
         }
-        let result = host
+        let mut result = host
             .request(&operation.method, &operation.path, operation.body)
             .await?;
+        if action == "list" && !issue {
+            filter_host_pr_list(
+                repo.kind,
+                input["state"].as_str().unwrap_or("open"),
+                &mut result,
+            );
+        }
         let mut joined = Value::Null;
         if let (Some(below), Some(created)) = (
             stack_on,
@@ -568,15 +576,16 @@ impl Supervisor {
             };
             found.push(json!({"host":hostname,"kind":kind,"enabled":enabled,"authenticated":authenticated,"hasToken":settings.hosts.get(&hostname).is_some_and(|h|!h.token.is_empty())}));
         }
+        let generation = self.text_generation_settings_view()?;
         Ok(
-            json!({"hosts":found,"writingInstructions":self.text_generation_settings()?["instructions"],"generation":self.text_generation_settings()?,"review":review_settings(&settings)}),
+            json!({"hosts":found,"writingInstructions":generation["instructions"],"generation":generation,"review":review_settings(&settings)}),
         )
     }
     pub async fn source_cleanup_suggestions(&self, thread: &str) -> Result<Value> {
         let context = self.worktree_context(thread)?;
         let mut suggestions = Vec::new();
         for copy in context["workingCopies"].as_array().into_iter().flatten() {
-            if copy["managed"] != true {
+            if copy["managed"] != true || copy["exists"] == false {
                 continue;
             }
             let path = copy["path"].as_str().context("Working-copy path missing")?;
@@ -771,6 +780,30 @@ impl Supervisor {
         parse_generated_pr(&text)
     }
 }
+fn is_merged_pr_item(item: &Value) -> bool {
+    item["merged"] == true
+        || item["merged_at"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+        || item["state"]
+            .as_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("merged"))
+}
+
+fn filter_host_pr_list(kind: HostKind, state: &str, result: &mut Value) {
+    if !matches!(kind, HostKind::Github | HostKind::Forgejo) {
+        return;
+    }
+    let Some(items) = result.as_array_mut() else {
+        return;
+    };
+    match state {
+        "merged" => items.retain(is_merged_pr_item),
+        "closed" => items.retain(|item| !is_merged_pr_item(item)),
+        _ => {}
+    }
+}
+
 fn parse_generated_pr(text: &str) -> Result<Value> {
     let text = text
         .trim()
@@ -801,5 +834,39 @@ mod generation_tests {
                 .unwrap()["title"],
             "Fix checks"
         );
+    }
+
+    #[test]
+    fn host_pr_list_separates_merged_and_unmerged_closed_prs() {
+        let closed_payload = json!([
+            { "number": 1, "state": "closed", "merged_at": "2026-11-29T10:00:00Z" },
+            { "number": 2, "state": "closed", "merged_at": null, "merged": false },
+            { "number": 3, "state": "closed", "merged": true }
+        ]);
+        let mut merged_only = closed_payload.clone();
+        filter_host_pr_list(HostKind::Github, "merged", &mut merged_only);
+        assert_eq!(
+            merged_only
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["number"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+        let mut closed_only = closed_payload.clone();
+        filter_host_pr_list(HostKind::Forgejo, "closed", &mut closed_only);
+        assert_eq!(
+            closed_only
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["number"].as_u64().unwrap())
+                .collect::<Vec<_>>(),
+            vec![2]
+        );
+        let mut gitlab_untouched = closed_payload;
+        filter_host_pr_list(HostKind::Gitlab, "closed", &mut gitlab_untouched);
+        assert_eq!(gitlab_untouched.as_array().unwrap().len(), 3);
     }
 }

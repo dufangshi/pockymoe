@@ -323,6 +323,7 @@ async fn deletion_refuses_running_recovering_and_queued_children_without_removin
             interrupt_reason: None,
             topic_key: None,
             retry_failed: false,
+            timing_unspecified: false,
         },
     )
     .unwrap();
@@ -430,6 +431,7 @@ async fn waiting_peer_mail_is_announced_to_the_agent_and_stays_passive() {
             interrupt_reason: None,
             topic_key: None,
             retry_failed: false,
+            timing_unspecified: false,
         },
     )
     .unwrap();
@@ -460,6 +462,7 @@ async fn waiting_peer_mail_is_announced_to_the_agent_and_stays_passive() {
             interrupt_reason: None,
             topic_key: None,
             retry_failed: false,
+            timing_unspecified: false,
         },
     )
     .unwrap();
@@ -488,6 +491,7 @@ fn mail(from: &str, subject: &str, kind: &str, text: &str, key: &str) -> SendInp
         interrupt_reason: None,
         topic_key: None,
         retry_failed: false,
+        timing_unspecified: false,
     }
 }
 

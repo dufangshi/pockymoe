@@ -26,6 +26,14 @@ export function hasWorkspaceContext(path: string, search = '') {
   return /^\/(?:devices\/[^/]+\/)?threads$/.test(path) && Boolean(new URLSearchParams(search).get('workspaceId'));
 }
 
+/** True only on an open thread route (not the Thread map overlay) where the right thread dock holds Git, environments and schedules. */
+export function hasThreadDockContext(path: string, mapVisible = false) {
+  if (mapVisible) return false;
+  path = path.replace(/\/+$/, '') || '/';
+  const thread = path.match(/^\/(?:devices\/[^/]+\/)?threads\/([^/]+)$/)?.[1];
+  return Boolean(thread && !['new', 'import'].includes(thread));
+}
+
 /** Default true for ordinary Web/mobile routes; only a retained desktop outlet pauses. */
 export const RetainedRouteActiveContext = createContext(true);
 export const useRetainedRouteActive = () => useContext(RetainedRouteActiveContext);

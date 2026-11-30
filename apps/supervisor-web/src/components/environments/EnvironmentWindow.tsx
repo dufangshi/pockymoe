@@ -20,7 +20,8 @@ export function EnvironmentWindow({ title, subtitle, tools, children, footer, wi
   const [discard, setDiscard] = useState(false);
   const [trigger] = useState(() => document.activeElement instanceof HTMLElement ? document.activeElement : null);
   const [threadTools] = useState(() => trigger?.closest('#matter-thread-tools') ? document.querySelector<HTMLElement>('[aria-controls="matter-thread-tools"]') : null);
-  const close = () => { if (!busy) { if (dirty) setDiscard(true); else onClose(); } };
+  const hasNestedConfirmation = () => Boolean(document.querySelector('.environment-confirmation-focus'));
+  const close = () => { if (!busy && !hasNestedConfirmation()) { if (dirty) setDiscard(true); else onClose(); } };
   const sheet = useSheetViewport();
   useEffect(() => {
     if (!dirty) return;

@@ -16,7 +16,19 @@ pub struct Connection {
 }
 #[derive(Args)]
 pub struct Body {
-    /// inbox is passive (send default); queue assigns a task (default for --kind task and for create); direct/steer require an urgent correction or unblock request plus --interrupt-reason for peer sends.
+    /// Deliver a task now: into the thread's running turn, or as a new turn when
+    /// it is idle. Use it when the task corrects, adds to or replaces what the
+    /// thread is doing. To a thread that is not your delegate it also needs
+    /// --interrupt-reason.
+    #[arg(long, conflicts_with_all = ["after_turn", "delivery"])]
+    pub now: bool,
+    /// Queue a task as separate work: it starts when the thread's whole current
+    /// turn has ended (and after anything queued before it).
+    #[arg(long, conflicts_with = "delivery")]
+    pub after_turn: bool,
+    /// Low-level form of the same choice: inbox is passive mail (default for
+    /// everything but tasks); queue = --after-turn; direct = --now; steer is
+    /// direct that fails unless the thread is running.
     #[arg(long, value_parser=["inbox","direct","queue","steer"])]
     pub delivery: Option<String>,
     /// Completion notifications are passive inbox mail; they do not immediately wake or queue the caller.
@@ -34,7 +46,7 @@ pub struct Body {
     #[arg(long, value_name = "MESSAGE_ID")]
     pub in_reply_to: Option<String>,
     /// Why waiting for the next checkpoint would cause harm or wasted work.
-    /// Required for peer direct/steer; ordinary results and progress stay in inbox.
+    /// Required with --now (direct/steer) unless the receiver is your own delegate.
     #[arg(long)]
     pub interrupt_reason: Option<String>,
     /// Replace older full inbox status snapshots on this topic, from you only.
@@ -327,10 +339,10 @@ More: pockymoe guide delegate"#)]
 A stop is followed by whatever still waits in the delegate's queue, in order.
 To replace its work: stop it with --clear-queue, then send the new instructions:
   pockymoe thread stop NAME --clear-queue --reason "building against the wrong branch"
-  pockymoe thread send NAME --delivery direct --kind task --interrupt-reason "..." --subject "..." --text "..."
+  pockymoe thread send NAME --now --kind task --subject "..." --text "..."
 --clear-queue removes only the messages you sent; the owner's and other senders'
 stay, and the receipt says how many remain. To redirect without stopping, use
-`thread send --delivery steer`.
+`thread send --now`.
 
 More: pockymoe guide messaging"#)]
     Stop {
@@ -397,18 +409,26 @@ More: pockymoe guide messaging"#
         #[arg(long)]
         request_id: Option<String>,
     },
-    /// Send passive mail or request execution; direct/steer also await the steering acknowledgement when running.
-    #[command(after_long_help = r#"Choosing --delivery:
-  inbox (default)  results, progress, ready inputs, questions, acknowledgements
-  queue            distinct work (--kind task) that can wait for the peer's whole turn
-  steer / direct   correct, stop or reprioritize ACTIVE work, with --interrupt-reason
-                   naming the concrete harm; direct when the peer's state is uncertain
-Never queue a correction, and never use direct because a result is important or the
-peer is idle. Always pass --kind and --subject; use --in-reply-to when answering.
-Read the whole JSON receipt: `queued` is acceptance, `steered` is acknowledgement,
-`held` needs inspection rather than retries. Use --request-id for a send you may retry.
+    /// Mail a thread (results, questions, status) or give it a task.
+    #[command(
+        after_long_help = r#"A task (--kind task) needs a timing when the receiver is running:
+  --now          it corrects, adds to or replaces what the thread is doing NOW.
+                 Delivered into the running turn (a new turn if the thread is idle).
+  --after-turn   it is separate work. It starts after the thread's whole current
+                 turn ends, which can be much later.
+With neither, a task to an idle thread just starts; to a running thread it is
+refused and nothing is sent, so a correction never waits behind the work it corrects.
+To a thread that is not your delegate, --now also needs --interrupt-reason.
 
-More: pockymoe guide messaging"#)]
+Everything else is passive mail (the default): results, progress, questions,
+acknowledgements. Do not use --now because a result is important.
+Always pass --kind and --subject; use --in-reply-to when answering.
+Read the whole JSON receipt: `queued` is acceptance (with `note` when the thread is
+busy), `steered` means it reached the running turn, `held` needs inspection rather
+than retries. Use --request-id for a send you may retry.
+
+More: pockymoe guide messaging"#
+    )]
     Send {
         id: String,
         #[arg(long)]
@@ -803,9 +823,24 @@ impl Client {
         } else {
             default_delivery
         };
-        let mut input = json!({"operation":"send","text":text,"delivery":body.delivery.as_deref().unwrap_or(default_delivery),"notifyDelivery":body.notify_delivery,"fromThreadId":self.from,"notifyOnComplete":body.notify_on_complete,"clientRequestId":body.request_id,"subject":body.subject,"kind":body.kind,"inReplyTo":body.in_reply_to,"interruptReason":body.interrupt_reason,"topicKey":body.topic_key});
+        ensure!(
+            !(body.now || body.after_turn) || body.kind.as_deref() == Some("task"),
+            "--now and --after-turn are timings for a task: add --kind task, or drop the flag to send passive mail"
+        );
+        let timed = if body.now {
+            Some("direct")
+        } else if body.after_turn {
+            Some("queue")
+        } else {
+            body.delivery.as_deref()
+        };
+        let mut input = json!({"operation":"send","text":text,"delivery":timed.unwrap_or(default_delivery),"notifyDelivery":body.notify_delivery,"fromThreadId":self.from,"notifyOnComplete":body.notify_on_complete,"clientRequestId":body.request_id,"subject":body.subject,"kind":body.kind,"inReplyTo":body.in_reply_to,"interruptReason":body.interrupt_reason,"topicKey":body.topic_key});
         if body.retry_failed {
             input["retryFailed"] = json!(true);
+        }
+        // No timing named: the Supervisor refuses it if the receiver is busy.
+        if timed.is_none() && body.kind.as_deref() == Some("task") {
+            input["timingUnspecified"] = json!(true);
         }
         target.apply(&mut input);
         if !attachments.is_empty() {
@@ -1718,6 +1753,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_task_without_a_timing_is_marked_so_a_busy_receiver_can_refuse_it() {
+        for (now, after_turn, delivery, untimed) in [
+            (false, false, "queue", true),
+            (true, false, "direct", false),
+            (false, true, "queue", false),
+        ] {
+            let (client, task) = mock_client(vec![json!({"delivery":"queued"})]).await;
+            let body = Body {
+                now,
+                after_turn,
+                delivery: None,
+                notify_delivery: "inbox".into(),
+                subject: None,
+                kind: Some("task".into()),
+                in_reply_to: None,
+                interrupt_reason: None,
+                topic_key: None,
+                text: Some("use the other branch".into()),
+                text_file: None,
+                notify_on_complete: false,
+                request_id: None,
+                retry_failed: false,
+            };
+            client
+                .thread(ThreadCommand::Send {
+                    id: THREAD.into(),
+                    device: None,
+                    attach: vec![],
+                    body,
+                })
+                .await
+                .unwrap();
+            let requests = task.await.unwrap();
+            let sent = requests.last().unwrap();
+            assert_eq!(sent["delivery"], delivery);
+            assert_eq!(
+                sent["timingUnspecified"].as_bool().unwrap_or(false),
+                untimed
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn peer_cli_keeps_remote_create_initial_prompt_on_the_selected_device() {
         let (client, task) = mock_client(vec![
             json!({"threadId":THREAD}),
@@ -1725,6 +1803,8 @@ mod tests {
         ])
         .await;
         let body = Body {
+            now: false,
+            after_turn: false,
             delivery: None,
             notify_delivery: "inbox".into(),
             subject: None,
@@ -1780,6 +1860,8 @@ mod tests {
         ])
         .await;
         let body = Body {
+            now: false,
+            after_turn: false,
             delivery: None,
             notify_delivery: "inbox".into(),
             subject: None,

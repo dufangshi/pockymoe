@@ -5,8 +5,9 @@ use std::collections::{HashMap, HashSet};
 const DEFAULT_LIMIT: usize = 200;
 const MAX_LIMIT: usize = 500;
 const MAX_SKIP: usize = 100_000;
-const MAX_DEFAULT_DISTANCE_BRANCHES: usize = 12;
-const MAX_DIRTY_WORKTREES: usize = 20;
+const MAX_DEFAULT_DISTANCE_BRANCHES: usize = 40;
+const MAX_DIRTY_WORKTREES: usize = 32;
+const MAX_OBSERVATIONS_PER_THREAD: usize = 64;
 const MAX_UNTRACKED_COUNT_FILES: usize = 100;
 const MAX_UNTRACKED_FILE_BYTES: u64 = 256 * 1024;
 const MAX_REMOTE_REFS: usize = 500;
@@ -376,6 +377,7 @@ impl Supervisor {
                         return Ok(json!({
                             "workingCopyId": copy.id,
                             "repositoryId": copy.repository_id,
+                            "repositoryRoot": Value::Null,
                             "defaultBranch": Value::Null,
                             "refsFilter": refs_mode,
                             "includeRemotes": include_remotes,
@@ -417,6 +419,7 @@ impl Supervisor {
             return Ok(json!({
                 "workingCopyId": copy.id,
                 "repositoryId": copy.repository_id,
+                "repositoryRoot": Value::Null,
                 "defaultBranch": Value::Null,
                 "refsFilter": refs_mode,
                 "includeRemotes": include_remotes,
@@ -609,7 +612,7 @@ impl Supervisor {
         };
 
         // 3. Enumerate working copies for this repository on this device + visible threads.
-        let working_copies = self.graph_working_copies(
+        let (working_copies, repository_root) = self.graph_working_copies(
             thread,
             &copy,
             may_view_thread,
@@ -620,7 +623,16 @@ impl Supervisor {
         // 4. Compute ahead/behind default branch in parallel for active local branches on page 1.
         if is_first_page {
             if let Some(def_branch) = default_branch.as_deref() {
-                if local_names.contains(def_branch) {
+                let def_ref = if local_names.contains(def_branch) {
+                    Some(format!("refs/heads/{def_branch}"))
+                } else {
+                    let remote_candidate = format!("origin/{def_branch}");
+                    remote_refs
+                        .iter()
+                        .find(|r| r.name == remote_candidate)
+                        .map(|r| r.full_name.clone())
+                };
+                if let Some(def_ref) = def_ref {
                     let wc_branches: HashSet<&str> = working_copies
                         .iter()
                         .filter_map(|wc| wc["branch"].as_str())
@@ -633,11 +645,10 @@ impl Supervisor {
                         }
                         if r.current || wc_branches.contains(r.name.as_str()) {
                             priority_indices.push(idx);
-                        } else if r.upstream.is_none() {
+                        } else {
                             rest_indices.push(idx);
                         }
                     }
-                    let def_ref = format!("refs/heads/{def_branch}");
                     let targets: Vec<(usize, String)> = priority_indices
                         .into_iter()
                         .chain(rest_indices)
@@ -726,6 +737,7 @@ impl Supervisor {
         Ok(json!({
             "workingCopyId": copy.id,
             "repositoryId": copy.repository_id,
+            "repositoryRoot": repository_root,
             "defaultBranch": default_branch,
             "refsFilter": refs_mode,
             "includeRemotes": include_remotes,
@@ -745,7 +757,7 @@ impl Supervisor {
         may_view_thread: Option<&(dyn Fn(&str) -> bool + Send + Sync)>,
         restrict_to_visible_worktrees: bool,
         compute_dirty: bool,
-    ) -> Result<Vec<Value>> {
+    ) -> Result<(Vec<Value>, String)> {
         let root = Path::new(&selected.path);
         let listed = git_text(root, &["worktree", "list", "--porcelain"])
             .map(|raw| parse_worktree_porcelain(&raw))
@@ -759,12 +771,16 @@ impl Supervisor {
             head: Option<String>,
         }
 
+        let mut primary_repo_root: Option<(String, String)> = None;
         let mut entries_by_id: HashMap<String, WcEntry> = HashMap::new();
         for item in listed {
             let canon = std::fs::canonicalize(&item.path)
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or(item.path);
             let id = hash(&format!("{}\0{canon}", selected.common_dir));
+            if primary_repo_root.is_none() {
+                primary_repo_root = Some((id.clone(), canon.clone()));
+            }
             entries_by_id.insert(
                 id.clone(),
                 WcEntry {
@@ -798,29 +814,54 @@ impl Supervisor {
             HashSet::new()
         };
 
-        // Gather visible threads and their workspace roots + working-copy links.
+        // Gather visible threads, workspace roots, managed worktree owners,
+        // explicit create/adopt bindings, and recent tool observations.
         let all_threads = self.list_threads(None, true)?;
-        let workspace_paths: HashMap<String, String> = self.db.with(|c| {
-            let mut q = c.prepare("SELECT id, abs_path FROM workspaces")?;
-            let rows = q
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-                .collect::<rusqlite::Result<HashMap<_, _>>>()?;
-            Ok(rows)
-        })?;
-        let copy_links: Vec<(String, String, String)> = self.db.with(|c| {
-            let mut q =
-                c.prepare("SELECT thread_id, copy_id, source FROM thread_working_copies")?;
-            let rows = q
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(rows)
-        })?;
+        let (workspace_paths, managed_owners, explicit_links, recent_observations) =
+            self.db.with(|c| {
+                let mut wq = c.prepare("SELECT id, abs_path FROM workspaces")?;
+                let workspace_paths: HashMap<String, String> = wq
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+
+                let mut oq = c.prepare(
+                    "SELECT id, owner_thread_id FROM working_copies WHERE owner_thread_id IS NOT NULL",
+                )?;
+                let managed_owners: Vec<(String, String)> = oq
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+
+                // Only 'created' and 'adopted' are explicit worktree bindings.
+                // Do not trust 'configured' or 'observed' rows from thread_working_copies:
+                // older checkpoint runs promoted incidental 'observed' rows to 'configured'.
+                let mut lq = c.prepare(
+                    "SELECT thread_id, copy_id FROM thread_working_copies WHERE source IN ('created', 'adopted')",
+                )?;
+                let explicit_links: Vec<(String, String)> = lq
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+
+                let mut obs_q = c.prepare(
+                    "SELECT thread_id, copy_id, agent_id, source FROM working_copy_observations ORDER BY observed_at DESC, rowid DESC",
+                )?;
+                let recent_observations: Vec<(String, String, String, String)> = obs_q
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+
+                Ok((
+                    workspace_paths,
+                    managed_owners,
+                    explicit_links,
+                    recent_observations,
+                ))
+            })?;
 
         let mut visible_threads = HashMap::new();
         for t in all_threads {
@@ -842,46 +883,171 @@ impl Supervisor {
             .collect();
         path_list.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
 
-        // Per-worktree thread list with match tier (0 = configured, 1 = created/adopted, 2 = observed).
-        let mut wc_threads: HashMap<String, HashMap<String, u8>> = HashMap::new();
-        for (tid, t) in &visible_threads {
-            let configured = t
-                .worktree_path
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| workspace_paths.get(&t.workspace_id).map(String::as_str));
-            let Some(cwd) = configured else { continue };
-            let canon = std::fs::canonicalize(cwd)
+        let resolve_checkout = |dir: &str| -> Option<String> {
+            let canon = std::fs::canonicalize(dir)
                 .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_else(|_| cwd.to_owned());
+                .unwrap_or_else(|_| dir.to_owned());
             let canon_path = Path::new(&canon);
             for (wc_path, wc_id) in &path_list {
                 if within_same_checkout(canon_path, Path::new(wc_path)) {
-                    wc_threads
-                        .entry(wc_id.clone())
-                        .or_default()
-                        .insert(tid.clone(), 0);
-                    break;
+                    return Some(wc_id.clone());
                 }
             }
-        }
-        for (tid, cid, source) in copy_links {
+            None
+        };
+
+        // Group each visible thread's newest observations inside this repository.
+        // Prefer main-thread observations (agent_id empty) over subagent observations.
+        let mut own_obs_by_thread: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut any_obs_by_thread: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (tid, cid, agent_id, source) in recent_observations {
             if !entries_by_id.contains_key(&cid) || !visible_threads.contains_key(&tid) {
                 continue;
             }
-            let tier = match source.as_str() {
-                "configured" => 0,
-                "created" | "adopted" => 1,
-                _ => 2,
-            };
-            let entry = wc_threads
+            let any_list = any_obs_by_thread.entry(tid.clone()).or_default();
+            if any_list.len() < MAX_OBSERVATIONS_PER_THREAD {
+                any_list.push((cid.clone(), source.clone()));
+            }
+            if agent_id.is_empty() {
+                let own_list = own_obs_by_thread.entry(tid).or_default();
+                if own_list.len() < MAX_OBSERVATIONS_PER_THREAD {
+                    own_list.push((cid, source));
+                }
+            }
+        }
+
+        let is_work_source = |source: &str| {
+            matches!(
+                source,
+                "terminal"
+                    | "command"
+                    | "cwdChanged"
+                    | "commandCwd"
+                    | "controlledCommand"
+                    | "write"
+                    | "edit"
+            )
+        };
+        let primary_repo_id = primary_repo_root.as_ref().map(|(id, _)| id.as_str());
+
+        // Per-worktree thread attribution with match tier:
+        //   0 = the thread's real active checkout:
+        //       - explicit worktree_path (e.g. `pockymoe worktree use`)
+        //       - dedicated linked-worktree workspace cwd (never hijacked back to main repo by reads)
+        //       - for threads inheriting the main checkout: most recent work/delegate worktree
+        //   1 = explicit managed owner or adopted worktree when no tier-0 thread is there
+        let mut wc_threads: HashMap<String, HashMap<String, u8>> = HashMap::new();
+        for (tid, t) in &visible_threads {
+            if let Some(wt) = t.worktree_path.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(wc_id) = resolve_checkout(wt) {
+                    wc_threads.entry(wc_id).or_default().insert(tid.clone(), 0);
+                }
+                continue;
+            }
+
+            let ws_wc = workspace_paths
+                .get(&t.workspace_id)
+                .and_then(|p| resolve_checkout(p));
+
+            // A thread started with its own cwd in a dedicated linked worktree keeps that
+            // worktree even when it reads briefs/docs in the main checkout (G2-02 Beta).
+            if let Some(ref dedicated_wc) = ws_wc {
+                if primary_repo_id != Some(dedicated_wc.as_str()) {
+                    wc_threads
+                        .entry(dedicated_wc.clone())
+                        .or_default()
+                        .insert(tid.clone(), 0);
+                    continue;
+                }
+            }
+
+            let obs = own_obs_by_thread
+                .get(tid)
+                .filter(|list| !list.is_empty())
+                .or_else(|| any_obs_by_thread.get(tid));
+
+            let mut attributed_wc = ws_wc.clone();
+            if let Some(obs_list) = obs {
+                // 1) Strong execution/write observations (terminal, command, cwdChanged, write/edit):
+                // attribute to where the thread most recently ran commands or edited files.
+                let newest_work = obs_list
+                    .iter()
+                    .find(|(_, src)| is_work_source(src.as_str()));
+                let newest_linked_work = obs_list.iter().find(|(cid, src)| {
+                    ws_wc.as_deref() != Some(cid.as_str()) && is_work_source(src.as_str())
+                });
+
+                if let Some((cid, _)) =
+                    newest_work.filter(|(cid, _)| ws_wc.as_deref() != Some(cid.as_str()))
+                {
+                    attributed_wc = Some(cid.clone());
+                } else if t.parent_thread_id.is_some() && newest_linked_work.is_some() {
+                    attributed_wc = newest_linked_work.map(|(cid, _)| cid.clone());
+                } else {
+                    let mut linked_counts: HashMap<&str, (usize, usize)> = HashMap::new();
+                    let mut ws_count = 0usize;
+                    for (recency_idx, (cid, _)) in obs_list.iter().enumerate() {
+                        if ws_wc.as_deref() == Some(cid.as_str()) {
+                            ws_count += 1;
+                        } else {
+                            linked_counts
+                                .entry(cid.as_str())
+                                .and_modify(|(count, _)| *count += 1)
+                                .or_insert((1, recency_idx));
+                        }
+                    }
+
+                    if t.parent_thread_id.is_some() && !linked_counts.is_empty() {
+                        // A delegate that inherited the main checkout and works in a linked
+                        // worktree (G2-02 Gamma) stays attributed to that worktree instead of
+                        // being diluted by reads of briefs/specs in the main repo.
+                        if linked_counts.len() == 1 {
+                            attributed_wc =
+                                linked_counts.keys().next().map(|cid| (*cid).to_owned());
+                        } else if let Some((newest_cid, _)) = obs_list
+                            .first()
+                            .filter(|(cid, _)| ws_wc.as_deref() != Some(cid.as_str()))
+                        {
+                            attributed_wc = Some(newest_cid.clone());
+                        } else if let Some((&best_cid, _)) =
+                            linked_counts.iter().max_by(|(_, (ca, ra)), (_, (cb, rb))| {
+                                ca.cmp(cb).then_with(|| rb.cmp(ra))
+                            })
+                        {
+                            attributed_wc = Some(best_cid.to_owned());
+                        }
+                    } else if let Some((&best_cid, &(best_count, _))) = linked_counts
+                        .iter()
+                        .max_by(|(_, (ca, ra)), (_, (cb, rb))| ca.cmp(cb).then_with(|| rb.cmp(ra)))
+                    {
+                        let total = obs_list.len();
+                        if best_count * 2 > total && best_count > ws_count * 2 && best_count >= 2 {
+                            attributed_wc = Some(best_cid.to_owned());
+                        }
+                    }
+                }
+            }
+
+            if let Some(wc_id) = attributed_wc {
+                wc_threads.entry(wc_id).or_default().insert(tid.clone(), 0);
+            }
+        }
+
+        for (cid, owner_tid) in managed_owners {
+            if !entries_by_id.contains_key(&cid) || !visible_threads.contains_key(&owner_tid) {
+                continue;
+            }
+            wc_threads
                 .entry(cid)
                 .or_default()
-                .entry(tid)
-                .or_insert(tier);
-            if tier < *entry {
-                *entry = tier;
+                .entry(owner_tid)
+                .or_insert(1);
+        }
+        for (tid, cid) in explicit_links {
+            if !entries_by_id.contains_key(&cid) || !visible_threads.contains_key(&tid) {
+                continue;
             }
+            wc_threads.entry(cid).or_default().entry(tid).or_insert(1);
         }
 
         // Assemble ordered working copy items.
@@ -897,10 +1063,10 @@ impl Supervisor {
         for entry in entries_by_id.into_values() {
             let is_selected = entry.id == selected.id;
             let raw_map = wc_threads.remove(&entry.id).unwrap_or_default();
-            let has_primary_or_explicit = raw_map.values().any(|&tier| tier <= 1);
+            let has_primary = raw_map.values().any(|&tier| tier == 0);
             let mut matched: Vec<(u8, pockymoe_protocol::ThreadDto)> = raw_map
                 .into_iter()
-                .filter(|&(_, tier)| !has_primary_or_explicit || tier <= 1)
+                .filter(|&(_, tier)| !has_primary || tier == 0)
                 .filter_map(|(tid, tier)| visible_threads.get(&tid).cloned().map(|t| (tier, t)))
                 .collect();
 
@@ -913,13 +1079,13 @@ impl Supervisor {
             }
 
             matched.sort_by(|(tier_a, a), (tier_b, b)| {
-                (b.id == requested_thread)
-                    .cmp(&(a.id == requested_thread))
+                tier_a
+                    .cmp(tier_b)
                     .then_with(|| {
                         (b.status == "running" || b.status == "recovering")
                             .cmp(&(a.status == "running" || a.status == "recovering"))
                     })
-                    .then_with(|| tier_a.cmp(tier_b))
+                    .then_with(|| (b.id == requested_thread).cmp(&(a.id == requested_thread)))
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
                     .then_with(|| a.id.cmp(&b.id))
             });
@@ -942,6 +1108,16 @@ impl Supervisor {
                 latest_updated,
             });
         }
+
+        let repository_root = match &primary_repo_root {
+            Some((root_id, root_path))
+                if !restrict_to_visible_worktrees
+                    || ordered.iter().any(|item| &item.entry.id == root_id) =>
+            {
+                root_path.clone()
+            }
+            _ => selected.path.clone(),
+        };
 
         ordered.sort_by(|a, b| {
             b.is_selected
@@ -1003,7 +1179,7 @@ impl Supervisor {
                 "threads": threads_json,
             }));
         }
-        Ok(out)
+        Ok((out, repository_root))
     }
 }
 

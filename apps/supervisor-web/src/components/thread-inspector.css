@@ -1,5 +1,7 @@
-/* Right-dock entries: the rail icon carries the thread status mark while a
-   request needs the owner (bubble), migrates (ring) or failed (diamond). */
+/* Right-dock entry and header view switch: the single rail icon carries the
+   highest-priority status mark while a request or schedule needs attention
+   (bubble, ring, diamond; docs/ui-principles.md §6), and the dock header switch
+   carries per-view marks alongside icons and names. */
 .inspector-rail-icon { position: relative; display: inline-grid; place-items: center; width: 18px; height: 18px; flex: none; }
 .inspector-rail-icon > svg { width: 100%; height: 100%; }
 /* In a phone's thread tools menu it lines up with the other items' icons. */
@@ -11,15 +13,60 @@
   border-radius: 50%; background: var(--theme-panel); pointer-events: none;
 }
 .inspector-attention-mark > .matter-status-dot { transform: scale(.85); }
-.inspector-switch { display: flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--theme-surface); }
-.workbench-inspector > header .inspector-switch button { width: 30px; height: 26px; border-radius: 6px; color: var(--theme-fg-muted); }
-.workbench-inspector > header .inspector-switch button svg { width: 15px; height: 15px; }
-.workbench-inspector > header .inspector-switch button[aria-pressed='true'] { background: var(--theme-panel); color: var(--theme-fg); box-shadow: 0 0 0 1px var(--theme-border); }
-.workbench-inspector > header .inspector-switch button:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: 1px; }
-@media (max-width: 639px) {
-  .workbench-inspector > header .inspector-switch button { width: 40px; height: 34px; }
+
+.inspector-switch {
+  display: flex; align-items: center; gap: 2px; padding: 2px;
+  border: 1px solid var(--theme-border); border-radius: 8px;
+  background: var(--theme-surface);
 }
-.workbench-inspector > header > .inspector-switch { flex: none; }
+.workbench-inspector > header > .inspector-switch { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+.workbench-inspector > header .inspector-switch button {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  flex: 1 1 0; width: auto; height: 26px; min-width: 0; padding: 0 8px;
+  border-radius: 6px; font-size: 12px; font-weight: 500; line-height: 1;
+  color: var(--theme-fg-muted); white-space: nowrap;
+}
+@media (hover: hover) {
+  .workbench-inspector > header .inspector-switch button:hover:not([aria-pressed='true']) {
+    color: var(--theme-fg);
+    background: var(--theme-hover);
+  }
+}
+.workbench-inspector > header .inspector-switch button:active { background: var(--theme-hover); }
+.workbench-inspector > header .inspector-switch button[aria-pressed='true'] {
+  background: var(--theme-panel); color: var(--theme-fg); font-weight: 600;
+  box-shadow: 0 0 0 1px var(--theme-border);
+}
+.workbench-inspector > header .inspector-switch button:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: 1px; }
+
+.inspector-switch-icon { display: inline-grid; place-items: center; width: 14px; height: 14px; flex: none; }
+.inspector-switch-icon > svg { width: 14px; height: 14px; }
+.inspector-switch-attention {
+  display: inline-grid; place-items: center; flex: none; pointer-events: none;
+}
+.inspector-switch-attention > .matter-status-dot { transform: scale(.85); }
+.inspector-switch-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* On narrow docks and phones, tighten padding while keeping one single header
+   row in DOM order (switch -> Close, no CSS order jumps). Phone buttons stay
+   40px tall for touch targets (docs/ui-principles.md §10). */
+@container inspector-header (max-width: 420px) {
+  .workbench-inspector > header .inspector-switch button {
+    gap: 4px; padding: 0 6px;
+  }
+}
+
+@media (max-width: 639px) {
+  .workbench-inspector > header .inspector-switch button {
+    flex: 1 1 auto; width: auto; height: 40px; min-height: 40px; gap: 4px; padding: 0 6px; font-size: 12px;
+  }
+}
+
+:root[data-theme-preset='terminal'] .inspector-switch,
+:root[data-theme-preset='terminal'] .workbench-inspector > header .inspector-switch button {
+  border-radius: 0;
+}
+
 /* A plugin's web panel fills the dock body; its frame scrolls itself. */
 .workbench-inspector-body > .web-panel-view { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .workbench-inspector-body > .web-panel-view > iframe { flex: 1; min-height: 0; background: var(--theme-panel); }

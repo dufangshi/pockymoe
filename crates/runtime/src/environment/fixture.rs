@@ -107,7 +107,16 @@ pub async fn api_fixture() -> (
                     state.calls.push((route.into(), payload.clone()));
                     match route {
                         "/api/project.all" => {
-                            json!([{"environments":[{"environmentId":"fixture-env"}]}])
+                            json!([{"name":"Default","projectId":"proj-default","environments":[{"environmentId":"fixture-env","isDefault":true}]}])
+                        }
+                        "/api/project.create" => {
+                            json!({
+                                "project":{"projectId":"proj-pockymoe","name":payload["name"]},
+                                "environment":{"environmentId":"env-pockymoe","name":"production","isDefault":true}
+                            })
+                        }
+                        "/api/environment.create" => {
+                            json!({"environmentId":"env-pockymoe-created","name":payload["name"]})
                         }
                         "/api/environment.one" => {
                             let entries = state.compose.iter().filter(|_| !state.hide_compose)

@@ -218,7 +218,7 @@ export function ConnectionCatalog({
   return (
     <section className="min-w-0" aria-label={translate('settings.connTitle')}>
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-[13px] font-semibold">
+        <h3 className="settings-section-title">
           {translate('settings.connTitle')}
         </h3>
         <div className="flex gap-1.5">

@@ -4,6 +4,7 @@
  * friendly rule <-> trigger conversion. Pure, so the page and its tests share it.
  */
 import type {
+  AutomationBatchItemResultDto,
   AutomationDefinition,
   AutomationRunDto,
   AutomationTrigger,
@@ -180,6 +181,29 @@ export function needsAttention(row: ScheduleRow): boolean {
   return failedRun(a.lastRun);
 }
 
+/** Scope device loads down to one thread (for the thread dock's "This thread" view). */
+export function scopeLoadsToThread(loads: DeviceLoad[], deviceKey: string, threadId: string): DeviceLoad[] {
+  const matches = (a: DeviceAutomationDto) => a.threadId === threadId || a.thread?.id === threadId;
+  return loads
+    .filter(load => load.device.key === deviceKey)
+    .map(load => {
+      if (load.status === 'ok') return { ...load, automations: load.automations.filter(matches) };
+      if (load.cached) return { ...load, cached: { ...load.cached, automations: load.cached.automations.filter(matches) } };
+      return load;
+    });
+}
+
+/** Attention mark for a device's schedules: failed run ('failed') beats paused-with-reason / orphan ('waiting'). */
+export function schedulesAttentionStatus(automations: DeviceAutomationDto[]): 'failed' | 'waiting' | undefined {
+  let waiting = false;
+  for (const a of automations) {
+    if (a.state === 'cancelled') continue;
+    if (failedRun(a.lastRun)) return 'failed';
+    if (!a.thread || (a.state === 'paused' && Boolean(pauseReason(a.error)))) waiting = true;
+  }
+  return waiting ? 'waiting' : undefined;
+}
+
 export function matchesScheduleFilter(row: ScheduleRow, filter: ScheduleFilter): boolean {
   switch (filter) {
     case 'all': return true;
@@ -236,11 +260,153 @@ export function filterScheduleView(view: ScheduleView, filter: ScheduleFilter, q
   return { pinned, groups, matchedCount, filtering: true };
 }
 
+const KNOWN_AUTOMATION_ERROR_CODES = new Set([
+  'targetUnavailable',
+  'sourceUnavailable',
+  'userStop',
+  'invalidTrigger',
+  'pluginSettingsDisabled',
+  'pluginDisabled',
+  'pluginDisabledOrUnavailable',
+  'maxLateness',
+  'maxLatenessOrMissedRun',
+  'automationPaused',
+  'queueRemoved',
+  'threadDeleted',
+  'threadClosed',
+  'nativeConflict',
+  'alreadyCancelled',
+  'notFound',
+  'resumeRefused',
+]);
+
+/** Translate any known device automation or run error code; pass human sentences through. */
+export function automationErrorMessage(
+  error: string | null | undefined,
+  errorCode?: string | null,
+): string | null {
+  if (errorCode && KNOWN_AUTOMATION_ERROR_CODES.has(errorCode)) {
+    return translate(`schedules.reason.${errorCode}` as TranslationKey);
+  }
+  if (!error) return null;
+  const trimmed = error.trim();
+  if (!trimmed) return null;
+  if (KNOWN_AUTOMATION_ERROR_CODES.has(trimmed)) {
+    return translate(`schedules.reason.${trimmed}` as TranslationKey);
+  }
+  const colon = trimmed.indexOf(':');
+  if (colon > 0) {
+    const prefix = trimmed.slice(0, colon).trim();
+    if (KNOWN_AUTOMATION_ERROR_CODES.has(prefix)) {
+      return translate(`schedules.reason.${prefix}` as TranslationKey);
+    }
+  }
+  return trimmed;
+}
+
 /** A paused rule's reason in words; null when the owner paused it. */
 export function pauseReason(error: string | null): string | null {
-  if (!error) return null;
-  const known = ['targetUnavailable', 'sourceUnavailable', 'userStop', 'invalidTrigger'];
-  return known.includes(error) ? translate(`schedules.reason.${error}` as TranslationKey) : error;
+  return automationErrorMessage(error);
+}
+
+/** Whether a row belongs to an online, live-loaded device and can enter bulk selection. */
+export function isRowSelectable(row: ScheduleRow): boolean {
+  return !row.stale && row.device.online;
+}
+
+/** Whether a row's enable switch can pause or resume it. */
+export function canToggleRow(row: ScheduleRow): boolean {
+  if (row.stale || !row.device.online) return false;
+  if (!row.automation.thread) return false;
+  if (row.automation.thread.closed && row.automation.state !== 'enabled') return false;
+  return true;
+}
+
+/** Whether a row can be cancelled (includes closed and deleted-thread rows on online devices). */
+export function canCancelRow(row: ScheduleRow): boolean {
+  return !row.stale && row.device.online;
+}
+
+/** Every live, selectable row across the view whose target thread no longer exists. */
+export function deletedThreadRows(view: ScheduleView): ScheduleRow[] {
+  const rows: ScheduleRow[] = [];
+  for (const item of view.pinned) {
+    if (!isMissingPin(item) && isRowSelectable(item) && !item.automation.thread) rows.push(item);
+  }
+  for (const group of view.groups) {
+    for (const row of group.rows) {
+      if (isRowSelectable(row) && !row.automation.thread) rows.push(row);
+    }
+  }
+  return rows;
+}
+
+/** Visible selectable rows in visual order (pinned first, then each device section). */
+export function visibleSelectableRows(filtered: FilteredScheduleView): ScheduleRow[] {
+  const rows: ScheduleRow[] = [];
+  for (const item of filtered.pinned) {
+    if (!isMissingPin(item) && isRowSelectable(item)) rows.push(item);
+  }
+  for (const group of filtered.groups) {
+    for (const row of group.rows) {
+      if (isRowSelectable(row)) rows.push(row);
+    }
+  }
+  return rows;
+}
+
+/** Inclusive range of row keys between `anchorKey` and `targetKey` in visual order. */
+export function rangeSelectKeys(orderedKeys: string[], anchorKey: string | null, targetKey: string): string[] {
+  const end = orderedKeys.indexOf(targetKey);
+  if (end < 0) return [];
+  if (!anchorKey) return [targetKey];
+  const start = orderedKeys.indexOf(anchorKey);
+  if (start < 0) return [targetKey];
+  const lo = Math.min(start, end);
+  const hi = Math.max(start, end);
+  return orderedKeys.slice(lo, hi + 1);
+}
+
+/** Confirmation body describing how many schedules will be cancelled and on which devices. */
+export function formatBulkCancelDescription(rows: ScheduleRow[]): string {
+  const byDevice = new Map<string, { name: string; count: number }>();
+  for (const row of rows) {
+    const existing = byDevice.get(row.device.key);
+    if (existing) existing.count += 1;
+    else byDevice.set(row.device.key, { name: row.device.name, count: 1 });
+  }
+  const entries = [...byDevice.values()];
+  if (entries.length <= 1) {
+    const deviceName = entries[0]?.name ?? translate('schedules.thisDevice');
+    return translate('schedules.bulkCancelBodyOneDevice', { count: rows.length, value1: deviceName });
+  }
+  const sep = getLocale() === 'zh-CN' ? '、' : ', ';
+  const summary = entries
+    .map(entry => translate('schedules.bulkDeviceCount', { value1: entry.name, count: entry.count }))
+    .join(sep);
+  return translate('schedules.bulkCancelBodyManyDevices', {
+    value1: rows.length,
+    value2: entries.length,
+    value3: summary,
+  });
+}
+
+/** Null when a batch item succeeded; otherwise the translated failure reason for its ErrorMark. */
+export function batchItemFailureReason(
+  op: 'cancel' | 'pause' | 'resume',
+  item: AutomationBatchItemResultDto,
+): string | null {
+  if (op === 'cancel' && (item.status === 'cancelled' || item.status === 'alreadyCancelled' || item.status === 'notFound')) {
+    return null;
+  }
+  if (op === 'pause' && (item.status === 'paused' || item.status === 'alreadyPaused')) {
+    return null;
+  }
+  if (op === 'resume' && (item.status === 'resumed' || item.status === 'alreadyEnabled')) {
+    return null;
+  }
+  const fallbackCode = item.errorCode ?? (KNOWN_AUTOMATION_ERROR_CODES.has(item.status) ? item.status : null);
+  return automationErrorMessage(item.error, fallbackCode) ?? translate('schedules.actionFailed');
 }
 
 const pad = (n: number) => String(n).padStart(2, '0');

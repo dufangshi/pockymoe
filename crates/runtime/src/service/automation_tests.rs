@@ -1393,3 +1393,184 @@ async fn device_list_covers_every_thread_with_context_and_upcoming_runs() {
         3
     );
 }
+
+#[tokio::test]
+async fn batch_cancel_handles_live_closed_deleted_and_mixed_batches() {
+    let (_dir, s, live_t) = setup().await;
+    let closed_t = child(&s, &live_t).await;
+    let deleted_t = child(&s, &live_t).await;
+
+    let a_live = s
+        .automation_create(&live_t, hourly(notice()), None)
+        .unwrap();
+    let a_closed = s
+        .automation_create(&closed_t, hourly(notice()), None)
+        .unwrap();
+    let a_deleted = s
+        .automation_create(&deleted_t, hourly(notice()), None)
+        .unwrap();
+    let a_already = s
+        .automation_create(&live_t, hourly(notice()), None)
+        .unwrap();
+
+    let id_live = a_live["id"].as_str().unwrap().to_string();
+    let id_closed = a_closed["id"].as_str().unwrap().to_string();
+    let id_deleted = a_deleted["id"].as_str().unwrap().to_string();
+    let id_already = a_already["id"].as_str().unwrap().to_string();
+
+    // Queue a pending run on the deleted-thread automation before deleting the thread.
+    s.automation_run_now(&deleted_t, &id_deleted, None).unwrap();
+    s.automation_control(&live_t, &id_already, "cancel")
+        .unwrap();
+
+    // Close one thread and delete the other.
+    s.close_agent_thread(Some(&live_t), &closed_t, false)
+        .unwrap();
+    s.delete_thread(&deleted_t).unwrap();
+
+    let listed_before = s.automation_list_device(false).unwrap();
+    let before_items = listed_before["automations"].as_array().unwrap();
+    assert_eq!(before_items.len(), 3);
+    assert!(before_items.iter().find(|i| i["id"] == id_deleted).unwrap()["thread"].is_null());
+
+    // One mixed batch: live, closed, deleted, alreadyCancelled, notFound, plus a duplicate.
+    let res = s
+        .automation_batch_cancel(&[
+            id_live.clone(),
+            id_closed.clone(),
+            id_deleted.clone(),
+            id_already.clone(),
+            "missing-id".into(),
+            id_deleted.clone(),
+        ])
+        .unwrap();
+    assert_eq!(
+        res["results"],
+        json!([
+            {"id": id_live, "status": "cancelled"},
+            {"id": id_closed, "status": "cancelled"},
+            {"id": id_deleted, "status": "cancelled"},
+            {"id": id_already, "status": "alreadyCancelled"},
+            {"id": "missing-id", "status": "notFound"},
+            {"id": id_deleted, "status": "alreadyCancelled"},
+        ])
+    );
+
+    // Every non-cancelled automation is gone from the default list, and pending runs were cancelled.
+    assert_eq!(
+        s.automation_list_device(false).unwrap()["automations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let pending_left: i64 = s
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM automation_runs WHERE automation_id=?1 AND state IN ('due','queued')",
+                [&id_deleted],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(pending_left, 0);
+
+    // Cap of 200 IDs is enforced.
+    let too_many: Vec<String> = (0..201).map(|i| format!("id-{i}")).collect();
+    assert!(s.automation_batch_cancel(&too_many).is_err());
+}
+
+#[tokio::test]
+async fn batch_pause_and_resume_validate_each_id() {
+    let (_dir, s, live_t) = setup().await;
+    let closed_t = child(&s, &live_t).await;
+    let deleted_t = child(&s, &live_t).await;
+
+    let a_live = s
+        .automation_create(&live_t, hourly(notice()), None)
+        .unwrap();
+    let a_live_keep_on = s
+        .automation_create(&live_t, hourly(notice()), None)
+        .unwrap();
+    let a_closed = s
+        .automation_create(&closed_t, hourly(notice()), None)
+        .unwrap();
+    let a_deleted = s
+        .automation_create(&deleted_t, hourly(notice()), None)
+        .unwrap();
+    let a_cancelled = s
+        .automation_create(&live_t, hourly(notice()), None)
+        .unwrap();
+
+    let id_live = a_live["id"].as_str().unwrap().to_string();
+    let id_on = a_live_keep_on["id"].as_str().unwrap().to_string();
+    let id_closed = a_closed["id"].as_str().unwrap().to_string();
+    let id_deleted = a_deleted["id"].as_str().unwrap().to_string();
+    let id_cancelled = a_cancelled["id"].as_str().unwrap().to_string();
+
+    s.automation_control(&live_t, &id_cancelled, "cancel")
+        .unwrap();
+    // Simulate a paused row with a plugin error reason to verify batch pause preserves it.
+    s.db.with(|c| {
+        c.execute(
+            "UPDATE automations SET state='paused', error='pluginSettingsDisabled', next_run_at=NULL WHERE id=?1",
+            [&id_closed],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // Pause batch: live pauses, already-paused keeps error reason, deleted pauses, cancelled refused, missing notFound.
+    let paused = s
+        .automation_batch_pause(&[
+            id_live.clone(),
+            id_closed.clone(),
+            id_deleted.clone(),
+            id_cancelled.clone(),
+            "missing".into(),
+        ])
+        .unwrap();
+    assert_eq!(paused["results"][0]["status"], "paused");
+    assert_eq!(paused["results"][1]["status"], "alreadyPaused");
+    assert_eq!(paused["results"][2]["status"], "paused");
+    assert_eq!(paused["results"][3]["status"], "alreadyCancelled");
+    assert_eq!(paused["results"][4]["status"], "notFound");
+    assert_eq!(
+        s.automation_show(&closed_t, &id_closed).unwrap()["error"],
+        "pluginSettingsDisabled"
+    );
+
+    // Now close closed_t and delete deleted_t, then test batch resume across all states.
+    s.close_agent_thread(Some(&live_t), &closed_t, false)
+        .unwrap();
+    s.delete_thread(&deleted_t).unwrap();
+
+    let resumed = s
+        .automation_batch_resume(&[
+            id_live.clone(),
+            id_on.clone(),
+            id_closed.clone(),
+            id_deleted.clone(),
+            id_cancelled.clone(),
+            "missing".into(),
+        ])
+        .unwrap();
+    assert_eq!(resumed["results"][0]["status"], "resumed");
+    assert_eq!(resumed["results"][1]["status"], "alreadyEnabled");
+    assert_eq!(resumed["results"][2]["status"], "refused");
+    assert_eq!(resumed["results"][2]["errorCode"], "threadClosed");
+    assert_eq!(resumed["results"][3]["status"], "refused");
+    assert_eq!(resumed["results"][3]["errorCode"], "threadDeleted");
+    assert_eq!(resumed["results"][4]["status"], "alreadyCancelled");
+    assert_eq!(resumed["results"][5]["status"], "notFound");
+
+    assert_eq!(
+        s.automation_show(&live_t, &id_live).unwrap()["state"],
+        "enabled"
+    );
+    assert_eq!(
+        s.automation_show(&closed_t, &id_closed).unwrap()["state"],
+        "paused"
+    );
+}

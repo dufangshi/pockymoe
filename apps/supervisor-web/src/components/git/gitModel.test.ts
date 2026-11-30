@@ -4,11 +4,17 @@ import type { GitStatus, TurnCheckpoint } from '../../lib/gitApi';
 import {
   branchRowBadge,
   buildGitActionMenuItems,
+  buildWorkingCopyGroups,
+  conflictedPathsFromStatus,
   detectDefaultBranch,
   formatCheckpointUnavailableReason,
+  formatCopyBranchLabel,
+  formatGenerationSourceLabel,
   formatGitTime,
   formatTurnScopeLabel,
   groupWorkingTreeFiles,
+  isConflictedStatus,
+  relativePathToRepoParent,
   resolveCommitButton,
   resolvePrimaryGitAction,
 } from './gitModel';
@@ -58,7 +64,7 @@ describe('resolvePrimaryGitAction', () => {
       hasRepository: true,
       status: status({ branch: null }),
       expectedKind: 'disabled',
-      expectedLabel: '分离头指针',
+      expectedLabel: '游离 HEAD',
       expectedDisabled: true,
       hasReason: true,
     },
@@ -194,7 +200,7 @@ describe('buildGitActionMenuItems', () => {
     expect(byId.push!.label).toBe('发布分支');
     expect(byId.push!.disabled).toBe(false);
     expect(byId.stashPush!.disabled).toBe(false);
-    expect(byId.stashPop!.label).toBe('恢复储藏 (3)');
+    expect(byId.stashPop!.label).toBe('弹出储藏 (3)');
     expect(byId.stashPop!.disabled).toBe(false);
   });
 });
@@ -209,7 +215,7 @@ describe('resolveCommitButton', () => {
     expect(resolveCommitButton({ stagedCount: 0, unstagedCount: 1, message: '', mode: 'commit' }))
       .toMatchObject({ label: '提交全部 1 个文件', disabled: true, willStageAll: true });
     expect(resolveCommitButton({ stagedCount: 0, unstagedCount: 0, message: 'msg', mode: 'commit' }))
-      .toMatchObject({ label: '提交', disabled: true, disabledReason: '没有可提交的更改。' });
+      .toMatchObject({ label: '提交', disabled: true, disabledReason: '没有可提交的改动。' });
     expect(resolveCommitButton({ stagedCount: 0, unstagedCount: 0, message: 'edit msg', mode: 'amend' }))
       .toEqual({ label: '修订上次提交', disabled: false, willStageAll: false });
   });
@@ -241,6 +247,79 @@ describe('groupWorkingTreeFiles', () => {
       ['worktree:new.ts', 'untracked', 8],
     ]);
   });
+
+  it('disables commit and primary actions when conflicted or offline', () => {
+    setLocale('zh-CN');
+    expect(isConflictedStatus('U', 'U')).toBe(true);
+    expect(isConflictedStatus('A', 'A')).toBe(true);
+    expect(isConflictedStatus('D', 'D')).toBe(true);
+    expect(isConflictedStatus('M', 'M')).toBe(false);
+
+    const conflictedStatus = status({
+      operation: 'merge',
+      conflicted: ['conflict.ts'],
+      files: [
+        { path: 'conflict.ts', indexStatus: 'U', worktreeStatus: 'U' },
+        { path: 'other.ts', indexStatus: 'M', worktreeStatus: ' ' },
+      ],
+    });
+    expect(conflictedPathsFromStatus(conflictedStatus)).toEqual(['conflict.ts']);
+    const primaryConflicted = resolvePrimaryGitAction({ hasRepository: true, status: conflictedStatus });
+    expect(primaryConflicted.disabled).toBe(true);
+    expect(primaryConflicted.reason).toContain('冲突');
+
+    const primaryOffline = resolvePrimaryGitAction({
+      hasRepository: true,
+      status: status({ ahead: 2 }),
+      offline: true,
+    });
+    expect(primaryOffline.disabled).toBe(true);
+    expect(primaryOffline.reason).toContain('离线');
+
+    const offlineItems = buildGitActionMenuItems({ hasRepository: true, status: status({ ahead: 2 }), offline: true });
+    expect(offlineItems.every(item => item.disabled && item.disabledReason?.includes('离线'))).toBe(true);
+
+    expect(resolveCommitButton({
+      stagedCount: 1,
+      unstagedCount: 0,
+      conflictedCount: 1,
+      message: 'merge',
+      mode: 'commit',
+    })).toMatchObject({ disabled: true, disabledReason: '还有 1 个冲突文件未解决，暂不可提交。' });
+
+    expect(resolveCommitButton({
+      stagedCount: 1,
+      unstagedCount: 0,
+      message: 'fix',
+      mode: 'commit',
+      offline: true,
+    })).toMatchObject({ disabled: true, disabledReason: '设备已离线，暂不可执行此操作。' });
+  });
+
+  it('keeps conflicted UU/AA/DD files strictly in conflicted group and out of staged/unstaged', () => {
+    const patchStat = (path: string, additions: number): PatchFile => ({
+      path, binary: false, created: false, removed: false, additions, deletions: 0, lines: [],
+    });
+    const result = groupWorkingTreeFiles(
+      status({
+        operation: 'merge',
+        conflicted: ['a.ts', 'b.ts'],
+        files: [
+          { path: 'a.ts', indexStatus: 'U', worktreeStatus: 'U' },
+          { path: 'b.ts', indexStatus: 'A', worktreeStatus: 'A' },
+          { path: 'c.ts', indexStatus: 'D', worktreeStatus: 'D' },
+          { path: 'staged.ts', indexStatus: 'M', worktreeStatus: ' ' },
+          { path: 'unstaged.ts', indexStatus: ' ', worktreeStatus: 'M' },
+        ],
+      }),
+      new Map([['staged.ts', patchStat('staged.ts', 3)]]),
+      new Map([['unstaged.ts', patchStat('unstaged.ts', 4)]]),
+    );
+    expect(result.conflicted.map(f => f.path)).toEqual(['a.ts', 'b.ts', 'c.ts']);
+    expect(result.staged.map(f => f.path)).toEqual(['staged.ts']);
+    expect(result.unstaged.map(f => f.path)).toEqual(['unstaged.ts']);
+    expect(result.totalUnique).toBe(5);
+  });
 });
 
 describe('branch badges, checkpoint reasons, and scope formatting', () => {
@@ -261,10 +340,10 @@ describe('branch badges, checkpoint reasons, and scope formatting', () => {
 
   it('translates runtime English checkpoint-unavailable reasons', () => {
     setLocale('zh-CN');
-    expect(formatCheckpointUnavailableReason('Turn statistics unavailable')).toBe('这一轮没有记录工作副本快照。');
+    expect(formatCheckpointUnavailableReason('Turn statistics unavailable')).toBe('这一轮没有记录工作目录快照。');
     expect(formatCheckpointUnavailableReason('Working copy first observed after the turn started')).toContain('本轮开始后');
     setLocale('en');
-    expect(formatCheckpointUnavailableReason('Turn statistics unavailable')).toContain('No working-copy snapshot');
+    expect(formatCheckpointUnavailableReason('Turn statistics unavailable')).toContain('No working-directory snapshot');
   });
 
   it('formats turn scope labels with 24-hour time and stats', () => {
@@ -287,5 +366,141 @@ describe('branch badges, checkpoint reasons, and scope formatting', () => {
     const older = formatTurnScopeLabel(turn, 'wc-1', false, now);
     expect(older.primary).toBe('第 2 轮');
     expect(formatGitTime('2026-11-29T09:05:00', now)).toBe('09:05');
+  });
+
+  it('formats resolved text generation sources for Codex, Claude, upstream connections, and fallback', () => {
+    setLocale('zh-CN');
+    expect(formatGenerationSourceLabel({ source: 'auto', resolved: { kind: 'codex' } })).toBe('Codex');
+    expect(formatGenerationSourceLabel({ source: 'claude', resolved: { kind: 'claude' } })).toBe('Claude');
+    expect(formatGenerationSourceLabel({
+      source: 'upstream',
+      resolved: { kind: 'upstream', connectionName: 'OpenRouter', model: 'gpt-5-mini' },
+    })).toBe('OpenRouter (gpt-5-mini)');
+    expect(formatGenerationSourceLabel({ source: 'auto' })).toBe('Codex / Claude');
+    expect(formatGenerationSourceLabel({ source: 'upstream' })).toBe('已保存的模型连接');
+    expect(formatGenerationSourceLabel(undefined)).toBe('');
+  });
+
+  it('formats relative paths and detached HEAD labels for working directories', () => {
+    setLocale('zh-CN');
+    expect(relativePathToRepoParent('/home/ubuntu/dev/remoteCodex', '/home/ubuntu/dev/remoteCodex')).toBe('remoteCodex');
+    expect(relativePathToRepoParent('/home/ubuntu/dev/remoteCodex.worktrees/schedules-ui', '/home/ubuntu/dev/remoteCodex')).toBe('remoteCodex.worktrees/schedules-ui');
+    expect(relativePathToRepoParent('/tmp/audit-thread-ui', '/home/ubuntu/dev/remoteCodex')).toBe('/tmp/audit-thread-ui');
+
+    expect(formatCopyBranchLabel({ branch: 'main', head: 'abc1234567' })).toEqual({ label: 'main', detached: false });
+    expect(formatCopyBranchLabel({ branch: null, head: 'abc1234567' })).toEqual({ label: '游离 HEAD abc1234', detached: true });
+    expect(formatCopyBranchLabel({ branch: null, head: null })).toEqual({ label: '游离 HEAD', detached: true });
+  });
+
+  it('groups working copies by repository with workspace first, primary first, last-use order, and missing last', () => {
+    setLocale('en');
+    const groups = buildWorkingCopyGroups(
+      {
+        configuredCwd: '/home/ubuntu/dev/remoteCodex.worktrees/schedules-ui',
+        primaryWorkingCopyId: 'wc-primary',
+        workingCopies: [
+          {
+            id: 'wc-ext',
+            repositoryId: 'repo-ext',
+            repositoryPath: '/home/ubuntu/dev/remoteCodex/.scratch/t3code',
+            repositoryName: 't3code',
+            path: '/home/ubuntu/dev/remoteCodex/.scratch/t3code',
+            branch: 'main',
+            head: '9999999',
+            defaultBranch: 'main',
+            managed: false,
+            source: 'observed',
+            lastObservedAt: '2026-11-30T04:00:00Z',
+            exists: true,
+          },
+          {
+            id: 'wc-missing',
+            repositoryId: 'repo-main',
+            repositoryPath: '/home/ubuntu/dev/remoteCodex',
+            repositoryName: 'remoteCodex',
+            path: '/home/ubuntu/dev/remoteCodex.worktrees/old-deleted',
+            branch: null,
+            head: null,
+            defaultBranch: 'main',
+            managed: false,
+            source: 'observed',
+            lastObservedAt: '2026-11-30T05:00:00Z',
+            exists: false,
+          },
+          {
+            id: 'wc-main',
+            repositoryId: 'repo-main',
+            repositoryPath: '/home/ubuntu/dev/remoteCodex',
+            repositoryName: 'remoteCodex',
+            path: '/home/ubuntu/dev/remoteCodex',
+            branch: 'main',
+            head: '1111111',
+            defaultBranch: 'main',
+            managed: false,
+            source: 'observed',
+            lastObservedAt: '2026-11-30T01:00:00Z',
+            exists: true,
+          },
+          {
+            id: 'wc-recent',
+            repositoryId: 'repo-main',
+            repositoryPath: '/home/ubuntu/dev/remoteCodex',
+            repositoryName: 'remoteCodex',
+            path: '/home/ubuntu/dev/remoteCodex.worktrees/settings-polish',
+            branch: null,
+            head: 'abc1234999',
+            defaultBranch: 'main',
+            managed: false,
+            source: 'observed',
+            lastObservedAt: '2026-11-30T03:00:00Z',
+            exists: true,
+          },
+          {
+            id: 'wc-primary',
+            repositoryId: 'repo-main',
+            repositoryPath: '/home/ubuntu/dev/remoteCodex',
+            repositoryName: 'remoteCodex',
+            path: '/home/ubuntu/dev/remoteCodex.worktrees/schedules-ui',
+            branch: 'agent/git-panel3',
+            head: '2222222',
+            defaultBranch: 'main',
+            managed: true,
+            source: 'configured',
+            lastObservedAt: null,
+            exists: true,
+          },
+        ],
+        observations: [],
+      },
+      {
+        dirtyCounts: new Map([['wc-primary', 4]]),
+        includeMissing: true,
+      },
+    );
+
+    expect(groups.map(g => g.name)).toEqual(['remoteCodex', 't3code']);
+    expect(groups[0]!.isWorkspace).toBe(true);
+    expect(groups[1]!.isWorkspace).toBe(false);
+    expect(groups[0]!.copies.map(c => c.copy.id)).toEqual(['wc-primary', 'wc-recent', 'wc-main', 'wc-missing']);
+    expect(groups[0]!.copies[0]!.isPrimary).toBe(true);
+    expect(groups[0]!.copies[0]!.uncommittedFiles).toBe(4);
+    expect(groups[0]!.copies[1]!.branchLabel).toBe('Detached HEAD abc1234');
+    expect(groups[0]!.copies[2]!.isDefaultBranch).toBe(true);
+    expect(groups[0]!.copies[3]!.exists).toBe(false);
+
+    // When includeMissing is false (read-only / older device without forget), missing entries are hidden.
+    const hidden = buildWorkingCopyGroups(
+      {
+        configuredCwd: '/home/ubuntu/dev/remoteCodex',
+        primaryWorkingCopyId: 'wc-main',
+        workingCopies: [
+          { id: 'wc-main', repositoryId: 'repo-main', path: '/home/ubuntu/dev/remoteCodex', branch: 'main', head: '111', managed: false, source: 'configured', lastObservedAt: null, exists: true },
+          { id: 'wc-gone', repositoryId: 'repo-main', path: '/tmp/gone', branch: null, head: null, managed: false, source: 'observed', lastObservedAt: null, exists: false },
+        ],
+        observations: [],
+      },
+      { includeMissing: false },
+    );
+    expect(hidden[0]!.copies.map(c => c.copy.id)).toEqual(['wc-main']);
   });
 });

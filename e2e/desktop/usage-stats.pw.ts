@@ -1,27 +1,190 @@
 import { expect, test, type Page } from '@playwright/test';
 import { hardware, seed } from './fixtures';
-import type { StatsRange, StatsSummary } from '../../apps/supervisor-web/src/desktop/devices/model';
+import type { SeriesGranularity, StatsRange, StatsSummary } from '../../apps/supervisor-web/src/desktop/devices/model';
 
 const evidence = process.env.DESKTOP_EVIDENCE_DIR ?? '.scratch/usage-stats';
 const shotsDir = process.env.USAGE_SHOTS_DIR ?? '.scratch/shots';
+const windowShotsDir = process.env.WINDOW_SHOTS_DIR ?? '.scratch/shots-windows';
+
+// Just after midnight in America/Toronto (2026-11-30 00:07:23 EST, UTC-5):
+// proves rolling 1h/24h/7d stay populated across the midnight boundary instead of resetting empty.
+const FIXED_NOW_ISO = '2026-11-30T05:07:23Z';
+const FIXED_NOW_MS = Date.parse(FIXED_NOW_ISO);
+const EST_OFFSET_MS = -5 * 3600_000;
 
 const richAccount = { id: 'usage-rich', username: 'Alex', role: 'user', enabled: true, createdAt: '2026-10-01T00:00:00Z' };
 
-function richSummary(range: StatsRange, deviceIndex: number): StatsSummary {
-  const now = new Date();
-  const isToday = range === 'today';
-  const count = isToday ? 1 : range === '7d' ? 7 : range === '30d' ? 30 : 14;
-  const dates = Array.from({ length: count }, (_, i) => {
-    const d = new Date(now);
-    d.setDate(d.getDate() - count + i + 1);
-    return d.toLocaleDateString('en-CA', { timeZone: 'America/Toronto' });
-  });
-  const scale = isToday ? 1 : range === '7d' ? 4 : range === '30d' ? 12 : 20;
+function isoSec(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
 
-  // Device 2 is an older Supervisor (no byThread/byFamily/series/activity/efficiency).
+function estDateKey(ms: number): string {
+  return new Date(ms + EST_OFFSET_MS).toISOString().slice(0, 10);
+}
+
+interface MockBucketSpec {
+  key: string;
+  start: string;
+  end: string;
+  partial?: boolean;
+}
+
+function buildMockWindow(
+  range: StatsRange,
+  customStartIso?: string | null,
+  customEndIso?: string | null,
+): {
+  granularity: SeriesGranularity;
+  buckets: MockBucketSpec[];
+  dates: string[];
+  windowMeta?: StatsSummary['window'];
+} {
+  const endMs = range === 'custom' && customEndIso ? Date.parse(customEndIso) : FIXED_NOW_MS;
+  const endIso = isoSec(endMs);
+
+  const subDay = (startMs: number, stepMs: number, granularity: SeriesGranularity, kind: 'rolling' | 'custom') => {
+    const buckets: MockBucketSpec[] = [];
+    for (let t = startMs; t < endMs; t += stepMs) {
+      const next = Math.min(t + stepMs, endMs);
+      const isPartial = next < t + stepMs;
+      buckets.push({
+        key: isoSec(t),
+        start: isoSec(t),
+        end: isoSec(next),
+        ...(isPartial ? { partial: true } : {}),
+      });
+    }
+    const span = endMs - startMs;
+    const dates = [...new Set(buckets.map(b => estDateKey(Date.parse(b.start))))];
+    return {
+      granularity,
+      buckets,
+      dates,
+      windowMeta: {
+        kind,
+        start: isoSec(startMs),
+        end: endIso,
+        previousStart: isoSec(startMs - span),
+        previousEnd: isoSec(startMs),
+        timeZone: 'America/Toronto',
+      },
+    };
+  };
+
+  if (range === '1h') {
+    // 12 × 5m buckets: 23:10..00:07 EST (last bucket 00:05..00:07 partial, crosses midnight at 00:00)
+    const cur5m = Math.floor(endMs / 300_000) * 300_000;
+    return subDay(cur5m - 11 * 300_000, 300_000, '5m', 'rolling');
+  }
+  if (range === '24h') {
+    // 24 × 1h buckets: 11/29 01:00 .. 11/30 00:07 EST (last bucket 00:00..00:07 partial)
+    const curHour = Math.floor(endMs / 3600_000) * 3600_000;
+    return subDay(curHour - 23 * 3600_000, 3600_000, 'hour', 'rolling');
+  }
+  if (range === '7d') {
+    // 28 × 6h buckets aligned to 00/06/12/18 EST (UTC 05/11/17/23): 11/23 06:00 .. 11/30 00:07 EST
+    const localMs = endMs + EST_OFFSET_MS;
+    const cur6hLocal = Math.floor(localMs / (6 * 3600_000)) * (6 * 3600_000);
+    const cur6hUtc = cur6hLocal - EST_OFFSET_MS;
+    return subDay(cur6hUtc - 27 * 6 * 3600_000, 6 * 3600_000, '6h', 'rolling');
+  }
+  if (range === 'custom') {
+    const startMs = customStartIso ? Date.parse(customStartIso) : endMs - 6 * 3600_000;
+    const spanSecs = Math.max(300, Math.round((endMs - startMs) / 1000));
+    if (spanSecs <= 2 * 3600) {
+      const aligned = Math.floor(startMs / 300_000) * 300_000;
+      return subDay(aligned, 300_000, '5m', 'custom');
+    }
+    if (spanSecs <= 48 * 3600) {
+      const aligned = Math.floor(startMs / 3600_000) * 3600_000;
+      return subDay(aligned, 3600_000, 'hour', 'custom');
+    }
+    if (spanSecs <= 14 * 86400) {
+      const localStart = startMs + EST_OFFSET_MS;
+      const aligned = Math.floor(localStart / (6 * 3600_000)) * (6 * 3600_000) - EST_OFFSET_MS;
+      return subDay(aligned, 6 * 3600_000, '6h', 'custom');
+    }
+    const days = Math.max(1, Math.min(365, Math.ceil(spanSecs / 86400)));
+    const dates = Array.from({ length: days }, (_, i) => estDateKey(endMs - (days - 1 - i) * 86_400_000));
+    const buckets: MockBucketSpec[] = dates.map((d, i) => {
+      const dayStart = Date.parse(`${d}T05:00:00Z`);
+      const next = i === dates.length - 1 ? endMs : dayStart + 86_400_000;
+      return { key: d, start: isoSec(dayStart), end: isoSec(next), ...(i === dates.length - 1 ? { partial: true } : {}) };
+    });
+    return {
+      granularity: 'day',
+      buckets,
+      dates,
+      windowMeta: {
+        kind: 'custom',
+        start: isoSec(startMs),
+        end: endIso,
+        previousStart: isoSec(startMs - (endMs - startMs)),
+        previousEnd: isoSec(startMs),
+        timeZone: 'America/Toronto',
+      },
+    };
+  }
+  if (range === 'today') {
+    const todayDate = estDateKey(endMs);
+    const dayStart = Date.parse(`${todayDate}T05:00:00Z`);
+    const buckets: MockBucketSpec[] = Array.from({ length: 24 }, (_, h) => ({
+      key: String(h).padStart(2, '0'),
+      start: isoSec(dayStart + h * 3600_000),
+      end: isoSec(dayStart + (h + 1) * 3600_000),
+    }));
+    return { granularity: 'hour', buckets, dates: [todayDate] };
+  }
+
+  const count = range === '30d' ? 30 : 14;
+  const dates = Array.from({ length: count }, (_, i) => estDateKey(endMs - (count - 1 - i) * 86_400_000));
+  const buckets: MockBucketSpec[] = dates.map((d, i) => {
+    const dayStart = Date.parse(`${d}T05:00:00Z`);
+    const next = i === dates.length - 1 ? endMs : dayStart + 86_400_000;
+    return {
+      key: d,
+      start: isoSec(dayStart),
+      end: isoSec(next),
+      ...(i === dates.length - 1 ? { partial: true } : {}),
+    };
+  });
+  const firstDayStart = Date.parse(`${dates[0]!}T05:00:00Z`);
+  return {
+    granularity: 'day',
+    buckets,
+    dates,
+    ...(range === '30d'
+      ? {
+          windowMeta: {
+            kind: 'rolling',
+            start: isoSec(firstDayStart),
+            end: endIso,
+            previousStart: isoSec(firstDayStart - (endMs - firstDayStart)),
+            previousEnd: isoSec(firstDayStart),
+            timeZone: 'America/Toronto',
+          },
+        }
+      : {}),
+  };
+}
+
+function richSummary(
+  range: StatsRange,
+  deviceIndex: number,
+  customStartIso?: string | null,
+  customEndIso?: string | null,
+): StatsSummary {
+  const now = new Date(FIXED_NOW_MS);
+  const isToday = range === 'today';
+  const plan = buildMockWindow(range, customStartIso, customEndIso);
+  const { dates, buckets, granularity, windowMeta } = plan;
+  const count = dates.length;
+  const scale = range === '1h' ? 0.22 : range === '24h' || isToday ? 0.9 : range === 'custom' ? 0.7 : range === '7d' ? 1.8 : range === '30d' ? 9 : 16;
+
+  // Device 2 is an older Supervisor (no byThread/byFamily/series/activity/efficiency; only accepts calendar ranges).
   if (deviceIndex === 2) {
     const daily = dates.map(date => ({ date, turns: 3, failed: 0, tokens: 950_000, costUsd: 1.2 }));
-    const hourly = isToday ? Array.from({ length: 24 }, (_, hour) => ({ hour, turns: hour === 14 ? 3 : 0, failed: 0, tokens: hour === 14 ? 950_000 : 0, costUsd: hour === 14 ? 1.2 : 0 })) : undefined;
+    const hourly = isToday ? Array.from({ length: 24 }, (_, hour) => ({ hour, turns: hour === 0 ? 3 : 0, failed: 0, tokens: hour === 0 ? 950_000 : 0, costUsd: hour === 0 ? 1.2 : 0 })) : undefined;
     return {
       range,
       generatedAt: now.toISOString(),
@@ -54,35 +217,46 @@ function richSummary(range: StatsRange, deviceIndex: number): StatsSummary {
   }
 
   const m = deviceIndex === 0 ? 1 : 0.55;
-  const mul = (v: number) => Math.round(v * m * scale);
-  const fmul = (v: number) => Number((v * m * scale).toFixed(2));
+  const mul = (v: number, factor = 1) => Math.round(v * m * scale * factor);
+  const fmul = (v: number, factor = 1) => Number((v * m * scale * factor).toFixed(2));
 
-  const bucketKeys = isToday
-    ? Array.from({ length: 24 }, (_, h) => String(h).padStart(2, '0'))
-    : dates;
-
-  const series = bucketKeys.map((key, idx) => {
-    const active = isToday ? idx >= 9 && idx <= 21 : true;
-    // Intentional zero-input gap for Claude on bucket index 3 (in 7d/30d) and hour 13 (today)
+  const series = buckets.map((spec, idx) => {
+    // Realistic activity patterns per window, with explicit zero buckets kept intact (not dropped)
+    // and a visibly smaller partial final bucket right after midnight.
+    const active = range === '1h'
+      ? idx !== 2 && idx !== 7
+      : range === '24h'
+        ? idx === 0 || (idx >= 6 && idx <= 23)
+        : isToday
+          ? idx >= 9 && idx <= 21
+          : true;
+    const shapeFactor = spec.partial
+      ? 0.34
+      : range === '24h'
+        ? 0.55 + 0.65 * Math.abs(Math.sin((idx + 2) * 0.42))
+        : range === '1h'
+          ? 0.5 + 0.7 * Math.abs(Math.cos(idx * 0.55))
+          : 0.65 + 0.5 * ((idx * 3) % 5) / 4;
+    // Intentional zero-input gap for Claude on bucket index 3 (in 7d/30d) and hour 13 (24h/today)
     // so the cache hit rate curve visibly breaks instead of interpolating through missing data.
-    const claudeGap = isToday ? idx === 13 || idx === 14 : idx === 3;
-    const geminiGap = isToday ? idx === 11 : idx === 1;
-    const gptActive = active && (isToday ? idx % 2 === 0 : idx !== 2);
+    const claudeGap = isToday ? idx === 13 || idx === 14 : range === '24h' ? idx === 12 || idx === 13 : range === '1h' ? idx === 5 : idx === 3;
+    const geminiGap = isToday ? idx === 11 : range === '24h' ? idx === 9 : range === '1h' ? idx === 4 : idx === 1;
+    const gptActive = active && (isToday ? idx % 2 === 0 : range === '24h' ? idx !== 8 && idx !== 15 : idx !== 2);
 
-    const claudeIn = active && !claudeGap ? mul(8_500_000) : 0;
+    const claudeIn = active && !claudeGap ? mul(8_500_000, shapeFactor) : 0;
     const claudeCached = Math.round(claudeIn * (0.82 + ((idx % 4) * 0.03)));
-    const claudeOut = active && !claudeGap ? mul(900_000) : 0;
-    const claudeCost = active && !claudeGap ? fmul(4.8) : 0;
+    const claudeOut = active && !claudeGap ? mul(900_000, shapeFactor) : 0;
+    const claudeCost = active && !claudeGap ? fmul(4.8, shapeFactor) : 0;
 
-    const geminiIn = active && !geminiGap ? mul(12_000_000) : 0;
+    const geminiIn = active && !geminiGap ? mul(12_000_000, shapeFactor) : 0;
     const geminiCached = Math.round(geminiIn * (0.74 + ((idx % 3) * 0.05)));
-    const geminiOut = active && !geminiGap ? mul(1_200_000) : 0;
-    const geminiCost = active && !geminiGap ? fmul(3.1) : 0;
+    const geminiOut = active && !geminiGap ? mul(1_200_000, shapeFactor) : 0;
+    const geminiCost = active && !geminiGap ? fmul(3.1, shapeFactor) : 0;
 
-    const gptIn = gptActive ? mul(4_000_000) : 0;
+    const gptIn = gptActive ? mul(4_000_000, shapeFactor) : 0;
     const gptCached = Math.round(gptIn * (0.64 + ((idx % 5) * 0.04)));
-    const gptOut = gptActive ? mul(500_000) : 0;
-    const gptCost = gptActive ? fmul(1.6) : 0;
+    const gptOut = gptActive ? mul(500_000, shapeFactor) : 0;
+    const gptCost = gptActive ? fmul(1.6, shapeFactor) : 0;
 
     const byModel = [
       ...(claudeIn > 0 ? [{ model: 'claude-fable-5-2', turns: Math.max(1, Math.round(2 * m)), tokens: claudeIn + claudeOut, inputTokens: claudeIn, cachedTokens: claudeCached, cacheWriteTokens: Math.round(claudeIn * 0.06), outputTokens: claudeOut, costUsd: claudeCost, unpricedTokens: 0 }] : []),
@@ -101,7 +275,10 @@ function richSummary(range: StatsRange, deviceIndex: number): StatsSummary {
     const totOut = claudeOut + geminiOut + gptOut;
     const totCost = Number((claudeCost + geminiCost + gptCost).toFixed(2));
     return {
-      key,
+      key: spec.key,
+      start: spec.start,
+      end: spec.end,
+      ...(spec.partial ? { partial: true } : {}),
       turns: totTurns,
       tokens: totIn + totOut,
       inputTokens: totIn,
@@ -298,7 +475,8 @@ function richSummary(range: StatsRange, deviceIndex: number): StatsSummary {
       },
     ],
     longestThreads: [],
-    seriesGranularity: isToday ? 'hour' : 'day',
+    ...(windowMeta ? { window: windowMeta } : {}),
+    seriesGranularity: granularity,
     series,
     activity,
     efficiency: [
@@ -347,12 +525,15 @@ async function seedRichFleet(
   dark: boolean,
   options: { holdStats?: boolean; initialRange?: StatsRange } = {},
 ) {
+  await page.clock.setFixedTime(new Date(FIXED_NOW_ISO));
   const devices = [
-    { id: 'dev-0', ownerUserId: richAccount.id, name: 'Ubuntu Workstation', connected: true, lastHeartbeatAt: new Date().toISOString() },
-    { id: 'dev-1', ownerUserId: richAccount.id, name: 'MacBook Pro', connected: true, lastHeartbeatAt: new Date().toISOString() },
-    { id: 'dev-2', ownerUserId: richAccount.id, name: 'Legacy Box', connected: true, lastHeartbeatAt: new Date().toISOString() },
+    { id: 'dev-0', ownerUserId: richAccount.id, name: 'Ubuntu Workstation', connected: true, lastHeartbeatAt: FIXED_NOW_ISO },
+    { id: 'dev-1', ownerUserId: richAccount.id, name: 'MacBook Pro', connected: true, lastHeartbeatAt: FIXED_NOW_ISO },
+    { id: 'dev-2', ownerUserId: richAccount.id, name: 'Legacy Box', connected: true, lastHeartbeatAt: FIXED_NOW_ISO },
   ];
   const pendingResolvers: { deviceId: string; range: StatsRange; release: () => void }[] = [];
+  const releasedDevices = new Set<string>();
+  let allReleased = false;
 
   await page.addInitScript(({ pack, dark }) => {
     localStorage.setItem('remote-codex-theme-mode', dark ? 'dark' : 'light');
@@ -374,7 +555,7 @@ async function seedRichFleet(
   await page.route('**/relay/portal', route => route.fulfill({ json: { user: richAccount, devices, sharedWithMe: [], sharedByMe: [] } }));
   await page.route('**/relay/devices/*/healthz', route => {
     const isLegacy = route.request().url().includes('/dev-2/');
-    return route.fulfill({ json: { version: isLegacy ? '0.13.40' : '0.14.6', capabilities: { statsSummary: true } } });
+    return route.fulfill({ json: { version: isLegacy ? '0.13.40' : '0.14.11', capabilities: { statsSummary: true } } });
   });
   await page.route('**/relay/devices/*/presence', route => route.fulfill({ json: { connected: true } }));
   await page.route('**/relay/devices/*/api/**', async route => {
@@ -384,20 +565,27 @@ async function seedRichFleet(
     if (url.pathname.endsWith('/transport/key')) { await route.fulfill({ status: 404, json: { code: 'not_found' } }); return; }
     if (url.pathname.endsWith('/stats/summary')) {
       const range = (url.searchParams.get('range') ?? 'today') as StatsRange;
-      if (options.holdStats) {
+      if (options.holdStats && !allReleased && !releasedDevices.has(deviceId)) {
         await new Promise<void>(resolve => {
           pendingResolvers.push({ deviceId, range, release: resolve });
         });
       }
-      await route.fulfill({ json: richSummary(range, idx) });
+      // Legacy Box (0.13.40) only accepts calendar ranges (today/7d/30d/all) and rejects rolling/custom windows.
+      if (idx === 2 && (range === '1h' || range === '24h' || range === 'custom')) {
+        await route.fulfill({ status: 400, json: { code: 'bad_request', message: 'range must be today, 7d, 30d or all' } });
+        return;
+      }
+      await route.fulfill({
+        json: richSummary(range, idx, url.searchParams.get('start'), url.searchParams.get('end')),
+      });
       return;
     }
-    if (url.pathname.endsWith('/management/supervisor')) { await route.fulfill({ json: { runningVersion: idx === 2 ? '0.13.40' : '0.14.6', installedVersion: '0.14.6', latestVersion: '0.14.6', canUpdate: false } }); return; }
-    if (url.pathname.endsWith('/config/runtime')) { await route.fulfill({ json: { appName: 'pockymoe', appVersion: '0.14.6', mode: 'relay', environment: 'production', host: '127.0.0.1', port: 45679, workspaceRoot: '/fixture', defaultBackend: 'acp' } }); return; }
+    if (url.pathname.endsWith('/management/supervisor')) { await route.fulfill({ json: { runningVersion: idx === 2 ? '0.13.40' : '0.14.11', installedVersion: '0.14.11', latestVersion: '0.14.11', canUpdate: false } }); return; }
+    if (url.pathname.endsWith('/config/runtime')) { await route.fulfill({ json: { appName: 'pockymoe', appVersion: '0.14.11', mode: 'relay', environment: 'production', host: '127.0.0.1', port: 45679, workspaceRoot: '/fixture', defaultBackend: 'acp' } }); return; }
     if (url.pathname.endsWith('/device/metrics')) { await route.fulfill({ json: hardware(idx) }); return; }
-    if (url.pathname.endsWith('/api/workspaces')) { await route.fulfill({ json: [{ id: `ws-main-${idx}`, hostId: 'host', absPath: '/fixture', label: idx === 0 ? 'remoteCodex' : 'pockymoe-thread-ui', isFavorite: true, createdAt: new Date().toISOString(), lastOpenedAt: null }] }); return; }
+    if (url.pathname.endsWith('/api/workspaces')) { await route.fulfill({ json: [{ id: `ws-main-${idx}`, hostId: 'host', absPath: '/fixture', label: idx === 0 ? 'remoteCodex' : 'pockymoe-thread-ui', isFavorite: true, createdAt: FIXED_NOW_ISO, lastOpenedAt: null }] }); return; }
     if (url.pathname.endsWith('/api/threads')) { await route.fulfill({ json: [] }); return; }
-    if (url.pathname.endsWith('/thread-activity')) { await route.fulfill({ json: { since: new Date(Date.now() - 86_400_000).toISOString(), hours: 24, threads: [] } }); return; }
+    if (url.pathname.endsWith('/thread-activity')) { await route.fulfill({ json: { since: new Date(FIXED_NOW_MS - 86_400_000).toISOString(), hours: 24, threads: [] } }); return; }
     await route.fulfill({ json: {} });
   });
   await page.route('**/api/plugins*', route => route.fulfill({ json: [] }));
@@ -412,12 +600,14 @@ async function seedRichFleet(
       for (let i = pendingResolvers.length - 1; i >= 0; i--) {
         const entry = pendingResolvers[i]!;
         if (filter(entry)) {
+          releasedDevices.add(entry.deviceId);
           pendingResolvers.splice(i, 1);
           entry.release();
         }
       }
     },
     releaseAll() {
+      allReleased = true;
       while (pendingResolvers.length) pendingResolvers.pop()!.release();
     },
   };
@@ -619,3 +809,170 @@ test('category colours persist across range, metric and device filters', async (
   await expect.poll(() => row.locator('.pd-horizontal-track i').evaluate(el => getComputedStyle(el).backgroundColor)).toBe(deviceColor);
   await expect.poll(() => model.locator('i').evaluate(el => getComputedStyle(el).backgroundColor)).toBe(modelColor);
 });
+
+test('rolling windows: 1h, 24h, 7d, 30d, all, custom, persistence, and old-device fallback', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 860 });
+  await seedRichFleet(page, 'classic', true);
+  await expect(page.getByTestId('usage-kpis')).toBeVisible();
+  await expect(page.getByTestId('usage-trends')).toBeVisible();
+
+  const rangeBar = page.getByRole('group', { name: '统计时间范围', exact: true });
+  const trendPanel = page.getByTestId('trend-stacked-panel');
+  const bars = trendPanel.locator('svg g[tabindex]');
+
+  // 1. Default window is rolling 24h (even at 00:07 right after midnight, 24 hourly buckets stay populated).
+  await expect(rangeBar.getByRole('button', { name: '24 小时', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(bars).toHaveCount(24);
+  await expect(bars.last()).toHaveAttribute('data-partial-bucket', 'true');
+  await expect(trendPanel.locator('.pd-partial-bar-outline')).toHaveCount(1);
+  await expect(trendPanel.locator('svg text.pd-axis-label.is-now')).toContainText('现在');
+  await expect(trendPanel.locator('svg text.pd-axis-label.is-now')).toContainText('11/30');
+  // 24h uses the single-row intensity strip (24 cells, no 7x24 weekday grid).
+  await expect(page.getByTestId('activity-strip')).toBeVisible();
+  await expect(page.getByTestId('activity-strip').locator('.pd-strip-cell')).toHaveCount(24);
+  await expect(page.locator('.pd-heatmap-grid')).toHaveCount(0);
+  // Single top-level notice combining older-schema + range-fallback for Legacy Box.
+  await expect(page.locator('.pd-fleet-notice')).toHaveCount(1);
+  await expect(page.getByTestId('fleet-range-fallback-note')).toContainText('Legacy Box');
+  await expect(page.getByTestId('fleet-range-fallback-note')).toContainText('今天');
+
+  // 2. Switch to rolling 1h -> 12 five-minute buckets crossing midnight + 12-cell strip + browser persistence.
+  await rangeBar.getByRole('button', { name: '1 小时', exact: true }).click();
+  await expect(rangeBar.getByRole('button', { name: '1 小时', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(bars).toHaveCount(12);
+  await expect(bars.last()).toHaveAttribute('data-partial-bucket', 'true');
+  await expect(trendPanel.locator('svg text.pd-axis-label.is-now')).toContainText('现在');
+  await expect(page.getByTestId('activity-strip').locator('.pd-strip-cell')).toHaveCount(12);
+  await expect(page.getByTestId('fleet-range-fallback-note')).toContainText('过去 1 小时');
+  await expect(page.getByTestId('fleet-range-fallback-note')).toContainText('Legacy Box');
+
+  // Navigating back without ?range= restores 1h from localStorage.
+  await page.goto('/desktop/devices?desktopMockHost=1');
+  await expect(page.getByTestId('usage-trends')).toBeVisible();
+  await expect(rangeBar.getByRole('button', { name: '1 小时', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(bars).toHaveCount(12);
+
+  // 3. Switch to rolling 7d -> 28 six-hour buckets + full 7x24 weekday heatmap, no range-fallback note.
+  await rangeBar.getByRole('button', { name: '7 天', exact: true }).click();
+  await expect(bars).toHaveCount(28);
+  await expect(bars.last()).toHaveAttribute('data-partial-bucket', 'true');
+  await expect(trendPanel.locator('svg text.pd-axis-label.is-now')).toContainText('现在');
+  await expect(page.locator('.pd-heatmap-grid')).toBeVisible();
+  await expect(page.locator('.pd-heatmap-grid .pd-heatmap-cell')).toHaveCount(168);
+  await expect(page.getByTestId('activity-strip')).toHaveCount(0);
+  await expect(page.getByTestId('fleet-range-fallback-note')).toHaveCount(0);
+  await expect(page.locator('.pd-fleet-notice')).toHaveCount(1);
+
+  // 4. Switch to 30d and all.
+  await rangeBar.getByRole('button', { name: '30 天', exact: true }).click();
+  await expect(bars).toHaveCount(30);
+  await expect(page.locator('.pd-heatmap-grid')).toBeVisible();
+
+  await rangeBar.getByRole('button', { name: '全部', exact: true }).click();
+  await expect(bars).toHaveCount(14);
+  await expect(page.locator('.pd-heatmap-grid')).toBeVisible();
+
+  // 5. Custom window dialog: validation (2 minutes rejected) + valid 6 hours applied & persisted.
+  await rangeBar.getByRole('button', { name: '自定义…', exact: true }).click();
+  const popover = page.getByTestId('custom-window-popover');
+  await expect(popover).toBeVisible();
+  const durationInput = popover.getByRole('spinbutton', { name: '窗口时长', exact: true });
+  await durationInput.fill('2');
+  await popover.getByRole('combobox', { name: '单位', exact: true }).click();
+  await page.getByRole('option', { name: '分钟', exact: true }).click();
+  await expect(popover.getByRole('alert')).toBeVisible();
+  await expect(popover.getByRole('button', { name: '应用', exact: true })).toBeDisabled();
+
+  await durationInput.fill('6');
+  await popover.getByRole('combobox', { name: '单位', exact: true }).click();
+  await page.getByRole('option', { name: '小时', exact: true }).click();
+  await expect(popover.getByRole('button', { name: '应用', exact: true })).toBeEnabled();
+  await popover.getByRole('button', { name: '应用', exact: true }).click();
+  await expect(popover).toHaveCount(0);
+
+  await expect(rangeBar.getByRole('button', { name: '6 小时', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(bars).toHaveCount(6);
+  await expect(page.getByTestId('activity-strip').locator('.pd-strip-cell')).toHaveCount(6);
+  await expect(page.getByTestId('fleet-range-fallback-note')).toContainText('Legacy Box');
+
+  // Persists custom 6h window across a clean visit without URL query params.
+  await page.goto('/desktop/devices?desktopMockHost=1');
+  await expect(page.getByTestId('usage-trends')).toBeVisible();
+  await expect(rangeBar.getByRole('button', { name: '6 小时', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(bars).toHaveCount(6);
+});
+
+for (const pack of ['classic', 'plum-pocket', 'terminal']) for (const dark of [false, true]) {
+  test(`rolling windows visual ${pack} ${dark ? 'dark' : 'light'} 1h 24h 7d desktop and phone`, async ({ page }) => {
+    const tag = `${pack}-${dark ? 'dark' : 'light'}`;
+    await page.setViewportSize({ width: 1280, height: 860 });
+    await seedRichFleet(page, pack, dark);
+    await expect(page.getByTestId('usage-trends')).toBeVisible();
+
+    const rangeBar = page.getByRole('group', { name: '统计时间范围', exact: true });
+    const trendPanel = page.getByTestId('trend-stacked-panel');
+    const bars = trendPanel.locator('svg g[tabindex]');
+    const waitSettled = async () => {
+      await expect(page.getByRole('progressbar', { name: '正在读取设备统计' })).toHaveCount(0);
+    };
+
+    // Desktop 24h (default, right after midnight 00:07 EST)
+    await expect(bars).toHaveCount(24);
+    await waitSettled();
+    await page.locator('.pd-page-header').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${windowShotsDir}/${tag}-1280-24h-top.png` });
+    await trendPanel.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${windowShotsDir}/${tag}-1280-24h-trends.png` });
+    expect(await page.locator('.pd-page').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+
+    // Desktop 1h (12 x 5m buckets crossing midnight)
+    await page.locator('.pd-page-header').scrollIntoViewIfNeeded();
+    await rangeBar.getByRole('button', { name: '1 小时', exact: true }).click();
+    await expect(bars).toHaveCount(12);
+    await waitSettled();
+    await trendPanel.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${windowShotsDir}/${tag}-1280-1h-trends.png` });
+    expect(await page.locator('.pd-page').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+
+    // Desktop 7d (28 x 6h buckets + 7x24 heatmap)
+    await page.locator('.pd-page-header').scrollIntoViewIfNeeded();
+    await rangeBar.getByRole('button', { name: '7 天', exact: true }).click();
+    await expect(bars).toHaveCount(28);
+    await waitSettled();
+    await trendPanel.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${windowShotsDir}/${tag}-1280-7d-trends.png` });
+    expect(await page.locator('.pd-page').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+
+    // Phone 390x844 across 1h, 24h, 7d
+    await page.setViewportSize({ width: 390, height: 844 });
+    const fold = page.locator('details.pd-stats-fold > summary');
+    if (await fold.isVisible()) await fold.click();
+    await expect(trendPanel).toBeVisible();
+    await waitSettled();
+
+    // Phone 7d
+    await trendPanel.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${windowShotsDir}/${tag}-390-7d-trends.png` });
+    expect(await page.locator('.pd-page').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+
+    // Phone 24h
+    await rangeBar.scrollIntoViewIfNeeded();
+    await rangeBar.getByRole('button', { name: '24 小时', exact: true }).click();
+    await expect(bars).toHaveCount(24);
+    await waitSettled();
+    await page.locator('.pd-stats-toolbar').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${windowShotsDir}/${tag}-390-24h-top.png` });
+    await trendPanel.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${windowShotsDir}/${tag}-390-24h-trends.png` });
+    expect(await page.locator('.pd-page').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+
+    // Phone 1h
+    await rangeBar.scrollIntoViewIfNeeded();
+    await rangeBar.getByRole('button', { name: '1 小时', exact: true }).click();
+    await expect(bars).toHaveCount(12);
+    await waitSettled();
+    await trendPanel.scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `${windowShotsDir}/${tag}-390-1h-trends.png` });
+    expect(await page.locator('.pd-page').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+  });
+}

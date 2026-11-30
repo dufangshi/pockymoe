@@ -2,16 +2,32 @@ import { expect, test, type Page } from '@playwright/test';
 import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { environmentsFixture, isolatedEnvironment, requestFixture } from '../src/test/environmentFixtures';
-import type { EnvironmentDto, EnvironmentRequestDto } from '../src/lib/environmentApi';
+import {
+  dokployStatusFixture,
+  environmentsFixture,
+  isolatedEnvironment,
+  requestFixture,
+  signInOptionsFixture,
+} from '../src/test/environmentFixtures';
+import type { DokployStatusDto, EnvironmentDto, EnvironmentRequestDto } from '../src/lib/environmentApi';
 import { progressStorageKey } from '../src/components/onboarding/tourStorage';
 
-const screenshots = fileURLToPath(new URL('../../../.scratch/dokploy-ui/screenshots/', import.meta.url));
+const screenshots = fileURLToPath(new URL('../../../.scratch/shots/', import.meta.url));
 const workspace = { id: 'workspace-one', hostId: 'test-device', label: 'Environment UI', absPath: '/projects/pockymoe', isFavorite: false, createdAt: '2026-11-07', lastOpenedAt: null };
 const makeThread = () => ({ id: 'thread-one', workspaceId: workspace.id, provider: 'codex', agentId: 'codex', providerSessionId: 'existing-native-session', parentThreadId: null as string | null, source: 'created', title: 'Dokploy environment flow', model: 'gpt-6.1-sol', reasoningEffort: 'max', collaborationMode: 'default', approvalMode: 'yolo', status: 'idle', summaryText: null, lastError: null, activeTurnId: null, isLoaded: true, isPinned: false, createdAt: '2026-11-07', updatedAt: '2026-11-07', lastTurnStartedAt: null, lastTurnCompletedAt: null });
 
-async function mockApi(page: Page, { acp = false, missingCreatedModels = false, proposals = [] as EnvironmentRequestDto[] } = {}) {
+async function mockApi(
+  page: Page,
+  {
+    acp = false,
+    missingCreatedModels = false,
+    proposals = [] as EnvironmentRequestDto[],
+    dokployStatus: statusOverrides = {} as Partial<DokployStatusDto>,
+  } = {},
+) {
   const snapshot = environmentsFixture();
+  let dokployStatus = dokployStatusFixture(statusOverrides);
+  const signInOptions = signInOptionsFixture();
   let binding: EnvironmentDto | null = null;
   const writes: { path: string; body: Record<string, unknown> | null }[] = [];
   const requests: { path: string; method: string }[] = [];
@@ -41,9 +57,56 @@ async function mockApi(page: Page, { acp = false, missingCreatedModels = false, 
       const proposal = proposals.find(value => value.id === p.split('/')[3])!;
       if (body?.digest !== proposal.digest || Object.keys(body).length !== 1) { await route.fulfill({ status: 409, json: { code: 'digest_mismatch' } }); return; }
       proposal.state = p.endsWith('/approve') ? 'waitingIdle' : 'rejected'; result = proposal;
+    } else if (p === '/api/environments/dokploy/status' && request.method() === 'GET') {
+      result = dokployStatus;
+    } else if (p === '/api/environments/dokploy/connect' && request.method() === 'POST') {
+      const next = { ...environmentsFixture().connections[0]!, baseUrl: String(body?.baseUrl ?? 'http://127.0.0.1:3000'), configured: true };
+      snapshot.connections = [next];
+      dokployStatus = { ...dokployStatus, connected: true, connectedConnectionId: next.id };
+      result = next;
+    } else if (p === '/api/environments/dokploy/install' && request.method() === 'POST') {
+      const job = { state: 'succeeded' as const, action: 'install' as const, command: dokployStatus.installCommand, logs: 'Dokploy installed (mocked)', startedAt: '2026-11-30T00:00:00Z', finishedAt: '2026-11-30T00:00:05Z' };
+      dokployStatus = { ...dokployStatus, state: 'running', version: 'v0.30.6', canInstall: false, job };
+      result = job;
+    } else if (p === '/api/environments/dokploy/update' && request.method() === 'POST') {
+      const job = { state: 'succeeded' as const, action: 'update' as const, command: dokployStatus.updateCommand ?? 'docker service update --force --image dokploy/dokploy:v0.30.6 dokploy', logs: 'service converged (mocked)', startedAt: '2026-11-30T00:00:00Z', finishedAt: '2026-11-30T00:00:05Z' };
+      dokployStatus = { ...dokployStatus, version: dokployStatus.recommendedVersion, updateAvailable: false, state: 'running', job };
+      result = job;
+    } else if (p === '/api/environments/dokploy/pull-image' && request.method() === 'POST') {
+      const job = { state: 'succeeded' as const, action: 'pullImage' as const, command: dokployStatus.pullImageCommand, logs: 'Image is up to date (mocked)', startedAt: '2026-11-30T00:00:00Z', finishedAt: '2026-11-30T00:00:03Z' };
+      dokployStatus = { ...dokployStatus, defaultImagePulled: true, job };
+      result = job;
+    } else if (p === '/api/environments/sign-in-options' && request.method() === 'GET') {
+      result = signInOptions;
+    } else if (p === '/api/environments/validate-path' && request.method() === 'POST') {
+      const raw = String(body?.path ?? '').trim();
+      const allowed = snapshot.connections[0]?.allowedRoots ?? [];
+      if (raw === '/srv/missing') result = { status: 'notFound', canonicalPath: null, canAllowRoot: false, detail: null };
+      else if (raw === '/root/.ssh') result = { status: 'forbidden', canonicalPath: raw, canAllowRoot: false, detail: 'forbidden' };
+      else if (allowed.some(root => raw === root || raw.startsWith(`${root}/`))) result = { status: 'exists', canonicalPath: raw, canAllowRoot: false, detail: null };
+      else if (raw.startsWith('/')) result = { status: 'outsideAllowedRoots', canonicalPath: raw, canAllowRoot: true, detail: null };
+      else result = { status: 'invalid', canonicalPath: null, canAllowRoot: false, detail: null };
+    } else if (p.endsWith('/allow-root') && request.method() === 'POST') {
+      const pathToAdd = String(body?.path ?? '');
+      const conn = snapshot.connections[0]!;
+      if (!conn.allowedRoots.includes(pathToAdd)) conn.allowedRoots.push(pathToAdd);
+      result = conn;
     } else if (p === '/api/environments' && request.method() === 'GET') result = snapshot;
     else if (p === '/api/environments' && request.method() === 'POST') {
-      const env = { ...isolatedEnvironment, id: 'created-env', name: String(body?.name || 'New environment'), state: 'creating' as const };
+      const env: EnvironmentDto = {
+        ...isolatedEnvironment,
+        id: `created-env-${snapshot.environments.length + 1}`,
+        name: String(body?.name || 'pockymoe-env'),
+        threadId: String(body?.threadId ?? ''),
+        state: 'stopped',
+        extraMounts: (body?.extraMounts as EnvironmentDto['extraMounts']) ?? [],
+        signInMounts: ((body?.signInPicks as { harness: string; readOnly?: boolean }[]) ?? []).map(pick => ({
+          harness: pick.harness,
+          source: `/home/owner/.${pick.harness}`,
+          target: `/credentials/${pick.harness}`,
+          readOnly: pick.readOnly ?? true,
+        })),
+      };
       snapshot.environments.push(env); result = env;
     } else if (p.endsWith('/environment')) {
       if (request.method() === 'PUT') {
@@ -91,21 +154,34 @@ async function mockApi(page: Page, { acp = false, missingCreatedModels = false, 
     else { await route.fulfill({ status: 404, json: { code: 'not_found', message: 'Mock endpoint unavailable' } }); return; }
     await route.fulfill({ json: result });
   });
-  return { snapshot, writes, requests, thread, bindEnvironment: (environment: EnvironmentDto) => { binding = environment; }, failConnectionTest: () => { failTest = true; }, failNextStart: () => { failStart = true; } };
+  return {
+    snapshot,
+    writes,
+    requests,
+    thread,
+    setDokployStatus: (next: Partial<DokployStatusDto>) => { dokployStatus = { ...dokployStatus, ...next }; },
+    bindEnvironment: (environment: EnvironmentDto) => { binding = environment; },
+    failConnectionTest: () => { failTest = true; },
+    failNextStart: () => { failStart = true; },
+  };
 }
-async function openSettings(page: Page) {
+async function openSettings(page: Page, locale: 'en' | 'zh-CN' = 'en') {
   await page.goto('/workspaces');
-  await page.getByRole('button', { name: 'Open Navigation', exact: true }).click();
-  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('button', { name: locale === 'zh-CN' ? '打开导航' : 'Open Navigation', exact: true }).click();
+  await page.getByRole('button', { name: locale === 'zh-CN' ? '设置' : 'Settings', exact: true }).click();
   const settings = page.getByTestId('settingsDialog');
-  await settings.getByRole('tab', { name: 'Isolated environments', exact: true }).click();
-  await expect(settings.getByRole('article', { name: 'Local Dokploy' })).toBeVisible();
+  await settings.getByRole('tab', { name: locale === 'zh-CN' ? '隔离环境' : 'Isolated environments', exact: true }).click();
+  await expect(settings.getByTestId('dokploy-status-card')).toBeVisible();
   return settings;
 }
-async function openThreadEnvironment(page: Page) {
+async function openThreadEnvironment(page: Page, locale: 'en' | 'zh-CN' = 'en', mobile = false) {
   await page.goto('/threads/thread-one');
-  // The isolation inspector is docked beside the conversation, opened from the rail.
-  await page.getByRole('button', { name: 'Isolated environments', exact: true }).first().click();
+  if (mobile) {
+    await page.getByRole('button', { name: locale === 'zh-CN' ? '线程工具' : 'Thread tools', exact: true }).click();
+  }
+  // One rail entry opens the dock; the environments view is chosen in its switch.
+  await page.getByRole('button', { name: locale === 'zh-CN' ? /^线程侧栏/ : /^Thread panel/ }).first().click();
+  await page.getByTestId('inspector-switch').getByRole('button', { name: locale === 'zh-CN' ? /隔离环境/ : /Isolated environments|Environments/ }).click();
   return page.getByTestId('thread-environment');
 }
 async function openNewThread(page: Page) {
@@ -122,9 +198,68 @@ test.beforeEach(async ({ page, baseURL }) => {
   await page.addInitScript(key => localStorage.setItem(key, JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} })), progressStorageKey('local:owner', new URL(baseURL!).origin));
 });
 
+test('simplified Dokploy setup, mocked update, three-field create with path check, allow-root and sign-in picks', async ({ page }) => {
+  const mock = await mockApi(page, {
+    dokployStatus: {
+      connected: false,
+      connectedConnectionId: null,
+      version: 'v0.30.2',
+      recommendedVersion: 'v0.30.6',
+      updateAvailable: true,
+      canUpdate: true,
+    },
+  });
+  mock.snapshot.connections = [];
+  mock.snapshot.environments = [];
+  const settings = await openSettings(page);
+  const statusCard = settings.getByTestId('dokploy-status-card');
+  await expect(statusCard.getByText('Running', { exact: true })).toBeVisible();
+  await expect(statusCard.getByText('Version v0.30.2')).toBeVisible();
+  await statusCard.getByRole('button', { name: 'Connect', exact: true }).click();
+  const connectDialog = page.getByRole('dialog', { name: 'Connect local Dokploy', exact: true });
+  await connectDialog.getByLabel('Dokploy API key', { exact: false }).fill('synthetic-e2e-key');
+  await connectDialog.getByRole('button', { name: 'Connect', exact: true }).click();
+  await expect(connectDialog).toBeHidden();
+  await expect(statusCard.getByText('Connected', { exact: true })).toBeVisible();
+
+  // Mocked Dokploy update job warns about restarts.
+  await statusCard.getByRole('button', { name: /Update to v0.30.6/ }).click();
+  const updateConfirm = page.getByRole('dialog', { name: 'Update local Dokploy to v0.30.6?' });
+  await expect(updateConfirm).toContainText('may restart during the update');
+  await updateConfirm.getByRole('button', { name: 'Update Dokploy', exact: true }).click();
+  await expect(statusCard.getByTestId('dokploy-job')).toBeVisible();
+
+  // Create environment with all fields blank works immediately.
+  await settings.getByRole('button', { name: 'New isolated environment', exact: true }).click();
+  const createDialog = page.getByRole('dialog', { name: 'New isolated environment', exact: true });
+  await createDialog.getByRole('button', { name: 'Create', exact: true }).click();
+  await expect(createDialog).toBeHidden();
+  await expect(settings.getByRole('article', { name: 'pockymoe-env' })).toBeVisible();
+
+  // Create environment with extra directory outside allowedRoots -> one-click allow + sign-in pick.
+  await settings.getByRole('button', { name: 'New isolated environment', exact: true }).click();
+  await createDialog.getByLabel('Name (optional)', { exact: true }).fill('Data lab');
+  await createDialog.getByRole('button', { name: 'Add directory', exact: true }).click();
+  await createDialog.getByPlaceholder('/path/to/directory').fill('/srv/datasets');
+  await expect(createDialog.getByText('Outside allowed mount roots.')).toBeVisible();
+  await createDialog.getByRole('button', { name: 'Allow this directory', exact: true }).click();
+  const allowConfirm = page.getByRole('dialog', { name: 'Allow mounting this directory?' });
+  await allowConfirm.getByRole('button', { name: 'Allow directory', exact: true }).click();
+  await expect(createDialog.getByText('Directory exists and is allowed.')).toBeVisible();
+  const codexItem = createDialog.locator('li[data-harness="codex"]');
+  await codexItem.getByRole('checkbox').check();
+  await expect(createDialog.locator('li[data-harness="antigravity"]').getByRole('checkbox')).toBeDisabled();
+  await createDialog.getByRole('button', { name: 'Create', exact: true }).click();
+  await expect(createDialog).toBeHidden();
+  const dataLab = settings.getByRole('article', { name: 'Data lab' });
+  await expect(dataLab).toBeVisible();
+  await expect(dataLab.getByText('Codex sign-in mounted')).toBeVisible();
+});
+
 test('saved connection, write-only replacement, budget and lifecycle follow the actual UI', async ({ page }) => {
   const mock = await mockApi(page);
   const settings = await openSettings(page);
+  await settings.getByTestId('env-advanced-settings').getByRole('button', { name: /Advanced settings/ }).click();
   const connection = settings.getByRole('article', { name: 'Local Dokploy' });
   await connection.getByRole('button', { name: 'Edit', exact: true }).click();
   const editor = page.getByRole('dialog', { name: 'Edit connection', exact: true });
@@ -185,16 +320,17 @@ test('thread entry creates and binds only after explicit native-session release'
   mock.snapshot.environments = [];
   const window = await openThreadEnvironment(page);
   await window.getByRole('button', { name: /New isolated environment/ }).click();
-  await window.getByLabel('Environment name (optional)').fill('Thread sandbox');
-  await window.getByRole('button', { name: 'Create and switch' }).click();
+  const createDialog = page.getByRole('dialog', { name: 'New isolated environment', exact: true });
+  await createDialog.getByLabel('Name (optional)', { exact: true }).fill('Thread sandbox');
+  await createDialog.getByRole('button', { name: 'Create and switch', exact: true }).click();
   const confirm = page.getByRole('dialog', { name: 'Switch where this thread runs?' });
   expect(mock.writes.filter(write => write.path === '/api/environments')).toHaveLength(0);
   await confirm.getByRole('button', { name: 'Cancel', exact: true }).click();
-  await expect(window.getByLabel('Environment name (optional)')).toHaveValue('Thread sandbox');
-  await window.getByRole('button', { name: 'Create and switch' }).click();
+  await expect(createDialog.getByLabel('Name (optional)', { exact: true })).toHaveValue('Thread sandbox');
+  await createDialog.getByRole('button', { name: 'Create and switch', exact: true }).click();
   await confirm.getByRole('button', { name: 'Switch', exact: true }).click();
   await expect(window.getByText('Switched')).toBeVisible();
-  expect(mock.writes.find(write => write.path.endsWith('/environment'))!.body).toEqual({ environmentId: 'created-env', resetSession: true });
+  expect(mock.writes.find(write => write.path.endsWith('/environment'))!.body).toEqual({ environmentId: 'created-env-1', resetSession: true });
   await expect(window.getByRole('listitem').filter({ hasText: 'Thread sandbox' }).first()).toBeVisible();
 });
 
@@ -208,7 +344,7 @@ test('child thread keeps inherited isolation and explains the disabled controls'
   await expect(window.getByRole('button', { name: /New isolated environment/ })).toHaveCount(0);
   await expect(window.getByRole('button', { name: 'Start', exact: true })).toBeDisabled();
   await expect(window.getByTestId('environment-blocked')).toContainText('Inherited from the parent thread');
-  expect(mock.writes).toHaveLength(0);
+  expect(mock.writes.filter(write => write.path.includes('environment'))).toHaveLength(0);
 });
 
 test('New Chat buttons open one accessible dialog and restore focus to each trigger', async ({ page }) => {
@@ -287,10 +423,10 @@ test('isolated ACP navigation from New Chat does not probe Host agents or models
   await threadModelResponse;
   await expect(page.getByTestId('primary-pane')).toBeVisible();
   // Read the live binding in the navigated thread, after its context requests.
-  await page.getByRole('button', { name: 'Thread tools', exact: true }).click();
-  await page.getByRole('button', { name: 'Isolated environments', exact: true }).click();
-  const environment = page.getByRole('dialog', { name: 'Isolated environments', exact: true });
-  await expect(environment.locator('[data-state="running"]')).toBeVisible();
+  await page.getByRole('button', { name: /^Thread panel/ }).first().click();
+  await page.getByTestId('inspector-switch').getByRole('button', { name: /Isolated environments|Environments/ }).click();
+  const environment = page.getByTestId('thread-environment');
+  await expect(environment.locator('.env-now-card[data-state="running"]')).toBeVisible();
   await expect(environment.locator('li[aria-current="true"]')).toContainText('Feature worktree');
   expect(mock.writes.filter(write => write.path === '/api/threads/start')).toHaveLength(1);
   expect(mock.writes.find(write => write.path === '/api/threads/start')!.body).toMatchObject({ provider: 'acp', agentId: 'codex', model: 'isolated-acp-model', environmentConnectionId: 'dokploy-local' });
@@ -343,7 +479,7 @@ for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of [
     await expect(page.getByRole('option', { name: 'Local Dokploy', exact: true })).toBeDisabled();
     await page.keyboard.press('Escape');
     await dialog.getByRole('button', { name: 'Why it is unavailable' }).click();
-    await expect(page.locator('.error-mark-bubble')).toContainText('This Harness does not support isolated environments.');
+    await expect(page.locator('.error-mark-bubble')).toContainText('This Harness can’t run isolated; Codex, Claude and custom ACP can.');
     await expect(page.locator('.error-mark-bubble')).toBeVisible();
     await page.screenshot({ path: path.join(directory, `${theme}-${mode}-unsupported.png`), animations: 'disabled' });
   });
@@ -351,40 +487,83 @@ for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of [
 
 for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
   test(`theme inspection ${theme} ${mode}`, async ({ page }, testInfo) => {
-    await page.addInitScript(({ theme, mode }) => { localStorage.setItem('pockymoe-theme-preset', theme); localStorage.setItem('remote-codex-theme-mode', mode); }, { theme, mode });
-    const mock = await mockApi(page);
-    mock.snapshot.environments[0]!.state = 'error';
-    mock.snapshot.environments[0]!.lastError = 'The configured mount is unavailable. Check the allowed project root.';
-    const settings = await openSettings(page);
+    await page.addInitScript(({ theme, mode }) => {
+      localStorage.setItem('pockymoe-theme-preset', theme);
+      localStorage.setItem('remote-codex-theme-mode', mode);
+      localStorage.setItem('remote-codex.locale', 'zh-CN');
+      localStorage.setItem('remote-codex-locale', 'zh-CN');
+    }, { theme, mode });
+    const mock = await mockApi(page, {
+      dokployStatus: {
+        version: 'v0.30.2',
+        recommendedVersion: 'v0.30.6',
+        updateAvailable: true,
+        canUpdate: true,
+        defaultImagePulled: false,
+      },
+    });
+    mock.snapshot.environments = [
+      {
+        ...isolatedEnvironment,
+        id: 'env-agent',
+        name: 'codex-sandbox-a1b2',
+        state: 'running',
+        createdBy: 'agent',
+        observedLimits: isolatedEnvironment.limits,
+        extraMounts: [{ source: '/projects/shared-data', readOnly: true }],
+        signInMounts: [{ harness: 'codex', source: '/home/owner/.codex/auth.json', target: '/pockymoe/state/codex/auth.json', readOnly: true }],
+      },
+      {
+        ...isolatedEnvironment,
+        id: 'env-one',
+        name: 'Feature worktree',
+        state: 'stopped',
+      },
+    ];
+    const isMobile = testInfo.project.name.startsWith('mobile');
+    await page.setViewportSize(isMobile ? { width: 390, height: 844 } : { width: 1280, height: 860 });
+    const settings = await openSettings(page, 'zh-CN');
     await expect(page.locator('html')).toHaveAttribute('data-theme-preset', theme);
     await expect(page.locator('html')).toHaveAttribute('data-theme-effective', mode);
-    const directory = path.join(screenshots, testInfo.project.name);
+    const directory = path.join(screenshots, isMobile ? 'phone-390x844' : 'desktop-1280x860');
     await mkdir(directory, { recursive: true });
     await page.screenshot({ path: path.join(directory, `${theme}-${mode}-settings.png`), animations: 'disabled' });
-    await settings.getByRole('article', { name: 'Local Dokploy' }).getByRole('button', { name: 'Edit', exact: true }).click();
-    const editor = page.getByRole('dialog', { name: 'Edit connection', exact: true });
-    await expect(editor.getByLabel('API key', { exact: false })).toBeVisible();
-    const box = await editor.boundingBox();
-    expect(box!.x).toBeGreaterThanOrEqual(0); expect(box!.x + box!.width).toBeLessThanOrEqual(page.viewportSize()!.width + 1);
-    if (testInfo.project.name.startsWith('mobile')) expect(box!.y + box!.height).toBeGreaterThanOrEqual(page.viewportSize()!.height - 1);
-    await page.screenshot({ path: path.join(directory, `${theme}-${mode}-connection.png`), animations: 'disabled' });
-    await editor.getByRole('button', { name: 'Save', exact: true }).scrollIntoViewIfNeeded();
-    await expect(editor.getByLabel('CPU (cores)', { exact: true })).toBeVisible();
-    await page.screenshot({ path: path.join(directory, `${theme}-${mode}-limits.png`), animations: 'disabled' });
+    const settingsOverflow = await settings.evaluate(node => node.scrollWidth > node.clientWidth + 1);
+    expect(settingsOverflow).toBe(false);
+
+    // Capture the three-field Create Environment dialog with an outside path + harness picks (including Antigravity keyring note).
+    await settings.getByRole('button', { name: '新建隔离环境', exact: true }).click();
+    const createDialog = page.getByRole('dialog', { name: '新建隔离环境', exact: true });
+    await createDialog.getByRole('button', { name: '添加目录', exact: true }).click();
+    await createDialog.getByPlaceholder('/绝对路径/目录').fill('/srv/datasets');
+    await expect(createDialog.getByText('不在允许挂载的根目录内。')).toBeVisible();
+    await createDialog.locator('li[data-harness="codex"]').getByRole('checkbox').check();
+    const box = (await createDialog.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(page.viewportSize()!.width + 1);
+    await page.screenshot({ path: path.join(directory, `${theme}-${mode}-create-dialog.png`), animations: 'disabled' });
     await page.keyboard.press('Escape');
-    const env = settings.getByRole('article', { name: 'Feature worktree' });
-    await env.getByRole('button', { name: /Feature worktree/ }).click();
-    await env.getByRole('button', { name: 'Why it failed' }).click();
-    await expect(page.locator('.error-mark-bubble')).toContainText('The configured mount is unavailable');
-    await page.screenshot({ path: path.join(directory, `${theme}-${mode}-environment.png`), animations: 'disabled' });
-    await page.keyboard.press('Escape');
-    await env.getByText('Configured limits', { exact: true }).scrollIntoViewIfNeeded();
-    await page.screenshot({ path: path.join(directory, `${theme}-${mode}-resources.png`), animations: 'disabled' });
-    await page.keyboard.press('Escape');
-    const threadWindow = await openThreadEnvironment(page);
-    await expect(threadWindow.getByRole('button', { name: /New isolated environment/ })).toBeVisible();
-    await threadWindow.getByRole('button', { name: /New isolated environment/ }).click();
-    await page.screenshot({ path: path.join(directory, `${theme}-${mode}-thread.png`), animations: 'disabled' });
+    const discard = page.getByRole('dialog', { name: '放弃未保存的修改？' });
+    if (await discard.isVisible()) {
+      await discard.getByRole('button', { name: '放弃修改', exact: true }).click();
+    }
+
+    // Capture the one-step Connect dialog when Dokploy is running locally but not connected.
+    if (theme === 'classic' && mode === 'light') {
+      mock.setDokployStatus({ connected: false, connectedConnectionId: null });
+      mock.snapshot.connections = [];
+      await settings.getByTestId('dokploy-status-card').getByRole('button', { name: '刷新', exact: true }).click();
+      await settings.getByTestId('dokploy-status-card').getByRole('button', { name: '一键连接', exact: true }).click();
+      const connectDialog = page.getByRole('dialog', { name: '一键连接本机 Dokploy', exact: true });
+      await expect(connectDialog).toBeVisible();
+      await page.screenshot({ path: path.join(directory, `${theme}-${mode}-connect-dialog.png`), animations: 'disabled' });
+      await page.keyboard.press('Escape');
+    }
+
+    // Capture the thread dock view.
+    const threadWindow = await openThreadEnvironment(page, 'zh-CN', isMobile);
+    await expect(threadWindow).toBeVisible();
+    await page.screenshot({ path: path.join(directory, `${theme}-${mode}-thread-dock.png`), animations: 'disabled' });
     const overflow = await threadWindow.evaluate(node => node.scrollWidth > node.clientWidth + 1);
     expect(overflow).toBe(false);
   });
@@ -396,24 +575,27 @@ for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of [
     const proposal = requestFixture();
     const mock = await mockApi(page, { proposals: [proposal] });
     const settings = await openSettings(page);
-    const card = settings.getByRole('article', { name: 'Agent proposal', exact: true });
-    await expect(card).toBeVisible();
-    await expect(card.getByText('Native subscription file login (direct long-term credential bind)')).toBeVisible();
-    for (const value of ['/private/native-codex', '/credentials/codex', '/private/service-file', '/outside/linked-worktree']) await expect(card.getByTitle(value).first()).toBeVisible();
+    const requestRow = settings.getByTestId('environment-requests').getByRole('button', { name: /Agent proposal/ });
+    await expect(requestRow).toBeVisible();
+    await requestRow.click();
+    const reviewDialog = page.getByRole('dialog', { name: 'Agent proposal', exact: true });
+    await expect(reviewDialog).toBeVisible();
+    await expect(reviewDialog.getByText('Native file login')).toBeVisible();
+    for (const value of ['/private/native-codex', '/credentials/codex', '/private/service-file', '/outside/linked-worktree']) await expect(reviewDialog.getByTitle(value).first()).toBeVisible();
     expect(mock.writes.filter(write => write.path.includes('environment-requests'))).toHaveLength(0);
     const directory = path.join(screenshots, 'agent-proposal', testInfo.project.name);
     await mkdir(directory, { recursive: true });
-    await card.getByText('Optional credential mappings', { exact: true }).scrollIntoViewIfNeeded();
+    await reviewDialog.locator('.env-grants').scrollIntoViewIfNeeded();
     await page.screenshot({ path: path.join(directory, `${theme}-${mode}-grants.png`), animations: 'disabled' });
-    const approve = card.getByRole('button', { name: 'Approve and migrate when idle' });
+    const approve = reviewDialog.getByRole('button', { name: 'Approve and migrate when idle' });
     await approve.scrollIntoViewIfNeeded();
     await expect(page.locator('html')).toHaveAttribute('data-theme-preset', theme);
     await expect(page.locator('html')).toHaveAttribute('data-theme-effective', mode);
-    expect(await settings.evaluate(node => node.scrollWidth > node.clientWidth + 1)).toBe(false);
+    expect(await reviewDialog.evaluate(node => node.scrollWidth > node.clientWidth + 1)).toBe(false);
     const bounds = await approve.boundingBox(); expect(bounds!.x).toBeGreaterThanOrEqual(0); expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(page.viewportSize()!.width + 1);
     await page.screenshot({ path: path.join(directory, `${theme}-${mode}-decision.png`), animations: 'disabled' });
     await approve.click();
-    await expect(card.getByText('Approved, waiting for the current turn to exit', { exact: true })).toBeVisible();
+    await expect(reviewDialog.getByText('Approved, waiting for the current turn to exit', { exact: true })).toBeVisible();
     expect(mock.writes.find(write => write.path.endsWith('/approve'))!.body).toEqual({ digest: proposal.digest });
     await expect(approve).toHaveCount(0);
   });

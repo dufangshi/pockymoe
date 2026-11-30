@@ -67,7 +67,7 @@
   --theme-fg-muted: oklch(0.47 0.013 155);
   --theme-border: oklch(0.83 0.008 145);
   --theme-border-strong: oklch(0.76 0.009 145);
-  --theme-border-contrast: #828a92;
+  --theme-border-contrast: #6c757d;
   /* WCAG 4.5:1 for white on the fill and for accent text on bg, panel and
      surface; the same values as the shared UI and the native app. */
   --theme-accent-solid: #008650;

@@ -152,6 +152,40 @@ pub(crate) fn retain_slice(c: &Connection, now: i64) -> Result<bool> {
     Ok(done)
 }
 
+/// Purge cancelled automations whose target thread was deleted and that have
+/// remained cancelled for at least 30 days (matching the KV retention window).
+/// Cancelled rows whose thread still exists stay for per-thread history and
+/// lifetime statistics; recent cancelled orphans stay for `includeCancelled=true`
+/// audits. Removes associated `automation_runs` first to satisfy the FK.
+pub(crate) fn purge_cancelled_orphan_automations(c: &Connection, now: i64) -> Result<usize> {
+    let cutoff = now - DAYS_30;
+    let tx = c.unchecked_transaction()?;
+    let ids = {
+        let mut q = tx.prepare(
+            "SELECT a.id FROM automations a
+             WHERE a.state='cancelled'
+               AND unixepoch(a.updated_at) < ?1
+               AND NOT EXISTS (SELECT 1 FROM threads t WHERE t.id = a.thread_id)
+               AND NOT EXISTS (
+                 SELECT 1 FROM automation_runs r
+                 WHERE r.automation_id = a.id AND r.state IN ('due','queued','running')
+               )
+             ORDER BY a.updated_at ASC
+             LIMIT 128",
+        )?;
+        let v = q
+            .query_map([cutoff], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        v
+    };
+    for id in &ids {
+        tx.execute("DELETE FROM automation_runs WHERE automation_id=?1", [id])?;
+        tx.execute("DELETE FROM automations WHERE id=?1", [id])?;
+    }
+    tx.commit()?;
+    Ok(ids.len())
+}
+
 /// Guarded occasional VACUUM: no startup conversion, no active or queued work,
 /// 30 minutes since thread activity, at least 64 MiB / 20% free, once a week.
 /// SQLite commits VACUUM atomically; interruption rolls it back and the next
@@ -452,6 +486,83 @@ mod tests {
             let start = Instant::now();
             assert!(!compact_if_idle(c, chrono::Utc::now().timestamp())?);
             eprintln!("repeat guard {:?}", start.elapsed());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn purges_old_cancelled_orphan_automations_and_runs_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(&dir.path().join("orphans.sqlite"))?;
+        let now = chrono::Utc::now().timestamp();
+        let old = chrono::DateTime::from_timestamp(now - DAYS_30 - 60, 0)
+            .unwrap()
+            .to_rfc3339();
+        let recent = chrono::DateTime::from_timestamp(now - 3600, 0)
+            .unwrap()
+            .to_rfc3339();
+        db.with(|c| {
+            // Keep one live thread to prove non-orphan cancelled automations stay.
+            c.execute(
+                "INSERT INTO workspaces(id,host_id,label,abs_path,created_at) VALUES('ws-1','host-1','demo','/tmp',?1)",
+                [&old],
+            )?;
+            c.execute(
+                "INSERT INTO threads(id,workspace_id,provider,model,approval_mode,title,status,created_at,updated_at) VALUES('live-t','ws-1','codex','gpt-5','yolo','live','idle',?1,?1)",
+                [&old],
+            )?;
+            let insert_auto = |id: &str, thread: &str, state: &str, updated: &str| -> rusqlite::Result<()> {
+                c.execute(
+                    "INSERT INTO automations(id,thread_id,definition_json,state,event_cursor,created_at,updated_at) VALUES(?1,?2,'{}',?3,0,?4,?4)",
+                    params![id, thread, state, updated],
+                )?;
+                Ok(())
+            };
+            let insert_run = |id: &str, auto_id: &str, state: &str| -> rusqlite::Result<()> {
+                c.execute(
+                    "INSERT INTO automation_runs(id,automation_id,occurrence_key,state,scheduled_at,observed_at,definition_json,event_json) VALUES(?1,?2,?1,?3,?4,?4,'{}','{}')",
+                    params![id, auto_id, state, &old],
+                )?;
+                Ok(())
+            };
+
+            // 1. Old cancelled orphan with completed run -> MUST be purged along with its run.
+            insert_auto("old-orphan", "deleted-t", "cancelled", &old)?;
+            insert_run("run-old-orphan", "old-orphan", "completed")?;
+            // 2. Recent cancelled orphan -> KEPT inside 30-day audit window.
+            insert_auto("recent-orphan", "deleted-t", "cancelled", &recent)?;
+            insert_run("run-recent-orphan", "recent-orphan", "completed")?;
+            // 3. Old cancelled automation on a live thread -> KEPT for thread history/stats.
+            insert_auto("old-live", "live-t", "cancelled", &old)?;
+            insert_run("run-old-live", "old-live", "completed")?;
+            // 4. Old paused orphan (not cancelled yet) -> KEPT so the owner can review/cancel it.
+            insert_auto("old-paused-orphan", "deleted-t", "paused", &old)?;
+            // 5. Old cancelled orphan with an active running run -> KEPT until finished.
+            insert_auto("old-running-orphan", "deleted-t", "cancelled", &old)?;
+            insert_run("run-active", "old-running-orphan", "running")?;
+
+            let purged = purge_cancelled_orphan_automations(c, now)?;
+            assert_eq!(purged, 1);
+
+            let remaining: Vec<String> = c
+                .prepare("SELECT id FROM automations ORDER BY id")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                remaining,
+                vec![
+                    "old-live",
+                    "old-paused-orphan",
+                    "old-running-orphan",
+                    "recent-orphan"
+                ]
+            );
+            let orphan_runs: i64 = c.query_row(
+                "SELECT count(*) FROM automation_runs WHERE automation_id='old-orphan'",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(orphan_runs, 0);
             Ok(())
         })
     }

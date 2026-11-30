@@ -7,6 +7,8 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AutomationBatchItemResultDto,
+  AutomationBatchResultDto,
   AutomationDefinition,
   AutomationDto,
   AutomationPreviewDto,
@@ -18,7 +20,7 @@ import type {
 } from '@pockymoe/shared';
 import { translate } from '@pockymoe/thread-ui/i18n';
 import { ApiError, deviceRequest, fetchRelayPortal, relayModeActive, request } from '../api';
-import { cacheable, type CachedDevice, type DeviceLoad, type PinnedSchedule, type ScheduleDevice } from './model';
+import { cacheable, schedulesAttentionStatus, type CachedDevice, type DeviceLoad, type PinnedSchedule, type ScheduleDevice } from './model';
 
 const LOCAL_PINS = 'pockymoe.schedules.pins';
 const LAST_SEEN = 'pockymoe.schedules.lastSeen.v1';
@@ -33,8 +35,33 @@ export function errorText(caught: unknown) {
   return caught instanceof ApiError ? caught.payload.message : caught instanceof Error ? caught.message : translate('schedules.actionFailed');
 }
 
+export const BATCH_CONTROL_LIMIT = 200;
+
+export function isBatchUnsupportedError(caught: unknown): boolean {
+  return caught instanceof ApiError && caught.statusCode === 404;
+}
+
 export function controlAutomation(device: ScheduleDevice, threadId: string, automationId: string, op: 'pause' | 'resume' | 'cancel') {
   return deviceRequest<AutomationDto>(device.id, automationPath(threadId, automationId, op), { method: 'POST' });
+}
+/** Device-wide owner batch control (`POST /api/automations/{cancel,pause,resume}`), chunked to 200 IDs. */
+export async function batchControlAutomations(
+  device: ScheduleDevice,
+  op: 'pause' | 'resume' | 'cancel',
+  ids: string[],
+): Promise<AutomationBatchResultDto> {
+  if (!ids.length) return { results: [] };
+  const merged: AutomationBatchItemResultDto[] = [];
+  for (let offset = 0; offset < ids.length; offset += BATCH_CONTROL_LIMIT) {
+    const chunk = ids.slice(offset, offset + BATCH_CONTROL_LIMIT);
+    const response = await deviceRequest<AutomationBatchResultDto>(
+      device.id,
+      `api/automations/${op}`,
+      { method: 'POST', body: JSON.stringify({ ids: chunk }) },
+    );
+    merged.push(...(response.results ?? []));
+  }
+  return { results: merged };
 }
 export function runAutomationNow(device: ScheduleDevice, threadId: string, automationId: string, clientRequestId: string) {
   return deviceRequest<AutomationRunNowDto>(device.id, automationPath(threadId, automationId, 'run'), { method: 'POST', body: JSON.stringify({ clientRequestId }) });
@@ -244,4 +271,61 @@ export function useSchedulePins() {
   }, [save]);
 
   return { pins, scope, error, toggle, add, remove };
+}
+
+export const SCHEDULES_CHANGED_EVENT = 'pockymoe:schedules-changed';
+
+export function notifySchedulesChanged(deviceId?: string | null) {
+  window.dispatchEvent(new CustomEvent(SCHEDULES_CHANGED_EVENT, { detail: { deviceId: deviceId ?? null } }));
+}
+
+export interface SchedulesAttention {
+  status: 'failed' | 'waiting';
+  label: string;
+}
+
+/**
+ * One lightweight read when the thread or device changes or after a schedule
+ * mutation; no polling while the dock is closed. Older Supervisors (404) and
+ * non-owners fall back silently to no attention mark.
+ */
+export function useSchedulesAttention(
+  threadId: string | undefined,
+  deviceId: string | null | undefined,
+  enabled: boolean,
+  open: boolean,
+): SchedulesAttention | undefined {
+  const [status, setStatus] = useState<'failed' | 'waiting' | undefined>();
+  const [revision, setRevision] = useState(0);
+
+  useEffect(() => {
+    const changed = () => setRevision(value => value + 1);
+    window.addEventListener(SCHEDULES_CHANGED_EVENT, changed);
+    return () => window.removeEventListener(SCHEDULES_CHANGED_EVENT, changed);
+  }, []);
+
+  useEffect(() => {
+    if (!enabled || !threadId) {
+      setStatus(undefined);
+      return;
+    }
+    const controller = new AbortController();
+    void deviceRequest<DeviceAutomationListDto>(deviceId ?? null, 'api/automations', {
+      cache: 'no-store',
+      signal: controller.signal,
+    }).then(data => {
+      if (!controller.signal.aborted) {
+        setStatus(schedulesAttentionStatus(data?.automations ?? []));
+      }
+    }).catch(() => {
+      /* Older Supervisors or unreachable devices keep the plain dock entry. */
+    });
+    return () => controller.abort();
+  }, [threadId, deviceId, enabled, open, revision]);
+
+  if (!status) return undefined;
+  return {
+    status,
+    label: translate(status === 'failed' ? 'schedules.menuFailed' : 'schedules.menuAttention'),
+  };
 }

@@ -273,6 +273,16 @@ impl Host for Adapter {
                 ensure!(!head.is_empty(), "Head branch required");
             }
         }
+        let list_state = if action == "list" {
+            let state = input["state"].as_str().unwrap_or("open");
+            ensure!(
+                matches!(state, "open" | "merged" | "closed" | "all"),
+                "Invalid list state"
+            );
+            state
+        } else {
+            "open"
+        };
         match r.kind {
             HostKind::Github | HostKind::Forgejo => {
                 let root = format!(
@@ -287,22 +297,44 @@ impl Host for Adapter {
                         if r.kind == HostKind::Github
                             && input["search"].as_str().is_some_and(|s| !s.is_empty()) =>
                     {
+                        let state_qualifier = match (list_state, issue) {
+                            ("open", _) => " is:open",
+                            ("merged", false) => " is:merged",
+                            ("merged", true) => " is:closed",
+                            ("closed", false) => " is:closed is:unmerged",
+                            ("closed", true) => " is:closed",
+                            _ => "",
+                        };
                         op(
                             "GET",
                             format!(
                                 "search/issues?q={}",
                                 enc(&format!(
-                                    "repo:{}/{} is:{} {}",
+                                    "repo:{}/{} is:{}{} {}",
                                     r.owner,
                                     r.name,
                                     if issue { "issue" } else { "pr" },
+                                    state_qualifier,
                                     input["search"].as_str().unwrap_or("")
                                 ))
                             ),
                             None,
                         )
                     }
-                    "list" => op("GET", format!("{root}?state=open&per_page=100"), None),
+                    "list" => {
+                        let rest_state = match list_state {
+                            "open" => "open",
+                            "all" => "all",
+                            // GitHub and Forgejo REST list endpoints expose open/closed/all;
+                            // merged vs unmerged closed PRs are filtered from closed responses.
+                            _ => "closed",
+                        };
+                        op(
+                            "GET",
+                            format!("{root}?state={rest_state}&per_page=100"),
+                            None,
+                        )
+                    }
                     "show" => op("GET", item, None),
                     "checks" if r.kind == HostKind::Forgejo => {
                         let sha = input["headSha"]
@@ -442,14 +474,23 @@ impl Host for Adapter {
                 );
                 let item = format!("{root}/{n}");
                 match action {
-                    "list" => op(
-                        "GET",
-                        format!(
-                            "{root}?state=opened&per_page=100&search={}",
-                            enc(input["search"].as_str().unwrap_or(""))
-                        ),
-                        None,
-                    ),
+                    "list" => {
+                        let gitlab_state = match (list_state, issue) {
+                            ("open", _) => "opened",
+                            ("merged", false) => "merged",
+                            ("merged", true) => "closed",
+                            ("closed", _) => "closed",
+                            _ => "all",
+                        };
+                        op(
+                            "GET",
+                            format!(
+                                "{root}?state={gitlab_state}&per_page=100&search={}",
+                                enc(input["search"].as_str().unwrap_or(""))
+                            ),
+                            None,
+                        )
+                    }
                     "show" => op("GET", item, None),
                     "comments" => op("GET", format!("{item}/notes?per_page=100"), None),
                     "checks" => op("GET", format!("{item}/pipelines"), None),
@@ -841,6 +882,169 @@ mod tests {
             );
             assert!(host.operation("merge", false, None, &json!({})).is_err());
         }
+    }
+
+    #[test]
+    fn list_operations_respect_state_filter_across_hosts() {
+        let github = adapter(
+            Repository {
+                host: "github.com".into(),
+                owner: "o".into(),
+                name: "r".into(),
+                kind: HostKind::Github,
+            },
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            github
+                .operation("list", false, None, &json!({}))
+                .unwrap()
+                .path,
+            "repos/o/r/pulls?state=open&per_page=100"
+        );
+        assert_eq!(
+            github
+                .operation("list", false, None, &json!({"state":"merged"}))
+                .unwrap()
+                .path,
+            "repos/o/r/pulls?state=closed&per_page=100"
+        );
+        assert_eq!(
+            github
+                .operation("list", false, None, &json!({"state":"closed"}))
+                .unwrap()
+                .path,
+            "repos/o/r/pulls?state=closed&per_page=100"
+        );
+        assert_eq!(
+            github
+                .operation("list", false, None, &json!({"state":"all"}))
+                .unwrap()
+                .path,
+            "repos/o/r/pulls?state=all&per_page=100"
+        );
+        let gh_search_merged = github
+            .operation(
+                "list",
+                false,
+                None,
+                &json!({"state":"merged","search":"lexer"}),
+            )
+            .unwrap()
+            .path;
+        assert!(gh_search_merged.starts_with("search/issues?q="));
+        assert!(gh_search_merged.contains("is%3Apr+is%3Amerged+lexer"));
+        let gh_search_closed = github
+            .operation(
+                "list",
+                false,
+                None,
+                &json!({"state":"closed","search":"lexer"}),
+            )
+            .unwrap()
+            .path;
+        assert!(gh_search_closed.contains("is%3Apr+is%3Aclosed+is%3Aunmerged+lexer"));
+        let gh_search_all = github
+            .operation(
+                "list",
+                false,
+                None,
+                &json!({"state":"all","search":"lexer"}),
+            )
+            .unwrap()
+            .path;
+        assert!(gh_search_all.contains("is%3Apr+lexer"));
+        assert!(!gh_search_all.contains("is%3Aopen"));
+
+        let gitlab = adapter(
+            Repository {
+                host: "gitlab.com".into(),
+                owner: "g/sub".into(),
+                name: "r".into(),
+                kind: HostKind::Gitlab,
+            },
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            gitlab
+                .operation("list", false, None, &json!({}))
+                .unwrap()
+                .path,
+            "projects/g%2Fsub%2Fr/merge_requests?state=opened&per_page=100&search="
+        );
+        assert_eq!(
+            gitlab
+                .operation(
+                    "list",
+                    false,
+                    None,
+                    &json!({"state":"merged","search":"fix"})
+                )
+                .unwrap()
+                .path,
+            "projects/g%2Fsub%2Fr/merge_requests?state=merged&per_page=100&search=fix"
+        );
+        assert_eq!(
+            gitlab
+                .operation("list", false, None, &json!({"state":"closed"}))
+                .unwrap()
+                .path,
+            "projects/g%2Fsub%2Fr/merge_requests?state=closed&per_page=100&search="
+        );
+        assert_eq!(
+            gitlab
+                .operation("list", false, None, &json!({"state":"all"}))
+                .unwrap()
+                .path,
+            "projects/g%2Fsub%2Fr/merge_requests?state=all&per_page=100&search="
+        );
+        // Issues on GitLab do not have a merged state.
+        assert_eq!(
+            gitlab
+                .operation("list", true, None, &json!({"state":"merged"}))
+                .unwrap()
+                .path,
+            "projects/g%2Fsub%2Fr/issues?state=closed&per_page=100&search="
+        );
+
+        let forgejo = adapter(
+            Repository {
+                host: "codeberg.org".into(),
+                owner: "o".into(),
+                name: "r".into(),
+                kind: HostKind::Forgejo,
+            },
+            String::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            forgejo
+                .operation("list", false, None, &json!({"state":"open"}))
+                .unwrap()
+                .path,
+            "repos/o/r/pulls?state=open&per_page=100"
+        );
+        assert_eq!(
+            forgejo
+                .operation("list", false, None, &json!({"state":"merged"}))
+                .unwrap()
+                .path,
+            "repos/o/r/pulls?state=closed&per_page=100"
+        );
+        assert_eq!(
+            forgejo
+                .operation("list", false, None, &json!({"state":"all"}))
+                .unwrap()
+                .path,
+            "repos/o/r/pulls?state=all&per_page=100"
+        );
+
+        // Invalid states are refused.
+        assert!(github
+            .operation("list", false, None, &json!({"state":"bogus"}))
+            .is_err());
     }
 }
 

@@ -1,8 +1,8 @@
 import { useState } from 'react';
-import { Check, ChevronDown, ChevronRight, MessageSquare, Plus, RotateCcw, X } from 'lucide-react';
+import { Check, ChevronDown, ChevronRight, MessageSquare, Pencil, Plus, RotateCcw, X } from 'lucide-react';
 import { PathChip, matchesSendModKey } from '@pockymoe/thread-ui';
 import type { DetailResponse, ReviewThread } from './reviewApi';
-import { Ago, Body } from './parts';
+import { Ago, Body, normalizeReviewState } from './parts';
 import { rt, type ReviewMessage } from './reviewText';
 
 export type Act = (action: string, input?: Record<string, unknown>, options?: { files?: boolean }) => Promise<unknown>;
@@ -17,7 +17,7 @@ export function ThreadCard({ thread, act, busy, compact = false }: { thread: Rev
   const [reply, setReply] = useState<string | null>(null);
   return <article className="pr-thread" data-resolved={thread.resolved || undefined}>
     <header>
-      <button type="button" className="pr-icon" aria-expanded={open} onClick={() => setOpen(value => !value)} aria-label={open ? rt('back') : rt('threads')}>{open ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}</button>
+      <button type="button" className="pr-icon" aria-expanded={open} onClick={() => setOpen(value => !value)} aria-label={open ? rt('collapseThread') : rt('expandThread')} title={open ? rt('collapseThread') : rt('expandThread')}>{open ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}</button>
       {!compact && <PathChip path={thread.line ? `${thread.path}:${thread.startLine ? `${thread.startLine}–` : ''}${thread.line}` : thread.path} />}
       {thread.resolved && <span className="pr-tag">{rt('resolved')}</span>}
       {thread.outdated && <span className="pr-tag">{rt('outdated')}</span>}
@@ -41,8 +41,9 @@ export function ThreadCard({ thread, act, busy, compact = false }: { thread: Rev
   </article>;
 }
 
-export function ConversationTab({ data, act, busy }: { data: DetailResponse; act: Act; busy: boolean }) {
+export function ConversationTab({ data, act, busy, onEdit }: { data: DetailResponse; act: Act; busy: boolean; onEdit?: (() => void) | undefined }) {
   const { detail } = data;
+  const open = normalizeReviewState(detail.state) === 'open';
   const [comment, setComment] = useState('');
   const [adding, setAdding] = useState<string | null>(null);
   const [showResolved, setShowResolved] = useState(false);
@@ -50,7 +51,16 @@ export function ConversationTab({ data, act, busy }: { data: DetailResponse; act
   const resolvedCount = detail.threads.filter(thread => thread.resolved).length;
   return <div className="pr-tab-body">
     <section className="pr-section" aria-label={rt('description')}>
-      <div className="pr-comment-head"><strong>{detail.author?.login ?? '—'}</strong><Ago value={detail.createdAt} /></div>
+      <div className="pr-comment-head">
+        <strong>{detail.author?.login ?? '—'}</strong>
+        <Ago value={detail.createdAt} />
+        {onEdit ? (
+          <button type="button" className="pr-desc-edit-btn" disabled={busy} onClick={onEdit}>
+            <Pencil size={12} aria-hidden="true" />
+            <span>{rt('editDetails')}</span>
+          </button>
+        ) : null}
+      </div>
       <Body text={detail.body} empty={rt('noDescription')} />
     </section>
     <section className="pr-section" aria-label={rt('reviewers')}>
@@ -58,11 +68,11 @@ export function ConversationTab({ data, act, busy }: { data: DetailResponse; act
       <ul className="pr-reviewers">
         {detail.reviewers.map(reviewer => <li key={reviewer.login} data-state={reviewer.state}>
           <span className="pr-reviewer-login">{reviewer.login}</span><span className="pr-dim">{rt(REVIEWER_STATE[reviewer.state] ?? 'stateRequested')}</span>
-          {detail.capabilities.reviewers && reviewer.state === 'requested' && <button type="button" className="pr-icon" disabled={busy} aria-label={rt('removeReviewer', { login: reviewer.login })} title={rt('removeReviewer', { login: reviewer.login })} onClick={() => { void act('reviewers', { remove: [reviewer.login] }); }}><X aria-hidden="true" /></button>}
+          {open && detail.capabilities.reviewers && reviewer.state === 'requested' && <button type="button" className="pr-icon" disabled={busy} aria-label={rt('removeReviewer', { login: reviewer.login })} title={rt('removeReviewer', { login: reviewer.login })} onClick={() => { void act('reviewers', { remove: [reviewer.login] }); }}><X aria-hidden="true" /></button>}
         </li>)}
         {!detail.reviewers.length && <li className="pr-dim">{rt('noReviewers')}</li>}
       </ul>
-      {detail.capabilities.reviewers && (adding === null
+      {open && detail.capabilities.reviewers && (adding === null
         ? <button type="button" className="pr-link" onClick={() => setAdding('')}><Plus aria-hidden="true" />{rt('requestReview')}</button>
         : <form className="pr-inline-form" onSubmit={event => { event.preventDefault(); void act('reviewers', { add: adding.split(/[\s,]+/).filter(Boolean) }).then(ok => { if (ok) setAdding(null); }); }}>
           <input aria-label={rt('reviewerLogin')} placeholder={rt('reviewerLogin')} value={adding} autoFocus spellCheck={false} autoCapitalize="off" onChange={event => setAdding(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setAdding(null); } }} />

@@ -14,6 +14,7 @@ pub(crate) struct GitQuery {
     area: Option<String>,
     base: Option<String>,
     path: Option<String>,
+    original_path: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
     turn_id: Option<String>,
@@ -59,6 +60,7 @@ pub(crate) async fn read_git(
             query.area.as_deref().unwrap_or("worktree"),
             query.base.as_deref(),
             query.path.as_deref(),
+            query.original_path.as_deref(),
             query.ignore_whitespace.as_deref() == Some("1"),
         ),
         "commits" => state.worktree_git_commits(
@@ -130,6 +132,15 @@ pub(crate) async fn write_git(
             .set_text_generation_settings(&input)
             .map(Json)
             .map_err(map_err);
+    }
+    if action == "forgetWorkingCopy" {
+        return pockymoe_runtime::execution::spawn_blocking(move || {
+            state.worktree_forget_missing(&id, input["workingCopyId"].as_str().unwrap_or(""))
+        })
+        .await
+        .map_err(|e| map_err(e.into()))?
+        .map(Json)
+        .map_err(map_err);
     }
     pockymoe_runtime::execution::spawn_blocking(move || {
         state.worktree_git_write(&id, &action, &input)
@@ -379,5 +390,71 @@ mod tests {
             std::fs::read_to_string(std::path::Path::new(&repo).join("notes.txt")).unwrap(),
             "secret"
         );
+        // Observe a temporary repo, delete it, verify status fails cleanly (not 404), then forget it over HTTP.
+        let temp_clone = tempfile::tempdir().unwrap();
+        let temp_path = temp_clone.path().join("ephemeral-repo");
+        std::fs::create_dir_all(&temp_path).unwrap();
+        let init = std::process::Command::new("git")
+            .current_dir(&temp_path)
+            .args(["init", "-q", "-b", "main"])
+            .output()
+            .unwrap();
+        assert!(init.status.success());
+        state
+            .observe_worktree_location(
+                &thread,
+                temp_path.to_str().unwrap(),
+                "commandCwd",
+                "t-ephemeral",
+                "",
+            )
+            .unwrap();
+        let ctx_before = state.worktree_context(&thread).unwrap();
+        let missing_id = ctx_before["workingCopies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["repositoryName"] == "ephemeral-repo")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        std::fs::remove_dir_all(&temp_path).unwrap();
+
+        let status_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/api/threads/{thread}/git/status?workingCopyId={missing_id}"
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), axum::http::StatusCode::BAD_REQUEST);
+
+        let forget_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/threads/{thread}/git/forgetWorkingCopy"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "workingCopyId": missing_id })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forget_resp.status(), axum::http::StatusCode::OK);
+        let ctx_after = state.worktree_context(&thread).unwrap();
+        assert!(ctx_after["workingCopies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["id"] != missing_id));
     }
 }

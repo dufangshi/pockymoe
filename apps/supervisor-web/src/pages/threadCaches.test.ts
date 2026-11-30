@@ -9,9 +9,10 @@ it('clears details, pending reads, access and thread lists on sign-out before B 
   let finish!: (value: never) => void;
   const pending = new Promise<never>(resolve => { finish = resolve; });
   a.pendingThreadDetails.set('device:thread', pending);
+  a.pendingRelayAccess.set('device:thread', pending);
   const stale = pending.then(value => rememberThreadDetail(a, 'device:thread', value));
   observeSessionActor(null);
-  for (const map of [a.recentThreadDetails, a.lastThreadLists, a.recentRelayAccess, a.pendingThreadDetails]) expect(map.size).toBe(0);
+  for (const map of [a.recentThreadDetails, a.lastThreadLists, a.recentRelayAccess, a.pendingRelayAccess, a.pendingThreadDetails]) expect(map.size).toBe(0);
   observeSessionActor('relay:B'); finish(detail); await stale;
   expect(getThreadCaches().recentThreadDetails.get('device:thread')).toBeUndefined();
   expect(a.recentThreadDetails.size).toBe(0);

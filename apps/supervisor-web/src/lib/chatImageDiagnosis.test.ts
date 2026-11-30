@@ -7,6 +7,9 @@ it.each([
   [401, 'application/json', '{}', 'Session expired'],
   [404, 'application/json', '{}', 'File not found'],
   [400, 'application/json', '{"code":"bad_request","message":"private-file: No such file or directory (os error 2)"}', 'File not found'],
+  [429, 'application/json', '{"code":"gateway_unavailable"}', 'Device busy'],
+  [504, 'application/json', '{"code":"timeout"}', 'Request timed out'],
+  [503, 'application/json', '{"code":"service_unavailable"}', 'Device offline'],
   [502, 'application/json', '{"code":"device_offline"}', 'Device offline'],
   [200, 'image/png', 'not decodable', 'Image could not be displayed'],
 ])('probes the same URL and reports only safe metadata (%s)', async (status, type, body, reason) => {

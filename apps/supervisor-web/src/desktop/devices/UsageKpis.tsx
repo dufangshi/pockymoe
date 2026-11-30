@@ -14,9 +14,12 @@ import { costLabel, type MergedKpis } from './usage';
 import { Info } from './UsagePanel';
 
 function priorPeriodLabel(range: StatsRange, t: ReturnType<typeof useI18n>['t']): string | null {
+  if (range === '1h') return t('desktopDevices.vsPrior1h');
+  if (range === '24h') return t('desktopDevices.vsPrior24h');
   if (range === 'today') return t('desktopDevices.vsYesterday');
   if (range === '7d') return t('desktopDevices.vsPrior7d');
   if (range === '30d') return t('desktopDevices.vsPrior30d');
+  if (range === 'custom') return t('desktopDevices.vsPriorPeriod');
   return null;
 }
 

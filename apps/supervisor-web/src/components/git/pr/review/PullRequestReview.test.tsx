@@ -100,3 +100,69 @@ it('shows the stack, opens a layer and merges or rebases it with the loaded head
   fireEvent.click(within(confirm).getByRole('button', { name: 'Rebase stack' }));
   await waitFor(() => expect(calls.find(call => call.action === 'rebaseStack')?.input).toEqual({ expectedHeads: [{ number: 6, headSha: 'h6' }, { number: 7, headSha: 'head-7' }, { number: 8, headSha: 'h8' }] }));
 });
+
+it('shows explicit Merged/Closed badges with no conflict claim or merge/review actions', async () => {
+  current = detail({ state: 'merged', mergeState: 'conflicts', mergeable: false });
+  const { unmount } = renderReview();
+  await screen.findByRole('heading', { name: /Stream tokens/ });
+  expect(screen.getByText('Merged')).toBeVisible();
+  expect(screen.queryByText(/Conflicts/)).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Merge$/ })).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Review/ })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Request review' })).toBeNull();
+  unmount();
+
+  current = detail({ state: 'closed', mergeState: 'conflicts', mergeable: false });
+  renderReview();
+  await screen.findByRole('heading', { name: /Stream tokens/ });
+  expect(screen.getByText('Closed')).toBeVisible();
+  expect(screen.queryByText(/Conflicts/)).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Merge$/ })).toBeNull();
+  expect(screen.queryByRole('button', { name: /^Review/ })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Request review' })).toBeNull();
+});
+
+it('renders labels on all five review tabs and supports keyboard arrow navigation and Edit title & description', async () => {
+  renderReview();
+  await screen.findByRole('heading', { name: /Stream tokens/ });
+  for (const label of ['Conversation', 'Code', 'Commits', 'Checks', 'Guide']) {
+    expect(screen.getByRole('tab', { name: new RegExp(label) })).toHaveTextContent(label);
+  }
+  const convTab = screen.getByRole('tab', { name: /Conversation/ });
+  convTab.focus();
+  fireEvent.keyDown(convTab, { key: 'ArrowRight' });
+  expect(screen.getByRole('tab', { name: /Code/ })).toHaveAttribute('aria-selected', 'true');
+  fireEvent.keyDown(screen.getByRole('tab', { name: /Code/ }), { key: 'End' });
+  expect(screen.getByRole('tab', { name: /Guide/ })).toHaveAttribute('aria-selected', 'true');
+  fireEvent.keyDown(screen.getByRole('tab', { name: /Guide/ }), { key: 'Home' });
+  expect(convTab).toHaveAttribute('aria-selected', 'true');
+
+  // Edit title & description through the review's ⋯ menu calls update.
+  fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+  fireEvent.click(await screen.findByRole('menuitem', { name: 'Edit title & description' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Edit title and description' });
+  fireEvent.change(within(dialog).getByLabelText('Title'), { target: { value: 'Stream tokens v2' } });
+  fireEvent.change(within(dialog).getByLabelText('Description'), { target: { value: 'Updated PR body' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+  await waitFor(() =>
+    expect(calls.find(call => call.action === 'update')?.input).toEqual({ title: 'Stream tokens v2', body: 'Updated PR body' }),
+  );
+});
+
+it('keeps the mergeable status inside the scrolling tab panel and wraps tabs in a horizontal scroll strip (G2-13)', async () => {
+  current = detail({ state: 'open', mergeState: 'clean', mergeable: true });
+  const { container } = renderReview();
+  await screen.findByRole('heading', { name: /Stream tokens/ });
+
+  // Mergeable line sits inside .pr-tab-panel so scrolling content never passes underneath it.
+  const tabPanel = container.querySelector('.pr-tab-panel');
+  const mergeLine = container.querySelector('.pr-merge-state');
+  expect(tabPanel).not.toBeNull();
+  expect(mergeLine).not.toBeNull();
+  expect(tabPanel!.contains(mergeLine)).toBe(true);
+
+  // Review tablist uses the shared HorizontalScrollStrip so narrow widths show scroll fades/arrows instead of hard clipping.
+  const tabStrip = container.querySelector('.pr-tabs-strip.git-hscroll');
+  expect(tabStrip).not.toBeNull();
+  expect(within(tabStrip as HTMLElement).getByRole('tablist')).toHaveClass('pr-tabs');
+});

@@ -1,23 +1,31 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import {
+  automationErrorMessage,
+  batchItemFailureReason,
   buildScheduleView,
   cacheable,
+  canCancelRow,
   canDuplicateAutomation,
+  canToggleRow,
+  deletedThreadRows,
   describeCron,
   describeCronParts,
   describeScheduleSummary,
   describeTrigger,
   emptyScheduleForm,
   filterScheduleView,
+  formatBulkCancelDescription,
   formatInZone,
   formatNextRunRelative,
   formatPastRelative,
   formatShortInZone,
   formTriggerFromAutomation,
   isMissingPin,
+  isRowSelectable,
   needsAttention,
   pauseReason,
+  rangeSelectKeys,
   scheduleCounts,
   scheduleDefinition,
   scheduleFormFromAutomation,
@@ -246,10 +254,101 @@ describe('trigger wording and relative times', () => {
     expect(formatPastRelative('2026-11-29T02:00:00.000Z', nowMs, 'Asia/Shanghai')).toBe('2 hr ago');
   });
 
-  it('names pause reasons', () => {
+  it('names every device automation error code in both languages without leaking raw codes', () => {
     expect(pauseReason(null)).toBeNull();
-    expect(pauseReason('targetUnavailable')).toBe('thread closed or deleted');
-    expect(pauseReason('somethingNew')).toBe('somethingNew');
+    const codes = [
+      'targetUnavailable',
+      'sourceUnavailable',
+      'userStop',
+      'invalidTrigger',
+      'pluginSettingsDisabled',
+      'pluginDisabled',
+      'pluginDisabledOrUnavailable',
+      'maxLateness',
+      'maxLatenessOrMissedRun',
+      'automationPaused',
+      'queueRemoved',
+      'threadDeleted',
+      'threadClosed',
+      'nativeConflict',
+      'alreadyCancelled',
+      'notFound',
+      'resumeRefused',
+    ];
+    for (const locale of ['en', 'zh-CN'] as const) {
+      setLocale(locale, false);
+      for (const code of codes) {
+        const text = automationErrorMessage(code);
+        expect(text, `${locale}:${code}`).toBeTruthy();
+        expect(text, `${locale}:${code} leaked raw code`).not.toBe(code);
+      }
+      expect(automationErrorMessage('targetUnavailable: thread is closed')).toBe(
+        automationErrorMessage('targetUnavailable'),
+      );
+    }
+    setLocale('en', false);
+    expect(pauseReason('pluginSettingsDisabled')).toBe('plugin setting disabled');
+    expect(pauseReason('command exited with code 2')).toBe('command exited with code 2');
+    setLocale('zh-CN', false);
+    expect(pauseReason('pluginSettingsDisabled')).toBe('插件设置已关闭');
+  });
+
+  it('computes row capabilities, deleted-thread lists, range selection, bulk confirm copy, and batch results', () => {
+    const linux: ScheduleDevice = { id: 'linux', key: 'linux', name: 'Ubuntu', online: true };
+    const view = buildScheduleView([
+      {
+        status: 'ok',
+        device: mac,
+        automations: [
+          automation('live', { state: 'enabled' }),
+          automation('closed-paused', {
+            state: 'paused',
+            nextRunAt: null,
+            thread: { id: 't-c', title: 'Done', workspaceId: 'w', workspaceLabel: 'repo', closed: true },
+          }),
+          automation('deleted', { state: 'paused', nextRunAt: null, thread: null }),
+        ],
+      },
+      {
+        status: 'ok',
+        device: linux,
+        automations: [automation('linux-deleted', { state: 'paused', nextRunAt: null, thread: null })],
+      },
+      {
+        status: 'offline',
+        device: pc,
+        cached: { at: '2029-12-31T00:00:00.000Z', automations: [automation('offline-row', { thread: null })] },
+      },
+    ], []);
+
+    const macRows = new Map(view.groups[0]!.rows.map(r => [r.automation.id, r]));
+    const offlineRow = view.groups[2]!.rows[0]!;
+    expect(canToggleRow(macRows.get('live')!)).toBe(true);
+    expect(canToggleRow(macRows.get('closed-paused')!)).toBe(false);
+    expect(canToggleRow(macRows.get('deleted')!)).toBe(false);
+    expect(canCancelRow(macRows.get('deleted')!)).toBe(true);
+    expect(canCancelRow(offlineRow)).toBe(false);
+    expect(isRowSelectable(macRows.get('deleted')!)).toBe(true);
+    expect(isRowSelectable(offlineRow)).toBe(false);
+
+    const orphans = deletedThreadRows(view);
+    expect(orphans.map(r => r.automation.id)).toEqual(['deleted', 'linux-deleted']);
+    expect(rangeSelectKeys(['a', 'b', 'c', 'd'], 'b', 'd')).toEqual(['b', 'c', 'd']);
+    expect(rangeSelectKeys(['a', 'b', 'c', 'd'], 'd', 'b')).toEqual(['b', 'c', 'd']);
+    expect(rangeSelectKeys(['a', 'b', 'c'], null, 'b')).toEqual(['b']);
+
+    setLocale('en', false);
+    expect(formatBulkCancelDescription(orphans)).toContain('2 schedules across 2 devices (Mac: 1, Ubuntu: 1)');
+    setLocale('zh-CN', false);
+    expect(formatBulkCancelDescription(orphans)).toContain('2 台设备上的 2 个定时任务（Mac：1 个、Ubuntu：1 个）');
+
+    setLocale('en', false);
+    expect(batchItemFailureReason('cancel', { id: '1', status: 'cancelled' })).toBeNull();
+    expect(batchItemFailureReason('cancel', { id: '1', status: 'alreadyCancelled' })).toBeNull();
+    expect(batchItemFailureReason('pause', { id: '1', status: 'alreadyPaused' })).toBeNull();
+    expect(batchItemFailureReason('resume', { id: '1', status: 'alreadyEnabled' })).toBeNull();
+    expect(batchItemFailureReason('resume', { id: '1', status: 'refused', errorCode: 'threadDeleted', error: 'thread not found' }))
+      .toBe('thread was deleted');
   });
 });
 

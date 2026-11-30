@@ -1,6 +1,7 @@
 import { formatNumber, getLocale } from '@pockymoe/thread-ui/i18n';
-import type { GitBranches, GitStatus, TurnCheckpoint } from '../../lib/gitApi';
+import type { GitBranches, GitStatus, ThreadWorkingContext, TurnCheckpoint, WorkingCopy } from '../../lib/gitApi';
 import { gitText as gt } from '../../lib/gitI18n';
+import type { ResolvedGenerationSource, SourceSettings } from './pr/api';
 import { fileChange, type FileChange, type PatchFile } from './patch';
 
 export type GitTopView = 'changes' | 'history' | 'pr';
@@ -40,11 +41,37 @@ export interface PrimaryActionInput {
   status: GitStatus | null;
   commitMessage?: string | undefined;
   busy?: boolean | undefined;
+  offline?: boolean | undefined;
+}
+
+/** True when a porcelain v1 status pair indicates an unmerged/conflicted path (`U*`, `*U`, `AA`, `DD`). */
+export function isConflictedStatus(indexStatus: string, worktreeStatus: string): boolean {
+  const pair = `${indexStatus}${worktreeStatus}`;
+  return pair.includes('U') || pair === 'AA' || pair === 'DD';
+}
+
+export function conflictedPathsFromStatus(status: GitStatus | null): string[] {
+  if (!status) return [];
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const path of status.conflicted ?? []) {
+    if (path && !seen.has(path)) {
+      seen.add(path);
+      list.push(path);
+    }
+  }
+  for (const file of status.files) {
+    if (isConflictedStatus(file.indexStatus, file.worktreeStatus) && !seen.has(file.path)) {
+      seen.add(file.path);
+      list.push(file.path);
+    }
+  }
+  return list;
 }
 
 /**
  * Pure decision table for the Git header's single primary split button:
- * - No repository or detached HEAD -> disabled with reason
+ * - No repository, offline, conflicts, or detached HEAD -> disabled with reason
  * - Changes to commit -> "Commit…" (or "Commit" when message is filled)
  * - Clean and no upstream -> "Publish branch"
  * - Clean and behind (not ahead) -> "Pull ↓n"
@@ -52,13 +79,31 @@ export interface PrimaryActionInput {
  * - Clean and both -> "Sync ↓n ↑m"
  * - Clean and up to date -> "Up to date" (disabled)
  */
+function conflictBlockedMessage(count: number): string {
+  return count === 1
+    ? gt('commitBlockedByConflictOne')
+    : gt('commitBlockedByConflicts', { n: formatNumber(count) });
+}
+
 export function resolvePrimaryGitAction(input: PrimaryActionInput): GitPrimaryAction {
-  const { hasRepository, status, commitMessage = '', busy = false } = input;
+  const { hasRepository, status, commitMessage = '', busy = false, offline = false } = input;
   if (!hasRepository) {
     return { kind: 'disabled', label: gt('upToDate'), disabled: true, reason: gt('reasonNoRepo') };
   }
+  if (offline) {
+    return { kind: 'disabled', label: gt('upToDate'), disabled: true, reason: gt('offlineReason') };
+  }
   if (!status) {
     return { kind: 'disabled', label: gt('upToDate'), disabled: true };
+  }
+  const conflictCount = conflictedPathsFromStatus(status).length;
+  if (conflictCount > 0) {
+    return {
+      kind: 'disabled',
+      label: gt('commit'),
+      disabled: true,
+      reason: conflictBlockedMessage(conflictCount),
+    };
   }
   if (!status.branch) {
     return { kind: 'disabled', label: gt('detachedHead'), disabled: true, reason: gt('reasonDetached') };
@@ -121,30 +166,48 @@ export function buildGitActionMenuItems(input: {
   hasRepository: boolean;
   status: GitStatus | null;
   busy?: boolean | undefined;
+  offline?: boolean | undefined;
 }): GitActionMenuEntry[] {
-  const { hasRepository, status, busy = false } = input;
+  const { hasRepository, status, busy = false, offline = false } = input;
   const detached = Boolean(status && !status.branch);
   const ahead = status?.ahead ?? 0;
   const behind = status?.behind ?? 0;
   const stashCount = status?.stashCount ?? 0;
+  const conflictCount = conflictedPathsFromStatus(status).length;
+  const hasConflicts = conflictCount > 0;
+  const conflictReason = hasConflicts ? conflictBlockedMessage(conflictCount) : undefined;
   const dirty = (status?.files.length ?? 0) > 0;
   const hasUpstream = Boolean(status?.upstream);
 
-  const repoOrBusy = !hasRepository ? gt('reasonNoRepo') : busy ? gt('reasonBusy') : undefined;
+  const repoOrBusy = !hasRepository
+    ? gt('reasonNoRepo')
+    : offline
+      ? gt('offlineReason')
+      : busy
+        ? gt('reasonBusy')
+        : undefined;
 
   const fetchDisabledReason = repoOrBusy;
   const pullDisabledReason = repoOrBusy
-    ?? (detached ? gt('reasonDetached') : !hasUpstream ? gt('reasonNoUpstream') : undefined);
+    ?? (conflictReason
+      ?? (detached
+        ? gt('reasonDetached')
+        : !hasUpstream
+          ? gt('reasonNoUpstream')
+          : undefined));
   const pushDisabledReason = repoOrBusy
-    ?? (detached
-      ? gt('reasonDetached')
-      : hasUpstream && behind > 0
-        ? gt('reasonBehind')
-        : hasUpstream && ahead === 0
-          ? gt('reasonNoLocalCommits')
-          : undefined);
-  const stashPushDisabledReason = repoOrBusy ?? (!dirty ? gt('reasonNothingToStash') : undefined);
-  const stashPopDisabledReason = repoOrBusy ?? (stashCount <= 0 ? gt('reasonNoStash') : undefined);
+    ?? (conflictReason
+      ?? (detached
+        ? gt('reasonDetached')
+        : hasUpstream && behind > 0
+          ? gt('reasonBehind')
+          : hasUpstream && ahead === 0
+            ? gt('reasonNoLocalCommits')
+            : undefined));
+  const stashPushDisabledReason = repoOrBusy
+    ?? (conflictReason ?? (!dirty ? gt('reasonNothingToStash') : undefined));
+  const stashPopDisabledReason = repoOrBusy
+    ?? (conflictReason ?? (stashCount <= 0 ? gt('reasonNoStash') : undefined));
   const newBranchDisabledReason = repoOrBusy;
 
   return [
@@ -209,11 +272,21 @@ export interface CommitButtonState {
 export function resolveCommitButton(input: {
   stagedCount: number;
   unstagedCount: number;
+  conflictedCount?: number | undefined;
   message: string;
   mode: CommitMode;
   busy?: boolean | undefined;
+  offline?: boolean | undefined;
 }): CommitButtonState {
-  const { stagedCount, unstagedCount, message, mode, busy = false } = input;
+  const {
+    stagedCount,
+    unstagedCount,
+    conflictedCount = 0,
+    message,
+    mode,
+    busy = false,
+    offline = false,
+  } = input;
   const totalCount = stagedCount > 0 ? stagedCount : unstagedCount;
   const willStageAll = stagedCount === 0 && unstagedCount > 0;
   const hasAnyFiles = stagedCount > 0 || unstagedCount > 0;
@@ -237,6 +310,17 @@ export function resolveCommitButton(input: {
     label = gt('commit');
   }
 
+  if (offline) {
+    return { label, disabled: true, disabledReason: gt('offlineReason'), willStageAll };
+  }
+  if (conflictedCount > 0) {
+    return {
+      label,
+      disabled: true,
+      disabledReason: conflictBlockedMessage(conflictedCount),
+      willStageAll,
+    };
+  }
   if (busy) {
     return { label, disabled: true, disabledReason: gt('reasonBusy'), willStageAll };
   }
@@ -249,6 +333,16 @@ export function resolveCommitButton(input: {
   return { label, disabled: false, willStageAll };
 }
 
+export interface ConflictedFileEntry {
+  key: string;
+  path: string;
+  area: 'conflicted';
+  change: 'conflicted';
+  indexStatus: string;
+  worktreeStatus: string;
+  stat?: PatchFile | undefined;
+}
+
 export interface GroupedFileEntry {
   key: string;
   path: string;
@@ -258,16 +352,42 @@ export interface GroupedFileEntry {
   stat?: PatchFile | undefined;
 }
 
-/** Split `git/status` files into collapsible Staged (`index`) and Changes (`worktree`, including untracked) groups. */
+/**
+ * Split `git/status` files into Conflicts (`U*`, `*U`, `AA`, `DD`), Staged (`index`),
+ * and Unstaged (`worktree`, including untracked). Conflicted paths stay strictly in
+ * `conflicted` so they never duplicate into Staged and Unstaged.
+ */
 export function groupWorkingTreeFiles(
   status: GitStatus | null,
   stagedStats: ReadonlyMap<string, PatchFile>,
   unstagedStats: ReadonlyMap<string, PatchFile>,
-): { staged: GroupedFileEntry[]; unstaged: GroupedFileEntry[]; totalUnique: number } {
-  if (!status) return { staged: [], unstaged: [], totalUnique: 0 };
+): {
+  conflicted: ConflictedFileEntry[];
+  staged: GroupedFileEntry[];
+  unstaged: GroupedFileEntry[];
+  totalUnique: number;
+} {
+  if (!status) return { conflicted: [], staged: [], unstaged: [], totalUnique: 0 };
+  const conflictedSet = new Set(status.conflicted ?? []);
+  const conflicted: ConflictedFileEntry[] = [];
   const staged: GroupedFileEntry[] = [];
   const unstaged: GroupedFileEntry[] = [];
+  const seenConflicted = new Set<string>();
+
   for (const file of status.files) {
+    if (conflictedSet.has(file.path) || isConflictedStatus(file.indexStatus, file.worktreeStatus)) {
+      seenConflicted.add(file.path);
+      conflicted.push({
+        key: `conflicted:${file.path}`,
+        path: file.path,
+        area: 'conflicted',
+        change: 'conflicted',
+        indexStatus: file.indexStatus,
+        worktreeStatus: file.worktreeStatus,
+        stat: unstagedStats.get(file.path) ?? stagedStats.get(file.path),
+      });
+      continue;
+    }
     if (file.indexStatus !== ' ' && file.indexStatus !== '?') {
       staged.push({
         key: `index:${file.path}`,
@@ -289,7 +409,25 @@ export function groupWorkingTreeFiles(
       });
     }
   }
-  return { staged, unstaged, totalUnique: status.files.length };
+  for (const path of status.conflicted ?? []) {
+    if (path && !seenConflicted.has(path)) {
+      seenConflicted.add(path);
+      conflicted.push({
+        key: `conflicted:${path}`,
+        path,
+        area: 'conflicted',
+        change: 'conflicted',
+        indexStatus: 'U',
+        worktreeStatus: 'U',
+        stat: unstagedStats.get(path) ?? stagedStats.get(path),
+      });
+    }
+  }
+  const uniquePaths = new Set<string>([
+    ...status.files.map(f => f.path),
+    ...seenConflicted,
+  ]);
+  return { conflicted, staged, unstaged, totalUnique: uniquePaths.size };
 }
 
 export type BranchBadge = 'current' | 'remote' | 'default' | null;
@@ -381,4 +519,260 @@ export function formatTurnScopeLabel(
     files: copy?.available ? copy.files : 0,
     available: Boolean(copy?.available),
   };
+}
+
+/**
+ * Human-readable label for the text-generation source backing the commit-message
+ * ✨ button (matches `crates/runtime/src/service/text_generation.rs`).
+ */
+export function formatGenerationSourceLabel(
+  generation?: SourceSettings['generation'] | null,
+  overrideResolved?: ResolvedGenerationSource | null,
+): string {
+  const resolved = overrideResolved ?? generation?.resolved;
+  if (resolved?.kind === 'codex') return 'Codex';
+  if (resolved?.kind === 'claude') return 'Claude';
+  if (resolved?.kind === 'upstream') {
+    const name = resolved.connectionName?.trim() ?? '';
+    const model = (resolved.model ?? generation?.model ?? '').trim();
+    if (name && model) return `${name} (${model})`;
+    if (model) return model;
+    if (name) return name;
+    return gt('savedConnection');
+  }
+  const configured = generation?.source;
+  if (configured === 'codex') return 'Codex';
+  if (configured === 'claude') return 'Claude';
+  if (configured === 'upstream') {
+    return generation?.model?.trim() || gt('savedConnection');
+  }
+  if (configured === 'auto') return gt('autoSourceFallback');
+  return '';
+}
+
+export interface WorkingCopyEntry {
+  copy: WorkingCopy;
+  exists: boolean;
+  isPrimary: boolean;
+  isDefaultBranch: boolean;
+  branchLabel: string;
+  detached: boolean;
+  relativePath: string;
+  uncommittedFiles: number | null;
+  lastUsedMs: number;
+}
+
+export interface RepositoryGroup {
+  repositoryId: string;
+  name: string;
+  path: string;
+  isWorkspace: boolean;
+  hasExisting: boolean;
+  copies: WorkingCopyEntry[];
+  existingCopies: WorkingCopyEntry[];
+  missingCopies: WorkingCopyEntry[];
+  lastUsedMs: number;
+}
+
+export function pathBaseName(raw: string): string {
+  const trimmed = raw.replace(/[\\/]+$/, '');
+  const parts = trimmed.split(/[\\/]/);
+  return parts.at(-1) || raw;
+}
+
+export function pathParentDir(raw: string): string {
+  const trimmed = raw.replace(/[\\/]+$/, '');
+  const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (slash <= 0) return '';
+  return trimmed.slice(0, slash);
+}
+
+/**
+ * Format a checkout path relative to the repository's parent directory
+ * (e.g. `/home/ubuntu/dev/remoteCodex.worktrees/schedules-ui` -> `remoteCodex.worktrees/schedules-ui`
+ * when the main repo is `/home/ubuntu/dev/remoteCodex`). Falls back to the full path if unrelated.
+ */
+export function relativePathToRepoParent(copyPath: string, repoPath: string): string {
+  const parent = pathParentDir(repoPath);
+  if (!parent) return copyPath;
+  const normParent = parent.replace(/\\/g, '/').replace(/\/+$/, '');
+  const normCopy = copyPath.replace(/\\/g, '/').replace(/\/+$/, '');
+  const prefix = `${normParent}/`;
+  if (normCopy.startsWith(prefix) && normCopy.length > prefix.length) {
+    return normCopy.slice(prefix.length);
+  }
+  return copyPath;
+}
+
+/** Branch label for a checkout row: branch name, or "游离 HEAD abc1234" / "Detached HEAD abc1234". */
+export function formatCopyBranchLabel(copy: Pick<WorkingCopy, 'branch' | 'head'>): { label: string; detached: boolean } {
+  if (copy.branch) return { label: copy.branch, detached: false };
+  if (copy.head) return { label: gt('detachedHeadShort', { sha: copy.head.slice(0, 7) }), detached: true };
+  return { label: gt('detachedHeadLabel'), detached: true };
+}
+
+export function isMissingWorkingCopyError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /working_copy_missing|directory no longer exists|no such file or directory|enoent/i.test(message);
+}
+
+function inferRepositoryMainPath(copies: readonly WorkingCopy[]): { path: string; name: string } {
+  const explicit = copies.find(c => c.repositoryPath);
+  if (explicit?.repositoryPath) {
+    return {
+      path: explicit.repositoryPath,
+      name: explicit.repositoryName || pathBaseName(explicit.repositoryPath),
+    };
+  }
+  // Fallback for older devices that omit `repositoryPath`:
+  // 1. Prefer a checkout not inside a `.worktrees/` directory.
+  const mainLike = [...copies]
+    .filter(c => !/[\\/][^\\/]+\.worktrees[\\/]/.test(c.path))
+    .sort((a, b) => a.path.length - b.path.length)[0];
+  if (mainLike) {
+    return { path: mainLike.path, name: mainLike.repositoryName || pathBaseName(mainLike.path) };
+  }
+  // 2. If all known copies live under `<parent>/<repo>.worktrees/<name>`, derive `<parent>/<repo>`.
+  const first = copies[0]!;
+  const wtMatch = /^(.*)[\\/]([^\\/]+)\.worktrees[\\/][^\\/]+$/.exec(first.path.replace(/[\\/]+$/, ''));
+  if (wtMatch) {
+    const inferred = `${wtMatch[1]}/${wtMatch[2]}`;
+    return { path: inferred, name: wtMatch[2]! };
+  }
+  return { path: first.path, name: first.repositoryName || pathBaseName(first.path) };
+}
+
+function parseTimestampMs(iso: string | null | undefined): number {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+/**
+ * Group a thread's working copies by repository for the explicit Repository /
+ * Working directory header controls:
+ * - Workspace's repository first (marked), other repositories after by recency.
+ * - Inside each repository: thread's default checkout first, then by last use;
+ *   checkouts whose directory no longer exists go last (or are hidden when
+ *   `includeMissing` is false).
+ */
+export function buildWorkingCopyGroups(
+  context: ThreadWorkingContext | null,
+  options: {
+    dirtyCounts?: ReadonlyMap<string, number> | undefined;
+    lastSelectedAt?: ReadonlyMap<string, number> | undefined;
+    graphDefaultBranch?: { repositoryId: string; branch: string | null } | null | undefined;
+    includeMissing?: boolean | undefined;
+  } = {},
+): RepositoryGroup[] {
+  if (!context || context.workingCopies.length === 0) return [];
+  const {
+    dirtyCounts,
+    lastSelectedAt,
+    graphDefaultBranch,
+    includeMissing = true,
+  } = options;
+
+  const latestObservationMs = new Map<string, number>();
+  for (const obs of context.observations) {
+    const ms = parseTimestampMs(obs.observedAt);
+    if (ms > (latestObservationMs.get(obs.workingCopyId) ?? 0)) {
+      latestObservationMs.set(obs.workingCopyId, ms);
+    }
+  }
+
+  const byRepo = new Map<string, WorkingCopy[]>();
+  for (const copy of context.workingCopies) {
+    const list = byRepo.get(copy.repositoryId);
+    if (list) list.push(copy);
+    else byRepo.set(copy.repositoryId, [copy]);
+  }
+
+  const primaryCopy = context.primaryWorkingCopyId
+    ? context.workingCopies.find(c => c.id === context.primaryWorkingCopyId)
+    : undefined;
+  const normConfigured = context.configuredCwd.replace(/\\/g, '/').replace(/\/+$/, '');
+  const workspaceRepoId = primaryCopy?.repositoryId
+    ?? context.workingCopies.find(c => {
+      const normPath = c.path.replace(/\\/g, '/').replace(/\/+$/, '');
+      return normConfigured === normPath || normConfigured.startsWith(`${normPath}/`);
+    })?.repositoryId
+    ?? context.workingCopies[0]?.repositoryId
+    ?? '';
+
+  const groups: RepositoryGroup[] = [];
+  for (const [repositoryId, rawCopies] of byRepo) {
+    const repoInfo = inferRepositoryMainPath(rawCopies);
+    const repoDefaultBranch = rawCopies.find(c => c.defaultBranch)?.defaultBranch
+      ?? (graphDefaultBranch?.repositoryId === repositoryId ? graphDefaultBranch.branch : null)
+      ?? null;
+
+    const entries: WorkingCopyEntry[] = [];
+    for (const copy of rawCopies) {
+      const exists = copy.exists !== false;
+      if (!exists && !includeMissing) continue;
+      const isPrimary = copy.id === context.primaryWorkingCopyId;
+      const { label: branchLabel, detached } = formatCopyBranchLabel(copy);
+      const lastUsedMs = Math.max(
+        lastSelectedAt?.get(copy.id) ?? 0,
+        parseTimestampMs(copy.lastObservedAt),
+        latestObservationMs.get(copy.id) ?? 0,
+      );
+      entries.push({
+        copy,
+        exists,
+        isPrimary,
+        isDefaultBranch: Boolean(exists && copy.branch && repoDefaultBranch && copy.branch === repoDefaultBranch),
+        branchLabel,
+        detached,
+        relativePath: relativePathToRepoParent(copy.path, repoInfo.path),
+        uncommittedFiles: exists ? (dirtyCounts?.get(copy.id) ?? null) : null,
+        lastUsedMs,
+      });
+    }
+
+    if (entries.length === 0) continue;
+
+    const existingCopies = entries
+      .filter(entry => entry.exists)
+      .sort((a, b) => {
+        if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+        if (a.lastUsedMs !== b.lastUsedMs) return b.lastUsedMs - a.lastUsedMs;
+        const aMain = a.copy.path === repoInfo.path;
+        const bMain = b.copy.path === repoInfo.path;
+        if (aMain !== bMain) return aMain ? -1 : 1;
+        return a.copy.path.localeCompare(b.copy.path);
+      });
+
+    const missingCopies = entries
+      .filter(entry => !entry.exists)
+      .sort((a, b) => {
+        if (a.lastUsedMs !== b.lastUsedMs) return b.lastUsedMs - a.lastUsedMs;
+        return a.copy.path.localeCompare(b.copy.path);
+      });
+
+    const ordered = [...existingCopies, ...missingCopies];
+    const groupLastUsed = ordered.reduce((max, item) => Math.max(max, item.lastUsedMs), 0);
+
+    groups.push({
+      repositoryId,
+      name: repoInfo.name,
+      path: repoInfo.path,
+      isWorkspace: repositoryId === workspaceRepoId,
+      hasExisting: existingCopies.length > 0,
+      copies: ordered,
+      existingCopies,
+      missingCopies,
+      lastUsedMs: groupLastUsed,
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.isWorkspace !== b.isWorkspace) return a.isWorkspace ? -1 : 1;
+    if (a.hasExisting !== b.hasExisting) return a.hasExisting ? -1 : 1;
+    if (a.lastUsedMs !== b.lastUsedMs) return b.lastUsedMs - a.lastUsedMs;
+    return a.name.localeCompare(b.name);
+  });
+
+  return groups;
 }

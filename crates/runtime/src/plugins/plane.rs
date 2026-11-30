@@ -316,6 +316,7 @@ impl Deliver for SupervisorDeliver {
             interrupt_reason: None,
             topic_key: None,
             retry_failed: false,
+            timing_unspecified: false,
         };
         let supervisor = self.supervisor.clone();
         let result = tokio::task::spawn_blocking(move || {

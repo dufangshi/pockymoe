@@ -2338,7 +2338,7 @@ export type {
   StorageThreadDto,
 } from './storage';
 
-export type { AutomationTrigger, AutomationCondition, AutomationCommandSpec, AutomationAction, AutomationDefinition, AutomationDto, AutomationRunDto, DeviceAutomationDto, DeviceAutomationListDto, AutomationRunNowDto, AutomationPreviewDto } from "./automation";
+export type { AutomationTrigger, AutomationCondition, AutomationCommandSpec, AutomationAction, AutomationDefinition, AutomationDto, AutomationRunDto, DeviceAutomationDto, DeviceAutomationListDto, AutomationBatchItemStatus, AutomationBatchItemResultDto, AutomationBatchResultDto, AutomationRunNowDto, AutomationPreviewDto } from "./automation";
 
 /** The relay's `share_pending` refusal: shared access that waits for the
     owner's safety-code check (docs/account-key-trust.md#safety-code-check). */

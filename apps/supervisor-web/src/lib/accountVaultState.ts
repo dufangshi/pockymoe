@@ -296,16 +296,29 @@ export async function clearBrowser(browserId?: string) {
   }
 }
 export async function logoutAccount() { await clearBrowser(); await setActiveAccount(null); closeUnlockWindow(); }
+const inFlightRevocations = new Map<string, Promise<Revocation[]>>();
 export async function accountRevocations(refresh = false) {
   const a = await currentAccount(); if (!a) return [];
   const saved = await accountStore<Revocation[]>(`revocations:${a.userId}`) ?? [];
   if (!refresh) return saved;
-  const data = await accountRequest<{ revocations: Revocation[] }>('relay/account/browsers');
-  if (!Array.isArray(data.revocations)) throw new AccountTrustError('accountCertificateInvalid');
-  const valid: Revocation[] = [];
-  for (const r of [...saved, ...data.revocations]) if (r?.accountKeyId === a.accountKeyId && await c.verifyRevocation(r, a)) valid.push(r);
-  const merged = new Map(valid.map(r => [`${r.kind}:${r.subjectId}`, r]));
-  await accountStore(`revocations:${a.userId}`, [...merged.values()]); return [...merged.values()];
+  const key = `${a.userId}:${a.accountKeyId}`;
+  const pending = inFlightRevocations.get(key);
+  if (pending) return pending;
+  const task = (async () => {
+    const data = await accountRequest<{ revocations: Revocation[] }>('relay/account/browsers');
+    if (!Array.isArray(data.revocations)) throw new AccountTrustError('accountCertificateInvalid');
+    const latestSaved = await accountStore<Revocation[]>(`revocations:${a.userId}`) ?? [];
+    const valid: Revocation[] = [];
+    for (const r of [...latestSaved, ...data.revocations]) if (r?.accountKeyId === a.accountKeyId && await c.verifyRevocation(r, a)) valid.push(r);
+    const merged = new Map(valid.map(r => [`${r.kind}:${r.subjectId}`, r]));
+    const result = [...merged.values()];
+    await accountStore(`revocations:${a.userId}`, result);
+    return result;
+  })();
+  inFlightRevocations.set(key, task);
+  const cleanup = () => { if (inFlightRevocations.get(key) === task) inFlightRevocations.delete(key); };
+  task.then(cleanup, cleanup);
+  return task;
 }
 export async function revokeAccountSubject(kind: 'browser' | 'device', subjectId: string) {
   const a = await requireUnlock('revoke');

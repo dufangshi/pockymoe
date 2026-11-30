@@ -122,11 +122,11 @@ test('classic phone top bar fits, with tools in the thread tools menu', async ({
         ]);
       });
       expect(problems, `${pack} at ${width}`).toEqual([]);
-      await expect(page.locator('header.matter-topbar button[aria-label="Git"]')).toHaveCount(0);
+      await expect(page.locator('header.matter-topbar button[aria-label^="Thread panel"]')).toHaveCount(0);
     }
   }
   await page.locator('button.matter-toolbar-toggle').tap();
-  await expect(page.locator('#matter-thread-tools .matter-thread-tools-panels button[aria-label="Git"]')).toBeVisible();
+  await expect(page.locator('#matter-thread-tools .matter-thread-tools-panels button[aria-label^="Thread panel"]')).toBeVisible();
 });
 
 test('phone shell theme matrix keeps composer and dock visible', async ({ page, request }) => {

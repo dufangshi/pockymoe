@@ -219,3 +219,72 @@ it('shortModelLabel strips provider prefix, claude- prefix and date suffixes whi
   expect(shortModelLabel('gemini-4-neon')).toBe('gemini-4-neon');
   expect(shortModelLabel('gpt-6.1-sol-2026-11-02')).toBe('gpt-6.1-sol');
 });
+
+it('merges rolling ISO 24h series with fallback legacy today buckets and coarsens 6h + day cleanly', () => {
+  const mkEntry = (tokens: number) => ({
+    turns: 1,
+    tokens,
+    inputTokens: tokens,
+    cachedTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+    costUsd: 0.1,
+    unpricedTokens: 0,
+  });
+  const rolling: StatsSummary = {
+    ...summary(),
+    range: '24h',
+    seriesGranularity: 'hour',
+    series: [
+      { key: '2026-11-30T04:00:00Z', start: '2026-11-30T04:00:00Z', end: '2026-11-30T05:00:00Z', ...mkEntry(100), byModel: [], byFamily: [] },
+      { key: '2026-11-30T05:00:00Z', start: '2026-11-30T05:00:00Z', end: '2026-11-30T05:07:00Z', partial: true, ...mkEntry(200), byModel: [], byFamily: [] },
+    ],
+  };
+  const fallbackToday: StatsSummary = {
+    ...summary(),
+    range: 'today',
+    fallbackFromRange: '24h',
+    daily: [{ date: '2026-11-30', turns: 1, failed: 0, tokens: 50, costUsd: 0.05 }],
+    seriesGranularity: 'hour',
+    series: [
+      { key: '00', ...mkEntry(50), byModel: [], byFamily: [] }, // 00:00 EST in America/Toronto == 2026-11-30T05:00:00Z
+    ],
+  };
+  const merged = mergeAccountSeries(
+    [{ deviceId: 'new', name: 'New', summary: rolling }, { deviceId: 'old', name: 'Old', summary: fallbackToday }],
+    '24h',
+    '',
+    'America/Toronto',
+  );
+  expect(merged.granularity).toBe('hour');
+  expect(merged.buckets).toHaveLength(2);
+  expect(merged.buckets[1]!.key).toBe('2026-11-30T05:00:00Z');
+  expect(merged.buckets[1]!.partial).toBe(true);
+  expect(merged.buckets[1]!.tokens).toBe(250);
+
+  // 6h rolling + legacy day coarsens to local dates in America/Toronto.
+  const s6h: StatsSummary = {
+    ...summary(),
+    range: '7d',
+    seriesGranularity: '6h',
+    series: [
+      { key: '2026-11-30T05:00:00Z', start: '2026-11-30T05:00:00Z', end: '2026-11-30T05:07:00Z', partial: true, ...mkEntry(300), byModel: [], byFamily: [] },
+    ],
+  };
+  const sDay: StatsSummary = {
+    ...summary(),
+    range: '7d',
+    seriesGranularity: 'day',
+    series: [{ key: '2026-11-30', ...mkEntry(100), byModel: [], byFamily: [] }],
+  };
+  const mixed7 = mergeAccountSeries(
+    [{ deviceId: 'new', name: 'New', summary: s6h }, { deviceId: 'old', name: 'Old', summary: sDay }],
+    '7d',
+    '',
+    'America/Toronto',
+  );
+  expect(mixed7.granularity).toBe('day');
+  expect(mixed7.buckets).toHaveLength(1);
+  expect(mixed7.buckets[0]!.key).toBe('2026-11-30');
+  expect(mixed7.buckets[0]!.tokens).toBe(400);
+});

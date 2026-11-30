@@ -22,10 +22,10 @@ impl ApprovedCredential {
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct SourceIdentity {
-    device: u64,
-    inode: u64,
-    directory: bool,
+pub(super) struct SourceIdentity {
+    pub(super) device: u64,
+    pub(super) inode: u64,
+    pub(super) directory: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -55,7 +55,7 @@ fn digest(value: &impl Serialize) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(value)?)))
 }
 
-fn source_identity(path: &Path) -> Result<SourceIdentity> {
+pub(super) fn source_identity(path: &Path) -> Result<SourceIdentity> {
     ensure!(path.is_absolute(), "credential source must be absolute");
     // canonicalize checks all ancestors without reading a credential body. A
     // symlink may not silently turn a reviewed path into another source.
@@ -85,7 +85,7 @@ fn source_identity(path: &Path) -> Result<SourceIdentity> {
     }
 }
 
-fn normal_absolute(value: &str) -> Result<PathBuf> {
+pub(super) fn normal_absolute(value: &str) -> Result<PathBuf> {
     let path = Path::new(value);
     ensure!(
         value.len() <= 4096
@@ -106,7 +106,7 @@ fn normal_absolute(value: &str) -> Result<PathBuf> {
     Ok(path.to_owned())
 }
 
-fn overlap(a: &Path, b: &Path) -> bool {
+pub(super) fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
@@ -145,7 +145,7 @@ fn codex_helper_alias(root: &Path, path: &Path) -> bool {
         && target.to_str().is_some_and(|v| normal_absolute(v).is_ok())
 }
 
-fn inspect_credential_tree(root: &Path, purpose: CredentialMountPurpose) -> Result<()> {
+pub(super) fn inspect_credential_tree(root: &Path, purpose: CredentialMountPurpose) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     let mut count = 0usize;
     while let Some(path) = pending.pop() {
@@ -216,76 +216,74 @@ impl EnvironmentManager {
         })
     }
 
-    pub fn propose(
+    pub(super) fn validate_extra_mounts(
         &self,
-        input: &ProposeEnvironmentRequest,
-        context: EnvironmentRequestContext,
-    ) -> Result<EnvironmentRequestDto> {
+        extra_mounts: &[ExtraMountSpec],
+        roots: &[PathBuf],
+        projects: &[PathBuf],
+    ) -> Result<Vec<ExtraMountSpec>> {
         ensure!(
-            input.handoff.chars().count() <= 12_000,
-            "handoff exceeds 12000 characters; never include secrets"
+            extra_mounts.len() <= 32,
+            "at most 32 extra directory mounts are supported"
         );
-        ensure!(
-            input.credential_mounts.len() <= 16,
-            "at most 16 credential mounts may be proposed"
-        );
-        ensure!(
-            input
-                .client_request_id
-                .as_ref()
-                .is_none_or(|id| !id.is_empty()
-                    && id.len() <= 128
-                    && id
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))),
-            "invalid clientRequestId"
-        );
-        ensure!(
-            matches!(context.harness.as_str(), "codex" | "claude" | "custom"),
-            "unsupported_isolated_harness"
-        );
-        let input_digest = digest(input)?;
-        if let Some(key) = &input.client_request_id {
-            if let Some(previous) = self.read(|s| {
-                Ok(s.requests
-                    .values()
-                    .find(|r| {
-                        r.dto.thread_id == context.thread_id
-                            && r.client_request_id.as_ref() == Some(key)
-                    })
-                    .cloned())
-            })? {
-                ensure!(
-                    previous.input_digest == input_digest,
-                    "conflict: clientRequestId already names another immutable proposal"
-                );
-                return Ok(previous.dto);
-            }
+        let mut normalized = Vec::with_capacity(extra_mounts.len());
+        let mut paths = Vec::with_capacity(extra_mounts.len());
+        for mount in extra_mounts {
+            let path = storage::canonical_directory(Path::new(&mount.source))?;
+            ensure!(
+                roots.iter().any(|root| path.starts_with(root)),
+                "mount directory is outside allowedRoots; ask the owner to allow this directory"
+            );
+            self.validate_project_source(&path)?;
+            self.validate_credential_source_policy(&path)?;
+            ensure!(
+                ![
+                    Path::new("/pockymoe"),
+                    Path::new("/opt/pockymoe"),
+                    Path::new("/credentials"),
+                ]
+                .iter()
+                .any(|reserved| overlap(&path, reserved))
+                    && path != Path::new("/tmp")
+                    && !path.starts_with("/run"),
+                "mount directory collides with reserved environment paths"
+            );
+            let text = path
+                .to_str()
+                .filter(|p| !p.contains([',', '\0', '\n', '\r']))
+                .context("mount path cannot be represented by Docker")?
+                .to_owned();
+            ensure!(
+                !projects.iter().any(|project| overlap(project, &path)),
+                "extra mount directory overlaps the workspace or Git closure"
+            );
+            ensure!(
+                !paths
+                    .iter()
+                    .any(|existing: &PathBuf| overlap(existing, &path)),
+                "extra mount directories may not overlap or duplicate each other"
+            );
+            paths.push(path);
+            normalized.push(ExtraMountSpec {
+                source: text,
+                read_only: mount.read_only,
+            });
         }
-        let connection = self.get_connection(&input.connection_id)?;
-        let workspace = storage::canonical_directory(&context.workspace_path)?;
-        let working = storage::canonical_directory(&context.working_path)?;
-        let roots = storage::allowed_roots(&connection.allowed_roots)?;
-        let projects = storage::git_closure(&workspace, &working, &roots)?;
-        for path in &projects {
-            self.validate_project_source(path)?;
-        }
-        let limits = input.limits.clone().unwrap_or(EnvironmentLimitsDto {
-            cpu: connection.cpu_limit,
-            memory_bytes: connection.memory_limit_bytes,
-            pids: connection.pids_limit,
-            nofile: connection.nofile_limit,
-        });
-        validate_limits(&limits)?;
+        Ok(normalized)
+    }
+
+    pub(super) fn build_profile(
+        &self,
+        projects: &[PathBuf],
+        authentication: EnvironmentAuthentication,
+        credential_mounts: &[CredentialMountProposal],
+        egress_hosts: &[String],
+    ) -> Result<EnvironmentProfile> {
         ensure!(
-            limits.cpu <= connection.cpu_limit
-                && limits.memory_bytes <= connection.memory_limit_bytes
-                && limits.pids <= connection.pids_limit
-                && limits.nofile <= connection.nofile_limit,
-            "requested limits exceed the connection ceiling"
+            credential_mounts.len() <= 16,
+            "at most 16 credential mounts may be configured"
         );
-        let mut egress = input
-            .egress_hosts
+        let mut egress = egress_hosts
             .iter()
             .map(|h| h.to_ascii_lowercase())
             .collect::<Vec<_>>();
@@ -296,11 +294,11 @@ impl EnvironmentManager {
             "egress must name exact HTTPS DNS hosts; IPs, wildcards, ports and SSH are unsupported"
         );
         let mut profile = EnvironmentProfile {
-            authentication: input.authentication.clone(),
+            authentication,
             credentials: Vec::new(),
             egress_hosts: Some(egress.clone()),
         };
-        for mount in &input.credential_mounts {
+        for mount in credential_mounts {
             let source = normal_absolute(&mount.source)?;
             let target = normal_absolute(&mount.target)?;
             self.validate_credential_source_policy(&source)?;
@@ -339,7 +337,7 @@ impl EnvironmentManager {
                         && (overlap(Path::new(&p.proposal.source), &source)
                             || (p.identity.device == identity.device
                                 && p.identity.inode == identity.inode))),
-                "writable credential sources may not overlap within one proposal"
+                "writable credential sources may not overlap within one environment"
             );
             for (key, value) in &mount.environment {
                 // Values are pointers only. Never accept arbitrary environment
@@ -350,6 +348,10 @@ impl EnvironmentManager {
                         "CODEX_HOME"
                             | "CLAUDE_CONFIG_DIR"
                             | "GH_CONFIG_DIR"
+                            | "GEMINI_CLI_HOME"
+                            | "GROK_HOME"
+                            | "OPENCODE_HOME"
+                            | "DSH_HOME"
                             | "AWS_SHARED_CREDENTIALS_FILE"
                             | "AWS_CONFIG_FILE"
                             | "GOOGLE_APPLICATION_CREDENTIALS"
@@ -364,10 +366,15 @@ impl EnvironmentManager {
                     "unsupported credential configuration variable"
                 );
                 let value_path = normal_absolute(value)?;
+                let gemini_parent = key == "GEMINI_CLI_HOME"
+                    && identity.directory
+                    && target == Path::new("/credentials/gemini/.gemini")
+                    && value_path == Path::new("/credentials/gemini");
                 ensure!(
                     (identity.directory && value_path.starts_with(&target))
                         || (!identity.directory && value_path == target)
-                        || (native_file && value_path == target.parent().unwrap()),
+                        || (native_file && value_path == target.parent().unwrap())
+                        || gemini_parent,
                     "credential environment value must point inside its approved target"
                 );
                 ensure!(
@@ -448,17 +455,181 @@ impl EnvironmentManager {
         if profile.authentication.claude == EnvironmentAuthMode::NativeFile {
             ensure!(["api.anthropic.com","platform.claude.com"].iter().all(|h|egress.iter().any(|e|e==h)),"native Claude requires explicit HTTPS approval for api.anthropic.com and platform.claude.com");
         }
+        Ok(profile)
+    }
+
+    pub(super) fn ensure_writable_credentials_exclusive(
+        store: &Store,
+        credentials: &[ApprovedCredential],
+        ignore_request_id: Option<&str>,
+        ignore_env_id: Option<&str>,
+    ) -> Result<()> {
+        let conflicts = |other: &[ApprovedCredential]| {
+            credentials.iter().any(|a| {
+                other.iter().any(|b| {
+                    (!a.proposal.read_only || !b.proposal.read_only)
+                        && (overlap(Path::new(&a.proposal.source), Path::new(&b.proposal.source))
+                            || (a.identity.device == b.identity.device
+                                && a.identity.inode == b.identity.inode))
+                })
+            })
+        };
+        for other in store.requests.values().filter(|r| {
+            Some(r.dto.id.as_str()) != ignore_request_id
+                && r.dto.approved_at.is_some()
+                && !matches!(r.dto.state.as_str(), "cancelled" | "rejected")
+        }) {
+            let released = other
+                .dto
+                .environment_id
+                .as_ref()
+                .and_then(|e| store.environments.get(e))
+                .is_some_and(|e| e.dto.state == "destroyed");
+            if released {
+                continue;
+            }
+            ensure!(
+                !conflicts(&other.profile.credentials),
+                "credential source has an exclusive writable grant in another environment; destroy it before reassigning"
+            );
+        }
+        for env in store.environments.values().filter(|e| {
+            Some(e.dto.id.as_str()) != ignore_env_id
+                && e.dto.state != "destroyed"
+                && e.request_id.as_deref() != ignore_request_id
+        }) {
+            ensure!(
+                !conflicts(&env.profile.credentials),
+                "credential source has an exclusive writable grant in another environment; destroy it before reassigning"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn propose(
+        &self,
+        input: &ProposeEnvironmentRequest,
+        context: EnvironmentRequestContext,
+    ) -> Result<EnvironmentRequestDto> {
+        ensure!(
+            input.handoff.chars().count() <= 12_000,
+            "handoff exceeds 12000 characters; never include secrets"
+        );
+        ensure!(
+            input.credential_mounts.len() <= 16,
+            "at most 16 credential mounts may be proposed"
+        );
+        ensure!(
+            input
+                .client_request_id
+                .as_ref()
+                .is_none_or(|id| !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))),
+            "invalid clientRequestId"
+        );
+        ensure!(
+            matches!(context.harness.as_str(), "codex" | "claude" | "custom"),
+            "unsupported_isolated_harness"
+        );
+        let input_digest = digest(input)?;
+        if let Some(key) = &input.client_request_id {
+            if let Some(previous) = self.read(|s| {
+                Ok(s.requests
+                    .values()
+                    .find(|r| {
+                        r.dto.thread_id == context.thread_id
+                            && r.client_request_id.as_ref() == Some(key)
+                    })
+                    .cloned())
+            })? {
+                ensure!(
+                    previous.input_digest == input_digest,
+                    "conflict: clientRequestId already names another immutable proposal"
+                );
+                return Ok(previous.dto);
+            }
+        }
+        let connection_id = if input.connection_id.trim().is_empty() {
+            self.default_connection_id(&context.workspace_path)?
+        } else {
+            input.connection_id.clone()
+        };
+        let connection = self.get_connection(&connection_id)?;
+        let workspace = storage::canonical_directory(&context.workspace_path)?;
+        let working = storage::canonical_directory(&context.working_path)?;
+        let roots = storage::allowed_roots(&connection.allowed_roots)?;
+        let mut projects = storage::git_closure(&workspace, &working, &roots)?;
+        for path in &projects {
+            self.validate_project_source(path)?;
+        }
+        let extra_mounts = self.validate_extra_mounts(&input.extra_mounts, &roots, &projects)?;
+        for extra in &extra_mounts {
+            projects.push(PathBuf::from(&extra.source));
+        }
+        let limits = if let Some(exact) = &input.limits {
+            exact.clone()
+        } else if let Some(partial) = &input.partial_limits {
+            ensure!(
+                partial.disk_bytes.is_none(),
+                "disk hard quotas are unsupported on Docker bind storage"
+            );
+            EnvironmentLimitsDto {
+                cpu: partial.cpu.unwrap_or(connection.cpu_limit),
+                memory_bytes: partial
+                    .memory_bytes
+                    .unwrap_or(connection.memory_limit_bytes),
+                pids: partial.pids.unwrap_or(connection.pids_limit),
+                nofile: partial.nofile.unwrap_or(connection.nofile_limit),
+            }
+        } else {
+            EnvironmentLimitsDto {
+                cpu: connection.cpu_limit,
+                memory_bytes: connection.memory_limit_bytes,
+                pids: connection.pids_limit,
+                nofile: connection.nofile_limit,
+            }
+        };
+        validate_limits(&limits)?;
+        ensure!(
+            limits.cpu <= connection.cpu_limit
+                && limits.memory_bytes <= connection.memory_limit_bytes
+                && limits.pids <= connection.pids_limit
+                && limits.nofile <= connection.nofile_limit,
+            "requested limits exceed the connection ceiling"
+        );
+        let mut authentication = input.authentication.clone();
+        let mut credential_mounts = input.credential_mounts.clone();
+        let mut egress_hosts = input.egress_hosts.clone();
+        if !input.sign_in_picks.is_empty() {
+            let expanded =
+                sign_in::expand_sign_in_picks(&crate::config::home_dir(), &input.sign_in_picks)?;
+            if expanded.authentication.codex == EnvironmentAuthMode::NativeFile {
+                authentication.codex = EnvironmentAuthMode::NativeFile;
+            }
+            if expanded.authentication.claude == EnvironmentAuthMode::NativeFile {
+                authentication.claude = EnvironmentAuthMode::NativeFile;
+            }
+            credential_mounts.extend(expanded.credential_mounts);
+            egress_hosts.extend(expanded.egress_hosts);
+        }
+        let profile =
+            self.build_profile(&projects, authentication, &credential_mounts, &egress_hosts)?;
+        let egress = profile.egress_hosts.clone().unwrap_or_default();
         let name = input
             .name
             .as_deref()
-            .unwrap_or("Agent environment")
-            .trim()
-            .to_owned();
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| default_environment_name(&workspace));
         ensure!(
             !name.is_empty() && name.len() <= 200 && !name.contains(['\0', '\n', '\r']),
             "invalid environment name"
         );
-        let spec = EnvironmentRequestSpec {
+        let mut spec = EnvironmentRequestSpec {
             connection,
             thread_id: context.thread_id.clone(),
             workspace_id: context.workspace_id,
@@ -469,6 +640,7 @@ impl EnvironmentManager {
             reasoning_effort: context.reasoning_effort,
             name,
             limits,
+            extra_mounts,
             egress_hosts: egress,
             authentication: profile.authentication.clone(),
             credential_mounts: profile
@@ -480,7 +652,6 @@ impl EnvironmentManager {
             migration: "sameThreadFreshSession".into(),
             credential_mount_kinds: Vec::new(),
         };
-        let mut spec = spec;
         spec.credential_mount_kinds = profile
             .credentials
             .iter()
@@ -538,7 +709,7 @@ impl EnvironmentManager {
         })
     }
 
-    fn validate_credential_source_policy(&self, source: &Path) -> Result<()> {
+    pub(super) fn validate_credential_source_policy(&self, source: &Path) -> Result<()> {
         let database = PathBuf::from(
             self.directory
                 .to_string_lossy()
@@ -613,23 +784,43 @@ impl EnvironmentManager {
         approve: bool,
     ) -> Result<EnvironmentRequestDto> {
         self.write(|s| {
-            let request=s.requests.get(id).context("environment request not found")?;
-            ensure!(request.dto.digest==digest,"conflict: approval digest does not match the immutable proposal");
-            if approve && request.dto.approved_at.is_some() { return Ok(request.dto.clone()); }
-            ensure!(request.dto.state=="pending","conflict: request is no longer pending");
+            let request = s
+                .requests
+                .get(id)
+                .context("environment request not found")?;
+            ensure!(
+                request.dto.digest == digest,
+                "conflict: approval digest does not match the immutable proposal"
+            );
+            if approve && request.dto.approved_at.is_some() {
+                return Ok(request.dto.clone());
+            }
+            ensure!(
+                request.dto.state == "pending",
+                "conflict: request is no longer pending"
+            );
             if approve {
                 self.validate_credential_sources(&request.profile)?;
-                for grant in &request.profile.credentials {inspect_credential_tree(Path::new(&grant.proposal.source), grant.proposal.purpose)?;}
-                for other in s.requests.values().filter(|r|r.dto.id!=id && r.dto.approved_at.is_some() && !matches!(r.dto.state.as_str(),"cancelled"|"rejected")) {
-                    let released=other.dto.environment_id.as_ref().and_then(|e|s.environments.get(e)).is_some_and(|e|e.dto.state=="destroyed");
-                    if released {continue;}
-                    ensure!(!request.profile.credentials.iter().any(|a|other.profile.credentials.iter().any(|b|(!a.proposal.read_only || !b.proposal.read_only) && (overlap(Path::new(&a.proposal.source),Path::new(&b.proposal.source)) || (a.identity.device==b.identity.device && a.identity.inode==b.identity.inode)))),"credential source has an exclusive writable grant in another environment; destroy it before reassigning");
+                for grant in &request.profile.credentials {
+                    inspect_credential_tree(
+                        Path::new(&grant.proposal.source),
+                        grant.proposal.purpose,
+                    )?;
                 }
+                Self::ensure_writable_credentials_exclusive(
+                    s,
+                    &request.profile.credentials,
+                    Some(id),
+                    None,
+                )?;
             }
-            let r=s.requests.get_mut(id).unwrap();
-            r.dto.state=if approve {"waitingIdle"} else {"rejected"}.into();
-            if approve { r.dto.approved_at=Some(now_rfc3339()); }
-            r.dto.updated_at=now_rfc3339(); Ok(r.dto.clone())
+            let r = s.requests.get_mut(id).unwrap();
+            r.dto.state = if approve { "waitingIdle" } else { "rejected" }.into();
+            if approve {
+                r.dto.approved_at = Some(now_rfc3339());
+            }
+            r.dto.updated_at = now_rfc3339();
+            Ok(r.dto.clone())
         })
     }
 
@@ -778,13 +969,19 @@ impl EnvironmentManager {
                 &CreateEnvironmentRequest {
                     connection_id: spec.connection.id.clone(),
                     thread_id: spec.thread_id.clone(),
+                    workspace_id: Some(spec.workspace_id.clone()),
                     name: Some(spec.name.clone()),
+                    limits: None,
+                    extra_mounts: spec.extra_mounts.clone(),
+                    sign_in_picks: vec![],
+                    egress_hosts: vec![],
                 },
                 Path::new(&spec.workspace_path),
                 Path::new(&spec.working_path),
                 record.profile,
                 Some(spec.limits.clone()),
                 Some(id.into()),
+                "agent".into(),
             )
             .await?;
         self.write(|s| {
@@ -960,7 +1157,19 @@ mod tests {
             }
         }
         fn input(&self) -> ProposeEnvironmentRequest {
-            ProposeEnvironmentRequest{connection_id:"fixture".into(),name:None,limits:None,egress_hosts:vec![],authentication:Default::default(),credential_mounts:vec![],handoff:"Keep the original constraints; inspect unfinished tools instead of replaying them".into(),client_request_id:Some("stable".into())}
+            ProposeEnvironmentRequest {
+                connection_id: "fixture".into(),
+                name: None,
+                limits: None,
+                partial_limits: None,
+                extra_mounts: vec![],
+                sign_in_picks: vec![],
+                egress_hosts: vec![],
+                authentication: Default::default(),
+                credential_mounts: vec![],
+                handoff: "Keep the original constraints; inspect unfinished tools instead of replaying them".into(),
+                client_request_id: Some("stable".into()),
+            }
         }
         fn mount(&self, name: &str, read_only: bool) -> CredentialMountProposal {
             let source = self.root.path().join(name);

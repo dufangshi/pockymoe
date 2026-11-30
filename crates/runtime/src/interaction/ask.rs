@@ -182,6 +182,7 @@ impl Supervisor {
             interrupt_reason: None,
             topic_key: None,
             retry_failed: false,
+            timing_unspecified: false,
         };
         let receipt = self.send_to_thread_impl(
             target,

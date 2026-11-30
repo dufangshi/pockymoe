@@ -468,3 +468,34 @@ it('renews an expired encrypted media descriptor while the same worker and brows
     await verifyWires();
   } finally { clock.mockRestore(); }
 });
+
+it('coalesces concurrent revocation refreshes, syncs and browser registrations into one wire call each', async () => {
+  const results = await Promise.all(
+    Array.from({ length: 6 }, (_, index) =>
+      transport.exchange(new Request(endpoint(`threads/t-1/linked-files/raw?path=%2Ftmp%2Fshot-${index}.png`))),
+    ),
+  );
+  expect(results.every(result => result.response.ok)).toBe(true);
+  const browserListFetches = state.fetch.mock.calls.filter(([input]) => String(input).endsWith('/relay/account/browsers'));
+  expect(browserListFetches).toHaveLength(1);
+  expect(wires.filter(wire => wire.path === '/api/transport/revocations')).toHaveLength(1);
+  expect(wires.filter(wire => wire.path === '/api/transport/browser')).toHaveLength(1);
+  expect(wires.filter(wire => wire.path === '/api/threads/t-1/linked-files/raw')).toHaveLength(6);
+  await verifyWires();
+});
+
+it('does not lock out browser registration on transient 429 device-busy or 503 responses', async () => {
+  const original = state.fetch.getMockImplementation()!;
+  let registrations = 0;
+  state.fetch.mockImplementation(async (input, init) => {
+    if (!String(input).endsWith('/transport/browser')) return original(input, init);
+    registrations++;
+    if (registrations === 1) return Response.json({ code: 'gateway_unavailable', message: 'Device is busy' }, { status: 429 });
+    if (registrations === 2) return Response.json({ code: 'service_unavailable' }, { status: 503 });
+    return original(input, init);
+  });
+  await expect(transport.exchange(new Request(endpoint('version')))).rejects.toMatchObject({ code: 'gateway_unavailable' });
+  await expect(transport.exchange(new Request(endpoint('version')))).rejects.toMatchObject({ code: 'service_unavailable' });
+  expect((await transport.exchange(new Request(endpoint('version')))).response.ok).toBe(true);
+  expect(registrations).toBe(3);
+});
