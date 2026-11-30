@@ -663,3 +663,258 @@ async fn graph_empty_repository_with_no_commits() {
     assert_eq!(dirty["workingCopies"][0]["dirty"]["additions"], 2);
     assert_eq!(dirty["workingCopies"][0]["dirty"]["deletions"], 0);
 }
+
+#[tokio::test]
+async fn graph_thread_attribution_isolates_worktrees_empty_and_viewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let repo = std::fs::canonicalize(&repo).unwrap();
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    let base = commit_file(&repo, "a.txt", "1\n", "base", 1_700_007_000);
+    // Move main repo onto a feature branch so `main` has no worktree (real scenario).
+    run_git(&repo, &["checkout", "-qb", "feat/root", &base]);
+    commit_file(&repo, "root.txt", "r\n", "root commit", 1_700_007_100);
+
+    // Worktree 2: dedicated delegate with explicit worktree_path.
+    let wt2_dir = dir.path().join("wt-explicit");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "agent/explicit",
+            wt2_dir.to_str().unwrap(),
+            &base,
+        ],
+    );
+    let wt2 = std::fs::canonicalize(&wt2_dir).unwrap();
+    commit_file(&wt2, "w2.txt", "2\n", "explicit commit", 1_700_007_200);
+
+    // Worktree 3: orphan / hand-created worktree with NO active thread (plus a closed delegate).
+    let wt3_dir = dir.path().join("wt-empty");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/manual",
+            wt3_dir.to_str().unwrap(),
+            &base,
+        ],
+    );
+    let wt3 = std::fs::canonicalize(&wt3_dir).unwrap();
+    commit_file(&wt3, "w3.txt", "3\n", "manual commit", 1_700_007_300);
+
+    // Worktree 4: delegate without worktree_path whose observations live in wt4.
+    let wt4_dir = dir.path().join("wt-observed");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "agent/observed",
+            wt4_dir.to_str().unwrap(),
+            &base,
+        ],
+    );
+    let wt4 = std::fs::canonicalize(&wt4_dir).unwrap();
+    commit_file(&wt4, "w4.txt", "4\n", "observed commit", 1_700_007_400);
+
+    let (state, workspace, viewer_thread) = make_state(dir.path(), &repo).await;
+
+    // Thread 2 explicitly configured on wt2.
+    let thread_explicit = state
+        .create_thread(CreateThreadInput {
+            workspace_id: workspace.clone(),
+            provider: Some(Provider::Codex),
+            agent_id: Some("claude".into()),
+            title: Some("Explicit Delegate".into()),
+            model: "ios-e2e-stream".into(),
+            reasoning_effort: None,
+            approval_mode: "yolo".into(),
+            parent_thread_id: Some(viewer_thread.clone()),
+        })
+        .await
+        .unwrap()
+        .id;
+    state
+        .db
+        .with(|c| {
+            c.execute(
+                "UPDATE threads SET worktree_path=?2 WHERE id=?1",
+                params![thread_explicit, wt2.to_string_lossy().as_ref()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Closed delegate previously on wt3 must NOT appear.
+    let closed_delegate = state
+        .create_thread(CreateThreadInput {
+            workspace_id: workspace.clone(),
+            provider: Some(Provider::Codex),
+            agent_id: Some("codex".into()),
+            title: Some("Closed Delegate".into()),
+            model: "ios-e2e-stream".into(),
+            reasoning_effort: None,
+            approval_mode: "yolo".into(),
+            parent_thread_id: Some(viewer_thread.clone()),
+        })
+        .await
+        .unwrap()
+        .id;
+    state
+        .db
+        .with(|c| {
+            c.execute(
+                "UPDATE threads SET worktree_path=?2, closed_at='2026-11-29T00:00:00Z' WHERE id=?1",
+                params![closed_delegate, wt3.to_string_lossy().as_ref()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Thread 4: delegate with worktree_path=None working primarily in wt4 (with 1 incidental read in repo).
+    let thread_observed = state
+        .create_thread(CreateThreadInput {
+            workspace_id: workspace,
+            provider: Some(Provider::Codex),
+            agent_id: Some("antigravity".into()),
+            title: Some("Observed Delegate".into()),
+            model: "ios-e2e-stream".into(),
+            reasoning_effort: None,
+            approval_mode: "yolo".into(),
+            parent_thread_id: Some(viewer_thread.clone()),
+        })
+        .await
+        .unwrap()
+        .id;
+    state
+        .observe_worktree_location(
+            &thread_observed,
+            &wt4.join("w4.txt").to_string_lossy(),
+            "file",
+            "t1",
+            "",
+        )
+        .unwrap();
+    state
+        .observe_worktree_location(
+            &thread_observed,
+            &wt4.join("a.txt").to_string_lossy(),
+            "file",
+            "t2",
+            "",
+        )
+        .unwrap();
+    state
+        .observe_worktree_location(
+            &thread_observed,
+            &wt4.to_string_lossy(),
+            "commandCwd",
+            "t3",
+            "",
+        )
+        .unwrap();
+    state
+        .observe_worktree_location(
+            &thread_observed,
+            &repo.join("a.txt").to_string_lossy(),
+            "file",
+            "t4",
+            "",
+        )
+        .unwrap();
+
+    // Simulate the exact production bug: viewer_thread reviewed files across wt2, wt3, wt4
+    // AND legacy checkpoint runs promoted those observed rows to source='configured'.
+    for (idx, p) in [
+        repo.join("root.txt"),
+        repo.join("a.txt"),
+        repo.clone(),
+        wt2.join("w2.txt"),
+        wt3.join("w3.txt"),
+        wt4.join("w4.txt"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        state
+            .observe_worktree_location(
+                &viewer_thread,
+                &p.to_string_lossy(),
+                "file",
+                &format!("review-{idx}"),
+                "",
+            )
+            .unwrap();
+    }
+    state
+        .db
+        .with(|c| {
+            c.execute(
+                "UPDATE thread_working_copies SET source='configured' WHERE thread_id=?1",
+                [&viewer_thread],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // 1. View from viewer_thread (working in repo).
+    let data = state
+        .worktree_git_graph(&viewer_thread, &GitGraphQuery::default(), None, false)
+        .unwrap();
+    assert_eq!(data["repositoryRoot"], repo.to_string_lossy().as_ref());
+    assert_eq!(data["defaultBranch"], "main");
+
+    let wcs = data["workingCopies"].as_array().unwrap();
+    assert_eq!(wcs.len(), 4);
+    let by_branch = |branch: &str| -> &Value {
+        wcs.iter()
+            .find(|w| w["branch"].as_str() == Some(branch))
+            .unwrap_or_else(|| panic!("missing worktree for branch {branch}"))
+    };
+    fn thread_ids(wc: &Value) -> Vec<&str> {
+        wc["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap())
+            .collect()
+    }
+
+    let wc_root = by_branch("feat/root");
+    let wc_explicit = by_branch("agent/explicit");
+    let wc_manual = by_branch("feat/manual");
+    let wc_observed = by_branch("agent/observed");
+
+    // Viewer's own working copy matches workingCopyId and has ONLY viewer_thread.
+    assert_eq!(data["workingCopyId"], wc_root["id"]);
+    assert_eq!(thread_ids(wc_root), vec![viewer_thread.as_str()]);
+    // Explicit delegate worktree has ONLY thread_explicit (never viewer_thread).
+    assert_eq!(thread_ids(wc_explicit), vec![thread_explicit.as_str()]);
+    // Orphan / closed-delegate worktree has NO threads (never viewer_thread by default).
+    assert!(thread_ids(wc_manual).is_empty());
+    // Observed delegate worktree has ONLY thread_observed.
+    assert_eq!(thread_ids(wc_observed), vec![thread_observed.as_str()]);
+
+    // 2. View from thread_explicit: workingCopyId is wt2, repositoryRoot is still repo,
+    // and attributions remain accurate without leaking thread_explicit elsewhere.
+    let del_view = state
+        .worktree_git_graph(&thread_explicit, &GitGraphQuery::default(), None, false)
+        .unwrap();
+    assert_eq!(del_view["workingCopyId"], wc_explicit["id"]);
+    assert_eq!(del_view["repositoryRoot"], repo.to_string_lossy().as_ref());
+    let del_wcs = del_view["workingCopies"].as_array().unwrap();
+    assert_eq!(del_wcs[0]["id"], wc_explicit["id"]);
+    assert_eq!(thread_ids(&del_wcs[0]), vec![thread_explicit.as_str()]);
+    let del_manual = del_wcs
+        .iter()
+        .find(|w| w["branch"].as_str() == Some("feat/manual"))
+        .unwrap();
+    assert!(thread_ids(del_manual).is_empty());
+}

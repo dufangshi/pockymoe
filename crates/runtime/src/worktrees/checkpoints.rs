@@ -687,8 +687,9 @@ impl Supervisor {
     ) -> Result<()> {
         let t = self.get_thread(thread)?;
         let mut paths=self.db.with(|c|{let mut s=c.prepare("SELECT w.root FROM working_copies w JOIN thread_working_copies t ON t.copy_id=w.id WHERE t.thread_id=?1")?;let rows=s.query_map([thread],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;Ok(rows)})?;
-        if let Some(cwd) = self.session_cwd(&t) {
-            paths.push(cwd);
+        let session_cwd = self.session_cwd(&t);
+        if let Some(cwd) = &session_cwd {
+            paths.push(cwd.clone());
         }
         paths.sort();
         paths.dedup();
@@ -696,47 +697,60 @@ impl Supervisor {
         let owner = thread.to_owned();
         let turn_id = turn.to_owned();
         let phase_name = phase.to_owned();
-        let captured = crate::execution::spawn_blocking(move || -> Result<Vec<_>> {
-            let mut captured = Vec::new();
-            for path in paths {
-                let Ok(copy) = probe(Path::new(&path)) else {
-                    continue;
-                };
-                if saved
-                    .iter()
-                    .any(|(id, phase, _)| id == &copy.id && phase == &phase_name)
-                {
-                    continue;
-                }
-                let reference = format!(
-                    "refs/pockymoe/checkpoints/{owner}/{turn_id}/{}/{phase_name}",
-                    copy.id
-                );
-                let value = snapshot(Path::new(&copy.path), &reference);
-                let counts = if phase_name == "end" {
-                    saved
+        let configured_cwd = session_cwd;
+        let (configured_copy_id, captured) =
+            crate::execution::spawn_blocking(move || -> Result<_> {
+                let configured_copy_id = configured_cwd
+                    .as_deref()
+                    .and_then(|cwd| probe(Path::new(cwd)).ok())
+                    .map(|copy| copy.id);
+                let mut captured = Vec::new();
+                for path in paths {
+                    let Ok(copy) = probe(Path::new(&path)) else {
+                        continue;
+                    };
+                    if saved
                         .iter()
-                        .find(|(id, phase, _)| id == &copy.id && phase == "start")
-                        .and_then(|(_, _, oid)| oid.as_ref())
-                        .and_then(|start| {
-                            value
-                                .as_ref()
-                                .ok()
-                                .and_then(|v| v["commit"].as_str())
-                                .and_then(|end| {
-                                    checkpoint_counts(Path::new(&copy.path), start, end).ok()
-                                })
-                        })
-                } else {
-                    None
-                };
-                captured.push((copy, value, counts));
-            }
-            Ok(captured)
-        })
-        .await??;
+                        .any(|(id, phase, _)| id == &copy.id && phase == &phase_name)
+                    {
+                        continue;
+                    }
+                    let reference = format!(
+                        "refs/pockymoe/checkpoints/{owner}/{turn_id}/{}/{phase_name}",
+                        copy.id
+                    );
+                    let value = snapshot(Path::new(&copy.path), &reference);
+                    let counts = if phase_name == "end" {
+                        saved
+                            .iter()
+                            .find(|(id, phase, _)| id == &copy.id && phase == "start")
+                            .and_then(|(_, _, oid)| oid.as_ref())
+                            .and_then(|start| {
+                                value
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|v| v["commit"].as_str())
+                                    .and_then(|end| {
+                                        checkpoint_counts(Path::new(&copy.path), start, end).ok()
+                                    })
+                            })
+                    } else {
+                        None
+                    };
+                    captured.push((copy, value, counts));
+                }
+                Ok((configured_copy_id, captured))
+            })
+            .await??;
         for (copy, result, counts) in captured {
-            let copy = self.remember_copy_unlocked(thread, copy, "configured", false)?;
+            // Only the thread's own session_cwd is "configured"; keep existing
+            // observed/created/adopted associations from being promoted.
+            let source = if configured_copy_id.as_deref() == Some(copy.id.as_str()) {
+                "configured"
+            } else {
+                "observed"
+            };
+            let copy = self.remember_copy_unlocked(thread, copy, source, false)?;
             let (value, error) = match result {
                 Ok(v) => (v, None),
                 Err(e) => (Value::Null, Some(e.to_string())),
