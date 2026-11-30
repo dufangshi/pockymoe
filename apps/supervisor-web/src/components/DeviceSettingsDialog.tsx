@@ -4,6 +4,7 @@ import { ArrowUpRight } from 'lucide-react';
 import { ErrorMark, SettingsDialog } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { relayModeActive } from '../lib/api';
+import { prefetchDeviceSettings } from '../lib/deviceSettingsPrefetch';
 import { devicesHref, deviceSettingsHref } from '../lib/devicesRoute';
 import { useHostScope } from '../lib/hostCapabilities';
 import { settingsDeviceId } from '../lib/relayRoutes';
@@ -91,6 +92,16 @@ export function DeviceSettingsDialog() {
       />,
     );
   }, [activeDevice, reload]);
+
+  // Warm cheap, side-effect-free device settings tabs in the background while
+  // the window is open on an online device so the first visit to Harness /
+  // Supervisor / Workspace / Resources / Source control draws from cache.
+  const activeDeviceId = activeDevice?.id ?? null;
+  const activeDeviceConnected = Boolean(activeDevice?.connected);
+  useEffect(() => {
+    if (!open || !activeDeviceId || !activeDeviceConnected) return;
+    return prefetchDeviceSettings(activeDeviceId, { online: true });
+  }, [open, activeDeviceId, activeDeviceConnected]);
 
   if (!open) return null;
 

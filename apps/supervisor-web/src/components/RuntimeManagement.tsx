@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { Download, LogIn, RefreshCw, RotateCw } from 'lucide-react';
 import { ErrorMark, useVisibleClock } from '@pockymoe/thread-ui';
 import { ApiError, request } from '../lib/api';
+import { fetchHarnessesManagement, fetchSupervisorManagement } from '../lib/deviceSettingsPrefetch';
 import { useSettingsDevice } from '../lib/settingsDevice';
 import { onDeviceResourceCacheClear, useDeviceResource } from '../lib/useDeviceResource';
 import { FormDialog } from './FormDialog';
@@ -152,8 +153,6 @@ onDeviceResourceCacheClear(() => {
 });
 
 const isOwnerDenied = (caught: unknown) => caught instanceof ApiError && caught.statusCode === 403;
-const isMissingRoute = (caught: unknown) =>
-  caught instanceof SyntaxError || (caught instanceof ApiError && caught.statusCode === 404);
 const errorText = (caught: unknown) => (caught instanceof Error ? caught.message : String(caught));
 /** `supervisor` is the hub maintenance block alone (a Treer Agent UI): status,
  *  Check, Update and Restart, without harnesses, jobs or device templates. */
@@ -217,37 +216,14 @@ function DeviceRuntimeManagement({
   const supervisorRes = useDeviceResource<Supervisor>(
     deviceId,
     'management/supervisor',
-    async () => {
-      try {
-        const s = await api<Supervisor>('supervisor');
-        return { ...s, observedAt: performance.now() };
-      } catch (caught) {
-        // Older devices may serve their SPA fallback for an unknown management route.
-        if (!isMissingRoute(caught)) throw caught;
-        const current = await request<{ version: string }>(`${apiRoot}/version`);
-        return {
-          runningVersion: current.version,
-          canUpdate: false,
-          reason: translate("devices.upgradeThisDeviceTo01217"),
-          observedAt: performance.now(),
-        };
-      }
-    },
+    () => fetchSupervisorManagement<Supervisor>(deviceId),
     { enabled: showSupervisor },
   );
 
   const harnessesRes = useDeviceResource<Harness[]>(
     deviceId,
     'management/harnesses',
-    async () => {
-      try {
-        const list = await api<Harness[]>('harnesses');
-        return Array.isArray(list) ? list : [];
-      } catch (caught) {
-        if (!isMissingRoute(caught)) throw caught;
-        return [];
-      }
-    },
+    () => fetchHarnessesManagement<Harness>(deviceId),
     { enabled: showHarnesses },
   );
 

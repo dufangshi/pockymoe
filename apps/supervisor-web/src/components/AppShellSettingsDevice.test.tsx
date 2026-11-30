@@ -9,6 +9,7 @@ import { DeviceSettingsDialog } from './DeviceSettingsDialog';
 import { fetchRelayPortal } from '../lib/api';
 import { chooseSettingsDevice } from '../lib/settingsDevice';
 import { encryptedBrowserFetch } from '../lib/relayTransport';
+import { markDeviceResourceCacheStale } from '../lib/useDeviceResource';
 
 // Issue #112: the settings window read and saved the device remembered in
 // localStorage (device-1) while the reader was on another device's page.
@@ -323,6 +324,7 @@ it('renders cached workspace defaults on remount without overwriting unsaved edi
   expect(field).toHaveValue('/initial-dev');
   first.unmount();
 
+  markDeviceResourceCacheStale('device-0', 'config/workspace-settings');
   devicePage('/desktop/devices/device-0', 'workspace');
   expect(screen.queryByTestId('settings-skeleton')).toBeNull();
   const reopened = screen.getByLabelText('Dev home');
@@ -366,4 +368,49 @@ it('renders cached device plugins immediately on remount instead of a loading sk
   open('/desktop/devices/device-0', 'plugins');
   expect(screen.queryByTestId('settings-skeleton')).toBeNull();
   expect(screen.getByText('Cached Plugin')).toBeVisible();
+});
+
+it('prefetches cheap settings once when DeviceSettingsDialog opens for an online device, and skips prefetch when offline', async () => {
+  vi.mocked(encryptedBrowserFetch).mockImplementation(async (url, init) => {
+    const { pathname } = new URL(String(url), 'http://relay.test');
+    const [, device = '', path = ''] = /\/relay\/devices\/([^/]+)\/(.*)$/.exec(pathname) ?? [];
+    deviceRequests.push(`${init.method ?? 'GET'} ${device} ${path}`);
+    if (path === 'api/management/harnesses') {
+      return Response.json([
+        { id: 'codex', name: 'Codex', transport: 'acp', base: { installed: true, path: '/bin/codex', resolvedPath: '/bin/codex', manager: 'npm', canUpdate: false }, adapter: null },
+        { id: 'opencode', name: 'OpenCode', transport: 'acp', base: { installed: true, path: '/bin/opencode', resolvedPath: '/bin/opencode', manager: 'npm', canUpdate: false }, adapter: null },
+      ]);
+    }
+    if (path === 'api/management/supervisor') {
+      return Response.json({ runningVersion: '0.14.6', canUpdate: true });
+    }
+    return Response.json(answer(path, init, device));
+  });
+
+  // Opening for online device-0 warms harnesses and supervisor in the background once.
+  const first = render(<ShellHarness initialPath="/devices/device-0/threads/t-1" initialSettingsOpen />);
+  const row = await within(screen.getByTestId('settingsDialog')).findByTestId('settings-device-link');
+  fireEvent.click(row);
+  const dialog = await screen.findByTestId('deviceSettingsDialog');
+  await waitFor(() => {
+    expect(deviceRequests).toContain('GET device-0 api/management/harnesses');
+    expect(deviceRequests).toContain('GET device-0 api/management/supervisor');
+  });
+
+  // Switching to Harness draws from cache synchronously with no skeleton and no duplicate read.
+  fireEvent.click(within(dialog).getByRole('tab', { name: 'Harnesses' }));
+  expect(within(dialog).queryByTestId('settings-skeleton')).toBeNull();
+  expect(within(dialog).getByRole('button', { name: 'OpenCode' })).toBeVisible();
+  expect(deviceRequests.filter(r => r === 'GET device-0 api/management/harnesses')).toHaveLength(1);
+  expect(deviceRequests.filter(r => r === 'GET device-0 api/management/supervisor')).toHaveLength(1);
+
+  // Switching to offline device-1 does not run background prefetch.
+  deviceRequests = [];
+  fireEvent.click(within(dialog).getByRole('combobox'));
+  fireEvent.click(await screen.findByRole('option', { name: 'Windows Studio' }));
+  await new Promise(resolve => setTimeout(resolve, 30));
+  // Only the active Harnesses tab itself asked device-1; Supervisor and other tabs were not prefetched.
+  expect(deviceRequests.filter(r => r === 'GET device-1 api/management/supervisor')).toHaveLength(0);
+  expect(deviceRequests.filter(r => r === 'GET device-1 api/config/workspace-settings')).toHaveLength(0);
+  first.unmount();
 });

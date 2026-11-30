@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { Link, MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
+import { markDeviceResourceCacheStale } from '../lib/useDeviceResource';
 import { RuntimeManagement } from './RuntimeManagement';
 
 const api = vi.hoisted(() => ({ request: vi.fn(), relay: true }));
@@ -254,13 +255,23 @@ describe('non-popping harness loading and separate supervisor read', () => {
     const first = render(<MemoryRouter initialEntries={['/devices/a/workspaces']}><RuntimeManagement view="harnesses" /></MemoryRouter>);
     fireEvent.click(await screen.findByRole('button', { name: 'DeepSeek Harness' }));
     expect(screen.getByRole('button', { name: 'DeepSeek Harness' })).toHaveAttribute('aria-pressed', 'true');
+    expect(harnessCalls).toBe(1);
     first.unmount();
 
-    // Reopening renders cached chips + remembered harness at once while refreshing in background.
-    render(<MemoryRouter initialEntries={['/devices/a/workspaces']}><RuntimeManagement view="harnesses" /></MemoryRouter>);
+    // Reopening while fresh renders cached chips + remembered harness at once with no duplicate request.
+    const fresh = render(<MemoryRouter initialEntries={['/devices/a/workspaces']}><RuntimeManagement view="harnesses" /></MemoryRouter>);
     expect(screen.queryByTestId('settings-skeleton')).toBeNull();
     expect(screen.getByRole('button', { name: 'DeepSeek Harness' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('list', { name: 'DeepSeek Harness components' })).toBeVisible();
+    expect(harnessCalls).toBe(1);
+    fresh.unmount();
+
+    // Once stale, reopening still renders cached chips at once while refreshing in the background.
+    markDeviceResourceCacheStale('a', 'management/harnesses');
+    render(<MemoryRouter initialEntries={['/devices/a/workspaces']}><RuntimeManagement view="harnesses" /></MemoryRouter>);
+    expect(screen.queryByTestId('settings-skeleton')).toBeNull();
+    expect(screen.getByRole('button', { name: 'DeepSeek Harness' })).toHaveAttribute('aria-pressed', 'true');
+    expect(harnessCalls).toBe(2);
     await act(async () => { resolveRefresh(list); });
     expect(screen.getByRole('button', { name: 'DeepSeek Harness' })).toHaveAttribute('aria-pressed', 'true');
   });

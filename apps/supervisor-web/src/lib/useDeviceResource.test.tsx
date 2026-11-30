@@ -3,7 +3,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { observeSessionActor } from './sessionActor';
 import {
   clearDeviceResourceCache,
+  fetchDeviceResource,
+  markDeviceResourceCacheStale,
   onDeviceResourceCacheClear,
+  prefetchDeviceResource,
   useDeviceResource,
 } from './useDeviceResource';
 
@@ -38,7 +41,7 @@ function Probe({
 }
 
 describe('useDeviceResource', () => {
-  it('renders cached data immediately on remount while revalidating in the background', async () => {
+  it('returns fresh cached data immediately without issuing a duplicate fetch, and revalidates once stale', async () => {
     let resolveSecond!: (value: string) => void;
     const fetcher = vi.fn<() => Promise<string>>()
       .mockResolvedValueOnce('first-value')
@@ -49,17 +52,57 @@ describe('useDeviceResource', () => {
     expect(screen.getByTestId('data')).toHaveTextContent('');
     await waitFor(() => expect(screen.getByTestId('data')).toHaveTextContent('first-value'));
     expect(screen.getByTestId('loading')).toHaveTextContent('false');
+    expect(fetcher).toHaveBeenCalledTimes(1);
     first.unmount();
 
-    // Remounting hits cache synchronously with loading=false while background refresh runs.
+    // Fresh remount hits cache synchronously with zero extra network round trips.
+    const second = render(<Probe deviceId="dev-a" fetcher={fetcher} />);
+    expect(screen.getByTestId('data')).toHaveTextContent('first-value');
+    expect(screen.getByTestId('loading')).toHaveTextContent('false');
+    expect(screen.getByTestId('refreshing')).toHaveTextContent('false');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    second.unmount();
+
+    // Once stale, remounting still shows cached data synchronously while refreshing in background.
+    markDeviceResourceCacheStale('dev-a', 'test/resource');
     render(<Probe deviceId="dev-a" fetcher={fetcher} />);
     expect(screen.getByTestId('data')).toHaveTextContent('first-value');
     expect(screen.getByTestId('loading')).toHaveTextContent('false');
     expect(screen.getByTestId('refreshing')).toHaveTextContent('true');
+    expect(fetcher).toHaveBeenCalledTimes(2);
 
     await act(async () => { resolveSecond('fresh-value'); });
     await waitFor(() => expect(screen.getByTestId('data')).toHaveTextContent('fresh-value'));
     expect(screen.getByTestId('refreshing')).toHaveTextContent('false');
+  });
+
+  it('prefetchDeviceResource warms cache once, joins in-flight reads, and swallows errors silently', async () => {
+    let resolvePrefetch!: (value: string) => void;
+    const fetcher = vi.fn(() => new Promise<string>(resolve => { resolvePrefetch = resolve; }));
+
+    prefetchDeviceResource('dev-a', 'test/resource', fetcher);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // A mount while prefetch is still in flight joins the same promise without starting a second request.
+    const view = render(<Probe deviceId="dev-a" fetcher={fetcher} />);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('loading')).toHaveTextContent('true');
+
+    await act(async () => { resolvePrefetch('prefetched-value'); });
+    await waitFor(() => expect(screen.getByTestId('data')).toHaveTextContent('prefetched-value'));
+    view.unmount();
+
+    // A second prefetch or fetchDeviceResource while fresh does not issue another request.
+    prefetchDeviceResource('dev-a', 'test/resource', fetcher);
+    await expect(fetchDeviceResource('dev-a', 'test/resource', fetcher)).resolves.toBe('prefetched-value');
+    expect(fetcher).toHaveBeenCalledTimes(1);
+
+    // Failed prefetch does not reject unhandled or poison the next mount.
+    const failing = vi.fn().mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce('recovered');
+    prefetchDeviceResource('dev-b', 'test/resource', failing);
+    await act(async () => { await Promise.resolve(); });
+    render(<Probe deviceId="dev-b" fetcher={failing} />);
+    await waitFor(() => expect(screen.getByTestId('data')).toHaveTextContent('recovered'));
   });
 
   it('deduplicates concurrent mounts for the same device and resource key', async () => {
@@ -107,6 +150,7 @@ describe('useDeviceResource', () => {
     first.unmount();
 
     // Background refresh fails silently while keeping cached data.
+    markDeviceResourceCacheStale('dev-a', 'test/resource');
     render(<Probe deviceId="dev-a" fetcher={fetcher} />);
     expect(screen.getByTestId('data')).toHaveTextContent('cached-ok');
     await waitFor(() => expect(screen.getByTestId('refreshing')).toHaveTextContent('false'));

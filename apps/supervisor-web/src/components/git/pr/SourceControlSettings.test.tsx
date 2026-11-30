@@ -3,6 +3,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { relayModeActive, request } from '../../../lib/api';
+import { markDeviceResourceCacheStale } from '../../../lib/useDeviceResource';
 import { SourceControlSettings } from './SourceControlSettings';
 
 vi.mock('../../../lib/api', () => ({
@@ -35,6 +36,7 @@ it('shows a skeleton on first load, renders cached settings on remount and keeps
   expect(await screen.findByDisplayValue('Keep PRs concise.')).toBeVisible();
   first.unmount();
 
+  markDeviceResourceCacheStale();
   render(<MemoryRouter><SourceControlSettings deviceId={null} /></MemoryRouter>);
   expect(screen.queryByTestId('settings-skeleton')).toBeNull();
   const textarea = screen.getByDisplayValue('Keep PRs concise.');

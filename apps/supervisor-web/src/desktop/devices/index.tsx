@@ -15,6 +15,7 @@ import { deviceActions, type DeviceManageAction } from '../../components/managed
 import { ManagedObjectMenu } from '../../components/managed/ManagedObjectMenu';
 import { useDeviceActionHost } from '../../components/managed/useDeviceActionHost';
 import { fetchAgentIsolation } from '../../lib/api';
+import { prefetchDeviceSettings } from '../../lib/deviceSettingsPrefetch';
 import { devicePageHref, deviceSettingsHref, type DevicePageTab } from '../../lib/devicesRoute';
 import { workspacesHref } from '../../lib/relayRoutes';
 import { useMediaQuery } from '../../lib/useMediaQuery';
@@ -162,7 +163,7 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
         {tab === 'overview' ? <>
           <section className="pd-device-grid is-detail" aria-label={t('desktopDevices.overview')}>{card(current, true)}</section>
           {statistics}
-        </> : tab === 'settings' ? <DeviceSettingsTab deviceId={current.id} onRenamed={() => { setNameSaved(true); void store.refresh(); }} />
+        </> : tab === 'settings' ? <DeviceSettingsTab deviceId={current.id} online={current.connected} onRenamed={() => { setNameSaved(true); void store.refresh(); }} />
         : <DeviceManagement key={current.id} pane="access" deviceId={current.id} />}
       </div>
       {management.windows}
@@ -203,9 +204,13 @@ function useIsolated(device: DesktopDevice | undefined, revision: number) {
  * isolated environments and workspace defaults, all acting on this device. The
  * section is in the address (`?section=`), so a link opens it.
  */
-function DeviceSettingsTab({ deviceId, onRenamed }: { deviceId: string; onRenamed: () => void }) {
+function DeviceSettingsTab({ deviceId, online, onRenamed }: { deviceId: string; online: boolean; onRenamed: () => void }) {
   useI18n();
   const [params, setParams] = useSearchParams();
+  useEffect(() => {
+    if (!online) return;
+    return prefetchDeviceSettings(deviceId, { online: true });
+  }, [deviceId, online]);
   const sections = deviceSettingsSections(deviceId, <DeviceManagement key={deviceId} pane="settings" deviceId={deviceId} onRenamed={onRenamed} />);
   const requested = params.get('section');
   const section = sections.some(entry => entry.id === requested) ? requested! : 'general';

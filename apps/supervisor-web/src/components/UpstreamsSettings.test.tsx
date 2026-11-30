@@ -10,6 +10,7 @@ import {
 import { beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { UpstreamsSettings } from './UpstreamsSettings';
+import { markDeviceResourceCacheStale } from '../lib/useDeviceResource';
 import { relayModeActive, request } from '../lib/api';
 import { chooseSettingsDevice } from '../lib/settingsDevice';
 vi.mock('../lib/api', () => ({
@@ -336,7 +337,8 @@ it('shows skeletons on first load and renders cached connections and harnesses i
   expect(await screen.findByRole('listitem', { name: 'OpenAI Codex' })).toBeVisible();
   first.unmount();
 
-  // Remounting hits cache synchronously even while background refreshes stay pending.
+  // Remounting after staleness hits cache synchronously while background refreshes stay pending.
+  markDeviceResourceCacheStale();
   render(<MemoryRouter><UpstreamsSettings /></MemoryRouter>);
   expect(screen.queryByTestId('settings-skeleton')).toBeNull();
   expect(screen.getByRole('listitem', { name: 'Work API' })).toBeVisible();

@@ -3,8 +3,16 @@ import { sessionRevision, subscribeSessionActor } from './sessionActor';
 
 const MAX_CACHE_ENTRIES = 128;
 
+/**
+ * How long a cached settings reading stays fresh before a subsequent mount or
+ * prefetch triggers a background refresh. Keeps tab switches and post-prefetch
+ * entries at one request per endpoint instead of firing a duplicate round trip.
+ */
+export const DEFAULT_STALE_TIME_MS = 30_000;
+
 interface CacheEntry<T = unknown> {
   value: T;
+  updatedAt: number;
 }
 
 interface InFlight<T = unknown> {
@@ -57,7 +65,7 @@ function updateSnapshot(key: string) {
 function writeCache<T>(key: string, value: T) {
   // Refresh insertion order for simple LRU eviction.
   if (cache.has(key)) cache.delete(key);
-  cache.set(key, { value });
+  cache.set(key, { value, updatedAt: Date.now() });
   while (cache.size > MAX_CACHE_ENTRIES) {
     const oldest = cache.keys().next().value;
     if (oldest === undefined) break;
@@ -65,6 +73,12 @@ function writeCache<T>(key: string, value: T) {
     updateSnapshot(oldest);
   }
   updateSnapshot(key);
+}
+
+function isFresh(key: string, staleTimeMs: number): boolean {
+  if (staleTimeMs <= 0) return false;
+  const entry = cache.get(key);
+  return entry !== undefined && Date.now() - entry.updatedAt < staleTimeMs;
 }
 
 function subscribeKey(key: string, listener: () => void) {
@@ -133,6 +147,21 @@ export function invalidateDeviceResource(deviceId: string | null | undefined, re
   updateSnapshot(key);
 }
 
+/**
+ * Marks cached entries stale while keeping their values so the next mount
+ * displays cached data immediately and refreshes in the background.
+ */
+export function markDeviceResourceCacheStale(deviceId?: string | null, resource?: string) {
+  if (resource !== undefined) {
+    const entry = cache.get(keyOf(deviceId, resource));
+    if (entry) entry.updatedAt = 0;
+    return;
+  }
+  for (const entry of cache.values()) {
+    entry.updatedAt = 0;
+  }
+}
+
 // Account sign-out or switch must drop every cached reading immediately.
 subscribeSessionActor(() => {
   clearDeviceResourceCache();
@@ -141,6 +170,8 @@ subscribeSessionActor(() => {
 export interface DeviceResourceOptions {
   /** When false, no request is issued and cached data is withheld. Defaults to true. */
   enabled?: boolean;
+  /** Freshness window (ms) within which a cached entry skips re-fetching on mount. */
+  staleTimeMs?: number;
 }
 
 export interface DeviceResourceResult<T> {
@@ -171,29 +202,71 @@ function startFetch<T>(key: string, fetcher: () => Promise<T>, force: boolean): 
   } catch (caught) {
     raw = Promise.reject(caught);
   }
-  const promise = raw
-    .then((value) => {
+  const promise = raw.then(
+    (value) => {
+      if (inFlight.get(key)?.generation === generation) {
+        inFlight.delete(key);
+      }
       if (sessionRevision() === rev && generations.get(key) === generation) {
         writeCache(key, value);
+      } else {
+        updateSnapshot(key);
       }
       return value;
-    })
-    .finally(() => {
+    },
+    (caught) => {
       if (inFlight.get(key)?.generation === generation) {
         inFlight.delete(key);
         updateSnapshot(key);
       }
-    });
+      throw caught;
+    },
+  );
   inFlight.set(key, { promise, generation, revision: rev });
   updateSnapshot(key);
   return promise;
 }
 
 /**
+ * Reads a device resource through the shared cache and in-flight deduplication.
+ * Returns the cached entry immediately while fresh; otherwise joins any in-flight
+ * read or starts one fetch.
+ */
+export function fetchDeviceResource<T>(
+  deviceId: string | null | undefined,
+  resource: string,
+  fetcher: () => Promise<T>,
+  options: { staleTimeMs?: number; force?: boolean } = {},
+): Promise<T> {
+  const key = keyOf(deviceId, resource);
+  const staleTimeMs = options.staleTimeMs ?? DEFAULT_STALE_TIME_MS;
+  if (!options.force && isFresh(key, staleTimeMs)) {
+    return Promise.resolve(cache.get(key)!.value as T);
+  }
+  return startFetch<T>(key, fetcher, Boolean(options.force));
+}
+
+/**
+ * Warms the cache for a device resource in the background. Skips if the entry
+ * is already fresh, joins if already in flight, and swallows background failures.
+ */
+export function prefetchDeviceResource<T>(
+  deviceId: string | null | undefined,
+  resource: string,
+  fetcher: () => Promise<T>,
+  options: { staleTimeMs?: number } = {},
+): void {
+  const key = keyOf(deviceId, resource);
+  const staleTimeMs = options.staleTimeMs ?? DEFAULT_STALE_TIME_MS;
+  if (isFresh(key, staleTimeMs)) return;
+  void startFetch<T>(key, fetcher, false).catch(() => undefined);
+}
+
+/**
  * Stale-while-revalidate reader for a settings resource on one device.
- * Cached entries render immediately on tab switches and reopenings while a
- * single deduplicated read refreshes them in the background. Background
- * failures keep the last reading undisturbed (docs/ui-principles.md §11).
+ * Cached entries render immediately on tab switches and reopenings; fresh
+ * entries skip redundant round trips, while stale entries refresh once in the
+ * background. Background failures keep the last reading undisturbed (§11).
  */
 export function useDeviceResource<T>(
   deviceId: string | null | undefined,
@@ -202,6 +275,7 @@ export function useDeviceResource<T>(
   options: DeviceResourceOptions = {},
 ): DeviceResourceResult<T> {
   const enabled = options.enabled ?? true;
+  const staleTimeMs = options.staleTimeMs ?? DEFAULT_STALE_TIME_MS;
   const key = keyOf(deviceId, resource);
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
@@ -229,6 +303,11 @@ export function useDeviceResource<T>(
     let cancelled = false;
     const targetKey = key;
     const rev = sessionRevision();
+    if (isFresh(targetKey, staleTimeMs)) {
+      setErrorState((current) => (current?.key === targetKey ? null : current));
+      setSettledKey(targetKey);
+      return;
+    }
     const hadData = cache.has(targetKey);
     void startFetch<T>(targetKey, () => fetcherRef.current(), false)
       .then(() => {
@@ -245,7 +324,7 @@ export function useDeviceResource<T>(
         }
       });
     return () => { cancelled = true; };
-  }, [enabled, key]);
+  }, [enabled, key, staleTimeMs]);
 
   const reload = useCallback(async (): Promise<T | undefined> => {
     if (!enabled) return undefined;

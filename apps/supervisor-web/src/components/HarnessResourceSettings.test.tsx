@@ -3,6 +3,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import { HarnessResourceSettings } from './HarnessResourceSettings';
+import { markDeviceResourceCacheStale } from '../lib/useDeviceResource';
 import { parseResourceField } from './harnessResourceModel';
 import {
   ApiError, cleanStorageThread, compactStorage, fetchContextInspectionSettings, fetchHarnessResourceSettings, fetchStorageOverview, fetchStorageSettings, pruneStorage,
@@ -254,6 +255,7 @@ it('shows skeletons on first read, renders cached values on remount and keeps un
   await waitFor(() => expect(field('Release idle threads')).toHaveValue(10));
   first.unmount();
 
+  markDeviceResourceCacheStale();
   renderAt();
   // Cached value is shown at once without a skeleton while background refresh is in flight.
   expect(field('Release idle threads')).toHaveValue(10);

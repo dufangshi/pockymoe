@@ -5,6 +5,7 @@ import { SettingsDialog } from '@pockymoe/thread-ui';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { DokploySettings } from './DokploySettings';
 import * as api from '../lib/environmentApi';
+import { markDeviceResourceCacheStale } from '../lib/useDeviceResource';
 import { environmentConnection, environmentsFixture, isolatedEnvironment } from '../test/environmentFixtures';
 vi.mock('../lib/environmentApi', async original => ({ ...await original<typeof import('../lib/environmentApi')>(), fetchEnvironments: vi.fn(), fetchEnvironmentRequests: vi.fn(), saveEnvironmentConnection: vi.fn(), saveEnvironmentBudget: vi.fn(), testEnvironmentConnection: vi.fn(), actOnEnvironment: vi.fn() }));
 beforeEach(() => {
@@ -95,6 +96,7 @@ it('shows a skeleton on first load and renders cached environments immediately o
   expect(await screen.findByRole('article', { name: 'Local Dokploy' })).toBeVisible();
   first.unmount();
 
+  markDeviceResourceCacheStale();
   render(<MemoryRouter><SettingsDialog open onOpenChange={() => {}} sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]} /></MemoryRouter>);
   expect(screen.queryByTestId('settings-skeleton')).toBeNull();
   expect(screen.getByRole('article', { name: 'Local Dokploy' })).toBeVisible();

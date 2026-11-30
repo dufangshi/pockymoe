@@ -114,6 +114,7 @@ it('Settings offers GitHub and Microsoft sign-in when signed out, and Stop with 
   expect(screen.getByRole('button', { name: 'Sign in with Microsoft' })).toBeEnabled();
   expect(screen.getByText('1.148.0')).toBeVisible();
   unmount();
+  forgetVsCodeTunnel('dev-1');
   status = running;
   render(<MemoryRouter><VsCodeTunnelSettings deviceId="dev-1" /></MemoryRouter>);
   expect(await screen.findByText('Running as mac-1a2b3c')).toBeVisible();

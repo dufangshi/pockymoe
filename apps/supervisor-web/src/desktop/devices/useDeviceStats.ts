@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { request } from '../../lib/api';
+import { fetchDeviceResource } from '../../lib/useDeviceResource';
 import type { DesktopDevice } from '../data/types';
 import { clearMetrics, readMetrics, warmMetrics, writeMetrics } from './cache';
 import { dateKey, isUnsupported, supportsHourly, supportsStats, type DeviceMetrics, type StatsRange, type StatsSummary, type TurnOrigin } from './model';
@@ -51,7 +52,14 @@ export function useDeviceStats(accountId: string, devices: readonly DesktopDevic
           patch(device.id, { latencyMs: Math.round(performance.now() - start), ...(result.version ? { version: result.version } : {}), checkedAt: new Date().toISOString(), unavailable: false });
         }
         if (!stats) return;
-        const management = read<{ runningVersion?: string; latestVersion?: string }>(device.id, 'api/management/supervisor', controller.signal).then(status => {
+        const management = fetchDeviceResource(
+          device.id,
+          'management/supervisor',
+          () => request<{ runningVersion?: string; latestVersion?: string; canUpdate?: boolean }>(
+            `relay/devices/${encodeURIComponent(device.id)}/api/management/supervisor`,
+            { cache: 'no-store' },
+          ).then(status => ({ ...status, observedAt: performance.now() })),
+        ).then(status => {
           patch(device.id, { ...(status.runningVersion ? { version: status.runningVersion } : {}), ...(status.latestVersion ? { latestVersion: status.latestVersion } : {}) });
         }).catch(() => undefined);
         let unsupported = !supportsStats(capability!);
