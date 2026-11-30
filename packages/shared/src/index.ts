@@ -2097,6 +2097,7 @@ export interface ThreadEventPayloadMap {
   'thread.collaboration.updated': { turnId: string; collaborationMode: CollaborationModeDto };
   'thread.context.delivered': { providerSessionId: string };
   'runtime.usage.updated': { turnId: string; usage: unknown };
+  'runtime.timing.updated': { turnId: string }; // device-internal model-time signals for the turn speed tracker; never persisted or sent to clients
   'runtime.subscription.updated': { provider: string }; // a harness reported fresher allowance; re-read subscription usage
   'device.ports.changed': { reason: string };
   'thread.updated': {
