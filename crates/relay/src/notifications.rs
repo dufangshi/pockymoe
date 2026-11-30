@@ -362,6 +362,11 @@ pub(super) fn accept(conn: &Connection, device: &str, event: &Value) -> Result<S
         [device],
         |r| r.get(0),
     )?;
+    // A sandbox's raw owner who may no longer use it (removed from the org,
+    // sandbox deleted) is not notified; the event is acknowledged.
+    if !crate::owns_device(&tx, device, &owner) {
+        return Ok(event_key.into());
+    }
     let id = format!("{device}:{event_key}");
     if status != "awaiting_input" {
         tx.execute("UPDATE relay_turn_subscriptions SET ended_at=?4 WHERE device_id=?1 AND thread_id=?2 AND turn_id=?3 AND ended_at IS NULL",params![device,thread,turn,now])?;

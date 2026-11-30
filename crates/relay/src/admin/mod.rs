@@ -667,10 +667,29 @@ pub(crate) async fn admin_delete_user(
         )
             .into_response();
     }
-    if conn
-        .execute("DELETE FROM relay_users WHERE id=?1", params![user_id])
-        .is_err()
-    {
+    // The user's devices go with the account by cascade: retire the
+    // designations of those that provision sandboxes first, in the same
+    // transaction, so the tokens they hold are rotated.
+    let deleted = (|| -> Option<Vec<crate::sandboxes::Retired>> {
+        let tx = conn.unchecked_transaction().ok()?;
+        let devices: Vec<String> = tx
+            .prepare("SELECT id FROM relay_devices WHERE owner_user_id=?1")
+            .and_then(|mut stmt| stmt.query_map([&user_id], |r| r.get(0))?.collect())
+            .ok()?;
+        let retired =
+            crate::sandboxes::retire_devices(&tx, &state.store.session_secret, &devices).ok()?;
+        tx.execute("DELETE FROM relay_users WHERE id=?1", params![user_id])
+            .ok()?;
+        tx.commit().ok()?;
+        Some(retired)
+    })();
+    if let Some(retired) = &deleted {
+        for (org, former, rotated) in retired.clone() {
+            crate::sandboxes::after_retired(&state, &org, former, rotated);
+            crate::org_access::schedule_org_push(&state, &org);
+        }
+    }
+    if deleted.is_none() {
         return (
             StatusCode::CONFLICT,
             Json(ApiError::new(

@@ -832,4 +832,18 @@ async fn a_rotated_token_redeploys_with_the_same_volumes() {
         lab.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
         "rcd_later"
     );
+    // A sandbox in `error` is not redeployed by a rotation either.
+    sandboxes.stop("sbx-rotate").await.unwrap();
+    lab.fixture.lock().unwrap().fail_next_deploy = true;
+    assert!(sandboxes.start("sbx-rotate").await.is_err());
+    assert_eq!(
+        sandboxes.get("sbx-rotate").unwrap().state,
+        SandboxResourceState::Error
+    );
+    let deploys = lab.calls("/api/compose.deploy").len();
+    sandboxes
+        .rotate_token("sbx-rotate", "rcd_after_error")
+        .await
+        .unwrap();
+    assert_eq!(lab.calls("/api/compose.deploy").len(), deploys);
 }

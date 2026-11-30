@@ -106,6 +106,7 @@ fn record(assignee: &str, signer: &str, device: &str, provisioner: Option<&str>)
             nofile: 65536,
             image: IMAGE.into(),
         }),
+        keep_workspace: false,
         issued_at: T0 + 200,
         signer_account_key_id: kid(signer),
         signature: String::new(),
@@ -122,6 +123,23 @@ fn read_only(mut r: SandboxRecord, signer: &str) -> SandboxRecord {
     };
     r.signature = sign(signer, &org::sandbox_signing_input(&r));
     r
+}
+/// `next` with the signed choice to keep the repositories volume.
+fn next_keeping(prev: &SandboxRecord, assignee: &str, signer: &str, keep: bool) -> SandboxRecord {
+    let mut r = next(prev, assignee, signer);
+    r.keep_workspace = keep;
+    r.signature = sign(signer, &org::sandbox_signing_input(&r));
+    r
+}
+/// Whether the fixture removed the work volume (a fresh reassignment).
+fn work_removed(lab: &Lab) -> bool {
+    lab.fixture
+        .lock()
+        .unwrap()
+        .calls
+        .iter()
+        .filter_map(|(_, b)| b["command"].as_str().map(str::to_owned))
+        .any(|c| c.starts_with("volume rm") && c.contains("-work"))
 }
 /// The next revision after `prev`, giving the sandbox to `assignee`, signed by
 /// `signer`: an admin's revision, or the previous assignee's hand-off.
@@ -1073,7 +1091,7 @@ async fn a_reassignment_token_waits_for_its_record_in_either_order() {
     let (mut lab, _admin, _bob) = Lab::running().await;
     lab.acks();
     let r1 = lab.held().history[0].clone();
-    let r2 = next(&r1, "carol", "owner");
+    let r2 = next_keeping(&r1, "carol", "owner", true);
     // The rotated token first, minted for r2, which P does not hold yet.
     let delivery = lab.deliver("rcd_carol_first", Some(&r2)).unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1082,14 +1100,8 @@ async fn a_reassignment_token_waits_for_its_record_in_either_order() {
         account("bob").account_public_key
     );
     assert!(lab.acks().is_empty());
-    // Then the record, with the keepWorkspace choice.
-    let (status, body) = owner_call(
-        &lab.env,
-        "PUT",
-        &path("/record"),
-        json!({"record": r2, "keepWorkspace": true}),
-    )
-    .await;
+    // Then the record, which says to keep the repositories.
+    let (status, body) = owner_call(&lab.env, "PUT", &path("/record"), json!({"record": r2})).await;
     assert_eq!(status, 200, "{body}");
     lab.wait_assignee("carol").await;
     assert_eq!(
@@ -1100,6 +1112,7 @@ async fn a_reassignment_token_waits_for_its_record_in_either_order() {
         lab.volumes().iter().any(|v| v.ends_with("-work")),
         "the work volume was kept"
     );
+    assert!(!work_removed(&lab), "the record kept it");
     let mut acks = Vec::new();
     for _ in 0..100 {
         acks.extend(lab.acks());
@@ -1239,12 +1252,12 @@ async fn only_allowed_images_are_deployed() {
 }
 
 #[tokio::test]
-async fn hand_offs_keep_the_work_volume_and_only_an_admin_starts_it_fresh() {
+async fn the_signed_record_decides_whether_the_work_volume_stays() {
     let (mut lab, _admin, bob) = Lab::running().await;
     let r1 = lab.held().history[0].clone();
     let carol = membership("carol", ProjectRole::Viewer, "admin2", 1, T0 + 10);
-    let to_carol = next(&r1, "carol", "bob");
-    // A hand-off asking to drop the work volume keeps it anyway.
+    // A hand-off may choose to keep it; a request body cannot override it.
+    let to_carol = next_keeping(&r1, "carol", "bob", true);
     let (status, body) = lab
         .call(
             &bob,
@@ -1256,40 +1269,21 @@ async fn hand_offs_keep_the_work_volume_and_only_an_admin_starts_it_fresh() {
     assert_eq!(status, 200, "{body}");
     lab.deliver("rcd_carol", Some(&to_carol)).unwrap();
     lab.wait_assignee("carol").await;
-    assert!(lab.volumes().iter().any(|v| v.ends_with("-work")));
-    let removed = |lab: &Lab| {
-        lab.fixture
-            .lock()
-            .unwrap()
-            .calls
-            .iter()
-            .filter_map(|(_, b)| b["command"].as_str().map(str::to_owned))
-            .filter(|c| c.starts_with("volume rm"))
-            .collect::<Vec<_>>()
-    };
-    assert!(
-        removed(&lab).iter().all(|c| !c.contains("-work")),
-        "{:?}",
-        removed(&lab)
-    );
-    // An admin's reassignment that explicitly starts fresh drops it.
+    assert!(!work_removed(&lab));
+    // An admin's reassignment that does not keep it starts fresh (the default).
     lab.acks();
-    let to_dave = next(lab.held().history.last().unwrap(), "dave", "owner");
+    let to_dave = next_keeping(lab.held().history.last().unwrap(), "dave", "owner", false);
     let (status, body) = owner_call(
         &lab.env,
         "PUT",
         &path("/record"),
-        json!({"record": to_dave, "keepWorkspace": false}),
+        json!({"record": to_dave, "keepWorkspace": true}),
     )
     .await;
     assert_eq!(status, 200, "{body}");
     lab.deliver("rcd_dave", Some(&to_dave)).unwrap();
     lab.wait_assignee("dave").await;
-    assert!(
-        removed(&lab).iter().any(|c| c.contains("-work")),
-        "{:?}",
-        removed(&lab)
-    );
+    assert!(work_removed(&lab));
 }
 
 #[tokio::test]
@@ -1326,10 +1320,8 @@ async fn a_reassignment_from_org_state_stops_the_container_and_waits_for_the_tok
     );
     lab.deliver("rcd_carol", Some(&r2)).unwrap();
     lab.wait_assignee("carol").await;
-    assert!(
-        lab.volumes().iter().any(|v| v.ends_with("-work")),
-        "kept by default"
-    );
+    // The record did not keep it: the same as through the browser.
+    assert!(work_removed(&lab), "fresh by default");
     assert!(lab.held().awaiting.is_none());
 }
 
@@ -1513,4 +1505,107 @@ async fn sandbox_identity_comes_only_from_a_container_and_the_owner_can_remove_i
     install_pending_file(&env.state).unwrap();
     env.state.db.with(projects::reset_in).unwrap();
     assert!(!sandbox_mode(&env.state));
+}
+
+/// A second bound device of the same owner (an admin), `device-2`, with its
+/// own database and Dokploy connection on the same Dokploy.
+async fn other_provisioner(old: &Lab) -> Lab {
+    let (dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
+    let owner = crate::owner_trust::tests::live_owner_for_device(&state, "device-2");
+    let env = Env {
+        _dir: dir,
+        state,
+        owner,
+    };
+    Lab::sharing(env, old.fixture.clone(), &old.url).await
+}
+
+fn delegation_for(device: &str, created_at: i64) -> ProvisionerDelegation {
+    let mut d = delegation();
+    d.device_id = device.into();
+    d.created_at = created_at;
+    d.signature = sign("owner", &org::provisioner_signing_input(&d));
+    d
+}
+
+#[tokio::test]
+async fn the_org_moves_its_sandbox_to_another_provisioner_device() {
+    let (old, _admin, _bob) = Lab::running().await;
+    let r1 = old.held().history[0].clone();
+    let volumes = old.volumes();
+    // The owner designates another of their devices.
+    let mut new = other_provisioner(&old).await;
+    let d2 = delegation_for("device-2", T0 + 500);
+    let (status, body) = owner_call(
+        &new.env,
+        "PUT",
+        "/api/transport/sandbox-provisioner",
+        json!({"delegation": d2, "rosters": [genesis()], "connectionId": new.connection}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    // The relay tells the old one, which stands down and keeps it running.
+    relay_frame(
+        &old.env,
+        json!({"orgs": [{"orgId": ORG, "provisioner": {"delegation": d2}}]}),
+    )
+    .await;
+    let (status, body) = owner_call(&old.env, "POST", &path("/stop"), json!({})).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("provisioner_inactive"))
+    );
+    assert_eq!(old.resource().unwrap().state, SandboxResourceState::Running);
+    // The relay rotated the token at the designation, for r1 (which names
+    // the old device); then an admin signs r2 naming the new one.
+    let mut r2 = next(&r1, "bob", "admin2");
+    r2.provisioner_device_id = Some("device-2".into());
+    r2.signature = sign("admin2", &org::sandbox_signing_input(&r2));
+    let (admin, status) = new.browser("admin2").await;
+    assert_eq!(status, 200);
+    // A record naming the old provisioner is refused by the new one.
+    let (status, _) = new
+        .call(
+            &admin,
+            "POST",
+            "/api/transport/sandboxes",
+            json!({"record": r1, "relayUrl": "wss://relay.example"}),
+        )
+        .await;
+    assert_eq!(status, 409);
+    let (status, body) = new
+        .call(
+            &admin,
+            "POST",
+            "/api/transport/sandboxes",
+            json!({"record": r2, "history": [r1, r2], "relayUrl": "wss://relay.example"}),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    // The delivery names r1: a held revision with the same device and
+    // assignee, so the new provisioner uses it.
+    let delivery = new.deliver("rcd_for_device_2", Some(&r1)).unwrap();
+    new.wait(SandboxResourceState::Running).await;
+    assert_eq!(
+        new.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
+        "rcd_for_device_2"
+    );
+    assert_eq!(new.volumes(), volumes, "adopted by name, same volumes");
+    let mut acked = Vec::new();
+    for _ in 0..100 {
+        acked.extend(new.acks());
+        if !acked.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(acked, [delivery]);
+    // A delivery for a revision naming another assignee is not taken.
+    let stranger = next(&r1, "carol", "admin2");
+    assert!(new.deliver("rcd_stranger", Some(&stranger)).is_some());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        new.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
+        "rcd_for_device_2"
+    );
 }

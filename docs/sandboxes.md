@@ -31,7 +31,7 @@ refuse the same JSON.
 | Record | Signed by | Shape |
 | --- | --- | --- |
 | Provisioner delegation | The provisioner's owner, an admin | `{version, orgId, deviceId, ownerAccountKeyId, rosterPin: {revision, rosterHash}, connectionLabel, createdAt, signature}` |
-| Sandbox record | An admin, or the previous revision's assignee for a hand-off | `{version, orgId, sandboxId, deviceId, provisionerDeviceId, revision, prevHash, rosterPin, assignee, projects: [{attachmentId, projectId, ceiling, requireApproval}], spec: {preset: "small" \| "medium" \| "large", cpuMillis, memoryBytes, pids, nofile, image}, issuedAt, signerAccountKeyId, signature}` |
+| Sandbox record | An admin, or the previous revision's assignee for a hand-off | `{version, orgId, sandboxId, deviceId, provisionerDeviceId, revision, prevHash, rosterPin, assignee, projects: [{attachmentId, projectId, ceiling, requireApproval}], spec: {preset: "small" \| "medium" \| "large", cpuMillis, memoryBytes, pids, nofile, image}, keepWorkspace, issuedAt, signerAccountKeyId, signature}` |
 | Org revocation, `kind: "sandbox"` | An admin, or the assignee of the named revision | The org revocation shape; `subjectId` is `{sandboxId}/{revision}` |
 | Org revocation, `kind: "provisioner"` | An admin | The org revocation shape; `subjectId` is the delegation's `provisionerHash` |
 
@@ -44,6 +44,7 @@ Field shapes beyond the shared ones:
 | `revision` (sandbox) | 1 to 2^53 − 1; in a revocation subject, decimal without leading zeros |
 | `prevHash` | `null` for revision 1, otherwise B64 of 32 bytes |
 | `assignee` | An account, `{userId, label, accountKeyId, accountPublicKey}` |
+| `keepWorkspace` | Whether giving the sandbox to this revision's assignee keeps the repositories volume; `false` (the default of the signing tools) starts it fresh. Required |
 | `projects` | At most 16, no repeated `projectId` or `attachmentId`; `canCreateThreads` needs `threadAccess: "control"` |
 | `spec.cpuMillis` | 100 to 1024000 (thousandths of a CPU) |
 | `spec.memoryBytes` | 64 MiB to 1 TiB |
@@ -67,7 +68,7 @@ as for an attachment the device owner signs.
 | Record | Input |
 | --- | --- |
 | Provisioner delegation | `pockymoe-org-provisioner-v1\n{orgId}\n{deviceId}\n{ownerAccountKeyId}\n{rosterPin.revision}\n{rosterPin.rosterHash}\n{connectionLabel}\n{createdAt}` |
-| Sandbox record | `pockymoe-org-sandbox-v1\n{orgId}\n{sandboxId}\n{deviceId}\n{provisionerDeviceId\|-}\n{revision}\n{prevHash\|-}\n{rosterPin.revision}\n{rosterPin.rosterHash}\n{assignee.userId}\n{assignee.label}\n{assignee.accountKeyId}\n{assignee.accountPublicKey}\n{projectCount}`, then `\n{attachmentId}\n{projectId}\n{threadAccess}\n{workspaceAccess}\n{canCreateThreads}\n{requireApproval}` for each project in record order, then `\n{preset}\n{cpuMillis}\n{memoryBytes}\n{pids}\n{nofile}\n{image}` or `\n-` without a spec, then `\n{issuedAt}\n{signerAccountKeyId}` |
+| Sandbox record | `pockymoe-org-sandbox-v1\n{orgId}\n{sandboxId}\n{deviceId}\n{provisionerDeviceId\|-}\n{revision}\n{prevHash\|-}\n{rosterPin.revision}\n{rosterPin.rosterHash}\n{assignee.userId}\n{assignee.label}\n{assignee.accountKeyId}\n{assignee.accountPublicKey}\n{projectCount}`, then `\n{attachmentId}\n{projectId}\n{threadAccess}\n{workspaceAccess}\n{canCreateThreads}\n{requireApproval}` for each project in record order, then `\n{preset}\n{cpuMillis}\n{memoryBytes}\n{pids}\n{nofile}\n{image}` or `\n-` without a spec, then `\n{keepWorkspace}\n{issuedAt}\n{signerAccountKeyId}` (`true` or `false`) |
 
 `recordHash = B64(SHA256(sandbox signing input))` and
 `provisionerHash = B64(SHA256(provisioner signing input))`.
@@ -104,8 +105,9 @@ name the one before it, keep the `orgId`, `sandboxId` and `deviceId`
 (`sandbox_record_mismatch`), and not go back in `issuedAt`. It is either
 admin-signed or a **hand-off**: signed by the previous revision's assignee,
 giving the sandbox to another account key (`assignee.accountKeyId` must
-change) and changing nothing else (`sandbox_handoff_invalid`); the pin,
-projects, spec and provisioner stay as they are. A history holds at most 64 revisions, so at
+change) and changing nothing else but `keepWorkspace`, the previous assignee's
+choice for the repositories (`sandbox_handoff_invalid`); the pin, projects,
+spec and provisioner stay as they are. A history holds at most 64 revisions, so at
 most 63 hand-offs follow an admin-signed revision (`sandbox_history_full`).
 The whole history is verified again against the current chain every time a
 revision is offered, so a history whose admin was removed takes no hand-off.
@@ -238,7 +240,7 @@ Dokploy run after the answer and are reported with `relay.sandbox-state`.
 | `GET /api/transport/sandboxes` | owner: all; admin: the org's; assignee: theirs | → `{provisioner, sandboxes: [{sandboxId, orgId, resourceId, record, verified, history, handOffsFrozen, closed, closedAt, pendingAction, volumesDeleted, resource}]}`; `resource` is the `SandboxResourceDto` (no token, no secret) |
 | `POST /api/transport/sandboxes` | admin | `{record, history?, rosters?, relayUrl, webOrigin?, name?}` → `{sandbox: null, awaitingToken: true}`; deployed (or, for an existing sandbox, adopted by its resource names) and started when the relay delivers the device token. `history`, ending with `record`, lets a new provisioner take over a sandbox whose head is a hand-off; without it the record must verify on its own. The history must verify (`verify_sandbox_history`, `Admission::New`), the record name this device as its provisioner and have a spec (`409 provisioner_mismatch`); a tombstoned sandbox is refused (`org_revoked`), an image the owner did not allow too (`409 sandbox_image_not_allowed`); the same record again answers the existing one, another one `409 sandbox_exists` |
 | `POST /api/transport/sandboxes/{id}/start` · `/stop` · `/rebuild` | admin, assignee | `{}` → `{sandbox}`. An admin may stop at any time, also a closed sandbox or one whose head no longer verifies. While a create or reassignment waits for its token, start and rebuild (and the enrolment endpoints) answer `409 sandbox_awaiting_token`. Start and rebuild deploy the head record's limits and image (`SandboxManager::respec` first); a rebuild names no other image (`400 sandbox_image_not_in_record`): a newer one needs an admin's new record |
-| `PUT /api/transport/sandboxes/{id}/record` | admin for an admin revision; the head's assignee for a hand-off | `{record, rosters?, keepWorkspace?, memberships?}` → `{sandbox, update: "advanced" \| "unchanged", reassigning}`. See below |
+| `PUT /api/transport/sandboxes/{id}/record` | admin for an admin revision; the head's assignee for a hand-off | `{record, rosters?, memberships?}` → `{sandbox, update: "advanced" \| "unchanged", reassigning}`. See below |
 | `DELETE /api/transport/sandboxes/{id}` | admin, assignee | `{revocation?, deleteVolumes?}` → the sandbox. See below |
 | `GET /api/transport/sandboxes/{id}/enrollment` | the head's assignee | → `{deviceId, enrollSecret}`; `404 enrollment_missing` once enrolled |
 | `POST /api/transport/sandboxes/{id}/enrolled` | the head's assignee | → `{sandbox}` |
@@ -273,11 +275,10 @@ When the head gives the sandbox to another key than the one its state volume
 is bound to, whether the record came through the browser or through org state,
 P marks the sandbox as waiting for a token, stops the previous assignee's
 container at once, and reassigns it (a fresh state volume) when the relay
-delivers the rotated token. The work volume is kept, except when an admin
-reassigns with an admin-signed record and explicitly asks `keepWorkspace:
-false` in that request; a hand-off always keeps it, and a later request never
-lowers the choice. Otherwise P respecs the resource to the head, which a later
-start or rebuild deploys.
+delivers the rotated token. The work volume stays only if the head record's
+signed `keepWorkspace` says so; no request body changes that, so the browser
+and org-state paths do the same. Otherwise P respecs the resource to the head,
+which a later start or rebuild deploys.
 
 **Images.** P deploys only `ghcr.io/dufangshi/pockymoe-sandbox` (any tag or
 digest) or a repository the device owner listed on the Dokploy connection
@@ -391,7 +392,10 @@ owner attachments of another org are refused (`device_in_other_org`) and
 those stored before give nothing; one with an org-managed attachment's ID is
 refused (`409 sandbox_attachment`). The owner cannot detach an org-managed
 attachment on the device; an admin revokes it. Project messaging does not use
-them yet: it needs an owner-signed attachment.
+them in v1: a sender proves its project with an owner-signed attachment, which
+a receiving device checks under the owner's key, and an org-managed one has
+none; the relay routes no project messaging through them. Owner-signed
+attachments the assignee adds within the org work as on any device.
 
 **Peers.** A sandbox answers same-owner peer requests with
 `403 sandbox_peer_refused` and makes none (directory, requests, upstream
@@ -540,9 +544,16 @@ org whose confirmed key is the delegation's `ownerAccountKeyId` and still owns
 the device. Once that stops (the owner is demoted, removed or changes key, or
 gives up the device), P loses the `sandbox` source, its state frames and token
 acknowledgements are ignored and it is no longer sent the org's sandboxes at
-once; the next org-state push retires the designation (`provisioner.lapsed`
-in the audit, no actor), rotates every sandbox token and tells the former
-device. An admin designates a new provisioner. A
+once; the next org-state push (also after a member's key is confirmed again)
+retires the designation (`provisioner.lapsed` in the audit, no actor), rotates
+every sandbox token and tells the former device. Deleting P's device, or its
+owner's account (whose devices go with it), retires the designation in the
+same transaction. A former provisioner is sent the stand-down again each time
+it connects, until it is designated again. Each delivery records the device it
+was minted for; designating a device when none is designated rotates every
+token unless it was last minted for that same device, so a designation that
+vanished any other way leaves no live copy behind. An owner whose account is
+disabled is not honoured either. An admin designates a new provisioner. A
 `provisioner` revocation must name the stored delegation's `provisionerHash`
 (`409 revocation_mismatch`) and verify with `verify_provisioner_revocation`
 (`Admission::New`); removing P also rotates every sandbox token. The relay
@@ -561,6 +572,7 @@ sandboxes get the access source `sandbox`, which allows exactly:
 | --- | --- | --- |
 | `GET /api/transport/key` (P's signed recipient key) | yes | yes |
 | `POST /api/transport/browser`, encrypted (registration) | yes | yes |
+| `PUT /api/transport/revocations`, encrypted (their browser revocations, so P drops a removed browser) | yes | yes |
 | any method, `/api/transport/sandboxes` and `/api/transport/sandboxes/{id}[/…]` | yes | `GET /api/transport/sandboxes`, and `/api/transport/sandboxes/{id}[/…]` only for their own sandboxes |
 | anything else | `403 forbidden` | `403 forbidden` |
 
@@ -638,6 +650,9 @@ per hour, `429 rate_limited`; a first designation) replaces the sandbox's delive
 supersedes the older, whose late acknowledgement is ignored. `recordHash` is
 `null` at creation (no record yet) and otherwise names the head the token was
 minted or re-delivered for, so P can match it with the record a browser sends
+(P takes it for any revision it holds with the head's device and assignee key).
+An admin revision that names another provisioner device queues the current
+token again for that head
 (`POST /api/transport/sandboxes` or `PUT …/{id}/record`, which carry no token
 any more). The relay sends a delivery when it is made, if P is connected, and
 again each time P's tunnel connects, until P acknowledges it; an
@@ -689,7 +704,7 @@ email addresses. Who gets what:
 | An admin (`GET …/state`) | every sandbox of the org | yes | yes |
 | A member (`GET …/state`) | the sandboxes assigned to them | yes | empty |
 | P, the designated provisioner's device | every sandbox of the org | yes | yes |
-| A sandbox device | its own sandbox | yes | yes |
+| A sandbox device | its own sandbox | yes | empty (it takes no hand-offs) |
 | Other devices | none | no | empty |
 
 The relay pushes the frame to P and to the org's sandbox devices whenever the
@@ -709,12 +724,13 @@ ceiling and `requireApproval`, the assignee as its owner and the record as its
 `workspaceAccess: "write"` or `canCreateThreads`) needs the assignee's
 approval of each member whatever the record's `requireApproval` says, as on
 the sandbox device: the row is stored with `requireApproval: true`, so project
-access, previews and project messaging through it wait for an owner approval
+access and previews through it wait for an owner approval
 (`PUT /relay/attachments/{id}/approvals`, `403 owner_approval_pending` until
-then). A read ceiling needs none unless the record asks for it. Project access and project messaging use it like any attachment,
+then). A read ceiling needs none unless the record asks for it. Project access uses it like any attachment (project messaging does not in v1: see [sandbox mode](#sandbox-mode)),
 while the record's signer still counts (an admin of the pinned revision and of
 the head), the sandbox is not deleted and its assignee's key is the one the
-record names. The assignee may detach it, an admin revokes it with an
+record names. The assignee may detach it while the relay still lets them use
+the device, an admin revokes it with an
 `attachment` revocation, and owner approvals for it are signed by the
 assignee (`PUT /relay/attachments/{id}/approvals`, verified against the row as
 an attachment of the assignee). It cannot be replaced with an owner-signed
@@ -754,10 +770,13 @@ row with the same ID.
 
 Sandbox devices are left out of their assignee's same-owner peer mesh: a
 `peer.directory` does not list them, and a `peer.request` from or to one
-answers `403 forbidden`. Project messaging is unchanged; it checks
-attachments. In `GET /relay/devices`, a sandbox device has
+answers `403 forbidden`. Project messaging is unchanged for owner-signed
+attachments and not routed through org-managed ones. Live activity and
+notifications from a sandbox reach its assignee only while they may use it. In `GET /relay/devices`, a sandbox device has
 `sandbox: {sandboxId, orgId, orgName}`. `DELETE /relay/devices/{id}` refuses a
-sandbox device (`409 sandbox_device`); it is deleted through its sandbox. A
+sandbox device (`409 sandbox_device`), whoever asks; it is deleted through its
+sandbox. A hand-off checks the recent sign-in before it spends the hour's
+allowance. A
 sandbox neither reads nor appears in its assignee's upstream connection
 catalog (`upstream.directory`), and its `pricing.sync` is refused.
 

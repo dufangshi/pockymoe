@@ -98,7 +98,9 @@ pub(super) fn replace(conn: &Connection, device: &str, rows: &Value) -> Result<(
         )
         .optional()?;
     tx.execute("INSERT INTO relay_live_activity_devices VALUES (?1,?2,?3) ON CONFLICT(device_id) DO UPDATE SET snapshot=excluded.snapshot,updated_at=excluded.updated_at", params![device,clean.to_string(),chrono::Utc::now().timestamp_millis()])?;
-    if previous.as_deref() != Some(&clean.to_string()) {
+    // A sandbox's former assignee (still its raw owner until reassignment)
+    // gets no activity from it.
+    if previous.as_deref() != Some(&clean.to_string()) && crate::owns_device(&tx, device, &user) {
         let payload = payload(&tx, &user)?;
         tx.execute("INSERT INTO relay_live_activity_outbox(subscription_id,payload) SELECT t.subscription_id,?2 FROM relay_live_activity_tokens t JOIN relay_push_subscriptions p ON p.id=t.subscription_id WHERE p.user_id=?1 ON CONFLICT(subscription_id) DO UPDATE SET payload=excluded.payload,attempts=0,next_at=0", params![user,payload.to_string()])?;
     }
@@ -120,6 +122,9 @@ fn payload_at(conn: &Connection, user: &str, now: chrono::DateTime<chrono::Utc>)
     let mut earliest_running: Option<f64> = None;
     let mut counts = json!({"running":0,"needsInput":0,"failed":0,"completed":0,"interrupted":0});
     for (device, snapshot) in snapshots {
+        if !crate::sandboxes::owner_may_use(conn, &device, user) {
+            continue;
+        }
         for row in serde_json::from_str::<Vec<Value>>(&snapshot)? {
             let state = row["state"].as_str().unwrap_or("");
             let since = chrono::DateTime::parse_from_rfc3339(row["since"].as_str().unwrap_or(""))?;

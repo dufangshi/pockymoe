@@ -305,10 +305,9 @@ impl SandboxManager {
     }
 
     /// Replace the relay device token (the relay rotated it, for example for a
-    /// new provisioner). A sandbox that runs, or whose last operation failed,
-    /// is redeployed with it, adopting its Dokploy resource by name if this
+    /// new provisioner). A sandbox that runs is redeployed with it, adopting its Dokploy resource by name if this
     /// provisioner did not create it; volumes and state stay. A stopped one
-    /// uses it at its next start.
+    /// (or that is in `error`) uses it at its next start.
     pub async fn rotate_token(&self, id: &str, token: &str) -> Result<SandboxResourceDto> {
         self.lifecycle(id, Operation::Token(token.into())).await
     }
@@ -475,11 +474,11 @@ impl SandboxManager {
             }
             Operation::Reassign(input) => self.reassign_inner(id, &api, &connection, input).await,
             Operation::Token(token) => {
+                // Only a sandbox that runs is redeployed: one in `error`
+                // may have been stopped on purpose, so it waits for a start.
                 let redeploy = matches!(
                     record.dto.state,
-                    SandboxResourceState::Running
-                        | SandboxResourceState::Starting
-                        | SandboxResourceState::Error
+                    SandboxResourceState::Running | SandboxResourceState::Starting
                 );
                 self.update(id, |record| {
                     if let Some(deployment) = &mut record.deployment {
