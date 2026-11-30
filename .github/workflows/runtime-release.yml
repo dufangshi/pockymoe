@@ -387,6 +387,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: pockymoe-runtime-${{ github.sha }}
@@ -410,10 +412,16 @@ jobs:
           version="$(cat release-assets/runtime-version.txt)"
           image="ghcr.io/dufangshi/pockymoe-sandbox:${version}"
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          # Like release assets, a published tag is never replaced.
-          if docker manifest inspect "$image" >/dev/null 2>&1; then
+          # Like release assets, a published tag is never replaced. Push only
+          # when the registry answers definitely that the tag does not exist.
+          if docker manifest inspect "$image" >/dev/null 2>inspect-error; then
             echo "${image} already exists; it is not replaced." >> "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+          if ! grep -qiE 'no such manifest|manifest unknown' inspect-error; then
+            echo "Could not tell whether ${image} exists:" >&2
+            cat inspect-error >&2
+            exit 1
           fi
           containers/sandbox/build.sh --binary release-assets/remote-codex-linux-x64-gnu \
             --web release-assets/remote-codex-web.zip --tag "$image" \

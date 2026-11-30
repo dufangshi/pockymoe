@@ -202,6 +202,14 @@ async fn action(context: ContextData, action: &str) -> Result<Value> {
             "Update this device to the native runtime before restarting it"
         );
     }
+    if container && action != "restart" && force_image_runtime() {
+        base["canUpdate"] = json!(false);
+        base["reason"] = json!("The sandbox's administrator pinned it to its image's runtime (POCKYMOE_SANDBOX_FORCE_IMAGE_RUNTIME). Rebuild it with a newer image instead.");
+        if action == "launch" {
+            bail!("Updates are off while the sandbox runs its image's runtime");
+        }
+        return Ok(base);
+    }
     if action == "status" {
         return Ok(base);
     }
@@ -282,6 +290,11 @@ async fn action(context: ContextData, action: &str) -> Result<Value> {
         lock::release(&lock, &job_id);
     }
     result
+}
+/// Set by the sandbox's administrator to run the image's executable even
+/// when an update installed a release on the state volume (docs/sandboxes.md).
+pub(super) fn force_image_runtime() -> bool {
+    std::env::var("POCKYMOE_SANDBOX_FORCE_IMAGE_RUNTIME").as_deref() == Ok("1")
 }
 fn npm_launched(environment: &BTreeMap<String, String>) -> bool {
     environment
@@ -372,14 +385,21 @@ pub async fn run_worker(path: PathBuf) -> Result<()> {
             "The running Supervisor changed"
         );
         let tmux = service::capture_tmux(plan.context.pid, &plan.context.environment)?;
-        let candidate = if plan.restart {
-            previous
-                .clone()
-                .filter(|i| i.version == plan.version)
-                .context("Native installation is not available for restart")?
+        let container = plan.context.manager.as_deref() == Some(service::CONTAINER);
+        // A container keeper restarts whatever it runs (possibly the image's
+        // own executable, outside `native/`); nothing is activated.
+        let candidate = if plan.restart && container {
+            None
+        } else if plan.restart {
+            Some(
+                previous
+                    .clone()
+                    .filter(|i| i.version == plan.version)
+                    .context("Native installation is not available for restart")?,
+            )
         } else {
             set_status(&plan, "installing", json!({}))?;
-            releases::install(&plan.version, None).await?
+            Some(releases::install(&plan.version, None).await?)
         };
         set_status(&plan, "restarting", json!({}))?;
         let original = setup::health(plan.context.port, &plan.context.host)
@@ -420,6 +440,18 @@ pub async fn run_worker(path: PathBuf) -> Result<()> {
             "Original Supervisor did not stop; refusing to replace a running process"
         );
         service::retire_tmux(&tmux)?;
+        let Some(candidate) = candidate else {
+            started = true;
+            service::manage(service::CONTAINER, "start", &plan.context.config)?;
+            set_status(&plan, "verifying", json!({"runningVersion":plan.version}))?;
+            let health = verify(&plan).await?;
+            set_status(
+                &plan,
+                "completed",
+                json!({"runningVersion":plan.version,"processId":health["processId"]}),
+            )?;
+            return Ok(());
+        };
         releases::activate(&candidate)?;
         activated = true;
         started = true;

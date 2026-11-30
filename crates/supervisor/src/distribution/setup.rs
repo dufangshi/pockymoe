@@ -954,7 +954,11 @@ pub async fn run_device_with_host_mode(
         if !matches!(
             key.as_str(),
             "POCKYMOE_MANAGED_SERVICE" | "POCKYMOE_SUPERVISOR_RESTART_STRATEGY"
-        ) && !(container && key == "POCKYMOE_WEB_DIST_DIR")
+        ) && !(container
+            && matches!(
+                key.as_str(),
+                "POCKYMOE_WEB_DIST_DIR" | "POCKYMOE_SANDBOX_FORCE_IMAGE_RUNTIME"
+            ))
         {
             std::env::remove_var(key);
         }

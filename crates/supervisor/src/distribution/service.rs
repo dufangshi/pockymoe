@@ -270,14 +270,34 @@ pub fn alive(pid: u32) -> bool {
                 .rsplit_once(')')
                 .is_none_or(|(_, rest)| !rest.trim_start().starts_with('Z'));
         }
-        command("kill", &["-0", &pid.to_string()])
+        signal(pid, 0)
     }
+}
+/// Send a signal directly rather than through a `kill` found on PATH, which
+/// a sandbox's user can shadow.
+#[cfg(unix)]
+fn signal(pid: u32, signal: i32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    pid > 0 && unsafe { libc::kill(pid, signal) } == 0
+}
+#[cfg(not(unix))]
+fn signal(_pid: u32, _signal: i32) -> bool {
+    false
 }
 pub fn stop(pid: u32) -> Result<()> {
     let ok = if cfg!(windows) {
         command("taskkill.exe", &["/PID", &pid.to_string(), "/F"])
     } else {
-        command("kill", &["-TERM", &pid.to_string()])
+        #[cfg(unix)]
+        {
+            signal(pid, libc::SIGTERM)
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
     };
     ensure!(ok || !alive(pid), "Unable to stop the original Supervisor");
     Ok(())
@@ -402,7 +422,12 @@ pub fn independent(
             .create(true)
             .append(true)
             .open(log)?;
-        let status = Command::new("setsid")
+        // The system's setsid, not one a sandbox user put earlier on PATH.
+        let setsid = ["/usr/bin/setsid", "/bin/setsid"]
+            .into_iter()
+            .find(|path| Path::new(path).is_file())
+            .unwrap_or("setsid");
+        let status = Command::new(setsid)
             .arg("--fork")
             .arg(binary)
             .args(args)

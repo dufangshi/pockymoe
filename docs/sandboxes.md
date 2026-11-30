@@ -151,7 +151,7 @@ The image sets `HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` and
 `XDG_CACHE_HOME` under `/pockymoe/state`, and `NPM_CONFIG_PREFIX` to
 `/pockymoe/state/.local`, so `npm install -g`, gh logins, managed harness
 installs and updated releases all land on the state volume;
-`~/.local/bin` is on `PATH`. The image has no pip. The Supervisor listens on
+`~/.local/bin` is last on `PATH`, after the system directories. The image has no pip, and no setuid or setgid programs. The Supervisor listens on
 `127.0.0.1:8787` inside the container and reaches users only through the
 relay.
 
@@ -176,15 +176,23 @@ binding does it write the device configuration
 (`~/.remote-codex/relay-supervisor.json`, with a random local login). An
 interrupted first boot therefore runs again, and binding the same key again
 changes nothing. The secret is removed from the process environment before
-anything starts, so the Supervisor and its harnesses never see it. The sandbox
+anything starts and is never passed to a child, so the Supervisor, its
+harnesses and the update worker do not have it. The original process
+environment of the keeper and of the container's init (`/proc/<pid>/environ`)
+still holds it, readable by every process of the sandbox user, until the
+provisioner removes it from the Compose spec after enrolment and the container
+is recreated. The sandbox
 record is kept, unverified and without effect, in
 `~/.remote-codex/sandbox-record.pending.json`; the Supervisor's sandbox mode
 will verify and install it.
 
-**Later boots.** The configuration exists, so nothing is bound again. A
+**Every start.** Before each start of the Supervisor, the keeper resolves the
+database exactly as `device-run --config` will and requires it to be bound
+and in strict mode, and, when `POCKYMOE_ACCOUNT_KEY` is set, bound to that
+key. Otherwise it exits with an error and starts nothing: later boots never
+bind from the environment, and a new assignee needs a new state volume. A
 changed relay address or device token in the environment is written to the
-configuration. A different `POCKYMOE_ACCOUNT_KEY` is logged and ignored: the
-bound account stays, and a new assignee needs a new state volume.
+configuration.
 
 **Keeping the Supervisor running.** `container-run` stays the container's main
 process and runs `device-run` with `POCKYMOE_MANAGED_SERVICE=container`. Each
@@ -196,13 +204,21 @@ start chooses the executable:
 
 So an image with a newer runtime wins over an older update, and an older image
 never starts an older runtime on a state volume that a newer one has migrated.
+The version check only prevents downgrades: `current.json` is on the state
+volume, which the sandbox's own processes can write, so it is not a security
+boundary. `POCKYMOE_SANDBOX_FORCE_IMAGE_RUNTIME=1` in the container
+environment makes the keeper ignore it and always run the image's executable;
+Update is then off, and a rebuild with a newer image is the way to update. If
+an installed release cannot be started, the keeper starts the image's
+executable for that start.
 If the Supervisor exits, the keeper starts it again after a backoff of 1 to
 30 seconds, reset after a minute of running. When the container stops, it
-stops the Supervisor and exits.
+stops the Supervisor and exits. Without an init the keeper is PID 1 and reaps
+orphaned processes itself.
 
 **Updates.** The assignee updates the runtime through Settings, the same
 management Check/Update API as on any device. The `container` service kind
-changes three things in the update worker:
+changes four things in the update worker:
 
 - a container Supervisor can update even while it runs the image's baked
   executable, which is outside `native/releases`;
@@ -210,7 +226,9 @@ changes three things in the update worker:
   keeper does not restart it;
 - instead of starting a service, the worker writes
   `~/.remote-codex/container-supervisor.start`. The keeper starts the newly
-  activated release at once and removes the request.
+  activated release at once and removes the request;
+- Restart restarts whatever the keeper runs, including the image's
+  executable, without activating a release.
 
 The worker then verifies health and the relay connection as usual. A
 rollback asks for a start the same way. If no request comes within three
@@ -222,11 +240,14 @@ OS, the tools and the baked fallback.
 
 **Test.** `containers/sandbox/test/run.sh` builds the image from a local
 build (default `target/debug/pockymoe` and `apps/supervisor-web/dist`) and runs
-it beside a stand-in relay that only accepts the device tunnel. It checks the
-first-boot binding and strict mode, that the secret is not in the
-Supervisor's environment, the read-only root, a management restart into a
-release on the state volume (the container keeps running), that a recreated
-container keeps the identity, binding, update and workspace, and that an older
-installed release is not started. It needs Docker and the environment image.
+it beside a stand-in relay that only accepts the device tunnel. It runs the container
+as the Compose does (user 1000, init, read-only root, tmpfs `/tmp`, all
+capabilities dropped) and checks the first-boot binding and strict mode, that
+the secret is not in the Supervisor's environment, the writable paths, a
+management Restart of the image's executable and one into a release on the
+state volume (the container keeps running), that a recreated container keeps
+the identity, binding, update and workspace, that an older or unstartable
+release is not used, the override, and that state bound to another account
+key stops the container. It needs Docker and the environment image.
 It creates only `pockymoe-sbx-test-*` containers, volumes and an image, and
 removes them at the end (`--keep` leaves them for inspection).

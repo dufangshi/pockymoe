@@ -147,7 +147,8 @@ the release's `remote-codex-linux-x64-gnu` and `remote-codex-web.zip` against
 `SHA256SUMS`, builds the environment image and then the sandbox image from
 those two assets with `containers/sandbox/build.sh`, and pushes it with the
 workflow's token. A tag that already exists is never replaced, like release
-assets. The job has `continue-on-error`: it starts after the release is
+assets: the job pushes only when the registry answers that the tag does not
+exist, and fails on any other answer. The job has `continue-on-error`: it starts after the release is
 published and a failure cannot change or fail the release; it shows only in
 that job's log.
 

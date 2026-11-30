@@ -3,10 +3,15 @@
 # (docs/sandboxes.md). Builds the image from a local build, then checks that
 #   1. the first boot binds the device (strict mode) and the keeper starts the
 #      Supervisor, which reaches a stand-in relay;
-#   2. a management restart into a release on the state volume (a simulated
+#   2. a management Restart works while it runs the image's executable;
+#   3. a management restart into a release on the state volume (a simulated
 #      update) restarts into that executable while the container keeps running;
-#   3. a recreated container keeps the state, the update and the workspace;
-#   4. an installed release older than the image's executable is not started.
+#   4. a recreated container keeps the state, the update and the workspace;
+#   5. an installed release older than the image's executable is not started;
+#   6. a release that cannot be started falls back to the image's executable;
+#   7. POCKYMOE_SANDBOX_FORCE_IMAGE_RUNTIME=1 runs the image's executable and
+#      turns Update off;
+#   8. state bound to another account key stops the container, fail closed.
 #
 #   containers/sandbox/test/run.sh [--binary FILE] [--web DIR] [--keep]
 #
@@ -115,7 +120,37 @@ fingerprint="$(docker exec "$SANDBOX" pockymoe relay-fingerprint --database "$HO
 before="$(keeper)"
 echo "   pid $pid, $(exe_of "$pid"), strict, fingerprint kept"
 
-step "2. a simulated update restarts into the release on the state volume"
+
+RELEASE="$HOME_DIR/.local/share/remote-codex/native/releases/$VERSION/remote-codex"
+config="$(docker exec "$SANDBOX" cat "$HOME_DIR/.remote-codex/relay-supervisor.json")"
+# Management Restart through the local API; prints the new Supervisor's PID
+# once the job has completed for it, the container unchanged.
+api_restart() {
+  local old="$1" status h new job
+  status="$(docker exec "$RELAY" python3 /test/probe.py manage restart "$config")" || fail "management restart was refused"
+  python3 -c 'import json,sys; j=json.loads(sys.argv[1]); assert j["canRestart"] and j["job"]["phase"] in ("scheduled", "preparing"), j' "$status" \
+    || fail "unexpected management answer: $status"
+  h="$(wait_online "$old")" || fail "the Supervisor did not come back after the restart"
+  new="$(field "$h" processId)"
+  for _ in $(seq 1 40); do
+    job="$(docker exec "$SANDBOX" cat "$HOME_DIR/.remote-codex/updates/supervisor-update.json")"
+    [[ "$(field "$job" phase)" == completed && "$(field "$job" processId)" == "$new" ]] && break
+    sleep 0.5
+  done
+  [[ "$(field "$job" phase)" == completed ]] || fail "the restart job did not complete: $job"
+  docker exec "$SANDBOX" test ! -e "$HOME_DIR/.remote-codex/updates/supervisor-update.lock" || fail "the update lock was left behind"
+  [[ "$(keeper)" == "$before" ]] || fail "the container restarted ($before -> $(keeper))"
+  echo "$new"
+}
+
+step "2. management Restart of the image's executable"
+new="$(api_restart "$pid")"
+[[ "$(exe_of "$new")" == /opt/pockymoe/bin/pockymoe ]] || fail "the restart changed the executable: $(exe_of "$new")"
+docker logs "$SANDBOX" 2>&1 | grep -q 'an update holds the Supervisor' || fail "the keeper did not hold the restart for the job"
+echo "   pid $pid -> $new, same executable, container unchanged"
+pid="$new"
+
+step "3. a simulated update restarts into the release on the state volume"
 # Install the image's executable as release $VERSION on the state volume, as
 # a completed download would, then ask the management API to restart into it.
 docker exec "$SANDBOX" sh -euc '
@@ -123,48 +158,67 @@ docker exec "$SANDBOX" sh -euc '
   mkdir -p "$release"; cp /opt/pockymoe/bin/pockymoe "$release/remote-codex"; cp -R /opt/pockymoe/web "$release/web"
   printf "{\"version\":\"%s\",\"executable\":\"%s\",\"webDist\":\"%s\"}" '"$VERSION"' "$release/remote-codex" "$release/web" > "$release/installed.json"
   cp "$release/installed.json" "$root/current.json"'
-config="$(docker exec "$SANDBOX" cat "$HOME_DIR/.remote-codex/relay-supervisor.json")"
-status="$(docker exec "$RELAY" python3 /test/probe.py manage restart "$config")" || fail "management restart was refused"
-python3 -c 'import json,sys; j=json.loads(sys.argv[1]); assert j["canRestart"] and j["job"]["phase"] in ("scheduled", "preparing"), j' "$status" \
-  || fail "unexpected management answer: $status"
-h="$(wait_online "$pid")" || fail "the Supervisor did not come back after the restart"
-new="$(field "$h" processId)"
-[[ "$(exe_of "$new")" == "$HOME_DIR/.local/share/remote-codex/native/releases/$VERSION/remote-codex" ]] \
-  || fail "the keeper did not start the updated release: $(exe_of "$new")"
-for _ in $(seq 1 40); do
-  job="$(docker exec "$SANDBOX" cat "$HOME_DIR/.remote-codex/updates/supervisor-update.json")"
-  [[ "$(field "$job" phase)" == completed ]] && break
-  sleep 0.5
-done
-[[ "$(field "$job" phase)" == completed ]] || fail "the update job did not complete: $job"
-docker exec "$SANDBOX" test ! -e "$HOME_DIR/.remote-codex/updates/supervisor-update.lock" || fail "the update lock was left behind"
-[[ "$(keeper)" == "$before" ]] || fail "the container restarted during the update ($before -> $(keeper))"
-docker logs "$SANDBOX" 2>&1 | grep -q 'an update holds the Supervisor' || fail "the keeper did not hold the restart for the update"
+new="$(api_restart "$pid")"
+[[ "$(exe_of "$new")" == "$RELEASE" ]] || fail "the keeper did not start the updated release: $(exe_of "$new")"
 echo "   pid $pid -> $new, $(exe_of "$new"), container unchanged"
 
-step "3. a recreated container keeps the state, the update and the workspace"
+step "4. a recreated container keeps the state, the update and the workspace"
 docker rm -f "$SANDBOX" >/dev/null
 # The provisioner removes the secret from the environment after enrolment.
 sandbox
 h="$(wait_online)" || fail "the recreated Supervisor did not come online"
 pid="$(field "$h" processId)"
-[[ "$(exe_of "$pid")" == "$HOME_DIR/.local/share/remote-codex/native/releases/$VERSION/remote-codex" ]] \
-  || fail "the recreated container lost the update: $(exe_of "$pid")"
+[[ "$(exe_of "$pid")" == "$RELEASE" ]] || fail "the recreated container lost the update: $(exe_of "$pid")"
 [[ "$(docker exec "$SANDBOX" pockymoe relay-fingerprint --database "$HOME_DIR/.remote-codex/relay-supervisor.sqlite")" == "$fingerprint" ]] \
   || fail "the device identity changed"
-docker exec "$SANDBOX" env -u POCKYMOE_ENROLL_SECRET pockymoe bind --status | grep -q 'Strict mode: on' || fail "the binding was lost"
+docker exec "$SANDBOX" pockymoe bind --status | grep -q 'Strict mode: on' || fail "the binding was lost"
 [[ "$(docker exec "$SANDBOX" cat /pockymoe/workspace/marker)" == kept ]] || fail "the workspace was lost"
 echo "   same identity and binding, updated release, workspace kept"
 
-step "4. a release older than the image's executable is not started"
-docker exec "$SANDBOX" python3 -c '
-import json, pathlib
+set_current() {
+  docker exec "$SANDBOX" python3 -c '
+import json, pathlib, sys
 current = pathlib.Path.home() / ".local/share/remote-codex/native/current.json"
-current.write_text(json.dumps(dict(json.loads(current.read_text()), version="0.0.1")))'
-docker restart "$SANDBOX" >/dev/null
-h="$(wait_online)" || fail "the Supervisor did not come online after the restart"
+current.write_text(json.dumps(dict(json.loads(current.read_text()), version=sys.argv[1])))' "$1"
+}
+restart_on_baked() {
+  docker restart "$SANDBOX" >/dev/null
+  h="$(wait_online)" || fail "the Supervisor did not come online after the restart"
+  pid="$(field "$h" processId)"
+  [[ "$(exe_of "$pid")" == /opt/pockymoe/bin/pockymoe ]] || fail "$1: $(exe_of "$pid")"
+}
+
+step "5. a release older than the image's executable is not started"
+set_current 0.0.1
+restart_on_baked "an older release was started"
+echo "   started the image's executable"
+
+step "6. a release that cannot start falls back to the image's executable"
+set_current "$VERSION"
+docker exec "$SANDBOX" chmod a-x "$RELEASE"
+restart_on_baked "the unusable release was used"
+docker logs "$SANDBOX" 2>&1 | grep -q "starting the image's executable instead" || fail "no fallback was logged"
+docker exec "$SANDBOX" chmod u+x "$RELEASE"
+echo "   started the image's executable"
+
+step "7. the administrator's override runs the image's executable and turns Update off"
+docker rm -f "$SANDBOX" >/dev/null
+sandbox -e POCKYMOE_SANDBOX_FORCE_IMAGE_RUNTIME=1
+h="$(wait_online)" || fail "the Supervisor did not come online with the override"
 pid="$(field "$h" processId)"
-[[ "$(exe_of "$pid")" == /opt/pockymoe/bin/pockymoe ]] || fail "an older release was started: $(exe_of "$pid")"
-echo "   started the baked executable"
+[[ "$(exe_of "$pid")" == /opt/pockymoe/bin/pockymoe ]] || fail "the override was ignored: $(exe_of "$pid")"
+status="$(docker exec "$RELAY" python3 /test/probe.py manage check "$config")" || fail "management check failed"
+python3 -c 'import json,sys; j=json.loads(sys.argv[1]); assert j["canUpdate"] is False and "POCKYMOE_SANDBOX_FORCE_IMAGE_RUNTIME" in j["reason"], j' "$status" \
+  || fail "Update is still offered: $status"
+echo "   started the image's executable; Update is off"
+
+step "8. state bound to another account stops the container"
+docker rm -f "$SANDBOX" >/dev/null
+sandbox -e POCKYMOE_ACCOUNT_KEY="$(openssl ecparam -genkey -name prime256v1 2>/dev/null | openssl ec -pubout -outform DER 2>/dev/null | base64 -w0 | tr '+/' '-_' | tr -d '=')"
+code="$(timeout 60 docker wait "$SANDBOX")" || fail "the container kept running with another account key"
+[[ "$code" != 0 ]] || fail "the container exited successfully"
+docker logs "$SANDBOX" 2>&1 | grep -q 'bound to another account' || fail "the refusal is not explained"
+docker logs "$SANDBOX" 2>&1 | grep -q 'container-run: starting' && fail "a Supervisor was started"
+echo "   exited with $code before starting a Supervisor"
 
 echo "PASS: sandbox image $VERSION"

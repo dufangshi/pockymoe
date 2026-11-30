@@ -197,17 +197,46 @@ fn refresh_registration(config: &Path, env: &BTreeMap<String, String>) -> Result
         write_device_config(config, &saved)?;
         eprintln!("container-run: updated the relay registration from the container environment");
     }
-    if let (Some(key), Some(database)) = (
-        non_empty(env, "POCKYMOE_ACCOUNT_KEY"),
-        saved["POCKYMOE_DATABASE_PATH"].as_str(),
-    ) {
-        let bound = crate::owner_trust::binding_status(Path::new(database))?;
-        let wanted = crate::owner_trust::account_key_id(key).ok();
-        if bound["accountKeyId"].as_str() != wanted.as_deref() {
-            eprintln!("container-run: POCKYMOE_ACCOUNT_KEY differs from the account this state is bound to; the bound account stays. A new assignee needs a new state volume.");
-        }
+    Ok(())
+}
+
+/// The database `device-run --config` will open, resolved the same way it
+/// resolves it, so an edited configuration cannot point the check at one
+/// database and the Supervisor at another.
+fn supervisor_database(config: &Path) -> Result<PathBuf> {
+    let env = setup::load_environment(config)?;
+    Ok(PathBuf::from(
+        env.get("POCKYMOE_DATABASE_PATH")
+            .context("Device database path is missing")?,
+    ))
+}
+
+/// A sandbox Supervisor only ever runs bound and in strict mode, to the
+/// account the provisioner names. Anything else stops the container with an
+/// error: later boots never bind from the environment again.
+fn check_binding(status: &Value, account_key: Option<&str>) -> Result<()> {
+    ensure!(
+        status["bound"] == true && status["strict"] == true,
+        "This sandbox's state is not bound to an account in strict mode. Refusing to start the Supervisor; a sandbox binds only on the first boot of an empty state volume."
+    );
+    if let Some(key) = account_key {
+        let wanted = crate::owner_trust::account_key_id(key)
+            .context("POCKYMOE_ACCOUNT_KEY is not a valid account public key")?;
+        ensure!(
+            status["accountKeyId"].as_str() == Some(wanted.as_str()),
+            "This sandbox's state is bound to another account than POCKYMOE_ACCOUNT_KEY. Refusing to start the Supervisor; a new assignee needs a new state volume."
+        );
     }
     Ok(())
+}
+
+fn require_binding(config: &Path, env: &BTreeMap<String, String>) -> Result<PathBuf> {
+    let database = supervisor_database(config)?;
+    check_binding(
+        &crate::owner_trust::binding_status(&database)?,
+        non_empty(env, "POCKYMOE_ACCOUNT_KEY"),
+    )?;
+    Ok(database)
 }
 
 /// The executable the keeper starts and the Web bundle that belongs to it.
@@ -228,8 +257,13 @@ fn parts(version: &str) -> Option<(u32, u32, u32)> {
 /// than the image's own executable; otherwise the baked one. An image rebuild
 /// with a newer runtime therefore wins over an older update, and an older
 /// image never downgrades a state volume that a newer release has migrated.
-fn choose(baked: Choice, current: Option<Installed>) -> Choice {
-    let Some(installed) = current else {
+///
+/// This only guards against downgrades. `current.json` is on the state
+/// volume, writable by the sandbox's own processes, so it is not a security
+/// boundary; `POCKYMOE_SANDBOX_FORCE_IMAGE_RUNTIME=1` (`force`) makes the
+/// keeper ignore it and run the image's executable.
+fn choose(baked: Choice, current: Option<Installed>, force: bool) -> Choice {
+    let Some(installed) = current.filter(|_| !force) else {
         return baked;
     };
     let usable = installed.executable.is_file()
@@ -292,9 +326,6 @@ pub async fn container_run(enroll: Option<String>) -> Result<()> {
     if !cfg!(target_os = "linux") {
         bail!("container-run runs only in a Linux container");
     }
-    if std::process::id() == 1 {
-        eprintln!("container-run: running as PID 1; start the container with an init (compose `init: true`, `docker run --init`) so exited processes are reaped");
-    }
     let env: BTreeMap<String, String> = std::env::vars().collect();
     let config = config_path();
     if config.exists() {
@@ -303,22 +334,44 @@ pub async fn container_run(enroll: Option<String>) -> Result<()> {
         first_boot(&config, &bootstrap(&env, enroll)?)?;
         eprintln!("container-run: first boot bound this device to its assignee's account key; strict mode is on");
     }
-    let database = PathBuf::from(
-        read_device_config(&config)?["POCKYMOE_DATABASE_PATH"]
-            .as_str()
-            .context("Device database path is missing")?,
-    );
-    keep(&config, &update::update_lock(&database)).await
+    keep(&config, &env).await
 }
 
-async fn keep(config: &Path, lock: &Path) -> Result<()> {
+fn spawn(config: &Path, choice: &Choice) -> std::io::Result<tokio::process::Child> {
+    tokio::process::Command::new(&choice.executable)
+        .arg("device-run")
+        .arg("--config")
+        .arg(config)
+        .env("POCKYMOE_MANAGED_SERVICE", service::CONTAINER)
+        .env("POCKYMOE_WEB_DIST_DIR", &choice.web_dist)
+        // Never handed to a child, even though the keeper's own (and the
+        // init's) /proc environ keeps it until the container is recreated.
+        .env_remove("POCKYMOE_ENROLL_SECRET")
+        .env_remove("POCKYMOE_ENROLL")
+        // device-run takes its database from the configuration only.
+        .env_remove("DATABASE_URL")
+        .stdin(std::process::Stdio::null())
+        .spawn()
+}
+
+async fn keep(config: &Path, env: &BTreeMap<String, String>) -> Result<()> {
     use tokio::signal::unix::{signal, SignalKind};
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let request = service::container_start_request(config);
     let baked = baked()?;
+    let force = update::force_image_runtime();
+    let supervisor = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    if std::process::id() == 1 {
+        eprintln!("container-run: running as PID 1 without an init; reaping orphaned processes");
+        reap_orphans(supervisor.clone())?;
+    }
     let mut failures = 0u32;
     loop {
+        // Checked before every start, against the database the Supervisor
+        // will open.
+        let database = require_binding(config, env)?;
+        let lock = update::update_lock(&database);
         let choice = choose(
             Choice {
                 executable: baked.executable.clone(),
@@ -326,6 +379,7 @@ async fn keep(config: &Path, lock: &Path) -> Result<()> {
                 version: baked.version.clone(),
             },
             releases::current().ok(),
+            force,
         );
         // Any start answers an outstanding request.
         let _ = std::fs::remove_file(&request);
@@ -334,18 +388,22 @@ async fn keep(config: &Path, lock: &Path) -> Result<()> {
             choice.version,
             choice.executable.display()
         );
-        let mut child = tokio::process::Command::new(&choice.executable)
-            .arg("device-run")
-            .arg("--config")
-            .arg(config)
-            .env("POCKYMOE_MANAGED_SERVICE", service::CONTAINER)
-            .env("POCKYMOE_WEB_DIST_DIR", &choice.web_dist)
-            .env_remove("POCKYMOE_ENROLL_SECRET")
-            .env_remove("POCKYMOE_ENROLL")
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .with_context(|| format!("Start {}", choice.executable.display()))?;
+        let mut child = match spawn(config, &choice) {
+            Ok(child) => child,
+            Err(error) if choice.executable != baked.executable => {
+                eprintln!(
+                    "container-run: could not start {} ({error}); starting the image's executable instead",
+                    choice.executable.display()
+                );
+                spawn(config, &baked)
+                    .with_context(|| format!("Start {}", baked.executable.display()))?
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("Start {}", choice.executable.display()))
+            }
+        };
         let pid = child.id().unwrap_or_default();
+        supervisor.store(pid, std::sync::atomic::Ordering::SeqCst);
         let started = Instant::now();
         let status = tokio::select! {
             status = child.wait() => status?,
@@ -384,6 +442,43 @@ async fn keep(config: &Path, lock: &Path) -> Result<()> {
     }
 }
 
+/// Without an init the keeper is PID 1 and inherits every orphan (update
+/// workers, harness processes). Reap them, but leave the Supervisor itself to
+/// its `Child`, which waits for it.
+fn reap_orphans(supervisor: std::sync::Arc<std::sync::atomic::AtomicU32>) -> Result<()> {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut children = signal(SignalKind::child())?;
+    tokio::spawn(async move {
+        loop {
+            loop {
+                // SAFETY: waitid only writes the zeroed siginfo it is given.
+                let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+                let peeked = unsafe {
+                    libc::waitid(
+                        libc::P_ALL,
+                        0,
+                        &mut info,
+                        libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                    )
+                };
+                let pid = unsafe { info.si_pid() };
+                if peeked != 0
+                    || pid <= 0
+                    || pid as u32 == supervisor.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+            }
+            tokio::select! {
+                _ = children.recv() => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+            }
+        }
+    });
+    Ok(())
+}
+
 /// The container is stopping: stop the Supervisor and exit.
 async fn stop(mut child: tokio::process::Child, pid: u32) -> Result<()> {
     if pid != 0 {
@@ -404,6 +499,22 @@ mod tests {
     use base64::Engine;
 
     const ACCOUNT: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEH78G13mrG1ZahtpNKK8z3WQ7gtw2JYkytDwCKEgqtdhnAs-0vQ2aADhPlzdqv_YJA5H6Lp3f_NkwWn9C85rwRg";
+
+    const OTHER_ACCOUNT: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE_BIHtkzZcwhWjYzmvn4bUISnEGMHRRbGbAYAYa2MWO4vCYrmtk9noFtBtrJD1OSxG-R2MXsczxZXpfc9hAttBw";
+
+    #[test]
+    fn a_start_needs_a_strict_binding_to_the_named_account() {
+        let id = crate::owner_trust::account_key_id(ACCOUNT).unwrap();
+        let bound = json!({"bound":true,"strict":true,"accountKeyId":id});
+        check_binding(&bound, Some(ACCOUNT)).unwrap();
+        check_binding(&bound, None).unwrap();
+        assert!(check_binding(&bound, Some(OTHER_ACCOUNT)).is_err());
+        assert!(check_binding(&bound, Some("not a key")).is_err());
+        let lax = json!({"bound":true,"strict":false,"accountKeyId":id});
+        assert!(check_binding(&lax, None).is_err());
+        let unbound = json!({"bound":false,"strict":false,"accountKeyId":null});
+        assert!(check_binding(&unbound, Some(ACCOUNT)).is_err());
+    }
 
     fn secret() -> String {
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([7u8; 32])
@@ -497,7 +608,7 @@ mod tests {
             web_dist: "/opt/pockymoe/web".into(),
             version: "1.2.3".into(),
         };
-        assert_eq!(choose(baked(), None), baked());
+        assert_eq!(choose(baked(), None, false), baked());
         for (version, complete, wins) in [
             ("1.2.4", true, true),
             ("1.10.0", true, true),
@@ -506,7 +617,7 @@ mod tests {
             ("1.3.0", false, false),
         ] {
             let installed = release(root.path(), version, complete);
-            let chosen = choose(baked(), Some(installed.clone()));
+            let chosen = choose(baked(), Some(installed.clone()), false);
             if wins {
                 assert_eq!(chosen.executable, installed.executable, "{version}");
                 assert_eq!(chosen.web_dist, installed.web_dist);
@@ -516,7 +627,10 @@ mod tests {
         }
         let mut missing = release(root.path(), "2.0.0", true);
         missing.executable = root.path().join("gone");
-        assert_eq!(choose(baked(), Some(missing)), baked());
+        assert_eq!(choose(baked(), Some(missing), false), baked());
+        // The administrator's override ignores even a newer release.
+        let newer = release(root.path(), "9.0.0", true);
+        assert_eq!(choose(baked(), Some(newer), true), baked());
     }
 
     #[test]
@@ -564,6 +678,26 @@ mod tests {
         assert_eq!(status["strict"], true);
         let kept: Value = read(&pending_sandbox_record(&config)).unwrap();
         assert_eq!(kept["record"]["sandboxId"], "sbx_1");
+
+        // Every start checks the binding of the database device-run opens.
+        assert_eq!(require_binding(&config, &required()).unwrap(), database);
+        let mut other = required();
+        other.insert("POCKYMOE_ACCOUNT_KEY".into(), OTHER_ACCOUNT.into());
+        assert!(require_binding(&config, &other)
+            .unwrap_err()
+            .to_string()
+            .contains("another account"));
+        // Pointing the configuration at another (unbound) database fails closed.
+        let mut redirected = read_device_config(&config).unwrap();
+        redirected["POCKYMOE_DATABASE_PATH"] = json!(home.path().join("other.sqlite"));
+        write_device_config(&config, &redirected).unwrap();
+        assert!(require_binding(&config, &required())
+            .unwrap_err()
+            .to_string()
+            .contains("not bound"));
+        let mut restored = read_device_config(&config).unwrap();
+        restored["POCKYMOE_DATABASE_PATH"] = json!(database);
+        write_device_config(&config, &restored).unwrap();
 
         // A rotated token in the environment reaches the saved configuration.
         let mut later = required();
