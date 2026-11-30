@@ -61,7 +61,7 @@ jobs:
       # default Rust would otherwise invalidate every cache (a full rebuild).
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
         with:
-          key: relay-ubuntu24-x64-release-rust${{ env.RUST_VERSION }}
+          key: relay-ubuntu24-x64-release-rust${{ env.RUST_VERSION }}-profile2
           cmd-format: rustup run ${{ env.RUST_VERSION }} {0}
           add-rust-environment-hash-key: false
       - name: Build and smoke native executable
