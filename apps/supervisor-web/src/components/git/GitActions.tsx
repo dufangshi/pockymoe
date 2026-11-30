@@ -79,6 +79,7 @@ export interface UseGitWriteOptions {
   onAfterWrite?: ((hadStatus: boolean) => void) | undefined;
   status?: GitStatus | null | undefined;
   unstagedStats?: ReadonlyMap<string, PatchFile> | undefined;
+  workingCopyName?: string | undefined;
 }
 
 const FETCH_STORAGE_PREFIX = 'pockymoe.git.lastFetch.';
@@ -112,6 +113,29 @@ function runningLabelFor(action: string, input: Record<string, unknown>): string
   }
 }
 
+function actionDisplayName(action: string, input: Record<string, unknown>): string {
+  switch (action) {
+    case 'git/stage': return gt('stage');
+    case 'git/unstage': return gt('unstage');
+    case 'git/discard': return gt('discard');
+    case 'git/commit': return input.amend ? gt('amend') : gt('commit');
+    case 'git/pull': return gt('pull');
+    case 'git/push':
+      if (input.forceWithLease) return gt('forcePushAction');
+      return input.setUpstream ? gt('publishBranch') : gt('push');
+    case 'git/stashPush': return gt('stashPush');
+    case 'git/stashPop': return gt('stashPop');
+    case 'git/stashApply': return gt('stashApply');
+    case 'git/stashDrop': return gt('stashDrop');
+    case 'git/checkout': return gt('switchBranch');
+    case 'git/branchCreate': return gt('createBranch');
+    case 'git/abort': return gt('abortMerge');
+    case 'checkpoints/restore': return gt('restoreConfirmAction');
+    case 'checkpoints/undo': return gt('undo');
+    default: return action;
+  }
+}
+
 export function useGitWrite(
   threadId: string,
   workingCopyId: string,
@@ -127,7 +151,7 @@ export function useGitWrite(
   const [commitError, setCommitError] = useState<GitWriteErrorRecord | null>(null);
   const [lastFetchedAt, setLastFetchedAt] = useState<string | null>(() => readLastFetch(workingCopyId));
   const busyRef = useRef(false);
-  const accepted = useRef(false);
+  const acceptedKinds = useRef<Set<string>>(new Set());
   const timer = useRef<number | null>(null);
   const optionsRef = useRef(hookOptions);
   optionsRef.current = hookOptions;
@@ -143,7 +167,7 @@ export function useGitWrite(
   }, []);
 
   useEffect(() => {
-    accepted.current = false;
+    acceptedKinds.current.clear();
     setLastFetchedAt(readLastFetch(workingCopyId));
   }, [running, threadId, workingCopyId]);
 
@@ -188,9 +212,22 @@ export function useGitWrite(
       if (!options.silent) setErrorRecord({ error: offlineErr, action });
       throw offlineErr;
     }
-    if (running && !accepted.current) {
-      if (!await confirmAsync({ title: 'Git', description: gt('runningConfirm'), confirmLabel: gt('continue') })) return;
-      accepted.current = true;
+    // Fetch only updates remote-tracking refs without touching working-tree files;
+    // working-tree writes prompt per action kind (never caching destructive discards).
+    const skipsRunningConfirm = action === 'git/fetch';
+    const kindKey = action === 'git/commit' && input.amend ? 'git/commit:amend' : action;
+    const cacheable = action !== 'git/discard';
+    if (running && !skipsRunningConfirm && (!cacheable || !acceptedKinds.current.has(kindKey))) {
+      const actionLabel = actionDisplayName(action, input);
+      const dirLabel = optionsRef.current?.workingCopyName || workingCopyId || gt('workingDirLabel');
+      const destructive = action === 'git/discard' || action === 'git/checkout' || action === 'git/pull' || action === 'git/stashPop' || action === 'git/stashDrop' || action === 'git/abort';
+      if (!await confirmAsync({
+        title: gt('runningConfirmTitle'),
+        description: gt('runningConfirmNamed', { dir: dirLabel, action: actionLabel }),
+        confirmLabel: gt('runningConfirmAction', { action: actionLabel }),
+        ...(destructive ? { tone: 'danger' as const } : {}),
+      })) return;
+      if (cacheable) acceptedKinds.current.add(kindKey);
     }
     if (action === 'git/discard' && !options.skipConfirm) {
       const paths = Array.isArray(input.paths) ? input.paths.map(String) : undefined;
@@ -213,7 +250,7 @@ export function useGitWrite(
       const result = await gitWrite(
         threadId,
         action,
-        { ...input, workingCopyId, confirmRunning: running && accepted.current },
+        { ...input, workingCopyId, confirmRunning: running },
         deviceId,
       );
       if (action === 'git/fetch' || action === 'git/pull') markFetched();

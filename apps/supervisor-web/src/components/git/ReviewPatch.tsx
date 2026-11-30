@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, ExternalLink, Minus, Plus, Search, Undo2, X } from 'lucide-react';
 import { CopyButton, MiddleName, PathChip, type PromptQuote, matchesModKey, useAppShellNav, useThemeFeature } from '@pockymoe/thread-ui';
 import { formatNumber, translate } from '@pockymoe/thread-ui/i18n';
@@ -107,6 +107,8 @@ export interface ReviewPatchExtras {
   /** Controlled inline find bar visibility (used by the Git panel's diff toolbar). */
   findOpen?: boolean | undefined;
   onFindOpenChange?: ((open: boolean) => void) | undefined;
+  /** Optional external Find trigger ref used as focus fallback when Find closes. */
+  findTriggerRef?: RefObject<HTMLButtonElement | null> | undefined;
   /** Open the file in the workspace editor / file viewer from a multi-file diff header. */
   onOpenFile?: ((path: string) => void) | undefined;
   /** Optional size limits for syntax highlighting (primarily for tests). */
@@ -134,6 +136,7 @@ export function ReviewPatch({
   wrap = false,
   findOpen,
   onFindOpenChange,
+  findTriggerRef,
   onOpenFile,
   highlightLimits = DEFAULT_DIFF_HIGHLIGHT_LIMITS,
 }: {
@@ -150,12 +153,30 @@ export function ReviewPatch({
 } & ReviewPatchExtras) {
   const root = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
+  const standaloneFindRef = useRef<HTMLButtonElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
   const [internalFinding, setInternalFinding] = useState(false);
   const finding = findOpen ?? internalFinding;
   const setFinding = (next: boolean | ((value: boolean) => boolean)) => {
     const resolved = typeof next === 'function' ? next(finding) : next;
     if (onFindOpenChange) onFindOpenChange(resolved);
     else setInternalFinding(resolved);
+  };
+  const captureReturnFocus = () => {
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== document.body && !active.closest('.thread-git-find-bar')) {
+      previousFocusRef.current = active;
+    }
+  };
+  const closeFind = () => {
+    const prev = previousFocusRef.current;
+    const target = (prev && prev.isConnected && !prev.closest('.thread-git-find-bar'))
+      ? prev
+      : findTriggerRef?.current ?? standaloneFindRef.current ?? root.current;
+    previousFocusRef.current = null;
+    setFinding(false);
+    setQuery('');
+    queueMicrotask(() => { target?.focus(); });
   };
 
   const [query, setQuery] = useState('');
@@ -296,8 +317,12 @@ export function ReviewPatch({
   }, [pendingFiles, shikiTheme, highlightLimits]);
 
   useEffect(() => {
-    if (finding) queueMicrotask(() => search.current?.focus());
-    else setQuery('');
+    if (finding) {
+      if (!previousFocusRef.current) captureReturnFocus();
+      queueMicrotask(() => { search.current?.focus(); search.current?.select(); });
+    } else {
+      setQuery('');
+    }
   }, [finding]);
 
   const needle = query.toLocaleLowerCase();
@@ -342,15 +367,18 @@ export function ReviewPatch({
     <div
       ref={root}
       className="thread-git-review thread-git-patch"
+      data-native-find="true"
       data-split={split || undefined}
       data-wrap={wrap || undefined}
       onMouseUp={capture}
       onTouchEnd={capture}
       onKeyDown={event => {
-        if (matchesModKey(event) && event.key === 'f') {
+        if (matchesModKey(event) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
           event.preventDefault();
+          event.stopPropagation();
+          if (!finding) captureReturnFocus();
           setFinding(true);
-          queueMicrotask(() => search.current?.focus());
+          queueMicrotask(() => { search.current?.focus(); search.current?.select(); });
         }
       }}
       tabIndex={0}
@@ -359,9 +387,13 @@ export function ReviewPatch({
         <div className="thread-git-review-bar">
           {showStandaloneFindButton ? (
             <button
+              ref={standaloneFindRef}
               type="button"
               className="thread-git-button"
-              onClick={() => { setFinding(value => !value); queueMicrotask(() => search.current?.focus()); }}
+              onClick={() => {
+                if (finding) closeFind();
+                else { captureReturnFocus(); setFinding(true); queueMicrotask(() => search.current?.focus()); }
+              }}
             >
               <Search size={13} aria-hidden="true" />
               <span>{gt('find')}</span>
@@ -391,7 +423,7 @@ export function ReviewPatch({
             onChange={event => { setQuery(event.target.value); setMatch(0); }}
             onKeyDown={event => {
               if (event.key === 'Enter') { event.preventDefault(); move(event.shiftKey ? -1 : 1); }
-              if (event.key === 'Escape') { event.stopPropagation(); setFinding(false); setQuery(''); }
+              if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeFind(); }
             }}
           />
           {query ? (
@@ -405,7 +437,7 @@ export function ReviewPatch({
           <button type="button" className="thread-git-icon" disabled={totalMatches === 0} onClick={() => move(1)} aria-label={gt('nextMatch')} title={gt('nextMatch')}>
             <ChevronDown size={14} aria-hidden="true" />
           </button>
-          <button type="button" className="thread-git-icon" onClick={() => { setFinding(false); setQuery(''); }} aria-label={gt('closeFind')} title={gt('closeFind')}>
+          <button type="button" className="thread-git-icon" onClick={closeFind} aria-label={gt('closeFind')} title={gt('closeFind')}>
             <X size={14} aria-hidden="true" />
           </button>
         </div>
@@ -432,7 +464,7 @@ export function ReviewPatch({
                   type="button"
                   className="thread-git-patch-collapse"
                   aria-expanded={open}
-                  aria-label={`${open ? gt('collapseFiles') : gt('expandFiles')}: ${file.path}`}
+                  aria-label={`${open ? gt('collapseFileDiff') : gt('expandFileDiff')}: ${file.path}`}
                   onClick={() => {
                     const nextOpen = !open;
                     setOverrides(value => ({ ...value, [file.path]: nextOpen }));
@@ -505,6 +537,7 @@ export function ReviewPatch({
                   if (line.kind === 'hunk') {
                     hunk++;
                     const hunkPatch = hunks.get(file.path)?.[hunk];
+                    const hunkVars = { path: file.path, n: formatNumber(hunk + 1) };
                     return (
                       <span key={index} className="thread-git-line thread-git-hunk-line" style={{ gridRow: split ? line.gridRow : undefined }} data-kind="hunk">
                         <span className="thread-git-hunk-text">{line.text}</span>
@@ -515,8 +548,8 @@ export function ReviewPatch({
                                 type="button"
                                 className="thread-git-hunk-btn"
                                 disabled={busy}
-                                aria-label={gt('unstageHunk')}
-                                title={gt('unstageHunk')}
+                                aria-label={gt('unstageHunkNamed', hunkVars)}
+                                title={gt('unstageHunkNamed', hunkVars)}
                                 onClick={() => { void write('git/unstage', { patch: hunkPatch }).catch(() => {}); }}
                               >
                                 <Minus size={13} aria-hidden="true" />
@@ -527,8 +560,8 @@ export function ReviewPatch({
                                   type="button"
                                   className="thread-git-hunk-btn"
                                   disabled={busy}
-                                  aria-label={gt('stageHunk')}
-                                  title={gt('stageHunk')}
+                                  aria-label={gt('stageHunkNamed', hunkVars)}
+                                  title={gt('stageHunkNamed', hunkVars)}
                                   onClick={() => { void write('git/stage', { patch: hunkPatch }).catch(() => {}); }}
                                 >
                                   <Plus size={13} aria-hidden="true" />
@@ -537,8 +570,8 @@ export function ReviewPatch({
                                   type="button"
                                   className="thread-git-hunk-btn is-danger"
                                   disabled={busy}
-                                  aria-label={gt('discardHunk')}
-                                  title={gt('discardHunk')}
+                                  aria-label={gt('discardHunkNamed', hunkVars)}
+                                  title={gt('discardHunkNamed', hunkVars)}
                                   onClick={() => { void write('git/discard', { patch: hunkPatch }).catch(() => {}); }}
                                 >
                                   <Undo2 size={13} aria-hidden="true" />

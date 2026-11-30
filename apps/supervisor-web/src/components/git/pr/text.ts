@@ -70,6 +70,9 @@ const messages = {
   chooseDevice: ['打开设备以管理源代码托管账号。', 'Open a device to manage source-control accounts.'],
   signedIn: ['已登录', 'Signed in'], signedOut: ['未登录', 'Not signed in'], details: ['详情', 'Details'], close: ['关闭', 'Close'],
   result: ['操作完成', 'Operation completed'], generate: ['生成标题与正文', 'Generate title and body'],
+  advancedOptions: ['高级选项', 'Advanced options'],
+  stackOnHint: ['以此 PR 的来源分支作为目标分支，形成串联 PR 栈。', 'Targets that PR’s head branch instead of the base branch, forming a PR stack.'],
+  cleanupAvailable: ['清理建议（{n}）', 'Cleanup suggestions ({n})'],
 } as const;
 export function prText(key: keyof typeof messages, vars?: Record<string, string | number>) {
   const value: string = messages[key][getLocale() === 'zh-CN' ? 0 : 1];

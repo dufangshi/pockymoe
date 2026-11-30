@@ -22,7 +22,7 @@ import {
   WrapText,
   X,
 } from 'lucide-react';
-import { CopyButton, ErrorMark, MiddleName, PathChip, confirmAsync, formatShortTimestamp, useAppShellNav, useMenuKeyboard } from '@pockymoe/thread-ui';
+import { CopyButton, ErrorMark, MiddleName, PathChip, confirmAsync, formatShortTimestamp, matchesModKey, useAppShellNav, useMenuKeyboard } from '@pockymoe/thread-ui';
 import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ApiError, request } from '../../lib/api';
 import { useDeviceResource } from '../../lib/useDeviceResource';
@@ -86,7 +86,16 @@ export interface ThreadGitPanelProps {
   onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote) => boolean) | undefined;
   onOpenFile?: ((path: string) => void) | undefined;
   onOpenThread?: ((threadId: string) => void) | undefined;
-  renderPullRequests?: ((props: { threadId: string; workingCopyId?: string; initialUrl?: string | undefined }) => ReactNode) | undefined;
+  renderPullRequests?: ((props: {
+    threadId: string;
+    workingCopyId?: string;
+    initialUrl?: string | undefined;
+    currentBranch?: string | null | undefined;
+    defaultBranch?: string | null | undefined;
+    hasRemote?: boolean | undefined;
+    repoLabel?: string | undefined;
+    onDetailOpenChange?: ((open: boolean) => void) | undefined;
+  }) => ReactNode) | undefined;
   /** Open the PR view on this pull request (a thread link with `?pr=`). */
   initialPullRequest?: string | undefined;
   deviceId?: string | null | undefined;
@@ -251,10 +260,12 @@ export function ThreadGitPanel({
   const commitTextareaRef = useRef<HTMLTextAreaElement>(null);
   const scopeTriggerRef = useRef<HTMLButtonElement>(null);
   const scopeMenuRef = useRef<HTMLDivElement>(null);
+  const findButtonRef = useRef<HTMLButtonElement>(null);
   const diffMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const diffMenuRef = useRef<HTMLDivElement>(null);
 
   const [isWide, setIsWide] = useState(false);
+  const [prDetailOpen, setPrDetailOpen] = useState(false);
   const [turns, setTurns] = useState<TurnCheckpoint[]>([]);
   const [preferences, setPreferences] = useState<DiffPreferences>(readPreferences);
   const [findOpen, setFindOpen] = useState(false);
@@ -571,12 +582,14 @@ export function ThreadGitPanel({
     }
   }, []);
 
+  const selectedCopyForWrite = context?.workingCopies.find(item => item.id === selected);
   const gitWriteState = useGitWrite(threadId, selected, deviceId, running, refresh, {
     offline: isOffline,
     onStatus: applyWriteStatus,
     onAfterWrite: handleAfterWrite,
     status,
     unstagedStats,
+    workingCopyName: selectedCopyForWrite ? copyName(selectedCopyForWrite) : undefined,
   });
   clearWriteFeedbackRef.current = gitWriteState.clearFeedback;
   clearWriteErrorRef.current = gitWriteState.clearError;
@@ -1393,18 +1406,20 @@ export function ThreadGitPanel({
 
   const activeScopeSummary = useMemo(() => {
     if (scope.kind === 'uncommitted') {
+      const count = status?.files.length ?? 0;
       return {
         label: gt('scopeUncommitted'),
-        meta: status && status.files.length > 0 ? formatNumber(status.files.length) : null,
+        meta: count > 0 ? formatNumber(count) : null,
+        ariaMeta: count > 0 ? gt(count === 1 ? 'oneFile' : 'files', { n: formatNumber(count) }) : null,
       };
     }
     if (scope.kind === 'compare') {
-      return { label: gt('scopeCompare', { base: scope.base }), meta: null };
+      return { label: gt('scopeCompare', { base: scope.base }), meta: null, ariaMeta: null };
     }
     const turn = turns.find(item => item.turnId === scope.turnId);
-    if (!turn) return { label: gt('turn'), meta: null };
+    if (!turn) return { label: gt('turn'), meta: null, ariaMeta: null };
     const formatted = formatTurnScopeLabel(turn, selected, turn.turnId === latestTurnId);
-    return { label: formatted.primary, meta: formatted.meta };
+    return { label: formatted.primary, meta: formatted.meta, ariaMeta: formatted.meta };
   }, [scope, status, turns, selected, latestTurnId]);
 
   const scopeEmpty = isUncommitted
@@ -1680,6 +1695,7 @@ export function ThreadGitPanel({
       data-testid="thread-git"
       data-opened={opened || undefined}
       data-list-collapsed={listCollapsed || undefined}
+      data-pr-detail={(topView === 'pr' && prDetailOpen) || undefined}
       data-offline={isOffline || undefined}
     >
       {/* Header line 1: explicit Repository & Working directory selectors, branch picker, short HEAD + copy, details & refresh. */}
@@ -1913,7 +1929,9 @@ export function ThreadGitPanel({
                 ref={scopeTriggerRef}
                 type="button"
                 className="thread-git-scope-trigger"
-                aria-label={gt('scopeLabel')}
+                aria-label={activeScopeSummary.ariaMeta
+                  ? gt('scopeTriggerLabelWithMeta', { scope: activeScopeSummary.label, meta: activeScopeSummary.ariaMeta })
+                  : gt('scopeTriggerLabel', { scope: activeScopeSummary.label })}
                 aria-haspopup="menu"
                 aria-expanded={scopeMenuOpen}
                 onClick={() => setScopeMenuOpen(value => !value)}
@@ -2122,7 +2140,16 @@ export function ThreadGitPanel({
             )}
 
             {topView === 'pr' ? (
-              renderPullRequests?.({ threadId, workingCopyId: selected, initialUrl: initialPullRequest })
+              renderPullRequests?.({
+                threadId,
+                workingCopyId: selected,
+                initialUrl: initialPullRequest,
+                currentBranch: activeBranch,
+                defaultBranch: workingCopy.defaultBranch ?? null,
+                hasRemote: status?.upstream ? true : undefined,
+                repoLabel: activeRepo ? `${activeRepo.name}${activeBranch ? ` · ${activeBranch}` : ''}` : (activeBranch ?? undefined),
+                onDetailOpenChange: setPrDetailOpen,
+              })
             ) : showChangesWorkspace && error && !listReady && !diff && !isOffline ? (
               <div className="thread-git-error-state" role="alert" data-testid="git-error-state">
                 <strong>{errorMessage}</strong>
@@ -2153,7 +2180,7 @@ export function ThreadGitPanel({
               data-list-resized={listResized || undefined}
               style={{ '--thread-git-list-height': `${listHeight}%` } as React.CSSProperties}
             >
-              {showCommitBox ? (
+              {showCommitBox && isWide ? (
                 <div className="thread-git-commit-slot">
                   <CommitBox
                     stagedCount={grouped.staged.length}
@@ -2339,7 +2366,19 @@ export function ThreadGitPanel({
                 />
               )}
 
-              <section ref={diffRef} className="thread-git-diff" aria-label={selectedFile?.path || translate('workbench.gitAllFiles')}>
+              <section
+                ref={diffRef}
+                className="thread-git-diff"
+                data-native-find="true"
+                aria-label={selectedFile?.path || translate('workbench.gitAllFiles')}
+                onKeyDown={event => {
+                  if (diff && matchesModKey(event) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setFindOpen(true);
+                  }
+                }}
+              >
                 {/* One-line sticky diff toolbar */}
                 <div className="thread-git-diff-head">
                   <button
@@ -2430,6 +2469,7 @@ export function ThreadGitPanel({
                     </button>
 
                     <button
+                      ref={findButtonRef}
                       type="button"
                       className="thread-git-icon"
                       aria-pressed={findOpen}
@@ -2598,6 +2638,7 @@ export function ThreadGitPanel({
                             hideFind
                             findOpen={findOpen && !hasUnstagedSection}
                             onFindOpenChange={setFindOpen}
+                            findTriggerRef={findButtonRef}
                             area="index"
                             write={canWriteNow && !preferences.whitespace && !stagedDiff.truncated ? write : undefined}
                             busy={busy}
@@ -2628,6 +2669,7 @@ export function ThreadGitPanel({
                             hideFind
                             findOpen={findOpen}
                             onFindOpenChange={setFindOpen}
+                            findTriggerRef={findButtonRef}
                             area="worktree"
                             write={canWriteNow && !preferences.whitespace && !unstagedDiff.truncated ? write : undefined}
                             busy={busy}
@@ -2663,6 +2705,7 @@ export function ThreadGitPanel({
                     hideFind
                     findOpen={findOpen}
                     onFindOpenChange={setFindOpen}
+                    findTriggerRef={findButtonRef}
                     area={diffArea}
                     write={canWriteNow && isUncommitted && !preferences.whitespace && !diff.truncated ? write : undefined}
                     busy={busy}
@@ -2673,6 +2716,36 @@ export function ThreadGitPanel({
                   </p>
                 ))}
               </section>
+
+              {showCommitBox && !isWide ? (
+                <div className="thread-git-commit-slot">
+                  <CommitBox
+                    stagedCount={grouped.staged.length}
+                    unstagedCount={grouped.unstaged.length}
+                    conflictedCount={grouped.conflicted.length}
+                    offline={isOffline}
+                    status={status}
+                    message={commitMessage}
+                    onMessageChange={handleCommitMessageChange}
+                    mode={commitMode}
+                    onModeChange={setCommitMode}
+                    textareaRef={commitTextareaRef}
+                    busy={busy}
+                    generating={generating}
+                    generatingLabel={generatingLabel}
+                    onCancelGenerate={handleCancelGenerate}
+                    commitNotice={commitNoticeNode}
+                    detachedNoticeShown={headerNotice?.testId === 'git-notice-detached'}
+                    generationSourceLabel={generationSourceLabel || undefined}
+                    generatedBy={generatedBy}
+                    onOpenGenerationSettings={shellNav?.openSettingsSection ? () => shellNav.openSettingsSection!('sourceControl', deviceId) : undefined}
+                    onCreateBranchHere={() => setBranchPickerReq(value => value + 1)}
+                    onForcePushLease={status?.upstream && status.branch ? () => { void handleForcePushFromNotice(); } : undefined}
+                    onGenerate={() => { void handleGenerateMessage(); }}
+                    onSubmit={handleCommit}
+                  />
+                </div>
+              ) : null}
             </div>
             ) : graphUnsupported ? (
               <section className="thread-git-history" aria-label={translate('workbench.gitCommits')}>

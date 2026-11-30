@@ -8,11 +8,34 @@ import { getLocale } from '@pockymoe/thread-ui/i18n';
 import type { ChecksState, PullState, ReviewDecision, StackRef } from './reviewApi';
 import { rt } from './reviewText';
 
+/** Normalize host/backend state strings (including closed+merged payloads). */
+export function normalizeReviewState(raw: string | null | undefined, merged?: boolean): PullState {
+  if (merged) return 'merged';
+  const value = (raw ?? '').toLowerCase();
+  if (value === 'merged' || value === 'completed') return 'merged';
+  if (value === 'closed' || value === 'declined' || value === 'abandoned') return 'closed';
+  return 'open';
+}
+
 /** A PR's state by shape: open, draft, merged and closed differ without colour. */
 export function PullStateMark({ state, draft }: { state: PullState; draft: boolean }) {
   const label = state === 'merged' ? rt('merged') : state === 'closed' ? rt('closed') : draft ? rt('draftState') : rt('open');
   const Icon = state === 'merged' ? GitMerge : state === 'closed' ? GitPullRequestClosed : draft ? GitPullRequestDraft : GitPullRequest;
   return <span className="pr-mark" data-state={draft && state === 'open' ? 'draft' : state} role="img" aria-label={label} title={label}><Icon aria-hidden="true" /></span>;
+}
+
+/** Explicit PR state badge (icon + translated label) so open, draft, merged
+    and closed are unmistakable without relying on colour alone (UI §6). */
+export function PullStateBadge({ state, draft }: { state: PullState; draft: boolean }) {
+  const kind = draft && state === 'open' ? 'draft' : state;
+  const label = state === 'merged' ? rt('merged') : state === 'closed' ? rt('closed') : draft ? rt('draftState') : rt('open');
+  const Icon = state === 'merged' ? GitMerge : state === 'closed' ? GitPullRequestClosed : draft ? GitPullRequestDraft : GitPullRequest;
+  return (
+    <span className="pr-state-badge" data-state={kind}>
+      <Icon aria-hidden="true" />
+      <span>{label}</span>
+    </span>
+  );
 }
 
 /** CI state: check, cross, open ring; nothing when the host has no checks. */
