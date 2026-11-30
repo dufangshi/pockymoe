@@ -25,6 +25,7 @@ mod preview;
 mod project_peer;
 mod public_links;
 mod route_acl;
+mod sandboxes;
 mod security;
 mod share_activity;
 mod share_input;
@@ -304,6 +305,7 @@ pub async fn serve() -> Result<()> {
         .merge(orgs::routes())
         .merge(org_access::routes())
         .merge(project_peer::routes())
+        .merge(sandboxes::routes())
         .route("/relay/devices/{device_id}/api/{*rest}", any(device_api))
         .route("/relay/api/{*rest}", any(relay_api_compat))
         .route("/relay/devices/{device_id}/healthz", get(device_healthz))
@@ -2134,7 +2136,8 @@ async fn list_user_devices(state: &AppState, user_id: &str) -> Vec<Value> {
         let created_at: String = row.get(3)?;
         let _token: Option<String> = row.get(4)?;
         let token_preview: Option<String> = row.get(5)?;
-        Ok(device_json(DeviceJsonInput {
+        let sandbox = sandboxes::device_label(&conn, &id);
+        let mut value = device_json(DeviceJsonInput {
             id: &id,
             owner_user_id: &owner,
             name: &name,
@@ -2149,7 +2152,11 @@ async fn list_user_devices(state: &AppState, user_id: &str) -> Vec<Value> {
             token: None,
             token_preview: token_preview.as_deref(),
             shared_control: peer::device_shared_for_control(&conn, &id),
-        }))
+        });
+        if let Some(sandbox) = sandbox {
+            value["sandbox"] = sandbox;
+        }
+        Ok(value)
     })
     .ok()
     .map(|rows| rows.filter_map(|row| row.ok()).collect())
@@ -2283,7 +2290,9 @@ fn access_detail(
             .optional()
             .ok()
             .flatten()
-            .is_some();
+            .is_some()
+        // A sandbox's assignee owns its device only while they are in its org.
+        && sandboxes::owner_may_use(conn, device_id, user_id);
     if owned {
         return Some((owner_access(), None));
     }
@@ -2594,31 +2603,40 @@ fn device_request_access(
     path: &str,
     headers: &HeaderMap,
 ) -> Option<EffectiveAccess> {
-    effective_access(
+    let access = effective_access(
         conn,
         user,
         device,
         resource_id_from_path(path, "threads").as_deref(),
         resource_id_from_path(path, "workspaces").as_deref(),
-    )
-    .or_else(|| {
-        // Runtime metadata (harness list, models) names no thread or workspace;
-        // any live share or grant on the device may read it, for example to
-        // start a thread in a shared workspace.
-        (grantee_registration_request(method, path, headers)
-            || pockymoe_protocol::access::shared_runtime_metadata_allowed(
-                method.as_str(),
-                path.split('?').next().unwrap_or(path),
-            ))
-        .then(|| registration_access(conn, user, device))
-        .flatten()
-    })
-    .or_else(|| {
-        (org_state_push_request(method, path, headers)
-            && load_user_by_id(conn, user).is_some_and(|user| user.enabled == 1))
-        .then(|| org_access::org_state_pusher(conn, user, device))
-        .flatten()
-    })
+    );
+    if access.as_ref().is_some_and(|access| access.kind == "owner") {
+        return access;
+    }
+    // A provisioner's sandbox paths, for org admins and sandbox assignees
+    // (docs/sandboxes.md, Forwarding to P), whatever else they hold there.
+    if let Some(access) = sandboxes::provisioner_access(conn, user, device, method.as_str(), path) {
+        return Some(access);
+    }
+    access
+        .or_else(|| {
+            // Runtime metadata (harness list, models) names no thread or workspace;
+            // any live share or grant on the device may read it, for example to
+            // start a thread in a shared workspace.
+            (grantee_registration_request(method, path, headers)
+                || pockymoe_protocol::access::shared_runtime_metadata_allowed(
+                    method.as_str(),
+                    path.split('?').next().unwrap_or(path),
+                ))
+            .then(|| registration_access(conn, user, device))
+            .flatten()
+        })
+        .or_else(|| {
+            (org_state_push_request(method, path, headers)
+                && load_user_by_id(conn, user).is_some_and(|user| user.enabled == 1))
+            .then(|| org_access::org_state_pusher(conn, user, device))
+            .flatten()
+        })
 }
 
 async fn relay_access(
@@ -2661,6 +2679,19 @@ async fn relay_access(
             .as_ref()
             .map_or(Value::Null, org_access::ProjectRow::via);
         return Json(value).into_response();
+    }
+    if sandboxes::provisioner_reader(&conn, &user.id, &device_id) {
+        return Json(json!({
+            "kind": "sandbox",
+            "source": "sandbox",
+            "scope": "sandbox",
+            "threadAccess": "none",
+            "workspaceAccess": "none",
+            "canCreateThreads": false,
+            "projectId": null,
+            "via": null,
+        }))
+        .into_response();
     }
     if let Some(refusal) = share_verification::refusal(
         &conn,
@@ -3047,6 +3078,24 @@ async fn delete_device(
         return unauthorized();
     };
     let conn = state.store.conn.lock().await;
+    let owned_sandbox = sandboxes::is_sandbox_device(&conn, &device_id)
+        && conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM relay_devices WHERE id=?1 AND owner_user_id=?2)",
+                params![device_id, user.id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(false);
+    if owned_sandbox {
+        return (
+            StatusCode::CONFLICT,
+            Json(ApiError::new(
+                "sandbox_device",
+                "This device is an organization's sandbox; delete it from the sandbox",
+            )),
+        )
+            .into_response();
+    }
     // A failed delete is not "not found": the device would stay listed while
     // the page said it was gone.
     let deleted = match conn.execute(
@@ -3897,6 +3946,15 @@ async fn device_api(
     .await;
     share_activity::record_response(&state, &access, &user_id, &method, &path, response.status())
         .await;
+    sandboxes::note_lifecycle(
+        &state,
+        &user_id,
+        &device_id,
+        &method,
+        &path,
+        response.status(),
+    )
+    .await;
     response
 }
 
@@ -4624,6 +4682,9 @@ async fn handle_supervisor_with_timeout(
                                         org_access::record_capabilities(&state, &device_id, &msg["capabilities"]).await;
                                     }
                                     state.store.persist_heartbeat(&device_id, &msg).await;
+                                    if msg.get("sandboxStatus").is_some_and(Value::is_object) {
+                                        sandboxes::record_status(&state, &device_id, &msg["sandboxStatus"]).await;
+                                    }
                                     preview::update(&state, &device_id, connection_id, &msg["portMappings"], msg["previewStreamLimit"].as_u64());
                                     // Display relay receipt time; a sleeping or clock-skewed
                                     // device cannot extend its own online lease.
@@ -4640,6 +4701,9 @@ async fn handle_supervisor_with_timeout(
                                     if let (Some(frame), Some(tx)) = (org_access::org_state_request(&state, &device_id, &msg).await, ack.upgrade()) {
                                         let _ = tx.try_send(frame);
                                     }
+                                }
+                                Some("relay.sandbox-state") => {
+                                    sandboxes::state_frame(&state, &device_id, &msg).await;
                                 }
                                 Some("preview.refused") => {
                                     preview::refused(&state, &device_id, connection_id, &msg);

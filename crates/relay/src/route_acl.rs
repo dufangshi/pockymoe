@@ -7,6 +7,11 @@ use pockymoe_protocol::access::{
 };
 
 pub(crate) fn access_allows(access: &EffectiveAccess, method: &Method, path: &str) -> bool {
+    // The `sandbox` source reaches only a provisioner's sandbox paths
+    // (docs/sandboxes.md, Forwarding to P), not what a share would.
+    if access.kind == "sandbox" {
+        return crate::sandboxes::path_allowed(method.as_str(), path);
+    }
     pockymoe_protocol::access::access_allows(access, method.as_str(), path)
 }
 

@@ -213,6 +213,7 @@ impl Fixture {
             .merge(routes())
             .merge(crate::org_access::routes())
             .merge(crate::project_peer::routes())
+            .merge(crate::sandboxes::routes())
             .merge(crate::admin::routes())
             .merge(crate::workbench::routes())
             // The device owner's public key (`owner-account`), which a project member's browser reads.
@@ -2130,7 +2131,10 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
         let store = RelayStore::open(path.clone(), "secret".into()).unwrap();
         let conn = store.conn.try_lock().unwrap();
         conn.execute_batch(
-            "DROP TABLE relay_device_capabilities; DROP TABLE relay_project_approvals;
+            "DROP TABLE relay_org_sandbox_attachments; DROP TABLE relay_org_sandbox_revocations;
+             DROP TABLE relay_org_provisioner_revocations; DROP TABLE relay_org_sandboxes;
+             DROP TABLE relay_org_provisioners;
+             DROP TABLE relay_device_capabilities; DROP TABLE relay_project_approvals;
              DROP TABLE relay_project_attachments;
              DROP TABLE relay_org_audit; DROP TABLE relay_org_revocations; DROP TABLE relay_project_members;
              DROP TABLE relay_projects; DROP TABLE relay_org_invitations; DROP TABLE relay_org_members;
@@ -2149,7 +2153,13 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
         let conn = store.conn.try_lock().unwrap();
         ensure_schema(&conn).unwrap();
         crate::org_access::ensure_schema(&conn).unwrap();
+        crate::sandboxes::ensure_schema(&conn).unwrap();
         for table in [
+            "relay_org_provisioners",
+            "relay_org_sandboxes",
+            "relay_org_sandbox_attachments",
+            "relay_org_sandbox_revocations",
+            "relay_org_provisioner_revocations",
             "relay_project_attachments",
             "relay_project_approvals",
             "relay_device_capabilities",
@@ -2232,14 +2242,20 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
 }
 
 #[tokio::test]
-async fn sandbox_revocations_are_refused_until_the_relay_serves_sandboxes() {
+async fn sandbox_and_provisioner_revocations_need_their_sandbox_or_provisioner() {
+    // The batch takes them (sandboxes_tests), checked against what they end.
     let f = Fixture::new("orgs-sandbox-revocation").await;
     let (org, _) = f.org().await;
-    for (kind, subject) in [
-        (RevocationKind::Sandbox, "CQkJCQkJCQkJCQkJCQkJCQ/1"),
+    for (kind, subject, expected) in [
+        (
+            RevocationKind::Sandbox,
+            "CQkJCQkJCQkJCQkJCQkJCQ/1",
+            (StatusCode::NOT_FOUND, Some("not_found")),
+        ),
         (
             RevocationKind::Provisioner,
             "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+            (StatusCode::CONFLICT, Some("revocation_mismatch")),
         ),
     ] {
         let r = revocation(&org, kind, subject, now_ms(), "founder", 1);
@@ -2251,10 +2267,7 @@ async fn sandbox_revocations_are_refused_until_the_relay_serves_sandboxes() {
                 Some(json!({"revocations": [v(&r)]})),
             )
             .await;
-        assert_eq!(
-            (status, code_of(&body)),
-            (StatusCode::BAD_REQUEST, Some("bad_request"))
-        );
+        assert_eq!((status, code_of(&body)), expected);
     }
     let stored: i64 = f.sql("SELECT COUNT(*) FROM relay_org_revocations").await;
     assert_eq!(stored, 0);

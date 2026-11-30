@@ -16,7 +16,9 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 // Resolve those contexts through the same access rules as the device API.
 pub(crate) fn can_read(conn: &Connection, user: &str, device: &str) -> Result<bool, Failure> {
     use crate::effective_access;
-    if effective_access(conn, user, device, None, None).is_some() {
+    if effective_access(conn, user, device, None, None).is_some()
+        || crate::sandboxes::provisioner_reader(conn, user, device)
+    {
         return Ok(true);
     }
     let mut stmt = conn
@@ -132,11 +134,21 @@ async fn write(
     }
     let raw =
         String::from_utf8(body.to_vec()).map_err(|_| invalid("Invalid certificate encoding"))?;
+    let first: bool = conn
+        .query_row(
+            "SELECT NOT EXISTS(SELECT 1 FROM relay_device_certificates WHERE device_id=?1)",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(internal)?;
     conn.execute(
         "INSERT INTO relay_device_certificates(device_id,certificate_json) VALUES (?1,?2)
          ON CONFLICT(device_id) DO UPDATE SET certificate_json=excluded.certificate_json",
         params![id, raw],
     )
     .map_err(internal)?;
+    if first {
+        crate::sandboxes::note_enrolled(&conn, &id, &user.id);
+    }
     Ok(response(raw))
 }

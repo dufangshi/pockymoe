@@ -6,11 +6,11 @@ provisioner, holds the Dokploy connection and manages its container. The
 assignee signs in to harnesses with their own accounts. The org attaches the
 sandbox to its projects.
 
-**Not available yet.** Only the signed records, the provisioner's Dokploy
-provider and the sandbox image below exist. No Relay route, device endpoint, HTTP API or Web page
-creates, stores or acts on them. The relay refuses `sandbox` and `provisioner`
-revocations (`400 bad_request`), and a device refuses them
-(`org_record_invalid`).
+**Partly available.** The signed records, the provisioner's Dokploy
+provider, the sandbox image and the relay's side
+([wire contract](#relay-and-device-wire-contract)) exist. No device endpoint,
+Supervisor sandbox mode or Web page acts on them yet, and a device refuses
+`sandbox` and `provisioner` revocations (`org_record_invalid`).
 
 ## Records
 
@@ -184,7 +184,10 @@ shape `{code, message}`; a record the protocol refuses answers its
 `OrgError` code (for example `sandbox_record_stale`, `sandbox_record_conflict`,
 `sandbox_handoffs_frozen`, `sandbox_handoff_invalid`, `sandbox_history_full`,
 `sandbox_record_mismatch`, `sandbox_assignee_not_member`, `org_revoked`,
-`org_signer_not_admin`, `org_record_future`).
+`org_signer_not_admin`, `org_record_future`). `sandbox_record_stale`,
+`sandbox_record_conflict`, `sandbox_handoffs_frozen`, `sandbox_history_full`
+and `org_revoked` answer `409`, a bad signature or a signer who is no admin
+`403`, the other record errors `400`.
 
 Every route needs a full session of an account with an account key, like the
 other org routes. "Admin" is a live admin member of the org; "assignee" is the
@@ -257,8 +260,10 @@ the sandbox's device is stored on the relay.
 
 A validly signed second hand-off at a held revision answers
 `409 sandbox_record_conflict` and sets the freeze flag; the rival record is
-kept as fork evidence. An admin revision that the protocol takes clears the
-flag and the evidence.
+kept as fork evidence (at most 8). The relay takes hand-offs only from the
+head's current assignee, so this happens when a sandbox comes back to someone
+who handed it off and they sign another hand-off of an earlier revision. An
+admin revision that the protocol takes clears the flag and the evidence.
 
 When the record gives the sandbox to another account (another `userId` or
 `accountKeyId` than the row's), the relay, in the same transaction, sets the
@@ -284,7 +289,8 @@ sandbox answers `409 org_revoked`. The browser sends the same revocation to P
 **Designating P.** The delegation must be signed by the caller
 (`ownerAccountKeyId`), name a device the caller owns that is not a sandbox and
 reported the `sandbox-provisioner` capability (`409 device_update_required`),
-and verify with `verify_provisioner` (`Admission::New`). The relay keeps one
+and verify with `verify_provisioner` (`Admission::New`). A device provisions
+for one org at most (`409 device_in_other_org`). The relay keeps one
 delegation per org: the new one replaces the stored one only if
 `current_provisioner` over both picks it (`409 provisioner_stale`). A
 `provisioner` revocation must name the stored delegation's `provisionerHash`
@@ -314,7 +320,7 @@ answers `source: "sandbox"` with `kind: "sandbox"`. The org must not be
 disabled by the operator. P checks every request itself; the relay's rule is
 only the outer fence. After P answers a lifecycle request with a 2xx, the
 relay records `sandbox.start`, `sandbox.stop`, `sandbox.rebuild`,
-`sandbox.reassign` or `sandbox.delete` in the org audit with the caller as the
+`sandbox.update` or `sandbox.delete` in the org audit with the caller as the
 actor (`POST …/{id}/start|stop|rebuild`, `PUT …/{id}/record`,
 `DELETE …/{id}`).
 
@@ -399,6 +405,33 @@ an attachment of the assignee). It cannot be replaced with an owner-signed
 record (`409 sandbox_attachment`); an admin signs a new revision instead, which
 adds and removes rows to match. The sandbox device belongs to its org for the
 one-org rule even without a project.
+
+### Audit and tables
+
+The org audit (`GET /relay/orgs/{orgId}/audit`, and the 50 newest entries
+naming a sandbox in `GET /relay/sandboxes/{id}`) gets `sandbox.created`,
+`sandbox.record` (revision, `handOff`, `changed`: `created`, `assignee`,
+`projects`, `spec`, `provisioner`, `rosterPin`), `sandbox.reassigned`
+(`fromUserId`, `toUserId`), `sandbox.handoff_fork`, `sandbox.token_rotated`,
+`sandbox.deleted` (`byAdmin`), `sandbox.enrolled` (the first device
+certificate stored for the sandbox's device), the lifecycle requests above,
+`sandbox.state` and `sandbox.failed` (from `relay.sandbox-state`, no actor),
+`provisioner.designated` (`replaced`) and `provisioner.removed`. Entries hold
+IDs, revisions, states and booleans only. The relay's security audit gets
+`org.sandbox` and `org.provisioner` with the org's ID.
+
+| Table | Holds |
+| --- | --- |
+| `relay_org_provisioners` | One delegation per org, verbatim, with its device, owner and `provisionerHash`; it goes with the device |
+| `relay_org_sandboxes` | Sandboxes: the allocated device ID and the live device row (set to null when it goes), name, provider, provisioner, assignee and key, the history and head, the freeze flag and fork evidence, the provider state, `sandboxStatus`, and when and by whom it was deleted |
+| `relay_org_sandbox_attachments` | Which attachment rows a sandbox's record made |
+| `relay_org_sandbox_revocations` | Tombstones keyed by `(orgId, sandboxId)`, verbatim |
+| `relay_org_provisioner_revocations` | Tombstones keyed by `(orgId, provisionerHash)`, verbatim |
+
+User and device references cascade or are set to null. Deleting an
+assignee's account deletes the sandbox's device row (its token dies); the
+sandbox stays, unassigned, and an admin's reassignment re-creates the device
+row with the same ID.
 
 ### Peers and the device list
 
