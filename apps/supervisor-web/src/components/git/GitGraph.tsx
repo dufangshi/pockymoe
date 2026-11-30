@@ -52,6 +52,7 @@ export interface GitGraphProps {
   selectedOid?: string | null | undefined;
   onSelectCommit?: ((commit: GitGraphCommit) => void) | undefined;
   onOpenChanges?: ((workingCopyId: string) => void) | undefined;
+  onWorkingCopiesChange?: ((workingCopies: GitGraphWorkingCopy[]) => void) | undefined;
   onUnsupported?: (() => void) | undefined;
   loadGraph?: ((query: GitGraphQuery, signal?: AbortSignal) => Promise<GitGraphResponse>) | undefined;
 }
@@ -407,6 +408,7 @@ export function GitGraph({
   selectedOid,
   onSelectCommit,
   onOpenChanges,
+  onWorkingCopiesChange,
   onUnsupported,
   loadGraph,
 }: GitGraphProps) {
@@ -464,6 +466,11 @@ export function GitGraph({
     return () => observer.disconnect();
   }, [loading, meta]);
 
+  const onWorkingCopiesChangeRef = useRef(onWorkingCopiesChange);
+  useEffect(() => {
+    onWorkingCopiesChangeRef.current = onWorkingCopiesChange;
+  }, [onWorkingCopiesChange]);
+
   const fetcher = useCallback(
     (query: GitGraphQuery, signal?: AbortSignal) => (
       loadGraph ? loadGraph(query, signal) : fetchThreadGitGraph(threadId, query, deviceId, signal)
@@ -489,6 +496,7 @@ export function GitGraph({
         ?? null;
       const { commits, ...rest } = response;
       setMeta(rest);
+      onWorkingCopiesChangeRef.current?.(rest.workingCopies);
       setLayout(createGraphLayout({ currentHeadOid: headOid, initialCommits: commits }));
       setActiveIndex(0);
       setScrollTop(0);
@@ -864,53 +872,70 @@ export function GitGraph({
             }
 
             return (
-              <button
+              <div
                 key={card.key}
-                type="button"
                 className="git-graph-card"
-                aria-pressed={focused}
-                aria-label={focused ? gt('graphClearFocus', { name: card.label }) : gt('graphFocusBranch', { name: card.label })}
-                onClick={() => toggleFocusCard(card)}
+                data-focused={focused || undefined}
               >
-                <span className="git-graph-card-head">
-                  <span
-                    className="git-graph-card-dot"
-                    style={{ background: laneColorVar(card.colourIndex) }}
-                    aria-hidden="true"
-                  />
-                  <span className="git-graph-card-branch" title={card.label}>{card.label}</span>
-                </span>
-                <span className="git-graph-card-who">
-                  {primaryThread && threadState ? (
-                    <>
-                      <AgentChip agent={agentKeyForThread(primaryThread)} />
-                      <span className="git-graph-card-who-text" title={primaryThread.title}>
-                        {primaryThread.title}
-                        {extraThreadCount > 0 ? ` +${extraThreadCount}` : ''}
+                <button
+                  type="button"
+                  className="git-graph-card-focus"
+                  aria-pressed={focused}
+                  aria-label={focused ? gt('graphClearFocus', { name: card.label }) : gt('graphFocusBranch', { name: card.label })}
+                  onClick={() => toggleFocusCard(card)}
+                >
+                  <span className="git-graph-card-head">
+                    <span
+                      className="git-graph-card-dot"
+                      style={{ background: laneColorVar(card.colourIndex) }}
+                      aria-hidden="true"
+                    />
+                    <span className="git-graph-card-branch" title={card.label}>{card.label}</span>
+                  </span>
+                  <span className="git-graph-card-who">
+                    {primaryThread && threadState ? (
+                      <>
+                        <AgentChip agent={agentKeyForThread(primaryThread)} />
+                        <span className="git-graph-card-who-text" title={primaryThread.title}>
+                          {primaryThread.title}
+                          {extraThreadCount > 0 ? ` +${extraThreadCount}` : ''}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span className="git-graph-card-status" data-running={threadState.running || undefined}>
+                          {threadState.label}
+                        </span>
+                      </>
+                    ) : card.workingCopy ? (
+                      <span className="git-graph-card-who-text">{baseDir(card.workingCopy.path)}</span>
+                    ) : (
+                      <span className="git-graph-card-who-text">
+                        {card.ref?.isDefault ? gt('graphDefaultBranch') : gt('graphLocalBranch')}
                       </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="git-graph-card-status" data-running={threadState.running || undefined}>
-                        {threadState.label}
-                      </span>
-                    </>
-                  ) : card.workingCopy ? (
-                    <span className="git-graph-card-who-text">{baseDir(card.workingCopy.path)}</span>
-                  ) : (
-                    <span className="git-graph-card-who-text">
-                      {card.ref?.isDefault ? gt('graphDefaultBranch') : gt('graphLocalBranch')}
-                    </span>
-                  )}
-                </span>
+                    )}
+                  </span>
+                </button>
                 <span className="git-graph-card-meta">
                   {distanceLabel && (
                     <span className="git-graph-card-distance" title={distanceTitle}>{distanceLabel}</span>
                   )}
                   {card.workingCopy && (
-                    <span className={dirtyFiles > 0 ? 'git-graph-card-dirty' : undefined}>
-                      {dirtyFiles > 0
-                        ? gt(dirtyFiles === 1 ? 'graphDirtyOne' : 'graphDirtyCount', { n: formatNumber(dirtyFiles) })
-                        : gt('graphTreeClean')}
-                    </span>
+                    dirtyFiles > 0 && onOpenChanges ? (
+                      <button
+                        type="button"
+                        className="git-graph-card-dirty-btn"
+                        aria-label={gt('graphOpenChanges', { name: card.label })}
+                        title={gt('graphOpenChanges', { name: card.label })}
+                        onClick={() => onOpenChanges(card.workingCopy!.id)}
+                      >
+                        {gt(dirtyFiles === 1 ? 'graphDirtyOne' : 'graphDirtyCount', { n: formatNumber(dirtyFiles) })}
+                      </button>
+                    ) : (
+                      <span className={dirtyFiles > 0 ? 'git-graph-card-dirty' : undefined}>
+                        {dirtyFiles > 0
+                          ? gt(dirtyFiles === 1 ? 'graphDirtyOne' : 'graphDirtyCount', { n: formatNumber(dirtyFiles) })
+                          : gt('graphTreeClean')}
+                      </span>
+                    )
                   )}
                   {card.lastCommitAt && (
                     <time dateTime={card.lastCommitAt} title={formatLongTimestamp(card.lastCommitAt)}>
@@ -918,7 +943,7 @@ export function GitGraph({
                     </time>
                   )}
                 </span>
-              </button>
+              </div>
             );
           })}
         </div>

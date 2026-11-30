@@ -85,8 +85,17 @@ inside the diff box without horizontal page scroll. Select lines on one side of
 a diff and choose **Comment** to collect file review chips in the normal
 composer (`<pockymoe-quotes>`).
 
-**History** lists paginated commits (subject, short ID, author and relative
-time); selecting one opens its files and diff in place with Back.
+**History** renders the multi-branch commit graph (`GitGraph`: horizontal branch
+overview cards with thread/agent marks and dirty counts, branch scope filters,
+inline find, and virtualised SVG lanes). Clicking a commit opens its files and
+diff in place with a Back button, keeping the graph mounted underneath so its
+scroll position and selected commit highlight return intact. Clicking an
+uncommitted row or a branch card's dirty count opens **Changes → Uncommitted
+changes** for that working copy when it belongs to this thread, or displays a
+banner naming the other working copy with an **Open thread** link. Against older
+Supervisors that do not serve `/git/graph`, **History** falls back cleanly to
+the flat paginated commit list without an error mark. Committing, pushing,
+pulling, syncing or switching branches refreshes the graph.
 
 In a **Turn** scope, a single **Restore…** button opens a modal dialog
 explaining both restore points (**Restore before this turn** and **Restore

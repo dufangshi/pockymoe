@@ -60,8 +60,22 @@
   background: var(--theme-surface);
   color: var(--theme-fg);
   text-align: left;
-  cursor: pointer;
   scroll-snap-align: start;
+}
+
+.git-graph-card-focus {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 @media (hover: hover) {
@@ -71,12 +85,16 @@
   }
 }
 
-.git-graph-card:focus-visible {
+.git-graph-card:has(.git-graph-card-focus:focus-visible) {
   outline: 2px solid var(--theme-accent-solid);
   outline-offset: -2px;
 }
 
-.git-graph-card[aria-pressed='true'] {
+.git-graph-card-focus:focus-visible {
+  outline: none;
+}
+
+.git-graph-card[data-focused] {
   border-color: var(--theme-accent-solid);
   background: color-mix(in oklab, var(--theme-accent-soft, var(--theme-surface)) 55%, var(--theme-surface));
 }
@@ -165,6 +183,32 @@
 
 .git-graph-card-dirty {
   color: var(--status-warning-fg, var(--theme-fg-soft));
+}
+
+.git-graph-card-dirty-btn {
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--status-warning-fg, var(--theme-fg-soft));
+  font: inherit;
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, currentColor 45%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .git-graph-card-dirty-btn:hover {
+    text-decoration-color: currentColor;
+  }
+}
+
+.git-graph-card-dirty-btn:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: 1px;
 }
 
 /* 2. Filter bar & inline find input. */
