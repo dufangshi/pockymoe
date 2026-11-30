@@ -1672,6 +1672,8 @@ export function ThreadGitPanel({
             : gt('operationReadyBody'),
         details: stashPopFormatted?.details,
         actions,
+        // "Your changes are safe in the stash" is the message; never fold it.
+        collapseBody: !stashPopFormatted,
       };
     }
     if (workingCopy && status && !status.branch) {
@@ -1985,7 +1987,7 @@ export function ThreadGitPanel({
       ) : null}
 
       {/* Single prioritized notice slot under the header (0 px when healthy). */}
-      {headerNotice ? <GitNotice {...headerNotice} collapseBody /> : null}
+      {headerNotice ? <GitNotice collapseBody {...headerNotice} /> : null}
 
       <span role="status" className="thread-git-sr">{loading && workingCopy ? translate('workbench.gitLoading') : ''}</span>
 
