@@ -4604,6 +4604,8 @@ async fn handle_supervisor_with_timeout(
             return;
         }
     }
+    // Sandbox device tokens this device, a provisioner, has not acknowledged.
+    sandboxes::schedule_device_tokens(&state, &device_id);
     // A device reports `capabilities` in the first heartbeat of a connection.
     let mut capabilities_recorded = false;
     let mut last_received = tokio::time::Instant::now();
@@ -4701,6 +4703,9 @@ async fn handle_supervisor_with_timeout(
                                     if let (Some(frame), Some(tx)) = (org_access::org_state_request(&state, &device_id, &msg).await, ack.upgrade()) {
                                         let _ = tx.try_send(frame);
                                     }
+                                }
+                                Some("relay.sandbox-token.ack") => {
+                                    sandboxes::token_ack(&state, &device_id, &msg).await;
                                 }
                                 Some("relay.sandbox-state") => {
                                     sandboxes::state_frame(&state, &device_id, &msg).await;

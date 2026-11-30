@@ -86,6 +86,14 @@ pub(crate) fn ensure_schema(conn: &Connection) -> Result<()> {
           created_at TEXT NOT NULL,
           PRIMARY KEY (org_id, sandbox_id)
         );
+        CREATE TABLE IF NOT EXISTS relay_org_sandbox_token_deliveries (
+          sandbox_id TEXT PRIMARY KEY REFERENCES relay_org_sandboxes(id) ON DELETE CASCADE,
+          delivery_id TEXT NOT NULL UNIQUE,
+          record_hash TEXT,
+          created_at TEXT NOT NULL,
+          sent_at TEXT,
+          acked_at TEXT
+        );
         CREATE TABLE IF NOT EXISTS relay_org_provisioner_revocations (
           org_id TEXT NOT NULL REFERENCES relay_orgs(id) ON DELETE CASCADE,
           provisioner_hash TEXT NOT NULL,
@@ -109,7 +117,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             get(read_sandbox).delete(delete_sandbox),
         )
         .route("/relay/sandboxes/{id}/record", put(put_record))
-        .route("/relay/sandboxes/{id}/device-token", post(rotate_token))
+        .route("/relay/sandboxes/{id}/device-token", post(redeliver_token))
         .route(
             "/relay/orgs/{org_id}/provisioner",
             put(designate).delete(remove_provisioner),
@@ -397,6 +405,7 @@ fn view(conn: &Connection, s: &Sandbox) -> Value {
         "operation": s.operation,
         "status": s.status_json.as_deref().and_then(|json| serde_json::from_str::<Value>(json).ok()),
         "enrolled": enrolled,
+        "tokenPending": token_pending(conn, &s.id),
         "createdByUserId": s.created_by,
         "createdAt": s.created_at,
         "updatedAt": s.updated_at,
@@ -452,7 +461,7 @@ fn recent_sign_in(conn: &Connection, headers: &HeaderMap) -> std::result::Result
         Err(fail(
             StatusCode::FORBIDDEN,
             "reauthentication_required",
-            "Sign in again to give out a sandbox's device token",
+            "Sign in again to create or reassign a sandbox",
         ))
     }
 }
@@ -467,13 +476,16 @@ fn new_token() -> String {
 }
 
 /// Give the sandbox's device row (re-created with the same ID if the
-/// previous assignee's account was deleted) to `owner` with a new token. The
-/// old token and setup credential stop working; the caller closes the tunnel.
+/// previous assignee's account was deleted) to `owner` with a new token, and
+/// queue it for the provisioner (`queue_token`); no browser ever gets it. The
+/// old token and setup credential stop working; the caller closes the tunnel
+/// and pushes the delivery (`schedule_token_push`).
 fn install_token(
     conn: &Connection,
     secret: &str,
     sandbox: &Sandbox,
     owner: &str,
+    record_hash: Option<&str>,
 ) -> std::result::Result<String, Fail> {
     let token = new_token();
     let device = &sandbox.allocated_device_id;
@@ -504,7 +516,166 @@ fn install_token(
         params![sandbox.id, device],
     )
     .map_err(sql)?;
-    Ok(token)
+    queue_token(conn, &sandbox.id, record_hash)
+}
+
+/// Queue the sandbox's current device token for its org's provisioner under
+/// a new delivery ID, replacing (superseding) any earlier delivery. Answers
+/// the delivery ID.
+fn queue_token(
+    conn: &Connection,
+    sandbox: &str,
+    record_hash: Option<&str>,
+) -> std::result::Result<String, Fail> {
+    let delivery = Uuid::new_v4().to_string();
+    conn.execute(
+        "INSERT INTO relay_org_sandbox_token_deliveries(sandbox_id,delivery_id,record_hash,created_at)
+         VALUES (?1,?2,?3,?4)
+         ON CONFLICT(sandbox_id) DO UPDATE SET delivery_id=excluded.delivery_id,
+           record_hash=excluded.record_hash,created_at=excluded.created_at,sent_at=NULL,acked_at=NULL",
+        params![sandbox, delivery, record_hash, now_rfc3339()],
+    )
+    .map_err(sql)?;
+    Ok(delivery)
+}
+
+/// The `relay.sandbox-token` frames waiting for `device`, the designated
+/// provisioner of an enabled org: one per live sandbox of that org whose
+/// delivery it has not acknowledged, with the token the relay holds now.
+fn pending_tokens(
+    conn: &Connection,
+    secret: &str,
+    device: &str,
+    only: Option<&str>,
+) -> Vec<String> {
+    let rows: Vec<(String, String, String, String, Option<String>)> = conn
+        .prepare(
+            "SELECT s.id,s.org_id,s.allocated_device_id,t.delivery_id,t.record_hash
+             FROM relay_org_sandbox_token_deliveries t
+             JOIN relay_org_sandboxes s ON s.id=t.sandbox_id AND s.deleted_at IS NULL
+               AND s.device_id=s.allocated_device_id
+             JOIN relay_org_provisioners p ON p.org_id=s.org_id AND p.device_id=?1
+             JOIN relay_orgs o ON o.id=s.org_id AND o.disabled_at IS NULL
+             WHERE t.acked_at IS NULL AND (?2 IS NULL OR s.id=?2)
+             ORDER BY t.created_at, s.id",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(params![device, only], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect()
+        })
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|(sandbox, org, device_id, delivery, record_hash)| {
+            let token = device_tokens::get_or_create(conn, secret, &device_id)
+                .inspect_err(|_| tracing::warn!(%sandbox, "Sandbox token could not be read"))
+                .ok()?;
+            let _ = conn.execute(
+                "UPDATE relay_org_sandbox_token_deliveries SET sent_at=?2 WHERE delivery_id=?1",
+                params![delivery, now_rfc3339()],
+            );
+            Some(
+                json!({
+                    "type": "relay.sandbox-token",
+                    "deliveryId": delivery,
+                    "orgId": org,
+                    "sandboxId": sandbox,
+                    "deviceId": device_id,
+                    "token": token,
+                    "recordHash": record_hash,
+                })
+                .to_string(),
+            )
+        })
+        .collect()
+}
+
+/// Send `device` its waiting token deliveries, if it is connected: when it
+/// connects, and after a token is minted or re-delivered. It runs on its own
+/// task: callers may hold the database lock.
+pub(crate) fn schedule_device_tokens(state: &Arc<AppState>, device: &str) {
+    let state = state.clone();
+    let device = device.to_string();
+    tokio::spawn(async move {
+        let tx = state
+            .sockets
+            .read()
+            .await
+            .get(&device)
+            .map(|s| s.tx.clone());
+        let Some(tx) = tx else {
+            return;
+        };
+        let frames = pending_tokens(
+            &*state.store.conn.lock().await,
+            &state.store.session_secret,
+            &device,
+            None,
+        );
+        for frame in frames {
+            let _ = tokio::time::timeout(Duration::from_secs(10), tx.send(frame)).await;
+        }
+    });
+}
+
+/// Push the org's waiting token deliveries to its provisioner.
+fn schedule_token_push(state: &Arc<AppState>, conn: &Connection, org: &str) {
+    if let Some(d) = designation(conn, org) {
+        schedule_device_tokens(state, &d.device_id);
+    }
+}
+
+/// `{"type": "relay.sandbox-token.ack", "deliveryId"}` from the provisioner:
+/// it stored the token. Only the current delivery of a sandbox of an org
+/// this device is the designated provisioner of counts; a superseded one is
+/// ignored, and its newer delivery stays pending.
+pub(crate) async fn token_ack(state: &AppState, device: &str, msg: &Value) {
+    let Some(delivery) = msg["deliveryId"].as_str() else {
+        return;
+    };
+    let conn = state.store.conn.lock().await;
+    let acked: Option<(String, String)> = conn
+        .query_row(
+            "SELECT s.id,s.org_id FROM relay_org_sandbox_token_deliveries t
+             JOIN relay_org_sandboxes s ON s.id=t.sandbox_id
+             JOIN relay_org_provisioners p ON p.org_id=s.org_id AND p.device_id=?2
+             WHERE t.delivery_id=?1 AND t.acked_at IS NULL",
+            params![delivery, device],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((sandbox, org)) = acked else {
+        return;
+    };
+    if conn
+        .execute(
+            "UPDATE relay_org_sandbox_token_deliveries SET acked_at=?2 WHERE delivery_id=?1",
+            params![delivery, now_rfc3339()],
+        )
+        .is_ok()
+    {
+        orgs::audit(
+            &conn,
+            &org,
+            None,
+            "sandbox.token_delivered",
+            Some(&sandbox),
+            json!({"deviceId": device}),
+        );
+    }
+}
+
+/// Whether the sandbox's latest token delivery waits for the provisioner.
+fn token_pending(conn: &Connection, sandbox: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM relay_org_sandbox_token_deliveries WHERE sandbox_id=?1 AND acked_at IS NULL)",
+        [sandbox],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
 }
 
 /// Close the device's tunnel, after the change that calls this committed. It
@@ -1125,11 +1296,12 @@ async fn create_sandbox(
     )
     .map_err(sql)?;
     let sandbox = load(&tx, &input.id).ok_or_else(|| internal("lost"))?;
-    let token = install_token(
+    install_token(
         &tx,
         &state.store.session_secret,
         &sandbox,
         &input.assignee_user_id,
+        None,
     )?;
     orgs::audit(
         &tx,
@@ -1143,9 +1315,11 @@ async fn create_sandbox(
     tx.commit().map_err(sql)?;
     let sandbox = load(&conn, &input.id).ok_or_else(|| internal("lost"))?;
     let value = view(&conn, &sandbox);
+    // The token goes to the provisioner over its own tunnel, never here.
+    schedule_token_push(&state, &conn, &org.id);
     Ok((
         StatusCode::CREATED,
-        Json(json!({"sandbox": value, "deviceId": device, "deviceToken": token})),
+        Json(json!({"sandbox": value, "deviceId": device})),
     )
         .into_response())
 }
@@ -1392,7 +1566,6 @@ async fn put_record(
         ],
     )
     .map_err(sql)?;
-    let mut token = None;
     if reassigned {
         let device = &sandbox.allocated_device_id;
         // The previous assignee's shares, grants and links on the device end
@@ -1412,12 +1585,13 @@ async fn put_record(
             [&sandbox.id],
         )
         .map_err(sql)?;
-        token = Some(install_token(
+        install_token(
             &tx,
             &state.store.session_secret,
             &sandbox,
             &head.assignee.user_id,
-        )?);
+            Some(&records::sandbox_record_hash(&head)),
+        )?;
         tx.execute(
             "UPDATE relay_org_sandboxes SET assigned_user_id=?2,assignee_account_key_id=?3,status_json=NULL
              WHERE id=?1",
@@ -1460,15 +1634,16 @@ async fn put_record(
         );
     }
     crate::org_access::schedule_org_push(&state, &org.id);
-    let mut out = json!({"sandbox": value, "update": "advanced", "reassigned": reassigned});
-    if let Some(token) = token {
-        out["deviceToken"] = json!(token);
+    if reassigned {
+        schedule_token_push(&state, &conn, &org.id);
     }
-    ok(out)
+    ok(json!({"sandbox": value, "update": "advanced", "reassigned": reassigned}))
 }
 
-/// `POST /relay/sandboxes/{id}/device-token`: a new token for the device.
-async fn rotate_token(
+/// `POST /relay/sandboxes/{id}/device-token`: deliver the device's current
+/// token to the provisioner again, under a new delivery ID. Nothing secret is
+/// answered.
+async fn redeliver_token(
     Path(id): Path<String>,
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
@@ -1479,32 +1654,32 @@ async fn rotate_token(
     if sandbox.deleted_at.is_some() {
         return Err(org_error(OrgError::Revoked));
     }
-    org.writable()?;
-    recent_sign_in(&conn, &headers)?;
-    let owner = sandbox.assigned_user_id.clone().ok_or_else(|| {
-        fail(
+    if sandbox.device_id.is_none() {
+        return Err(fail(
             StatusCode::CONFLICT,
             "sandbox_unassigned",
             "Reassign this sandbox first; its assignee's account was deleted",
+        ));
+    }
+    let provisioner = designation(&conn, &org.id).ok_or_else(|| {
+        fail(
+            StatusCode::CONFLICT,
+            "provisioner_required",
+            "The organization has no provisioner to deliver the token to",
         )
     })?;
-    let tx = conn.unchecked_transaction().map_err(sql)?;
-    let token = install_token(&tx, &state.store.session_secret, &sandbox, &owner)?;
+    let record_hash = sandbox.history().last().map(records::sandbox_record_hash);
+    let delivery = queue_token(&conn, &sandbox.id, record_hash.as_deref())?;
     orgs::audit(
-        &tx,
+        &conn,
         &org.id,
         Some(&caller.user.id),
-        "sandbox.token_rotated",
+        "sandbox.token_redelivered",
         Some(&sandbox.id),
         Value::Null,
     );
-    tx.commit().map_err(sql)?;
-    drop_socket(
-        &state,
-        &sandbox.allocated_device_id,
-        metrics::EndReason::TokenRotated,
-    );
-    ok(json!({"deviceToken": token}))
+    schedule_device_tokens(&state, &provisioner.device_id);
+    ok(json!({"deliveryId": delivery, "provisionerDeviceId": provisioner.device_id}))
 }
 
 // ---------------------------------------------------------------------------
@@ -1819,6 +1994,23 @@ async fn designate(
     )
     .map_err(sql)?;
     let replaced = held.as_ref().is_some_and(|h| h.hash != hash);
+    // A new provisioner device needs every live sandbox's token.
+    if held.as_ref().is_none_or(|h| h.device_id != d.device_id) {
+        let live: Vec<(String, Option<String>)> = tx
+            .prepare(
+                "SELECT id,history_json FROM relay_org_sandboxes WHERE org_id=?1 AND deleted_at IS NULL
+                   AND device_id IS NOT NULL",
+            )
+            .and_then(|mut stmt| stmt.query_map([&org.id], |r| Ok((r.get(0)?, r.get(1)?)))?.collect())
+            .map_err(sql)?;
+        for (sandbox, history) in live {
+            let hash = history
+                .as_deref()
+                .and_then(|h| records_of(h).pop())
+                .map(|r| records::sandbox_record_hash(&r));
+            queue_token(&tx, &sandbox, hash.as_deref())?;
+        }
+    }
     orgs::audit(
         &tx,
         &org.id,
@@ -1835,6 +2027,7 @@ async fn designate(
         push_to_former(&state, former.device_id, org.id.clone());
     }
     crate::org_access::schedule_org_push(&state, &org.id);
+    schedule_device_tokens(&state, &d.device_id);
     ok(json!({"provisioner": value}))
 }
 

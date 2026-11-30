@@ -154,10 +154,28 @@ impl World {
             )
             .await;
         assert_eq!(status, StatusCode::CREATED, "{value}");
-        (
-            value["deviceId"].as_str().unwrap().to_string(),
-            value["deviceToken"].as_str().unwrap().to_string(),
-        )
+        let device = value["deviceId"].as_str().unwrap().to_string();
+        let token = self.held_token(&device).await;
+        (device, token)
+    }
+
+    async fn token_pending(&self) -> bool {
+        self.f
+            .ok(
+                Method::GET,
+                &format!("/relay/sandboxes/{}", b64(1)),
+                "founder",
+                None,
+            )
+            .await["sandbox"]["tokenPending"]
+            .as_bool()
+            .unwrap()
+    }
+
+    /// The device token the relay holds for `device` (never answered).
+    async fn held_token(&self, device: &str) -> String {
+        let conn = self.f.state.store.conn.lock().await;
+        device_tokens::get_or_create(&conn, &self.f.state.store.session_secret, device).unwrap()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -708,7 +726,7 @@ async fn a_record_must_name_the_allocated_device_the_provisioner_and_a_member() 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["update"], "advanced");
     assert_eq!(body["reassigned"], true, "outsider instead of member");
-    assert!(body["deviceToken"].is_string());
+    assert!(body.get("deviceToken").is_none());
     assert_eq!(w.put(1, "founder", &r).await.1["update"], "unchanged");
     let (status, access) = w.access("member", &device).await;
     assert_eq!(status, StatusCode::OK, "{access}");
@@ -924,7 +942,8 @@ async fn reassigning_rotates_the_token_and_the_old_assignee_loses_access_at_once
     let (status, body) = w.put(1, "founder", &r2).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["reassigned"], true);
-    let new_token = body["deviceToken"].as_str().unwrap().to_string();
+    let new_token = w.held_token(&device).await;
+    assert_ne!(new_token, old_token);
     {
         let conn = w.f.state.store.conn.lock().await;
         assert_eq!(token_device(&conn, &old_token), None);
@@ -969,7 +988,7 @@ async fn reassigning_rotates_the_token_and_the_old_assignee_loses_access_at_once
     assert!(!w.f.state.sockets.read().await.contains_key(&device));
     let events = w.audit_events().await;
     assert!(events.contains(&"sandbox.reassigned".to_string()));
-    // Rotating again needs the admin or assignee.
+    // Re-delivering to P needs the admin or assignee, and answers no token.
     let (status, _) =
         w.f.call(
             Method::POST,
@@ -987,12 +1006,105 @@ async fn reassigning_rotates_the_token_and_the_old_assignee_loses_access_at_once
             None,
         )
         .await;
+    assert!(rotated["deliveryId"].is_string());
+    assert!(rotated.get("deviceToken").is_none());
     let conn = w.f.state.store.conn.lock().await;
-    assert_eq!(token_device(&conn, &new_token), None);
     assert_eq!(
-        token_device(&conn, rotated["deviceToken"].as_str().unwrap()).as_deref(),
+        token_device(&conn, &new_token).as_deref(),
         Some(device.as_str())
     );
+}
+
+#[tokio::test]
+async fn device_tokens_go_only_to_the_provisioner_until_it_acknowledges() {
+    let w = World::new("sbx-token-delivery").await;
+    // P is online: creating sends it the new token.
+    let (p_conn, mut p_frames) = fake_device(&w.f.state, P).await;
+    let _ = p_conn;
+    let (device, token) = w.create(1, "member").await;
+    let frame = frame_of(&mut p_frames, "relay.sandbox-token").await;
+    assert_eq!(frame["token"], token.as_str());
+    assert_eq!(frame["deviceId"], device.as_str());
+    assert_eq!(frame["sandboxId"], b64(1));
+    assert_eq!(frame["orgId"], w.org.as_str());
+    assert_eq!(frame["recordHash"], Value::Null);
+    let first = frame["deliveryId"].as_str().unwrap().to_string();
+    assert!(w.token_pending().await);
+    // Another device cannot acknowledge it.
+    token_ack(
+        &w.f.state,
+        &device,
+        &json!({"type": "relay.sandbox-token.ack", "deliveryId": first}),
+    )
+    .await;
+    assert!(w.token_pending().await);
+
+    // P goes offline; a reassignment mints a newer token that supersedes the
+    // first delivery, whose late acknowledgement then counts for nothing.
+    w.f.state.sockets.write().await.remove(P);
+    let r1 = w.record(1, &device, 1, None, "member", "founder");
+    assert_eq!(w.put(1, "founder", &r1).await.0, StatusCode::OK);
+    let r2 = w.record(1, &device, 2, Some(&r1), "outsider", "founder");
+    let (status, body) = w.put(1, "founder", &r2).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let newer = w.held_token(&device).await;
+    assert_ne!(newer, token);
+    token_ack(
+        &w.f.state,
+        P,
+        &json!({"type": "relay.sandbox-token.ack", "deliveryId": first}),
+    )
+    .await;
+    assert!(
+        w.token_pending().await,
+        "a superseded delivery's ack does not count"
+    );
+
+    // P reconnects (the tunnel sends what waits) and gets only the newer token.
+    let (_, mut p_frames) = fake_device(&w.f.state, P).await;
+    schedule_device_tokens(&w.f.state, P);
+    let frame = frame_of(&mut p_frames, "relay.sandbox-token").await;
+    assert_eq!(frame["token"], newer.as_str());
+    assert_eq!(frame["recordHash"], records::sandbox_record_hash(&r2));
+    let second = frame["deliveryId"].as_str().unwrap().to_string();
+    assert_ne!(second, first);
+    token_ack(
+        &w.f.state,
+        P,
+        &json!({"type": "relay.sandbox-token.ack", "deliveryId": second}),
+    )
+    .await;
+    assert!(!w.token_pending().await);
+    // Acknowledged deliveries are not sent again on reconnect.
+    schedule_device_tokens(&w.f.state, P);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), async {
+            loop {
+                let f = p_frames.recv().await.unwrap();
+                if f["type"] == "relay.sandbox-token" {
+                    return f;
+                }
+            }
+        })
+        .await
+        .is_err(),
+        "an acknowledged token was sent again"
+    );
+    // Re-delivery queues the same token under a new delivery ID.
+    let again =
+        w.f.ok(
+            Method::POST,
+            &format!("/relay/sandboxes/{}/device-token", b64(1)),
+            "founder",
+            None,
+        )
+        .await;
+    let frame = frame_of(&mut p_frames, "relay.sandbox-token").await;
+    assert_eq!(frame["deliveryId"], again["deliveryId"]);
+    assert_eq!(frame["token"], newer.as_str());
+    let events = w.audit_events().await;
+    assert!(events.contains(&"sandbox.token_delivered".to_string()));
+    assert!(events.contains(&"sandbox.token_redelivered".to_string()));
 }
 
 #[tokio::test]

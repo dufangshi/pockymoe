@@ -214,7 +214,7 @@ Routes below answer a sandbox as:
   "revocation": "<sandbox OrgRevocation>|null",
   "providerState": "creating", "providerError": null, "operation": null,
   "status": "<sandboxStatus from the sandbox heartbeat>|null",
-  "enrolled": false,
+  "enrolled": false, "tokenPending": true,
   "createdByUserId": "…", "createdAt": "…", "updatedAt": "…", "deletedAt": null
 }
 ```
@@ -225,17 +225,18 @@ for the sandbox's life, even while the device row is gone (`online: false`).
 is the revisions from the newest admin-signed one, oldest first, verbatim.
 `providerState` is `creating` until P reports a state, then the last
 `relay.sandbox-state` value. `enrolled` is true once a device certificate for
-the sandbox's device is stored on the relay.
+the sandbox's device is stored on the relay. `tokenPending` is true while
+the provisioner has not acknowledged the latest delivery of the device token.
 
 ### Routes
 
 | Route | Who | Body and answer |
 | --- | --- | --- |
 | `GET /relay/orgs/{orgId}/sandboxes` | admin: all, deleted included; member: the live ones assigned to them | `{sandboxes: [view], provisioner: {deviceId, deviceName, ownerUserId, ownerUsername, connectionLabel, createdAt, online, delegation} \| null}` |
-| `POST /relay/orgs/{orgId}/sandboxes` | admin, signed in within 10 minutes (`403 reauthentication_required`) | `{id, name, assigneeUserId, provider: "dokploy" \| "manual"}` → `201 {sandbox: view, deviceId, deviceToken}`. `id` is B64 of 16 bytes chosen by the browser, `name` 1 to 80 characters, unique in the org (`409 name_taken`). The assignee must be a live member whose confirmed key is their current one (`409 assignee_unconfirmed`); `dokploy` needs a designated provisioner (`409 provisioner_required`). The relay creates the device row (owner = assignee, name = `name`) and its token, which is answered once |
+| `POST /relay/orgs/{orgId}/sandboxes` | admin, signed in within 10 minutes (`403 reauthentication_required`) | `{id, name, assigneeUserId, provider: "dokploy" \| "manual"}` → `201 {sandbox: view, deviceId}`. `id` is B64 of 16 bytes chosen by the browser, `name` 1 to 80 characters, unique in the org (`409 name_taken`). The assignee must be a live member whose confirmed key is their current one (`409 assignee_unconfirmed`); `dokploy` needs a designated provisioner (`409 provisioner_required`). The relay creates the device row (owner = assignee, name = `name`) and its token, which it delivers only to the provisioner ([Device tokens](#device-tokens)) |
 | `GET /relay/sandboxes/{id}` | admin, assignee | `{sandbox: view, audit: [entries naming this sandbox, newest first, at most 50]}` |
-| `PUT /relay/sandboxes/{id}/record` | admin; the head's assignee for a hand-off | `{record}` → `{sandbox: view, update: "advanced" \| "unchanged", reassigned, deviceToken?}`. See below |
-| `POST /relay/sandboxes/{id}/device-token` | admin, assignee, signed in within 10 minutes | `{}` → `{deviceToken}`: a new token for the sandbox's device; the old one and its connection end at once |
+| `PUT /relay/sandboxes/{id}/record` | admin; the head's assignee for a hand-off | `{record}` → `{sandbox: view, update: "advanced" \| "unchanged", reassigned}`. See below |
+| `POST /relay/sandboxes/{id}/device-token` | admin, assignee | `{}` → `{deliveryId, provisionerDeviceId}`: deliver the device's current token to the provisioner again, under a new delivery ID (`409 provisioner_required`, `409 sandbox_unassigned`). No token is answered |
 | `DELETE /relay/sandboxes/{id}` | admin, assignee | `{revocation}` (a `sandbox` revocation) → `{id, deletedAt}` |
 | `PUT /relay/orgs/{orgId}/provisioner` | admin, for a device they own | `{delegation}` → `{provisioner}` |
 | `DELETE /relay/orgs/{orgId}/provisioner` | admin | `{revocation}` (a `provisioner` revocation of the stored delegation) → `{ok: true}` |
@@ -271,7 +272,8 @@ device row's owner to the new assignee (re-creating the row with the same ID
 if the previous assignee's account was deleted), rotates the device token,
 deletes its stored device certificate copy and the owner approvals of its
 org-managed attachments, and closes the device's tunnel. The answer then has
-`reassigned: true` and the new `deviceToken`, which the browser passes to P in
+`reassigned: true`; the new token goes to P only ([Device tokens](#device-tokens)),
+and P uses it for the redeploy the browser asks for with
 `PUT /api/transport/sandboxes/{id}/record`. A reassignment needs a sign-in
 within 10 minutes, as creating does. From then on the previous assignee has no
 access to the sandbox device or to P.
@@ -348,6 +350,40 @@ without answering. It stores `providerState`, `providerError` and `operation`
 and writes `sandbox.state` (or `sandbox.failed` for `error`) to the org audit
 when the state changes.
 
+### Device tokens
+
+No route answers a sandbox's device token, to anyone: not the admin who
+creates it, not the assignee, not someone handing it off. The relay delivers
+it to the org's designated provisioner over P's own tunnel:
+
+```json
+{"type": "relay.sandbox-token", "deliveryId": "<uuid>", "orgId": "…",
+ "sandboxId": "…", "deviceId": "<the sandbox's device ID>",
+ "token": "rcd_…", "recordHash": "<sandbox_record_hash of the head>|null"}
+```
+
+and P answers
+
+```json
+{"type": "relay.sandbox-token.ack", "deliveryId": "<uuid>"}
+```
+
+once it stored the token. Each mint (creating, and every reassignment,
+including a hand-off) and each re-delivery (`POST …/device-token`, and
+designating a new provisioner device, which queues every live sandbox's
+token) replaces the sandbox's delivery with a new `deliveryId`; a newer one
+supersedes the older, whose late acknowledgement is ignored. `recordHash` is
+`null` at creation (no record yet) and otherwise names the head the token was
+minted or re-delivered for, so P can match it with the record a browser sends
+(`POST /api/transport/sandboxes` or `PUT …/{id}/record`, which carry no token
+any more). The relay sends a delivery when it is made, if P is connected, and
+again each time P's tunnel connects, until P acknowledges it; an
+acknowledgement counts only from the org's designated provisioner, for the
+current delivery. P keeps only the token of the newest delivery per sandbox.
+A deleted sandbox's delivery is never sent. The org audit gets
+`sandbox.token_delivered` (P acknowledged, no actor) and
+`sandbox.token_redelivered`.
+
 **`relay.heartbeat`** from a sandbox device may carry `sandboxStatus`
 (§7.3 of the design): `{enrolled: bool, harnesses: [{id, signIn:
 "signedIn" | "needed" | "unknown"}], git: {identity: bool, credentials:
@@ -412,7 +448,7 @@ The org audit (`GET /relay/orgs/{orgId}/audit`, and the 50 newest entries
 naming a sandbox in `GET /relay/sandboxes/{id}`) gets `sandbox.created`,
 `sandbox.record` (revision, `handOff`, `changed`: `created`, `assignee`,
 `projects`, `spec`, `provisioner`, `rosterPin`), `sandbox.reassigned`
-(`fromUserId`, `toUserId`), `sandbox.handoff_fork`, `sandbox.token_rotated`,
+(`fromUserId`, `toUserId`), `sandbox.handoff_fork`, `sandbox.token_delivered`, `sandbox.token_redelivered`,
 `sandbox.deleted` (`byAdmin`), `sandbox.enrolled` (the first device
 certificate stored for the sandbox's device), the lifecycle requests above,
 `sandbox.state` and `sandbox.failed` (from `relay.sandbox-state`, no actor),
@@ -425,6 +461,7 @@ IDs, revisions, states and booleans only. The relay's security audit gets
 | `relay_org_provisioners` | One delegation per org, verbatim, with its device, owner and `provisionerHash`; it goes with the device |
 | `relay_org_sandboxes` | Sandboxes: the allocated device ID and the live device row (set to null when it goes), name, provider, provisioner, assignee and key, the history and head, the freeze flag and fork evidence, the provider state, `sandboxStatus`, and when and by whom it was deleted |
 | `relay_org_sandbox_attachments` | Which attachment rows a sandbox's record made |
+| `relay_org_sandbox_token_deliveries` | Per sandbox, the latest token delivery to the provisioner: its ID, record hash, when it was sent and acknowledged. The token itself is the relay's stored device credential |
 | `relay_org_sandbox_revocations` | Tombstones keyed by `(orgId, sandboxId)`, verbatim |
 | `relay_org_provisioner_revocations` | Tombstones keyed by `(orgId, provisionerHash)`, verbatim |
 

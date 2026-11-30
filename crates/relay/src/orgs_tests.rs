@@ -254,7 +254,14 @@ impl Fixture {
         }
         let response = request.send().await.unwrap();
         let status = response.status();
-        (status, response.json().await.unwrap_or(Value::Null))
+        let value = response.json().await.unwrap_or(Value::Null);
+        // No org or sandbox route ever answers a device token
+        // (docs/sandboxes.md: tokens go to the provisioner only).
+        assert!(
+            !holds_device_token(&value.to_string()),
+            "{path} answered a device token: {value}"
+        );
+        (status, value)
     }
 
     pub(crate) async fn ok(
@@ -340,6 +347,18 @@ impl Fixture {
             .await;
         project["id"].as_str().unwrap().to_string()
     }
+}
+
+/// Whether `text` holds a whole `rcd_` device token (32 base64url
+/// characters), not a preview such as `rcd_egG...1Ub4`.
+pub(crate) fn holds_device_token(text: &str) -> bool {
+    text.match_indices("rcd_").any(|(at, _)| {
+        text[at + 4..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .count()
+            >= 32
+    })
 }
 
 pub(crate) fn code_of(body: &Value) -> Option<&str> {
