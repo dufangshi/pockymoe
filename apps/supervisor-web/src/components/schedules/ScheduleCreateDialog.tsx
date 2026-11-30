@@ -215,6 +215,7 @@ export function ScheduleCreateDialog({ devices, initialDeviceKey, duplicateFrom,
       className="schedule-create-dialog sm:!max-w-3xl"
     >
       <form className="schedule-form" onSubmit={submit} data-testid="schedule-create-form">
+        <div className="schedule-form-scroll">
         <div className="schedule-form-grid">
           <div className="schedule-form-fields">
             {/* 1. What to do */}
@@ -533,6 +534,7 @@ export function ScheduleCreateDialog({ devices, initialDeviceKey, duplicateFrom,
               <p className="schedule-hint">{translate('schedules.previewEmpty')}</p>
             )}
           </aside>
+        </div>
         </div>
 
         <div className="form-dialog-actions">

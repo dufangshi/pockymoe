@@ -255,3 +255,59 @@ it('pins to the account, duplicates as a new schedule, and unpins a cancelled sc
   await waitFor(() => expect(vi.mocked(deviceRequest)).toHaveBeenCalledWith('mac', 'api/threads/t-b/automations/b/cancel', { method: 'POST' }));
   await waitFor(() => expect(pins).toEqual([{ deviceId: 'mac', automationId: 'a' }]));
 });
+
+it('gives every row control an accessible name with the schedule name, wires expand button ARIA, and keeps Tab order', async () => {
+  macAutomations = [
+    ...macAutomations,
+    automation('c', {
+      definition: {
+        name: 'Failed job',
+        trigger: { kind: 'cron', expression: '@daily', timeZone: 'UTC' },
+        action: { kind: 'prompt', text: 'Retry' },
+      },
+      lastRun: {
+        id: 'r-fail', automationId: 'c', occurrenceKey: 'kf', state: 'failed',
+        scheduledAt: '2026-11-29T00:00:00Z', observedAt: '2026-11-29T00:00:00Z',
+        missedCount: 0, pendingSteerId: null, turnId: null, commandId: null,
+        startedAt: '2026-11-29T00:00:00Z', completedAt: '2026-11-29T00:01:00Z',
+        deliveryReceipt: null, error: 'provider timeout', attemptCount: 1,
+      },
+    }),
+  ];
+  renderPage();
+  await screen.findByText('Nightly report');
+
+  const row = document.querySelector('[data-schedule-id="a"]') as HTMLElement;
+  const expand = within(row).getByRole('button', { name: 'Nightly report' });
+  const threadLink = within(row).getByRole('link', { name: 'repo · Thread a' });
+  const toggle = within(row).getByRole('switch', { name: 'Enable Nightly report' });
+  const pin = within(row).getByRole('button', { name: 'Pin Nightly report' });
+  const menu = within(row).getByRole('button', { name: 'More actions for Nightly report' });
+
+  // Expand control is a real button with aria-expanded and aria-controls referencing an existing element.
+  expect(expand.tagName).toBe('BUTTON');
+  expect(expand).toHaveAttribute('aria-expanded', 'false');
+  const detailsId = expand.getAttribute('aria-controls');
+  expect(detailsId).toBeTruthy();
+  const detailsRegion = document.getElementById(detailsId!);
+  expect(detailsRegion).not.toBeNull();
+  expect(detailsRegion).toHaveAttribute('hidden');
+
+  // Thread link exposes full text in title for ellipsis truncation.
+  expect(threadLink).toHaveAttribute('title', 'repo · Thread a');
+
+  // Exact DOM Tab order inside a row: expand, thread link, switch, pin, menu.
+  const tabbable = Array.from(row.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'))
+    .filter(el => !el.closest('[hidden]'));
+  expect(tabbable).toEqual([expand, threadLink, toggle, pin, menu]);
+
+  // Clicking expand flips aria-expanded and reveals the referenced details element.
+  fireEvent.click(expand);
+  expect(expand).toHaveAttribute('aria-expanded', 'true');
+  expect(detailsRegion).not.toHaveAttribute('hidden');
+
+  // Row-level ErrorMark on a failed run also includes the schedule's name in its accessible name.
+  const failedRow = document.querySelector('[data-schedule-id="c"]') as HTMLElement;
+  expect(within(failedRow).getByRole('button', { name: 'Failed job: why this failed' })).toBeInTheDocument();
+  expect(within(failedRow).getByText('Every day at 00:00 · UTC')).toBeInTheDocument();
+});

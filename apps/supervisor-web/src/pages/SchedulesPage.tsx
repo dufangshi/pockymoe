@@ -343,6 +343,7 @@ function ScheduleRowView({
   const lastRunAt = a.lastRun ? (a.lastRun.completedAt ?? a.lastRun.startedAt ?? a.lastRun.scheduledAt) : null;
   const lastRunFailed = failedRun(a.lastRun);
   const lastRunActive = Boolean(a.lastRun && ['due', 'queued', 'running'].includes(a.lastRun.state));
+  const threadLabel = threadLinkLabel(row);
 
   return (
     <li
@@ -375,12 +376,12 @@ function ScheduleRowView({
             <TriggerSummary row={row} nowMs={nowMs} />
             <span className="schedule-sep" aria-hidden="true">·</span>
             {href && !row.stale
-              ? <Link to={href} className="schedule-thread-link">{threadLinkLabel(row)}</Link>
-              : <span className="schedule-thread-muted">{threadLinkLabel(row)}</span>}
+              ? <Link to={href} className="schedule-thread-link" title={threadLabel}>{threadLabel}</Link>
+              : <span className="schedule-thread-muted" title={threadLabel}>{threadLabel}</span>}
             {showDevice ? (
               <>
                 <span className="schedule-sep" aria-hidden="true">·</span>
-                <span className="schedule-device-tag">{row.device.name}</span>
+                <span className="schedule-device-tag" title={row.device.name}>{row.device.name}</span>
               </>
             ) : null}
           </div>
@@ -420,7 +421,11 @@ function ScheduleRowView({
                   <span className="schedule-phone-prefix" aria-hidden="true">{translate('schedules.phoneLast')}</span>
                   <time dateTime={lastRunAt}>{formatPastRelative(lastRunAt, nowMs, zone)}</time>
                 </span>
-                <ErrorMark announce={false} message={a.lastRun.error || runStateLabel(a.lastRun.state)} />
+                <ErrorMark
+                  announce={false}
+                  label={translate('schedules.errorFor', { value1: a.definition.name })}
+                  message={a.lastRun.error || runStateLabel(a.lastRun.state)}
+                />
               </span>
             ) : a.lastRun.state === 'completed' ? (
               <span className="schedule-lastrun-item is-ok" title={lastRunWords(a.lastRun, at)}>
@@ -451,7 +456,6 @@ function ScheduleRowView({
 
         <div className="schedule-cell-controls">
           <span className="schedule-switch-wrap">
-            {error ? <ErrorMark message={error.message} onRetry={error.retry} /> : null}
             <button
               type="button"
               role="switch"
@@ -464,7 +468,20 @@ function ScheduleRowView({
             >
               <span aria-hidden="true" />
             </button>
-            {unavailableReason ? <ErrorMark kind="unavailable" announce={false} message={unavailableReason} /> : null}
+            {unavailableReason ? (
+              <ErrorMark
+                kind="unavailable"
+                announce={false}
+                label={translate('schedules.unavailableFor', { value1: a.definition.name })}
+                message={unavailableReason}
+              />
+            ) : error ? (
+              <ErrorMark
+                label={translate('schedules.errorFor', { value1: a.definition.name })}
+                message={error.message}
+                onRetry={error.retry}
+              />
+            ) : null}
           </span>
           <span className="schedule-row-icons">
             <button
@@ -482,7 +499,9 @@ function ScheduleRowView({
         </div>
       </div>
 
-      {expanded ? <ScheduleRowDetails row={row} nowMs={nowMs} id={detailsId} /> : null}
+      <div id={detailsId} hidden={!expanded}>
+        {expanded ? <ScheduleRowDetails row={row} nowMs={nowMs} /> : null}
+      </div>
     </li>
   );
 }

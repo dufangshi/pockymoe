@@ -72,11 +72,9 @@ function ActionBlock({ action }: { action: AutomationAction }) {
 export function ScheduleRowDetails({
   row,
   nowMs,
-  id,
 }: {
   row: ScheduleRow;
   nowMs: number;
-  id: string;
 }) {
   const { locale } = useI18n();
   const a = row.automation;
@@ -117,7 +115,7 @@ export function ScheduleRowDetails({
   const cronParts = trigger.kind === 'cron' ? describeCronParts(trigger.expression) : null;
 
   return (
-    <div id={id} className="schedule-details" role="region" aria-label={a.definition.name} data-testid="schedule-details">
+    <div className="schedule-details" role="region" aria-label={a.definition.name} data-testid="schedule-details">
       <div className="schedule-details-inner">
         {row.stale ? (
           <p className="schedule-detail-cached-note">{translate('schedules.detailCachedNote')}</p>

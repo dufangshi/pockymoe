@@ -304,9 +304,13 @@ export interface CronDescription {
 
 /** Common cron shapes in words, flagging unparsed expressions so the UI can show them in monospace. */
 export function describeCronParts(expression: string): CronDescription {
-  const alias: Record<string, string> = { '@hourly': '0 * * * *', '@daily': '0 0 * * *', '@weekly': '0 0 * * 0', '@monthly': '0 0 1 * *' };
   const source = expression.trim();
-  const fields = (alias[source.toLowerCase()] ?? source).split(/\s+/);
+  const lowered = source.toLowerCase();
+  if (lowered === '@yearly' || lowered === '@annually') {
+    return { text: translate('schedules.cronYearlyAt', { value1: '00:00' }), isRawExpression: false };
+  }
+  const alias: Record<string, string> = { '@hourly': '0 * * * *', '@daily': '0 0 * * *', '@weekly': '0 0 * * 0', '@monthly': '0 0 1 * *' };
+  const fields = (alias[lowered] ?? source).split(/\s+/);
   const raw: CronDescription = { text: source, isRawExpression: true };
   if (fields.length !== 5) return raw;
   const [minute, hour, dom, month, dow] = fields as [string, string, string, string, string];
@@ -351,7 +355,8 @@ export function describeTrigger(trigger: AutomationTrigger, formatAt: (iso: stri
       const s = trigger.everySeconds;
       if (s === 60) return translate('automation.everyMinute');
       if (s === 3600) return translate('automation.everyHour');
-      if (s === 86400) return translate('schedules.everyDay');
+      // Use "Every 24 hours" rather than "Every day" so an interval never reads like a daily cron missing its clock time.
+      if (s === 86400) return translate('automation.hourly', { value1: 24 });
       if (s % 86400 === 0) return translate('schedules.everyNDays', { value1: s / 86400 });
       if (s % 3600 === 0) return translate('automation.hourly', { value1: s / 3600 });
       if (s % 60 === 0) return translate('automation.minutely', { value1: s / 60 });

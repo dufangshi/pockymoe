@@ -10,8 +10,10 @@ import {
   describeTrigger,
   emptyScheduleForm,
   filterScheduleView,
+  formatInZone,
   formatNextRunRelative,
   formatPastRelative,
+  formatShortInZone,
   formTriggerFromAutomation,
   isMissingPin,
   needsAttention,
@@ -145,14 +147,82 @@ describe('trigger wording and relative times', () => {
     expect(describeTrigger({ kind: 'cron', expression: '*/15 * * * *', timeZone: 'Asia/Shanghai' })).toBe('每 15 分钟（Asia/Shanghai）');
   });
 
+  it('describes cron macros and daily midnight rules with explicit time in both locales', () => {
+    expect(describeCron('0 0 * * *')).toBe('Every day at 00:00');
+    expect(describeCron('@daily')).toBe('Every day at 00:00');
+    expect(describeCron('@hourly')).toBe('Every hour at :00');
+    expect(describeCron('@weekly')).toBe('Every Sun at 00:00');
+    expect(describeCron('@monthly')).toBe('Monthly on day 1 at 00:00');
+    expect(describeCron('@yearly')).toBe('Yearly on Jan 1 at 00:00');
+    expect(describeCron('@annually')).toBe('Yearly on Jan 1 at 00:00');
+    for (const macro of ['@hourly', '@daily', '@weekly', '@monthly', '@yearly', '@annually']) {
+      expect(describeCronParts(macro).isRawExpression).toBe(false);
+    }
+
+    setLocale('zh-CN', false);
+    expect(describeCron('0 0 * * *')).toBe('每天 00:00');
+    expect(describeCron('@daily')).toBe('每天 00:00');
+    expect(describeCron('@hourly')).toBe('每小时的第 00 分');
+    expect(describeCron('@weekly')).toBe('每周日 00:00');
+    expect(describeCron('@monthly')).toBe('每月 1 日 00:00');
+    expect(describeCron('@yearly')).toBe('每年 1 月 1 日 00:00');
+    expect(describeCron('@annually')).toBe('每年 1 月 1 日 00:00');
+  });
+
   it('describes interval, at and event triggers', () => {
     expect(describeTrigger({ kind: 'interval', everySeconds: 1800 })).toBe('Every 30 minutes');
     expect(describeTrigger({ kind: 'interval', everySeconds: 3600 })).toBe('Every hour');
-    expect(describeTrigger({ kind: 'interval', everySeconds: 86400 })).toBe('Every day');
+    expect(describeTrigger({ kind: 'interval', everySeconds: 86400 })).toBe('Every 24 hours');
     expect(describeTrigger({ kind: 'interval', everySeconds: 172800 })).toBe('Every 2 days');
     expect(describeTrigger({ kind: 'at', at: '2030-01-01T09:00:00Z' }, () => 'Jan 1')).toBe('Once at Jan 1');
     expect(describeTrigger({ kind: 'cron', expression: '0 9 * * *', timeZone: 'Europe/Berlin' })).toBe('Every day at 09:00 (Europe/Berlin)');
     expect(describeTrigger({ kind: 'threadEnded', sourceThreadId: 's' })).toBe('Other thread ended');
+
+    setLocale('zh-CN', false);
+    expect(describeTrigger({ kind: 'interval', everySeconds: 86400 })).toBe('每 24 小时');
+    expect(describeTrigger({ kind: 'interval', everySeconds: 172800 })).toBe('每 2 天');
+  });
+
+  it('pins 24-hour times across row triggers, formatted times, and summary sentences in both locales', () => {
+    const meridiem = /\b(AM|PM)\b|上午|下午|凌晨|晚上/i;
+    const nowMs = Date.parse('2026-11-29T04:00:00.000Z');
+    const samples = [
+      { iso: '2026-11-29T16:05:00.000Z', expectedHHMM: '00:05' },
+      { iso: '2026-11-30T01:00:00.000Z', expectedHHMM: '09:00' },
+      { iso: '2026-11-30T06:30:00.000Z', expectedHHMM: '14:30' },
+      { iso: '2026-12-01T15:59:00.000Z', expectedHHMM: '23:59' },
+    ];
+
+    for (const locale of ['en', 'zh-CN'] as const) {
+      setLocale(locale, false);
+      for (const sample of samples) {
+        const full = formatInZone(sample.iso, 'Asia/Shanghai');
+        const short = formatShortInZone(sample.iso, 'Asia/Shanghai', nowMs);
+        const rel = formatNextRunRelative(sample.iso, nowMs, 'Asia/Shanghai');
+        for (const text of [full, short, rel]) {
+          expect(text).toContain(sample.expectedHHMM);
+          expect(text).not.toMatch(meridiem);
+        }
+      }
+
+      const morning = { ...emptyScheduleForm('Asia/Shanghai'), trigger: 'daily' as const, time: '09:00', text: 'Check' };
+      const evening = { ...emptyScheduleForm('Asia/Shanghai'), trigger: 'daily' as const, time: '21:15', weekdaysOnly: true, text: 'Check' };
+      const weekly = { ...emptyScheduleForm('Asia/Shanghai'), trigger: 'weekly' as const, time: '00:30', weekdays: [1, 5], text: 'Check' };
+      const onceTrigger = { kind: 'at' as const, at: '2026-11-30T06:30:00.000Z' };
+
+      const morningSummary = describeScheduleSummary(morning, triggerFromForm(morning), 'Ops')!;
+      const eveningSummary = describeScheduleSummary(evening, triggerFromForm(evening), 'Ops')!;
+      const weeklySummary = describeScheduleSummary(weekly, triggerFromForm(weekly), 'Ops')!;
+      const onceText = describeTrigger(onceTrigger, iso => formatInZone(iso, 'Asia/Shanghai'));
+
+      expect(morningSummary).toContain('09:00');
+      expect(eveningSummary).toContain('21:15');
+      expect(weeklySummary).toContain('00:30');
+      expect(onceText).toContain('14:30');
+      for (const text of [morningSummary, eveningSummary, weeklySummary, onceText]) {
+        expect(text).not.toMatch(meridiem);
+      }
+    }
   });
 
   it('formats next-run and past-run relative labels in both locales', () => {

@@ -303,12 +303,15 @@ rail after Devices, and in local mode's navigation menu.
   count). Local mode has only one device and omits the redundant device heading.
   Within each device, enabled schedules sort by next run ascending, followed by
   paused, then unavailable.
-- Rows and details: on desktop (≥ 640 px) each list uses a four-column aligned
-  grid (Name, Next run, Last run, Controls) with quiet column headings; on phones
-  each row is a three-line card with ≥ 40 px touch targets. Name shows the title
-  plus a quiet second line of trigger words (monospace expression when a cron
-  rule cannot be worded), thread link (`workspace · title`), and device name when
-  pinned across multiple devices. Next run shows the relative time updated by the
+- Rows and details: when the list container is wide enough (≥ 740 px) each list
+  uses a four-column aligned grid (Name, Next run, Last run, Controls) with
+  quiet column headings; below that container width (such as beside the desktop
+  sidebar on narrower viewports, or on phones) each row falls back to a
+  three-line card, with ≥ 40 px touch targets below 640 px. Name shows the title
+  plus a single quiet second line of trigger words (always 24-hour, keeping
+  rule and time zone whole; monospace expression when a cron rule cannot be
+  worded), an ellipsized thread link (`workspace · title`, full text in `title`),
+  and device name when pinned across multiple devices. Next run shows the relative time updated by the
   shared visible clock above the absolute time in the rule's zone (with the
   following two runs in the tooltip), or `ScheduleStateMark` when paused /
   unavailable. Last run shows a status mark and relative time, a failed run in
@@ -338,7 +341,8 @@ rail after Devices, and in local mode's navigation menu.
   unpinned.
 - **New schedule** (and **Duplicate as new schedule**, the stand-in for editing
   since there is no update endpoint) opens a two-column window on desktop and a
-  single column on phones. The form flows **What** (wake the thread with a
+  single column sheet on phones, with a fixed title and actions footer while the
+  middle body scrolls (including above the phone keyboard-safe area). The form flows **What** (wake the thread with a
   prompt, or an inbox notice) → **Where** (device when there is more than one;
   open threads labelled `workspace · title`, most recently active first, with a
   filter field when there are more than eight threads) → **When** (**Daily**
