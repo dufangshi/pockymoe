@@ -153,8 +153,10 @@ Cursor Agent, Google Antigravity, GitHub Copilot, OpenCode and DeepSeek Harness.
 Codex and Claude also install the ACP adapter. Grok Build, Cursor Agent and Google
 Antigravity install with their vendor's official script (not on Windows);
 Antigravity's (`curl -fsSL https://antigravity.google/cli/install.sh | bash`)
-puts `agy` in `~/.local/bin`, Pockymoe starts it as `agy acp`, and Update runs
-`agy update`. DeepSeek Harness is one npm package (`@deepseek-ai/dsh`)
+puts `agy` in `~/.local/bin`, Pockymoe starts it as `agy acp` (with mid-turn
+steering over concurrent `session/prompt`; see
+[thread interaction](thread-interaction.md#mid-turn-steering-across-harnesses)),
+and Update runs `agy update`. DeepSeek Harness is one npm package (`@deepseek-ai/dsh`)
 with ACP and its Web console built in, so it has no separate adapter; Install and
 Update use its `latest` tag, which is currently a release candidate. Updates
 preserve the detected installation owner, and a global npm installation of

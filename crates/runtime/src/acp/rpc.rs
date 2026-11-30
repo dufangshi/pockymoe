@@ -157,6 +157,11 @@ impl AcpProcess {
         open && !self.exited().await.unwrap_or(true)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn pending_request_count(&self) -> usize {
+        self.state.lock().await.pending.len()
+    }
+
     pub async fn shutdown(&self) -> Result<()> {
         close_rpc_state(&self.state, "Harness restarted".into()).await;
         if let Some(guard) = &self.host_guard {

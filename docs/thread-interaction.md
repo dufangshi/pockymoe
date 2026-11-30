@@ -260,6 +260,12 @@ Since 0.12.48, completion subscriptions on executable messages always deliver to
 
 Unsupported active steering is rejected without enqueueing. Accepted steering targets that specific turn; failures or a replaced/finished turn remain held, never silently becoming a continuation or steering a replacement turn. Retries reuse the original route. Existing unpinned steering from older versions retains its previous behavior.
 
+### Mid-turn steering across harnesses
+
+A harness advertises mid-turn steering through `capabilities.turns.steer`. Native Codex and native Claude deliver steers over their direct protocols, and ACP harnesses that declare `_meta.steering.supported` receive `_session/steering` (with Claude's `promptRequired` follow-up when foreground work is waiting on a background task).
+
+Google Antigravity (`agy acp`) does not advertise `_meta.steering.supported`, so its adapter (`AntigravityAdapter`) enables `turns.steer` with concurrent-prompt steering: `send_input` writes a second `session/prompt` to the active ACP session, which causes `agy` to settle the previous prompt with `end_turn` immediately and continue the running turn under the steered request. Pockymoe tracks pending prompts inside the active turn loop so the turn finishes only when the last pending prompt responds (using its stop reason), rejects late steers once the last prompt has already settled (`conflict:`), cancels all in-flight prompts on `session/cancel`, and relies on the Supervisor's recorded steer item because `agy` emits no `user_message_chunk` echo. Unverified ACP harnesses do not enable concurrent-prompt steering.
+
 Inbox remains passive by default. Peer direct/steer is reserved for urgent correction or unblocking, with `--kind task|question --interrupt-reason REASON`; use `queue --kind task` for assignments. Completion notification delivery is always inbox. Claude `CronCreate` / `/loop` can independently wake its native session while the harness process remains alive; that is not an automatic completion callback. See [scheduled history recovery](claude-scheduled-history.md) for visibility and persistence limits.
 
 ## Delayed unread inbox reminders
