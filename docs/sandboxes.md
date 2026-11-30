@@ -50,7 +50,7 @@ Field shapes beyond the shared ones:
 | `spec.memoryBytes` | 64 MiB to 1 TiB |
 | `spec.pids` | 16 to 65536 |
 | `spec.nofile` | 64 to 1048576 |
-| `createdAt`, `issuedAt`, `revokedAt` | No later than the verifier's clock plus 5 minutes |
+| `createdAt`, `issuedAt`, `revokedAt` | When a verifier first accepts the record, no later than its clock plus 5 minutes; stored records are not checked against the clock again |
 
 `provisionerDeviceId` and `spec` are both set, or both `null` for a sandbox that
 no provisioner deploys. The `spec` limits are those of
@@ -79,12 +79,16 @@ as for an attachment the device owner signs.
 revision and of the chain's head, and the chain must contain the pin. A
 provisioner therefore acts for the org only while its owner is an admin. The
 check returns the owner's roster entry. An org has one provisioner: among the
-delegations that verify, that no verified `provisioner` revocation ends and
-whose device certificate verifies under the owner's key (the verifier supplies
-that check), the one with the highest `createdAt`, and on a tie the lower
-`provisionerHash`. Designating another device replaces the previous one. A
-`provisioner` revocation needs an admin of the head when it is new, and stays
-valid after its signer leaves.
+delegations the verifier admitted that still verify, that no admitted
+`provisioner` revocation ends and whose device certificate verifies under the
+owner's key (the verifier supplies that check), the one with the highest
+`createdAt`, and on a tie the lower `provisionerHash`. Designating another
+device replaces the previous one.
+
+A `provisioner` revocation is admitted only from an admin of the head, so a
+removed admin cannot end the current provisioner. Once admitted it is a
+tombstone keyed by `(orgId, provisionerHash)`; the selection takes only
+tombstones, never unverified revocations.
 
 **Sandbox revision on its own.** An admin-signed revision verifies by itself.
 Its signer must be an admin of the pinned revision and of the head, and the
@@ -98,9 +102,10 @@ holds a history: the revisions from the newest admin-signed one, oldest first.
 The first must verify on its own. Each later one must be the next revision,
 name the one before it, keep the `orgId`, `sandboxId` and `deviceId`
 (`sandbox_record_mismatch`), and not go back in `issuedAt`. It is either
-admin-signed or a **hand-off**: signed by the previous revision's assignee and
-changing only `assignee` (`sandbox_handoff_invalid`); the pin, projects, spec
-and provisioner stay as they are. A history holds at most 64 revisions, so at
+admin-signed or a **hand-off**: signed by the previous revision's assignee,
+giving the sandbox to another account key (`assignee.accountKeyId` must
+change) and changing nothing else (`sandbox_handoff_invalid`); the pin,
+projects, spec and provisioner stay as they are. A history holds at most 64 revisions, so at
 most 63 hand-offs follow an admin-signed revision (`sandbox_history_full`).
 The whole history is verified again against the current chain every time a
 revision is offered, so a history whose admin was removed takes no hand-off.
@@ -108,15 +113,22 @@ revision is offered, so a history whose admin was removed takes no hand-off.
 **Next revision.** Offered a record, a verifier:
 
 - refuses a revision below its history (`sandbox_record_stale`);
-- at a held revision, keeps the same record (re-signed content included), and
-  takes a different one only if it ranks higher: an admin-signed record beats
-  a hand-off, then the lower `recordHash` wins. The winner replaces the held
-  revision and drops what followed it; a loser is refused
-  (`sandbox_record_conflict`). Every verifier that sees both picks the same
-  one, in whichever order they arrive;
+- at a held revision, keeps the same record (re-signed content included).
+  Only an admin-signed record replaces a held one, dropping what followed it:
+  it always replaces a hand-off, and replaces a held admin record only if its
+  `recordHash` is lower. Anything else is refused (`sandbox_record_conflict`);
+- treats a validly signed second hand-off at a revision it holds as a hand-off
+  as a **hand-off fork**: the previous assignee signed two. It keeps the held
+  record and freezes hand-offs for that sandbox (`sandbox_handoffs_frozen`)
+  until an admin signs a newer revision. The head's assignee can still revoke.
+  A forged alternative is only refused and freezes nothing;
 - takes a higher admin-signed revision on its own, even if it skips revisions
-  or names another branch, and starts a new history with it;
+  or names another branch, starts a new history with it and lifts a freeze;
 - otherwise takes a hand-off that directly follows the head.
+
+Admin tooling always signs the head's revision plus one and never re-signs a
+revision it already signed. Two admin records with one revision then come only
+from two admins acting at once, and every verifier keeps the lower hash.
 
 **Sandbox revocation.** `subjectId` is `{sandboxId}/{revision}`. It verifies
 when it is signed:
@@ -124,14 +136,15 @@ when it is signed:
 - by an admin of `rosterRevision`, who must also be an admin of the head when
   the revocation is new, so a removed admin cannot close a sandbox; or
 - by the assignee of the verifier's held head, naming that head's revision
-  (the history is verified against the chain). Whoever lost the sandbox, by
-  their own hand-off or by an admin's reassignment, cannot revoke it.
+  (the history is verified against the chain, without the org gate, so this
+  also works while the org is frozen). Whoever lost the sandbox, by their own
+  hand-off or by an admin's reassignment, cannot revoke it. A closed org has
+  ended every sandbox record already, so there is nothing left to revoke.
 
-A verifier that accepts one keeps it as a tombstone for the sandbox ID, even if
-a newer revision arrives later: it is not checked again, and every later
-revision and history of that sandbox is refused (`org_revoked`). The
-provisioner applies the same check, against its own history, before it deletes
-anything.
+A verifier that accepts one keeps it as a tombstone keyed by
+`(orgId, sandboxId)`, even if a newer revision arrives later: it is not checked
+again, and every later revision and history of that sandbox is refused
+(`org_revoked`).
 
 A relay that reorders an assignee's revocation and a concurrent admin
 reassignment can make verifiers disagree: those that saw the revocation first
@@ -148,6 +161,12 @@ The records cannot prove these, so whoever takes a record checks them:
   hold).
 - **Device IDs.** The relay accepts a record's `deviceId` only for a device it
   allocated to that sandbox and org, so a record cannot claim another device.
+- **What a revocation does.** The provisioner checks a `sandbox` revocation
+  as above, against its own history, before it acts. A tombstone from the
+  assignee makes it stop the container and mark the sandbox closed; it keeps
+  the volumes. It deletes the volumes only for an admin's `sandbox`
+  revocation, or when an admin confirms the deletion. So an assignee's
+  "Delete" stops and closes the sandbox, and removing its data needs an admin.
 
 ## Dokploy provider
 

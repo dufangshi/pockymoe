@@ -57,7 +57,7 @@ export type OrgErrorCode =
   | 'roster_gap' | 'roster_broken' | 'org_fork' | 'roster_pin_mismatch' | 'roster_below_pin' | 'org_closed'
   | 'org_frozen' | 'org_mismatch' | 'roster_revision_unknown' | 'roster_too_long' | 'org_revoked'
   | 'sandbox_record_mismatch' | 'sandbox_record_stale' | 'sandbox_record_conflict' | 'sandbox_handoff_invalid'
-  | 'sandbox_history_full' | 'sandbox_assignee_not_member' | 'org_record_future';
+  | 'sandbox_history_full' | 'sandbox_assignee_not_member' | 'org_record_future' | 'sandbox_handoffs_frozen';
 export class OrgError extends Error {
   constructor(readonly code: OrgErrorCode, readonly revision?: number) { super(revision === undefined ? code : `${code} at revision ${revision}`); }
 }
@@ -356,9 +356,14 @@ const RECORD_KEYS = {
   ceiling: ['threadAccess', 'workspaceAccess', 'canCreateThreads'],
   spec: ['preset', 'cpuMillis', 'memoryBytes', 'pids', 'nofile', 'image'],
 };
-function notFuture(t: number, now: number) {
+/** For a record accepted now, no later than the verifier's clock plus the skew; stored records are not checked again. */
+function notFuture(t: number, now: number, admission: 'new' | 'stored') {
   field(validTime(t));
-  if (t > now + MAX_CLOCK_SKEW_MS) throw new OrgError('org_record_future');
+  if (admission === 'new' && t > now + MAX_CLOCK_SKEW_MS) throw new OrgError('org_record_future');
+}
+/** `sandbox_record_conflict`; `handOffFork` when it is a validly signed second hand-off, which freezes hand-offs. */
+export class SandboxConflict extends OrgError {
+  constructor(readonly handOffFork: boolean) { super('sandbox_record_conflict'); }
 }
 
 /** P's owner must be an admin of the pinned revision and of the head; `createdAt` no later than `now` plus the skew. Answers the owner's roster entry, under whose key P's device certificate is checked. */
@@ -367,7 +372,7 @@ export async function verifyProvisionerIn(chain: VerifiedChain, d: ProvisionerDe
   field(exactKeys(d, RECORD_KEYS.provisioner));
   tooLarge(d);
   field(validUuid(d.orgId) && validToken(d.deviceId) && validB64(d.ownerAccountKeyId, 32) && pinShape(d.rosterPin) && validToken(d.connectionLabel));
-  notFuture(d.createdAt, now);
+  notFuture(d.createdAt, now, admission);
   grantGate(chain, d.orgId, admission);
   chain.checkPin(d.rosterPin);
   await verifyAdminSigned(chain, d.rosterPin.revision, d.ownerAccountKeyId, orgInputs.provisioner(d), d.signature, true);
@@ -378,31 +383,32 @@ export async function verifyProvisionerIn(chain: VerifiedChain, d: ProvisionerDe
 async function verifyAdminRevocation(chain: VerifiedChain, r: OrgRevocation, admission: 'new' | 'stored', now: number) {
   if (r.version !== 1) throw new OrgError('org_record_version');
   field(exactKeys(r, RECORD_KEYS.revocation) && validUuid(r.orgId) && validRevision(r.rosterRevision));
-  notFuture(r.revokedAt, now);
+  notFuture(r.revokedAt, now, admission);
   if (r.orgId !== chain.orgId) throw new OrgError('org_mismatch');
   await verifyAdminSigned(chain, r.rosterRevision, r.signerAccountKeyId, orgInputs.revocation(r), r.signature, admission === 'new');
 }
 
-/** A `provisioner` revocation: `subjectId` is the delegation's `provisionerHash`. */
+/** A `provisioner` revocation: `subjectId` is the delegation's `provisionerHash`. Admit new ones with `'new'` (an admin of the head) and keep them as tombstones keyed by `(orgId, subjectId)`. */
 export async function verifyProvisionerRevocationIn(chain: VerifiedChain, r: OrgRevocation, admission: 'new' | 'stored' = 'new', now = Date.now()) {
   field(r.kind === 'provisioner' && validB64(r.subjectId, 32));
   await verifyAdminRevocation(chain, r, admission, now);
 }
+/** Whether admitted `provisioner` tombstones end the delegation with `hash` in `orgId`. */
+export const provisionerRevoked = (tombstones: OrgRevocation[], orgId: string, hash: string) =>
+  tombstones.some((r) => r.kind === 'provisioner' && r.orgId === orgId && r.subjectId === hash);
 
 /**
- * The org's one provisioner: the newest delegation that verifies, that no verified `provisioner` revocation ends and
- * whose device `certified` accepts (its certificate under the owner's key); equal times take the lower hash.
+ * The org's one provisioner among admitted delegations: the newest that still verifies, that no admitted tombstone
+ * ends and whose device `certified` accepts (its certificate under the owner's key); equal times take the lower hash.
  */
-export async function currentProvisioner(chain: VerifiedChain, delegations: ProvisionerDelegation[], revocations: OrgRevocation[] = [],
+export async function currentProvisioner(chain: VerifiedChain, delegations: ProvisionerDelegation[], tombstones: OrgRevocation[] = [],
   now = Date.now(), certified: (d: ProvisionerDelegation, owner: OrgAccount) => boolean | Promise<boolean> = () => true) {
-  const ended = new Set<string>();
-  for (const r of revocations) { try { await verifyProvisionerRevocationIn(chain, r, 'stored', now); ended.add(r.subjectId); } catch { /* not one */ } }
   let best: { d: ProvisionerDelegation; hash: string } | null = null;
   for (const d of delegations) {
     let owner: OrgAccount;
     try { owner = await verifyProvisionerIn(chain, d, 'stored', now); } catch { continue; }
     const h = await provisionerHash(d);
-    if (ended.has(h) || !await certified(d, owner)) continue;
+    if (provisionerRevoked(tombstones, d.orgId, h) || !await certified(d, owner)) continue;
     if (!best || d.createdAt > best.d.createdAt || (d.createdAt === best.d.createdAt && h < best.hash)) best = { d, hash: h };
   }
   return best?.d ?? null;
@@ -418,7 +424,7 @@ const specShape = (s: SandboxSpec) => exactKeys(s, RECORD_KEYS.spec) && (s.prese
   && Number.isInteger(s.pids) && s.pids >= 16 && s.pids <= 65536
   && Number.isInteger(s.nofile) && s.nofile >= 64 && s.nofile <= 1048576 && validToken(s.image);
 
-async function checkSandboxShape(r: SandboxRecord, now: number) {
+async function checkSandboxShape(r: SandboxRecord, admission: 'new' | 'stored', now: number) {
   if (r.version !== 1) throw new OrgError('org_record_version');
   field(exactKeys(r, RECORD_KEYS.sandbox) && exactKeys(r.assignee, RECORD_KEYS.account));
   tooLarge(r);
@@ -434,7 +440,7 @@ async function checkSandboxShape(r: SandboxRecord, now: number) {
       && typeof p.requireApproval === 'boolean');
     field(r.projects.slice(0, i).every((q) => q.projectId !== p.projectId && q.attachmentId !== p.attachmentId));
   });
-  notFuture(r.issuedAt, now);
+  notFuture(r.issuedAt, now, admission);
   field(validB64(r.signerAccountKeyId, 32));
 }
 
@@ -446,96 +452,106 @@ function adminSigner(chain: VerifiedChain, r: SandboxRecord) {
 
 /** One admin-signed revision on its own (`verify_sandbox_record`). A hand-off verifies only after its predecessor. */
 export async function verifySandboxRecordIn(chain: VerifiedChain, r: SandboxRecord, admission: 'new' | 'stored' = 'new', now = Date.now()) {
-  await checkSandboxShape(r, now);
-  grantGate(chain, r.orgId, admission);
+  await recordInner(chain, r, admission, now, true);
+}
+/** `gate: false` skips the org gate, for an assignee's revocation (it only narrows, so it counts in a frozen org). */
+async function recordInner(chain: VerifiedChain, r: SandboxRecord, admission: 'new' | 'stored', now: number, gate: boolean) {
+  await checkSandboxShape(r, admission, now);
+  if (gate) grantGate(chain, r.orgId, admission);
+  else if (r.orgId !== chain.orgId) throw new OrgError('org_mismatch');
   chain.checkPin(r.rosterPin);
   await verifyAdminSigned(chain, r.rosterPin.revision, r.signerAccountKeyId, orgInputs.sandbox(r), r.signature, true);
 }
 
-const sameAccount = (a: OrgAccount, b: OrgAccount) => a.userId === b.userId && a.label === b.label && a.accountKeyId === b.accountKeyId && a.accountPublicKey === b.accountPublicKey;
-/** Only `assignee` changed (beyond the fields every revision changes). Compares field by field, so key order does not matter. */
+/** Gives the sandbox to another account key and changes nothing else (beyond the fields every revision changes). */
 function onlyAssigneeDiffers(prev: SandboxRecord, next: SandboxRecord) {
   const rest = (r: SandboxRecord) => JSON.stringify([r.provisionerDeviceId, r.rosterPin.revision, r.rosterPin.rosterHash,
     r.projects.map((p) => [p.attachmentId, p.projectId, p.ceiling.threadAccess, p.ceiling.workspaceAccess, p.ceiling.canCreateThreads, p.requireApproval]),
     r.spec && [r.spec.preset, r.spec.cpuMillis, r.spec.memoryBytes, r.spec.pids, r.spec.nofile, r.spec.image]]);
-  return !sameAccount(prev.assignee, next.assignee) && rest(prev) === rest(next);
+  return prev.assignee.accountKeyId !== next.assignee.accountKeyId && rest(prev) === rest(next);
 }
 function sameSandbox(a: SandboxRecord, b: SandboxRecord) {
   if (a.orgId !== b.orgId || a.sandboxId !== b.sandboxId || a.deviceId !== b.deviceId) throw new OrgError('sandbox_record_mismatch');
 }
 
-/** `next` directly follows `prev`: next revision, `prevHash` naming it, admin-signed or a hand-off by `prev`'s assignee. */
-async function verifyNext(chain: VerifiedChain, prev: SandboxRecord, next: SandboxRecord, admission: 'new' | 'stored', now: number) {
-  await checkSandboxShape(next, now);
+/** `next` directly follows `prev`: next revision, `prevHash` naming it, admin-signed or a hand-off by `prev`'s assignee to another key. */
+async function verifyNext(chain: VerifiedChain, prev: SandboxRecord, next: SandboxRecord, admission: 'new' | 'stored', now: number, gate: boolean) {
+  await checkSandboxShape(next, admission, now);
   sameSandbox(prev, next);
   if (next.revision !== prev.revision + 1 || next.prevHash !== await sandboxRecordHash(prev)) throw new OrgError('sandbox_handoff_invalid');
   field(next.issuedAt >= prev.issuedAt);
-  if (adminSigner(chain, next)) return verifySandboxRecordIn(chain, next, admission, now);
+  if (adminSigner(chain, next)) return recordInner(chain, next, admission, now, gate);
   if (next.signerAccountKeyId !== prev.assignee.accountKeyId) throw new OrgError('org_signer_not_admin');
   if (!onlyAssigneeDiffers(prev, next)) throw new OrgError('sandbox_handoff_invalid');
-  grantGate(chain, next.orgId, admission);
+  if (gate) grantGate(chain, next.orgId, admission);
   chain.checkPin(next.rosterPin);
   await signatureOk(prev.assignee.accountPublicKey, orgInputs.sandbox(next), next.signature);
 }
 
-/** Whether `tombstones` (sandbox revocations this verifier accepted through `verifySandboxRevocationIn`, never unverified input) end the sandbox. */
-export const sandboxRevoked = (tombstones: OrgRevocation[], sandboxId: string) =>
-  tombstones.some((r) => r.kind === 'sandbox' && r.subjectId.split('/')[0] === sandboxId && r.subjectId.includes('/'));
+/** Whether `tombstones` (sandbox revocations accepted through `verifySandboxRevocationIn`, keyed by `(orgId, sandboxId)`) end the sandbox. */
+export const sandboxRevoked = (tombstones: OrgRevocation[], orgId: string, sandboxId: string) =>
+  tombstones.some((r) => r.kind === 'sandbox' && r.orgId === orgId && r.subjectId.includes('/') && r.subjectId.split('/')[0] === sandboxId);
 
 /** Revisions oldest first from an admin-signed one, each directly following the one before; answers the newest (`verify_sandbox_history`). */
 export async function verifySandboxHistory(chain: VerifiedChain, records: SandboxRecord[], tombstones: OrgRevocation[] = [], admission: 'new' | 'stored' = 'new', now = Date.now()) {
+  return historyInner(chain, records, tombstones, admission, now, true);
+}
+async function historyInner(chain: VerifiedChain, records: SandboxRecord[], tombstones: OrgRevocation[], admission: 'new' | 'stored', now: number, gate: boolean) {
   const first = records[0];
   if (!first) throw new OrgError('org_record_invalid');
   if (records.length > MAX_SANDBOX_HISTORY) throw new OrgError('sandbox_history_full');
-  if (sandboxRevoked(tombstones, first.sandboxId)) throw new OrgError('org_revoked');
-  await verifySandboxRecordIn(chain, first, admission, now);
-  for (let i = 1; i < records.length; i++) await verifyNext(chain, records[i - 1]!, records[i]!, admission, now);
+  if (sandboxRevoked(tombstones, first.orgId, first.sandboxId)) throw new OrgError('org_revoked');
+  await recordInner(chain, first, admission, now, gate);
+  for (let i = 1; i < records.length; i++) await verifyNext(chain, records[i - 1]!, records[i]!, admission, now, gate);
   return records.at(-1)!;
 }
 
-/** At one revision: an admin-signed record beats a hand-off, then the lower record hash wins. True when `a` beats `b`. */
-async function outranks(chain: VerifiedChain, a: SandboxRecord, b: SandboxRecord) {
-  const aa = adminSigner(chain, a), ba = adminSigner(chain, b);
-  if (aa !== ba) return aa;
-  return await sandboxRecordHash(a) < await sandboxRecordHash(b);
-}
-
-export type SandboxUpdate = { kind: 'unchanged' } | { kind: 'advanced'; history: SandboxRecord[] };
+export type SandboxUpdate = { kind: 'unchanged' } | { kind: 'advanced'; history: SandboxRecord[]; handOffsFrozen: boolean };
 
 /**
- * Offer `next` against the held `history`, verified again against the current chain (`verify_sandbox_update`):
- * below the history is stale; at a held revision the same record is unchanged and a different one replaces it (and
- * what followed) only if it outranks it; a higher admin-signed revision starts a new history; otherwise it must
- * directly follow, within `MAX_SANDBOX_HISTORY`.
+ * Offer `next` against the held `history`, verified again against the current chain (`verify_sandbox_update`).
+ * Below the history is stale. At a held revision only an admin-signed record replaces the held one (against a held
+ * admin record, only with a lower hash); a validly signed second hand-off throws `SandboxConflict(true)` and the holder
+ * freezes hand-offs. A higher admin-signed revision starts a new history and lifts the freeze; otherwise a hand-off
+ * must directly follow the head, while hand-offs are not frozen, within `MAX_SANDBOX_HISTORY`.
  */
 export async function verifySandboxUpdate(chain: VerifiedChain, history: SandboxRecord[], next: SandboxRecord, tombstones: OrgRevocation[] = [],
-  admission: 'new' | 'stored' = 'new', now = Date.now()): Promise<SandboxUpdate> {
+  handOffsFrozen = false, admission: 'new' | 'stored' = 'new', now = Date.now()): Promise<SandboxUpdate> {
   const head = await verifySandboxHistory(chain, history, tombstones, admission, now);
-  await checkSandboxShape(next, now);
+  await checkSandboxShape(next, admission, now);
   sameSandbox(head, next);
   const first = history[0]!;
   if (next.revision < first.revision) throw new OrgError('sandbox_record_stale');
+  const admin = adminSigner(chain, next);
   if (next.revision <= head.revision) {
-    const held = history[next.revision - first.revision]!;
+    const k = next.revision - first.revision;
+    const held = history[k]!;
     if (await sandboxRecordHash(next) === await sandboxRecordHash(held)) return { kind: 'unchanged' };
-    if (!await outranks(chain, next, held)) throw new OrgError('sandbox_record_conflict');
+    const heldAdmin = adminSigner(chain, held);
+    if (!admin) {
+      if (!heldAdmin && k >= 1) {
+        await verifyNext(chain, history[k - 1]!, next, admission, now, true);
+        throw new SandboxConflict(true);
+      }
+      throw new SandboxConflict(false);
+    }
+    if (heldAdmin && await sandboxRecordHash(next) >= await sandboxRecordHash(held)) throw new SandboxConflict(false);
   }
-  if (adminSigner(chain, next)) {
+  if (admin) {
     await verifySandboxRecordIn(chain, next, admission, now);
-    return { kind: 'advanced', history: [next] };
+    return { kind: 'advanced', history: [next], handOffsFrozen: false };
   }
-  const k = Math.max(0, next.revision - first.revision);
-  const prev = k >= 1 ? history[k - 1] : undefined;
-  if (!prev) throw new OrgError('sandbox_handoff_invalid');
-  await verifyNext(chain, prev, next, admission, now);
-  if (k + 1 > MAX_SANDBOX_HISTORY) throw new OrgError('sandbox_history_full');
-  return { kind: 'advanced', history: [...history.slice(0, k), next] };
+  if (next.revision !== head.revision + 1) throw new OrgError('sandbox_handoff_invalid');
+  if (handOffsFrozen) throw new OrgError('sandbox_handoffs_frozen');
+  await verifyNext(chain, head, next, admission, now, true);
+  if (history.length + 1 > MAX_SANDBOX_HISTORY) throw new OrgError('sandbox_history_full');
+  return { kind: 'advanced', history: [...history, next], handOffsFrozen: false };
 }
 
 /**
  * A `sandbox` revocation, subject `{sandboxId}/{revision}` (`verify_sandbox_revocation`): by an admin (of the head
- * when new), or by the assignee of the held head, naming its revision. Once accepted it is a tombstone, even after a
- * newer revision.
+ * when new), or by the assignee of the held head, naming its revision (no org gate, so it counts in a frozen org).
+ * Once accepted it is a tombstone, even after a newer revision.
  */
 export async function verifySandboxRevocationIn(chain: VerifiedChain, sandboxId: string, history: SandboxRecord[], r: OrgRevocation,
   admission: 'new' | 'stored' = 'new', now = Date.now()) {
@@ -544,16 +560,15 @@ export async function verifySandboxRevocationIn(chain: VerifiedChain, sandboxId:
   const match = /^([A-Za-z0-9_-]{22})\/([1-9][0-9]*)$/.exec(r.subjectId);
   const revision = match ? Number(match[2]) : NaN;
   field(!!match && validB64(match[1]!, 16) && Number.isSafeInteger(revision) && match[1] === sandboxId);
-  const first = history[0];
   const head = history.at(-1);
   const held = head && head.revision === revision && head.assignee.accountKeyId === r.signerAccountKeyId ? head : undefined;
   if (!held) return verifyAdminRevocation(chain, r, admission, now);
   field(exactKeys(r, RECORD_KEYS.revocation) && validUuid(r.orgId) && validRevision(r.rosterRevision));
-  notFuture(r.revokedAt, now);
+  notFuture(r.revokedAt, now, admission);
   if (r.orgId !== chain.orgId) throw new OrgError('org_mismatch');
   if (!chain.rosterAt(r.rosterRevision)) throw new OrgError('roster_revision_unknown');
-  await verifySandboxHistory(chain, history, [], admission, now);
-  if (first!.sandboxId !== sandboxId) throw new OrgError('sandbox_record_mismatch');
+  await historyInner(chain, history, [], admission, now, false);
+  if (history[0]!.sandboxId !== sandboxId) throw new OrgError('sandbox_record_mismatch');
   await signatureOk(held.assignee.accountPublicKey, orgInputs.revocation(r), r.signature);
 }
 

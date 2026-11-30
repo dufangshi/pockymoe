@@ -109,9 +109,15 @@ pub enum OrgError {
     SandboxMismatch,
     /// A sandbox revision is lower than the held one.
     SandboxStale,
-    /// A different sandbox record with the held revision: records are not
-    /// chained, so the first one held stays.
-    SandboxConflict,
+    /// A different sandbox record with a held revision that may not replace
+    /// it. `hand_off_fork`: it is a validly signed second hand-off at that
+    /// revision, so the holder freezes hand-offs until an admin signs a newer
+    /// revision.
+    SandboxConflict {
+        hand_off_fork: bool,
+    },
+    /// Hand-offs are frozen after a hand-off fork.
+    HandOffsFrozen,
     /// A revision the assignee signed is not the next one, or changes more
     /// than `assignee`.
     HandOff,
@@ -155,7 +161,8 @@ impl OrgError {
             Self::NoRoute => "project_peer_no_channel",
             Self::SandboxMismatch => "sandbox_record_mismatch",
             Self::SandboxStale => "sandbox_record_stale",
-            Self::SandboxConflict => "sandbox_record_conflict",
+            Self::SandboxConflict { .. } => "sandbox_record_conflict",
+            Self::HandOffsFrozen => "sandbox_handoffs_frozen",
             Self::HandOff => "sandbox_handoff_invalid",
             Self::SandboxHistoryFull => "sandbox_history_full",
             Self::NotMember => "sandbox_assignee_not_member",
@@ -1357,9 +1364,12 @@ pub fn verify_approval(
 // ---------------------------------------------------------------------------
 // Provisioner delegations and sandbox records
 
-fn not_future(t: i64, now: i64, name: &'static str) -> OrgResult<()> {
+/// A valid time that, for a record accepted now, is not later than the
+/// verifier's clock plus the skew. Stored records are not checked against the
+/// clock again.
+fn not_future(t: i64, now: i64, admission: Admission, name: &'static str) -> OrgResult<()> {
     field(valid_time(t), name)?;
-    if t > now.saturating_add(MAX_CLOCK_SKEW_MS) {
+    if admission == Admission::New && t > now.saturating_add(MAX_CLOCK_SKEW_MS) {
         return Err(OrgError::FutureTime);
     }
     Ok(())
@@ -1383,7 +1393,7 @@ pub fn verify_provisioner<'a>(
     field(valid_revision(d.roster_pin.revision), "rosterPin")?;
     field(valid_b64(&d.roster_pin.roster_hash, 32), "rosterPin")?;
     field(valid_token(&d.connection_label), "connectionLabel")?;
-    not_future(d.created_at, now, "createdAt")?;
+    not_future(d.created_at, now, admission, "createdAt")?;
     grant_gate(chain, &d.org_id, admission)?;
     chain.check_pin(&d.roster_pin)?;
     verify_admin_signed(
@@ -1411,7 +1421,7 @@ fn verify_admin_revocation(
 ) -> OrgResult<()> {
     version(r.version)?;
     field(valid_uuid(&r.org_id), "orgId")?;
-    not_future(r.revoked_at, now, "revokedAt")?;
+    not_future(r.revoked_at, now, admission, "revokedAt")?;
     field(valid_revision(r.roster_revision), "rosterRevision")?;
     if r.org_id != chain.org_id() {
         return Err(OrgError::OrgMismatch);
@@ -1427,7 +1437,9 @@ fn verify_admin_revocation(
 }
 
 /// A `provisioner` revocation: `subjectId` is the `provisioner_hash` of the
-/// delegation it ends, and an admin signed it (of the head when it is new).
+/// delegation it ends, and an admin signed it. Admit new ones with
+/// `Admission::New`, which needs an admin of the head, and keep them as
+/// tombstones keyed by `(orgId, subjectId)` for `current_provisioner`.
 pub fn verify_provisioner_revocation(
     chain: &VerifiedChain,
     r: &OrgRevocation,
@@ -1439,29 +1451,35 @@ pub fn verify_provisioner_revocation(
     verify_admin_revocation(chain, r, admission, now)
 }
 
-/// The org's one provisioner: the newest delegation that verifies, that no
-/// verified `provisioner` revocation ends and whose device `certified` accepts
-/// (the caller checks the device certificate under the owner's key). So
-/// designating another device replaces the previous one. Equal `createdAt`
-/// falls back to the lower `provisioner_hash`, so every verifier picks the same.
+/// Whether `tombstones`, the `provisioner` revocations this verifier admitted
+/// (`verify_provisioner_revocation` with `Admission::New`, never unverified
+/// input), end the delegation with `hash` in `org_id`.
+pub fn provisioner_revoked(tombstones: &[OrgRevocation], org_id: &str, hash: &str) -> bool {
+    tombstones.iter().any(|r| {
+        r.kind == RevocationKind::Provisioner && r.org_id == org_id && r.subject_id == hash
+    })
+}
+
+/// The org's one provisioner among the delegations this verifier admitted:
+/// the newest that still verifies, that no admitted `provisioner` revocation
+/// (`tombstones`) ends and whose device `certified` accepts (the caller checks
+/// the device certificate under the owner's key). So designating another
+/// device replaces the previous one. Equal `createdAt` falls back to the lower
+/// `provisioner_hash`, so every verifier picks the same.
 pub fn current_provisioner<'a>(
     chain: &VerifiedChain,
     delegations: &'a [ProvisionerDelegation],
-    revocations: &[OrgRevocation],
+    tombstones: &[OrgRevocation],
     now: i64,
     certified: impl Fn(&ProvisionerDelegation, &OrgAccount) -> bool,
 ) -> Option<&'a ProvisionerDelegation> {
-    let ended: Vec<&str> = revocations
-        .iter()
-        .filter(|r| verify_provisioner_revocation(chain, r, Admission::Stored, now).is_ok())
-        .map(|r| r.subject_id.as_str())
-        .collect();
     delegations
         .iter()
         .filter_map(|d| {
             let owner = verify_provisioner(chain, d, Admission::Stored, now).ok()?;
             let hash = provisioner_hash(d);
-            (!ended.contains(&hash.as_str()) && certified(d, owner)).then_some((d, hash))
+            (!provisioner_revoked(tombstones, &d.org_id, &hash) && certified(d, owner))
+                .then_some((d, hash))
         })
         .min_by(|(a, ah), (b, bh)| b.created_at.cmp(&a.created_at).then_with(|| ah.cmp(bh)))
         .map(|(d, _)| d)
@@ -1486,7 +1504,7 @@ fn check_spec(s: &SandboxSpec) -> OrgResult<()> {
     field(valid_token(&s.image), "image")
 }
 
-fn check_sandbox_shape(r: &SandboxRecord, now: i64) -> OrgResult<()> {
+fn check_sandbox_shape(r: &SandboxRecord, admission: Admission, now: i64) -> OrgResult<()> {
     version(r.version)?;
     field(valid_uuid(&r.org_id), "orgId")?;
     field(valid_b64(&r.sandbox_id, 16), "sandboxId")?;
@@ -1520,7 +1538,7 @@ fn check_sandbox_shape(r: &SandboxRecord, now: i64) -> OrgResult<()> {
             "projects",
         )?;
     }
-    not_future(r.issued_at, now, "issuedAt")?;
+    not_future(r.issued_at, now, admission, "issuedAt")?;
     field(
         valid_b64(&r.signer_account_key_id, 32),
         "signerAccountKeyId",
@@ -1547,8 +1565,24 @@ pub fn verify_sandbox_record(
     admission: Admission,
     now: i64,
 ) -> OrgResult<()> {
-    check_sandbox_shape(r, now)?;
-    grant_gate(chain, &r.org_id, admission)?;
+    record_inner(chain, r, admission, now, true)
+}
+
+/// `gate: false` skips the org gate, for an assignee's revocation, which only
+/// narrows and so also counts in a frozen org.
+fn record_inner(
+    chain: &VerifiedChain,
+    r: &SandboxRecord,
+    admission: Admission,
+    now: i64,
+    gate: bool,
+) -> OrgResult<()> {
+    check_sandbox_shape(r, admission, now)?;
+    if gate {
+        grant_gate(chain, &r.org_id, admission)?;
+    } else if r.org_id != chain.org_id() {
+        return Err(OrgError::OrgMismatch);
+    }
     chain.check_pin(&r.roster_pin)?;
     verify_admin_signed(
         chain,
@@ -1560,10 +1594,10 @@ pub fn verify_sandbox_record(
     )
 }
 
-/// Whether `next` differs from `prev` only in `assignee` (and in the fields
-/// every revision changes).
+/// Whether `next` gives the sandbox to another account key and changes
+/// nothing else (beyond the fields every revision changes).
 fn only_assignee_differs(prev: &SandboxRecord, next: &SandboxRecord) -> bool {
-    next.assignee != prev.assignee
+    next.assignee.account_key_id != prev.assignee.account_key_id
         && next.provisioner_device_id == prev.provisioner_device_id
         && next.roster_pin == prev.roster_pin
         && next.projects == prev.projects
@@ -1579,15 +1613,16 @@ fn same_sandbox(a: &SandboxRecord, b: &SandboxRecord) -> OrgResult<()> {
 
 /// `next` directly follows `prev`: the next revision, naming `prev` in
 /// `prevHash`, not earlier, and either admin-signed or a hand-off by `prev`'s
-/// assignee that changes only `assignee`.
+/// assignee to another account key that changes only `assignee`.
 fn verify_next(
     chain: &VerifiedChain,
     prev: &SandboxRecord,
     next: &SandboxRecord,
     admission: Admission,
     now: i64,
+    gate: bool,
 ) -> OrgResult<()> {
-    check_sandbox_shape(next, now)?;
+    check_sandbox_shape(next, admission, now)?;
     same_sandbox(prev, next)?;
     if next.revision != prev.revision + 1
         || next.prev_hash.as_deref() != Some(sandbox_record_hash(prev).as_str())
@@ -1596,7 +1631,7 @@ fn verify_next(
     }
     field(next.issued_at >= prev.issued_at, "issuedAt")?;
     if admin_signer(chain, next) {
-        return verify_sandbox_record(chain, next, admission, now);
+        return record_inner(chain, next, admission, now, gate);
     }
     if next.signer_account_key_id != prev.assignee.account_key_id {
         return Err(OrgError::SignerNotAdmin);
@@ -1604,7 +1639,9 @@ fn verify_next(
     if !only_assignee_differs(prev, next) {
         return Err(OrgError::HandOff);
     }
-    grant_gate(chain, &next.org_id, admission)?;
+    if gate {
+        grant_gate(chain, &next.org_id, admission)?;
+    }
     chain.check_pin(&next.roster_pin)?;
     verify_signature(
         &prev.assignee.account_public_key,
@@ -1615,12 +1652,13 @@ fn verify_next(
 
 /// Whether `tombstones`, the `sandbox` revocations this verifier accepted
 /// (through `verify_sandbox_revocation`, never unverified input), end the
-/// sandbox. An accepted revocation ends it for good: it is not checked again,
-/// because an assignee's revocation needs revisions the verifier may no
-/// longer hold.
-pub fn sandbox_revoked(tombstones: &[OrgRevocation], sandbox_id: &str) -> bool {
+/// sandbox. Tombstones are keyed by `(orgId, sandboxId)`. An accepted
+/// revocation ends the sandbox for good: it is not checked again, because an
+/// assignee's revocation needs a head the verifier may no longer hold.
+pub fn sandbox_revoked(tombstones: &[OrgRevocation], org_id: &str, sandbox_id: &str) -> bool {
     tombstones.iter().any(|r| {
         r.kind == RevocationKind::Sandbox
+            && r.org_id == org_id
             && r.subject_id
                 .split_once('/')
                 .is_some_and(|(id, _)| id == sandbox_id)
@@ -1639,16 +1677,27 @@ pub fn verify_sandbox_history<'a>(
     admission: Admission,
     now: i64,
 ) -> OrgResult<&'a SandboxRecord> {
+    history_inner(chain, records, tombstones, admission, now, true)
+}
+
+fn history_inner<'a>(
+    chain: &VerifiedChain,
+    records: &'a [SandboxRecord],
+    tombstones: &[OrgRevocation],
+    admission: Admission,
+    now: i64,
+    gate: bool,
+) -> OrgResult<&'a SandboxRecord> {
     let first = records.first().ok_or(OrgError::InvalidField("revision"))?;
     if records.len() > MAX_SANDBOX_HISTORY {
         return Err(OrgError::SandboxHistoryFull);
     }
-    if sandbox_revoked(tombstones, &first.sandbox_id) {
+    if sandbox_revoked(tombstones, &first.org_id, &first.sandbox_id) {
         return Err(OrgError::Revoked);
     }
-    verify_sandbox_record(chain, first, admission, now)?;
+    record_inner(chain, first, admission, now, gate)?;
     for pair in records.windows(2) {
-        verify_next(chain, &pair[0], &pair[1], admission, now)?;
+        verify_next(chain, &pair[0], &pair[1], admission, now, gate)?;
     }
     Ok(records.last().expect("not empty"))
 }
@@ -1658,32 +1707,32 @@ pub fn verify_sandbox_history<'a>(
 pub enum SandboxUpdate {
     /// The record is already held.
     Unchanged,
-    /// Hold this history instead: an admin-signed revision starts a new one,
-    /// a hand-off extends or replaces a tail of the held one.
-    Advanced(Vec<SandboxRecord>),
-}
-
-/// The preference between two different records with one revision: an
-/// admin-signed record beats a hand-off, then the lower `sandbox_record_hash`
-/// wins. Every verifier holding both picks the same one, whatever the order
-/// they arrived in.
-fn rank(chain: &VerifiedChain, r: &SandboxRecord) -> (bool, String) {
-    (!admin_signer(chain, r), sandbox_record_hash(r))
+    /// Hold this history instead: an admin-signed revision starts a new one
+    /// and lifts a hand-off freeze; a hand-off extends the held one.
+    Advanced {
+        history: Vec<SandboxRecord>,
+        hand_offs_frozen: bool,
+    },
 }
 
 /// Offer `next` against `history`, the held revisions (oldest first, from an
 /// admin-signed one), which are verified again against the current chain, so
-/// a history whose admin was removed takes no hand-off.
+/// a history whose admin was removed takes no hand-off. `hand_offs_frozen` is
+/// the holder's flag from an earlier hand-off fork.
 ///
 /// - A revision below the history is stale (`sandbox_record_stale`).
-/// - At a held revision, the same record is `Unchanged`; a different one
-///   replaces the held one and everything after it only if it ranks higher
-///   (`rank`) and verifies there; otherwise it is refused
-///   (`sandbox_record_conflict`).
-/// - A higher admin-signed revision verifies on its own and may skip
-///   revisions.
-/// - Otherwise it must directly follow the head (a hand-off), and the history
-///   may not grow past `MAX_SANDBOX_HISTORY`.
+/// - At a held revision the same record is `Unchanged`. Only an admin-signed
+///   record replaces a held one (and drops what followed it): any hand-off,
+///   or an admin record whose `sandbox_record_hash` is not lower than a held
+///   admin record's, is refused (`sandbox_record_conflict`). A validly signed
+///   second hand-off at a revision held as a hand-off is a fork
+///   (`hand_off_fork: true`): the holder keeps its record and freezes
+///   hand-offs.
+/// - A higher admin-signed revision verifies on its own, may skip revisions,
+///   starts a new history and lifts the freeze.
+/// - Otherwise it must be a hand-off directly following the head, hand-offs
+///   must not be frozen (`sandbox_handoffs_frozen`), and the history may not
+///   grow past `MAX_SANDBOX_HISTORY`.
 ///
 /// Every revision keeps the org, sandbox and device; a sandbox in
 /// `tombstones` is refused.
@@ -1692,11 +1741,12 @@ pub fn verify_sandbox_update(
     history: &[SandboxRecord],
     next: &SandboxRecord,
     tombstones: &[OrgRevocation],
+    hand_offs_frozen: bool,
     admission: Admission,
     now: i64,
 ) -> OrgResult<SandboxUpdate> {
     let head = verify_sandbox_history(chain, history, tombstones, admission, now)?;
-    check_sandbox_shape(next, now)?;
+    check_sandbox_shape(next, admission, now)?;
     same_sandbox(head, next)?;
     let first = &history[0];
     if next.revision < first.revision {
@@ -1709,26 +1759,49 @@ pub fn verify_sandbox_update(
         if sandbox_record_hash(next) == sandbox_record_hash(held) {
             return Ok(SandboxUpdate::Unchanged);
         }
-        if rank(chain, next) >= rank(chain, held) {
-            return Err(OrgError::SandboxConflict);
+        let held_admin = admin_signer(chain, held);
+        if !admin {
+            // A hand-off never replaces a held record. A second valid one
+            // after the same revision is the previous assignee equivocating.
+            if !held_admin && k >= 1 {
+                verify_next(chain, &history[k - 1], next, admission, now, true)?;
+                return Err(OrgError::SandboxConflict {
+                    hand_off_fork: true,
+                });
+            }
+            return Err(OrgError::SandboxConflict {
+                hand_off_fork: false,
+            });
+        }
+        if held_admin && sandbox_record_hash(next) >= sandbox_record_hash(held) {
+            return Err(OrgError::SandboxConflict {
+                hand_off_fork: false,
+            });
         }
     }
     if admin {
         verify_sandbox_record(chain, next, admission, now)?;
-        return Ok(SandboxUpdate::Advanced(vec![next.clone()]));
+        return Ok(SandboxUpdate::Advanced {
+            history: vec![next.clone()],
+            hand_offs_frozen: false,
+        });
     }
-    // A hand-off: it follows the revision before its own.
-    let k = next.revision.saturating_sub(first.revision) as usize;
-    let Some(prev) = k.checked_sub(1).and_then(|i| history.get(i)) else {
+    if next.revision != head.revision + 1 {
         return Err(OrgError::HandOff);
-    };
-    verify_next(chain, prev, next, admission, now)?;
-    if k + 1 > MAX_SANDBOX_HISTORY {
+    }
+    if hand_offs_frozen {
+        return Err(OrgError::HandOffsFrozen);
+    }
+    verify_next(chain, head, next, admission, now, true)?;
+    if history.len() + 1 > MAX_SANDBOX_HISTORY {
         return Err(OrgError::SandboxHistoryFull);
     }
-    let mut kept = history[..k].to_vec();
+    let mut kept = history.to_vec();
     kept.push(next.clone());
-    Ok(SandboxUpdate::Advanced(kept))
+    Ok(SandboxUpdate::Advanced {
+        history: kept,
+        hand_offs_frozen: false,
+    })
 }
 
 /// A `sandbox` revocation of `sandbox_id`, subject `{sandboxId}/{revision}`:
@@ -1736,14 +1809,15 @@ pub fn verify_sandbox_update(
 /// - signed by an admin: of `rosterRevision`, and of the head when it is new,
 ///   so a removed admin cannot close a sandbox; or
 /// - signed by the assignee of the verifier's held head, naming that head's
-///   revision (`history`, verified against the chain). Someone who lost the
+///   revision (`history`, verified against the chain; the org gate does not
+///   apply, so it also counts while the org is frozen). Someone who lost the
 ///   sandbox, by a hand-off or an admin's reassignment, cannot revoke it.
 ///
-/// Once accepted it is a tombstone for the sandbox (`sandbox_revoked`), even if
-/// a newer revision arrives later. A relay that reorders an assignee's
-/// revocation and a concurrent reassignment can make verifiers disagree;
-/// admins see the tombstone and can create a new sandbox. The provisioner
-/// applies the same check before it deletes anything.
+/// Once accepted it is a tombstone keyed by `(orgId, sandboxId)`
+/// (`sandbox_revoked`), even if a newer revision arrives later. A relay that
+/// reorders an assignee's revocation and a concurrent reassignment can make
+/// verifiers disagree; admins see the tombstone and can create a new sandbox.
+/// The provisioner applies the same check before it acts on one.
 pub fn verify_sandbox_revocation(
     chain: &VerifiedChain,
     sandbox_id: &str,
@@ -1776,7 +1850,7 @@ pub fn verify_sandbox_revocation(
         return verify_admin_revocation(chain, r, admission, now);
     };
     field(valid_uuid(&r.org_id), "orgId")?;
-    not_future(r.revoked_at, now, "revokedAt")?;
+    not_future(r.revoked_at, now, admission, "revokedAt")?;
     field(valid_revision(r.roster_revision), "rosterRevision")?;
     if r.org_id != chain.org_id() {
         return Err(OrgError::OrgMismatch);
@@ -1784,7 +1858,7 @@ pub fn verify_sandbox_revocation(
     if chain.roster_at(r.roster_revision).is_none() {
         return Err(OrgError::RevisionNotInChain);
     }
-    verify_sandbox_history(chain, history, &[], admission, now)?;
+    history_inner(chain, history, &[], admission, now, false)?;
     if history[0].sandbox_id != sandbox_id {
         return Err(OrgError::SandboxMismatch);
     }

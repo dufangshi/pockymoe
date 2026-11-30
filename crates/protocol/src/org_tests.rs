@@ -471,6 +471,8 @@ fn org_vectors() -> Value {
     });
     // An admin's reassignment at revision 2, competing with the hand-off.
     let competing = admin_next(&sb1, |r| r.assignee = account("admin2"));
+    // A second hand-off of revision 1 by its assignee: a fork, never a replacement.
+    let rival = hand_off(&sb1, "admin2", "member");
     let sandbox_entry = |r: &SandboxRecord| {
         let mut e = entry(r, sandbox_signing_input(r));
         e["recordHash"] = json!(sandbox_record_hash(r));
@@ -513,6 +515,7 @@ fn org_vectors() -> Value {
             "now": NOW,
             "records": [sandbox_entry(&sb1), sandbox_entry(&sb2), sandbox_entry(&sb3)],
             "competing": sandbox_entry(&competing),
+            "rivalHandOff": sandbox_entry(&rival),
             "assigneeRevocation": entry(&assignee_revocation, revocation_signing_input(&assignee_revocation)),
             "adminRevocation": entry(&admin_sandbox_revocation, revocation_signing_input(&admin_sandbox_revocation)),
         },
@@ -595,10 +598,14 @@ fn vectors_reproduce_in_all_three_fixture_files() {
             &sandboxes[..2],
             &competing,
             &[],
+            false,
             Admission::New,
             NOW
         ),
-        Ok(SandboxUpdate::Advanced(vec![competing.clone()]))
+        Ok(SandboxUpdate::Advanced {
+            history: vec![competing.clone()],
+            hand_offs_frozen: false
+        })
     );
     assert_eq!(
         verify_sandbox_update(
@@ -606,10 +613,29 @@ fn vectors_reproduce_in_all_three_fixture_files() {
             std::slice::from_ref(&competing),
             &sandboxes[1],
             &[],
+            false,
             Admission::New,
             NOW
         ),
-        Err(OrgError::SandboxConflict)
+        Err(OrgError::SandboxConflict {
+            hand_off_fork: false
+        })
+    );
+    let rival: SandboxRecord =
+        parse(&fixture["sandbox"]["rivalHandOff"]["record"].to_string()).unwrap();
+    assert_eq!(
+        verify_sandbox_update(
+            &chain,
+            &sandboxes[..2],
+            &rival,
+            &[],
+            false,
+            Admission::New,
+            NOW
+        ),
+        Err(OrgError::SandboxConflict {
+            hand_off_fork: true
+        })
     );
     for name in ["assigneeRevocation", "adminRevocation"] {
         let r: OrgRevocation = parse(&fixture["sandbox"][name]["record"].to_string()).unwrap();
@@ -641,7 +667,15 @@ fn vectors_reproduce_in_all_three_fixture_files() {
     let negative: SandboxRecord =
         parse(&fixture["negative"]["sandboxHandOffChangingProjects"].to_string()).unwrap();
     assert_eq!(
-        verify_sandbox_update(&chain, &sandboxes[..1], &negative, &[], Admission::New, NOW),
+        verify_sandbox_update(
+            &chain,
+            &sandboxes[..1],
+            &negative,
+            &[],
+            false,
+            Admission::New,
+            NOW
+        ),
         Err(OrgError::HandOff)
     );
 }
@@ -1731,7 +1765,14 @@ fn error_codes_are_stable() {
     );
     assert_eq!(OrgError::SandboxMismatch.code(), "sandbox_record_mismatch");
     assert_eq!(OrgError::SandboxStale.code(), "sandbox_record_stale");
-    assert_eq!(OrgError::SandboxConflict.code(), "sandbox_record_conflict");
+    assert_eq!(
+        OrgError::SandboxConflict {
+            hand_off_fork: true
+        }
+        .code(),
+        "sandbox_record_conflict"
+    );
+    assert_eq!(OrgError::HandOffsFrozen.code(), "sandbox_handoffs_frozen");
     assert_eq!(OrgError::HandOff.code(), "sandbox_handoff_invalid");
     assert_eq!(RevocationKind::Sandbox.as_str(), "sandbox");
     assert_eq!(RevocationKind::Provisioner.as_str(), "provisioner");
@@ -1748,13 +1789,14 @@ fn update(
     history: &[SandboxRecord],
     next: &SandboxRecord,
 ) -> OrgResult<SandboxUpdate> {
-    verify_sandbox_update(chain, history, next, &[], Admission::New, NOW)
+    verify_sandbox_update(chain, history, next, &[], false, Admission::New, NOW)
 }
 
 fn advanced(records: &[&SandboxRecord]) -> OrgResult<SandboxUpdate> {
-    Ok(SandboxUpdate::Advanced(
-        records.iter().map(|r| (*r).clone()).collect(),
-    ))
+    Ok(SandboxUpdate::Advanced {
+        history: records.iter().map(|r| (*r).clone()).collect(),
+        hand_offs_frozen: false,
+    })
 }
 
 /// r4: admin2 hands the org to the outsider, so admin2's records lapse.
@@ -1828,8 +1870,8 @@ fn the_newest_live_certified_delegation_is_the_provisioner() {
     newer.device_id = "device-provisioner-2".into();
     newer.signature = sign("admin2", &provisioner_signing_input(&newer));
     let removed = delegation("founder", 2, T0 + 99_000);
-    let future = delegation("admin2", 3, NOW + MAX_CLOCK_SKEW_MS + 1);
-    let all = [old.clone(), removed, newer.clone(), future];
+    // Delegations are admitted (with the clock check) before they get here.
+    let all = [old.clone(), removed, newer.clone()];
     assert_eq!(
         current_provisioner(&chain, &all, &[], NOW, any),
         Some(&newer)
@@ -1860,11 +1902,29 @@ fn the_newest_live_certified_delegation_is_the_provisioner() {
         current_provisioner(&chain, &all, std::slice::from_ref(&end), NOW, any),
         Some(&old)
     );
-    let mut forged = end.clone();
-    forged.signature = sign("member", &revocation_signing_input(&forged));
+    // Tombstones are keyed by org and delegation hash.
+    let mut elsewhere = end.clone();
+    elsewhere.org_id = OTHER_ORG.into();
     assert_eq!(
-        current_provisioner(&chain, &all, &[forged], NOW, any),
+        current_provisioner(&chain, &all, &[elsewhere], NOW, any),
         Some(&newer)
+    );
+    assert!(provisioner_revoked(
+        std::slice::from_ref(&end),
+        ORG,
+        &provisioner_hash(&newer)
+    ));
+    // A removed admin's revocation is not admitted, so it never becomes one.
+    let by_removed = revocation(
+        RevocationKind::Provisioner,
+        &provisioner_hash(&newer),
+        T0 + 9600,
+        "founder",
+        2,
+    );
+    assert_eq!(
+        verify_provisioner_revocation(&chain, &by_removed, Admission::New, NOW),
+        Err(OrgError::SignerNotAdmin)
     );
     // Equal times pick the same one whatever the order.
     let mut tie = newer.clone();
@@ -2205,6 +2265,7 @@ fn the_assignee_hands_off_only_the_assignee_to_the_next_revision() {
             std::slice::from_ref(&r1),
             &r2,
             &[],
+            false,
             Admission::New,
             NOW
         ),
@@ -2250,7 +2311,7 @@ fn a_history_whose_admin_left_takes_no_hand_off() {
 }
 
 #[test]
-fn at_one_revision_an_admin_record_beats_a_hand_off_in_any_order() {
+fn at_one_revision_only_an_admin_record_replaces_a_held_one() {
     let chain = chain();
     let r1 = sandbox();
     let h2 = hand_off(&r1, "outsider", "member");
@@ -2268,30 +2329,37 @@ fn at_one_revision_an_admin_record_beats_a_hand_off_in_any_order() {
     // Admin record held first: the hand-off and anything built on it lose.
     assert_eq!(
         update(&chain, std::slice::from_ref(&a2), &h2),
-        Err(OrgError::SandboxConflict)
+        Err(OrgError::SandboxConflict {
+            hand_off_fork: false
+        })
     );
     assert_eq!(
         update(&chain, &[r1.clone(), a2.clone()], &h2),
-        Err(OrgError::SandboxConflict)
+        Err(OrgError::SandboxConflict {
+            hand_off_fork: false
+        })
     );
     assert_eq!(
         update(&chain, &[r1.clone(), a2.clone()], &h3),
         Err(OrgError::HandOff)
     );
-    // Two hand-offs at one revision: the lower hash wins either way.
+    // Two hand-offs at one revision: neither replaces the other; the second
+    // valid one is a fork that freezes hand-offs.
     let other = hand_off(&r1, "admin2", "member");
-    let (low, high) = if sandbox_record_hash(&h2) < sandbox_record_hash(&other) {
-        (&h2, &other)
-    } else {
-        (&other, &h2)
-    };
+    for (held, offered) in [(&h2, &other), (&other, &h2)] {
+        assert_eq!(
+            update(&chain, &[r1.clone(), held.clone()], offered),
+            Err(OrgError::SandboxConflict {
+                hand_off_fork: true
+            })
+        );
+    }
+    // A forged second hand-off is only refused.
+    let mut forged = other.clone();
+    forged.signature = sign("admin2", &sandbox_signing_input(&forged));
     assert_eq!(
-        update(&chain, &[r1.clone(), high.clone()], low),
-        advanced(&[&r1, low])
-    );
-    assert_eq!(
-        update(&chain, &[r1.clone(), low.clone()], high),
-        Err(OrgError::SandboxConflict)
+        update(&chain, &[r1.clone(), h2.clone()], &forged),
+        Err(OrgError::BadSignature)
     );
     // Two admin records: the lower hash wins either way.
     let b2 = admin_next(&r1, |r| r.assignee = account("founder"));
@@ -2306,7 +2374,9 @@ fn at_one_revision_an_admin_record_beats_a_hand_off_in_any_order() {
     );
     assert_eq!(
         update(&chain, std::slice::from_ref(low), high),
-        Err(OrgError::SandboxConflict)
+        Err(OrgError::SandboxConflict {
+            hand_off_fork: false
+        })
     );
 }
 
@@ -2392,7 +2462,7 @@ fn hand_offs_since_the_last_admin_revision_are_capped() {
         };
         let next = hand_off(prev, to, by);
         match update(&chain, &history, &next).unwrap() {
-            SandboxUpdate::Advanced(h) => history = h,
+            SandboxUpdate::Advanced { history: h, .. } => history = h,
             SandboxUpdate::Unchanged => unreachable!(),
         }
     }
@@ -2559,8 +2629,8 @@ fn an_accepted_sandbox_revocation_is_a_tombstone() {
     let r1 = sandbox();
     let r2 = hand_off(&r1, "outsider", "member");
     let tomb = [sandbox_revocation(1, "member", T0)];
-    assert!(sandbox_revoked(&tomb, &sandbox_id()));
-    assert!(!sandbox_revoked(&tomb, &B64.encode([8u8; 16])));
+    assert!(sandbox_revoked(&tomb, ORG, &sandbox_id()));
+    assert!(!sandbox_revoked(&tomb, ORG, &B64.encode([8u8; 16])));
     // Even though the member's revocation would no longer verify against a
     // history with their hand-off, the tombstone holds.
     assert_eq!(
@@ -2569,6 +2639,7 @@ fn an_accepted_sandbox_revocation_is_a_tombstone() {
             std::slice::from_ref(&r1),
             &r2,
             &tomb,
+            false,
             Admission::New,
             NOW
         ),
@@ -2591,7 +2662,11 @@ fn an_accepted_sandbox_revocation_is_a_tombstone() {
         "admin2",
         3,
     )];
-    assert!(!sandbox_revoked(&other_kind, &sandbox_id()));
+    assert!(!sandbox_revoked(&other_kind, ORG, &sandbox_id()));
+    // Tombstones are keyed by org too.
+    let mut elsewhere = tomb[0].clone();
+    elsewhere.org_id = OTHER_ORG.into();
+    assert!(!sandbox_revoked(&[elsewhere], ORG, &sandbox_id()));
 }
 
 #[test]
@@ -2646,4 +2721,111 @@ fn sandbox_records_round_trip_as_camel_case_json() {
     assert_eq!(d["connectionLabel"], "dokploy-main");
     assert_eq!(d["ownerAccountKeyId"], json!(kid("admin2")));
     assert!(sandbox_signing_input(&r).contains("\nsmall\n1500\n4294967296\n4096\n65536\n"));
+}
+
+#[test]
+fn a_former_assignee_cannot_grind_a_rival_hand_off() {
+    // The member hands off to the outsider, who hands back; the member then
+    // re-signs revision 2 to a key of their own, ground for a low hash.
+    let chain = chain();
+    let r1 = sandbox();
+    let h2 = hand_off(&r1, "outsider", "member");
+    let h3 = hand_off(&h2, "member", "outsider");
+    let history = [r1.clone(), h2.clone(), h3.clone()];
+    let ground = (0..32)
+        .map(|i| {
+            sign_sandbox(
+                next_of(&r1, |r| {
+                    r.assignee = account("admin2");
+                    r.assignee.label = format!("grind-{i}");
+                }),
+                "member",
+            )
+        })
+        .min_by_key(sandbox_record_hash)
+        .unwrap();
+    assert_eq!(
+        update(&chain, &history, &ground),
+        Err(OrgError::SandboxConflict {
+            hand_off_fork: true
+        })
+    );
+    // The holder froze hand-offs: the next one waits for an admin.
+    let h4 = hand_off(&h3, "outsider", "member");
+    assert_eq!(
+        verify_sandbox_update(&chain, &history, &h4, &[], true, Admission::New, NOW),
+        Err(OrgError::HandOffsFrozen)
+    );
+    // The head's assignee can still revoke.
+    verify_sandbox_revocation(
+        &chain,
+        &sandbox_id(),
+        &history,
+        &sandbox_revocation(3, "member", T0),
+        Admission::New,
+        NOW,
+    )
+    .unwrap();
+    // An admin's newer revision lifts the freeze.
+    let a4 = admin_next(&h3, |_| {});
+    assert_eq!(
+        verify_sandbox_update(&chain, &history, &a4, &[], true, Admission::New, NOW),
+        advanced(&[&a4])
+    );
+    // A hand-off that changes only the label or user ID is not a hand-off.
+    for edit in [
+        (|r: &mut SandboxRecord| r.assignee.label = "renamed".into()) as fn(&mut SandboxRecord),
+        |r: &mut SandboxRecord| r.assignee.user_id = "user-renamed".into(),
+    ] {
+        let same_key = sign_sandbox(next_of(&h3, edit), "member");
+        assert_eq!(update(&chain, &history, &same_key), Err(OrgError::HandOff));
+    }
+}
+
+#[test]
+fn stored_records_are_not_checked_against_the_clock() {
+    let chain = chain();
+    let ahead = NOW + MAX_CLOCK_SKEW_MS + 1;
+    let r1 = sandbox_with(|r| r.issued_at = ahead);
+    assert_eq!(
+        verify_sandbox_record(&chain, &r1, Admission::New, NOW),
+        Err(OrgError::FutureTime)
+    );
+    verify_sandbox_record(&chain, &r1, Admission::Stored, NOW).unwrap();
+    let h2 = hand_off(&r1, "outsider", "member");
+    verify_sandbox_history(&chain, &[r1.clone(), h2], &[], Admission::Stored, NOW).unwrap();
+    let d = delegation("admin2", 3, ahead);
+    assert_eq!(
+        verify_provisioner(&chain, &d, Admission::New, NOW),
+        Err(OrgError::FutureTime)
+    );
+    verify_provisioner(&chain, &d, Admission::Stored, NOW).unwrap();
+    let r = sandbox_revocation(1, "admin2", ahead);
+    assert_eq!(
+        verify_sandbox_revocation(&chain, &sandbox_id(), &[], &r, Admission::New, NOW),
+        Err(OrgError::FutureTime)
+    );
+    verify_sandbox_revocation(&chain, &sandbox_id(), &[], &r, Admission::Stored, NOW).unwrap();
+}
+
+#[test]
+fn an_assignee_revokes_in_a_frozen_org() {
+    let mut frozen = chain();
+    frozen.mark_forked(3);
+    let r1 = sandbox();
+    let by_assignee = sandbox_revocation(1, "member", T0);
+    verify_sandbox_revocation(
+        &frozen,
+        &sandbox_id(),
+        std::slice::from_ref(&r1),
+        &by_assignee,
+        Admission::New,
+        NOW,
+    )
+    .unwrap();
+    // The history itself takes nothing new while frozen.
+    assert_eq!(
+        verify_sandbox_history(&frozen, std::slice::from_ref(&r1), &[], Admission::New, NOW),
+        Err(OrgError::OrgFrozen)
+    );
 }
