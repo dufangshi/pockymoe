@@ -2131,3 +2131,54 @@ async fn an_expired_attachment_answers_no_org_state_request() {
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert!(org_state_request(&w.f.state, DEVICE, &ask).await.is_none());
 }
+
+#[tokio::test]
+async fn a_workspace_project_member_reads_the_device_owner_key() {
+    let w = World::new("project-owner-account", true).await;
+    let f = &w.f;
+    let path = format!("/relay/devices/{DEVICE}/owner-account");
+    let first = w.add("member", ProjectRole::Contributor).await;
+    let a = attachment(
+        &w.org,
+        &w.project,
+        "outsider",
+        1,
+        Some("ws-api"),
+        ("control", "write", true),
+        true,
+        &w.genesis,
+    );
+    assert_eq!(w.attach(&a).await.0, StatusCode::CREATED);
+    // Waiting for the owner's approval gives nothing, not even the key.
+    assert_eq!(
+        f.call(Method::GET, &path, "member", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    f.ok(
+        Method::PUT,
+        &format!("/relay/attachments/{}/approvals", a.attachment_id),
+        "outsider",
+        Some(json!({"approvals": [v(&approval(&a, &first, "outsider"))]})),
+    )
+    .await;
+    // A member with only a workspace-scope row reads the owner's public key.
+    let (status, body) = f.call(Method::GET, &path, "member", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["accountKeyId"], kid("outsider"));
+    // An org member outside the project, and anyone once it is detached, get nothing.
+    assert_eq!(
+        f.call(Method::GET, &path, "admin2", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    f.ok(
+        Method::DELETE,
+        &format!("/relay/attachments/{}", a.attachment_id),
+        "outsider",
+        None,
+    )
+    .await;
+    assert_eq!(
+        f.call(Method::GET, &path, "member", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+}

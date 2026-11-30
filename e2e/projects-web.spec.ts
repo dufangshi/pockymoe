@@ -1,5 +1,6 @@
 import { test, expect, type Locator, type Page } from '@playwright/test';
-import { fixture, ok, UNLOCK_DIALOG, unlock, type Account, type Fixture } from './helpers/account-key-fixture';
+import { mkdir, readFile } from 'node:fs/promises';
+import { fixture, ok, sendPrompt, UNLOCK_DIALOG, unlock, type Account, type Fixture } from './helpers/account-key-fixture';
 import { selectControl } from './selectControl';
 
 // No auth material enters traces, videos or automatic failure screenshots.
@@ -212,6 +213,123 @@ test('projects: the owner attaches a bound device with approval, approves the me
     await member.page.reload();
     await expect(prompt).toHaveCount(0, { timeout: 30_000 });
     void orgId;
+  } finally {
+    await f.close();
+  }
+});
+
+test('projects: a workspace attachment lets the member work in that workspace only', async ({ browser }, info) => {
+  test.skip(info.project.name !== 'desktop-chromium', 'One browser project (focused E2E)');
+  test.setTimeout(600_000);
+  const f = await fixture(browser, info);
+  try {
+    const owner = await f.account('ws-owner');
+    const member = await f.account('ws-member');
+    const { projectId } = await orgWithMember(f, owner, member);
+    // Two workspaces with a thread each; only the second goes into the project.
+    const device = await f.device(owner, 1);
+    const path = `${f.root}/workspace-1-api`;
+    await mkdir(path, { recursive: true });
+    const api = ok(await f.api(device.api + '/workspaces', 'POST', { label: 'API workspace', absPath: path }, owner.cookie), 'Second workspace');
+    const started = ok(await f.api(device.api + '/threads/start', 'POST', { workspaceId: api.id, model: 'fake', title: 'API thread' }, owner.cookie), 'Second thread');
+    const apiThread: string = started.thread?.id ?? started.id;
+    const other = ok(await f.api(device.api + '/workspaces', 'GET', undefined, owner.cookie), 'Workspaces').find((w: any) => w.id !== api.id);
+    await f.bind(owner, device);
+    const name = 'Signed device 1';
+
+    const page = owner.page;
+    await page.goto(`${f.base}/desktop/devices/${device.id}?tab=access`);
+    await page.getByTestId('device-projects').getByRole('button', { name: 'Add to project…', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: `Add ${name} to a project` });
+    await selectControl(page, dialog.getByRole('combobox', { name: 'Project' }).or(dialog.locator('button[aria-haspopup="listbox"]')).first(), { label: 'Web' });
+    await dialog.getByRole('radio', { name: 'Workspaces', exact: true }).click();
+    await dialog.getByRole('checkbox', { name: 'API workspace', exact: true }).check();
+    await dialog.getByRole('radio', { name: 'Work', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Review', exact: true }).click();
+    await expect(dialog.getByTestId('attach-review')).toContainText('can read and work in the conversations of API workspace on Signed device 1.');
+    await dialog.getByRole('button', { name: 'Sign and attach', exact: true }).click();
+    const card = page.locator('[data-testid="device-attachment"][data-project="Web"]');
+    await signed(page, owner, card);
+    await expect(card).toContainText('Workspace API workspace');
+    await expect(card.locator('[data-state^="device-"]')).toHaveCount(0);
+    await expect(card.locator(`[data-testid="attachment-member"][data-member="${member.username}"]`)).toHaveAttribute('data-state', 'live');
+
+    // The owner changes the access (screenshot of the change window), keeping it as it is.
+    if (process.env.E2E_SCREENS) {
+      for (const mode of ['light', 'dark'] as const) {
+        await page.evaluate((mode) => localStorage.setItem('remote-codex-theme-mode', mode), mode);
+        await page.reload();
+        await page.locator('[data-testid="device-attachment"][data-project="Web"]').getByRole('button', { name: 'More actions for Web', exact: true }).click();
+        await page.getByRole('menuitem', { name: 'Change access…', exact: true }).click();
+        const change = page.getByRole('dialog', { name: `Change access of Web on ${name}` });
+        await expect(change.getByTestId('attach-choose')).toBeVisible();
+        await expect(change.getByRole('radio', { name: 'API workspace' })).toBeChecked();
+        await page.screenshot({ path: `${process.env.E2E_SCREENS}/projects-change-access-desktop-classic-${mode}.png`, fullPage: true });
+        await change.getByRole('button', { name: 'Cancel', exact: true }).click();
+      }
+      await page.evaluate(() => localStorage.setItem('remote-codex-theme-mode', 'light'));
+    }
+
+    // The fork choice, as the Access tab shows it when the relay serves fork evidence
+    // (screenshots only: the shared interop vectors' org, whose revision 3 was signed twice).
+    if (process.env.E2E_SCREENS) {
+      const vectors = JSON.parse(await readFile('apps/supervisor-web/src/lib/fixtures/accountKeyVectors.json', 'utf8')).org;
+      const rosters = vectors.rosters.map((r: any) => r.record);
+      const forkOrg = rosters[0].orgId;
+      await page.route(`**/relay/devices/${device.id}/attachments`, async (route) => {
+        const response = await route.fetch();
+        const body = await response.json();
+        const live = body.attachments.find((a: any) => a.status === 'live');
+        await route.fulfill({ response, json: { ...body, orgId: forkOrg, attachments: [{ ...live, orgId: forkOrg, record: undefined, members: [] }] } });
+      });
+      await page.route(`**/relay/orgs/${forkOrg}/state`, (route) => route.fulfill({ json: { orgId: forkOrg, state: 'frozen', frozenAtRevision: 3, rosters, forks: [vectors.fork.record], revocations: [], memberships: [] } }));
+      for (const mode of ['light', 'dark'] as const) {
+        await page.evaluate((mode) => localStorage.setItem('remote-codex-theme-mode', mode), mode);
+        await page.reload();
+        const fork = page.getByTestId('attachment-fork');
+        await expect(fork.getByTestId('fork-branch')).toHaveCount(2);
+        await page.screenshot({ path: `${process.env.E2E_SCREENS}/projects-fork-choice-desktop-classic-${mode}.png`, fullPage: true });
+        await fork.getByTestId('fork-branch').nth(1).getByRole('button', { name: 'Follow this list', exact: true }).click();
+        const confirm = page.getByRole('dialog', { name: /Follow this admin list/ }).or(page.getByRole('alertdialog', { name: /Follow this admin list/ })).first();
+        await expect(confirm).toBeVisible();
+        await page.screenshot({ path: `${process.env.E2E_SCREENS}/projects-fork-confirm-desktop-classic-${mode}.png`, fullPage: true });
+        await confirm.getByRole('button', { name: 'Cancel', exact: true }).click();
+      }
+      await page.unrouteAll({ behavior: 'ignoreErrors' });
+      await page.evaluate(() => localStorage.setItem('remote-codex-theme-mode', 'light'));
+    }
+
+    // The member opens the attached workspace from the Devices page and prompts its thread.
+    await expect.poll(async () => (await f.api(`/relay/access?deviceId=${device.id}&workspaceId=${api.id}`, 'GET', undefined, member.cookie)).data?.source, { timeout: 20_000 }).toBe('project');
+    await member.page.goto(`${f.base}/desktop/devices`);
+    const entry = member.page.locator(`[data-testid="project-device-entry"][data-device="${name}"]`);
+    await expect(entry).toContainText('Workspace API workspace');
+    await entry.getByRole('link', { name: 'Open', exact: true }).click();
+    await expect(member.page).toHaveURL(new RegExp(`/devices/${device.id}/threads\\?workspaceId=${api.id}`));
+    const unlockDialog = member.page.getByRole('dialog', { name: UNLOCK_DIALOG });
+    const threadLink = member.page.getByRole('link', { name: /API thread/ }).first();
+    await expect(threadLink.or(unlockDialog).first()).toBeVisible({ timeout: 40_000 });
+    if (await unlockDialog.isVisible()) await unlock(member.page, member.password);
+    await expect(threadLink).toBeVisible({ timeout: 40_000 });
+    await expect(member.page.getByText('Signed thread 1')).toHaveCount(0);
+    await threadLink.click();
+    await expect(member.page).toHaveURL(new RegExp(`/devices/${device.id}/threads/${apiThread}`));
+    await expect(member.page.getByTestId('thread-project-badge').first()).toContainText('Web');
+    await sendPrompt(member.page, 'WS-MEMBER-OK');
+
+    // The device's other workspace and its thread stay closed to the member.
+    const outside = await f.api(`/relay/access?deviceId=${device.id}&workspaceId=${other.id}`, 'GET', undefined, member.cookie);
+    expect(outside.status).toBeGreaterThanOrEqual(400);
+    const outsideThread = await f.api(`/relay/access?deviceId=${device.id}&threadId=${device.thread}`, 'GET', undefined, member.cookie);
+    expect(outsideThread.status).toBeGreaterThanOrEqual(400);
+    await member.page.goto(device.url);
+    await expect(member.page.getByRole('textbox', { name: 'Prompt', exact: true })).toHaveCount(0, { timeout: 30_000 });
+    await expect(member.page.getByText('Signed thread 1', { exact: true })).toHaveCount(0);
+    await member.page.goto(`${f.base}/devices/${device.id}/workspaces`);
+    await expect(member.page.getByText('Signed workspace 1', { exact: true })).toHaveCount(0, { timeout: 30_000 });
+    await member.page.goto(`${f.base}/devices/${device.id}/threads?workspaceId=${other.id}`);
+    await expect(member.page.getByText('Signed thread 1', { exact: true })).toHaveCount(0, { timeout: 30_000 });
+    void projectId;
   } finally {
     await f.close();
   }
