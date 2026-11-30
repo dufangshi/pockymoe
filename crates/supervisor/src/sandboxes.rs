@@ -1294,7 +1294,6 @@ pub(crate) struct CreateInput {
     pub record: Value,
     #[serde(default)]
     pub rosters: Vec<Value>,
-    pub device_token: String,
     pub relay_url: String,
     #[serde(default)]
     pub web_origin: Option<String>,
@@ -1308,11 +1307,8 @@ pub(crate) enum Job {
     Start(String),
     Stop(String),
     Rebuild(String),
-    Reassign {
-        sandbox_id: String,
-        deployment: SandboxDeploymentInput,
-        keep_work: bool,
-    },
+    /// Use the device token the relay delivered, if one is there.
+    Token(String),
     Reconcile,
 }
 
@@ -1363,51 +1359,25 @@ pub(crate) async fn create(
             return Ok((prov.connection_id, true));
         }
         tx.execute(
-            "INSERT INTO provisioned_sandboxes(sandbox_id,org_id,resource_id,history_json,relay_url,web_origin,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",
-            params![r.sandbox_id, r.org_id, resource, serde_json::to_string(&vec![r.clone()])?, input.relay_url, input.web_origin, now],
+            "INSERT INTO provisioned_sandboxes(sandbox_id,org_id,resource_id,history_json,relay_url,web_origin,name,awaiting_token,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'create',?8,?8)",
+            params![r.sandbox_id, r.org_id, resource, serde_json::to_string(&vec![r.clone()])?, input.relay_url, input.web_origin, input.name, now],
         )?;
         tx.commit()?;
         Ok((prov.connection_id, false))
     })?;
-    let manager = state.environments.sandboxes();
+    let _ = connection_id;
+    let dto = state.environments.sandboxes().get(&resource).ok();
     if existing {
-        let dto = manager.get(&resource).ok();
-        return Ok((json!({"sandbox": dto}), None));
+        return Ok((
+            json!({"sandbox": dto, "awaitingToken": dto.is_none()}),
+            Some(Job::Token(r.sandbox_id)),
+        ));
     }
-    let (limits, image) = limits_of(&r)?;
-    let created = manager
-        .create(&CreateSandboxResourceRequest {
-            sandbox_id: resource.clone(),
-            connection_id,
-            name: input.name.clone(),
-            size: None,
-            limits: Some(limits),
-            image: Some(image),
-            deployment: SandboxDeploymentInput {
-                relay_server_url: input.relay_url.clone(),
-                relay_agent_token: input.device_token.clone(),
-                web_origin: input.web_origin.clone(),
-                account_key: r.assignee.account_public_key.clone(),
-                sandbox_record: encode_record(&r)?,
-            },
-        })
-        .await;
-    let created = match created {
-        Ok(dto) => dto,
-        Err(error) => {
-            // Nothing was deployed; the request can be repeated.
-            state.db.with(|c| {
-                c.execute(
-                    "DELETE FROM provisioned_sandboxes WHERE sandbox_id=?1",
-                    [&r.sandbox_id],
-                )?;
-                Ok(())
-            })?;
-            return Err(provider_error(error));
-        }
-    };
-    send_state(state, &r.sandbox_id, &created, "create");
-    Ok((json!({"sandbox": created}), Some(Job::Start(r.sandbox_id))))
+    // Deployed once the relay delivers the device's token (`accept_token`).
+    Ok((
+        json!({"sandbox": null, "awaitingToken": true}),
+        Some(Job::Token(r.sandbox_id)),
+    ))
 }
 
 /// The provisioner's sandbox, its verified head, and whether `p` is an admin
@@ -1459,6 +1429,9 @@ pub(crate) fn lifecycle(
     let Some(head) = head else {
         return owner_trust::reject(409, "sandbox_record_unverified");
     };
+    if state.environments.sandboxes().get(&h.resource_id).is_err() {
+        return owner_trust::reject(409, "sandbox_awaiting_token");
+    }
     if let Some(image) = &input.image {
         if head.spec.as_ref().map(|s| &s.image) != Some(image) {
             return owner_trust::reject(400, "sandbox_image_not_in_record");
@@ -1480,12 +1453,18 @@ pub(crate) struct RecordInput {
     #[serde(default)]
     pub rosters: Vec<Value>,
     #[serde(default)]
-    pub device_token: Option<String>,
-    #[serde(default)]
     pub keep_workspace: bool,
     /// Membership certificates naming a hand-off's new assignee.
     #[serde(default)]
     pub memberships: Vec<Value>,
+}
+
+fn update_name(advanced: bool) -> &'static str {
+    if advanced {
+        "advanced"
+    } else {
+        "unchanged"
+    }
 }
 
 /// `PUT /api/transport/sandboxes/{id}/record`: an admin's revision, or the
@@ -1533,26 +1512,30 @@ pub(crate) async fn put_record(
     let h = state.db.with(|c| held(c, id))?.unwrap_or(h);
     let head = h.history.last().cloned().context("empty sandbox history")?;
     let manager = state.environments.sandboxes();
-    let dto = manager.get(&h.resource_id).map_err(provider_error)?;
-    let update = if advanced { "advanced" } else { "unchanged" };
+    let dto = match manager.get(&h.resource_id) {
+        Ok(dto) => dto,
+        // Not deployed yet: the token's arrival deploys the head.
+        Err(_) => {
+            return Ok((
+                json!({"sandbox": null, "update": update_name(advanced), "reassigning": false}),
+                Some(Job::Token(h.sandbox_id)),
+            ))
+        }
+    };
+    let update = update_name(advanced);
     if dto.account_key != head.assignee.account_public_key {
-        let Some(token) = input.device_token.clone() else {
-            return owner_trust::reject(400, "sandbox_device_token_required");
-        };
-        let deployment = SandboxDeploymentInput {
-            relay_server_url: h.relay_url.clone(),
-            relay_agent_token: token,
-            web_origin: h.web_origin.clone(),
-            account_key: head.assignee.account_public_key.clone(),
-            sandbox_record: encode_record(&head)?,
-        };
+        // A fresh state for the new assignee once the relay delivers the
+        // rotated token (`accept_token`).
+        state.db.with(|c| {
+            c.execute(
+                "UPDATE provisioned_sandboxes SET awaiting_token='reassign',keep_work=?2,updated_at=?3 WHERE sandbox_id=?1",
+                params![h.sandbox_id, input.keep_workspace, now],
+            )?;
+            Ok(())
+        })?;
         return Ok((
             json!({"sandbox": dto, "update": update, "reassigning": true}),
-            Some(Job::Reassign {
-                sandbox_id: h.sandbox_id,
-                deployment,
-                keep_work: input.keep_workspace,
-            }),
+            Some(Job::Token(h.sandbox_id)),
         ));
     }
     let (limits, image) = limits_of(&head)?;
@@ -1759,11 +1742,178 @@ fn head_of(state: &Supervisor, id: &str) -> Result<(Held, SandboxRecord)> {
     Ok((h, head))
 }
 
+// ---------------------------------------------------------------------------
+// Device tokens (`relay.sandbox-token`)
+
+type Tokens = std::sync::Mutex<std::collections::HashMap<(String, String), String>>;
+static TOKENS: std::sync::OnceLock<Tokens> = std::sync::OnceLock::new();
+
+fn token_key(state: &Supervisor, sandbox_id: &str) -> (String, String) {
+    (
+        state.config.database_url.to_string_lossy().into_owned(),
+        sandbox_id.to_owned(),
+    )
+}
+
+/// The one way a device token reaches this provisioner: the relay sends it
+/// over P's tunnel, never through a browser. It is kept in memory until a
+/// create or reassignment hands it to `SandboxManager` (which keeps it in the
+/// private sidecar), and acknowledged only then, so the relay delivers it again
+/// after a restart. Answers whether the frame named a sandbox P holds.
+pub(crate) fn accept_token(state: &Arc<Supervisor>, message: &Value) -> bool {
+    let (Some(sandbox_id), Some(token)) = (
+        message["sandboxId"].as_str(),
+        message["deviceToken"].as_str(),
+    ) else {
+        return false;
+    };
+    let held = state
+        .db
+        .with(|c| held(c, sandbox_id))
+        .ok()
+        .flatten()
+        .is_some();
+    if !held || token.is_empty() || token.len() > 4096 {
+        return false;
+    }
+    TOKENS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert(token_key(state, sandbox_id), token.to_owned());
+    spawn(state, Some(Job::Token(sandbox_id.to_owned())));
+    true
+}
+
+fn ack_token(state: &Supervisor, sandbox_id: &str) {
+    TOKENS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .remove(&token_key(state, sandbox_id));
+    crate::peer_link::send_to_relay(
+        state,
+        json!({"type": "relay.sandbox-token.ack", "sandboxId": sandbox_id}),
+    );
+}
+
+/// Deploy what waits for a token: a new sandbox, or a reassignment to the
+/// head's assignee. A token for a sandbox that waits for none is acknowledged
+/// and dropped (the running container keeps the one it has).
+async fn use_token(state: &Supervisor, sandbox_id: &str) {
+    let Some(token) = TOKENS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .get(&token_key(state, sandbox_id))
+        .cloned()
+    else {
+        return;
+    };
+    let row = state.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT awaiting_token,name,keep_work,closed_at IS NOT NULL FROM provisioned_sandboxes WHERE sandbox_id=?1",
+            [sandbox_id],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, bool>(2)?, r.get::<_, bool>(3)?)),
+        )
+        .optional()?)
+    });
+    let Ok(Some((awaiting, name, keep_work, closed))) = row else {
+        return;
+    };
+    let Ok((h, head)) = head_of(state, sandbox_id) else {
+        return;
+    };
+    if closed || awaiting.is_none() {
+        ack_token(state, sandbox_id);
+        return;
+    }
+    let connection = state
+        .db
+        .with(|c| Ok(delegation_row(c)?.map(|(_, connection)| connection)));
+    let manager = state.environments.sandboxes();
+    let deployment = |record: &SandboxRecord| -> Result<SandboxDeploymentInput> {
+        Ok(SandboxDeploymentInput {
+            relay_server_url: h.relay_url.clone(),
+            relay_agent_token: token.clone(),
+            web_origin: h.web_origin.clone(),
+            account_key: record.assignee.account_public_key.clone(),
+            sandbox_record: encode_record(record)?,
+        })
+    };
+    let (operation, result) = if awaiting.as_deref() == Some("create") {
+        let result = async {
+            let connection_id = connection?.context("this device is no longer the provisioner")?;
+            let (limits, image) = limits_of(&head)?;
+            let created = manager
+                .create(&CreateSandboxResourceRequest {
+                    sandbox_id: h.resource_id.clone(),
+                    connection_id,
+                    name,
+                    size: None,
+                    limits: Some(limits),
+                    image: Some(image),
+                    deployment: deployment(&head)?,
+                })
+                .await?;
+            send_state(state, sandbox_id, &created, "create");
+            // The token is in the sidecar now.
+            clear_awaiting(state, sandbox_id)?;
+            ack_token(state, sandbox_id);
+            manager.start(&h.resource_id).await
+        }
+        .await;
+        ("start", result)
+    } else {
+        let result = async {
+            let (limits, image) = limits_of(&head)?;
+            let deployment = deployment(&head)?;
+            manager
+                .respec(&h.resource_id, &limits, &image, &deployment.sandbox_record)
+                .await?;
+            let reassigned = manager
+                .reassign(
+                    &h.resource_id,
+                    &ReassignSandboxResourceRequest {
+                        deployment,
+                        keep_work,
+                    },
+                )
+                .await?;
+            // Only now is the token in the sidecar; a failure keeps it here
+            // and the request pending for another attempt.
+            clear_awaiting(state, sandbox_id)?;
+            ack_token(state, sandbox_id);
+            Ok(reassigned)
+        }
+        .await;
+        ("reassign", result)
+    };
+    match result {
+        Ok(dto) => send_state(state, sandbox_id, &dto, operation),
+        Err(error) => {
+            tracing::warn!(%sandbox_id, operation, error = %format!("{error:#}"), "sandbox operation failed");
+            send_failed(state, sandbox_id, &error, operation);
+        }
+    }
+}
+
+fn clear_awaiting(state: &Supervisor, sandbox_id: &str) -> Result<()> {
+    state.db.with(|c| {
+        c.execute(
+            "UPDATE provisioned_sandboxes SET awaiting_token=NULL WHERE sandbox_id=?1",
+            [sandbox_id],
+        )?;
+        Ok(())
+    })
+}
+
 /// Run what an endpoint left: one Dokploy operation, reported to the relay.
 pub(crate) async fn run(state: Arc<Supervisor>, job: Job) {
     let manager = state.environments.sandboxes();
     let (sandbox_id, operation, result) = match job {
         Job::Reconcile => return reconcile(&state).await,
+        Job::Token(id) => return use_token(&state, &id).await,
         Job::Start(id) => {
             let result = async {
                 let (h, head) = head_of(&state, &id)?;
@@ -1797,30 +1947,6 @@ pub(crate) async fn run(state: Arc<Supervisor>, job: Job) {
             }
             .await;
             (id, "rebuild", result)
-        }
-        Job::Reassign {
-            sandbox_id,
-            deployment,
-            keep_work,
-        } => {
-            let result = async {
-                let (h, head) = head_of(&state, &sandbox_id)?;
-                let (limits, image) = limits_of(&head)?;
-                manager
-                    .respec(&h.resource_id, &limits, &image, &deployment.sandbox_record)
-                    .await?;
-                manager
-                    .reassign(
-                        &h.resource_id,
-                        &ReassignSandboxResourceRequest {
-                            deployment,
-                            keep_work,
-                        },
-                    )
-                    .await
-            }
-            .await;
-            (sandbox_id, "reassign", result)
         }
     };
     match result {

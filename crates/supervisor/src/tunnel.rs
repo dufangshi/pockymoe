@@ -496,6 +496,11 @@ pub(crate) fn handle_relay_message(
                 }
             }
         }
+        // The device token of a sandbox this provisioner deploys
+        // (docs/sandboxes.md, "Device tokens").
+        Some("relay.sandbox-token") => {
+            crate::sandboxes::accept_token(&state, &message);
+        }
         Some("preview.open") => crate::ports::open(state, &message, outgoing),
         Some("relay.request") => {
             let Some(request_id) = message

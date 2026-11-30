@@ -186,7 +186,7 @@ protocol functions above; the relay only routes and delivers.
 | Table | Holds |
 | --- | --- |
 | `sandbox_provisioner` | The delegation this device accepted from its owner and the Dokploy connection it deploys through. One org per provisioner |
-| `provisioned_sandboxes` | P's sandboxes: the held history (oldest first, from the newest admin-signed revision), the freeze flag, `closed_at`, a pending `close` or `delete`, whether the volumes are gone, and the relay URL and Web origin a reassignment deploys again. The Dokploy resource ID is the hex of the sandbox ID's 16 bytes, since resource names allow only lowercase letters, digits and `-` |
+| `provisioned_sandboxes` | P's sandboxes: the held history (oldest first, from the newest admin-signed revision), the freeze flag, `closed_at`, a pending `close` or `delete`, whether the volumes are gone, the relay URL, Web origin and name it deploys with, and whether it waits for a device token (`create` or `reassign`, with `keepWork`). Device tokens are not stored here. The Dokploy resource ID is the hex of the sandbox ID's 16 bytes, since resource names allow only lowercase letters, digits and `-` |
 | `sandbox_identity` | Sandbox mode: the device's sandbox, org and device ID, the held history, its head and the freeze flag |
 
 Tombstones are `sandbox` and `provisioner` rows of `org_revocations`, like the
@@ -235,15 +235,16 @@ Dokploy run after the answer and are reported with `relay.sandbox-state`.
 | Endpoint | Who | Body → answer |
 | --- | --- | --- |
 | `GET /api/transport/sandboxes` | owner: all; admin: the org's; assignee: theirs | → `{provisioner, sandboxes: [{sandboxId, orgId, resourceId, record, verified, history, handOffsFrozen, closed, closedAt, pendingAction, volumesDeleted, resource}]}`; `resource` is the `SandboxResourceDto` (no token, no secret) |
-| `POST /api/transport/sandboxes` | admin | `{record, rosters?, deviceToken, relayUrl, webOrigin?, name?}` → `{sandbox}`, then a start. The record must verify on its own (`verify_sandbox_record`, `Admission::New`), name this device as its provisioner and have a spec (`409 provisioner_mismatch`); a tombstoned sandbox is refused (`org_revoked`); the same record again answers the existing one, another one `409 sandbox_exists` |
+| `POST /api/transport/sandboxes` | admin | `{record, rosters?, relayUrl, webOrigin?, name?}` → `{sandbox: null, awaitingToken: true}`; deployed and started when the relay delivers the device token. The record must verify on its own (`verify_sandbox_record`, `Admission::New`), name this device as its provisioner and have a spec (`409 provisioner_mismatch`); a tombstoned sandbox is refused (`org_revoked`); the same record again answers the existing one, another one `409 sandbox_exists` |
 | `POST /api/transport/sandboxes/{id}/start` · `/stop` · `/rebuild` | admin, assignee | `{}` → `{sandbox}`. Start and rebuild deploy the head record's limits and image (`SandboxManager::respec` first); a rebuild names no other image (`400 sandbox_image_not_in_record`): a newer one needs an admin's new record |
-| `PUT /api/transport/sandboxes/{id}/record` | admin for an admin revision; the head's assignee for a hand-off | `{record, rosters?, deviceToken?, keepWorkspace?, memberships?}` → `{sandbox, update: "advanced" \| "unchanged", reassigning}`. See below |
+| `PUT /api/transport/sandboxes/{id}/record` | admin for an admin revision; the head's assignee for a hand-off | `{record, rosters?, keepWorkspace?, memberships?}` → `{sandbox, update: "advanced" \| "unchanged", reassigning}`. See below |
 | `DELETE /api/transport/sandboxes/{id}` | admin, assignee | `{revocation?, deleteVolumes?}` → the sandbox. See below |
 | `GET /api/transport/sandboxes/{id}/enrollment` | the head's assignee | → `{deviceId, enrollSecret}`; `404 enrollment_missing` once enrolled |
 | `POST /api/transport/sandboxes/{id}/enrolled` | the head's assignee | → `{sandbox}` |
 
 A sandbox P does not hold answers `404 sandbox_not_found`; a delegation that no
-longer counts, `409 provisioner_inactive`; a Dokploy failure,
+longer counts, `409 provisioner_inactive`; start, stop or rebuild before the
+first token, `409 sandbox_awaiting_token`; a Dokploy failure,
 `502 sandbox_provider_error` with its (redacted) message. Record errors answer
 the protocol's codes.
 
@@ -262,15 +263,22 @@ sandbox_record_conflict`) and keeps the held record; the flag is stored with
 the history and cleared only by an admin revision that advances it.
 
 When the head gives the sandbox to another key than the one its state volume
-is bound to, P reassigns the container (a fresh state volume, the work volume
-only with `keepWorkspace`) with `deviceToken`, the token the relay rotated
-(`400 sandbox_device_token_required` without it). Otherwise P respecs the
-resource to the head, which a later start or rebuild deploys. The relay ends
-the previous assignee's access to P with the reassignment, so when P already
-holds a hand-off from org state the previous assignee cannot complete it; the
-new assignee or an admin does, with a token from
-`POST /relay/sandboxes/{id}/device-token` and the same record (`update:
-"unchanged"`).
+is bound to, P marks it as waiting for a token and reassigns the container (a
+fresh state volume, the work volume only with `keepWorkspace`) when the relay
+delivers the rotated token. Otherwise P respecs the resource to the head, which
+a later start or rebuild deploys. Since the token comes from the relay, it
+does not matter whether the record reached P through the browser or through
+org state first.
+
+**Device tokens.** A browser never carries a sandbox's device token. The relay
+sends it to P over P's tunnel, `{"type": "relay.sandbox-token", "sandboxId",
+"deviceToken"}`, and P acknowledges with `{"type":
+"relay.sandbox-token.ack", "sandboxId"}` once `SandboxManager` holds it in the
+private sidecar: after the create, or after a successful reassignment. Until
+then P keeps it in memory only; a failure keeps the request pending and the
+token unacknowledged, so the relay delivers it again. A token for a sandbox P
+does not hold is ignored; one for a sandbox that waits for none is acknowledged
+and dropped. `accept_token` is the only intake.
 
 **Deleting.** A `sandbox` revocation is checked with
 `verify_sandbox_revocation` (`Admission::New`) against P's held history and

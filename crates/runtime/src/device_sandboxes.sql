@@ -16,7 +16,8 @@ CREATE TABLE IF NOT EXISTS sandbox_provisioner (
 -- newest admin-signed revision), the hand-off freeze flag, and what a
 -- tombstone asks of the container (`close`: stop and keep the volumes;
 -- `delete`: delete them). `resource_id` names the Dokploy resources;
--- `relay_url` and `web_origin` are what a reassignment deploys again.
+-- `relay_url` and `web_origin` are what a reassignment deploys again. Device
+-- tokens are never stored here: the relay delivers them over the tunnel.
 CREATE TABLE IF NOT EXISTS provisioned_sandboxes (
   sandbox_id TEXT PRIMARY KEY,
   org_id TEXT NOT NULL,
@@ -28,6 +29,11 @@ CREATE TABLE IF NOT EXISTS provisioned_sandboxes (
   volumes_deleted INTEGER NOT NULL DEFAULT 0 CHECK (volumes_deleted IN (0, 1)),
   relay_url TEXT NOT NULL,
   web_origin TEXT,
+  name TEXT,
+  -- Waiting for the relay's device token (`relay.sandbox-token`): `create`
+  -- deploys the sandbox, `reassign` gives it to the head's assignee.
+  awaiting_token TEXT CHECK (awaiting_token IS NULL OR awaiting_token IN ('create', 'reassign')),
+  keep_work INTEGER NOT NULL DEFAULT 0 CHECK (keep_work IN (0, 1)),
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );

@@ -209,9 +209,16 @@ impl Lab {
             admin,
             "POST",
             "/api/transport/sandboxes",
-            json!({"record": r, "deviceToken": TOKEN, "relayUrl": "wss://relay.example", "webOrigin": "https://web.example", "name": "api-bob"}),
+            json!({"record": r, "relayUrl": "wss://relay.example", "webOrigin": "https://web.example", "name": "api-bob"}),
         )
         .await
+    }
+    /// The relay delivers a device token over P's tunnel.
+    fn token(&self, token: &str) -> bool {
+        accept_token(
+            &self.env.state,
+            &json!({"type": "relay.sandbox-token", "sandboxId": sandbox_id(), "deviceToken": token}),
+        )
     }
     fn resource(&self) -> Option<SandboxResourceDto> {
         self.env
@@ -266,9 +273,12 @@ impl Lab {
     }
     /// The `relay.sandbox-state` frames sent so far.
     fn states(&mut self) -> Vec<Value> {
+        self.frames_of("relay.sandbox-state")
+    }
+    fn frames_of(&mut self, kind: &str) -> Vec<Value> {
         let mut out = Vec::new();
         while let Some(frame) = self.frames.try_recv() {
-            if frame["type"] == "relay.sandbox-state" {
+            if frame["type"] == kind {
                 out.push(frame);
             }
         }
@@ -287,6 +297,12 @@ impl Lab {
             )
             .await;
         assert_eq!(status, 200, "{body}");
+        assert_eq!(body["awaitingToken"], true, "{body}");
+        assert!(
+            lab.resource().is_none(),
+            "nothing is deployed before the token"
+        );
+        assert!(lab.token(TOKEN));
         lab.wait(SandboxResourceState::Running).await;
         let (bob, status) = lab.browser("bob").await;
         assert_eq!(status, 200);
@@ -441,16 +457,17 @@ async fn a_removed_admin_and_a_former_assignee_are_refused() {
     // The owner, an admin, reassigns the sandbox to carol (a new record).
     let r1 = lab.held().history[0].clone();
     let r2 = next(&r1, "carol", "owner");
-    let (status, body) = owner_call(
-        &lab.env,
-        "PUT",
-        &path("/record"),
-        json!({"record": r2, "deviceToken": "rcd_carol-token"}),
-    )
-    .await;
+    let (status, body) = owner_call(&lab.env, "PUT", &path("/record"), json!({"record": r2})).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["update"], "advanced");
     assert_eq!(body["reassigning"], true);
+    // Nothing changes until the relay delivers the rotated token.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        lab.resource().unwrap().account_key,
+        account("bob").account_public_key
+    );
+    assert!(lab.token("rcd_carol-token"));
     // Fresh state for carol: the reassignment deploys her key and token.
     lab.wait_assignee("carol").await;
     let deployed = lab.running_env().unwrap();
@@ -498,12 +515,7 @@ async fn hand_offs_check_the_target_and_a_fork_freezes_them_until_an_admin_signs
     // Bob hands off to dave, whom this provisioner cannot vouch for.
     let to_dave = next(&r1, "dave", "bob");
     let (status, body) = lab
-        .call(
-            &bob,
-            "PUT",
-            &path("/record"),
-            json!({"record": to_dave, "deviceToken": "t"}),
-        )
+        .call(&bob, "PUT", &path("/record"), json!({"record": to_dave}))
         .await;
     assert_eq!(
         (status, body["code"].as_str()),
@@ -518,11 +530,12 @@ async fn hand_offs_check_the_target_and_a_fork_freezes_them_until_an_admin_signs
             &bob,
             "PUT",
             &path("/record"),
-            json!({"record": to_carol, "deviceToken": "rcd_carol", "memberships": [carol_member]}),
+            json!({"record": to_carol, "memberships": [carol_member]}),
         )
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["reassigning"], true);
+    assert!(lab.token("rcd_carol"));
     assert_eq!(lab.held().history.len(), 2);
     assert!(!lab.held().frozen);
     lab.wait_assignee("carol").await;
@@ -541,12 +554,7 @@ async fn hand_offs_check_the_target_and_a_fork_freezes_them_until_an_admin_signs
     let (carol, _) = lab.browser("carol").await;
     let onward = next(held.history.last().unwrap(), "bob", "carol");
     let (status, body) = lab
-        .call(
-            &carol,
-            "PUT",
-            &path("/record"),
-            json!({"record": onward, "deviceToken": "t"}),
-        )
+        .call(&carol, "PUT", &path("/record"), json!({"record": onward}))
         .await;
     assert_eq!(body["code"], "sandbox_handoffs_frozen", "{status} {body}");
 
@@ -919,4 +927,38 @@ async fn the_heartbeat_summary_is_coarse_and_only_on_a_sandbox() {
     keys.sort();
     assert_eq!(keys, ["credentials", "identity", "repositories"]);
     assert_eq!(status.as_object().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn device_tokens_come_only_from_the_relay_frame_and_are_acknowledged_once_kept() {
+    let (mut lab, _admin, _bob) = Lab::running().await;
+    // The token reached the container and P acknowledged it.
+    assert_eq!(
+        lab.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
+        TOKEN
+    );
+    let acks = lab.frames_of("relay.sandbox-token.ack");
+    assert_eq!(acks.len(), 1, "{acks:?}");
+    assert_eq!(acks[0]["sandboxId"], sandbox_id());
+    assert!(!acks[0].to_string().contains(TOKEN));
+    // A token for a sandbox P does not hold is ignored.
+    assert!(!accept_token(
+        &lab.env.state,
+        &json!({"type": "relay.sandbox-token", "sandboxId": B64.encode([6u8; 16]), "deviceToken": "x"}),
+    ));
+    // One for a sandbox that waits for none is acknowledged and dropped.
+    assert!(lab.token("rcd_unused"));
+    let mut acked = false;
+    for _ in 0..100 {
+        if !lab.frames_of("relay.sandbox-token.ack").is_empty() {
+            acked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(acked);
+    assert_eq!(
+        lab.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
+        TOKEN
+    );
 }
