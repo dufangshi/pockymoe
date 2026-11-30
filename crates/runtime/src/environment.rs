@@ -3,7 +3,6 @@
 mod compose;
 pub mod detect;
 pub mod docker;
-mod dokploy;
 pub(crate) mod requests;
 pub mod sign_in;
 mod storage;
@@ -21,16 +20,19 @@ use anyhow::{bail, ensure, Context, Result};
 use pockymoe_protocol::*;
 use serde::{Deserialize, Serialize};
 
+use crate::dokploy::{
+    find_owned_compose, verify_owned_compose, CreateOptions, DokployClient, ServiceNetwork,
+};
 use docker::{
     CliEnvironmentDocker, DockerHostInfo, EnvironmentDocker, ExpectedContainer, LocalDockerContext,
     QuiesceTarget,
 };
-use dokploy::{find_owned_compose, verify_owned_compose, DokployClient};
 
+/// Shared with sandboxes: one credential store for every Dokploy purpose.
 #[derive(Clone, Serialize, Deserialize)]
-struct ConnectionRecord {
-    public: EnvironmentConnectionDto,
-    api_key: String,
+pub(crate) struct ConnectionRecord {
+    pub(crate) public: EnvironmentConnectionDto,
+    pub(crate) api_key: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -67,14 +69,19 @@ struct EnvironmentRecord {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-struct Store {
+pub(crate) struct Store {
     version: u32,
-    connections: BTreeMap<String, ConnectionRecord>,
+    pub(crate) connections: BTreeMap<String, ConnectionRecord>,
     environments: BTreeMap<String, EnvironmentRecord>,
     bindings: BTreeMap<String, String>,
     budget: EnvironmentBudgetDto,
     #[serde(default)]
     requests: BTreeMap<String, requests::RequestRecord>,
+    /// Provisioned sandboxes (`crate::sandbox`), additive to version 1.
+    #[serde(default)]
+    pub(crate) sandboxes: BTreeMap<String, crate::sandbox::SandboxResource>,
+    #[serde(default)]
+    pub(crate) sandbox_budget: SandboxBudgetDto,
 }
 
 impl Default for Store {
@@ -86,6 +93,8 @@ impl Default for Store {
             bindings: BTreeMap::new(),
             budget: EnvironmentBudgetDto::default(),
             requests: BTreeMap::new(),
+            sandboxes: BTreeMap::new(),
+            sandbox_budget: SandboxBudgetDto::default(),
         }
     }
 }
@@ -97,6 +106,9 @@ pub struct EnvironmentManager {
     store: Mutex<std::result::Result<Store, String>>,
     _process_lock: Option<crate::owner_lock::OwnerLock>,
     operation: tokio::sync::Mutex<()>,
+    /// Per-sandbox operation locks (`crate::sandbox`); independent of
+    /// `operation`, so sandbox deploys never wait for environments.
+    pub(crate) sandbox_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     docker: RwLock<Arc<dyn EnvironmentDocker>>,
 }
 
@@ -124,6 +136,7 @@ impl EnvironmentManager {
             store: Mutex::new(store),
             _process_lock: process_lock,
             operation: tokio::sync::Mutex::new(()),
+            sandbox_locks: Mutex::new(Default::default()),
             docker: RwLock::new(Arc::new(CliEnvironmentDocker::default())),
         }
     }
@@ -144,7 +157,7 @@ impl EnvironmentManager {
             .clone())
     }
 
-    fn read<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let guard = self
             .store
             .lock()
@@ -155,7 +168,7 @@ impl EnvironmentManager {
         }
     }
 
-    fn write<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
+    pub(crate) fn write<T>(&self, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
         let mut guard = self
             .store
             .lock()
@@ -393,7 +406,7 @@ impl EnvironmentManager {
         })
     }
 
-    fn connection(&self, id: &str) -> Result<ConnectionRecord> {
+    pub(crate) fn connection(&self, id: &str) -> Result<ConnectionRecord> {
         self.read(|store| {
             store
                 .connections
@@ -475,7 +488,8 @@ impl EnvironmentManager {
             let configured: Vec<&EnvironmentConnectionDto> = store
                 .connections
                 .values()
-                .filter(|c| c.public.configured)
+                // A sandbox-only connection never hosts a thread environment.
+                .filter(|c| c.public.configured && c.public.serves(ConnectionPurpose::Environments))
                 .map(|c| &c.public)
                 .collect();
             let matching: Vec<&EnvironmentConnectionDto> = configured
@@ -671,7 +685,7 @@ impl EnvironmentManager {
                 && url.fragment().is_none(),
             "Dokploy base URL must be HTTP(S) without credentials, query or fragment"
         );
-        let api = DokployClient::from_url_and_key(&base_url, key)?;
+        let api = DokployClient::new(&base_url, key, "pockymoe-environment/1.0")?;
         let dokploy_environment_id = api
             .find_or_create_pockymoe_environment()
             .await
@@ -737,6 +751,9 @@ impl EnvironmentManager {
                     memory_limit_bytes: default_limits.memory_bytes,
                     pids_limit: default_limits.pids,
                     nofile_limit: default_limits.nofile,
+                    purposes: None,
+                    dokploy_server_id: None,
+                    sandbox_image_repositories: None,
                 };
                 validate_connection(&candidate)?;
                 EnvironmentConnectionDto {
@@ -754,6 +771,22 @@ impl EnvironmentManager {
                     memory_limit_bytes: default_limits.memory_bytes,
                     pids_limit: default_limits.pids,
                     nofile_limit: default_limits.nofile,
+                    // One-step connect makes an execution-environment connection;
+                    // an existing one keeps what the owner configured.
+                    purposes: store
+                        .connections
+                        .get(&id)
+                        .map(|old| old.public.purposes.clone())
+                        .unwrap_or_else(pockymoe_protocol::default_connection_purposes),
+                    dokploy_server_id: store
+                        .connections
+                        .get(&id)
+                        .and_then(|old| old.public.dokploy_server_id.clone()),
+                    sandbox_image_repositories: store
+                        .connections
+                        .get(&id)
+                        .map(|old| old.public.sandbox_image_repositories.clone())
+                        .unwrap_or_default(),
                 }
             };
             store.connections.insert(
@@ -883,9 +916,48 @@ impl EnvironmentManager {
             );
             id.to_owned()
         };
-        let roots = storage::allowed_roots(&input.allowed_roots)?;
         self.write(|store| {
             let old = store.connections.get(&id);
+            let purposes = connection_purposes(input, old.map(|v| &v.public))?;
+            let serves_environments = purposes.contains(&ConnectionPurpose::Environments);
+            if serves_environments || !input.image.is_empty() {
+                validate_worker_image(&input.image)?;
+            }
+            // A sandbox-only connection mounts no host storage.
+            let roots = if serves_environments || !input.allowed_roots.is_empty() {
+                storage::allowed_roots(&input.allowed_roots)?
+            } else {
+                Vec::new()
+            };
+            let server_id = match &input.dokploy_server_id {
+                None => old.and_then(|v| v.public.dokploy_server_id.clone()),
+                Some(id) if id.is_empty() => None,
+                Some(id) => {
+                    ensure!(
+                        id.len() <= 256 && !id.contains(|c: char| c.is_control() || c.is_whitespace()),
+                        "invalid Dokploy server identity"
+                    );
+                    Some(id.clone())
+                }
+            };
+            let image_repositories = match &input.sandbox_image_repositories {
+                None => old
+                    .map(|v| v.public.sandbox_image_repositories.clone())
+                    .unwrap_or_default(),
+                Some(list) => {
+                    ensure!(list.len() <= 32, "at most 32 sandbox image repositories");
+                    let mut list: Vec<String> = list.iter().map(|r| r.trim().to_owned()).collect();
+                    for repository in &list {
+                        ensure!(
+                            crate::sandbox::valid_repository(repository),
+                            "a sandbox image repository is a registry path without tag or digest"
+                        );
+                    }
+                    list.sort();
+                    list.dedup();
+                    list
+                }
+            };
             let key = input
                 .api_key
                 .as_ref()
@@ -918,20 +990,34 @@ impl EnvironmentManager {
                 memory_limit_bytes: input.memory_limit_bytes,
                 pids_limit: input.pids_limit,
                 nofile_limit: input.nofile_limit,
+                purposes,
+                dokploy_server_id: server_id,
+                sandbox_image_repositories: image_repositories,
             };
             if let Some(old) = old {
-                let mut before = serde_json::to_value(&old.public)?;
-                let mut after = serde_json::to_value(&public)?;
-                before["name"] = serde_json::Value::Null;
-                after["name"] = serde_json::Value::Null;
+                let owns_environments = store
+                    .environments
+                    .values()
+                    .any(|e| e.dto.connection_id == id && e.dto.state != "destroyed");
+                // Purposes and the sandbox server do not affect environments;
+                // adding the sandbox purpose is allowed while environments exist.
+                let environment_view = |dto: &EnvironmentConnectionDto| {
+                    let mut value = serde_json::to_value(dto)?;
+                    for field in ["name", "purposes", "dokployServerId", "sandboxImageRepositories"] {
+                        value[field] = serde_json::Value::Null;
+                    }
+                    Ok::<_, anyhow::Error>(value)
+                };
                 ensure!(
-                    before == after
-                        || !store
-                            .environments
-                            .values()
-                            .any(|e| e.dto.connection_id == id && e.dto.state != "destroyed"),
+                    environment_view(&old.public)? == environment_view(&public)?
+                        || !owns_environments,
                     "connection storage, image and limits are immutable while it owns environments"
                 );
+                ensure!(
+                    public.serves(ConnectionPurpose::Environments) || !owns_environments,
+                    "the environments purpose cannot be removed while the connection owns environments"
+                );
+                crate::sandbox::ensure_connection_change_allowed(store, &old.public, &public)?;
             }
             store.connections.insert(
                 id.clone(),
@@ -946,20 +1032,35 @@ impl EnvironmentManager {
 
     pub async fn test_connection(&self, id: &str) -> Result<TestEnvironmentConnectionResponse> {
         let connection = self.connection(id)?;
+        let serves_environments = connection.public.serves(ConnectionPurpose::Environments);
         let result = async {
-            let api = DokployClient::new(&connection)?;
+            let api = environment_client(&connection)?;
             let projects = api.projects().await?;
             ensure!(
                 has_environment(&projects, &connection.public.dokploy_environment_id),
                 "configured Dokploy environment was not found in project.all"
             );
-            let docker = self.driver()?;
-            docker.host_info(&self.context(id)?).await?;
+            if connection.public.serves(ConnectionPurpose::Sandboxes) {
+                let environment = api
+                    .environment(&connection.public.dokploy_environment_id)
+                    .await?;
+                ensure!(
+                    environment["environmentId"]
+                        == connection.public.dokploy_environment_id.as_str(),
+                    "Dokploy environment identity differs"
+                );
+            }
+            // Sandboxes run on the Dokploy server and need no local Docker.
+            if serves_environments {
+                let docker = self.driver()?;
+                docker.host_info(&self.context(id)?).await?;
+            }
             Ok::<_, anyhow::Error>(())
         }
         .await;
         Ok(match result {
-            Ok(()) => TestEnvironmentConnectionResponse { ok:true,detail:"Dokploy authentication and local Linux Docker resource inspection succeeded; storage is verified per environment before deployment".into() },
+            Ok(()) if serves_environments => TestEnvironmentConnectionResponse { ok:true,detail:"Dokploy authentication and local Linux Docker resource inspection succeeded; storage is verified per environment before deployment".into() },
+            Ok(()) => TestEnvironmentConnectionResponse { ok:true,detail:"Dokploy authentication and environment access succeeded".into() },
             Err(error) => TestEnvironmentConnectionResponse { ok:false,detail:public_error(&error,&connection.api_key) },
         })
     }
@@ -997,6 +1098,10 @@ impl EnvironmentManager {
             input.connection_id.clone()
         };
         let connection = self.connection(&connection_id)?;
+        ensure!(
+            connection.public.serves(ConnectionPurpose::Environments),
+            "this Dokploy connection is not configured for execution environments"
+        );
         let workspace = storage::canonical_directory(trusted_workspace)?;
         let working = storage::canonical_directory(trusted_working)?;
         let roots = storage::allowed_roots(&connection.public.allowed_roots)?;
@@ -1168,6 +1273,10 @@ impl EnvironmentManager {
             );
         }
         let connection = self.connection(&input.connection_id)?;
+        ensure!(
+            connection.public.serves(ConnectionPurpose::Environments),
+            "this Dokploy connection is not configured for execution environments"
+        );
         let workspace = storage::canonical_directory(trusted_workspace)?;
         let working = storage::canonical_directory(trusted_working)?;
         let roots = storage::allowed_roots(&connection.public.allowed_roots)?;
@@ -1426,7 +1535,7 @@ impl EnvironmentManager {
         })?;
         let record = self.record(id)?;
         let yaml = compose::render(&record.dto, &record.image, &record.uid_gid)?;
-        let api = DokployClient::new(&connection)?;
+        let api = environment_client(&connection)?;
         let compose_id = match &record.dto.compose_id {
             Some(id) => id.clone(),
             None => match find_owned_compose(
@@ -1450,6 +1559,7 @@ impl EnvironmentManager {
                         &connection.public.dokploy_environment_id,
                         &record.app_name,
                         &yaml,
+                        &CreateOptions::ENVIRONMENT,
                     )
                     .await?
                 }
@@ -1480,7 +1590,8 @@ impl EnvironmentManager {
                 .dokploy_app_name = Some(app_name);
             Ok(())
         })?;
-        api.update(&compose_id, &yaml).await?;
+        api.update(&compose_id, &yaml, &ServiceNetwork::ENVIRONMENT)
+            .await?;
         self.write(|store| {
             let record = store
                 .environments
@@ -1754,7 +1865,7 @@ impl EnvironmentManager {
         if self.record(id)?.pending_quiesce.is_some() {
             let _ = self.quiesce_inner(id).await;
         }
-        let api = DokployClient::new(&connection)?;
+        let api = environment_client(&connection)?;
         let mut compose_id = match record.dto.compose_id.clone() {
             Some(id) => Some(id),
             None => find_owned_compose(
@@ -1796,6 +1907,7 @@ impl EnvironmentManager {
                 api.update(
                     id,
                     &compose::render(&record.dto, &record.image, &record.uid_gid)?,
+                    &ServiceNetwork::ENVIRONMENT,
                 )
                 .await?;
                 api.stop_or_down(id, &app_name, destroy).await?;
@@ -1813,7 +1925,8 @@ impl EnvironmentManager {
                         .await
                         .map_err(|_| anyhow::anyhow!("destroyed environment inspection failed"))?;
                     ensure!(remaining.is_empty(),"Dokploy did not remove the owned environment containers; data and capacity are retained for recovery");
-                    api.delete(id).await?;
+                    // Environments never own their storage.
+                    api.delete(id, false).await?;
                 }
             } else {
                 compose_id = None;
@@ -1881,6 +1994,14 @@ fn default_environment_name(workspace: &Path) -> String {
     format!("{base}-{short}")
 }
 
+fn environment_client(connection: &ConnectionRecord) -> Result<DokployClient> {
+    DokployClient::new(
+        &connection.public.base_url,
+        &connection.api_key,
+        "pockymoe-environment/1.0",
+    )
+}
+
 fn remember_writer(record: &mut EnvironmentRecord) {
     if record.pending_quiesce.is_none() && !record.quiesce_confirmed {
         if let (Some(container_id), Some(daemon_id)) = (&record.dto.container_id, &record.daemon_id)
@@ -1906,7 +2027,7 @@ fn expected(record: &EnvironmentRecord) -> ExpectedContainer<'_> {
     }
 }
 
-fn public_error(error: &anyhow::Error, key: &str) -> String {
+pub(crate) fn public_error(error: &anyhow::Error, key: &str) -> String {
     let message = error.to_string();
     if key.is_empty() {
         message
@@ -1915,7 +2036,7 @@ fn public_error(error: &anyhow::Error, key: &str) -> String {
     }
 }
 
-fn has_environment(value: &serde_json::Value, id: &str) -> bool {
+pub(crate) fn has_environment(value: &serde_json::Value, id: &str) -> bool {
     match value {
         serde_json::Value::Object(map) => {
             value["environmentId"] == id || map.values().any(|value| has_environment(value, id))
@@ -1953,23 +2074,6 @@ fn validate_connection(input: &UpdateEnvironmentConnectionRequest) -> Result<()>
             && !input.dokploy_environment_id.contains(['\0', '\r', '\n']),
         "invalid Dokploy environment identity"
     );
-    ensure!(
-        !input.image.is_empty()
-            && input.image.len() <= 512
-            && !input
-                .image
-                .contains(|c: char| c.is_whitespace() || matches!(c, '$' | '\0')),
-        "configure an explicit compatible Linux worker image"
-    );
-    ensure!(
-        input.image.contains('@')
-            || input
-                .image
-                .rsplit('/')
-                .next()
-                .is_some_and(|part| part.contains(':') && !part.ends_with(":latest")),
-        "worker image must have an explicit version tag or digest"
-    );
     docker::validate_docker_host(input.docker_host.as_deref())?;
     ensure!(
         input.allowed_egress_hosts.len() <= 128
@@ -1996,7 +2100,43 @@ fn validate_connection(input: &UpdateEnvironmentConnectionRequest) -> Result<()>
     })
 }
 
-fn validate_limits(limits: &EnvironmentLimitsDto) -> Result<()> {
+fn connection_purposes(
+    input: &UpdateEnvironmentConnectionRequest,
+    old: Option<&EnvironmentConnectionDto>,
+) -> Result<Vec<ConnectionPurpose>> {
+    let mut purposes = match (&input.purposes, old) {
+        (Some(purposes), _) => purposes.clone(),
+        (None, Some(old)) => old.purposes.clone(),
+        (None, None) => default_connection_purposes(),
+    };
+    purposes.sort();
+    purposes.dedup();
+    ensure!(
+        !purposes.is_empty(),
+        "a Dokploy connection needs at least one purpose"
+    );
+    Ok(purposes)
+}
+
+pub(crate) fn validate_worker_image(image: &str) -> Result<()> {
+    ensure!(
+        !image.is_empty()
+            && image.len() <= 512
+            && !image.contains(|c: char| c.is_whitespace() || matches!(c, '$' | '\0')),
+        "configure an explicit compatible Linux worker image"
+    );
+    ensure!(
+        image.contains('@')
+            || image
+                .rsplit('/')
+                .next()
+                .is_some_and(|part| part.contains(':') && !part.ends_with(":latest")),
+        "worker image must have an explicit version tag or digest"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_limits(limits: &EnvironmentLimitsDto) -> Result<()> {
     ensure!(
         limits.cpu.is_finite() && (0.1..=1024.0).contains(&limits.cpu),
         "CPU limit must be finite and between 0.1 and 1024"
@@ -2148,6 +2288,7 @@ fn open_store(directory: &Path) -> Result<(Store, crate::owner_lock::OwnerLock)>
         Store::default()
     };
     ensure!(store.version == 1, "unsupported environment store version");
+    crate::sandbox::recover_after_restart(&mut store.sandboxes);
     for record in store.environments.values_mut() {
         if matches!(
             record.dto.state.as_str(),
@@ -2188,5 +2329,7 @@ fn persist(directory: &Path, store: &Store) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod fixture;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -1,4 +1,5 @@
 //! Owner-authorized source-control hosts. Host tokens never enter DTOs or prompts.
+pub mod git_state;
 mod hosts;
 pub mod review;
 pub mod setup;

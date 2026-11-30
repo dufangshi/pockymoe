@@ -78,8 +78,9 @@ fn live_rows(c: &Connection, time: i64) -> Result<Vec<StoredGrant>> {
 }
 /// A recipient account with live access here: a grant recipient (the owner
 /// signed it), else a project member whose access the device verified
-/// (`projects::live_member`). Registration, principals and revocation pushes
-/// all use this union.
+/// (`projects::live_member`), else a sandbox principal of this provisioner
+/// (`sandboxes::live_principal`), which reaches only the sandbox routes.
+/// Registration, principals and revocation pushes all use this union.
 pub(crate) fn live_account(
     c: &Connection,
     id: &str,
@@ -88,7 +89,10 @@ pub(crate) fn live_account(
     if let Some(found) = live_grantee(c, id, time)? {
         return Ok(Some(found));
     }
-    crate::projects::live_member(c, id, time)
+    if let Some(found) = crate::projects::live_member(c, id, time)? {
+        return Ok(Some(found));
+    }
+    crate::sandboxes::live_principal(c, id, time)
 }
 fn live_grantee(c: &Connection, id: &str, time: i64) -> Result<Option<(PinnedAccount, String)>> {
     for row in live_rows(c, time)? {
@@ -420,6 +424,8 @@ pub(crate) fn owner_only(path: &str) -> bool {
         || path.starts_with("/api/transport/device-certificate")
         || path.starts_with("/api/transport/grants")
         || path.starts_with("/api/transport/project-attachments")
+        || path.starts_with("/api/transport/sandbox-provisioner")
+        || path == "/api/sandbox"
         || path.starts_with("/api/ports")
         || path.starts_with("/api/port-mappings")
         || path.starts_with("/api/config")
@@ -445,6 +451,11 @@ pub(crate) fn authorize_path(
     }
     if owner_only(path) {
         return owner_trust::reject(403, "owner_required");
+    }
+    // The sandbox route class: its handlers check the role each operation
+    // needs (docs/sandboxes.md, "On a device").
+    if crate::sandboxes::route(path) {
+        return crate::sandboxes::authorize(state, p);
     }
     let thread = access::resource_id_from_path(path, "threads");
     let workspace = access::resource_id_from_path(path, "workspaces");

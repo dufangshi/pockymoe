@@ -1,7 +1,9 @@
 //! Native, user-owned runtime distribution. GitHub releases are authoritative.
 mod cleanup;
+#[cfg(unix)]
+mod container;
 mod releases;
-mod service;
+pub(crate) mod service;
 mod setup;
 mod update;
 
@@ -40,6 +42,8 @@ pub fn installed_web_dist() -> Option<PathBuf> {
         .filter(|dist| dist.join("index.html").is_file())
 }
 pub(crate) use cleanup::spawn as spawn_disk_cleanup;
+#[cfg(unix)]
+pub use container::container_run;
 pub(crate) use update::{complete_host_managed_startup, host_managed_pending};
 pub use update::{maintenance_cli, run_worker, updater};
 

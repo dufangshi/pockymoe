@@ -374,7 +374,9 @@ pub(super) async fn sync(state: &AppState, device: &str, connection: Uuid, frame
     let result = {
         let c = state.store.conn.lock().await;
         (|| -> Result<Option<Value>> {
-            let owner:String=c.query_row("SELECT d.owner_user_id FROM relay_devices d JOIN relay_users u ON u.id=d.owner_user_id WHERE d.id=?1 AND u.enabled=1",[device],|r|r.get(0))?;
+            // A sandbox does not share its assignee's pricing (docs/sandboxes.md).
+            let owner:String=c.query_row("SELECT d.owner_user_id FROM relay_devices d JOIN relay_users u ON u.id=d.owner_user_id WHERE d.id=?1 AND u.enabled=1
+              AND NOT EXISTS (SELECT 1 FROM relay_org_sandboxes s WHERE s.allocated_device_id=d.id)",[device],|r|r.get(0))?;
             if let Some(names) = frame["models"].as_array() {
                 anyhow::ensure!(names.len() <= 10000, "Too many model names");
                 for name in names {

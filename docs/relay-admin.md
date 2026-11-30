@@ -103,8 +103,9 @@ their own key, and the org stays "awaiting genesis" until they do. The
 administrator sees each org's name, state (awaiting genesis, active, frozen
 after a roster fork, closed, disabled), the first admin, how many admins,
 members, open projects and waiting invitations it has, when it was created and
-when its audit last recorded something. No other member names, no project
-names and no signed records.
+when its audit last recorded something, how many live
+[sandboxes](sandboxes.md) it has and whether it designated a provisioner. No
+other member names, no project names, no sandbox names and no signed records.
 
 Disabling an org refuses its writes on the relay (only revocations still go
 through); enabling it again allows them. Like revoking a share, it cannot
@@ -285,7 +286,7 @@ device carry `deviceId`, `name` (and `deviceName`), `ownerUserId`,
 | `POST /relay/admin/devices/{id}/disconnect` | Drop the device's tunnel and browser sockets |
 | `GET /relay/admin/shares` | Shares and grants (`filter`: `device`, `workspace`, `thread`, `expiring` within 7 days, `unused`; `scope`; `owner` and `recipient` (user IDs); `access`: `control`, `read`, `filesWrite`, `filesRead`, `createThreads`; `expiry`: `expiring`, `set`, `none`; `seen…` (last use), `created…`; `sort`: `scope`, `owner`, `recipient`, `device`, `access`, `lastUsed`, `expires`, `created`) with `summary` and `usage` over the window (7 days by default), rows with `ownerEmail` and `targetEmail` |
 | `DELETE /relay/admin/shares/{share\|grant}/{id}` | Revoke at the relay |
-| `GET /relay/admin/orgs` | Organizations (`q` matches the name or ID; `sort`: `name`, `created`, `members`, `lastActive`), each with `state`, `firstAdminUserId`, `firstAdminUsername`, `rosterRevision`, `frozenAtRevision`, `adminCount`, `memberCount`, `projectCount`, `pendingInvitations`, `createdAt`, `lastActiveAt`, `disabledAt`, `closedAt` |
+| `GET /relay/admin/orgs` | Organizations (`q` matches the name or ID; `sort`: `name`, `created`, `members`, `lastActive`), each with `state`, `firstAdminUserId`, `firstAdminUsername`, `rosterRevision`, `frozenAtRevision`, `adminCount`, `memberCount`, `projectCount`, `pendingInvitations`, `createdAt`, `lastActiveAt`, `disabledAt`, `closedAt`, `sandboxCount`, `provisionerDesignated` |
 | `POST /relay/admin/orgs` | Create one: `{name, firstAdmin}` (user ID, username or email of an enabled account with an account key; `409 account_key_required` otherwise) |
 | `POST /relay/admin/orgs/{id}/disable` · `/enable` | Refuse or allow the org's writes on the relay |
 | `GET /relay/admin/public-links?filter=legacy\|encrypted\|live` | Public links with `summary` (`sort`: `created`, `owner`, `device`, `storage`, `live`, `refreshed`, `size`) |

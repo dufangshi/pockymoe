@@ -1463,6 +1463,9 @@ mod tests {
                     memory_limit_bytes: 536870912,
                     pids_limit: 128,
                     nofile_limit: 1024,
+                    purposes: None,
+                    dokploy_server_id: None,
+                    sandbox_image_repositories: None,
                 },
             )
             .await
@@ -1661,6 +1664,9 @@ mod tests {
                     memory_limit_bytes: 512 * 1024 * 1024,
                     pids_limit: 128,
                     nofile_limit: 1024,
+                    purposes: None,
+                    dokploy_server_id: None,
+                    sandbox_image_repositories: None,
                 },
             )
             .await

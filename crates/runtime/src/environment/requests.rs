@@ -1130,6 +1130,9 @@ mod tests {
                                 memory_limit_bytes: 536870912,
                                 pids_limit: 128,
                                 nofile_limit: 1024,
+                                purposes: default_connection_purposes(),
+                                dokploy_server_id: None,
+                                sandbox_image_repositories: Vec::new(),
                             },
                         },
                     );

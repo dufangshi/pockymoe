@@ -767,6 +767,18 @@ More: pockymoe guide tasks"#
         #[arg(long)]
         config: std::path::PathBuf,
     },
+    /// Main process of a sandbox container: bind on first boot, then keep the Supervisor running.
+    #[command(
+        after_long_help = r#"Linux containers only. On the first boot of an empty state volume it
+reads POCKYMOE_RELAY_SERVER_URL, POCKYMOE_RELAY_AGENT_TOKEN, POCKYMOE_ACCOUNT_KEY,
+POCKYMOE_ENROLL_SECRET and optionally POCKYMOE_WEB_ORIGIN, POCKYMOE_WORKSPACE_ROOT
+and POCKYMOE_SANDBOX_RECORD, and binds the device before it first connects.
+It then runs `device-run` and restarts it, into an updated release when a
+management Update installed one.
+
+More: docs/sandboxes.md"#
+    )]
+    ContainerRun,
     #[command(hide = true)]
     RuntimeMaintenance { action: String },
     #[command(hide = true)]
@@ -1324,6 +1336,12 @@ async fn run() -> Result<()> {
             pockymoe_supervisor::distribution::run_device_with_host_mode(config, cli.host_mode)
                 .await?
         }
+        #[cfg(unix)]
+        Commands::ContainerRun => {
+            pockymoe_supervisor::distribution::container_run(enrollment_env).await?
+        }
+        #[cfg(not(unix))]
+        Commands::ContainerRun => anyhow::bail!("container-run runs only in a Linux container"),
         Commands::RuntimeMaintenance { action } => println!(
             "{}",
             serde_json::to_string(

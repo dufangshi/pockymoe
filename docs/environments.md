@@ -54,6 +54,22 @@ the key. Omitting `apiKey` when updating preserves the saved key. Changing
 storage, image or limits requires destroying the connection's retained
 environments first; the name and key can be updated independently.
 
+A connection has `purposes`: `environments`, `sandboxes` or both. Connections
+saved without the field are environment connections, and a save that omits
+`purposes` or `dokployServerId` keeps the saved values. Only a connection with
+the `environments` purpose can create environments, and that purpose cannot be
+removed while it owns environments. Adding `sandboxes` is always allowed. The
+optional `dokployServerId` applies to [sandboxes](sandboxes.md#dokploy-provider) only;
+environments always deploy with `serverId: null`. A connection without the
+`environments` purpose needs no worker image or `allowedRoots`, and its test
+calls only `project.all` and `environment.one`, without local Docker.
+
+Environments and sandboxes share the Dokploy REST client
+(`crates/runtime/src/dokploy.rs`), the connection store in the private sidecar
+below, and the limit validators. Environments pass the same request values as
+before: `serverId: null`, the `worker` service detached from the Dokploy
+network, and `deleteVolumes: false`.
+
 The [harness image recipe](../containers/environment/README.md) supplies a
 pinned Ubuntu 24.04 x86_64 image with Git, gh, Python, Node and native Codex/Claude
 ACP dependencies. Build and validate it on a dedicated test host before use.

@@ -213,6 +213,9 @@ impl Fixture {
             .merge(routes())
             .merge(crate::org_access::routes())
             .merge(crate::project_peer::routes())
+            .merge(crate::sandboxes::routes())
+            // Device setup, bootstrap, token rotation and certificates.
+            .merge(crate::auth_api::device_routes())
             .merge(crate::admin::routes())
             .merge(crate::workbench::routes())
             // The device owner's public key (`owner-account`), which a project member's browser reads.
@@ -220,6 +223,10 @@ impl Fixture {
             .route("/relay/access", get(crate::relay_access))
             .route("/relay/portal", get(crate::portal))
             .route("/relay/devices", get(crate::list_devices))
+            .route(
+                "/relay/devices/{device_id}",
+                axum::routing::delete(crate::delete_device),
+            )
             .route(
                 "/relay/devices/{device_id}/api/{*rest}",
                 axum::routing::any(crate::device_api),
@@ -253,7 +260,14 @@ impl Fixture {
         }
         let response = request.send().await.unwrap();
         let status = response.status();
-        (status, response.json().await.unwrap_or(Value::Null))
+        let value = response.json().await.unwrap_or(Value::Null);
+        // No org or sandbox route ever answers a device token
+        // (docs/sandboxes.md: tokens go to the provisioner only).
+        assert!(
+            !holds_device_token(&value.to_string()),
+            "{path} answered a device token: {value}"
+        );
+        (status, value)
     }
 
     pub(crate) async fn ok(
@@ -339,6 +353,18 @@ impl Fixture {
             .await;
         project["id"].as_str().unwrap().to_string()
     }
+}
+
+/// Whether `text` holds a whole `rcd_` device token (32 base64url
+/// characters), not a preview such as `rcd_egG...1Ub4`.
+pub(crate) fn holds_device_token(text: &str) -> bool {
+    text.match_indices("rcd_").any(|(at, _)| {
+        text[at + 4..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .count()
+            >= 32
+    })
 }
 
 pub(crate) fn code_of(body: &Value) -> Option<&str> {
@@ -2130,7 +2156,10 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
         let store = RelayStore::open(path.clone(), "secret".into()).unwrap();
         let conn = store.conn.try_lock().unwrap();
         conn.execute_batch(
-            "DROP TABLE relay_device_capabilities; DROP TABLE relay_project_approvals;
+            "DROP TABLE relay_org_sandbox_attachments; DROP TABLE relay_org_sandbox_revocations;
+             DROP TABLE relay_org_provisioner_revocations; DROP TABLE relay_org_sandboxes;
+             DROP TABLE relay_org_provisioners;
+             DROP TABLE relay_device_capabilities; DROP TABLE relay_project_approvals;
              DROP TABLE relay_project_attachments;
              DROP TABLE relay_org_audit; DROP TABLE relay_org_revocations; DROP TABLE relay_project_members;
              DROP TABLE relay_projects; DROP TABLE relay_org_invitations; DROP TABLE relay_org_members;
@@ -2149,7 +2178,13 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
         let conn = store.conn.try_lock().unwrap();
         ensure_schema(&conn).unwrap();
         crate::org_access::ensure_schema(&conn).unwrap();
+        crate::sandboxes::ensure_schema(&conn).unwrap();
         for table in [
+            "relay_org_provisioners",
+            "relay_org_sandboxes",
+            "relay_org_sandbox_attachments",
+            "relay_org_sandbox_revocations",
+            "relay_org_provisioner_revocations",
             "relay_project_attachments",
             "relay_project_approvals",
             "relay_device_capabilities",
@@ -2229,4 +2264,36 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
         )
         .unwrap();
     assert_eq!(attachments, 0);
+}
+
+#[tokio::test]
+async fn sandbox_and_provisioner_revocations_need_their_sandbox_or_provisioner() {
+    // The batch takes them (sandboxes_tests), checked against what they end.
+    let f = Fixture::new("orgs-sandbox-revocation").await;
+    let (org, _) = f.org().await;
+    for (kind, subject, expected) in [
+        (
+            RevocationKind::Sandbox,
+            "CQkJCQkJCQkJCQkJCQkJCQ/1",
+            (StatusCode::NOT_FOUND, Some("not_found")),
+        ),
+        (
+            RevocationKind::Provisioner,
+            "CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+            (StatusCode::CONFLICT, Some("revocation_mismatch")),
+        ),
+    ] {
+        let r = revocation(&org, kind, subject, now_ms(), "founder", 1);
+        let (status, body) = f
+            .call(
+                Method::POST,
+                &format!("/relay/orgs/{org}/revocations"),
+                "founder",
+                Some(json!({"revocations": [v(&r)]})),
+            )
+            .await;
+        assert_eq!((status, code_of(&body)), expected);
+    }
+    let stored: i64 = f.sql("SELECT COUNT(*) FROM relay_org_revocations").await;
+    assert_eq!(stored, 0);
 }
