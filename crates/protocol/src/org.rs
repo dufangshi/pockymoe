@@ -89,6 +89,11 @@ pub enum OrgError {
     ApprovalMismatch,
     /// An org revocation ends the record.
     Revoked,
+    /// A project messaging membership does not certify the attachment's owner
+    /// for the attachment's project.
+    MemberMismatch,
+    /// Neither the same project nor a live channel lets one project reach the other.
+    NoRoute,
 }
 
 impl OrgError {
@@ -118,6 +123,8 @@ impl OrgError {
             Self::ApprovalRequired => "owner_approval_required",
             Self::ApprovalMismatch => "owner_approval_mismatch",
             Self::Revoked => "org_revoked",
+            Self::MemberMismatch => "project_peer_member_mismatch",
+            Self::NoRoute => "project_peer_no_channel",
         }
     }
 }
@@ -1350,6 +1357,92 @@ pub fn member_admission(
         return Err(OrgError::ApprovalRequired);
     }
     Ok(attachment_access(attachment, certificate.role))
+}
+
+// ---------------------------------------------------------------------------
+// Project messaging (#195)
+
+/// What a device sending project messages shows the receiving device: its
+/// attachment to the sending project and its owner's membership certificate
+/// there. Both are records the sender already holds.
+#[derive(Clone, Copy, Debug)]
+pub struct ProjectSender<'a> {
+    pub attachment: &'a Attachment,
+    pub membership: &'a MembershipCertificate,
+}
+
+/// The records half of a project messaging check (docs/orgs-and-projects.md,
+/// "What the receiving device checks"): the account key K the membership
+/// certifies signed `device_id`'s attachment to project P, the certificate is a
+/// valid grant in P now, and no revocation ends either. Returns K, under which
+/// the caller verifies the sending device's certificate. A frozen or closed org
+/// refuses, since what one branch's admins signed must not open anything.
+pub fn verify_project_sender(
+    chain: &VerifiedChain,
+    revocations: &Revocations,
+    sender: &ProjectSender,
+    device_id: &str,
+    now: i64,
+) -> OrgResult<AccountKey> {
+    let (a, c) = (sender.attachment, sender.membership);
+    if c.org_id != a.org_id
+        || c.project_id != a.project_id
+        || c.member.account_key_id != a.owner_account_key_id
+    {
+        return Err(OrgError::MemberMismatch);
+    }
+    verify_membership(chain, c, Admission::New)?;
+    let key = AccountKey {
+        account_key_id: c.member.account_key_id.clone(),
+        account_public_key: c.member.account_public_key.clone(),
+    };
+    verify_attachment(
+        chain,
+        a,
+        &AttachmentContext {
+            owner: &key,
+            device_id,
+            device_org: None,
+            now,
+        },
+    )?;
+    if revocations.attachment_revoked(a) || revocations.membership_revoked(c) {
+        return Err(OrgError::Revoked);
+    }
+    Ok(key)
+}
+
+/// Whether project `from` may put messages in project `to`: the same project,
+/// or a verified channel no revocation ended that lets `from` reach `to`.
+/// Answers the channel's ID (`None` within one project).
+pub fn project_route(
+    chain: &VerifiedChain,
+    revocations: &Revocations,
+    channels: &[ProjectChannel],
+    from: &str,
+    to: &str,
+) -> OrgResult<Option<String>> {
+    if chain.is_closed() {
+        return Err(OrgError::OrgClosed);
+    }
+    if chain.is_frozen() {
+        return Err(OrgError::OrgFrozen);
+    }
+    if revocations.project_closed(from) || revocations.project_closed(to) {
+        return Err(OrgError::Revoked);
+    }
+    if from == to {
+        return Ok(None);
+    }
+    channels
+        .iter()
+        .find(|c| {
+            channel_allows(c, from, to)
+                && verify_channel(chain, c, Admission::Stored).is_ok()
+                && !revocations.channel_revoked(c)
+        })
+        .map(|c| Some(c.channel_id.clone()))
+        .ok_or(OrgError::NoRoute)
 }
 
 #[cfg(test)]
