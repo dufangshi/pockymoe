@@ -1,4 +1,0 @@
-Summary: Refresh Relay price catalogs daily, bundle GPT-6.2/Fable 5.2/Gemini 4 prices, and explain unpriced usage per model
-Fixed: Devices connected through the Relay now force a fresh reference price catalog at least once a day and retry after reconnect or transient scan errors instead of staying on an outdated snapshot, and newly bundled model prices remain available even while offline or holding an older cached snapshot.
-Fixed: Added verified reference prices from LiteLLM for GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Terra, GPT-6 Sol, GPT-6 Luna, Claude Fable 5.2, Claude Haiku 5.5, Claude Mythos 5.2, Gemini 4 Neon/Argon/Carbon/Hydrogen, and Grok 4.7 to the bundled price list so devices without a Relay snapshot still price them.
-New: Device usage summaries now report per-model unpriced reasons (`noCatalog`, `unknownModel`, `partialUsage`) and catalog sync status so the Usage view can explain why a cost is incomplete.
