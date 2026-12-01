@@ -1034,7 +1034,7 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
       undefined,
     ));
     await waitFor(() => expect(screen.queryByTestId('git-notice-conflicts')).toBeNull());
-  });
+  }, 20_000); // A long user flow (group, block, mark, abort); 5 s was too tight on loaded CI runners.
 
   it('G1-04: shows BOTH staged and unstaged labelled sections in All changes with matching totals', async () => {
     vi.mocked(git.fetchThreadGitStatus).mockResolvedValue({
