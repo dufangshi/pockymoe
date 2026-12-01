@@ -14,6 +14,9 @@ pub struct NegotiatedCaps {
     pub close: bool,
     pub delete: bool,
     pub fork: bool,
+    /// Whether the agent natively advertised `sessionCapabilities.fork` in
+    /// `initialize` (preserved even when an adapter enables a local fork path).
+    pub native_fork: bool,
     pub fork_method: Option<String>,
     pub steer: bool,
     pub compact: bool,
@@ -84,6 +87,7 @@ pub fn negotiate(initialize: &Value) -> NegotiatedCaps {
     let goal = meta.get("goal").cloned().unwrap_or(Value::Null);
     let available_commands = parse_commands(&meta["availableCommands"]);
     let mcp = caps.get("mcpCapabilities").cloned().unwrap_or(Value::Null);
+    let native_fork = capability_advertised(session.get("fork"));
     NegotiatedCaps {
         mcp_http: mcp.get("http").and_then(Value::as_bool).unwrap_or(false),
         mcp_sse: mcp.get("sse").and_then(Value::as_bool).unwrap_or(false),
@@ -93,7 +97,8 @@ pub fn negotiate(initialize: &Value) -> NegotiatedCaps {
         list: capability_advertised(session.get("list")),
         close: capability_advertised(session.get("close")),
         delete: capability_advertised(session.get("delete")),
-        fork: capability_advertised(session.get("fork")),
+        fork: native_fork,
+        native_fork,
         fork_method: None,
         steer: steering
             .get("supported")

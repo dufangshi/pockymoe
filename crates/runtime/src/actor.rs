@@ -580,6 +580,11 @@ pub trait AgentRuntime: Send + Sync {
     async fn fork_session(&self, _session_id: &str) -> Result<StartSessionResult> {
         anyhow::bail!("fork is not supported by this harness");
     }
+    /// Optional harness-specific explanation when `branching.fork` is false
+    /// for a loaded session (e.g. an older `agy` release).
+    fn fork_unsupported_reason(&self, _session_id: &str) -> Option<String> {
+        None
+    }
     async fn fork_session_at(&self, session_id: &str, point: &ForkPoint) -> Result<ForkResult> {
         if point.rollback_count != 0 {
             anyhow::bail!("conflict: This backend supports latest-session fork only.");

@@ -4221,6 +4221,9 @@ impl Supervisor {
             .await?;
         let caps = runtime.session_negotiated_caps(detail.thread.agent_id.as_deref(), &session);
         if !caps.branching.fork {
+            if let Some(reason) = runtime.fork_unsupported_reason(&session) {
+                bail!("{reason}");
+            }
             bail!("this harness does not support session/fork");
         }
         let rollback_count = u32::try_from(turn_options.len())
@@ -4273,6 +4276,9 @@ impl Supervisor {
             .await?;
         let caps = runtime.session_negotiated_caps(detail.thread.agent_id.as_deref(), &session);
         if !caps.branching.fork {
+            if let Some(reason) = runtime.fork_unsupported_reason(&session) {
+                bail!("{reason}");
+            }
             bail!("this harness does not support session/fork");
         }
         let forked = runtime
