@@ -14,6 +14,7 @@ export function ConnectionModelField({
   value,
   onChange,
   discover,
+  onModelsLoaded,
   canDiscover,
   discoverKey,
   autoDiscover = false,
@@ -23,6 +24,7 @@ export function ConnectionModelField({
   value: string;
   onChange: (model: string) => void;
   discover: (signal: AbortSignal) => Promise<Discovery>;
+  onModelsLoaded?: (models: DiscoveredModel[]) => void;
   canDiscover: boolean;
   /** Changing the key forgets an older list, e.g. after editing the endpoint. */
   discoverKey: string;
@@ -39,6 +41,8 @@ export function ConnectionModelField({
   const controller = useRef<AbortController | null>(null);
   const discoverRef = useRef(discover);
   discoverRef.current = discover;
+  const onModelsLoadedRef = useRef(onModelsLoaded);
+  onModelsLoadedRef.current = onModelsLoaded;
 
   function load() {
     controller.current?.abort();
@@ -53,6 +57,7 @@ export function ConnectionModelField({
         if (!Array.isArray(result?.models))
           throw Error(translate('settings.connModelsUnsupported'));
         setModels(result.models);
+        onModelsLoadedRef.current?.(result.models);
         setTruncated(!!result.truncated);
         setState('idle');
       })

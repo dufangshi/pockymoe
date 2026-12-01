@@ -645,6 +645,7 @@ export function ThreadDetailPage() {
   const [agentOptions, setAgentOptions] = useState<ModelOptionDto[]>([]);
   const [status, setStatus] = useState<AgentRuntimeStatusDto | null>(null);
   const [backendCapabilities, setBackendCapabilities] = useState<AgentProviderCapabilitiesDto | null>(null);
+  const [negotiatedImageCapable, setNegotiatedImageCapable] = useState<boolean | null>(null);
   const subscriptionUsage = useSubscriptionUsage({
     deviceId: relayRouteDeviceId,
     threadId: id,
@@ -1682,6 +1683,8 @@ export function ThreadDetailPage() {
     if (!id) return;
     const snapshot = await fetchThreadCapabilitySnapshot(id, relayRouteDeviceId);
     if (activeThreadIdRef.current !== id) return;
+    const imagePrompt = (snapshot.negotiated as { promptCapabilities?: { image?: unknown } | null } | null)?.promptCapabilities?.image;
+    setNegotiatedImageCapable(typeof imagePrompt === 'boolean' ? imagePrompt : null);
     setBackendCapabilities(snapshot.effectiveCapabilities ?? UNAVAILABLE_AGENT_CAPABILITIES);
     setBackendManagementSchema((current) => ({
       hostConfigFiles: current?.hostConfigFiles ?? [],
@@ -1737,6 +1740,7 @@ export function ThreadDetailPage() {
       setAgentOptions([]);
       setStatus(null);
       setBackendCapabilities(null);
+      setNegotiatedImageCapable(null);
       setBackendManagementSchema(null);
       const { modelRequest, agentRequest, statusRequest } = requestThreadPageCatalog({
         provider, agentId, cwd, threadId, deviceId: relayRouteDeviceId,
@@ -1793,6 +1797,8 @@ export function ThreadDetailPage() {
       if (capabilityResult.status === 'fulfilled' && capabilityResult.value) {
         capabilityRefreshRef.current.markFresh();
         const capabilitySnapshot = capabilityResult.value;
+        const imagePrompt = (capabilitySnapshot.negotiated as { promptCapabilities?: { image?: unknown } | null } | null)?.promptCapabilities?.image;
+        setNegotiatedImageCapable(typeof imagePrompt === 'boolean' ? imagePrompt : null);
         setBackendCapabilities(
           capabilitySnapshot.effectiveCapabilities ??
             UNAVAILABLE_AGENT_CAPABILITIES,
@@ -4146,6 +4152,7 @@ export function ThreadDetailPage() {
         contextInspector,
         subscriptionUsage,
         capabilities: hostScope && backendCapabilities ? { ...backendCapabilities, branching: { ...backendCapabilities.branching, fork: false, forkAt: false, resumeAt: false }, management: { ...backendCapabilities.management, hooks: false, hostConfigFiles: false } } : backendCapabilities,
+        negotiatedImageCapable,
         toolboxItems: hostScope ? [] : backendManagementSchema?.toolboxItems ?? [],
         onOpenHarness: (composerFocusOwner?: string) => setHarnessSettingsTarget({ pane: 'primary', deviceId: relayRouteDeviceId ?? 'local', threadId: id, ...(composerFocusOwner ? {composerFocusOwner} : {}) }),
         modelPicker,
@@ -4248,6 +4255,7 @@ export function ThreadDetailPage() {
         error: detail.thread.isLoaded ? shellControlState?.error ?? null : null,
         followTail: false,
         capabilities: hostScope && backendCapabilities ? { ...backendCapabilities, branching: { ...backendCapabilities.branching, fork: false, forkAt: false, resumeAt: false }, management: { ...backendCapabilities.management, hooks: false, hostConfigFiles: false } } : backendCapabilities,
+        negotiatedImageCapable,
         toolboxItems: hostScope ? [] : backendManagementSchema?.toolboxItems ?? [],
         onOpenHarness: (composerFocusOwner?: string) => setHarnessSettingsTarget({ pane: 'primary', deviceId: relayRouteDeviceId ?? 'local', threadId: id, ...(composerFocusOwner ? {composerFocusOwner} : {}) }),
         hookCommandTemplates:

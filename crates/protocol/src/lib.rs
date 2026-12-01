@@ -972,6 +972,10 @@ pub struct ModelOptionDto {
     pub hidden: bool,
     pub supported_reasoning_efforts: Vec<ReasoningEffortOptionDto>,
     pub default_reasoning_effort: Option<String>,
+    /// Input modalities the model accepts (`text`, `image`, `audio`, `pdf`).
+    /// Absent or empty means unknown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub input: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selection_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

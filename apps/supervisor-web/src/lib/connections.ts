@@ -41,6 +41,8 @@ export type ConnectionSummary = {
   sources: ConnectionSource[];
   conflict?: boolean;
   legacyHarness?: string;
+  /** Owner-declared input modalities per model ID (`text`, `image`, …). */
+  modelInputs?: Record<string, string[]>;
   /** What the upstream declared when the Supervisor last inspected it. */
   catalog?: UpstreamCatalog;
   /**
@@ -96,6 +98,7 @@ export type ConnectionDraft = {
   authType?: 'api_key' | 'bearer';
   model?: string;
   headers?: Record<string, string>;
+  modelInputs?: Record<string, string[]>;
   revision?: string;
 };
 
@@ -186,10 +189,19 @@ export function connectionsApi(apiRoot: string) {
           body: JSON.stringify(revision ? { revision } : {}),
         },
       ),
-    apply: (id: string, harness: string, model?: string) =>
+    apply: (
+      id: string,
+      harness: string,
+      model?: string,
+      acceptsImages?: boolean,
+    ) =>
       post<{ ok: boolean; profileId?: string }>(
         `/${encodeURIComponent(id)}/apply`,
-        model ? { harness, model } : { harness },
+        {
+          harness,
+          ...(model ? { model } : {}),
+          ...(acceptsImages !== undefined ? { acceptsImages } : {}),
+        },
       ),
   };
 }
@@ -301,6 +313,54 @@ export function declaredContextWindow(c: ConnectionSummary, model?: string) {
   return c.catalog?.models.find(
     (m) => m.id === id || m.aliases?.includes(id ?? ''),
   )?.contextWindow;
+}
+
+/** Whether a connection's model accepts image input, and where that fact comes from. */
+export function modelImageCapability(
+  modelId: string,
+  modelInputs?: Record<string, string[]>,
+  catalogModels?: DiscoveredModel[],
+): { accepts: boolean; defaultAccepts: boolean; source: 'custom' | 'catalog' | 'unknown' } {
+  const id = modelId.trim();
+  if (!id) return { accepts: false, defaultAccepts: false, source: 'unknown' };
+  const discovered = catalogModels?.find(
+    (m) => m.id === id || m.aliases?.includes(id),
+  );
+  const hasCatalogFact = Boolean(discovered?.input && discovered.input.length > 0);
+  const defaultAccepts = Boolean(
+    discovered?.input?.some((kind) => kind.toLowerCase() === 'image'),
+  );
+  const override = modelInputs?.[id];
+  if (override && override.length > 0) {
+    return {
+      accepts: override.some((kind) => kind.toLowerCase() === 'image'),
+      defaultAccepts,
+      source: 'custom',
+    };
+  }
+  return {
+    accepts: defaultAccepts,
+    defaultAccepts,
+    source: hasCatalogFact ? 'catalog' : 'unknown',
+  };
+}
+
+/** Record an explicit per-model image override, or clear it when back to the catalog default. */
+export function updateModelImageOverride(
+  current: Record<string, string[]>,
+  modelId: string,
+  accepts: boolean,
+  defaultAccepts: boolean,
+): Record<string, string[]> {
+  const id = modelId.trim();
+  if (!id) return current;
+  const next = { ...current };
+  if (accepts === defaultAccepts) {
+    delete next[id];
+  } else {
+    next[id] = accepts ? ['text', 'image'] : ['text'];
+  }
+  return next;
 }
 
 /** 200192 → "200K", 1048576 → "1M". */

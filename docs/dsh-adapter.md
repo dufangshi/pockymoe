@@ -253,22 +253,21 @@ DSH 的运行模式就是 agent preset：每种模式是一套工具与 persona 
 ## 路线图
 
 - **P1**
-  - ✓ 已完成：对齐 `--profile web --patch <dsh-acp-app>` 与旧 `acp` 托管路由平滑迁移；复用 `embed: true` / `EmbeddedPreview` 在 Pockymoe 内嵌入 DSH 控制台（设备侧 cookie 注入、仅限设备主人、支持线程停靠栏 / `/harness` / 设置 → Harnesses 独立入口、本地与 Relay、桌面与手机）。
-  - 后续：工具富展示，修正图片能力对应的默认模型，MCP 透传，子代理与后台任务面板。
+  - ✓ 已完成：对齐 `--profile web --patch <dsh-acp-app>` 与旧 `acp` 托管路由平滑迁移；复用 `embed: true` / `EmbeddedPreview` 在 Pockymoe 内嵌入 DSH 控制台（设备侧 cookie 注入、仅限设备主人、支持线程停靠栏 / `/harness` / 设置 → Harnesses 独立入口、本地与 Relay、桌面与手机）；补齐多模态目录与默认路由图片能力（`input` / `inputModalities`、`default_web_route`、会话空闲切换视觉模型自动重建）。
+  - 后续：工具富展示，MCP 透传，子代理与后台任务面板。
 - **P2**
   - 插件安装/卸载：pnpm 长任务，含进度、registry 选择（DSH 内置 npmmirror 回退）、版本兼容检查和重启编排。
   - 向上游争取：ACP 的 mode/permission config options、流式 chunk、`_meta` 中的工具展示。
 
 ## 图片
 
-DSH 的 ACP 在 `initialize` 时按其配置的 `provider`/`model` 判断是否声明
-`promptCapabilities.image`。DSH 自带的 ACP 配置写的是 `deepseek-v4-flash`，不在模型目录里，
-会被当作纯文本模型；支持图片的 DeepSeek-V4.1-Flash 在目录里的 ID 是 `deepseek-flash`。
-因此 Pockymoe 启动 DSH 时用 `--patch` 把 `acp` 插件的 `provider`/`model` 设为线程的
-`["provider","model"]`，模型支持图片时附件图片以内嵌图片块发送。
+DSH 的 ACP 在 `initialize` 时按其配置的 `provider`/`model` 以及该模型条目声明的输入模态（`llm-pi-ai` 为 `input`，`llm-deepseek` 为 `inputModalities`，受 DSH schema 限制仅包含 `["text"]` 或 `["text","image"]`）判断是否声明 `promptCapabilities.image`。DSH 自带的 `dsh-acp-app` 默认写的是 `deepseek-v4-flash`，不在模型目录里，会被当作纯文本模型；而在 `web` profile 下，`profiles/web/cordis.patch.yml` 的 `acp` 行又早于 `--patch dsh-acp-app` 执行。
 
-DSH 在历史里保存了内嵌图片后，换成不读图片的模型会让之后每次请求失败。所以只有线程当前模型与
-进程启动时的模型相同，`[PHOTO]` 才发内嵌图片；否则发 `resource_link`。进程在释放后下次以新模型启动。
+因此 Pockymoe 在三条链路上保证视觉模型可读图片：
+
+1. **目录与上游投影**：Relay 模型目录（从 LiteLLM 导入 `supports_vision` / `supports_audio_input` / `supports_pdf_input` 为 `input`，`schemaVersion: 2`）与内置目录携带模型输入模态（如 `deepseek-v4-1-flash-1017` 为 `["text","image"]`）。上游 `/models` 未声明输入模态时由目录补齐；设备主人也可在「设置 → 上游」中按模型显式勾选或取消「支持图片输入」（`modelInputs`），其覆盖值优先于上游与目录，并在应用到 DSH 时写入 `input`（`llm-pi-ai`）或 `inputModalities`（`llm-deepseek`）。
+2. **启动补丁顺序与默认路由**：启动 DSH 时在 `--patch dsh-acp-app` 之后追加尾随 `patch.json`，把 `acp` 的 `provider`/`model` 设为线程路由，未指定线程模型时回退到 `profiles/web/cordis.patch.yml` 中已配置的默认路由（`agent-default-model` 或 `acp`）。
+3. **运行中切换保护与自动恢复**：DSH 在历史里保存了内嵌图片后，换成不读图片的模型会让之后请求失败，因此向纯文本模型发送 `[PHOTO]` 仍降级为 `resource_link`；反之，在空闲会话中从纯文本模型切换到声明支持图片的视觉模型并附带图片时，Supervisor 透明重启并恢复该会话以使 `promptCapabilities.image` 生效。bridge 在 `hello` 发现模型时同步上报各模型实际 `input`，输入框在发送前对不支持图片的模型立即标出提示。
 
 ## 测试
 
@@ -278,7 +277,7 @@ DSH 在历史里保存了内嵌图片后，换成不读图片的模型会让之�
 node --test scripts/dsh-bridge.test.mjs
 E2E_REAL_DSH=1 E2E_DSH_SCRIPTED=1 E2E_DSH_HOME=/absolute/isolated-dsh-home \
   E2E_API_PORT=18875 E2E_WEB_PORT=15179 E2E_WORKSPACE_ROOT=/absolute/isolated-workspaces \
-  pnpm exec playwright test e2e/dsh-bridge.spec.ts e2e/dsh-console-relay.spec.ts --project=desktop-chromium
+  pnpm exec playwright test e2e/dsh-bridge.spec.ts e2e/dsh-console-relay.spec.ts e2e/dsh-vision.spec.ts --project=desktop-chromium
 ```
 
 Playwright 配置在真实 DSH 运行时设置 `DSH_TELEMETRY_DISABLED=1`。真实模型的 `e2e/dsh.spec.ts` 需要 DeepSeek 或其他 provider 凭据。

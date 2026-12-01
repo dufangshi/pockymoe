@@ -1,7 +1,7 @@
 // Provider presets come from CC Switch via upstreamPresets.ts.
 // Copyright (c) 2025 Jason Young. MIT; see THIRD_PARTY_NOTICES.md.
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { Select, ErrorMark } from '@pockymoe/thread-ui';
+import { Select, ErrorMark, MiddleName } from '@pockymoe/thread-ui';
 import { FlaskConical } from 'lucide-react';
 import { useEffect, useId, useMemo, useState } from 'react';
 import { ApiError } from '../lib/api';
@@ -11,10 +11,13 @@ import {
   connectionsApi,
   isPlaneProtocol,
   errorCode,
+  modelImageCapability,
   protocolLabel,
+  updateModelImageOverride,
   type ConnectionDraft,
   type ConnectionProtocol,
   type ConnectionSummary,
+  type DiscoveredModel,
 } from '../lib/connections';
 import { ConnectionModelField } from './ConnectionModelField';
 import { upstreamPresets } from './upstreamPresets';
@@ -63,6 +66,7 @@ type Form = {
   authType: 'api_key' | 'bearer';
   model: string;
   headers: string | null;
+  modelInputs: Record<string, string[]>;
 };
 
 function fromSummary(
@@ -77,7 +81,22 @@ function fromSummary(
     authType: c?.authType ?? 'api_key',
     model: c?.model ?? '',
     headers: null,
+    modelInputs: c?.modelInputs ? { ...c.modelInputs } : {},
   };
+}
+
+function sameModelInputs(
+  left: Record<string, string[]>,
+  right: Record<string, string[]>,
+) {
+  const leftKeys = Object.keys(left).sort();
+  const rightKeys = Object.keys(right).sort();
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every(
+    (key, idx) =>
+      key === rightKeys[idx] &&
+      JSON.stringify(left[key]) === JSON.stringify(right[key]),
+  );
 }
 
 /** `Name: value` per line; null means the line is invalid. */
@@ -123,6 +142,10 @@ export function ConnectionForm({
     [base, allowed.join()],
   );
   const [form, setForm] = useState<Form>(pristine);
+  const [discoveredModels, setDiscoveredModels] = useState<DiscoveredModel[] | null>(
+    null,
+  );
+  const [modelFilter, setModelFilter] = useState('');
   const [preset, setPreset] = useState('');
   const [busy, setBusy] = useState<'save' | 'test' | 'reload' | null>(null);
   const [error, setError] = useState('');
@@ -138,9 +161,42 @@ export function ConnectionForm({
   const headers =
     form.headers === null ? undefined : parseHeaders(form.headers);
   const urlValid = /^https?:\/\/\S+$/i.test(form.baseUrl.trim());
-  const dirty = (Object.keys(form) as (keyof Form)[]).some(
-    (key) => form[key] !== pristine[key],
+  const dirty =
+    form.name !== pristine.name ||
+    form.protocol !== pristine.protocol ||
+    form.baseUrl !== pristine.baseUrl ||
+    form.apiKey !== pristine.apiKey ||
+    form.authType !== pristine.authType ||
+    form.model !== pristine.model ||
+    form.headers !== pristine.headers ||
+    !sameModelInputs(form.modelInputs, pristine.modelInputs);
+  const catalogModels = discoveredModels ?? base?.catalog?.models ?? [];
+  const knownModels = useMemo(() => {
+    const map = new Map<string, { id: string; name?: string }>();
+    for (const m of catalogModels) {
+      map.set(m.id, { id: m.id, ...(m.name ? { name: m.name } : {}) });
+    }
+    const typed = form.model.trim();
+    if (typed && !map.has(typed)) map.set(typed, { id: typed });
+    for (const id of Object.keys(form.modelInputs)) {
+      if (id.trim() && !map.has(id)) map.set(id, { id });
+    }
+    return [...map.values()];
+  }, [catalogModels, form.model, form.modelInputs]);
+  const selectedImage = modelImageCapability(
+    form.model,
+    form.modelInputs,
+    catalogModels,
   );
+  const filteredKnownModels = useMemo(() => {
+    const q = modelFilter.trim().toLowerCase();
+    if (!q) return knownModels;
+    return knownModels.filter(
+      (m) =>
+        m.id.toLowerCase().includes(q) ||
+        (m.name && m.name.toLowerCase().includes(q)),
+    );
+  }, [knownModels, modelFilter]);
   const protocolOutside = !allowed.includes(form.protocol);
   // A Plane credential has no model, headers or auth choice (docs/plane.md).
   const plane = isPlaneProtocol(form.protocol);
@@ -160,6 +216,10 @@ export function ConnectionForm({
   }
 
   function draft(): ConnectionDraft {
+    const includeModelInputs =
+      !plane &&
+      (Object.keys(form.modelInputs).length > 0 ||
+        Object.keys(base?.modelInputs ?? {}).length > 0);
     return {
       ...(base?.id ? { id: base.id, revision: base.revision } : {}),
       name: form.name.trim(),
@@ -169,6 +229,7 @@ export function ConnectionForm({
       ...(form.protocol === 'anthropic' ? { authType: form.authType } : {}),
       model: plane ? '' : form.model.trim(),
       ...(plane ? {} : headers ? { headers } : {}),
+      ...(includeModelInputs ? { modelInputs: form.modelInputs } : {}),
     };
   }
 
@@ -416,13 +477,123 @@ export function ConnectionForm({
         )}
       </div>
       {!plane && (
-        <ConnectionModelField
-          value={form.model}
-          onChange={(model) => update({ model })}
-          canDiscover={canDiscover}
-          discoverKey={discoverKey}
-          discover={(signal) => api.models(draft(), signal)}
-        />
+        <>
+          <ConnectionModelField
+            value={form.model}
+            onChange={(model) => update({ model })}
+            canDiscover={canDiscover}
+            discoverKey={discoverKey}
+            discover={(signal) => api.models(draft(), signal)}
+            onModelsLoaded={setDiscoveredModels}
+          />
+          {form.model.trim() && (
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface,var(--theme-panel))] px-2.5 py-1.5">
+                <label className="flex min-h-10 min-w-0 cursor-pointer items-center gap-2 text-xs text-[var(--theme-fg)] sm:min-h-8">
+                  <input
+                    type="checkbox"
+                    checked={selectedImage.accepts}
+                    onChange={(e) =>
+                      update({
+                        modelInputs: updateModelImageOverride(
+                          form.modelInputs,
+                          form.model,
+                          e.target.checked,
+                          selectedImage.defaultAccepts,
+                        ),
+                      })
+                    }
+                  />
+                  <span className="font-medium">
+                    {translate('settings.connModelAcceptsImages')}
+                  </span>
+                </label>
+                {selectedImage.source !== 'unknown' && (
+                  <span className="text-[11px] text-[var(--theme-fg-muted)]">
+                    {translate(
+                      selectedImage.source === 'custom'
+                        ? 'settings.connModelImagesCustom'
+                        : 'settings.connModelImagesFromCatalog',
+                    )}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] leading-4 text-[var(--theme-fg-muted)]">
+                {translate('settings.connModelImagesHint')}
+              </p>
+            </div>
+          )}
+          {knownModels.length > 1 && (
+            <details className="text-xs">
+              <summary className="settings-summary cursor-pointer py-1 text-xs text-[var(--theme-fg-muted)]">
+                {translate('settings.connModelCapabilitiesCount', {
+                  count: knownModels.length,
+                })}
+              </summary>
+              <div className="mt-1.5 space-y-1.5 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface,var(--theme-panel))] p-2">
+                {knownModels.length > 6 && (
+                  <input
+                    type="search"
+                    className="host-input min-h-8 w-full rounded-md border border-[var(--theme-border)] bg-[var(--theme-panel)] px-2 py-1 text-xs"
+                    placeholder={translate('settings.connModelFilterPlaceholder')}
+                    aria-label={translate('settings.connModelFilterPlaceholder')}
+                    value={modelFilter}
+                    onChange={(e) => setModelFilter(e.target.value)}
+                  />
+                )}
+                <ul className="max-h-44 space-y-1 overflow-y-auto pr-0.5">
+                  {filteredKnownModels.map((entry) => {
+                    const cap = modelImageCapability(
+                      entry.id,
+                      form.modelInputs,
+                      catalogModels,
+                    );
+                    const title =
+                      entry.name && entry.name !== entry.id
+                        ? `${entry.name} · ${entry.id}`
+                        : entry.id;
+                    return (
+                      <li
+                        key={entry.id}
+                        className="flex min-w-0 items-center justify-between gap-2 rounded-md px-1.5 py-1"
+                      >
+                        <label className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-center gap-2 text-xs text-[var(--theme-fg)] sm:min-h-8">
+                          <input
+                            type="checkbox"
+                            checked={cap.accepts}
+                            aria-label={`${entry.id} — ${translate('settings.connModelAcceptsImages')}`}
+                            onChange={(e) =>
+                              update({
+                                modelInputs: updateModelImageOverride(
+                                  form.modelInputs,
+                                  entry.id,
+                                  e.target.checked,
+                                  cap.defaultAccepts,
+                                ),
+                              })
+                            }
+                          />
+                          <span className="min-w-0 flex-1" title={title}>
+                            <MiddleName name={title} />
+                          </span>
+                        </label>
+                        {cap.source !== 'unknown' && (
+                          <span className="shrink-0 text-[11px] text-[var(--theme-fg-muted)]">
+                            {translate(
+                              cap.source === 'custom'
+                                ? 'settings.connModelImagesCustom'
+                                : 'settings.connModelImagesFromCatalog',
+                            )}
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            </details>
+          )}
+        </>
       )}
       {!plane && (
       <details className="text-xs" open={form.headers !== null || undefined}>

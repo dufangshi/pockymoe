@@ -123,12 +123,33 @@ impl ModelCatalogBridge {
                     .find(|entry| entry["reasoningEffort"] == preferred)
                     .unwrap_or(&supported[0])["reasoningEffort"]
                     .clone();
+                let input: Vec<String> = {
+                    let mut list: Vec<String> = model
+                        .input
+                        .iter()
+                        .filter(|kind| {
+                            kind.eq_ignore_ascii_case("text") || kind.eq_ignore_ascii_case("image")
+                        })
+                        .map(|kind| kind.to_ascii_lowercase())
+                        .collect();
+                    list.dedup();
+                    if list.is_empty() {
+                        vec!["text".into()]
+                    } else {
+                        if list.iter().any(|kind| kind == "image")
+                            && !list.iter().any(|kind| kind == "text")
+                        {
+                            list.insert(0, "text".into());
+                        }
+                        list
+                    }
+                };
                 data.push(json!({
                     "id": model.id, "model": model.id, "displayName": model.name,
                     "description": "", "hidden": false, "isDefault": false,
                     "supportedReasoningEfforts": supported,
                     "defaultReasoningEffort": selected,
-                    "inputModalities": ["text"], "supportsPersonality": false
+                    "inputModalities": input, "supportsPersonality": false
                 }));
             }
         }

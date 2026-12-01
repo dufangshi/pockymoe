@@ -796,6 +796,7 @@ fn parse_models(value: &Value) -> Vec<ModelOptionDto> {
                     .find(|e| e.reasoning_effort == "medium")
                     .or(efforts.first())
                     .map(|e| e.reasoning_effort.clone()),
+                input: vec![],
                 selection_kind: None,
                 acp_agent: None,
             })

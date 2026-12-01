@@ -116,6 +116,27 @@ fn dsh_efforts<'a>(efforts: impl Iterator<Item = &'a str>) -> serde_json::Map<St
 /// earlier ones always are.
 const MAX_MODELS: usize = 200;
 
+/// DSH's `llm-pi-ai` (`input`) and `llm-deepseek` (`inputModalities`) schemas
+/// accept only `text` and `image`; strip audio/pdf so config validation succeeds.
+fn dsh_input_modalities(raw: &[String]) -> Vec<String> {
+    let mut has_text = false;
+    let mut has_image = false;
+    for kind in raw {
+        if kind.eq_ignore_ascii_case("text") {
+            has_text = true;
+        } else if kind.eq_ignore_ascii_case("image") {
+            has_image = true;
+        }
+    }
+    if has_image {
+        vec!["text".into(), "image".into()]
+    } else if has_text {
+        vec!["text".into()]
+    } else {
+        Vec::new()
+    }
+}
+
 /// One OpenAI-compatible model as DSH's pi-ai provider declares it. Each fact
 /// comes from what the upstream declared, then Codex's catalog, then what an
 /// earlier write had. The output cap is left to the route (see `changes`):
@@ -168,10 +189,10 @@ fn compatible_model(
         }
     }
     let input = declared
-        .map(|m| &m.input)
+        .map(|m| dsh_input_modalities(&m.input))
         .filter(|input| !input.is_empty())
         .or_else(|| {
-            meta.map(|meta| &meta.input)
+            meta.map(|meta| dsh_input_modalities(&meta.input))
                 .filter(|input| !input.is_empty())
         });
     match input {
@@ -181,7 +202,18 @@ fn compatible_model(
                 .map(|entry| &entry["input"])
                 .filter(|v| v.is_array())
             {
-                model["input"] = input.clone();
+                let filtered = dsh_input_modalities(
+                    &input
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                );
+                if !filtered.is_empty() {
+                    model["input"] = json!(filtered);
+                }
             }
         }
     }
@@ -302,12 +334,40 @@ fn project(p: &Profile, credentials: &mut Yaml, rows: &mut Vec<Yaml>) -> Result<
             Yaml::String(p.api_key.clone()),
         );
     let provider = if p.api_type == "anthropic" {
-        let models = models_with(
-            rows,
-            "llm-deepseek",
-            &["models"],
-            json!({"id":p.model,"contextWindow":p.context_window}),
-        )?;
+        let declared_selected = p
+            .models
+            .iter()
+            .find(|m| m.id == p.model || m.aliases.iter().any(|a| a == &p.model));
+        let meta_selected = super::model_meta::lookup(&p.model);
+        let prev_selected = previous_models(rows, "llm-deepseek", &["models"])?
+            .into_iter()
+            .find(|entry| entry["id"].as_str() == Some(p.model.as_str()));
+        let mut entry = json!({"id":p.model,"contextWindow":p.context_window});
+        let input = declared_selected
+            .map(|m| dsh_input_modalities(&m.input))
+            .filter(|input| !input.is_empty())
+            .or_else(|| {
+                meta_selected
+                    .as_ref()
+                    .map(|meta| dsh_input_modalities(&meta.input))
+                    .filter(|input| !input.is_empty())
+            })
+            .or_else(|| {
+                let raw = prev_selected
+                    .as_ref()
+                    .and_then(|prev| prev["inputModalities"].as_array())?;
+                let filtered = dsh_input_modalities(
+                    &raw.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>(),
+                );
+                (!filtered.is_empty()).then_some(filtered)
+            });
+        if let Some(input) = input {
+            entry["inputModalities"] = json!(input);
+        }
+        let models = models_with(rows, "llm-deepseek", &["models"], entry)?;
         set_entry(
             rows,
             "llm-deepseek",
@@ -323,6 +383,10 @@ fn project(p: &Profile, credentials: &mut Yaml, rows: &mut Vec<Yaml>) -> Result<
                 .iter()
                 .find(|m| m.id == id || m.aliases.iter().any(|a| a == id))
         };
+        let existing = previous_models(rows, "llm-pi-ai", &["providers", &provider, "models"])?;
+        let previous_selected = existing
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some(p.model.as_str()));
         let meta = super::model_meta::lookup(&p.model);
         let selected = declared(&p.model);
         let mut models = vec![compatible_model(
@@ -330,9 +394,9 @@ fn project(p: &Profile, credentials: &mut Yaml, rows: &mut Vec<Yaml>) -> Result<
             configured,
             selected,
             meta.as_ref(),
-            None,
+            previous_selected,
         )];
-        for previous in previous_models(rows, "llm-pi-ai", &["providers", &provider, "models"])? {
+        for previous in existing {
             let Some(id) = previous["id"].as_str().filter(|id| *id != p.model) else {
                 continue;
             };
@@ -967,6 +1031,82 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             patch
+        );
+    }
+
+    #[test]
+    fn dsh_projection_writes_filtered_vision_modalities_for_both_pi_ai_and_deepseek_anthropic() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("dsh");
+        let store = temp.path().join("store");
+
+        // 1. OpenAI-compatible route (`llm-pi-ai` `input`): accepts text+image and strips audio/pdf.
+        let mut compat = super::super::tests::fixture("deepseek");
+        compat.api_type = "chat_completions".into();
+        compat.model = "deepseek-v4-1-flash-1017".into();
+        compat.models = serde_json::from_value(json!([
+            {"id": "deepseek-v4-1-flash-1017", "name": "DeepSeek V4.1 Flash 1017", "input": ["text", "image", "audio", "pdf"]},
+            {"id": "plain-text", "name": "Plain", "input": ["text"]}
+        ]))
+        .unwrap();
+        upsert(&store, compat.clone()).unwrap();
+        activate_at(&store, &compat, &root).unwrap();
+
+        let rows = yaml_doc(&root.join("profiles/web/cordis.patch.yml"), "").unwrap();
+        let pi = rows
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"].as_str() == Some("llm-pi-ai"))
+            .unwrap();
+        let models = pi["config"]["providers"][provider_id(&compat)]["models"]
+            .as_sequence()
+            .unwrap();
+        let flash = models
+            .iter()
+            .find(|m| m["id"].as_str() == Some("deepseek-v4-1-flash-1017"))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&flash["input"]).unwrap(),
+            json!(["text", "image"])
+        );
+        let plain = models
+            .iter()
+            .find(|m| m["id"].as_str() == Some("plain-text"))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&plain["input"]).unwrap(),
+            json!(["text"])
+        );
+
+        // 2. Anthropic route (`llm-deepseek` `inputModalities`): writes ["text", "image"].
+        let mut anthropic = super::super::tests::fixture("deepseek");
+        anthropic.id = uuid::Uuid::new_v4().to_string();
+        anthropic.api_type = "anthropic".into();
+        anthropic.base_url = "https://api.deepseek.com/anthropic".into();
+        anthropic.model = "deepseek-v4-1-flash-1017".into();
+        anthropic.models = serde_json::from_value(json!([
+            {"id": "deepseek-v4-1-flash-1017", "name": "DeepSeek V4.1 Flash 1017", "input": ["text", "image", "pdf"]}
+        ]))
+        .unwrap();
+        upsert(&store, anthropic.clone()).unwrap();
+        activate_at(&store, &anthropic, &root).unwrap();
+
+        let rows = yaml_doc(&root.join("profiles/web/cordis.patch.yml"), "").unwrap();
+        let ds = rows
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"].as_str() == Some("llm-deepseek"))
+            .unwrap();
+        let ds_models = ds["config"]["models"].as_sequence().unwrap();
+        let ds_flash = ds_models
+            .iter()
+            .find(|m| m["id"].as_str() == Some("deepseek-v4-1-flash-1017"))
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&ds_flash["inputModalities"]).unwrap(),
+            json!(["text", "image"])
         );
     }
 }

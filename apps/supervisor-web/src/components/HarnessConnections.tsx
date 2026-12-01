@@ -6,8 +6,10 @@ import {
   connectionErrorMessage,
   connectionsApi,
   harnessProtocols,
+  modelImageCapability,
   servedProtocols,
   type ConnectionSummary,
+  type DiscoveredModel,
 } from '../lib/connections';
 import type { ConnectionCatalogStore } from '../lib/useConnectionCatalog';
 import { button, iconButton } from './ConnectionCatalog';
@@ -386,8 +388,21 @@ function ApplyDialog({
 }) {
   const api = useMemo(() => connectionsApi(apiRoot), [apiRoot]);
   const [model, setModel] = useState(initialModel);
+  const [discoveredModels, setDiscoveredModels] = useState<
+    DiscoveredModel[] | null
+  >(null);
+  const [imageOverride, setImageOverride] = useState<boolean | undefined>(
+    undefined,
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const imageCap = modelImageCapability(
+    model,
+    connection.modelInputs,
+    discoveredModels ?? connection.catalog?.models,
+  );
+  const acceptsImages =
+    imageOverride !== undefined ? imageOverride : imageCap.accepts;
   return (
     <FormDialog
       title={translate('settings.connApplyTitle', {
@@ -406,7 +421,7 @@ function ApplyDialog({
           setBusy(true);
           setError('');
           api
-            .apply(connection.id, harness.id, model.trim())
+            .apply(connection.id, harness.id, model.trim(), imageOverride)
             .then(() => onApplied(model.trim()))
             .catch((err: unknown) =>
               setError(
@@ -421,13 +436,47 @@ function ApplyDialog({
       >
         <ConnectionModelField
           value={model}
-          onChange={setModel}
+          onChange={(next) => {
+            setModel(next);
+            setImageOverride(undefined);
+          }}
           canDiscover
           autoDiscover
           discoverKey={connection.id + connection.revision}
           discover={(signal) => api.models({ id: connection.id }, signal)}
+          onModelsLoaded={setDiscoveredModels}
           disabled={busy}
         />
+        {model.trim() && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface,var(--theme-panel))] px-2.5 py-1.5">
+            <label className="flex min-h-10 min-w-0 cursor-pointer items-center gap-2 text-xs text-[var(--theme-fg)] sm:min-h-8">
+              <input
+                type="checkbox"
+                checked={acceptsImages}
+                disabled={busy}
+                onChange={(e) =>
+                  setImageOverride(
+                    e.target.checked === imageCap.accepts
+                      ? undefined
+                      : e.target.checked,
+                  )
+                }
+              />
+              <span className="font-medium">
+                {translate('settings.connModelAcceptsImages')}
+              </span>
+            </label>
+            {(imageOverride !== undefined || imageCap.source !== 'unknown') && (
+              <span className="text-[11px] text-[var(--theme-fg-muted)]">
+                {translate(
+                  imageOverride !== undefined || imageCap.source === 'custom'
+                    ? 'settings.connModelImagesCustom'
+                    : 'settings.connModelImagesFromCatalog',
+                )}
+              </span>
+            )}
+          </div>
+        )}
         <p className="text-xs leading-5 text-[var(--theme-fg-muted)]">
           {translate('settings.connApplyHint')}
         </p>
