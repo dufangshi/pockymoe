@@ -3,6 +3,7 @@ mod automations;
 mod bounded_channel;
 mod connections;
 pub mod distribution;
+mod dsh_console;
 mod environment_requests;
 mod environments;
 mod environments_egress;

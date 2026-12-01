@@ -9,12 +9,12 @@ DSH 本身是 Cordis 全插件平台，但它**刻意把 ACP 定为“仅自动�
 可行方案是把“DSH 插件”做成 **adapter 级扩展 + Pockymoe 内置插件**，分四层：
 
 1. DSH 侧 `deepseek-bridge.mjs`：用 DSH 官方 `--patch` 插入 ACP 所在的同一进程。
-2. **原生组合**：同一进程再叠加已安装 DSH 自带的 Web bundle（`dsh-web-app` 的 `cordis.patch.yml` 与 `presets/*.patch.yml`）。这样 ACP 会话也有运行模式，并且进程里带着 DSH 自己的 Web 界面（原生控制台）。
-3. Rust `acp/deepseek.rs`：负责 bridge 通道、组合发现和语义映射。
-4. Pockymoe 内置插件 **DeepSeek Harness**（`remote-codex.deepseek-harness`）：
+2. **原生组合（`web` profile 对齐）**：启动 `dsh --profile web --patch <dsh-acp-app>`，即以用户的 `web` profile 为基座再叠加同版本 `@deepseek-ai/dsh-acp-app` 的 patch（启用 ACP、保持 `hmr` 关闭以保护 stdio）与 bridge 覆盖层。这样用户在 DSH 自带应用里安装的插件（如 `dsh-purge-community`、`@liustack/modlens`）直接加载，会话支持运行模式，且同进程带着 DSH 自己的 Web 控制台且所有设置可写。
+3. Rust `acp/deepseek.rs`：负责 bridge 通道、`web` profile 组合发现、`acp → web` 托管上游平滑迁移和语义映射。
+4. Pockymoe 内置插件 **DeepSeek Harness**（`remote-codex.deepseek-harness`）与嵌入式控制台：
    - 在插件系统里注册一个 thread panel（kind `harness:deepseek`）。
-   - DSH 线程的工作台侧栏（手机为顶栏）出现插件按钮，在工具抽屉里打开 `DshPluginPanel`。
-   - 同一面板也出现在 `/harness` 对话框里。
+   - DSH 线程的工作台侧栏（手机为工具菜单/更多面板）出现插件按钮，在工具抽屉里打开 `DshPluginPanel`。
+   - 同一面板也出现在 `/harness` 对话框里；在线程面板、`/harness` 和「设置 → Harnesses → DeepSeek Harness」中均可直接在 Pockymoe 内打开嵌入式 DSH 控制台。
    - 设置 → 插件 可以关闭它；本机没装 `dsh` 时显示为不可用。
 
 bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调用 DSH 自己 Web 客户端使用的 `@Remote` 方法（`commands`、`goals`、`permissionPresets`、`pluginManager`、`llm`），通过 `agentPresets` 绑定运行模式，并订阅 DSH 自己的 session projection。它不改 DSH 内核。
@@ -54,15 +54,19 @@ bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调
 
 ## bridge 架构
 
-**启动顺序。** Rust 先在 `127.0.0.1:0` 监听并生成一次性 token，然后启动 `dsh --profile acp --patch <bridge>`，并按线程权限设置 `DSH_PERMISSION_MODE`。
+**启动顺序与 `acp → web` 升级兼容。** Rust 先在 `127.0.0.1:0` 监听并生成一次性 token，然后启动 `dsh --profile web --patch <dsh-acp-app> --patch <bridge>`，并按线程权限设置 `DSH_PERMISSION_MODE`。
 
-原生组合的加载规则：
+原生组合的加载与迁移规则：
 
-- 找到与 `dsh` **同一版本**的 `dsh-web-app` 时，先追加它自带的全部 patch。可以用 `POCKYMOE_DSH_WEB_APP` 指定位置。
+- 找到与 `dsh` **同一版本**的 `@deepseek-ai/dsh-acp-app` 时，以 `--profile web` 启动并叠加 `dsh-acp-app` 声明的 patch（支持单文件与数组清单；可用 `POCKYMOE_DSH_ACP_APP` 指定位置），保持 `hmr: disabled: true` 以免重载打断 ACP stdio，同时让 `profiles/web/cordis.patch.yml` 保持完全可写。
 - 再追加一份覆盖层，把 Web 主机限制为：OS 分配的回环端口、不打印 URL（stdout 是 ACP 帧）、不开浏览器、`trustedHosts` 为空。
-- 原生组合启动失败时退回纯 acp profile，失败原因记入 `compositionError`。
-- `POCKYMOE_DSH_NATIVE=0` 可以完全关闭原生组合。
-- 实测常驻内存与纯 acp 相同（约 169 MB）。bridge 在 `appReady` 之后反向连接，发送 `hello` 快照（协议版本、DSH 版本、profile、各模型推理档位、权限预设、插件/bundle/provider 清单、功能开关）。Rust 收到 hello 之后才发 ACP `initialize`/`session/new`。原因是 ACP 会先于其他插件就绪，过早初始化会拿到不完整的 provider 目录。
+- **从旧 `acp` profile 升级时什么迁移、什么保留：**
+  - **自动同步（只增不覆）：** 首次以 `--profile web` 启动前，`sync_legacy_acp_to_web` 检查 `profiles/acp/cordis.patch.yml` 中由 Pockymoe 托管的上游路由（`llm-pi-ai` 的 `remote-codex*` 路由、带 `REMOTE_CODEX_DSH_*` 的 `llm-deepseek` 路由及匹配的 `agent-default-model`），若 `profiles/web/cordis.patch.yml` 中尚未定义同名路由，则先备份 `web` 再补齐，绝不覆盖 `web` 已有配置。
+  - **原地保留：** `profiles/acp/` 目录原样保留（不删不改）；`$DSH_HOME/sessions/` 与 `.credentials.yaml` 在所有 profile 之间共享，旧 `acp` 线程的会话、历史、续聊（resume）与分叉（fork）无缝继续工作；Pockymoe 上游设置默认读写 `profiles/web/cordis.patch.yml`，已保存的旧 `"profile": "acp"` 上游修改时也会同步镜像到 `web`。
+  - **手动安装插件：** 此前装在 `profiles/web` 的插件（如 DSH 桌面/Web 应用安装的插件）直接生效；仅装在 `profiles/acp` 的第三方插件不会被自动搬迁，可在嵌入式控制台的「Plugins」页按需安装。
+- 原生组合启动失败或缺少同版本 `dsh-acp-app` 时退回纯 `--profile acp`，失败原因记入 `compositionError`。
+- `POCKYMOE_DSH_NATIVE=0` 可以完全关闭原生组合（退回纯 `--profile acp`）。
+- 实测常驻内存与纯 acp 相近（约 169 MB）。bridge 在 `appReady` 之后反向连接，发送 `hello` 快照（协议版本、DSH 版本、profile、各模型推理档位、权限预设、插件/bundle/provider 清单、功能开关）。Rust 收到 hello 之后才发 ACP `initialize`/`session/new`。原因是 ACP 会先于其他插件就绪，过早初始化会拿到不完整的 provider 目录。
 
 **通道协议**（JSON lines，单行上限 2 MB）：
 
@@ -72,7 +76,7 @@ bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调
   - `invoke`：白名单 Remote；
   - `command`：会话里注册的任意命令，包括 DSH 插件的命令；未注册的命令报错；
   - `selectPreset`；
-  - `console`：回环代理端口 + 带 DSH 启动 token 的路径；
+  - `console`：设备侧回环代理端口与相对路径 `/`（DSH 启动 token 与会话 cookie 全部留在设备侧代理内，不出现在返回值或 URL 中）；
   - `settings`、`updateSetting`。
 - DSH 事件：
   - `stream`：attempt 的 start、text/reasoning delta、end，delta 按 40 ms 合并；
@@ -111,7 +115,7 @@ bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调
 - `selectRunMode`、`console`；
 - `command`：`/plan` `/goal` `/compact` 由线程控件负责；`/permission` 不在 UI 展示，这些命令在面板执行会被拒绝，防止状态失配；回合进行中也拒绝。
 
-relay ACL 默认拒绝共享用户访问该路径（有回归测试）。`GET /api/agent-runtimes/acp/harness?agentId=deepseek&cwd=…` 返回新建线程用的运行模式目录，与模型目录一样属于可共享的只读元数据。
+relay ACL（`crates/protocol/src/access.rs`）显式拒绝所有非设备主人访问 `/api/threads/{id}/harness` 和 `/api/management/harnesses/deepseek/console`（线程只读/控制分享、工作区分享、设备/项目成员、peer 与访客一律 403/401，有协议层与 Relay E2E 回归测试）。`GET /api/agent-runtimes/acp/harness?agentId=deepseek&cwd=…` 返回新建线程用的运行模式目录，与模型目录一样属于可共享的只读元数据。
 
 `restart` 在线程空闲时关闭该线程的 DSH 进程；下一次请求按已保存的 profile 恢复会话。旧的 `/disconnect` 接口不会重启进程。
 
@@ -122,16 +126,13 @@ relay ACL 默认拒绝共享用户访问该路径（有回归测试）。`GET /a
 - 应用级 bundle（base、acp-app、web-app、headless、sdk-app、sdk-minimal）锁定，防止 profile 无法启动。
 - 每次写入前把 `cordis.patch.yml` 和 `package.json` 备份到 `profiles/<profile>/.remote-codex/backups/`，保留最近 10 份。
 
-**面板：** `HarnessSettingsFields`（`/harness`）和插件的 `DshPluginPanel`（工作台抽屉）都渲染 `DshHarnessPanel`。插件面板在会话未运行时先发 `refresh` 启动会话；只读查看者不会触发启动。面板包含：
+**面板：** `HarnessSettingsFields`（`/harness`）和插件的 `DshPluginPanel`（工作台抽屉）都渲染 `DshHarnessPanel`。插件面板在会话未运行时先发 `refresh` 启动会话；只读查看者不会触发启动。面板保留线程相关的实时能力：
 
 - 会话状态：plan、goal 轮次、todos；回合外自治运行时显示 Stop。
 - 运行模式：第一轮前可切换，之后锁定并说明原因。名称和说明与 DSH 一致：标准 / PTC / 极简 / 创造模式；自定义模式显示它自己的名字。
+- 嵌入式控制台：位于运行模式下方，在 Pockymoe 内直接打开 DSH 自己的 Web 控制台（见下节）；非主人只读查看时按钮禁用。
 - 命令：会话里的命令（含 DSH 插件注册的，不显示 `/permission`），可带参数运行，并显示结果文本。线程负责的命令标“由线程控件管理”；`/export` 只在 Web 里有意义，标“在原生控制台中使用”。`/feedback` 会把会话历史上传给 DeepSeek，所以显示警告并要求确认。
-- 原生控制台：在新标签页打开（见下节）。
-- 配置文件设置：精选的 volatile 字段（不显示权限设置），带 revision 并发保护。
-- 插件与 bundle 开关：乐观更新，失败回滚。保存后显示“重连后生效”，并提供“重连以生效”（`restart` 后 `refresh`）。只有新进程确实反映出来的更改才会被清除。
-- 设置字段带类型；被拒绝的写入保留错误提示，并恢复为存储值。
-- 模型提供方列表。
+- **已收拢至控制台的冗余列表（仅在纯 ACP 降级模式下保留）：** 当原生控制台可用（`features.console === true`）时，原面板中简陋的「Profile settings」平铺键值表单、「Plugins」勾选列表、「Bundles」勾选列表与「Model providers」只读列表不再重复渲染，改由嵌入式 DSH 控制台提供完整插件界面、校验与保存；若 bridge 某些端点调用失败（`info.errors.*`），对应 `ErrorMark` 诊断仍会显示以便排查。在纯 `--profile acp` 降级模式下（`features.console` 为空/假），这 4 项回退控件完整保留。
 
 ## 能力覆盖
 
@@ -150,7 +151,7 @@ relay ACL 默认拒绝共享用户访问该路径（有回归测试）。`GET /a
 | 运行模式（标准/PTC/极简/创造及自定义） | ✓ 新建线程与面板，首轮后锁定 | 原生组合 + `agentPresets` |
 | 按会话的控件可用性 | ✓ | 极简模式没有 plan/goal/compact，线程隐藏对应控件 |
 | 任意 DSH 命令（含插件命令） | ✓ | `commands/list` 校验后执行 |
-| DSH 插件自带界面、模式编辑器、DSH 设置页等全部 Web 功能 | ✓ 原生控制台（新标签页） | 同进程 Web 主机 + 回环代理 |
+| DSH 插件自带界面（如 `dsh-purge-community`、`@liustack/modlens`）、官方插件设置页、模式编辑器等全部 Web 功能 | ✓ 嵌入式控制台（本地与 Relay、桌面与手机） | 同进程 Web 主机 + 设备侧 cookie 注入代理 + `embed: true` 预览 |
 | 凭据、provider 配置 | 原生控制台里可用；在 Pockymoe 的「上游」tab 中配置 | 计划只写入、不读取 |
 | 插件安装/卸载 | 原生控制台里可用；Pockymoe 面板未做 | pnpm 长任务 |
 | 会话标题 | ✓ 线程标题同步到 DSH | `sessionTitle.rename` |
@@ -207,34 +208,33 @@ DSH 的运行模式就是 agent preset：每种模式是一套工具与 persona 
 
 最理想的上游改动仍是让 DSH ACP 用标准 `configOptions`（category `mode`）公布 preset 和权限预设。
 
-## 原生控制台
+## 嵌入式控制台
 
-**用途。** DSH 插件可以带自己的 Web 界面。DSH 还有很多原生功能没有 Pockymoe 对应物：preset 编辑器、插件管理与安装、provider/凭据设置、会话日志导出等。原生控制台让这些功能都能用。
+**用途与三个入口。** DSH 插件可以注册完整的自定义界面、HTTP 路由与复杂设置页（如 `dsh-purge-community` 的 6 个标签页及 `/dsh-purge/*` 路由、`@liustack/modlens` 的视觉引擎设置、官方 `Subagent` / `Web search` 设置页、preset 编辑器与插件市场）。Pockymoe 在三处提供嵌入式入口，复用 VS Code 面板基础设施（`embed: true` + `EmbeddedPreview`），iframe 内保留 DSH 自身外观，不强行覆盖其样式：
 
-**做法。** 原生组合让 DSH Web 主机跑在同一个 DSH 进程里，只监听回环地址。bridge 再开一个回环代理：
+1. **DSH 线程面板（`DshPluginPanel`）**：点击「打开控制台」在线程右侧停靠栏（`ThreadInspector` 的 `dsh-console` 视图）内嵌打开；手机宽度下停靠栏自动切换为全屏视图并带明确关闭 `×` / 返回出口。
+2. **`/harness` 对话框（`HarnessSettingsDialog`）**：主线程关闭弹窗并在右侧停靠栏打开控制台；分屏参考线程打开 `DshConsoleSheet` 弹窗。
+3. **设置 → Harnesses → DeepSeek Harness（`RuntimeManagement`）**：不依赖打开的线程，调用 `POST /api/management/harnesses/deepseek/console` 启动（或复用）设备级独立 `dsh --profile web` 控制台进程（空闲 10 分钟且无活跃预览连接时自动回收），在 `DshConsoleSheet`（桌面居中弹窗、手机全屏表单含返回箭头）内打开。
+
+**设备侧 Cookie 注入（Cookie 永不离开设备）。** 原生组合让 DSH Web 主机跑在回环地址，bridge 的回环代理全权托管 DSH 鉴权：
 
 - 只接受 `localhost` / `127.0.0.1` / `[::1]` 的 Host；DNS rebinding 或公网名一律 403。
-- 把 Host 改写成 DSH 的地址；只有同源请求才改写 Origin。跨源页面保留原 Origin，因此仍会被 DSH 自己的 Host/Origin 围栏拒绝。
-- 鉴权完全沿用 DSH：打开带一次性启动 token 的地址，DSH 换发绑定 authority 的 `SameSite=Strict` cookie，再 303 跳到 `./`。
-- 问题：从别的站点打开控制台时（relay 应用域名、另一个主机名），浏览器在这次 303 跳转上会丢掉 Strict cookie，用户看到“需要认证”。E2E 中实际复现过。
-- 处理：代理把这一个登录 303 改成 200 页面，保留 DSH 的 `Set-Cookie`，页面再用 meta refresh 跳到 `./`。这次跳转由页面自己发起，属于同站，cookie 正常带上。其他响应原样转发。
+- 把 Host 改写成 DSH 的回环地址；只有同源请求才改写 Origin，跨源请求保留原 Origin 以继续受 DSH 围栏保护。
+- 代理启动时在设备本机用 DSH 一次性启动 token 换取 DSH 会话 cookie，保存在代理进程私有的内存中，从不返回给浏览器、不写日志、不出现在 URL 中（`console` 接口仅返回 `{ port, path: '/' }`）。
+- 代理为每条发往 DSH 的 HTTP 请求和 WebSocket `upgrade` 自动注入该 cookie（遇到 GET/HEAD 401 时自动重新换取一次），并剥离上游响应中同名的 `Set-Cookie`，同时去除 `X-Frame-Options`、允许本地回环与 Relay 网关按 `embed: true` 策略内嵌。
+- 因此无论本地还是 Relay、桌面还是手机、即使浏览器禁用第三方 cookie，嵌入式控制台都直接进入已登录状态，且首次打开的「Preview Notice → Continue」与各插件设置可直接写入 `profiles/web/cordis.patch.yml` 而不卡死。
 
-**本地访问。** 控制台使用当前页面的回环主机名。从局域网 IP 访问 Supervisor 时控制台不可达，界面会说明原因。
+**仅限设备主人。**
 
-**远程访问（relay）。** 走端口预览；控制台映射不记录线程，所以只有 owner 能打开：
+- 协议层（`crates/protocol/src/access.rs`）显式将 `/api/threads/{id}/harness` 与 `/api/management/harnesses/*` 限定为设备主人专属；线程只读/控制分享、工作区分享、设备/项目成员和访客一律被拒绝（403/401）。
+- Relay 端口映射通过 `create_panel_mapping` 创建（`embed: true`、`thread_id: None`，仅限主人），标签为 `DSH console <线程前 8 位>` 或 `DSH console settings`；进程退出后旧映射在下一次打开时清理，不累积到 32 个映射上限。
 
-1. 设备上的 Supervisor 为控制台端口建映射，标签为 `DSH console <线程前 8 位>`。DSH 进程退出后控制台端口不再监听，这类旧映射在下一次打开时删除，所以不会累积到设备的 32 个映射上限。
-2. 用 owner 签名的 `POST /api/port-mappings/{id}/lease` 向设备申请预览租约（已绑定设备只在租约有效期内打开连接，见 [port previews](port-previews.md#bound-devices)；签名的控制台请求本身也返回 `leaseId`），再调用 `POST /relay/devices/{device}/port-mappings/{id}/open?lease=<leaseId> {path}`，在新标签页打开 `p-<id>.<base>`。
+**本地与远程（Relay）访问。**
 
-relay 会把 Host/Origin 改写成 `127.0.0.1:<端口>`，正好通过代理围栏；DSH 的跳转用相对路径。
+- **本地访问：** `DshConsoleEmbed` 直接将 `<iframe>` 指向本机回环代理 `http://<loopback>:<port>/`；从局域网 IP 访问 Supervisor 时拒绝并给出说明。
+- **远程访问（Relay）：** 复用 `EmbeddedPreview`：设备返回 `mappingId`、`embed: true` 与 owner 租约 `leaseId`，页面走同站预览域（`p-<id>.<preview-base>`）直接内嵌在停靠栏或弹窗中，不再弹出外部标签页（工具栏保留显式的「在新标签页打开」按钮供需要时使用）。
 
-已用本地 relay 做端到端验证（`e2e/dsh-console-relay.spec.ts`）：
-
-- 起一个独立 relay，加一个连接它、运行真实 DSH 的 Supervisor。
-- 应用页在 `127.0.0.1`，预览在 `p-<id>.preview.localhost`，两者跨站。
-- 浏览器从线程页的插件面板打开控制台，经过 launch ticket 和 DSH 登录，加载出 DSH 界面；运行模式数据经预览的 WebSocket 取回。
-
-**为什么不嵌入 iframe。** relay 当前对所有页面设置 `X-Frame-Options: DENY` 和 CSP `frame-ancestors 'none'`、`frame-src 'self' blob:`，主页面无法嵌入 `p-*` 源。要嵌入，需要为预览源放开 `frame-src` 并调整 `frame-ancestors`，这是安全策略决策，留给用户确认。
+已用真实 DSH `0.2.2-rc.5` 与同站隔离 Relay 做端到端验证（`e2e/dsh-console-relay.spec.ts`）：验证非主人 403 / 访客 401、零弹窗、URL 无 `?token=`、浏览器零 DSH cookie、首次「Preview Notice → Continue」写入 `profiles/web/cordis.patch.yml` 且刷新不重现、官方插件（`Subagent`）设置保存跨刷新持久化、以及「设置 → Harnesses → DeepSeek Harness」独立控制台正常打开关闭；实验室另实测 `dsh-purge-community`（全部 6 标签页、56 次 `/dsh-purge/*` 路由全部 200、设置保存持久化）与 `@liustack/modlens`（设置保存持久化）。
 
 **注意。** 在控制台里直接对会话发消息，DSH 会照常运行，但这些回合不进入 Pockymoe 线程，面板会显示“DSH 正在回合外运行”。对话应继续在 Pockymoe 里进行。
 
@@ -253,9 +253,8 @@ relay 会把 Host/Origin 改写成 `127.0.0.1:<端口>`，正好通过代理围�
 ## 路线图
 
 - **P1**
-  - 决定是否放开 iframe 嵌入（relay 安全策略）。
-  - 设备级 DSH 设置页：用一个短生命周期的“管理 bridge 进程”，不依赖某个线程；重连前用 `--dump-config` 预检；恢复备份。provider/凭据并入「上游」tab。
-  - 工具富展示，修正图片能力对应的默认模型，MCP 透传，子代理与后台任务面板。
+  - ✓ 已完成：对齐 `--profile web --patch <dsh-acp-app>` 与旧 `acp` 托管路由平滑迁移；复用 `embed: true` / `EmbeddedPreview` 在 Pockymoe 内嵌入 DSH 控制台（设备侧 cookie 注入、仅限设备主人、支持线程停靠栏 / `/harness` / 设置 → Harnesses 独立入口、本地与 Relay、桌面与手机）。
+  - 后续：工具富展示，修正图片能力对应的默认模型，MCP 透传，子代理与后台任务面板。
 - **P2**
   - 插件安装/卸载：pnpm 长任务，含进度、registry 选择（DSH 内置 npmmirror 回退）、版本兼容检查和重启编排。
   - 向上游争取：ACP 的 mode/permission config options、流式 chunk、`_meta` 中的工具展示。

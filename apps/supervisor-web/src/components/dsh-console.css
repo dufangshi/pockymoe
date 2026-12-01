@@ -1,0 +1,164 @@
+/* Embedded DeepSeek Harness console: uses Pockymoe theme tokens for chrome
+   around the frame while leaving DSH's own UI untouched inside the iframe. */
+
+.dsh-console-frame {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--theme-panel);
+  color: var(--theme-fg);
+}
+
+.dsh-console-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--theme-border);
+  background: var(--theme-surface);
+  flex: none;
+}
+
+.dsh-console-toolbar-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--theme-fg);
+}
+
+.dsh-console-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.dsh-console-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--theme-border);
+  background: var(--theme-panel);
+  color: var(--theme-fg);
+  font-size: 12px;
+  line-height: 1;
+}
+
+@media (hover: hover) {
+  .dsh-console-icon-btn:hover:not(:disabled) {
+    background: var(--theme-hover);
+  }
+}
+
+.dsh-console-icon-btn:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: 1px;
+}
+
+.dsh-console-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--theme-panel);
+}
+
+.dsh-console-body > .web-panel-view,
+.dsh-console-body > iframe {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+}
+
+.dsh-console-body > .web-panel-view {
+  display: flex;
+  flex-direction: column;
+}
+
+.dsh-console-body > .web-panel-view > iframe {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  background: var(--theme-panel);
+}
+
+.dsh-console-message {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 16px;
+  font-size: 13px;
+  color: var(--theme-fg-muted);
+}
+
+/* Modal on desktop, full-screen sheet with a clear Close/Back control on phone. */
+.dsh-console-sheet-overlay {
+  background: var(--theme-backdrop, rgba(0, 0, 0, 0.45));
+}
+
+.dsh-console-sheet {
+  width: min(1240px, calc(100vw - 48px));
+  height: min(860px, calc(100dvh - 48px));
+  min-height: 0;
+  overflow: hidden;
+  border-radius: 12px;
+  border: 1px solid var(--theme-border);
+  background: var(--theme-panel);
+  color: var(--theme-fg);
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
+}
+
+@media (max-width: 639px) {
+  .dsh-console-sheet-overlay {
+    backdrop-filter: blur(4px);
+  }
+
+  .dsh-console-sheet {
+    inset: 0 !important;
+    left: 0 !important;
+    top: var(--sheet-top, 0px) !important;
+    transform: none !important;
+    translate: none !important;
+    width: 100vw !important;
+    height: var(--sheet-height, 100dvh) !important;
+    max-width: 100vw !important;
+    max-height: var(--sheet-height, 100dvh) !important;
+    border-radius: 0 !important;
+    border: 0 !important;
+    box-shadow: none !important;
+    padding-top: env(safe-area-inset-top, 0px) !important;
+    padding-bottom: env(safe-area-inset-bottom, 0px) !important;
+  }
+
+  .dsh-console-toolbar {
+    min-height: 52px;
+    padding: 6px 10px;
+  }
+
+  .dsh-console-icon-btn {
+    height: 40px;
+    min-width: 40px;
+    padding: 0 10px;
+  }
+}
+
+:root[data-theme-preset='terminal'] .dsh-console-sheet,
+:root[data-theme-preset='terminal'] .dsh-console-icon-btn {
+  border-radius: 0;
+}

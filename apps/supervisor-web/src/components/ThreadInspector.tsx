@@ -1,7 +1,7 @@
 import { PullRequestsPanel } from './git/pr/PullRequestsPanel';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { AppWindow, Box, CalendarClock, Code2, GitBranch, PanelRight } from 'lucide-react';
+import { AppWindow, Box, CalendarClock, Code2, GitBranch, PanelRight, RotateCw } from 'lucide-react';
 import type { WebPanelContribution, WorkbenchInspector, WorkbenchToolPanel } from '@pockymoe/thread-ui';
 import { StatusMark } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -9,6 +9,8 @@ import type { ThreadDto } from '@pockymoe/shared';
 import { environmentText as et } from '../lib/environmentI18n';
 import { useSchedulesAttention } from '../lib/schedules/data';
 import { SchedulesContent } from '../pages/SchedulesPage';
+import { DshConsoleEmbed } from './DshConsoleEmbed';
+import type { DshConsoleTarget } from './DshHarnessPanel';
 import { ThreadGitPanel } from './git/ThreadGitPanel';
 import { ThreadIsolationPanel, isolationMenuLabel, useIsolationAttention } from './environments/ThreadIsolationPanel';
 import { requestMark } from './environments/ui';
@@ -17,7 +19,7 @@ import { webPanelView } from './webPanels';
 import './thread-inspector.css';
 
 export type DockBuiltInView = 'git' | 'isolation' | 'schedules';
-export type InspectorView = DockBuiltInView | `panel:${string}`;
+export type InspectorView = DockBuiltInView | 'dsh-console' | `panel:${string}`;
 
 // Open state and last-used built-in view are stored separately (per browser):
 // closing the dock clears open state so reload does not reopen it, while
@@ -70,6 +72,9 @@ export function useThreadInspector({
   gitAvailable,
   isolationAvailable,
   schedulesAvailable = canManage,
+  dshConsoleAvailable = false,
+  openDshConsoleAction,
+  dshConsoleExternalUrl,
   webPanels = [],
   filesOpen,
   closeFiles,
@@ -88,15 +93,25 @@ export function useThreadInspector({
   gitAvailable: boolean;
   isolationAvailable: boolean;
   schedulesAvailable?: boolean;
+  /** Owner-only DeepSeek Harness embedded console in the thread dock (desktop & phone). */
+  dshConsoleAvailable?: boolean;
+  openDshConsoleAction?: (() => Promise<DshConsoleTarget>) | undefined;
+  dshConsoleExternalUrl?: ((target: DshConsoleTarget) => Promise<string>) | undefined;
   /** Plugin web panels this reader may open here (`visibleWebPanels`). */
   webPanels?: WebPanelContribution[];
   filesOpen: boolean;
   /** False when closing Files was refused (unsaved documents in another workspace). */
   closeFiles(): boolean | void;
-}): { toolPanels: WorkbenchToolPanel[]; inspector: WorkbenchInspector | null; openTurn(id: string): void } {
+}): {
+  toolPanels: WorkbenchToolPanel[];
+  inspector: WorkbenchInspector | null;
+  openTurn(id: string): void;
+  openDshConsole(): void;
+} {
   useI18n();
   const navigate = useNavigate();
   const [turnId, setTurnId] = useState<string>();
+  const [dshConsoleReload, setDshConsoleReload] = useState(0);
   // `?pr=URL` (from the Pull requests page's "Open beside thread") opens the
   // Git dock on that PR's review once; the URL keeps no other dock state.
   const pullRequest = new URLSearchParams(useLocation().search).get('pr') ?? undefined;
@@ -105,8 +120,8 @@ export function useThreadInspector({
 
   const setView = useCallback((next: InspectorView | null) => {
     setViewState(next);
-    // A web panel is not reopened by a reload: opening one starts its service.
-    if (next?.startsWith('panel:')) return;
+    // A web panel or DSH console is not reopened by a reload: opening one starts its service.
+    if (next === 'dsh-console' || next?.startsWith('panel:')) return;
     if (isBuiltInView(next)) {
       setLastView(next);
       try {
@@ -145,7 +160,8 @@ export function useThreadInspector({
     view === 'git' && gitAvailable ? 'git'
       : view === 'isolation' && isolationAvailable ? 'isolation'
         : view === 'schedules' && schedulesAvailable ? 'schedules'
-          : panel ? webPanelView(panel) : null;
+          : view === 'dsh-console' && dshConsoleAvailable && openDshConsoleAction ? 'dsh-console'
+            : panel ? webPanelView(panel) : null;
   const shownBuiltIn = isBuiltInView(shown) ? shown : null;
 
   const isolationAttention = useIsolationAttention(
@@ -253,21 +269,46 @@ export function useThreadInspector({
         ? et('title')
         : shown === 'schedules'
           ? translate('schedules.title')
-          : (panel && shown === webPanelView(panel) ? panel.label : et('title')),
+          : shown === 'dsh-console'
+            ? translate('settings.dshConsoleTitle')
+            : (panel && shown === webPanelView(panel) ? panel.label : et('title')),
     subtitle: thread.title,
     compactHeader: Boolean(shownBuiltIn && switchItems.length > 1),
     actions: shownBuiltIn && switchItems.length > 1
       ? <InspectorSwitch items={switchItems} value={shownBuiltIn} onChange={setView} />
-      : undefined,
+      : shown === 'dsh-console'
+        ? (
+          <button
+            type="button"
+            className="dsh-console-icon-btn"
+            aria-label={translate('settings.dshConsoleReload')}
+            title={translate('settings.dshConsoleReload')}
+            onClick={() => setDshConsoleReload((value) => value + 1)}
+          >
+            <RotateCw size={14} aria-hidden="true" />
+          </button>
+        )
+        : undefined,
     // Keyed by device and thread: switching threads never shows the previous
     // thread's diff, request, schedules scope or decision target.
     content: shown === 'git'
       ? <ThreadGitPanel key={`git:${scope}:${turnId ?? ''}:${pullRequest ?? ''}`} initialTurnId={turnId} initialPullRequest={pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onViewThread={() => setView(null)} onAskAgent={onAskAgent} onOpenFile={onOpenFile} onOpenThread={targetId => navigate(deviceId ? `/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(targetId)}` : `/threads/${encodeURIComponent(targetId)}`)} threadId={thread.id} deviceId={deviceId} deviceOffline={deviceOffline} deviceLabel={deviceLabel} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} />
       : shown === 'schedules'
         ? <SchedulesContent key={`schedules:${scope}`} dock contextDeviceId={deviceId} contextThreadId={thread.id} />
-        : shown === 'isolation' || !panel || !deviceId
-          ? <ThreadIsolationPanel key={`isolation:${scope}`} thread={thread} deviceId={deviceId} canManage={canManage} />
-          : <WebPanelView key={`${shown}:${scope}`} deviceId={deviceId} threadId={thread.id} panel={panel} />,
+        : shown === 'dsh-console' && openDshConsoleAction
+          ? (
+            <DshConsoleEmbed
+              key={`dsh-console:${scope}`}
+              openConsole={openDshConsoleAction}
+              deviceId={deviceId}
+              title={translate('settings.dshConsoleTitle')}
+              resolveExternalUrl={dshConsoleExternalUrl}
+              reloadToken={dshConsoleReload}
+            />
+          )
+          : shown === 'isolation' || !panel || !deviceId
+            ? <ThreadIsolationPanel key={`isolation:${scope}`} thread={thread} deviceId={deviceId} canManage={canManage} />
+            : <WebPanelView key={`${shown}:${scope}`} deviceId={deviceId} threadId={thread.id} panel={panel} />,
     onClose: () => setView(null),
   } : null;
 
@@ -278,6 +319,11 @@ export function useThreadInspector({
       if (filesOpen && closeFiles() === false) return;
       setTurnId(id);
       setView('git');
+    },
+    openDshConsole: () => {
+      if (!dshConsoleAvailable || !openDshConsoleAction) return;
+      if (filesOpen && closeFiles() === false) return;
+      setView('dsh-console');
     },
   };
 }

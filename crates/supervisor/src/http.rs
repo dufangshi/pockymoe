@@ -317,6 +317,10 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             post(crate::management::harness_action),
         )
         .route(
+            "/api/management/harnesses/deepseek/console",
+            post(crate::dsh_console::open),
+        )
+        .route(
             "/api/management/supervisor",
             get(crate::management::supervisor_status),
         )
@@ -1511,37 +1515,25 @@ async fn thread_harness_action(
         .thread_harness_action(&id, action)
         .await
         .map_err(map_err)?;
-    // Relay browsers reach the console's loopback port through a preview.
+    // Relay browsers reach the console's loopback port through an owner-only,
+    // embeddable preview mapping (`embed: true`).
     let port = result["console"]["port"]
         .as_u64()
         .and_then(|port| u16::try_from(port).ok());
-    if let (true, true, Some(port)) = (
-        console,
-        state.host_capabilities.previews && state.config.relay_server_url.is_some(),
-        port,
-    ) {
-        let mapping = crate::ports::dsh_console_mapping(
-            &state,
-            &id,
-            port,
-            crate::ports::MappingAuthority::for_request(
-                forwarded.as_ref().map(|f| &f.0),
-                owner.as_ref().map(|p| &p.0),
-            ),
-        )
-        .await
-        .map_err(map_err)?;
+    if let (true, Some(port)) = (console, port) {
         let authority = crate::ports::MappingAuthority::for_request(
             forwarded.as_ref().map(|f| &f.0),
             owner.as_ref().map(|p| &p.0),
         );
-        if !matches!(authority, crate::ports::MappingAuthority::Tunnel(None)) {
-            let lease =
-                crate::ports::create_lease(&state, &mapping.id, authority).map_err(map_err)?;
-            result["console"]["leaseId"] = json!(lease.lease_id);
-            result["console"]["expiresAt"] = json!(lease.expires_at);
-        }
-        result["console"]["mappingId"] = json!(mapping.id);
+        crate::dsh_console::attach_preview_mapping(
+            &state,
+            &id,
+            port,
+            authority,
+            &mut result["console"],
+        )
+        .await
+        .map_err(map_err)?;
     }
     Ok(Json(result))
 }

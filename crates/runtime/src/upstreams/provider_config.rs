@@ -126,8 +126,8 @@ pub fn validate_config(p: &Profile) -> Result<()> {
                 bail!("Unsupported nested provider field");
             }
         }
-        if key == "profile" && value.as_str() != Some("acp") {
-            bail!("The DSH adapter manages the ACP profile only");
+        if key == "profile" && !matches!(value.as_str(), Some("web" | "acp")) {
+            bail!("The DSH adapter manages the web and acp profiles only");
         }
         if key == "env" {
             let env = value

@@ -1609,7 +1609,7 @@ mod tests {
         let b = apply_at_with_catalog(&dir, &first, "deepseek", "other", &root, &shared).unwrap();
         assert_eq!(a["profileId"], b["profileId"]);
         let rows: Value = serde_yaml::from_str(
-            &std::fs::read_to_string(root.join("profiles/acp/cordis.patch.yml")).unwrap(),
+            &std::fs::read_to_string(root.join("profiles/web/cordis.patch.yml")).unwrap(),
         )
         .unwrap();
         let pi = rows

@@ -1,8 +1,8 @@
 import { formatNumber, translate, useI18n, type TranslationKey } from '@pockymoe/thread-ui/i18n';
 import { useCallback, useEffect, useState } from 'react';
-import { Download, LogIn, RefreshCw, RotateCw } from 'lucide-react';
+import { AppWindow, Download, LogIn, RefreshCw, RotateCw } from 'lucide-react';
 import { ErrorMark, useVisibleClock } from '@pockymoe/thread-ui';
-import { ApiError, request } from '../lib/api';
+import { ApiError, dshConsoleUrl, request } from '../lib/api';
 import { fetchHarnessesManagement, fetchSupervisorManagement } from '../lib/deviceSettingsPrefetch';
 import {
   FAILED_SUPERVISOR_JOB_PHASES,
@@ -13,6 +13,8 @@ import {
 } from '../lib/supervisorManagement';
 import { useSettingsDevice } from '../lib/settingsDevice';
 import { onDeviceResourceCacheClear, useDeviceResource } from '../lib/useDeviceResource';
+import { DshConsoleSheet } from './DshConsoleEmbed';
+import type { DshConsoleTarget } from './DshHarnessPanel';
 import { FormDialog } from './FormDialog';
 import { HarnessSignInDialog } from './HarnessSignInDialog';
 import { SettingsSkeleton } from './SettingsSkeleton';
@@ -202,6 +204,18 @@ function DeviceRuntimeManagement({
   const [busy, setBusy] = useState(false);
   const [reconnectSince, setReconnectSince] = useState<number | null>(null);
   const [signIn, setSignIn] = useState<{ id: string; name: string } | null>(null);
+  const [dshConsoleOpen, setDshConsoleOpen] = useState(false);
+  const openSettingsDshConsole = useCallback(async () => {
+    const response = await api<{ console?: DshConsoleTarget }>('harnesses/deepseek/console', {});
+    if (!response?.console) {
+      throw new Error(translate('settings.dshConsoleUnavailable'));
+    }
+    return response.console;
+  }, [api]);
+  const resolveSettingsDshConsoleUrl = useCallback(
+    (target: DshConsoleTarget) => dshConsoleUrl('settings', target, deviceId),
+    [deviceId],
+  );
   const [clockElement, setClockElement] = useState<HTMLElement | null>(null);
   const clock = useVisibleClock(showSupervisor || reconnectSince !== null, 1000, clockElement);
   const [confirm, setConfirm] = useState<{
@@ -430,7 +444,7 @@ function DeviceRuntimeManagement({
         key={h.id}
         className="settings-harness-row min-w-0 border-t border-[var(--theme-border)] py-3"
       >
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
             <div className="flex items-center gap-1">
               <h4 className="text-sm font-medium">{h.name}</h4>
@@ -444,7 +458,7 @@ function DeviceRuntimeManagement({
               {signInNeeded ? translate('devices.signInNeeded') : statusText(status)}
             </p>
           </div>
-          <span className="flex shrink-0 items-center gap-2">
+          <span className="flex flex-wrap items-center gap-2">
           {/* Only harnesses whose catalog names a checked sign-in command. */}
           {status !== 'missing' && h.signInCommand && (
             <button
@@ -456,6 +470,19 @@ function DeviceRuntimeManagement({
             >
               <LogIn size={13} />
               {translate('devices.signIn')}
+            </button>
+          )}
+          {status !== 'missing' && h.id === 'deepseek' && (
+            <button
+              type="button"
+              className={button}
+              disabled={busy || active(job)}
+              title={translate('settings.dshConsoleSettingsHint')}
+              aria-label={translate('settings.dshOpenConsole')}
+              onClick={() => setDshConsoleOpen(true)}
+            >
+              <AppWindow size={13} />
+              {translate('settings.dshOpenConsole')}
             </button>
           )}
           {status !== 'missing' && (
@@ -722,6 +749,13 @@ function DeviceRuntimeManagement({
           }}
         />
       )}
+      <DshConsoleSheet
+        open={dshConsoleOpen}
+        onClose={() => setDshConsoleOpen(false)}
+        openConsole={openSettingsDshConsole}
+        deviceId={deviceId}
+        resolveExternalUrl={resolveSettingsDshConsoleUrl}
+      />
       {confirm && (
         <FormDialog
           title={`${confirm.action === 'restart' ? translate("devices.restart_b134bd") : confirm.installing ? translate("devices.install") : translate("devices.update")} ${confirm.name}`}

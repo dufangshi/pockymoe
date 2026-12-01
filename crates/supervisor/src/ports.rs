@@ -245,6 +245,7 @@ fn changed(state: &Supervisor) {
 /// Called by the authenticated local CLI, which the tunnel cannot access.
 /// `thread` comes from the caller's own thread credential, never a claimed
 /// `--from`; the machine credential passes `None`.
+#[cfg(test)]
 pub(crate) fn create_local_mapping(
     state: &Supervisor,
     port: u16,
@@ -484,9 +485,10 @@ pub(crate) fn refresh_owner_permissions(state: &Supervisor) {
 
 const DSH_CONSOLE: &str = "DSH console ";
 
-/// A thread's native DSH console behind an owner-only preview. Console ports
-/// are ephemeral, so mappings of consoles that stopped listening are dropped
-/// first and they never pile up against the mapping limit.
+/// A thread's (or Settings') native DSH console behind an owner-only,
+/// embeddable preview (`embed: true`, `thread_id: None`). Console ports are
+/// ephemeral, so mappings of consoles that stopped listening are dropped first
+/// and they never pile up against the mapping limit.
 pub(crate) async fn dsh_console_mapping(
     state: &Supervisor,
     thread_id: &str,
@@ -508,16 +510,7 @@ pub(crate) async fn dsh_console_mapping(
         }
     }
     let short: String = thread_id.chars().take(8).collect();
-    let mapping = create_authorized_mapping(
-        state,
-        port,
-        &format!("{DSH_CONSOLE}{short}"),
-        authority,
-        None,
-    )?;
-    if !matches!(authority, MappingAuthority::Tunnel(None)) {
-        create_lease(state, &mapping.id, authority)?;
-    }
+    let mapping = create_panel_mapping(state, port, &format!("{DSH_CONSOLE}{short}"), authority)?;
     Ok(mapping)
 }
 
@@ -1656,6 +1649,7 @@ mod owner_mapping_tests {
             .await
             .unwrap();
         assert_eq!(console.thread_id, None);
+        assert!(console.embed);
     }
 
     #[tokio::test]

@@ -1008,6 +1008,23 @@ impl AcpRuntime {
             .then(|| super::catalog::resolve_executable(&def.base_command))
             .flatten()
             .and_then(|executable| super::deepseek::native_composition(&executable));
+        if native.as_ref().is_some_and(|c| c.profile == "web") {
+            let dsh_home = extra_env
+                .iter()
+                .find_map(|(k, v)| (*k == "DSH_HOME").then(|| PathBuf::from(v)))
+                .or_else(|| std::env::var_os("DSH_HOME").map(PathBuf::from))
+                .or_else(|| {
+                    extra_env
+                        .iter()
+                        .find_map(|(k, v)| (*k == "HOME").then(|| PathBuf::from(v).join(".dsh")))
+                })
+                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".dsh")));
+            if let Some(home) = dsh_home {
+                if let Err(error) = super::deepseek::sync_legacy_acp_to_web(&home) {
+                    tracing::warn!(%error, "carrying over legacy DSH acp upstream routes to web failed");
+                }
+            }
+        }
         let mut fallback = None;
         // Without a native composition the first (plain) attempt returns or fails.
         for composition in [native, None] {
