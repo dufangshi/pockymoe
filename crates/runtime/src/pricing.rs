@@ -69,6 +69,11 @@ fn merge_bundled_and_relay_catalog(mut bundled: Value, synced: &Value) -> Value 
             }
             merged["aliases"] = json!(aliases);
         }
+        if merged.get("input").is_none() {
+            if let Some(input) = bundled["models"][id].get("input") {
+                merged["input"] = input.clone();
+            }
+        }
         bundled["models"][id] = merged;
     }
     bundled
@@ -182,8 +187,8 @@ fn enrich_model_options_with_catalog(models: &mut [ModelOptionDto], catalog: &Va
         if let Some(name) = pockymoe_protocol::pricing::model_display_name(catalog, &model.model) {
             model.display_name = format!("{}{name}", provider_prefix.unwrap_or_default());
         }
-        // DSH validates against its native definition. Shared effort hints must
-        // be projected there on apply, never offered only in the menu.
+        // DSH validates against its native definition. Shared effort and input
+        // hints must be projected there on apply, never offered only in the menu.
         if matches!(raw, std::borrow::Cow::Owned(_)) {
             continue;
         }
@@ -191,6 +196,13 @@ fn enrich_model_options_with_catalog(models: &mut [ModelOptionDto], catalog: &Va
         else {
             continue;
         };
+        if model.input.is_empty() {
+            if let Some(input) =
+                pockymoe_protocol::pricing::model_input_modalities(catalog, &model.model)
+            {
+                model.input = input;
+            }
+        }
         let metadata = &catalog["models"][&key];
         // A harness or the upstream /models response is more precise than a
         // shared LiteLLM capability hint. Use the shared list only when the
@@ -601,6 +613,7 @@ mod tests {
             hidden: false,
             supported_reasoning_efforts: vec![],
             default_reasoning_effort: None,
+            input: vec![],
             selection_kind: Some("model".into()),
             acp_agent: None,
         }];
@@ -646,6 +659,7 @@ mod tests {
                 description: "Endpoint high".into(),
             }],
             default_reasoning_effort: Some("high".into()),
+            input: vec![],
             selection_kind: Some("model".into()),
             acp_agent: None,
         }];
@@ -666,5 +680,47 @@ mod tests {
             models[0].supported_reasoning_efforts[0].reasoning_effort,
             "high"
         );
+    }
+
+    #[test]
+    fn catalog_enriches_input_modalities_for_non_dsh_models_while_leaving_dsh_authoritative() {
+        let mut models = vec![
+            ModelOptionDto {
+                id: "deepseek-v4-1-flash-1017".into(),
+                model: "deepseek-v4-1-flash-1017".into(),
+                display_name: "deepseek-v4-1-flash-1017".into(),
+                description: "upstream".into(),
+                is_default: true,
+                hidden: false,
+                supported_reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+                input: vec![],
+                selection_kind: Some("model".into()),
+                acp_agent: None,
+            },
+            ModelOptionDto {
+                id: r#"["remote-codex-1","deepseek-v4-1-flash-1017"]"#.into(),
+                model: r#"["remote-codex-1","deepseek-v4-1-flash-1017"]"#.into(),
+                display_name: "DeepSeek V4.1 Flash 1017".into(),
+                description: String::new(),
+                is_default: false,
+                hidden: false,
+                supported_reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+                // DSH bridge already resolved its actual runtime modality as text-only.
+                input: vec!["text".into()],
+                selection_kind: None,
+                acp_agent: Some("deepseek".into()),
+            },
+        ];
+        let catalog = json!({"models": {
+            "deepseek-v4-1-flash-1017": {
+                "displayName": "DeepSeek V4.1 Flash 1017",
+                "input": ["text", "image"]
+            }
+        }});
+        enrich_model_options_with_catalog(&mut models, &catalog);
+        assert_eq!(models[0].input, ["text", "image"]);
+        assert_eq!(models[1].input, ["text"]);
     }
 }

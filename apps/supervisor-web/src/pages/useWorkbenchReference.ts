@@ -34,6 +34,7 @@ export function useWorkbenchReference(device: string, threadId: string | null, h
   const [access, setAccess] = useScopedState<RelayEffectiveAccessDto | null>(source, null);
   const [accessReady, setAccessReady] = useScopedState(source, false);
   const [capabilities, setCapabilities] = useScopedState<AgentProviderCapabilitiesDto | null>(source, null);
+  const [negotiatedImageCapable, setNegotiatedImageCapable] = useScopedState<boolean | null>(source, null);
   const [models, setModels] = useScopedState<ModelOptionDto[]>(source, []);
   const requestOwner = useRef({ source, mutation: false, version: 0, earlier: false });
   if (requestOwner.current.source !== source)
@@ -69,12 +70,16 @@ export function useWorkbenchReference(device: string, threadId: string | null, h
       if (!alive || !isCurrent()) return;
       if (acl.status === 'fulfilled') { setAccess(acl.value); setAccessReady(true); }
       else setError(acl.reason instanceof Error ? acl.reason.message : String(acl.reason));
-      if (caps.status === 'fulfilled') setCapabilities(caps.value.effectiveCapabilities ?? null);
+      if (caps.status === 'fulfilled') {
+        setCapabilities(caps.value.effectiveCapabilities ?? null);
+        const imagePrompt = (caps.value.negotiated as { promptCapabilities?: { image?: unknown } | null } | null)?.promptCapabilities?.image;
+        setNegotiatedImageCapable(typeof imagePrompt === 'boolean' ? imagePrompt : null);
+      }
       if (model.status === 'fulfilled') setModels(model.value);
     });
     return () => { alive = false; };
     // Moving the thread to another agent changes its models and capabilities.
-  }, [threadId, device, relay, owner, revision, agentId, setAccess, setAccessReady, setCapabilities, setModels, setError]);
+  }, [threadId, device, relay, owner, revision, agentId, setAccess, setAccessReady, setCapabilities, setNegotiatedImageCapable, setModels, setError]);
   useEffect(() => {
     if (!threadId) return;
     let alive = true;
@@ -204,7 +209,7 @@ export function useWorkbenchReference(device: string, threadId: string | null, h
   }, [threadId, owner, setDetail, setError, setLoadingEarlier, device]);
   return {
     unavailable,
-    deviceId: device, detail, error, busy, canControl, access, accessReady, disabledReason, capabilities, models,
+    deviceId: device, detail, error, busy, canControl, access, accessReady, disabledReason, capabilities, negotiatedImageCapable, models,
     onEvent, loadEarlier, loadingEarlier, respondingRequestId, send,
     uploadProgress: attachmentUploads.progress, cancelUpload: attachmentUploads.cancel,
     interrupt: () => mutate(() => interruptThread(threadId!, {}, device)),

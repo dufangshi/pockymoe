@@ -50,6 +50,13 @@ pub(super) fn enrich_models(models: &mut Vec<DiscoveredModel>, selected: &str, c
         else {
             continue;
         };
+        if model.input.is_empty() {
+            if let Some(input) =
+                pockymoe_protocol::pricing::model_input_modalities(catalog, &model.id)
+            {
+                model.input = input;
+            }
+        }
         let metadata = &catalog["models"][key];
         if model.reasoning.is_none() {
             // A fixed-effort gateway ID stays selectable as advertised. Do not
@@ -59,9 +66,8 @@ pub(super) fn enrich_models(models: &mut Vec<DiscoveredModel>, selected: &str, c
                     efforts: vec![],
                     default: None,
                 });
-                continue;
-            }
-            if let Ok(efforts) = serde_json::from_value(metadata["reasoningEfforts"].clone()) {
+            } else if let Ok(efforts) = serde_json::from_value(metadata["reasoningEfforts"].clone())
+            {
                 model.reasoning = Some(ReasoningCapabilities {
                     efforts,
                     default: metadata["defaultReasoningEffort"]
@@ -95,6 +101,7 @@ impl DiscoveredModel {
             hidden: false,
             supported_reasoning_efforts: efforts,
             default_reasoning_effort: default,
+            input: self.input.clone(),
             selection_kind: Some("model".into()),
             acp_agent: None,
         }
@@ -163,29 +170,58 @@ fn input_modalities(row: &Value) -> Vec<String> {
     ]
     .iter()
     .find_map(|pointer| row.pointer(pointer).and_then(Value::as_array));
-    let mut input: Vec<String> = match declared {
-        Some(values) => values
+    if let Some(values) = declared {
+        return pockymoe_protocol::pricing::normalize_input_modalities(
+            values.iter().filter_map(Value::as_str),
+        );
+    }
+    // Ollama-style capability lists and boolean vision/audio/pdf flags.
+    let caps_array = row.get("capabilities").and_then(Value::as_array);
+    let bool_flag = |pointers: &[&str]| {
+        pointers
             .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_ascii_lowercase)
-            .filter(|kind| kind == "text" || kind == "image")
-            .collect(),
-        // Ollama-style capability lists and boolean vision flags.
-        None => {
-            let vision = row
-                .get("capabilities")
-                .and_then(Value::as_array)
-                .is_some_and(|caps| caps.iter().any(|c| c == "vision"))
-                || row.pointer("/capabilities/vision") == Some(&Value::Bool(true));
-            if vision {
-                vec!["text".into(), "image".into()]
-            } else {
-                vec![]
-            }
-        }
+            .find_map(|pointer| row.pointer(pointer).and_then(Value::as_bool))
     };
-    input.dedup();
-    input
+    let vision = caps_array.is_some_and(|caps| caps.iter().any(|c| c == "vision"))
+        || bool_flag(&[
+            "/capabilities/vision",
+            "/supports_vision",
+            "/supportsVision",
+        ]) == Some(true);
+    let audio = caps_array.is_some_and(|caps| caps.iter().any(|c| c == "audio"))
+        || bool_flag(&[
+            "/capabilities/audio",
+            "/supports_audio_input",
+            "/supportsAudioInput",
+        ]) == Some(true);
+    let pdf = caps_array.is_some_and(|caps| caps.iter().any(|c| c == "pdf"))
+        || bool_flag(&[
+            "/capabilities/pdf",
+            "/supports_pdf_input",
+            "/supportsPdfInput",
+        ]) == Some(true);
+    let mut tags = Vec::new();
+    if vision {
+        tags.push("image");
+    }
+    if audio {
+        tags.push("audio");
+    }
+    if pdf {
+        tags.push("pdf");
+    }
+    if !tags.is_empty() {
+        return pockymoe_protocol::pricing::normalize_input_modalities(tags);
+    }
+    if bool_flag(&[
+        "/capabilities/vision",
+        "/supports_vision",
+        "/supportsVision",
+    ]) == Some(false)
+    {
+        return vec!["text".into()];
+    }
+    vec![]
 }
 
 fn aliases(row: &Value, id: &str) -> Vec<String> {
@@ -661,5 +697,71 @@ mod tests {
         assert_eq!(result["models"].as_array().unwrap().len(), 2);
         assert_eq!(result["truncated"], false);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn enrich_models_fills_input_modalities_from_catalog_without_overwriting_upstream() {
+        let catalog = json!({"models": {
+            "deepseek-v4-1-flash-1017": {
+                "displayName": "DeepSeek V4.1 Flash 1017",
+                "aliases": ["mistral/deepseek-v4-1-flash-1017"],
+                "input": ["text", "image"],
+                "reasoningEfforts": [{"reasoningEffort": "high"}]
+            },
+            "text-only": {
+                "displayName": "Text Only",
+                "input": ["text"]
+            }
+        }});
+        let mut models = vec![
+            DiscoveredModel {
+                id: "deepseek-v4-1-flash-1017".into(),
+                name: "deepseek-v4-1-flash-1017".into(),
+                aliases: vec![],
+                context_window: None,
+                max_output_tokens: None,
+                input: vec![],
+                reasoning: None,
+            },
+            DiscoveredModel {
+                id: "deepseek-v4-1-flash-1017-high".into(),
+                name: "deepseek-v4-1-flash-1017-high".into(),
+                aliases: vec![],
+                context_window: None,
+                max_output_tokens: None,
+                input: vec![],
+                reasoning: None,
+            },
+            DiscoveredModel {
+                id: "text-only".into(),
+                name: "text-only".into(),
+                aliases: vec![],
+                context_window: None,
+                max_output_tokens: None,
+                // Upstream already declared image support: catalog must not erase it.
+                input: vec!["text".into(), "image".into()],
+                reasoning: None,
+            },
+        ];
+        enrich_models(&mut models, "deepseek-v4-1-flash-1017", &catalog);
+        let profile = super::super::tests::fixture("deepseek");
+        assert_eq!(models[0].input, ["text", "image"]);
+        assert_eq!(models[0].option(&profile, None).input, ["text", "image"]);
+        assert_eq!(models[1].input, ["text", "image"]);
+        assert_eq!(models[2].input, ["text", "image"]);
+
+        // Boolean supports_vision flags on OpenAI-compatible /models are also read.
+        let mut discovered = BTreeMap::new();
+        collect_models(
+            &json!({"data": [
+                {"id": "bool-vision", "supports_vision": true, "supports_pdf_input": true},
+                {"id": "bool-text", "supportsVision": false}
+            ]}),
+            false,
+            &mut discovered,
+        )
+        .unwrap();
+        assert_eq!(discovered["bool-vision"].input, ["text", "image", "pdf"]);
+        assert_eq!(discovered["bool-text"].input, ["text"]);
     }
 }

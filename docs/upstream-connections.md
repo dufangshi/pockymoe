@@ -155,17 +155,29 @@ Clients cannot supply it.
   `top_provider.context_length`, llama.cpp `meta.n_ctx` then `meta.n_ctx_train`);
   the output limit (`max_output_tokens`, `max_completion_tokens`,
   `outputTokenLimit`, `top_provider.max_completion_tokens`, `max_tokens`); input
-  modalities (`architecture.input_modalities`, `input_modalities`, or a `vision`
+  modalities (`architecture.input_modalities`, `input_modalities`, `supports_vision`/`supportsVision`,
+  `supports_audio_input`, `supports_pdf_input`, or a `vision`
   capability); and reasoning levels (`reasoningEfforts`/`reasoning_efforts`,
   `capabilities.reasoning_effort`, with `supportsReasoningEffort: false` meaning
   none). A fact the upstream does not declare stays unknown rather than guessed.
+- **Owner model image overrides (`modelInputs`).** The shared Relay and bundled
+  model catalog imports LiteLLM's `supports_vision` (and audio/PDF input flags)
+  as `input` modalities and fills missing `input` on discovered models (such as
+  `deepseek-v4-1-flash-1017`). In **Settings → Upstreams**, the owner can
+  inspect the catalog default and explicitly check or uncheck **Accepts images**
+  per model (both when editing a connection and when applying it to a harness,
+  via `acceptsImages`). Owner `modelInputs` overrides win over both upstream
+  `/models` declarations and the catalog.
 
 Applying a connection uses the declared context window of the selected model; a
 window carried over from an imported native configuration applies only to models
 without one. DSH declares every model the upstream lists (up to 200, the selected
 and earlier ones first) with its declared name, context window, input modalities
-and reasoning levels. Missing names and reasoning levels first use the shared
-Relay model catalog. Other missing facts fall back to Codex's model catalog
+(filtered to DSH's `["text", "image"]` schema union for both `llm-pi-ai` `input`
+and `llm-deepseek` `inputModalities`) and reasoning levels. Missing names, input
+modalities and reasoning levels first use the shared Relay model catalog, then
+owner `modelInputs` overrides take precedence. Other missing facts fall back to
+Codex's model catalog
 (`codex debug models`, cached for ten minutes), then to what DSH already had.
 Each Codex run is limited to twenty seconds in total, covering its exit and the
 closing of its output, and to 16 MiB of output; its process group is stopped

@@ -86,7 +86,12 @@ impl UpstreamModels {
             upstreams::discover_models(&profile),
         )
         .await??;
-        let models: Vec<DiscoveredModel> = serde_json::from_value(result["models"].clone())?;
+        let mut models: Vec<DiscoveredModel> = serde_json::from_value(result["models"].clone())?;
+        if let Ok(Some(binding)) = upstreams::connections::binding(&self.directory, harness) {
+            if let Ok(conn) = upstreams::connections::get(&self.directory, &binding.connection_id) {
+                upstreams::connections::apply_model_inputs(&mut models, &conn.model_inputs);
+            }
+        }
         cache.insert(
             harness.into(),
             (fingerprint, Instant::now(), models.clone()),

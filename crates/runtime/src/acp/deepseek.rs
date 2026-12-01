@@ -327,12 +327,39 @@ fn same_release(dsh: &Path, web_app: &Path) -> bool {
     version(dsh).is_some() && version(dsh) == version(web_app)
 }
 
+/// Read the configured default `(provider, model)` route from `profiles/web/cordis.patch.yml`.
+/// Because `profiles/web/cordis.patch.yml` runs before `--patch dsh-acp-app`, any `id: acp`
+/// row inside `profiles/web` is skipped by Cordis; passing the route via our trailing
+/// `patch.json` ensures default-model sessions also initialize ACP with the user's route.
+pub(super) fn default_web_route(dsh_home: &Path) -> Option<(String, String)> {
+    use serde_yaml::Value as Yaml;
+    let raw = std::fs::read_to_string(dsh_home.join("profiles/web/cordis.patch.yml")).ok()?;
+    let doc: Yaml = serde_yaml::from_str(&raw).ok()?;
+    let rows = doc.as_sequence()?;
+    let read_pair = |target_id: &str| {
+        rows.iter().rev().find_map(|row| {
+            if row.get("insert").is_some()
+                || row.get("id").and_then(Yaml::as_str) != Some(target_id)
+            {
+                return None;
+            }
+            let cfg = row.get("config")?;
+            let provider = cfg.get("provider")?.as_str()?.trim();
+            let model = cfg.get("model")?.as_str()?.trim();
+            (!provider.is_empty() && !model.is_empty())
+                .then(|| (provider.to_string(), model.to_string()))
+        })
+    };
+    read_pair("agent-default-model").or_else(|| read_pair("acp"))
+}
+
 impl Launch {
-    pub async fn prepare(
+    pub async fn prepare_with_default_route(
         command: &mut String,
         composition: Option<&Composition>,
         inspection: bool,
         model: Option<&str>,
+        default_route: Option<(String, String)>,
     ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let token = uuid::Uuid::new_v4().to_string();
@@ -364,8 +391,9 @@ impl Launch {
             "config":{"port":listener.local_addr()?.port(),"token":token,"contextInspection":inspection}
         }]})];
         // DSH's ACP advertises image prompts at `initialize` from its configured
-        // model, which the bundle sets to a stale id. Boot it with the thread's.
-        if let Some((provider, model)) = model.and_then(route) {
+        // model, which the bundle sets to a stale id. Boot it with the thread's
+        // route (or the web profile's configured default route when none was given).
+        if let Some((provider, model)) = model.and_then(route).or(default_route) {
             entries.push(json!({"id":"acp","config":{"provider":provider,"model":model}}));
         }
         let patch = directory.path().join("patch.json");
@@ -876,6 +904,7 @@ pub(super) fn catalog(
                 }
                 model.supported_reasoning_efforts = known.supported_reasoning_efforts.clone();
                 model.default_reasoning_effort = known.default_reasoning_effort.clone();
+                model.input = known.input.clone();
             } else if model.is_default {
                 model.default_reasoning_effort = current_effort.map(str::to_string);
             } else {
@@ -2039,5 +2068,136 @@ mod tests {
             BridgeDiagnostic::CallFailed { part, .. } if part == "bundles"
         ));
         assert!(collect_new_diagnostics(&mut logged, &later_hello, &meta).is_empty());
+    }
+
+    #[tokio::test]
+    async fn web_profile_launch_patches_acp_after_dsh_acp_app_for_explicit_and_default_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let web_dir = dir.path().join("profiles/web");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(
+            web_dir.join("cordis.patch.yml"),
+            "- id: agent-default-model\n  config:\n    provider: remote-codex-1\n    model: deepseek-v4-1-flash-1017\n",
+        )
+        .unwrap();
+        let fallback = default_web_route(dir.path());
+        assert_eq!(
+            fallback,
+            Some((
+                "remote-codex-1".to_string(),
+                "deepseek-v4-1-flash-1017".to_string()
+            ))
+        );
+        let composition = Composition {
+            profile: "web",
+            patches: vec![dir.path().join("dsh-acp-app/cordis.patch.yml")],
+        };
+
+        // 1. Default route (model = None) still patches `acp` AFTER `dsh-acp-app`.
+        let mut cmd_default = "dsh --profile acp".to_string();
+        let launch_default = Launch::prepare_with_default_route(
+            &mut cmd_default,
+            Some(&composition),
+            false,
+            None,
+            fallback.clone(),
+        )
+        .await
+        .unwrap();
+        let words_default = shell_words::split(&cmd_default).unwrap();
+        let patch_args: Vec<&str> = words_default
+            .windows(2)
+            .filter_map(|w| (w[0] == "--patch").then_some(w[1].as_str()))
+            .collect();
+        assert_eq!(patch_args.len(), 3);
+        assert!(patch_args[0].ends_with("dsh-acp-app/cordis.patch.yml"));
+        assert!(patch_args[2].ends_with("patch.json"));
+        let patch_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(patch_args[2]).unwrap()).unwrap();
+        assert_eq!(
+            patch_json[1],
+            json!({"id":"acp","config":{"provider":"remote-codex-1","model":"deepseek-v4-1-flash-1017"}})
+        );
+        drop(launch_default);
+
+        // 2. Explicit thread route overrides the default route in the trailing patch.
+        let mut cmd_explicit = "dsh --profile acp".to_string();
+        let launch_explicit = Launch::prepare_with_default_route(
+            &mut cmd_explicit,
+            Some(&composition),
+            false,
+            Some(r#"["e2e-scripted","vision"]"#),
+            fallback,
+        )
+        .await
+        .unwrap();
+        let words_explicit = shell_words::split(&cmd_explicit).unwrap();
+        let trailing = words_explicit.last().unwrap();
+        let patch_json: Value =
+            serde_json::from_str(&std::fs::read_to_string(trailing).unwrap()).unwrap();
+        assert_eq!(
+            patch_json[1],
+            json!({"id":"acp","config":{"provider":"e2e-scripted","model":"vision"}})
+        );
+        drop(launch_explicit);
+    }
+
+    #[test]
+    fn catalog_propagates_input_modalities_from_dsh_bridge_discovery() {
+        let acp_models = vec![
+            ModelOptionDto {
+                id: r#"["e2e-scripted","vision"]"#.into(),
+                model: r#"["e2e-scripted","vision"]"#.into(),
+                display_name: "Vision".into(),
+                description: String::new(),
+                is_default: true,
+                hidden: false,
+                supported_reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+                input: vec![],
+                selection_kind: None,
+                acp_agent: None,
+            },
+            ModelOptionDto {
+                id: r#"["e2e-scripted","scripted"]"#.into(),
+                model: r#"["e2e-scripted","scripted"]"#.into(),
+                display_name: "Scripted".into(),
+                description: String::new(),
+                is_default: false,
+                hidden: false,
+                supported_reasoning_efforts: vec![],
+                default_reasoning_effort: None,
+                input: vec![],
+                selection_kind: None,
+                acp_agent: None,
+            },
+        ];
+        let hello = json!({
+            "models": [
+                {
+                    "id": r#"["e2e-scripted","vision"]"#,
+                    "model": r#"["e2e-scripted","vision"]"#,
+                    "displayName": "Vision",
+                    "description": "",
+                    "isDefault": true,
+                    "hidden": false,
+                    "supportedReasoningEfforts": [],
+                    "input": ["text", "image"]
+                },
+                {
+                    "id": r#"["e2e-scripted","scripted"]"#,
+                    "model": r#"["e2e-scripted","scripted"]"#,
+                    "displayName": "Scripted",
+                    "description": "",
+                    "isDefault": false,
+                    "hidden": false,
+                    "supportedReasoningEfforts": [],
+                    "input": ["text"]
+                }
+            ]
+        });
+        let merged = catalog(acp_models, &hello["models"], None);
+        assert_eq!(merged[0].input, ["text", "image"]);
+        assert_eq!(merged[1].input, ["text"]);
     }
 }

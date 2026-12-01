@@ -1034,11 +1034,18 @@ async function discoverModels(ctx) {
       if (reasoning && reasoning.defaultEffort === undefined) {
         efforts.unshift({ reasoningEffort: '', description: 'Provider default' });
       }
+      const rawInput = Array.isArray(info?.inputModalities) && info.inputModalities.length
+        ? info.inputModalities
+        : Array.isArray(model.inputModalities) && model.inputModalities.length
+          ? model.inputModalities
+          : ['text'];
+      const input = rawInput.filter(kind => typeof kind === 'string' && kind.trim()).map(kind => kind.trim().toLowerCase());
       const value = JSON.stringify([provider.id, model.id]);
       models.push({ id: value, model: value, displayName: `${provider.name} · ${model.name}`,
         description: model.description ?? '', isDefault: false, hidden: false,
         supportedReasoningEfforts: efforts,
         defaultReasoningEffort: reasoning ? String(reasoning.defaultEffort ?? '') : null,
+        input: input.length ? input : ['text'],
         selectionKind: 'model', acpAgent: null });
     }
   }

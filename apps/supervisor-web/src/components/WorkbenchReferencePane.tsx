@@ -152,6 +152,7 @@ export function WorkbenchReferencePane({
                 controls: { ...controller.capabilities.controls, goals: false },
                 management: { ...controller.capabilities.management, skills: false, mcpStatus: false, hooks: false, hostConfigFiles: false },
               } : null,
+              negotiatedImageCapable: controller.negotiatedImageCapable,
               threadConnected: detail.thread.isLoaded,
               disabled: Boolean(controller.disabledReason),
               disabledPlaceholder: controller.disabledReason ?? undefined,

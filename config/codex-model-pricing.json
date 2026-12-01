@@ -550,6 +550,22 @@
       ],
       "notes": "Peak Mon\u2013Fri 01\u201304 and 06\u201310 UTC; otherwise half price."
     },
+    "deepseek-v4-1-flash-1017": {
+      "inputUsdPerMillion": 0.44,
+      "cachedInputUsdPerMillion": 0.014,
+      "outputUsdPerMillion": 1.32,
+      "displayName": "DeepSeek V4.1 Flash 1017",
+      "input": [
+        "text",
+        "image"
+      ],
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": [
+        "mistral/deepseek-v4-1-flash-1017",
+        "deepseek-v4.1-flash-1017"
+      ]
+    },
     "deepseek-v4-pro": {
       "inputUsdPerMillion": 1.32,
       "cachedInputUsdPerMillion": 0.044,
