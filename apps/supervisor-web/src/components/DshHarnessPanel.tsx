@@ -33,10 +33,32 @@ export interface DshCommand {
   description: string;
   hint: string | null;
 }
+export interface DshBridgeError {
+  endpoint: string;
+  message: string;
+  code?: string | null;
+}
+export interface DshCompatibility {
+  status: 'supported' | 'newer' | 'older' | 'unknown';
+  testedMin: string;
+  testedMax: string;
+  testedRange: string;
+  gatewayContract?: string;
+}
+export type DshBridgeErrorPart =
+  | 'permissionPresets'
+  | 'plugins'
+  | 'bundles'
+  | 'providers'
+  | 'runModes'
+  | 'commands';
 export interface DshHarnessInfo {
   kind: 'dsh';
   version: string | null;
   profile: string;
+  gatewayContract?: 'operator-default' | 'peer-required' | 'unavailable' | string;
+  compatibility?: DshCompatibility | null;
+  errors?: Partial<Record<DshBridgeErrorPart, DshBridgeError>>;
   /** `native` when DSH booted with its own Web bundle (run modes, console). */
   composition?: 'native' | 'acp' | null;
   compositionError?: string | null;
@@ -49,7 +71,7 @@ export interface DshHarnessInfo {
     running: boolean;
     /** DSH fixes the run mode once the session's first turn starts. */
     presetLocked?: boolean;
-    commands?: DshCommand[];
+    commands?: DshCommand[] | null;
     projections: {
       agentPreset?: string | null;
       plan?: { active: boolean; pending: boolean } | null;
@@ -225,6 +247,32 @@ function failureTarget(action: DshPanelAction) {
         : action.kind === 'updateSetting' ? `${action.ns}.${action.key}` : undefined;
 }
 
+function dshErrorReason(error: DshBridgeError): string {
+  const message = error.message || '';
+  if (/peer|assertPeerLive/i.test(message)) {
+    return translate('settings.dshBridgeErrorPeer');
+  }
+  if (
+    /forbidden|denied|unauthorized|principal/i.test(message) ||
+    error.code === 'FORBIDDEN' ||
+    error.code === 'UNAUTHORIZED'
+  ) {
+    return translate('settings.dshBridgeErrorDenied');
+  }
+  if (
+    /unavailable|not found|not registered|unknown method/i.test(message) ||
+    error.code === 'NOT_FOUND'
+  ) {
+    return translate('settings.dshBridgeErrorUnavailable');
+  }
+  return translate('settings.dshBridgeErrorGeneric');
+}
+
+function dshErrorDetail(error: DshBridgeError): string {
+  const prefix = error.code ? `${error.endpoint} [${error.code}]` : error.endpoint;
+  return `${prefix}: ${error.message}`;
+}
+
 const SELECTS: Record<string, (info: DshHarnessInfo) => string[]> = {
   'llm-deepseek.reasoningEffort': () => ['off', 'low', 'high', 'max'],
 };
@@ -372,6 +420,34 @@ export function DshHarnessPanel({
     ?? runModes.find((mode) => mode.isDefault)?.id ?? '';
   const runModeLocked = info.session?.presetLocked !== false;
   const commands = (info.session?.commands ?? []).filter((command) => command.name !== 'permission');
+  const errors = info.errors ?? {};
+  const retryRefresh = readOnly ? undefined : () => void run({ kind: 'refresh' });
+  const unavailableNote = (
+    part: DshBridgeErrorPart,
+    labelKey:
+      | 'settings.dshRunModesLoadFailed'
+      | 'settings.dshCommandsUnavailable'
+      | 'settings.dshPluginsUnavailable'
+      | 'settings.dshBundlesUnavailable'
+      | 'settings.dshProvidersUnavailable'
+      | 'settings.dshPermissionsUnavailable',
+  ) => {
+    const error = errors[part];
+    if (!error) return null;
+    return (
+      <p className="flex items-center gap-1 text-xs text-[var(--theme-fg-muted)]">
+        <span>{translate(labelKey)}</span>
+        <ErrorMark
+          kind="unavailable"
+          message={dshErrorReason(error)}
+          detail={dshErrorDetail(error)}
+          onRetry={retryRefresh}
+          retryDisabled={disabled}
+          announce={false}
+        />
+      </p>
+    );
+  };
   const markFor = (at: Failure['at'][], target?: string) =>
     failure && at.includes(failure.at) && (target === undefined || failure.target === target)
       ? <ErrorMark message={failure.message} />
@@ -408,6 +484,28 @@ export function DshHarnessPanel({
         <p className="text-xs text-[var(--theme-fg-muted)]">
           {translate('settings.dshBridgeNotice')}
         </p>
+        {info.compatibility?.status === 'newer' && (
+          <p className="mt-1 flex items-center gap-1 text-xs text-[var(--status-warning-fg)]">
+            <span>
+              {translate('settings.dshVersionNewerShort', {
+                value1: info.version ?? '',
+              })}
+            </span>
+            <ErrorMark
+              kind="unavailable"
+              message={translate('settings.dshVersionNewer', {
+                value1: info.version ?? '',
+                value2: info.compatibility.testedRange,
+              })}
+              detail={translate('settings.dshVersionDetail', {
+                value1: info.version ?? '?',
+                value2: info.compatibility.testedRange,
+                value3: info.gatewayContract ?? info.compatibility.gatewayContract ?? '?',
+              })}
+              announce={false}
+            />
+          </p>
+        )}
       </div>
       {info.session?.running && (
         <div role="status" className="flex items-center gap-2 rounded-md border p-2">
@@ -448,6 +546,7 @@ export function DshHarnessPanel({
             ))}
           </ul>
         )}
+        {unavailableNote('permissionPresets', 'settings.dshPermissionsUnavailable')}
       </section>
       <section aria-label={translate('settings.dshRunMode')} className="space-y-1">
         <h4 className="font-semibold">{translate('settings.dshRunMode')}</h4>
@@ -470,6 +569,8 @@ export function DshHarnessPanel({
                 : dshRunModeHint(runModes.find((mode) => mode.id === runMode))}
             </p>
           </>
+        ) : errors.runModes ? (
+          unavailableNote('runModes', 'settings.dshRunModesLoadFailed')
         ) : (
           <p className="text-xs text-[var(--theme-fg-muted)]">
             {translate('settings.dshRunModeUnavailable')}
@@ -482,23 +583,28 @@ export function DshHarnessPanel({
           </p>
         )}
       </section>
-      {commands.length > 0 && (
+      {(commands.length > 0 || Boolean(errors.commands)) && (
         <section aria-label={translate('settings.dshCommands')} className="space-y-2">
           <h4 className="font-semibold">{translate('settings.dshCommands')}</h4>
-          <p className="text-xs text-[var(--theme-fg-muted)]">
-            {translate('settings.dshCommandsNotice')}
-          </p>
-          <ul className="max-h-64 space-y-2 overflow-y-auto overscroll-contain">
-            {commands.map((command) => (
-              <DshCommandRow key={command.name} command={command} disabled={disabled}
-                error={failure?.at === 'command' && failure.target === command.name ? failure.message : null}
-                onRun={(line) => void runCommand(line)} />
-            ))}
-          </ul>
-          {commandOutput && (
-            <pre role="status" className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border p-2 text-xs">
-              {commandOutput}
-            </pre>
+          {errors.commands && unavailableNote('commands', 'settings.dshCommandsUnavailable')}
+          {commands.length > 0 && (
+            <>
+              <p className="text-xs text-[var(--theme-fg-muted)]">
+                {translate('settings.dshCommandsNotice')}
+              </p>
+              <ul className="max-h-64 space-y-2 overflow-y-auto overscroll-contain">
+                {commands.map((command) => (
+                  <DshCommandRow key={command.name} command={command} disabled={disabled}
+                    error={failure?.at === 'command' && failure.target === command.name ? failure.message : null}
+                    onRun={(line) => void runCommand(line)} />
+                ))}
+              </ul>
+              {commandOutput && (
+                <pre role="status" className="max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-md border p-2 text-xs">
+                  {commandOutput}
+                </pre>
+              )}
+            </>
           )}
         </section>
       )}
@@ -608,6 +714,7 @@ export function DshHarnessPanel({
         <h4 className="font-semibold">
           {translate('settings.plugins')} {info.profile} {translate('settings.profile')}
         </h4>
+        {unavailableNote('plugins', 'settings.dshPluginsUnavailable')}
         <input className="host-input w-full rounded-md border p-2"
           aria-label={translate('settings.filterPlugins')}
           placeholder={translate('settings.filterPlugins')} value={filter}
@@ -647,6 +754,7 @@ export function DshHarnessPanel({
       </section>
       <section aria-label={translate('settings.dshBundles')} className="space-y-1">
         <h4 className="font-semibold">{translate('settings.dshBundles')}</h4>
+        {unavailableNote('bundles', 'settings.dshBundlesUnavailable')}
         <ul className="space-y-1 text-xs">
           {info.bundles.map((bundle) => {
             const saved = pending[`bundle:${bundle.name}`];
@@ -673,6 +781,7 @@ export function DshHarnessPanel({
       </section>
       <section aria-label={translate('settings.dshProviders')} className="space-y-1">
         <h4 className="font-semibold">{translate('settings.dshProviders')}</h4>
+        {unavailableNote('providers', 'settings.dshProvidersUnavailable')}
         <ul className="max-h-32 space-y-0.5 overflow-y-auto text-xs">
           {info.providers.map((provider) => (
             <li key={provider.id} className="flex gap-2">
