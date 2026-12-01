@@ -1,2 +1,0 @@
-Summary: Antigravity threads can now fork from the latest turn or any completed turn
-New: **Antigravity thread forks.** Antigravity (`agy` 1.5.15+) threads now enable both whole-thread `/fork` and the turn-row fork button, cloning the conversation's SQLite store (and truncating history to the chosen turn) without interrupting the running source session. Older `agy` versions keep fork disabled with an explicit version requirement.

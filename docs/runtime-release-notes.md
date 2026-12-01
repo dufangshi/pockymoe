@@ -1,18 +1,18 @@
-Usage statistics price GPT 6.2 and other recent models on every device, keep price catalogs fresh, and fold only little-used models into Other.
+DSH plugins and their settings open inside Pockymoe through DSH's own console, DSH works again on 0.2.1 and later, and Antigravity threads can be forked.
 
 **New**
 
-- Device usage summaries now report per-model unpriced reasons (`noCatalog`, `unknownModel`, `partialUsage`) and catalog sync status so the Usage view can explain why a cost is incomplete.
+- **Embedded DeepSeek Harness console.** Owners can open DSH's own Web console directly inside Pockymoe from the DSH thread panel, `/harness`, and Settings → Harnesses → DeepSeek Harness (desktop dock/modal and full-screen phone sheet with a clear Back/Close button), both locally and over Relay. DSH's session cookie stays strictly device-side inside the bridge proxy and never reaches the browser or URLs, and non-owners (shares, members, guests) are refused.
+- **Antigravity thread forks.** Antigravity (`agy` 1.5.15+) threads now enable both whole-thread `/fork` and the turn-row fork button, cloning the conversation's SQLite store (and truncating history to the chosen turn) without interrupting the running source session. Older `agy` versions keep fork disabled with an explicit version requirement.
 
 **Changed**
 
-- **Partial-device speed, unpriced cost explanations, and per-device split.** Model rows now show measured speed from updated devices with device/turn coverage in the tooltip instead of `—`, explain which devices reported unpriced tokens (with per-device update links and Update all) in the `≥` cost popover, and show a By device breakdown inside expanded multi-device model rows.
+- DeepSeek Harness now starts with `--profile web --patch <dsh-acp-app>` so plugins installed for DSH's own app (such as `dsh-purge-community` and `@liustack/modlens`) load natively and console settings (including the first-run preview notice) save cleanly without locking. Existing `acp`-profile threads keep working, and missing Pockymoe-managed routes from `profiles/acp/cordis.patch.yml` are copied non-destructively into `profiles/web/cordis.patch.yml` (with backup) without overwriting user settings. When the embedded console is available, the redundant flat Profile settings, Plugins, Bundles and Model providers lists are hidden from the Pockymoe DSH panel (retained in plain-ACP fallback).
+- Failed DSH bridge calls no longer fail silently: the DeepSeek Harness panel explains which section is unavailable with the raw DSH error in its detail bubble and a retry button, warns when the installed DSH version is newer than the bridge's tested range, and logs each distinct failure once per session in the Supervisor.
 
 **Fixed**
 
-- Devices connected through the Relay now force a fresh reference price catalog at least once a day and retry after reconnect or transient scan errors instead of staying on an outdated snapshot, and newly bundled model prices remain available even while offline or holding an older cached snapshot.
-- Added verified reference prices from LiteLLM for GPT-6.2 Sol, GPT-6.2 Astra, GPT-6.1 Terra, GPT-6 Sol, GPT-6 Luna, Claude Fable 5.2, Claude Haiku 5.5, Claude Mythos 5.2, Gemini 4 Neon/Argon/Carbon/Hydrogen, and Grok 4.7 to the bundled price list so devices without a Relay snapshot still price them.
-- **Charts fold into "Other" by usage, not alphabet.** Heavy models such as `gpt-6.2-astra` now always keep their own series in stacked token/cost and cache-hit charts, while lighter models fold into "Other"; the same current-view top-N rule applies to devices and threads.
-- **One consistent colour per model across every view.** The model table, donut, usage map, thread chips and trend charts now share a single all-time usage-ordered colour mapping so a model keeps the same colour across windows, metrics and charts.
+- Opening the DeepSeek Harness bottom panel no longer lets the empty terminal placeholder show through behind it.
+- DeepSeek Harness 0.2.1+ sessions now pass the owner Peer required by DSH's gateway and adapt to DSH 0.2.2's subagent tree API (`subagents.rootOf`), restoring session startup, plugin toggles, bundles, model providers, permission presets and plugin commands (such as `/purge`) across 0.2.0 – 0.2.2.
 
 Update a device from Settings → Check/Update.
