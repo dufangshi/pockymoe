@@ -945,3 +945,32 @@ test('DSH 0.2.2+ subagents.rootOf resolves root and child agents without agents.
     assert.match((await next()).error.message, /not live/);
   } finally { await stop(server, dsh); }
 });
+
+test('hello models include declared inputModalities and default absent ones to text-only', async () => {
+  const { server, port, connection } = await supervisor();
+  const dsh = fakeDsh();
+  dsh.ctx.llm = {
+    listProviders: () => [{ id: 'custom', name: 'Custom' }],
+    listModels: async () => [
+      { id: 'vision-from-info', name: 'Vision Info' },
+      { id: 'vision-from-model', name: 'Vision Model', inputModalities: ['text', 'image'] },
+      { id: 'plain-text', name: 'Plain Text' },
+    ],
+    resolveModelInfo: async (_, model) =>
+      model === 'vision-from-info' ? { inputModalities: ['text', 'image'] } : {},
+  };
+  try {
+    apply(dsh.ctx, { port, token: 't' });
+    dsh.ready();
+    const next = lines(await connection);
+    const { hello } = await next();
+    assert.deepEqual(
+      hello.models.map(m => ({ model: m.model, input: m.input })),
+      [
+        { model: '["custom","vision-from-info"]', input: ['text', 'image'] },
+        { model: '["custom","vision-from-model"]', input: ['text', 'image'] },
+        { model: '["custom","plain-text"]', input: ['text'] },
+      ],
+    );
+  } finally { await stop(server, dsh); }
+});

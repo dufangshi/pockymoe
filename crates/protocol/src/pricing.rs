@@ -43,6 +43,40 @@ pub fn resolve_reference_model(catalog: &Value, model: &str) -> Option<(String, 
     None
 }
 
+/// Known input modalities carried across Relay, device catalogs and UI DTOs.
+pub const INPUT_MODALITIES: [&str; 4] = ["text", "image", "audio", "pdf"];
+
+/// Canonicalize a list of declared input modalities into `INPUT_MODALITIES` order.
+/// Any recognized non-text modality implies `"text"` as well; unknown tags are dropped.
+pub fn normalize_input_modalities<'a>(values: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut seen = [false; 4];
+    for value in values {
+        let lower = value.trim().to_ascii_lowercase();
+        for (index, allowed) in INPUT_MODALITIES.iter().enumerate() {
+            if lower == *allowed {
+                seen[index] = true;
+            }
+        }
+    }
+    if seen[1] || seen[2] || seen[3] {
+        seen[0] = true;
+    }
+    INPUT_MODALITIES
+        .iter()
+        .enumerate()
+        .filter_map(|(index, allowed)| seen[index].then(|| (*allowed).to_owned()))
+        .collect()
+}
+
+/// Declared input modalities (`text`, `image`, `audio`, `pdf`) for a model in the
+/// pricing catalog, if present. `None` means the catalog does not state them.
+pub fn model_input_modalities(catalog: &Value, model: &str) -> Option<Vec<String>> {
+    let (key, _) = resolve_model(catalog, model)?;
+    let raw = catalog["models"][&key]["input"].as_array()?;
+    let normalized = normalize_input_modalities(raw.iter().filter_map(Value::as_str));
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 /// Shared short labels apply even when an endpoint supplies a longer name.
 /// Keep gateway modifiers visible so distinct selectable IDs stay distinguishable.
 pub fn model_display_name(catalog: &Value, model: &str) -> Option<String> {
@@ -223,6 +257,23 @@ pub fn update_override(
     }) {
         return Err("Invalid reasoningEfforts".into());
     }
+    if let Some(input_modalities) = rates.get("input") {
+        let Some(entries) = input_modalities.as_array() else {
+            return Err("Invalid input modalities".into());
+        };
+        if entries.is_empty()
+            || entries.len() > 8
+            || !entries.iter().all(|v| {
+                v.as_str().is_some_and(|m| {
+                    INPUT_MODALITIES.contains(&m.trim().to_ascii_lowercase().as_str())
+                })
+            })
+        {
+            return Err("Invalid input modalities".into());
+        }
+        let normalized = normalize_input_modalities(entries.iter().filter_map(Value::as_str));
+        rates["input"] = json!(normalized);
+    }
     for alias in std::iter::once(json!(id)).chain(aliases.as_array().unwrap().iter().cloned()) {
         if let Some(existing) = match_plain_model(catalog, alias.as_str().unwrap()) {
             if existing != id {
@@ -242,6 +293,7 @@ pub fn update_override(
         "displayName",
         "defaultReasoningEffort",
         "reasoningEfforts",
+        "input",
         "longContextThresholdTokens",
         "longContextInputMultiplier",
         "longContextOutputMultiplier",
@@ -290,7 +342,12 @@ pub fn apply_overrides(catalog: &mut Value, overrides: &Value) {
         let mut replacement = rates.clone();
         // Older saved rate overrides predate the shared presentation fields.
         // Let those fields continue to follow the feed unless explicitly set.
-        for field in ["displayName", "defaultReasoningEffort", "reasoningEfforts"] {
+        for field in [
+            "displayName",
+            "defaultReasoningEffort",
+            "reasoningEfforts",
+            "input",
+        ] {
             if replacement.get(field).is_none() {
                 if let Some(value) = catalog["models"][&key].get(field) {
                     replacement[field] = value.clone();
@@ -463,5 +520,68 @@ mod tests {
         assert_eq!(catalog["models"]["custom"]["inputUsdPerMillion"], 0);
         assert!(catalog["models"]["custom"]["sourceUrl"].is_null());
         assert!(catalog["models"]["custom"]["unpriced"].is_null());
+    }
+
+    #[test]
+    fn input_modalities_normalize_resolve_and_survive_rate_overrides() {
+        assert_eq!(
+            normalize_input_modalities(["Image", "text", "AUDIO", "pdf", "bogus", "image"]),
+            vec!["text", "image", "audio", "pdf"]
+        );
+        let mut catalog = json!({"models":{
+            "deepseek-v4-1-flash-1017": {
+                "displayName": "DeepSeek V4.1 Flash 1017",
+                "aliases": ["mistral/deepseek-v4-1-flash-1017", "deepseek-v4.1-flash-1017"],
+                "input": ["text", "image"],
+                "reasoningEfforts": [{"reasoningEffort": "high"}]
+            }
+        }});
+        for id in [
+            "deepseek-v4-1-flash-1017",
+            "mistral/deepseek-v4-1-flash-1017",
+            r#"["remote-codex-1","deepseek-v4-1-flash-1017"]"#,
+            "deepseek-v4-1-flash-1017-high",
+        ] {
+            assert_eq!(
+                model_input_modalities(&catalog, id),
+                Some(vec!["text".to_string(), "image".to_string()]),
+                "{id}"
+            );
+        }
+        assert_eq!(model_input_modalities(&catalog, "unknown-model"), None);
+        // Older rate overrides without `input` preserve catalog modalities.
+        apply_overrides(
+            &mut catalog,
+            &json!({"deepseek-v4-1-flash-1017": {"inputUsdPerMillion": 1}}),
+        );
+        assert_eq!(
+            catalog["models"]["deepseek-v4-1-flash-1017"]["input"],
+            json!(["text", "image"])
+        );
+        // Explicit `input` override replaces modalities cleanly and validates entries.
+        let mut overrides = json!({});
+        update_override(
+            &catalog,
+            &mut overrides,
+            &json!({"id": "deepseek-v4-1-flash-1017", "rates": {
+                "inputUsdPerMillion": 1, "cachedInputUsdPerMillion": 0, "outputUsdPerMillion": 2,
+                "input": ["text"]
+            }}),
+        )
+        .unwrap();
+        assert!(update_override(
+            &catalog,
+            &mut overrides,
+            &json!({"id": "bad-mod", "rates": {
+                "inputUsdPerMillion": 1, "cachedInputUsdPerMillion": 0, "outputUsdPerMillion": 2,
+                "input": ["hologram"]
+            }}),
+        )
+        .is_err());
+        apply_overrides(&mut catalog, &overrides);
+        assert_eq!(
+            catalog["models"]["deepseek-v4-1-flash-1017"]["input"],
+            json!(["text"])
+        );
     }
 }

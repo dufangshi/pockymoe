@@ -32,6 +32,9 @@
   border-radius: 0;
   box-shadow: none;
 }
+:theme .thread-ui-shell :is(.composer-image-unsupported-notice, .attachment-card-notice, .attachment-tile[data-image-unsupported='true']) {
+  border-radius: 0;
+}
 :theme .thread-ui-shell [data-composer-layout] .thread-graph-composer-icon-button { border: 1px solid transparent; background: transparent; }
 :theme .thread-ui-shell [data-composer-layout] .thread-graph-composer-icon-button:active { border-color: var(--theme-border-strong); background: var(--theme-surface); }
 @media (hover: hover) {

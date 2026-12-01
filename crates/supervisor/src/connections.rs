@@ -123,6 +123,14 @@ pub async fn list(State(s): State<Arc<Supervisor>>) -> Result<Json<Value>, Failu
             }
         }
     }
+    let pricing = s.model_pricing();
+    if let Some(connections) = result["connections"].as_array_mut() {
+        for conn in connections {
+            if let Some(catalog) = conn.get_mut("catalog") {
+                enrich_catalog_view(catalog, &pricing);
+            }
+        }
+    }
     Ok(Json(result))
 }
 fn merge_catalog(result: &mut Value, rows: Vec<Value>, self_id: Option<&str>) {
@@ -144,14 +152,19 @@ fn merge_catalog(result: &mut Value, rows: Vec<Value>, self_id: Option<&str>) {
         item["sources"].as_array_mut().unwrap().push(json!({"deviceId":row["deviceId"],"name":row["deviceName"],"online":row["online"],"revision":row["revision"]}));
     }
 }
-// Missing headers preserve private values on an unchanged saved connection;
-// explicit {} removes them. This lets editors keep secrets out of the browser.
+// Missing headers or modelInputs preserve saved values on an unchanged connection;
+// explicit {} clears them. This lets editors keep secrets out of the browser.
 fn draft(s: &Supervisor, mut input: Value) -> Result<saved::Connection, Failure> {
-    if input.get("headers").is_none() {
+    if input.get("headers").is_none() || input.get("modelInputs").is_none() {
         if let Some(id) = input["id"].as_str().filter(|id| !id.is_empty()) {
             let old = saved::get(&dir(s), id).map_err(failure)?;
             if input["baseUrl"] == old.base_url && input["protocol"] == old.protocol {
-                input["headers"] = json!(old.headers);
+                if input.get("headers").is_none() {
+                    input["headers"] = json!(old.headers);
+                }
+                if input.get("modelInputs").is_none() {
+                    input["modelInputs"] = json!(old.model_inputs);
+                }
             }
         }
     }
@@ -161,7 +174,7 @@ pub async fn save(
     State(s): State<Arc<Supervisor>>,
     Json(input): Json<Value>,
 ) -> Result<Json<Value>, Failure> {
-    let value = {
+    let mut value = {
         let _g = s.upstream_gate.lock().await;
         saved::migrate(&dir(&s)).map_err(failure)?;
         let c = draft(&s, input)?;
@@ -177,10 +190,16 @@ pub async fn save(
             .is_some_and(saved::is_model_protocol)
     {
         if let Some(id) = value["id"].as_str() {
-            if let Ok(Some(refreshed)) = refresh_catalog(&s, id).await {
+            if let Ok(Some(mut refreshed)) = refresh_catalog(&s, id).await {
+                if let Some(catalog) = refreshed.get_mut("catalog") {
+                    enrich_catalog_view(catalog, &s.model_pricing());
+                }
                 return Ok(Json(refreshed));
             }
         }
+    }
+    if let Some(catalog) = value.get_mut("catalog") {
+        enrich_catalog_view(catalog, &s.model_pricing());
     }
     Ok(Json(value))
 }
@@ -195,9 +214,31 @@ async fn refresh_catalog(s: &Supervisor, id: &str) -> Result<Option<Value>> {
     let _g = s.upstream_gate.lock().await;
     Ok(saved::set_catalog(&dir(s), id, &c.revision, catalog).ok())
 }
-fn catalog_view(catalog: &saved::Catalog) -> Value {
-    json!({"models":catalog.models,"truncated":catalog.truncated,
-        "protocols":catalog.protocols,"checkedAt":catalog.checked_at})
+fn enrich_catalog_view(catalog: &mut Value, pricing: &Value) {
+    let Some(models) = catalog.get_mut("models").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for model in models {
+        let has_input = model
+            .get("input")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if has_input {
+            continue;
+        }
+        let Some(id) = model.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(input) = pockymoe_protocol::pricing::model_input_modalities(pricing, id) {
+            model["input"] = json!(input);
+        }
+    }
+}
+fn catalog_view(catalog: &saved::Catalog, pricing: &Value) -> Value {
+    let mut view = json!({"models":catalog.models,"truncated":catalog.truncated,
+        "protocols":catalog.protocols,"checkedAt":catalog.checked_at});
+    enrich_catalog_view(&mut view, pricing);
+    view
 }
 pub async fn remove(
     State(s): State<Arc<Supervisor>>,
@@ -229,7 +270,7 @@ pub async fn models(
         saved::get(&dir(&s), &id).map_err(failure)?
     };
     let catalog = saved::inspect(&c).await.map_err(failure)?;
-    let view = catalog_view(&catalog);
+    let view = catalog_view(&catalog, &s.model_pricing());
     let _g = s.upstream_gate.lock().await;
     // An edit made meanwhile keeps its own (absent) metadata.
     let _ = saved::set_catalog(&dir(&s), &id, &c.revision, catalog);
@@ -244,7 +285,7 @@ pub async fn discover(
         saved::prepare(&dir(&s), draft(&s, input)?).map_err(failure)?
     };
     let catalog = saved::inspect(&c).await.map_err(failure)?;
-    Ok(Json(catalog_view(&catalog)))
+    Ok(Json(catalog_view(&catalog, &s.model_pricing())))
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -378,6 +419,8 @@ pub struct Apply {
     harness: String,
     #[serde(default)]
     model: String,
+    #[serde(default)]
+    accepts_images: Option<bool>,
 }
 pub async fn apply(
     State(s): State<Arc<Supervisor>>,
@@ -398,7 +441,7 @@ pub async fn apply(
     }
     let _g = s.upstream_gate.lock().await;
     let root = dir(&s);
-    let c = saved::get(&root, &id).map_err(failure)?;
+    let mut c = saved::get(&root, &id).map_err(failure)?;
     c.validate_application(&input.harness).map_err(failure)?;
     let _maintenance = s
         .maintenance_gate
@@ -409,6 +452,26 @@ pub async fn apply(
         .harness_gate(&input.harness)
         .try_write_owned()
         .map_err(|_| failure("Harness is busy: apply conflict"))?;
+    let target_model = if input.model.trim().is_empty() {
+        c.model.clone()
+    } else {
+        input.model.trim().to_string()
+    };
+    if let Some(accepts) = input.accepts_images {
+        if !target_model.is_empty() {
+            let input_list = if accepts {
+                vec!["text".into(), "image".into()]
+            } else {
+                vec!["text".into()]
+            };
+            let prev_rev = c.revision.clone();
+            c = saved::set_model_input(&root, &id, &target_model, Some(input_list))
+                .map_err(failure)?;
+            if c.revision != prev_rev {
+                announce(&s);
+            }
+        }
+    }
     let p = c
         .profile(&input.harness, "", &input.model)
         .map_err(failure)?;

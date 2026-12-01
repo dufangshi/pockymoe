@@ -32,6 +32,10 @@ pub struct Connection {
     pub legacy_harness: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub context_windows: BTreeMap<String, i64>,
+    /// Owner-declared input capabilities per model ID (e.g. `{"my-vlm": ["text", "image"]}`).
+    /// Overrides upstream discovery and the shared catalog; absent falls back to them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_inputs: BTreeMap<String, Vec<String>>,
     /// What the upstream declared about itself when last inspected. Owned by
     /// the Supervisor: clients cannot supply it, and it is not synchronized.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,7 +123,7 @@ impl Connection {
         json!({"id":self.id,"name":self.name,"protocol":self.protocol,"baseUrl":self.base_url,
             "authType":self.auth_type,"model":self.model,"headers":self.headers.keys().map(|k|(k,MASK)).collect::<BTreeMap<_,_>>(),
             "hasApiKey":!self.api_key.is_empty(),"revision":self.revision,"local":true,"sources":[],"legacyHarness":self.legacy_harness,
-            "catalog":self.catalog})
+            "modelInputs":self.model_inputs,"catalog":self.catalog})
     }
     pub fn metadata(&self) -> Value {
         json!({"id":self.id,"name":self.name,"protocol":self.protocol,"revision":self.revision})
@@ -195,6 +199,26 @@ impl Connection {
         {
             bail!("Invalid context window");
         }
+        if self.model_inputs.len() > 200 {
+            bail!("Too many model capability overrides");
+        }
+        for (model_id, modalities) in &self.model_inputs {
+            if model_id.trim().is_empty()
+                || model_id.len() > 200
+                || model_id.chars().any(char::is_control)
+            {
+                bail!("Invalid model identifier in modelInputs");
+            }
+            if modalities.is_empty()
+                || modalities.len() > 8
+                || !modalities.iter().all(|m| {
+                    pockymoe_protocol::pricing::INPUT_MODALITIES
+                        .contains(&m.trim().to_ascii_lowercase().as_str())
+                })
+            {
+                bail!("Invalid input modalities in modelInputs");
+            }
+        }
         for (h, cfg) in &self.harness_configs {
             let mut p = self.profile(h, "validation", "model")?;
             p.settings_config = cfg.clone();
@@ -222,7 +246,8 @@ impl Connection {
             self.model.is_empty()
                 && self.headers.is_empty()
                 && self.harness_configs.is_empty()
-                && self.context_windows.is_empty(),
+                && self.context_windows.is_empty()
+                && self.model_inputs.is_empty(),
             "Plane connections have no model or custom headers"
         );
         crate::plugins::plane::source::validate_origin(
@@ -413,6 +438,7 @@ fn from_profile(p: &Profile) -> Connection {
         harness_configs: BTreeMap::from([(p.harness.clone(), config)]),
         legacy_harness: Some(p.harness.clone()),
         context_windows: BTreeMap::from([(p.harness.clone(), p.context_window)]),
+        model_inputs: BTreeMap::new(),
         catalog: None,
     }
 }
@@ -521,7 +547,88 @@ pub fn prepare(dir: &Path, mut c: Connection) -> Result<Connection> {
         c.catalog = None;
     }
     c.validate()?;
+    c.model_inputs = c
+        .model_inputs
+        .into_iter()
+        .map(|(model_id, modalities)| {
+            let normalized = pockymoe_protocol::pricing::normalize_input_modalities(
+                modalities.iter().map(String::as_str),
+            );
+            (model_id.trim().to_string(), normalized)
+        })
+        .collect();
     Ok(c)
+}
+
+/// Overlay owner-declared model input overrides on top of discovered/catalog
+/// facts so explicit choices always win.
+pub(crate) fn apply_model_inputs(
+    models: &mut Vec<DiscoveredModel>,
+    overrides: &BTreeMap<String, Vec<String>>,
+) {
+    for (id, raw_input) in overrides {
+        let normalized = pockymoe_protocol::pricing::normalize_input_modalities(
+            raw_input.iter().map(String::as_str),
+        );
+        if normalized.is_empty() {
+            continue;
+        }
+        if let Some(existing) = models
+            .iter_mut()
+            .find(|m| m.id == *id || m.aliases.iter().any(|a| a == id))
+        {
+            existing.input = normalized;
+        } else {
+            models.push(DiscoveredModel {
+                id: id.clone(),
+                name: id.clone(),
+                input: normalized,
+                ..Default::default()
+            });
+        }
+    }
+}
+
+/// Update one model's owner-declared input modalities on a saved connection,
+/// preserving its revision if nothing actually changed.
+pub fn set_model_input(
+    dir: &Path,
+    id: &str,
+    model: &str,
+    input: Option<Vec<String>>,
+) -> Result<Connection> {
+    let model = model.trim();
+    ensure!(
+        !model.is_empty() && model.len() <= 200 && !model.chars().any(char::is_control),
+        "Invalid model identifier"
+    );
+    let mut s = read(dir)?;
+    let c = s
+        .connections
+        .iter_mut()
+        .find(|c| c.id == id)
+        .ok_or_else(|| anyhow!("Connection not found"))?;
+    let next = input.map(|raw| {
+        pockymoe_protocol::pricing::normalize_input_modalities(raw.iter().map(String::as_str))
+    });
+    let changed = match next {
+        Some(modalities) => {
+            ensure!(!modalities.is_empty(), "Invalid input modalities");
+            c.model_inputs.get(model) != Some(&modalities) && {
+                c.model_inputs.insert(model.to_string(), modalities);
+                true
+            }
+        }
+        None => c.model_inputs.remove(model).is_some(),
+    };
+    c.validate()?;
+    if changed {
+        c.revision = uuid::Uuid::new_v4().to_string();
+        let saved = c.clone();
+        write(dir, &s)?;
+        return Ok(saved);
+    }
+    Ok(c.clone())
 }
 fn same_endpoint(a: &Connection, b: &Connection) -> bool {
     a.base_url == b.base_url
@@ -1143,6 +1250,7 @@ pub fn apply_at_with_catalog(
     let mut p = effective.profile(harness, &id, model)?;
     if harness == "deepseek" {
         super::discovery::enrich_models(&mut p.models, &p.model, catalog);
+        apply_model_inputs(&mut p.models, &effective.model_inputs);
     }
     p.live_revision = expected;
     if let Some(old) = previous {
@@ -1197,6 +1305,7 @@ mod tests {
             harness_configs: BTreeMap::new(),
             legacy_harness: None,
             context_windows: BTreeMap::new(),
+            model_inputs: BTreeMap::new(),
             catalog: None,
         }
     }
@@ -1753,6 +1862,102 @@ mod tests {
         headers.headers.insert("x-project".into(), "test".into());
         assert!(headers.validate_application("grok").is_err());
         assert!(headers.validate_application("deepseek").is_ok());
+    }
+
+    #[test]
+    fn owner_model_inputs_override_upstream_and_catalog_in_dsh_projection() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let dsh_root = temp.path().join("dsh");
+        let mut c = fixture("openai_chat");
+        c.model = "custom-vision".into();
+        c.model_inputs
+            .insert("custom-vision".into(), vec!["text".into(), "image".into()]);
+        c.model_inputs
+            .insert("forced-text".into(), vec!["text".into()]);
+        let saved = upsert(&store, c).unwrap();
+        let id = saved["id"].as_str().unwrap().to_string();
+        let rev = saved["revision"].as_str().unwrap().to_string();
+        assert_eq!(
+            saved["modelInputs"]["custom-vision"],
+            json!(["text", "image"])
+        );
+        assert_eq!(saved["modelInputs"]["forced-text"], json!(["text"]));
+
+        set_catalog(
+            &store,
+            &id,
+            &rev,
+            Catalog {
+                checked_at: "2030-01-01T00:00:00Z".into(),
+                truncated: false,
+                models: serde_json::from_value(json!([
+                    {"id": "custom-vision", "name": "Custom Vision"},
+                    {"id": "deepseek-v4-1-flash-1017", "name": "Flash 1017"},
+                    {"id": "forced-text", "name": "Forced Text", "input": ["text", "image"]}
+                ]))
+                .unwrap(),
+                protocols: vec![],
+            },
+        )
+        .unwrap();
+
+        let catalog = json!({"models": {
+            "deepseek-v4-1-flash-1017": {"input": ["text", "image"]}
+        }});
+        let loaded = get(&store, &id).unwrap();
+        apply_at_with_catalog(
+            &store,
+            &loaded,
+            "deepseek",
+            "custom-vision",
+            &dsh_root,
+            &catalog,
+        )
+        .unwrap();
+
+        let patch =
+            std::fs::read_to_string(dsh_root.join("profiles/web/cordis.patch.yml")).unwrap();
+        let rows: serde_yaml::Value = serde_yaml::from_str(&patch).unwrap();
+        let pi = rows
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .find(|v| v["id"].as_str() == Some("llm-pi-ai"))
+            .unwrap();
+        let (_, provider) = pi["config"]["providers"]
+            .as_mapping()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        let models = provider["models"].as_sequence().unwrap();
+        let input_of = |model_id: &str| {
+            let entry = models
+                .iter()
+                .find(|m| m["id"].as_str() == Some(model_id))
+                .unwrap();
+            serde_json::to_value(&entry["input"]).unwrap()
+        };
+        assert_eq!(input_of("custom-vision"), json!(["text", "image"]));
+        assert_eq!(
+            input_of("deepseek-v4-1-flash-1017"),
+            json!(["text", "image"])
+        );
+        assert_eq!(input_of("forced-text"), json!(["text"]));
+
+        // set_model_input toggles a single model cleanly.
+        let toggled = set_model_input(
+            &store,
+            &id,
+            "forced-text",
+            Some(vec!["text".into(), "image".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            toggled.model_inputs.get("forced-text").map(Vec::as_slice),
+            Some(&["text".to_string(), "image".to_string()][..])
+        );
     }
 }
 

@@ -932,8 +932,18 @@ impl AcpRuntime {
             None => harness_models,
         };
         let dsh_route = boot_model
-            .filter(|model| dsh.is_some() && super::deepseek::route(model).is_some())
-            .map(str::to_string);
+            .filter(|m| dsh.is_some() && super::deepseek::route(m).is_some())
+            .map(str::to_string)
+            .or_else(|| {
+                (dsh.is_some() && negotiated.image)
+                    .then(|| {
+                        model
+                            .as_deref()
+                            .filter(|m| super::deepseek::route(m).is_some())
+                            .map(str::to_string)
+                    })
+                    .flatten()
+            });
         let antigravity_data_dir = (def.id == "antigravity" && !isolated).then(|| {
             let home = extra_env
                 .iter()
@@ -1008,19 +1018,19 @@ impl AcpRuntime {
             .then(|| super::catalog::resolve_executable(&def.base_command))
             .flatten()
             .and_then(|executable| super::deepseek::native_composition(&executable));
+        let dsh_home = extra_env
+            .iter()
+            .find_map(|(k, v)| (*k == "DSH_HOME").then(|| PathBuf::from(v)))
+            .or_else(|| std::env::var_os("DSH_HOME").map(PathBuf::from))
+            .or_else(|| {
+                extra_env
+                    .iter()
+                    .find_map(|(k, v)| (*k == "HOME").then(|| PathBuf::from(v).join(".dsh")))
+            })
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".dsh")));
         if native.as_ref().is_some_and(|c| c.profile == "web") {
-            let dsh_home = extra_env
-                .iter()
-                .find_map(|(k, v)| (*k == "DSH_HOME").then(|| PathBuf::from(v)))
-                .or_else(|| std::env::var_os("DSH_HOME").map(PathBuf::from))
-                .or_else(|| {
-                    extra_env
-                        .iter()
-                        .find_map(|(k, v)| (*k == "HOME").then(|| PathBuf::from(v).join(".dsh")))
-                })
-                .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".dsh")));
-            if let Some(home) = dsh_home {
-                if let Err(error) = super::deepseek::sync_legacy_acp_to_web(&home) {
+            if let Some(home) = &dsh_home {
+                if let Err(error) = super::deepseek::sync_legacy_acp_to_web(home) {
                     tracing::warn!(%error, "carrying over legacy DSH acp upstream routes to web failed");
                 }
             }
@@ -1029,13 +1039,19 @@ impl AcpRuntime {
         // Without a native composition the first (plain) attempt returns or fails.
         for composition in [native, None] {
             let mut server_command = command.to_string();
-            let launch = super::deepseek::Launch::prepare(
+            let default_route = composition
+                .as_ref()
+                .filter(|c| c.profile == "web")
+                .and_then(|_| dsh_home.as_deref())
+                .and_then(super::deepseek::default_web_route);
+            let launch = super::deepseek::Launch::prepare_with_default_route(
                 &mut server_command,
                 composition.as_ref(),
                 extra_env
                     .iter()
                     .any(|(key, value)| *key == "POCKYMOE_CONTEXT_INSPECTION" && value == "1"),
                 model,
+                default_route,
             )
             .await?;
             let (process, updates, requests) = tokio::time::timeout(
@@ -2369,6 +2385,7 @@ impl AgentRuntime for AcpRuntime {
                     hidden: false,
                     supported_reasoning_efforts: vec![],
                     default_reasoning_effort: None,
+                    input: vec![],
                     selection_kind: Some("agent".into()),
                     acp_agent: Some(json!({
                         "id": entry.id,
@@ -2468,6 +2485,7 @@ impl AgentRuntime for AcpRuntime {
             isolated_capabilities::restrict(&mut caps, live.process.execution.is_some());
             snapshot.toolbox_items = adapter.toolbox_items(&caps, &negotiated);
             snapshot.effective_capabilities = Some(caps);
+            let prompt_capabilities = json!({"image": live.negotiated.image});
             if let Some(info) = &live.harness_info {
                 let harness = super::deepseek::harness_view(
                     info,
@@ -2475,8 +2493,11 @@ impl AgentRuntime for AcpRuntime {
                     &live.dsh_session,
                     live.dsh_running && live.active.is_none(),
                 );
-                snapshot.negotiated =
-                    Some(json!({"harness":harness,"configOptions":live.config_options}));
+                snapshot.negotiated = Some(json!({
+                    "harness": harness,
+                    "configOptions": live.config_options,
+                    "promptCapabilities": prompt_capabilities,
+                }));
                 snapshot.toolbox_items.push(ToolboxItemDto {
                     action: "harness".into(),
                     command: "/harness".into(),
@@ -2484,6 +2505,10 @@ impl AgentRuntime for AcpRuntime {
                     description: Some("Session configuration and loaded plugins".into()),
                     panel: None,
                 });
+            } else {
+                snapshot.negotiated = Some(json!({
+                    "promptCapabilities": prompt_capabilities,
+                }));
             }
         }
         Ok(snapshot)
@@ -2747,6 +2772,105 @@ impl AgentRuntime for AcpRuntime {
             input.performance_mode,
         )
         .await?;
+        // DSH fixes ACP `promptCapabilities.image` at process boot. If an idle
+        // DSH thread switched to a model that declares image input and this turn
+        // carries a photo, resume the session in a fresh DSH booted on that route.
+        let prompt_has_images = input.prompt.contains("[PHOTO ") || !input.images.is_empty();
+        if prompt_has_images {
+            let recycle = {
+                let sessions = self.inner.sessions.lock().await;
+                sessions.get(&input.provider_session_id).and_then(|live| {
+                    let model = live.model.as_deref()?;
+                    let wants_vision = live.dsh.is_some()
+                        && live.active.is_none()
+                        && !(live.negotiated.image && live.dsh_route.as_deref() == Some(model))
+                        && live.harness_models.iter().any(|entry| {
+                            entry.model == model
+                                && entry.input.iter().any(|k| k.eq_ignore_ascii_case("image"))
+                        });
+                    wants_vision.then(|| {
+                        (
+                            live.adapter_id.clone(),
+                            live.session_id.clone(),
+                            live.cwd.clone(),
+                            ProductSessionPolicy {
+                                approval_mode: Some(
+                                    if live.yolo { "yolo" } else { "guarded" }.into(),
+                                ),
+                                sandbox_mode: live.sandbox_mode.clone(),
+                                collaboration_mode: live.collaboration_mode.clone(),
+                            },
+                            model.to_string(),
+                            live.reasoning_effort.clone(),
+                        )
+                    })
+                })
+            };
+            if let Some((adapter_id, raw_id, cwd_path, policy, target_model, target_effort)) =
+                recycle
+            {
+                let _lifecycle = self.inner.lifecycle.lock().await;
+                let removed = {
+                    let mut sessions = self.inner.sessions.lock().await;
+                    sessions
+                        .get(&input.provider_session_id)
+                        .is_some_and(|live| live.active.is_none())
+                        .then(|| sessions.remove(&input.provider_session_id))
+                        .flatten()
+                };
+                if let Some(previous) = removed {
+                    let _ = previous.process.shutdown().await;
+                    let def = self.agent_def(Some(&adapter_id))?;
+                    let (_, mut replacement) = self
+                        .spawn_session(
+                            &def,
+                            &cwd_path.to_string_lossy(),
+                            policy,
+                            Some(&raw_id),
+                            target_effort.as_deref(),
+                            Some(&target_model),
+                        )
+                        .await?;
+                    if replacement.model.as_deref() != Some(target_model.as_str()) {
+                        let _ = Self::apply_setting_op(
+                            &replacement.process.clone(),
+                            &mut replacement,
+                            SessionSettingOp::SetConfig {
+                                config_id: "model".into(),
+                                value: target_model.clone(),
+                            },
+                        )
+                        .await;
+                    }
+                    if let Some(effort) = target_effort.as_deref().filter(|value| {
+                        *value != "auto" && replacement.reasoning_effort.as_deref() != Some(*value)
+                    }) {
+                        if let Some(config_id) =
+                            reasoning_config_id(&replacement.config_options).map(str::to_string)
+                        {
+                            let _ = Self::apply_setting_op(
+                                &replacement.process.clone(),
+                                &mut replacement,
+                                SessionSettingOp::SetConfig {
+                                    config_id,
+                                    value: effort.to_string(),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    replacement.context_thread_id = previous.context_thread_id;
+                    replacement.dsh_title = previous.dsh_title;
+                    replacement.goal = previous.goal;
+                    replacement.load = previous.load;
+                    self.inner
+                        .sessions
+                        .lock()
+                        .await
+                        .insert(input.provider_session_id.clone(), replacement);
+                }
+            }
+        }
         let (
             process,
             session_id,
@@ -5500,6 +5624,7 @@ fn default_model_stub(agent_id: Option<&str>) -> Vec<ModelOptionDto> {
             },
         ],
         default_reasoning_effort: Some("medium".into()),
+        input: vec![],
         selection_kind: Some("model".into()),
         acp_agent: None,
     }]
@@ -5537,6 +5662,7 @@ fn list_command_models(def: &AcpAgentDef) -> Vec<ModelOptionDto> {
             hidden: false,
             supported_reasoning_efforts: vec![],
             default_reasoning_effort: None,
+            input: vec![],
             selection_kind: Some("model".into()),
             acp_agent: None,
         })
@@ -5620,6 +5746,7 @@ pub(super) fn models_from_config_options(options: &Value) -> Vec<ModelOptionDto>
                 hidden: false,
                 supported_reasoning_efforts: efforts.clone(),
                 default_reasoning_effort: default_effort(&efforts),
+                input: vec![],
                 selection_kind: Some("model".into()),
                 acp_agent: None,
             })

@@ -58,6 +58,11 @@ fn snapshot(c: &Connection, user: &str) -> Result<Value> {
                     }
                 }
             }
+            if rates.get("input").is_none() {
+                if let Some(input) = catalog["models"][id].get("input") {
+                    rates["input"] = input.clone();
+                }
+            }
             catalog["models"][id] = rates;
         }
         catalog["syncedAt"] = json!(at);
@@ -158,6 +163,28 @@ fn reasoning_efforts(entry: &Value) -> Option<Value> {
     })
 }
 
+fn input_modalities(entry: &Value) -> Option<Value> {
+    let vision = entry["supports_vision"].as_bool();
+    let audio = entry["supports_audio_input"].as_bool();
+    let pdf = entry["supports_pdf_input"].as_bool();
+    let mut modalities = Vec::new();
+    if vision == Some(true) || audio == Some(true) || pdf == Some(true) {
+        modalities.push("text");
+        if vision == Some(true) {
+            modalities.push("image");
+        }
+        if audio == Some(true) {
+            modalities.push("audio");
+        }
+        if pdf == Some(true) {
+            modalities.push("pdf");
+        }
+    } else if vision == Some(false) {
+        modalities.push("text");
+    }
+    (!modalities.is_empty()).then(|| json!(modalities))
+}
+
 /// Convert only first-party text prices, never a reseller's price for that model.
 fn import_litellm(raw: &Value) -> Result<Value> {
     let mut models = serde_json::Map::new();
@@ -224,6 +251,9 @@ fn import_litellm(raw: &Value) -> Result<Value> {
             rates["reasoningEfforts"] = efforts;
             rates["defaultReasoningEffort"] = json!("medium");
         }
+        if let Some(modalities) = input_modalities(entry) {
+            rates["input"] = modalities;
+        }
         let fields = [
             ("input_cost_per_token", "inputUsdPerMillion"),
             ("output_cost_per_token", "outputUsdPerMillion"),
@@ -283,8 +313,12 @@ fn import_litellm(raw: &Value) -> Result<Value> {
         !models.is_empty(),
         "LiteLLM returned no usable first-party prices"
     );
-    Ok(json!({"currency":"USD","models":models}))
+    Ok(json!({"currency":"USD","schemaVersion":CATALOG_SCHEMA_VERSION,"models":models}))
 }
+
+/// Bumped whenever `import_litellm` starts extracting new model metadata fields
+/// so an upgraded Relay refreshes its cached DB snapshot immediately.
+const CATALOG_SCHEMA_VERSION: u64 = 2;
 
 pub(super) fn start(state: &Arc<AppState>) {
     let weak = Arc::downgrade(state);
@@ -302,24 +336,32 @@ pub(super) fn start(state: &Arc<AppState>) {
 }
 
 async fn refresh(state: &AppState) -> Result<()> {
-    let last: Option<String> = state
+    let last: Option<(String, String)> = state
         .store
         .conn
         .lock()
         .await
         .query_row(
-            "SELECT fetched_at FROM relay_model_pricing WHERE id=1",
+            "SELECT catalog,fetched_at FROM relay_model_pricing WHERE id=1",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if last
-        .and_then(|v| chrono::DateTime::parse_from_rfc3339(&v).ok())
-        .is_some_and(|at| {
-            (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_seconds() < REFRESH_SECS
-        })
-    {
-        return Ok(());
+    if let Some((raw, at)) = last {
+        let current_schema = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v["schemaVersion"].as_u64())
+            == Some(CATALOG_SCHEMA_VERSION);
+        if current_schema
+            && chrono::DateTime::parse_from_rfc3339(&at)
+                .ok()
+                .is_some_and(|at| {
+                    (chrono::Utc::now() - at.with_timezone(&chrono::Utc)).num_seconds()
+                        < REFRESH_SECS
+                })
+        {
+            return Ok(());
+        }
     }
     let source = std::env::var("POCKYMOE_MODEL_PRICING_URL").unwrap_or_else(|_| SOURCE.into());
     refresh_from(state, &source).await
@@ -743,6 +785,83 @@ mod tests {
             true
         );
         drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn litellm_import_extracts_input_modalities_and_snapshot_preserves_bundled_input() {
+        let imported = import_litellm(&json!({
+            "mistral/deepseek-v4-1-flash-1017": {
+                "litellm_provider": "mistral",
+                "mode": "chat",
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "supports_vision": true
+            },
+            "openai/text-only-test": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "supports_vision": false
+            },
+            "gemini/multi-modal-test": {
+                "litellm_provider": "gemini",
+                "mode": "chat",
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6,
+                "supports_vision": true,
+                "supports_audio_input": true,
+                "supports_pdf_input": true
+            },
+            "openai/unspecified-test": {
+                "litellm_provider": "openai",
+                "mode": "chat",
+                "input_cost_per_token": 1e-6,
+                "output_cost_per_token": 2e-6
+            }
+        }))
+        .unwrap();
+        assert_eq!(imported["schemaVersion"], CATALOG_SCHEMA_VERSION);
+        assert_eq!(
+            imported["models"]["deepseek-v4-1-flash-1017"]["input"],
+            json!(["text", "image"])
+        );
+        assert_eq!(
+            imported["models"]["text-only-test"]["input"],
+            json!(["text"])
+        );
+        assert_eq!(
+            imported["models"]["multi-modal-test"]["input"],
+            json!(["text", "image", "audio", "pdf"])
+        );
+        assert!(imported["models"]["unspecified-test"]
+            .get("input")
+            .is_none());
+
+        // An older live feed cached without `input` still inherits bundled `input`.
+        let dir = std::env::temp_dir().join(format!("pockymoe-vision-snap-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = RelayStore::open(dir.join("relay.sqlite"), "secret".into()).unwrap();
+        let conn = store.conn.lock().await;
+        conn.execute(
+            "INSERT INTO relay_model_pricing VALUES(1, ?1, '2030-01-01T00:00:00Z')",
+            [json!({"models": {"deepseek-v4-1-flash-1017": {
+                "inputUsdPerMillion": 0.5,
+                "cachedInputUsdPerMillion": 0.1,
+                "outputUsdPerMillion": 1.0,
+                "aliases": ["mistral/deepseek-v4-1-flash-1017"]
+            }}})
+            .to_string()],
+        )
+        .unwrap();
+        let snap = snapshot(&conn, "owner").unwrap();
+        assert_eq!(
+            snap["models"]["deepseek-v4-1-flash-1017"]["input"],
+            json!(["text", "image"])
+        );
+        drop(conn);
+        drop(store);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

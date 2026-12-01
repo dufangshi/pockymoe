@@ -585,6 +585,7 @@ mod tests {
                     hidden: false,
                     supported_reasoning_efforts: vec![],
                     default_reasoning_effort: None,
+                    input: vec![],
                     selection_kind: Some("agent".into()),
                     acp_agent: Some(serde_json::json!({"availability": if id == "claude" { "adapter_missing" } else { "ready" }, "baseCommand": id})),
                 })

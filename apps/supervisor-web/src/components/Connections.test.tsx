@@ -1212,3 +1212,125 @@ it('saves a Plane credential without a model or headers and never offers it to a
   fireEvent.click(within(row).getByRole('button', { name: 'More actions for Our Plane' }));
   expect(screen.queryByRole('menuitemcheckbox', { name: 'Agents can call it' })).toBeNull();
 });
+
+it('defaults model image support from catalog and lets the owner override it when saving or applying', async () => {
+  const discoveredModels = [
+    {
+      id: 'deepseek-v4-1-flash-1017',
+      name: 'DeepSeek V4.1 Flash 1017',
+      input: ['text', 'image'],
+    },
+    {
+      id: 'private-vision-beta',
+      name: 'Private Vision Beta',
+    },
+  ];
+  let savedConnection = local({
+    id: 'vision-conn',
+    name: 'DeepSeek Proxy',
+    protocol: 'openai_responses',
+    baseUrl: 'https://proxy.test/v1',
+    model: 'deepseek-v4-1-flash-1017',
+    catalog: {
+      checkedAt: '2026-10-16T22:00:00Z',
+      truncated: false,
+      models: discoveredModels,
+    },
+  });
+  let appliedBody: Record<string, unknown> | null = null;
+  server(({ path, method, body }) => {
+    if (path === 'api/management/connections' && method === 'GET') {
+      return catalog([savedConnection]);
+    }
+    if (path === 'api/management/connections' && method === 'POST') {
+      savedConnection = local({
+        ...savedConnection,
+        ...body,
+        revision: 'r2',
+      });
+      return savedConnection;
+    }
+    if (path === 'api/management/connections/models' && method === 'POST') {
+      return { models: discoveredModels, truncated: false };
+    }
+    if (path === 'api/management/connections/vision-conn/apply' && method === 'POST') {
+      appliedBody = body;
+      return {
+        applied: true,
+        restartedSessions: 0,
+        restartRequired: false,
+      };
+    }
+    throw Error(`unexpected ${method} ${path}`);
+  });
+
+  renderPage();
+  await openEdit('DeepSeek Proxy');
+  const dialog = await screen.findByRole('dialog', {
+    name: 'Edit connection',
+  });
+  // Catalog-backed vision model is checked automatically and marked "Default from catalog".
+  const defaultCheckbox = within(dialog).getByRole('checkbox', {
+    name: 'Accepts images',
+  });
+  expect(defaultCheckbox).toBeChecked();
+  expect(within(dialog).getAllByText('Default from catalog')[0]).toBeVisible();
+
+  // Open the per-model list and enable images for an undeclared model.
+  fireEvent.click(within(dialog).getByText('Model image support (2)'));
+  const customCheckbox = within(dialog).getByRole('checkbox', {
+    name: 'private-vision-beta — Accepts images',
+  });
+  expect(customCheckbox).not.toBeChecked();
+  fireEvent.click(customCheckbox);
+  expect(customCheckbox).toBeChecked();
+
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save connection' }));
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog', { name: 'Edit connection' })).toBeNull(),
+  );
+  expect(
+    calls.find((c) => c.path === 'api/management/connections' && c.method === 'POST')
+      ?.body,
+  ).toMatchObject({
+    id: 'vision-conn',
+    modelInputs: { 'private-vision-beta': ['text', 'image'] },
+  });
+
+  // Apply to Codex and override acceptsImages in ApplyDialog.
+  const codexRow = await harnessRow('Codex');
+  changeControl(
+    within(codexRow).getByLabelText('Connection for Codex'),
+    { target: { value: 'vision-conn' } },
+  );
+  fireEvent.click(
+    within(codexRow).getByRole('button', {
+      name: 'Apply DeepSeek Proxy to Codex',
+    }),
+  );
+  const applyDialog = await screen.findByRole('dialog', {
+    name: 'Apply DeepSeek Proxy to Codex',
+  });
+  await waitFor(() =>
+    expect(
+      within(applyDialog).getByRole('checkbox', { name: 'Accepts images' }),
+    ).toBeChecked(),
+  );
+  fireEvent.change(within(applyDialog).getByLabelText('Default model'), {
+    target: { value: 'brand-new-vision' },
+  });
+  const applyCheckbox = within(applyDialog).getByRole('checkbox', {
+    name: 'Accepts images',
+  });
+  expect(applyCheckbox).not.toBeChecked();
+  fireEvent.click(applyCheckbox);
+  expect(applyCheckbox).toBeChecked();
+  fireEvent.click(within(applyDialog).getByRole('button', { name: 'Apply' }));
+  await waitFor(() =>
+    expect(appliedBody).toEqual({
+      harness: 'codex',
+      model: 'brand-new-vision',
+      acceptsImages: true,
+    }),
+  );
+});

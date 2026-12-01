@@ -514,3 +514,101 @@ async fn completion_returns_text_for_the_owner_and_keeps_the_key_here() {
     .await;
     assert_eq!(status, 400);
 }
+
+#[tokio::test]
+async fn owner_connection_api_enriches_catalog_input_and_persists_model_inputs_overrides() {
+    let (_temp, s, p, _id) = protected();
+    let (status, saved) = request(
+        &s,
+        Some(&p),
+        &session_key(),
+        "POST",
+        "/api/management/connections",
+        json!({
+            "name": "Vision Relay",
+            "protocol": "openai_chat",
+            "baseUrl": "https://api.example.invalid/v1",
+            "apiKey": "synthetic-key",
+            "model": "deepseek-v4-1-flash-1017",
+            "modelInputs": {"custom-multimodal": ["text", "image"]}
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{saved}");
+    let id = saved["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        saved["modelInputs"]["custom-multimodal"],
+        json!(["text", "image"])
+    );
+
+    // Seed a discovered catalog entry without upstream `input`; GET /connections must enrich it from bundled pricing catalog.
+    let rev0 = saved["revision"].as_str().unwrap().to_string();
+    saved::set_catalog(
+        &dir(&s),
+        &id,
+        &rev0,
+        pockymoe_runtime::upstreams::connections::Catalog {
+            checked_at: "2030-01-01T00:00:00Z".into(),
+            truncated: false,
+            models: serde_json::from_value(json!([
+                {"id": "deepseek-v4-1-flash-1017", "name": "deepseek-v4-1-flash-1017"},
+                {"id": "custom-multimodal", "name": "custom-multimodal"}
+            ]))
+            .unwrap(),
+            protocols: vec![],
+        },
+    )
+    .unwrap();
+
+    let (status, listed) = request(
+        &s,
+        Some(&p),
+        &session_key(),
+        "GET",
+        "/api/management/connections",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{listed}");
+    let entry = listed["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"].as_str() == Some(id.as_str()))
+        .unwrap();
+    assert_eq!(
+        entry["modelInputs"]["custom-multimodal"],
+        json!(["text", "image"])
+    );
+    let flash = entry["catalog"]["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"].as_str() == Some("deepseek-v4-1-flash-1017"))
+        .unwrap();
+    assert_eq!(flash["input"], json!(["text", "image"]));
+
+    // Editing another field without sending modelInputs preserves existing modelInputs.
+    let rev = entry["revision"].as_str().unwrap().to_string();
+    let (status, edited) = request(
+        &s,
+        Some(&p),
+        &session_key(),
+        "POST",
+        "/api/management/connections",
+        json!({
+            "id": id,
+            "revision": rev,
+            "name": "Vision Relay Renamed",
+            "protocol": "openai_chat",
+            "baseUrl": "https://api.example.invalid/v1",
+            "model": "deepseek-v4-1-flash-1017"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{edited}");
+    assert_eq!(
+        edited["modelInputs"]["custom-multimodal"],
+        json!(["text", "image"])
+    );
+}
