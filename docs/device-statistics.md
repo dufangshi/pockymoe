@@ -560,11 +560,19 @@ Usage charts and rows share twelve `--usage-category-1` through
 `--usage-category-12` CSS tokens plus `--usage-other` and the five token-composition
 tokens (`--usage-comp-input`, `--usage-comp-cache-read`, `--usage-comp-cache-write`,
 `--usage-comp-output`, `--usage-comp-reasoning`), with light/dark defaults that
-theme packs may override. Categories follow fixed family slots or sorted IDs from
-the full account inventory, including cached and all-time summaries, independently
-of range, metric and filters; overflow beyond the chart palette folds into "Other"
-(`--usage-other`) rather than cycling colours. Tooltips, chart readouts, data-table
-toggles and row labels keep every view readable without relying on colour.
+theme packs may override. One unified `entityColor` function (`desktop/devices/model.ts`,
+provided by `UsageColors`) assigns slots across the model table, donut, usage map,
+thread chips and every chart from each entity type's **all-time usage order** (from
+the account's widest unfiltered summary per device, never alphabetical), so every
+entity keeps the exact same colour across views, windows, metrics and top-N changes.
+Entities outside the first twelve all-time slots receive a deterministic mixed shade
+wherever shown individually and `--usage-other` only where actually folded (or for
+sentinel buckets such as `unknown` / `<synthetic>`). Which entities get their own
+series versus folding into "Other" in stacked bars and cache-hit curves is decided
+strictly by **current-view usage** (top 12 models or devices by the active metric;
+top 6 root threads; remaining entities listed in the "Other" tooltip). Tooltips,
+chart readouts, data-table toggles and row labels keep every view readable without
+relying on colour.
 
 ### Rolling windows, loading, breakdown, usage map and trends
 
@@ -601,11 +609,19 @@ toggles and row labels keep every view readable without relying on colour.
   efficiency section): desktop (`1440 px`) displays eight columns including sortable
   **Output speed**, medium widths (`≤ 900 px`) drop Turns and Composition into the
   expanded row, and phone (`≤ 560 px`) renders labelled two-line cards keeping Model,
-  Tokens, Cost and Output speed visible. Expanding a model row displays combined
-  output speed, first-token time (TTFT), prefill and decode speeds where recorded,
-  success rate, average/median turn duration, measured vs excluded turns/requests
+  Tokens, Cost and Output speed visible. When only some devices measure speed for a
+  model, the cell displays the measured speed from those devices (never `—`) with a
+  coverage tooltip and Info mark (`Measured on M of N devices, X of Y turns`); `—`
+  appears only when no device measured it. The `≥` cost Info popover lists each
+  device that sent unpriced or partial-usage tokens for that model, its unpriced
+  token count and reason, a direct update link per device, and an **Update all**
+  action on the account overview. Expanding a model row displays combined output
+  speed, first-token time (TTFT), prefill and decode speeds where recorded, success
+  rate, average/median turn duration, measured vs excluded turns/requests
   (sub-agents, tools/no output, untrusted samples, no record, burst requests, excluded
-  sub-agent output), the measurement method, and token composition. Thread rows roll
+  sub-agent output), the measurement method, a **By device** split (turns, tokens,
+  cost, speed) whenever the model ran on more than one device, and token composition.
+  Thread rows roll
   up delegates under their root thread with `AgentChip`, coloured model chips (up to
   three + `+n`), recursive expansion, clickable titles and an inline detail card. A
   "Table / Map" toggle renders a squarified treemap reusing shared UI `squarify`,

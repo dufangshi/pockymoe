@@ -1,7 +1,9 @@
 import { fireEvent, render, screen } from '@testing-library/react';
+import { MemoryRouter } from 'react-router-dom';
 import { afterEach, expect, it } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { ExcludedDevices } from './Charts';
+import { UsagePanel } from './UsagePanel';
 import { UsageTrends } from './UsageTrends';
 import { UsageColors } from './UsageColors';
 import type { StatsSummary } from './model';
@@ -323,10 +325,11 @@ it('lists folded models in the Other tooltip and toggles stacked trend series vi
   const otherBtn = legend.querySelector('[data-legend-id="__other__"]') as HTMLButtonElement;
   expect(otherBtn).not.toBeNull();
   fireEvent.focus(otherBtn);
-  expect(screen.getByRole('tooltip')).toHaveTextContent('Includes 3 items:');
-  expect(screen.getByRole('tooltip')).toHaveTextContent('m-11-model');
+  // Top 12 models in the current view keep their own series; only the 2 lightest fold into Other.
+  expect(screen.getByRole('tooltip')).toHaveTextContent('Includes 2 items:');
   expect(screen.getByRole('tooltip')).toHaveTextContent('m-12-model');
   expect(screen.getByRole('tooltip')).toHaveTextContent('m-13-model');
+  expect(legend.querySelector('[data-legend-id="m-11-model"]')).not.toBeNull();
 
   // Toggle top model off and confirm its bar segment disappears.
   const firstBtn = legend.querySelector('[data-legend-id="m-00-model"]') as HTMLButtonElement;
@@ -395,4 +398,227 @@ it('renders single-row activity strip, Now tick and partial last bucket for roll
   expect(strip.querySelectorAll('.pd-strip-cell.is-partial')).toHaveLength(1);
   expect(strip).toHaveTextContent('Weekday × hour heatmap appears for 7 days and longer.');
   expect(screen.getByTestId('activity-heatmap-panel').querySelector('.pd-heatmap-grid')).toBeNull();
+});
+
+it('folds light early-alphabet models into Other while showing heavy late-alphabet GPT models with identical colours across table, donut, map and charts', () => {
+  setLocale('en', false);
+  const mkModel = (model: string, tokens: number, costUsd: number, turnsCount = 10) => ({
+    model,
+    turns: turnsCount,
+    tokens,
+    inputTokens: Math.round(tokens * 0.8),
+    cachedTokens: Math.round(tokens * 0.6),
+    cacheWriteTokens: 0,
+    outputTokens: Math.round(tokens * 0.2),
+    costUsd,
+    unpricedTokens: 0,
+  });
+  // 11 early-alphabet Claude/DeepSeek models (light) + 3 heavy late-alphabet GPT models = 14 models.
+  const allTimeModels = [
+    mkModel('gpt-6.2-astra', 940_000_000, 1200, 87),
+    mkModel('gpt-6.2-sol', 800_000_000, 900, 60),
+    mkModel('gpt-6.1-sol', 600_000_000, 500, 40),
+    mkModel('claude-opus-5-5', 400_000_000, 450, 30),
+    mkModel('claude-fable-5-2', 300_000_000, 320, 25),
+    mkModel('claude-alpha-1', 50_000_000, 50, 12),
+    mkModel('claude-alpha-2', 40_000_000, 40, 10),
+    mkModel('claude-alpha-3', 30_000_000, 30, 8),
+    mkModel('claude-alpha-4', 20_000_000, 20, 7),
+    mkModel('claude-alpha-5', 15_000_000, 15, 6),
+    mkModel('claude-alpha-6', 10_000_000, 10, 5),
+    mkModel('claude-alpha-7', 5_000_000, 5, 4),
+    mkModel('claude-alpha-8', 1_000_000, 1, 3),
+    mkModel('claude-haiku-5-5', 180_000, 0.2, 2),
+  ];
+  const sumTokens = (rows: typeof allTimeModels) => rows.reduce((s, r) => s + r.tokens, 0);
+  const sumInput = (rows: typeof allTimeModels) => rows.reduce((s, r) => s + r.inputTokens, 0);
+  const sumCached = (rows: typeof allTimeModels) => rows.reduce((s, r) => s + r.cachedTokens, 0);
+  const sumOutput = (rows: typeof allTimeModels) => rows.reduce((s, r) => s + r.outputTokens, 0);
+  const mkSummary = (range: 'all' | '7d' | '24h', models: typeof allTimeModels): StatsSummary => ({
+    ...makeTrendSummary(),
+    range,
+    totals: {
+      ...makeTrendSummary().totals,
+      turns: models.reduce((s, r) => s + r.turns, 0),
+      tokens: sumTokens(models),
+      inputTokens: sumInput(models),
+      cachedTokens: sumCached(models),
+      outputTokens: sumOutput(models),
+      costUsd: models.reduce((s, r) => s + r.costUsd, 0),
+    },
+    byModel: models,
+    byThread: [],
+    seriesGranularity: 'day',
+    series: [
+      {
+        key: '2026-11-28',
+        turns: 20,
+        tokens: sumTokens(models),
+        inputTokens: sumInput(models),
+        cachedTokens: sumCached(models),
+        cacheWriteTokens: 0,
+        outputTokens: sumOutput(models),
+        costUsd: 100,
+        unpricedTokens: 0,
+        byModel: models,
+        byFamily: [],
+      },
+      {
+        key: '2026-11-29',
+        turns: 20,
+        tokens: sumTokens(models),
+        inputTokens: sumInput(models),
+        cachedTokens: sumCached(models),
+        cacheWriteTokens: 0,
+        outputTokens: sumOutput(models),
+        costUsd: 100,
+        unpricedTokens: 0,
+        byModel: models,
+        byFamily: [],
+      },
+    ],
+  });
+
+  const allSummary = mkSummary('all', allTimeModels);
+  const weekSummary = mkSummary('7d', allTimeModels);
+  // In a narrow 24h window where gpt-6.2-astra has 0 usage and claude-haiku-5-5 is active,
+  // claude-opus-5-5 and gpt-6.2-sol must keep their exact colours, and claude-haiku-5-5 gets a real colour (not --usage-other).
+  const dayModels = [
+    mkModel('gpt-6.2-sol', 50_000_000, 60, 5),
+    mkModel('claude-opus-5-5', 40_000_000, 50, 4),
+    mkModel('claude-haiku-5-5', 20_000_000, 2, 3),
+  ];
+  const daySummary = mkSummary('24h', dayModels);
+
+  const metrics = {
+    u: { summaries: { all: allSummary, '7d': weekSummary, '24h': daySummary }, unavailable: false, partial: false },
+  };
+  const renderView = (range: '7d' | '24h', summary: StatsSummary) => (
+    <MemoryRouter>
+      <UsageColors deviceIds={['u']} metrics={metrics}>
+        <UsagePanel
+          sources={[{ deviceId: 'u', name: 'Main', summary }]}
+          index={emptyIndex}
+          range={range}
+          metric="tokens"
+          onMetric={() => {}}
+          origin=""
+        />
+        <UsageTrends
+          sources={[{ deviceId: 'u', name: 'Main', summary }]}
+          index={emptyIndex}
+          range={range}
+          metric="tokens"
+          origin=""
+          timeZone="UTC"
+        />
+      </UsageColors>
+    </MemoryRouter>
+  );
+
+  const view = render(renderView('7d', weekSummary));
+
+  // 1. Stacked trend (model): heavy late-alphabet GPT models have their own series; light claude-haiku-5-5 folds into Other.
+  const stackedLegend = screen.getByTestId('trend-stacked-legend');
+  expect(stackedLegend.querySelector('[data-legend-id="gpt-6.2-astra"]')).not.toBeNull();
+  expect(stackedLegend.querySelector('[data-legend-id="gpt-6.2-sol"]')).not.toBeNull();
+  expect(stackedLegend.querySelector('[data-legend-id="gpt-6.1-sol"]')).not.toBeNull();
+  expect(stackedLegend.querySelector('[data-legend-id="claude-haiku-5-5"]')).toBeNull();
+  const otherBtn = stackedLegend.querySelector('[data-legend-id="__other__"]') as HTMLButtonElement;
+  expect(otherBtn).not.toBeNull();
+  fireEvent.focus(otherBtn);
+  expect(screen.getByRole('tooltip')).toHaveTextContent('claude-haiku-5-5');
+  expect(screen.getByRole('tooltip')).toHaveTextContent('claude-alpha-8');
+  expect(screen.getByRole('tooltip')).not.toHaveTextContent('gpt-6.2-astra');
+
+  // 2. Cache hit rate (model): same rule — heavy GPT models shown, light claude-haiku-5-5 folds into Other.
+  const cachePanel = screen.getByTestId('cache-hit-panel');
+  fireEvent.click(cachePanel.querySelector('[aria-label="Group by"] button:nth-child(2)')!);
+  const cacheLegend = screen.getByTestId('cache-hit-legend');
+  expect(cacheLegend.querySelector('[data-legend-id="gpt-6.2-astra"]')).not.toBeNull();
+  expect(cacheLegend.querySelector('[data-legend-id="claude-haiku-5-5"]')).toBeNull();
+  expect(cacheLegend.querySelector('[data-legend-id="__other__"]')).not.toBeNull();
+
+  // 3. Model table, donut, stacked bars, cache curve, and usage map all assign the EXACT SAME colour to claude-opus-5-5 and gpt-6.2-astra.
+  const readModelColors = (id: string) => {
+    const tableRowHeader = document.querySelector(`.pd-breakdown-table th[scope="row"][aria-label="${id}"]`)!;
+    const tableSwatch = (tableRowHeader.querySelector('.pd-model-name i') as HTMLElement).style.background;
+    const donutStroke = document.querySelector(`[data-donut-slice="${id}"]`)?.getAttribute('stroke');
+    const barFill = document.querySelector(`[data-trend-segment="${id}"]`)?.getAttribute('fill');
+    const cacheStroke = cachePanel.querySelector(`[data-cache-series="${id}"] path`)?.getAttribute('stroke');
+    return { tableSwatch, donutStroke, barFill, cacheStroke };
+  };
+  const opus7d = readModelColors('claude-opus-5-5');
+  expect(opus7d.tableSwatch).toBeTruthy();
+  expect(opus7d.tableSwatch).not.toBe('var(--usage-other)');
+  expect(opus7d.donutStroke).toBe(opus7d.tableSwatch);
+  expect(opus7d.barFill).toBe(opus7d.tableSwatch);
+  expect(opus7d.cacheStroke).toBe(opus7d.tableSwatch);
+
+  const astra7d = readModelColors('gpt-6.2-astra');
+  expect(astra7d.tableSwatch).toBe('var(--usage-category-1)'); // #1 by all-time usage!
+  expect(astra7d.donutStroke).toBe(astra7d.tableSwatch);
+  expect(astra7d.barFill).toBe(astra7d.tableSwatch);
+  expect(astra7d.cacheStroke).toBe(astra7d.tableSwatch);
+
+  // Switch breakdown to Map and verify the tile colour agrees with table/donut/charts too.
+  const viewButtons = document.querySelectorAll<HTMLButtonElement>('.pd-view-segment button');
+  fireEvent.click(viewButtons[1]!);
+  const mapOpusTile = Array.from(document.querySelectorAll<HTMLElement>('.pd-map-tile')).find(el => el.getAttribute('aria-label')?.startsWith('claude-opus-5-5'));
+  expect(mapOpusTile?.style.getPropertyValue('--tile-color')).toBe(opus7d.tableSwatch);
+  fireEvent.click(viewButtons[0]!);
+
+  // 4. Switching window to 24h (where gpt-6.2-astra drops out and claude-haiku-5-5 rises into top 3):
+  // claude-opus-5-5 keeps its exact colour, and claude-haiku-5-5 is NOT folded and does NOT get --usage-other.
+  view.rerender(renderView('24h', daySummary));
+  const opus24h = readModelColors('claude-opus-5-5');
+  expect(opus24h.tableSwatch).toBe(opus7d.tableSwatch);
+  expect(opus24h.barFill).toBe(opus7d.tableSwatch);
+  const haikuBarFill = document.querySelector('[data-trend-segment="claude-haiku-5-5"]')?.getAttribute('fill');
+  expect(haikuBarFill).toBeTruthy();
+  expect(haikuBarFill).not.toBe('var(--usage-other)');
+});
+
+it('folds excess devices by current-view usage in stacked trend and keeps heavy late-alphabet devices', () => {
+  setLocale('en', false);
+  // 14 devices: 12 early-alphabet light devices + 2 heavy late-alphabet devices.
+  const devices = Array.from({ length: 14 }, (_, i) => {
+    const id = i < 2 ? `z-heavy-${i}` : `a-light-${String(i).padStart(2, '0')}`;
+    const tokens = i < 2 ? 50_000_000 : (14 - i) * 1000;
+    const summary: StatsSummary = {
+      ...makeTrendSummary(),
+      byModel: [{ model: 'gpt-6.2-sol', turns: 1, tokens, costUsd: 1 }],
+      totals: { ...makeTrendSummary().totals, tokens, inputTokens: tokens, outputTokens: 0, costUsd: 1 },
+      seriesGranularity: 'day',
+      series: [{
+        key: '2026-11-29',
+        turns: 1,
+        tokens,
+        inputTokens: tokens,
+        cachedTokens: 0,
+        cacheWriteTokens: 0,
+        outputTokens: 0,
+        costUsd: 1,
+        unpricedTokens: 0,
+        byModel: [{ model: 'gpt-6.2-sol', turns: 1, tokens, inputTokens: tokens, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0, costUsd: 1, unpricedTokens: 0 }],
+        byFamily: [],
+      }],
+    };
+    return { deviceId: id, name: id, summary };
+  });
+  const metrics = Object.fromEntries(devices.map(d => [d.deviceId, { summaries: { '7d': d.summary }, unavailable: false, partial: false }]));
+  render(
+    <UsageColors deviceIds={devices.map(d => d.deviceId)} metrics={metrics}>
+      <UsageTrends sources={devices} index={emptyIndex} range="7d" metric="tokens" origin="" timeZone="UTC" />
+    </UsageColors>,
+  );
+  const trendPanel = screen.getByTestId('trend-stacked-panel');
+  // Switch stack mode to Device (4th button).
+  fireEvent.click(trendPanel.querySelector('[aria-label="Stack by"] button:nth-child(4)')!);
+  const legend = screen.getByTestId('trend-stacked-legend');
+  expect(legend.querySelector('[data-legend-id="z-heavy-0"]')).not.toBeNull();
+  expect(legend.querySelector('[data-legend-id="z-heavy-1"]')).not.toBeNull();
+  expect(legend.querySelector('[data-legend-id="a-light-13"]')).toBeNull();
+  expect(legend.querySelector('[data-legend-id="a-light-12"]')).toBeNull();
+  expect(legend.querySelector('[data-legend-id="__other__"]')).not.toBeNull();
 });

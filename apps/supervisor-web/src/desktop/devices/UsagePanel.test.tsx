@@ -438,3 +438,108 @@ it('supports device usage legend hover highlight and session toggle', () => {
   fireEvent.click(screen.getByRole('button', { name: 'Show all' }));
   expect(Array.from(document.querySelectorAll('.pd-usage-label')).map(el => el.textContent)).toEqual(['Device a', 'Device b']);
 });
+
+it('shows partial-device speed with coverage tooltip, rich unpriced cost popover with update links, and expanded per-device split', () => {
+  window.sessionStorage.clear();
+  const onOpenUpdateAll = vi.fn();
+
+  const updated = usageSource('dev-1', 40_000);
+  updated.name = 'Updated Box';
+  updated.summary.byModel = [
+    { model: 'gpt-6.2-astra', turns: 2, tokens: 40_000, inputTokens: 32_000, cachedTokens: 20_000, outputTokens: 8_000, costUsd: 1.2, unpricedTokens: 0 },
+    { model: 'claude-fable-5-2', turns: 4, tokens: 20_000, inputTokens: 16_000, cachedTokens: 12_000, outputTokens: 4_000, costUsd: 0.8, unpricedTokens: 0 },
+  ];
+  updated.summary.efficiency = [
+    {
+      model: 'gpt-6.2-astra',
+      turns: 2, completed: 2, failed: 0, interrupted: 0,
+      durationSamples: 2, avgDurationMs: 15000, p50DurationMs: 15000,
+      speedTurns: 2, speedOutputTokens: 1460, speedOutputTimeMs: 20000,
+      firstTokenMsSum: 1000, firstTokenRequests: 2,
+    },
+    {
+      model: 'claude-fable-5-2',
+      turns: 4, completed: 4, failed: 0, interrupted: 0,
+      durationSamples: 4, avgDurationMs: 12000, p50DurationMs: 12000,
+      speedTurns: 4, speedOutputTokens: 2400, speedOutputTimeMs: 30000,
+      firstTokenMsSum: 2000, firstTokenRequests: 4,
+    },
+  ];
+  updated.summary.series = [];
+
+  const oldMac = usageSource('dev-2', 500_000_000);
+  oldMac.name = 'Mac mini';
+  oldMac.summary.byModel = [
+    { model: 'gpt-6.2-astra', turns: 50, tokens: 500_000_000, inputTokens: 450_000_000, cachedTokens: 400_000_000, outputTokens: 50_000_000, costUsd: null, unpricedTokens: 500_000_000, unpricedReason: 'noCatalog' },
+    { model: 'gpt-6.1-sol', turns: 10, tokens: 20_000_000, inputTokens: 18_000_000, cachedTokens: 15_000_000, outputTokens: 2_000_000, costUsd: null, unpricedTokens: 20_000_000 },
+  ];
+
+  const oldLinux = usageSource('dev-3', 300_000_000);
+  oldLinux.name = 'Old Linux';
+  oldLinux.summary.byModel = [
+    { model: 'gpt-6.2-astra', turns: 35, tokens: 300_000_000, inputTokens: 270_000_000, cachedTokens: 240_000_000, outputTokens: 30_000_000, costUsd: 1336.68, unpricedTokens: 150_000_000, unpricedReason: 'unknownModel' },
+  ];
+
+  render(
+    panel(
+      [
+        { ...updated, version: '0.14.13', latestVersion: '0.14.13', connected: true },
+        { ...oldMac, version: '0.14.6', latestVersion: '0.14.13', connected: true },
+        { ...oldLinux, version: '0.14.9', latestVersion: '0.14.13', connected: true },
+      ],
+      { onOpenUpdateAll },
+    ),
+  );
+
+  // 1. gpt-6.2-astra shows measured speed (73 tok/s) from the 1 updated device with coverage tooltip (NOT "—").
+  const astraRow = screen.getByRole('rowheader', { name: 'gpt-6.2-astra' }).closest('tr')!;
+  const astraSpeedCell = astraRow.querySelector('.pd-col-speed')!;
+  expect(astraSpeedCell).toHaveTextContent('73 tok/s');
+  expect(astraSpeedCell.getAttribute('title')).toContain('Measured on 1 of 3 devices, 2 of 87 turns');
+  const speedInfoBtn = astraSpeedCell.querySelector('button.error-mark') as HTMLButtonElement;
+  expect(speedInfoBtn).not.toBeNull();
+
+  // 2. gpt-6.1-sol (no device measured speed) shows "—" and explains why via Info.
+  const solRow = screen.getByRole('rowheader', { name: 'gpt-6.1-sol' }).closest('tr')!;
+  expect(solRow.querySelector('.pd-col-speed')).toHaveTextContent('—');
+  expect(solRow.querySelector('.pd-col-speed')!.getAttribute('title')).toContain('No device measured output speed');
+
+  // 3. Clicking the "≥" cost Info button names offending devices, unpriced counts, reasons, links to each device, and Update all.
+  const costInfoBtn = astraRow.querySelector('.pd-col-cost button.error-mark') as HTMLButtonElement;
+  expect(costInfoBtn).not.toBeNull();
+  fireEvent.click(costInfoBtn);
+  const priceDetails = screen.getByTestId('price-coverage-details');
+  expect(priceDetails).toHaveTextContent('Mac mini');
+  expect(priceDetails).toHaveTextContent('500M unpriced');
+  expect(priceDetails).toHaveTextContent('missing pricing catalog');
+  expect(priceDetails).toHaveTextContent('Old Linux');
+  expect(priceDetails).toHaveTextContent('150M unpriced');
+  expect(priceDetails).toHaveTextContent('model not in device price list');
+  expect(priceDetails).not.toHaveTextContent('Updated Box');
+  const deviceLinks = Array.from(priceDetails.querySelectorAll('a')).map(a => a.getAttribute('href'));
+  expect(deviceLinks).toEqual([
+    '/desktop/devices/dev-2?tab=settings&section=device',
+    '/desktop/devices/dev-3?tab=settings&section=device',
+  ]);
+  const updateAllBtn = document.querySelector('.error-mark-bubble .error-mark-retry') as HTMLButtonElement;
+  expect(updateAllBtn).toHaveTextContent('Update all');
+  fireEvent.click(updateAllBtn);
+  expect(onOpenUpdateAll).toHaveBeenCalledOnce();
+
+  // 4. Expanding multi-device gpt-6.2-astra renders the per-device split table with turns, tokens, cost, and speed.
+  fireEvent.click(astraRow);
+  const split = screen.getByTestId('model-device-split');
+  expect(split).toHaveTextContent('By device');
+  expect(split).toHaveTextContent('3 devices');
+  expect(split.querySelector('[data-model-device="dev-1"]')).toHaveTextContent('73 tok/s');
+  expect(split.querySelector('[data-model-device="dev-2"]')).toHaveTextContent('Mac mini');
+  expect(split.querySelector('[data-model-device="dev-2"]')).toHaveTextContent('500M');
+  expect(split.querySelector('[data-model-device="dev-2"]')).toHaveTextContent('—');
+  expect(split.querySelector('[data-model-device="dev-3"]')).toHaveTextContent('Old Linux');
+  expect(split.querySelector('[data-model-device="dev-3"]')).toHaveTextContent('≥ $1.34K');
+
+  // 5. Expanding single-device claude-fable-5-2 does NOT render the per-device split table.
+  const fableRow = screen.getByRole('rowheader', { name: 'claude-fable-5-2' }).closest('tr')!;
+  fireEvent.click(fableRow);
+  expect(screen.queryByTestId('model-device-split')).toBeNull();
+});
