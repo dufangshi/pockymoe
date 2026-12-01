@@ -332,7 +332,7 @@ export function apply(ctx, config) {
         const endpoint = `${params.namespace}/${params.method}`;
         if (!REMOTES.has(endpoint)) throw new Error(`Remote ${endpoint} is not available through Pockymoe`);
         if (endpoint === 'pluginManager/setBundleEnabled' && APP_BUNDLE.test(String(params.args?.name))) {
-          throw new Error(`${params.args.name} is an application bundle; the ACP profile cannot switch it`);
+          throw new Error(`${params.args.name} is an application bundle; this profile cannot switch it`);
         }
         if (MUTATIONS.has(endpoint)) backupProfile(ctx);
         return invoker.invoke(params.namespace, params.method, params.args ?? {});
@@ -399,8 +399,10 @@ export function apply(ctx, config) {
     };
   }
 
-  // The same-process native Web UI, reached through a loopback proxy so Relay
-  // preview hosts pass DSH's Host/Origin fence; DSH's own token still applies.
+  // The same-process native Web UI, reached through a device-side loopback proxy.
+  // The proxy exchanges DSH's one-time launch token internally and holds/injects
+  // DSH's auth cookie on every forwarded HTTP and WebSocket request so neither
+  // the token nor the DSH cookie ever leaves the device or reaches the browser.
   async function openConsole() {
     const web = ctx.get('webServer');
     const connection = ctx.get('connection');
@@ -408,10 +410,9 @@ export function apply(ctx, config) {
       throw new Error('This DSH composition has no native console');
     }
     // One proxy per process, even when two panels ask at once.
-    consoleServer ??= startConsoleProxy(web.port).catch(error => { consoleServer = null; throw error; });
+    consoleServer ??= startConsoleProxy(web.port, connection).catch(error => { consoleServer = null; throw error; });
     const port = (await consoleServer).address().port;
-    const url = new URL(connection.authenticatedUrl(`http://127.0.0.1:${port}/`));
-    return { port, path: `${url.pathname}${url.search}` };
+    return { port, path: '/' };
   }
 }
 
@@ -481,14 +482,122 @@ function turnStarted(projections, agent) {
   return boundary !== undefined && (boundary.openTurnStartSeq !== null || boundary.lastTurn > 0);
 }
 
-function loginRedirect(req, reply) {
-  return req.method === 'GET' && /^\/\?/.test(req.url ?? '') && reply.statusCode === 303
-    && reply.headers.location === './' && Boolean(reply.headers['set-cookie']);
+const LOCAL_FRAME_ANCESTORS = "frame-ancestors 'self' http://127.0.0.1:* http://localhost:* http://[::1]:*";
+
+function parseSetCookies(raw) {
+  const cookies = new Map();
+  const list = Array.isArray(raw) ? raw : raw ? [raw] : [];
+  for (const header of list) {
+    const first = String(header).split(';', 1)[0];
+    const eq = first.indexOf('=');
+    if (eq <= 0) continue;
+    const name = first.slice(0, eq).trim();
+    const value = first.slice(eq + 1).trim();
+    if (name) cookies.set(name, value);
+  }
+  return cookies;
 }
 
-function startConsoleProxy(targetPort) {
+export function mergeCookieHeader(existing, injected) {
+  const existingList = Array.isArray(existing) ? existing : existing ? [existing] : [];
+  const kept = [];
+  for (const line of existingList) {
+    for (const part of String(line).split(';')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf('=');
+      const name = (eq > 0 ? trimmed.slice(0, eq) : trimmed).trim();
+      if (!injected.has(name)) kept.push(trimmed);
+    }
+  }
+  for (const [name, value] of injected) {
+    kept.push(`${name}=${value}`);
+  }
+  return kept.join('; ');
+}
+
+export function stripAuthSetCookies(raw, authNames) {
+  if (!raw) return undefined;
+  const list = Array.isArray(raw) ? raw : [raw];
+  const kept = list.filter(header => {
+    const first = String(header).split(';', 1)[0];
+    const eq = first.indexOf('=');
+    const name = (eq > 0 ? first.slice(0, eq) : first).trim();
+    return name && !authNames.has(name);
+  });
+  return kept.length ? kept : undefined;
+}
+
+function rewriteConsoleResponseHeaders(rawHeaders, authNames) {
+  const headers = { ...rawHeaders };
+  delete headers['x-frame-options'];
+  if ('set-cookie' in headers) {
+    const kept = stripAuthSetCookies(headers['set-cookie'], authNames);
+    if (kept) headers['set-cookie'] = kept;
+    else delete headers['set-cookie'];
+  }
+  const csp = headers['content-security-policy'];
+  if (csp) {
+    const policies = (Array.isArray(csp) ? csp : [csp]).map(policy => {
+      const directives = String(policy)
+        .split(';')
+        .map(d => d.trim())
+        .filter(d => d && !d.toLowerCase().startsWith('frame-ancestors'));
+      directives.push(LOCAL_FRAME_ANCESTORS);
+      return directives.join('; ');
+    });
+    headers['content-security-policy'] = policies.length === 1 ? policies[0] : policies;
+  } else {
+    headers['content-security-policy'] = LOCAL_FRAME_ANCESTORS;
+  }
+  return headers;
+}
+
+function exchangeLaunchCookie(targetPort, connection) {
   const authority = `127.0.0.1:${targetPort}`;
-  const forward = headers => {
+  const url = new URL(connection.authenticatedUrl(`http://${authority}/`));
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: '127.0.0.1',
+        port: targetPort,
+        method: 'GET',
+        path: `${url.pathname}${url.search}`,
+        headers: { host: authority },
+      },
+      reply => {
+        const cookies = parseSetCookies(reply.headers['set-cookie']);
+        reply.destroy();
+        resolve(cookies);
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+async function startConsoleProxy(targetPort, connection) {
+  const authority = `127.0.0.1:${targetPort}`;
+  // Device-side auth cookie store: never sent to the browser, never logged.
+  let authCookies = new Map();
+  let authPending = null;
+  const ensureAuthCookies = async (force = false) => {
+    if (!force && authCookies.size > 0) return authCookies;
+    if (!authPending) {
+      authPending = exchangeLaunchCookie(targetPort, connection)
+        .then(cookies => {
+          authCookies = cookies;
+          return authCookies;
+        })
+        .finally(() => {
+          authPending = null;
+        });
+    }
+    return authPending;
+  };
+  await ensureAuthCookies(true);
+
+  const forward = (headers, cookies) => {
     if (!CONSOLE_HOST.test(String(headers.host ?? ''))) return null;
     const next = { ...headers, host: authority };
     // DSH requires Origin == Host. Rewrite same-origin requests only; a page
@@ -498,54 +607,80 @@ function startConsoleProxy(targetPort) {
         if (new URL(headers.origin).host === headers.host) next.origin = `http://${authority}`;
       } catch { /* a malformed Origin stays as sent and fails DSH's check */ }
     }
+    if (cookies.size > 0) {
+      next.cookie = mergeCookieHeader(headers.cookie, cookies);
+    }
     return next;
+  };
+  const sameOriginRequest = headers => {
+    if (!headers.origin) return true;
+    try {
+      return new URL(headers.origin).host === headers.host;
+    } catch {
+      return false;
+    }
   };
   const sockets = new Set();
   const track = socket => { sockets.add(socket); socket.once('close', () => sockets.delete(socket)); };
   const server = createServer((req, res) => {
-    const headers = forward(req.headers);
-    if (!headers) return res.writeHead(403).end();
-    const upstream = httpRequest(
-      { host: '127.0.0.1', port: targetPort, method: req.method, path: req.url, headers },
-      reply => {
-        if (loginRedirect(req, reply)) {
-          // DSH's token login sets a SameSite=Strict cookie and 303s to './'.
-          // When the console was opened from another site (a Relay app domain,
-          // another host name), the browser drops that cookie on the redirect.
-          // Continue from the page itself instead, which is same-site.
-          reply.resume();
-          const { location: _, 'content-length': __, ...kept } = reply.headers;
-          res.writeHead(200, { ...kept, 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
-          return res.end('<!doctype html><meta http-equiv="refresh" content="0;url=./"><title>DeepSeek Harness</title><a href="./">DeepSeek Harness</a>');
-        }
-        res.writeHead(reply.statusCode ?? 502, reply.headers);
-        // A failed or abandoned body ends both sides (e.g. EventSource streams).
-        pipeline(reply, res, () => {});
-      },
-    );
-    upstream.on('error', () => { if (!res.headersSent) res.writeHead(502).end(); else res.destroy(); });
-    res.on('close', () => upstream.destroy());
-    pipeline(req, upstream, () => {});
+    const canRetry = (req.method === 'GET' || req.method === 'HEAD') && sameOriginRequest(req.headers);
+    const sendUpstream = async (attempt) => {
+      let cookies;
+      try {
+        cookies = await ensureAuthCookies(attempt > 0);
+      } catch {
+        if (!res.headersSent) res.writeHead(502).end();
+        return;
+      }
+      const headers = forward(req.headers, cookies);
+      if (!headers) return res.writeHead(403).end();
+      const upstream = httpRequest(
+        { host: '127.0.0.1', port: targetPort, method: req.method, path: req.url, headers },
+        reply => {
+          if (reply.statusCode === 401 && attempt === 0 && canRetry) {
+            reply.resume();
+            void sendUpstream(1);
+            return;
+          }
+          const outHeaders = rewriteConsoleResponseHeaders(reply.headers, authCookies);
+          res.writeHead(reply.statusCode ?? 502, outHeaders);
+          // A failed or abandoned body ends both sides (e.g. EventSource streams).
+          pipeline(reply, res, () => {});
+        },
+      );
+      upstream.on('error', () => { if (!res.headersSent) res.writeHead(502).end(); else res.destroy(); });
+      res.on('close', () => upstream.destroy());
+      if (req.method === 'GET' || req.method === 'HEAD') upstream.end();
+      else pipeline(req, upstream, () => {});
+    };
+    void sendUpstream(0);
   });
   server.on('upgrade', (req, client, head) => {
-    const headers = forward(req.headers);
-    if (!headers) return client.destroy();
+    if (!CONSOLE_HOST.test(String(req.headers.host ?? ''))) return client.destroy();
     track(client);
-    const upstream = connect({ host: '127.0.0.1', port: targetPort }, () => {
-      const lines = Object.entries(headers).flatMap(([key, value]) =>
-        (Array.isArray(value) ? value : [value]).map(item => `${key}: ${item}`));
-      upstream.write(`${req.method} ${req.url} HTTP/${req.httpVersion}\r\n${lines.join('\r\n')}\r\n\r\n`);
-      if (head?.length) upstream.write(head);
-      upstream.pipe(client);
-      client.pipe(upstream);
-    });
-    track(upstream);
-    upstream.on('error', () => client.destroy());
-    upstream.on('close', () => client.destroy());
-    client.on('error', () => upstream.destroy());
-    client.on('close', () => upstream.destroy());
+    client.pause();
+    void ensureAuthCookies().then(cookies => {
+      if (client.destroyed) return;
+      const headers = forward(req.headers, cookies);
+      if (!headers) return client.destroy();
+      const upstream = connect({ host: '127.0.0.1', port: targetPort }, () => {
+        const lines = Object.entries(headers).flatMap(([key, value]) =>
+          (Array.isArray(value) ? value : [value]).map(item => `${key}: ${item}`));
+        upstream.write(`${req.method} ${req.url} HTTP/${req.httpVersion}\r\n${lines.join('\r\n')}\r\n\r\n`);
+        if (head?.length) upstream.write(head);
+        client.resume();
+        upstream.pipe(client);
+        client.pipe(upstream);
+      });
+      track(upstream);
+      upstream.on('error', () => client.destroy());
+      upstream.on('close', () => client.destroy());
+      client.on('error', () => upstream.destroy());
+      client.on('close', () => upstream.destroy());
+    }, () => client.destroy());
   });
   server.shutdown = () => {
+    authCookies = new Map();
     server.close();
     server.closeAllConnections();
     for (const socket of sockets) socket.destroy();

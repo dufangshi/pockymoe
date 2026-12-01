@@ -1,6 +1,8 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { Select, confirmAsync, ErrorMark } from '@pockymoe/thread-ui';
-import { useEffect, useState } from 'react';
+import { AppWindow } from 'lucide-react';
+import { useCallback, useEffect, useState } from 'react';
+import { DshConsoleSheet } from './DshConsoleEmbed';
 
 // Adapter data is metadata only: names and descriptions render as text.
 export interface DshPlugin {
@@ -281,13 +283,19 @@ export function DshHarnessPanel({
   info: initial,
   readOnly,
   runAction,
+  deviceId,
   consoleUrl,
+  onOpenEmbeddedConsole,
 }: {
   info: DshHarnessInfo;
   readOnly: boolean;
   runAction: (action: DshPanelAction) => Promise<DshPanelResult>;
-  /** Browser address for the console's loopback port; absent where it cannot open. */
+  /** Relay device id for embedded preview mappings; null/undefined/'local' for local mode. */
+  deviceId?: string | null | undefined;
+  /** Optional external browser address for "Open in new tab". */
   consoleUrl?: ((target: DshConsoleTarget) => Promise<string>) | undefined;
+  /** When the host provides a docked console view (thread inspector), open it there. */
+  onOpenEmbeddedConsole?: (() => void) | undefined;
 }) {
   useI18n();
   const [info, setInfo] = useState(initial);
@@ -295,6 +303,7 @@ export function DshHarnessPanel({
   const [filter, setFilter] = useState('');
   const [busy, setBusy] = useState(false);
   const [restartRequired, setRestartRequired] = useState(false);
+  const [consoleOpen, setConsoleOpen] = useState(false);
   // The live inventory reports the running process; saved toggles load after reconnect.
   const [pending, setPending] = useState<Record<string, boolean>>({});
   const [failure, setFailure] = useState<Failure | null>(null);
@@ -389,28 +398,22 @@ export function DshHarnessPanel({
     setCommandOutput(response.result?.result?.text?.trim()
       || translate('settings.dshCommandDone', { value1: name }));
   };
-  const openConsole = (resolve: NonNullable<typeof consoleUrl>) => {
-    // Reserve the tab inside the click so the browser does not block it as a
-    // popup, and never hand the new page this window as its opener.
-    const tab = window.open('about:blank', '_blank');
-    if (!tab) {
-      setFailure({ at: 'console', message: translate('devices.allowPopupsForThisSiteThenTry') });
+  const openEmbeddedConsole = useCallback(async () => {
+    const response = await runAction({ kind: 'console' });
+    if (!response.console) {
+      throw new Error(translate('settings.dshConsoleUnavailable'));
+    }
+    return response.console;
+  }, [runAction]);
+  const handleOpenConsole = () => {
+    if (onOpenEmbeddedConsole) {
+      onOpenEmbeddedConsole();
       return;
     }
-    tab.opener = null;
-    void (async () => {
-      const target = (await run({ kind: 'console' }))?.console;
-      const url = target
-        ? await resolve(target).catch((cause: unknown) => {
-            setFailure({ at: 'console', message: cause instanceof Error ? cause.message : String(cause) });
-            return null;
-          })
-        : null;
-      if (url) tab.location.replace(url);
-      else tab.close();
-    })();
+    setConsoleOpen(true);
   };
   const disabled = readOnly || busy;
+  const hasConsole = Boolean(info.features?.console);
   const projections = info.session?.projections ?? {};
   const plan = projections.plan;
   const goal = projections.goal;
@@ -458,16 +461,16 @@ export function DshHarnessPanel({
     : failure.at === 'stop' ? Boolean(info.session?.running)
       : failure.at === 'selectRunMode' ? runModes.length > 0
         : failure.at === 'command' ? commands.some((command) => command.name === failure.target)
-          : failure.at === 'console' ? Boolean(info.features?.console && consoleUrl)
-            : failure.at === 'restart' || failure.at === 'refresh' ? restartRequired
+          : failure.at === 'console' ? hasConsole
+            : failure.at === 'restart' || failure.at === 'refresh' ? !hasConsole && restartRequired
               : failure.at === 'setPluginEnabled'
-                ? info.plugins.some((plugin) => plugin.id === failure.target
+                ? !hasConsole && info.plugins.some((plugin) => plugin.id === failure.target
                   && `${plugin.name} ${plugin.module}`.toLowerCase().includes(query))
-                : failure.at === 'setBundleEnabled' ? info.bundles.some((bundle) => bundle.name === failure.target)
+                : failure.at === 'setBundleEnabled' ? !hasConsole && info.bundles.some((bundle) => bundle.name === failure.target)
                   : failure.at === 'updateSetting'
-                    ? Boolean(settings?.some((view) => view.fields.some((field) => `${view.ns}.${field.key}` === failure.target)))
+                    ? !hasConsole && Boolean(settings?.some((view) => view.fields.some((field) => `${view.ns}.${field.key}` === failure.target)))
                     // Its mark replaces "Loading…" only while nothing was read.
-                    : failure.at === 'settings' ? !settings
+                    : failure.at === 'settings' ? !hasConsole && !settings
                       : true;
   return (
     <section aria-label={translate('settings.harnessPlugins')} className="space-y-4">
@@ -583,6 +586,29 @@ export function DshHarnessPanel({
           </p>
         )}
       </section>
+      {hasConsole && (
+        <section aria-label={translate('settings.dshConsole')} className="space-y-1.5">
+          <h4 className="font-semibold">{translate('settings.dshConsole')}</h4>
+          <p className="text-xs text-[var(--theme-fg-muted)]">
+            {translate('settings.dshConsoleNotice')}
+          </p>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              className="host-button inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1"
+              disabled={disabled}
+              onClick={handleOpenConsole}
+            >
+              <AppWindow size={14} aria-hidden="true" />
+              {translate('settings.dshOpenConsole')}
+            </button>
+            {markFor(['console'])}
+          </div>
+          {unavailableNote('plugins', 'settings.dshPluginsUnavailable')}
+          {unavailableNote('bundles', 'settings.dshBundlesUnavailable')}
+          {unavailableNote('providers', 'settings.dshProvidersUnavailable')}
+        </section>
+      )}
       {(commands.length > 0 || Boolean(errors.commands)) && (
         <section aria-label={translate('settings.dshCommands')} className="space-y-2">
           <h4 className="font-semibold">{translate('settings.dshCommands')}</h4>
@@ -608,191 +634,192 @@ export function DshHarnessPanel({
           )}
         </section>
       )}
-      {info.features?.console && consoleUrl && (
-        <section aria-label={translate('settings.dshConsole')} className="space-y-1">
-          <h4 className="font-semibold">{translate('settings.dshConsole')}</h4>
-          <p className="text-xs text-[var(--theme-fg-muted)]">
-            {translate('settings.dshConsoleNotice')}
-          </p>
-          <div className="flex items-center gap-1">
-            <button type="button" className="host-button rounded-md border px-2 py-1"
-              disabled={disabled} onClick={() => openConsole(consoleUrl)}>
-              {translate('settings.dshOpenConsole')}
-            </button>
-            {markFor(['console'])}
-          </div>
-        </section>
-      )}
-      <details
-        onToggle={(event) => {
-          if ((event.target as HTMLDetailsElement).open && !settings)
-            void run({ kind: 'settings' });
-        }}
-      >
-        <summary className="cursor-pointer font-semibold">
-          {translate('settings.dshProfileSettings')}
-        </summary>
-        <p className="my-1 text-xs text-[var(--theme-fg-muted)]">
-          {translate('settings.dshProfileSettingsNotice')}
-        </p>
-        {settings ? (
-          <div className="space-y-2" key={formKey}>
-            {settings.filter((view) => view.ns !== 'permission').flatMap((view) =>
-              view.fields.map((field) => {
-                const id = `${view.ns}.${field.key}`;
-                const choices = SELECTS[id]?.(info);
-                const label = (
-                  <span className="font-mono text-xs">
-                    {id}
-                    {field.overridden && ` · ${translate('settings.dshCustomized')}`}
-                    {failure?.at === 'updateSetting' && failure.target === id ? <> {markFor(['updateSetting'], id)}</> : null}
-                  </span>
-                );
-                if (field.type === 'boolean')
-                  return (
-                    <label key={id} className="flex items-center gap-2">
-                      <input type="checkbox" aria-label={id} checked={field.value === true}
-                        disabled={disabled}
-                        onChange={(event) => void updateSetting(view, field.key, event.target.checked)} />
-                      {label}
-                    </label>
-                  );
-                if (choices)
-                  return (
-                    <label key={id} className="block">
-                      {label}
-                      <Select className="host-input mt-1 w-full rounded-md border p-1" aria-label={id}
-                        value={field.value === null ? '' : String(field.value)} disabled={disabled}
-                        onValueChange={(selectedValue) =>
-                          void updateSetting(view, field.key, selectedValue || null)
-                        }>
-                        <option value="">{translate('settings.dshDefault')}</option>
-                        {choices.map((choice) => (
-                          <option key={choice} value={choice}>{choice}</option>
-                        ))}
-                      </Select>
-                    </label>
-                  );
-                return (
-                  <label key={id} className="block">
-                    {label}
-                    <input className="host-input mt-1 w-full rounded-md border p-1" aria-label={id}
-                      type={field.type === 'number' ? 'number' : 'text'}
-                      defaultValue={field.value === null ? '' : String(field.value)}
-                      disabled={disabled}
-                      onBlur={(event) => {
-                        const raw = event.target.value.trim();
-                        const value = raw === '' ? null
-                          : field.type === 'number' ? Number(raw) : raw;
-                        if (value !== field.value) void updateSetting(view, field.key, value);
-                      }} />
-                  </label>
-                );
-              }),
+      {/* In native Web-profile mode, DSH's embedded console covers profile
+          settings, plugin toggles, bundles and provider configuration directly;
+          keep the raw bridge lists only as a plain-ACP fallback. */}
+      {!hasConsole && (
+        <>
+          <details
+            onToggle={(event) => {
+              if ((event.target as HTMLDetailsElement).open && !settings)
+                void run({ kind: 'settings' });
+            }}
+          >
+            <summary className="cursor-pointer font-semibold">
+              {translate('settings.dshProfileSettings')}
+            </summary>
+            <p className="my-1 text-xs text-[var(--theme-fg-muted)]">
+              {translate('settings.dshProfileSettingsNotice')}
+            </p>
+            {settings ? (
+              <div className="space-y-2" key={formKey}>
+                {settings.filter((view) => view.ns !== 'permission').flatMap((view) =>
+                  view.fields.map((field) => {
+                    const id = `${view.ns}.${field.key}`;
+                    const choices = SELECTS[id]?.(info);
+                    const label = (
+                      <span className="font-mono text-xs">
+                        {id}
+                        {field.overridden && ` · ${translate('settings.dshCustomized')}`}
+                        {failure?.at === 'updateSetting' && failure.target === id ? <> {markFor(['updateSetting'], id)}</> : null}
+                      </span>
+                    );
+                    if (field.type === 'boolean')
+                      return (
+                        <label key={id} className="flex items-center gap-2">
+                          <input type="checkbox" aria-label={id} checked={field.value === true}
+                            disabled={disabled}
+                            onChange={(event) => void updateSetting(view, field.key, event.target.checked)} />
+                          {label}
+                        </label>
+                      );
+                    if (choices)
+                      return (
+                        <label key={id} className="block">
+                          {label}
+                          <Select className="host-input mt-1 w-full rounded-md border p-1" aria-label={id}
+                            value={field.value === null ? '' : String(field.value)} disabled={disabled}
+                            onValueChange={(selectedValue) =>
+                              void updateSetting(view, field.key, selectedValue || null)
+                            }>
+                            <option value="">{translate('settings.dshDefault')}</option>
+                            {choices.map((choice) => (
+                              <option key={choice} value={choice}>{choice}</option>
+                            ))}
+                          </Select>
+                        </label>
+                      );
+                    return (
+                      <label key={id} className="block">
+                        {label}
+                        <input className="host-input mt-1 w-full rounded-md border p-1" aria-label={id}
+                          type={field.type === 'number' ? 'number' : 'text'}
+                          defaultValue={field.value === null ? '' : String(field.value)}
+                          disabled={disabled}
+                          onBlur={(event) => {
+                            const raw = event.target.value.trim();
+                            const value = raw === '' ? null
+                              : field.type === 'number' ? Number(raw) : raw;
+                            if (value !== field.value) void updateSetting(view, field.key, value);
+                          }} />
+                      </label>
+                    );
+                  }),
+                )}
+              </div>
+            ) : failure?.at === 'settings' ? (
+              // The stored values never arrived: the reason and a Retry on the mark.
+              <p className="flex items-center gap-1 text-xs">
+                <ErrorMark message={failure.message} onRetry={() => void run({ kind: 'settings' })} />
+              </p>
+            ) : (
+              <p className="text-xs">{translate('settings.loading')}</p>
             )}
-          </div>
-        ) : failure?.at === 'settings' ? (
-          // The stored values never arrived: the reason and a Retry on the mark.
-          <p className="flex items-center gap-1 text-xs">
-            <ErrorMark message={failure.message} onRetry={() => void run({ kind: 'settings' })} />
-          </p>
-        ) : (
-          <p className="text-xs">{translate('settings.loading')}</p>
-        )}
-      </details>
-      {restartRequired && (
-        <div role="status" className="flex items-center gap-2 rounded-md border p-2 text-xs">
-          <span className="flex-1">{translate('settings.dshRestartRequired')}</span>
-          <button type="button" className="host-button rounded-md border px-2 py-1"
-            disabled={disabled} onClick={() => void reconnect()}>
-            {translate('settings.dshReconnect')}
-          </button>
-          {markFor(['restart', 'refresh'])}
-        </div>
-      )}
-      <section aria-label={translate('settings.plugins')} className="space-y-2">
-        <h4 className="font-semibold">
-          {translate('settings.plugins')} {info.profile} {translate('settings.profile')}
-        </h4>
-        {unavailableNote('plugins', 'settings.dshPluginsUnavailable')}
-        <input className="host-input w-full rounded-md border p-2"
-          aria-label={translate('settings.filterPlugins')}
-          placeholder={translate('settings.filterPlugins')} value={filter}
-          onChange={(event) => setFilter(event.target.value)} />
-        <ul className="max-h-56 space-y-1 overflow-y-auto overscroll-contain">
-          {info.plugins
-            .filter((plugin) =>
-              `${plugin.name} ${plugin.module}`.toLowerCase().includes(query),
-            )
-            .map((plugin) => {
-              const saved = pending[`plugin:${plugin.id}`];
-              const enabled = saved ?? plugin.enabled;
-              return (
-                <li className="flex items-center gap-2 break-all text-xs" key={plugin.id}
-                  title={plugin.description}>
-                  <input type="checkbox"
-                    aria-label={translate('settings.dshEnable', { value1: plugin.name })}
-                    checked={enabled}
-                    disabled={disabled || Boolean(plugin.readOnly)}
-                    onChange={(event) =>
-                      void run({ kind: 'setPluginEnabled', id: plugin.id, enabled: event.target.checked })
-                    } />
-                  <span className="flex-1">{plugin.name}</span>
-                  <span className="text-[var(--theme-fg-muted)]">
-                    {plugin.readOnly
-                      ? translate('settings.dshManaged')
-                      : translate(enabled ? 'settings.enabled' : 'settings.disabled')}
-                    {saved !== undefined && saved !== plugin.enabled
-                      ? ` · ${translate('settings.dshAfterReconnect')}`
-                      : ''}
-                  </span>
-                  {markFor(['setPluginEnabled'], plugin.id)}
+          </details>
+          {restartRequired && (
+            <div role="status" className="flex items-center gap-2 rounded-md border p-2 text-xs">
+              <span className="flex-1">{translate('settings.dshRestartRequired')}</span>
+              <button type="button" className="host-button rounded-md border px-2 py-1"
+                disabled={disabled} onClick={() => void reconnect()}>
+                {translate('settings.dshReconnect')}
+              </button>
+              {markFor(['restart', 'refresh'])}
+            </div>
+          )}
+          <section aria-label={translate('settings.plugins')} className="space-y-2">
+            <h4 className="font-semibold">
+              {translate('settings.plugins')} {info.profile} {translate('settings.profile')}
+            </h4>
+            {unavailableNote('plugins', 'settings.dshPluginsUnavailable')}
+            <input className="host-input w-full rounded-md border p-2"
+              aria-label={translate('settings.filterPlugins')}
+              placeholder={translate('settings.filterPlugins')} value={filter}
+              onChange={(event) => setFilter(event.target.value)} />
+            <ul className="max-h-56 space-y-1 overflow-y-auto overscroll-contain">
+              {info.plugins
+                .filter((plugin) =>
+                  `${plugin.name} ${plugin.module}`.toLowerCase().includes(query),
+                )
+                .map((plugin) => {
+                  const saved = pending[`plugin:${plugin.id}`];
+                  const enabled = saved ?? plugin.enabled;
+                  return (
+                    <li className="flex items-center gap-2 break-all text-xs" key={plugin.id}
+                      title={plugin.description}>
+                      <input type="checkbox"
+                        aria-label={translate('settings.dshEnable', { value1: plugin.name })}
+                        checked={enabled}
+                        disabled={disabled || Boolean(plugin.readOnly)}
+                        onChange={(event) =>
+                          void run({ kind: 'setPluginEnabled', id: plugin.id, enabled: event.target.checked })
+                        } />
+                      <span className="flex-1">{plugin.name}</span>
+                      <span className="text-[var(--theme-fg-muted)]">
+                        {plugin.readOnly
+                          ? translate('settings.dshManaged')
+                          : translate(enabled ? 'settings.enabled' : 'settings.disabled')}
+                        {saved !== undefined && saved !== plugin.enabled
+                          ? ` · ${translate('settings.dshAfterReconnect')}`
+                          : ''}
+                      </span>
+                      {markFor(['setPluginEnabled'], plugin.id)}
+                    </li>
+                  );
+                })}
+            </ul>
+          </section>
+          <section aria-label={translate('settings.dshBundles')} className="space-y-1">
+            <h4 className="font-semibold">{translate('settings.dshBundles')}</h4>
+            {unavailableNote('bundles', 'settings.dshBundlesUnavailable')}
+            <ul className="space-y-1 text-xs">
+              {info.bundles.map((bundle) => {
+                const saved = pending[`bundle:${bundle.name}`];
+                return (
+                  <li className="flex items-center gap-2 break-all" key={bundle.name} title={bundle.description}>
+                    <input type="checkbox"
+                      aria-label={translate('settings.dshEnable', { value1: bundle.name })}
+                      checked={saved ?? bundle.enabled} disabled={disabled || Boolean(bundle.readOnly)}
+                      onChange={(event) =>
+                        void run({ kind: 'setBundleEnabled', name: bundle.name, enabled: event.target.checked })
+                      } />
+                    <span className="flex-1">{bundle.name}</span>
+                    <span className="text-[var(--theme-fg-muted)]">
+                      {bundle.version}
+                      {saved !== undefined && saved !== bundle.enabled
+                        ? ` · ${translate('settings.dshAfterReconnect')}`
+                        : ''}
+                    </span>
+                    {markFor(['setBundleEnabled'], bundle.name)}
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+          <section aria-label={translate('settings.dshProviders')} className="space-y-1">
+            <h4 className="font-semibold">{translate('settings.dshProviders')}</h4>
+            {unavailableNote('providers', 'settings.dshProvidersUnavailable')}
+            <ul className="max-h-32 space-y-0.5 overflow-y-auto text-xs">
+              {info.providers.map((provider) => (
+                <li key={provider.id} className="flex gap-2">
+                  <span className="flex-1">{provider.name}</span>
+                  {provider.declared && (
+                    <span className="text-[var(--theme-fg-muted)]">{translate('settings.dshInProfile')}</span>
+                  )}
                 </li>
-              );
-            })}
-        </ul>
-      </section>
-      <section aria-label={translate('settings.dshBundles')} className="space-y-1">
-        <h4 className="font-semibold">{translate('settings.dshBundles')}</h4>
-        {unavailableNote('bundles', 'settings.dshBundlesUnavailable')}
-        <ul className="space-y-1 text-xs">
-          {info.bundles.map((bundle) => {
-            const saved = pending[`bundle:${bundle.name}`];
-            return (
-              <li className="flex items-center gap-2 break-all" key={bundle.name} title={bundle.description}>
-                <input type="checkbox"
-                  aria-label={translate('settings.dshEnable', { value1: bundle.name })}
-                  checked={saved ?? bundle.enabled} disabled={disabled || Boolean(bundle.readOnly)}
-                  onChange={(event) =>
-                    void run({ kind: 'setBundleEnabled', name: bundle.name, enabled: event.target.checked })
-                  } />
-                <span className="flex-1">{bundle.name}</span>
-                <span className="text-[var(--theme-fg-muted)]">
-                  {bundle.version}
-                  {saved !== undefined && saved !== bundle.enabled
-                    ? ` · ${translate('settings.dshAfterReconnect')}`
-                    : ''}
-                </span>
-                {markFor(['setBundleEnabled'], bundle.name)}
-              </li>
-            );
-          })}
-        </ul>
-      </section>
-      <section aria-label={translate('settings.dshProviders')} className="space-y-1">
-        <h4 className="font-semibold">{translate('settings.dshProviders')}</h4>
-        {unavailableNote('providers', 'settings.dshProvidersUnavailable')}
-        <ul className="max-h-32 space-y-0.5 overflow-y-auto text-xs">
-          {info.providers.map((provider) => (
-            <li key={provider.id} className="flex gap-2">
-              <span className="flex-1">{provider.name}</span>
-              {provider.declared && (
-                <span className="text-[var(--theme-fg-muted)]">{translate('settings.dshInProfile')}</span>
-              )}
-            </li>
-          ))}
-        </ul>
-      </section>
+              ))}
+            </ul>
+          </section>
+        </>
+      )}
+      {hasConsole && !onOpenEmbeddedConsole && (
+        <DshConsoleSheet
+          open={consoleOpen}
+          onClose={() => setConsoleOpen(false)}
+          openConsole={openEmbeddedConsole}
+          deviceId={deviceId}
+          resolveExternalUrl={consoleUrl}
+        />
+      )}
     </section>
   );
 }
@@ -806,12 +833,16 @@ export function DshPluginPanel({
   loadCapabilities,
   readOnly,
   runHarnessAction,
+  deviceId,
   dshConsoleUrl,
+  onOpenEmbeddedConsole,
 }: {
   loadCapabilities: () => Promise<{ negotiated?: unknown }>;
   readOnly: boolean;
   runHarnessAction: (action: DshPanelAction) => Promise<DshPanelResult>;
+  deviceId?: string | null | undefined;
   dshConsoleUrl?: ((target: DshConsoleTarget) => Promise<string>) | undefined;
+  onOpenEmbeddedConsole?: (() => void) | undefined;
 }) {
   useI18n();
   const [info, setInfo] = useState<DshHarnessInfo | null | undefined>(undefined);
@@ -846,8 +877,14 @@ export function DshPluginPanel({
     return <p className="p-3 text-sm">{translate('workbench.deepseekHarnessNotRunning')}</p>;
   return (
     <div className="h-full overflow-y-auto p-3 text-sm" data-testid="dsh-plugin-panel">
-      <DshHarnessPanel info={info} readOnly={readOnly} runAction={runHarnessAction}
-        consoleUrl={dshConsoleUrl} />
+      <DshHarnessPanel
+        info={info}
+        readOnly={readOnly}
+        runAction={runHarnessAction}
+        deviceId={deviceId}
+        consoleUrl={dshConsoleUrl}
+        onOpenEmbeddedConsole={onOpenEmbeddedConsole}
+      />
     </div>
   );
 }

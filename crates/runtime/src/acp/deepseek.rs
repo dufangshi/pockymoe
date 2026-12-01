@@ -36,37 +36,266 @@ pub(super) struct Launch {
     directory: tempfile::TempDir,
 }
 
-/// DSH's own Web bundle patches (host plane, run modes, native console),
-/// taken from the installed release so they always match its version.
+/// DSH's ACP bundle overlay applied on top of the `web` profile so DSH runs
+/// the owner's `web` plugins and persists console settings into `profiles/web`,
+/// taken from the installed release so it always matches its version.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Composition {
+    pub profile: &'static str,
     pub patches: Vec<PathBuf>,
 }
 
-/// Find the Web bundle that ships with the `dsh` executable. Any doubt
-/// (unknown layout, version skew) keeps the plain ACP composition.
+/// Find the ACP bundle (`@deepseek-ai/dsh-acp-app`) that ships with the `dsh`
+/// executable so Pockymoe can boot `--profile web --patch <dsh-acp-app>`.
+/// Any doubt (unknown layout, version skew) keeps the plain `--profile acp` composition.
 pub(super) fn native_composition(executable: &Path) -> Option<Composition> {
-    let web_app = std::env::var_os("POCKYMOE_DSH_WEB_APP")
+    let acp_app = std::env::var_os("POCKYMOE_DSH_ACP_APP")
         .map(PathBuf::from)
         .or_else(|| {
             let package = dsh_package(executable)?;
             [
-                package.join("node_modules/@deepseek-ai/dsh-web-app"),
-                package.parent()?.join("dsh-web-app"),
+                package.join("node_modules/@deepseek-ai/dsh-acp-app"),
+                package.parent()?.join("dsh-acp-app"),
             ]
             .into_iter()
             .find(|candidate| candidate.join("package.json").is_file())
             .filter(|candidate| same_release(&package, candidate))
         })?;
     let manifest: Value =
-        serde_json::from_slice(&std::fs::read(web_app.join("package.json")).ok()?).ok()?;
-    let patches: Vec<PathBuf> = manifest["dsh"]["bundle"]["patch"]
-        .as_array()?
+        serde_json::from_slice(&std::fs::read(acp_app.join("package.json")).ok()?).ok()?;
+    let patches = bundle_patches(&acp_app, &manifest["dsh"]["bundle"]["patch"])?;
+    (!patches.is_empty() && patches.iter().all(|patch| patch.is_file())).then_some(Composition {
+        profile: "web",
+        patches,
+    })
+}
+
+fn bundle_patches(bundle_dir: &Path, raw: &Value) -> Option<Vec<PathBuf>> {
+    if let Some(single) = raw.as_str() {
+        return Some(vec![bundle_dir.join(single)]);
+    }
+    raw.as_array()?
         .iter()
-        .map(|patch| Some(web_app.join(patch.as_str()?)))
-        .collect::<Option<_>>()?;
-    (!patches.is_empty() && patches.iter().all(|patch| patch.is_file()))
-        .then_some(Composition { patches })
+        .map(|patch| Some(bundle_dir.join(patch.as_str()?)))
+        .collect()
+}
+
+/// Rewrite the launch command's `--profile acp` argument to `profile`.
+pub(super) fn apply_profile(command: &mut String, profile: &str) {
+    if let Some(mut words) = shell_words::split(command).ok() {
+        let mut changed = false;
+        let mut index = 0;
+        while index < words.len() {
+            if words[index] == "--profile" && index + 1 < words.len() {
+                if words[index + 1] != profile {
+                    words[index + 1] = profile.to_string();
+                    changed = true;
+                }
+                break;
+            }
+            if let Some(rest) = words[index].strip_prefix("--profile=") {
+                if rest != profile {
+                    words[index] = format!("--profile={profile}");
+                    changed = true;
+                }
+                break;
+            }
+            index += 1;
+        }
+        if !changed
+            && !words
+                .iter()
+                .any(|w| w == "--profile" || w.starts_with("--profile="))
+        {
+            words.push("--profile".into());
+            words.push(profile.into());
+            changed = true;
+        }
+        if changed {
+            *command = shell_words::join(&words);
+        }
+    }
+}
+
+/// Carry over Pockymoe-managed upstream provider routes from a pre-P1 `acp`
+/// profile into `profiles/web/cordis.patch.yml` without overwriting anything
+/// the owner already configured in `web` and without modifying `profiles/acp`.
+/// Returns `Ok(true)` if `profiles/web/cordis.patch.yml` was updated.
+pub(super) fn sync_legacy_acp_to_web(dsh_home: &Path) -> Result<bool> {
+    use serde_yaml::Value as Yaml;
+
+    let acp_patch = dsh_home.join("profiles/acp/cordis.patch.yml");
+    let Ok(acp_raw) = std::fs::read_to_string(&acp_patch) else {
+        return Ok(false);
+    };
+    let acp_doc: Yaml = serde_yaml::from_str(&acp_raw).context("parse legacy acp patch")?;
+    let Some(acp_rows) = acp_doc.as_sequence() else {
+        return Ok(false);
+    };
+
+    // Collect Pockymoe-managed routes from profiles/acp:
+    // - `llm-pi-ai` providers named `remote-codex` or `remote-codex-*`
+    // - `llm-deepseek` configured with `apiKeyEnv: REMOTE_CODEX_DSH_*`
+    // - `agent-default-model` pointing to a `remote-codex*` provider
+    let mut managed_pi_ai: Vec<(Yaml, Yaml)> = Vec::new();
+    let mut managed_deepseek: Option<Yaml> = None;
+    let mut managed_default_model: Option<Yaml> = None;
+    for row in acp_rows {
+        if row.get("insert").is_some() {
+            continue;
+        }
+        match row.get("id").and_then(Yaml::as_str) {
+            Some("llm-pi-ai") => {
+                if let Some(providers) = row
+                    .get("config")
+                    .and_then(|c| c.get("providers"))
+                    .and_then(Yaml::as_mapping)
+                {
+                    for (k, v) in providers {
+                        if let Some(name) = k.as_str() {
+                            if name == "remote-codex" || name.starts_with("remote-codex-") {
+                                managed_pi_ai.push((k.clone(), v.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            Some("llm-deepseek") => {
+                let managed_key = row
+                    .get("config")
+                    .and_then(|c| c.get("apiKeyEnv"))
+                    .and_then(Yaml::as_str)
+                    .is_some_and(|env| env.starts_with("REMOTE_CODEX_DSH_"));
+                if managed_key {
+                    managed_deepseek = Some(row.clone());
+                }
+            }
+            Some("agent-default-model") => {
+                let is_managed = row
+                    .get("config")
+                    .and_then(|c| c.get("provider"))
+                    .and_then(Yaml::as_str)
+                    .is_some_and(|p| p == "remote-codex" || p.starts_with("remote-codex-"));
+                if is_managed {
+                    managed_default_model = Some(row.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if managed_pi_ai.is_empty() && managed_deepseek.is_none() && managed_default_model.is_none() {
+        return Ok(false);
+    }
+
+    let web_dir = dsh_home.join("profiles/web");
+    let web_patch = web_dir.join("cordis.patch.yml");
+    let existed = web_patch.is_file();
+    let mut web_doc: Yaml = if existed {
+        let raw = std::fs::read_to_string(&web_patch).context("read web patch")?;
+        if raw.trim().is_empty() {
+            Yaml::Sequence(Vec::new())
+        } else {
+            serde_yaml::from_str(&raw).context("parse web patch")?
+        }
+    } else {
+        Yaml::Sequence(Vec::new())
+    };
+    let Some(web_rows) = web_doc.as_sequence_mut() else {
+        return Ok(false);
+    };
+
+    let mut changed = false;
+
+    if !managed_pi_ai.is_empty() {
+        let existing_keys: std::collections::HashSet<String> = web_rows
+            .iter()
+            .filter(|r| {
+                r.get("insert").is_none() && r.get("id").and_then(Yaml::as_str) == Some("llm-pi-ai")
+            })
+            .filter_map(|r| {
+                r.get("config")
+                    .and_then(|c| c.get("providers"))
+                    .and_then(Yaml::as_mapping)
+            })
+            .flat_map(|m| m.keys().filter_map(|k| k.as_str().map(str::to_string)))
+            .collect();
+        let missing: Vec<(Yaml, Yaml)> = managed_pi_ai
+            .into_iter()
+            .filter(|(k, _)| k.as_str().is_some_and(|name| !existing_keys.contains(name)))
+            .collect();
+        if !missing.is_empty() {
+            if let Some(row) = web_rows.iter_mut().rev().find(|r| {
+                r.get("insert").is_none() && r.get("id").and_then(Yaml::as_str) == Some("llm-pi-ai")
+            }) {
+                if let Some(map) = row.as_mapping_mut() {
+                    let config = map
+                        .entry(Yaml::String("config".into()))
+                        .or_insert_with(|| Yaml::Mapping(Default::default()));
+                    if let Some(cfg_map) = config.as_mapping_mut() {
+                        let providers = cfg_map
+                            .entry(Yaml::String("providers".into()))
+                            .or_insert_with(|| Yaml::Mapping(Default::default()));
+                        if let Some(prov_map) = providers.as_mapping_mut() {
+                            for (k, v) in missing {
+                                prov_map.insert(k, v);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut prov_map = serde_yaml::Mapping::new();
+                for (k, v) in missing {
+                    prov_map.insert(k, v);
+                }
+                let mut cfg_map = serde_yaml::Mapping::new();
+                cfg_map.insert(Yaml::String("providers".into()), Yaml::Mapping(prov_map));
+                let mut row = serde_yaml::Mapping::new();
+                row.insert(Yaml::String("id".into()), Yaml::String("llm-pi-ai".into()));
+                row.insert(Yaml::String("config".into()), Yaml::Mapping(cfg_map));
+                web_rows.push(Yaml::Mapping(row));
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(deepseek_row) = managed_deepseek {
+        let has_deepseek = web_rows.iter().any(|r| {
+            r.get("insert").is_none() && r.get("id").and_then(Yaml::as_str) == Some("llm-deepseek")
+        });
+        if !has_deepseek {
+            web_rows.push(deepseek_row);
+            changed = true;
+        }
+    }
+
+    if let Some(default_row) = managed_default_model {
+        let has_default = web_rows.iter().any(|r| {
+            r.get("insert").is_none()
+                && r.get("id").and_then(Yaml::as_str) == Some("agent-default-model")
+        });
+        if !has_default {
+            web_rows.push(default_row);
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return Ok(false);
+    }
+
+    std::fs::create_dir_all(&web_dir)?;
+    if existed {
+        let backup_dir = web_dir.join(".remote-codex/backups/acp-migration");
+        let _ = std::fs::create_dir_all(&backup_dir);
+        let backup_path = backup_dir.join("cordis.patch.yml");
+        if !backup_path.exists() {
+            let _ = std::fs::copy(&web_patch, &backup_path);
+        }
+    }
+    std::fs::write(&web_patch, serde_yaml::to_string(&web_doc)?)?;
+    Ok(true)
 }
 
 fn dsh_package(executable: &Path) -> Option<PathBuf> {
@@ -112,9 +341,11 @@ impl Launch {
         std::fs::write(&plugin, include_str!("deepseek-bridge.mjs"))?;
         let mut patches: Vec<PathBuf> = Vec::new();
         if let Some(composition) = composition {
+            apply_profile(command, composition.profile);
             patches.extend(composition.patches.iter().cloned());
             // The Web host stays private to this process: an OS-chosen loopback
             // port, no URL on stdout (ACP framing) and no browser launch.
+            // Keep overrides minimal so user UI/plugin settings in profiles/web remain editable.
             let overrides = directory.path().join("native.json");
             std::fs::write(
                 &overrides,
@@ -484,6 +715,132 @@ impl Bridge {
     pub fn subscribe(&self) -> broadcast::Receiver<BridgeEvent> {
         self.events.subscribe()
     }
+}
+
+/// Standalone `dsh --profile web` console process for Settings -> Harnesses ->
+/// DeepSeek Harness (no ACP thread attached). Holds the bridge's loopback proxy
+/// port (where DSH's session cookie is kept device-side) and shuts down the
+/// child cleanly on drop or idle reap.
+pub struct StandaloneConsole {
+    child: tokio::process::Child,
+    _bridge: Bridge,
+    port: u16,
+    path: String,
+}
+
+impl StandaloneConsole {
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub async fn stop(&mut self) {
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
+    }
+}
+
+/// Resolve the `dsh` executable on PATH (including Pockymoe's augmented PATH).
+pub fn resolve_dsh_executable() -> Option<PathBuf> {
+    super::catalog::resolve_executable("dsh")
+}
+
+/// Launch a standalone `dsh --profile web` process with only our private loopback
+/// host overrides and bridge plugin, then start its device-side cookie-injecting
+/// console proxy.
+pub async fn spawn_standalone_console(
+    dsh_executable: &Path,
+    dsh_home: Option<&Path>,
+) -> Result<StandaloneConsole> {
+    if let Some(home) = dsh_home {
+        if let Err(error) = sync_legacy_acp_to_web(home) {
+            tracing::warn!(%error, "carrying over legacy DSH acp upstream routes to web failed");
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let token = uuid::Uuid::new_v4().to_string();
+    let directory = tempfile::tempdir()?;
+    let plugin = directory.path().join("remote-codex-bridge.mjs");
+    std::fs::write(&plugin, include_str!("deepseek-bridge.mjs"))?;
+    let overrides = directory.path().join("native.json");
+    std::fs::write(
+        &overrides,
+        serde_json::to_vec(&json!([
+            {"id":"webserver","config":{"host":"127.0.0.1","port":0,"compression":"gzip",
+                "compressionLevel":1,"compressionThresholdBytes":1024}},
+            {"id":"web-runtime","config":{"openBrowser":false,"printUrl":false,
+                "surfaceContext":false,"trustedHosts":[]}},
+            {"id":"connection","config":{"trustedHosts":[]}}
+        ]))?,
+    )?;
+    let bridge_patch = directory.path().join("patch.json");
+    std::fs::write(
+        &bridge_patch,
+        serde_json::to_vec(&json!([
+            {"insert":[{
+                "id":"remote-codex-bridge", "name":plugin,
+                "config":{"port":listener.local_addr()?.port(),"token":token,"contextInspection":false}
+            }]}
+        ]))?,
+    )?;
+    let launch = Launch {
+        listener,
+        token,
+        directory,
+    };
+    let mut cmd = tokio::process::Command::new(dsh_executable);
+    cmd.args(["--profile", "web", "--patch"])
+        .arg(&overrides)
+        .arg("--patch")
+        .arg(&bridge_patch)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    super::catalog::augment_path();
+    if let Some(home) = dsh_home {
+        cmd.env("DSH_HOME", home);
+    }
+    let mut child = cmd.spawn().context("Failed to start DeepSeek Harness")?;
+    let connected = tokio::time::timeout(Duration::from_secs(45), launch.connect()).await;
+    let (bridge, _hello) = match connected {
+        Ok(Ok(pair)) => pair,
+        other => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            match other {
+                Ok(Err(error)) => return Err(error),
+                Err(_) => bail!("Timed out waiting for DeepSeek Harness console startup"),
+                _ => unreachable!(),
+            }
+        }
+    };
+    let reply = match bridge.call("console", json!({})).await {
+        Ok(reply) => reply,
+        Err(error) => {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            return Err(error);
+        }
+    };
+    let port = reply["port"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .ok_or_else(|| anyhow!("DSH console returned no loopback port"))?;
+    let path = reply["path"].as_str().unwrap_or("/").to_string();
+    Ok(StandaloneConsole {
+        child,
+        _bridge: bridge,
+        port,
+        path,
+    })
 }
 
 /// DSH answers an unregistered command with no result; that is not success.
@@ -1280,29 +1637,148 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let scope = root.path().join("lib/node_modules/@deepseek-ai");
         let dsh = scope.join("dsh");
-        let web_app = dsh.join("node_modules/@deepseek-ai/dsh-web-app");
+        let acp_app = dsh.join("node_modules/@deepseek-ai/dsh-acp-app");
         std::fs::create_dir_all(dsh.join("lib")).unwrap();
-        std::fs::create_dir_all(web_app.join("presets")).unwrap();
+        std::fs::create_dir_all(&acp_app).unwrap();
         std::fs::write(dsh.join("lib/bin.js"), "").unwrap();
         std::fs::write(
             dsh.join("package.json"),
-            r#"{"name":"@deepseek-ai/dsh","version":"0.2.0"}"#,
+            r#"{"name":"@deepseek-ai/dsh","version":"0.2.2-rc.5"}"#,
         )
         .unwrap();
-        std::fs::write(web_app.join("cordis.patch.yml"), "[]").unwrap();
-        std::fs::write(web_app.join("presets/minimal.patch.yml"), "[]").unwrap();
+        std::fs::write(acp_app.join("cordis.patch.yml"), "[]").unwrap();
+        // dsh-acp-app declares `patch` as a single string (unlike web-app's array).
         let manifest = |version: &str| {
             format!(
-                r#"{{"name":"@deepseek-ai/dsh-web-app","version":"{version}","dsh":{{"bundle":{{"patch":["./cordis.patch.yml","./presets/minimal.patch.yml"]}}}}}}"#
+                r#"{{"name":"@deepseek-ai/dsh-acp-app","version":"{version}","dsh":{{"bundle":{{"patch":"./cordis.patch.yml"}}}}}}"#
             )
         };
-        std::fs::write(web_app.join("package.json"), manifest("0.2.0")).unwrap();
+        std::fs::write(acp_app.join("package.json"), manifest("0.2.2-rc.5")).unwrap();
+        let composition = native_composition(&dsh.join("lib/bin.js")).unwrap();
+        assert_eq!(composition.profile, "web");
+        assert_eq!(composition.patches.len(), 1);
+        assert!(composition.patches[0].ends_with("cordis.patch.yml"));
+
+        // Array `patch` manifests are accepted too.
+        std::fs::write(acp_app.join("extra.patch.yml"), "[]").unwrap();
+        std::fs::write(
+            acp_app.join("package.json"),
+            r#"{"name":"@deepseek-ai/dsh-acp-app","version":"0.2.2-rc.5","dsh":{"bundle":{"patch":["./cordis.patch.yml","./extra.patch.yml"]}}}"#,
+        )
+        .unwrap();
         let composition = native_composition(&dsh.join("lib/bin.js")).unwrap();
         assert_eq!(composition.patches.len(), 2);
-        assert!(composition.patches[1].ends_with("presets/minimal.patch.yml"));
+
         // A different release would mix incompatible host rows.
-        std::fs::write(web_app.join("package.json"), manifest("0.2.1")).unwrap();
+        std::fs::write(acp_app.join("package.json"), manifest("0.2.1-rc.2")).unwrap();
         assert_eq!(native_composition(&dsh.join("lib/bin.js")), None);
+    }
+
+    #[test]
+    fn apply_profile_rewrites_acp_to_web_and_preserves_other_flags() {
+        let mut cmd = "dsh --profile acp".to_string();
+        apply_profile(&mut cmd, "web");
+        assert_eq!(cmd, "dsh --profile web");
+
+        let mut eq_cmd = "dsh --profile=acp --flag".to_string();
+        apply_profile(&mut eq_cmd, "web");
+        assert_eq!(
+            shell_words::split(&eq_cmd).unwrap(),
+            ["dsh", "--profile=web", "--flag"]
+        );
+
+        let mut bare = "dsh".to_string();
+        apply_profile(&mut bare, "web");
+        assert_eq!(bare, "dsh --profile web");
+    }
+
+    #[test]
+    fn sync_legacy_acp_to_web_copies_missing_managed_routes_without_overwriting_web() {
+        let temp = tempfile::tempdir().unwrap();
+        let dsh_home = temp.path();
+        let acp_dir = dsh_home.join("profiles/acp");
+        let web_dir = dsh_home.join("profiles/web");
+        std::fs::create_dir_all(&acp_dir).unwrap();
+        std::fs::create_dir_all(&web_dir).unwrap();
+        let acp_yaml = r#"
+- id: llm-pi-ai
+  config:
+    providers:
+      remote-codex-one:
+        displayName: Managed One
+        baseURL: https://one.example/v1
+        apiKeyEnv: REMOTE_CODEX_DSH_ONE
+      remote-codex-existing:
+        displayName: Old ACP Copy
+        baseURL: https://old.example/v1
+        apiKeyEnv: REMOTE_CODEX_DSH_EXISTING
+      personal-acp-only:
+        displayName: Personal
+        baseURL: https://personal.example/v1
+- id: llm-deepseek
+  config:
+    baseURL: https://api.deepseek.com/anthropic
+    apiKeyEnv: REMOTE_CODEX_DSH_OFFICIAL
+- id: agent-default-model
+  config:
+    provider: remote-codex-one
+    model: m1
+"#;
+        let web_yaml = r#"
+- id: llm-pi-ai
+  config:
+    providers:
+      remote-codex-existing:
+        displayName: Newer Web Copy
+        baseURL: https://web.example/v1
+        apiKeyEnv: REMOTE_CODEX_DSH_EXISTING
+      web-user-route:
+        displayName: Web Route
+- id: dsh-purge-community
+  config:
+    autoApplyOnStart: false
+"#;
+        std::fs::write(acp_dir.join("cordis.patch.yml"), acp_yaml).unwrap();
+        std::fs::write(web_dir.join("cordis.patch.yml"), web_yaml).unwrap();
+
+        assert!(sync_legacy_acp_to_web(dsh_home).unwrap());
+        // Second call is a no-op (idempotent).
+        assert!(!sync_legacy_acp_to_web(dsh_home).unwrap());
+        // Legacy acp patch is untouched.
+        assert_eq!(
+            std::fs::read_to_string(acp_dir.join("cordis.patch.yml")).unwrap(),
+            acp_yaml
+        );
+        // Backup of original web patch was preserved.
+        assert!(web_dir
+            .join(".remote-codex/backups/acp-migration/cordis.patch.yml")
+            .is_file());
+
+        let merged: Value = serde_yaml::from_str(
+            &std::fs::read_to_string(web_dir.join("cordis.patch.yml")).unwrap(),
+        )
+        .unwrap();
+        let rows = merged.as_array().unwrap();
+        let pi = rows.iter().find(|r| r["id"] == "llm-pi-ai").unwrap();
+        let providers = &pi["config"]["providers"];
+        // Missing managed route carried over:
+        assert_eq!(
+            providers["remote-codex-one"]["baseURL"],
+            "https://one.example/v1"
+        );
+        // Existing web route was NOT overwritten:
+        assert_eq!(
+            providers["remote-codex-existing"]["baseURL"],
+            "https://web.example/v1"
+        );
+        // Unrelated web route and plugin config preserved:
+        assert_eq!(providers["web-user-route"]["displayName"], "Web Route");
+        assert!(rows.iter().any(|r| r["id"] == "dsh-purge-community"));
+        // Non-Pockymoe personal acp route was NOT copied:
+        assert!(providers.get("personal-acp-only").is_none());
+        // Managed deepseek & default model carried over:
+        assert!(rows.iter().any(|r| r["id"] == "llm-deepseek"));
+        assert!(rows.iter().any(|r| r["id"] == "agent-default-model"));
     }
 
     #[test]

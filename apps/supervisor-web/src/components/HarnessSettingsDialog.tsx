@@ -30,8 +30,12 @@ export interface HarnessSettingsFieldsProps {
   runHarnessAction?: (action: DshPanelAction) => Promise<DshPanelResult>;
   /** Harness panel actions are owner-only on Relay, even for thread controllers. */
   harnessReadOnly?: boolean;
-  /** Browser address of the native DSH console for this thread's device. */
+  /** Relay device id for embedded DSH console previews; null/undefined/'local' locally. */
+  deviceId?: string | null | undefined;
+  /** Optional external browser address for "Open in new tab". */
   dshConsoleUrl?: ((target: DshConsoleTarget) => Promise<string>) | undefined;
+  /** Opens the DSH console inside the host workbench dock instead of a modal sheet. */
+  onOpenEmbeddedConsole?: (() => void) | undefined;
   /** The fields came into view: the host may refresh the model list. */
   onOpen?: () => void;
   /** A model or effort changed during a turn applies from its next model call;
@@ -44,6 +48,7 @@ export interface HarnessSettingsFieldsProps {
 export function HarnessSettingsDialog({
   onClose,
   composerFocusOwner,
+  onOpenEmbeddedConsole,
   ...fields
 }: HarnessSettingsFieldsProps & {
   onClose: () => void;
@@ -61,13 +66,19 @@ export function HarnessSettingsDialog({
     },
     [composerFocusOwner],
   );
+  const openInDock = onOpenEmbeddedConsole
+    ? () => {
+        onClose();
+        onOpenEmbeddedConsole();
+      }
+    : undefined;
   return (
     <FormDialog secondary title={translate('settings.harnessSettings')} onClose={onClose}>
       <div
         ref={attachFocusOwner}
         data-composer-focus-owner={composerFocusOwner}
       >
-        <HarnessSettingsFields {...fields} />
+        <HarnessSettingsFields {...fields} onOpenEmbeddedConsole={openInDock} />
       </div>
     </FormDialog>
   );
@@ -82,7 +93,9 @@ export function HarnessSettingsFields({
   onChange,
   loadCapabilities,
   runHarnessAction,
+  deviceId,
   dshConsoleUrl,
+  onOpenEmbeddedConsole,
   harnessReadOnly = false,
   onOpen,
   liveModelSwitch = false,
@@ -183,8 +196,14 @@ export function HarnessSettingsFields({
         </p>
       )}
       {isDshHarness(info) ? (
-        <DshHarnessPanel info={info} readOnly={readOnly || harnessReadOnly} runAction={harnessAction}
-          consoleUrl={dshConsoleUrl} />
+        <DshHarnessPanel
+          info={info}
+          readOnly={readOnly || harnessReadOnly}
+          runAction={harnessAction}
+          deviceId={deviceId}
+          consoleUrl={dshConsoleUrl}
+          onOpenEmbeddedConsole={onOpenEmbeddedConsole}
+        />
       ) : error ? (
         // The capabilities never arrived: a short line, the reason and Retry on its mark.
         <p className="flex items-center gap-1 text-[var(--theme-fg-muted)]">

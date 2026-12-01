@@ -363,12 +363,31 @@ function get(port, headers, path = '/') {
   });
 }
 
-test('the native console proxy forwards loopback pages only, with DSH as the authority', async () => {
+test('the native console proxy holds DSH cookie device-side, injects on HTTP & WS, strips Set-Cookie, and fences hosts', async () => {
   const { server, port, connection } = await supervisor();
   const seen = [];
+  const wsSeen = [];
   const web = createHttpServer((req, res) => {
-    seen.push({ host: req.headers.host, origin: req.headers.origin ?? null, url: req.url });
-    res.writeHead(303, { location: './', 'set-cookie': 'dsh=1; Path=/; HttpOnly; SameSite=Strict' }).end();
+    seen.push({
+      host: req.headers.host,
+      origin: req.headers.origin ?? null,
+      cookie: req.headers.cookie ?? null,
+      url: req.url,
+    });
+    if (req.url === '/?token=launch-token') {
+      res.writeHead(303, { location: './', 'set-cookie': 'dsh_session=secret-cookie-value; Path=/; HttpOnly; SameSite=Strict' }).end();
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': 'text/html',
+      'x-frame-options': 'DENY',
+      'set-cookie': ['dsh_session=secret-cookie-value; Path=/; HttpOnly', 'theme=dark; Path=/'],
+    }).end('ok');
+  });
+  web.on('upgrade', (req, socket) => {
+    wsSeen.push({ host: req.headers.host, origin: req.headers.origin ?? null, cookie: req.headers.cookie ?? null, url: req.url });
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n');
+    socket.end();
   });
   web.listen(0, '127.0.0.1');
   await once(web, 'listening');
@@ -385,22 +404,50 @@ test('the native console proxy forwards loopback pages only, with DSH as the aut
     assert.equal((await next()).hello.features.console, true);
     socket.write(JSON.stringify({ id: 1, method: 'console', params: {} }) + '\n');
     const { port: proxy, path } = (await next()).result;
-    assert.equal(path, '/?token=launch-token');
+    // Launch token stays on the device; browser gets clean root path '/'.
+    assert.equal(path, '/');
+    assert.equal(seen[0].url, '/?token=launch-token');
+    assert.equal(seen[0].host, `127.0.0.1:${webPort}`);
+
     const self = `127.0.0.1:${proxy}`;
-    // Same-origin page (loopback or a Relay preview, which presents loopback).
-    const ok = await get(proxy, { host: self, origin: `http://${self}` }, path);
-    // The token login keeps DSH's cookie but continues from the page itself,
-    // so a cross-site opener cannot make the browser drop it.
+    const ok = await get(proxy, { host: self, origin: `http://${self}`, cookie: 'dsh_session=spoofed; ui=1' }, '/');
     assert.equal(ok.status, 200);
-    assert.equal(ok.headers.location, undefined);
-    assert.match(String(ok.headers['set-cookie']), /dsh=1; Path=\/; HttpOnly; SameSite=Strict/);
-    assert.equal(ok.headers['cache-control'], 'no-store');
-    assert.match(ok.body, /http-equiv="refresh" content="0;url=\.\/"/);
-    assert.deepEqual(seen.at(-1), { host: `127.0.0.1:${webPort}`, origin: `http://127.0.0.1:${webPort}`, url: path });
-    // Other redirects pass through untouched.
-    assert.equal((await get(proxy, { host: self }, '/elsewhere')).status, 303);
+    // DSH auth cookie is injected on the device (overriding any browser value) and NEVER returned via Set-Cookie.
+    assert.equal(seen.at(-1).cookie, 'ui=1; dsh_session=secret-cookie-value');
+    assert.equal(seen.at(-1).host, `127.0.0.1:${webPort}`);
+    assert.equal(seen.at(-1).origin, `http://127.0.0.1:${webPort}`);
+    assert.equal(JSON.stringify(ok.headers['set-cookie'] ?? '').includes('secret-cookie-value'), false);
+    assert.deepEqual(ok.headers['set-cookie'], ['theme=dark; Path=/']);
+    // Framing headers let loopback Pockymoe embed it (Relay overrides with its own policy).
+    assert.equal(ok.headers['x-frame-options'], undefined);
+    assert.match(String(ok.headers['content-security-policy']), /frame-ancestors 'self' http:\/\/127\.0\.0\.1:\*/);
+
+    // WebSocket upgrade also receives the device-side DSH auth cookie.
+    await new Promise((resolve, reject) => {
+      const wsReq = httpRequest({
+        host: '127.0.0.1',
+        port: proxy,
+        path: '/ws',
+        headers: {
+          host: self,
+          origin: `http://${self}`,
+          connection: 'Upgrade',
+          upgrade: 'websocket',
+          'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+          'sec-websocket-version': '13',
+        },
+      });
+      wsReq.on('upgrade', (_res, wsSocket) => { wsSocket.destroy(); resolve(); });
+      wsReq.on('error', reject);
+      wsReq.end();
+    });
+    assert.equal(wsSeen.length, 1);
+    assert.equal(wsSeen[0].cookie, 'dsh_session=secret-cookie-value');
+    assert.equal(wsSeen[0].host, `127.0.0.1:${webPort}`);
+    assert.equal(wsSeen[0].origin, `http://127.0.0.1:${webPort}`);
+
     // A cross-origin page keeps its Origin, so DSH's own fence refuses it.
-    await get(proxy, { host: self, origin: 'http://evil.example' });
+    await get(proxy, { host: self, origin: 'http://evil.example' }, '/api/test');
     assert.equal(seen.at(-1).origin, 'http://evil.example');
     // DNS-rebound or public names never reach DSH.
     const count = seen.length;
@@ -471,6 +518,10 @@ test('the console proxy closes DSH streams with the browser and on dispose', asy
   const { server, port, connection } = await supervisor();
   let open = 0;
   const web = createHttpServer((req, res) => {
+    if (req.url === '/?token=t') {
+      res.writeHead(303, { location: './', 'set-cookie': 'dsh_session=tok; Path=/; HttpOnly' }).end();
+      return;
+    }
     open += 1;
     req.socket.once('close', () => { open -= 1; });
     res.writeHead(200, { 'content-type': 'text/event-stream' });

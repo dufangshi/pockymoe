@@ -374,10 +374,9 @@ const DSH_FIELDS: &[(&str, &[&str])] = &[
     ("llm-deepseek", &["baseURL", "apiKeyEnv", "models"]),
 ];
 fn capture_dsh(root: &Path) -> Result<Value> {
-    let rows: Value = serde_yaml::from_str(
-        &read(&root.join("profiles/acp/cordis.patch.yml"))?.unwrap_or("[]".into()),
-    )
-    .map_err(|_| anyhow!("Native DSH configuration is invalid"))?;
+    let rows: Value =
+        serde_yaml::from_str(&read(&dsh::live_patch_path(root))?.unwrap_or("[]".into()))
+            .map_err(|_| anyhow!("Native DSH configuration is invalid"))?;
     let rows = rows
         .as_array()
         .ok_or_else(|| anyhow!("Native DSH patch must be an array"))?;
@@ -502,12 +501,12 @@ fn status(s: &Store, harness: &str, root: &Path) -> Result<Value> {
     hash.update(serde_json::to_vec(&live)?);
     // Include the fields the generic provider fragment intentionally excludes.
     if matches!(harness, "grok" | "gemini" | "deepseek") {
-        let filename = match harness {
-            "grok" => "config.toml",
-            "gemini" => "settings.json",
-            _ => "profiles/acp/cordis.patch.yml",
+        let patch_path = match harness {
+            "grok" => root.join("config.toml"),
+            "gemini" => root.join("settings.json"),
+            _ => dsh::live_patch_path(root),
         };
-        hash.update(serde_json::to_vec(&read(&root.join(filename))?)?);
+        hash.update(serde_json::to_vec(&read(&patch_path)?)?);
     }
     hash.update(serde_json::to_vec(&s.active.get(harness))?);
     if harness == "codex" {
@@ -709,7 +708,7 @@ fn edits(s: &Store, harness: &str, root: &Path, n: &NativeState) -> Result<Vec<(
             vec![(path, doc.to_string())]
         }
         "deepseek" => {
-            let path = root.join("profiles/acp/cordis.patch.yml");
+            let path = dsh::live_patch_path(root);
             let mut rows: Value = serde_yaml::from_str(&read(&path)?.unwrap_or("[]".into()))
                 .map_err(|_| anyhow!("Invalid DSH patch"))?;
             let rows = rows
@@ -797,7 +796,7 @@ fn activate_with(
         "gemini" => vec![root.join("settings.json"), root.join(".env")],
         "claude" => vec![root.join("settings.json")],
         "grok" => vec![root.join("config.toml")],
-        "deepseek" => vec![root.join("profiles/acp/cordis.patch.yml")],
+        "deepseek" => vec![dsh::live_patch_path(root)],
         _ => bail!("Unsupported harness"),
     };
     paths.extend([dir.join("profiles.json"), dir.join("connections.json")]);

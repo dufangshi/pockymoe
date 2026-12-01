@@ -197,17 +197,35 @@ it('installs DSH as one managed package with no separate adapter', async () => {
   await waitFor(()=>expect(api.request).toHaveBeenCalledWith('relay/devices/a/api/management/harnesses/deepseek',expect.objectContaining({method:'POST',body:JSON.stringify({action:'install',component:'base'})})));
 });
 
-it('lets a pockymoe-managed DSH update in place', async () => {
-  api.request.mockImplementation((path: string) => Promise.resolve(path.endsWith('/harnesses') ? [{
-    id:'deepseek', name:'DeepSeek Harness', transport:'native', baseCommand:'dsh',
-    base:{path:'/home/u/.local/share/remote-codex/harnesses/bin/dsh',resolvedPath:'/home/u/.local/share/remote-codex/harnesses/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',version:'0.2.1-rc.2',manager:'pockymoe',canUpdate:true,updateCommand:'npm install --global --prefix /home/u/.local/share/remote-codex/harnesses @deepseek-ai/dsh@latest --no-audit --no-fund'},
-    adapter:null,
-  }] : {}));
+it('lets a pockymoe-managed DSH update in place and open its embedded console', async () => {
+  api.request.mockImplementation((path: string) => {
+    if (path.endsWith('/harnesses')) {
+      return Promise.resolve([{
+        id:'deepseek', name:'DeepSeek Harness', transport:'native', baseCommand:'dsh',
+        base:{path:'/home/u/.local/share/remote-codex/harnesses/bin/dsh',resolvedPath:'/home/u/.local/share/remote-codex/harnesses/lib/node_modules/@deepseek-ai/dsh/lib/bin.js',version:'0.2.1-rc.2',manager:'pockymoe',canUpdate:true,updateCommand:'npm install --global --prefix /home/u/.local/share/remote-codex/harnesses @deepseek-ai/dsh@latest --no-audit --no-fund'},
+        adapter:null,
+      }]);
+    }
+    if (path.endsWith('/harnesses/deepseek/console')) {
+      return Promise.resolve({ console: { port: 4545, path: '/' } });
+    }
+    return Promise.resolve({});
+  });
   mount('/devices/a/threads/thread-a');
   fireEvent.click(await screen.findByRole('button',{name:'DeepSeek Harness'}));
   const components = await screen.findByRole('list', {name:'DeepSeek Harness components'});
   expect(components).toHaveTextContent('0.2.1-rc.2 · Managed by Pockymoe');
   expect(screen.getByRole('button',{name:'Update DeepSeek Harness'})).toBeEnabled();
+  const openBtn = screen.getByRole('button',{name:'Open console'});
+  expect(openBtn).toBeEnabled();
+  fireEvent.click(openBtn);
+  expect(await screen.findByTestId('dsh-console-sheet')).toBeVisible();
+  await waitFor(() =>
+    expect(api.request).toHaveBeenCalledWith(
+      'relay/devices/a/api/management/harnesses/deepseek/console',
+      expect.objectContaining({ method: 'POST', body: '{}' }),
+    ),
+  );
 });
 
 describe('non-popping harness loading and separate supervisor read', () => {
