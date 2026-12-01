@@ -9,6 +9,141 @@
     }
   },
   "models": {
+    "gpt-6.2-sol": {
+      "inputUsdPerMillion": 2.0,
+      "cachedInputUsdPerMillion": 0.1,
+      "cacheWriteInputUsdPerMillion": 2.5,
+      "outputUsdPerMillion": 10.0,
+      "contextTiers": [
+        {
+          "aboveTokens": 272000,
+          "inputUsdPerMillion": 4.0,
+          "cachedInputUsdPerMillion": 0.2,
+          "cacheWriteInputUsdPerMillion": 5.0,
+          "outputUsdPerMillion": 15.0
+        }
+      ],
+      "serviceTiers": {
+        "fast": {
+          "inputUsdPerMillion": 4.0,
+          "cachedInputUsdPerMillion": 0.2,
+          "cacheWriteInputUsdPerMillion": 5.0,
+          "outputUsdPerMillion": 20.0
+        }
+      },
+      "displayName": "GPT 6.2 Sol",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["gpt-6.2-sol"]
+    },
+    "gpt-6.2-astra": {
+      "inputUsdPerMillion": 8.0,
+      "cachedInputUsdPerMillion": 0.4,
+      "cacheWriteInputUsdPerMillion": 10.0,
+      "outputUsdPerMillion": 40.0,
+      "contextTiers": [
+        {
+          "aboveTokens": 272000,
+          "inputUsdPerMillion": 16.0,
+          "cachedInputUsdPerMillion": 0.8,
+          "cacheWriteInputUsdPerMillion": 20.0,
+          "outputUsdPerMillion": 60.0
+        }
+      ],
+      "serviceTiers": {
+        "fast": {
+          "inputUsdPerMillion": 16.0,
+          "cachedInputUsdPerMillion": 0.8,
+          "cacheWriteInputUsdPerMillion": 20.0,
+          "outputUsdPerMillion": 80.0
+        }
+      },
+      "displayName": "GPT 6.2 Astra",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["gpt-6.2-astra"]
+    },
+    "gpt-6.1-terra": {
+      "inputUsdPerMillion": 1.0,
+      "cachedInputUsdPerMillion": 0.05,
+      "cacheWriteInputUsdPerMillion": 1.25,
+      "outputUsdPerMillion": 5.0,
+      "contextTiers": [
+        {
+          "aboveTokens": 272000,
+          "inputUsdPerMillion": 2.0,
+          "cachedInputUsdPerMillion": 0.1,
+          "cacheWriteInputUsdPerMillion": 2.5,
+          "outputUsdPerMillion": 7.5
+        }
+      ],
+      "serviceTiers": {
+        "fast": {
+          "inputUsdPerMillion": 2.0,
+          "cachedInputUsdPerMillion": 0.1,
+          "cacheWriteInputUsdPerMillion": 2.5,
+          "outputUsdPerMillion": 10.0
+        }
+      },
+      "displayName": "GPT 6.1 Terra",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["gpt-6.1-terra"]
+    },
+    "gpt-6-sol": {
+      "inputUsdPerMillion": 2.0,
+      "cachedInputUsdPerMillion": 0.2,
+      "cacheWriteInputUsdPerMillion": 2.5,
+      "outputUsdPerMillion": 10.0,
+      "contextTiers": [
+        {
+          "aboveTokens": 272000,
+          "inputUsdPerMillion": 4.0,
+          "cachedInputUsdPerMillion": 0.4,
+          "cacheWriteInputUsdPerMillion": 5.0,
+          "outputUsdPerMillion": 15.0
+        }
+      ],
+      "serviceTiers": {
+        "fast": {
+          "inputUsdPerMillion": 4.0,
+          "cachedInputUsdPerMillion": 0.4,
+          "cacheWriteInputUsdPerMillion": 5.0,
+          "outputUsdPerMillion": 20.0
+        }
+      },
+      "displayName": "GPT 6 Sol",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["gpt-6-sol"]
+    },
+    "gpt-6-luna": {
+      "inputUsdPerMillion": 0.1,
+      "cachedInputUsdPerMillion": 0.01,
+      "cacheWriteInputUsdPerMillion": 0.125,
+      "outputUsdPerMillion": 0.5,
+      "contextTiers": [
+        {
+          "aboveTokens": 272000,
+          "inputUsdPerMillion": 0.2,
+          "cachedInputUsdPerMillion": 0.02,
+          "cacheWriteInputUsdPerMillion": 0.25,
+          "outputUsdPerMillion": 0.75
+        }
+      ],
+      "serviceTiers": {
+        "fast": {
+          "inputUsdPerMillion": 0.2,
+          "cachedInputUsdPerMillion": 0.02,
+          "cacheWriteInputUsdPerMillion": 0.25,
+          "outputUsdPerMillion": 1.0
+        }
+      },
+      "displayName": "GPT 6 Luna",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["gpt-6-luna"]
+    },
     "gpt-6.1-sol": {
       "inputUsdPerMillion": 2,
       "cachedInputUsdPerMillion": 0.1,
@@ -504,17 +639,146 @@
       "sourceUrl": "https://docs.z.ai/guides/llm/glm-5.3",
       "verifiedAt": "2026-09-05",
       "notes": "Model verified; token prices not confirmed in the official pricing table. Enter your provider rates to enable estimates."
+    },
+    "claude-fable-5-2": {
+      "inputUsdPerMillion": 8.0,
+      "cachedInputUsdPerMillion": 0.2,
+      "cacheWriteInputUsdPerMillion": 10.0,
+      "cacheWriteOneHourInputUsdPerMillion": 16.0,
+      "outputUsdPerMillion": 40.0,
+      "displayName": "Fable 5.2",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["claude-fable-5-2"]
+    },
+    "claude-haiku-5-5": {
+      "inputUsdPerMillion": 0.1,
+      "cachedInputUsdPerMillion": 0.01,
+      "cacheWriteInputUsdPerMillion": 0.125,
+      "cacheWriteOneHourInputUsdPerMillion": 0.2,
+      "outputUsdPerMillion": 0.5,
+      "contextTiers": [
+        {
+          "aboveTokens": 100000,
+          "inputUsdPerMillion": 0.5,
+          "cachedInputUsdPerMillion": 0.05,
+          "cacheWriteInputUsdPerMillion": 0.625,
+          "cacheWriteOneHourInputUsdPerMillion": 1.0,
+          "outputUsdPerMillion": 2.5
+        }
+      ],
+      "displayName": "Haiku 5.5",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["claude-haiku-5-5"]
+    },
+    "claude-mythos-5-2": {
+      "inputUsdPerMillion": 8.0,
+      "cachedInputUsdPerMillion": 0.2,
+      "cacheWriteInputUsdPerMillion": 10.0,
+      "cacheWriteOneHourInputUsdPerMillion": 16.0,
+      "outputUsdPerMillion": 40.0,
+      "displayName": "Mythos 5.2",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["claude-mythos-5-2"]
+    },
+    "gemini-4-neon": {
+      "inputUsdPerMillion": 3.0,
+      "cachedInputUsdPerMillion": 0.15,
+      "outputUsdPerMillion": 15.0,
+      "serviceTiers": {
+        "fast": {
+          "inputUsdPerMillion": 5.4,
+          "cachedInputUsdPerMillion": 0.27,
+          "outputUsdPerMillion": 27.0
+        }
+      },
+      "displayName": "Gemini 4 Neon",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["gemini/gemini-4-neon"]
+    },
+    "gemini-4-argon": {
+      "inputUsdPerMillion": 2.0,
+      "cachedInputUsdPerMillion": 0.1,
+      "outputUsdPerMillion": 10.0,
+      "serviceTiers": {
+        "fast": {
+          "inputUsdPerMillion": 3.6,
+          "cachedInputUsdPerMillion": 0.18,
+          "outputUsdPerMillion": 18.0
+        }
+      },
+      "displayName": "Gemini 4 Argon",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["gemini/gemini-4-argon"]
+    },
+    "gemini-4-carbon": {
+      "inputUsdPerMillion": 2.0,
+      "cachedInputUsdPerMillion": 0.1,
+      "outputUsdPerMillion": 10.0,
+      "serviceTiers": {
+        "fast": {
+          "inputUsdPerMillion": 3.6,
+          "cachedInputUsdPerMillion": 0.18,
+          "outputUsdPerMillion": 18.0
+        }
+      },
+      "displayName": "Gemini 4 Carbon",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["gemini/gemini-4-carbon"]
+    },
+    "gemini-4-hydrogen": {
+      "inputUsdPerMillion": 1.5,
+      "cachedInputUsdPerMillion": 0.075,
+      "outputUsdPerMillion": 7.5,
+      "serviceTiers": {
+        "fast": {
+          "inputUsdPerMillion": 2.7,
+          "cachedInputUsdPerMillion": 0.135,
+          "outputUsdPerMillion": 13.5
+        }
+      },
+      "displayName": "Gemini 4 Hydrogen",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": ["gemini/gemini-4-hydrogen"]
+    },
+    "grok-4.7": {
+      "inputUsdPerMillion": 2.0,
+      "cachedInputUsdPerMillion": 0.5,
+      "outputUsdPerMillion": 6.0,
+      "contextTiers": [
+        {
+          "aboveTokens": 200000,
+          "inputUsdPerMillion": 4.0,
+          "cachedInputUsdPerMillion": 1.0,
+          "outputUsdPerMillion": 12.0
+        }
+      ],
+      "displayName": "Grok 4.7",
+      "sourceUrl": "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+      "verifiedAt": "2026-12-01",
+      "aliases": [
+        "xai/grok-4.7",
+        "grok-4.7-latest",
+        "xai/grok-4.7-latest"
+      ]
     }
   },
   "sources": {
     "legacy": "legacy/node-0.11:config/codex-model-pricing.json",
-    "updatedAt": "2026-09-05",
+    "updatedAt": "2026-12-01",
     "models": [
       "https://developers.openai.com/api/docs/models/gpt-6-astra",
       "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
       "https://developers.openai.com/api/docs/models/gpt-5.6-terra",
       "https://developers.openai.com/api/docs/models/gpt-5.6-luna",
-      "https://platform.claude.com/docs/en/about-claude/pricing"
+      "https://platform.claude.com/docs/en/about-claude/pricing",
+      "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
     ],
     "cacheWritePolicy": "Claude cache writes use the default 5-minute TTL rate (1.25 times input); ACP does not report the TTL breakdown, so this remains an estimate."
   }

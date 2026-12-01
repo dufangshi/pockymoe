@@ -214,11 +214,21 @@ request counts stay null. Context-window occupancy is never billable usage.
 
 Costs reuse this Supervisor's existing pricing helper, saved user overrides,
 per-request models/times, fast mode, cache durations and long-context rates.
-Historical rows whose `pricing_model_key` or `pricing_tier_key` is `NULL` are
+Relay-connected devices sync the account reference catalog on connect/reconnect,
+on `pricing.changed` pushes, periodically while connected, and force a fresh
+snapshot (`version: null`) whenever no catalog is cached or the cached snapshot
+is at least 24 hours old; bundled prices in `config/codex-model-pricing.json`
+remain a fallback for any model absent from (or marked `unpriced` in) an older
+cached Relay snapshot, so offline or upgraded devices still price bundled models
+immediately. Historical rows whose `pricing_model_key` or `pricing_tier_key` is `NULL` are
 resolved on read against the live pricing catalog (including Relay-synced
 catalogs and local overrides) and thread fast-mode tier; models absent from the
 catalog remain unpriced (`unpricedTokens > 0`, lower-bound `≥`) and never receive
-invented prices. An owner-stopped turn with no recorded output contributes zero
+invented prices. Each `byModel[]` row also reports additive `unpricedReason` and
+`unpricedReasons` (`noCatalog` when a Relay-mode device has not yet synced a
+Relay catalog, `unknownModel` when the model lacks rates in the active catalog,
+and `partialUsage` when turns are missing or partial), and `coverage` reports
+`pricingCatalogSource`, `pricingCatalogSyncedAt`, and `pricingCatalogStale`. An owner-stopped turn with no recorded output contributes zero
 usage rather than missing/partial usage so folding it under its session's
 concrete model does not mark that model's cost incomplete.
 `costUsd` is the **known priced subtotal**. An unpriced model does not erase priced
@@ -273,6 +283,7 @@ Fields added to existing endpoints are optional when consuming older devices.
 ```ts
 export type TurnOrigin = 'owner' | 'guest' | 'agent' | 'automation' | 'unknown';
 export type ModelFamily = 'gpt' | 'claude' | 'gemini' | 'deepseek' | 'grok' | 'other';
+export type UnpricedReason = 'noCatalog' | 'unknownModel' | 'partialUsage';
 export type SeriesGranularity = '5m' | 'hour' | '6h' | 'day' | 'week' | 'month';
 export interface UsageStats {
   turns: number;
@@ -328,7 +339,12 @@ export interface StatsSummary {
   };
   daily: Array<UsageStats & { date: string; failed: number }>;
   hourly?: Array<UsageStats & { hour: number; failed: number }>;
-  byModel: Array<UsageStats & { model: string; lastActivityAt?: string | null }>;
+  byModel: Array<UsageStats & {
+    model: string;
+    lastActivityAt?: string | null;
+    unpricedReason?: UnpricedReason | null;
+    unpricedReasons?: UnpricedReason[];
+  }>;
   byFamily?: Array<UsageStats & { family: ModelFamily; lastActivityAt?: string | null }>;
   byAgent?: Array<UsageStats & { agent: string; lastActivityAt?: string | null }>;
   byThread?: Array<UsageStats & {
@@ -441,6 +457,9 @@ export interface StatsSummary {
     undatedTurns: number;
     excludedUndatedTurns: number;
     excludedHistoryCopies: number;
+    pricingCatalogSource?: 'relay' | 'bundled';
+    pricingCatalogSyncedAt?: string | null;
+    pricingCatalogStale?: boolean;
   };
 }
 export interface ThreadActivityAdditions {
@@ -541,11 +560,19 @@ Usage charts and rows share twelve `--usage-category-1` through
 `--usage-category-12` CSS tokens plus `--usage-other` and the five token-composition
 tokens (`--usage-comp-input`, `--usage-comp-cache-read`, `--usage-comp-cache-write`,
 `--usage-comp-output`, `--usage-comp-reasoning`), with light/dark defaults that
-theme packs may override. Categories follow fixed family slots or sorted IDs from
-the full account inventory, including cached and all-time summaries, independently
-of range, metric and filters; overflow beyond the chart palette folds into "Other"
-(`--usage-other`) rather than cycling colours. Tooltips, chart readouts, data-table
-toggles and row labels keep every view readable without relying on colour.
+theme packs may override. One unified `entityColor` function (`desktop/devices/model.ts`,
+provided by `UsageColors`) assigns slots across the model table, donut, usage map,
+thread chips and every chart from each entity type's **all-time usage order** (from
+the account's widest unfiltered summary per device, never alphabetical), so every
+entity keeps the exact same colour across views, windows, metrics and top-N changes.
+Entities outside the first twelve all-time slots receive a deterministic mixed shade
+wherever shown individually and `--usage-other` only where actually folded (or for
+sentinel buckets such as `unknown` / `<synthetic>`). Which entities get their own
+series versus folding into "Other" in stacked bars and cache-hit curves is decided
+strictly by **current-view usage** (top 12 models or devices by the active metric;
+top 6 root threads; remaining entities listed in the "Other" tooltip). Tooltips,
+chart readouts, data-table toggles and row labels keep every view readable without
+relying on colour.
 
 ### Rolling windows, loading, breakdown, usage map and trends
 
@@ -582,11 +609,19 @@ toggles and row labels keep every view readable without relying on colour.
   efficiency section): desktop (`1440 px`) displays eight columns including sortable
   **Output speed**, medium widths (`≤ 900 px`) drop Turns and Composition into the
   expanded row, and phone (`≤ 560 px`) renders labelled two-line cards keeping Model,
-  Tokens, Cost and Output speed visible. Expanding a model row displays combined
-  output speed, first-token time (TTFT), prefill and decode speeds where recorded,
-  success rate, average/median turn duration, measured vs excluded turns/requests
+  Tokens, Cost and Output speed visible. When only some devices measure speed for a
+  model, the cell displays the measured speed from those devices (never `—`) with a
+  coverage tooltip and Info mark (`Measured on M of N devices, X of Y turns`); `—`
+  appears only when no device measured it. The `≥` cost Info popover lists each
+  device that sent unpriced or partial-usage tokens for that model, its unpriced
+  token count and reason, a direct update link per device, and an **Update all**
+  action on the account overview. Expanding a model row displays combined output
+  speed, first-token time (TTFT), prefill and decode speeds where recorded, success
+  rate, average/median turn duration, measured vs excluded turns/requests
   (sub-agents, tools/no output, untrusted samples, no record, burst requests, excluded
-  sub-agent output), the measurement method, and token composition. Thread rows roll
+  sub-agent output), the measurement method, a **By device** split (turns, tokens,
+  cost, speed) whenever the model ran on more than one device, and token composition.
+  Thread rows roll
   up delegates under their root thread with `AgentChip`, coloured model chips (up to
   three + `+n`), recursive expansion, clickable titles and an inline detail card. A
   "Table / Map" toggle renders a squarified treemap reusing shared UI `squarify`,

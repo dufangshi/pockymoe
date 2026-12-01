@@ -1,15 +1,77 @@
 //! Local overrides and durable account pricing snapshots; usage stays on device.
 use crate::Supervisor;
 use anyhow::{bail, Result};
+use chrono::{DateTime, Duration, Utc};
 use pockymoe_protocol::{ModelOptionDto, ReasoningEffortOptionDto};
 use serde_json::{json, Value};
 
 pub(crate) use pockymoe_protocol::pricing::match_model;
 
+/// Force a fresh Relay catalog snapshot at least once a day even if a cached
+/// version hash is present, so a device cannot stay stuck on a stale snapshot.
+pub const RELAY_PRICING_REFRESH_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
+#[derive(Clone, Debug)]
+pub(crate) struct RelayPricingCatalogState {
+    pub relay_catalog_missing: bool,
+    pub source: &'static str,
+    pub synced_at: Option<String>,
+    pub stale: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct PricingCache {
     catalog: std::sync::Mutex<Option<Option<std::sync::Arc<Value>>>>,
+    last_synced_at: std::sync::Mutex<Option<DateTime<Utc>>>,
     usage: std::sync::Mutex<ModelNames>,
+}
+
+fn parse_catalog_timestamp(catalog: &Value) -> Option<DateTime<Utc>> {
+    catalog
+        .get("receivedAt")
+        .and_then(Value::as_str)
+        .or_else(|| catalog.get("syncedAt").and_then(Value::as_str))
+        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn merge_bundled_and_relay_catalog(mut bundled: Value, synced: &Value) -> Value {
+    for field in [
+        "version",
+        "syncedAt",
+        "receivedAt",
+        "source",
+        "scope",
+        "currency",
+        "tiers",
+    ] {
+        if let Some(value) = synced.get(field) {
+            bundled[field] = value.clone();
+        }
+    }
+    for (id, rates) in synced["models"].as_object().into_iter().flatten() {
+        let bundled_has_price = bundled["models"]
+            .get(id)
+            .is_some_and(|entry| entry["inputUsdPerMillion"].is_number());
+        if rates["unpriced"] == true && bundled_has_price {
+            // An older Relay snapshot may mark a newly bundled model unpriced;
+            // keep this binary's bundled rates until Relay supplies real rates.
+            continue;
+        }
+        let mut merged = rates.clone();
+        if let Some(bundled_aliases) = bundled["models"][id]["aliases"].as_array() {
+            let mut aliases = merged["aliases"].as_array().cloned().unwrap_or_default();
+            for alias in bundled_aliases {
+                if !aliases.contains(alias) {
+                    aliases.push(alias.clone());
+                }
+            }
+            merged["aliases"] = json!(aliases);
+        }
+        bundled["models"][id] = merged;
+    }
+    bundled
 }
 
 #[derive(Default)]
@@ -187,16 +249,17 @@ impl Supervisor {
 
     pub fn model_pricing(&self) -> Value {
         let synced = self.cached_relay_model_pricing();
-        let mut config = synced
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| crate::usage::pricing().clone());
-        if synced.is_none() {
-            pockymoe_protocol::pricing::apply_overrides(
-                &mut config,
-                &self.local_model_price_overrides(),
-            );
-        }
+        let mut config = match synced.as_deref() {
+            Some(relay) => merge_bundled_and_relay_catalog(crate::usage::pricing().clone(), relay),
+            None => {
+                let mut bundled = crate::usage::pricing().clone();
+                pockymoe_protocol::pricing::apply_overrides(
+                    &mut bundled,
+                    &self.local_model_price_overrides(),
+                );
+                bundled
+            }
+        };
         // A harness may advertise opaque IDs and readable names. Remember both.
         let names: Value = self
             .db
@@ -269,7 +332,7 @@ impl Supervisor {
 
     fn cached_relay_model_pricing(&self) -> Option<std::sync::Arc<Value>> {
         let mut cache = self.pricing_cache.catalog.lock().unwrap();
-        cache
+        let value = cache
             .get_or_insert_with(|| {
                 (self.config.mode == pockymoe_protocol::Mode::Relay)
                     .then(|| {
@@ -282,13 +345,82 @@ impl Supervisor {
                     })
                     .flatten()
             })
-            .clone()
+            .clone();
+        if let Some(catalog) = value.as_deref() {
+            let mut synced_at = self.pricing_cache.last_synced_at.lock().unwrap();
+            if synced_at.is_none() {
+                *synced_at = parse_catalog_timestamp(catalog);
+            }
+        }
+        value
+    }
+
+    pub fn model_pricing_is_stale(&self) -> bool {
+        self.model_pricing_is_stale_at(Utc::now())
+    }
+
+    pub fn model_pricing_is_stale_at(&self, now: DateTime<Utc>) -> bool {
+        if self.config.mode != pockymoe_protocol::Mode::Relay {
+            return false;
+        }
+        let Some(cached) = self.cached_relay_model_pricing() else {
+            return true;
+        };
+        let last = self
+            .pricing_cache
+            .last_synced_at
+            .lock()
+            .unwrap()
+            .or_else(|| parse_catalog_timestamp(&cached));
+        match last {
+            Some(at) => {
+                (now - at) >= Duration::seconds(RELAY_PRICING_REFRESH_INTERVAL.as_secs() as i64)
+            }
+            None => true,
+        }
+    }
+
+    pub(crate) fn relay_pricing_catalog_state(
+        &self,
+        now: DateTime<Utc>,
+    ) -> RelayPricingCatalogState {
+        let synced = self.cached_relay_model_pricing();
+        let relay_mode = self.config.mode == pockymoe_protocol::Mode::Relay;
+        let synced_at = synced.as_deref().and_then(|v| {
+            v.get("syncedAt")
+                .and_then(Value::as_str)
+                .or_else(|| v.get("receivedAt").and_then(Value::as_str))
+                .map(str::to_owned)
+        });
+        RelayPricingCatalogState {
+            relay_catalog_missing: relay_mode && synced.is_none(),
+            source: if synced.is_some() { "relay" } else { "bundled" },
+            synced_at,
+            stale: self.model_pricing_is_stale_at(now),
+        }
     }
 
     /// Report model names from changed turns only; reconnects reuse parsed names.
     /// No token counts, prompts or credentials enter the synchronization frame.
+    /// When the cached Relay catalog is missing or older than 24 h, `version` is
+    /// omitted (`null`) so the Relay sends a fresh snapshot.
     pub fn model_pricing_sync(&self, observe: bool, thread: Option<&str>) -> Result<Value> {
-        let mut frame = json!({"type":"pricing.sync", "version":self.cached_relay_model_pricing().and_then(|v|v["version"].as_str().map(str::to_owned))});
+        self.model_pricing_sync_with_force(observe, thread, self.model_pricing_is_stale())
+    }
+
+    pub fn model_pricing_sync_with_force(
+        &self,
+        observe: bool,
+        thread: Option<&str>,
+        force: bool,
+    ) -> Result<Value> {
+        let version = if force {
+            None
+        } else {
+            self.cached_relay_model_pricing()
+                .and_then(|v| v["version"].as_str().map(str::to_owned))
+        };
+        let mut frame = json!({"type":"pricing.sync", "version":version});
         if observe {
             let mut cache = self.pricing_cache.usage.lock().unwrap();
             let models = self.db.with(|c| cache.observe(c, thread))?;
@@ -303,17 +435,35 @@ impl Supervisor {
             "Invalid price snapshot"
         );
         self.cached_relay_model_pricing();
+        let now = Utc::now();
+        let was_stale = self.model_pricing_is_stale_at(now);
+        let mut stamped = catalog.clone();
+        if let Some(obj) = stamped.as_object_mut() {
+            obj.insert(
+                "receivedAt".into(),
+                json!(now.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+            );
+        }
         let mut cache = self.pricing_cache.catalog.lock().unwrap();
-        if cache
+        let unchanged = cache
             .as_ref()
             .and_then(Option::as_ref)
-            .is_some_and(|old| old["version"] == catalog["version"])
-        {
+            .is_some_and(|old| old["version"] == stamped["version"]);
+        if unchanged {
+            *self.pricing_cache.last_synced_at.lock().unwrap() = Some(now);
+            if was_stale {
+                // Persist refreshed verification timestamp so restarts do not re-force immediately.
+                let _ = self
+                    .db
+                    .set_kv(&self.pricing_cache_key(), &stamped.to_string());
+                *cache = Some(Some(std::sync::Arc::new(stamped)));
+            }
             return Ok(false);
         }
         self.db
-            .set_kv(&self.pricing_cache_key(), &catalog.to_string())?;
-        *cache = Some(Some(std::sync::Arc::new(catalog.clone())));
+            .set_kv(&self.pricing_cache_key(), &stamped.to_string())?;
+        *cache = Some(Some(std::sync::Arc::new(stamped)));
+        *self.pricing_cache.last_synced_at.lock().unwrap() = Some(now);
         drop(cache);
         // Existing readers already refresh summaries on thread.updated. Pricing
         // changes are infrequent; no transcript or usage record is rewritten.

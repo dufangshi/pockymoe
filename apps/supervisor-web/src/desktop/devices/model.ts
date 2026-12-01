@@ -16,9 +16,12 @@ export interface StatsWindowSpec {
 export type TurnOrigin = 'owner' | 'guest' | 'agent' | 'automation' | 'unknown';
 export type ModelFamily = 'gpt' | 'claude' | 'gemini' | 'deepseek' | 'grok' | 'other';
 export type SeriesGranularity = '5m' | 'hour' | '6h' | 'day' | 'week' | 'month';
+export type UnpricedReason = 'unknownModel' | 'noCatalog' | 'partialUsage';
 export interface UsageValues {
   turns: number; tokens: number; costUsd: number | null; cacheSavingsUsd?: number | null; unpricedTokens?: number; usageTurns?: number; partialUsageTurns?: number; requests?: number | null; knownRequests?: number;
   inputTokens?: number; cachedTokens?: number; cacheWriteTokens?: number; outputTokens?: number; reasoningTokens?: number;
+  unpricedReason?: UnpricedReason | string | null | undefined;
+  unpricedReasons?: readonly (UnpricedReason | string)[] | undefined;
 }
 export interface HourBucket extends UsageValues { hour: number; failed: number }
 export interface ThreadModelUsage { model: string; tokens: number; turns: number }
@@ -413,13 +416,65 @@ export function originColor(origin: TurnOrigin): string {
   return ORIGIN_COLORS[origin] ?? 'var(--usage-other)';
 }
 
-/** Stable non-cycling slot for charts where overflow folds into "Other". */
-export function fixedEntityColor(id: string, inventory: readonly string[]): string {
-  if (id === '__other__' || id === '__others__' || id === '__deleted__' || id === 'other' || id === 'unknown' || id === '<synthetic>') {
-    return 'var(--usage-other)';
+export const OTHER_ENTITY_IDS = new Set([
+  '__other__',
+  '__others__',
+  '__deleted__',
+  'other',
+  'unknown',
+  '<synthetic>',
+]);
+
+function stableHashSlot(id: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < id.length; i++) {
+    hash ^= id.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
   }
-  const unique = [...new Set(inventory)].filter(item => item !== 'unknown' && item !== '<synthetic>').sort();
-  const position = unique.indexOf(id);
-  if (position < 0 || position >= MAX_PALETTE_SLOTS) return 'var(--usage-other)';
-  return `var(--usage-category-${position + 1})`;
+  return (hash >>> 0) % MAX_PALETTE_SLOTS;
 }
+
+/**
+ * Single unified colour function for models, devices, agents, workspaces and threads.
+ * Slots follow the usage-ordered all-time inventory (not alphabetical), so an entity
+ * keeps the exact same colour across the table, donut, map and every chart, even when
+ * the window, metric or top-N membership changes. Only folded/sentinel IDs receive
+ * `--usage-other`.
+ */
+export function entityColor(id: string, orderedInventory: readonly string[]): string {
+  if (!id || OTHER_ENTITY_IDS.has(id)) return 'var(--usage-other)';
+  const seen = new Set<string>();
+  let position = 0;
+  for (const item of orderedInventory) {
+    if (!item || OTHER_ENTITY_IDS.has(item) || seen.has(item)) continue;
+    if (item === id) {
+      const base = `var(--usage-category-${(position % MAX_PALETTE_SLOTS) + 1})`;
+      const cycle = Math.floor(position / MAX_PALETTE_SLOTS);
+      return cycle ? `color-mix(in oklch, ${base} ${Math.round(100 / (cycle + 1))}%, var(--theme-fg))` : base;
+    }
+    seen.add(item);
+    position++;
+  }
+  return `var(--usage-category-${stableHashSlot(id) + 1})`;
+}
+
+/**
+ * Pick the top N non-sentinel entities in the current view by the active chart metric
+ * (tie-broken alphabetically) so heavy entities always keep their own series and light
+ * tail entities fold into `__other__`.
+ */
+export function selectTopSeriesIds(
+  totals: ReadonlyMap<string, number>,
+  maxNamed: number = MAX_PALETTE_SLOTS,
+): Set<string> {
+  const candidates: [string, number][] = [];
+  for (const [id, total] of totals) {
+    if (total <= 0 || !id || OTHER_ENTITY_IDS.has(id)) continue;
+    candidates.push([id, total]);
+  }
+  candidates.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  return new Set(candidates.slice(0, maxNamed).map(([id]) => id));
+}
+
+/** @deprecated Prefer `entityColor` with a usage-ordered inventory. */
+export const fixedEntityColor = entityColor;
