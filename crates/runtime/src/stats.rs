@@ -1205,6 +1205,41 @@ fn format_bucket_key(raw: RawBucketKey, granularity: &str, specs: &[BucketSpec])
     }
 }
 
+fn model_unpriced_reasons(
+    model: &str,
+    usage: &UsageSum,
+    relay_catalog_missing: bool,
+) -> (Option<&'static str>, Vec<&'static str>) {
+    let mut reasons = Vec::new();
+    if usage.unpriced_tokens > 0 {
+        if relay_catalog_missing && model != "unknown" && model != "<synthetic>" {
+            reasons.push("noCatalog");
+        } else {
+            reasons.push("unknownModel");
+        }
+    }
+    if usage.partial_usage_turns > 0 || usage.usage_turns < usage.turns {
+        reasons.push("partialUsage");
+    }
+    (reasons.first().copied(), reasons)
+}
+
+#[cfg(test)]
+fn default_catalog_state(catalog: &Value) -> crate::pricing::RelayPricingCatalogState {
+    let has_relay = catalog.get("version").is_some() || catalog.get("source").is_some();
+    let synced_at = catalog
+        .get("syncedAt")
+        .and_then(Value::as_str)
+        .or_else(|| catalog.get("receivedAt").and_then(Value::as_str))
+        .map(str::to_owned);
+    crate::pricing::RelayPricingCatalogState {
+        relay_catalog_missing: false,
+        source: if has_relay { "relay" } else { "bundled" },
+        synced_at,
+        stale: false,
+    }
+}
+
 impl Supervisor {
     pub fn stats_summary(&self, range: &str, tz: &str) -> Result<Value> {
         self.stats_summary_with_bounds(range, tz, "all", None, None)
@@ -1222,9 +1257,21 @@ impl Supervisor {
     ) -> Result<Value> {
         validate_query_bounds(range, tz, start, end)?;
         validate_origin(origin)?;
+        let now = Utc::now();
         let catalog = self.model_pricing();
+        let catalog_state = self.relay_pricing_catalog_state(now);
         self.db.with(|c| {
-            summarize_origin_bounds(c, range, tz, origin, start, end, Utc::now(), &catalog)
+            summarize_origin_bounds_with_catalog_state(
+                c,
+                range,
+                tz,
+                origin,
+                start,
+                end,
+                now,
+                &catalog,
+                &catalog_state,
+            )
         })
     }
 }
@@ -1249,6 +1296,7 @@ fn summarize_origin(
 ) -> Result<Value> {
     summarize_origin_bounds(c, range, tz, origin, None, None, now, catalog)
 }
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn summarize_origin_bounds(
     c: &Connection,
@@ -1259,6 +1307,31 @@ fn summarize_origin_bounds(
     custom_end: Option<&str>,
     now: DateTime<Utc>,
     catalog: &Value,
+) -> Result<Value> {
+    let catalog_state = default_catalog_state(catalog);
+    summarize_origin_bounds_with_catalog_state(
+        c,
+        range,
+        tz,
+        origin,
+        custom_start,
+        custom_end,
+        now,
+        catalog,
+        &catalog_state,
+    )
+}
+#[allow(clippy::too_many_arguments)]
+fn summarize_origin_bounds_with_catalog_state(
+    c: &Connection,
+    range: &str,
+    tz: &str,
+    origin: &str,
+    custom_start: Option<&str>,
+    custom_end: Option<&str>,
+    now: DateTime<Utc>,
+    catalog: &Value,
+    catalog_state: &crate::pricing::RelayPricingCatalogState,
 ) -> Result<Value> {
     validate_query_bounds(range, tz, custom_start, custom_end)?;
     validate_origin(origin)?;
@@ -2048,7 +2121,16 @@ fn summarize_origin_bounds(
         "window": window_json,
         "totals": total,
         "daily": daily.into_iter().map(|(date, b)| { let mut v = json!(b); v["date"] = json!(date); v }).collect::<Vec<_>>(),
-        "byModel": by_model.into_iter().map(|(model, (b, last))| { let mut v = json!(b); v["model"] = json!(model); v["lastActivityAt"] = json!(last); v }).collect::<Vec<_>>(),
+        "byModel": by_model.into_iter().map(|(model, (b, last))| {
+            let (reason, reasons) =
+                model_unpriced_reasons(&model, &b, catalog_state.relay_catalog_missing);
+            let mut v = json!(b);
+            v["model"] = json!(model);
+            v["lastActivityAt"] = json!(last);
+            v["unpricedReason"] = json!(reason);
+            v["unpricedReasons"] = json!(reasons);
+            v
+        }).collect::<Vec<_>>(),
         "byFamily": by_family.into_iter().map(|(family, (b, last))| { let mut v = json!(b); v["family"] = json!(family); v["lastActivityAt"] = json!(last); v }).collect::<Vec<_>>(),
         "byAgent": by_agent.into_iter().map(|(agent, (b, last))| { let mut v = json!(b); v["agent"] = json!(agent); v["lastActivityAt"] = json!(last); v }).collect::<Vec<_>>(),
         "byThread": by_thread_json,
@@ -2073,7 +2155,10 @@ fn summarize_origin_bounds(
             "unknownOriginTurns": origins["unknown"].0.turns,
             "undatedTurns": undated,
             "excludedUndatedTurns": if is_finite { excluded_undated } else { 0 },
-            "excludedHistoryCopies": excluded_copies
+            "excludedHistoryCopies": excluded_copies,
+            "pricingCatalogSource": catalog_state.source,
+            "pricingCatalogSyncedAt": catalog_state.synced_at,
+            "pricingCatalogStale": catalog_state.stale
         }
     });
     if let Some(hours) = hourly {
@@ -2945,7 +3030,7 @@ mod tests {
             let now: DateTime<Utc> = "2026-11-29T18:00:00Z".parse()?;
             let res = summarize(c, "today", "UTC", now, crate::usage::pricing())?;
             let eff = &res["efficiency"][0];
-            assert_eq!(eff["model"], "claude-fable-5");
+            assert_eq!(eff["model"], "claude-fable-5-2");
             assert_eq!(eff["turns"], 5);
             assert_eq!(eff["speedTurns"], 1);
             assert_eq!(eff["excludedToolOrEmptyTurns"], 1);
@@ -3641,6 +3726,266 @@ mod tests {
             assert_eq!(summary["totals"]["failed"], 1);
             assert_eq!(summary["totals"]["interrupted"], 4);
             assert_eq!(summary["totals"]["stopped"], 4);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stats_by_model_explains_unpriced_reasons_and_bundled_gpt62_prices() -> Result<()> {
+        let (_dir, db) = db();
+        db.with(|c| {
+            // Bundled GPT-6.2 Sol (standard + long-context + fast), GPT-6.2 Astra, Claude Fable 5.2,
+            // Gemini 4 Neon, and Grok 4.7 all price without a Relay catalog.
+            let std_usage = json!({
+                "total": {"inputTokens": 100000, "cachedInputTokens": 20000, "outputTokens": 10000},
+                "last": {"inputTokens": 100000, "outputTokens": 10000}
+            });
+            let long_usage = json!({
+                "total": {"inputTokens": 300000, "cachedInputTokens": 0, "outputTokens": 10000},
+                "last": {"inputTokens": 300000, "outputTokens": 10000}
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('sol-std','thread','completed','2026-11-30T10:00:00Z','2026-11-30T10:00:10Z',1,'gpt-6.2-sol','gpt-6.2-sol','standard',?1,'owner')",
+                [std_usage.to_string()],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('sol-long','thread','completed','2026-11-30T10:01:00Z','2026-11-30T10:01:10Z',2,'gpt-6.2-sol','gpt-6.2-sol','standard',?1,'owner')",
+                [long_usage.to_string()],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('astra-fast','thread','completed','2026-11-30T10:02:00Z','2026-11-30T10:02:10Z',3,'gpt-6.2-astra','gpt-6.2-astra','fast',?1,'owner')",
+                [std_usage.to_string()],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('fable52','thread','completed','2026-11-30T10:03:00Z','2026-11-30T10:03:10Z',4,'claude-fable-5-2','claude-fable-5-2','standard',?1,'owner')",
+                [std_usage.to_string()],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('neon','thread','completed','2026-11-30T10:04:00Z','2026-11-30T10:04:10Z',5,'gemini-4-neon','gemini-4-neon','standard',?1,'owner')",
+                [std_usage.to_string()],
+            )?;
+            // Priced model with one missing-usage turn => partialUsage only.
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('grok-ok','thread','completed','2026-11-30T10:05:00Z','2026-11-30T10:05:10Z',6,'grok-4.7','grok-4.7','standard',?1,'owner')",
+                [std_usage.to_string()],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('grok-missing','thread','completed','2026-11-30T10:06:00Z','2026-11-30T10:06:10Z',7,'grok-4.7','grok-4.7','standard',NULL,'owner')",
+                [],
+            )?;
+            // Uncatalogued model with one usage turn + one missing-usage turn => noCatalog/unknownModel + partialUsage.
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('unlisted-1','thread','completed','2026-11-30T10:07:00Z','2026-11-30T10:07:10Z',8,'unlisted-gpt-7','unlisted-gpt-7','standard',?1,'owner')",
+                [std_usage.to_string()],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('unlisted-2','thread','completed','2026-11-30T10:08:00Z','2026-11-30T10:08:10Z',9,'unlisted-gpt-7','unlisted-gpt-7','standard',NULL,'owner')",
+                [],
+            )?;
+            // Model literally missing (`unknown`) must report `unknownModel` even when no Relay catalog exists.
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('no-model','thread','completed','2026-11-30T10:09:00Z','2026-11-30T10:09:10Z',10,NULL,NULL,'standard',?1,'owner')",
+                [std_usage.to_string()],
+            )?;
+
+            let now: DateTime<Utc> = "2026-11-30T12:00:00Z".parse()?;
+            let missing_catalog = crate::pricing::RelayPricingCatalogState {
+                relay_catalog_missing: true,
+                source: "bundled",
+                synced_at: None,
+                stale: true,
+            };
+            let s_missing = summarize_origin_bounds_with_catalog_state(
+                c,
+                "24h",
+                "UTC",
+                "all",
+                None,
+                None,
+                now,
+                crate::usage::pricing(),
+                &missing_catalog,
+            )?;
+            assert_eq!(s_missing["coverage"]["pricingCatalogSource"], "bundled");
+            assert_eq!(s_missing["coverage"]["pricingCatalogStale"], true);
+            let find = |summary: &Value, model: &str| {
+                summary["byModel"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["model"] == model)
+                    .unwrap()
+                    .clone()
+            };
+
+            // Bundled gpt-6.2-sol: std = 80k*$2 + 20k*$0.1 + 10k*$10 = $0.262;
+            // long (>272k) = 300k*$4 + 10k*$15 = $1.35 => total $1.612.
+            let sol = find(&s_missing, "gpt-6.2-sol");
+            assert_eq!(sol["unpricedTokens"], 0);
+            assert!(sol["unpricedReason"].is_null());
+            assert_eq!(sol["unpricedReasons"], json!([]));
+            assert!((sol["costUsd"].as_f64().unwrap() - 1.612).abs() < 1e-9);
+
+            // Bundled gpt-6.2-astra fast tier: 80k*$16 + 20k*$0.8 + 10k*$80 = $2.096.
+            let astra = find(&s_missing, "gpt-6.2-astra");
+            assert_eq!(astra["unpricedTokens"], 0);
+            assert!(astra["unpricedReason"].is_null());
+            assert!((astra["costUsd"].as_f64().unwrap() - 2.096).abs() < 1e-9);
+
+            // Bundled claude-fable-5-2 ($8/$0.2/$40) and gemini-4-neon ($3/$0.15/$15).
+            assert_eq!(find(&s_missing, "claude-fable-5-2")["unpricedTokens"], 0);
+            assert_eq!(find(&s_missing, "gemini-4-neon")["unpricedTokens"], 0);
+
+            // grok-4.7: priced tokens but missing usage on 1 turn => `partialUsage`.
+            let grok = find(&s_missing, "grok-4.7");
+            assert_eq!(grok["unpricedTokens"], 0);
+            assert_eq!(grok["unpricedReason"], "partialUsage");
+            assert_eq!(grok["unpricedReasons"], json!(["partialUsage"]));
+
+            // Unlisted model when Relay catalog is missing => `noCatalog` + `partialUsage`.
+            let unlisted = find(&s_missing, "unlisted-gpt-7");
+            assert_eq!(unlisted["unpricedTokens"], 110000);
+            assert_eq!(unlisted["unpricedReason"], "noCatalog");
+            assert_eq!(
+                unlisted["unpricedReasons"],
+                json!(["noCatalog", "partialUsage"])
+            );
+
+            // Literal `unknown` model reports `unknownModel` even when Relay catalog is missing.
+            let unknown = find(&s_missing, "unknown");
+            assert_eq!(unknown["unpricedReason"], "unknownModel");
+            assert_eq!(unknown["unpricedReasons"], json!(["unknownModel"]));
+
+            // Once a synced Relay catalog is present, an unlisted model reports `unknownModel`.
+            let synced_catalog = crate::pricing::RelayPricingCatalogState {
+                relay_catalog_missing: false,
+                source: "relay",
+                synced_at: Some("2026-11-30T11:00:00Z".into()),
+                stale: false,
+            };
+            let s_synced = summarize_origin_bounds_with_catalog_state(
+                c,
+                "24h",
+                "UTC",
+                "all",
+                None,
+                None,
+                now,
+                crate::usage::pricing(),
+                &synced_catalog,
+            )?;
+            assert_eq!(s_synced["coverage"]["pricingCatalogSource"], "relay");
+            assert_eq!(s_synced["coverage"]["pricingCatalogStale"], false);
+            let unlisted_synced = find(&s_synced, "unlisted-gpt-7");
+            assert_eq!(unlisted_synced["unpricedReason"], "unknownModel");
+            assert_eq!(
+                unlisted_synced["unpricedReasons"],
+                json!(["unknownModel", "partialUsage"])
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn stats_excludes_pre_v0149_codex_sleep_diluted_speed_and_keeps_trusted_gpt62_speed(
+    ) -> Result<()> {
+        let (_dir, db) = db();
+        db.with(|c| {
+            // Reproduces the real pre-0.14.9 Codex turn (be9be629) where 50×30m sleep waits
+            // polluted `outputTimeMs` (19.64h => 0.81 tok/s) and `decodeMs` (3.70h).
+            // Tagged `splitMethod = "streamedRequests"` => MUST be excluded as untrusted.
+            let legacy_sleep_diluted = json!({
+                "source": "codexRollout",
+                "total": {"inputTokens": 200000, "outputTokens": 57578},
+                "last": {"inputTokens": 50000, "outputTokens": 500},
+                "generationSpeed": {
+                    "splitMethod": "streamedRequests",
+                    "outputTokens": 57578,
+                    "outputTimeMs": 70703790,
+                    "llmTimeMs": 70704711,
+                    "llmRequests": 298,
+                    "decodeTokens": 4738,
+                    "decodeMs": 13312553,
+                    "firstTokenMs": 7017.72,
+                    "firstTokenRequests": 150
+                }
+            });
+            // Current v0.14.9+ Codex gpt-6.2-sol turn with `parentStreamedRequests`.
+            let trusted_sol = json!({
+                "source": "codexRollout",
+                "total": {"inputTokens": 100000, "outputTokens": 1000},
+                "last": {"inputTokens": 50000, "outputTokens": 500},
+                "generationSpeed": {
+                    "splitMethod": "parentStreamedRequests",
+                    "outputTokens": 1000,
+                    "outputTimeMs": 40000,
+                    "llmTimeMs": 40100,
+                    "llmRequests": 5,
+                    "decodeTokens": 200,
+                    "decodeMs": 4000,
+                    "firstTokenMs": 5000.0,
+                    "firstTokenRequests": 5
+                }
+            });
+            // Current v0.14.9+ Codex gpt-6.2-astra turn with `parentStreamedRequests` (~73 tok/s).
+            let trusted_astra = json!({
+                "source": "codexRollout",
+                "total": {"inputTokens": 100000, "outputTokens": 7300},
+                "last": {"inputTokens": 50000, "outputTokens": 1000},
+                "generationSpeed": {
+                    "splitMethod": "parentStreamedRequests",
+                    "outputTokens": 7300,
+                    "outputTimeMs": 100000,
+                    "llmTimeMs": 100500,
+                    "llmRequests": 10,
+                    "decodeTokens": 1000,
+                    "decodeMs": 15000,
+                    "firstTokenMs": 4400.0,
+                    "firstTokenRequests": 8
+                }
+            });
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('sol-legacy','thread','completed','2026-11-30T01:00:00Z','2026-11-30T01:10:00Z',1,'gpt-6.2-sol','gpt-6.2-sol','standard',?1,'owner')",
+                [legacy_sleep_diluted.to_string()],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('sol-trusted','thread','completed','2026-11-30T02:00:00Z','2026-11-30T02:01:00Z',2,'gpt-6.2-sol','gpt-6.2-sol','standard',?1,'owner')",
+                [trusted_sol.to_string()],
+            )?;
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,started_at,completed_at,ordinal,model,pricing_model_key,pricing_tier_key,token_usage_json,origin)
+                 VALUES ('astra-trusted','thread','completed','2026-11-30T03:00:00Z','2026-11-30T03:02:00Z',3,'gpt-6.2-astra','gpt-6.2-astra','standard',?1,'owner')",
+                [trusted_astra.to_string()],
+            )?;
+            let now: DateTime<Utc> = "2026-11-30T12:00:00Z".parse()?;
+            let res = summarize(c, "24h", "UTC", now, crate::usage::pricing())?;
+            let eff = res["efficiency"].as_array().unwrap();
+            let sol = eff.iter().find(|r| r["model"] == "gpt-6.2-sol").unwrap();
+            assert_eq!(sol["turns"], 2);
+            assert_eq!(sol["speedTurns"], 1);
+            assert_eq!(sol["excludedUntrustedTurns"], 1);
+            assert_eq!(sol["speedOutputTokens"], 1000);
+            assert_eq!(sol["speedOutputTimeMs"], 40000);
+            assert_eq!(sol["decodeTimeMs"], 4000);
+
+            let astra = eff.iter().find(|r| r["model"] == "gpt-6.2-astra").unwrap();
+            assert_eq!(astra["turns"], 1);
+            assert_eq!(astra["speedTurns"], 1);
+            assert_eq!(astra["excludedUntrustedTurns"], 0);
+            assert_eq!(astra["speedOutputTokens"], 7300);
+            assert_eq!(astra["speedOutputTimeMs"], 100000);
             Ok(())
         })
     }

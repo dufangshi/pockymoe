@@ -214,11 +214,21 @@ request counts stay null. Context-window occupancy is never billable usage.
 
 Costs reuse this Supervisor's existing pricing helper, saved user overrides,
 per-request models/times, fast mode, cache durations and long-context rates.
-Historical rows whose `pricing_model_key` or `pricing_tier_key` is `NULL` are
+Relay-connected devices sync the account reference catalog on connect/reconnect,
+on `pricing.changed` pushes, periodically while connected, and force a fresh
+snapshot (`version: null`) whenever no catalog is cached or the cached snapshot
+is at least 24 hours old; bundled prices in `config/codex-model-pricing.json`
+remain a fallback for any model absent from (or marked `unpriced` in) an older
+cached Relay snapshot, so offline or upgraded devices still price bundled models
+immediately. Historical rows whose `pricing_model_key` or `pricing_tier_key` is `NULL` are
 resolved on read against the live pricing catalog (including Relay-synced
 catalogs and local overrides) and thread fast-mode tier; models absent from the
 catalog remain unpriced (`unpricedTokens > 0`, lower-bound `≥`) and never receive
-invented prices. An owner-stopped turn with no recorded output contributes zero
+invented prices. Each `byModel[]` row also reports additive `unpricedReason` and
+`unpricedReasons` (`noCatalog` when a Relay-mode device has not yet synced a
+Relay catalog, `unknownModel` when the model lacks rates in the active catalog,
+and `partialUsage` when turns are missing or partial), and `coverage` reports
+`pricingCatalogSource`, `pricingCatalogSyncedAt`, and `pricingCatalogStale`. An owner-stopped turn with no recorded output contributes zero
 usage rather than missing/partial usage so folding it under its session's
 concrete model does not mark that model's cost incomplete.
 `costUsd` is the **known priced subtotal**. An unpriced model does not erase priced
@@ -273,6 +283,7 @@ Fields added to existing endpoints are optional when consuming older devices.
 ```ts
 export type TurnOrigin = 'owner' | 'guest' | 'agent' | 'automation' | 'unknown';
 export type ModelFamily = 'gpt' | 'claude' | 'gemini' | 'deepseek' | 'grok' | 'other';
+export type UnpricedReason = 'noCatalog' | 'unknownModel' | 'partialUsage';
 export type SeriesGranularity = '5m' | 'hour' | '6h' | 'day' | 'week' | 'month';
 export interface UsageStats {
   turns: number;
@@ -328,7 +339,12 @@ export interface StatsSummary {
   };
   daily: Array<UsageStats & { date: string; failed: number }>;
   hourly?: Array<UsageStats & { hour: number; failed: number }>;
-  byModel: Array<UsageStats & { model: string; lastActivityAt?: string | null }>;
+  byModel: Array<UsageStats & {
+    model: string;
+    lastActivityAt?: string | null;
+    unpricedReason?: UnpricedReason | null;
+    unpricedReasons?: UnpricedReason[];
+  }>;
   byFamily?: Array<UsageStats & { family: ModelFamily; lastActivityAt?: string | null }>;
   byAgent?: Array<UsageStats & { agent: string; lastActivityAt?: string | null }>;
   byThread?: Array<UsageStats & {
@@ -441,6 +457,9 @@ export interface StatsSummary {
     undatedTurns: number;
     excludedUndatedTurns: number;
     excludedHistoryCopies: number;
+    pricingCatalogSource?: 'relay' | 'bundled';
+    pricingCatalogSyncedAt?: string | null;
+    pricingCatalogStale?: boolean;
   };
 }
 export interface ThreadActivityAdditions {
