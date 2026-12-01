@@ -480,6 +480,52 @@ impl HarnessAdapter for GeminiAdapter {
 
 pub struct AntigravityAdapter;
 
+/// `agy acp` 1.5.15+ fixed `session/load` history replay completion and uses
+/// the SQLite conversation store (`conversations/<uuid>.db`). Older releases
+/// keep fork disabled unless the agent advertises native `session/fork`.
+pub(crate) const ANTIGRAVITY_STORE_FORK_MIN_VERSION: (u64, u64, u64) = (1, 5, 15);
+
+fn parse_semver_triple(version: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = match parts.next() {
+        Some(part) => part.parse::<u64>().ok()?,
+        None => 0,
+    };
+    Some((major, minor, patch))
+}
+
+pub(crate) fn antigravity_store_fork_supported(negotiated: &NegotiatedCaps) -> bool {
+    if !(negotiated.load_session || negotiated.resume) {
+        return false;
+    }
+    negotiated
+        .agent_version
+        .as_deref()
+        .and_then(parse_semver_triple)
+        .is_some_and(|version| version >= ANTIGRAVITY_STORE_FORK_MIN_VERSION)
+}
+
+pub(crate) fn antigravity_fork_unsupported_reason(negotiated: &NegotiatedCaps) -> String {
+    let (maj, min, pat) = ANTIGRAVITY_STORE_FORK_MIN_VERSION;
+    if !(negotiated.load_session || negotiated.resume) {
+        return format!(
+            "unsupported_fork: Antigravity fork requires agy {maj}.{min}.{pat} or newer with session/load support."
+        );
+    }
+    match negotiated.agent_version.as_deref() {
+        Some(version) if !version.trim().is_empty() => format!(
+            "unsupported_fork: Antigravity fork requires agy {maj}.{min}.{pat} or newer (installed: {version})."
+        ),
+        _ => format!(
+            "unsupported_fork: Antigravity fork requires agy {maj}.{min}.{pat} or newer with session/load support."
+        ),
+    }
+}
+
 impl HarnessAdapter for AntigravityAdapter {
     fn id(&self) -> &'static str {
         "antigravity"
@@ -496,6 +542,15 @@ impl HarnessAdapter for AntigravityAdapter {
         // `agy acp` does not advertise `_meta.steering`, but accepts a concurrent
         // `session/prompt` mid-turn and merges it into the running work.
         caps.turns.steer = true;
+        // `agy acp` 1.5.20 does not advertise `session/fork`; fork by cloning
+        // its SQLite conversation store when `agy` is 1.5.15+ with session load
+        // or resume (preferring native `session/fork` if a future `agy` adds it).
+        if antigravity_store_fork_supported(negotiated) {
+            caps.branching.fork = true;
+            caps.branching.fork_at = true;
+        } else if negotiated.native_fork {
+            caps.branching.fork = true;
+        }
     }
 }
 
@@ -703,5 +758,65 @@ mod fork_point_tests {
             adapter.patch_capabilities(&mut caps, &NegotiatedCaps::default());
             assert!(!caps.turns.steer, "{other}");
         }
+    }
+
+    #[test]
+    fn antigravity_enables_fork_only_for_supported_versions_with_session_load() {
+        let agy =
+            |version: Option<&str>, load: bool, resume: bool, native_fork: bool| NegotiatedCaps {
+                load_session: load,
+                resume,
+                fork: native_fork,
+                native_fork,
+                agent_version: version.map(str::to_string),
+                ..Default::default()
+            };
+
+        // Default unnegotiated caps must not advertise fork before version probe.
+        let mut caps = AgentProviderCapabilitiesDto::conversational();
+        AntigravityAdapter.patch_capabilities(&mut caps, &NegotiatedCaps::default());
+        assert!(!caps.branching.fork && !caps.branching.fork_at);
+
+        // 1.5.15+ with session/load or session/resume enables both fork and fork_at.
+        for negotiated in [
+            agy(Some("1.5.20"), true, false, false),
+            agy(Some("1.5.15"), false, true, false),
+            agy(Some("v1.6.0-rc.1"), true, true, false),
+        ] {
+            let mut caps = AgentProviderCapabilitiesDto::conversational();
+            AntigravityAdapter.patch_capabilities(&mut caps, &negotiated);
+            assert!(caps.branching.fork && caps.branching.fork_at);
+        }
+
+        // Older versions, missing/unparseable versions, or agents without load/resume stay disabled.
+        for negotiated in [
+            agy(Some("1.5.14"), true, true, false),
+            agy(Some("1.4.12"), true, true, false),
+            agy(Some("dev"), true, true, false),
+            agy(None, true, true, false),
+            agy(Some("1.5.20"), false, false, false),
+        ] {
+            let mut caps = AgentProviderCapabilitiesDto::conversational();
+            AntigravityAdapter.patch_capabilities(&mut caps, &negotiated);
+            assert!(!caps.branching.fork && !caps.branching.fork_at);
+        }
+
+        // Unsupported reason explains the exact version / load requirement.
+        let old_reason =
+            antigravity_fork_unsupported_reason(&agy(Some("1.5.14"), true, true, false));
+        assert!(old_reason.starts_with("unsupported_fork:"));
+        assert!(old_reason.contains("1.5.15") && old_reason.contains("1.5.14"));
+        let no_load_reason =
+            antigravity_fork_unsupported_reason(&agy(Some("1.5.20"), false, false, false));
+        assert!(no_load_reason.contains("session/load"));
+
+        // Future agy advertising native session/fork enables fork even without store fork.
+        let mut caps = AgentProviderCapabilitiesDto::conversational();
+        AntigravityAdapter.patch_capabilities(&mut caps, &agy(Some("1.5.14"), false, false, true));
+        assert!(caps.branching.fork && !caps.branching.fork_at);
+
+        let mut caps = AgentProviderCapabilitiesDto::conversational();
+        AntigravityAdapter.patch_capabilities(&mut caps, &agy(Some("2.0.0"), true, true, true));
+        assert!(caps.branching.fork && caps.branching.fork_at);
     }
 }
