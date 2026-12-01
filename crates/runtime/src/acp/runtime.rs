@@ -133,6 +133,8 @@ struct LiveSession {
     dsh_projections: serde_json::Map<String, Value>,
     /// Commands and the run-mode lock from the last bridge session read.
     dsh_session: Value,
+    /// Bridge failures and version warnings already logged for this session.
+    dsh_logged_errors: std::collections::HashSet<String>,
     /// Thread title last given to the DSH session.
     dsh_title: Option<String>,
     dsh_running: bool,
@@ -939,6 +941,7 @@ impl AcpRuntime {
             harness_info,
             dsh_projections: Default::default(),
             dsh_session: Value::Null,
+            dsh_logged_errors: Default::default(),
             dsh_title: None,
             dsh_running: false,
             dsh_env_preset,
@@ -966,6 +969,7 @@ impl AcpRuntime {
             active_subagents: HashMap::new(),
             load: LoadRecord::from_intent(),
         };
+        Self::log_dsh_diagnostics(&mut live);
         Self::apply_product_mode(&live.process.clone(), &mut live).await?;
         startup_process.0 = None;
         Ok((scoped, live))
@@ -1640,6 +1644,18 @@ impl AcpRuntime {
             live.dsh_projections.extend(projections.clone());
         }
         live.dsh_session = super::deepseek::session_meta(state);
+        Self::log_dsh_diagnostics(live);
+    }
+
+    fn log_dsh_diagnostics(live: &mut LiveSession) {
+        if let Some(hello) = live.harness_info.as_ref() {
+            super::deepseek::log_diagnostics_once(
+                &mut live.dsh_logged_errors,
+                &live.session_id,
+                hello,
+                &live.dsh_session,
+            );
+        }
     }
 
     async fn apply_live_settings(
@@ -3910,6 +3926,7 @@ impl AgentRuntime for AcpRuntime {
                 harness_info: None,
                 dsh_projections: Default::default(),
                 dsh_session: Value::Null,
+                dsh_logged_errors: Default::default(),
                 dsh_title: None,
                 dsh_running: false,
                 dsh_env_preset: None,
@@ -4428,6 +4445,7 @@ impl AgentRuntime for AcpRuntime {
             }
             *info = snapshot;
         }
+        Self::log_dsh_diagnostics(live);
         let harness = super::deepseek::harness_view(
             live.harness_info.as_ref().unwrap_or(&Value::Null),
             &live.dsh_projections,

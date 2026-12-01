@@ -369,6 +369,70 @@ describe('DeepSeek Harness plugin controls', () => {
     expect(screen.getByRole('dialog', { name: 'Why it is unavailable' })).toHaveTextContent('web bundle failed');
     expect(screen.queryByRole('button', { name: 'Open console' })).toBeNull();
   });
+
+  it('reports unavailable DSH parts in plain words with raw error details and retry', async () => {
+    const recovered = live({ commands: [{ name: 'purge', description: 'Purge caches', hint: 'status' }] });
+    const runHarnessAction = vi.fn(async () => ({ result: null, harness: recovered }));
+    panel(
+      {
+        ...live({ commands: [] }),
+        runModes: [],
+        plugins: [
+          { id: 'loader-1', name: 'dsh-base', module: 'dsh-base', description: '', enabled: true, active: true, readOnly: 'unmanaged' },
+        ],
+        errors: {
+          commands: { endpoint: 'commands/list', message: 'Peer is missing or disposed (assertPeerLive)', code: 'FORBIDDEN' },
+          plugins: { endpoint: 'pluginManager/listPlugins', message: 'FORBIDDEN: owner peer required', code: 'FORBIDDEN' },
+          bundles: { endpoint: 'pluginManager/listBundles', message: 'Service not registered', code: 'NOT_FOUND' },
+          providers: { endpoint: 'llm/listConfigurableProviders', message: 'Upstream timeout', code: null },
+          runModes: { endpoint: 'agentPresets/list', message: 'Preset index unreadable', code: null },
+          permissionPresets: { endpoint: 'permissionPresets/catalog', message: 'Permission catalog unavailable', code: null },
+        },
+      },
+      runHarnessAction,
+    );
+
+    const commandsSection = await screen.findByRole('region', { name: 'Commands' });
+    expect(commandsSection).toHaveTextContent('Session commands are unavailable right now.');
+    expect(screen.getByText('Plugin toggles are unavailable right now; showing loaded modules only.')).toBeVisible();
+    expect(screen.getByText('Bundle list is unavailable right now.')).toBeVisible();
+    expect(screen.getByText('Model provider list is unavailable right now.')).toBeVisible();
+    expect(screen.getByText('Run modes are unavailable right now.')).toBeVisible();
+    expect(screen.getByText('Permission presets are unavailable right now.')).toBeVisible();
+
+    // Opening the Commands mark shows plain words, the raw DSH error in small type, and Retry.
+    fireEvent.click(within(commandsSection).getByRole('button', { name: 'Why it is unavailable' }));
+    const bubble = screen.getByRole('dialog', { name: 'Why it is unavailable' });
+    expect(bubble).toHaveTextContent(/gateway contract changed/i);
+    expect(bubble).toHaveTextContent('commands/list [FORBIDDEN]: Peer is missing or disposed (assertPeerLive)');
+
+    fireEvent.click(within(bubble).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(runHarnessAction).toHaveBeenCalledWith({ kind: 'refresh' }));
+    expect(await screen.findByText('/purge')).toBeInTheDocument();
+  });
+
+  it('warns when the installed DSH version is newer than the tested bridge range', async () => {
+    panel(
+      {
+        ...live({}),
+        version: '0.2.9-rc.1',
+        gatewayContract: 'peer-required',
+        compatibility: {
+          status: 'newer',
+          testedMin: '0.2.0-rc.2',
+          testedMax: '0.2.2-rc.5',
+          testedRange: '0.2.0-rc.2 – 0.2.2-rc.5',
+          gatewayContract: 'peer-required',
+        },
+      },
+      vi.fn(),
+    );
+    expect(await screen.findByText('DSH 0.2.9-rc.1 is newer than this bridge’s tested range.')).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Why it is unavailable' }));
+    const bubble = screen.getByRole('dialog', { name: 'Why it is unavailable' });
+    expect(bubble).toHaveTextContent(/0\.2\.0-rc\.2 – 0\.2\.2-rc\.5/);
+    expect(bubble).toHaveTextContent('Installed DSH 0.2.9-rc.1 · tested 0.2.0-rc.2 – 0.2.2-rc.5 · gateway peer-required');
+  });
 });
 
 describe('DeepSeek Harness workbench panel', () => {

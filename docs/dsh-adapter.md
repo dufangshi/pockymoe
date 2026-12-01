@@ -1,6 +1,6 @@
 # DSH（DeepSeek Harness）接入：bridge 架构、差异与路线图
 
-适配基线为 npm `@deepseek-ai/dsh@0.2.0-rc.2`，源码对照 `dsh-v0.1.5-rc.1` 与 `0.2.1-alpha.1`。升级 DSH 时至少覆盖当前 latest 与下一个 alpha。
+适配验证范围为 npm `@deepseek-ai/dsh@0.2.0-rc.2 – 0.2.2-rc.5`（实测 `0.2.0-rc.2`、`0.2.1-rc.2`、`0.2.2-rc.5`）。升级 DSH 时至少覆盖基线 `0.2.0-rc.2`、当前 latest 与下一个 prerelease。
 
 ## 结论
 
@@ -18,6 +18,14 @@ DSH 本身是 Cordis 全插件平台，但它**刻意把 ACP 定为“仅自动�
    - 设置 → 插件 可以关闭它；本机没装 `dsh` 时显示为不可用。
 
 bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调用 DSH 自己 Web 客户端使用的 `@Remote` 方法（`commands`、`goals`、`permissionPresets`、`pluginManager`、`llm`），通过 `agentPresets` 绑定运行模式，并订阅 DSH 自己的 session projection。它不改 DSH 内核。
+
+**网关 Peer 契约与错误上报：**
+
+- DSH `0.2.0` 的 `typertGateway` 提供 `operatorPeer()` 默认值（`operator-default` 契约）；Web 组合存在 `connection.operator` 时直接传入，纯 ACP 模式省略 `peer`。
+- DSH `0.2.1+` 移除了 `operatorPeer()`，要求每次 `typertGateway.invoke()` 都显式携带活跃的 `PeerScope`（`peer-required` 契约）。bridge 优先调用 `connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' })`（与 DSH Web 客户端一致，不索取高于 `owner` 的主体，且不截留 `$events` 交互流），其次复用 `connection.browserPeer`，无 `connection` 的纯 ACP 组合则构造同生命周期的本机 `owner` `PeerScope` 并在 `dispose` 时中止。
+- DSH `0.2.2+` 从 `agents` 移除了 `roots()` 与 `isOwnedBy()`，改为由 `subagents.rootOf(agent)` 解析根会话与子代理归属；bridge 同时兼容 `0.2.0–0.2.1` 与 `0.2.2+` 的会话树接口。
+- `snapshot` 与 `session` 不再静默吞掉失败的 `@Remote` 调用，而是按模块把失败记录在 `errors` 中：面板用通俗说明 + `ErrorMark`（含 DSH 原始错误详情与重试）展示不可用项，Supervisor 对每个会话的每一类错误只记一次日志（不随轮询刷屏）。
+- bridge 启动时把已安装的 DSH 版本与已验证范围（`0.2.0-rc.2 – 0.2.2-rc.5`）和网关契约一并写入 `hello.compatibility`；若高于已验证范围，Supervisor 记一次警告日志，面板给出升级提示，而不是静默退化。
 
 插件系统是 Supervisor 的扩展点：
 

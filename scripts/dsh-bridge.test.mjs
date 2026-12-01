@@ -529,7 +529,7 @@ test('model-call usage is reported for the root session, subagents included', as
     const onEvent = dsh.listeners.get('session/event');
     const usage = { inputTokens: 10, outputTokens: 5, cacheReadTokens: 90 };
     onEvent(child.session, { type: 'assistant/message', seq: 4, data: { usage } });
-    assert.deepEqual(await next(), { event: 'usage', sessionId: 'session-1', reportId: 'child-session:4', usage });
+    assert.deepEqual(await next(), { event: 'usage', sessionId: 'session-1', reportId: 'child-session:4', parent: false, usage });
     // Other events and messages without usage report nothing.
     onEvent(dsh.agent.session, { type: 'tool/result', seq: 5, data: {} });
     onEvent(dsh.agent.session, { type: 'assistant/message', seq: 6, data: {} });
@@ -655,4 +655,242 @@ test('context follows native replacement and waits for usage on a changed route'
   assert.equal(compacted.pressure.projectedTokens, 55);
   assert.equal(compacted.nodes.some(n => n.path), false);
   assert.deepEqual(compacted.nodes.map(n => n.seq), [1, 5]);
+});
+
+test('gateway contract adapts between DSH 0.2.0 (operator-default) and 0.2.1+ (peer-required)', async () => {
+  const {
+    createRemoteInvoker,
+    detectGatewayContract,
+  } = await import('../crates/runtime/src/acp/deepseek-bridge.mjs');
+
+  // 1. DSH 0.2.0 native composition: connection.operator + gateway.operatorPeer()
+  const calls020 = [];
+  const opPeer = { id: 'op-020' };
+  const ctx020Native = {
+    get: name => ({
+      typertGateway: {
+        operatorPeer: () => opPeer,
+        invoke: async req => { calls020.push(req); return 'ok-020-native'; },
+      },
+      connection: { operator: opPeer },
+    })[name],
+  };
+  assert.equal(detectGatewayContract(ctx020Native), 'operator-default');
+  const inv020Native = createRemoteInvoker(ctx020Native);
+  assert.equal(await inv020Native.invoke('commands', 'list', { agentId: 's1' }), 'ok-020-native');
+  assert.equal(calls020[0].peer, opPeer);
+  inv020Native.dispose();
+
+  // 2. DSH 0.2.0 plain ACP: gateway.operatorPeer() without connection omits peer
+  const calls020Plain = [];
+  const ctx020Plain = {
+    get: name => ({
+      typertGateway: {
+        operatorPeer: () => ({ id: 'default-op' }),
+        invoke: async req => { calls020Plain.push(req); return 'ok-020-plain'; },
+      },
+    })[name],
+  };
+  assert.equal(detectGatewayContract(ctx020Plain), 'operator-default');
+  const inv020Plain = createRemoteInvoker(ctx020Plain);
+  assert.equal(await inv020Plain.invoke('pluginManager', 'listPlugins', {}), 'ok-020-plain');
+  assert.equal(Object.hasOwn(calls020Plain[0], 'peer'), false);
+  inv020Plain.dispose();
+
+  // 3. DSH 0.2.1+ native composition: connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' })
+  const createdPeers = [];
+  const calls021 = [];
+  let peerDisposed = 0;
+  const ctx021Native = {
+    get: name => ({
+      typertGateway: {
+        invoke: async req => {
+          if (!req.peer || req.peer.signal?.aborted) throw new Error('Peer is missing or disposed');
+          if (req.peer.principal?.kind !== 'owner') throw new Error('Owner principal required');
+          calls021.push(req);
+          return 'ok-021-native';
+        },
+      },
+      connection: {
+        createPeer: opts => {
+          createdPeers.push(opts);
+          const ac = new AbortController();
+          return {
+            id: 'peer-1',
+            principal: opts.principal,
+            interactions: opts.interactions,
+            signal: ac.signal,
+            dispose: async () => { peerDisposed += 1; ac.abort(); },
+          };
+        },
+      },
+    })[name],
+  };
+  assert.equal(detectGatewayContract(ctx021Native), 'peer-required');
+  const inv021Native = createRemoteInvoker(ctx021Native);
+  assert.equal(await inv021Native.invoke('commands', 'list', { agentId: 's1' }), 'ok-021-native');
+  assert.equal(await inv021Native.invoke('pluginManager', 'listPlugins', {}), 'ok-021-native');
+  assert.equal(createdPeers.length, 1, 'reuses one live owner peer per session');
+  assert.deepEqual(createdPeers[0], { principal: { kind: 'owner' }, interactions: 'none' });
+  assert.equal(calls021[0].peer, calls021[1].peer);
+  inv021Native.dispose();
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(peerDisposed, 1, 'disposing the invoker disposes its owned peer');
+  await assert.rejects(() => inv021Native.invoke('commands', 'list', {}), /disposed/);
+
+  // 4. DSH 0.2.1+ with browserPeer only (no createPeer)
+  const acBrowser = new AbortController();
+  const browserPeer = { id: 'bp', principal: { kind: 'owner' }, signal: acBrowser.signal };
+  const callsBrowser = [];
+  const ctx021Browser = {
+    get: name => ({
+      typertGateway: { invoke: async req => { callsBrowser.push(req); return 'ok-browser'; } },
+      connection: { browserPeer },
+    })[name],
+  };
+  assert.equal(detectGatewayContract(ctx021Browser), 'peer-required');
+  const invBrowser = createRemoteInvoker(ctx021Browser);
+  assert.equal(await invBrowser.invoke('llm', 'listConfigurableProviders', {}), 'ok-browser');
+  assert.equal(callsBrowser[0].peer, browserPeer);
+  invBrowser.dispose();
+
+  // 5. DSH 0.2.1+ plain ACP (no connection): Cordis-lifetime owner fallback PeerScope
+  const calls021Plain = [];
+  const ctx021Plain = {
+    get: name => ({
+      typertGateway: {
+        invoke: async req => {
+          if (!req.peer || req.peer.signal?.aborted) throw new Error('Peer missing or aborted');
+          calls021Plain.push(req);
+          return 'ok-021-plain';
+        },
+      },
+    })[name],
+  };
+  assert.equal(detectGatewayContract(ctx021Plain), 'peer-required');
+  const inv021Plain = createRemoteInvoker(ctx021Plain);
+  assert.equal(await inv021Plain.invoke('permissionPresets', 'catalog', {}), 'ok-021-plain');
+  assert.deepEqual(calls021Plain[0].peer.principal, { kind: 'owner' });
+  assert.equal(calls021Plain[0].peer.interactions, 'none');
+  assert.equal(calls021Plain[0].peer.signal.aborted, false);
+  const fallbackPeer = calls021Plain[0].peer;
+  inv021Plain.dispose();
+  assert.equal(fallbackPeer.signal.aborted, true, 'disposing aborts the fallback owner peer');
+});
+
+test('failed remote calls are reported in snapshot and session instead of failing silently', async () => {
+  const { server, port, connection } = await supervisor();
+  const dsh = fakeDsh({
+    typertGateway: {
+      invoke: async ({ namespace, method, peer }) => {
+        assert.deepEqual(peer.principal, { kind: 'owner' });
+        if (namespace === 'pluginManager' && method === 'listPlugins') {
+          const err = new Error('Peer is missing or disposed for pluginManager/listPlugins');
+          err.code = 'FORBIDDEN';
+          throw err;
+        }
+        if (namespace === 'commands' && method === 'list') {
+          throw new Error('commands service denied peer');
+        }
+        if (namespace === 'permissionPresets') return { options: [{ value: 'workspace-write' }], defaultPreset: 'workspace-write' };
+        if (namespace === 'pluginManager' && method === 'listBundles') {
+          return [{ name: '@test/bundle', version: '1.0.0', meta: { description: { en: 'Bundle text' } }, enabled: true }];
+        }
+        return [];
+      },
+    },
+  });
+  try {
+    apply(dsh.ctx, { port, token: 't' });
+    dsh.ready();
+    const socket = await connection;
+    const next = lines(socket);
+    const { hello } = await next();
+    assert.equal(hello.gatewayContract, 'peer-required');
+    assert.deepEqual(hello.errors.plugins, {
+      endpoint: 'pluginManager/listPlugins',
+      message: 'Peer is missing or disposed for pluginManager/listPlugins',
+      code: 'FORBIDDEN',
+    });
+    assert.equal(hello.errors.bundles, undefined);
+    assert.equal(hello.bundles[0].description, 'Bundle text');
+
+    socket.write(JSON.stringify({ id: 1, method: 'session', params: { sessionId: 'session-1' } }) + '\n');
+    const session = (await next()).result;
+    assert.equal(session.commands, null);
+    assert.deepEqual(session.errors.commands, {
+      endpoint: 'commands/list',
+      message: 'commands service denied peer',
+      code: null,
+    });
+  } finally { await stop(server, dsh); }
+});
+
+test('version check classifies tested, newer, older and unknown DSH releases', async () => {
+  const {
+    checkVersionCompatibility,
+    compareSemver,
+    TESTED_VERSION_MAX,
+    TESTED_VERSION_MIN,
+  } = await import('../crates/runtime/src/acp/deepseek-bridge.mjs');
+
+  assert.equal(compareSemver('0.2.0-rc.2', '0.2.1-rc.2'), -1);
+  assert.equal(compareSemver('0.2.2-rc.5', '0.2.2-rc.5'), 0);
+  assert.equal(compareSemver('0.2.2', '0.2.2-rc.5'), 1);
+  assert.equal(compareSemver('0.2.3-alpha.1', '0.2.2-rc.5'), 1);
+  assert.equal(compareSemver('not-a-version', '0.2.2-rc.5'), null);
+
+  assert.equal(checkVersionCompatibility(TESTED_VERSION_MIN, 'operator-default').status, 'supported');
+  assert.equal(checkVersionCompatibility('0.2.1-rc.2', 'peer-required').status, 'supported');
+  assert.equal(checkVersionCompatibility(TESTED_VERSION_MAX, 'peer-required').status, 'supported');
+  assert.equal(checkVersionCompatibility('0.2.2', 'peer-required').status, 'newer');
+  assert.equal(checkVersionCompatibility('0.2.3-alpha.1', 'peer-required').status, 'newer');
+  assert.equal(checkVersionCompatibility('0.3.0', 'peer-required').status, 'newer');
+  assert.equal(checkVersionCompatibility('0.1.9', 'operator-default').status, 'older');
+  assert.equal(checkVersionCompatibility(null, 'peer-required').status, 'unknown');
+});
+
+test('DSH 0.2.2+ subagents.rootOf resolves root and child agents without agents.roots or isOwnedBy', async () => {
+  const { server, port, connection } = await supervisor();
+  const rootAgent = { id: 'session-1', status: 'idle', session: { id: 'session-1', header: { origin: 'acp' } } };
+  const childAgent = { id: 'child-1', status: 'idle', session: { id: 'child-session', header: { origin: 'subagent' } } };
+  const byId = new Map([['session-1', rootAgent], ['child-1', childAgent]]);
+  const dsh = fakeDsh({
+    agents: {
+      list: () => [rootAgent, childAgent],
+      get: id => byId.get(id),
+    },
+    subagents: {
+      rootOf: agent => {
+        if (agent === rootAgent || agent === childAgent) return rootAgent;
+        throw new Error('not live');
+      },
+    },
+  });
+  try {
+    apply(dsh.ctx, { port, token: 't' });
+    dsh.ready();
+    const socket = await connection;
+    const next = lines(socket);
+    await next();
+    // Root status follows subagent activity via subagents.rootOf.
+    const status = dsh.listeners.get('agent/status');
+    status({ agent: rootAgent, status: 'running' });
+    assert.deepEqual(await next(), { event: 'status', sessionId: 'session-1', status: 'running' });
+    childAgent.status = 'running';
+    status({ agent: rootAgent, status: 'idle' });
+    childAgent.status = 'idle';
+    status({ agent: childAgent, status: 'idle' });
+    assert.deepEqual(await next(), { event: 'status', sessionId: 'session-1', status: 'idle' });
+    // Child usage attributes to root session.
+    const onEvent = dsh.listeners.get('session/event');
+    const usage = { inputTokens: 12, outputTokens: 6 };
+    onEvent(childAgent.session, { type: 'assistant/message', seq: 2, data: { usage } });
+    assert.deepEqual(await next(), { event: 'usage', sessionId: 'session-1', reportId: 'child-session:2', parent: false, usage });
+    // Session lookup works for root and rejects child.
+    socket.write(JSON.stringify({ id: 1, method: 'session', params: { sessionId: 'session-1' } }) + '\n');
+    assert.equal((await next()).result.running, false);
+    socket.write(JSON.stringify({ id: 2, method: 'session', params: { sessionId: 'child-1' } }) + '\n');
+    assert.match((await next()).error.message, /not live/);
+  } finally { await stop(server, dsh); }
 });

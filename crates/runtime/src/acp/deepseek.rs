@@ -690,6 +690,8 @@ pub(super) fn catalog_view(hello: &Value) -> Value {
         "kind": "dsh",
         "version": hello["version"],
         "profile": hello["profile"],
+        "gatewayContract": hello["gatewayContract"],
+        "compatibility": hello["compatibility"],
         "composition": hello["composition"],
         "compositionError": hello["compositionError"],
         "runModes": hello["runModes"],
@@ -698,17 +700,18 @@ pub(super) fn catalog_view(hello: &Value) -> Value {
 }
 
 /// Panel metadata from a bridge `session` reply: the session's commands
-/// (built-in and plugin-registered) and whether its run mode is fixed.
+/// (built-in and plugin-registered), any call errors, and whether its run mode is fixed.
 pub(super) fn session_meta(state: &Value) -> Value {
     json!({
         "presetLocked": state["presetLocked"].as_bool().unwrap_or(true),
         // Null when DSH could not list them: unknown, not "none".
         "commands": state["commands"].as_array().map(|commands| Value::Array(commands.clone())).unwrap_or(Value::Null),
+        "errors": state["errors"].as_object().cloned().map(Value::Object).unwrap_or_else(|| json!({})),
     })
 }
 
 /// Panel metadata: the startup snapshot without the model catalog (served by
-/// the model list) plus this session's live projection views.
+/// the model list) plus this session's live projection views and merged errors.
 pub(super) fn harness_view(
     hello: &Value,
     projections: &serde_json::Map<String, Value>,
@@ -719,6 +722,17 @@ pub(super) fn harness_view(
     if let Some(object) = view.as_object_mut() {
         object.remove("models");
         object.insert("kind".into(), json!("dsh"));
+        let mut errors = object
+            .get("errors")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(session_errors) = meta["errors"].as_object() {
+            for (key, value) in session_errors {
+                errors.insert(key.clone(), value.clone());
+            }
+        }
+        object.insert("errors".into(), Value::Object(errors));
         object.insert(
             "session".into(),
             json!({
@@ -730,6 +744,128 @@ pub(super) fn harness_view(
         );
     }
     view
+}
+
+/// Diagnostics extracted from a DSH bridge snapshot and session reply,
+/// deduplicated per session so repeated polls do not spam logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BridgeDiagnostic {
+    VersionNewer {
+        version: String,
+        tested_range: String,
+        gateway_contract: String,
+    },
+    CallFailed {
+        part: String,
+        endpoint: String,
+        code: Option<String>,
+        message: String,
+    },
+}
+
+pub(super) fn collect_new_diagnostics(
+    logged: &mut std::collections::HashSet<String>,
+    hello: &Value,
+    meta: &Value,
+) -> Vec<BridgeDiagnostic> {
+    let mut fresh = Vec::new();
+    if hello["compatibility"]["status"].as_str() == Some("newer") {
+        let version = hello["version"].as_str().unwrap_or("unknown").to_string();
+        let tested_range = hello["compatibility"]["testedRange"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string();
+        let gateway_contract = hello["gatewayContract"]
+            .as_str()
+            .or_else(|| hello["compatibility"]["gatewayContract"].as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        if logged.insert(format!("version-newer:{version}")) {
+            fresh.push(BridgeDiagnostic::VersionNewer {
+                version,
+                tested_range,
+                gateway_contract,
+            });
+        }
+    }
+    for source in [&hello["errors"], &meta["errors"]] {
+        let Some(map) = source.as_object() else {
+            continue;
+        };
+        let mut parts: Vec<(&String, &Value)> = map.iter().collect();
+        parts.sort_by_key(|(part, _)| *part);
+        for (part, entry) in parts {
+            let Some(message) = entry["message"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            else {
+                continue;
+            };
+            let endpoint = entry["endpoint"]
+                .as_str()
+                .unwrap_or(part.as_str())
+                .to_string();
+            let code = entry["code"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            if logged.insert(format!("error:{part}:{message}")) {
+                fresh.push(BridgeDiagnostic::CallFailed {
+                    part: part.clone(),
+                    endpoint,
+                    code,
+                    message: message.to_string(),
+                });
+            }
+        }
+    }
+    fresh
+}
+
+/// Log each distinct DSH bridge error and version warning once per session.
+pub(super) fn log_diagnostics_once(
+    logged: &mut std::collections::HashSet<String>,
+    session_id: &str,
+    hello: &Value,
+    meta: &Value,
+) {
+    let dsh_version = hello["version"].as_str().unwrap_or("unknown");
+    let gateway_contract = hello["gatewayContract"].as_str().unwrap_or("unknown");
+    for diag in collect_new_diagnostics(logged, hello, meta) {
+        match diag {
+            BridgeDiagnostic::VersionNewer {
+                version,
+                tested_range,
+                gateway_contract,
+            } => {
+                tracing::warn!(
+                    session_id,
+                    dsh_version = %version,
+                    tested_range = %tested_range,
+                    gateway_contract = %gateway_contract,
+                    "DSH version is newer than the bridge's tested range"
+                );
+            }
+            BridgeDiagnostic::CallFailed {
+                part,
+                endpoint,
+                code,
+                message,
+            } => {
+                tracing::warn!(
+                    session_id,
+                    dsh_version,
+                    gateway_contract,
+                    part = %part,
+                    endpoint = %endpoint,
+                    code = code.as_deref().unwrap_or(""),
+                    error = %message,
+                    "DSH bridge call failed"
+                );
+            }
+        }
+    }
 }
 
 /// DSH permission preset (sandbox + approval) for the product policy.
@@ -1305,5 +1441,127 @@ mod tests {
             BridgeEvent::parse(&json!({"event":"unknown","sessionId":"s"})),
             None
         );
+    }
+
+    #[test]
+    fn harness_view_merges_snapshot_and_session_errors_and_compatibility() {
+        let hello = json!({
+            "version": "0.2.9-rc.1",
+            "profile": "acp",
+            "gatewayContract": "peer-required",
+            "compatibility": {
+                "status": "newer",
+                "testedMin": "0.2.0-rc.2",
+                "testedMax": "0.2.2-rc.5",
+                "testedRange": "0.2.0-rc.2 – 0.2.2-rc.5",
+                "gatewayContract": "peer-required"
+            },
+            "models": [{"id": "hidden-from-harness-view"}],
+            "errors": {
+                "plugins": {
+                    "endpoint": "pluginManager/listPlugins",
+                    "message": "Peer rejected",
+                    "code": "FORBIDDEN"
+                }
+            }
+        });
+        let meta = session_meta(&json!({
+            "presetLocked": false,
+            "commands": null,
+            "errors": {
+                "commands": {
+                    "endpoint": "commands/list",
+                    "message": "commands denied",
+                    "code": null
+                }
+            }
+        }));
+        let view = harness_view(&hello, &serde_json::Map::new(), &meta, false);
+        assert!(view.get("models").is_none());
+        assert_eq!(view["gatewayContract"], "peer-required");
+        assert_eq!(view["compatibility"]["status"], "newer");
+        assert_eq!(view["errors"]["plugins"]["code"], "FORBIDDEN");
+        assert_eq!(view["errors"]["commands"]["message"], "commands denied");
+        assert!(view["session"]["commands"].is_null());
+
+        let catalog = catalog_view(&hello);
+        assert_eq!(catalog["gatewayContract"], "peer-required");
+        assert_eq!(catalog["compatibility"]["status"], "newer");
+    }
+
+    #[test]
+    fn diagnostics_deduplicate_per_session_across_repeated_polls() {
+        let mut logged = std::collections::HashSet::new();
+        let hello = json!({
+            "version": "0.2.9-rc.1",
+            "gatewayContract": "peer-required",
+            "compatibility": {
+                "status": "newer",
+                "testedRange": "0.2.0-rc.2 – 0.2.2-rc.5",
+                "gatewayContract": "peer-required"
+            },
+            "errors": {
+                "plugins": {
+                    "endpoint": "pluginManager/listPlugins",
+                    "message": "peer missing",
+                    "code": "FORBIDDEN"
+                }
+            }
+        });
+        let meta = session_meta(&json!({
+            "errors": {
+                "commands": {
+                    "endpoint": "commands/list",
+                    "message": "commands failed",
+                    "code": null
+                }
+            }
+        }));
+        let first = collect_new_diagnostics(&mut logged, &hello, &meta);
+        assert_eq!(first.len(), 3);
+        assert!(matches!(
+            &first[0],
+            BridgeDiagnostic::VersionNewer { version, .. } if version == "0.2.9-rc.1"
+        ));
+        assert!(matches!(
+            &first[1],
+            BridgeDiagnostic::CallFailed { part, .. } if part == "plugins"
+        ));
+        assert!(matches!(
+            &first[2],
+            BridgeDiagnostic::CallFailed { part, .. } if part == "commands"
+        ));
+
+        // Repeated polls with identical failures emit nothing new.
+        assert!(collect_new_diagnostics(&mut logged, &hello, &meta).is_empty());
+
+        // A newly appearing failure later in the session IS logged once.
+        let later_hello = json!({
+            "version": "0.2.9-rc.1",
+            "gatewayContract": "peer-required",
+            "compatibility": {
+                "status": "newer",
+                "testedRange": "0.2.0-rc.2 – 0.2.2-rc.5"
+            },
+            "errors": {
+                "plugins": {
+                    "endpoint": "pluginManager/listPlugins",
+                    "message": "peer missing",
+                    "code": "FORBIDDEN"
+                },
+                "bundles": {
+                    "endpoint": "pluginManager/listBundles",
+                    "message": "bundle store locked",
+                    "code": null
+                }
+            }
+        });
+        let second = collect_new_diagnostics(&mut logged, &later_hello, &meta);
+        assert_eq!(second.len(), 1);
+        assert!(matches!(
+            &second[0],
+            BridgeDiagnostic::CallFailed { part, .. } if part == "bundles"
+        ));
+        assert!(collect_new_diagnostics(&mut logged, &later_hello, &meta).is_empty());
     }
 }
