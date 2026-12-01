@@ -127,6 +127,7 @@ struct LiveSession {
     process: Arc<AcpProcess>,
     isolated_claude: Option<isolated_claude::Route>,
     codex_bridge: Option<Arc<super::codex_bridge::CodexBridge>>,
+    antigravity_data_dir: Option<PathBuf>,
     dsh: Option<Arc<super::deepseek::Bridge>>,
     harness_info: Option<Value>,
     /// Latest DSH projection views (`plan`, `goal`, `todos`, `permissions`, `agentPreset`).
@@ -933,10 +934,20 @@ impl AcpRuntime {
         let dsh_route = boot_model
             .filter(|model| dsh.is_some() && super::deepseek::route(model).is_some())
             .map(str::to_string);
+        let antigravity_data_dir = (def.id == "antigravity" && !isolated).then(|| {
+            let home = extra_env
+                .iter()
+                .rev()
+                .find(|(key, _)| *key == "HOME")
+                .map(|(_, value)| PathBuf::from(value))
+                .unwrap_or_else(crate::config::home_dir);
+            super::antigravity_fork::resolve_app_data_dir(&server_command, &home)
+        });
         let mut live = LiveSession {
             process,
             isolated_claude,
             codex_bridge,
+            antigravity_data_dir,
             dsh,
             harness_info,
             dsh_projections: Default::default(),
@@ -2108,6 +2119,42 @@ impl AgentRuntime for AcpRuntime {
                 adapter_for(&id).patch_capabilities(&mut caps, &NegotiatedCaps::default());
                 caps
             })
+    }
+
+    fn session_negotiated_caps(
+        &self,
+        agent_id: Option<&str>,
+        session_id: &str,
+    ) -> AgentProviderCapabilitiesDto {
+        if let Ok(sessions) = self.inner.sessions.try_lock() {
+            if let Some(live) = sessions
+                .values()
+                .find(|live| session_ids_match(&process_session_id(live), session_id))
+            {
+                let mut caps = AgentProviderCapabilitiesDto::conversational();
+                adapter_for(&live.adapter_id).patch_capabilities(&mut caps, &live.negotiated);
+                if let Some(info) = &live.harness_info {
+                    super::deepseek::patch_capabilities(&mut caps, info, &live.dsh_session);
+                }
+                apply_config_option_caps(&mut caps, &live.config_options);
+                isolated_capabilities::restrict(&mut caps, live.process.execution.is_some());
+                return caps;
+            }
+        }
+        self.negotiated_caps(agent_id)
+    }
+
+    fn fork_unsupported_reason(&self, session_id: &str) -> Option<String> {
+        let sessions = self.inner.sessions.try_lock().ok()?;
+        let live = sessions
+            .values()
+            .find(|live| session_ids_match(&process_session_id(live), session_id))?;
+        if live.adapter_id == "antigravity" && !live.negotiated.fork {
+            return Some(super::adapter::antigravity_fork_unsupported_reason(
+                &live.negotiated,
+            ));
+        }
+        None
     }
 
     fn toolbox(&self, agent_id: Option<&str>) -> Vec<ToolboxItemDto> {
@@ -3777,6 +3824,7 @@ impl AgentRuntime for AcpRuntime {
         let (
             process,
             codex_bridge,
+            antigravity_data_dir,
             dsh,
             raw_session,
             cwd,
@@ -3806,11 +3854,18 @@ impl AgentRuntime for AcpRuntime {
                 "unsupported_environment_fork: create a child thread to retain isolation"
             );
             if !live.negotiated.fork {
+                if live.adapter_id == "antigravity" {
+                    bail!(
+                        "{}",
+                        super::adapter::antigravity_fork_unsupported_reason(&live.negotiated)
+                    );
+                }
                 bail!("this harness does not support session/fork");
             }
             (
                 live.process.clone(),
                 live.codex_bridge.clone(),
+                live.antigravity_data_dir.clone(),
                 live.dsh.clone(),
                 live.session_id.clone(),
                 live.cwd.clone(),
@@ -3874,6 +3929,30 @@ impl AgentRuntime for AcpRuntime {
                 release_source: true,
             });
         }
+        if adapter_id == "antigravity"
+            && !(rollback_count == 0 && negotiated.native_fork)
+            && super::adapter::antigravity_store_fork_supported(&negotiated)
+        {
+            let data_dir = antigravity_data_dir
+                .ok_or_else(|| anyhow!("Antigravity conversation directory is unavailable"))?;
+            let point = point.clone();
+            let source_id = raw_session.clone();
+            let id = tokio::task::spawn_blocking(move || {
+                super::antigravity_fork::fork_conversation(&data_dir, &source_id, &point)
+            })
+            .await
+            .context("Antigravity fork worker panicked")??;
+            // Leave the fork unloaded so resume_session starts a fresh `agy acp`
+            // with the new thread's own Pockymoe environment and calls `session/load`.
+            return Ok(ForkResult {
+                session: StartSessionResult {
+                    provider_session_id: Self::scoped_id(&adapter_id, &id),
+                    model,
+                    reasoning_effort: effort,
+                },
+                release_source: false,
+            });
+        }
         let adapter = adapter_for(&adapter_id);
         let fork_meta = match (rollback_count, point.reply.as_ref()) {
             (0, _) => None,
@@ -3922,6 +4001,7 @@ impl AgentRuntime for AcpRuntime {
                 process,
                 isolated_claude: None,
                 codex_bridge,
+                antigravity_data_dir,
                 dsh: None,
                 harness_info: None,
                 dsh_projections: Default::default(),

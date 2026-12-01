@@ -439,6 +439,9 @@ impl AgentRuntime for ProtocolRouter {
         self.remember(&result.provider_session_id, backend, protocol);
         Ok(result)
     }
+    fn fork_unsupported_reason(&self, session_id: &str) -> Option<String> {
+        self.session(session_id).fork_unsupported_reason(session_id)
+    }
     async fn fork_session_at(&self, session_id: &str, point: &ForkPoint) -> Result<ForkResult> {
         let backend = self.session(session_id);
         let result = backend.fork_session_at(session_id, point).await?;

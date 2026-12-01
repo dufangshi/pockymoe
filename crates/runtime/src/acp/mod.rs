@@ -1,4 +1,5 @@
 mod adapter;
+pub(crate) mod antigravity_fork;
 mod capabilities;
 pub(crate) mod catalog;
 mod claude_background;

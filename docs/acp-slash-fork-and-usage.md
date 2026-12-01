@@ -29,6 +29,7 @@ and navigating between fork panels cannot clear an in-flight operation lock.
 | Codex | Yes | Yes | Native Codex app-server in a short-lived process |
 | Claude Code | Yes | Yes (claude-agent-acp 0.86.0+) | Standard ACP `session/fork`; a historical fork adds a fork point to `_meta` |
 | DeepSeek Harness | Yes | Yes (Web console composition) | DSH's own seeded fork through the in-process bridge |
+| Antigravity | Yes (`agy` 1.5.15+) | Yes (`agy` 1.5.15+) | Online SQLite snapshot of `conversations/<id>.db`, then ACP `session/load` (prefers native `session/fork` if advertised) |
 | Grok Build | Yes | No | `_x.ai/session/fork`, then ACP `session/load` |
 
 Codex ACP currently does not implement `session/fork`. Pockymoe starts a
@@ -60,11 +61,31 @@ the source's process (the source loads again on its next use), so the fork opens
 in its own process. `forkAt` needs DSH's composed process (agents and session
 query); the bridge reports it in its `hello` features.
 
+`agy acp` (verified on 1.5.20) exposes `session/load` and `session/resume`, not
+`session/fork`. For `agy` 1.5.15 or newer advertising `session/load` or
+`session/resume` (the release that fixed `session/load` history replay
+completion), Pockymoe snapshots the source conversation's WAL-mode SQLite store
+(`<app-data-dir>/conversations/<uuid>.db`) read-only via SQLite's online backup
+API into an atomic staging file, validates the schema and `step_format = 0`,
+rewrites the 36-byte `cascade_id` and `trajectory_id` UUIDs in place, copies
+`brain/<uuid>` artifacts (excluding `.system_generated/logs` and symlinks), and
+leaves the source `agy acp` process running while the fork loads independently
+via `session/load` on first use. For a selected-turn fork, Pockymoe resolves the
+cutoff step by matching the turn's final `PLANNER_RESPONSE` text and occurrence
+(falling back to grouping `USER_INPUT` steps by distinct `execution_id` so
+mid-turn concurrent steers stay inside their turn), deletes later steps, and
+filters and compacts `gen_metadata` and `executor_metadata` to match. Shared
+index files (`conversation_summaries.db`, `jetbox_summaries_proto.pb`) are left
+untouched for `agy` to update itself. Older `agy` versions keep `fork` and
+`forkAt` disabled and return an `unsupported_fork` reason if called directly; if
+a future `agy` release advertises native ACP `session/fork`, latest-thread forks
+use it directly.
+
 Fork and prompt take an exclusive operation lock on the source session. Forks
 inherit product settings, receive a new provider session ID and local thread,
 and can be loaded after a supervisor restart. `forkAt` is advertised separately
-from latest fork; Grok and older Claude adapters do not show a historical-fork
-action they cannot perform.
+from latest fork; Grok and older Claude or Antigravity adapters do not show a
+historical-fork action they cannot perform.
 
 ## Fork from a reply
 

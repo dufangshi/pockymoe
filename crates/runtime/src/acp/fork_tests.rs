@@ -239,3 +239,362 @@ async fn native_codex_fork_writer_handoff() {
     child.shutdown().await.unwrap();
     source.shutdown().await.unwrap();
 }
+
+const SCRIPTED_AGY_FORK_AGENT: &str = r#"
+import json, os, sqlite3, sys, uuid
+
+version = sys.argv[1]
+load_cap = sys.argv[2] == "1"
+native_fork_cap = sys.argv[3] == "1"
+gemini_dir = None
+app_data = "antigravity-cli"
+i = 4
+while i < len(sys.argv):
+    if sys.argv[i] == "--gemini-dir" and i + 1 < len(sys.argv):
+        gemini_dir = sys.argv[i + 1]
+        i += 2
+    elif sys.argv[i] == "--app-data-dir" and i + 1 < len(sys.argv):
+        app_data = sys.argv[i + 1]
+        i += 2
+    else:
+        i += 1
+
+data_dir = os.path.join(gemini_dir, app_data)
+conv_dir = os.path.join(data_dir, "conversations")
+os.makedirs(conv_dir, exist_ok=True)
+
+def varint(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7f
+        v >>= 7
+        if v:
+            b |= 0x80
+        out.append(b)
+        if not v:
+            break
+    return bytes(out)
+
+def pb_varint(field, v):
+    return varint((field << 3) | 0) + varint(v)
+
+def pb_bytes(field, data):
+    return varint((field << 3) | 2) + varint(len(data)) + data
+
+def seed_db(sid):
+    tid = str(uuid.uuid4())
+    inv1 = str(uuid.uuid4())
+    inv2 = str(uuid.uuid4())
+    path = os.path.join(conv_dir, f"{sid}.db")
+    conn = sqlite3.connect(path)
+    conn.executescript("""
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE trajectory_meta (trajectory_id TEXT PRIMARY KEY, cascade_id TEXT, trajectory_type INTEGER, source INTEGER);
+        CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0, has_subtrajectory NUMERIC NOT NULL DEFAULT false, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+        CREATE TABLE parent_references (idx INTEGER PRIMARY KEY, data BLOB);
+        CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY DEFAULT 'main', data BLOB);
+        CREATE TABLE battle_mode_infos (idx INTEGER PRIMARY KEY, data BLOB);
+    """)
+    conn.execute("INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)", (tid, sid))
+    conn.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (pb_bytes(6, sid.encode()),))
+    def smeta(inv):
+        return pb_bytes(12, inv.encode()) + pb_bytes(20, pb_bytes(1, tid.encode()) + pb_bytes(4, sid.encode()))
+    def upay(text):
+        return pb_varint(1, 14) + pb_bytes(5, sid.encode()) + pb_bytes(19, pb_bytes(2, text.encode()))
+    def ppay(text):
+        return pb_varint(1, 15) + pb_bytes(5, sid.encode()) + pb_bytes(20, pb_bytes(1, text.encode()) + pb_bytes(8, text.encode()))
+    conn.execute("INSERT INTO steps(idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, ?, ?)", (smeta(inv1), upay("TURN1")))
+    conn.execute("INSERT INTO steps(idx, step_type, status, metadata, step_payload) VALUES (1, 15, 3, ?, ?)", (smeta(inv1), ppay("OK1")))
+    conn.execute("INSERT INTO steps(idx, step_type, status, metadata, step_payload) VALUES (2, 14, 3, ?, ?)", (smeta(inv2), upay("TURN2")))
+    conn.execute("INSERT INTO steps(idx, step_type, status, metadata, step_payload) VALUES (3, 15, 3, ?, ?)", (smeta(inv2), ppay("OK2")))
+    conn.execute("INSERT INTO gen_metadata VALUES (0, ?, 0), (1, ?, 0)", (
+        pb_bytes(2, varint(1)) + pb_bytes(4, inv1.encode()),
+        pb_bytes(2, varint(3)) + pb_bytes(4, inv2.encode()),
+    ))
+    conn.execute("INSERT INTO executor_metadata VALUES (0, ?), (1, ?)", (
+        pb_varint(3, 1) + pb_bytes(9, inv1.encode()),
+        pb_varint(3, 3) + pb_bytes(9, inv2.encode()),
+    ))
+    conn.commit()
+    return conn  # keep WAL handle open like a live agy acp process
+
+open_conns = []
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        sess_caps = {}
+        if load_cap:
+            sess_caps["load"] = {}
+            sess_caps["resume"] = {}
+        if native_fork_cap:
+            sess_caps["fork"] = {}
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": load_cap, "sessionCapabilities": sess_caps},
+            "agentInfo": {"name": "Antigravity ACP Server", "version": version},
+        }})
+    elif method == "session/new":
+        sid = str(uuid.uuid4())
+        open_conns.append(seed_db(sid))
+        send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}})
+    elif method == "session/load":
+        sid = params["sessionId"]
+        db = os.path.join(conv_dir, f"{sid}.db")
+        if not os.path.isfile(db):
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32002, "message": "not found"}})
+        else:
+            c = sqlite3.connect(db)
+            cid = c.execute("SELECT cascade_id FROM trajectory_meta").fetchone()[0]
+            steps = c.execute("SELECT COUNT(*) FROM steps").fetchone()[0]
+            c.close()
+            if cid != sid:
+                send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32603, "message": f"cascade mismatch {cid} != {sid}"}})
+            else:
+                send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid, "_loadedSteps": steps}})
+    elif method == "session/fork":
+        if not native_fork_cap:
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "Method not found: session/fork"}})
+        else:
+            new_sid = "native-fork-" + str(uuid.uuid4())
+            with open(os.path.join(data_dir, "native-fork-called"), "w") as f:
+                f.write(new_sid)
+            send({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": new_sid}})
+    elif rid is not None:
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+"#;
+
+fn antigravity_fork_fixture_def(
+    dir: &std::path::Path,
+    version: &str,
+    load_cap: bool,
+    native_fork_cap: bool,
+) -> (AcpAgentDef, std::path::PathBuf) {
+    let script = dir.join(format!(
+        "agy_fork_{version}_{load_cap}_{native_fork_cap}.py"
+    ));
+    std::fs::write(&script, SCRIPTED_AGY_FORK_AGENT).unwrap();
+    let gemini_dir = dir.join("gemini");
+    let python = which::which("python3").unwrap();
+    let command = shell_words::join([
+        python.to_str().unwrap(),
+        script.to_str().unwrap(),
+        version,
+        if load_cap { "1" } else { "0" },
+        if native_fork_cap { "1" } else { "0" },
+        "--gemini-dir",
+        gemini_dir.to_str().unwrap(),
+        "--app-data-dir",
+        "antigravity-cli",
+    ]);
+    let def = AcpAgentDef {
+        id: "antigravity".into(),
+        display_name: "Antigravity fork fixture".into(),
+        description: String::new(),
+        transport: "native".into(),
+        base_command: command.clone(),
+        server_command: command,
+        install_command: None,
+        model_list_command: None,
+        sign_in_command: None,
+    };
+    (def, gemini_dir.join("antigravity-cli"))
+}
+
+#[tokio::test]
+async fn antigravity_store_fork_whole_and_at_turn_and_independent_load() {
+    let dir = tempfile::tempdir().unwrap();
+    let (def, data_dir) = antigravity_fork_fixture_def(dir.path(), "1.5.20", true, false);
+    let runtime = AcpRuntime::bound(Provider::Acp, "antigravity", 5_000);
+    let cwd = dir.path().to_str().unwrap();
+
+    let (source_id, source) = runtime
+        .spawn_session(&def, cwd, ProductSessionPolicy::default(), None, None, None)
+        .await
+        .unwrap();
+    let _source_cleanup = StartupProcess(Some(source.process.clone()));
+    runtime
+        .inner
+        .sessions
+        .lock()
+        .await
+        .insert(source_id.clone(), source);
+
+    let caps = runtime
+        .session_capabilities(Some("antigravity"), &source_id)
+        .await
+        .unwrap()
+        .effective_capabilities
+        .unwrap();
+    assert!(caps.branching.fork && caps.branching.fork_at);
+    let neg_caps = runtime.session_negotiated_caps(Some("antigravity"), &source_id);
+    assert!(neg_caps.branching.fork && neg_caps.branching.fork_at);
+
+    // 1. Whole-thread fork while source WAL writer stays alive.
+    let full = runtime
+        .fork_session_at(&source_id, &crate::actor::ForkPoint::default())
+        .await
+        .unwrap();
+    assert!(!full.release_source);
+    assert!(!runtime.session_loaded(&full.session.provider_session_id));
+    let full_raw = full.session.provider_session_id.split_once("::").unwrap().1;
+    let (_, loaded_full) = runtime
+        .spawn_session(
+            &def,
+            cwd,
+            ProductSessionPolicy::default(),
+            Some(full_raw),
+            None,
+            None,
+        )
+        .await
+        .expect("fresh agy acp process must session/load cloned whole conversation");
+    let _full_cleanup = StartupProcess(Some(loaded_full.process.clone()));
+
+    let full_db = rusqlite::Connection::open(
+        data_dir
+            .join("conversations")
+            .join(format!("{full_raw}.db")),
+    )
+    .unwrap();
+    let full_steps: i64 = full_db
+        .query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(full_steps, 4);
+
+    // 2. Fork at turn 1 (keeps steps 0, 1; drops steps 2, 3 and turn-2 metadata).
+    let turn1 = runtime
+        .fork_session_at(
+            &source_id,
+            &crate::actor::ForkPoint {
+                rollback_count: 1,
+                reply: Some(crate::actor::ForkReply {
+                    message_id: None,
+                    text: "OK1".into(),
+                    occurrence: 1,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+    let turn1_raw = turn1
+        .session
+        .provider_session_id
+        .split_once("::")
+        .unwrap()
+        .1;
+    let (_, loaded_turn1) = runtime
+        .spawn_session(
+            &def,
+            cwd,
+            ProductSessionPolicy::default(),
+            Some(turn1_raw),
+            None,
+            None,
+        )
+        .await
+        .expect("fresh agy acp process must session/load truncated turn-1 conversation");
+    let _t1_cleanup = StartupProcess(Some(loaded_turn1.process.clone()));
+
+    let t1_db = rusqlite::Connection::open(
+        data_dir
+            .join("conversations")
+            .join(format!("{turn1_raw}.db")),
+    )
+    .unwrap();
+    let t1_steps: i64 = t1_db
+        .query_row("SELECT COUNT(*) FROM steps", [], |r| r.get(0))
+        .unwrap();
+    let t1_gens: i64 = t1_db
+        .query_row("SELECT COUNT(*) FROM gen_metadata", [], |r| r.get(0))
+        .unwrap();
+    let t1_execs: i64 = t1_db
+        .query_row("SELECT COUNT(*) FROM executor_metadata", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!((t1_steps, t1_gens, t1_execs), (2, 1, 1));
+}
+
+#[tokio::test]
+async fn antigravity_older_version_disables_fork_with_reason() {
+    let dir = tempfile::tempdir().unwrap();
+    let (def, _data_dir) = antigravity_fork_fixture_def(dir.path(), "1.5.14", true, false);
+    let runtime = AcpRuntime::bound(Provider::Acp, "antigravity", 5_000);
+    let cwd = dir.path().to_str().unwrap();
+
+    let (source_id, source) = runtime
+        .spawn_session(&def, cwd, ProductSessionPolicy::default(), None, None, None)
+        .await
+        .unwrap();
+    let _source_cleanup = StartupProcess(Some(source.process.clone()));
+    runtime
+        .inner
+        .sessions
+        .lock()
+        .await
+        .insert(source_id.clone(), source);
+
+    let caps = runtime
+        .session_capabilities(Some("antigravity"), &source_id)
+        .await
+        .unwrap()
+        .effective_capabilities
+        .unwrap();
+    assert!(!caps.branching.fork && !caps.branching.fork_at);
+
+    let reason = runtime
+        .fork_unsupported_reason(&source_id)
+        .expect("older agy must report why fork is disabled");
+    assert!(
+        reason.contains("1.5.15") && reason.contains("1.5.14"),
+        "{reason}"
+    );
+
+    let err = runtime
+        .fork_session_at(&source_id, &crate::actor::ForkPoint::default())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported_fork") && err.to_string().contains("1.5.14"),
+        "{err:#}"
+    );
+}
+
+#[tokio::test]
+async fn antigravity_prefers_native_session_fork_when_future_agy_advertises_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (def, data_dir) = antigravity_fork_fixture_def(dir.path(), "2.0.0", true, true);
+    let runtime = AcpRuntime::bound(Provider::Acp, "antigravity", 5_000);
+    let cwd = dir.path().to_str().unwrap();
+
+    let (source_id, source) = runtime
+        .spawn_session(&def, cwd, ProductSessionPolicy::default(), None, None, None)
+        .await
+        .unwrap();
+    let _source_cleanup = StartupProcess(Some(source.process.clone()));
+    runtime
+        .inner
+        .sessions
+        .lock()
+        .await
+        .insert(source_id.clone(), source);
+
+    let fork = runtime
+        .fork_session_at(&source_id, &crate::actor::ForkPoint::default())
+        .await
+        .unwrap();
+    assert!(fork
+        .session
+        .provider_session_id
+        .starts_with("antigravity::native-fork-"));
+    assert!(data_dir.join("native-fork-called").is_file());
+}
