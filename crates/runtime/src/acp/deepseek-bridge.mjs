@@ -13,8 +13,13 @@ import { dirname, join } from 'node:path';
 export const name = 'remote-codex-bridge';
 export const inject = ['llm', 'appReady'];
 
-const PROTOCOL = 1;
+export const PROTOCOL = 1;
+// DSH release range verified against the bridge's gateway and service contracts.
+export const TESTED_VERSION_MIN = '0.2.0-rc.2';
+export const TESTED_VERSION_MAX = '0.2.2-rc.5';
+export const TESTED_VERSION_RANGE = `${TESTED_VERSION_MIN} – ${TESTED_VERSION_MAX}`;
 const MAX_LINE = 1 << 20;
+const MAX_ERROR_MESSAGE = 500;
 const STREAM_FLUSH_MS = 40;
 const PROJECTIONS = ['plan', 'goal', 'todos', 'permissions', 'agentPreset'];
 const CONTEXT_PROJECTIONS = ['contextBreakdown', 'contextPressure'];
@@ -45,6 +50,7 @@ const SETTINGS = {
 export function apply(ctx, config) {
   const inspectContext = config.contextInspection === true;
   const contextReader = createContextReader(ctx);
+  const invoker = createRemoteInvoker(ctx);
   let socket = null;
   let questionId = 0;
   const questions = new Map();
@@ -53,31 +59,61 @@ export function apply(ctx, config) {
   const send = message => {
     if (socket && !socket.destroyed) socket.write(JSON.stringify(message) + '\n');
   };
-  const root = agent => ctx.get('agents')?.roots().includes(agent) ?? false;
-  // Ownership is direct-only; walk it so background subagents keep a session busy.
-  const live = () => {
+  // DSH 0.2.0 – 0.2.1 expose root/ownership on `agents` (`roots()`, `isOwnedBy()`).
+  // DSH 0.2.2+ moved subagent ancestry onto `subagents.rootOf(agent)` and removed
+  // both methods from `agents`.
+  const liveList = () => {
     const agents = ctx.get('agents');
-    return typeof agents?.list === 'function' && typeof agents.isOwnedBy === 'function'
-      ? { list: agents.list(), owns: (owner, id) => agents.isOwnedBy(id, owner) }
-      : { list: [], owns: () => false };
+    if (typeof agents?.list === 'function') return agents.list();
+    if (typeof agents?.roots === 'function') return agents.roots();
+    return [];
   };
   const rootOf = agent => {
-    const { list, owns } = live();
-    for (let current = agent, depth = 0; current && depth < 32; depth += 1) {
-      if (root(current)) return current;
-      current = list.find(candidate => owns(candidate, current.id));
+    if (!agent) return undefined;
+    const agents = ctx.get('agents');
+    if (!agents) return undefined;
+    const subagents = ctx.get('subagents');
+    if (typeof subagents?.rootOf === 'function') {
+      try {
+        const top = subagents.rootOf(agent);
+        if (top && (typeof agents.get !== 'function' || agents.get(top.id) === top)) return top;
+      } catch { /* not live or unowned delegated child */ }
+      return undefined;
     }
-    return undefined;
-  };
-  const running = (top, changedAgent, changedStatus) => {
-    const { list, owns } = live();
-    const family = [top];
-    for (let index = 0; index < family.length; index += 1) {
-      for (const candidate of list) {
-        if (!family.includes(candidate) && owns(family[index], candidate.id)) family.push(candidate);
+    if (typeof agents.roots === 'function') {
+      const topLevel = agents.roots();
+      const list = liveList();
+      const owns = typeof agents.isOwnedBy === 'function'
+        ? (owner, id) => agents.isOwnedBy(id, owner)
+        : () => false;
+      for (let current = agent, depth = 0; current && depth < 32; depth += 1) {
+        if (topLevel.includes(current)) return current;
+        current = list.find(candidate => owns(candidate, current.id));
       }
+      return undefined;
     }
-    return family.some(member => (member === changedAgent ? changedStatus : member.status) === 'running');
+    const isLive = typeof agents.get === 'function'
+      ? agents.get(agent.id) === agent
+      : liveList().includes(agent);
+    if (!isLive || agent.session?.header?.origin === 'subagent') return undefined;
+    return agent;
+  };
+  const roots = () => {
+    const agents = ctx.get('agents');
+    if (!agents) return [];
+    if (typeof agents.roots === 'function') return agents.roots();
+    return liveList().filter(candidate => rootOf(candidate) === candidate);
+  };
+  const root = agent => Boolean(agent && rootOf(agent) === agent);
+  const running = (top, changedAgent, changedStatus) => {
+    const family = new Set([top]);
+    for (const candidate of liveList()) {
+      if (candidate === top || rootOf(candidate) === top) family.add(candidate);
+    }
+    for (const member of family) {
+      if ((member === changedAgent ? changedStatus : member.status) === 'running') return true;
+    }
+    return false;
   };
   // Run modes: the native Web composition moves model tools into agent presets,
   // and ACP creates agents without one. Bind before the session is published.
@@ -99,7 +135,7 @@ export function apply(ctx, config) {
   ctx.on('session/event', (session, event) => {
     const usage = event?.type === 'assistant/message' ? event.data?.usage : undefined;
     if (!usage) return;
-    const owner = live().list.find(agent => agent.session === session);
+    const owner = liveList().find(agent => agent.session === session);
     const top = owner && rootOf(owner);
     if (!top) return;
     usageReports += 1;
@@ -155,7 +191,7 @@ export function apply(ctx, config) {
     if (top) report(top, agent, status);
   });
   ctx.on('agent/disposed', ({ agent }) => {
-    for (const top of ctx.get('agents')?.roots() ?? []) if (top !== agent) report(top, agent, 'idle');
+    for (const top of roots()) if (top !== agent) report(top, agent, 'idle');
   });
   ctx.inject(['sessionProjections'], projectionCtx => {
     projectionCtx.sessionProjections.onChanged((session, key) => {
@@ -164,7 +200,7 @@ export function apply(ctx, config) {
       if (!changed.has(session)) queueMicrotask(() => {
         const keys = [...(changed.get(session) ?? [])];
         changed.delete(session);
-        const agent = ctx.get('agents')?.roots().find(candidate => candidate.session === session);
+        const agent = roots().find(candidate => candidate.session === session);
         if (!agent) return;
         const { values } = projectionCtx.sessionProjections.snapshot(session, keys);
         for (const [key, value] of Object.entries(values)) {
@@ -223,7 +259,7 @@ export function apply(ctx, config) {
   });
 
   const dispose = ctx.appReady.onReady(() => {
-    void snapshot(ctx).then(data => {
+    void snapshot(ctx, invoker).then(data => {
       socket = connect({ host: '127.0.0.1', port: config.port });
       // Decode across reads: a split UTF-8 character must not become U+FFFD.
       socket.setEncoding('utf8');
@@ -255,6 +291,7 @@ export function apply(ctx, config) {
   });
   ctx.on('dispose', () => {
     dispose();
+    invoker.dispose();
     socket?.destroy();
     void consoleServer?.then(server => server.shutdown(), () => {});
   });
@@ -288,7 +325,7 @@ export function apply(ctx, config) {
           content: Object.freeze([Object.freeze({ type: 'text', text: params.prompt })]) }));
         return { outcome: 'injected' };
       }
-      case 'snapshot': return snapshot(ctx);
+      case 'snapshot': return snapshot(ctx, invoker);
       case 'session': return session(params.sessionId);
       case 'context': return inspectContext ? contextReader(liveRoot(params.sessionId)) : null;
       case 'invoke': {
@@ -298,17 +335,17 @@ export function apply(ctx, config) {
           throw new Error(`${params.args.name} is an application bundle; the ACP profile cannot switch it`);
         }
         if (MUTATIONS.has(endpoint)) backupProfile(ctx);
-        return remote(ctx, params.namespace, params.method, params.args ?? {});
+        return invoker.invoke(params.namespace, params.method, params.args ?? {});
       }
       case 'command': {
         // Any command DSH registered for this session, including plugin commands.
         const line = String(params.line ?? '').trim();
         const name = COMMAND.exec(line)?.[1];
-        const registered = await remote(ctx, 'commands', 'list', { agentId: params.sessionId });
+        const registered = await invoker.invoke('commands', 'list', { agentId: params.sessionId });
         if (!name || !registered.some(command => command.name === name)) {
           throw new Error(`DSH has no command ${line.split(/\s/)[0] || line}`);
         }
-        return remote(ctx, 'commands', 'execute', { agentId: params.sessionId, line, submittedAttachments: [] });
+        return invoker.invoke('commands', 'execute', { agentId: params.sessionId, line, submittedAttachments: [] });
       }
       case 'selectPreset': {
         const registry = ctx.get('agentPresets');
@@ -342,15 +379,23 @@ export function apply(ctx, config) {
     const agent = liveRoot(sessionId);
     const projector = ctx.get('sessionProjections');
     const projections = projector?.snapshot(agent.session, PROJECTIONS).values ?? {};
-    // Unknown (null) rather than empty when DSH cannot list them right now.
-    const commands = await remote(ctx, 'commands', 'list', { agentId: sessionId }).catch(() => null);
+    const errors = {};
+    // Unknown (null) rather than empty when DSH cannot list them right now;
+    // record the reason so the Supervisor and panel report it instead of failing quietly.
+    let commands = null;
+    try {
+      commands = await invoker.invoke('commands', 'list', { agentId: sessionId });
+    } catch (error) {
+      errors.commands = remoteErrorInfo('commands/list', error);
+    }
     return {
       projections,
       running: running(agent),
       presetLocked: projector ? turnStarted(projector, agent) : true,
       commands: commands?.map(({ name, description, input }) => ({
         name, description: description ?? '', hint: input?.hint ?? null,
-      })),
+      })) ?? null,
+      errors,
     };
   }
 
@@ -586,37 +631,230 @@ async function forkSeed(events, boundary) {
   }
 }
 
-async function remote(ctx, namespace, method, args = {}) {
+// Gateway Peer contracts spoken by this bridge:
+// - 'peer-required' (DSH >= 0.2.1): `typertGateway.invoke` requires an explicit
+//   live `PeerScope` (`assertPeerLive`), matching DSH's own Web client
+//   (`connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' })`,
+//   or `connection.browserPeer`). Using `interactions: 'none'` keeps the unary-only
+//   bridge from claiming forwarded `$events` waterfall streams.
+// - 'operator-default' (DSH 0.2.0): `typertGateway.operatorPeer()` supplies the
+//   default operator Peer (or `connection.operator` when Connection is mounted).
+export function detectGatewayContract(ctx) {
   const gateway = ctx.get('typertGateway');
-  if (!gateway) throw new Error('DSH Remote gateway is unavailable');
-  return gateway.invoke({ namespace, method, args });
+  if (!gateway || typeof gateway.invoke !== 'function') return 'unavailable';
+  const connection = ctx.get('connection');
+  if (typeof connection?.createPeer === 'function' || isLivePeerScope(connection?.browserPeer)) {
+    return 'peer-required';
+  }
+  if (typeof gateway.operatorPeer === 'function' || (connection?.operator && !isLivePeerScope(connection.operator))) {
+    return 'operator-default';
+  }
+  return 'peer-required';
 }
 
-async function snapshot(ctx) {
-  const optional = promise => promise.catch(() => null);
+function isLivePeerScope(candidate) {
+  return Boolean(
+    candidate
+    && typeof candidate === 'object'
+    && candidate.signal
+    && candidate.signal.aborted !== true
+    && candidate.principal
+    && typeof candidate.principal.kind === 'string',
+  );
+}
+
+/**
+ * Create a Remote caller that adapts to DSH's 0.2.0 (`operator-default`) and
+ * 0.2.1+ (`peer-required`) Typert Gateway contracts without ever granting more
+ * than the local owner principal (`{ kind: 'owner' }`).
+ */
+export function createRemoteInvoker(ctx) {
+  let ownedPeer = null;
+  let fallbackController = null;
+  let fallbackPeer = null;
+  let disposed = false;
+
+  const peerFor = (contract) => {
+    const connection = ctx.get('connection');
+    if (contract === 'operator-default') {
+      // Match DSH 0.2.0's Web client (`connection.operator`); omit when absent
+      // so `gateway.operatorPeer()` provides its own in-process operator scope.
+      return connection?.operator ? { peer: connection.operator } : {};
+    }
+    if (disposed) throw new Error('Pockymoe DSH bridge peer has been disposed');
+    if (typeof connection?.createPeer === 'function') {
+      if (!isLivePeerScope(ownedPeer)) {
+        ownedPeer = connection.createPeer({
+          principal: Object.freeze({ kind: 'owner' }),
+          interactions: 'none',
+        });
+      }
+      return { peer: ownedPeer };
+    }
+    if (isLivePeerScope(connection?.browserPeer)) {
+      return { peer: connection.browserPeer };
+    }
+    // Plain ACP composition mounts `typertGateway` without `connection`. Build
+    // a Cordis-lifetime owner PeerScope (`interactions: 'none'`) matching DSH's Peer.
+    if (!fallbackPeer || fallbackController?.signal.aborted) {
+      fallbackController = new AbortController();
+      const signal = fallbackController.signal;
+      fallbackPeer = Object.freeze({
+        id: randomUUID(),
+        ctx,
+        principal: Object.freeze({ kind: 'owner' }),
+        interactions: 'none',
+        signal,
+        dispose: async () => {
+          if (!fallbackController.signal.aborted) {
+            fallbackController.abort(new Error('Pockymoe DSH bridge peer disposed'));
+          }
+        },
+      });
+    }
+    return { peer: fallbackPeer };
+  };
+
+  return {
+    contract: () => detectGatewayContract(ctx),
+    async invoke(namespace, method, args = {}) {
+      const gateway = ctx.get('typertGateway');
+      if (!gateway || typeof gateway.invoke !== 'function') {
+        throw new Error('DSH Remote gateway is unavailable');
+      }
+      const contract = detectGatewayContract(ctx);
+      return gateway.invoke({ namespace, method, args, ...peerFor(contract) });
+    },
+    dispose() {
+      disposed = true;
+      const peer = ownedPeer;
+      ownedPeer = null;
+      if (typeof peer?.dispose === 'function') {
+        void Promise.resolve().then(() => peer.dispose()).catch(() => {});
+      }
+      if (fallbackController && !fallbackController.signal.aborted) {
+        fallbackController.abort(new Error('Pockymoe DSH bridge peer disposed'));
+      }
+      fallbackPeer = null;
+      fallbackController = null;
+    },
+  };
+}
+
+/** Format a failed Remote or service call as a bounded, secret-free diagnostic. */
+export function remoteErrorInfo(endpoint, error) {
+  const raw = String(error?.message ?? error ?? 'Unknown DSH error').trim() || 'Unknown DSH error';
+  const message = raw.length > MAX_ERROR_MESSAGE ? `${raw.slice(0, MAX_ERROR_MESSAGE)}…` : raw;
+  const code = typeof error?.code === 'string' && error.code.trim() ? error.code.trim() : null;
+  return { endpoint, message, code };
+}
+
+function parseSemver(version) {
+  if (typeof version !== 'string') return null;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version.trim());
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    pre: match[4] ? match[4].split('.').map(part => (/^\d+$/.test(part) ? Number(part) : part)) : [],
+  };
+}
+
+/** Standard SemVer 2.0.0 comparison (-1, 0, 1); returns null if either input is unparseable. */
+export function compareSemver(left, right) {
+  const a = parseSemver(left);
+  const b = parseSemver(right);
+  if (!a || !b) return null;
+  for (const key of ['major', 'minor', 'patch']) {
+    if (a[key] !== b[key]) return a[key] < b[key] ? -1 : 1;
+  }
+  if (a.pre.length === 0 && b.pre.length === 0) return 0;
+  if (a.pre.length === 0) return 1;
+  if (b.pre.length === 0) return -1;
+  const len = Math.max(a.pre.length, b.pre.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= a.pre.length) return -1;
+    if (i >= b.pre.length) return 1;
+    const x = a.pre[i];
+    const y = b.pre[i];
+    if (x === y) continue;
+    if (typeof x === 'number' && typeof y === 'number') return x < y ? -1 : 1;
+    if (typeof x === 'number') return -1;
+    if (typeof y === 'number') return 1;
+    return x < y ? -1 : 1;
+  }
+  return 0;
+}
+
+/** Classify the running DSH version against the bridge's tested release range. */
+export function checkVersionCompatibility(version, gatewayContract) {
+  const base = {
+    testedMin: TESTED_VERSION_MIN,
+    testedMax: TESTED_VERSION_MAX,
+    testedRange: TESTED_VERSION_RANGE,
+    gatewayContract,
+  };
+  const aboveMax = compareSemver(version, TESTED_VERSION_MAX);
+  const belowMin = compareSemver(version, TESTED_VERSION_MIN);
+  if (aboveMax === null || belowMin === null) return { status: 'unknown', ...base };
+  if (aboveMax > 0) return { status: 'newer', ...base };
+  if (belowMin < 0) return { status: 'older', ...base };
+  return { status: 'supported', ...base };
+}
+
+function displayText(value, fallback = '') {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object') {
+    if (typeof value.en === 'string') return value.en;
+    if (typeof value.default === 'string') return value.default;
+    const first = Object.values(value).find(entry => typeof entry === 'string');
+    if (typeof first === 'string') return first;
+  }
+  return fallback;
+}
+
+export async function snapshot(ctx, invoker = createRemoteInvoker(ctx), version = dshVersion()) {
+  const errors = {};
+  const capture = (part, endpoint, promise) => promise.then(
+    value => value,
+    error => {
+      errors[part] = remoteErrorInfo(endpoint, error);
+      return null;
+    },
+  );
   const registry = ctx.get('agentPresets');
   const [models, presets, plugins, bundles, providers, runModes] = await Promise.all([
     discoverModels(ctx),
-    optional(remote(ctx, 'permissionPresets', 'catalog')),
-    optional(remote(ctx, 'pluginManager', 'listPlugins')),
-    optional(remote(ctx, 'pluginManager', 'listBundles')),
-    optional(remote(ctx, 'llm', 'listConfigurableProviders')),
-    registry ? optional(registry.list()) : null,
+    capture('permissionPresets', 'permissionPresets/catalog', invoker.invoke('permissionPresets', 'catalog')),
+    capture('plugins', 'pluginManager/listPlugins', invoker.invoke('pluginManager', 'listPlugins')),
+    capture('bundles', 'pluginManager/listBundles', invoker.invoke('pluginManager', 'listBundles')),
+    capture('providers', 'llm/listConfigurableProviders', invoker.invoke('llm', 'listConfigurableProviders')),
+    registry ? capture('runModes', 'agentPresets/list', Promise.resolve().then(() => registry.list())) : null,
   ]);
+  const gatewayContract = invoker.contract();
   return {
     protocol: PROTOCOL,
-    version: dshVersion(),
+    version,
     profile: ctx.get('profileContext')?.name ?? 'acp',
+    gatewayContract,
+    compatibility: checkVersionCompatibility(version, gatewayContract),
+    errors,
     models,
     permissionPresets: presets?.options?.map(option => option.value) ?? [],
     defaultPermissionPreset: presets?.defaultPreset ?? null,
     plugins: plugins ? plugins.filter(plugin => plugin.moduleName !== 'cordis:include').map(plugin => ({
-      id: plugin.entryId, name: plugin.meta?.title ?? plugin.moduleName, module: plugin.moduleName,
-      description: plugin.meta?.description ?? '', enabled: plugin.enabled,
-      active: plugin.fiberPhase === 'active', readOnly: plugin.readOnlyReason ?? null,
+      id: plugin.entryId,
+      name: displayText(plugin.meta?.title, plugin.moduleName),
+      module: plugin.moduleName,
+      description: displayText(plugin.meta?.description, ''),
+      enabled: plugin.enabled,
+      active: plugin.fiberPhase === 'active',
+      readOnly: plugin.readOnlyReason ?? null,
     })) : loaderPlugins(ctx),
     bundles: (bundles ?? []).map(bundle => ({
-      name: bundle.name, version: bundle.version ?? null, description: bundle.description ?? '',
+      name: bundle.name, version: bundle.version ?? null,
+      description: displayText(bundle.description ?? bundle.meta?.description, ''),
       enabled: bundle.enabled, removable: Boolean(bundle.removable),
       readOnly: bundle.readOnlyReason ?? (APP_BUNDLE.test(bundle.name) ? 'application-bundle' : null),
     })),
@@ -651,7 +889,7 @@ async function snapshot(ctx) {
 
 async function discoverModels(ctx) {
   const models = [];
-  for (const provider of ctx.llm.listProviders()) {
+  for (const provider of ctx.llm?.listProviders?.() ?? []) {
     for (const model of await ctx.llm.listModels(provider.id)) {
       const info = await ctx.llm.resolveModelInfo(provider.id, model.id);
       const reasoning = info?.reasoning;
