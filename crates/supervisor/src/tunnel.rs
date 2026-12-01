@@ -18,6 +18,10 @@ use tower::ServiceExt;
 use url::Url;
 
 const RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+// Retry quickly when no Relay price catalog has been cached or the snapshot is
+// older than 24 h; once fresh, re-check periodically in case a push was dropped.
+const RELAY_PRICING_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+const RELAY_PRICING_CHECK_INTERVAL: Duration = Duration::from_secs(5 * 60);
 // A busy relay (a burst of traffic, a slow database moment) may be quiet for a few
 // seconds; 5 seconds turned those moments into reconnects and "offline" pages.
 const RELAY_RECEIVE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -192,6 +196,8 @@ async fn run_connected_tunnel_with_deadline(
     let (mut sink, mut stream) = socket.split();
     let _readiness = RelayReadiness(state.clone());
     let mut last_received = tokio::time::Instant::now();
+    let mut last_pricing_sync = tokio::time::Instant::now();
+    let mut relay_ready = false;
     let mut last_tick = SystemTime::now();
     let (outgoing, mut outbound) = mpsc::channel::<Value>();
     let peer_connection = crate::peer_link::TunnelConnection::new(&state, outgoing.clone());
@@ -240,12 +246,23 @@ async fn run_connected_tunnel_with_deadline(
                             continue;
                         };
                         if message["type"] == "pricing.changed" {
-                            if let Ok(frame)=state.model_pricing_sync(false,None) {let _=outgoing.send(frame);}
+                            match state.model_pricing_sync(false, None) {
+                                Ok(frame) => {
+                                    last_pricing_sync = tokio::time::Instant::now();
+                                    let _ = outgoing.send(frame);
+                                }
+                                Err(error) => tracing::warn!(%error, "could not build relay pricing sync frame"),
+                            }
                             continue;
                         }
                         if message["type"] == "pricing.snapshot" {
-                            if let Err(error)=state.accept_relay_model_pricing(&message["catalog"]) {
-                                tracing::warn!(%error,"could not cache reference prices");
+                            match state.accept_relay_model_pricing(&message["catalog"]) {
+                                Ok(_) => {
+                                    last_pricing_sync = tokio::time::Instant::now();
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error,"could not cache reference prices");
+                                }
                             }
                             continue;
                         }
@@ -257,6 +274,8 @@ async fn run_connected_tunnel_with_deadline(
                             if let Some(id) = message["deviceId"].as_str() {
                                 crate::owner_trust::remember_device(&state, id)?;
                             }
+                            relay_ready = true;
+                            last_pricing_sync = tokio::time::Instant::now();
                             state.relay_connected.store(true, std::sync::atomic::Ordering::SeqCst);
                             let identity = message["deviceId"].as_str().map(|id| crate::peer_link::RelayIdentity {
                                 device_id: id.into(),
@@ -269,9 +288,20 @@ async fn run_connected_tunnel_with_deadline(
                             // org, and any close or delete a tombstone left.
                             crate::sandboxes::request_org_state(&state);
                             crate::sandboxes::spawn(&state, Some(crate::sandboxes::Job::Reconcile));
-                            let sync_state=state.clone(); let sync_out=outgoing.clone();
+                            let sync_state = state.clone();
+                            let sync_out = outgoing.clone();
                             tokio::task::spawn_blocking(move || {
-                                if let Ok(frame)=sync_state.model_pricing_sync(true,None) { let _=sync_out.send(frame); }
+                                let force = sync_state.model_pricing_is_stale();
+                                let frame = sync_state
+                                    .model_pricing_sync_with_force(true, None, force)
+                                    .or_else(|error| {
+                                        tracing::warn!(%error, "model scan failed during pricing sync; retrying without model list");
+                                        sync_state.model_pricing_sync_with_force(false, None, force)
+                                    });
+                                match frame {
+                                    Ok(frame) => { let _ = sync_out.send(frame); }
+                                    Err(error) => tracing::warn!(%error, "could not send relay pricing sync"),
+                                }
                             });
                         }
                         if matches!(message["type"].as_str(), Some("peer.response" | "peer.directory.result" | "upstream.directory.result" | "project-peer.response" | "project-peer.directory.result")) {
@@ -297,7 +327,23 @@ async fn run_connected_tunnel_with_deadline(
                 }
             }
             _ = heartbeat.tick() => {
-                if let Ok(frame)=state.model_pricing_sync(false,None) {let _=outgoing.send(frame);}
+                if relay_ready {
+                    let stale = state.model_pricing_is_stale();
+                    let interval = if stale {
+                        RELAY_PRICING_RETRY_INTERVAL
+                    } else {
+                        RELAY_PRICING_CHECK_INTERVAL
+                    };
+                    if last_pricing_sync.elapsed() >= interval {
+                        match state.model_pricing_sync_with_force(false, None, stale) {
+                            Ok(frame) => {
+                                last_pricing_sync = tokio::time::Instant::now();
+                                let _ = outgoing.send(frame);
+                            }
+                            Err(error) => tracing::warn!(%error, "could not build periodic relay pricing sync"),
+                        }
+                    }
+                }
                 crate::ports::close_unauthorized(&state);
                 clients.retain(|id, client| {
                     if channel_authorized(&state, client.crypto.as_ref().map(|(_, s)| s.as_ref())) {
@@ -334,9 +380,14 @@ async fn run_connected_tunnel_with_deadline(
                 match event {
                     Ok(event) => {
                         if matches!(event.event_type.as_str(), "thread.turn.completed" | "thread.turn.failed") {
-                            let sync_state=state.clone(); let sync_out=outgoing.clone(); let thread=event.thread_id.clone();
+                            let sync_state = state.clone();
+                            let sync_out = outgoing.clone();
+                            let thread = event.thread_id.clone();
                             tokio::task::spawn_blocking(move || {
-                                if let Ok(frame)=sync_state.model_pricing_sync(true,Some(&thread)) {let _=sync_out.send(frame);}
+                                match sync_state.model_pricing_sync(true, Some(&thread)) {
+                                    Ok(frame) => { let _ = sync_out.send(frame); }
+                                    Err(error) => tracing::warn!(%error, "could not send turn-end pricing sync"),
+                                }
                             });
                         }
                         if event.payload["reason"] == "port_mappings_changed" {
@@ -1578,6 +1629,148 @@ pub(crate) mod tests {
         let _ = tunnel.await;
         // Reading the price cache remains available after the connection ends.
         assert_eq!(state.model_pricing()["version"], "one");
+    }
+
+    #[tokio::test]
+    async fn model_pricing_tunnel_forces_refresh_when_stale_and_syncs_after_reconnect() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_dir, state) =
+            state_with_relay_url(&format!("ws://{}", listener.local_addr().unwrap()));
+        // Seed a 48h-old cached Relay snapshot directly in kv before connecting.
+        let stale_at = (chrono::Utc::now() - chrono::Duration::hours(48)).to_rfc3339();
+        let stale_catalog = json!({
+            "version": "stale-v1",
+            "syncedAt": stale_at,
+            "models": {}
+        });
+        state.accept_relay_model_pricing(&stale_catalog).unwrap();
+        state
+            .db
+            .with(|c| {
+                c.execute(
+                    "UPDATE kv SET value=?1 WHERE key LIKE 'relay_model_pricing:%'",
+                    [stale_catalog.to_string()],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        // Rebuild Supervisor over the same DB so in-memory cache loads the 48h-old snapshot.
+        let config = state.config.clone();
+        drop(state);
+        let reopened = Arc::new(Supervisor::new(
+            config.clone(),
+            pockymoe_runtime::Database::open(&config.database_url).unwrap(),
+            vec![],
+        ));
+        assert!(reopened.model_pricing_is_stale());
+
+        let tunnel = tokio::spawn(run_relay_tunnel_with(
+            reopened.clone(),
+            RelayTimers {
+                receive_timeout: Duration::from_secs(5),
+                retry_delay: Duration::from_millis(50),
+            },
+        ));
+
+        // Connection 1: stale cache forces version=null so Relay sends fresh-v2.
+        let (tcp1, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut relay1 = tokio_tungstenite::accept_async(tcp1).await.unwrap();
+        relay1
+            .send(Message::Text(
+                json!({"type":"relay.connected","deviceId":"local-device","deviceName":"Local"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let req1 = relay_frame(&mut relay1, "pricing.sync").await;
+        assert!(
+            req1["version"].is_null(),
+            "stale snapshot must force version=null on connect"
+        );
+        relay1
+            .send(Message::Text(
+                json!({
+                    "type": "pricing.snapshot",
+                    "catalog": {
+                        "version": "fresh-v2",
+                        "models": {
+                            "future-model": {
+                                "inputUsdPerMillion": 2,
+                                "cachedInputUsdPerMillion": 0.2,
+                                "outputUsdPerMillion": 8
+                            }
+                        }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reopened.model_pricing()["version"] != "fresh-v2" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        // Drop connection 1 to trigger reconnect.
+        let _ = relay1.close(None).await;
+        drop(relay1);
+
+        // Connection 2 (reconnect): device immediately syncs with version="fresh-v2" and accepts "fresh-v3".
+        let (tcp2, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut relay2 = tokio_tungstenite::accept_async(tcp2).await.unwrap();
+        relay2
+            .send(Message::Text(
+                json!({"type":"relay.connected","deviceId":"local-device","deviceName":"Local"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let req2 = relay_frame(&mut relay2, "pricing.sync").await;
+        assert_eq!(req2["version"], "fresh-v2");
+        relay2
+            .send(Message::Text(
+                json!({
+                    "type": "pricing.snapshot",
+                    "catalog": {
+                        "version": "fresh-v3",
+                        "models": {
+                            "future-model": {
+                                "inputUsdPerMillion": 4,
+                                "cachedInputUsdPerMillion": 0.4,
+                                "outputUsdPerMillion": 16
+                            }
+                        }
+                    }
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reopened.model_pricing()["version"] != "fresh-v3" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            reopened.model_pricing()["models"]["future-model"]["inputUsdPerMillion"],
+            4
+        );
+        tunnel.abort();
+        let _ = tunnel.await;
     }
 
     #[tokio::test]
