@@ -12,6 +12,7 @@ import {
   mergeAccountEfficiency,
   mergeAccountKpis,
   mergeAccountSeries,
+  mergeModelDeviceBreakdown,
   metricValue,
   type BreakdownDimension,
   type MergedEfficiencyRow,
@@ -19,7 +20,7 @@ import {
   type UsageRow,
   type UsageSource,
 } from './usage';
-import { UsageBreakdown } from './UsageBreakdown';
+import { PriceCoverageInfo, UsageBreakdown } from './UsageBreakdown';
 import { useUsageColors } from './UsageColors';
 import { UsageKpis } from './UsageKpis';
 import { UsageMap } from './UsageMap';
@@ -33,8 +34,8 @@ export function Info({ message, label }: { message: string; label?: string | und
 /** Devices per page in the usage list. */
 const DEVICES_PER_PAGE = 8;
 
-export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC', metric, onMetric, origin, filters, onShowAll, loading }: {
-  sources: UsageSource[]; index: DesktopIndex; range: StatsRange; windowSpec?: StatsWindowSpec; timeZone?: string; metric: UsageMetric; onMetric(value: UsageMetric): void; origin: TurnOrigin | ''; filters?: ReactNode; onShowAll?(): void; loading?: UsageLoadingInfo | undefined;
+export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC', metric, onMetric, origin, filters, onShowAll, onOpenUpdateAll, loading }: {
+  sources: UsageSource[]; index: DesktopIndex; range: StatsRange; windowSpec?: StatsWindowSpec; timeZone?: string; metric: UsageMetric; onMetric(value: UsageMetric): void; origin: TurnOrigin | ''; filters?: ReactNode; onShowAll?(): void; onOpenUpdateAll?: (() => void) | undefined; loading?: UsageLoadingInfo | undefined;
 }) {
   const { t, formatNumber } = useI18n();
   const activeSpec: StatsWindowSpec = windowSpec ?? { range };
@@ -53,6 +54,10 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
     for (const row of efficiencyInfo.rows) map.set(row.model, row);
     return map;
   }, [efficiencyInfo.rows]);
+  const modelDeviceInfo = useMemo(
+    () => mergeModelDeviceBreakdown(activeSources, metric, origin),
+    [activeSources, metric, origin],
+  );
   const hasAnySummary = activeSources.some(source => Boolean(source.summary && (!origin || source.summary.origin === origin)));
   const seriesInfo = mergeAccountSeries(activeSources, range, origin, timeZone);
   const { deviceColor, usageColor } = useUsageColors(index.devices.map(device => device.id).concat(sources.map(source => source.deviceId)), data.models.map(row => row.id));
@@ -73,14 +78,16 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
   }, [expanded]);
   const [page, setPage] = useState(0);
   const value = (row: UsageRow) => row.unknown || metric === 'tokens' && row.tokenUnknown && !row.tokens ? '—' : metric === 'tokens' ? compact(row.tokens) : costLabel(row);
-  const priceInfo = (row: UsageRow) => row.costUsd == null ? t('desktopDevices.priceUnknown') : row.unpricedTokens ? t('desktopDevices.priceCoverage', { tokens: exact(row.unpricedTokens) }) : t('desktopDevices.unpricedUnknown');
   const breakdown = (row: UsageRow) => row.tokenUnknown && !row.tokens ? t('desktopDevices.unknownUsage') : t('desktopDevices.usageBreakdown', { input: row.inputTokens == null ? '—' : exact(row.inputTokens), read: row.cachedTokens == null ? '—' : exact(row.cachedTokens), write: row.cacheWriteTokens == null ? '—' : exact(row.cacheWriteTokens), output: row.outputTokens == null ? '—' : exact(row.outputTokens), reasoning: row.reasoningTokens == null ? '—' : exact(row.reasoningTokens) });
   const originHint = t('desktopDevices.turnOrigins', Object.fromEntries(Object.entries(data.origins).map(([key, count]) => [key, exact(count)])));
   const exactCost = (row: UsageRow) => row.costUsd == null ? '—' : `${row.unpricedTokens || row.partial ? '≥ ' : ''}$${formatNumber(row.costUsd, { maximumSignificantDigits: 12 })}`;
   const fullValue = (row: UsageRow) => row.unknown || metric === 'tokens' && row.tokenUnknown && !row.tokens ? '—' : metric === 'tokens' ? `${exact(row.tokens)} ${t('desktopDevices.tokens')}` : exactCost(row);
   const modelName = (row: UsageRow) => <span className="pd-model-name" data-muted={row.id === '<synthetic>' || undefined}><i style={{ background: usageColor(row.id) }} /><MiddleName name={row.label || t('desktopDevices.unknownModel')} /><Info label={t('desktopDevices.fullModelName')} message={row.label} /></span>;
   const usageNumber = (content: ReactNode, info?: ReactNode) => <span className="pd-usage-number"><span>{content}</span><span>{info}</span></span>;
-  const modelNumbers = (row: UsageRow) => <><td data-label={t('desktopDevices.turnsColumn')} title={originHint}>{compact(row.turns)}</td><td data-label={t('desktopDevices.tokens')}>{usageNumber(<span title={exact(row.tokens)}>{row.tokenUnknown && !row.tokens ? '—' : compact(row.tokens)}</span>, <Info message={breakdown(row)} />)}</td><td data-label={t('desktopDevices.cost')} title={exactCost(row)}>{usageNumber(costLabel(row), row.costUsd == null || row.unpricedTokens || row.partial ? <Info message={priceInfo(row)} /> : null)}</td></>;
+  const modelNumbers = (row: UsageRow, deviceId: string) => {
+    const devEntry = modelDeviceInfo.byModel.get(row.id)?.filter(d => d.deviceId === deviceId);
+    return <><td data-label={t('desktopDevices.turnsColumn')} title={originHint}>{compact(row.turns)}</td><td data-label={t('desktopDevices.tokens')}>{usageNumber(<span title={exact(row.tokens)}>{row.tokenUnknown && !row.tokens ? '—' : compact(row.tokens)}</span>, <Info message={breakdown(row)} />)}</td><td data-label={t('desktopDevices.cost')} title={exactCost(row)}>{usageNumber(costLabel(row), row.costUsd == null || row.unpricedTokens || row.partial ? <PriceCoverageInfo row={row} devices={devEntry} onOpenUpdateAll={onOpenUpdateAll} /> : null)}</td></>;
+  };
   // A device with no usage in this range is not news, and one with no statistics is only counted.
   const used = data.devices.filter(row => !row.unknown && metricValue(row, metric) > 0);
   const deviceLegendIds = useMemo(() => used.map(d => d.id), [used]);
@@ -99,7 +106,7 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
       shape: 'bar',
     })),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [used, metric],
+    [used, metric, deviceColor],
   );
   const cachedSummaries = activeSources.filter(source => Boolean(source.summary));
   const allShownRefreshing = isLoading && Boolean(loading) && cachedSummaries.length > 0 && cachedSummaries.every(source => loading!.refreshingIds.has(source.deviceId));
@@ -164,6 +171,9 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
       range={range}
       models={data.models}
       efficiencyByModel={efficiencyByModel}
+      modelDevicesByModel={modelDeviceInfo.byModel}
+      accountUnpricedDevices={modelDeviceInfo.accountUnpricedDevices}
+      onOpenUpdateAll={onOpenUpdateAll}
       totalSpeedTokPerSec={kpis.combinedSpeedTokPerSec}
       threads={data.threads}
       workspaces={data.workspaces}
@@ -219,7 +229,7 @@ export function UsagePanel({ sources, index, range, windowSpec, timeZone = 'UTC'
             {expanded.has(device.id) ? <ChevronDown size={12} aria-hidden /> : <ChevronRight size={12} aria-hidden />}<span className="pd-usage-label" title={device.label}>{device.label}{refreshing ? <span className="pd-updating-badge">{t('desktopDevices.updating')}</span> : null}</span><span className="pd-horizontal-track"><i style={{ width: `${metricValue(device, metric) / maximum * 100}%`, background: deviceColor(device.id) }} /></span><b>{value(device)}</b></button>
           {expanded.has(device.id) ? <div className="pd-device-details">
             <section aria-label={`${device.label} · ${t('desktopDevices.model')}`}>{!device.modelHistory || !device.models.length ? <h4>{t('desktopDevices.model')}</h4> : null}
-              {device.modelHistory ? device.models.length ? <table className="pd-usage-table pd-device-models"><thead><tr><th scope="col">{t('desktopDevices.model')}</th><th scope="col">{t('desktopDevices.turnsColumn')}</th><th scope="col" aria-sort={metric === 'tokens' ? 'descending' : 'none'}>{t('desktopDevices.tokens')}</th><th scope="col" aria-sort={metric === 'cost' ? 'descending' : 'none'}>{t('desktopDevices.cost')}</th></tr></thead><tbody>{device.models.map(row => <tr key={row.id}><th scope="row" aria-label={row.label}>{modelName(row)}</th>{modelNumbers(row)}</tr>)}</tbody></table> : <p className="pd-row-empty">{t('desktopDevices.noModels')}</p> : <p className="pd-row-empty">{t('desktopDevices.noDeviceModels')}</p>}
+              {device.modelHistory ? device.models.length ? <table className="pd-usage-table pd-device-models"><thead><tr><th scope="col">{t('desktopDevices.model')}</th><th scope="col">{t('desktopDevices.turnsColumn')}</th><th scope="col" aria-sort={metric === 'tokens' ? 'descending' : 'none'}>{t('desktopDevices.tokens')}</th><th scope="col" aria-sort={metric === 'cost' ? 'descending' : 'none'}>{t('desktopDevices.cost')}</th></tr></thead><tbody>{device.models.map(row => <tr key={row.id}><th scope="row" aria-label={row.label}>{modelName(row)}</th>{modelNumbers(row, device.id)}</tr>)}</tbody></table> : <p className="pd-row-empty">{t('desktopDevices.noModels')}</p> : <p className="pd-row-empty">{t('desktopDevices.noDeviceModels')}</p>}
             </section>
             <section className="pd-workspace-usage" aria-label={`${device.label} · ${t('desktopDevices.workspaceUsage')}`}><h4>{t('desktopDevices.workspace')}</h4>{device.workspaces.map(workspace => <Link key={workspace.id} to={`/devices/${encodeURIComponent(device.id)}/threads?workspaceId=${encodeURIComponent(workspace.id)}`}><span title={workspace.label}>{workspace.label}</span><span className="pd-horizontal-track"><i style={{ width: `${metricValue(workspace, metric) / maximum * 100}%`, background: deviceColor(device.id) }} /></span><b title={fullValue(workspace)}>{value(workspace)}</b></Link>)}{!device.workspaces.length ? <span className="pd-row-empty">{t('desktopDevices.noWorkspaces')}</span> : null}</section>
           </div> : null}

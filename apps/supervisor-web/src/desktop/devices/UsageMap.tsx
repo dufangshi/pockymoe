@@ -9,6 +9,7 @@ import {
   compact,
   exact,
   formatPercent,
+  OTHER_ENTITY_IDS,
   type ModelFamily,
   type ThreadModelUsage,
   type TurnOrigin,
@@ -80,7 +81,7 @@ export function UsageMap({
   refreshing = false,
 }: UsageMapProps) {
   const { t } = useI18n();
-  const { chartModelColor, familyColor, deviceColor, originColor, agentColor, workspaceColor } = useUsageColors();
+  const { modelColor, familyColor, deviceColor, originColor, agentColor, workspaceColor } = useUsageColors();
   const stageRef = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState(DEFAULT_SIZE);
   const [hoveredKey, setHoveredKey] = useState<string | null>(null);
@@ -103,8 +104,8 @@ export function UsageMap({
   }, []);
 
   const colorForModel = (modelId: string) => {
-    const color = chartModelColor(modelId);
-    const isOther = color === 'var(--usage-other)';
+    const color = modelColor(modelId);
+    const isOther = OTHER_ENTITY_IDS.has(modelId);
     return {
       color,
       legendKey: isOther ? '__other__' : modelId,
@@ -114,13 +115,13 @@ export function UsageMap({
 
   const colorForFlatRow = (row: UsageRow) => {
     let color: string;
-    if (dimension === 'model') color = chartModelColor(row.id);
+    if (dimension === 'model') color = modelColor(row.id);
     else if (dimension === 'family') color = familyColor(row.id as ModelFamily);
     else if (dimension === 'device') color = deviceColor(row.id);
     else if (dimension === 'origin') color = originColor(row.id as TurnOrigin);
     else if (dimension === 'agent') color = agentColor(row.id);
     else color = workspaceColor(row.id);
-    const isOther = color === 'var(--usage-other)';
+    const isOther = OTHER_ENTITY_IDS.has(row.id);
     return {
       color,
       legendKey: isOther ? '__other__' : row.id,
@@ -271,7 +272,7 @@ export function UsageMap({
     const legendList = [...legendMap.values()].sort((a, b) => (a.key === '__other__' ? 1 : b.key === '__other__' ? -1 : b.weight - a.weight));
     return { outerThreads: [], flatLayout: laidOutFlat, rankedItems: flatItems, itemsByKey: mapByKey, legend: legendList };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dimension, metric, rows, threads, size.width, size.height, multiDevice, t]);
+  }, [dimension, metric, rows, threads, size.width, size.height, multiDevice, modelColor, familyColor, deviceColor, originColor, agentColor, workspaceColor, t]);
 
   const activeKey = hoveredKey ?? pinnedKey;
   const activeItem = activeKey ? itemsByKey.get(activeKey) ?? null : null;

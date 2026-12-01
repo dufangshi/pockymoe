@@ -7,10 +7,11 @@ import {
   compact,
   exact,
   FAMILY_ORDER,
-  fixedEntityColor,
   formatDeltaPoints,
   formatPercent,
+  MAX_PALETTE_SLOTS,
   money,
+  selectTopSeriesIds,
   turns,
   type SeriesEntry,
   type SeriesGranularity,
@@ -167,7 +168,7 @@ function StackedTrendPanel({
   unsupported: string[];
 }) {
   const { t } = useI18n();
-  const { chartModelColor, familyColor, deviceColor } = useUsageColors();
+  const { modelColor, familyColor, deviceColor, threadColor } = useUsageColors();
   const [stackBy, setStackBy] = useState<StackMode>('model');
   const [asTable, setAsTable] = useState(false);
   const [selected, setSelected] = useState<number | null>(null);
@@ -195,14 +196,22 @@ function StackedTrendPanel({
     };
 
     if (stackBy === 'model') {
+      const viewModelTotals = new Map<string, number>();
+      for (const bucket of buckets) {
+        for (const [modelId, entry] of bucket.byModel) {
+          const val = entryMetric(entry, metric);
+          if (val > 0) viewModelTotals.set(modelId, (viewModelTotals.get(modelId) ?? 0) + val);
+        }
+      }
+      const keptModels = selectTopSeriesIds(viewModelTotals, MAX_PALETTE_SLOTS);
       buckets.forEach((bucket, idx) => {
         for (const [modelId, entry] of bucket.byModel) {
           const val = entryMetric(entry, metric);
           if (val <= 0) continue;
-          const color = chartModelColor(modelId);
-          const isOther = color === 'var(--usage-other)';
+          const isOther = !keptModels.has(modelId);
           const id = isOther ? '__other__' : modelId;
           const label = isOther ? t('desktopDevices.otherCategory') : modelLabel(modelId);
+          const color = isOther ? 'var(--usage-other)' : modelColor(modelId);
           if (isOther) addOtherMember(modelId, modelLabel(modelId), val);
           addCell(idx, id, label, color, val);
         }
@@ -215,17 +224,32 @@ function StackedTrendPanel({
         }
       });
     } else if (stackBy === 'device') {
+      const viewDeviceTotals = new Map<string, number>();
+      for (const bucket of buckets) {
+        for (const [devId, entry] of bucket.byDevice) {
+          const val = entryMetric(entry, metric);
+          if (val > 0) viewDeviceTotals.set(devId, (viewDeviceTotals.get(devId) ?? 0) + val);
+        }
+      }
+      const keptDevices = selectTopSeriesIds(viewDeviceTotals, MAX_PALETTE_SLOTS);
       buckets.forEach((bucket, idx) => {
         for (const [devId, entry] of bucket.byDevice) {
           const val = entryMetric(entry, metric);
-          if (val > 0) addCell(idx, devId, deviceNames.get(devId) ?? devId, deviceColor(devId), val);
+          if (val <= 0) continue;
+          const isOther = !keptDevices.has(devId);
+          const id = isOther ? '__other__' : devId;
+          const name = deviceNames.get(devId) ?? devId;
+          const label = isOther ? t('desktopDevices.otherCategory') : name;
+          const color = isOther ? 'var(--usage-other)' : deviceColor(devId);
+          if (isOther) addOtherMember(devId, name, val);
+          addCell(idx, id, label, color, val);
         }
       });
     } else {
-      // Top 6 root threads + "Other" remainder.
+      // Top 6 root threads by current-view metric + "Other" remainder.
       const realThreads = threads.filter(n => !n.isOthers && !n.deleted);
       const sortedThreads = [...realThreads].sort(
-        (a, b) => (metric === 'tokens' ? b.total.tokens - a.total.tokens : (b.total.costUsd ?? 0) - (a.total.costUsd ?? 0)),
+        (a, b) => (metric === 'tokens' ? b.total.tokens - a.total.tokens : (b.total.costUsd ?? 0) - (a.total.costUsd ?? 0)) || a.title.localeCompare(b.title),
       );
       const top6 = sortedThreads.slice(0, 6);
       for (const extraThread of sortedThreads.slice(6)) {
@@ -236,12 +260,11 @@ function StackedTrendPanel({
         const tv = metric === 'tokens' ? special.total.tokens : (special.total.costUsd ?? 0);
         if (tv > 0) addOtherMember(special.key, special.title, tv);
       }
-      const threadInventory = realThreads.map(n => n.key);
       const bucketIndexByKey = new Map(bucketKeys.map((k, i) => [k, i]));
       const topSumPerBucket = buckets.map(() => 0);
 
       for (const node of top6) {
-        const color = fixedEntityColor(node.key, threadInventory);
+        const color = threadColor(node.key);
         for (const pt of node.series) {
           const targetKey = bucketIndexByKey.has(pt.key)
             ? pt.key
@@ -284,8 +307,7 @@ function StackedTrendPanel({
     const totals = rawGrid.map(cell => [...cell.values()].reduce((s, v) => s + v, 0));
     const max = Math.max(0, ...totals);
     return { series: ordered, matrix: rawGrid, rawMaxTotal: max };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buckets, stackBy, metric, threads, deviceNames, granularity, t]);
+  }, [buckets, stackBy, metric, threads, deviceNames, granularity, timeZone, modelColor, familyColor, deviceColor, threadColor, t]);
 
   const seriesIds = useMemo(() => series.map(s => s.id), [series]);
   const seriesState = useChartSeriesState(`trend-stacked-${stackBy}`, seriesIds);
@@ -617,7 +639,7 @@ function CacheHitRatePanel({
   unsupported: string[];
 }) {
   const { t } = useI18n();
-  const { familyColor, chartModelColor } = useUsageColors();
+  const { familyColor, modelColor } = useUsageColors();
   const [cacheBy, setCacheBy] = useState<CacheMode>('family');
   const [asTable, setAsTable] = useState(false);
   const [selectedBucket, setSelectedBucket] = useState<number | null>(null);
@@ -665,7 +687,17 @@ function CacheHitRatePanel({
       return out;
     }
 
-    // By model: fold models outside the 12-slot palette into "__other__".
+    // By model: pick the top N models by current-view input tokens and fold the rest into "__other__".
+    const viewInputTotals = new Map<string, number>();
+    for (const bucket of buckets) {
+      for (const [modelId, entry] of bucket.byModel) {
+        if (entry.inputTokens > 0) {
+          viewInputTotals.set(modelId, (viewInputTotals.get(modelId) ?? 0) + entry.inputTokens);
+        }
+      }
+    }
+    const keptModels = selectTopSeriesIds(viewInputTotals, MAX_PALETTE_SLOTS);
+
     const modelBuckets = new Map<string, {
       label: string;
       color: string;
@@ -679,12 +711,11 @@ function CacheHitRatePanel({
     const otherMembers = new Map<string, { label: string; total: number }>();
 
     const slotOf = (modelId: string) => {
-      const color = chartModelColor(modelId);
-      const isOther = color === 'var(--usage-other)';
+      const isOther = !keptModels.has(modelId);
       return {
         id: isOther ? '__other__' : modelId,
         label: isOther ? t('desktopDevices.otherCategory') : modelLabel(modelId),
-        color,
+        color: isOther ? 'var(--usage-other)' : modelColor(modelId),
         isOther,
       };
     };
@@ -755,8 +786,7 @@ function CacheHitRatePanel({
           };
         }),
       }));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buckets, cacheBy, kpis.previous, t]);
+  }, [buckets, cacheBy, kpis.previous, familyColor, modelColor, t]);
 
   const seriesIds = useMemo(() => series.map(s => s.id), [series]);
   const seriesState = useChartSeriesState(`cache-hit-${cacheBy}`, seriesIds);

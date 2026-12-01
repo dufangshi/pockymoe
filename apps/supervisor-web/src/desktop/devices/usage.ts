@@ -4,6 +4,7 @@ import type { ThreadActivityResponseDto } from '@pockymoe/shared';
 import { entityKey, type DesktopIndex } from '../data/types';
 import {
   money,
+  newerVersion,
   type ModelEfficiencyRow,
   type ModelFamily,
   type PreviousSummary,
@@ -36,7 +37,15 @@ export interface UsageRow extends UsageValues {
   deviceName?: string;
 }
 export interface DeviceUsage extends UsageRow { workspaces: UsageRow[]; models: UsageRow[]; modelHistory: boolean }
-export interface UsageSource { deviceId: string; name: string; summary?: StatsSummary | undefined; activity?: ThreadActivityResponseDto | undefined }
+export interface UsageSource {
+  deviceId: string;
+  name: string;
+  summary?: StatsSummary | undefined;
+  activity?: ThreadActivityResponseDto | undefined;
+  version?: string | undefined;
+  latestVersion?: string | undefined;
+  connected?: boolean | undefined;
+}
 export const metricValue = (row: UsageValues, metric: UsageMetric) => metric === 'tokens' ? row.tokens : row.costUsd ?? 0;
 /** Historical adapters sometimes persisted a serialized provider/model tuple. */
 export function normalizeModelName(raw: string): string {
@@ -934,10 +943,203 @@ export function mergeAccountActivity(sources: UsageSource[], origin: TurnOrigin 
   return { matrix, max, totalTurns, unsupported, supportedCount };
 }
 
+export interface ModelDeviceBreakdown {
+  deviceId: string;
+  deviceName: string;
+  turns: number;
+  tokens: number;
+  inputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  costUsd: number | null;
+  unpricedTokens: number;
+  partial: boolean;
+  incompleteUsage: boolean;
+  unpricedReasons: string[];
+  speedTurns: number;
+  speedOutputTokens: number;
+  speedOutputTimeMs: number;
+  combinedSpeedTokPerSec: number | null;
+  hasEfficiency: boolean;
+  version?: string | undefined;
+  latestVersion?: string | undefined;
+  needsUpdate: boolean;
+  connected?: boolean | undefined;
+  lastActivityAt?: string | null;
+}
+
+function sourceNeedsUpdate(source: UsageSource, summary: StatsSummary): boolean {
+  return Boolean(
+    newerVersion(source.version, source.latestVersion)
+    || !Array.isArray(summary.series)
+    || !Array.isArray(summary.efficiency)
+    || Boolean(summary.fallbackFromRange),
+  );
+}
+
+function collectRowUnpricedReasons(row: UsageValues, target: Set<string>) {
+  if (typeof row.unpricedReason === 'string' && row.unpricedReason) target.add(row.unpricedReason);
+  if (Array.isArray(row.unpricedReasons)) {
+    for (const reason of row.unpricedReasons) {
+      if (typeof reason === 'string' && reason) target.add(reason);
+    }
+  }
+  if (incompleteUsage(row)) target.add('partialUsage');
+}
+
+/**
+ * Per-model, per-device breakdown across all settled sources in the current view.
+ * Drives expanded per-device splits, partial speed coverage, and per-device unpriced cost explanations.
+ */
+export function mergeModelDeviceBreakdown(
+  sources: UsageSource[],
+  metric: UsageMetric,
+  origin: TurnOrigin | '' = '',
+): { byModel: Map<string, ModelDeviceBreakdown[]>; accountUnpricedDevices: ModelDeviceBreakdown[] } {
+  const byModel = new Map<string, ModelDeviceBreakdown[]>();
+  const accountUnpricedDevices: ModelDeviceBreakdown[] = [];
+
+  for (const source of sources) {
+    const summary = source.summary && (!origin || source.summary.origin === origin) ? source.summary : undefined;
+    if (!summary) continue;
+    const hasEfficiency = Array.isArray(summary.efficiency);
+    const needsUpdate = sourceNeedsUpdate(source, summary);
+
+    const effByModel = new Map<string, { turns: number; speedTurns: number; speedOutputTokens: number; speedOutputTimeMs: number }>();
+    if (hasEfficiency) {
+      for (const row of summary.efficiency as ModelEfficiencyRow[]) {
+        const id = normalizeModelName(row.model);
+        const cur = effByModel.get(id) ?? { turns: 0, speedTurns: 0, speedOutputTokens: 0, speedOutputTimeMs: 0 };
+        cur.turns += row.turns;
+        cur.speedTurns += row.speedTurns;
+        cur.speedOutputTokens += row.speedOutputTokens;
+        cur.speedOutputTimeMs += row.speedOutputTimeMs;
+        effByModel.set(id, cur);
+      }
+    }
+
+    const devModels = new Map<string, {
+      row: UsageRow;
+      incomplete: boolean;
+      reasons: Set<string>;
+    }>();
+    const deviceReasons = new Set<string>();
+    for (const raw of summary.byModel) {
+      const id = normalizeModelName(raw.model);
+      const entry = devModels.get(id) ?? { row: empty(id, modelLabel(id)), incomplete: false, reasons: new Set<string>() };
+      const inc = incompleteUsage(raw);
+      add(entry.row, raw, inc, inc);
+      entry.incomplete ||= inc;
+      collectRowUnpricedReasons(raw, entry.reasons);
+      collectRowUnpricedReasons(raw, deviceReasons);
+      devModels.set(id, entry);
+    }
+
+    // Track devices with unpriced/partial totals for the table footer explanation.
+    const totalsTokens = summary.totals.tokens ?? (summary.totals.inputTokens + summary.totals.outputTokens);
+    const totalsUnpriced = summary.totals.unpricedTokens
+      ?? summary.byModel.reduce((sum, row) => sum + (row.unpricedTokens ?? (row.costUsd == null ? row.tokens : 0)), 0);
+    const totalsIncomplete = Boolean(
+      summary.coverage?.missingUsageTurns
+      || summary.coverage?.partialUsageTurns
+      || summary.totals.partialUsageTurns
+      || summary.coverage?.excludedUndatedTurns
+      || (summary.totals.usageTurns !== undefined && summary.totals.usageTurns < summary.totals.turns),
+    );
+    if (totalsIncomplete) deviceReasons.add('partialUsage');
+    if (totalsUnpriced > 0 || totalsIncomplete || (summary.totals.costUsd == null && totalsTokens > 0)) {
+      accountUnpricedDevices.push({
+        deviceId: source.deviceId,
+        deviceName: source.name,
+        turns: summary.totals.turns,
+        tokens: totalsTokens,
+        inputTokens: summary.totals.inputTokens,
+        cachedTokens: summary.totals.cachedTokens,
+        cacheWriteTokens: summary.totals.cacheWriteTokens ?? 0,
+        outputTokens: summary.totals.outputTokens,
+        reasoningTokens: summary.totals.reasoningTokens ?? 0,
+        costUsd: summary.totals.costUsd,
+        unpricedTokens: totalsUnpriced,
+        partial: Boolean(totalsUnpriced > 0 || totalsIncomplete || (summary.totals.costUsd == null && totalsTokens > 0)),
+        incompleteUsage: totalsIncomplete,
+        unpricedReasons: [...deviceReasons],
+        speedTurns: summary.totals.speedTurns ?? 0,
+        speedOutputTokens: summary.totals.speedOutputTokens ?? 0,
+        speedOutputTimeMs: summary.totals.speedOutputTimeMs ?? 0,
+        combinedSpeedTokPerSec:
+          (summary.totals.speedTurns ?? 0) > 0 && (summary.totals.speedOutputTokens ?? 0) > 0 && (summary.totals.speedOutputTimeMs ?? 0) > 0
+            ? ((summary.totals.speedOutputTokens ?? 0) * 1000) / (summary.totals.speedOutputTimeMs ?? 1)
+            : null,
+        hasEfficiency,
+        version: source.version,
+        latestVersion: source.latestVersion,
+        needsUpdate,
+        connected: source.connected,
+      });
+    }
+
+    const modelIds = new Set<string>([...devModels.keys(), ...effByModel.keys()]);
+    for (const id of modelIds) {
+      const m = devModels.get(id);
+      const e = effByModel.get(id);
+      const turnsCount = m ? m.row.turns : (e?.turns ?? 0);
+      const tokensCount = m ? m.row.tokens : 0;
+      if (turnsCount <= 0 && tokensCount <= 0) continue;
+      const speedTurns = e?.speedTurns ?? 0;
+      const speedOutputTokens = e?.speedOutputTokens ?? 0;
+      const speedOutputTimeMs = e?.speedOutputTimeMs ?? 0;
+      const combinedSpeedTokPerSec = speedTurns > 0 && speedOutputTokens > 0 && speedOutputTimeMs > 0
+        ? (speedOutputTokens * 1000) / speedOutputTimeMs
+        : null;
+      const item: ModelDeviceBreakdown = {
+        deviceId: source.deviceId,
+        deviceName: source.name,
+        turns: turnsCount,
+        tokens: tokensCount,
+        inputTokens: m?.row.inputTokens ?? 0,
+        cachedTokens: m?.row.cachedTokens ?? 0,
+        cacheWriteTokens: m?.row.cacheWriteTokens ?? 0,
+        outputTokens: m?.row.outputTokens ?? 0,
+        reasoningTokens: m?.row.reasoningTokens ?? 0,
+        costUsd: m ? m.row.costUsd : null,
+        unpricedTokens: m?.row.unpricedTokens ?? 0,
+        partial: m?.row.partial ?? false,
+        incompleteUsage: m?.incomplete ?? false,
+        unpricedReasons: m ? [...m.reasons] : [],
+        speedTurns,
+        speedOutputTokens,
+        speedOutputTimeMs,
+        combinedSpeedTokPerSec,
+        hasEfficiency,
+        version: source.version,
+        latestVersion: source.latestVersion,
+        needsUpdate,
+        connected: source.connected,
+        lastActivityAt: m?.row.lastActivityAt ?? null,
+      };
+      const list = byModel.get(id) ?? [];
+      list.push(item);
+      byModel.set(id, list);
+    }
+  }
+
+  for (const list of byModel.values()) {
+    list.sort((a, b) => metricValue(b, metric) - metricValue(a, metric) || b.turns - a.turns || a.deviceName.localeCompare(b.deviceName));
+  }
+  accountUnpricedDevices.sort((a, b) => b.unpricedTokens - a.unpricedTokens || b.tokens - a.tokens || a.deviceName.localeCompare(b.deviceName));
+  return { byModel, accountUnpricedDevices };
+}
+
 export interface MergedEfficiencyRow {
   model: string;
   label: string;
   turns: number;
+  totalModelTurns: number;
+  totalDevices: number;
+  measuredDevices: number;
+  devicesWithoutEfficiency: number;
   completed: number;
   failed: number;
   interrupted: number;
@@ -974,8 +1176,14 @@ export interface MergedEfficiencyRow {
 export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigin | '' = '') {
   const unsupported: string[] = [];
   let supportedCount = 0;
+  // Track per-model total turns & devices from `byModel` across all settled sources (including older devices
+  // without `efficiency[]`), without emitting efficiency rows for models that have no efficiency records at all.
+  const byModelMeta = new Map<string, { turns: number; devices: Set<string>; withoutEff: Set<string> }>();
   const map = new Map<string, {
-    turns: number; completed: number; failed: number; interrupted: number;
+    turns: number;
+    allDevices: Set<string>;
+    measuredDevices: Set<string>;
+    completed: number; failed: number; interrupted: number;
     durationSamples: number; durationSum: number; p50DurationMs: number | null; p50Sources: number;
     speedTurns: number; speedOutputTokens: number; speedOutputTimeMs: number;
     firstTokenMsSum: number; firstTokenRequests: number;
@@ -985,18 +1193,14 @@ export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigi
     excludedUntrustedTurns: number; excludedToolOrEmptyTurns: number; excludedSubagentTurns: number; excludedNoSampleTurns: number;
     method: string | null;
   }>();
-  for (const source of sources) {
-    const summary = source.summary && (!origin || source.summary.origin === origin) ? source.summary : undefined;
-    if (!summary) continue;
-    if (!Array.isArray(summary.efficiency)) {
-      unsupported.push(source.name);
-      continue;
-    }
-    supportedCount++;
-    for (const row of summary.efficiency as ModelEfficiencyRow[]) {
-      const id = normalizeModelName(row.model);
-      const cur = map.get(id) ?? {
-        turns: 0, completed: 0, failed: 0, interrupted: 0,
+  const ensure = (id: string) => {
+    let cur = map.get(id);
+    if (!cur) {
+      cur = {
+        turns: 0,
+        allDevices: new Set(),
+        measuredDevices: new Set(),
+        completed: 0, failed: 0, interrupted: 0,
         durationSamples: 0, durationSum: 0, p50DurationMs: null, p50Sources: 0,
         speedTurns: 0, speedOutputTokens: 0, speedOutputTimeMs: 0,
         firstTokenMsSum: 0, firstTokenRequests: 0,
@@ -1006,6 +1210,36 @@ export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigi
         excludedUntrustedTurns: 0, excludedToolOrEmptyTurns: 0, excludedSubagentTurns: 0, excludedNoSampleTurns: 0,
         method: null,
       };
+      map.set(id, cur);
+    }
+    return cur;
+  };
+  for (const source of sources) {
+    const summary = source.summary && (!origin || source.summary.origin === origin) ? source.summary : undefined;
+    if (!summary) continue;
+    const hasEff = Array.isArray(summary.efficiency);
+    for (const m of summary.byModel) {
+      if (m.turns <= 0 && m.tokens <= 0) continue;
+      const id = normalizeModelName(m.model);
+      let meta = byModelMeta.get(id);
+      if (!meta) {
+        meta = { turns: 0, devices: new Set(), withoutEff: new Set() };
+        byModelMeta.set(id, meta);
+      }
+      meta.turns += m.turns;
+      meta.devices.add(source.deviceId);
+      if (!hasEff) meta.withoutEff.add(source.deviceId);
+    }
+    if (!hasEff) {
+      unsupported.push(source.name);
+      continue;
+    }
+    supportedCount++;
+    const devSpeedByModel = new Map<string, { turns: number; out: number; ms: number }>();
+    for (const row of summary.efficiency as ModelEfficiencyRow[]) {
+      const id = normalizeModelName(row.model);
+      const cur = ensure(id);
+      cur.allDevices.add(source.deviceId);
       cur.turns += row.turns;
       cur.completed += row.completed;
       cur.failed += row.failed;
@@ -1021,6 +1255,11 @@ export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigi
       cur.speedTurns += row.speedTurns;
       cur.speedOutputTokens += row.speedOutputTokens;
       cur.speedOutputTimeMs += row.speedOutputTimeMs;
+      const ds = devSpeedByModel.get(id) ?? { turns: 0, out: 0, ms: 0 };
+      ds.turns += row.speedTurns;
+      ds.out += row.speedOutputTokens;
+      ds.ms += row.speedOutputTimeMs;
+      devSpeedByModel.set(id, ds);
       cur.firstTokenMsSum += row.firstTokenMsSum;
       cur.firstTokenRequests += row.firstTokenRequests;
       cur.llmRequests += row.llmRequests ?? 0;
@@ -1044,16 +1283,27 @@ export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigi
         cur.excludedNoSampleTurns += row.excludedNoSampleTurns ?? 0;
       }
       if (row.method && !cur.method) cur.method = row.method;
-      map.set(id, cur);
+    }
+    for (const [id, ds] of devSpeedByModel) {
+      if (ds.turns > 0 && ds.out > 0 && ds.ms > 0) {
+        map.get(id)?.measuredDevices.add(source.deviceId);
+      }
     }
   }
   const rows: MergedEfficiencyRow[] = [...map.entries()].map(([model, v]) => {
+    const meta = byModelMeta.get(model);
+    const allDevices = new Set<string>([...v.allDevices, ...(meta?.devices ?? [])]);
     const terminal = v.completed + v.failed + v.interrupted;
-    const excludedTurns = Math.max(0, v.turns - v.speedTurns);
+    const totalModelTurns = Math.max(v.turns, meta?.turns ?? 0);
+    const excludedTurns = Math.max(0, totalModelTurns - v.speedTurns);
     return {
       model,
       label: modelLabel(model),
       turns: v.turns,
+      totalModelTurns,
+      totalDevices: allDevices.size,
+      measuredDevices: v.measuredDevices.size,
+      devicesWithoutEfficiency: meta?.withoutEff.size ?? 0,
       completed: v.completed,
       failed: v.failed,
       interrupted: v.interrupted,
@@ -1064,7 +1314,7 @@ export function mergeAccountEfficiency(sources: UsageSource[], origin: TurnOrigi
       speedTurns: v.speedTurns,
       speedOutputTokens: v.speedOutputTokens,
       speedOutputTimeMs: v.speedOutputTimeMs,
-      combinedSpeedTokPerSec: v.speedTurns > 0 && v.speedOutputTimeMs > 0 ? (v.speedOutputTokens * 1000) / v.speedOutputTimeMs : null,
+      combinedSpeedTokPerSec: v.speedTurns > 0 && v.speedOutputTokens > 0 && v.speedOutputTimeMs > 0 ? (v.speedOutputTokens * 1000) / v.speedOutputTimeMs : null,
       firstTokenMsSum: v.firstTokenMsSum,
       firstTokenRequests: v.firstTokenRequests,
       avgFirstTokenMs: v.firstTokenRequests > 0 && v.firstTokenMsSum > 0 ? v.firstTokenMsSum / v.firstTokenRequests : null,

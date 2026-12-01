@@ -1,8 +1,9 @@
 import { afterEach, expect, it } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import type { DesktopIndex } from '../data/types';
-import { accountUsage, buildThreadTree, compositionSegments, costLabel, mergeAccountActivity, mergeAccountBreakdowns, mergeAccountEfficiency, mergeAccountKpis, mergeAccountSeries, modelFamily, normalizeModelName, shortModelLabel } from './usage';
-import { cacheHitRate, formatDeltaPct, formatDeltaPoints, money, categoryColor, partialSummary, type StatsSummary } from './model';
+import { accountUsage, buildThreadTree, compositionSegments, costLabel, mergeAccountActivity, mergeAccountBreakdowns, mergeAccountEfficiency, mergeAccountKpis, mergeAccountSeries, mergeModelDeviceBreakdown, modelFamily, normalizeModelName, shortModelLabel } from './usage';
+import { cacheHitRate, entityColor, formatDeltaPct, formatDeltaPoints, money, categoryColor, partialSummary, selectTopSeriesIds, type StatsSummary } from './model';
+import { buildUsageColorInventory } from './UsageColors';
 const index = { accountId: 'a', devices: [], workspaces: [], threads: [], activity: {}, extras: {}, pulseKeys: [], hydrated: true, refreshing: false, error: null } as DesktopIndex;
 const summary = (): StatsSummary => ({ ...partialSummary(index, 'a', 'today', 'UTC'), totals: { turns: 5, completed: 4, failed: 1, interrupted: 0, inputTokens: 8000, outputTokens: 2000, cachedTokens: 3000, avgDurationMs: 100, p50DurationMs: 100, costUsd: 6, unpricedTokens: 2000 }, byModel: [{ model: 'Fast', turns: 4, tokens: 8000, costUsd: 1 }, { model: 'Premium', turns: 1, tokens: 2000, costUsd: 5, unpricedTokens: 2000 }], byWorkspace: [{ workspaceId: 'same', label: 'Code', turns: 5, tokens: 10000, costUsd: 6, lastActivityAt: '2026-11-01' }] });
 afterEach(() => setLocale('en', false));
@@ -287,4 +288,85 @@ it('merges rolling ISO 24h series with fallback legacy today buckets and coarsen
   expect(mixed7.buckets).toHaveLength(1);
   expect(mixed7.buckets[0]!.key).toBe('2026-11-30');
   expect(mixed7.buckets[0]!.tokens).toBe(400);
+});
+
+it('assigns colour slots by all-time usage order, keeps them stable across window changes, and selects top N by current-view metric', () => {
+  const allSummary = summary();
+  allSummary.range = 'all';
+  allSummary.byModel = [
+    { model: 'gpt-6.2-astra', turns: 80, tokens: 900_000_000, costUsd: 1000 },
+    { model: 'gpt-6.2-sol', turns: 50, tokens: 700_000_000, costUsd: 800 },
+    { model: 'claude-haiku-5-5', turns: 2, tokens: 100_000, costUsd: 0.1 },
+  ];
+  const shortSummary = summary();
+  shortSummary.range = '24h';
+  shortSummary.byModel = [
+    { model: 'claude-haiku-5-5', turns: 2, tokens: 50_000, costUsd: 0.05 },
+    { model: 'gpt-6.2-sol', turns: 1, tokens: 10_000, costUsd: 0.01 },
+  ];
+  const invWithAll = buildUsageColorInventory(['a'], { a: { summaries: { all: allSummary, '24h': shortSummary } } });
+  const invOnlyAll = buildUsageColorInventory(['a'], { a: { summaries: { all: allSummary } } });
+  expect(invWithAll.models).toEqual(['gpt-6.2-astra', 'gpt-6.2-sol', 'claude-haiku-5-5']);
+  expect(invWithAll.models).toEqual(invOnlyAll.models);
+  // First slot goes to heaviest all-time model regardless of alphabet; sentinel IDs get --usage-other.
+  expect(entityColor('gpt-6.2-astra', invWithAll.models)).toBe('var(--usage-category-1)');
+  expect(entityColor('gpt-6.2-sol', invWithAll.models)).toBe('var(--usage-category-2)');
+  expect(entityColor('__other__', invWithAll.models)).toBe('var(--usage-other)');
+  expect(entityColor('unknown', invWithAll.models)).toBe('var(--usage-other)');
+  // Models outside the first 12 all-time slots still get a real deterministic shade when not folded.
+  const many = Array.from({ length: 15 }, (_, i) => `model-${i}`);
+  expect(entityColor('model-13', many)).toContain('color-mix');
+  expect(entityColor('model-13', many)).not.toBe('var(--usage-other)');
+  // Top-N selector ranks by current-view metric, ignoring alphabetical order and sentinels.
+  const viewTotals = new Map([['claude-a', 100], ['claude-b', 200], ['gpt-z', 900_000], ['unknown', 500_000]]);
+  expect([...selectTopSeriesIds(viewTotals, 2)]).toEqual(['gpt-z', 'claude-b']);
+});
+
+it('keeps partial-device speed coverage across updated and older devices and splits per-device model metrics', () => {
+  const updated = summary();
+  updated.byModel = [{ model: 'gpt-6.2-astra', turns: 2, tokens: 40_000, costUsd: 1.5, unpricedTokens: 0 }];
+  updated.efficiency = [{
+    model: 'gpt-6.2-astra',
+    turns: 2, completed: 2, failed: 0, interrupted: 0,
+    durationSamples: 2, avgDurationMs: 12000, p50DurationMs: 12000,
+    speedTurns: 2, speedOutputTokens: 1460, speedOutputTimeMs: 20000,
+    firstTokenMsSum: 1000, firstTokenRequests: 2,
+  }];
+  updated.series = [];
+
+  const olderA = summary(); // no efficiency[], no series[]
+  olderA.byModel = [{ model: 'gpt-6.2-astra', turns: 50, tokens: 500_000_000, costUsd: null, unpricedTokens: 500_000_000, unpricedReason: 'noCatalog' }];
+  const olderB = summary(); // has efficiency[] with 0 measured speed turns
+  olderB.byModel = [{ model: 'gpt-6.2-astra', turns: 35, tokens: 300_000_000, costUsd: 100, unpricedTokens: 150_000_000, unpricedReason: 'unknownModel' }];
+  olderB.efficiency = [{
+    model: 'gpt-6.2-astra',
+    turns: 35, completed: 35, failed: 0, interrupted: 0,
+    durationSamples: 35, avgDurationMs: 20000, p50DurationMs: 18000,
+    speedTurns: 0, speedOutputTokens: 0, speedOutputTimeMs: 0,
+    firstTokenMsSum: 0, firstTokenRequests: 0,
+  }];
+
+  const sources = [
+    { deviceId: 'dev-1', name: 'Updated Linux', summary: updated, version: '0.14.13', latestVersion: '0.14.13', connected: true },
+    { deviceId: 'dev-2', name: 'Mac mini', summary: olderA, version: '0.14.6', latestVersion: '0.14.13', connected: true },
+    { deviceId: 'dev-3', name: 'Old Server', summary: olderB, version: '0.14.10', latestVersion: '0.14.13', connected: true },
+  ];
+  const eff = mergeAccountEfficiency(sources);
+  const astraEff = eff.rows.find(r => r.model === 'gpt-6.2-astra')!;
+  expect(astraEff.combinedSpeedTokPerSec).toBeCloseTo(73);
+  expect(astraEff.measuredDevices).toBe(1);
+  expect(astraEff.totalDevices).toBe(3);
+  expect(astraEff.speedTurns).toBe(2);
+  expect(astraEff.totalModelTurns).toBe(87);
+  expect(astraEff.devicesWithoutEfficiency).toBe(1);
+
+  const split = mergeModelDeviceBreakdown(sources, 'tokens');
+  const astraDevices = split.byModel.get('gpt-6.2-astra')!;
+  expect(astraDevices.map(d => d.deviceName)).toEqual(['Mac mini', 'Old Server', 'Updated Linux']);
+  expect(astraDevices[0]!.unpricedTokens).toBe(500_000_000);
+  expect(astraDevices[0]!.unpricedReasons).toContain('noCatalog');
+  expect(astraDevices[0]!.combinedSpeedTokPerSec).toBeNull();
+  expect(astraDevices[0]!.needsUpdate).toBe(true);
+  expect(astraDevices[2]!.combinedSpeedTokPerSec).toBeCloseTo(73);
+  expect(astraDevices[2]!.needsUpdate).toBe(false);
 });
