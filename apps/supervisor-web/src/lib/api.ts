@@ -1179,6 +1179,22 @@ export function postThreadHarnessAction<T>(threadId: string,
   });
 }
 
+/** Start (or reuse) the device-level DeepSeek Harness console for Settings (owner only). */
+export function openManagementDshConsole(deviceId?: string | null) {
+  return deviceRequest<{
+    console: {
+      port: number;
+      path: string;
+      mappingId?: string;
+      leaseId?: string;
+      expiresAt?: number;
+    };
+  }>(deviceId, 'api/management/harnesses/deepseek/console', {
+    method: 'POST',
+    body: '{}',
+  });
+}
+
 /** What the device answers when a thread opens a plugin's web panel. */
 export interface WebPanelOpening {
   mappingId: string;
@@ -1225,8 +1241,8 @@ export async function dshConsoleUrl(
     if (!['localhost', '127.0.0.1', '[::1]'].includes(host)) {
       throw new Error(translate('settings.dshConsoleLoopbackOnly'));
     }
-    // Same site as this page, or the browser withholds DSH's SameSite=Strict
-    // login cookie on the token redirect. The proxy listens on IPv4 loopback.
+    // The device-side console proxy listens on IPv4 loopback and injects DSH's
+    // login cookie internally so it never leaves the device.
     return `http://${host === '[::1]' ? '127.0.0.1' : host}:${target.port}${target.path}`;
   }
   const device = `relay/devices/${encodeURIComponent(deviceId)}`;

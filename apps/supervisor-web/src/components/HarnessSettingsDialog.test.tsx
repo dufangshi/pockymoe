@@ -325,28 +325,33 @@ describe('DeepSeek Harness plugin controls', () => {
     await waitFor(() => expect(runHarnessAction).toHaveBeenCalledWith({ kind: 'command', line: '/feedback great' }));
   });
 
-  it('opens the native console in a reserved tab and closes it when the address fails', async () => {
-    const tab = { opener: {} as unknown, location: { replace: vi.fn() }, close: vi.fn() };
-    const open = vi.spyOn(window, 'open').mockReturnValue(tab as unknown as Window);
-    const runHarnessAction = vi.fn(async () => ({ console: { port: 4242, path: '/?token=launch' } }));
-    const dshConsoleUrl = vi.fn(async (target: { port: number; path: string }) =>
-      `https://p-1.example${target.path}&__rc_launch=ticket`);
+  it('opens the embedded console inside Pockymoe instead of window.open, and hides redundant raw lists', async () => {
+    const windowOpen = vi.spyOn(window, 'open');
+    const onOpenEmbeddedConsole = vi.fn();
+    const runHarnessAction = vi.fn(async () => ({ console: { port: 4242, path: '/' } }));
     try {
-      const view = panel(live({}), runHarnessAction, { dshConsoleUrl });
-      fireEvent.click(await screen.findByRole('button', { name: 'Open console' }));
-      expect(open).toHaveBeenCalledWith('about:blank', '_blank');
-      expect(tab.opener).toBeNull();
-      await waitFor(() => expect(tab.location.replace).toHaveBeenCalledWith('https://p-1.example/?token=launch&__rc_launch=ticket'));
-      expect(runHarnessAction).toHaveBeenCalledWith({ kind: 'console' });
-      expect(dshConsoleUrl).toHaveBeenCalledWith({ port: 4242, path: '/?token=launch' });
-      view.unmount();
+      // With a host dock handler (thread page), clicking Open console routes to the dock.
+      const docked = panel(live({}), runHarnessAction, { onOpenEmbeddedConsole });
+      expect(await screen.findByRole('button', { name: 'Open console' })).toBeEnabled();
+      // Native Web-profile console replaces raw profile settings / plugin / bundle / provider lists.
+      expect(screen.queryByText('Profile settings')).toBeNull();
+      expect(screen.queryByRole('region', { name: 'Bundles' })).toBeNull();
+      expect(screen.queryByRole('region', { name: 'Model providers' })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Open console' }));
+      expect(onOpenEmbeddedConsole).toHaveBeenCalledOnce();
+      expect(windowOpen).not.toHaveBeenCalled();
+      docked.unmount();
 
-      panel(live({}), runHarnessAction, { dshConsoleUrl: async () => { throw new Error('Open Pockymoe on the device'); } });
+      // Without a host dock handler, it opens the embedded DshConsoleSheet directly.
+      panel(live({}), runHarnessAction);
       fireEvent.click(await screen.findByRole('button', { name: 'Open console' }));
-      await waitFor(() => expect(tab.close).toHaveBeenCalled());
-      expect(await screen.findByRole('alert')).toHaveTextContent('Open Pockymoe on the device');
+      const frame = await screen.findByTitle('DeepSeek Harness console');
+      expect(frame.tagName).toBe('IFRAME');
+      expect(frame).toHaveAttribute('src', 'http://localhost:4242/');
+      expect(runHarnessAction).toHaveBeenCalledWith({ kind: 'console' });
+      expect(windowOpen).not.toHaveBeenCalled();
     } finally {
-      open.mockRestore();
+      windowOpen.mockRestore();
     }
   });
 

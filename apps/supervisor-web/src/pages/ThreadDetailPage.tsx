@@ -1167,8 +1167,22 @@ export function ThreadDetailPage() {
     return () => controller.abort();
   }, [detail?.thread.id, detail?.thread.updatedAt, relayRouteDeviceId, relayThreadReadsLinkedFiles]);
   const gitOpenFileRef = useRef<((path: string) => void) | null>(null);
-  // Git, isolation and schedules dock at the right of the conversation (ThreadInspector).
+  // Git, isolation, schedules and DSH console dock at the right of the conversation (ThreadInspector).
   const gitDeviceOffline = Boolean((indexedDevice && !indexedDevice.connected) || realtimeConnection.status === 'offline');
+  const openPrimaryDshConsoleAction = useCallback(async () => {
+    if (!detail?.thread.id) throw new Error(translate('settings.dshConsoleUnavailable'));
+    const response = await postThreadHarnessAction<DshPanelResult>(
+      detail.thread.id,
+      { kind: 'console' },
+      relayRouteDeviceId,
+    );
+    if (!response.console) throw new Error(translate('settings.dshConsoleUnavailable'));
+    return response.console;
+  }, [detail?.thread.id, relayRouteDeviceId]);
+  const primaryDshConsoleExternalUrl = useCallback(
+    (target: DshConsoleTarget) => dshConsoleUrl(detail!.thread.id, target, relayRouteDeviceId),
+    [detail?.thread.id, relayRouteDeviceId],
+  );
   const threadInspector = useThreadInspector({
     onAskAgent: prompt => setChatDraft(draft => ({ ...draft, prompt: draft.prompt ? `${draft.prompt}\n\n${prompt}` : prompt })),
     onReviewQuote: quote => gitQuoteScope.current?.insert(quote) ?? false,
@@ -1176,10 +1190,15 @@ export function ThreadDetailPage() {
     thread: detail?.thread, deviceId: relayRouteDeviceId, deviceOffline: gitDeviceOffline, deviceLabel, canManage: relayThreadIsOwner,
     gitAvailable: !hostScope && relayThreadReadsLinkedFiles, isolationAvailable: !hostScope,
     schedulesAvailable: !hostScope && relayThreadIsOwner,
+    dshConsoleAvailable: !hostScope && relayThreadIsOwner && detail?.thread.agentId === 'deepseek',
+    openDshConsoleAction: openPrimaryDshConsoleAction,
+    dshConsoleExternalUrl: primaryDshConsoleExternalUrl,
     webPanels: visibleWebPanels({ panels: plugins.getWebPanels?.() ?? [], phone: phoneWidth, owner: relayThreadIsOwner, relayDevice: !hostScope && relayDeviceRouteActive }),
     filesOpen: workbenchPresentation.value.mode === 'files',
     closeFiles: () => changePresentation(closeFilesPatch(workbenchPresentation.value)),
   });
+  const openDshConsoleRef = useRef(threadInspector.openDshConsole);
+  openDshConsoleRef.current = threadInspector.openDshConsole;
   const selectSplitThread = useCallback((selection: {deviceId: string | null; workspaceId: string; threadId: string; title: string}) => {
     if (toolsUseReference && (toolsDevice !== (relayRouteDeviceId ?? 'local') || toolsDetail?.workspace.id !== detail?.workspace.id) && !confirmWorkspaceDocumentLeave()) return;
     workbenchPresentation.update({ referenceId: selection.threadId, referenceDeviceId: selection.deviceId, mode: 'thread' });
@@ -1210,12 +1229,24 @@ export function ThreadDetailPage() {
   // The tools drawer's terminal follows the focused pane's owner, like its harness panel.
   const toolsTerminalAvailable = terminalPluginEnabled && toolsHarnessOwner;
   const toolsTerminalOpen = terminalOpen && toolsTerminalAvailable;
+  const openDockedDshConsole = useCallback(() => {
+    setDshOpen(false);
+    openDshConsoleRef.current();
+  }, [setDshOpen]);
   // Harness panel actions stay on the device that owns the thread.
-  const harnessPanel = useCallback((threadId: string, deviceId: string | null | undefined) => ({
-    runHarnessAction: (action: DshPanelAction) => postThreadHarnessAction<DshPanelResult>(threadId, action, deviceId),
-    dshConsoleUrl: (target: DshConsoleTarget) => dshConsoleUrl(threadId, target, deviceId),
-  }), []);
-  const dshPanelProps = useMemo(() => toolsDetail ? harnessPanel(toolsDetail.thread.id, toolsDevice) : null, [harnessPanel, toolsDetail?.thread.id, toolsDevice]);
+  const harnessPanel = useCallback(
+    (threadId: string, deviceId: string | null | undefined, allowDock = false) => ({
+      deviceId,
+      runHarnessAction: (action: DshPanelAction) => postThreadHarnessAction<DshPanelResult>(threadId, action, deviceId),
+      dshConsoleUrl: (target: DshConsoleTarget) => dshConsoleUrl(threadId, target, deviceId),
+      ...(allowDock ? { onOpenEmbeddedConsole: openDockedDshConsole } : {}),
+    }),
+    [openDockedDshConsole],
+  );
+  const dshPanelProps = useMemo(
+    () => toolsDetail ? harnessPanel(toolsDetail.thread.id, toolsDevice, !toolsUseReference && relayThreadIsOwner) : null,
+    [harnessPanel, toolsDetail?.thread.id, toolsDevice, toolsUseReference, relayThreadIsOwner],
+  );
   const loadDialogCapabilities = useCallback(() => fetchThreadCapabilitySnapshot(harnessSettingsTarget!.threadId, harnessSettingsTarget!.deviceId), [harnessSettingsTarget?.threadId, harnessSettingsTarget?.deviceId]);
   const referencePluginAdapter = useMemo(
     () => threadPluginAdapter(referenceDevice === 'local' ? null : referenceDevice),
@@ -3879,7 +3910,7 @@ export function ThreadDetailPage() {
       {...(toolsUseReference ? {} : { onOpen: refreshModelOptions })}
       liveModelSwitch={Boolean((toolsUseReference ? referenceController.capabilities : backendCapabilities)?.controls.liveModelSwitch)}
       loadCapabilities={loadToolsCapabilities}
-      {...harnessPanel(toolsDetail.thread.id, toolsDevice)} harnessReadOnly={!toolsHarnessOwner} />
+      {...harnessPanel(toolsDetail.thread.id, toolsDevice, !toolsUseReference && relayThreadIsOwner)} harnessReadOnly={!toolsHarnessOwner} />
   </div> : null;
   const dialogUseReference = harnessSettingsTarget?.pane === 'reference';
   const dialogDetail = dialogUseReference ? referenceController.detail : detail;
@@ -4516,7 +4547,9 @@ export function ThreadDetailPage() {
         inlineFilesHeader: true,
         toolTitle: `${translate(dshPanelOpen ? 'workbench.deepseekHarness' : 'workbench.terminal')} · ${toolsDetail?.workspace.label ?? ''} · ${toolsDetail?.thread.title ?? ''}`,
         toolContent: controls => <>
-          <WorkbenchTerminal deviceId={toolsDevice} detail={toolsDetail} canControl={toolsCanControl} open={toolsTerminalOpen} controls={controls} onClose={closeTerminal} effectiveTheme={shellNav?.effectiveTheme ?? 'dark'} targetLabel={toolsTargetLabel} openRequest={terminalOpenRequest} />
+          <div className={toolsTerminalOpen ? 'contents' : 'hidden'}>
+            <WorkbenchTerminal deviceId={toolsDevice} detail={toolsDetail} canControl={toolsCanControl} open={toolsTerminalOpen} controls={controls} onClose={closeTerminal} effectiveTheme={shellNav?.effectiveTheme ?? 'dark'} targetLabel={toolsTargetLabel} openRequest={terminalOpenRequest} />
+          </div>
           {dshPanelOpen && dshPanelProps ? <DshPluginPanel key={`${toolsDevice}:${toolsDetail?.thread.id ?? ''}`} loadCapabilities={loadToolsCapabilities} readOnly={!toolsHarnessOwner} {...dshPanelProps} /> : null}
         </>,
         onCloseTools: closeTerminal,
@@ -4608,7 +4641,7 @@ export function ThreadDetailPage() {
         loadCapabilities={loadDialogCapabilities}
         {...(dialogUseReference ? {} : { onOpen: refreshModelOptions })}
         liveModelSwitch={Boolean((dialogUseReference ? referenceController.capabilities : backendCapabilities)?.controls.liveModelSwitch)}
-        {...harnessPanel(dialogDetail.thread.id, harnessSettingsTarget?.deviceId)}
+        {...harnessPanel(dialogDetail.thread.id, harnessSettingsTarget?.deviceId, !dialogUseReference && relayThreadIsOwner)}
         harnessReadOnly={dialogUseReference ? !referenceHarnessOwner : !relayThreadIsOwner}
         onChange={async input => { if (dialogUseReference) await referenceController.updateSettings(input); else await handleUpdateThreadSettings(input); }}
         onClose={() => setHarnessSettingsTarget(null)}

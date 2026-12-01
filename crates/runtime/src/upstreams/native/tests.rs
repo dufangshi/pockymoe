@@ -370,15 +370,15 @@ fn deepseek_native_restores_provider_fields_and_preserves_new_credentials_and_pa
         ".credentials.yaml",
         "version: 1\nrefs:\n  ORIGINAL_KEY: fixture-original\n",
     );
-    text(&root,"profiles/acp/cordis.patch.yml","- id: acp\n  config:\n    provider: deepseek-official\n    model: native-model\n- id: llm-deepseek\n  config:\n    baseURL: https://original.invalid\n    apiKeyEnv: ORIGINAL_KEY\n");
+    text(&root,"profiles/web/cordis.patch.yml","- id: acp\n  config:\n    provider: deepseek-official\n    model: native-model\n- id: llm-deepseek\n  config:\n    baseURL: https://original.invalid\n    apiKeyEnv: ORIGINAL_KEY\n");
     assert_eq!(inventory_one(&dir, "deepseek", &root)["available"], true);
     api(&dir, "deepseek", &root, "managed");
-    let path = root.join("profiles/acp/cordis.patch.yml");
+    let path = root.join("profiles/web/cordis.patch.yml");
     let mut patch: Value = serde_yaml::from_str(&read(&path).unwrap().unwrap()).unwrap();
     patch[0]["config"]["newOption"] = json!(true);
     text(
         &root,
-        "profiles/acp/cordis.patch.yml",
+        "profiles/web/cordis.patch.yml",
         &serde_yaml::to_string(&patch).unwrap(),
     );
     activate_at(&dir, "deepseek", &root, None).unwrap();

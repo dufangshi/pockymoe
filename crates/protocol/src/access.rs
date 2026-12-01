@@ -206,10 +206,12 @@ pub fn access_allows(access: &EffectiveAccess, method: &str, path: &str) -> bool
     if pathname == "/api/threads/start-worktree" {
         return false;
     }
-    if pathname.ends_with("/harness/switch")
+    if pathname.ends_with("/harness")
+        || pathname.ends_with("/harness/switch")
         || pathname.ends_with("/harness/preview")
         || pathname.ends_with("/harness/fork")
         || pathname == "/api/harness-handoff/settings"
+        || pathname.starts_with("/api/management/")
     {
         return false;
     }
@@ -780,6 +782,43 @@ mod tests {
             "GET",
             "/api/threads/root/plugins"
         ));
+    }
+
+    #[test]
+    fn dsh_harness_and_console_are_owner_only() {
+        let routes = [
+            "/api/threads/root/harness",
+            "/api/management/harnesses/deepseek/console",
+        ];
+        let guest = EffectiveAccess {
+            kind: "share".into(),
+            ..shared("thread", "read", "none")
+        };
+        let mut device_member = shared("device", "control", "write");
+        device_member.can_create_threads = true;
+        let mut workspace_member = workspace_grant("control", "write");
+        workspace_member.can_create_threads = true;
+        for route in routes {
+            assert!(access_allows(&owner_access(), "POST", route));
+            for access in [
+                shared("thread", "read", "none"),
+                shared("thread", "control", "write"),
+                device_member.clone(),
+                workspace_member.clone(),
+                shared("peer", "control", "write"),
+                guest.clone(),
+            ] {
+                for method in ["GET", "POST", "PUT", "DELETE"] {
+                    assert!(
+                        !access_allows(&access, method, route),
+                        "expected {route} {method} refused for kind={} scope={} thread={}",
+                        access.kind,
+                        access.scope,
+                        access.thread_access
+                    );
+                }
+            }
+        }
     }
 
     #[test]

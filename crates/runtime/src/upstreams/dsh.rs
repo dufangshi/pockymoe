@@ -1,8 +1,9 @@
-//! DSH upstream projection. Only the ACP profile's provider/default-model
+//! DSH upstream projection. Only the active DSH profile's provider/default-model
 //! overrides and a dedicated credential reference are changed.
 use super::*;
 use serde_yaml::Value as Yaml;
 const KEY_REF: &str = "REMOTE_CODEX_DSH_API_KEY"; // Legacy managed reference remains importable.
+pub(super) const DEFAULT_PROFILE: &str = "web";
 fn provider_id(p: &Profile) -> String {
     // Each consumer profile belongs to one connection and keeps its identity
     // across model switches. Leave the old shared slot intact for session resume.
@@ -19,7 +20,7 @@ fn profile_name(p: &Profile) -> Result<&str> {
         .settings_config
         .get("profile")
         .and_then(Value::as_str)
-        .unwrap_or("acp");
+        .unwrap_or(DEFAULT_PROFILE);
     if name.is_empty()
         || !name
             .chars()
@@ -29,13 +30,31 @@ fn profile_name(p: &Profile) -> Result<&str> {
     }
     Ok(name)
 }
+/// Prefer `profiles/web/cordis.patch.yml` (the active Pockymoe profile), falling
+/// back to a pre-P1 `profiles/acp/cordis.patch.yml` when `web` has not been written yet.
+pub(super) fn live_patch_path(root: &Path) -> PathBuf {
+    let web = root.join("profiles/web/cordis.patch.yml");
+    if web.is_file() {
+        return web;
+    }
+    let acp = root.join("profiles/acp/cordis.patch.yml");
+    if acp.is_file() {
+        return acp;
+    }
+    web
+}
 pub fn paths(p: &Profile, root: &Path) -> Result<Vec<PathBuf>> {
-    Ok(vec![
+    let name = profile_name(p)?;
+    let mut out = vec![
         root.join(".credentials.yaml"),
-        root.join("profiles")
-            .join(profile_name(p)?)
-            .join("cordis.patch.yml"),
-    ])
+        root.join("profiles").join(name).join("cordis.patch.yml"),
+    ];
+    // Pre-P1 saved profiles store `"profile": "acp"`; mirror edits into `web`
+    // so applying a saved upstream updates the live `--profile web` runtime.
+    if name == "acp" {
+        out.push(root.join("profiles/web/cordis.patch.yml"));
+    }
+    Ok(out)
 }
 fn yaml_doc(path: &Path, default: &str) -> Result<Yaml> {
     serde_yaml::from_str(&read(path)?.unwrap_or(default.into()))
@@ -230,37 +249,40 @@ pub(super) fn changes_with_profiles(
 ) -> Result<Vec<(PathBuf, String)>> {
     let paths = paths(p, root)?;
     let mut credentials = yaml_doc(&paths[0], "version: 1\nrefs: {}\n")?;
-    let mut patch = yaml_doc(&paths[1], "[]\n")?;
-    let rows = patch
-        .as_sequence_mut()
-        .ok_or_else(|| anyhow!("DSH profile patch must be a YAML sequence"))?;
-    for previous in profiles {
-        if previous.id == p.id
-            || previous.harness != "deepseek"
-            || previous.api_type == "anthropic"
-            || previous.api_key.is_empty()
-            || profile_name(previous)? != profile_name(p)?
-        {
-            continue;
+    let mut out = Vec::new();
+    for patch_path in &paths[1..] {
+        let mut patch = yaml_doc(patch_path, "[]\n")?;
+        let rows = patch
+            .as_sequence_mut()
+            .ok_or_else(|| anyhow!("DSH profile patch must be a YAML sequence"))?;
+        for previous in profiles {
+            if previous.id == p.id
+                || previous.harness != "deepseek"
+                || previous.api_type == "anthropic"
+                || previous.api_key.is_empty()
+                || profile_name(previous)? != profile_name(p)?
+            {
+                continue;
+            }
+            let provider = provider_id(previous);
+            let exists = rows.iter().any(|row| {
+                row["id"].as_str() == Some("llm-pi-ai")
+                    && row
+                        .get("config")
+                        .and_then(|c| c.get("providers"))
+                        .and_then(|p| p.get(provider.as_str()))
+                        .is_some()
+            });
+            if !exists {
+                project(previous, &mut credentials, rows)?;
+            }
         }
-        let provider = provider_id(previous);
-        let exists = rows.iter().any(|row| {
-            row["id"].as_str() == Some("llm-pi-ai")
-                && row
-                    .get("config")
-                    .and_then(|c| c.get("providers"))
-                    .and_then(|p| p.get(provider.as_str()))
-                    .is_some()
-        });
-        if !exists {
-            project(previous, &mut credentials, rows)?;
-        }
+        project(p, &mut credentials, rows)?;
+        out.push((patch_path.clone(), serde_yaml::to_string(&patch)?));
     }
-    project(p, &mut credentials, rows)?;
-    Ok(vec![
-        (paths[0].clone(), serde_yaml::to_string(&credentials)?),
-        (paths[1].clone(), serde_yaml::to_string(&patch)?),
-    ])
+    let mut result = vec![(paths[0].clone(), serde_yaml::to_string(&credentials)?)];
+    result.extend(out);
+    Ok(result)
 }
 
 fn project(p: &Profile, credentials: &mut Yaml, rows: &mut Vec<Yaml>) -> Result<()> {
@@ -367,7 +389,13 @@ fn project(p: &Profile, credentials: &mut Yaml, rows: &mut Vec<Yaml>) -> Result<
 }
 
 pub fn capture(root: &Path) -> Result<Value> {
-    let patch = yaml_doc(&root.join("profiles/acp/cordis.patch.yml"), "[]\n")?;
+    let patch_path = live_patch_path(root);
+    let profile = patch_path
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .unwrap_or(DEFAULT_PROFILE);
+    let patch = yaml_doc(&patch_path, "[]\n")?;
     let rows = patch
         .as_sequence()
         .ok_or_else(|| anyhow!("DSH profile patch must be a sequence"))?;
@@ -378,10 +406,11 @@ pub fn capture(root: &Path) -> Result<Value> {
             .and_then(|row| row.get("config"))
     };
     let selected = config("acp")
+        .or_else(|| config("agent-default-model"))
         .and_then(|v| v.get("provider"))
         .and_then(Yaml::as_str)
         .unwrap_or("deepseek-official");
-    let mut fragment = json!({"profile":"acp"});
+    let mut fragment = json!({"profile": profile});
     if selected != "deepseek-official" {
         if let Some(headers) = config("llm-pi-ai")
             .and_then(|v| v.get("providers"))
@@ -395,7 +424,7 @@ pub fn capture(root: &Path) -> Result<Value> {
 }
 
 pub fn import_live(root: &Path, name: &str) -> Result<Profile> {
-    let patch = yaml_doc(&root.join("profiles/acp/cordis.patch.yml"), "[]\n")?;
+    let patch = yaml_doc(&live_patch_path(root), "[]\n")?;
     let rows = patch
         .as_sequence()
         .ok_or_else(|| anyhow!("DSH profile patch must be a sequence"))?;
@@ -406,6 +435,7 @@ pub fn import_live(root: &Path, name: &str) -> Result<Profile> {
             .and_then(|row| row.get("config"))
     };
     let selected = config("acp")
+        .or_else(|| config("agent-default-model"))
         .and_then(|v| v.get("provider"))
         .and_then(Yaml::as_str)
         .unwrap_or("deepseek-official");
@@ -503,7 +533,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("dsh");
         let store = temp.path().join("store");
-        let path = root.join("profiles/acp/cordis.patch.yml");
+        let path = root.join("profiles/web/cordis.patch.yml");
         let mut first = super::super::tests::fixture("deepseek");
         first.api_type = "responses".into();
         first.model = "a".into();
@@ -574,7 +604,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("dsh");
         let store = temp.path().join("store");
-        let path = root.join("profiles/acp/cordis.patch.yml");
+        let path = root.join("profiles/web/cordis.patch.yml");
         let legacy = json!({"displayName":"Legacy", "baseURL":"https://legacy.example/v1",
             "apiKeyEnv":"LEGACY_KEY", "models":[{"id":"old-model"}]});
         private_write(
@@ -671,7 +701,7 @@ mod tests {
             let store = root.join("store");
             let mut p = super::super::tests::fixture("deepseek");
             p.api_type = "responses".into();
-            p.settings_config = json!({"profile":"acp","headers":{"X-Test":"private-header"}});
+            p.settings_config = json!({"profile":"web","headers":{"X-Test":"private-header"}});
             upsert(&store, p.clone()).unwrap();
             activate(&store, &p.id).unwrap();
             let imported = import_live(&root, "Live DSH").unwrap();
@@ -690,7 +720,7 @@ mod tests {
                 capture(&root).unwrap()["headers"]["X-Test"],
                 "private-header"
             );
-            let path = root.join("profiles/acp/cordis.patch.yml");
+            let path = root.join("profiles/web/cordis.patch.yml");
             let mut doc = yaml_doc(&path, "").unwrap();
             let rows = doc.as_sequence_mut().unwrap();
             for row in rows.iter_mut() {
@@ -803,7 +833,7 @@ mod tests {
         p.models = declared;
         upsert(&store, p.clone()).unwrap();
         activate_at(&store, &p, &root).unwrap();
-        let rows = yaml_doc(&root.join("profiles/acp/cordis.patch.yml"), "").unwrap();
+        let rows = yaml_doc(&root.join("profiles/web/cordis.patch.yml"), "").unwrap();
         let pi = rows
             .as_sequence()
             .unwrap()
@@ -836,7 +866,7 @@ mod tests {
         p.model = "second".into();
         upsert(&store, p.clone()).unwrap();
         activate_at(&store, &p, &root).unwrap();
-        let rows = yaml_doc(&root.join("profiles/acp/cordis.patch.yml"), "").unwrap();
+        let rows = yaml_doc(&root.join("profiles/web/cordis.patch.yml"), "").unwrap();
         let rows = rows.as_sequence().unwrap();
         let pi = rows
             .iter()
@@ -875,7 +905,7 @@ mod tests {
         let patch = "- id: unrelated\n  disabled: true\n- id: llm-pi-ai\n  config:\n    providers:\n      personal: {apiKeyEnv: OTHER_TOOL_KEY}\n";
         private_write(&root.join(".credentials.yaml"), credentials.as_bytes()).unwrap();
         private_write(
-            &root.join("profiles/acp/cordis.patch.yml"),
+            &root.join("profiles/web/cordis.patch.yml"),
             patch.as_bytes(),
         )
         .unwrap();
@@ -900,7 +930,7 @@ mod tests {
             refs["refs"][credential_ref(&compatible)].as_str(),
             Some(compatible.api_key.as_str())
         );
-        let rows = yaml_doc(&root.join("profiles/acp/cordis.patch.yml"), "").unwrap();
+        let rows = yaml_doc(&root.join("profiles/web/cordis.patch.yml"), "").unwrap();
         assert!(rows
             .as_sequence()
             .unwrap()
@@ -933,7 +963,7 @@ mod tests {
             credentials
         );
         assert_eq!(
-            read(&root.join("profiles/acp/cordis.patch.yml"))
+            read(&root.join("profiles/web/cordis.patch.yml"))
                 .unwrap()
                 .unwrap(),
             patch
