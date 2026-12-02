@@ -6,6 +6,9 @@
 //! the Plane-Slack bridge's feed (long-polled). Credentials are saved upstream
 //! connections (`plane_api`, `plane_feed`); settings hold only their id. A
 //! background task runs poll cycles while the plugin is enabled.
+//!
+//! The API source also keeps a local index of the work items it reads, which
+//! the `query` and `show` actions (and `pockymoe plane`) answer from.
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -19,8 +22,10 @@ use crate::Supervisor;
 
 pub mod api;
 pub mod bridge;
+pub mod index;
 pub mod message;
 pub mod poll;
+pub mod query;
 pub mod rules;
 pub mod source;
 pub mod store;
@@ -28,6 +33,7 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
+use index::Index;
 use poll::{Clock, Deliver, DeliverError, Delivery, Generation, Outcome, Poller};
 use source::{ErrorKind, EventSource, SourceError, StartFrom};
 use store::Store;
@@ -35,7 +41,9 @@ use store::Store;
 pub const PLANE_PLUGIN_ID: &str = "pockymoe.plane";
 /// The external plugin this one replaces (docs/plane.md#migration).
 pub const LEGACY_PLUGIN_ID: &str = "matterlab.plane-issues";
-const SETTINGS_KEYS: [&str; 9] = [
+const SETTINGS_KEYS: [&str; 11] = [
+    "agentQuery",
+    "indexReconcileMinutes",
     "source",
     "connectionId",
     "workspace",
@@ -57,6 +65,8 @@ pub fn default_settings() -> Value {
         "apiRequestsPerMinute": api::DEFAULT_REQUESTS_PER_MINUTE,
         "pollWaitSeconds": poll::DEFAULT_WAIT,
         "maxAttempts": poll::DEFAULT_MAX_ATTEMPTS,
+        "agentQuery": false,
+        "indexReconcileMinutes": api::DEFAULT_RECONCILE_MINUTES,
         "rules": [],
     })
 }
@@ -118,6 +128,10 @@ pub fn validate_settings(values: &Value) -> Result<()> {
     int_in(values, "apiRequestsPerMinute", 1, 600)?;
     int_in(values, "pollWaitSeconds", 0, 50)?;
     int_in(values, "maxAttempts", 1, 20)?;
+    int_in(values, "indexReconcileMinutes", 5, 1440)?;
+    if let Some(v) = values.get("agentQuery") {
+        ensure!(v.is_boolean(), "agentQuery must be true or false");
+    }
     if let Some(list) = values.get("rules") {
         ensure!(list.is_array(), "rules must be a list");
         let set = rules::parse_rules(values);
@@ -206,8 +220,14 @@ impl Built {
     }
 }
 
-/// The source the settings name, or why there is none.
-fn build_source(supervisor: &Supervisor, settings: &Value, clock: Clock) -> Result<Built> {
+/// The source the settings name, or why there is none. Only the poll loop's
+/// instance gets the work-item index.
+fn build_source(
+    supervisor: &Supervisor,
+    settings: &Value,
+    clock: Clock,
+    index: Option<Arc<Index>>,
+) -> Result<Built> {
     let kind = settings["source"].as_str().unwrap_or("api");
     let id = settings["connectionId"].as_str().unwrap_or("");
     ensure!(
@@ -259,6 +279,11 @@ fn build_source(supervisor: &Supervisor, settings: &Value, clock: Clock) -> Resu
                         .unwrap_or(api::DEFAULT_REQUESTS_PER_MINUTE),
                     dir: data_dir(supervisor),
                     max_pages: api::MAX_ITEM_PAGES,
+                    index,
+                    reconcile_seconds: settings["indexReconcileMinutes"]
+                        .as_u64()
+                        .unwrap_or(api::DEFAULT_RECONCILE_MINUTES)
+                        * 60,
                 },
                 clock,
             )?;
@@ -357,6 +382,8 @@ struct Inner {
     activity: Mutex<Value>,
     /// One store for the data directory, so its journal stays parsed.
     store: Mutex<Option<Arc<Store>>>,
+    /// The work-item index of the data directory.
+    index: Mutex<Option<Arc<Index>>>,
 }
 
 #[derive(Default)]
@@ -376,6 +403,20 @@ impl Inner {
         Ok(opened)
     }
 
+    fn index(&self, supervisor: &Supervisor) -> Result<Arc<Index>> {
+        let mut index = self.index.lock().unwrap();
+        let dir = data_dir(supervisor);
+        if let Some(existing) = index
+            .as_ref()
+            .filter(|i| i.path.parent() == Some(dir.as_path()))
+        {
+            return Ok(existing.clone());
+        }
+        let opened = Arc::new(Index::open(&dir)?);
+        *index = Some(opened.clone());
+        Ok(opened)
+    }
+
     /// The source the loop polls with (and owns): built or reused under
     /// `lock`. Only the loop calls this, so one instance writes the API state.
     fn source(
@@ -383,13 +424,15 @@ impl Inner {
         supervisor: &Supervisor,
         settings: &Value,
     ) -> Result<(Arc<dyn EventSource>, Generation)> {
-        let built = build_source(supervisor, settings, poll::system_clock())?;
+        let index = self.index(supervisor).ok();
+        let built = build_source(supervisor, settings, poll::system_clock(), index)?;
         let fingerprint = json!([
             built.generation_id,
             built.source_key,
             settings["projects"],
             settings["apiPollSeconds"],
-            settings["apiRequestsPerMinute"]
+            settings["apiRequestsPerMinute"],
+            settings["indexReconcileMinutes"]
         ])
         .to_string();
         let mut cache = self.cache.lock().unwrap();
@@ -410,13 +453,14 @@ impl Inner {
         supervisor: &Supervisor,
         settings: &Value,
     ) -> Result<Arc<dyn EventSource>> {
-        let built = build_source(supervisor, settings, poll::system_clock())?;
+        let built = build_source(supervisor, settings, poll::system_clock(), None)?;
         let fingerprint = json!([
             built.generation_id,
             built.source_key,
             settings["projects"],
             settings["apiPollSeconds"],
-            settings["apiRequestsPerMinute"]
+            settings["apiRequestsPerMinute"],
+            settings["indexReconcileMinutes"]
         ])
         .to_string();
         if let Some((f, source)) = self.cache.lock().unwrap().as_ref() {
@@ -473,6 +517,7 @@ impl Inner {
                             supervisor: s.clone(),
                         };
                         self.set_activity(json!({"state": "polling"}));
+                        let index = self.index(&s).ok();
                         let outcome = Poller::new(
                             &store,
                             source.as_ref(),
@@ -481,6 +526,7 @@ impl Inner {
                             generation,
                             poll::system_clock(),
                         )
+                        .with_index(index.as_deref())
                         .run()
                         .await;
                         drop(guard);
@@ -590,6 +636,23 @@ impl PlanePlugin {
             .as_ref()
             .map(|(_, source)| source.status())
             .unwrap_or_else(|| json!({}));
+        let index_error = self
+            .inner
+            .cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(_, source)| source.as_api().and_then(|a| a.index_error()));
+        let mut index = self
+            .inner
+            .index(s)
+            .and_then(|i| i.status())
+            .unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
+        if let Some(error) = index_error {
+            index["error"] = json!(error);
+        }
+        index["agentQuery"] = json!(settings["agentQuery"] == true);
+        index["available"] = json!(settings["source"].as_str().unwrap_or("api") == "api");
         let legacy = s.plugin_module(LEGACY_PLUGIN_ID).is_ok();
         let legacy_data = super::external::data_dir(&s.config.database_url, LEGACY_PLUGIN_ID);
         Ok(json!({
@@ -609,6 +672,7 @@ impl PlanePlugin {
                 "lastEventAt": state["lastEventAt"],
             },
             "sourceStatus": source_status,
+            "index": index,
             "pending": pending.len(),
             "rules": rule_rows,
             "invalidRules": set.invalid,
@@ -624,11 +688,141 @@ impl PlanePlugin {
         }))
     }
 
+    /// The index queries read, or why there is none to read.
+    fn query_index(&self, s: &Supervisor) -> Result<(Arc<Index>, Value, Option<String>)> {
+        ensure!(
+            s.plugin_enabled(PLANE_PLUGIN_ID, false),
+            "the Plane plugin is off on this device; the owner turns it on in Settings > Plugins > Plane"
+        );
+        let settings = s.plugin_settings(PLANE_PLUGIN_ID)?.values;
+        ensure!(
+            settings["source"].as_str().unwrap_or("api") == "api",
+            "Plane queries need a Plane API connection: this device reads the bridge feed, which cannot list work items or see deletions. The owner can switch the source to the Plane API in Settings > Plugins > Plane"
+        );
+        let id = settings["connectionId"].as_str().unwrap_or("");
+        let c = (!id.is_empty())
+            .then(|| connection(s, id).ok())
+            .flatten()
+            .filter(|c| c.protocol == "plane_api")
+            .context("Plane queries need a Plane API connection; the owner has not connected the Plane plugin yet")?;
+        let index = self.inner.index(s)?;
+        let status = index.status()?;
+        ensure!(
+            status["ready"] == true,
+            "the Plane work-item index is still being built (the first full sync runs after connecting); try again in a minute"
+        );
+        let workspace = settings["workspace"].as_str().unwrap_or("");
+        let base = source::validate_origin(&c.base_url, true)
+            .ok()
+            .map(|base| format!("{base}/{workspace}/browse"));
+        Ok((index, status, base))
+    }
+
+    /// `query`: work items from the local index that match every filter
+    /// (docs/plane.md#querying-work-items). Never asks Plane.
+    fn query(&self, s: &Supervisor, input: &Value) -> Result<Value> {
+        let (index, status, browse) = self.query_index(s)?;
+        let filter = query::Filter::parse(input, chrono::Utc::now())?;
+        let items = index.all()?;
+        let parents: std::collections::HashMap<String, String> = items
+            .iter()
+            .filter_map(|i| Some((i.id.clone(), i.identifier()?)))
+            .collect();
+        let me = index.me()?;
+        let matched = query::run(&filter, items, me.as_ref())?;
+        let url = |i: &index::Item| Some(format!("{}/{}/", browse.as_deref()?, i.identifier()?));
+        Ok(json!({
+            "text": query::render(&matched, &parents, &status, filter.limit),
+            "items": matched.items.iter().map(|i| query::item_json(i, &parents, url(i))).collect::<Vec<_>>(),
+            "total": matched.total,
+            "shown": matched.items.len(),
+            "truncated": matched.items.len() < matched.total,
+            "index": {"items": status["items"], "lastSyncAt": status["lastSyncAt"], "lastReconcileAt": status["lastReconcileAt"]},
+        }))
+    }
+
+    /// `show`: one work item's fields and description from the index, and its
+    /// latest comments read live (bounded, within the request budget). An item
+    /// the index does not have yet is read from Plane once.
+    async fn show(&self, s: &Supervisor, input: &Value) -> Result<Value> {
+        let ident = input["identifier"]
+            .as_str()
+            .map(|i| i.trim().to_uppercase())
+            .filter(|i| {
+                i.split_once('-').is_some_and(|(p, n)| {
+                    (1..=12).contains(&p.len())
+                        && p.bytes().all(|b| b.is_ascii_alphanumeric())
+                        && (1..=9).contains(&n.len())
+                        && n.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+            .context("identifier must look like PROJ-12")?;
+        let (index, status, browse) = self.query_index(s)?;
+        let mut item = index.by_identifier(&ident)?;
+        let source = self
+            .inner
+            .cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, source)| source.clone());
+        let api = source.as_ref().and_then(|s| s.as_api());
+        let comments = match api {
+            None => Err("not read: the plugin is not polling Plane right now".to_string()),
+            Some(api) => {
+                let known = item.as_ref().map(|i| (i.project_id.clone(), i.id.clone()));
+                match api.lookup(&ident, known, Duration::from_secs(10)).await {
+                    Ok(lookup) => {
+                        if item.is_none() {
+                            item = lookup.item;
+                        }
+                        lookup.comments
+                    }
+                    Err(e) if item.is_none() => {
+                        bail!("{ident} is not in the index and Plane could not be asked: {e}")
+                    }
+                    Err(e) => Err(format!("not read: {e}")),
+                }
+            }
+        };
+        let item = item.with_context(|| {
+            format!("{ident} is not a work item in the Plane projects this device reads")
+        })?;
+        let parents = index.identifiers()?;
+        let url = browse
+            .as_deref()
+            .and_then(|b| Some(format!("{b}/{}/", item.identifier()?)));
+        let (list, note) = match &comments {
+            Ok(list) => (list.as_slice(), None),
+            Err(note) => (&[][..], Some(note.as_str())),
+        };
+        let mut out = query::item_json(&item, &parents, url.clone());
+        out["description"] = json!(message::clean_str(
+            &item.description,
+            query::SHOW_DESCRIPTION_MAX,
+            true
+        ));
+        out["comments"] = json!(list
+            .iter()
+            .map(|c| json!({
+                "author": query::field(c["author"].as_str().unwrap_or("?"), 60),
+                "createdAt": c["createdAt"],
+                "text": message::clean_str(c["text"].as_str().unwrap_or(""), query::SHOW_COMMENT_MAX, true),
+            }))
+            .collect::<Vec<_>>());
+        out["commentsNote"] = json!(note);
+        Ok(json!({
+            "text": query::render_show(&item, &parents, url.as_deref(), list, note, &status),
+            "item": out,
+            "index": {"items": status["items"], "lastSyncAt": status["lastSyncAt"], "lastReconcileAt": status["lastReconcileAt"]},
+        }))
+    }
+
     async fn connect(&self, s: &Arc<Supervisor>, input: &Value) -> Result<Value> {
         let start = StartFrom::parse(input["startFrom"].as_str())
             .context("startFrom must be \"now\", \"oldest\" or \"keep\"")?;
         let settings = s.plugin_settings(PLANE_PLUGIN_ID)?.values;
-        let built = build_source(s, &settings, poll::system_clock()).map_err(|e| {
+        let built = build_source(s, &settings, poll::system_clock(), None).map_err(|e| {
             let message = e.to_string();
             anyhow::anyhow!("{}", message.trim_start_matches("notConfigured: "))
         })?;
@@ -799,6 +993,8 @@ impl PlanePlugin {
                 requests_per_minute: 600,
                 dir: data_dir(s),
                 max_pages: api::MAX_ITEM_PAGES,
+                index: None,
+                reconcile_seconds: api::DEFAULT_RECONCILE_MINUTES * 60,
             },
             poll::system_clock(),
         )?;
@@ -1106,7 +1302,9 @@ impl BuiltinPlugin for PlanePlugin {
         Ok(())
     }
     fn device_actions(&self) -> &'static [&'static str] {
-        &["status", "connect", "test", "projects", "import"]
+        &[
+            "status", "connect", "test", "projects", "import", "query", "show",
+        ]
     }
     async fn device_action(
         &self,
@@ -1120,6 +1318,8 @@ impl BuiltinPlugin for PlanePlugin {
             "test" => self.dry_run(s, &input).await,
             "projects" => self.projects(s, &input).await,
             "import" => self.import(s, &input).await,
+            "query" => self.query(s, &input),
+            "show" => self.show(s, &input).await,
             _ => bail!("plugin action not found"),
         }
     }
@@ -1130,6 +1330,17 @@ impl BuiltinPlugin for PlanePlugin {
             }
             self.inner.set_activity(json!({"state": "off"}));
         } else {
+            // Turned on again: changes while it was off include deletions.
+            let cached = self
+                .inner
+                .cache
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(_, s)| s.clone());
+            if let Some(api) = cached.as_ref().and_then(|s| s.as_api()) {
+                api.request_reconcile().await;
+            }
             self.background(s);
         }
     }

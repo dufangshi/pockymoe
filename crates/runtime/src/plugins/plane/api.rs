@@ -8,9 +8,9 @@
 //! Plane limits each API key (60 requests a minute by default): requests take
 //! from a local budget, a 429 is waited out, and the poll interval grows when a
 //! cycle needed many requests.
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,6 +18,7 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde_json::{json, Value};
 
+use super::index::{Index, Item, Person};
 use super::poll::Clock;
 use super::source::{
     client, read_body, retry_after, transport_error, ErrorKind, EventSource, Page, SourceError,
@@ -35,7 +36,20 @@ pub const MAX_ROW_PAGES: usize = 4;
 pub const CACHE_SECONDS: f64 = 600.0;
 pub const DEFAULT_POLL_SECONDS: u64 = 30;
 pub const DEFAULT_REQUESTS_PER_MINUTE: u64 = 30;
+pub const DEFAULT_RECONCILE_MINUTES: u64 = 30;
 const EXPAND_ITEM: &str = "state,labels,assignees,project,created_by";
+/// Work items per page when the index lists a whole project.
+const SYNC_PAGE: usize = 100;
+/// Pages of one listing (10 000 work items, 100 modules).
+const MAX_SYNC_PAGES: usize = 100;
+/// Index upkeep starts another project only while it used fewer requests
+/// than this in the cycle; the rest waits for the next cycle.
+const MAINTAIN_REQUESTS: u64 = 10;
+/// A failed reconciliation is tried again after this long.
+const RECONCILE_RETRY_SECONDS: f64 = 300.0;
+const ME_REFRESH_SECONDS: f64 = 86_400.0;
+/// Live lookups `show` may make a minute, across every caller.
+pub const SHOW_PER_MINUTE: usize = 6;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct ApiConfig {
@@ -51,6 +65,11 @@ pub struct ApiConfig {
     /// Work item pages read per project and cycle (`MAX_ITEM_PAGES`); a longer
     /// sweep continues on the next cycle.
     pub max_pages: usize,
+    /// The work-item index this instance keeps current (the poll loop's
+    /// instance only; read-only instances have none).
+    pub index: Option<Arc<Index>>,
+    /// How often each project is reconciled (deletions, modules).
+    pub reconcile_seconds: u64,
 }
 
 #[derive(Default)]
@@ -67,6 +86,21 @@ struct Inner {
     last_poll_at: Option<f64>,
     members: Option<(f64, HashMap<String, Value>)>,
     project_list: Option<(f64, Vec<String>)>,
+    /// When each project was last reconciled by this instance: empty after a
+    /// start, so the first cycles reconcile everything.
+    reconciled: HashMap<String, f64>,
+    me_at: f64,
+    index_error: Option<String>,
+    /// Times of recent live `show` lookups.
+    lookups: VecDeque<f64>,
+}
+
+/// What `show` could read from Plane itself.
+pub struct Lookup {
+    /// The item, when it was not indexed and Plane has it.
+    pub item: Option<Item>,
+    /// The latest comments (oldest first), or why they were not read.
+    pub comments: Result<Vec<Value>, String>,
 }
 
 pub struct PlaneApi {
@@ -243,6 +277,11 @@ impl PlaneApi {
         inner.tokens = self.config.requests_per_minute as f64;
         inner.refilled = self.now();
         inner.interval = self.config.poll_seconds as f64;
+        if let Some(index) = &self.config.index {
+            if let Err(e) = index.bind(&self.source_key) {
+                inner.index_error = Some(format!("{e:#}"));
+            }
+        }
     }
 
     fn save_state(&self, inner: &Inner) -> Result<(), SourceError> {
@@ -305,6 +344,25 @@ impl PlaneApi {
         }
     }
 
+    /// Take one request from the budget only if it is there now (`show`
+    /// never waits for the poll loop's budget).
+    fn try_take(&self, inner: &mut Inner) -> bool {
+        let rate = self.config.requests_per_minute.max(1) as f64 / 60.0;
+        let now = self.now();
+        if inner.backoff_until > now {
+            return false;
+        }
+        inner.tokens = (inner.tokens + (now - inner.refilled) * rate)
+            .min(self.config.requests_per_minute as f64);
+        inner.refilled = now;
+        if inner.tokens < 1.0 {
+            return false;
+        }
+        inner.tokens -= 1.0;
+        inner.used_last_cycle += 1;
+        true
+    }
+
     async fn get(
         &self,
         inner: &mut Inner,
@@ -316,6 +374,16 @@ impl PlaneApi {
             "{}/api/v1/workspaces/{}{path}",
             self.config.base_url, self.config.workspace
         );
+        self.send(inner, url, query).await
+    }
+
+    /// One request already taken from the budget.
+    async fn send(
+        &self,
+        inner: &mut Inner,
+        url: String,
+        query: &[(&str, String)],
+    ) -> Result<Value, SourceError> {
         let response = self
             .http
             .get(url)
@@ -810,13 +878,13 @@ impl PlaneApi {
         let started = self.now();
         let projects = self.project_ids(inner).await?;
         let mut members = MembersCache::default();
-        for project in projects {
-            if !inner.state["projects"][&project].is_object() {
-                inner.state["projects"][&project] = json!({});
+        for project in projects.iter() {
+            if !inner.state["projects"][project].is_object() {
+                inner.state["projects"][project] = json!({});
             }
-            match self.poll_project(inner, &project, &mut members).await {
+            match self.poll_project(inner, project, &mut members).await {
                 Ok(()) => {
-                    inner.state["projects"][&project]
+                    inner.state["projects"][project]
                         .as_object_mut()
                         .unwrap()
                         .remove("error");
@@ -824,7 +892,7 @@ impl PlaneApi {
                 // One project the key may not read is skipped and reported;
                 // the others keep their deliveries.
                 Err(e) if e.kind == ErrorKind::Forbidden => {
-                    inner.state["projects"][&project]["error"] = json!(e.message);
+                    inner.state["projects"][project]["error"] = json!(e.message);
                 }
                 Err(e) => {
                     self.save_state(inner)?;
@@ -835,6 +903,10 @@ impl PlaneApi {
         }
         inner.state["since"] = Value::Null;
         self.save_state(inner)?;
+        if let Some(index) = &self.config.index {
+            let _ = index.mark_polled();
+        }
+        self.maintain_index(inner, &projects).await?;
         inner.last_poll_at = Some(started);
         // Average use stays within the budget: a cycle that needed n requests
         // waits at least n / (budget per second) before the next one.
@@ -889,7 +961,10 @@ impl PlaneApi {
                 Err(e) => return Err(e),
             };
             let mut older = false;
-            for item in results(&body) {
+            let listed = results(&body);
+            // Every listed item is current: the index takes the whole page.
+            self.index_items(inner, &listed);
+            for item in listed {
                 let Some(updated) = parse_time(item.get("updated_at")) else {
                     continue;
                 };
@@ -984,6 +1059,366 @@ impl PlaneApi {
             None => Ok(()),
         }
     }
+    // ---- the work-item index ------------------------------------------------------
+
+    fn index_items(&self, inner: &mut Inner, raw: &[Value]) {
+        let Some(index) = &self.config.index else {
+            return;
+        };
+        let items: Vec<Item> = raw.iter().filter_map(Item::from_plane).collect();
+        if let Err(e) = index.upsert(&items) {
+            inner.index_error = Some(format!("{e:#}"));
+        }
+    }
+
+    /// Every page of a listing. `None` when Plane answers 404 (the project
+    /// is gone); the flag is false when the listing was longer than allowed.
+    async fn list_all(
+        &self,
+        inner: &mut Inner,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<Option<(Vec<Value>, bool)>, SourceError> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_SYNC_PAGES {
+            let mut q: Vec<(&str, String)> = query.to_vec();
+            q.push(("per_page", SYNC_PAGE.to_string()));
+            if let Some(c) = &cursor {
+                q.push(("cursor", c.clone()));
+            }
+            let body = match self.get(inner, path, &q).await {
+                Ok(body) => body,
+                Err(e) if e.kind == ErrorKind::NotFound && cursor.is_none() => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            out.extend(results(&body));
+            if body["next_page_results"] != json!(true) {
+                return Ok(Some((out, true)));
+            }
+            cursor = body["next_cursor"].as_str().map(str::to_string);
+        }
+        Ok(Some((out, false)))
+    }
+
+    /// Every work item of the project, with its fields: the first sync, and
+    /// when a reconciliation found ids the index did not know.
+    async fn full_sync(
+        &self,
+        inner: &mut Inner,
+        index: &Index,
+        project: &str,
+    ) -> Result<(), SourceError> {
+        let listed = self
+            .list_all(
+                inner,
+                &format!("/projects/{project}/work-items/"),
+                &[
+                    ("order_by", "created_at".into()),
+                    ("expand", EXPAND_ITEM.into()),
+                ],
+            )
+            .await?;
+        let Some((items, complete)) = listed else {
+            return index.remove_project(project).map_err(index_error);
+        };
+        let items: Vec<Item> = items.iter().filter_map(Item::from_plane).collect();
+        index.upsert(&items).map_err(index_error)?;
+        if complete {
+            let ids: HashSet<String> = items.iter().map(|i| i.id.clone()).collect();
+            index.retain(project, &ids).map_err(index_error)?;
+            index.mark_synced(project).map_err(index_error)?;
+        }
+        Ok(())
+    }
+
+    /// Ids only: items gone from Plane leave the index; ids the index does not
+    /// know mean a full listing. Then module membership.
+    async fn reconcile_project(
+        &self,
+        inner: &mut Inner,
+        index: &Index,
+        project: &str,
+    ) -> Result<(), SourceError> {
+        let mut full = !index.synced(project).map_err(index_error)?;
+        if !full {
+            let listed = self
+                .list_all(
+                    inner,
+                    &format!("/projects/{project}/work-items/"),
+                    &[("order_by", "created_at".into()), ("fields", "id".into())],
+                )
+                .await?;
+            let Some((rows, complete)) = listed else {
+                return index.remove_project(project).map_err(index_error);
+            };
+            if complete {
+                let ids: HashSet<String> = rows
+                    .iter()
+                    .filter_map(|r| r["id"].as_str().map(str::to_string))
+                    .collect();
+                let known = index.ids(project).map_err(index_error)?;
+                index.retain(project, &ids).map_err(index_error)?;
+                full = ids.iter().any(|id| !known.contains(id));
+            }
+        }
+        if full {
+            self.full_sync(inner, index, project).await?;
+        }
+        // Plane answers 404 (or 403) for modules when a project has them off.
+        let modules = match self
+            .list_all(inner, &format!("/projects/{project}/modules/"), &[])
+            .await
+        {
+            Ok(Some((modules, _))) => modules,
+            Ok(None) => vec![],
+            Err(e) if matches!(e.kind, ErrorKind::Forbidden | ErrorKind::Invalid) => vec![],
+            Err(e) => return Err(e),
+        };
+        let mut membership = Vec::new();
+        for module in modules.iter().take(MAX_SYNC_PAGES) {
+            let Some(id) = module["id"].as_str() else {
+                continue;
+            };
+            let name: String = module["name"]
+                .as_str()
+                .unwrap_or(id)
+                .chars()
+                .take(100)
+                .collect();
+            let rows = match self
+                .list_all(
+                    inner,
+                    &format!("/projects/{project}/modules/{id}/module-issues/"),
+                    &[],
+                )
+                .await
+            {
+                Ok(listed) => listed.map(|(rows, _)| rows).unwrap_or_default(),
+                Err(e) if matches!(e.kind, ErrorKind::Forbidden | ErrorKind::Invalid) => vec![],
+                Err(e) => return Err(e),
+            };
+            // A row is the work item, or a link whose `issue` is the item's id.
+            let items: Vec<String> = rows
+                .iter()
+                .filter_map(|r| {
+                    r["issue"]
+                        .as_str()
+                        .or_else(|| r["issue"]["id"].as_str())
+                        .or_else(|| r["id"].as_str())
+                        .map(str::to_string)
+                })
+                .collect();
+            membership.push((id.to_string(), name, items));
+        }
+        index.set_modules(project, &membership).map_err(index_error)
+    }
+
+    /// Index upkeep after a poll: who "me" is, then the projects whose
+    /// reconciliation is due, most overdue first, while the cycle's upkeep
+    /// stays small. Only a refused key stops the cycle; other failures are
+    /// recorded and tried again later.
+    async fn maintain_index(
+        &self,
+        inner: &mut Inner,
+        projects: &[String],
+    ) -> Result<(), SourceError> {
+        let Some(index) = self.config.index.clone() else {
+            return Ok(());
+        };
+        let now = self.now();
+        if let Err(e) = index.retain_projects(projects) {
+            inner.index_error = Some(format!("{e:#}"));
+            return Ok(());
+        }
+        if now - inner.me_at >= ME_REFRESH_SECONDS {
+            inner.me_at = now;
+            self.take(inner).await;
+            let url = format!("{}/api/v1/users/me/", self.config.base_url);
+            match self.send(inner, url, &[]).await {
+                Ok(me) => {
+                    if let Some(me) = Person::from_value(&me) {
+                        let _ = index.set_me(&me);
+                    }
+                }
+                Err(e) if e.kind == ErrorKind::Unauthorized => return Err(e),
+                Err(_) => inner.me_at = now - ME_REFRESH_SECONDS + RECONCILE_RETRY_SECONDS,
+            }
+        }
+        let every = self.config.reconcile_seconds.max(60) as f64;
+        let mut due: Vec<(f64, &String)> = projects
+            .iter()
+            .map(|p| (inner.reconciled.get(p).copied().unwrap_or(0.0), p))
+            .filter(|(at, _)| now - at >= every)
+            .collect();
+        due.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let start = inner.used_last_cycle;
+        for (_, project) in due {
+            if inner.used_last_cycle - start >= MAINTAIN_REQUESTS {
+                break;
+            }
+            match self.reconcile_project(inner, &index, project).await {
+                Ok(()) => {
+                    inner.reconciled.insert(project.clone(), now);
+                    let _ = index.mark_reconciled(project, None);
+                    inner.index_error = None;
+                }
+                Err(e) if e.kind == ErrorKind::Unauthorized => return Err(e),
+                Err(e) => {
+                    inner
+                        .reconciled
+                        .insert(project.clone(), now - every + RECONCILE_RETRY_SECONDS);
+                    let _ = index.mark_reconciled(project, Some(&e.message));
+                    if e.kind == ErrorKind::Transient {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile every project again from the next cycle (the plugin was
+    /// turned on again).
+    pub async fn request_reconcile(&self) {
+        self.inner.lock().await.reconciled.clear();
+    }
+
+    pub fn index(&self) -> Option<&Arc<Index>> {
+        self.config.index.as_ref()
+    }
+
+    pub fn index_error(&self) -> Option<String> {
+        self.inner
+            .try_lock()
+            .ok()
+            .and_then(|i| i.index_error.clone())
+    }
+
+    /// The live part of `show`: the item when the index does not have it
+    /// (`known` is None), and its latest comments. At most `SHOW_PER_MINUTE`
+    /// lookups a minute, only from budget that is there now, and never longer
+    /// than `wait` for a poll that holds the source.
+    pub async fn lookup(
+        &self,
+        identifier: &str,
+        known: Option<(String, String)>,
+        wait: Duration,
+    ) -> Result<Lookup, SourceError> {
+        let unread = |why: &str| Lookup {
+            item: None,
+            comments: Err(why.to_string()),
+        };
+        let Ok(mut inner) = tokio::time::timeout(wait, self.inner.lock()).await else {
+            return Ok(unread(
+                "not read: Plane is busy with a poll; try again shortly",
+            ));
+        };
+        self.load(&mut inner);
+        let now = self.now();
+        while inner.lookups.front().is_some_and(|t| now - t >= 60.0) {
+            inner.lookups.pop_front();
+        }
+        if inner.lookups.len() >= SHOW_PER_MINUTE {
+            return Ok(unread(&format!(
+                "not read: at most {SHOW_PER_MINUTE} live lookups a minute; try again shortly"
+            )));
+        }
+        inner.lookups.push_back(now);
+        let mut item = None;
+        let (project, id) = match known {
+            Some(known) => known,
+            None => {
+                if !self.try_take(&mut inner) {
+                    return Err(SourceError::transient(
+                        "the Plane request budget is spent; try again in a minute",
+                    ));
+                }
+                let url = format!(
+                    "{}/api/v1/workspaces/{}/work-items/{identifier}/",
+                    self.config.base_url, self.config.workspace
+                );
+                let raw = match self
+                    .send(&mut inner, url, &[("expand", EXPAND_ITEM.to_string())])
+                    .await
+                {
+                    Ok(raw) => raw,
+                    Err(e) if e.kind == ErrorKind::NotFound => {
+                        return Ok(Lookup {
+                            item: None,
+                            comments: Ok(vec![]),
+                        })
+                    }
+                    Err(e) => return Err(e),
+                };
+                let found = Item::from_plane(&raw)
+                    .ok_or_else(|| SourceError::invalid("Plane returned a malformed work item"))?;
+                // Only an item of a project this plugin reads.
+                if !self.config.projects.is_empty()
+                    && !self.config.projects.contains(&found.project_id)
+                {
+                    return Ok(Lookup {
+                        item: None,
+                        comments: Ok(vec![]),
+                    });
+                }
+                if let Some(index) = &self.config.index {
+                    let _ = index.upsert(std::slice::from_ref(&found));
+                }
+                let known = (found.project_id.clone(), found.id.clone());
+                item = Some(found);
+                known
+            }
+        };
+        if !self.try_take(&mut inner) {
+            return Ok(Lookup {
+                item,
+                comments: Err(
+                    "not read: the Plane request budget is spent; try again in a minute".into(),
+                ),
+            });
+        }
+        let url = format!(
+            "{}/api/v1/workspaces/{}/projects/{project}/work-items/{id}/comments/",
+            self.config.base_url, self.config.workspace
+        );
+        let query = [
+            ("per_page", "20".to_string()),
+            ("expand", "created_by".to_string()),
+            ("order_by", "-created_at".to_string()),
+        ];
+        let comments = match self.send(&mut inner, url, &query).await {
+            Ok(body) => {
+                let mut rows: Vec<Value> = results(&body)
+                    .iter()
+                    .filter_map(|c| {
+                        let at = parse_time(c.get("created_at"))?;
+                        let author = match &c["created_by"] {
+                            a @ Value::Object(_) => person(a),
+                            _ => person(&c["actor"]),
+                        };
+                        let html = c["comment_html"].as_str().unwrap_or("");
+                        Some(json!({
+                            "author": author["name"].as_str().or(author["email"].as_str()).unwrap_or("?"),
+                            "createdAt": iso(at),
+                            "text": capped(&html_to_text(html), 4000).0,
+                        }))
+                    })
+                    .collect();
+                rows.sort_by(|a, b| b["createdAt"].as_str().cmp(&a["createdAt"].as_str()));
+                rows.truncate(super::query::SHOW_COMMENTS);
+                rows.reverse();
+                Ok(rows)
+            }
+            Err(e) if e.kind == ErrorKind::Unauthorized => return Err(e),
+            Err(e) => Err(format!("not read: {e}")),
+        };
+        Ok(Lookup { item, comments })
+    }
+}
+
+fn index_error(e: anyhow::Error) -> SourceError {
+    SourceError::invalid(format!("the work-item index failed: {e:#}"))
 }
 
 #[derive(Default)]
@@ -1004,6 +1439,10 @@ fn unauthorized(mut e: SourceError) -> SourceError {
 impl EventSource for PlaneApi {
     fn kind(&self) -> &'static str {
         "api"
+    }
+
+    fn as_api(&self) -> Option<&PlaneApi> {
+        Some(self)
     }
 
     async fn fetch(&self, after: i64, wait: u64, limit: usize) -> Result<Page, SourceError> {
