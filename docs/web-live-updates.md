@@ -11,8 +11,8 @@ idle, while a turn runs and while hidden, and fails when a change exceeds them.
 
 | Data | Refreshed by | Fallback |
 | --- | --- | --- |
-| Thread summary (`/api/threads/<id>?view=summary`) | Current-thread `thread.turn.started`, `thread.updated`, goal and request events; a reconnected socket; a return to the tab while a turn runs; a turn end without a following `thread.updated` (older Supervisors) | Every 3 s while a turn runs and no socket is open |
-| Working turn's operations (`/api/threads/<id>/turns/<turnId>/detail`) | Once when the turn shows open; again when a summary reports more deferred operations (`deferredItemCount`) than that detail and the live item events hold | none |
+| Thread summary (`/api/threads/<id>?view=summary`) | Current-thread `thread.turn.started`, `thread.updated`, goal and request events; a reconnected socket; a return to the tab while a turn runs; a turn end without a following `thread.updated` (older Supervisors). Silent refreshes are single-flight with one trailing follow-up so bursts faster than relay RTT never discard an in-flight read | Every 3 s while a turn runs and no socket is open |
+| Working turn's operations (`/api/threads/<id>/turns/<turnId>/detail`) | Once fresh summary lands and the turn shows open (long running turns request `?tail=30` up front, loading earlier steps on demand); again when a summary reports more deferred operations (`deferredItemCount`) than that detail and the live item events hold | none |
 | Thread list (`/api/threads?includeAgentThreads=true`) | Other threads' `thread.turn.*` and `thread.updated` events, at most every 2 s; a reconnect | 60 s (10 s while the socket is down) |
 | Capability snapshot (`/api/threads/<id>/capabilities`) | Current-thread turn, `thread.updated`, `thread.harness.ready` and collaboration events; 1.5 s and 6 s after the thread connects while the page is open, because ACP agents announce commands after a session opens; a reconnect | 60 s |
 | `/healthz` | Every 2 s, only while the socket is not open | none |
@@ -29,13 +29,20 @@ Opening a thread from the map, sidebar, tabs, activity list, notifications,
 device page, search or phone sheets starts its initial summary fetch
 (`?view=summary&limit=3`) immediately and shows one-frame opening feedback on
 the clicked item plus a thin top progress bar. Route commit is bounded to 200 ms
-(`THREAD_OPEN_COMMIT_BOUND_MS`): cached threads switch synchronously, fast loads
-(< 200 ms) keep the previous view painted to avoid a blank flash, and slower
-loads commit at 200 ms into a non-blank loading skeleton backed by the thread
-index with a disabled composer. Duplicate clicks on the same opening thread are
-ignored; clicking another thread supersedes the pending open so stale
+(`THREAD_OPEN_COMMIT_BOUND_MS`): cached threads switch synchronously while
+visibly marked as refreshing (`ThreadRefreshingBanner`) until fresh detail
+arrives, and the quiet/stall indicator (`"N min without new output"`) waits for
+fresh detail or live events rather than computing from stale cache. Fast uncached
+loads (< 200 ms) keep the previous view painted to avoid a blank flash, and
+slower loads commit at 200 ms into a non-blank loading skeleton backed by the
+thread index with a disabled composer. Duplicate clicks on the same opening
+thread are ignored; clicking another thread supersedes the pending open so stale
 responses cannot steal the route, and failures before or after commit surface
-the ordinary retryable error state.
+the ordinary retryable error state. Auto-resuming an unloaded or recovering
+harness runs in parallel with detail reads rather than blocking or discarding
+them, mutation guards are scoped per route so a slow mutation on one thread never
+stalls another route, and incoming detail snapshots merge monotonically by
+freshness so a slower or older response cannot overwrite newer content.
 
 The thread list is the single source for the page, its workspace tabs and the
 workbench navigation. In relay mode the navigation reuses it for the current

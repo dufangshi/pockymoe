@@ -315,6 +315,61 @@ fn is_substantive_answer(item: &ThreadHistoryItemDto) -> bool {
     (heading && paragraphs >= 3) || table_lines >= 3
 }
 
+/// Maximum non-user conversation items kept in a running turn's initial summary
+/// so opening a long active thread stays bounded instead of shipping dozens of
+/// older narration paragraphs up front.
+pub const RUNNING_TURN_SUMMARY_TAIL_ITEMS: usize = 12;
+
+fn keep_user_and_tail_items(
+    items: Vec<ThreadHistoryItemDto>,
+    max_tail_items: usize,
+) -> (Vec<ThreadHistoryItemDto>, usize) {
+    let non_user_count = items
+        .iter()
+        .filter(|item| item.kind != "userMessage")
+        .count();
+    if non_user_count <= max_tail_items {
+        return (items, 0);
+    }
+    let skip = non_user_count - max_tail_items;
+    let mut skipped = 0usize;
+    let mut kept = Vec::with_capacity(items.len() - skip);
+    for item in items {
+        if item.kind == "userMessage" {
+            kept.push(item);
+        } else if skipped < skip {
+            skipped += 1;
+        } else {
+            kept.push(item);
+        }
+    }
+    (kept, skip)
+}
+
+/// Keep a running turn's prompts and latest conversation items in summary pages;
+/// earlier items stay deferred and load on demand.
+pub fn summarize_running_turn(mut turn: ThreadTurnDto, max_tail_items: usize) -> ThreadTurnDto {
+    if turn.status != "inProgress" {
+        return turn;
+    }
+    let (kept, skipped) = keep_user_and_tail_items(turn.items, max_tail_items);
+    turn.items = kept;
+    if skipped > 0 {
+        turn.has_deferred_items = Some(true);
+        turn.deferred_item_count = Some(skipped as u32);
+    }
+    turn
+}
+
+/// Slice a turn detail response to its prompts plus the latest `max_tail_items`
+/// non-user items, recording how many earlier items remain available on demand.
+pub fn slice_turn_tail(mut turn: ThreadTurnDto, max_tail_items: usize) -> ThreadTurnDto {
+    let (kept, skipped) = keep_user_and_tail_items(turn.items, max_tail_items);
+    turn.items = kept;
+    turn.earlier_item_count = (skipped > 0).then_some(skipped as u32);
+    turn
+}
+
 pub fn summarize_completed_turn(mut turn: ThreadTurnDto, keep_narration: bool) -> ThreadTurnDto {
     if turn.status == "inProgress" {
         return turn;
@@ -561,5 +616,49 @@ mod tests {
         assert!(value["turns"][0]["items"][0].get("detailText").is_none());
         assert_eq!(value["turns"][0]["items"][0]["hasDeferredDetail"], true);
         assert_eq!(value["turns"][0]["items"][1]["detailText"], "contents");
+    }
+
+    #[test]
+    fn summarize_running_turn_keeps_prompts_and_latest_tail() {
+        let mut running = turn(json!([
+            {"id":"u1","kind":"userMessage","text":"initial prompt"},
+            {"id":"m1","kind":"agentMessage","text":"step 1"},
+            {"id":"m2","kind":"agentMessage","text":"step 2"},
+            {"id":"u2","kind":"userMessage","text":"steer prompt"},
+            {"id":"m3","kind":"agentMessage","text":"step 3"},
+            {"id":"m4","kind":"agentMessage","text":"step 4"},
+            {"id":"m5","kind":"agentMessage","text":"step 5"},
+        ]));
+        running.status = pockymoe_protocol::TurnStatus::InProgress;
+        let summary = summarize_running_turn(running, 2);
+        let ids: Vec<&str> = summary.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["u1", "u2", "m4", "m5"]);
+        assert_eq!(summary.has_deferred_items, Some(true));
+        assert_eq!(summary.deferred_item_count, Some(3));
+    }
+
+    #[test]
+    fn slice_turn_tail_records_earlier_item_count_and_preserves_prompts() {
+        let full = turn(json!([
+            {"id":"u1","kind":"userMessage","text":"prompt"},
+            {"id":"c1","kind":"commandExecution","text":"cmd 1"},
+            {"id":"c2","kind":"commandExecution","text":"cmd 2"},
+            {"id":"u2","kind":"userMessage","text":"steer"},
+            {"id":"c3","kind":"commandExecution","text":"cmd 3"},
+            {"id":"m1","kind":"agentMessage","text":"latest"},
+        ]));
+        let sliced = slice_turn_tail(full, 2);
+        let ids: Vec<&str> = sliced.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["u1", "u2", "c3", "m1"]);
+        assert_eq!(sliced.earlier_item_count, Some(2));
+
+        let uncut = slice_turn_tail(
+            turn(json!([
+                {"id":"u1","kind":"userMessage","text":"prompt"},
+                {"id":"c1","kind":"commandExecution","text":"cmd 1"},
+            ])),
+            2,
+        );
+        assert_eq!(uncut.earlier_item_count, None);
     }
 }

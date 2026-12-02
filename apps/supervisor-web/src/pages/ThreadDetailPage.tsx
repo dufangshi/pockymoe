@@ -179,6 +179,7 @@ import {
   isThreadActionRequest,
   mergeGoalHistory,
   mergeLiveHistoryItem,
+  mergeMonotonicThreadDetail,
   mergePendingRequestIntoDetail,
   mergePendingRequests,
   mergeThreadIntoList,
@@ -315,6 +316,7 @@ export function prepareDesktopThread(threadId: string, deviceId: string | null) 
   return pending
     .then(detail => {
       recentPrepareErrors.delete(key);
+      caches.freshlyPreparedKeys.add(key);
       rememberThreadDetail(caches, key, detail);
     }, cause => {
       recentPrepareErrors.set(key, { error: cause, at: Date.now() });
@@ -561,7 +563,7 @@ export function ThreadDetailPage() {
   const caches = getThreadCaches();
   const routeActive = useRetainedRouteActive();
   const routeActiveRef = useRef(routeActive); routeActiveRef.current = routeActive;
-  const { recentThreadDetails, pendingThreadDetails, navigationPreparedKeys, recentPrepareErrors, recentRelayAccess, lastThreadLists } = caches;
+  const { recentThreadDetails, pendingThreadDetails, navigationPreparedKeys, freshlyPreparedKeys, recentPrepareErrors, recentRelayAccess, lastThreadLists } = caches;
   const hostScope = useHostScope();
   const { locale: i18nLocale } = useI18n();
   const { id = '' } = useParams();
@@ -574,7 +576,12 @@ export function ThreadDetailPage() {
   const routeKey = `${relayRouteDeviceId ?? 'local'}:${id}`;
   const activeRouteRef = useRef(routeKey);
   activeRouteRef.current = routeKey;
-  const applyDetailResponseRef = useRef<(detail: ThreadDetailDto) => void>(() => {});
+  const applyDetailResponseRef = useRef<
+    (
+      detail: ThreadDetailDto,
+      options?: { fromResume?: boolean; authoritative?: boolean },
+    ) => boolean
+  >(() => false);
   // Warm a thread on this device before it opens (a pressed row, a dock swipe
   // away), so the switch paints its conversation instead of a spinner.
   const prefetchingRef = useRef(new Set<string>());
@@ -609,9 +616,29 @@ export function ThreadDetailPage() {
   const shellPanelRef = useRef<ThreadShellPanelHandle | null>(null);
   const composerHostRef = useRef<HTMLDivElement | null>(null);
   const loadRequestIdRef = useRef(0);
-  const detailMutationInFlightRef = useRef(0);
+  const detailMutationInFlightByRouteRef = useRef(new Map<string, number>());
   const detailMutationChainRef = useRef<Promise<void>>(Promise.resolve());
-  const detailRefreshPendingRef = useRef(false);
+  const detailRefreshPendingByRouteRef = useRef(new Set<string>());
+  const activeDetailLoadRef = useRef<{
+    routeKey: string;
+    requestId: number;
+    limit: number;
+    startedAt: number;
+  } | null>(null);
+  const trailingDetailRefreshRef = useRef<{
+    routeKey: string;
+    authoritative?: boolean;
+  } | null>(null);
+  const loadThreadDetailRef = useRef<
+    (options?: {
+      showLoading?: boolean;
+      clearError?: boolean;
+      reportError?: boolean;
+      fromRetry?: boolean;
+      limit?: number;
+      authoritative?: boolean;
+    }) => Promise<void>
+  >(async () => {});
   const detailLoadsInFlightRef = useRef(0);
   const detailLoadStartedAtRef = useRef(0);
   // The socket opened while the first summary was loading: re-read it only if
@@ -680,6 +707,19 @@ export function ThreadDetailPage() {
   const [canJumpToPreviousTurn, setCanJumpToPreviousTurn] = useState(false);
   const [canJumpToNextTurn, setCanJumpToNextTurn] = useState(false);
   const [loading, setLoading] = useScopedState(routeKey, !recentThreadDetails.has(routeKey));
+  const [detailFresh, setDetailFresh] = useScopedState(
+    routeKey,
+    !recentThreadDetails.has(routeKey) || freshlyPreparedKeys.has(routeKey),
+  );
+  const [detailRefreshFailed, setDetailRefreshFailed] = useScopedState(routeKey, false);
+  const prevRouteActiveRef = useRef(routeActive);
+  const returningToCachedRoute =
+    routeActive && !prevRouteActiveRef.current && detail?.thread.id === id;
+  prevRouteActiveRef.current = routeActive;
+  if (returningToCachedRoute && detailFresh) {
+    setDetailFresh(false);
+    setDetailRefreshFailed(false);
+  }
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [mutationBusy, setBusy] = useScopedState(routeKey, false);
   const autoConnectionAttempt = useRef<{ key: string; promise: Promise<ThreadDetailDto> | null } | null>(null);
@@ -1452,8 +1492,35 @@ export function ThreadDetailPage() {
   }, []);
 
   const applyDetailResponse = useCallback(
-    (detailResponse: ThreadDetailDto) => {
-      if (!caches.isCurrent() || activeRouteRef.current !== routeKey || detailResponse.thread.id !== id) return;
+    (
+      detailResponse: ThreadDetailDto,
+      options: { fromResume?: boolean; authoritative?: boolean } = {},
+    ) => {
+      if (!caches.isCurrent() || activeRouteRef.current !== routeKey || detailResponse.thread.id !== id) return false;
+      const previousDetail = detailRef.current;
+      const monotonic = mergeMonotonicThreadDetail(previousDetail, detailResponse, options);
+      if (!monotonic.accepted) {
+        if (monotonic.detail !== previousDetail) {
+          rememberThreadDetail(caches, routeKey, monotonic.detail);
+          detailRef.current = monotonic.detail;
+          setDetail((current) => {
+            if (!current || current.thread.id !== id) return monotonic.detail;
+            return {
+              ...current,
+              thread: {
+                ...current.thread,
+                isLoaded: monotonic.detail.thread.isLoaded,
+                status: monotonic.detail.thread.status,
+                lastError: monotonic.detail.thread.lastError,
+              },
+            };
+          });
+          setThreads((current) =>
+            mergeThreadIntoList(current, monotonic.detail.thread),
+          );
+        }
+        return false;
+      }
       rememberThreadDetail(caches, routeKey, detailResponse);
       const pendingThreadSettings = pendingThreadSettingsRef.current;
       const nextDetail =
@@ -1471,7 +1538,6 @@ export function ThreadDetailPage() {
         totalTurnCount: nextDetail.totalTurnCount ?? detailRef.current?.totalTurnCount ?? nextDetail.turns.length,
         turns: applyLiveItemTimestampsToTurns(nextDetail.turns, liveItemsRef.current),
       };
-      const previousDetail = detailRef.current;
       setLivePlan(nextDetailWithLiveTimestamps.livePlan ?? null);
       const mergedTurns = appendLatestTurns(
         previousDetail?.turns ?? [],
@@ -1667,6 +1733,7 @@ export function ThreadDetailPage() {
         setLivePlan(null);
         setLiveItems(null);
       }
+      return true;
     },
     [clearBufferedLiveOutput, routeKey, id, setDetail, setThreads],
   );
@@ -1829,24 +1896,48 @@ export function ThreadDetailPage() {
       reportError = true,
       fromRetry = false,
       limit = INITIAL_DETAIL_TURN_PAGE_SIZE,
+      authoritative = false,
     }: {
       showLoading?: boolean;
       clearError?: boolean;
       reportError?: boolean;
       fromRetry?: boolean;
       limit?: number;
+      authoritative?: boolean;
     } = {}) => {
       if (!routeActiveRef.current || !caches.isCurrent()) return;
-      if (detailMutationInFlightRef.current > 0) {
-        detailRefreshPendingRef.current = true;
+      if ((detailMutationInFlightByRouteRef.current.get(routeKey) ?? 0) > 0) {
+        detailRefreshPendingByRouteRef.current.add(routeKey);
+        return;
+      }
+      // Single-flight for silent refreshes on the active route: never supersede
+      // and discard an in-flight read when a socket open or event burst arrives
+      // faster than the relay RTT; coalesce into one trailing follow-up read.
+      const activeLoad = activeDetailLoadRef.current;
+      if (
+        activeLoad &&
+        activeLoad.routeKey === routeKey &&
+        !showLoading &&
+        !fromRetry &&
+        !authoritative &&
+        limit <= activeLoad.limit
+      ) {
+        trailingDetailRefreshRef.current = { routeKey };
         return;
       }
 
       const requestId = loadRequestIdRef.current + 1;
       loadRequestIdRef.current = requestId;
+      activeDetailLoadRef.current = {
+        routeKey,
+        requestId,
+        limit,
+        startedAt: Date.now(),
+      };
       if (showLoading) {
         setLoading(true);
       }
+      setDetailRefreshFailed(false);
       if (clearError) {
         setError(null);
       }
@@ -1876,7 +1967,9 @@ export function ThreadDetailPage() {
           return;
         }
 
-        applyDetailResponse(detailResponse);
+        applyDetailResponse(detailResponse, { authoritative });
+        freshlyPreparedKeys.delete(routeKey);
+        setDetailFresh(true);
         finishOpeningThread(routeKey);
         clearConnectionError();
         if (pageContextProviderRef.current !== detailResponse.thread.provider) {
@@ -1886,7 +1979,7 @@ export function ThreadDetailPage() {
           recheckAfterFirstOpenRef.current = false;
           if (threadIsActive(detailResponse)) {
             window.setTimeout(() => {
-              void loadThreadDetail({ showLoading: false, clearError: false, reportError: false });
+              void loadThreadDetailRef.current({ showLoading: false, clearError: false, reportError: false });
             }, 0);
           }
         }
@@ -1900,6 +1993,7 @@ export function ThreadDetailPage() {
           return;
         }
         if (!reportError) return;
+        setDetailRefreshFailed(true);
         showConnectionError(
           caught,
           caught instanceof Error
@@ -1908,13 +2002,37 @@ export function ThreadDetailPage() {
         );
       } finally {
         detailLoadsInFlightRef.current -= 1;
+        if (activeDetailLoadRef.current?.requestId === requestId) {
+          activeDetailLoadRef.current = null;
+        }
         if (loadRequestIdRef.current === requestId) {
           setLoading(false);
         }
+        const trailing = trailingDetailRefreshRef.current;
+        if (
+          trailing &&
+          trailing.routeKey === routeKey &&
+          activeRouteRef.current === routeKey &&
+          routeActiveRef.current &&
+          caches.isCurrent()
+        ) {
+          trailingDetailRefreshRef.current = null;
+          window.setTimeout(() => {
+            if (activeRouteRef.current === routeKey && routeActiveRef.current) {
+              void loadThreadDetailRef.current({
+                showLoading: false,
+                clearError: false,
+                reportError: false,
+                ...(trailing.authoritative ? { authoritative: true } : {}),
+              });
+            }
+          }, 0);
+        }
       }
     },
-    [applyDetailResponse, id, loadPageContext, routeKey, hostScope, navigate],
+    [applyDetailResponse, freshlyPreparedKeys, id, loadPageContext, routeKey, hostScope, navigate, relayRouteDeviceId, setDetailFresh, setDetailRefreshFailed],
   );
+  loadThreadDetailRef.current = loadThreadDetail;
   useEffect(() => {
     if (detail && !loading) finishOpeningThread(routeKey);
   }, [detail, loading, routeKey]);
@@ -1943,7 +2061,7 @@ export function ThreadDetailPage() {
   }, [initialLoadFailed, loadThreadDetail]);
 
   useEffect(() => {
-    const refresh = () => {void loadThreadDetail({showLoading:false,clearError:false});};
+    const refresh = () => {void loadThreadDetail({showLoading:false,clearError:false,authoritative:true});};
     window.addEventListener('model-pricing-updated', refresh);
     // Keeping completed turns open asks the summary for their narration.
     window.addEventListener(TRANSCRIPT_PREFERENCE_EVENT, refresh);
@@ -1955,34 +2073,46 @@ export function ThreadDetailPage() {
 
   const runDetailMutation = useCallback(
     <T extends ThreadDetailDto,>(operation: () => Promise<T>) => {
+      const mutationRouteKey = activeRouteRef.current;
       const scheduled = detailMutationChainRef.current.then(async () => {
-        detailMutationInFlightRef.current += 1;
-        // Invalidate a detail request that began before this mutation. Its
-        // response describes pre-mutation state and must never overwrite the
-        // mutation result.
-        loadRequestIdRef.current += 1;
+        const nextCount = (detailMutationInFlightByRouteRef.current.get(mutationRouteKey) ?? 0) + 1;
+        detailMutationInFlightByRouteRef.current.set(mutationRouteKey, nextCount);
+        // Invalidate a detail request for THIS route that began before this
+        // mutation, without ever cancelling or blocking another thread's read.
+        if (activeRouteRef.current === mutationRouteKey) {
+          loadRequestIdRef.current += 1;
+          activeDetailLoadRef.current = null;
+        }
         try {
           const updated = await operation();
-          if (updated.thread.id === activeThreadIdRef.current) {
-            applyDetailResponse(updated);
+          if (activeRouteRef.current === mutationRouteKey && updated.thread.id === activeThreadIdRef.current) {
+            applyDetailResponseRef.current(updated, { authoritative: true });
+            setDetailFresh(true);
             if (pageContextProviderRef.current !== updated.thread.provider) {
               void loadPageContext({ seedThread: updated.thread });
             }
           }
           return updated;
         } finally {
-          detailMutationInFlightRef.current -= 1;
+          const remaining = (detailMutationInFlightByRouteRef.current.get(mutationRouteKey) ?? 1) - 1;
+          if (remaining <= 0) {
+            detailMutationInFlightByRouteRef.current.delete(mutationRouteKey);
+          } else {
+            detailMutationInFlightByRouteRef.current.set(mutationRouteKey, remaining);
+          }
           window.setTimeout(() => {
             if (
-              detailMutationInFlightRef.current === 0 &&
-              detailRefreshPendingRef.current
+              (detailMutationInFlightByRouteRef.current.get(mutationRouteKey) ?? 0) === 0 &&
+              detailRefreshPendingByRouteRef.current.has(mutationRouteKey)
             ) {
-              detailRefreshPendingRef.current = false;
-              void loadThreadDetail({
-                showLoading: false,
-                clearError: false,
-                reportError: false,
-              });
+              detailRefreshPendingByRouteRef.current.delete(mutationRouteKey);
+              if (activeRouteRef.current === mutationRouteKey) {
+                void loadThreadDetailRef.current({
+                  showLoading: false,
+                  clearError: false,
+                  reportError: false,
+                });
+              }
             }
           }, 0);
         }
@@ -1994,7 +2124,7 @@ export function ThreadDetailPage() {
       );
       return scheduled;
     },
-    [applyDetailResponse, loadPageContext, loadThreadDetail],
+    [loadPageContext, setDetailFresh],
   );
 
   useEffect(() => {
@@ -2002,14 +2132,40 @@ export function ThreadDetailPage() {
     if (!current || current.thread.id !== id || !relayThreadCanControl) return;
     // One attempt per visit, including StrictMode effect replay. A failed
     // connection remains retryable through the connection indicator.
+    // Reading and resuming run in parallel: auto-resume never goes through
+    // runDetailMutation, so it cannot discard or block loadThreadDetail.
     if (autoConnectionAttempt.current?.key !== routeKey) {
       const needsConnection = !current.thread.isLoaded || current.thread.status === 'recovering';
+      // Wait for fresh detail before concluding no resume is needed (the harness
+      // may have been released while away); if cached state already knows it is
+      // unloaded/recovering, start resuming immediately in parallel with reads.
+      if (!needsConnection && !detailFresh) return;
+      const resumeRouteKey = routeKey;
+      const resumeThreadId = id;
+      const resumeDeviceId = relayRouteDeviceId;
       autoConnectionAttempt.current = {
-        key: routeKey,
-        promise: needsConnection ? runDetailMutation(() => {
-          if (activeRouteRef.current !== routeKey) return Promise.resolve(current);
-          return resumeThread(id, current.thread.model ? { model: current.thread.model } : {});
-        }) : null,
+        key: resumeRouteKey,
+        promise: needsConnection ? (async () => {
+          if (activeRouteRef.current !== resumeRouteKey) return current;
+          const resumed = await resumeThread(
+            resumeThreadId,
+            current.thread.model ? { model: current.thread.model } : {},
+            resumeDeviceId,
+          );
+          if (!caches.isCurrent()) return resumed;
+          if (activeRouteRef.current === resumeRouteKey && resumed.thread.id === resumeThreadId) {
+            applyDetailResponseRef.current(resumed, { fromResume: true });
+            setDetailFresh(true);
+            if (pageContextProviderRef.current !== resumed.thread.provider) {
+              void loadPageContext({ seedThread: resumed.thread });
+            }
+          } else {
+            const cached = recentThreadDetails.get(resumeRouteKey) ?? null;
+            const merged = mergeMonotonicThreadDetail(cached, resumed, { fromResume: true }).detail;
+            rememberThreadDetail(caches, resumeRouteKey, merged);
+          }
+          return resumed;
+        })() : null,
       };
     }
     const pending = autoConnectionAttempt.current.promise;
@@ -2022,7 +2178,7 @@ export function ThreadDetailPage() {
       if (!cancelled) setAutoConnectingRoute(null);
     });
     return () => { cancelled = true; };
-  }, [routeKey, id, detail?.thread.id, relayThreadCanControl, runDetailMutation]);
+  }, [routeKey, id, relayRouteDeviceId, detail?.thread.id, detail?.thread.isLoaded, detail?.thread.status, detailFresh, relayThreadCanControl, caches, recentThreadDetails, loadPageContext, setDetailFresh]);
 
   const syncRealtimeConnectionState = useCallback(() => {
     const socketState = supervisorSocketRef.current?.readyState ?? SOCKET_CLOSED;
@@ -2075,14 +2231,23 @@ export function ThreadDetailPage() {
 
   useEffect(() => {
     loadRequestIdRef.current += 1;
+    activeDetailLoadRef.current = null;
+    trailingDetailRefreshRef.current = null;
     pageContextRequestIdRef.current += 1;
     pageContextProviderRef.current = null;
     recheckAfterFirstOpenRef.current = false;
     initialLoadRetriesRef.current = 0;
-    const recent = recentThreadDetails.get(`${relayRouteDeviceId ?? 'local'}:${id}`) ?? null;
-    // A thread read recently shows at once; the load below refreshes it quietly.
-    // Clearing it here made every switch wait for the network (a flash over relay).
+    const key = `${relayRouteDeviceId ?? 'local'}:${id}`;
+    if (autoConnectionAttempt.current?.key !== key) {
+      autoConnectionAttempt.current = null;
+    }
+    const recent = recentThreadDetails.get(key) ?? null;
+    const wasFreshlyPrepared = freshlyPreparedKeys.delete(key);
+    // A thread read recently shows at once; the load below refreshes it while
+    // marking cached content as refreshing until fresh detail lands.
     setDetail(recent);
+    setDetailFresh(!recent || wasFreshlyPrepared);
+    setDetailRefreshFailed(false);
     setError(null);
     setLoading(!recent);
     setLoadingEarlier(false);
@@ -2104,7 +2269,7 @@ export function ThreadDetailPage() {
       socketOpen: false,
       lastHealthyAt: null,
     });
-    if (recent) applyDetailResponseRef.current(recent);
+    if (recent) applyDetailResponseRef.current(recent, { authoritative: true });
   }, [id, relayRouteDeviceId]);
 
 
@@ -3335,24 +3500,12 @@ export function ThreadDetailPage() {
         {
           ...(currentDetail.thread.model ? { model: currentDetail.thread.model } : {}),
         },
+        relayRouteDeviceId,
       );
-      setDetail((current) =>
-        current
-          ? {
-              ...resumed,
-              turns: appendLatestTurns(
-                current.turns,
-                resumed.turns,
-                resumed.thread.activeTurnId,
-              ),
-            }
-          : resumed,
-      );
-      setThreads((current) =>
-        current.map((entry) =>
-          entry.id === resumed.thread.id ? resumed.thread : entry,
-        ),
-      );
+      if (activeRouteRef.current === routeKey) {
+        applyDetailResponseRef.current(resumed, { fromResume: true });
+        setDetailFresh(true);
+      }
       return true;
     } catch (caught) {
       setError(
@@ -3481,24 +3634,12 @@ export function ThreadDetailPage() {
         {
           ...(detail.thread.model ? { model: detail.thread.model } : {}),
         },
+        relayRouteDeviceId,
       );
-      setDetail((current) =>
-        current
-          ? {
-              ...resumed,
-              turns: appendLatestTurns(
-                current.turns,
-                resumed.turns,
-                resumed.thread.activeTurnId,
-              ),
-            }
-          : resumed,
-      );
-      setThreads((current) =>
-        current.map((entry) =>
-          entry.id === resumed.thread.id ? resumed.thread : entry,
-        ),
-      );
+      if (activeRouteRef.current === routeKey) {
+        applyDetailResponseRef.current(resumed, { fromResume: true });
+        setDetailFresh(true);
+      }
       if (options?.attachShell && activeView === 'shell') {
         setPendingShellConnectionToggle(true);
       }
@@ -3687,8 +3828,9 @@ export function ThreadDetailPage() {
   );
 
   const handleLoadTurnDetail = useCallback(
-    (turnId: string) => fetchThreadTurnDetail(id, turnId, relayRouteDeviceId),
-    [id],
+    (turnId: string, options?: { tail?: number }) =>
+      fetchThreadTurnDetail(id, turnId, relayRouteDeviceId, options),
+    [id, relayRouteDeviceId],
   );
 
   const handleCancelPendingSteer = useCallback(
@@ -4083,10 +4225,14 @@ export function ThreadDetailPage() {
     canSwitch: referenceHarnessOwner,
     onSwitched: () => referenceController.retry(),
   });
+  const detailRefreshing = Boolean(
+    detail && detail.thread.id === id && (!detailFresh || returningToCachedRoute) && !detailRefreshFailed,
+  );
   const timelineProps = useMemo<Partial<ThreadTimelineProps>>(
     () => ({
       livePlan,
       liveItems,
+      detailRefreshing,
       renderTurnNotification,
       describeHandoffModel,
       backendProgress: backendProgress?.threadId === id ? backendProgress : null,
@@ -4121,6 +4267,7 @@ export function ThreadDetailPage() {
       handleRespondToRequest,
       relayThreadCanControl,
       liveItems,
+      detailRefreshing,
       livePlan,
       backendProgress,
       id,
