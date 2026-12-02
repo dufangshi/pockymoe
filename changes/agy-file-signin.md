@@ -1,2 +1,0 @@
-Summary: Antigravity file sign-in storage for isolated environments
-New: **Antigravity file sign-in mode.** Device owners can enable "Keep sign-in in a file" under Settings → Harnesses → Google Antigravity so Pockymoe launches `agy` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, displays where the sign-in lives (OS keyring, file, both, or not signed in), warns if `agy` ignores the setting, and lets isolated environments mount `~/.gemini/antigravity-cli/antigravity-oauth-token` read-only.

@@ -1,18 +1,18 @@
-Vision models receive images (with a per-model switch and a notice before sending), and opening a thread shows its current content within a second.
+Signing in to a harness shows the link, the code and a paste box instead of a raw terminal, Antigravity can keep its sign-in in a file for isolated environments, and the Git panel lists the repositories in a workspace folder.
 
 **New**
 
-- **Per-model image support in Settings → Upstreams.** Model input modalities (`supports_vision`, audio and PDF) now flow from the Relay and bundled model catalog into discovered upstream models, and owners can mark or unmark any model as **Accepts images** when editing or applying a connection.
-- **Pre-send composer warning for non-vision models.** Attaching a photo while the thread's model does not read images marks the photo chip (`Not sent`) and displays a notice above the prompt explaining how to switch models or enable image input in Settings → Upstreams; the warning clears as soon as a vision model is selected.
+- **Antigravity file sign-in mode.** Device owners can enable "Keep sign-in in a file" under Settings → Harnesses → Google Antigravity so Pockymoe launches `agy` with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, displays where the sign-in lives (OS keyring, file, both, or not signed in), warns if `agy` ignores the setting, and lets isolated environments mount `~/.gemini/antigravity-cli/antigravity-oauth-token` read-only.
+- **Gemini CLI sign-in.** Settings → Harnesses now offers Sign in for Gemini CLI (running headless with `NO_BROWSER=true`).
+- **Repositories in this workspace.** When a workspace folder contains Git repositories (depth 1–2, skipping hidden folders, `node_modules`, and external symlinks), the Repository menu lists them under **Repositories in this workspace** (**此工作区中的仓库**), even if the thread has not touched them yet, and selecting one opens its Git view directly.
 
 **Changed**
 
-- Long running turns now send only the latest steps up front in the summary and initial turn detail (`Show N earlier steps` loads the full turn on demand), cutting initial relay payload sizes by over 80% on active multi-hundred-step turns.
+- **Guided sign-in window.** Signing in to a harness, GitHub CLI or the VS Code tunnel now shows a step-by-step card instead of a raw terminal: open the verified sign-in link in one tap, copy the one-time code with a live expiry countdown, paste an authorization code back into the CLI, and see completion or last output with a Retry button. The full terminal remains folded under Details (and opens automatically if output is unrecognized or a link cannot be verified). On phones, the window opens as a full-screen sheet with large tap targets.
 
 **Fixed**
 
-- DeepSeek Harness threads using multimodal models whose upstream `/models` endpoint omits `input_modalities` (including `deepseek-v4-1-flash-1017`), Anthropic-format DSH routes (`llm-deepseek`), default-route `web` profile sessions, and mid-thread switches from text-only to vision models now deliver attached photos inline instead of downgrading them to file links.
-- Switching to a thread over the Relay no longer stays stuck on stale cached output for 10+ seconds. Detail reads and harness auto-resume now run in parallel, slow mutations or resumes on one thread no longer block reads on another route, silent refreshes coalesce single-flight instead of discarding in-flight reads during live event bursts, and slower or older responses never overwrite newer thread state.
-- Cached threads shown while refreshing now display a **Refreshing…** indicator and hold back the "N min without new output" quiet label until fresh data or live events arrive, rather than computing elapsed quiet time from stale cache.
+- When a workspace is a plain folder rather than a Git repository, the Repository menu now states `Workspace <name> · not a Git repository` (`工作区 <name> · 不是 Git 仓库`) at the top instead of mislabelling an observed or deleted sub-repository as **Workspace** (**工作区**).
+- The primary working copy now follows the thread's live working directory and never points at a deleted checkout; missing directories still appear as **Directory missing** (**目录已不存在**) so they can be removed, and are never selected by default when another existing repository is available.
 
 Update a device from Settings → Check/Update.
