@@ -425,7 +425,9 @@ jobs:
   # runtime release exists and cannot change it: a failure here leaves the
   # release as published (continue-on-error) and only shows in this job.
   sandbox-image:
-    if: inputs.channel == 'latest' && vars.POCKYMOE_PUBLISH_SANDBOX_IMAGE == 'true'
+    # always(): the release job may follow a skipped relay step, which would
+    # otherwise skip this job too.
+    if: ${{ always() && needs.release.result == 'success' && inputs.channel == 'latest' && vars.POCKYMOE_PUBLISH_SANDBOX_IMAGE == 'true' }}
     name: Publish the sandbox image (optional)
     needs: release
     permissions:
