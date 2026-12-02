@@ -467,7 +467,11 @@ pub async fn inventory(state: &Supervisor) -> Value {
         let base=base.map(dto).unwrap_or_else(|_|json!({"installed":false,"canInstall":can_install(&def.id),"canUpdate":false,"path":"","resolvedPath":"","manager":"pockymoe","reason":if can_install(&def.id){""}else{no_installer(&def.id)}}));
         let adapter_command = (def.transport == "adapter").then_some(&def.server_command);
         let sign_in_required = state.harness_sign_in_error(&def.id);
-        json!({"id":def.id,"name":def.display_name,"transport":def.transport,"baseCommand":def.base_command,"adapterCommand":adapter_command,"signInCommand":def.sign_in_command,"signInRequired":sign_in_required,"base":base,"adapter":adapter,"job":job})
+        let mut entry = json!({"id":def.id,"name":def.display_name,"transport":def.transport,"baseCommand":def.base_command,"adapterCommand":adapter_command,"signInCommand":def.sign_in_command,"signInRequired":sign_in_required,"base":base,"adapter":adapter,"job":job});
+        if def.id == "antigravity" {
+            entry["fileTokenStorage"] = json!(state.antigravity_file_storage_status().await);
+        }
+        entry
     })).await;
     json!(rows)
 }
@@ -488,6 +492,22 @@ pub fn sign_in_program(def: &crate::acp::catalog::AcpAgentDef) -> Result<Option<
     let parsed = crate::acp::rpc::parse_spawn_command(command)?;
     let env = crate::acp::catalog::sign_in_environment(def, |key| std::env::var(key).ok());
     Ok(Some((parsed.program, parsed.args, env)))
+}
+
+/// Like `sign_in_program`, adding device-level settings (such as Antigravity's
+/// file token storage switch) so the sign-in command writes to the same store
+/// that ACP sessions and usage probes read.
+pub fn sign_in_program_for(
+    state: &Supervisor,
+    def: &crate::acp::catalog::AcpAgentDef,
+) -> Result<Option<SignInProgram>> {
+    let Some((program, args, mut env)) = sign_in_program(def)? else {
+        return Ok(None);
+    };
+    if def.id == "antigravity" {
+        env.extend(state.antigravity_auth.sign_in_env_vars());
+    }
+    Ok(Some((program, args, env)))
 }
 
 /// The runtime a harness's ACP check runs in: the ACP runtime when it is
@@ -520,6 +540,10 @@ pub fn begin_sign_in_check(state: &Supervisor, id: &str) {
 /// harness's `signIn` job, which Settings polls like Install and Update.
 pub async fn check_sign_in(state: &Supervisor, id: &str) {
     begin_sign_in_check(state, id);
+    if id == "antigravity" {
+        state.antigravity_auth.invalidate_cache();
+        state.subscription_usage.invalidate("antigravity").await;
+    }
     state.invalidate_models(id).await;
     let checked = match harness_provider(state, id) {
         Ok(provider) => state
@@ -536,7 +560,25 @@ pub async fn check_sign_in(state: &Supervisor, id: &str) {
         (_, Some(message)) => {
             json!({"state":"completed","action":"signIn","signedIn":false,"message":message})
         }
-        (Ok(()), None) => json!({"state":"completed","action":"signIn","signedIn":true}),
+        (Ok(()), None) => {
+            let mut result = json!({"state":"completed","action":"signIn","signedIn":true});
+            if id == "antigravity" && state.antigravity_auth.enabled() {
+                if state.antigravity_auth.token_file_present() {
+                    state
+                        .antigravity_auth
+                        .record_env_var_ignored(Some(&state.db), false);
+                } else if !crate::antigravity_auth::AntigravityAuthState::ambient_non_oauth_auth() {
+                    // `agy` signed in without creating the file even though
+                    // AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true was set. Surface
+                    // this explicitly instead of failing silently later.
+                    state
+                        .antigravity_auth
+                        .record_env_var_ignored(Some(&state.db), true);
+                    result["fileStorageIgnored"] = json!(true);
+                }
+            }
+            result
+        }
         (Err(error), None) => {
             json!({"state":"failed","action":"signIn","error":format!("{error:#}")})
         }
@@ -731,5 +773,77 @@ mod tests {
             None
         );
         assert_eq!(runs(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_sign_in_program_and_ignored_env_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_agy = dir.path().join("fake-agy");
+        std::fs::write(&fake_agy, "#!/bin/sh\necho '1.5.21'\n").unwrap();
+        std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_home = dir.path().join("isolated-home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+
+        let mut config = crate::config::RuntimeConfig::from_env().unwrap();
+        config.database_url = dir.path().join("state.sqlite");
+        config.workspace_root = dir.path().to_path_buf();
+        config.enabled_providers = vec![pockymoe_protocol::Provider::Acp];
+        config.fake_runtime = true;
+        let db = crate::db::Database::open(&config.database_url).unwrap();
+        let fake_runtime: crate::actor::SharedRuntime = std::sync::Arc::new(
+            crate::fake::FakeRuntime::new(pockymoe_protocol::Provider::Acp),
+        );
+        let mut state = crate::Supervisor::new(config, db, vec![fake_runtime]);
+        state.antigravity_auth = std::sync::Arc::new(
+            crate::antigravity_auth::AntigravityAuthState::new(&state.db)
+                .with_home_override(fake_home.clone()),
+        );
+
+        let def = crate::acp::catalog::AcpAgentDef {
+            id: "antigravity".into(),
+            display_name: "Google Antigravity".into(),
+            description: String::new(),
+            transport: "native".into(),
+            base_command: fake_agy.to_string_lossy().into_owned(),
+            server_command: fake_agy.to_string_lossy().into_owned(),
+            install_command: None,
+            model_list_command: None,
+            sign_in_command: Some(format!("{} acp --login", fake_agy.display())),
+        };
+
+        // Disabled by default: AGY_CLI_FORCE_FILE_TOKEN_STORAGE is absent.
+        let (_, _, env_off) = super::sign_in_program_for(&state, &def).unwrap().unwrap();
+        assert!(!env_off
+            .iter()
+            .any(|(k, _)| k == crate::antigravity_auth::FORCE_FILE_STORAGE_ENV));
+
+        // Enabled: sign_in_program_for passes AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true.
+        state.antigravity_auth.set_enabled(&state.db, true).unwrap();
+        let (_, _, env_on) = super::sign_in_program_for(&state, &def).unwrap().unwrap();
+        assert!(env_on
+            .iter()
+            .any(|(k, v)| { k == crate::antigravity_auth::FORCE_FILE_STORAGE_ENV && v == "true" }));
+
+        // Sign-in check succeeds without creating the token file -> warns with fileStorageIgnored.
+        super::check_sign_in(&state, "antigravity").await;
+        let job = state.management_jobs.lock().unwrap()["antigravity"].clone();
+        assert_eq!(job["state"], "completed", "{job}");
+        assert_eq!(job["signedIn"], true, "{job}");
+        assert_eq!(job["fileStorageIgnored"], true, "{job}");
+        assert!(state.antigravity_auth.env_var_ignored());
+
+        // Once the file appears, re-checking clears env_var_ignored and omits fileStorageIgnored.
+        let token = state.antigravity_auth.token_file_path();
+        std::fs::create_dir_all(token.parent().unwrap()).unwrap();
+        std::fs::write(&token, r#"{"refresh_token":"placeholder"}"#).unwrap();
+        super::check_sign_in(&state, "antigravity").await;
+        let job2 = state.management_jobs.lock().unwrap()["antigravity"].clone();
+        assert_eq!(job2["signedIn"], true, "{job2}");
+        assert!(job2.get("fileStorageIgnored").is_none(), "{job2}");
+        assert!(!state.antigravity_auth.env_var_ignored());
     }
 }

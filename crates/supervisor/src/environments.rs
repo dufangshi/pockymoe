@@ -326,6 +326,7 @@ async fn sign_in_options(
 ) -> Result<Json<Vec<HarnessSignInOptionDto>>, ApiErr> {
     Ok(Json(sign_in::discover_sign_in_options(
         state.config.acp_command.as_deref(),
+        state.antigravity_auth.enabled(),
     )))
 }
 async fn allow_root(
@@ -539,7 +540,7 @@ fn thread_body(state: &Supervisor, id: &str, owner: bool) -> Result<Json<Value>,
     }
     Ok(Json(json!({
         "environment": state.environments.for_thread(id).map_err(map_err)?,
-        "supportedHarnesses": ["codex", "claude", "custom"],
+        "supportedHarnesses": ["codex", "claude", "antigravity", "custom"],
         "limitations": [
             "API broker is the default. Optional Codex/Claude native Linux file login, gh and exact credential mounts require an agent request and separate owner approval. OS keyring/Keychain and SSH forwarding are unsupported",
             "Disk quota for original bind storage is unavailable",

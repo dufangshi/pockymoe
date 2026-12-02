@@ -760,6 +760,10 @@ async fn gate_provenance_matrix_http_and_websocket() {
         (reqwest::Method::GET, "/api/management/harnesses".into()),
         (
             reqwest::Method::PATCH,
+            "/api/management/harnesses/antigravity/settings".into(),
+        ),
+        (
+            reqwest::Method::PATCH,
             "/api/config/workspace-settings".into(),
         ),
         (reqwest::Method::GET, "/api/device/metrics".into()),

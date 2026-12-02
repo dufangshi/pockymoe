@@ -206,6 +206,20 @@ loopback cannot be completed from another machine:
 | Cursor Agent | `cursor-agent login` (with `NO_OPEN_BROWSER=1`) | `cursor-agent login --help`, 2026.11.22 |
 | Google Antigravity | `agy acp --login` | `agy acp --help`, 1.5.18 |
 
+Google Antigravity stores its sign-in in the OS keyring by default on desktop
+systems. Device owners can enable **Keep sign-in in a file** in Settings →
+Harnesses → Google Antigravity (`PATCH /api/management/harnesses/antigravity/settings`,
+off by default) so every host `agy` command Pockymoe starts (ACP sessions,
+sign-in, usage checks and forks) passes `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`
+and stores the OAuth token with `0600` permissions in
+`~/.gemini/antigravity-cli/antigravity-oauth-token`. Because file mode does not
+read the OS keyring, turning it on while signed in via keyring requires a
+one-time sign-in; Pockymoe never reads or copies keyring entries. It shows where
+the sign-in lives (`keyring`, `file`, `both`, or `none`) using file metadata and
+`agy models`, lets isolated environments mount the file read-only
+([Environments](environments.md)), and warns (`envVarIgnored` /
+`fileStorageIgnored`) if a sign-in succeeds without creating the token file.
+
 DeepSeek Harness and a custom ACP agent have no sign-in command; they get no
 button. The button shows once the command-line tool is installed and is
 highlighted when the harness's last ACP check answered `auth_required`

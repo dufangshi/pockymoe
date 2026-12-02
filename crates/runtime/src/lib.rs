@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod actor;
+pub mod antigravity_auth;
 mod child_process;
 pub mod native;
 pub use child_process::supervisor_secret_env;

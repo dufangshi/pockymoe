@@ -490,6 +490,19 @@ pub(crate) fn isolated_harness_environment(harness: &str) -> Result<Vec<(&'stati
         return Ok(Vec::new());
     }
     let authentication = context.manager.authentication(&context.environment_id)?;
+    if harness == "antigravity" {
+        ensure!(
+            authentication.antigravity == pockymoe_protocol::EnvironmentAuthMode::NativeFile,
+            "unsupported_environment_auth: Antigravity in an isolated environment requires a mounted native sign-in file"
+        );
+        return Ok(vec![
+            (
+                crate::antigravity_auth::FORCE_FILE_STORAGE_ENV,
+                "true".into(),
+            ),
+            ("POCKYMOE_ENV_ANTIGRAVITY_NATIVE", "1".into()),
+        ]);
+    }
     if matches!(
         (harness, authentication.codex, authentication.claude),
         (

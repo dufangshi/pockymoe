@@ -419,3 +419,84 @@ it('keeps pending legacy isolation requests visible and reviewable in Settings',
   expect(within(dialog).getByText('Native file login')).toBeVisible();
   expect(within(dialog).getByRole('button', { name: 'Approve and migrate when idle' })).toBeEnabled();
 });
+
+it('shows Antigravity file sign-in hint when off and selectable read-only mount when token file exists', async () => {
+  vi.mocked(api.fetchSignInOptions).mockResolvedValueOnce([
+    {
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      installed: true,
+      supported: false,
+      available: false,
+      sourcePath: null,
+      targetPath: null,
+      readOnlySufficient: false,
+      readOnlyMode: false,
+      readOnlyOptionAvailable: false,
+      readOnlySourcePath: null,
+      readOnlyTargetPath: null,
+      environmentVariables: [],
+      egressHosts: [],
+      inDefaultImage: false,
+      noteKey: 'antigravityKeyring',
+      detail: null,
+    },
+  ]);
+  const first = render(<DokploySettings />);
+  await screen.findByTestId('dokploy-status-card');
+  fireEvent.click(screen.getByRole('button', { name: 'New isolated environment' }));
+  const d1 = within(await screen.findByRole('dialog', { name: 'New isolated environment' }));
+  expect(
+    d1.getByText(/Enable file sign-in in Settings → Harnesses → Google Antigravity/),
+  ).toBeVisible();
+  expect(within(d1.getByText('Google Antigravity').closest('li')!).getByRole('checkbox')).toBeDisabled();
+  first.unmount();
+  markDeviceResourceCacheStale();
+
+  vi.mocked(api.fetchSignInOptions).mockResolvedValueOnce([
+    {
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      installed: true,
+      supported: true,
+      available: true,
+      sourcePath: '/home/owner/.gemini/antigravity-cli/antigravity-oauth-token',
+      targetPath: '/pockymoe/state/.gemini/antigravity-cli/antigravity-oauth-token',
+      readOnlySufficient: true,
+      readOnlyMode: true,
+      readOnlyOptionAvailable: false,
+      readOnlySourcePath: '/home/owner/.gemini/antigravity-cli/antigravity-oauth-token',
+      readOnlyTargetPath: '/pockymoe/state/.gemini/antigravity-cli/antigravity-oauth-token',
+      environmentVariables: ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'],
+      egressHosts: [
+        'cloudcode-pa.googleapis.com',
+        'daily-cloudcode-pa.googleapis.com',
+        'oauth2.googleapis.com',
+        'www.googleapis.com',
+      ],
+      inDefaultImage: false,
+      noteKey: 'antigravityNative',
+      detail: null,
+    },
+  ]);
+  render(<DokploySettings />);
+  await screen.findByTestId('dokploy-status-card');
+  fireEvent.click(screen.getByRole('button', { name: 'New isolated environment' }));
+  const d2 = within(await screen.findByRole('dialog', { name: 'New isolated environment' }));
+  const row = d2.getByText('Google Antigravity').closest('li')!;
+  const checkbox = within(row).getByRole('checkbox');
+  expect(checkbox).toBeEnabled();
+  fireEvent.click(checkbox);
+  // Read-only only: no RW toggle button appears.
+  expect(within(row).queryByRole('button', { name: 'RW' })).toBeNull();
+  fireEvent.click(d2.getByRole('button', { name: 'Create' }));
+  await waitFor(() =>
+    expect(api.createEnvironment).toHaveBeenCalledWith(
+      expect.objectContaining({
+        connectionId: 'dokploy-local',
+        signInPicks: [{ harness: 'antigravity', readOnly: true }],
+      }),
+      null,
+    ),
+  );
+});

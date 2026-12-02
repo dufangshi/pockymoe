@@ -91,14 +91,38 @@ pub struct SubscriptionUsage {
     /// `account/rateLimits/updated`, rollout `token_count.rate_limits`). It is
     /// newer than the periodic account read while a turn runs.
     observed: std::sync::Mutex<HashMap<String, (Instant, Value)>>,
+    antigravity_auth:
+        std::sync::RwLock<Option<std::sync::Arc<crate::antigravity_auth::AntigravityAuthState>>>,
 }
 
 impl SubscriptionUsage {
+    pub fn configure_antigravity_auth(
+        &self,
+        state: std::sync::Arc<crate::antigravity_auth::AntigravityAuthState>,
+    ) {
+        *self.antigravity_auth.write().unwrap() = Some(state);
+    }
+
+    pub async fn invalidate(&self, provider: &str) {
+        self.cache.lock().await.remove(provider);
+        self.observed.lock().unwrap().remove(provider);
+    }
+
+    fn antigravity_extra_env(&self) -> Vec<(&'static str, String)> {
+        self.antigravity_auth
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|auth| auth.env_vars())
+            .unwrap_or_default()
+    }
+
     pub async fn read(&self, provider: &str) -> SubscriptionUsageReport {
+        let agy_env = (provider == "antigravity").then(|| self.antigravity_extra_env());
         self.read_with(provider, async {
             match provider {
                 "claude" => claude().await,
-                "antigravity" => antigravity().await,
+                "antigravity" => antigravity(agy_env.as_deref().unwrap_or(&[])).await,
                 "codex" => codex()
                     .await
                     .map(RefreshResult::Available)
@@ -605,7 +629,7 @@ fn is_antigravity_auth_error(text: &str) -> bool {
         || lower.contains("authentication failed")
 }
 
-async fn antigravity() -> RefreshResult {
+async fn antigravity(extra_env: &[(&'static str, String)]) -> RefreshResult {
     let base = crate::acp::builtin_agents(None)
         .into_iter()
         .find(|def| def.id == "antigravity")
@@ -619,12 +643,13 @@ async fn antigravity() -> RefreshResult {
         .map(|parts| parts.into_iter().skip(1).collect::<Vec<_>>())
         .unwrap_or_default();
     args.extend(["-p", "/usage", "--output-format", "json"].map(String::from));
-    run_antigravity_command(&program, &args, ANTIGRAVITY_TIMEOUT).await
+    run_antigravity_command(&program, &args, extra_env, ANTIGRAVITY_TIMEOUT).await
 }
 
 async fn run_antigravity_command(
     program: &Path,
     args: &[String],
+    extra_env: &[(&'static str, String)],
     timeout: Duration,
 ) -> RefreshResult {
     let mut command = tokio::process::Command::new(program);
@@ -639,6 +664,9 @@ async fn run_antigravity_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
     if let Some(dir) = home() {
         command.current_dir(dir);
     }
@@ -1248,7 +1276,7 @@ mod antigravity_tests {
         );
         let started = Instant::now();
         assert!(matches!(
-            run_antigravity_command(&signed_out, &[], Duration::from_secs(5)).await,
+            run_antigravity_command(&signed_out, &[], &[], Duration::from_secs(5)).await,
             RefreshResult::Unavailable
         ));
         assert!(started.elapsed() < Duration::from_secs(2));
@@ -1259,36 +1287,62 @@ mod antigravity_tests {
             r#"printf '%s' '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}'"#,
         );
         assert!(matches!(
-            run_antigravity_command(&empty, &[], Duration::from_secs(5)).await,
+            run_antigravity_command(&empty, &[], &[], Duration::from_secs(5)).await,
             RefreshResult::Unavailable
         ));
 
         // Unparseable output -> TemporaryFailure.
         let bad_json = make_script("bad.sh", "echo 'not json'");
         assert!(matches!(
-            run_antigravity_command(&bad_json, &[], Duration::from_secs(5)).await,
+            run_antigravity_command(&bad_json, &[], &[], Duration::from_secs(5)).await,
             RefreshResult::TemporaryFailure(None)
         ));
 
         // Crash -> TemporaryFailure.
         let crash = make_script("crash.sh", "echo 'boom' >&2; exit 2");
         assert!(matches!(
-            run_antigravity_command(&crash, &[], Duration::from_secs(5)).await,
+            run_antigravity_command(&crash, &[], &[], Duration::from_secs(5)).await,
             RefreshResult::TemporaryFailure(None)
         ));
 
         // Timeout -> TemporaryFailure.
         let slow = make_script("slow.sh", "sleep 5");
         assert!(matches!(
-            run_antigravity_command(&slow, &[], Duration::from_millis(150)).await,
+            run_antigravity_command(&slow, &[], &[], Duration::from_millis(150)).await,
             RefreshResult::TemporaryFailure(None)
+        ));
+
+        // File-storage env var reaches the `agy -p /usage` command when enabled.
+        let env_check = make_script(
+            "env_check.sh",
+            &format!(
+                "if [ \"$AGY_CLI_FORCE_FILE_TOKEN_STORAGE\" = \"true\" ]; then\n  printf '%s' '{}'\nelse\n  echo 'Authentication required.' >&2\n  exit 1\nfi",
+                SAMPLE_JSON
+            ),
+        );
+        assert!(matches!(
+            run_antigravity_command(&env_check, &[], &[], Duration::from_secs(5)).await,
+            RefreshResult::Unavailable
+        ));
+        assert!(matches!(
+            run_antigravity_command(
+                &env_check,
+                &[],
+                &[(
+                    crate::antigravity_auth::FORCE_FILE_STORAGE_ENV,
+                    "true".into()
+                )],
+                Duration::from_secs(5)
+            )
+            .await,
+            RefreshResult::Available(_)
         ));
     }
 
     #[tokio::test]
     #[ignore = "live check: runs local agy CLI with the real HOME and prints sanitized report"]
     async fn live_antigravity_subscription_usage() {
-        match antigravity().await {
+        match antigravity(&[]).await {
             RefreshResult::Available(value) => {
                 println!("{}", serde_json::to_string_pretty(&value).unwrap());
                 assert_eq!(value["provider"], "antigravity");

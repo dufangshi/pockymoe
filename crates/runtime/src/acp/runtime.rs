@@ -182,6 +182,7 @@ struct PendingInput {
 
 struct Inner {
     inspection: std::sync::RwLock<Option<Arc<crate::context_inspection::InspectionState>>>,
+    antigravity_auth: std::sync::RwLock<Option<Arc<crate::antigravity_auth::AntigravityAuthState>>>,
     context_readers:
         Mutex<HashMap<String, Arc<std::sync::Mutex<crate::context_inspection::CodexTraceReader>>>>,
     sessions: Mutex<HashMap<String, LiveSession>>,
@@ -362,6 +363,7 @@ impl AcpRuntime {
             started_at: Mutex::new(None),
             inner: Arc::new(Inner {
                 inspection: Default::default(),
+                antigravity_auth: Default::default(),
                 context_readers: Default::default(),
                 sessions: Mutex::new(HashMap::new()),
                 health: Default::default(),
@@ -609,7 +611,10 @@ impl AcpRuntime {
         let isolated = crate::execution::current().is_some();
         if isolated {
             anyhow::ensure!(
-                matches!(def.id.as_str(), "codex" | "claude" | "custom"),
+                matches!(
+                    def.id.as_str(),
+                    "codex" | "claude" | "antigravity" | "custom"
+                ),
                 "unsupported_isolated_harness: {}",
                 def.id
             );
@@ -854,6 +859,18 @@ impl AcpRuntime {
         if session_id.is_empty() {
             bail!("ACP session id missing");
         }
+        if !isolated && def.id == "antigravity" {
+            if let Some(auth) = self.inner.antigravity_auth.read().unwrap().as_ref() {
+                if auth.enabled() {
+                    if auth.token_file_present() {
+                        auth.record_env_var_ignored(None, false);
+                    } else if !crate::antigravity_auth::AntigravityAuthState::ambient_non_oauth_auth(
+                    ) {
+                        auth.record_env_var_ignored(None, true);
+                    }
+                }
+            }
+        }
         if let Some((_, root)) = extra_env
             .iter()
             .find(|(k, _)| *k == "CODEX_ROLLOUT_TRACE_ROOT")
@@ -1090,6 +1107,11 @@ impl AcpRuntime {
 
     fn launch_environment(&self, def: &AcpAgentDef) -> Vec<(&'static str, String)> {
         let mut env = extra_env_for(def);
+        if def.id == "antigravity" {
+            if let Some(auth) = self.inner.antigravity_auth.read().unwrap().as_ref() {
+                env.extend(auth.env_vars());
+            }
+        }
         if self
             .upstreams
             .as_ref()
@@ -1966,6 +1988,12 @@ impl AgentRuntime for AcpRuntime {
     fn configure_context_inspection(&self, state: Arc<crate::context_inspection::InspectionState>) {
         *self.inner.inspection.write().unwrap() = Some(state);
     }
+    fn configure_antigravity_auth(
+        &self,
+        state: Arc<crate::antigravity_auth::AntigravityAuthState>,
+    ) {
+        *self.inner.antigravity_auth.write().unwrap() = Some(state);
+    }
     async fn inspect_context(&self, session_id: &str, detail: &str) -> Result<Option<Value>> {
         let Some(state) = self
             .inner
@@ -2282,7 +2310,10 @@ impl AgentRuntime for AcpRuntime {
         if crate::execution::current().is_some() {
             crate::execution::current().unwrap().checked()?;
             anyhow::ensure!(
-                matches!(def.id.as_str(), "codex" | "claude" | "custom"),
+                matches!(
+                    def.id.as_str(),
+                    "codex" | "claude" | "antigravity" | "custom"
+                ),
                 "unsupported_isolated_harness: {}",
                 def.id
             );
@@ -2355,7 +2386,7 @@ impl AgentRuntime for AcpRuntime {
                 return Ok(models);
             }
         }
-        let command_models = list_command_models(&def);
+        let command_models = list_command_models(&def, &self.launch_environment(&def));
         if !command_models.is_empty() {
             return Ok(command_models);
         }
@@ -5630,7 +5661,10 @@ fn default_model_stub(agent_id: Option<&str>) -> Vec<ModelOptionDto> {
     }]
 }
 
-fn list_command_models(def: &AcpAgentDef) -> Vec<ModelOptionDto> {
+fn list_command_models(
+    def: &AcpAgentDef,
+    extra_env: &[(&'static str, String)],
+) -> Vec<ModelOptionDto> {
     let Some(command) = def.model_list_command.as_deref() else {
         return Vec::new();
     };
@@ -5641,6 +5675,9 @@ fn list_command_models(def: &AcpAgentDef) -> Vec<ModelOptionDto> {
     command
         .env("PATH", super::catalog::child_path())
         .args(&parsed.args);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
     crate::child_process::hide_std(&mut command);
     let output = command.output().ok();
     let Some(output) = output.filter(|output| output.status.success()) else {

@@ -70,7 +70,10 @@ fn harness_dir(home: &Path, id: &str) -> Option<PathBuf> {
 }
 
 /// Inspect sign-in mount options for harnesses currently installed on this device.
-pub fn discover_sign_in_options(acp_command: Option<&str>) -> Vec<HarnessSignInOptionDto> {
+pub fn discover_sign_in_options(
+    acp_command: Option<&str>,
+    antigravity_file_storage: bool,
+) -> Vec<HarnessSignInOptionDto> {
     let home = crate::config::home_dir();
     let mut installed = Vec::new();
     for def in crate::acp::builtin_agents(acp_command) {
@@ -84,20 +87,33 @@ pub fn discover_sign_in_options(acp_command: Option<&str>) -> Vec<HarnessSignInO
     if crate::acp::command_available("gh") {
         installed.push(("github".into(), "GitHub CLI (gh)".into()));
     }
-    discover_for_installed(&home, &installed)
+    discover_for_installed_with_options(&home, &installed, antigravity_file_storage)
 }
 
 pub fn discover_for_installed(
     home: &Path,
     installed: &[(String, String)],
 ) -> Vec<HarnessSignInOptionDto> {
+    discover_for_installed_with_options(home, installed, false)
+}
+
+pub fn discover_for_installed_with_options(
+    home: &Path,
+    installed: &[(String, String)],
+    antigravity_file_storage: bool,
+) -> Vec<HarnessSignInOptionDto> {
     installed
         .iter()
-        .map(|(id, name)| option_for_harness(home, id, name))
+        .map(|(id, name)| option_for_harness(home, id, name, antigravity_file_storage))
         .collect()
 }
 
-fn option_for_harness(home: &Path, id: &str, name: &str) -> HarnessSignInOptionDto {
+fn option_for_harness(
+    home: &Path,
+    id: &str,
+    name: &str,
+    antigravity_file_storage: bool,
+) -> HarnessSignInOptionDto {
     let dir_candidate = harness_dir(home, id);
     let canonical_dir = dir_candidate.as_deref().and_then(canonical_existing_dir);
     let display_dir = canonical_dir
@@ -132,25 +148,7 @@ fn option_for_harness(home: &Path, id: &str, name: &str) -> HarnessSignInOptionD
             CredentialMountPurpose::Claude,
             "claudeNative",
         ),
-        "antigravity" => HarnessSignInOptionDto {
-            id: id.into(),
-            name: name.into(),
-            installed: true,
-            supported: false,
-            available: false,
-            source_path: display_dir,
-            target_path: None,
-            read_only_sufficient: false,
-            read_only_mode: false,
-            read_only_option_available: false,
-            read_only_source_path: None,
-            read_only_target_path: None,
-            environment_variables: vec![],
-            egress_hosts: vec![],
-            in_default_image: false,
-            note_key: "antigravityKeyring".into(),
-            detail: None,
-        },
+        "antigravity" => antigravity_option(home, id, name, antigravity_file_storage),
         "cursor" => HarnessSignInOptionDto {
             id: id.into(),
             name: name.into(),
@@ -282,6 +280,92 @@ fn option_for_harness(home: &Path, id: &str, name: &str) -> HarnessSignInOptionD
 }
 
 #[allow(clippy::too_many_arguments)]
+fn antigravity_option(
+    home: &Path,
+    id: &str,
+    name: &str,
+    file_mode_enabled: bool,
+) -> HarnessSignInOptionDto {
+    let expected_token = crate::antigravity_auth::token_file_path_for_home(home);
+    let ro_file = canonical_existing_file(&expected_token)
+        .filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.len() > 0));
+    if let Some(file) = ro_file {
+        let source = file.to_string_lossy().into_owned();
+        let target = crate::antigravity_auth::CONTAINER_TOKEN_TARGET.to_owned();
+        // Single read-only file mount: agy's savingTokenSource keeps refreshed
+        // access tokens in memory even if persisting back to disk fails, Google
+        // refresh tokens do not rotate, and mounting only the token file avoids
+        // exposing host conversations or the cli.log symlink inside
+        // ~/.gemini/antigravity-cli.
+        return HarnessSignInOptionDto {
+            id: id.into(),
+            name: name.into(),
+            installed: true,
+            supported: true,
+            available: true,
+            source_path: Some(source.clone()),
+            target_path: Some(target.clone()),
+            read_only_sufficient: true,
+            read_only_mode: true,
+            read_only_option_available: false,
+            read_only_source_path: Some(source),
+            read_only_target_path: Some(target),
+            environment_variables: vec![crate::antigravity_auth::FORCE_FILE_STORAGE_ENV.into()],
+            egress_hosts: crate::antigravity_auth::EGRESS_HOSTS
+                .iter()
+                .map(|s| (*s).into())
+                .collect(),
+            in_default_image: false,
+            note_key: "antigravityNative".into(),
+            detail: None,
+        };
+    }
+    if file_mode_enabled {
+        return HarnessSignInOptionDto {
+            id: id.into(),
+            name: name.into(),
+            installed: true,
+            supported: true,
+            available: false,
+            source_path: Some(expected_token.to_string_lossy().into_owned()),
+            target_path: Some(crate::antigravity_auth::CONTAINER_TOKEN_TARGET.into()),
+            read_only_sufficient: true,
+            read_only_mode: true,
+            read_only_option_available: false,
+            read_only_source_path: None,
+            read_only_target_path: Some(crate::antigravity_auth::CONTAINER_TOKEN_TARGET.into()),
+            environment_variables: vec![crate::antigravity_auth::FORCE_FILE_STORAGE_ENV.into()],
+            egress_hosts: crate::antigravity_auth::EGRESS_HOSTS
+                .iter()
+                .map(|s| (*s).into())
+                .collect(),
+            in_default_image: false,
+            note_key: "missingOnHost".into(),
+            detail: Some("missing".into()),
+        };
+    }
+    HarnessSignInOptionDto {
+        id: id.into(),
+        name: name.into(),
+        installed: true,
+        supported: false,
+        available: false,
+        source_path: Some(expected_token.to_string_lossy().into_owned()),
+        target_path: None,
+        read_only_sufficient: false,
+        read_only_mode: false,
+        read_only_option_available: false,
+        read_only_source_path: None,
+        read_only_target_path: None,
+        environment_variables: vec![],
+        egress_hosts: vec![],
+        in_default_image: false,
+        note_key: "antigravityKeyring".into(),
+        detail: None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn native_harness_option(
     id: &str,
     name: &str,
@@ -406,7 +490,37 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
         );
         match harness.as_str() {
             "antigravity" => {
-                bail!("Antigravity sign-in lives in the OS keyring and cannot be carried by a directory mount")
+                let token = crate::antigravity_auth::token_file_path_for_home(home);
+                let file = canonical_existing_file(&token)
+                    .filter(|path| path.symlink_metadata().is_ok_and(|meta| meta.len() > 0))
+                    .context(
+                        "Antigravity sign-in file (~/.gemini/antigravity-cli/antigravity-oauth-token) does not exist on this device; enable file sign-in storage in Settings → Harnesses → Google Antigravity and sign in once",
+                    )?;
+                ensure!(
+                    pick.read_only != Some(false),
+                    "Antigravity sign-in uses a read-only single-file mount so host conversation history stays isolated"
+                );
+                let source = file.to_string_lossy().into_owned();
+                let target = crate::antigravity_auth::CONTAINER_TOKEN_TARGET.to_owned();
+                authentication.antigravity = EnvironmentAuthMode::NativeFile;
+                egress_hosts.extend(
+                    crate::antigravity_auth::EGRESS_HOSTS
+                        .iter()
+                        .map(|h| (*h).to_owned()),
+                );
+                credential_mounts.push(CredentialMountProposal {
+                    source: source.clone(),
+                    target: target.clone(),
+                    read_only: true,
+                    purpose: CredentialMountPurpose::Antigravity,
+                    environment: BTreeMap::new(),
+                });
+                summary.push(EnvironmentSignInMountDto {
+                    harness: "antigravity".into(),
+                    source,
+                    target,
+                    read_only: true,
+                });
             }
             "cursor" => {
                 bail!("Cursor sign-in lives in the OS keyring and cannot be carried by a directory mount")
@@ -607,6 +721,18 @@ mod tests {
         assert!(!options[0].available);
         assert_eq!(options[0].note_key, "antigravityKeyring");
 
+        // When file mode is enabled but no token file exists yet, it is supported
+        // but unavailable (missingOnHost) instead of keyring-only.
+        let file_mode_options = discover_for_installed_with_options(
+            dir.path(),
+            &[("antigravity".into(), "Google Antigravity".into())],
+            true,
+        );
+        assert_eq!(file_mode_options.len(), 1);
+        assert!(file_mode_options[0].supported);
+        assert!(!file_mode_options[0].available);
+        assert_eq!(file_mode_options[0].note_key, "missingOnHost");
+
         let err = expand_sign_in_picks(
             dir.path(),
             &[SignInPickSpec {
@@ -616,7 +742,80 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("OS keyring"));
+        assert!(err.contains("antigravity-oauth-token"), "unexpected: {err}");
+        assert!(err.contains("Google Antigravity"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn antigravity_token_file_expands_to_read_only_single_file_mount_and_rejects_rw() {
+        let dir = tempfile::tempdir().unwrap();
+        let agy_dir = dir.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&agy_dir).unwrap();
+        let token = agy_dir.join(crate::antigravity_auth::TOKEN_FILE_NAME);
+        std::fs::write(&token, r#"{"refresh_token":"placeholder"}"#).unwrap();
+        // Host agy directories normally contain a cli.log symlink; single-file
+        // mounting must ignore sibling symlinks and host conversation files.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/tmp/nonexistent-agy.log", agy_dir.join("cli.log")).unwrap();
+
+        for file_mode_enabled in [false, true] {
+            let options = discover_for_installed_with_options(
+                dir.path(),
+                &[("antigravity".into(), "Google Antigravity".into())],
+                file_mode_enabled,
+            );
+            assert_eq!(options.len(), 1);
+            assert!(options[0].supported);
+            assert!(options[0].available);
+            assert!(options[0].read_only_sufficient);
+            assert!(options[0].read_only_mode);
+            assert!(!options[0].read_only_option_available);
+            assert_eq!(options[0].note_key, "antigravityNative");
+            assert_eq!(
+                options[0].target_path.as_deref(),
+                Some(crate::antigravity_auth::CONTAINER_TOKEN_TARGET)
+            );
+        }
+
+        let expanded = expand_sign_in_picks(
+            dir.path(),
+            &[SignInPickSpec {
+                harness: "antigravity".into(),
+                read_only: None,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            expanded.authentication.antigravity,
+            EnvironmentAuthMode::NativeFile
+        );
+        assert_eq!(expanded.credential_mounts.len(), 1);
+        let mount = &expanded.credential_mounts[0];
+        assert!(mount.read_only);
+        assert_eq!(mount.purpose, CredentialMountPurpose::Antigravity);
+        assert_eq!(
+            mount.target,
+            crate::antigravity_auth::CONTAINER_TOKEN_TARGET
+        );
+        assert!(mount.environment.is_empty());
+        for host in crate::antigravity_auth::EGRESS_HOSTS {
+            assert!(
+                expanded.egress_hosts.iter().any(|h| h == host),
+                "missing egress host {host}"
+            );
+        }
+
+        // Writable mounting is never permitted for Antigravity.
+        let rw_err = expand_sign_in_picks(
+            dir.path(),
+            &[SignInPickSpec {
+                harness: "antigravity".into(),
+                read_only: Some(false),
+            }],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(rw_err.contains("read-only"), "unexpected: {rw_err}");
     }
 
     #[test]

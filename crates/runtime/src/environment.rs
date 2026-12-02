@@ -1215,6 +1215,7 @@ impl EnvironmentManager {
                 let harness = match c.proposal.purpose {
                     CredentialMountPurpose::Codex => Some("codex"),
                     CredentialMountPurpose::Claude => Some("claude"),
+                    CredentialMountPurpose::Antigravity => Some("antigravity"),
                     CredentialMountPurpose::Github => Some("github"),
                     CredentialMountPurpose::Generic => {
                         if c.proposal.environment.contains_key("GEMINI_CLI_HOME") {
@@ -1717,13 +1718,15 @@ impl EnvironmentManager {
                 && grant.proposal.target.starts_with("/pockymoe/state/")
             {
                 let target = Path::new(&grant.proposal.target).strip_prefix("/pockymoe/state")?;
-                let parent = state.join(
-                    target
-                        .parent()
-                        .context("native auth state parent missing")?,
-                );
-                private_dir(&parent)?;
-                set_owner(&parent, &record.uid_gid)?;
+                let rel_parent = target
+                    .parent()
+                    .context("native auth state parent missing")?;
+                let mut current = state.clone();
+                for component in rel_parent.components() {
+                    current.push(component);
+                    private_dir(&current)?;
+                    set_owner(&current, &record.uid_gid)?;
+                }
             }
         }
         let mut mounts = Vec::new();
