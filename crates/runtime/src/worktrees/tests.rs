@@ -2014,3 +2014,271 @@ async fn staged_rename_single_file_diff_shows_rename_not_whole_file_addition() {
         )
         .is_err());
 }
+
+fn init_test_repo(dir: &Path, file_name: &str, content: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    run_git(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join(file_name), content).unwrap();
+    run_git(dir, &["add", file_name]);
+    run_git(dir, &["commit", "-qm", "initial"]);
+}
+
+#[tokio::test]
+async fn non_repo_workspace_scan_respects_depth_skips_hidden_node_modules_symlinks_caps_and_caches()
+{
+    let f = Fixture::new().await;
+    let parent = f.repo.parent().unwrap();
+    let ws_dir = parent.join("reverse");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ws_dir = std::fs::canonicalize(&ws_dir).unwrap();
+
+    // Depth 1 repo (with a dirty change and a nested fixture repo inside it that must not be scanned).
+    let vp_dir = ws_dir.join("vision-pipeline");
+    init_test_repo(&vp_dir, "pipeline.py", "print('v1')\n");
+    std::fs::write(vp_dir.join("pipeline.py"), "print('v2')\n").unwrap();
+    init_test_repo(&vp_dir.join("nested-fixture"), "n.txt", "nested\n");
+
+    // Depth 2 repo inside a plain grouping folder.
+    let sub_dir = ws_dir.join("group").join("sub-repo");
+    init_test_repo(&sub_dir, "sub.txt", "sub\n");
+
+    // Depth 3 repo (beyond depth 2 -> must be skipped).
+    let deep_dir = ws_dir.join("a").join("b").join("too-deep");
+    init_test_repo(&deep_dir, "deep.txt", "deep\n");
+
+    // Hidden directory and node_modules (must be skipped).
+    init_test_repo(&ws_dir.join(".hidden").join("secret-repo"), "s.txt", "s\n");
+    init_test_repo(
+        &ws_dir.join("node_modules").join("pkg-repo"),
+        "p.txt",
+        "p\n",
+    );
+
+    // Symlink pointing outside the workspace (must never be followed).
+    #[cfg(unix)]
+    {
+        let outside = parent.join("outside-repo");
+        init_test_repo(&outside, "out.txt", "out\n");
+        std::os::unix::fs::symlink(&outside, ws_dir.join("escape-link")).unwrap();
+    }
+
+    let ws_id = f
+        .state
+        .create_workspace(CreateWorkspaceInput {
+            abs_path: Some(ws_dir.to_string_lossy().into_owned()),
+            git_url: None,
+            label: Some("reverse".into()),
+        })
+        .unwrap()
+        .id;
+    let thread = new_thread(&f.state, &ws_id).await;
+
+    // Thread has never touched any repo yet: workspace is not a Git repo, workingCopies is empty,
+    // and workspaceRepositories offers exactly vision-pipeline (depth 1) and sub-repo (depth 2).
+    let ctx = f.state.worktree_context(&thread).unwrap();
+    assert_eq!(ctx["workspaceIsGitRepo"], false);
+    assert!(ctx["workspaceRepositoryId"].is_null());
+    assert_eq!(ctx["workspacePath"], ws_dir.to_string_lossy().as_ref());
+    assert!(ctx["primaryWorkingCopyId"].is_null());
+    assert_eq!(ctx["workingCopies"].as_array().unwrap().len(), 0);
+
+    let discovered = ctx["workspaceRepositories"].as_array().unwrap();
+    let names: Vec<&str> = discovered
+        .iter()
+        .map(|repo| repo["repositoryName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["vision-pipeline", "sub-repo"]);
+    assert_eq!(discovered[0]["source"], "workspace");
+    assert_eq!(discovered[0]["exists"], true);
+    assert_eq!(discovered[0]["defaultBranch"], "main");
+
+    // Choosing a discovered workspace repo opens its Git status, diff, and graph without
+    // polluting thread_working_copies.
+    let vp_id = discovered[0]["id"].as_str().unwrap().to_owned();
+    let status = f.state.worktree_git_status(&thread, Some(&vp_id)).unwrap();
+    assert_eq!(status["workingCopyId"], vp_id);
+    assert_eq!(status["files"][0]["path"], "pipeline.py");
+
+    let diff = f
+        .state
+        .worktree_git_diff(&thread, Some(&vp_id), "worktree", None, None)
+        .unwrap();
+    assert!(diff["patch"].as_str().unwrap().contains("+print('v2')"));
+
+    let graph = f
+        .state
+        .worktree_git_graph(
+            &thread,
+            &GitGraphQuery {
+                working_copy_id: Some(vp_id.clone()),
+                ..Default::default()
+            },
+            None,
+            false,
+        )
+        .unwrap();
+    assert_eq!(graph["workingCopyId"], vp_id);
+    assert!(!graph["commits"].as_array().unwrap().is_empty());
+
+    let after_read = f.state.worktree_context(&thread).unwrap();
+    assert_eq!(
+        after_read["workingCopies"].as_array().unwrap().len(),
+        0,
+        "inspecting a workspace repo must not pollute thread_working_copies"
+    );
+
+    // Caching: adding a new repo does not appear until cache invalidation.
+    let added_dir = ws_dir.join("alpha-new");
+    init_test_repo(&added_dir, "a.txt", "a\n");
+    let cached_ctx = f.state.worktree_context(&thread).unwrap();
+    let cached_names: Vec<&str> = cached_ctx["workspaceRepositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|repo| repo["repositoryName"].as_str().unwrap())
+        .collect();
+    assert_eq!(cached_names, vec!["vision-pipeline", "sub-repo"]);
+
+    workspace_scan::invalidate_workspace_scan_cache(&ws_dir);
+    let refreshed_ctx = f.state.worktree_context(&thread).unwrap();
+    let refreshed_names: Vec<&str> = refreshed_ctx["workspaceRepositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|repo| repo["repositoryName"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        refreshed_names,
+        vec!["alpha-new", "vision-pipeline", "sub-repo"]
+    );
+
+    // Count cap keeps breadth-first order (depth-1 repos before depth-2).
+    let capped = workspace_scan::scan_workspace_repos_with_limits(
+        &ws_dir,
+        Duration::ZERO,
+        2,
+        workspace_scan::MAX_VISITED_DIRS,
+    );
+    let capped_names: Vec<&str> = capped
+        .iter()
+        .map(|repo| repo.repository_name.as_deref().unwrap())
+        .collect();
+    assert_eq!(capped_names, vec!["alpha-new", "vision-pipeline"]);
+}
+
+#[tokio::test]
+async fn primary_working_copy_follows_current_cwd_and_never_points_at_deleted_copy() {
+    let f = Fixture::new().await;
+    // Repo workspace reports workspaceIsGitRepo=true and workspaceRepositoryId.
+    let repo_ctx = f.state.worktree_context(&f.thread).unwrap();
+    assert_eq!(repo_ctx["workspaceIsGitRepo"], true);
+    assert!(repo_ctx["workspaceRepositoryId"].as_str().is_some());
+
+    // Non-repo workspace holding cs2radar, vision-pipeline, and tools.
+    let parent = f.repo.parent().unwrap();
+    let ws_dir = parent.join("reverse-primary");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ws_dir = std::fs::canonicalize(&ws_dir).unwrap();
+    let cs2_dir = ws_dir.join("cs2radar");
+    let vp_dir = ws_dir.join("vision-pipeline");
+    let tools_dir = ws_dir.join("tools");
+    let external_dir = parent.join("external-readonly");
+    init_test_repo(&cs2_dir, "radar.rs", "fn radar() {}\n");
+    init_test_repo(&vp_dir, "vision.py", "x = 1\n");
+    init_test_repo(&tools_dir, "tool.sh", "echo ok\n");
+    init_test_repo(&external_dir, "ext.txt", "ext\n");
+
+    let ws_id = f
+        .state
+        .create_workspace(CreateWorkspaceInput {
+            abs_path: Some(ws_dir.to_string_lossy().into_owned()),
+            git_url: None,
+            label: Some("reverse".into()),
+        })
+        .unwrap()
+        .id;
+    let thread = new_thread(&f.state, &ws_id).await;
+
+    // 1. Thread starts working in cs2radar -> cs2radar becomes primary.
+    f.state
+        .observe_worktree_location(&thread, cs2_dir.to_str().unwrap(), "commandCwd", "t1", "")
+        .unwrap();
+    let ctx1 = f.state.worktree_context(&thread).unwrap();
+    assert_eq!(ctx1["workspaceIsGitRepo"], false);
+    assert!(ctx1["workspaceRepositoryId"].is_null());
+    let cs2_id = ctx1["workingCopies"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(ctx1["primaryWorkingCopyId"], cs2_id);
+
+    // 2. cs2radar is deleted on disk -> still listed with exists=false, but NEVER primary.
+    std::fs::remove_dir_all(&cs2_dir).unwrap();
+    let ctx2 = f.state.worktree_context(&thread).unwrap();
+    assert!(
+        ctx2["primaryWorkingCopyId"].is_null(),
+        "deleted directory must not remain primary: {ctx2}"
+    );
+    let cs2_missing = ctx2["workingCopies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == cs2_id)
+        .unwrap();
+    assert_eq!(cs2_missing["exists"], false);
+
+    // 3. Thread moves cwd to vision-pipeline -> primary follows vision-pipeline.
+    f.state
+        .observe_worktree_location(&thread, vp_dir.to_str().unwrap(), "cwdChanged", "t2", "")
+        .unwrap();
+    let ctx3 = f.state.worktree_context(&thread).unwrap();
+    let vp_entry = ctx3["workingCopies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["repositoryName"] == "vision-pipeline")
+        .unwrap();
+    let vp_id = vp_entry["id"].as_str().unwrap().to_owned();
+    assert_eq!(ctx3["primaryWorkingCopyId"], vp_id);
+    // workspaceRepositories only lists untouched workspace repos (tools), not duplicates.
+    let discovered_names: Vec<&str> = ctx3["workspaceRepositories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["repositoryName"].as_str().unwrap())
+        .collect();
+    assert_eq!(discovered_names, vec!["tools"]);
+
+    // 4. Reading a file in an unrelated repo must not hijack primaryWorkingCopyId.
+    f.state
+        .observe_worktree_location(&thread, external_dir.to_str().unwrap(), "file", "t3", "")
+        .unwrap();
+    let ctx4 = f.state.worktree_context(&thread).unwrap();
+    assert_eq!(ctx4["primaryWorkingCopyId"], vp_id);
+
+    // Omitting workingCopyId in status follows the live primary copy (vision-pipeline).
+    let status = f.state.worktree_git_status(&thread, None).unwrap();
+    assert_eq!(status["workingCopyId"], vp_id);
+
+    // 5. Explicit worktree_use on discovered workspace repo `tools` moves primary to `tools`.
+    let tools_id = ctx3["workspaceRepositories"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.state.worktree_use(&thread, &tools_id).await.unwrap();
+    let ctx5 = f.state.worktree_context(&thread).unwrap();
+    assert_eq!(ctx5["primaryWorkingCopyId"], tools_id);
+
+    // 6. Deleting `tools` while it is thread.worktree_path clears primary and allows forgetting.
+    std::fs::remove_dir_all(&tools_dir).unwrap();
+    let ctx6 = f.state.worktree_context(&thread).unwrap();
+    assert!(ctx6["primaryWorkingCopyId"].is_null());
+    let tools_missing = ctx6["workingCopies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == tools_id)
+        .unwrap();
+    assert_eq!(tools_missing["exists"], false);
+
+    let forgotten = f.state.worktree_forget_missing(&thread, &tools_id).unwrap();
+    assert_eq!(forgotten["removed"], true);
+    assert!(f.state.get_thread(&thread).unwrap().worktree_path.is_none());
+}

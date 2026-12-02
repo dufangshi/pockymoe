@@ -10,7 +10,7 @@ export interface WorkingCopy {
   head: string | null;
   defaultBranch?: string | null | undefined;
   managed: boolean;
-  source: 'configured' | 'created' | 'adopted' | 'observed';
+  source: 'configured' | 'created' | 'adopted' | 'observed' | 'workspace';
   lastObservedAt: string | null;
   exists?: boolean | undefined;
 }
@@ -24,8 +24,12 @@ export interface WorkingObservation {
 }
 export interface ThreadWorkingContext {
   configuredCwd: string;
+  workspacePath?: string | undefined;
+  workspaceIsGitRepo?: boolean | undefined;
+  workspaceRepositoryId?: string | null | undefined;
   primaryWorkingCopyId: string | null;
   workingCopies: WorkingCopy[];
+  workspaceRepositories?: WorkingCopy[] | undefined;
   observations: WorkingObservation[];
 }
 export interface GitStatus {

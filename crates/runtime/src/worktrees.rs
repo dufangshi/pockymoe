@@ -17,6 +17,7 @@ use std::{
 pub(crate) mod actions;
 pub(crate) mod checkpoints;
 pub(crate) mod graph;
+pub(crate) mod workspace_scan;
 pub use checkpoints::CheckpointBusy;
 pub use graph::GitGraphQuery;
 
@@ -453,6 +454,12 @@ impl Supervisor {
                 ON CONFLICT(id) DO UPDATE SET git_dir=excluded.git_dir, owner_thread_id=COALESCE(working_copies.owner_thread_id,excluded.owner_thread_id)",params![copy.id,copy.path,copy.common_dir,copy.git_dir,managed.then_some(thread),now_rfc3339()])?;
             c.execute("INSERT INTO thread_working_copies(thread_id,copy_id,source) VALUES(?1,?2,?3)
                 ON CONFLICT(thread_id,copy_id) DO UPDATE SET source=CASE WHEN source='observed' THEN excluded.source ELSE source END",params![thread,copy.id,source])?;
+            if source == "configured" {
+                c.execute(
+                    "UPDATE thread_working_copies SET source='observed' WHERE thread_id=?1 AND copy_id!=?2 AND source='configured'",
+                    params![thread, copy.id],
+                )?;
+            }
             copy.managed = c.query_row("SELECT owner_thread_id IS NOT NULL FROM working_copies WHERE id=?1",[&copy.id],|r|r.get(0))?;
             Ok(())
         })?;
@@ -460,38 +467,57 @@ impl Supervisor {
         Ok(copy)
     }
     pub fn worktree_copy(&self, thread: &str, id: &str) -> Result<WorkingCopy> {
-        let (root,source,managed,last): (String,String,bool,Option<String>) = self.db.with(|c| Ok(c.query_row(
-            "SELECT w.root,t.source,w.owner_thread_id IS NOT NULL,(SELECT MAX(observed_at) FROM working_copy_observations WHERE thread_id=?1 AND copy_id=w.id)
-            FROM working_copies w JOIN thread_working_copies t ON t.copy_id=w.id WHERE t.thread_id=?1 AND w.id=?2",params![thread,id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?))).optional()?.context("working copy is not associated with this thread")?))?;
-        ensure!(
-            Path::new(&root).exists(),
-            "working_copy_missing: directory no longer exists: {root}"
-        );
-        let mut copy = probe(Path::new(&root))?;
-        ensure!(
-            copy.id == id,
-            "conflict: working copy was replaced; register it again"
-        );
-        copy.source = source;
-        copy.managed = managed;
-        copy.last_observed_at = last;
-        Ok(copy)
+        let associated: Option<(String, String, bool, Option<String>)> = self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT w.root,t.source,w.owner_thread_id IS NOT NULL,(SELECT MAX(observed_at) FROM working_copy_observations WHERE thread_id=?1 AND copy_id=w.id)
+                FROM working_copies w JOIN thread_working_copies t ON t.copy_id=w.id WHERE t.thread_id=?1 AND w.id=?2",
+                params![thread, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?)
+        })?;
+        if let Some((root, source, managed, last)) = associated {
+            ensure!(
+                Path::new(&root).exists(),
+                "working_copy_missing: directory no longer exists: {root}"
+            );
+            let mut copy = probe(Path::new(&root))?;
+            ensure!(
+                copy.id == id,
+                "conflict: working copy was replaced; register it again"
+            );
+            copy.source = source;
+            copy.managed = managed;
+            copy.last_observed_at = last;
+            return Ok(copy);
+        }
+        let target = self.get_thread(thread)?;
+        let workspace = self.get_workspace(&target.workspace_id)?;
+        if let Some(copy) = workspace_scan::find_workspace_repo(Path::new(&workspace.abs_path), id)?
+        {
+            return Ok(copy);
+        }
+        bail!("working copy is not associated with this thread")
     }
     pub fn worktree_forget_missing(&self, thread: &str, id: &str) -> Result<Value> {
         let _guard = MUTATION.lock().unwrap_or_else(|e| e.into_inner());
         let target = self.get_thread(thread)?;
+        let workspace = self.get_workspace(&target.workspace_id)?;
         let session_cwd = self.session_cwd(&target);
         let root: String = self.db.with(|c| {
-            Ok(c.query_row(
+            c.query_row(
                 "SELECT w.root FROM working_copies w JOIN thread_working_copies t ON t.copy_id=w.id WHERE t.thread_id=?1 AND w.id=?2",
                 params![thread, id],
                 |r| r.get(0),
             )
             .optional()?
-            .context("working copy is not associated with this thread")?)
+            .context("working copy is not associated with this thread")
         })?;
+        let stale_missing_worktree = target.worktree_path.as_deref() == Some(root.as_str())
+            && root != workspace.abs_path
+            && !Path::new(&root).exists();
         ensure!(
-            session_cwd.as_deref() != Some(root.as_str()),
+            session_cwd.as_deref() != Some(root.as_str()) || stale_missing_worktree,
             "conflict: cannot forget the thread's configured directory"
         );
         if let Ok(live) = probe(Path::new(&root)) {
@@ -499,6 +525,12 @@ impl Supervisor {
         }
         self.db.with(|c| {
             let tx = c.unchecked_transaction()?;
+            if stale_missing_worktree {
+                tx.execute(
+                    "UPDATE threads SET worktree_path=NULL, updated_at=?2 WHERE id=?1 AND worktree_path=?3",
+                    params![thread, now_rfc3339(), root],
+                )?;
+            }
             tx.execute(
                 "DELETE FROM working_copy_observations WHERE thread_id=?1 AND copy_id=?2",
                 params![thread, id],
@@ -522,17 +554,28 @@ impl Supervisor {
             tx.commit()?;
             Ok(())
         })?;
+        workspace_scan::invalidate_workspace_scan_cache(Path::new(&workspace.abs_path));
         self.emit_worktree_changed(thread);
         Ok(json!({"removed": true, "workingCopyId": id}))
     }
     pub fn worktree_context(&self, thread: &str) -> Result<Value> {
         let target = self.get_thread(thread)?;
+        let workspace = self.get_workspace(&target.workspace_id)?;
+        let workspace_path = workspace.abs_path.clone();
         let cwd = self
             .session_cwd(&target)
             .context("thread has no working directory")?;
-        let primary = probe(Path::new(&cwd))
-            .ok()
-            .and_then(|c| self.remember_copy(thread, c, "configured", false).ok());
+        let workspace_probe = probe(Path::new(&workspace_path)).ok();
+        let workspace_is_git_repo = workspace_probe.is_some();
+        let workspace_repository_id = workspace_probe.as_ref().map(|c| c.repository_id.clone());
+        let configured_probe = if cwd == workspace_path {
+            workspace_probe.clone()
+        } else {
+            probe(Path::new(&cwd)).ok()
+        };
+        let mut primary_id = configured_probe
+            .and_then(|c| self.remember_copy(thread, c, "configured", false).ok())
+            .map(|c| c.id);
         let rows: Vec<(String, String, String, String, bool, Option<String>)> =
             self.db.with(|c| {
                 let mut q = c.prepare(
@@ -612,11 +655,57 @@ impl Supervisor {
                 }
             }
         }
+        // When the workspace itself is a plain folder (not a Git repository) and
+        // the thread has no explicit worktree_path, follow the thread's most recent
+        // live working-directory observation so `primaryWorkingCopyId` tracks
+        // where the thread is working without ever pointing at a deleted directory.
+        if primary_id.is_none() && target.worktree_path.is_none() && !workspace_is_git_repo {
+            let live_ids: std::collections::HashSet<&str> = copies
+                .iter()
+                .filter(|c| c.exists)
+                .map(|c| c.id.as_str())
+                .collect();
+            if !live_ids.is_empty() {
+                let cwd_candidates: Vec<String> = self.db.with(|c| {
+                    let mut q = c.prepare(
+                        "SELECT copy_id FROM working_copy_observations
+                         WHERE thread_id=?1
+                           AND source IN ('cwdChanged','terminal','command','commandCwd','controlledCommand')
+                         ORDER BY CASE WHEN agent_id = '' THEN 0 ELSE 1 END, observed_at DESC, rowid DESC
+                         LIMIT 32",
+                    )?;
+                    let rows = q
+                        .query_map([thread], |r| r.get::<_, String>(0))?
+                        .collect::<rusqlite::Result<_>>()?;
+                    Ok(rows)
+                })?;
+                primary_id = cwd_candidates
+                    .into_iter()
+                    .find(|cid| live_ids.contains(cid.as_str()));
+            }
+        }
+        let existing_ids: std::collections::HashSet<&str> =
+            copies.iter().map(|c| c.id.as_str()).collect();
+        let workspace_repositories: Vec<WorkingCopy> =
+            workspace_scan::scan_workspace_repos(Path::new(&workspace_path))
+                .into_iter()
+                .filter(|repo| {
+                    !existing_ids.contains(repo.id.as_str())
+                        && workspace_repository_id.as_deref() != Some(repo.repository_id.as_str())
+                })
+                .collect();
         let observations: Vec<Value> = self.db.with(|c| { let mut q=c.prepare("SELECT copy_id,cwd,source,tool_id,agent_id,observed_at FROM working_copy_observations WHERE thread_id=?1 ORDER BY observed_at DESC LIMIT 64")?;
             let rows=q.query_map([thread],|r| Ok(json!({"workingCopyId":r.get::<_,String>(0)?,"cwd":r.get::<_,String>(1)?,"source":r.get::<_,String>(2)?,"toolCallId":r.get::<_,String>(3)?,"agentId":r.get::<_,String>(4)?,"observedAt":r.get::<_,String>(5)?})))?.collect::<rusqlite::Result<_>>()?; Ok(rows) })?;
-        Ok(
-            json!({"configuredCwd":cwd,"primaryWorkingCopyId":primary.map(|c|c.id),"workingCopies":copies,"observations":observations}),
-        )
+        Ok(json!({
+            "configuredCwd": cwd,
+            "workspacePath": workspace_path,
+            "workspaceIsGitRepo": workspace_is_git_repo,
+            "workspaceRepositoryId": workspace_repository_id,
+            "primaryWorkingCopyId": primary_id,
+            "workingCopies": copies,
+            "workspaceRepositories": workspace_repositories,
+            "observations": observations,
+        }))
     }
     pub fn worktree_current(&self, thread: &str, cwd: &str) -> Result<Value> {
         ensure!(Path::new(cwd).is_absolute(), "cwd must be absolute");
@@ -790,6 +879,13 @@ impl Supervisor {
         }
         let known: Option<String>=self.db.with(|c|Ok(c.query_row("SELECT copy_id FROM working_copy_observations WHERE thread_id=?1 AND tool_id=?2 AND agent_id=?3 AND cwd=?4",params![thread,tool,agent,cwd],|r|r.get(0)).optional()?))?;
         if known.is_some() {
+            let _ = self.db.with(|c| {
+                c.execute(
+                    "UPDATE working_copy_observations SET observed_at=?5 WHERE thread_id=?1 AND tool_id=?2 AND agent_id=?3 AND cwd=?4",
+                    params![thread, tool, agent, cwd, now_rfc3339()],
+                )?;
+                Ok(())
+            });
             return Ok(());
         }
         let copy = match probe(Path::new(cwd)) {
@@ -830,6 +926,11 @@ impl Supervisor {
         }
     }
     fn emit_worktree_changed(&self, thread: &str) {
+        if let Ok(target) = self.get_thread(thread) {
+            if let Ok(workspace) = self.get_workspace(&target.workspace_id) {
+                workspace_scan::invalidate_workspace_scan_cache(Path::new(&workspace.abs_path));
+            }
+        }
         let _ = self.db.with(|c| {
             c.execute(
                 "UPDATE threads SET updated_at=?2 WHERE id=?1",
