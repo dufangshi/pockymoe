@@ -174,31 +174,42 @@ its Remote Tunnel as a child of the Supervisor; see [VS Code](vscode.md).
 
 ### Signing in to a harness
 
-**Sign in** on a harness in Settings → Harnesses opens a window with a terminal
-on that device, running the harness's own sign-in command; follow it there (open
-the link it prints, paste a code when asked). The command comes from the device's
-harness catalog (`sign_in_command` in `crates/runtime/src/acp/catalog.rs`), built
-from the same executable the Supervisor launches (`CODEX_COMMAND` and friends), and
-runs as the Supervisor's user in the device's home directory with the
-configuration home its ACP launch passes (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
-`GROK_HOME`, `OPENCODE_HOME`), so the login lands where the harness reads it.
-Where a CLI has a device-code flow it is used, because a browser callback on the
-device's own loopback cannot be completed from another machine:
+**Sign in** on a harness in Settings → Harnesses opens a guided sign-in card
+backed by a terminal on that device, running the harness's own sign-in command.
+The card turns recognized terminal output into direct steps: an **Open sign-in
+page** button (with a copy button), a large one-time code with one-tap copy and
+live expiry countdown when the CLI prints one, and a **Paste** / **Submit**
+field when the CLI waits for an authorization code or redirect URL. Only `https:`
+URLs on the provider's known auth hosts become the primary link button; any
+unverified URL triggers a warning and stays in the raw terminal only. The live
+terminal stays folded under **Details** (and opens automatically if the CLI's
+output is unrecognized or prints an unverified URL). On phones, the window opens
+as a full-screen sheet with 44 px tap targets.
+
+The command comes from the device's harness catalog (`sign_in_command` in
+`crates/runtime/src/acp/catalog.rs`), built from the same executable the
+Supervisor launches (`CODEX_COMMAND` and friends), and runs as the Supervisor's
+user in the device's home directory with the configuration home its ACP launch
+passes (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `GROK_HOME`, `OPENCODE_HOME`), so the
+login lands where the harness reads it. Where a CLI has a device-code or
+headless flow it is used, because a browser callback on the device's own
+loopback cannot be completed from another machine:
 
 | Harness | Command | Checked against |
 | --- | --- | --- |
 | OpenAI Codex | `codex login --device-auth` | `codex login --help`, codex-cli 0.167.0 |
 | Claude Code | `claude auth login` | `claude auth login --help`, 2.1.318 |
+| Gemini CLI | `gemini` (with `NO_BROWSER=true`) | `gemini --help`, headless OAuth flow |
 | GitHub Copilot CLI | `copilot login --device-code` | `copilot login --help`, 1.0.116 |
 | OpenCode | `opencode auth login` | `opencode auth login --help`, 1.19.6 |
 | Grok Build | `grok login --device-auth` | `grok login --help`, 1.0.92 |
 | Cursor Agent | `cursor-agent login` (with `NO_OPEN_BROWSER=1`) | `cursor-agent login --help`, 2026.11.22 |
 | Google Antigravity | `agy acp --login` | `agy acp --help`, 1.5.18 |
 
-Gemini CLI has no sign-in command (it signs in inside its interactive session),
-nor do DeepSeek Harness and a custom ACP agent; they get no button. The button
-shows once the command-line tool is installed and is highlighted when the
-harness's last ACP check answered `auth_required` (**Sign-in needed**).
+DeepSeek Harness and a custom ACP agent have no sign-in command; they get no
+button. The button shows once the command-line tool is installed and is
+highlighted when the harness's last ACP check answered `auth_required`
+(**Sign-in needed**).
 
 The endpoint is `POST /api/shells/sign-in` with only `{agentId, cols, rows}`; a
 command line from the client is refused. It is a terminal route, so only the

@@ -172,7 +172,7 @@
 :theme :is(.thread-ui-shell, .thread-graph-dialog, [role='dialog']) :is(button, input:not([type='radio']), textarea, select, label, .rounded, .rounded-md, .rounded-lg, .rounded-xl, .rounded-2xl, .rounded-full, [class*='rounded-[']):not(.matter-status-dot, .tlog-spinner, .request-spin, .static-status-arc, .thread-progress-indicator *, [role='switch'] > *) {
   border-radius: 0;
 }
-:theme :is(.relay-button-primary, .relay-button-secondary, .host-secondary-button, .theme-preset-card, .settings-skeleton-chip, .settings-skeleton-title, .settings-skeleton-sub, .settings-skeleton-control, .settings-card, .settings-secret-badge, .pr-settings-intro, .pr-host-status) { border-radius: 0; }
+:theme :is(.relay-button-primary, .relay-button-secondary, .host-secondary-button, .theme-preset-card, .settings-skeleton-chip, .settings-skeleton-title, .settings-skeleton-sub, .settings-skeleton-control, .settings-card, .settings-secret-badge, .pr-settings-intro, .pr-host-status, .harness-sign-in-step, .harness-sign-in-step-num, .harness-sign-in-code-box, .harness-sign-in-status, .harness-sign-in-warning, .harness-sign-in-result, .harness-sign-in-tail, .harness-sign-in-details, .harness-sign-in-log) { border-radius: 0; }
 
 /* Terminal (xterm) and editor (Monaco) palettes are painted with JavaScript. */
 :theme .terminal-panel {
