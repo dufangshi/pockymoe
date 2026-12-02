@@ -44,6 +44,26 @@ them, mutation guards are scoped per route so a slow mutation on one thread neve
 stalls another route, and incoming detail snapshots merge monotonically by
 freshness so a slower or older response cannot overwrite newer content.
 
+Per-thread reading state is kept keyed by `device + threadId` across desktop top
+tabs, the phone thread switcher, list/map opens, split panes and page reloads
+(`sessionStorage`, cleared on sign-out or account switch). The bounded LRU pins
+currently open tabs alongside the last 20 recently opened threads in both the
+reading-state store and the thread detail cache. Earlier pages loaded on demand
+are preserved in `recentThreadDetails` across background `?limit=3` refreshes
+and tab switches; on a cold cache (such as after reload), the timeline
+automatically loads earlier pages until the saved anchor turn arrives (or falls
+back to the nearest loaded turn). Scroll position is anchored to the topmost
+visible message, log row or turn plus its pixel offset inside that element—not a
+raw pixel offset—and is restored before paint without jumping to the bottom
+first. Reader-toggled `"Show more"` message bodies, turn work lines, narration
+runs/stretches, changed files, reasoning panels and individual tool/command rows
+stay as left; untouched turns and items keep automatic expansion rules (working
+turns open, finished turns fold, command output never auto-opens). Returning to
+a thread left at the bottom continues following new output; returning to a
+scrolled-up thread holds the anchor and shows the `"Latest"` jump control until
+the reader scrolls to the bottom, clicks `"Latest"`, sends a prompt or follows a
+search deep link.
+
 The thread list is the single source for the page, its workspace tabs and the
 workbench navigation. In relay mode the navigation reuses it for the current
 device, and re-reads other devices' lists every 30 s and on return to the tab.

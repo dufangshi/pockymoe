@@ -8,7 +8,7 @@ import { buildTurnChangesSource } from '../components/git/turnChanges';
 import { RewindDialog } from '../components/git/RewindDialog';
 import { RelayUserMenu } from '../components/RelayUserMenu';
 import { useRetainedRouteActive } from '../desktop/context';
-import { getThreadCaches, hasPreparedThread, rememberThreadDetail } from './threadCaches';
+import { getThreadCaches, hasPreparedThread, rememberThreadDetail, setPinnedThreadCacheKeys } from './threadCaches';
 import { useDesktopSurface, useDesktopWorkbench } from '../desktop/context';
 import { TurnNotification } from '../components/TurnNotification';
 import { useBrowserStateKey } from '../lib/browserStateScope';
@@ -43,7 +43,7 @@ import {
 import { useThreadDirectory } from './useThreadDirectory';
 import { useScopedState } from './useScopedState';
 import { useOptimisticAttachmentPreviews } from './useOptimisticAttachmentPreviews';
-import { ImageFallbackProvider, ImageRecoveryProvider, ImageDiagnosisProvider } from '@pockymoe/thread-ui';
+import { getInitialThreadFollowTail, ImageFallbackProvider, ImageRecoveryProvider, ImageDiagnosisProvider } from '@pockymoe/thread-ui';
 import { diagnoseChatImage } from '../lib/chatImageDiagnosis';
 import { refreshSubscriptionUsage, useSubscriptionUsage } from './useSubscriptionUsage';
 import { useThreadTabStatus } from '../lib/useThreadTabStatus';
@@ -700,7 +700,10 @@ export function ThreadDetailPage() {
   const liveItemsRef = useRef<
     NonNullable<ThreadDetailDto['liveItems']> | null
   >(null);
-  const [followTail, setFollowTail] = useState(true);
+  const [followTail, setFollowTail] = useScopedState(
+    routeKey,
+    getInitialThreadFollowTail(routeKey),
+  );
   const [scrollRequestKey, setScrollRequestKey] = useState(0);
   const [previousTurnScrollRequestKey, setPreviousTurnScrollRequestKey] = useState(0);
   const [nextTurnScrollRequestKey, setNextTurnScrollRequestKey] = useState(0);
@@ -913,6 +916,10 @@ export function ThreadDetailPage() {
   // Once this thread shows, the other open tabs are read one by one in the
   // background, so switching to any of them (any workspace, not only a pointed-at
   // one) paints its conversation at once instead of waiting for the device.
+  const pinnedOpenTabKeys = workbenchNavigation.openTabs.map(tab => tab.key).join('\n');
+  useEffect(() => {
+    setPinnedThreadCacheKeys(pinnedOpenTabKeys ? pinnedOpenTabKeys.split('\n') : []);
+  }, [pinnedOpenTabKeys]);
   const openTabHrefs = workbenchNavigation.openTabs
     .filter(tab => !tab.rootKey || tab.rootKey === tab.key)
     .map(tab => tab.href)
@@ -1521,7 +1528,6 @@ export function ThreadDetailPage() {
         }
         return false;
       }
-      rememberThreadDetail(caches, routeKey, detailResponse);
       const pendingThreadSettings = pendingThreadSettingsRef.current;
       const nextDetail =
         pendingThreadSettings && Object.keys(pendingThreadSettings).length > 0
@@ -1548,6 +1554,9 @@ export function ThreadDetailPage() {
         ...nextDetailWithLiveTimestamps,
         turns: mergedTurns,
       };
+      // Cache AFTER merging latest turns onto earlier loaded pages so a routine
+      // ?limit=3 refresh never drops earlier pages when the reader switches tabs.
+      rememberThreadDetail(caches, routeKey, detailRef.current);
       setLiveItems((current) =>
         reconcileLiveItemsWithDetail(
           current,
@@ -2161,7 +2170,17 @@ export function ThreadDetailPage() {
             }
           } else {
             const cached = recentThreadDetails.get(resumeRouteKey) ?? null;
-            const merged = mergeMonotonicThreadDetail(cached, resumed, { fromResume: true }).detail;
+            const mergedResult = mergeMonotonicThreadDetail(cached, resumed, { fromResume: true });
+            const merged = cached && mergedResult.accepted
+              ? {
+                  ...mergedResult.detail,
+                  turns: appendLatestTurns(
+                    cached.turns,
+                    mergedResult.detail.turns,
+                    mergedResult.detail.thread.activeTurnId,
+                  ),
+                }
+              : mergedResult.detail;
             rememberThreadDetail(caches, resumeRouteKey, merged);
           }
           return resumed;
@@ -3050,6 +3069,7 @@ export function ThreadDetailPage() {
       return;
     }
 
+    const requestRouteKey = routeKey;
     setLoadingEarlier(true);
     setError(null);
 
@@ -3059,28 +3079,40 @@ export function ThreadDetailPage() {
         limit: DETAIL_TURN_PAGE_SIZE,
         ...(earliestLoadedTurnId ? { beforeTurnId: earliestLoadedTurnId } : {}),
       }, relayRouteDeviceId);
-      setDetail((current) =>
-        current
+      if (!caches.isCurrent()) return;
+      const mergeWith = (base: ThreadDetailDto | null): ThreadDetailDto =>
+        base
           ? {
-              ...current,
-              turns: prependTurns(current.turns, earlier.turns),
+              ...base,
+              turns: prependTurns(base.turns, earlier.turns),
               totalTurnCount: Math.max(
-                current.totalTurnCount ?? current.turns.length,
+                base.totalTurnCount ?? base.turns.length,
                 earlier.totalTurnCount ?? earlier.turns.length,
               ),
             }
-          : earlier,
-      );
+          : earlier;
+      const cachedBase =
+        activeRouteRef.current === requestRouteKey
+          ? (detailRef.current ?? recentThreadDetails.get(requestRouteKey) ?? detail)
+          : (recentThreadDetails.get(requestRouteKey) ?? null);
+      const nextCached = mergeWith(cachedBase);
+      rememberThreadDetail(caches, requestRouteKey, nextCached);
+      if (activeRouteRef.current !== requestRouteKey) return;
+      detailRef.current = nextCached;
+      setDetail((current) => mergeWith(current));
     } catch (caught) {
+      if (activeRouteRef.current !== requestRouteKey) return;
       setError(
         caught instanceof Error
           ? caught.message
           : translate("workbench.unableToLoadEarlierTurns"),
       );
     } finally {
-      setLoadingEarlier(false);
+      if (activeRouteRef.current === requestRouteKey) {
+        setLoadingEarlier(false);
+      }
     }
-  }, [detail, id, loadingEarlier]);
+  }, [caches, detail, id, loadingEarlier, recentThreadDetails, relayRouteDeviceId, routeKey]);
 
   async function performPromptSubmission(input: SendThreadPromptRequestInput) {
     if (activeView === 'shell') {
@@ -4230,6 +4262,7 @@ export function ThreadDetailPage() {
   );
   const timelineProps = useMemo<Partial<ThreadTimelineProps>>(
     () => ({
+      stateKey: routeKey,
       livePlan,
       liveItems,
       detailRefreshing,
@@ -4272,6 +4305,7 @@ export function ThreadDetailPage() {
       backendProgress,
       id,
       relayRouteDeviceId,
+      routeKey,
       loadingEarlier,
       openThread,
       optimisticSteers,

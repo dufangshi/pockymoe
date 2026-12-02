@@ -1,6 +1,14 @@
 import { expect, it } from 'vitest';
+import {
+  getThreadReadingState,
+  updateThreadReadingState,
+} from '@pockymoe/thread-ui';
 import { observeSessionActor } from '../lib/sessionActor';
-import { getThreadCaches, rememberThreadDetail } from './threadCaches';
+import {
+  getThreadCaches,
+  rememberThreadDetail,
+  setPinnedThreadCacheKeys,
+} from './threadCaches';
 it('clears details, pending reads, access and thread lists on sign-out before B can navigate Back', async () => {
   observeSessionActor('relay:A'); const a = getThreadCaches();
   const detail = { thread: { id: 'private-A' } } as never;
@@ -36,6 +44,28 @@ it('invalidates caches when another client window changes account', () => {
 it('also clears cached data on the existing browser sign-out/removal signal', () => {
   observeSessionActor('relay:A'); const a = getThreadCaches();
   rememberThreadDetail(a, 'device:thread', {} as never);
+  updateThreadReadingState('device:thread', (s) => ({ ...s, followingTail: false }));
   window.dispatchEvent(new Event('pockymoe-account-logout'));
   expect(a.recentThreadDetails.size).toBe(0);
+  expect(getThreadReadingState('device:thread')).toBeUndefined();
+});
+
+it('keeps pinned open tabs in both detail cache and reading state across LRU eviction', () => {
+  observeSessionActor('relay:pin-test');
+  const cache = getThreadCaches();
+  setPinnedThreadCacheKeys(['local:tab-a', 'local:tab-b']);
+  rememberThreadDetail(cache, 'local:tab-a', { thread: { id: 'tab-a' } } as never);
+  rememberThreadDetail(cache, 'local:tab-b', { thread: { id: 'tab-b' } } as never);
+  updateThreadReadingState('local:tab-a', (s) => ({ ...s, followingTail: false }));
+  for (let i = 0; i < 25; i++) {
+    const key = `local:other-${i}`;
+    rememberThreadDetail(cache, key, { thread: { id: `other-${i}` } } as never);
+    updateThreadReadingState(key, (s) => ({ ...s, followingTail: false }));
+  }
+  expect(cache.recentThreadDetails.has('local:tab-a')).toBe(true);
+  expect(cache.recentThreadDetails.has('local:tab-b')).toBe(true);
+  expect(cache.recentThreadDetails.has('local:other-0')).toBe(false);
+  expect(getThreadReadingState('local:tab-a')?.followingTail).toBe(false);
+  expect(getThreadReadingState('local:other-0')).toBeUndefined();
+  setPinnedThreadCacheKeys([]);
 });
