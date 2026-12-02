@@ -323,16 +323,7 @@ fn detect_default_branch(root: &Path, local_names: &HashSet<String>) -> Option<S
 
 impl Supervisor {
     fn select_graph_copy(&self, thread: &str, id: Option<&str>) -> Result<WorkingCopy> {
-        if let Some(id) = id {
-            return self.worktree_copy(thread, id);
-        }
-        let target = self.get_thread(thread)?;
-        let cwd = self
-            .session_cwd(&target)
-            .context("thread has no working directory")?;
-        let probed =
-            probe(Path::new(&cwd)).context("thread directory is not a Git working copy")?;
-        self.remember_copy(thread, probed, "configured", false)
+        self.selected_copy(thread, id)
     }
 
     pub fn worktree_git_graph(

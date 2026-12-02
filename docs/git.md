@@ -13,10 +13,21 @@ follows the open thread and shows that thread's title.
 The header uses two lines:
 
 1. **Location line:** explicitly names **Repository** (the main checkout's
-   directory name — a menu when the thread has touched more than one
-   repository, with the workspace's repository first and marked, and other
-   repositories under "Also touched by this thread" / "此线程还在这些仓库里工作过"
-   with their paths) and **Working directory** (which checkout of that
+   directory name — a menu when the thread has more than one repository or when
+   the workspace folder itself is not a Git repository: when the workspace
+   folder is a Git repository its repository comes first with a **Workspace** /
+   **工作区** badge; when the workspace folder is a plain folder rather than a
+   Git repository, a non-interactive top line says `Workspace <name> · not a Git
+   repository` / `工作区 <name> · 不是 Git 仓库` and no sub-repository receives
+   the **Workspace** badge; Git repositories inside the workspace folder — both
+   those the thread worked in and untouched repositories found by a bounded
+   depth 1–2 scan skipping hidden directories, `node_modules`, and external
+   symlinks — appear under **Repositories in this workspace** / **此工作区中的仓库**,
+   while external repositories the thread worked in appear under **Also touched
+   by this thread** / **此线程还在这些仓库里工作过** with their paths; choosing
+   any listed repository opens its Git view, and a deleted directory is never
+   the default selection when an existing repository is available) and
+   **Working directory** (which checkout of that
    repository the panel inspects and acts on — a menu scoped to that repository
    when it has more than one checkout, showing bold branch or "Detached HEAD
    \<sha\>" / "游离 HEAD \<sha\>", a middle-truncated path chip relative to the
@@ -274,10 +285,21 @@ The panel refreshes when opened, on thread updates and on request; it does not
 poll.
 
 The endpoints are `GET /api/threads/{id}/working-context` and
-`GET /api/threads/{id}/git/{status|diff|commits|branches|graph}`. `diff` takes `area`
+`GET /api/threads/{id}/git/{status|diff|commits|branches|graph}`. `working-context`
+reports `configuredCwd`, `workspacePath`, `workspaceIsGitRepo`,
+`workspaceRepositoryId`, `primaryWorkingCopyId` (following the thread's live
+configured checkout or, in a non-repository workspace folder, its most recent
+live working-directory observation — never pointing at a missing directory),
+`workingCopies` (associated checkouts, keeping missing ones with `exists: false`
+so they can be forgotten), `workspaceRepositories` (cached, bounded depth 1–2
+discovery of additional Git repositories directly inside `workspacePath`,
+skipping hidden directories, `node_modules`, and symlinks, capped at 32
+repositories without polluting `thread_working_copies` or turn checkpoints), and
+`observations`. `diff` takes `area`
 (`worktree`, `index`, `branch` with `base`, or `commit` with `base` set to the
-commit). Git reads accept a
-`workingCopyId`; leaving it out selects the configured checkout. They require
+commit). Git reads and writes accept a `workingCopyId` matching either an
+associated working copy or a live repository inside the thread's workspace;
+leaving it out selects `primaryWorkingCopyId`. They require
 the existing linked-file permission, so a conversation or workspace share does
 not gain access to associated external worktrees. Older Supervisors show the
 feature as unavailable until updated.

@@ -672,6 +672,138 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     expect(screen.queryByTestId('git-list-skeleton')).toBeNull();
   });
 
+  it('defaults away from a deleted repo in a non-repo workspace folder and opens untouched workspace repositories', async () => {
+    setLocale('zh-CN');
+    vi.mocked(git.fetchThreadWorkingContext).mockResolvedValue({
+      configuredCwd: '/home/u/dev/reverse',
+      workspacePath: '/home/u/dev/reverse',
+      workspaceIsGitRepo: false,
+      workspaceRepositoryId: null,
+      primaryWorkingCopyId: null,
+      workingCopies: [
+        {
+          id: 'wc-cs2',
+          repositoryId: 'repo-cs2',
+          repositoryPath: '/home/u/dev/reverse/cs2radar',
+          repositoryName: 'cs2radar',
+          path: '/home/u/dev/reverse/cs2radar',
+          branch: null,
+          head: null,
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T01:00:00Z',
+          exists: false,
+        },
+        {
+          id: 'wc-vp',
+          repositoryId: 'repo-vp',
+          repositoryPath: '/home/u/dev/reverse/vision-pipeline',
+          repositoryName: 'vision-pipeline',
+          path: '/home/u/dev/reverse/vision-pipeline',
+          branch: 'main',
+          head: '2222222abc',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T03:00:00Z',
+          exists: true,
+        },
+      ],
+      workspaceRepositories: [
+        {
+          id: 'wc-tools',
+          repositoryId: 'repo-tools',
+          repositoryPath: '/home/u/dev/reverse/tools',
+          repositoryName: 'tools',
+          path: '/home/u/dev/reverse/tools',
+          branch: 'main',
+          head: '3333333def',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'workspace',
+          lastObservedAt: null,
+          exists: true,
+        },
+      ],
+      observations: [],
+    });
+
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+    // Never defaults to deleted cs2radar; opens existing vision-pipeline directly.
+    await screen.findByText('diff wc-vp');
+    expect(screen.getByTestId('git-repo-trigger')).toHaveTextContent('vision-pipeline');
+
+    fireEvent.click(screen.getByTestId('git-repo-trigger'));
+    const repoMenu = await screen.findByRole('menu', { name: '切换仓库' });
+    expect(within(repoMenu).getByText('工作区 reverse · 不是 Git 仓库')).toBeVisible();
+    expect(within(repoMenu).getByText('此工作区中的仓库')).toBeVisible();
+    expect(within(repoMenu).queryByText('工作区')).toBeNull();
+    expect(within(repoMenu).queryByText('此线程还在这些仓库里工作过')).toBeNull();
+
+    // Choosing the untouched discovered workspace repo opens its Git view.
+    fireEvent.click(within(repoMenu).getByRole('menuitemradio', { name: /tools/ }));
+    await screen.findByText('diff wc-tools');
+    expect(screen.getByTestId('git-repo-trigger')).toHaveTextContent('tools');
+  });
+
+  it('offers discovered workspace repositories when a thread has never touched any repository', async () => {
+    setLocale('zh-CN');
+    vi.mocked(git.fetchThreadWorkingContext).mockResolvedValue({
+      configuredCwd: '/home/u/dev/reverse',
+      workspacePath: '/home/u/dev/reverse',
+      workspaceIsGitRepo: false,
+      workspaceRepositoryId: null,
+      primaryWorkingCopyId: null,
+      workingCopies: [],
+      workspaceRepositories: [
+        {
+          id: 'wc-alpha',
+          repositoryId: 'repo-alpha',
+          repositoryPath: '/home/u/dev/reverse/alpha',
+          repositoryName: 'alpha',
+          path: '/home/u/dev/reverse/alpha',
+          branch: 'main',
+          head: 'aaaa1111',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'workspace',
+          lastObservedAt: null,
+          exists: true,
+        },
+        {
+          id: 'wc-beta',
+          repositoryId: 'repo-beta',
+          repositoryPath: '/home/u/dev/reverse/beta',
+          repositoryName: 'beta',
+          path: '/home/u/dev/reverse/beta',
+          branch: 'dev',
+          head: 'bbbb2222',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'workspace',
+          lastObservedAt: null,
+          exists: true,
+        },
+      ],
+      observations: [],
+    });
+
+    render(<ThreadGitPanel threadId="thread" canWrite />);
+    await screen.findByText('diff wc-alpha');
+    expect(screen.queryByText(/不是 Git 仓库$/)).toBeNull();
+    expect(screen.getByTestId('git-repo-trigger')).toHaveTextContent('alpha');
+
+    fireEvent.click(screen.getByTestId('git-repo-trigger'));
+    const repoMenu = await screen.findByRole('menu', { name: '切换仓库' });
+    expect(within(repoMenu).getByText('工作区 reverse · 不是 Git 仓库')).toBeVisible();
+    expect(within(repoMenu).getByText('此工作区中的仓库')).toBeVisible();
+
+    fireEvent.click(within(repoMenu).getByRole('menuitemradio', { name: /beta/ }));
+    await screen.findByText('diff wc-beta');
+    expect(screen.getByTestId('git-repo-trigger')).toHaveTextContent('beta');
+  });
+
   it('never leaves an endless spinner when switching working copy or refreshing on the PR view', async () => {
     const renderedProps: Array<{ workingCopyId?: string | undefined }> = [];
     render(

@@ -42,15 +42,24 @@ function useSelectorMenu(
 
   useEffect(() => {
     if (!open) return;
+    let rafId = 0;
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node;
       if (!menuRef.current?.contains(target) && !triggerRef.current?.contains(target)) close(false);
     };
-    const onReposition = () => setPos(place());
+    const onReposition = () => {
+      setPos(place());
+      if (rafId) window.cancelAnimationFrame(rafId);
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        setPos(place());
+      });
+    };
     document.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('resize', onReposition);
     window.addEventListener('scroll', onReposition, true);
     return () => {
+      if (rafId) window.cancelAnimationFrame(rafId);
       document.removeEventListener('pointerdown', onPointerDown);
       window.removeEventListener('resize', onReposition);
       window.removeEventListener('scroll', onReposition, true);
@@ -64,6 +73,8 @@ export interface WorkingCopySelectorsProps {
   groups: readonly RepositoryGroup[];
   activeRepo: RepositoryGroup;
   activeEntry: WorkingCopyEntry;
+  workspacePath?: string | undefined;
+  workspaceIsGitRepo?: boolean | undefined;
   canForgetMissing?: boolean | undefined;
   forgettingId?: string | null | undefined;
   onSelectCopy: (workingCopyId: string) => void;
@@ -73,9 +84,12 @@ export interface WorkingCopySelectorsProps {
 /**
  * Explicit Repository ("仓库") and Working directory ("工作目录") controls for
  * the Git panel header:
- * - Single repo & single checkout: plain labeled names (no menu chrome).
- * - Multiple repos: Repository button opens a menu with workspace repo first
- *   and other touched repositories under "此线程还在这些仓库里工作过".
+ * - Single workspace repo & single checkout: plain labeled names (no menu chrome).
+ * - Multiple repos, or a non-repo workspace folder: Repository button opens a menu
+ *   showing either the workspace's own repository (marked "工作区") or a one-line
+ *   note that the workspace folder is not a Git repository, followed by
+ *   repositories inside the workspace ("此工作区中的仓库") and external touched
+ *   repositories ("此线程还在这些仓库里工作过").
  * - Multiple checkouts in the active repo: Working directory button opens a
  *   menu scoped strictly to that repository's checkouts (branch bold, relative
  *   middle-truncated path chip, badges, missing directories greyed last with
@@ -85,6 +99,8 @@ export function WorkingCopySelectors({
   groups,
   activeRepo,
   activeEntry,
+  workspacePath,
+  workspaceIsGitRepo,
   canForgetMissing = false,
   forgettingId = null,
   onSelectCopy,
@@ -110,14 +126,17 @@ export function WorkingCopySelectors({
   const repoPos = useSelectorMenu(repoOpen, repoTriggerRef, repoMenuRef, closeRepo);
   const dirPos = useSelectorMenu(dirOpen, dirTriggerRef, dirMenuRef, closeDir);
 
-  const multiRepo = groups.length > 1;
+  const workspaceRepo = groups.find(g => g.isWorkspace) ?? null;
+  const effectiveWorkspaceIsGitRepo = workspaceIsGitRepo ?? Boolean(workspaceRepo);
+  const inWorkspaceRepos = groups.filter(g => !g.isWorkspace && g.inWorkspace);
+  const otherRepos = groups.filter(g => !g.isWorkspace && !g.inWorkspace);
+  const showRepoMenu = groups.length > 1 || (groups.length === 1 && !effectiveWorkspaceIsGitRepo);
   const visibleCopies = canForgetMissing ? activeRepo.copies : activeRepo.existingCopies;
   const multiDir = visibleCopies.length > 1;
 
   const activeDirName = pathBaseName(activeEntry.copy.path);
   const sameName = activeRepo.name === activeDirName;
-  const workspaceRepo = groups.find(g => g.isWorkspace) ?? groups[0];
-  const otherRepos = groups.filter(g => g.repositoryId !== workspaceRepo?.repositoryId);
+  const workspaceName = workspacePath ? pathBaseName(workspacePath) : '';
 
   const pickRepository = (group: RepositoryGroup) => {
     const target = group.existingCopies[0] ?? group.copies[0];
@@ -129,10 +148,42 @@ export function WorkingCopySelectors({
   // - Single repo & single dir: collapse into one compact static control.
   // - One menu + one static with identical names: render only the interactive menu.
   // - Both menus (or distinct names): always show distinct icons and compact visible labels.
-  const singleStaticContext = !multiRepo && !multiDir;
-  const showRepoControl = multiRepo || singleStaticContext || !sameName;
+  const singleStaticContext = !showRepoMenu && !multiDir;
+  const showRepoControl = showRepoMenu || singleStaticContext || !sameName;
   const showDirControl = multiDir || (!singleStaticContext && !sameName);
   const selectorCount = (showRepoControl ? 1 : 0) + (showDirControl ? 1 : 0);
+
+  const renderRepoRow = (repo: RepositoryGroup, badgeWorkspace = false) => {
+    const selected = repo.repositoryId === activeRepo.repositoryId;
+    return (
+      <div key={repo.repositoryId} className="managed-menu-row" role="none">
+        <button
+          type="button"
+          role="menuitemradio"
+          className="thread-git-context-item"
+          data-missing={!repo.hasExisting || undefined}
+          aria-checked={selected}
+          onClick={() => pickRepository(repo)}
+        >
+          <span className="thread-git-context-item-body">
+            <span className="thread-git-context-item-head">
+              <strong className="thread-git-context-item-title">{repo.name}</strong>
+              {badgeWorkspace ? (
+                <span className="thread-git-context-badge is-primary">{gt('workspaceRepoBadge')}</span>
+              ) : null}
+              {!repo.hasExisting ? (
+                <span className="thread-git-context-badge is-missing">{gt('dirMissing')}</span>
+              ) : null}
+            </span>
+            <span className="thread-git-rel-path" title={repo.path}>
+              <MiddleName name={repo.path} />
+            </span>
+          </span>
+          {selected ? <Check className="managed-menu-check" aria-hidden="true" /> : null}
+        </button>
+      </div>
+    );
+  };
 
   return (
     <div
@@ -143,7 +194,7 @@ export function WorkingCopySelectors({
     >
       {/* Repository ("仓库"), or combined compact single-repo/single-dir label */}
       {showRepoControl ? (
-        multiRepo ? (
+        showRepoMenu ? (
           <button
             ref={repoTriggerRef}
             type="button"
@@ -265,31 +316,25 @@ export function WorkingCopySelectors({
           style={{ left: repoPos.left, top: repoPos.top, maxWidth: repoPos.maxWidth }}
         >
           {workspaceRepo ? (
-            <div className="managed-menu-row" role="none">
-              <button
-                type="button"
-                role="menuitemradio"
-                className="thread-git-context-item"
-                aria-checked={workspaceRepo.repositoryId === activeRepo.repositoryId}
-                onClick={() => pickRepository(workspaceRepo)}
-              >
-                <span className="thread-git-context-item-body">
-                  <span className="thread-git-context-item-head">
-                    <strong className="thread-git-context-item-title">{workspaceRepo.name}</strong>
-                    <span className="thread-git-context-badge is-primary">{gt('workspaceRepoBadge')}</span>
-                    {!workspaceRepo.hasExisting ? (
-                      <span className="thread-git-context-badge is-missing">{gt('dirMissing')}</span>
-                    ) : null}
-                  </span>
-                  <span className="thread-git-rel-path" title={workspaceRepo.path}>
-                    <MiddleName name={workspaceRepo.path} />
-                  </span>
-                </span>
-                {workspaceRepo.repositoryId === activeRepo.repositoryId ? (
-                  <Check className="managed-menu-check" aria-hidden="true" />
-                ) : null}
-              </button>
+            renderRepoRow(workspaceRepo, true)
+          ) : workspaceName ? (
+            <div
+              className="thread-git-context-menu-note"
+              role="presentation"
+              data-testid="git-workspace-not-repo-note"
+              title={workspacePath}
+            >
+              {gt('workspaceNotGitRepo', { name: workspaceName })}
             </div>
+          ) : null}
+
+          {inWorkspaceRepos.length > 0 ? (
+            <>
+              <div className="thread-git-context-menu-heading" role="presentation">
+                {gt('workspaceReposHeading')}
+              </div>
+              {inWorkspaceRepos.map(repo => renderRepoRow(repo, false))}
+            </>
           ) : null}
 
           {otherRepos.length > 0 ? (
@@ -297,34 +342,7 @@ export function WorkingCopySelectors({
               <div className="thread-git-context-menu-heading" role="presentation">
                 {gt('otherReposHeading')}
               </div>
-              {otherRepos.map(repo => {
-                const selected = repo.repositoryId === activeRepo.repositoryId;
-                return (
-                  <div key={repo.repositoryId} className="managed-menu-row" role="none">
-                    <button
-                      type="button"
-                      role="menuitemradio"
-                      className="thread-git-context-item"
-                      data-missing={!repo.hasExisting || undefined}
-                      aria-checked={selected}
-                      onClick={() => pickRepository(repo)}
-                    >
-                      <span className="thread-git-context-item-body">
-                        <span className="thread-git-context-item-head">
-                          <strong className="thread-git-context-item-title">{repo.name}</strong>
-                          {!repo.hasExisting ? (
-                            <span className="thread-git-context-badge is-missing">{gt('dirMissing')}</span>
-                          ) : null}
-                        </span>
-                        <span className="thread-git-rel-path" title={repo.path}>
-                          <MiddleName name={repo.path} />
-                        </span>
-                      </span>
-                      {selected ? <Check className="managed-menu-check" aria-hidden="true" /> : null}
-                    </button>
-                  </div>
-                );
-              })}
+              {otherRepos.map(repo => renderRepoRow(repo, false))}
             </>
           ) : null}
         </div>,

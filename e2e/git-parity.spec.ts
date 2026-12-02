@@ -1,7 +1,8 @@
 import { test, expect } from '@playwright/test';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 
 const base = `http://127.0.0.1:${process.env.E2E_API_PORT ?? 19110}`;
 const shots = process.env.E2E_GIT_SCREENSHOTS ?? 'test-results/git-parity-shots';
@@ -1947,4 +1948,396 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
     }
     await page.screenshot({ path: `${shots}/r3-conflicts-${theme}-${mode}-560.png` });
   }
+});
+
+test('Workspace repositories: repo workspace, non-repo folder with deleted sub-repo, and untouched thread', async ({ page, request }) => {
+  const wsShots = path.resolve('.scratch/shots/workspace-repos');
+  await mkdir(wsShots, { recursive: true });
+
+  const initGitRepo = async (dir: string, fileName: string, initial: string, modified: string) => {
+    await mkdir(path.dirname(path.join(dir, fileName)), { recursive: true });
+    const gitEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+    delete gitEnv.GIT_DIR;
+    delete gitEnv.GIT_WORK_TREE;
+    delete gitEnv.GIT_COMMON_DIR;
+    delete gitEnv.GIT_INDEX_FILE;
+    const run = (args: string[]) => execFileSync('git', [
+      '-c', 'core.hooksPath=',
+      '-c', 'commit.gpgsign=false',
+      '-c', 'user.name=E2E Test',
+      '-c', 'user.email=e2e@example.invalid',
+      ...args,
+    ], { cwd: dir, env: gitEnv, stdio: 'pipe' });
+    run(['init', '-q', '-b', 'main']);
+    await writeFile(path.join(dir, fileName), initial);
+    run(['add', fileName]);
+    run(['commit', '-qm', `init ${path.basename(dir)}`]);
+    await writeFile(path.join(dir, fileName), modified);
+  };
+
+  // --- Scenario 3 (REAL Supervisor, zero Git API mocking): non-repo workspace folder, untouched thread ---
+  const folderName = `reverse-${randomUUID().slice(0, 6)}`;
+  const realFolder = path.resolve(process.env.E2E_WORKSPACE_ROOT ?? '.local/e2e-playwright', folderName);
+  await mkdir(realFolder, { recursive: true });
+  await initGitRepo(path.join(realFolder, 'alpha'), 'README.md', '# Alpha v1\n', '# Alpha v2\n');
+  await initGitRepo(path.join(realFolder, 'beta'), 'src/app.ts', 'export const v = 1;\n', 'export const v = 2;\n');
+  await initGitRepo(path.join(realFolder, 'group', 'gamma'), 'notes.md', 'gamma 1\n', 'gamma 2\n');
+  await initGitRepo(path.join(realFolder, 'node_modules', 'ignored-pkg'), 'index.js', '1\n', '2\n');
+  await initGitRepo(path.join(realFolder, '.hidden', 'secret-repo'), 'secret.txt', 'a\n', 'b\n');
+
+  const realWs = await (await request.post(`${base}/api/workspaces`, {
+    data: { absPath: realFolder, label: folderName },
+  })).json();
+  const realStarted = await (await request.post(`${base}/api/threads/start`, {
+    data: { workspaceId: realWs.id, provider: 'acp', agentId: 'codex', model: 'ios-e2e-stream', approvalMode: 'yolo' },
+  })).json();
+  const untouchedThreadId = realStarted.thread?.id ?? realStarted.id;
+
+  await page.addInitScript(() => {
+    if (!localStorage.getItem('remote-codex.locale')) localStorage.setItem('remote-codex.locale', 'zh-CN');
+    if (!localStorage.getItem('pockymoe-theme-preset')) localStorage.setItem('pockymoe-theme-preset', 'classic');
+    if (!localStorage.getItem('remote-codex-theme-mode')) localStorage.setItem('remote-codex-theme-mode', 'light');
+    if (!localStorage.getItem('pockymoe.workbench.inspector')) localStorage.setItem('pockymoe.workbench.inspector', 'git');
+    if (!localStorage.getItem('pockymoe.phoneDock')) localStorage.setItem('pockymoe.phoneDock', 'off');
+    if (!localStorage.getItem('remote-codex.explorer-width')) localStorage.setItem('remote-codex.explorer-width', '560');
+    const tourKey = `pockymoe.onboarding.v1:${JSON.stringify([window.location.origin, 'local:owner'])}`;
+    if (!localStorage.getItem(tourKey)) {
+      localStorage.setItem(tourKey, JSON.stringify({ welcomeDismissed: true, completed: [], resume: {} }));
+    }
+  });
+  await page.addLocatorHandler(page.locator('.pm-tour-welcome'), async () => {
+    await page.locator('.pm-tour-welcome').getByRole('button', { name: /^(Later|稍后)$/ }).click();
+  });
+
+  const applyTheme = async (theme: 'classic' | 'plum-pocket' | 'terminal', mode: 'light' | 'dark') => {
+    await page.evaluate(({ theme, mode }) => {
+      localStorage.setItem('pockymoe-theme-preset', theme);
+      localStorage.setItem('remote-codex-theme-mode', mode);
+      localStorage.setItem('remote-codex.explorer-width', '560');
+    }, { theme, mode });
+    await page.reload();
+    await expect.poll(() => page.evaluate(() => ({
+      preset: document.documentElement.getAttribute('data-theme-preset') ?? 'classic',
+      effective: document.documentElement.getAttribute('data-theme-effective'),
+    }))).toEqual({ preset: theme, effective: mode });
+  };
+
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.goto(`/threads/${untouchedThreadId}`);
+  const dock = page.getByTestId('thread-git');
+  await expect(dock.getByTestId('git-repo-trigger')).toContainText('alpha');
+  await expect(dock.locator('.thread-git-file-item').first()).toContainText('README.md');
+
+  // Open menu and verify real bounded scan results (alpha, beta, gamma; no hidden/node_modules; no Workspace badge).
+  await dock.getByTestId('git-repo-trigger').click();
+  const realMenu = page.getByRole('menu', { name: '切换仓库' });
+  await expect(realMenu.getByTestId('git-workspace-not-repo-note')).toHaveText(`工作区 ${folderName} · 不是 Git 仓库`);
+  await expect(realMenu.getByText('此工作区中的仓库')).toBeVisible();
+  await expect(realMenu.getByRole('menuitemradio', { name: /alpha/ })).toBeVisible();
+  await expect(realMenu.getByRole('menuitemradio', { name: /beta/ })).toBeVisible();
+  await expect(realMenu.getByRole('menuitemradio', { name: /gamma/ })).toBeVisible();
+  await expect(realMenu.getByText('ignored-pkg')).toHaveCount(0);
+  await expect(realMenu.getByText('secret-repo')).toHaveCount(0);
+  await expect(realMenu.locator('.thread-git-context-badge', { hasText: '工作区' })).toHaveCount(0);
+
+  // Screenshot untouched thread menu (desktop + phone in Classic light & Terminal dark)
+  await page.screenshot({ path: `${wsShots}/untouched-classic-light-1440.png` });
+  await page.keyboard.press('Escape');
+  await expect(realMenu).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(dock.getByTestId('git-repo-trigger')).toBeVisible();
+  await dock.getByTestId('git-repo-trigger').click();
+  await expect(realMenu).toBeVisible();
+  const realPhoneTriggerBox = (await dock.getByTestId('git-repo-trigger').boundingBox())!;
+  const realPhoneMenuBox = (await realMenu.boundingBox())!;
+  expect(Math.abs(realPhoneMenuBox.y - (realPhoneTriggerBox.y + realPhoneTriggerBox.height + 4))).toBeLessThanOrEqual(8);
+  await page.screenshot({ path: `${wsShots}/untouched-classic-light-390.png` });
+
+  // Switch to beta and verify REAL Supervisor serves beta's diff (`src/app.ts`).
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await dock.getByTestId('git-repo-trigger').click();
+  await realMenu.getByRole('menuitemradio', { name: /beta/ }).click();
+  await expect(dock.getByTestId('git-repo-trigger')).toContainText('beta');
+  await expect(dock.locator('.thread-git-file-item').first()).toContainText('app.ts');
+
+  await applyTheme('plum-pocket', 'dark');
+  await expect(dock.getByTestId('git-repo-trigger')).toBeVisible();
+  await dock.getByTestId('git-repo-trigger').click();
+  await expect(page.getByRole('menu', { name: '切换仓库' })).toBeVisible();
+  await page.screenshot({ path: `${wsShots}/untouched-plum-pocket-dark-1440.png` });
+
+  await applyTheme('terminal', 'dark');
+  await expect(dock.getByTestId('git-repo-trigger')).toBeVisible();
+  await dock.getByTestId('git-repo-trigger').click();
+  await expect(page.getByRole('menu', { name: '切换仓库' })).toBeVisible();
+  await page.screenshot({ path: `${wsShots}/untouched-terminal-dark-1440.png` });
+
+  // --- Scenarios 1 & 2: repo workspace & non-repo folder with deleted sub-repo across ALL 3 themes x light/dark x 1440/390 ---
+  type MenuScenario = 'repoWorkspace' | 'folderWithDeleted';
+  let scenario: MenuScenario = 'repoWorkspace';
+  const scenarioRoot = path.resolve(process.env.E2E_WORKSPACE_ROOT ?? '.local/e2e-playwright', `ws-menu-${randomUUID().slice(0, 6)}`);
+  await mkdir(scenarioRoot, { recursive: true });
+  const mockWs = await (await request.post(`${base}/api/workspaces`, {
+    data: { absPath: scenarioRoot, label: 'reverse' },
+  })).json();
+  const mockStarted = await (await request.post(`${base}/api/threads/start`, {
+    data: { workspaceId: mockWs.id, provider: 'acp', agentId: 'codex', model: 'ios-e2e-stream', approvalMode: 'yolo' },
+  })).json();
+  const scenarioThreadId = mockStarted.thread?.id ?? mockStarted.id;
+
+  const vpPatch = [
+    'diff --git a/pipeline.py b/pipeline.py',
+    '--- a/pipeline.py',
+    '+++ b/pipeline.py',
+    '@@ -1,2 +1,3 @@',
+    ' def run():',
+    '-    return 1',
+    '+    return 2',
+  ].join('\n');
+  const toolsPatch = [
+    'diff --git a/tool.sh b/tool.sh',
+    '--- a/tool.sh',
+    '+++ b/tool.sh',
+    '@@ -1,1 +1,2 @@',
+    ' #!/bin/sh',
+    '+echo ready',
+  ].join('\n');
+
+  await page.route(new RegExp(`/api/threads/${scenarioThreadId}/(working-context|git/|checkpoints)`), async route => {
+    const url = new URL(route.request().url());
+    const copyId = url.searchParams.get('workingCopyId') ?? 'wc-vp';
+    if (url.pathname.endsWith('/checkpoints')) return route.fulfill({ json: { turns: [] } });
+    if (url.pathname.endsWith('/working-context')) {
+      if (scenario === 'repoWorkspace') {
+        return route.fulfill({
+          json: {
+            configuredCwd: '/home/u/dev/remoteCodex',
+            workspacePath: '/home/u/dev/remoteCodex',
+            workspaceIsGitRepo: true,
+            workspaceRepositoryId: 'repo-rc',
+            primaryWorkingCopyId: 'wc-rc',
+            workingCopies: [
+              {
+                id: 'wc-rc',
+                repositoryId: 'repo-rc',
+                repositoryPath: '/home/u/dev/remoteCodex',
+                repositoryName: 'remoteCodex',
+                path: '/home/u/dev/remoteCodex',
+                branch: 'main',
+                head: '111122223333',
+                defaultBranch: 'main',
+                managed: false,
+                source: 'configured',
+                lastObservedAt: null,
+                exists: true,
+              },
+              {
+                id: 'wc-t3',
+                repositoryId: 'repo-t3',
+                repositoryPath: '/tmp/t3code',
+                repositoryName: 't3code',
+                path: '/tmp/t3code',
+                branch: 'main',
+                head: '444455556666',
+                defaultBranch: 'main',
+                managed: false,
+                source: 'observed',
+                lastObservedAt: '2026-12-01T08:00:00Z',
+                exists: true,
+              },
+            ],
+            workspaceRepositories: [
+              {
+                id: 'wc-ui',
+                repositoryId: 'repo-ui',
+                repositoryPath: '/home/u/dev/remoteCodex/pockymoe-thread-ui',
+                repositoryName: 'pockymoe-thread-ui',
+                path: '/home/u/dev/remoteCodex/pockymoe-thread-ui',
+                branch: 'main',
+                head: '777788889999',
+                defaultBranch: 'main',
+                managed: false,
+                source: 'workspace',
+                lastObservedAt: null,
+                exists: true,
+              },
+            ],
+            observations: [],
+          },
+        });
+      }
+      return route.fulfill({
+        json: {
+          configuredCwd: '/home/u/dev/reverse',
+          workspacePath: '/home/u/dev/reverse',
+          workspaceIsGitRepo: false,
+          workspaceRepositoryId: null,
+          primaryWorkingCopyId: 'wc-vp',
+          workingCopies: [
+            {
+              id: 'wc-cs2',
+              repositoryId: 'repo-cs2',
+              repositoryPath: '/home/u/dev/reverse/cs2radar',
+              repositoryName: 'cs2radar',
+              path: '/home/u/dev/reverse/cs2radar',
+              branch: null,
+              head: null,
+              defaultBranch: 'main',
+              managed: false,
+              source: 'observed',
+              lastObservedAt: '2026-11-30T01:00:00Z',
+              exists: false,
+            },
+            {
+              id: 'wc-vp',
+              repositoryId: 'repo-vp',
+              repositoryPath: '/home/u/dev/reverse/vision-pipeline',
+              repositoryName: 'vision-pipeline',
+              path: '/home/u/dev/reverse/vision-pipeline',
+              branch: 'main',
+              head: 'aaaa1111bbbb',
+              defaultBranch: 'main',
+              managed: false,
+              source: 'observed',
+              lastObservedAt: '2026-12-01T08:00:00Z',
+              exists: true,
+            },
+            {
+              id: 'wc-ext',
+              repositoryId: 'repo-ext',
+              repositoryPath: '/home/u/dev/external-lib',
+              repositoryName: 'external-lib',
+              path: '/home/u/dev/external-lib',
+              branch: 'main',
+              head: 'cccc2222dddd',
+              defaultBranch: 'main',
+              managed: false,
+              source: 'observed',
+              lastObservedAt: '2026-12-01T06:00:00Z',
+              exists: true,
+            },
+          ],
+          workspaceRepositories: [
+            {
+              id: 'wc-tools',
+              repositoryId: 'repo-tools',
+              repositoryPath: '/home/u/dev/reverse/tools',
+              repositoryName: 'tools',
+              path: '/home/u/dev/reverse/tools',
+              branch: 'main',
+              head: 'eeee3333ffff',
+              defaultBranch: 'main',
+              managed: false,
+              source: 'workspace',
+              lastObservedAt: null,
+              exists: true,
+            },
+          ],
+          observations: [],
+        },
+      });
+    }
+    if (url.pathname.endsWith('/git/status')) {
+      const isTools = copyId === 'wc-tools';
+      return route.fulfill({
+        json: {
+          workingCopyId: copyId,
+          branch: 'main',
+          head: isTools ? 'eeee3333ffff' : 'aaaa1111bbbb',
+          upstream: 'origin/main',
+          ahead: 0,
+          behind: 0,
+          files: [{ path: isTools ? 'tool.sh' : 'pipeline.py', indexStatus: ' ', worktreeStatus: 'M' }],
+          truncated: false,
+        },
+      });
+    }
+    if (url.pathname.endsWith('/git/diff')) {
+      const area = url.searchParams.get('area');
+      const isTools = copyId === 'wc-tools';
+      return route.fulfill({
+        json: {
+          workingCopyId: copyId,
+          area: area ?? 'worktree',
+          patch: area === 'index' ? '' : (isTools ? toolsPatch : vpPatch),
+          truncated: false,
+        },
+      });
+    }
+    if (url.pathname.endsWith('/git/branches')) {
+      return route.fulfill({
+        json: { current: 'main', detached: false, branches: [{ name: 'main', remote: false, ahead: 0, behind: 0 }] },
+      });
+    }
+    if (url.pathname.endsWith('/git/stashes')) {
+      return route.fulfill({ json: { workingCopyId: copyId, stashes: [], truncated: false } });
+    }
+    return route.fulfill({ json: {} });
+  });
+
+  // Scenario 1: Workspace = Git repo
+  scenario = 'repoWorkspace';
+  await page.setViewportSize({ width: 1440, height: 960 });
+  await page.goto(`/threads/${scenarioThreadId}`);
+  await applyTheme('classic', 'light');
+  await expect(dock.getByTestId('git-repo-trigger')).toContainText('remoteCodex');
+  await dock.getByTestId('git-repo-trigger').click();
+  const repoWsMenu = page.getByRole('menu', { name: '切换仓库' });
+  await expect(repoWsMenu.locator('.thread-git-context-badge', { hasText: '工作区' })).toHaveCount(1);
+  await expect(repoWsMenu.getByText('此工作区中的仓库')).toBeVisible();
+  await expect(repoWsMenu.getByText('此线程还在这些仓库里工作过')).toBeVisible();
+  await expect(repoWsMenu.getByTestId('git-workspace-not-repo-note')).toHaveCount(0);
+  await page.screenshot({ path: `${wsShots}/repo-ws-classic-light-1440.png` });
+
+  await applyTheme('terminal', 'dark');
+  await dock.getByTestId('git-repo-trigger').click();
+  await expect(page.getByRole('menu', { name: '切换仓库' })).toBeVisible();
+  await page.screenshot({ path: `${wsShots}/repo-ws-terminal-dark-1440.png` });
+
+  // Scenario 2: Workspace = folder of repos with one deleted (`reverse`) across ALL 6 theme x mode combos at 1440 & 390
+  scenario = 'folderWithDeleted';
+  const allThemes: Array<{ theme: 'classic' | 'plum-pocket' | 'terminal'; mode: 'light' | 'dark' }> = [
+    { theme: 'classic', mode: 'light' },
+    { theme: 'classic', mode: 'dark' },
+    { theme: 'plum-pocket', mode: 'light' },
+    { theme: 'plum-pocket', mode: 'dark' },
+    { theme: 'terminal', mode: 'light' },
+    { theme: 'terminal', mode: 'dark' },
+  ];
+  for (const { theme, mode } of allThemes) {
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await applyTheme(theme, mode);
+    await expect(dock.getByTestId('git-repo-trigger')).toContainText('vision-pipeline');
+    await dock.getByTestId('git-repo-trigger').click();
+    const menu = page.getByRole('menu', { name: '切换仓库' });
+    await expect(menu.getByTestId('git-workspace-not-repo-note')).toHaveText('工作区 reverse · 不是 Git 仓库');
+    await expect(menu.getByText('此工作区中的仓库')).toBeVisible();
+    await expect(menu.getByText('此线程还在这些仓库里工作过')).toBeVisible();
+    await expect(menu.locator('.thread-git-context-badge', { hasText: '工作区' })).toHaveCount(0);
+    const cs2 = menu.getByRole('menuitemradio', { name: /cs2radar/ });
+    await expect(cs2.getByText('目录已不存在')).toBeVisible();
+    await page.screenshot({ path: `${wsShots}/folder-deleted-${theme}-${mode}-1440.png` });
+
+    // Phone width 390px: close desktop menu, switch viewport, and open cleanly as on a phone
+    await page.keyboard.press('Escape');
+    await expect(menu).toHaveCount(0);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(dock.getByTestId('git-repo-trigger')).toBeVisible();
+    await dock.getByTestId('git-repo-trigger').click();
+    await expect(menu).toBeVisible();
+    const phoneTriggerBox = (await dock.getByTestId('git-repo-trigger').boundingBox())!;
+    const phoneMenuBox = (await menu.boundingBox())!;
+    expect(Math.abs(phoneMenuBox.y - (phoneTriggerBox.y + phoneTriggerBox.height + 4))).toBeLessThanOrEqual(8);
+    await page.screenshot({ path: `${wsShots}/folder-deleted-${theme}-${mode}-390.png` });
+  }
+
+  // Click untouched workspace repo `tools` and verify Git view opens
+  await page.keyboard.press('Escape');
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const finalMenu = page.getByRole('menu', { name: '切换仓库' });
+  await dock.getByTestId('git-repo-trigger').click();
+  await finalMenu.getByRole('menuitemradio', { name: /tools/ }).click();
+  await expect(dock.getByTestId('git-repo-trigger')).toContainText('tools');
+  await expect(dock.locator('.thread-git-file-item').first()).toContainText('tool.sh');
 });

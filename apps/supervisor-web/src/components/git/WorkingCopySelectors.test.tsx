@@ -109,4 +109,154 @@ describe('WorkingCopySelectors (G2-14)', () => {
     expect(within(missingRow).getByText('Directory missing')).toBeVisible();
     expect(missingRow.querySelector('.middle-name-tail')?.textContent).toBe('/wt-deleted');
   });
+
+  it('shows a non-repo workspace header, groups workspace repos under 此工作区中的仓库, and omits Workspace badge on sub-repos', () => {
+    setLocale('zh-CN');
+    const folderContext: ThreadWorkingContext = {
+      configuredCwd: '/home/u/dev/reverse',
+      workspacePath: '/home/u/dev/reverse',
+      workspaceIsGitRepo: false,
+      workspaceRepositoryId: null,
+      primaryWorkingCopyId: 'wc-vp',
+      workingCopies: [
+        {
+          id: 'wc-cs2',
+          repositoryId: 'repo-cs2',
+          repositoryPath: '/home/u/dev/reverse/cs2radar',
+          repositoryName: 'cs2radar',
+          path: '/home/u/dev/reverse/cs2radar',
+          branch: null,
+          head: null,
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T01:00:00Z',
+          exists: false,
+        },
+        {
+          id: 'wc-vp',
+          repositoryId: 'repo-vp',
+          repositoryPath: '/home/u/dev/reverse/vision-pipeline',
+          repositoryName: 'vision-pipeline',
+          path: '/home/u/dev/reverse/vision-pipeline',
+          branch: 'main',
+          head: '2222222',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T03:00:00Z',
+          exists: true,
+        },
+        {
+          id: 'wc-ext',
+          repositoryId: 'repo-ext',
+          repositoryPath: '/home/u/dev/external-lib',
+          repositoryName: 'external-lib',
+          path: '/home/u/dev/external-lib',
+          branch: 'main',
+          head: '4444444',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T02:00:00Z',
+          exists: true,
+        },
+      ],
+      workspaceRepositories: [
+        {
+          id: 'wc-tools',
+          repositoryId: 'repo-tools',
+          repositoryPath: '/home/u/dev/reverse/tools',
+          repositoryName: 'tools',
+          path: '/home/u/dev/reverse/tools',
+          branch: 'main',
+          head: '3333333',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'workspace',
+          lastObservedAt: null,
+          exists: true,
+        },
+      ],
+      observations: [],
+    };
+    const groups = buildWorkingCopyGroups(folderContext, { includeMissing: true });
+    const activeRepo = groups.find(g => g.name === 'vision-pipeline')!;
+    const activeEntry = activeRepo.existingCopies[0]!;
+    const onSelectCopy = vi.fn();
+
+    render(
+      <WorkingCopySelectors
+        groups={groups}
+        activeRepo={activeRepo}
+        activeEntry={activeEntry}
+        workspacePath={folderContext.workspacePath}
+        workspaceIsGitRepo={false}
+        canForgetMissing
+        onSelectCopy={onSelectCopy}
+        onForgetMissing={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('git-repo-trigger'));
+    const menu = screen.getByRole('menu', { name: '切换仓库' });
+    expect(within(menu).getByTestId('git-workspace-not-repo-note')).toHaveTextContent('工作区 reverse · 不是 Git 仓库');
+    expect(within(menu).getByText('此工作区中的仓库')).toBeVisible();
+    expect(within(menu).getByText('此线程还在这些仓库里工作过')).toBeVisible();
+    // No sub-repository gets the "工作区" badge.
+    expect(within(menu).queryByText('工作区')).toBeNull();
+    const cs2Item = within(menu).getByRole('menuitemradio', { name: /cs2radar/ });
+    expect(within(cs2Item).getByText('目录已不存在')).toBeVisible();
+    expect(within(cs2Item).queryByText('工作区')).toBeNull();
+
+    // Choosing an untouched discovered workspace repository calls onSelectCopy.
+    fireEvent.click(within(menu).getByRole('menuitemradio', { name: /tools/ }));
+    expect(onSelectCopy).toHaveBeenCalledWith('wc-tools');
+  });
+
+  it('keeps the Repository menu openable for a single repo inside a non-repo workspace folder', () => {
+    setLocale('en');
+    const singleInFolder: ThreadWorkingContext = {
+      configuredCwd: '/home/u/dev/reverse',
+      workspacePath: '/home/u/dev/reverse',
+      workspaceIsGitRepo: false,
+      workspaceRepositoryId: null,
+      primaryWorkingCopyId: null,
+      workingCopies: [],
+      workspaceRepositories: [
+        {
+          id: 'wc-only',
+          repositoryId: 'repo-only',
+          repositoryPath: '/home/u/dev/reverse/vision-pipeline',
+          repositoryName: 'vision-pipeline',
+          path: '/home/u/dev/reverse/vision-pipeline',
+          branch: 'main',
+          head: '2222222',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'workspace',
+          lastObservedAt: null,
+          exists: true,
+        },
+      ],
+      observations: [],
+    };
+    const groups = buildWorkingCopyGroups(singleInFolder, { includeMissing: true });
+    render(
+      <WorkingCopySelectors
+        groups={groups}
+        activeRepo={groups[0]!}
+        activeEntry={groups[0]!.existingCopies[0]!}
+        workspacePath={singleInFolder.workspacePath}
+        workspaceIsGitRepo={false}
+        canForgetMissing
+        onSelectCopy={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('git-repo-trigger'));
+    const menu = screen.getByRole('menu', { name: 'Switch repository' });
+    expect(within(menu).getByTestId('git-workspace-not-repo-note')).toHaveTextContent('Workspace reverse · not a Git repository');
+    expect(within(menu).getByText('Repositories in this workspace')).toBeVisible();
+    expect(within(menu).queryByText('Workspace')).toBeNull();
+  });
 });
