@@ -22,7 +22,11 @@ pub const STATE_GROUPS: [&str; 6] = [
     "cancelled",
     "triage",
 ];
-pub const ORIGINS: [&str; 2] = ["plane", "slack"];
+/// The origins FEED.md documents. `origin` is an open set since revision 3:
+/// `match.origins` takes any [`valid_origin`] token, and an event with an origin
+/// not listed here is handled like `slack` (caused by an automation).
+pub const KNOWN_ORIGINS: [&str; 3] = ["plane", "slack", "github"];
+pub const ORIGIN_MAX: usize = 32;
 pub const KINDS: [&str; 4] = ["status", "result", "question", "task"];
 pub const MODES: [&str; 2] = ["inbox", "task"];
 pub const MAX_PATTERN: usize = 500;
@@ -52,6 +56,27 @@ pub fn valid_name(name: &str) -> bool {
     matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
         && name.chars().count() <= 64
         && chars.all(|c| c.is_ascii_alphanumeric() || " _.:-".contains(c))
+}
+
+/// An origin token: `^[a-z][a-z0-9_-]{0,31}$`.
+pub fn valid_origin(origin: &str) -> bool {
+    let mut chars = origin.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+        && origin.len() <= ORIGIN_MAX
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "_-".contains(c))
+}
+
+/// The event's origin, lowercased: `plane` when it has none (FEED.md revision 1
+/// and every Plane API event), `None` when it is not a valid token.
+pub fn event_origin(event: &Value) -> Option<String> {
+    let origin = text(event.get("origin")).trim().to_lowercase();
+    if origin.is_empty() {
+        Some("plane".into())
+    } else if valid_origin(&origin) {
+        Some(origin)
+    } else {
+        None
+    }
 }
 
 /// `^[A-Za-z0-9][A-Za-z0-9_./:-]{0,199}$`
@@ -149,6 +174,20 @@ fn strings(
                 list(sorted)
             ));
         }
+    }
+    out
+}
+
+/// `match.origins`: any origin token, not only the [`KNOWN_ORIGINS`].
+fn origins(value: Option<&Value>, errors: &mut Vec<String>) -> BTreeSet<String> {
+    let out = strings(value, "match.origins", errors, true, None);
+    let bad: Vec<&String> = out.iter().filter(|o| !valid_origin(o)).collect();
+    if !bad.is_empty() {
+        errors.push(format!(
+            "match.origins has invalid values {}; an origin is a lowercase word of letters, digits, '_' or '-', at most {ORIGIN_MAX} characters, such as {}",
+            list(bad),
+            list(KNOWN_ORIGINS)
+        ));
     }
     out
 }
@@ -429,13 +468,7 @@ pub fn parse_rule(raw: &Value) -> (Option<Rule>, Vec<String>) {
             true,
             None,
         ),
-        origins: strings(
-            m.get("origins"),
-            "match.origins",
-            &mut errors,
-            true,
-            Some(&ORIGINS),
-        ),
+        origins: origins(m.get("origins"), &mut errors),
         title: regex(m.get("title"), "match.title", &mut errors),
         description: regex(m.get("description"), "match.description", &mut errors),
         comment: regex(m.get("comment"), "match.comment", &mut errors),
@@ -705,16 +738,19 @@ pub fn explain(rule: &Rule, event: &Value) -> (bool, String) {
     if !rule.exclude_actors.is_empty() && rule.exclude_actors.contains(&actor) {
         return (false, format!("actor '{actor}' is excluded"));
     }
-    // Events from FEED.md revision 1, and every Plane API event, count as plane.
-    let mut origin = text(event.get("origin")).to_lowercase();
-    if origin.is_empty() {
-        origin = "plane".into();
-    }
-    if !rule.origins.is_empty() && !rule.origins.contains(&origin) {
-        return (
-            false,
-            format!("origin '{origin}' not in {}", list(&rule.origins)),
-        );
+    // Without `match.origins` every origin matches, known or not (FEED.md
+    // revision 3); with it, only the listed ones. An invalid origin matches none.
+    if !rule.origins.is_empty() {
+        match event_origin(event) {
+            Some(origin) if rule.origins.contains(&origin) => {}
+            Some(origin) => {
+                return (
+                    false,
+                    format!("origin '{origin}' not in {}", list(&rule.origins)),
+                )
+            }
+            None => return (false, "origin is invalid".into()),
+        }
     }
     if let Some(re) = &rule.title {
         if !searches(re, text(wi.get("title"))) {

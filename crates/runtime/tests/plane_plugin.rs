@@ -427,6 +427,54 @@ async fn bridge_source_delivers_to_inbox_and_queue_without_resending() {
     s.builtin_plugin_background_tick();
 }
 
+/// FEED.md revision 3: `origin` is an open set. A rule without `match.origins`
+/// takes `github` and unknown origins like `slack`; a filter takes only what it lists.
+#[tokio::test]
+async fn bridge_origins_are_an_open_set() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let (pr, people, all) = (thread(&s).await, thread(&s).await, thread(&s).await);
+    let feed = bridge(vec![]).await;
+    let id = save_connection(&s, "plane_feed", &feed.url, TOKEN);
+    save_settings(
+        &s,
+        json!({"source": "bridge", "connectionId": id, "pollWaitSeconds": 1, "rules": [
+            rule("pr", &pr, json!({"match": {"origins": ["github"]}})),
+            rule("people", &people, json!({"match": {"origins": ["plane"]}})),
+            rule("all", &all, json!({})),
+        ]}),
+    );
+    action(&s, "connect", json!({})).await.unwrap();
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, true).unwrap();
+    let mut merged = feed_event(1, "plane:pr", "PROJ-5", "item-5");
+    merged["type"] = json!("work_item.updated");
+    merged["origin"] = json!("github");
+    merged["actor"] = json!({"id": "bot", "name": "Bridge", "email": "bridge@example.com"});
+    merged["workItem"]["state"] = json!({"name": "Done", "group": "completed"});
+    merged["changes"] = json!([{"field": "state", "old": "In Review", "new": "Done"}]);
+    let mut other = feed_event(2, "plane:other", "PROJ-6", "item-6");
+    other["origin"] = json!("jira");
+    feed.events.lock().unwrap().extend([merged, other]);
+    until(&s, "both events in the unfiltered rule", || {
+        inbox(&s, &all).len() == 2
+    })
+    .await;
+    let rows = inbox(&s, &pr);
+    assert_eq!(rows.len(), 1, "only the github event: {rows:?}");
+    assert_eq!(rows[0]["subject"], "Plane PROJ-5: updated");
+    let read = s
+        .inbox_read(&pr, &json!({"messageId": rows[0]["id"]}))
+        .unwrap();
+    assert!(read.to_string().contains(
+        "origin: github (a state change the Plane-Slack bridge made for a GitHub pull request)"
+    ));
+    assert!(inbox(&s, &people).is_empty(), "neither origin is plane");
+    let status = action(&s, "status", json!({})).await.unwrap();
+    assert_eq!(status["feed"]["cursor"], 2, "no event was rejected");
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, false).unwrap();
+    s.builtin_plugin_background_tick();
+}
+
 #[tokio::test]
 async fn dry_run_shows_the_exact_message_without_sending() {
     let dir = tempfile::tempdir().unwrap();
