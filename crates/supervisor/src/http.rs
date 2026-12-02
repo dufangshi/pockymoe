@@ -2080,9 +2080,12 @@ struct DetailQuery {
 }
 
 /// `compact=1` opts into `history::compact_turn` (docs/architecture.md, History payloads).
+/// `tail=N` keeps user prompts plus the latest `N` non-user items so long running
+/// turns load quickly and fetch earlier steps on demand.
 #[derive(Deserialize)]
-struct CompactQuery {
+struct TurnDetailQuery {
     compact: Option<String>,
+    tail: Option<usize>,
 }
 
 fn compact_requested(value: Option<&str>) -> bool {
@@ -2242,11 +2245,11 @@ async fn thread_search(
 
 async fn thread_turn_detail(
     Path((id, turn_id)): Path<(String, String)>,
-    Query(query): Query<CompactQuery>,
+    Query(query): Query<TurnDetailQuery>,
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     let mut turn = state
-        .get_thread_turn_detail(&id, &turn_id)
+        .get_thread_turn_detail_tail(&id, &turn_id, query.tail)
         .await
         .map_err(map_err)?;
     if compact_requested(query.compact.as_deref()) {

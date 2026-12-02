@@ -1488,6 +1488,8 @@ export interface ThreadTurnDto {
   priceEstimate?: ThreadTurnPriceEstimateDto | null;
   hasDeferredItems?: boolean | null;
   deferredItemCount?: number | null;
+  /** Earlier non-user items omitted when loaded with `?tail=N`; loadable on demand. */
+  earlierItemCount?: number | null;
   items: ThreadHistoryItemDto[];
 }
 
