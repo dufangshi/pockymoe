@@ -4,6 +4,7 @@ import { clearDeviceResourceCache, readDeviceResourceCache } from './useDeviceRe
 import {
   checkSupervisorUpdate,
   startSupervisorUpdate,
+  supervisorTargetVersion,
   type SupervisorManagementStatus,
 } from './supervisorManagement';
 
@@ -98,5 +99,20 @@ describe('supervisorManagement shared client', () => {
       body: '{}',
     });
     expect(mocks.clearTransportKeyCache).not.toHaveBeenCalled();
+  });
+});
+
+describe('supervisorTargetVersion', () => {
+  it('ignores the target of a finished job, which is usually the version running now', () => {
+    expect(supervisorTargetVersion({
+      runningVersion: '0.14.17', installedVersion: '0.14.17', latestVersion: '0.14.21',
+      job: { state: 'completed', phase: 'completed', targetVersion: '0.14.17' },
+    } as never)).toBe('0.14.21');
+  });
+  it('uses the target of an update in progress', () => {
+    expect(supervisorTargetVersion({
+      runningVersion: '0.14.17', installedVersion: '0.14.17', latestVersion: '0.14.20',
+      job: { state: 'running', phase: 'downloading', targetVersion: '0.14.21' },
+    } as never)).toBe('0.14.21');
   });
 });

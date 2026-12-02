@@ -121,8 +121,11 @@ export function supervisorTargetVersion(
     'runningVersion' | 'installedVersion' | 'latestVersion' | 'job'
   >,
 ): string | undefined {
+  // A finished job's target is the version it already installed (often the one
+  // running now): only an update in progress names the version to expect.
+  const jobTarget = isSupervisorJobActive(status.job) ? status.job?.targetVersion : undefined;
   return (
-    normalizeStableVersion(status.job?.targetVersion) ??
+    normalizeStableVersion(jobTarget) ??
     normalizeStableVersion(status.latestVersion) ??
     (isNewerVersion(status.runningVersion, status.installedVersion)
       ? normalizeStableVersion(status.installedVersion)
