@@ -43,7 +43,7 @@ function servePlane(): Promise<Server> {
     const page = (rows: Row[]) => ({ results: rows, next_cursor: '100:1:0', next_page_results: false });
     const p = url.pathname.replace('/api/v1/workspaces/acme', '');
     const newest = (rows: Row[]) => [...rows].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
-    if (url.pathname === '/api/v1/users/me/') return send(200, { id: 'u1' });
+    if (url.pathname === '/api/v1/users/me/') return send(200, user('u1', 'ada'));
     if (p === '/projects/') return send(200, page([{ id: PROJECT, identifier: 'PROJ', name: 'Project' }]));
     if (p === '/members/') return send(200, [user('u1', 'ada'), user('u2', 'grace')]);
     if (p === `/projects/${PROJECT}/work-items/`)
@@ -66,11 +66,15 @@ async function startThread(request: APIRequestContext, label: string) {
   return ((await response.json()) as { id: string }).id;
 }
 
-/** The machine credential the Supervisor writes beside its database. */
-async function cli(request: APIRequestContext, input: Record<string, unknown>) {
+/** A local CLI call with the machine credential the Supervisor writes beside its database. */
+async function cliResponse(request: APIRequestContext, input: Record<string, unknown>) {
   const database = path.resolve(process.env.E2E_DATABASE_URL ?? `.local/e2e-${process.env.E2E_API_PORT ?? 8787}.sqlite`);
   const { token } = JSON.parse(await readFile(database.replace(/\.sqlite$/, '.cli.json'), 'utf8')) as { token: string };
-  const response = await request.post(`${base()}/api/cli`, { data: input, headers: { authorization: `Bearer ${token}` } });
+  return request.post(`${base()}/api/cli`, { data: input, headers: { authorization: `Bearer ${token}` } });
+}
+
+async function cli(request: APIRequestContext, input: Record<string, unknown>) {
+  const response = await cliResponse(request, input);
   expect(response.ok(), await response.text()).toBeTruthy();
   return response.json();
 }
@@ -118,6 +122,8 @@ test('connect, write rules in the form, and deliver Plane changes as mail and a 
     await dialog.getByRole('button', { name: 'Load projects' }).click();
     await dialog.getByRole('checkbox', { name: 'PROJ · Project' }).check();
     await dialog.getByLabel('Poll interval (seconds)').fill('10');
+    // Agents on this device may query the work-item index.
+    await dialog.getByRole('checkbox', { name: 'Let agents on this device query Plane' }).check();
 
     // Rule 1: new items and comments to the mail thread's inbox.
     await dialog.getByRole('button', { name: 'Add', exact: true }).click();
@@ -143,6 +149,7 @@ test('connect, write rules in the form, and deliver Plane changes as mail and a 
     const saved = await (await request.get(`${base()}/api/plugins/pockymoe.plane/settings`)).json();
     expect(JSON.stringify(saved)).not.toContain(KEY);
     expect(saved.values.rules.map((r: { name: string }) => r.name)).toEqual([NEW_WORK, AGENT]);
+    expect(saved.values.agentQuery).toBe(true);
 
     await selectControl(page, dialog.getByLabel('Start from'), 'now');
     await dialog.getByRole('button', { name: 'Connect', exact: true }).click();
@@ -169,8 +176,18 @@ test('connect, write rules in the form, and deliver Plane changes as mail and a 
     await page.goto(`/threads/${work}`);
     await expect(page.getByText(`[Plane issue-push, rule "${AGENT}"]`).first()).toBeVisible({ timeout: 60_000 });
 
+    // The index answers queries without the key; both items are in it.
+    await expect.poll(async () => {
+      const answer = await cliResponse(request, { operation: 'planeQuery', labels: { any: ['bug'] } });
+      return answer.ok() ? ((await answer.json()) as { total: number }).total : -1;
+    }, { timeout: 60_000 }).toBe(2);
+    const answer = await cli(request, { operation: 'planeQuery', labels: { all: ['agent'] } }) as { text: string };
+    expect(answer.text).toContain('PROJ-1 | Crash 1 when saving | Todo (unstarted) | grace | bug, agent | —');
+
     const status = await openPlaneSettings(page);
     await status.getByRole('button', { name: 'Refresh' }).click();
+    await expect(status.getByText(/2 items · synced/)).toBeVisible();
+    await expect(status.getByText('ada <ada@example.com>')).toBeVisible();
     const counts = status.getByRole('list', { name: 'Rule counts' });
     await expect(counts.getByRole('listitem').filter({ hasText: NEW_WORK })).toContainText('2 matched · 2 delivered');
     await expect(counts.getByRole('listitem').filter({ hasText: AGENT })).toContainText('1 matched · 1 delivered');
@@ -192,6 +209,8 @@ test('connect, write rules in the form, and deliver Plane changes as mail and a 
           await expect(d.getByText('PROJ · Project')).toBeVisible();
           const shot = async (name: string) => page.screenshot({ path: `${shots}/${theme}-${mode}-${width}-${name}.png` });
           await shot('top');
+          await d.getByRole('heading', { name: 'Agent queries', exact: true }).scrollIntoViewIfNeeded();
+          await shot('queries');
           await d.getByRole('heading', { name: 'Rules', exact: true }).scrollIntoViewIfNeeded();
           await shot('rules');
           await d.getByRole('button', { name: 'Edit' }).nth(1).click();
