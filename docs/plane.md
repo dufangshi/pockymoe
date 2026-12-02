@@ -23,7 +23,7 @@ replaceable source (`EventSource` in `crates/runtime/src/plugins/plane/source.rs
 | Source | Setting | Connection | Latency | Notes |
 | --- | --- | --- | --- | --- |
 | Plane API (recommended) | `"source": "api"` | `plane_api`: Plane URL and API key | the poll interval, 30 s by default | Works with any Plane instance; polls, nothing connects to the device. |
-| Bridge feed | `"source": "bridge"` | `plane_feed`: bridge URL and `POCKYMOE_FEED_TOKEN` | about a second (long poll) | Needs the matterlab Plane-Slack bridge ([contract](#bridge-feed-contract)); knows which changes came from Slack. |
+| Bridge feed | `"source": "bridge"` | `plane_feed`: bridge URL and `POCKYMOE_FEED_TOKEN` | about a second (long poll) | Needs the matterlab Plane-Slack bridge ([contract](#bridge-feed-contract)); knows which changes came from Slack or from a GitHub pull request. |
 
 Both are outbound HTTPS from the device, so a device behind NAT works. The
 credential is a saved [upstream connection](upstream-connections.md#plane-connections),
@@ -175,7 +175,7 @@ a version with different checks) is skipped and reported; the others keep runnin
 | `match.assignees` | Any current assignee's email. |
 | `match.creators` | Creator emails. |
 | `match.excludeActors` | Ignore events caused by these emails (your agent's Plane account, to avoid loops). |
-| `match.origins` | `plane` and/or `slack` (bridge source only; events without `origin` count as `plane`). |
+| `match.origins` | `plane`, `slack`, `github`, or any other origin token (a lowercase word of letters, digits, `_` or `-`, at most 32 characters). Only the listed origins match. Without it every origin matches, including ones the bridge adds later. Bridge source only; events without `origin` count as `plane`. |
 | `match.title`, `match.description`, `match.comment` | Regular expressions, case-insensitive, matching anywhere (Python `re.search` semantics, including lookaround), at most 500 characters. |
 | `deliver.thread` | Thread id (preferred), or the name or title of exactly one open thread. |
 | `deliver.mode` | `inbox` (default) or `task`. |
@@ -538,7 +538,7 @@ work item events, else `{id, text, textTruncated, author, createdAt, viaSlack}`
 ## Bridge feed contract
 
 The Plane-Slack bridge keeps an append-only log of enriched Plane events and
-serves it over HTTPS (revision 2, 2026-11-29; the bridge's implementation is
+serves it over HTTPS (revision 3, 2026-12-01; the bridge's implementation is
 `slack-bridge/bridge/feed.py` and `feed_store.py`). MUST, SHOULD and MAY are
 normative.
 
@@ -631,10 +631,18 @@ within 2 s into one event, one `changes` entry per field.
 
 ### Field rules
 
-- `origin`: `"slack"` when the bridge caused the change for a Slack user (its own
-  Plane user, a comment with its `external_source: "slack"`, or a write it made
-  with a personal token in the last 5 minutes, remembered in memory only), else
-  `"plane"`.
+- `origin`: `"github"` when the bridge set a work item's state for a GitHub pull
+  request (opened, ready for review, merged, …; only with the bridge's GitHub
+  integration on, and only on `work_item.updated` with a `state` change; the
+  `actor` is still the bridge's Plane user), else `"slack"` when the bridge caused
+  the change for a Slack user (its own Plane user, a comment with its
+  `external_source: "slack"`, or a write it made with a personal token in the last
+  5 minutes, remembered in memory only), else `"plane"`. Since revision 3
+  `origin` is an open set: a consumer MUST accept a value it does not know and
+  SHOULD treat it like `"slack"`, caused by an automation rather than a person in
+  Plane. The plugin matches such an event in a rule without `match.origins`, and
+  in a rule that lists it; it shows the origin in `{origin}` and the data block
+  (`unknown` if it is not a valid origin token).
 - `occurredAt`: Plane's `created_at`/`updated_at` of the object, else receipt time.
 - `actor.name` for text the bot posted for a Slack user is `"<Slack name> (via Slack)"`.
 - `workItem` is the state when the bridge received the delivery. `identifier` is

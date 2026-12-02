@@ -262,6 +262,24 @@ fn safe_enum(value: Option<&Value>) -> String {
     }
 }
 
+/// The event's origin as a short validated token; `unknown` when it is not one.
+fn origin_token(event: &Value) -> String {
+    super::rules::event_origin(event).unwrap_or_else(|| "unknown".into())
+}
+
+/// The origin line of the data block. Origins other than `plane` and `slack`
+/// mean "caused by an automation" (FEED.md revision 3).
+fn origin_line(event: &Value) -> String {
+    let origin = origin_token(event);
+    let why = match origin.as_str() {
+        "plane" => return "origin: plane".into(),
+        "slack" => "written through the Plane-Slack bridge for a Slack user",
+        "github" => "a state change the Plane-Slack bridge made for a GitHub pull request",
+        _ => "caused by an automation, not by a person in Plane",
+    };
+    format!("origin: {origin} ({why})")
+}
+
 /// Placeholder values for `event` under rule `rule_name`.
 pub fn fields_for(event: &Value, rule_name: &str) -> serde_json::Map<String, Value> {
     let wi = work_item(event);
@@ -304,15 +322,7 @@ pub fn fields_for(event: &Value, rule_name: &str) -> serde_json::Map<String, Val
             changed
         },
     );
-    put(
-        "origin",
-        if event.get("origin").and_then(Value::as_str) == Some("slack") {
-            "slack"
-        } else {
-            "plane"
-        }
-        .into(),
-    );
+    put("origin", origin_token(event));
     put("title", clean(wi.get("title"), TITLE_MAX, false));
     put(
         "state",
@@ -418,11 +428,7 @@ pub fn data_block(event: &Value) -> Vec<String> {
         format!("assignees: {}", joined(names(wi.get("assignees"), true))),
         format!("created by: {}", or_dash(person(wi.get("createdBy")))),
         format!("changed by: {}", or_dash(person(event.get("actor")))),
-        if event.get("origin").and_then(Value::as_str) == Some("slack") {
-            "origin: slack (written through the Plane-Slack bridge for a Slack user)".into()
-        } else {
-            "origin: plane".into()
-        },
+        origin_line(event),
     ];
     if event.get("enrichment").and_then(Value::as_str) == Some("partial") {
         let reason = clean(event.get("enrichmentError"), VALUE_MAX, false);
