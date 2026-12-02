@@ -78,6 +78,10 @@ describe('Git / PR terminology consistency guard (G2-10)', () => {
     // Exact allowlists for legitimate non-banned contexts:
     const WORKSPACE_ZH_KEYS = new Set([
       'gitI18n.ts:workspaceRepoBadge',
+      // The Pockymoe workspace (the folder the owner chose), not a Git checkout.
+      'gitI18n.ts:workspaceNotGitRepo',
+      'gitI18n.ts:workspaceReposHeading',
+      'gitI18n.ts:workspaceRepoSource',
       'pr/text.ts:cloneDesc',
       'pr/review/reviewText.ts:noRepositories',
       'pr/review/reviewText.ts:guideWorkspace',
