@@ -402,7 +402,10 @@ impl Supervisor {
         );
         if self.execution_context(id)?.is_some() {
             ensure!(
-                matches!(target.agent_id.as_str(), "codex" | "claude" | "custom"),
+                matches!(
+                    target.agent_id.as_str(),
+                    "codex" | "claude" | "antigravity" | "custom"
+                ),
                 "unsupported_isolated_harness: {}",
                 target.agent_id
             );

@@ -351,6 +351,7 @@ pub struct UploadedPromptAttachment {
 pub struct Supervisor {
     pub environments: Arc<crate::environment::EnvironmentManager>,
     pub context_inspection: Arc<crate::context_inspection::InspectionState>,
+    pub antigravity_auth: Arc<crate::antigravity_auth::AntigravityAuthState>,
     pub(crate) thread_host: std::sync::OnceLock<Arc<dyn crate::host_hooks::ThreadHost>>,
     automation_gate: tokio::sync::Mutex<()>,
     /// Last availability sweep: wake epoch and time (see `automation_tick`).
@@ -504,6 +505,7 @@ impl Supervisor {
             tracing::warn!(%error, "ignoring an unreadable local passcode");
             None
         });
+        let antigravity_auth = Arc::new(crate::antigravity_auth::AntigravityAuthState::new(&db));
         let supervisor = Self {
             environments: Arc::new(crate::environment::EnvironmentManager::new(
                 &config.database_url,
@@ -512,6 +514,7 @@ impl Supervisor {
                 &db,
                 &config.database_url,
             )),
+            antigravity_auth: antigravity_auth.clone(),
             context_steps: crate::context_steps::ContextSteps::new(&config.database_url),
             local_access: std::sync::RwLock::new(local_access),
             thread_host: Default::default(),
@@ -557,7 +560,11 @@ impl Supervisor {
         };
         for runtime in supervisor.runtimes.values() {
             runtime.configure_context_inspection(supervisor.context_inspection.clone());
+            runtime.configure_antigravity_auth(antigravity_auth.clone());
         }
+        supervisor
+            .subscription_usage
+            .configure_antigravity_auth(antigravity_auth);
         if let Err(error) = supervisor.reconcile_stale_turns(None, false) {
             tracing::warn!(%error, "failed to reconcile stale turns at startup");
         }
@@ -1990,7 +1997,8 @@ impl Supervisor {
                     "custom"
                 });
             ensure!(
-                matches!(agent, "codex" | "claude" | "custom") || agent.starts_with("env-fixture"),
+                matches!(agent, "codex" | "claude" | "antigravity" | "custom")
+                    || agent.starts_with("env-fixture"),
                 "unsupported_isolated_harness: {agent}"
             );
             let env = self

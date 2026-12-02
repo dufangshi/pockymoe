@@ -507,11 +507,12 @@ shown on the environment card in Web:
 | `grok` | `~/.grok` | `/credentials/grok` (`GROK_HOME=/credentials/grok`) | **RW** | Writes session state in its home directory; optional RO toggle supported. Not bundled in the default harness image. |
 | `deepseek` (`dsh`) | `~/.dsh` | `/credentials/deepseek` (`DSH_HOME=/credentials/deepseek`) | **RW** | Writes session state in its home directory; optional RO toggle supported. Not bundled in the default harness image. |
 | `opencode` | `~/.local/share/opencode` | `/credentials/opencode` (`OPENCODE_HOME=/credentials/opencode`) | **RW** | Writes session/storage state in its directory; optional RO toggle supported. Not bundled in the default harness image. |
-| `antigravity`, `cursor`, `copilot` | OS keyring / Keychain | Unsupported | N/A | Credentials live in the OS keyring/Keychain rather than portable files; directory sign-in mounts are rejected and explained plainly in the UI. |
+| `antigravity` | `~/.gemini/antigravity-cli/antigravity-oauth-token` (RO) | `/pockymoe/state/.gemini/antigravity-cli/antigravity-oauth-token` | **RO** | Available when the owner enables **Keep sign-in in a file** in Settings → Harnesses → Google Antigravity (off by default; runs host `agy` launches with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`) and signs in once so the `0600` token file exists. Single-file RO bind keeps container sessions/state writable in `/pockymoe/state/.gemini/antigravity-cli/`, avoids copying credentials or exposing host conversations / `cli.log` symlinks, and works across access-token refreshes (`agy`'s `savingTokenSource` keeps refreshed tokens in memory when disk persistence fails, and Google refresh tokens do not rotate). Egress: `oauth2.googleapis.com`, `www.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `cloudcode-pa.googleapis.com`. Not bundled in the default harness image. When file mode is off and no token file exists, reported as `antigravityKeyring`. |
+| `cursor`, `copilot` | OS keyring / Keychain | Unsupported | N/A | Credentials live in the OS keyring/Keychain rather than portable files; directory sign-in mounts are rejected and explained plainly in the UI. |
 
 All non-broker credentials are absent by default. Agent proposals may request up
 to 16 existing regular files/directories with exact absolute source/target paths,
-RO/RW, purpose (`generic`, `codex`, `claude`, `github`) and allowlisted config-path
+RO/RW, purpose (`generic`, `codex`, `claude`, `antigravity`, `github`) and allowlisted config-path
 pointers. Targets are under `/credentials`; the only state exceptions are native
 read-only auth-file slots. Whole HOME, private control-plane/DB/identity storage,
 system/special files, nested symlinks or hardlinks, Docker/SSH sockets, worker/bridge/identity paths and overlapping

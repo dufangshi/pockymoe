@@ -1,0 +1,523 @@
+/* Guided sign-in card inside HarnessSignInDialog (UI §4, §6, §10).
+   Uses theme tokens only so Classic, Plum Pocket and Terminal match in both
+   light and dark modes without per-theme behavior overrides. */
+
+.harness-sign-in-dialog [data-slot='dialog-description'] {
+  overflow-wrap: anywhere;
+}
+
+.harness-sign-in-dialog .host-secondary-window-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: visible;
+}
+
+.harness-sign-in-scroll {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-bottom: 2px;
+}
+
+.harness-sign-in-steps {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.harness-sign-in-step {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--theme-border);
+  border-radius: 12px;
+  background: var(--theme-surface);
+}
+
+.harness-sign-in-step-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.harness-sign-in-step-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.harness-sign-in-step-num {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--theme-accent-border);
+  border-radius: 999px;
+  background: var(--theme-accent-soft);
+  color: var(--theme-accent-strong);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.harness-sign-in-step-title {
+  margin: 0;
+  color: var(--app-fg);
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.harness-sign-in-url-preview {
+  margin: 0;
+  color: var(--theme-fg-muted);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.harness-sign-in-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.harness-sign-in-open-btn {
+  display: inline-flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 16px;
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+@media (hover: hover) {
+  .harness-sign-in-open-btn:hover {
+    text-decoration: none;
+  }
+}
+
+/* Override zero-specificity :where(.copy-button) so the one-tap copy button is
+   a clear 40px+ bordered target beside the link and code. */
+.harness-sign-in-dialog .harness-sign-in-copy-btn {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  border: 1px solid var(--theme-border-strong);
+  border-radius: 8px;
+  background: var(--theme-panel);
+  color: var(--app-fg);
+}
+
+.harness-sign-in-dialog .harness-sign-in-copy-btn > svg {
+  width: 16px;
+  height: 16px;
+}
+
+.harness-sign-in-dialog .harness-sign-in-copy-btn::after {
+  inset: 0;
+}
+
+.harness-sign-in-dialog .harness-sign-in-copy-btn[data-state='copied'] {
+  border-color: var(--status-success-border);
+  background: var(--status-success-bg);
+  color: var(--status-success-fg);
+}
+
+.harness-sign-in-code-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--theme-border-strong);
+  border-radius: 10px;
+  background: var(--theme-panel);
+}
+
+.harness-sign-in-code {
+  min-width: 0;
+  color: var(--app-fg);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: clamp(1.5rem, 6.2vw, 1.875rem);
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.harness-sign-in-countdown {
+  color: var(--theme-fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.harness-sign-in-countdown[data-urgent='true'] {
+  color: var(--status-warning-fg);
+}
+
+.harness-sign-in-expired {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0;
+  color: var(--status-warning-fg);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+.harness-sign-in-paste-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.harness-sign-in-paste-input[type='text'] {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--theme-border-strong);
+  border-radius: 8px;
+  background: var(--theme-panel);
+  color: var(--app-fg);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 14px;
+  line-height: 1.4;
+}
+
+.harness-sign-in-paste-input[type='text']::placeholder {
+  color: var(--theme-fg-muted);
+  font-family: inherit;
+}
+
+.harness-sign-in-paste-input[type='text']:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: 1px;
+}
+
+.harness-sign-in-paste-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.harness-sign-in-paste-btn,
+.harness-sign-in-submit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 14px;
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.harness-sign-in-submit-btn {
+  flex: 1 1 auto;
+}
+
+.harness-sign-in-paste-hint {
+  margin: 0;
+  color: var(--theme-fg-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.harness-sign-in-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--theme-border);
+  border-radius: 10px;
+  background: var(--theme-surface);
+  color: var(--theme-fg-soft);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.harness-sign-in-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--status-warning-border);
+  border-radius: 10px;
+  background: var(--status-warning-bg);
+  color: var(--status-warning-fg);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.harness-sign-in-warning > svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.harness-sign-in-result {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: 1px solid var(--theme-border);
+  border-radius: 12px;
+  background: var(--theme-surface);
+}
+
+.harness-sign-in-result[data-tone='done'] {
+  border-color: var(--status-success-border);
+  background: var(--status-success-bg);
+}
+
+.harness-sign-in-result[data-tone='failed'] {
+  border-color: var(--status-danger-border);
+  background: var(--status-danger-bg);
+}
+
+.harness-sign-in-result[data-tone='warning'] {
+  border-color: var(--status-warning-border);
+  background: var(--status-warning-bg);
+}
+
+.harness-sign-in-result-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.harness-sign-in-result-icon {
+  flex: none;
+  margin-top: 1px;
+}
+
+.harness-sign-in-result[data-tone='done'] .harness-sign-in-result-icon {
+  color: var(--status-success-fg);
+}
+
+.harness-sign-in-result[data-tone='failed'] .harness-sign-in-result-icon {
+  color: var(--status-danger-fg);
+}
+
+.harness-sign-in-result[data-tone='warning'] .harness-sign-in-result-icon {
+  color: var(--status-warning-fg);
+}
+
+.harness-sign-in-result-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.harness-sign-in-result-title {
+  margin: 0;
+  color: var(--app-fg);
+  font-size: 14.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.harness-sign-in-result-body {
+  margin: 0;
+  color: var(--theme-fg-soft);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.harness-sign-in-tail-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.harness-sign-in-tail-label {
+  margin: 0;
+  color: var(--theme-fg-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.harness-sign-in-tail {
+  margin: 0;
+  max-height: 10rem;
+  overflow: auto;
+  padding: 10px 12px;
+  border: 1px solid var(--theme-border);
+  border-radius: 8px;
+  background: var(--theme-panel);
+  color: var(--app-fg);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.harness-sign-in-details {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--theme-border);
+  border-radius: 10px;
+  background: var(--theme-panel);
+  overflow: hidden;
+}
+
+.harness-sign-in-details-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--theme-fg-soft);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .harness-sign-in-details-toggle:hover {
+    background: var(--theme-hover);
+    color: var(--app-fg);
+  }
+}
+
+.harness-sign-in-details-toggle:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: -2px;
+}
+
+.harness-sign-in-details-chevron {
+  flex: none;
+  color: var(--theme-fg-muted);
+  transition: transform 140ms ease;
+}
+
+.harness-sign-in-details-toggle[aria-expanded='true'] .harness-sign-in-details-chevron {
+  transform: rotate(90deg);
+}
+
+.harness-sign-in-details-cmd {
+  margin-left: auto;
+  min-width: 0;
+  max-width: 65%;
+  color: var(--theme-fg-muted);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.harness-sign-in-details-panel {
+  border-top: 1px solid var(--theme-border);
+}
+
+.harness-sign-in-terminal {
+  display: flex;
+  flex-direction: column;
+  height: min(44dvh, 19rem);
+  min-height: 12.5rem;
+  overflow: hidden;
+}
+
+.harness-sign-in-log {
+  margin: 0;
+  max-height: 15rem;
+  overflow: auto;
+  padding: 10px 12px;
+  background: var(--theme-surface);
+  color: var(--theme-fg-soft);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.harness-sign-in-footer {
+  flex-shrink: 0;
+}
+
+.harness-sign-in-footer-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 0 16px;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+@media (max-width: 639px) {
+  .harness-sign-in-dialog.host-secondary-window[data-slot='dialog-content'] {
+    top: 0 !important;
+    bottom: var(--sheet-bottom, 0px);
+    border: 0;
+    border-radius: 0;
+    padding: max(16px, env(safe-area-inset-top)) 14px max(16px, env(safe-area-inset-bottom));
+  }
+
+  .harness-sign-in-step {
+    padding: 12px 14px;
+  }
+
+  .harness-sign-in-open-btn,
+  .harness-sign-in-paste-btn,
+  .harness-sign-in-submit-btn,
+  .harness-sign-in-details-toggle,
+  .harness-sign-in-footer-btn {
+    min-height: 44px;
+  }
+
+  .harness-sign-in-dialog .harness-sign-in-copy-btn {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .harness-sign-in-paste-input[type='text'] {
+    min-height: 44px;
+    font-size: 16px;
+  }
+
+  .harness-sign-in-code {
+    font-size: 1.625rem;
+    letter-spacing: 0.12em;
+  }
+
+  .harness-sign-in-terminal {
+    height: min(46dvh, 20rem);
+    min-height: 13rem;
+  }
+}

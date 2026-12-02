@@ -177,6 +177,9 @@ fn sign_in_command(id: &str, base: &str) -> Option<String> {
         // agy 1.5.18: `agy acp --login` "Log in with Google interactively,
         // then exit"; it prints a URL and asks for the code.
         "antigravity" => &["acp", "--login"],
+        // Gemini CLI: `gemini` with `NO_BROWSER=true` (`sign_in_environment`)
+        // prints the Google OAuth URL and waits for the pasted authorization code.
+        "gemini" => &[],
         _ => return None,
     };
     let mut parts = shell_words::split(base)
@@ -203,6 +206,9 @@ pub fn sign_in_environment(
     }
     if def.id == "cursor" {
         env.push(("NO_OPEN_BROWSER".into(), "1".into()));
+    }
+    if def.id == "gemini" {
+        env.push(("NO_BROWSER".into(), "true".into()));
     }
     env
 }
@@ -503,8 +509,9 @@ mod tests {
         assert_eq!(command("opencode").as_deref(), Some("opencode auth login"));
         assert_eq!(command("grok").as_deref(), Some("grok login --device-auth"));
         assert_eq!(command("cursor").as_deref(), Some("cursor-agent login"));
+        assert_eq!(command("gemini").as_deref(), Some("gemini"));
         // No sign-in command was checked for these.
-        for id in ["gemini", "deepseek", "custom"] {
+        for id in ["deepseek", "custom"] {
             assert_eq!(command(id), None, "{id}");
         }
     }
@@ -515,6 +522,7 @@ mod tests {
         let by_id = |id: &str| agents.iter().find(|agent| agent.id == id).unwrap();
         let get = |key: &str| match key {
             "CODEX_HOME" => Some("/srv/codex-home".to_string()),
+            "GEMINI_CLI_HOME" => Some("/srv/gemini-home".to_string()),
             "CLAUDE_CONFIG_DIR" => Some("  ".to_string()),
             _ => None,
         };
@@ -527,6 +535,16 @@ mod tests {
         assert_eq!(
             super::sign_in_environment(by_id("cursor"), get),
             vec![("NO_OPEN_BROWSER".to_string(), "1".to_string())]
+        );
+        assert_eq!(
+            super::sign_in_environment(by_id("gemini"), get),
+            vec![
+                (
+                    "GEMINI_CLI_HOME".to_string(),
+                    "/srv/gemini-home".to_string()
+                ),
+                ("NO_BROWSER".to_string(), "true".to_string()),
+            ]
         );
     }
 
@@ -545,7 +563,10 @@ mod tests {
         assert!(message.starts_with(super::SIGN_IN_REQUIRED));
         assert!(super::sign_in_required(by_id("gemini"), raw)
             .unwrap()
-            .contains("Gemini CLI is not signed in. To use it, sign in with its own"));
+            .contains("Gemini CLI is not signed in. To use it, run `gemini` in a terminal"));
+        assert!(super::sign_in_required(by_id("deepseek"), raw)
+            .unwrap()
+            .contains("DeepSeek Harness is not signed in. To use it, sign in with its own"));
         // Other -32000 failures and other errors keep their own text.
         for other in [
             r#"{"code":-32000,"message":"Internal error"}"#,

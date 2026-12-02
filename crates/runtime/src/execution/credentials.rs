@@ -133,6 +133,7 @@ fn prepare_in(request: &mut RunRequest, state: &Path) -> Result<Vec<File>> {
     };
     let codex = get("POCKYMOE_ENV_CODEX_NATIVE").as_deref() == Some("1");
     let claude = get("POCKYMOE_ENV_CLAUDE_NATIVE").as_deref() == Some("1");
+    let antigravity = get("POCKYMOE_ENV_ANTIGRAVITY_NATIVE").as_deref() == Some("1");
     let codex_directory = get("CODEX_HOME");
     let claude_directory = get("CLAUDE_CONFIG_DIR");
     let github_directory = get("GH_CONFIG_DIR");
@@ -185,6 +186,31 @@ fn prepare_in(request: &mut RunRequest, state: &Path) -> Result<Vec<File>> {
                     | "CLAUDE_CODE_OAUTH_REFRESH_TOKEN"
                     | "ANTHROPIC_CUSTOM_HEADERS"
                     | "ANTHROPIC_BASE_URL"
+            )
+        });
+    }
+    if antigravity {
+        locks.push(native_lock("antigravity", state)?);
+        let auth = read_json(
+            &state.join(crate::antigravity_auth::TOKEN_FILE_RELATIVE),
+            "unsupported_native_antigravity_store: readable antigravity-oauth-token file is required; OS keyring credentials are not projected",
+        )?;
+        let has_oauth = text(&auth["token"]["refresh_token"])
+            || text(&auth["refresh_token"])
+            || text(&auth["token"]["access_token"])
+            || text(&auth["access_token"]);
+        ensure!(
+            has_oauth,
+            "unsupported_native_antigravity_auth: require a native Antigravity OAuth file login"
+        );
+        request.env.retain(|(k, _)| {
+            !matches!(
+                k.as_str(),
+                "GEMINI_API_KEY"
+                    | "GOOGLE_API_KEY"
+                    | "AGY_ADC_AUTH"
+                    | "GOOGLE_APPLICATION_CREDENTIALS"
+                    | "ANTIGRAVITY_APP_DATA_DIR"
             )
         });
     }
@@ -416,5 +442,78 @@ mod tests {
         )
         .unwrap();
         assert!(prepare_in(&mut request, state.path()).is_err());
+    }
+
+    #[test]
+    fn antigravity_native_file_validates_oauth_json_and_strips_conflicting_google_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let private = uuid::Uuid::new_v4().to_string();
+        let token_path = state
+            .path()
+            .join(crate::antigravity_auth::TOKEN_FILE_RELATIVE);
+
+        let make_request = || RunRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            argv: vec!["unused".into()],
+            stdin_closed: false,
+            cwd: dir.path().to_string_lossy().into(),
+            env: vec![
+                ("POCKYMOE_ENV_ANTIGRAVITY_NATIVE".into(), "1".into()),
+                (
+                    crate::antigravity_auth::FORCE_FILE_STORAGE_ENV.into(),
+                    "true".into(),
+                ),
+                ("GOOGLE_API_KEY".into(), private.clone()),
+                ("GEMINI_API_KEY".into(), private.clone()),
+                (
+                    "GOOGLE_APPLICATION_CREDENTIALS".into(),
+                    "/tmp/adc.json".into(),
+                ),
+            ],
+        };
+
+        // Missing file fails with clear native-store message.
+        let err = prepare_in(&mut make_request(), state.path())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("antigravity-oauth-token"), "unexpected: {err}");
+
+        // Invalid token JSON fails without leaking secrets.
+        std::fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+        std::fs::write(&token_path, json!({"api_key": private}).to_string()).unwrap();
+        let err = prepare_in(&mut make_request(), state.path())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(!err.contains(&private));
+        assert!(
+            err.contains("unsupported_native_antigravity_auth"),
+            "unexpected: {err}"
+        );
+
+        // Valid OAuth token JSON succeeds, locks antigravity, and strips API-key/ADC vars.
+        std::fs::write(
+            &token_path,
+            json!({"access_token": private, "refresh_token": private}).to_string(),
+        )
+        .unwrap();
+        let mut req = make_request();
+        let locks = prepare_in(&mut req, state.path()).unwrap();
+        assert!(!req.env.iter().any(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "GOOGLE_API_KEY" | "GEMINI_API_KEY" | "GOOGLE_APPLICATION_CREDENTIALS"
+            )
+        }));
+        assert!(req
+            .env
+            .iter()
+            .any(|(k, v)| { k == crate::antigravity_auth::FORCE_FILE_STORAGE_ENV && v == "true" }));
+        // Exclusive native lock prevents a concurrent second prepare on the same state.
+        assert!(prepare_in(&mut make_request(), state.path()).is_err());
+        drop(locks);
+        assert!(prepare_in(&mut make_request(), state.path()).is_ok());
     }
 }

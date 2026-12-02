@@ -612,7 +612,11 @@ export function CreateEnvironmentDialog({
                         </span>
                         {!option.supported ? (
                           <span className="env-note">
-                            {t('environments.create.signInKeyring')}
+                            {t(
+                              option.noteKey === 'antigravityKeyring'
+                                ? 'environments.create.signInAntigravityKeyring'
+                                : 'environments.create.signInKeyring',
+                            )}
                           </span>
                         ) : !option.available ? (
                           <span className="env-note">

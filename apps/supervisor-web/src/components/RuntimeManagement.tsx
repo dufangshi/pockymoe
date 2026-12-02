@@ -1,7 +1,7 @@
 import { formatNumber, translate, useI18n, type TranslationKey } from '@pockymoe/thread-ui/i18n';
-import { useCallback, useEffect, useState } from 'react';
-import { AppWindow, Download, LogIn, RefreshCw, RotateCw } from 'lucide-react';
-import { ErrorMark, useVisibleClock } from '@pockymoe/thread-ui';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { AlertTriangle, AppWindow, Download, LogIn, RefreshCw, RotateCw } from 'lucide-react';
+import { ErrorMark, PathChip, useVisibleClock } from '@pockymoe/thread-ui';
 import { ApiError, dshConsoleUrl, request } from '../lib/api';
 import { fetchHarnessesManagement, fetchSupervisorManagement } from '../lib/deviceSettingsPrefetch';
 import {
@@ -36,6 +36,8 @@ type Job = {
   state?: string;
   /** A `signIn` job: whether the check after a sign-in found the harness signed in. */
   signedIn?: boolean;
+  /** A `signIn` job on Antigravity: `agy` signed in without writing the file while file mode is enabled. */
+  fileStorageIgnored?: boolean;
   message?: string;
   phase?: string;
   action?: string;
@@ -44,6 +46,15 @@ type Job = {
   rollingBack?: boolean;
   error?: string;
   targetVersion?: string;
+};
+type AntigravitySignInLocation = 'keyring' | 'file' | 'both' | 'none';
+type AntigravityFileTokenStorage = {
+  enabled: boolean;
+  path: string;
+  fileExists: boolean;
+  location: AntigravitySignInLocation;
+  signInRequiredForFileMode: boolean;
+  envVarIgnored: boolean;
 };
 type Harness = {
   id: string;
@@ -56,6 +67,8 @@ type Harness = {
   signInCommand?: string | null;
   /** "Sign-in required: …" when the harness's last ACP check answered auth_required. */
   signInRequired?: string | null;
+  /** Antigravity-only: file-backed OAuth token storage toggle & probe state. */
+  fileTokenStorage?: AntigravityFileTokenStorage;
   base: Installation | null;
   adapter: Installation | null;
   job?: Job;
@@ -110,6 +123,198 @@ onDeviceResourceCacheClear(() => {
 
 const isOwnerDenied = (caught: unknown) => caught instanceof ApiError && caught.statusCode === 403;
 const errorText = (caught: unknown) => (caught instanceof Error ? caught.message : String(caught));
+
+function displayHomePath(path: string): string | undefined {
+  const shortened = path.replace(/^\/(?:home|Users)\/[^/]+\//, '~/');
+  return shortened !== path ? shortened : undefined;
+}
+
+function antigravityLocationLabel(location: AntigravitySignInLocation): string {
+  switch (location) {
+    case 'keyring':
+      return translate('devices.antigravityLocationKeyring');
+    case 'file':
+      return translate('devices.antigravityLocationFile');
+    case 'both':
+      return translate('devices.antigravityLocationBoth');
+    case 'none':
+      return translate('devices.antigravityLocationNone');
+  }
+}
+
+function antigravityLocationDot(location: AntigravitySignInLocation, enabled: boolean): string {
+  if (location === 'file' || location === 'both') return statusDot.ready;
+  if (location === 'keyring') return enabled ? statusDot.adapter : statusDot.ready;
+  return statusDot.missing;
+}
+
+function AntigravityFileStorageControl({
+  apiRoot,
+  storage,
+  disabled,
+  canSignIn,
+  onSignIn,
+  onUpdated,
+}: {
+  apiRoot: string;
+  storage: AntigravityFileTokenStorage;
+  disabled: boolean;
+  canSignIn: boolean;
+  onSignIn: () => void;
+  onUpdated: (next: AntigravityFileTokenStorage) => void;
+}) {
+  const switchId = useId();
+  const [optimistic, setOptimistic] = useState<boolean | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState<{ message: string; retry: () => void } | null>(null);
+  const inFlight = useRef(false);
+
+  useEffect(() => {
+    if (!saved) return;
+    const timer = window.setTimeout(() => setSaved(false), 2500);
+    return () => window.clearTimeout(timer);
+  }, [saved]);
+
+  const enabled = optimistic ?? storage.enabled;
+
+  const toggle = async (next: boolean) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setOptimistic(next);
+    setSaving(true);
+    setSaved(false);
+    setSaveError(null);
+    try {
+      const updated = await request<AntigravityFileTokenStorage>(
+        `${apiRoot}/management/harnesses/antigravity/settings`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ fileTokenStorage: next }),
+        },
+      );
+      onUpdated(updated);
+      setOptimistic(null);
+      setSaved(true);
+    } catch (cause) {
+      setOptimistic(null);
+      setSaveError({
+        message: errorText(cause),
+        retry: () => void toggle(next),
+      });
+    } finally {
+      inFlight.current = false;
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div
+      className="settings-card settings-card-rows mt-3"
+      data-testid="antigravity-file-signin-card"
+    >
+      <div
+        className="settings-row is-toggle"
+        data-testid="antigravity-file-signin-toggle"
+        data-off={!enabled || undefined}
+      >
+        <div className="settings-row-copy">
+          <label htmlFor={switchId} className="settings-row-label cursor-pointer">
+            {translate('devices.antigravityFileSignInLabel')}
+          </label>
+          <p id={`${switchId}-hint`} className="settings-note settings-row-desc">
+            {translate('devices.antigravityFileSignInTradeoff')}
+          </p>
+        </div>
+        <span className="settings-row-control">
+          {saved && !saveError ? (
+            <span role="status" className="text-xs font-medium text-[var(--status-success-fg)]">
+              {translate('devices.antigravitySaved')}
+            </span>
+          ) : null}
+          {saveError ? <ErrorMark message={saveError.message} onRetry={saveError.retry} /> : null}
+          <input
+            id={switchId}
+            type="checkbox"
+            role="switch"
+            aria-describedby={`${switchId}-hint`}
+            checked={enabled}
+            aria-busy={saving || undefined}
+            disabled={disabled || saving}
+            onChange={(event) => void toggle(event.target.checked)}
+          />
+        </span>
+      </div>
+
+      <div className="settings-row is-top" data-testid="antigravity-file-signin-status">
+        <div className="settings-row-copy">
+          <span className="settings-row-label">
+            {translate('devices.antigravitySignInLocationLabel')}
+          </span>
+          <p
+            className="settings-row-desc flex items-center gap-1.5"
+            data-testid="antigravity-signin-location"
+          >
+            <span
+              aria-hidden
+              className={`h-2 w-2 shrink-0 rounded-full ${antigravityLocationDot(storage.location, enabled)}`}
+            />
+            <span>{antigravityLocationLabel(storage.location)}</span>
+          </p>
+          {storage.path ? (
+            <div className="mt-1 min-w-0 max-w-full">
+              <PathChip
+                path={storage.path}
+                display={displayHomePath(storage.path)}
+                className="max-w-full"
+              />
+            </div>
+          ) : null}
+        </div>
+      </div>
+
+      {storage.envVarIgnored ? (
+        <div className="settings-row" data-testid="antigravity-env-ignored-warning">
+          <div className="settings-row-copy">
+            <p
+              role="alert"
+              className="settings-note m-0 flex items-start gap-2 text-xs leading-5 text-[var(--status-warning-fg)]"
+            >
+              <AlertTriangle size={14} className="mt-0.5 shrink-0" aria-hidden />
+              <span>{translate('devices.antigravityEnvVarIgnored')}</span>
+            </p>
+          </div>
+        </div>
+      ) : null}
+
+      {enabled && storage.signInRequiredForFileMode && !storage.envVarIgnored ? (
+        <div className="settings-row" data-testid="antigravity-file-signin-required">
+          <div className="settings-row-copy">
+            <p className="settings-note m-0 text-xs leading-5 text-[var(--theme-fg)]">
+              {storage.location === 'keyring'
+                ? translate('devices.antigravityKeyringNeedsFileSignIn')
+                : translate('devices.antigravityFileModeNeedsSignIn')}
+            </p>
+          </div>
+          {canSignIn ? (
+            <div className="settings-row-control">
+              <button
+                type="button"
+                data-testid="antigravity-file-signin-action"
+                className={`${button} harness-sign-in-needed !border-[var(--theme-accent-border)] !bg-[var(--theme-accent-soft)] !text-[var(--theme-accent-strong)]`}
+                disabled={disabled}
+                onClick={onSignIn}
+              >
+                <LogIn size={13} />
+                {translate('devices.signIn')}
+              </button>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
 /** `supervisor` is the hub maintenance block alone (a Treer Agent UI): status,
  *  Check, Update and Restart, without harnesses, jobs or device templates. */
 export function RuntimeManagement({
@@ -229,7 +434,7 @@ function DeviceRuntimeManagement({
   } | null>(null);
 
   const { reload: reloadSupervisorResource, set: setSupervisorResource } = supervisorRes;
-  const { reload: reloadHarnessesResource } = harnessesRes;
+  const { reload: reloadHarnessesResource, set: setHarnessesResource } = harnessesRes;
   const reloadSupervisor = useCallback(() => {
     void reloadSupervisorResource();
   }, [reloadSupervisorResource]);
@@ -438,7 +643,10 @@ function DeviceRuntimeManagement({
   function row(h: Harness) {
     const job = jobs[h.id];
     const status = harnessStatus(h);
-    const signInNeeded = status !== 'missing' && Boolean(h.signInRequired);
+    const signInNeeded =
+      status !== 'missing' &&
+      (Boolean(h.signInRequired) ||
+        Boolean(h.fileTokenStorage?.enabled && h.fileTokenStorage.signInRequiredForFileMode));
     return (
       <div
         key={h.id}
@@ -531,6 +739,24 @@ function DeviceRuntimeManagement({
               'adapter',
             )}
         </ul>
+        {status !== 'missing' && h.id === 'antigravity' && h.fileTokenStorage ? (
+          <AntigravityFileStorageControl
+            apiRoot={apiRoot}
+            storage={h.fileTokenStorage}
+            disabled={busy || active(job)}
+            canSignIn={Boolean(h.signInCommand)}
+            onSignIn={() => setSignIn({ id: h.id, name: h.name })}
+            onUpdated={(updated) => {
+              setHarnessesResource((previous) =>
+                (previous ?? []).map((entry) =>
+                  entry.id === 'antigravity'
+                    ? { ...entry, fileTokenStorage: updated }
+                    : entry,
+                ),
+              );
+            }}
+          />
+        ) : null}
         {job && !(job.error && !active(job)) && (
           <p
             role="status"
@@ -539,7 +765,11 @@ function DeviceRuntimeManagement({
             {job.action === 'signIn'
               ? active(job)
                 ? translate('devices.checkingSignIn')
-                : job.signedIn ? translate('devices.signedIn') : translate('devices.notSignedInYet')
+                : job.signedIn
+                  ? job.fileStorageIgnored
+                    ? translate('devices.antigravityEnvVarIgnored')
+                    : translate('devices.signedIn')
+                  : translate('devices.notSignedInYet')
               : job.error
               ? translate("devices.lastOperationFailed", { value1: job.error })
               : (active(job)
@@ -587,7 +817,7 @@ function DeviceRuntimeManagement({
     null;
 
   return (
-    <section ref={setClockElement} className="py-1" aria-label={translate("devices.runtimeManagement")}>
+    <section ref={setClockElement} className="min-w-0 py-1" aria-label={translate("devices.runtimeManagement")}>
       {showSupervisor && (
         <>
           <div className="flex flex-wrap items-center justify-between gap-3">

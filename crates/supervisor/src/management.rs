@@ -18,6 +18,38 @@ pub async fn jobs(State(state): State<Arc<Supervisor>>) -> Json<Value> {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AntigravitySettingsInput {
+    pub file_token_storage: bool,
+}
+
+/// Owner-only route: `PATCH /api/management/harnesses/antigravity/settings`.
+pub async fn patch_antigravity_settings(
+    State(state): State<Arc<Supervisor>>,
+    scope: Option<axum::Extension<crate::treer::Scope>>,
+    Json(body): Json<AntigravitySettingsInput>,
+) -> Response {
+    if scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"code":"forbidden","message":"A scoped agent interface cannot change device harness settings."})),
+        )
+            .into_response();
+    }
+    match state
+        .update_antigravity_file_token_storage(body.file_token_storage)
+        .await
+    {
+        Ok(status) => Json(json!(status)).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"code":"internal_error","message":format!("{error:#}")})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
 pub struct HarnessAction {
     action: String,
     #[serde(default = "base")]
@@ -151,6 +183,56 @@ async fn harness_restart_waits_for_preflight_and_reserves_the_next_slot() {
     })
     .await
     .expect("restart must finish after preflight releases the gate");
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn patch_antigravity_settings_persists_in_kv_and_updates_status() {
+    use http_body_util::BodyExt;
+
+    let (_dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
+    assert!(!state.antigravity_auth.enabled());
+
+    let response = patch_antigravity_settings(
+        State(state.clone()),
+        None,
+        Json(AntigravitySettingsInput {
+            file_token_storage: true,
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let payload: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(payload["enabled"], true);
+    assert!(state.antigravity_auth.enabled());
+    assert_eq!(
+        state
+            .db
+            .get_kv("antigravity_file_token_storage")
+            .unwrap()
+            .as_deref(),
+        Some("1")
+    );
+
+    let off = patch_antigravity_settings(
+        State(state.clone()),
+        None,
+        Json(AntigravitySettingsInput {
+            file_token_storage: false,
+        }),
+    )
+    .await;
+    assert_eq!(off.status(), StatusCode::OK);
+    assert!(!state.antigravity_auth.enabled());
+    assert_eq!(
+        state
+            .db
+            .get_kv("antigravity_file_token_storage")
+            .unwrap()
+            .as_deref(),
+        Some("0")
+    );
 }
 
 async fn updater(state: &Supervisor, action: &str) -> anyhow::Result<Value> {

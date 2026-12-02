@@ -461,6 +461,11 @@ pub trait AgentRuntime: Send + Sync {
         _state: Arc<crate::context_inspection::InspectionState>,
     ) {
     }
+    fn configure_antigravity_auth(
+        &self,
+        _state: Arc<crate::antigravity_auth::AntigravityAuthState>,
+    ) {
+    }
     async fn inspect_context(
         &self,
         _session_id: &str,

@@ -9,6 +9,32 @@ impl Supervisor {
         self.context_inspection.set_enabled(enabled);
         Ok(self.context_inspection.settings())
     }
+    pub async fn antigravity_file_storage_status(
+        &self,
+    ) -> crate::antigravity_auth::AntigravityFileStorageStatus {
+        let base = crate::acp::builtin_agents(self.config.acp_command.as_deref())
+            .into_iter()
+            .find(|def| def.id == "antigravity")
+            .map(|def| def.base_command)
+            .unwrap_or_else(|| "agy".into());
+        self.antigravity_auth.status(&base).await
+    }
+    pub async fn update_antigravity_file_token_storage(
+        &self,
+        enabled: bool,
+    ) -> Result<crate::antigravity_auth::AntigravityFileStorageStatus> {
+        self.antigravity_auth.set_enabled(&self.db, enabled)?;
+        self.subscription_usage.invalidate("antigravity").await;
+        self.invalidate_models("antigravity").await;
+        if !self
+            .harness_has_live_turn("antigravity")
+            .await
+            .unwrap_or(true)
+        {
+            let _ = self.restart_harness("antigravity").await;
+        }
+        Ok(self.antigravity_file_storage_status().await)
+    }
     pub async fn thread_context_inspection(
         &self,
         id: &str,

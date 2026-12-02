@@ -789,6 +789,7 @@ mod tests {
         let routes = [
             "/api/threads/root/harness",
             "/api/management/harnesses/deepseek/console",
+            "/api/management/harnesses/antigravity/settings",
         ];
         let guest = EffectiveAccess {
             kind: "share".into(),
@@ -800,6 +801,7 @@ mod tests {
         workspace_member.can_create_threads = true;
         for route in routes {
             assert!(access_allows(&owner_access(), "POST", route));
+            assert!(access_allows(&owner_access(), "PATCH", route));
             for access in [
                 shared("thread", "read", "none"),
                 shared("thread", "control", "write"),
@@ -808,7 +810,7 @@ mod tests {
                 shared("peer", "control", "write"),
                 guest.clone(),
             ] {
-                for method in ["GET", "POST", "PUT", "DELETE"] {
+                for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
                     assert!(
                         !access_allows(&access, method, route),
                         "expected {route} {method} refused for kind={} scope={} thread={}",
