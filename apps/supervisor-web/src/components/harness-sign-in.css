@@ -109,8 +109,10 @@
   text-decoration: none;
 }
 
-.harness-sign-in-open-btn:hover {
-  text-decoration: none;
+@media (hover: hover) {
+  .harness-sign-in-open-btn:hover {
+    text-decoration: none;
+  }
 }
 
 /* Override zero-specificity :where(.copy-button) so the one-tap copy button is

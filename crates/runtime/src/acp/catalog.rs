@@ -539,7 +539,10 @@ mod tests {
         assert_eq!(
             super::sign_in_environment(by_id("gemini"), get),
             vec![
-                ("GEMINI_CLI_HOME".to_string(), "/srv/gemini-home".to_string()),
+                (
+                    "GEMINI_CLI_HOME".to_string(),
+                    "/srv/gemini-home".to_string()
+                ),
                 ("NO_BROWSER".to_string(), "true".to_string()),
             ]
         );
