@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
-import type { GitStatus, TurnCheckpoint } from '../../lib/gitApi';
+import type { GitStatus, ThreadWorkingContext, TurnCheckpoint } from '../../lib/gitApi';
 import {
+  allContextWorkingCopies,
   branchRowBadge,
   buildGitActionMenuItems,
   buildWorkingCopyGroups,
@@ -14,9 +15,11 @@ import {
   formatTurnScopeLabel,
   groupWorkingTreeFiles,
   isConflictedStatus,
+  isWorkspaceGitRepo,
   relativePathToRepoParent,
   resolveCommitButton,
   resolvePrimaryGitAction,
+  selectDefaultWorkingCopyId,
 } from './gitModel';
 import type { PatchFile } from './patch';
 
@@ -502,5 +505,105 @@ describe('branch badges, checkpoint reasons, and scope formatting', () => {
       { includeMissing: false },
     );
     expect(hidden[0]!.copies.map(c => c.copy.id)).toEqual(['wc-main']);
+  });
+
+  it('never marks sub-repositories as Workspace in a non-repo workspace folder and never defaults to a deleted copy', () => {
+    setLocale('zh-CN');
+    const folderContext: ThreadWorkingContext = {
+      configuredCwd: '/home/u/dev/reverse',
+      workspacePath: '/home/u/dev/reverse',
+      workspaceIsGitRepo: false,
+      workspaceRepositoryId: null,
+      primaryWorkingCopyId: null,
+      workingCopies: [
+        {
+          id: 'wc-cs2',
+          repositoryId: 'repo-cs2',
+          repositoryPath: '/home/u/dev/reverse/cs2radar',
+          repositoryName: 'cs2radar',
+          path: '/home/u/dev/reverse/cs2radar',
+          branch: null,
+          head: null,
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T01:00:00Z',
+          exists: false,
+        },
+        {
+          id: 'wc-vp',
+          repositoryId: 'repo-vp',
+          repositoryPath: '/home/u/dev/reverse/vision-pipeline',
+          repositoryName: 'vision-pipeline',
+          path: '/home/u/dev/reverse/vision-pipeline',
+          branch: 'main',
+          head: '2222222',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T03:00:00Z',
+          exists: true,
+        },
+        {
+          id: 'wc-ext',
+          repositoryId: 'repo-ext',
+          repositoryPath: '/home/u/dev/other-project',
+          repositoryName: 'other-project',
+          path: '/home/u/dev/other-project',
+          branch: 'main',
+          head: '4444444',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'observed',
+          lastObservedAt: '2026-11-30T02:00:00Z',
+          exists: true,
+        },
+      ],
+      workspaceRepositories: [
+        {
+          id: 'wc-tools',
+          repositoryId: 'repo-tools',
+          repositoryPath: '/home/u/dev/reverse/tools',
+          repositoryName: 'tools',
+          path: '/home/u/dev/reverse/tools',
+          branch: 'main',
+          head: '3333333',
+          defaultBranch: 'main',
+          managed: false,
+          source: 'workspace',
+          lastObservedAt: null,
+          exists: true,
+        },
+      ],
+      observations: [],
+    };
+
+    expect(allContextWorkingCopies(folderContext).map(c => c.id)).toEqual(['wc-cs2', 'wc-vp', 'wc-ext', 'wc-tools']);
+    const groups = buildWorkingCopyGroups(folderContext, { includeMissing: true });
+    expect(isWorkspaceGitRepo(folderContext, groups)).toBe(false);
+    expect(groups.every(g => !g.isWorkspace)).toBe(true);
+    // In-workspace repos come first (existing recent -> existing untouched -> deleted last), then external touched repos.
+    expect(groups.map(g => [g.name, g.inWorkspace, g.hasExisting])).toEqual([
+      ['vision-pipeline', true, true],
+      ['tools', true, true],
+      ['cs2radar', true, false],
+      ['other-project', false, true],
+    ]);
+
+    // Default selection skips deleted cs2radar even when primaryWorkingCopyId is null or stale.
+    expect(selectDefaultWorkingCopyId(folderContext, '')).toBe('wc-vp');
+    expect(selectDefaultWorkingCopyId({ ...folderContext, primaryWorkingCopyId: 'wc-cs2' }, '')).toBe('wc-vp');
+
+    // Legacy device payload without workspaceIsGitRepo still refuses to label cs2radar as Workspace.
+    const legacyPayload: ThreadWorkingContext = {
+      configuredCwd: '/home/u/dev/reverse',
+      primaryWorkingCopyId: null,
+      workingCopies: folderContext.workingCopies,
+      observations: [],
+    };
+    const legacyGroups = buildWorkingCopyGroups(legacyPayload, { includeMissing: true });
+    expect(isWorkspaceGitRepo(legacyPayload, legacyGroups)).toBe(false);
+    expect(legacyGroups.every(g => !g.isWorkspace)).toBe(true);
+    expect(selectDefaultWorkingCopyId(legacyPayload, '')).toBe('wc-vp');
   });
 });

@@ -66,6 +66,7 @@ import { GitNotice, type GitNoticeAction, type GitNoticeProps } from './GitNotic
 import { HorizontalScrollStrip } from './HorizontalScrollStrip';
 import { formatGitError, isDeviceOfflineError, type GitErrorContext } from './gitErrors';
 import {
+  allContextWorkingCopies,
   buildWorkingCopyGroups,
   conflictedPathsFromStatus,
   formatGenerationSourceLabel,
@@ -74,6 +75,8 @@ import {
   groupWorkingTreeFiles,
   isConflictedStatus,
   isMissingWorkingCopyError,
+  isWorkspaceGitRepo,
+  selectDefaultWorkingCopyId,
   type ConflictedFileEntry,
   type GitChangeScope,
   type GitTopView,
@@ -528,22 +531,12 @@ export function ThreadGitPanel({
       setRuntimeMissingIds(prev => {
         if (prev.size === 0) return prev;
         const next = new Set(prev);
-        for (const copy of value.workingCopies) {
+        for (const copy of allContextWorkingCopies(value)) {
           if (copy.exists !== false) next.delete(copy.id);
         }
         return next;
       });
-      setSelected(current => {
-        if (current && value.workingCopies.some(copy => copy.id === current)) return current;
-        const primary = value.primaryWorkingCopyId
-          ? value.workingCopies.find(copy => copy.id === value.primaryWorkingCopyId && copy.exists !== false)
-          : undefined;
-        if (primary) return primary.id;
-        return value.workingCopies.find(copy => copy.exists !== false)?.id
-          ?? value.primaryWorkingCopyId
-          ?? value.workingCopies[0]?.id
-          ?? '';
-      });
+      setSelected(current => selectDefaultWorkingCopyId(value, current));
     }).catch(caught => {
       if (timedOut || controller.signal.aborted) return;
       if (isDeviceOfflineError(caught)) {
@@ -587,13 +580,15 @@ export function ThreadGitPanel({
     setContext(prev => {
       if (!prev) return prev;
       let changed = false;
-      const workingCopies = prev.workingCopies.map(copy => {
+      const updateList = (list: WorkingCopy[]) => list.map(copy => {
         if (copy.id !== nextStatus.workingCopyId) return copy;
         if (copy.branch === nextStatus.branch && copy.head === nextStatus.head) return copy;
         changed = true;
         return { ...copy, branch: nextStatus.branch, head: nextStatus.head };
       });
-      return changed ? { ...prev, workingCopies } : prev;
+      const workingCopies = updateList(prev.workingCopies);
+      const workspaceRepositories = prev.workspaceRepositories ? updateList(prev.workspaceRepositories) : prev.workspaceRepositories;
+      return changed ? { ...prev, workingCopies, workspaceRepositories } : prev;
     });
   }, [recordDirtyCount]);
 
@@ -606,7 +601,7 @@ export function ThreadGitPanel({
     }
   }, []);
 
-  const selectedCopyForWrite = context?.workingCopies.find(item => item.id === selected);
+  const selectedCopyForWrite = allContextWorkingCopies(context).find(item => item.id === selected);
   const gitWriteState = useGitWrite(threadId, selected, deviceId, running, refresh, {
     offline: isOffline,
     onStatus: applyWriteStatus,
@@ -671,12 +666,15 @@ export function ThreadGitPanel({
 
   const effectiveContext = useMemo<ThreadWorkingContext | null>(() => {
     if (!context) return null;
-    if (runtimeMissingIds.size === 0) return context;
+    const merged = allContextWorkingCopies(context);
+    const workingCopies = runtimeMissingIds.size === 0
+      ? merged
+      : merged.map(copy => (
+        runtimeMissingIds.has(copy.id) ? { ...copy, exists: false } : copy
+      ));
     return {
       ...context,
-      workingCopies: context.workingCopies.map(copy => (
-        runtimeMissingIds.has(copy.id) ? { ...copy, exists: false } : copy
-      )),
+      workingCopies,
     };
   }, [context, runtimeMissingIds]);
 
@@ -1860,9 +1858,11 @@ export function ThreadGitPanel({
     && !diffMatchesTarget;
   const showingDiffSkeleton = !activeDiff && !error && !isOffline && (contentLoading || diffPendingTarget);
 
+  const workspaceIsGit = isWorkspaceGitRepo(effectiveContext, repoGroups);
+  const showRepoMenu = repoGroups.length > 1 || (repoGroups.length === 1 && !workspaceIsGit);
   const singleRepoAndDir = Boolean(
     activeRepo
-      && repoGroups.length <= 1
+      && !showRepoMenu
       && (canForgetMissing && !isOffline ? activeRepo.copies : activeRepo.existingCopies).length <= 1,
   );
   const isBlockedState = Boolean(
@@ -1891,6 +1891,8 @@ export function ThreadGitPanel({
                 groups={repoGroups}
                 activeRepo={activeRepo}
                 activeEntry={activeEntry}
+                workspacePath={effectiveContext?.workspacePath ?? effectiveContext?.configuredCwd}
+                workspaceIsGitRepo={workspaceIsGit}
                 canForgetMissing={canForgetMissing && !isOffline}
                 forgettingId={forgettingId}
                 onSelectCopy={selectCopy}
@@ -2020,7 +2022,11 @@ export function ThreadGitPanel({
                   </span>
                 )}
                 {workingCopy.source !== 'configured' && (
-                  <span className="thread-git-tag">{translate(SOURCE_KEY[workingCopy.source] ?? 'workbench.gitSourceConfigured')}</span>
+                  <span className="thread-git-tag">
+                    {workingCopy.source === 'workspace'
+                      ? gt('workspaceRepoSource')
+                      : translate(SOURCE_KEY[workingCopy.source] ?? 'workbench.gitSourceConfigured')}
+                  </span>
                 )}
               </dd>
             </>
@@ -2061,7 +2067,7 @@ export function ThreadGitPanel({
         </div>
       )}
 
-      {!context?.workingCopies.length && !loading && !error && (
+      {!effectiveContext?.workingCopies.length && !loading && !error && (
         <p className="thread-git-empty is-page">{translate('workbench.gitNoRepository')}</p>
       )}
       {!workingCopy && loading && (

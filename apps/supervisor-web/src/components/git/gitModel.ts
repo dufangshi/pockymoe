@@ -567,6 +567,7 @@ export interface RepositoryGroup {
   name: string;
   path: string;
   isWorkspace: boolean;
+  inWorkspace: boolean;
   hasExisting: boolean;
   copies: WorkingCopyEntry[];
   existingCopies: WorkingCopyEntry[];
@@ -648,10 +649,48 @@ function parseTimestampMs(iso: string | null | undefined): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
+function normalizeSlashPath(raw: string): string {
+  return raw.replace(/\\/g, '/').replace(/\/+$/, '');
+}
+
+function isSameOrChildPath(candidate: string, ancestor: string): boolean {
+  if (!candidate || !ancestor) return false;
+  return candidate === ancestor || candidate.startsWith(`${ancestor}/`);
+}
+
+function isDirectWorkspaceSubRepo(repoPath: string, normWorkspace: string): boolean {
+  if (!normWorkspace) return false;
+  const normRepo = normalizeSlashPath(repoPath);
+  const prefix = `${normWorkspace}/`;
+  if (!normRepo.startsWith(prefix) || normRepo.length <= prefix.length) return false;
+  const segments = normRepo.slice(prefix.length).split('/');
+  return !segments.some(seg => !seg || seg.startsWith('.') || seg === 'node_modules');
+}
+
+/**
+ * Combine the thread's associated working copies with any additional Git
+ * repositories discovered directly inside the workspace folder, deduped by ID.
+ */
+export function allContextWorkingCopies(context: ThreadWorkingContext | null): WorkingCopy[] {
+  if (!context) return [];
+  const extras = context.workspaceRepositories ?? [];
+  if (extras.length === 0) return context.workingCopies;
+  const seen = new Set(context.workingCopies.map(copy => copy.id));
+  const merged = [...context.workingCopies];
+  for (const repo of extras) {
+    if (seen.has(repo.id)) continue;
+    seen.add(repo.id);
+    merged.push(repo);
+  }
+  return merged;
+}
+
 /**
  * Group a thread's working copies by repository for the explicit Repository /
  * Working directory header controls:
- * - Workspace's repository first (marked), other repositories after by recency.
+ * - Workspace's repository first (only when the workspace folder itself is a Git
+ *   repository), then repositories inside the workspace folder, then other
+ *   external repositories touched by this thread.
  * - Inside each repository: thread's default checkout first, then by last use;
  *   checkouts whose directory no longer exists go last (or are hidden when
  *   `includeMissing` is false).
@@ -665,7 +704,8 @@ export function buildWorkingCopyGroups(
     includeMissing?: boolean | undefined;
   } = {},
 ): RepositoryGroup[] {
-  if (!context || context.workingCopies.length === 0) return [];
+  const allCopies = allContextWorkingCopies(context);
+  if (!context || allCopies.length === 0) return [];
   const {
     dirtyCounts,
     lastSelectedAt,
@@ -682,27 +722,41 @@ export function buildWorkingCopyGroups(
   }
 
   const byRepo = new Map<string, WorkingCopy[]>();
-  for (const copy of context.workingCopies) {
+  for (const copy of allCopies) {
     const list = byRepo.get(copy.repositoryId);
     if (list) list.push(copy);
     else byRepo.set(copy.repositoryId, [copy]);
   }
 
-  const primaryCopy = context.primaryWorkingCopyId
-    ? context.workingCopies.find(c => c.id === context.primaryWorkingCopyId)
-    : undefined;
-  const normConfigured = context.configuredCwd.replace(/\\/g, '/').replace(/\/+$/, '');
-  const workspaceRepoId = primaryCopy?.repositoryId
-    ?? context.workingCopies.find(c => {
-      const normPath = c.path.replace(/\\/g, '/').replace(/\/+$/, '');
-      return normConfigured === normPath || normConfigured.startsWith(`${normPath}/`);
-    })?.repositoryId
-    ?? context.workingCopies[0]?.repositoryId
-    ?? '';
+  const repoInfos = new Map<string, { path: string; name: string }>();
+  for (const [repositoryId, rawCopies] of byRepo) {
+    repoInfos.set(repositoryId, inferRepositoryMainPath(rawCopies));
+  }
+
+  const normWorkspace = normalizeSlashPath(context.workspacePath ?? context.configuredCwd);
+  let workspaceRepoId = '';
+  if (context.workspaceIsGitRepo === false) {
+    workspaceRepoId = '';
+  } else if (context.workspaceRepositoryId) {
+    workspaceRepoId = context.workspaceRepositoryId;
+  } else if (normWorkspace) {
+    // Fallback for older devices that omit `workspaceIsGitRepo` / `workspaceRepositoryId`:
+    // only mark a repository as "Workspace" when the workspace folder itself sits at or
+    // inside that repository (never fall back to the first observed or deleted copy).
+    for (const [repositoryId, rawCopies] of byRepo) {
+      const info = repoInfos.get(repositoryId)!;
+      const matchesCopy = rawCopies.some(copy => isSameOrChildPath(normWorkspace, normalizeSlashPath(copy.path)));
+      const matchesMain = isSameOrChildPath(normWorkspace, normalizeSlashPath(info.path));
+      if (matchesCopy || matchesMain) {
+        workspaceRepoId = repositoryId;
+        break;
+      }
+    }
+  }
 
   const groups: RepositoryGroup[] = [];
   for (const [repositoryId, rawCopies] of byRepo) {
-    const repoInfo = inferRepositoryMainPath(rawCopies);
+    const repoInfo = repoInfos.get(repositoryId)!;
     const repoDefaultBranch = rawCopies.find(c => c.defaultBranch)?.defaultBranch
       ?? (graphDefaultBranch?.repositoryId === repositoryId ? graphDefaultBranch.branch : null)
       ?? null;
@@ -711,7 +765,7 @@ export function buildWorkingCopyGroups(
     for (const copy of rawCopies) {
       const exists = copy.exists !== false;
       if (!exists && !includeMissing) continue;
-      const isPrimary = copy.id === context.primaryWorkingCopyId;
+      const isPrimary = exists && copy.id === context.primaryWorkingCopyId;
       const { label: branchLabel, detached } = formatCopyBranchLabel(copy);
       const lastUsedMs = Math.max(
         lastSelectedAt?.get(copy.id) ?? 0,
@@ -753,12 +807,16 @@ export function buildWorkingCopyGroups(
 
     const ordered = [...existingCopies, ...missingCopies];
     const groupLastUsed = ordered.reduce((max, item) => Math.max(max, item.lastUsedMs), 0);
+    const isWorkspace = Boolean(workspaceRepoId && repositoryId === workspaceRepoId);
+    const inWorkspace = !isWorkspace
+      && (rawCopies.some(copy => copy.source === 'workspace') || isDirectWorkspaceSubRepo(repoInfo.path, normWorkspace));
 
     groups.push({
       repositoryId,
       name: repoInfo.name,
       path: repoInfo.path,
-      isWorkspace: repositoryId === workspaceRepoId,
+      isWorkspace,
+      inWorkspace,
       hasExisting: existingCopies.length > 0,
       copies: ordered,
       existingCopies,
@@ -769,10 +827,57 @@ export function buildWorkingCopyGroups(
 
   groups.sort((a, b) => {
     if (a.isWorkspace !== b.isWorkspace) return a.isWorkspace ? -1 : 1;
+    if (a.inWorkspace !== b.inWorkspace) return a.inWorkspace ? -1 : 1;
     if (a.hasExisting !== b.hasExisting) return a.hasExisting ? -1 : 1;
     if (a.lastUsedMs !== b.lastUsedMs) return b.lastUsedMs - a.lastUsedMs;
     return a.name.localeCompare(b.name);
   });
 
   return groups;
+}
+
+export function isWorkspaceGitRepo(
+  context: ThreadWorkingContext | null,
+  groups: readonly RepositoryGroup[],
+): boolean {
+  if (context?.workspaceIsGitRepo !== undefined) return context.workspaceIsGitRepo;
+  return groups.some(group => group.isWorkspace);
+}
+
+/**
+ * Choose which working copy the Git panel should display:
+ * - Preserves an explicit current selection while it remains in context.
+ * - Otherwise prefers the live primary working copy, then the first existing
+ *   working copy in grouped order (never defaulting to a deleted directory when
+ *   an existing copy is available).
+ */
+export function selectDefaultWorkingCopyId(
+  context: ThreadWorkingContext,
+  currentSelectedId: string,
+  options: {
+    groups?: readonly RepositoryGroup[] | undefined;
+    runtimeMissingIds?: ReadonlySet<string> | undefined;
+  } = {},
+): string {
+  const copies = allContextWorkingCopies(context);
+  if (copies.length === 0) return '';
+  const isExisting = (copy: WorkingCopy) =>
+    copy.exists !== false && !options.runtimeMissingIds?.has(copy.id);
+
+  if (currentSelectedId && copies.some(copy => copy.id === currentSelectedId)) {
+    return currentSelectedId;
+  }
+
+  if (context.primaryWorkingCopyId) {
+    const primary = copies.find(copy => copy.id === context.primaryWorkingCopyId && isExisting(copy));
+    if (primary) return primary.id;
+  }
+
+  const groups = options.groups ?? buildWorkingCopyGroups(context, { includeMissing: true });
+  for (const group of groups) {
+    const firstExisting = group.existingCopies.find(entry => isExisting(entry.copy));
+    if (firstExisting) return firstExisting.copy.id;
+  }
+
+  return copies.find(isExisting)?.id ?? groups[0]?.copies[0]?.copy.id ?? copies[0]?.id ?? '';
 }
