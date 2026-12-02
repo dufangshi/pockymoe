@@ -19,6 +19,7 @@ export function FormDialog({
   focusCancel = false,
   onRestoreFocus,
   secondary = false,
+  fullScreenOnPhone = false,
 }: {
   title: string;
   description?: string;
@@ -30,6 +31,8 @@ export function FormDialog({
   onRestoreFocus?: () => void;
   /** A thread window: bottom sheet on phones, centered dialog on desktop. */
   secondary?: boolean;
+  /** Fill the full visual viewport on phones instead of leaving a top sheet gap. */
+  fullScreenOnPhone?: boolean;
   children: ReactNode;
   onClose: () => void;
   busy?: boolean;
@@ -49,7 +52,7 @@ export function FormDialog({
         onOpenAutoFocus={event => {
           if (focusCancel) { event.preventDefault(); content.current?.querySelector<HTMLButtonElement>('[data-dialog-cancel]')?.focus(); }
         }}
-        className={`host-dialog ${secondary ? 'host-secondary-window' : ''} ${className ?? ''} !z-[130] !max-h-[calc(var(--sheet-height,100dvh)-2rem)] !overflow-y-auto !overscroll-contain`}
+        className={`host-dialog ${secondary ? 'host-secondary-window' : ''} ${className ?? ''} !z-[130] ${fullScreenOnPhone ? 'max-sm:!h-[var(--sheet-height,100dvh)] max-sm:!max-h-[var(--sheet-height,100dvh)] sm:!max-h-[calc(var(--sheet-height,100dvh)-2rem)]' : '!max-h-[calc(var(--sheet-height,100dvh)-2rem)]'} !overflow-y-auto !overscroll-contain`}
         {...(sheet ? { style: sheet } : {})}
         overlayClassName={`!z-[129] ${secondary ? 'host-secondary-window-overlay' : ''}`}
         {...(!description ? { 'aria-describedby': undefined } : {})}

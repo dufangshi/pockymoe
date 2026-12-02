@@ -303,8 +303,8 @@ mod tests {
 
         let (status, body) = post(&state, json!({"agentId": "no-such-harness"})).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
-        // The custom ACP agent and Gemini CLI have no checked sign-in command.
-        for agent in ["custom", "gemini"] {
+        // The custom ACP agent and DeepSeek Harness have no checked sign-in command.
+        for agent in ["custom", "deepseek"] {
             let (status, body) = post(&state, json!({"agentId": agent})).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{agent}: {body}");
             assert_eq!(body["code"], "no_sign_in_command", "{body}");
