@@ -1232,6 +1232,7 @@ async fn indexed_source() -> (Api, Arc<plane::index::Index>, Arc<Mutex<Vec<Reque
     )
     .unwrap();
     api.fetch(0, 0, 100).await.unwrap();
+    upkeep_all(&api).await;
     (
         Api {
             _dir: dir,
@@ -1242,6 +1243,18 @@ async fn indexed_source() -> (Api, Arc<plane::index::Index>, Arc<Mutex<Vec<Reque
         index,
         log,
     )
+}
+
+/// Index upkeep until nothing is due (each call is one bounded slice).
+async fn upkeep_all(api: &plane::api::PlaneApi) {
+    for _ in 0..50 {
+        let before = api.status()["requestsLastCycle"].as_u64();
+        api.upkeep().await;
+        if api.status()["requestsLastCycle"].as_u64() == before {
+            return;
+        }
+    }
+    panic!("upkeep did not finish");
 }
 
 fn idents(index: &plane::index::Index) -> Vec<String> {
@@ -1314,6 +1327,7 @@ async fn the_index_syncs_follows_polls_and_drops_deleted_items() {
     }
     let before = log.lock().unwrap().len();
     a.poll().await; // an hour later: reconciliation is due
+    upkeep_all(&a.api).await;
     assert_eq!(idents(&index), ["PROJ-1", "PROJ-2"]);
     assert_eq!(
         index.by_identifier("PROJ-1").unwrap().unwrap().modules,
@@ -1336,6 +1350,111 @@ async fn the_index_syncs_follows_polls_and_drops_deleted_items() {
         ),
         "ids the index knows need no full listing"
     );
+
+    // A project the key can no longer read leaves the index at the next poll.
+    a.data.lock().unwrap().forbidden = Some(PROJECT.into());
+    a.poll().await;
+    assert!(idents(&index).is_empty());
+}
+
+/// An API source with an index whose upkeep runs on its own (no poll).
+fn upkeep_source(dir: &Path, url: String, index: Arc<plane::index::Index>) -> plane::api::PlaneApi {
+    plane::api::PlaneApi::new(
+        plane::api::ApiConfig {
+            base_url: url,
+            workspace: "acme".into(),
+            api_key: KEY.into(),
+            projects: vec![PROJECT.into()],
+            poll_seconds: 10,
+            requests_per_minute: 600,
+            dir: dir.into(),
+            max_pages: 20,
+            index: Some(index),
+            reconcile_seconds: 1800,
+        },
+        poll::system_clock(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn upkeep_is_bounded_per_cycle_and_resumes_where_it_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = Arc::new(Mutex::new(PlaneData {
+        key: KEY.into(),
+        ..Default::default()
+    }));
+    for i in 1..=260 {
+        data.lock()
+            .unwrap()
+            .items
+            .push(indexed_item(i, "2026-11-20T10:00:00Z", &[], None));
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let url = plane_api(data, log.clone()).await;
+    let index = Arc::new(plane::index::Index::open(dir.path()).unwrap());
+    let api = upkeep_source(dir.path(), url.clone(), index.clone());
+    api.upkeep().await;
+    assert_eq!(
+        log.lock().unwrap().len(),
+        plane::api::UPKEEP_REQUESTS,
+        "one slice: who \"me\" is, then pages of the full listing"
+    );
+    assert_eq!(index.all().unwrap().len(), 200, "4 pages of 50");
+    assert_eq!(index.status().unwrap()["projectsSynced"], 0);
+    let job = index.job(PROJECT).unwrap().unwrap();
+    assert_eq!(job.phase, plane::index::Phase::Full);
+    assert!(job.cursor.is_some(), "the listing continues from its page");
+    // A new instance (a restart) continues from the saved page.
+    let api = upkeep_source(dir.path(), url, index.clone());
+    api.upkeep().await;
+    assert_eq!(index.all().unwrap().len(), 260);
+    assert_eq!(index.status().unwrap()["projectsSynced"], 1);
+    assert!(
+        index.job(PROJECT).unwrap().is_none(),
+        "done: the modules were read too"
+    );
+    let pages: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            r.query.contains_key("expand")
+                && r.query.get("order_by").map(String::as_str) == Some("created_at")
+        })
+        .map(|r| r.query.get("cursor").cloned().unwrap_or_default())
+        .collect();
+    assert_eq!(pages.len(), 6, "no page read twice: {pages:?}");
+}
+
+#[tokio::test]
+async fn a_full_listing_too_large_for_one_page_is_read_in_smaller_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = Arc::new(Mutex::new(PlaneData {
+        key: KEY.into(),
+        ..Default::default()
+    }));
+    let long = format!("<p>{}</p>", "x".repeat(90_000));
+    for i in 1..=60 {
+        let mut item = indexed_item(i, "2026-11-20T10:00:00Z", &[], None);
+        item["description_html"] = json!(long);
+        data.lock().unwrap().items.push(item);
+    }
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let url = plane_api(data, log.clone()).await;
+    let index = Arc::new(plane::index::Index::open(dir.path()).unwrap());
+    let api = upkeep_source(dir.path(), url, index.clone());
+    upkeep_all(&api).await;
+    assert_eq!(index.all().unwrap().len(), 60);
+    assert_eq!(index.status().unwrap()["projectsSynced"], 1);
+    let sizes: Vec<String> = log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.query.contains_key("expand"))
+        .map(|r| r.query["per_page"].clone())
+        .collect();
+    assert_eq!(sizes, ["50", "25", "25", "25"], "{sizes:?}");
 }
 
 #[tokio::test]
@@ -1507,6 +1626,10 @@ async fn the_plugin_answers_queries_from_its_index() {
         "{text}"
     );
     assert!(!text.contains('\u{202e}'));
+    assert_eq!(shown["untrusted"], plane::query::DATA_HEADER);
+    let json_answer = action(&s, "query", json!({})).await.unwrap();
+    assert_eq!(json_answer["untrusted"], plane::query::DATA_HEADER);
+    assert_eq!(json_answer["index"]["projectsSynced"], 1);
     let missing = action(&s, "show", json!({"identifier": "PROJ-99"}))
         .await
         .unwrap_err()
@@ -1515,6 +1638,32 @@ async fn the_plugin_answers_queries_from_its_index() {
     assert!(action(&s, "show", json!({"identifier": "rm -rf"}))
         .await
         .is_err());
+
+    // A project taken off the allowlist is not answered for, even before the
+    // next poll drops it; another workspace is not answered from this copy.
+    let other = "11111111-0000-0000-0000-00000000000b";
+    save_settings(
+        &s,
+        json!({"source": "api", "connectionId": id, "workspace": "acme", "projects": [other],
+            "apiPollSeconds": 10, "apiRequestsPerMinute": 600}),
+    );
+    assert_eq!(action(&s, "query", json!({})).await.unwrap()["total"], 0);
+    assert!(action(&s, "show", json!({"identifier": "PROJ-2"}))
+        .await
+        .is_err());
+    save_settings(
+        &s,
+        json!({"source": "api", "connectionId": id, "workspace": "other", "projects": [PROJECT],
+            "apiPollSeconds": 10, "apiRequestsPerMinute": 600}),
+    );
+    let moved = action(&s, "query", json!({}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        moved.contains("being rebuilt") || moved.contains("being built"),
+        "{moved}"
+    );
 
     // The bridge source cannot answer.
     let feed_id = save_connection(&s, "plane_feed", "https://bridge.example.com", TOKEN);

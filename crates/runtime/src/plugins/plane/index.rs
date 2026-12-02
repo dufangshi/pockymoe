@@ -197,6 +197,39 @@ type ProjectRow = (
     Option<String>,
 );
 
+/// What a project's upkeep does next; one Plane request a step, kept in the
+/// index so upkeep resumes where it stopped (docs/plane.md#the-index).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Phase {
+    /// Ids only: deletions, and whether a full listing is needed.
+    #[default]
+    Ids,
+    /// Every item with its fields.
+    Full,
+    /// The project's modules.
+    Modules,
+    /// The items of `modules[module]`.
+    Members,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub phase: Phase,
+    #[serde(default)]
+    pub cursor: Option<String>,
+    #[serde(default)]
+    pub pages: usize,
+    /// Items per page of the full listing (smaller after a too-large page).
+    #[serde(default)]
+    pub per_page: usize,
+    #[serde(default)]
+    pub modules: Vec<(String, String)>,
+    #[serde(default)]
+    pub module: usize,
+}
+
 pub struct Index {
     pub path: PathBuf,
     conn: Mutex<Connection>,
@@ -228,7 +261,11 @@ impl Index {
              CREATE TABLE IF NOT EXISTS modules(id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
                  name TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS item_modules(item_id TEXT NOT NULL, module_id TEXT NOT NULL,
-                 PRIMARY KEY(item_id, module_id));",
+                 PRIMARY KEY(item_id, module_id));
+             CREATE TABLE IF NOT EXISTS job_ids(project_id TEXT NOT NULL, id TEXT NOT NULL,
+                 PRIMARY KEY(project_id, id));
+             CREATE TABLE IF NOT EXISTS job_members(project_id TEXT NOT NULL, module_id TEXT NOT NULL,
+                 item_id TEXT NOT NULL, PRIMARY KEY(project_id, module_id, item_id));",
         )?;
         Ok(Self {
             path,
@@ -267,10 +304,95 @@ impl Index {
         self.with(|c| {
             c.execute_batch(
                 "DELETE FROM items; DELETE FROM projects; DELETE FROM modules;
-                 DELETE FROM item_modules; DELETE FROM meta;",
+                 DELETE FROM item_modules; DELETE FROM meta; DELETE FROM job_ids;
+                 DELETE FROM job_members;",
             )
         })?;
         self.set_meta("source", source_key)
+    }
+
+    /// The Plane instance and workspace the index belongs to.
+    pub fn source(&self) -> Result<Option<String>> {
+        self.meta("source")
+    }
+
+    /// The project's unfinished upkeep, if any.
+    pub fn job(&self, project: &str) -> Result<Option<Job>> {
+        Ok(self
+            .meta(&format!("job:{project}"))?
+            .and_then(|raw| serde_json::from_str(&raw).ok()))
+    }
+
+    pub fn set_job(&self, project: &str, job: &Job) -> Result<()> {
+        self.set_meta(&format!("job:{project}"), &serde_json::to_string(job)?)
+    }
+
+    /// Projects with unfinished upkeep.
+    pub fn jobs(&self) -> Result<Vec<String>> {
+        self.with(|c| {
+            c.prepare("SELECT substr(key, 5) FROM meta WHERE key LIKE 'job:%' ORDER BY key")?
+                .query_map([], |r| r.get(0))?
+                .collect()
+        })
+    }
+
+    pub fn clear_job(&self, project: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM meta WHERE key=?1", [format!("job:{project}")])?;
+            c.execute("DELETE FROM job_ids WHERE project_id=?1", [project])?;
+            c.execute("DELETE FROM job_members WHERE project_id=?1", [project])
+                .map(|_| ())
+        })
+    }
+
+    /// Ids a listing in progress has seen.
+    pub fn job_ids_add(&self, project: &str, ids: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        for id in ids {
+            tx.execute(
+                "INSERT OR IGNORE INTO job_ids(project_id,id) VALUES(?1,?2)",
+                params![project, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn job_ids(&self, project: &str) -> Result<HashSet<String>> {
+        self.with(|c| {
+            c.prepare("SELECT id FROM job_ids WHERE project_id=?1")?
+                .query_map([project], |r| r.get(0))?
+                .collect()
+        })
+    }
+
+    pub fn job_ids_clear(&self, project: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM job_ids WHERE project_id=?1", [project])
+                .map(|_| ())
+        })
+    }
+
+    pub fn job_members_add(&self, project: &str, module: &str, items: &[String]) -> Result<()> {
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        for item in items {
+            tx.execute(
+                "INSERT OR IGNORE INTO job_members(project_id,module_id,item_id) VALUES(?1,?2,?3)",
+                params![project, module, item],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn job_members(&self, project: &str, module: &str) -> Result<Vec<String>> {
+        self.with(|c| {
+            c.prepare("SELECT item_id FROM job_members WHERE project_id=?1 AND module_id=?2")?
+                .query_map([project, module], |r| r.get(0))?
+                .collect()
+        })
     }
 
     /// Insert or replace items; an item already stored with a later
@@ -412,7 +534,7 @@ impl Index {
     pub fn retain_projects(&self, projects: &[String]) -> Result<()> {
         let keep: HashSet<&str> = projects.iter().map(String::as_str).collect();
         let stored: Vec<String> = self.with(|c| {
-            c.prepare("SELECT DISTINCT project_id FROM items UNION SELECT id FROM projects")?
+            c.prepare("SELECT DISTINCT project_id FROM items UNION SELECT id FROM projects UNION SELECT DISTINCT project_id FROM job_ids UNION SELECT substr(key, 5) FROM meta WHERE key LIKE 'job:%'")?
                 .query_map([], |r| r.get(0))?
                 .collect()
         })?;
@@ -425,6 +547,7 @@ impl Index {
     pub fn remove_project(&self, project: &str) -> Result<()> {
         let ids: Vec<String> = self.ids(project)?.into_iter().collect();
         self.remove(&ids)?;
+        self.clear_job(project)?;
         self.with(|c| {
             c.execute("DELETE FROM projects WHERE id=?1", [project])?;
             c.execute("DELETE FROM modules WHERE project_id=?1", [project])

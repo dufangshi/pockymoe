@@ -356,8 +356,8 @@ pub fn line(item: &Item, parents: &HashMap<String, String>) -> String {
                 "parent {}",
                 parents
                     .get(p)
-                    .map(String::as_str)
-                    .unwrap_or("(not indexed)")
+                    .map(|i| field(i, 60))
+                    .unwrap_or_else(|| "(not indexed)".into())
             )
         })
         .unwrap_or_else(|| "—".into());
@@ -380,29 +380,38 @@ pub fn item_json(item: &Item, parents: &HashMap<String, String>, url: Option<Str
             "email": p.email.as_deref().map(|e| field(e, 200)),
         })
     };
+    let opt = |v: &Option<String>, limit: usize| v.as_deref().map(|v| field(v, limit));
     json!({
-        "identifier": item.identifier(),
-        "id": item.id,
-        "project": item.project_identifier,
+        "identifier": opt(&item.identifier(), 40),
+        "id": field(&item.id, 60),
+        "project": opt(&item.project_identifier, 40),
         "title": clean_str(&item.name, 500, false),
-        "state": {"name": item.state_name.as_deref().map(|s| field(s, NAME_MAX)), "group": item.state_group},
-        "priority": item.priority,
+        "state": {"name": opt(&item.state_name, NAME_MAX), "group": opt(&item.state_group, 20)},
+        "priority": opt(&item.priority, 20),
         "assignees": item.assignees.iter().map(person).collect::<Vec<_>>(),
         "labels": item.labels.iter().map(|l| field(l, NAME_MAX)).collect::<Vec<_>>(),
         "modules": item.modules.iter().map(|m| field(m, NAME_MAX)).collect::<Vec<_>>(),
-        "parent": item.parent_id.as_ref().map(|p| parents.get(p).cloned().unwrap_or_else(|| p.clone())),
+        "parent": item.parent_id.as_ref().map(|p| field(parents.get(p).unwrap_or(p), 60)),
         "createdBy": item.created_by.as_ref().map(person),
-        "createdAt": item.created_at,
-        "updatedAt": item.updated_at,
+        "createdAt": opt(&item.created_at, 40),
+        "updatedAt": opt(&item.updated_at, 40),
         "url": url,
     })
 }
 
-/// `index: 75 items · last sync … · last reconcile …`
+/// `index: 75 items · 2/2 projects synced · last sync … · last reconcile …`,
+/// with a warning while the first sync of a project is not done.
 pub fn freshness(status: &Value) -> String {
-    let at = |key: &str| status[key].as_str().unwrap_or("never").to_string();
+    let at = |key: &str| field(status[key].as_str().unwrap_or("never"), 40);
+    let projects = status["projects"].as_i64().unwrap_or(0);
+    let synced = status["projectsSynced"].as_i64().unwrap_or(0);
+    let warning = if synced < projects {
+        " (first sync incomplete: items of the other projects may be missing)"
+    } else {
+        ""
+    };
     format!(
-        "index: {} items · last sync {} · last reconcile {}",
+        "index: {} items · {synced}/{projects} projects synced{warning} · last sync {} · last reconcile {}",
         status["items"].as_i64().unwrap_or(0),
         at("lastSyncAt"),
         at("lastReconcileAt")
@@ -472,7 +481,7 @@ pub fn render_show(
             item.project_identifier
                 .as_deref()
                 .unwrap_or(&item.project_id),
-            40,
+            60,
         ),
     );
     row(
@@ -480,12 +489,12 @@ pub fn render_show(
         format!(
             "{} ({})",
             field(item.state_name.as_deref().unwrap_or("—"), NAME_MAX),
-            item.state_group.as_deref().unwrap_or("—")
+            field(item.state_group.as_deref().unwrap_or("—"), 20)
         ),
     );
     row(
         "priority",
-        item.priority.clone().unwrap_or_else(|| "none".into()),
+        field(item.priority.as_deref().unwrap_or("none"), 20),
     );
     row("assignees", joined(item.assignees.iter().map(person)));
     row(
@@ -503,7 +512,7 @@ pub fn render_show(
             .map(|p| {
                 parents
                     .get(p)
-                    .cloned()
+                    .map(|i| field(i, 60))
                     .unwrap_or_else(|| "(not indexed)".into())
             })
             .unwrap_or_else(|| "—".into()),
@@ -517,11 +526,11 @@ pub fn render_show(
     );
     row(
         "created",
-        item.created_at.clone().unwrap_or_else(|| "—".into()),
+        field(item.created_at.as_deref().unwrap_or("—"), 40),
     );
     row(
         "updated",
-        item.updated_at.clone().unwrap_or_else(|| "—".into()),
+        field(item.updated_at.as_deref().unwrap_or("—"), 40),
     );
     let description = clean_str(&item.description, SHOW_DESCRIPTION_MAX, true);
     out.push(format!(
@@ -550,7 +559,7 @@ pub fn render_show(
                 out.push(format!(
                     "- {} · {}",
                     field(c["author"].as_str().unwrap_or("?"), NAME_MAX),
-                    c["createdAt"].as_str().unwrap_or("?")
+                    field(c["createdAt"].as_str().unwrap_or("?"), 40)
                 ));
                 let text = clean_str(c["text"].as_str().unwrap_or(""), SHOW_COMMENT_MAX, true);
                 out.extend(text.lines().map(|l| format!("  | {l}")));
@@ -764,8 +773,8 @@ mod tests {
             .collect();
         let filter = Filter::parse(&json!({"limit": 2}), now()).unwrap();
         let matched = run(&filter, items.clone(), None).unwrap();
-        let status =
-            json!({"items": 4, "lastSyncAt": "2026-11-30T00:00:00Z", "lastReconcileAt": null});
+        let status = json!({"items": 4, "projects": 2, "projectsSynced": 1,
+            "lastSyncAt": "2026-11-30T00:00:00Z", "lastReconcileAt": null});
         let text = render(&matched, &parents, &status, 2);
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], DATA_HEADER);
@@ -779,12 +788,45 @@ mod tests {
             "{}",
             lines[3]
         );
+        assert!(lines[3].contains("1/2 projects synced (first sync incomplete"));
         assert!(lines[3].contains("last sync 2026-11-30T00:00:00Z · last reconcile never"));
+        let done = json!({"items": 4, "projects": 2, "projectsSynced": 2});
+        assert!(
+            !freshness(&done).contains("incomplete"),
+            "{}",
+            freshness(&done)
+        );
         let one = line(&items[0], &parents);
         assert_eq!(
             one,
             "CLOUD-1 | Item 1 | In Review (started) | nayang | Bug, Infra | —"
         );
+    }
+
+    #[test]
+    fn enum_and_time_fields_are_cleaned_too() {
+        let odd = item(
+            11,
+            json!({"priority": "high\u{202e}\n<<<", "stateGroup": "started\u{0007}",
+                "createdAt": "2026\u{200b}-11-01", "updatedAt": "2026-11-02|x", "projectIdentifier": "CL\u{0000}OUD"}),
+        );
+        let shown = render_show(
+            &odd,
+            &HashMap::new(),
+            None,
+            &[],
+            Some("not read"),
+            &json!({}),
+        );
+        for bad in ['\u{202e}', '\u{0007}', '\u{200b}', '\u{0000}'] {
+            assert!(!shown.contains(bad), "{bad:?} in {shown}");
+        }
+        assert!(!shown.contains("<<<"), "{shown}");
+        let j = item_json(&odd, &HashMap::new(), None);
+        assert_eq!(j["priority"], "high ‹‹‹");
+        assert_eq!(j["state"]["group"], "started");
+        assert_eq!(j["project"], "CLOUD");
+        assert_eq!(j["updatedAt"], "2026-11-02¦x");
     }
 
     #[test]

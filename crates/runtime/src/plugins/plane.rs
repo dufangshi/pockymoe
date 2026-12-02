@@ -386,6 +386,10 @@ struct Inner {
     index: Mutex<Option<Arc<Index>>>,
 }
 
+/// What a query reads: the index, its status, the browse URL prefix and the
+/// project allowlist (empty: every project).
+type QueryScope = (Arc<Index>, Value, Option<String>, Vec<String>);
+
 #[derive(Default)]
 pub struct PlanePlugin {
     inner: Arc<Inner>,
@@ -530,6 +534,13 @@ impl Inner {
                         .run()
                         .await;
                         drop(guard);
+                        // Index upkeep after the cycle's deliveries, bounded and
+                        // never holding the source during a request.
+                        if matches!(outcome, Ok(Outcome::Ok(_))) {
+                            if let Some(api) = source.as_api() {
+                                api.upkeep().await;
+                            }
+                        }
                         outcome
                     };
                     match outcome {
@@ -689,7 +700,7 @@ impl PlanePlugin {
     }
 
     /// The index queries read, or why there is none to read.
-    fn query_index(&self, s: &Supervisor) -> Result<(Arc<Index>, Value, Option<String>)> {
+    fn query_index(&self, s: &Supervisor) -> Result<QueryScope> {
         ensure!(
             s.plugin_enabled(PLANE_PLUGIN_ID, false),
             "the Plane plugin is off on this device; the owner turns it on in Settings > Plugins > Plane"
@@ -706,24 +717,38 @@ impl PlanePlugin {
             .filter(|c| c.protocol == "plane_api")
             .context("Plane queries need a Plane API connection; the owner has not connected the Plane plugin yet")?;
         let index = self.inner.index(s)?;
+        let workspace = settings["workspace"].as_str().unwrap_or("");
+        // Only a copy of the instance and workspace the plugin reads now.
+        let current = api::source_key_for(&c.base_url, workspace).ok();
+        ensure!(
+            current.is_some() && index.source()? == current,
+            "the Plane work-item index is being rebuilt for the current connection; try again in a minute"
+        );
         let status = index.status()?;
         ensure!(
             status["ready"] == true,
             "the Plane work-item index is still being built (the first full sync runs after connecting); try again in a minute"
         );
-        let workspace = settings["workspace"].as_str().unwrap_or("");
         let base = source::validate_origin(&c.base_url, true)
             .ok()
             .map(|base| format!("{base}/{workspace}/browse"));
-        Ok((index, status, base))
+        let allowed: Vec<String> = settings["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect();
+        Ok((index, status, base, allowed))
     }
 
     /// `query`: work items from the local index that match every filter
     /// (docs/plane.md#querying-work-items). Never asks Plane.
     fn query(&self, s: &Supervisor, input: &Value) -> Result<Value> {
-        let (index, status, browse) = self.query_index(s)?;
+        let (index, status, browse, allowed) = self.query_index(s)?;
         let filter = query::Filter::parse(input, chrono::Utc::now())?;
-        let items = index.all()?;
+        let mut items = index.all()?;
+        // Projects taken off the allowlist since the last poll are not shown.
+        items.retain(|i| allowed.is_empty() || allowed.contains(&i.project_id));
         let parents: std::collections::HashMap<String, String> = items
             .iter()
             .filter_map(|i| Some((i.id.clone(), i.identifier()?)))
@@ -732,12 +757,13 @@ impl PlanePlugin {
         let matched = query::run(&filter, items, me.as_ref())?;
         let url = |i: &index::Item| Some(format!("{}/{}/", browse.as_deref()?, i.identifier()?));
         Ok(json!({
+            "untrusted": query::DATA_HEADER,
             "text": query::render(&matched, &parents, &status, filter.limit),
             "items": matched.items.iter().map(|i| query::item_json(i, &parents, url(i))).collect::<Vec<_>>(),
             "total": matched.total,
             "shown": matched.items.len(),
             "truncated": matched.items.len() < matched.total,
-            "index": {"items": status["items"], "lastSyncAt": status["lastSyncAt"], "lastReconcileAt": status["lastReconcileAt"]},
+            "index": {"items": status["items"], "projects": status["projects"], "projectsSynced": status["projectsSynced"], "lastSyncAt": status["lastSyncAt"], "lastReconcileAt": status["lastReconcileAt"]},
         }))
     }
 
@@ -757,8 +783,10 @@ impl PlanePlugin {
                 })
             })
             .context("identifier must look like PROJ-12")?;
-        let (index, status, browse) = self.query_index(s)?;
-        let mut item = index.by_identifier(&ident)?;
+        let (index, status, browse, allowed) = self.query_index(s)?;
+        let mut item = index
+            .by_identifier(&ident)?
+            .filter(|i| allowed.is_empty() || allowed.contains(&i.project_id));
         let source = self
             .inner
             .cache
@@ -774,7 +802,10 @@ impl PlanePlugin {
                 match api.lookup(&ident, known, Duration::from_secs(10)).await {
                     Ok(lookup) => {
                         if item.is_none() {
-                            item = lookup.item;
+                            // The loop's source may still have the old allowlist.
+                            item = lookup
+                                .item
+                                .filter(|i| allowed.is_empty() || allowed.contains(&i.project_id));
                         }
                         lookup.comments
                     }
@@ -812,9 +843,10 @@ impl PlanePlugin {
             .collect::<Vec<_>>());
         out["commentsNote"] = json!(note);
         Ok(json!({
+            "untrusted": query::DATA_HEADER,
             "text": query::render_show(&item, &parents, url.as_deref(), list, note, &status),
             "item": out,
-            "index": {"items": status["items"], "lastSyncAt": status["lastSyncAt"], "lastReconcileAt": status["lastReconcileAt"]},
+            "index": {"items": status["items"], "projects": status["projects"], "projectsSynced": status["projectsSynced"], "lastSyncAt": status["lastSyncAt"], "lastReconcileAt": status["lastReconcileAt"]},
         }))
     }
 
