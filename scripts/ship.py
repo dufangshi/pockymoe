@@ -153,6 +153,26 @@ def assemble_notes(fragments, summary=None):
     return "\n".join(parts + [CLOSING, ""])
 
 
+# What a runtime release carries to devices. A change only outside these paths
+# (the Web, the shared UI pin, docs, CI) reaches users without a release.
+DEVICE_PATHS = ("crates/", "config/", "skills/", "scripts/setup.sh", "scripts/setup.ps1",
+                "Cargo.toml", "Cargo.lock", "npm/")
+RELAY_ONLY_PATHS = ("crates/relay/",)
+
+
+def device_changes(paths):
+    """Changed paths a runtime release would deliver to devices (relay-only code excluded)."""
+    return sorted(p for p in paths if p and any(p == d or p.startswith(d) for d in DEVICE_PATHS)
+                  and not any(p.startswith(r) for r in RELAY_ONLY_PATHS))
+
+
+def only_version_lines(diff):
+    """True when a unified diff changes nothing but `version = "…"` lines."""
+    changed = [line[1:].strip() for line in diff.splitlines()
+               if line[:1] in "+-" and not line.startswith(("+++", "---"))]
+    return bool(changed) and all(re.fullmatch(r'version = "[^"]+"', line) for line in changed)
+
+
 def failed_checks(rollup):
     """Names of checks that finished without passing."""
     bad = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR"}
@@ -339,6 +359,17 @@ def release(args):
     elif run("git", "merge", "--no-edit", "-q", "origin/main", check=False).returncode != 0:
         run("git", "merge", "--abort", check=False)
         raise Stop("merging origin/main conflicts; merge it on this branch by hand, commit, and run again")
+    last = f"v{latest}"
+    git("fetch", "--force", "-q", "origin", f"refs/tags/{last}:refs/tags/{last}")
+    changed = git("diff", "--name-only", f"{last}...HEAD").split("\n")
+    # A version bump alone (an earlier release merged since) is not a device change.
+    changed = [p for p in changed if not (p in ("Cargo.toml", "Cargo.lock")
+               and only_version_lines(git("diff", "-U0", f"{last}...HEAD", "--", p)))]
+    device = device_changes(changed)
+    if not device and not args.force:
+        raise Stop(f"nothing since {last} changes what devices run (only Web, shared UI, docs or CI): "
+                   "merge it normally, Pages deploys the Web. Release anyway only if the owner asked: --force")
+    say(f"device-side changes since {last}: {len(device)} file(s), e.g. {', '.join(device[:3]) or 'none (--force)'}")
     paths = prepare(version, args.summary)
     git("add", "--", *paths)
     if git("diff", "--cached", "--name-only"):
@@ -366,6 +397,8 @@ def main():
     ship.add_argument("--version", help="release this version instead of the next patch")
     ship.add_argument("--summary", help="headline sentence of the notes, instead of the fragments' Summary lines")
     ship.add_argument("--relay", choices=["auto", "deploy", "skip"], default="auto")
+    ship.add_argument("--force", action="store_true",
+                      help="release although no device-side file changed (only when the owner asked)")
     args = parser.parse_args()
     os.chdir(ROOT)
     try:
