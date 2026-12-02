@@ -27,6 +27,7 @@ mod message_sender;
 mod model_proxy;
 mod notifications;
 mod owner_trust;
+mod plane_cli;
 mod preview_cli;
 mod source_control;
 mod source_control_review;

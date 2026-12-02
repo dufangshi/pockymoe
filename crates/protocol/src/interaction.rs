@@ -63,6 +63,11 @@ pub const THREAD_INTERACTION_GUIDES: &[(&str, &str, &str)] = &[
         include_str!("../../../skills/thread-interaction/guides/models.md"),
     ),
     (
+        "plane",
+        "Find and read Plane work items through this device's Plane plugin",
+        include_str!("../../../skills/thread-interaction/guides/plane.md"),
+    ),
+    (
         "automation",
         "Durable hooks: schedules, completion triggers, scripts",
         include_str!("../../../skills/thread-interaction/guides/automation.md"),
