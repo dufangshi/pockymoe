@@ -243,6 +243,15 @@ impl AgentRuntime for ProtocolRouter {
             backend.configure_context_inspection(state.clone());
         }
     }
+    fn configure_antigravity_auth(
+        &self,
+        state: Arc<crate::antigravity_auth::AntigravityAuthState>,
+    ) {
+        self.acp.configure_antigravity_auth(state.clone());
+        for backend in self.backends.values() {
+            backend.configure_antigravity_auth(state.clone());
+        }
+    }
     async fn inspect_context(
         &self,
         session_id: &str,

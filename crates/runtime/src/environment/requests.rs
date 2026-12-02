@@ -314,6 +314,12 @@ impl EnvironmentManager {
                         target == Path::new("/pockymoe/state/claude/.credentials.json")
                             && source.file_name().is_some_and(|n| n == ".credentials.json")
                     }
+                    CredentialMountPurpose::Antigravity => {
+                        target == Path::new(crate::antigravity_auth::CONTAINER_TOKEN_TARGET)
+                            && source
+                                .file_name()
+                                .is_some_and(|n| n == crate::antigravity_auth::TOKEN_FILE_NAME)
+                    }
                     _ => false,
                 };
             ensure!(target.starts_with("/credentials") && target!=Path::new("/credentials") || native_file,"credential target must be below /credentials; native read-only file slots are the only state exception");
@@ -425,6 +431,22 @@ impl EnvironmentManager {
                         .any(|m| m.proposal.purpose == mount.purpose),
                     "only one mapping per native tool is supported"
                 );
+            } else if mount.purpose == CredentialMountPurpose::Antigravity {
+                ensure!(
+                    native_file,
+                    "Antigravity requires its explicit read-only single-file mount"
+                );
+                ensure!(
+                    mount.environment.is_empty(),
+                    "Antigravity file mount does not take extra credential pointers"
+                );
+                ensure!(
+                    !profile
+                        .credentials
+                        .iter()
+                        .any(|m| m.proposal.purpose == CredentialMountPurpose::Antigravity),
+                    "only one mapping per native tool is supported"
+                );
             }
             profile.credentials.push(ApprovedCredential {
                 proposal: mount.clone(),
@@ -436,6 +458,10 @@ impl EnvironmentManager {
             (
                 profile.authentication.claude,
                 CredentialMountPurpose::Claude,
+            ),
+            (
+                profile.authentication.antigravity,
+                CredentialMountPurpose::Antigravity,
             ),
         ] {
             let mapped = profile
@@ -454,6 +480,14 @@ impl EnvironmentManager {
         }
         if profile.authentication.claude == EnvironmentAuthMode::NativeFile {
             ensure!(["api.anthropic.com","platform.claude.com"].iter().all(|h|egress.iter().any(|e|e==h)),"native Claude requires explicit HTTPS approval for api.anthropic.com and platform.claude.com");
+        }
+        if profile.authentication.antigravity == EnvironmentAuthMode::NativeFile {
+            ensure!(
+                crate::antigravity_auth::EGRESS_HOSTS
+                    .iter()
+                    .all(|h| egress.iter().any(|e| e == h)),
+                "native Antigravity requires explicit HTTPS approval for Google OAuth and Cloud Code endpoints"
+            );
         }
         Ok(profile)
     }
@@ -531,7 +565,10 @@ impl EnvironmentManager {
             "invalid clientRequestId"
         );
         ensure!(
-            matches!(context.harness.as_str(), "codex" | "claude" | "custom"),
+            matches!(
+                context.harness.as_str(),
+                "codex" | "claude" | "antigravity" | "custom"
+            ),
             "unsupported_isolated_harness"
         );
         let input_digest = digest(input)?;
@@ -611,6 +648,9 @@ impl EnvironmentManager {
             }
             if expanded.authentication.claude == EnvironmentAuthMode::NativeFile {
                 authentication.claude = EnvironmentAuthMode::NativeFile;
+            }
+            if expanded.authentication.antigravity == EnvironmentAuthMode::NativeFile {
+                authentication.antigravity = EnvironmentAuthMode::NativeFile;
             }
             credential_mounts.extend(expanded.credential_mounts);
             egress_hosts.extend(expanded.egress_hosts);
@@ -1398,6 +1438,61 @@ mod tests {
             .manager
             .decide_request(&request.id, &request.digest, true)
             .is_err());
+    }
+
+    #[test]
+    fn antigravity_single_file_mount_requires_ro_and_google_egress() {
+        let lab = Lab::new();
+        let source = lab
+            .root
+            .path()
+            .join(crate::antigravity_auth::TOKEN_FILE_NAME);
+        std::fs::write(&source, r#"{"refresh_token":"placeholder"}"#).unwrap();
+
+        let make_input = |read_only: bool, egress_hosts: Vec<String>| {
+            let mut input = lab.input();
+            input.authentication.antigravity = EnvironmentAuthMode::NativeFile;
+            input.egress_hosts = egress_hosts;
+            input.credential_mounts.push(CredentialMountProposal {
+                source: source.to_string_lossy().into_owned(),
+                target: crate::antigravity_auth::CONTAINER_TOKEN_TARGET.into(),
+                read_only,
+                purpose: CredentialMountPurpose::Antigravity,
+                environment: BTreeMap::new(),
+            });
+            input
+        };
+
+        let all_egress: Vec<String> = crate::antigravity_auth::EGRESS_HOSTS
+            .iter()
+            .map(|h| (*h).to_owned())
+            .collect();
+        // RW is forbidden.
+        assert!(lab
+            .manager
+            .propose(
+                &make_input(false, all_egress.clone()),
+                lab.context("thread")
+            )
+            .is_err());
+        // Missing egress host is rejected.
+        assert!(lab
+            .manager
+            .propose(
+                &make_input(true, vec!["oauth2.googleapis.com".into()]),
+                lab.context("thread")
+            )
+            .is_err());
+        // Valid RO single-file mount with exact Google egress passes and binds file identity.
+        let request = lab
+            .manager
+            .propose(&make_input(true, all_egress), lab.context("thread"))
+            .unwrap();
+        assert_eq!(request.spec.credential_mount_kinds, vec!["file"]);
+        assert!(lab
+            .manager
+            .decide_request(&request.id, &request.digest, true)
+            .is_ok());
     }
 
     #[test]

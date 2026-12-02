@@ -209,7 +209,7 @@ pub(crate) fn start(
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<Value, ApiErr> {
-    let (program, args, env) = pockymoe_runtime::management::sign_in_program(def)
+    let (program, args, env) = pockymoe_runtime::management::sign_in_program_for(state, def)
         .map_err(|error| {
             err(
                 StatusCode::CONFLICT,

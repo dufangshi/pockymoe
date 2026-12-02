@@ -321,6 +321,10 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             post(crate::dsh_console::open),
         )
         .route(
+            "/api/management/harnesses/antigravity/settings",
+            axum::routing::patch(crate::management::patch_antigravity_settings),
+        )
+        .route(
             "/api/management/supervisor",
             get(crate::management::supervisor_status),
         )

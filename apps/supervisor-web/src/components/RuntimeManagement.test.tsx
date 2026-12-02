@@ -306,3 +306,143 @@ describe('non-popping harness loading and separate supervisor read', () => {
     expect(api.request.mock.calls.some(([path]) => String(path).endsWith('/harnesses'))).toBe(false);
   });
 });
+
+describe('Antigravity file sign-in storage setting', () => {
+  const makeAntigravity = (
+    fileTokenStorage: {
+      enabled: boolean;
+      path: string;
+      fileExists: boolean;
+      location: 'keyring' | 'file' | 'both' | 'none';
+      signInRequiredForFileMode: boolean;
+      envVarIgnored: boolean;
+    },
+    job?: Record<string, unknown>,
+  ) => ({
+    id: 'antigravity',
+    name: 'Google Antigravity',
+    transport: 'native',
+    baseCommand: 'agy',
+    signInCommand: 'agy acp --login',
+    base: {
+      installed: true,
+      path: '/home/owner/.local/bin/agy',
+      resolvedPath: '/home/owner/.local/bin/agy',
+      version: '1.5.21',
+      manager: 'native',
+      canUpdate: false,
+    },
+    adapter: null,
+    fileTokenStorage,
+    ...(job ? { job } : {}),
+  });
+
+  it('defaults off, toggles via PATCH, shows keyring one-time sign-in prompt and Sign in button', async () => {
+    const initial = makeAntigravity({
+      enabled: false,
+      path: '/home/owner/.gemini/antigravity-cli/antigravity-oauth-token',
+      fileExists: false,
+      location: 'keyring',
+      signInRequiredForFileMode: false,
+      envVarIgnored: false,
+    });
+    const afterEnable = {
+      ...initial.fileTokenStorage,
+      enabled: true,
+      signInRequiredForFileMode: true,
+    };
+    api.request.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path.endsWith('/harnesses')) return [initial];
+      if (path.endsWith('/harnesses/antigravity/settings') && init?.method === 'PATCH') {
+        expect(JSON.parse(String(init.body))).toEqual({ fileTokenStorage: true });
+        return afterEnable;
+      }
+      return { runningVersion: '0.14.15', canUpdate: true };
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/devices/a/workspaces']}>
+        <RuntimeManagement view="harnesses" />
+      </MemoryRouter>,
+    );
+
+    const toggle = await screen.findByRole('switch', {
+      name: 'Keep sign-in in a file (lets isolated environments use it)',
+    });
+    expect(toggle).not.toBeChecked();
+    expect(screen.getByText(/OAuth token with broad Google Cloud access/)).toBeVisible();
+    expect(screen.getByTestId('antigravity-signin-location')).toHaveTextContent('OS keyring');
+    expect(screen.queryByTestId('antigravity-file-signin-required')).toBeNull();
+
+    fireEvent.click(toggle);
+    await waitFor(() =>
+      expect(api.request).toHaveBeenCalledWith(
+        'relay/devices/a/api/management/harnesses/antigravity/settings',
+        expect.objectContaining({ method: 'PATCH' }),
+      ),
+    );
+    expect(await screen.findByText('Saved')).toBeVisible();
+    expect(toggle).toBeChecked();
+    expect(screen.getByTestId('antigravity-file-signin-required')).toHaveTextContent(
+      'File mode cannot see your existing keyring sign-in. Sign in once to save credentials to the file.',
+    );
+    const signInBtn = screen.getByTestId('antigravity-file-signin-action');
+    expect(signInBtn).toBeVisible();
+  });
+
+  it.each([
+    ['keyring', 'OS keyring'],
+    ['file', 'File'],
+    ['both', 'OS keyring and file'],
+    ['none', 'Not signed in'],
+  ] as const)('displays storage location %s as %s', async (location, label) => {
+    const harness = makeAntigravity({
+      enabled: location === 'file' || location === 'both',
+      path: '/home/owner/.gemini/antigravity-cli/antigravity-oauth-token',
+      fileExists: location === 'file' || location === 'both',
+      location,
+      signInRequiredForFileMode: false,
+      envVarIgnored: false,
+    });
+    api.request.mockImplementation(async (path: string) =>
+      path.endsWith('/harnesses') ? [harness] : { runningVersion: '0.14.15', canUpdate: true },
+    );
+    render(
+      <MemoryRouter initialEntries={['/devices/a/workspaces']}>
+        <RuntimeManagement view="harnesses" />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId('antigravity-signin-location')).toHaveTextContent(label);
+  });
+
+  it('surfaces envVarIgnored warning and renders Chinese copy cleanly in zh-CN', async () => {
+    setLocale('zh-CN', false);
+    try {
+      const harness = makeAntigravity(
+        {
+          enabled: true,
+          path: '/home/owner/.gemini/antigravity-cli/antigravity-oauth-token',
+          fileExists: false,
+          location: 'keyring',
+          signInRequiredForFileMode: true,
+          envVarIgnored: true,
+        },
+        { state: 'completed', action: 'signIn', signedIn: true, fileStorageIgnored: true },
+      );
+      api.request.mockImplementation(async (path: string) =>
+        path.endsWith('/harnesses') ? [harness] : { runningVersion: '0.14.15', canUpdate: true },
+      );
+      render(
+        <MemoryRouter initialEntries={['/devices/a/workspaces']}>
+          <RuntimeManagement view="harnesses" />
+        </MemoryRouter>,
+      );
+      expect(await screen.findByRole('switch', { name: '将登录保存在文件中（供隔离环境使用）' })).toBeChecked();
+      expect(screen.getByTestId('antigravity-signin-location')).toHaveTextContent('系统密钥环');
+      expect(screen.getByRole('alert')).toHaveTextContent(/AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true/);
+      expect(screen.queryByText(/Keep sign-in in a file|File mode cannot see/)).toBeNull();
+    } finally {
+      setLocale('en', false);
+    }
+  });
+});

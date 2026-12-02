@@ -19,6 +19,8 @@ pub struct EnvironmentAuthentication {
     pub codex: EnvironmentAuthMode,
     #[serde(default)]
     pub claude: EnvironmentAuthMode,
+    #[serde(default)]
+    pub antigravity: EnvironmentAuthMode,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,6 +30,7 @@ pub enum CredentialMountPurpose {
     Generic,
     Codex,
     Claude,
+    Antigravity,
     Github,
 }
 

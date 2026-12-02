@@ -228,6 +228,7 @@ pub(crate) async fn cli(
             let snapshot = state.environments.snapshot().await?;
             let sign_in_options = pockymoe_runtime::environment::sign_in::discover_sign_in_options(
                 state.config.acp_command.as_deref(),
+                state.antigravity_auth.enabled(),
             );
             let connections = if let Some(thread) = caller {
                 let workspace = state.get_workspace(&state.get_thread(thread)?.workspace_id)?;
