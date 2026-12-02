@@ -61,6 +61,27 @@ class NotesTests(unittest.TestCase):
                 ship.assemble_notes(fragments, summary)
 
 
+class ScopeTests(unittest.TestCase):
+    def test_web_only_changes_need_no_release(self):
+        self.assertEqual(ship.device_changes(["apps/supervisor-web/src/a.tsx", "thread-ui.sha", "docs/x.md",
+                                              ".github/workflows/ci.yml", "changes/a.md", "themes/x.css", ""]), [])
+
+    def test_device_side_changes_are_listed_and_relay_only_code_is_not(self):
+        self.assertEqual(ship.device_changes(["crates/runtime/src/a.rs", "config/codex-model-pricing.json",
+                                              "skills/thread-interaction/SKILL.md", "scripts/setup.sh",
+                                              "crates/relay/src/route_acl.rs", "Cargo.lock"]),
+                         ["Cargo.lock", "config/codex-model-pricing.json", "crates/runtime/src/a.rs",
+                          "scripts/setup.sh", "skills/thread-interaction/SKILL.md"])
+
+
+class VersionDiffTests(unittest.TestCase):
+    def test_a_version_bump_alone_is_not_a_change(self):
+        bump = '--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-version = "0.14.21"\n+version = "0.14.22"\n'
+        self.assertTrue(ship.only_version_lines(bump))
+        self.assertFalse(ship.only_version_lines(bump + '+checksum = "abc"\n'))
+        self.assertFalse(ship.only_version_lines(""))
+
+
 class CheckTests(unittest.TestCase):
     def test_failed_checks_are_named_and_running_ones_are_not(self):
         rollup = [dict(name="Web unit tests (1/2)", conclusion="FAILURE"), dict(name="Rust check", conclusion="SUCCESS"),

@@ -29,6 +29,19 @@ checked out at `pockymoe-thread-ui/`. Documentation index: [docs/README.md](docs
 
 ## Releases and deployment
 
+Ship only what changed, and only through the channel that carries it:
+
+| What changed | How it reaches users | Runtime release? |
+| --- | --- | --- |
+| Web or shared UI only (`apps/supervisor-web`, `pockymoe-thread-ui`, `themes/`) | `pages-deploy.yml` on merge to `main` | **No** |
+| Supervisor / device code (`crates/` except relay-only code, `config/`, `skills/`, `scripts/setup.*`, `Cargo.*`) | runtime release, then each device updates | Yes |
+| Relay code (`crates/relay`, `crates/protocol`) | the runtime release deploys the relay itself; a relay-only change dispatches `relay-deploy.yml` | Only if device code changed too |
+| Windows Device Manager | its own release (`--latest=false`) | No |
+
+Never cut a runtime release for a Web-only change, and never release "to be safe": a release
+whose diff has no device-side change gives devices nothing and costs every owner an update.
+`scripts/ship.py release` refuses such a release unless the owner asked for one (`--force`).
+
 - Follow the [release-runtime skill](.agents/skills/release-runtime/SKILL.md) for runtime releases and installed-version problems. GitHub Releases are authoritative. A release is immutable and contains every platform; do not publish npm packages.
 - The Windows Device Manager is released independently. Bump or release it only when its own UI, installer, tray/startup or self-update behavior changes, never for a runtime fix, and mark its releases `--latest=false`.
 - The public Web UI is a GitHub Pages site that `pages-deploy.yml` builds on pushes to `main` with the shared UI at the SHA in `thread-ui.sha`; the relay is API-only.

@@ -7,6 +7,17 @@ description: 发版（ship / release）Pockymoe runtime：用 scripts/ship.py �
 
 GitHub Releases 是 runtime 的权威版本。不要发布新的 runtime/npm 包；npm 目录只保留旧版本兼容和历史测试。参考 [安装与迁移](../../../docs/github-runtime.md)。
 
+## 先判断：要不要发、发哪一部分
+
+每次发布只发改动了的那部分，不需要发的就不发：
+
+- **只改了网页或共享 UI**（`apps/supervisor-web`、`pockymoe-thread-ui`、`themes/`）：合并到 `main` 后 `pages-deploy.yml` 自动部署，已经上线。**不发 runtime 版本**，告诉用户"已上线、设备无需更新"。
+- **改了设备端**（`crates/` 中的 Supervisor/runtime/CLI 代码、`config/`、`skills/`、`scripts/setup.*`、依赖）：用 `ship.py release` 发 runtime 版本，设备需要更新。
+- **改了中继**（`crates/relay`、`crates/protocol`）：随 runtime 版本时由发版自动部署；只有中继改动时单独 dispatch `relay-deploy.yml`，不发 runtime 版本。
+- **Windows Device Manager**：只在它自己的界面、安装器、托盘或自更新改动时单独发布。
+
+`ship.py release` 会检查上一个版本以来的改动，没有设备端改动时拒绝发版；只有用户明确要求时才加 `--force`。不要"顺手发一版"，也不要因为前几次用户要求过发版就默认发版：每次都按这一节重新判断。
+
 ## 排查安装与更新
 
 先比较实际 CLI 路径、`pockymoe version`、设备管理 API 的 installed/running/latest 版本及 job/log。Unix 用 `type -a pockymoe` 和 `~/.local/bin/pockymoe version`；Windows 用 `Get-Command pockymoe -All`。CLI 版本不等于后台正在运行的版本。
