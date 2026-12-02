@@ -109,6 +109,10 @@ pub trait EventSource: Send + Sync {
     fn status(&self) -> Value {
         json!({})
     }
+    /// The Plane API source itself (its work-item index and live lookups).
+    fn as_api(&self) -> Option<&super::api::PlaneApi> {
+        None
+    }
 }
 
 /// FEED.md's consistency checks on a page.

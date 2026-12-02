@@ -186,6 +186,8 @@ pub struct Poller<'a> {
     pub invalid: Vec<Value>,
     pub warnings: Vec<String>,
     pub out: Value,
+    /// The work-item index, updated from bridge events that carry the item.
+    pub index: Option<&'a super::index::Index>,
     state: Value,
     journal: HashMap<String, Value>,
     salt: Vec<u8>,
@@ -237,10 +239,17 @@ impl<'a> Poller<'a> {
             invalid: set.invalid,
             warnings,
             out: json!({"fetched":0,"new":0,"delivered":0,"failed":0,"gaveUp":0}),
+            index: None,
             state: json!({}),
             journal: HashMap::new(),
             salt: Vec::new(),
         }
+    }
+
+    /// Keep `index` current from bridge events (the API source fills it itself).
+    pub fn with_index(mut self, index: Option<&'a super::index::Index>) -> Self {
+        self.index = index;
+        self
     }
 
     fn now(&self) -> f64 {
@@ -451,6 +460,11 @@ impl<'a> Poller<'a> {
                 news = true;
                 self.out["new"] = json!(self.out["new"].as_u64().unwrap() + fresh.len() as u64);
                 let _ = self.store.remember(&fresh);
+                if let Some(index) = self.index.filter(|_| self.source.kind() == "bridge") {
+                    for ev in &fresh {
+                        let _ = index.apply_event(ev);
+                    }
+                }
                 self.state["lastEventId"] = last["id"].clone();
                 if let Some(at) = last["occurredAt"].as_str() {
                     self.state["lastEventAt"] = json!(at.chars().take(40).collect::<String>());

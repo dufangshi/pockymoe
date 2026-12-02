@@ -6,6 +6,7 @@ mod environments;
 mod legacy_env;
 mod mcp;
 mod models;
+mod plane;
 mod plugins;
 mod projects;
 mod source_control;
@@ -45,6 +46,60 @@ mod tests {
             ]
         );
         assert!(project_status_lines(&serde_json::Value::Null).is_empty());
+    }
+
+    #[test]
+    fn plane_query_flags_become_the_operation_input() {
+        let cli = Cli::try_parse_from([
+            "pockymoe",
+            "plane",
+            "query",
+            "--project",
+            "CLOUD",
+            "--project",
+            "WEB",
+            "--state-group",
+            "started",
+            "--assignee",
+            "me",
+            "--label",
+            "Bug",
+            "--label-none",
+            "wontfix",
+            "--parent",
+            "CLOUD-46",
+            "--text",
+            "crash",
+            "--text-in-description",
+            "--updated-since",
+            "2d",
+            "--limit",
+            "20",
+        ])
+        .unwrap();
+        let Commands::Plane {
+            command: plane::PlaneCommand::Query(query),
+        } = cli.command
+        else {
+            panic!("expected plane query")
+        };
+        let input = query.input();
+        assert_eq!(input["operation"], "planeQuery");
+        assert_eq!(input["projects"], serde_json::json!(["CLOUD", "WEB"]));
+        assert_eq!(
+            input["labels"],
+            serde_json::json!({"any": ["Bug"], "all": [], "none": ["wontfix"]})
+        );
+        assert_eq!(input["assignees"][0], "me");
+        assert_eq!(input["parent"], "CLOUD-46");
+        assert_eq!(input["updatedSince"], "2d");
+        assert_eq!(input["limit"], 20);
+        assert_eq!(input["textInDescription"], true);
+        assert!(input.get("childrenOf").is_none());
+        assert!(
+            Cli::try_parse_from(["pockymoe", "plane", "query", "--text-in-description"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["pockymoe", "plane", "show", "CLOUD-9", "--json"]).is_ok());
     }
 
     #[test]
@@ -598,6 +653,12 @@ enum Commands {
         #[command(subcommand)]
         command: models::ModelCommand,
     },
+    /// Read Plane work items from this device's Plane plugin, without its key.
+    #[command(after_long_help = r#"More: pockymoe guide plane"#)]
+    Plane {
+        #[command(subcommand)]
+        command: plane::PlaneCommand,
+    },
     /// Manage a thread's Git worktrees and inspect its actual working directory.
     Worktree(worktrees::WorktreeArgs),
     /// Pull requests using the owner’s host sign-in.
@@ -986,6 +1047,7 @@ async fn run() -> Result<()> {
             )?
         ),
         Commands::Model { command } => threads::Client::new(cli.connection)?.model(command).await?,
+        Commands::Plane { command } => threads::Client::new(cli.connection)?.plane(command).await?,
         Commands::Mcp {
             command:
                 plugins::McpCommand::Serve {

@@ -30,6 +30,7 @@ delivery state.
 | Consult a thread the prompt names (`pockymoe_session_id: ID` or `DEVICE/ID`) | `transcript ID --view summary`, then `transcript ID --turn TURN_ID --view overview` | `guide transcript` |
 | Schedule a prompt or react to a turn ending | `automation create` | `guide automation` |
 | Call a model API for an experiment or script | `model list`, then `model ask` or the listed base URL with `$POCKYMOE_TOKEN` as the key | `guide models` |
+| Find or read Plane work items (issues) | `plane query --project P --state-group started --assignee me`, `plane show P-12` | `guide plane` |
 | See where you are | `thread self`, `thread tree`, `thread status ID` | `guide delegate` |
 | Fix connection or credential problems | | `guide connection` |
 
