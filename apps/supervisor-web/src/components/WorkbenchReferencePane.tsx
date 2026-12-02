@@ -105,7 +105,7 @@ export function WorkbenchReferencePane({
       {detail ? (
         <>
           <GraphChatThreadChatPanel
-            key={detail.thread.id}
+            key={`${controller.deviceId}:${detail.thread.id}`}
             detail={detail}
             floatingDesktopComposer
             adapter={{
@@ -119,6 +119,7 @@ export function WorkbenchReferencePane({
             timelineAdapter={adapter}
             transcriptItemCount={detail.turns.reduce((total, turn) => total + turn.items.length, 0)}
             timelineProps={{
+              stateKey: `${controller.deviceId}:${detail.thread.id}`,
               describeHandoffModel,
               renderTurnNotification: turnId => <TurnNotification key={`${controller.deviceId}:${threadId}:${turnId}`} deviceId={controller.deviceId === 'local' ? null : controller.deviceId} threadId={threadId!} turnId={turnId} />,
               liveItems: detail.liveItems ?? null,
