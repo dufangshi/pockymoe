@@ -2939,7 +2939,14 @@ impl Supervisor {
                 normalize_imported_turns(std::slice::from_mut(turn));
             }
             let removed_item_count = conversation_item_count.saturating_sub(turn.items.len());
-            let summarized = summarize_completed_turn(turn.clone(), narration);
+            let summarized = if turn.status == "inProgress" {
+                crate::history::summarize_running_turn(
+                    turn.clone(),
+                    crate::history::RUNNING_TURN_SUMMARY_TAIL_ITEMS,
+                )
+            } else {
+                summarize_completed_turn(turn.clone(), narration)
+            };
             let deferred = total_item_count
                 .saturating_sub(removed_item_count)
                 .saturating_sub(summarized.items.len());
@@ -3070,13 +3077,36 @@ impl Supervisor {
         })
     }
 
+    fn load_turn_meta(&self, thread_id: &str, turn_id: &str) -> Result<Option<ThreadTurnDto>> {
+        let catalog = self.model_pricing();
+        self.db.with(|conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {TURN_META_COLUMNS}
+                     FROM thread_turns
+                     WHERE thread_id=?1 AND id=?2 LIMIT 1"
+                ),
+                params![thread_id, turn_id],
+                |row| turn_meta_row(row, &catalog),
+            )
+            .optional()
+            .map_err(Into::into)
+        })
+    }
+
     pub async fn get_thread_turn_detail(&self, id: &str, turn_id: &str) -> Result<ThreadTurnDto> {
-        let mut turns = self.load_turns_meta(id)?;
-        let mut turn = turns
-            .iter_mut()
-            .find(|turn| turn.id == turn_id)
-            .ok_or_else(|| anyhow!("turn not found"))?
-            .clone();
+        self.get_thread_turn_detail_tail(id, turn_id, None).await
+    }
+
+    pub async fn get_thread_turn_detail_tail(
+        &self,
+        id: &str,
+        turn_id: &str,
+        tail: Option<usize>,
+    ) -> Result<ThreadTurnDto> {
+        let mut turn = self
+            .load_turn_meta(id, turn_id)?
+            .ok_or_else(|| anyhow!("turn not found"))?;
         turn.items = self.load_items_for_turn(id, turn_id)?;
         let thread = self.get_thread(id)?;
         if thread.source == "local_codex_import" {
@@ -3086,6 +3116,11 @@ impl Supervisor {
             .await?;
         self.hydrate_legacy_claude_reply_phases(&thread, std::slice::from_mut(&mut turn))
             .await;
+        if let Some(max_tail) = tail.filter(|n| *n > 0) {
+            turn = crate::history::slice_turn_tail(turn, max_tail);
+        } else {
+            turn.earlier_item_count = None;
+        }
         turn.has_deferred_items = Some(false);
         turn.deferred_item_count = Some(0);
         Ok(turn)
@@ -5006,6 +5041,7 @@ fn turn_meta_row(row: &rusqlite::Row<'_>, catalog: &Value) -> rusqlite::Result<T
         price_estimate,
         has_deferred_items: None,
         deferred_item_count: None,
+        earlier_item_count: None,
         activity: None,
         items: Vec::new(),
     })
