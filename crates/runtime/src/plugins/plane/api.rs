@@ -1556,11 +1556,26 @@ impl EventSource for PlaneApi {
 
     async fn restart(&self, start: StartFrom) -> Result<(), SourceError> {
         let mut inner = self.inner.lock().await;
+        // The epoch a probe on this instance already reported (connect saves
+        // it as the plugin's) must survive when no state file exists yet:
+        // reloading would otherwise make up another and the first poll would
+        // see a "changed" epoch.
+        let saved_epoch = read_json(&self.state_path())
+            .ok()
+            .flatten()
+            .is_some_and(|s| s["epoch"].is_string());
+        let reported = Some(inner.state["epoch"].clone()).filter(|e| inner.loaded && e.is_string());
         // Read the state as the loop left it: an earlier probe on this instance
         // loaded it before the loop was stopped, and writing that back would
         // undo the loop's newer watermarks and log ids.
         inner.loaded = false;
         self.load(&mut inner);
+        if !saved_epoch {
+            if let Some(epoch) = reported {
+                inner.state["epoch"] = epoch;
+            }
+            self.save_state(&inner)?;
+        }
         if start == StartFrom::Keep {
             return Ok(());
         }

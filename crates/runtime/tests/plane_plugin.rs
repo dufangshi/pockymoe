@@ -1527,3 +1527,45 @@ async fn the_plugin_answers_queries_from_its_index() {
     s.set_plugin_enabled(PLANE_PLUGIN_ID, false).unwrap();
     s.builtin_plugin_background_tick();
 }
+
+#[tokio::test]
+async fn the_first_connect_keeps_the_epoch_its_probe_reported() {
+    use plane::source::{EventSource as _, StartFrom};
+    let dir = tempfile::tempdir().unwrap();
+    let data = Arc::new(Mutex::new(PlaneData {
+        key: KEY.into(),
+        ..Default::default()
+    }));
+    let url = plane_api(data, Arc::default()).await;
+    let make = || {
+        plane::api::PlaneApi::new(
+            plane::api::ApiConfig {
+                base_url: url.clone(),
+                workspace: "acme".into(),
+                api_key: KEY.into(),
+                projects: vec![PROJECT.into()],
+                poll_seconds: 10,
+                requests_per_minute: 600,
+                dir: dir.path().into(),
+                max_pages: 20,
+                index: None,
+                reconcile_seconds: 1800,
+            },
+            poll::system_clock(),
+        )
+        .unwrap()
+    };
+    // Connect: probe (no state file yet), then restart; the loop's own
+    // instance reads the epoch from the file.
+    let connect = make();
+    let probed = connect.probe().await.unwrap().epoch;
+    assert!(probed.is_some());
+    connect.restart(StartFrom::Now).await.unwrap();
+    assert_eq!(connect.probe().await.unwrap().epoch, probed);
+    let looping = make();
+    assert_eq!(
+        looping.fetch(0, 0, 0).await.unwrap().epoch,
+        probed,
+        "no spurious \"feed epoch changed\""
+    );
+}
