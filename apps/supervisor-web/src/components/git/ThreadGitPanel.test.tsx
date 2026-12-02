@@ -1324,7 +1324,8 @@ describe('Round 2: panel state, conflicts, offline, errors, and post-write flow'
     expect(partialNotice).toHaveTextContent('Local commit succeeded (deadbee), but push was rejected');
     expect(within(partialNotice).queryByText(/non-fast-forward/)).toBeNull();
     fireEvent.click(within(partialNotice).getByRole('button', { name: 'Details' }));
-    expect(within(partialNotice).getByText(/non-fast-forward/)).toBeVisible();
+    // The details open on the next render; on a loaded CI runner that is not synchronous.
+    expect(await within(await screen.findByTestId('git-commit-notice')).findByText(/non-fast-forward/)).toBeVisible();
 
     // Header action error clears automatically when switching working copies
     vi.mocked(git.gitWrite).mockRejectedValueOnce(new Error('fatal: Not possible to fast-forward, aborting.'));
