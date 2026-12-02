@@ -383,6 +383,170 @@ export function mergeThreadIntoList(existing: ThreadDto[], thread: ThreadDto) {
   return [thread, ...remaining];
 }
 
+function parseTimestampMs(value: string | null | undefined): number {
+  if (!value) return Number.NaN;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : Number.NaN;
+}
+
+function isTerminalStatus(status: ThreadDetailDto['turns'][number]['status'] | undefined) {
+  return status === 'completed' || status === 'failed' || status === 'interrupted';
+}
+
+function turnLatestActivityMs(turn: ThreadDetailDto['turns'][number] | undefined): number {
+  if (!turn) return -1;
+  let latest = -1;
+  const consider = (value: string | null | undefined) => {
+    const ms = parseTimestampMs(value);
+    if (Number.isFinite(ms) && ms > latest) latest = ms;
+  };
+  consider(turn.startedAt);
+  consider(turn.completedAt);
+  for (const item of turn.items) {
+    consider(item.createdAt);
+    consider((item as { updatedAt?: string | null }).updatedAt);
+  }
+  const segments = (turn as { activity?: { segments?: Array<{ startedAt?: string | null; endedAt?: string | null }> } | null }).activity?.segments;
+  if (Array.isArray(segments)) {
+    for (const segment of segments) {
+      consider(segment.startedAt);
+      consider(segment.endedAt);
+    }
+  }
+  return latest;
+}
+
+function turnWorkProgress(turn: ThreadDetailDto['turns'][number] | undefined) {
+  if (!turn) return { totalItems: 0, textChars: 0 };
+  const totalItems =
+    turn.items.length +
+    (turn.deferredItemCount ?? 0) +
+    (turn.earlierItemCount ?? 0);
+  let textChars = 0;
+  for (const item of turn.items) {
+    textChars += item.text.length + (item.detailText?.length ?? 0);
+  }
+  return { totalItems, textChars };
+}
+
+/**
+ * Compare two detail snapshots of the same thread.
+ * Returns > 0 when `incoming` is newer than `current`, < 0 when `incoming` is
+ * older (stale) and must not overwrite `current`, and 0 when equal.
+ */
+export function compareThreadDetailFreshness(
+  current: ThreadDetailDto,
+  incoming: ThreadDetailDto,
+): number {
+  const currentUpdated = parseTimestampMs(current.thread.updatedAt);
+  const incomingUpdated = parseTimestampMs(incoming.thread.updatedAt);
+  if (
+    Number.isFinite(currentUpdated) &&
+    Number.isFinite(incomingUpdated) &&
+    incomingUpdated !== currentUpdated
+  ) {
+    return incomingUpdated > currentUpdated ? 1 : -1;
+  }
+
+  const currentCount = current.totalTurnCount ?? current.turns.length;
+  const incomingCount = incoming.totalTurnCount ?? incoming.turns.length;
+  if (incomingCount !== currentCount) {
+    return incomingCount > currentCount ? 1 : -1;
+  }
+
+  const currentLastTurn = current.turns.at(-1);
+  const incomingLastTurn = incoming.turns.at(-1);
+  if (
+    currentLastTurn &&
+    incomingLastTurn &&
+    currentLastTurn.id === incomingLastTurn.id
+  ) {
+    const currentTerminal = isTerminalStatus(currentLastTurn.status);
+    const incomingTerminal = isTerminalStatus(incomingLastTurn.status);
+    if (incomingTerminal !== currentTerminal) {
+      return incomingTerminal ? 1 : -1;
+    }
+
+    const currentActivity = turnLatestActivityMs(currentLastTurn);
+    const incomingActivity = turnLatestActivityMs(incomingLastTurn);
+    if (incomingActivity !== currentActivity) {
+      return incomingActivity > currentActivity ? 1 : -1;
+    }
+
+    const currentProgress = turnWorkProgress(currentLastTurn);
+    const incomingProgress = turnWorkProgress(incomingLastTurn);
+    if (incomingProgress.totalItems !== currentProgress.totalItems) {
+      return incomingProgress.totalItems > currentProgress.totalItems ? 1 : -1;
+    }
+    if (incomingProgress.textChars !== currentProgress.textChars) {
+      return incomingProgress.textChars > currentProgress.textChars ? 1 : -1;
+    }
+  }
+
+  const currentCompleted = parseTimestampMs(current.thread.lastTurnCompletedAt);
+  const incomingCompleted = parseTimestampMs(incoming.thread.lastTurnCompletedAt);
+  if (
+    Number.isFinite(currentCompleted) &&
+    Number.isFinite(incomingCompleted) &&
+    incomingCompleted !== currentCompleted
+  ) {
+    return incomingCompleted > currentCompleted ? 1 : -1;
+  }
+
+  const currentStarted = parseTimestampMs(current.thread.lastTurnStartedAt);
+  const incomingStarted = parseTimestampMs(incoming.thread.lastTurnStartedAt);
+  if (
+    Number.isFinite(currentStarted) &&
+    Number.isFinite(incomingStarted) &&
+    incomingStarted !== currentStarted
+  ) {
+    return incomingStarted > currentStarted ? 1 : -1;
+  }
+
+  return 0;
+}
+
+/**
+ * Merge an incoming thread detail response monotonically so an out-of-order read
+ * or slow resume response never overwrites newer state.
+ */
+export function mergeMonotonicThreadDetail(
+  current: ThreadDetailDto | null,
+  incoming: ThreadDetailDto,
+  options: { fromResume?: boolean; authoritative?: boolean } = {},
+): { detail: ThreadDetailDto; accepted: boolean } {
+  if (!current || current.thread.id !== incoming.thread.id || options.authoritative) {
+    return { detail: incoming, accepted: true };
+  }
+  const freshness = compareThreadDetailFreshness(current, incoming);
+  if (freshness >= 0) {
+    return { detail: incoming, accepted: true };
+  }
+  // An older response from a parallel resume still establishes harness connectivity
+  // without rolling back newer turns, items, or timestamps.
+  if (options.fromResume && incoming.thread.isLoaded && !current.thread.isLoaded) {
+    const recovered =
+      current.thread.status === 'recovering' && incoming.thread.status !== 'recovering';
+    return {
+      detail: {
+        ...current,
+        thread: {
+          ...current.thread,
+          isLoaded: true,
+          ...(recovered
+            ? {
+                status: incoming.thread.status,
+                lastError: incoming.thread.lastError,
+              }
+            : {}),
+        },
+      },
+      accepted: false,
+    };
+  }
+  return { detail: current, accepted: false };
+}
+
 function goalKey(goal: NonNullable<ThreadDetailDto['goal']>) {
   return `${goal.threadId}:${goal.objective}:${goal.createdAt}`;
 }

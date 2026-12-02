@@ -1628,11 +1628,18 @@ export function fetchThreadHistoryItemDetail(id: string, itemId: string,
   );
 }
 
-export function fetchThreadTurnDetail(id: string, turnId: string,
+export function fetchThreadTurnDetail(
+  id: string,
+  turnId: string,
   deviceId?: string | null,
+  options?: { tail?: number },
 ) {
+  const params = new URLSearchParams({ compact: '1' });
+  if (options?.tail && options.tail > 0) {
+    params.set('tail', String(options.tail));
+  }
   return deviceRequest<ThreadTurnDto>(deviceId,
-    `api/threads/${id}/turns/${encodeURIComponent(turnId)}/detail?compact=1`,
+    `api/threads/${id}/turns/${encodeURIComponent(turnId)}/detail?${params.toString()}`,
   );
 }
 
