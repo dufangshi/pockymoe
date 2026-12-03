@@ -4,6 +4,7 @@ import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ErrorMark } from '@pockymoe/thread-ui';
 import { openDevicePortPreview } from '../lib/portPreview';
 import { previewLeaseFromQuery } from '../lib/previewLease';
+import { devicesHref } from '../lib/devicesRoute';
 
 /** Exchange the browser's account session for a private preview-host cookie. */
 export function PortPreviewPage() {
@@ -30,7 +31,7 @@ export function PortPreviewPage() {
       {error
         ? <p className="flex items-center gap-1.5 text-[var(--theme-fg-muted)]">{translate('devices.unavailable')}<ErrorMark message={error} onRetry={() => setAttempt(value => value + 1)} /></p>
         : <p role="status">{translate('devices.opening')}</p>}
-      {error && <Link className="underline" to="/">{translate('workbench.pockymoeHome')}</Link>}
+      {error && <Link className="underline" to={devicesHref()}>{translate('files.backToDevices')}</Link>}
     </section>
   </main>;
 }

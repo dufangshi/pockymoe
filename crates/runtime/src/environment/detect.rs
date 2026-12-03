@@ -8,13 +8,26 @@ use pockymoe_protocol::{
 };
 use serde_json::Value;
 
-use super::{docker::validate_docker_host, storage};
+use super::storage;
 
-pub const DEFAULT_HARNESS_IMAGE: &str = "pockymoe-environment-api:2026-11-07";
 pub const RECOMMENDED_DOKPLOY_VERSION: &str = "v0.30.6";
 pub const SUPPORTED_DOKPLOY_RANGE: &str = "0.30.x";
 pub const DOKPLOY_INSTALL_URL: &str = "https://dokploy.com/install.sh";
 pub const DOKPLOY_INSTALL_COMMAND: &str = "curl -sSL https://dokploy.com/install.sh | sh";
+
+pub(crate) fn validate_docker_host(value: Option<&str>) -> Result<()> {
+    if let Some(endpoint) = value {
+        let path = endpoint.strip_prefix("unix://").ok_or_else(|| {
+            anyhow::anyhow!("only a local Unix Docker socket is supported for local Dokploy checks")
+        })?;
+        ensure!(
+            std::path::Path::new(path).is_absolute()
+                && !path.contains(['\0', '\n', '\r', '?', '#']),
+            "invalid local Docker socket path"
+        );
+    }
+    Ok(())
+}
 
 const MAX_LOG_BYTES: usize = 16 * 1024;
 
@@ -266,18 +279,18 @@ pub fn default_limits_for_host(
 ) -> EnvironmentLimitsDto {
     let cpu = cpus
         .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|v| (v / 2.0).floor().clamp(1.0, 2.0))
-        .unwrap_or(2.0);
+        .map(|v| (v / 2.0).floor().clamp(2.0, 8.0))
+        .unwrap_or(4.0);
     let gib = 1024 * 1024 * 1024_u64;
     let memory_bytes = memory_bytes
         .filter(|v| *v > 0)
-        .map(|v| (v / 4).clamp(512 * 1024 * 1024, 2 * gib))
-        .unwrap_or(2 * gib);
+        .map(|v| (v / 2).clamp(4 * gib, 16 * gib))
+        .unwrap_or(8 * gib);
     EnvironmentLimitsDto {
         cpu,
         memory_bytes,
-        pids: 512,
-        nofile: 1024,
+        pids: pockymoe_protocol::SandboxSize::PIDS,
+        nofile: pockymoe_protocol::SandboxSize::NOFILE,
     }
 }
 
@@ -398,17 +411,18 @@ pub fn select_connected_environment_connection<'a>(
     connections: &'a [EnvironmentConnectionDto],
     local_url: Option<&str>,
 ) -> Option<&'a EnvironmentConnectionDto> {
-    let env_conns =
-        |c: &&EnvironmentConnectionDto| c.configured && c.serves(ConnectionPurpose::Environments);
+    let sandbox_conns =
+        |c: &&EnvironmentConnectionDto| c.configured && c.serves(ConnectionPurpose::Sandboxes);
     connections
         .iter()
         .find(|c| {
-            env_conns(c)
+            sandbox_conns(c)
                 && local_url.is_some_and(|local| {
                     c.base_url.trim_end_matches('/') == local.trim_end_matches('/')
                 })
         })
-        .or_else(|| connections.iter().find(env_conns))
+        .or_else(|| connections.iter().find(sandbox_conns))
+        .or_else(|| connections.iter().find(|c| c.configured))
 }
 
 pub async fn probe_local_dokploy(
@@ -418,13 +432,10 @@ pub async fn probe_local_dokploy(
     job: Option<DokployJobDto>,
 ) -> DokployStatusDto {
     let default_roots = default_allowed_roots(allowed_root_candidates);
-    let configured_image = connections
-        .iter()
-        .find(|c| {
-            c.configured && c.serves(ConnectionPurpose::Environments) && !c.image.trim().is_empty()
-        })
-        .map(|c| c.image.clone())
-        .unwrap_or_else(|| DEFAULT_HARNESS_IMAGE.to_owned());
+    // Sandboxes deploy this runtime's sandbox image unless a request names
+    // another, so that is the image worth pulling (a connection saved for the
+    // removed execution environments may still name the old worker image).
+    let configured_image = crate::sandbox::default_sandbox_image();
     let pull_image_command = format!("docker image pull {configured_image}");
 
     let info_raw = docker_output(

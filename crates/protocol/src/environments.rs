@@ -1,27 +1,9 @@
-//! Public execution-environment wire contract. Credentials occur only in input.
+//! Public Dokploy connection, host sign-in discovery, path validation and
+//! budget wire contract shared by persistent standalone and org sandboxes.
+//! Credentials occur only in write-only input.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
-/// A proposal carries paths and policy only. No token, environment secret or
-/// credential contents belong in this contract.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EnvironmentAuthMode {
-    #[default]
-    ApiBroker,
-    NativeFile,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct EnvironmentAuthentication {
-    #[serde(default)]
-    pub codex: EnvironmentAuthMode,
-    #[serde(default)]
-    pub claude: EnvironmentAuthMode,
-    #[serde(default)]
-    pub antigravity: EnvironmentAuthMode,
-}
+use crate::{SandboxBudgetDto, SandboxResourceDto};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,19 +14,6 @@ pub enum CredentialMountPurpose {
     Claude,
     Antigravity,
     Github,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CredentialMountProposal {
-    pub source: String,
-    pub target: String,
-    pub read_only: bool,
-    #[serde(default)]
-    pub purpose: CredentialMountPurpose,
-    /// Non-secret configuration pointers, each equal to the target or a child.
-    #[serde(default)]
-    pub environment: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,92 +58,6 @@ pub struct PartialEnvironmentLimitsDto {
     pub nofile: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ProposeEnvironmentRequest {
-    #[serde(default)]
-    pub connection_id: String,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub limits: Option<EnvironmentLimitsDto>,
-    #[serde(default)]
-    pub partial_limits: Option<PartialEnvironmentLimitsDto>,
-    #[serde(default)]
-    pub extra_mounts: Vec<ExtraMountSpec>,
-    #[serde(default)]
-    pub sign_in_picks: Vec<SignInPickSpec>,
-    #[serde(default)]
-    pub egress_hosts: Vec<String>,
-    #[serde(default)]
-    pub authentication: EnvironmentAuthentication,
-    #[serde(default)]
-    pub credential_mounts: Vec<CredentialMountProposal>,
-    /// An agent's handoff is context, never additional owner authorization.
-    #[serde(default)]
-    pub handoff: String,
-    #[serde(default)]
-    pub client_request_id: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentRequestSpec {
-    pub connection: EnvironmentConnectionDto,
-    pub thread_id: String,
-    pub workspace_id: String,
-    pub workspace_path: String,
-    pub working_path: String,
-    pub harness: String,
-    pub model: Option<String>,
-    pub reasoning_effort: Option<String>,
-    pub name: String,
-    pub limits: EnvironmentLimitsDto,
-    #[serde(default)]
-    pub extra_mounts: Vec<ExtraMountSpec>,
-    pub egress_hosts: Vec<String>,
-    pub authentication: EnvironmentAuthentication,
-    pub credential_mounts: Vec<CredentialMountProposal>,
-    pub handoff: String,
-    pub migration: String,
-    pub credential_mount_kinds: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentRequestDto {
-    pub id: String,
-    pub thread_id: String,
-    pub spec: EnvironmentRequestSpec,
-    pub digest: String,
-    pub state: String,
-    pub environment_id: Option<String>,
-    pub last_error: Option<String>,
-    pub approved_at: Option<String>,
-    pub continuation_queued: bool,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct EnvironmentRequestDecision {
-    pub digest: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EnvironmentState {
-    Creating,
-    Stopped,
-    Starting,
-    Running,
-    Stopping,
-    Error,
-    Destroyed,
-    Interrupted,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct EnvironmentLimitsDto {
@@ -184,58 +67,9 @@ pub struct EnvironmentLimitsDto {
     pub nofile: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentMountDto {
-    /// Docker-daemon source, which may differ from the Supervisor path.
-    pub source: String,
-    /// The original Supervisor path, preserved inside the environment.
-    pub target: String,
-    pub read_only: bool,
-}
-
-fn default_created_by() -> String {
-    "owner".into()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct EnvironmentDto {
-    pub id: String,
-    pub name: String,
-    pub connection_id: String,
-    pub provider: String,
-    pub thread_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workspace_id: Option<String>,
-    #[serde(default = "default_created_by")]
-    pub created_by: String,
-    pub generation: u64,
-    pub state: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub container_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compose_id: Option<String>,
-    pub workspace_path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree_path: Option<String>,
-    pub mounts: Vec<EnvironmentMountDto>,
-    #[serde(default)]
-    pub extra_mounts: Vec<ExtraMountSpec>,
-    #[serde(default)]
-    pub sign_in_mounts: Vec<EnvironmentSignInMountDto>,
-    pub limits: EnvironmentLimitsDto,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observed_limits: Option<EnvironmentLimitsDto>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-    pub disk_quota_supported: bool,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-/// What a Dokploy connection may be used for. Saved connections from before
-/// purposes existed are environment connections.
+/// What a Dokploy connection may be used for. Persistent Dokploy sandboxes
+/// (both standalone and org) use `Sandboxes`; `Environments` is retained only
+/// for deserializing historical saved records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ConnectionPurpose {
@@ -244,7 +78,7 @@ pub enum ConnectionPurpose {
 }
 
 pub fn default_connection_purposes() -> Vec<ConnectionPurpose> {
-    vec![ConnectionPurpose::Environments]
+    vec![ConnectionPurpose::Sandboxes]
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -269,7 +103,6 @@ pub struct EnvironmentConnectionDto {
     #[serde(default = "default_connection_purposes")]
     pub purposes: Vec<ConnectionPurpose>,
     /// Dokploy remote server for sandboxes; absent means the Dokploy host.
-    /// Environments always run on the Dokploy host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dokploy_server_id: Option<String>,
     /// Image repositories (without tag or digest) a sandbox provisioner may
@@ -294,10 +127,13 @@ pub struct UpdateEnvironmentConnectionRequest {
     #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
     pub dokploy_environment_id: String,
+    #[serde(default)]
     pub image: String,
+    #[serde(default = "default_storage_node")]
     pub storage_node: String,
     #[serde(default)]
     pub docker_host: Option<String>,
+    #[serde(default)]
     pub allowed_roots: Vec<String>,
     #[serde(default)]
     pub allowed_egress_hosts: Vec<String>,
@@ -305,7 +141,7 @@ pub struct UpdateEnvironmentConnectionRequest {
     pub memory_limit_bytes: u64,
     pub pids_limit: u32,
     pub nofile_limit: u32,
-    /// Omission keeps the saved purposes (environments for a new connection).
+    /// Omission keeps the saved purposes (sandboxes for a new connection).
     #[serde(default)]
     pub purposes: Option<Vec<ConnectionPurpose>>,
     /// Omission keeps the saved server; an empty string selects the Dokploy host.
@@ -314,6 +150,10 @@ pub struct UpdateEnvironmentConnectionRequest {
     /// Omission keeps the saved list.
     #[serde(default)]
     pub sandbox_image_repositories: Option<Vec<String>>,
+}
+
+fn default_storage_node() -> String {
+    "local".into()
 }
 
 impl std::fmt::Debug for UpdateEnvironmentConnectionRequest {
@@ -325,36 +165,12 @@ impl std::fmt::Debug for UpdateEnvironmentConnectionRequest {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct EnvironmentBudgetDto {
-    pub max_running: u32,
-    pub max_cpu: f64,
-    pub max_memory_bytes: u64,
-    pub reserved_cpu: f64,
-    pub reserved_memory_bytes: u64,
-}
-
-impl Default for EnvironmentBudgetDto {
-    fn default() -> Self {
-        Self {
-            max_running: 2,
-            max_cpu: 4.0,
-            max_memory_bytes: 4 * 1024 * 1024 * 1024,
-            reserved_cpu: 1.0,
-            reserved_memory_bytes: 512 * 1024 * 1024,
-        }
-    }
-}
-
-pub type UpdateEnvironmentBudgetRequest = EnvironmentBudgetDto;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EnvironmentsDto {
     pub connections: Vec<EnvironmentConnectionDto>,
-    pub environments: Vec<EnvironmentDto>,
-    pub budget: EnvironmentBudgetDto,
+    pub sandboxes: Vec<SandboxResourceDto>,
+    pub budget: SandboxBudgetDto,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -362,27 +178,6 @@ pub struct EnvironmentsDto {
 pub struct TestEnvironmentConnectionResponse {
     pub ok: bool,
     pub detail: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct CreateEnvironmentRequest {
-    #[serde(default)]
-    pub connection_id: String,
-    #[serde(default)]
-    pub thread_id: String,
-    #[serde(default)]
-    pub workspace_id: Option<String>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub limits: Option<PartialEnvironmentLimitsDto>,
-    #[serde(default)]
-    pub extra_mounts: Vec<ExtraMountSpec>,
-    #[serde(default)]
-    pub sign_in_picks: Vec<SignInPickSpec>,
-    #[serde(default)]
-    pub egress_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,43 +313,6 @@ pub struct HarnessSignInOptionDto {
     pub detail: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct BindThreadEnvironmentRequest {
-    pub environment_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ThreadEnvironmentDto {
-    pub environment: Option<EnvironmentDto>,
-    pub supported_harnesses: Vec<String>,
-    pub limitations: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum EnvironmentAction {
-    Start,
-    Stop,
-    Rebuild,
-    Destroy,
-}
-
-impl std::str::FromStr for EnvironmentAction {
-    type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "start" => Ok(Self::Start),
-            "stop" => Ok(Self::Stop),
-            "rebuild" => Ok(Self::Rebuild),
-            "destroy" => Ok(Self::Destroy),
-            _ => Err("unsupported environment action"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,8 +331,8 @@ mod tests {
             .contains("fixture-secret"));
         assert!(!format!("{input:?}").contains("fixture-secret"));
         assert_eq!(
-            serde_json::to_value(EnvironmentState::Interrupted).unwrap(),
-            "interrupted"
+            default_connection_purposes(),
+            [ConnectionPurpose::Sandboxes]
         );
     }
 }

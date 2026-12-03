@@ -60,12 +60,6 @@ pub struct CheckpointBusy;
 
 /// Hash the current tracked and nonignored files without creating a commit/ref.
 pub(crate) fn working_tree(root: &Path) -> Result<String> {
-    if let Some(value) = crate::execution::file_request("gitCheckpointTree", root, "", json!({}))? {
-        return value
-            .as_str()
-            .map(str::to_owned)
-            .context("invalid checkpoint tree");
-    }
     let deadline = Instant::now() + Duration::from_secs(5);
     let temp = tempfile::tempdir()?;
     let index = temp.path().join("index");
@@ -85,11 +79,6 @@ pub(crate) fn working_tree(root: &Path) -> Result<String> {
     run(&["write-tree"])
 }
 pub(crate) fn snapshot(root: &Path, reference: &str) -> Result<Value> {
-    if let Some(v) =
-        crate::execution::file_request("gitCheckpoint", root, "", json!({"reference":reference}))?
-    {
-        return Ok(v);
-    }
     let deadline = Instant::now() + Duration::from_secs(5);
     let temp = tempfile::tempdir()?;
     let index = temp.path().join("index");
@@ -138,11 +127,6 @@ pub(crate) fn snapshot(root: &Path, reference: &str) -> Result<Value> {
     Ok(json!({"commit":commit,"head":head,"branch":branch}))
 }
 pub(crate) fn restore(root: &Path, oid: &str) -> Result<()> {
-    if crate::execution::file_request("gitCheckpointRestore", root, "", json!({"oid":oid}))?
-        .is_some()
-    {
-        return Ok(());
-    }
     let temp = tempfile::tempdir()?;
     let index = temp.path().join("index");
     // Preserve Git's stat cache; hashing every tracked file defeats restore budgets.
@@ -256,16 +240,6 @@ pub(crate) fn restore_paths(root: &Path, oid: &str, paths: &[String]) -> Result<
     );
     for path in paths {
         actions::relative(path)?;
-    }
-    if crate::execution::file_request(
-        "gitCheckpointRestore",
-        root,
-        "",
-        json!({"oid": oid, "paths": paths}),
-    )?
-    .is_some()
-    {
-        return Ok(());
     }
     let mut ls_args = vec!["ls-tree", "-z", "-r", "--name-only", oid, "--"];
     ls_args.extend(paths.iter().map(String::as_str));
@@ -825,10 +799,7 @@ impl Supervisor {
             Ok(rows)
         })?;
         for (thread, turn) in turns {
-            let context = self.execution_context(&thread)?;
-            crate::execution::blocking_scope(context, || {
-                self.capture_turn_checkpoints(&thread, &turn, "end")
-            });
+            self.capture_turn_checkpoints(&thread, &turn, "end");
         }
         Ok(())
     }

@@ -10,11 +10,16 @@
 use super::*;
 
 pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
-    // Rows from before the check keep `pending = 0`: existing access stays active.
+    // Rows from before the check keep `pending = 0` and `acceptance_state = 'accepted'`:
+    // existing legacy access stays active, while newly created shares and grants
+    // explicitly insert `acceptance_state = 'pending'` and require recipient acceptance.
     for table in ["relay_shares", "relay_access_grants"] {
         for (column, definition) in [
             ("pending", "INTEGER NOT NULL DEFAULT 0"),
             ("verified_at", "TEXT"),
+            ("acceptance_state", "TEXT NOT NULL DEFAULT 'accepted'"),
+            ("accepted_at", "TEXT"),
+            ("declined_at", "TEXT"),
         ] {
             if conn
                 .prepare(&format!("SELECT {column} FROM {table} LIMIT 0"))
@@ -34,6 +39,10 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/relay/shares/{id}/approve", post(approve_share))
         .route("/relay/grants/{id}/approve", post(approve_grant))
+        .route("/relay/shares/{id}/accept", post(accept_share))
+        .route("/relay/shares/{id}/decline", post(decline_share))
+        .route("/relay/grants/{id}/accept", post(accept_grant))
+        .route("/relay/grants/{id}/decline", post(decline_grant))
 }
 
 const fn table(grant: bool) -> &'static str {
@@ -144,33 +153,58 @@ pub(super) fn refusal(
     thread_id: Option<&str>,
     workspace_id: Option<&str>,
 ) -> Option<Response> {
-    let matched = crate::pending_access(conn, user_id, device_id, thread_id, workspace_id)
-        .and_then(|access| match (access.share_id, access.grant_id) {
-            (Some(id), _) => Some((false, id)),
-            (_, Some(id)) => Some((true, id)),
-            _ => None,
-        });
+    let row_of = |access: EffectiveAccess| match (access.share_id, access.grant_id) {
+        (Some(id), _) => Some((false, id)),
+        (_, Some(id)) => Some((true, id)),
+        _ => None,
+    };
     // A path that names no thread or workspace (registration, the device's
-    // own lists) points at the newest pending row on the device, if the user
-    // has nothing live there.
-    let (grant, id) = match matched {
-        Some(found) => found,
-        None if thread_id.is_none() && workspace_id.is_none() => {
-            newest_pending(conn, user_id, device_id)?
-        }
-        None => return None,
+    // own lists) points at the newest waiting row on the device, if the user
+    // has nothing live there. A row past acceptance that waits for the
+    // safety-code check comes before one the recipient has not accepted yet.
+    let unnamed = thread_id.is_none() && workspace_id.is_none();
+    let checking = crate::pending_access(conn, user_id, device_id, thread_id, workspace_id)
+        .and_then(row_of)
+        .or_else(|| {
+            unnamed
+                .then(|| newest_waiting(conn, user_id, device_id, false))
+                .flatten()
+        });
+    let (invitation, (grant, id)) = match checking {
+        Some(found) => (false, found),
+        None => (
+            true,
+            crate::invitation_access(conn, user_id, device_id, thread_id, workspace_id)
+                .and_then(row_of)
+                .or_else(|| {
+                    unnamed
+                        .then(|| newest_waiting(conn, user_id, device_id, true))
+                        .flatten()
+                })?,
+        ),
     };
     let share = pending_summary(conn, grant, &id)?;
     let owner = share["ownerUsername"]
         .as_str()
         .unwrap_or("The owner")
         .to_owned();
+    let (code, message) = if invitation {
+        (
+            "share_invitation_pending",
+            format!("Accept {owner}'s invitation in your inbox first; this shared access has not started."),
+        )
+    } else {
+        (
+            "share_pending",
+            format!("{owner} has not confirmed your safety code yet, so this shared access has not started."),
+        )
+    };
     Some(
         (
             StatusCode::FORBIDDEN,
             Json(json!({
-                "code": "share_pending",
-                "message": format!("{owner} has not confirmed your safety code yet, so this shared access has not started."),
+                "code": code,
+                "message": message,
                 "share": share,
             })),
         )
@@ -178,17 +212,31 @@ pub(super) fn refusal(
     )
 }
 
-fn newest_pending(conn: &Connection, user_id: &str, device_id: &str) -> Option<(bool, String)> {
+/// The newest row on the device that waits for the safety-code check
+/// (`invitation = false`) or for the recipient to accept it (`true`).
+fn newest_waiting(
+    conn: &Connection,
+    user_id: &str,
+    device_id: &str,
+    invitation: bool,
+) -> Option<(bool, String)> {
+    let waiting = if invitation {
+        "acceptance_state='pending'"
+    } else {
+        "pending=1 AND acceptance_state='accepted'"
+    };
     conn.query_row(
-        "SELECT kind,id FROM (
+        &format!(
+            "SELECT kind,id FROM (
            SELECT 0 AS kind,id,created_at FROM relay_shares
-           WHERE target_user_id=?1 AND device_id=?2 AND pending=1 AND revoked_at IS NULL
-             AND (expires_at IS NULL OR expires_at>?3)
+           WHERE target_user_id=?1 AND device_id=?2 AND {waiting}
+             AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)
            UNION ALL
            SELECT 1,id,created_at FROM relay_access_grants
-           WHERE target_user_id=?1 AND device_id=?2 AND pending=1 AND revoked_at IS NULL
-             AND (expires_at IS NULL OR expires_at>?3)
-         ) ORDER BY created_at DESC LIMIT 1",
+           WHERE target_user_id=?1 AND device_id=?2 AND {waiting}
+             AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)
+         ) ORDER BY created_at DESC LIMIT 1"
+        ),
         params![user_id, device_id, now_rfc3339()],
         |row| Ok((row.get::<_, i64>(0)? == 1, row.get::<_, String>(1)?)),
     )
@@ -257,6 +305,185 @@ async fn approve_grant(
     approve(&state, &headers, &query, true, &id, input).await
 }
 
+async fn accept_share(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    accept(&state, &headers, &query, false, &id).await
+}
+
+async fn decline_share(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    decline(&state, &headers, &query, false, &id).await
+}
+
+async fn accept_grant(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    accept(&state, &headers, &query, true, &id).await
+}
+
+async fn decline_grant(
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    State(state): State<Arc<AppState>>,
+) -> Response {
+    decline(&state, &headers, &query, true, &id).await
+}
+
+/// The recipient accepts an incoming share or grant invitation.
+/// - If the owner has `requireSafetyCode` disabled (`pending = 0`), the share
+///   or grant immediately becomes `acceptance_state = 'accepted'` and live.
+/// - If the owner has `requireSafetyCode` enabled (`pending = 1`), it becomes
+///   `acceptance_state = 'accepted'` while keeping `pending = 1` waiting for
+///   owner safety-code confirmation (surfacing in the owner's Site Inbox).
+async fn accept(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &TokenQuery,
+    grant: bool,
+    id: &str,
+) -> Response {
+    let conn = state.store.conn.lock().await;
+    let Some(recipient) = authenticated_user(&conn, &state.store.session_secret, headers, query)
+    else {
+        return unauthorized();
+    };
+    let table = table(grant);
+    let row: Option<(String, Option<String>, i64)> = conn
+        .query_row(
+            &format!(
+                "SELECT acceptance_state,accepted_at,pending FROM {table}
+                 WHERE id=?1 AND target_user_id=?2 AND revoked_at IS NULL
+                   AND (expires_at IS NULL OR expires_at>?3)"
+            ),
+            params![id, recipient.id, now_rfc3339()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .ok()
+        .flatten();
+    let Some((state_str, existing_accepted_at, pending_int)) = row else {
+        return failure(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Shared access not found",
+        );
+    };
+    let pending = pending_int != 0;
+    if state_str == "accepted" {
+        return Json(json!({
+            "id": id,
+            "acceptanceState": "accepted",
+            "acceptedAt": existing_accepted_at,
+            "pending": pending,
+            "live": !pending,
+        }))
+        .into_response();
+    }
+    if state_str != "pending" {
+        return failure(
+            StatusCode::CONFLICT,
+            "conflict",
+            "This shared access invitation can no longer be accepted",
+        );
+    }
+    let now = now_rfc3339();
+    if conn
+        .execute(
+            &format!(
+                "UPDATE {table} SET acceptance_state='accepted', accepted_at=?1
+                 WHERE id=?2 AND target_user_id=?3 AND acceptance_state='pending' AND revoked_at IS NULL"
+            ),
+            params![now, id, recipient.id],
+        )
+        .is_err()
+    {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    security::audit(
+        &conn,
+        Some(&recipient.id),
+        if grant {
+            "grant.accepted"
+        } else {
+            "share.accepted"
+        },
+        Some(id),
+    );
+    Json(json!({
+        "id": id,
+        "acceptanceState": "accepted",
+        "acceptedAt": now,
+        "pending": pending,
+        "live": !pending,
+    }))
+    .into_response()
+}
+
+/// The recipient declines a pending share or grant invitation.
+/// Sets `acceptance_state = 'declined'`, `declined_at` and `revoked_at` so it
+/// never grants access while staying preserved in Site Inbox history.
+async fn decline(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &TokenQuery,
+    grant: bool,
+    id: &str,
+) -> Response {
+    let conn = state.store.conn.lock().await;
+    let Some(recipient) = authenticated_user(&conn, &state.store.session_secret, headers, query)
+    else {
+        return unauthorized();
+    };
+    let table = table(grant);
+    let now = now_rfc3339();
+    let changed = conn
+        .execute(
+            &format!(
+                "UPDATE {table} SET acceptance_state='declined', declined_at=?1, revoked_at=?1
+                 WHERE id=?2 AND target_user_id=?3 AND revoked_at IS NULL
+                   AND (acceptance_state='pending' OR pending=1)"
+            ),
+            params![now, id, recipient.id],
+        )
+        .unwrap_or(0);
+    if changed == 0 {
+        return failure(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Shared access not found",
+        );
+    }
+    security::audit(
+        &conn,
+        Some(&recipient.id),
+        if grant {
+            "grant.declined"
+        } else {
+            "share.declined"
+        },
+        Some(id),
+    );
+    Json(json!({
+        "id": id,
+        "acceptanceState": "declined",
+        "declinedAt": now,
+        "revokedAt": now,
+    }))
+    .into_response()
+}
+
 fn failure(status: StatusCode, code: &str, message: &str) -> Response {
     (status, Json(ApiError::new(code, message))).into_response()
 }
@@ -278,25 +505,32 @@ async fn approve(
         return unauthorized();
     };
     let table = table(grant);
-    let recipient: Option<String> = conn
+    let row: Option<(String, String)> = conn
         .query_row(
             &format!(
-                "SELECT target_user_id FROM {table} WHERE id=?1 AND owner_user_id=?2
+                "SELECT target_user_id,acceptance_state FROM {table} WHERE id=?1 AND owner_user_id=?2
                    AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)"
             ),
             params![id, owner.id, now_rfc3339()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()
         .ok()
         .flatten();
-    let Some(recipient) = recipient else {
+    let Some((recipient, acceptance_state)) = row else {
         return failure(
             StatusCode::NOT_FOUND,
             "not_found",
             "Shared access not found",
         );
     };
+    if acceptance_state != "accepted" {
+        return failure(
+            StatusCode::CONFLICT,
+            "share_not_accepted",
+            "The recipient has not accepted this shared access invitation yet.",
+        );
+    }
     let key = match crate::account::vault(&conn, &recipient) {
         Ok(vault) => vault.and_then(|vault| vault["accountKeyId"].as_str().map(str::to_owned)),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -483,8 +717,34 @@ mod tests {
             .await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(share["pending"], true);
+        assert_eq!(share["acceptanceState"], "pending");
         let id = share["id"].as_str().unwrap().to_owned();
-        // Both sides see it as pending.
+        // Before the recipient accepts, the share does not appear in portal incoming lists or grant access.
+        let (_, portal) = f.call(Method::GET, "/relay/portal", &alice, None).await;
+        assert_eq!(portal["sharedWithMe"].as_array().unwrap().len(), 0);
+        assert_eq!(portal["sharedThreadsWithMe"].as_array().unwrap().len(), 0);
+        let (status, _) = f
+            .call(
+                Method::GET,
+                "/relay/access?deviceId=dev&threadId=t1",
+                &alice,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // Recipient accepts the share invitation; because requireSafetyCode is on, it waits for safety code confirmation.
+        let (status, accepted) = f
+            .call(
+                Method::POST,
+                &format!("/relay/shares/{id}/accept"),
+                &alice,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(accepted["acceptanceState"], "accepted");
+        assert_eq!(accepted["pending"], true);
+        // Both sides now see it as accepted and pending safety code confirmation.
         let (_, portal) = f.call(Method::GET, "/relay/portal", &alice, None).await;
         assert_eq!(portal["sharedWithMe"][0]["pending"], true);
         assert_eq!(portal["sharedThreadsWithMe"][0]["pending"], true);
@@ -631,7 +891,17 @@ mod tests {
             )
             .await;
         assert_eq!(grant["pending"], true);
+        assert_eq!(grant["acceptanceState"], "pending");
         let id = grant["id"].as_str().unwrap();
+        let (status, _) = f
+            .call(
+                Method::POST,
+                &format!("/relay/grants/{id}/accept"),
+                &bob,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
         let (_, body) = f
             .call(
                 Method::GET,
@@ -693,6 +963,17 @@ mod tests {
             })))
             .await;
         assert_eq!(share["pending"], false);
+        assert_eq!(share["acceptanceState"], "pending");
+        let share_id = share["id"].as_str().unwrap();
+        let (status, _) = f
+            .call(
+                Method::POST,
+                &format!("/relay/shares/{share_id}/accept"),
+                &alice,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
         let (status, _) = f
             .call(
                 Method::GET,
@@ -847,6 +1128,15 @@ mod tests {
             })))
             .await;
         let id = share["id"].as_str().unwrap().to_owned();
+        let (status, _) = f
+            .call(
+                Method::POST,
+                &format!("/relay/shares/{id}/accept"),
+                &alice,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
         let path = format!("/relay/shares/{id}");
         let stored = format!("SELECT label||'/'||thread_access FROM relay_shares WHERE id='{id}'");
         f.exec(&format!(
@@ -946,7 +1236,17 @@ mod tests {
             })))
             .await;
         assert_eq!(status, StatusCode::OK);
-        let grant_path = format!("/relay/grants/{}", grant["id"].as_str().unwrap());
+        let grant_id = grant["id"].as_str().unwrap();
+        let (status, _) = f
+            .call(
+                Method::POST,
+                &format!("/relay/grants/{grant_id}/accept"),
+                &alice,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let grant_path = format!("/relay/grants/{grant_id}");
         let (status, _) = f
             .call(
                 Method::PATCH,
@@ -1041,6 +1341,16 @@ mod tests {
                 Some(share("future", &future)),
             )
             .await;
+        let future_id = future_share["id"].as_str().unwrap();
+        let (status, _) = f
+            .call(
+                Method::POST,
+                &format!("/relay/shares/{future_id}/accept"),
+                &alice,
+                None,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
         let (status, _) = f
             .call(
                 Method::GET,
@@ -1145,22 +1455,40 @@ mod tests {
     #[tokio::test]
     async fn portal_rows_carry_the_current_device_name_and_check_state() {
         let (f, [owner, alice, _]) = Fixture::new("share-verification-portal").await;
+        let (_, created_share) = f
+            .call(
+                Method::POST,
+                "/relay/shares",
+                &owner,
+                Some(json!({
+                    "targetIdentifier": "alice", "deviceId": "dev", "threadId": "t1"
+                })),
+            )
+            .await;
+        let (_, created_grant) = f
+            .call(
+                Method::POST,
+                "/relay/grants",
+                &owner,
+                Some(json!({
+                    "targetIdentifier": "alice", "deviceId": "dev", "scope": "device"
+                })),
+            )
+            .await;
+        let share_id = created_share["id"].as_str().unwrap();
+        let grant_id = created_grant["id"].as_str().unwrap();
         f.call(
             Method::POST,
-            "/relay/shares",
-            &owner,
-            Some(json!({
-                "targetIdentifier": "alice", "deviceId": "dev", "threadId": "t1"
-            })),
+            &format!("/relay/shares/{share_id}/accept"),
+            &alice,
+            None,
         )
         .await;
         f.call(
             Method::POST,
-            "/relay/grants",
-            &owner,
-            Some(json!({
-                "targetIdentifier": "alice", "deviceId": "dev", "scope": "device"
-            })),
+            &format!("/relay/grants/{grant_id}/accept"),
+            &alice,
+            None,
         )
         .await;
         f.exec("UPDATE relay_devices SET name='Renamed' WHERE id='dev'")
@@ -1242,6 +1570,27 @@ mod tests {
             )
             .await;
         assert!(plain["id"].is_string());
+        // A grant gives nothing until its recipient accepts it
+        // (docs/account-key-trust.md#invitation-acceptance): no profile either.
+        let (_, access) = f
+            .call(Method::GET, "/relay/access?deviceId=dev", &alice, None)
+            .await;
+        assert_ne!(access["ownProfile"], true);
+        let (status, _) = f
+            .call(Method::GET, "/relay/devices/dev/api/profile", &alice, None)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        for (user, id) in [(&alice, &grant["id"]), (&bob, &plain["id"])] {
+            let (status, _) = f
+                .call(
+                    Method::POST,
+                    &format!("/relay/grants/{}/accept", id.as_str().unwrap()),
+                    user,
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+        }
         let (_, portal) = f.call(Method::GET, "/relay/portal", &owner, None).await;
         let own = |user: &str| {
             portal["grantsByMe"]

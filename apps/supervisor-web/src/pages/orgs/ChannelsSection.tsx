@@ -50,13 +50,12 @@ export function OpenChannelDialog({ data, onClose }: { data: OrgData; onClose: (
   return <FormDialog secondary className="sm:!max-w-lg" title={translate('orgs.openChannelTitle')} onClose={onClose} busy={busy}>
     <form className="orgs-form" onSubmit={submit} data-testid="open-channel">
       <p className="orgs-text">{translate('orgs.openChannelLead')}</p>
-      <div className="projects-field"><span className="projects-label">{translate('orgs.channelProjectA')}</span>
+      <div className="orgs-field"><span className="orgs-field-label">{translate('orgs.channelProjectA')}</span>
         <Select aria-label={translate('orgs.channelProjectA')} value={from} onValueChange={setFrom} options={options} /></div>
-      <div className="projects-field"><span className="projects-label">{translate('orgs.channelProjectB')}</span>
+      <div className="orgs-field"><span className="orgs-field-label">{translate('orgs.channelProjectB')}</span>
         <Select aria-label={translate('orgs.channelProjectB')} value={to} onValueChange={setTo} options={options} /></div>
-      <div className="projects-field">
-        <span className="projects-label" id="channel-direction">{translate('orgs.channelDirection')}</span>
-        {/* Two choices: the shared segmented control (ui-principles §15). */}
+      <div className="orgs-field">
+        <span className="orgs-field-label" id="channel-direction">{translate('orgs.channelDirection')}</span>
         <span className="product-segmented" role="radiogroup" aria-labelledby="channel-direction">
           {(['both', 'aToB'] as const).map((d) => <button key={d} type="button" role="radio" className="product-segment" aria-checked={direction === d} onClick={() => setDirection(d)}>
             {d === 'both' ? translate('orgs.channelBoth') : translate('orgs.channelOneWay', { a: a || '…', b: b || '…' })}</button>)}
@@ -90,17 +89,19 @@ function ChannelRow({ data, channel, admin, frozen }: { data: OrgData; channel: 
   });
   const items: ManagedAction[] = admin && live ? [{ id: 'revoke', label: translate('orgs.revokeChannelMenu'), icon: <Unplug size={15} />, tone: 'danger', disabled: busy, onSelect: revoke }] : [];
   const Icon = channel.direction === 'both' ? ArrowLeftRight : ArrowRight;
-  return <li className="orgs-member-row" data-testid="org-channel" data-channel={text.title} data-status={channel.status} data-direction={channel.direction}>
-    <div className="orgs-member-main">
-      <Icon size={15} aria-hidden className="orgs-channel-icon" />
-      <span className="orgs-member-name" title={text.title}>{text.title}</span>
-      <span className="orgs-muted">{text.detail}</span>
+  return <li className="orgs-channel-card" data-testid="org-channel" data-channel={text.title} data-status={channel.status} data-direction={channel.direction}>
+    <div className="orgs-channel-main">
+      <span className="orgs-channel-badge"><Icon size={14} aria-hidden /></span>
+      <div className="orgs-channel-text">
+        <span className="orgs-channel-title" title={text.title}>{text.title}</span>
+        <span className="orgs-muted">{text.detail}</span>
+      </div>
       {!live ? <span className="orgs-state" data-state={channel.status}>{translate(channel.status === 'revoked' ? 'orgs.channelRevoked' : 'orgs.channelClosed')}</span> : null}
       {error ? <ErrorMark message={error} /> : null}
       {items.length ? <ManagedObjectMenu name={text.title} items={items} className="orgs-menu" /> : null}
     </div>
     {stale ? <p className="orgs-member-note" data-tone="warn" data-state="signerNotCurrent">{translate('orgs.channelSignerNotCurrent')}
-      <button type="button" className="relay-button-secondary min-h-9 px-3 text-xs" disabled={busy || frozen} onClick={() => run(() => resignChannel(data.org.id, channel.channelId))}>{translate('orgs.signAgain')}</button>
+      <button type="button" className="relay-button-secondary min-h-8 px-2.5 text-xs" disabled={busy || frozen} onClick={() => run(() => resignChannel(data.org.id, channel.channelId))}>{translate('orgs.signAgain')}</button>
       {frozen ? <ErrorMark kind="unavailable" message={translate('orgs.frozenNoGrants')} /> : null}</p> : null}
   </li>;
 }
@@ -116,19 +117,19 @@ export function ChannelsSection({ data, admin, frozen }: { data: OrgData; admin:
   if (!admin && !live.length) return null;
   const unavailable = frozen ? translate('orgs.frozenNoGrants') : openProjects < 2 ? translate('orgs.channelNeedsTwo') : null;
   return <section className="orgs-section" aria-labelledby="org-channels" data-testid="org-channels">
-    <div className="orgs-section-head orgs-channels-head">
-      <h3 id="org-channels">{translate('orgs.channelsTitle')}</h3>
+    <div className="orgs-section-bar">
+      <h3 id="org-channels" className="orgs-section-head">{translate('orgs.channelsTitle')}</h3>
       {admin ? <span className="orgs-actions">
-        <button type="button" className="relay-button-secondary min-h-10 px-3 text-sm" disabled={!!unavailable} onClick={() => setOpening(true)}><Plus size={14} aria-hidden />{translate('orgs.openChannel')}</button>
+        <button type="button" className="relay-button-secondary min-h-9 px-3 text-sm" disabled={!!unavailable} onClick={() => setOpening(true)}><Plus size={14} aria-hidden />{translate('orgs.openChannel')}</button>
         {unavailable ? <ErrorMark kind="unavailable" message={unavailable} /> : null}
       </span> : null}
     </div>
     <p className="orgs-text">{translate(admin ? 'orgs.channelsLead' : 'orgs.channelsMemberLead')}</p>
-    {live.length ? <ul className="orgs-members">{live.map((c) => <ChannelRow key={c.channelId} data={data} channel={c} admin={admin} frozen={frozen} />)}</ul>
+    {live.length ? <ul className="orgs-channels-grid">{live.map((c) => <ChannelRow key={c.channelId} data={data} channel={c} admin={admin} frozen={frozen} />)}</ul>
       : <p className="orgs-empty">{translate('orgs.noChannels')}</p>}
     {admin && ended.length ? <>
-      <h4 className="orgs-muted">{translate('orgs.endedChannels')}</h4>
-      <ul className="orgs-members" data-testid="org-channels-ended">{ended.map((c) => <ChannelRow key={c.channelId} data={data} channel={c} admin={admin} frozen={frozen} />)}</ul>
+      <h4 className="orgs-section-head">{translate('orgs.endedChannels')}</h4>
+      <ul className="orgs-channels-grid" data-testid="org-channels-ended">{ended.map((c) => <ChannelRow key={c.channelId} data={data} channel={c} admin={admin} frozen={frozen} />)}</ul>
     </> : null}
     {opening ? <OpenChannelDialog data={data} onClose={() => setOpening(false)} /> : null}
   </section>;

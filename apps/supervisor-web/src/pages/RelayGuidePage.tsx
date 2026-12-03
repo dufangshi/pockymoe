@@ -4,6 +4,7 @@ import { useEffect } from 'react';
 import { Link } from 'react-router-dom';
 
 import { enableRelayMode } from '../lib/api';
+import { devicesHref } from '../lib/devicesRoute';
 
 const setupCommand = [
   'curl -fsSL https://pockymoe.example.com/setup.sh | sh -s -- \\',
@@ -62,9 +63,9 @@ export function RelayGuidePage() {
     <main className="min-h-screen overflow-x-hidden bg-[var(--app-bg)] px-4 py-5 text-[var(--app-fg)] sm:px-6 sm:py-6" data-page="relay-guide">
       <article className="mx-auto w-full min-w-0 max-w-3xl">
         <header className="border-b border-[var(--theme-border)] pb-6">
-          <Link className="relay-button-secondary mb-6 inline-flex h-11 items-center gap-2" to="/">
+          <Link className="relay-button-secondary mb-6 inline-flex h-11 items-center gap-2" to={devicesHref()}>
             <ArrowLeft aria-hidden="true" className="h-4 w-4" />
-            {translate("devices.relayHome")}</Link>
+            {translate("files.backToDevices")}</Link>
           <p className="text-sm font-medium text-[var(--theme-accent-strong)]">{translate("devices.setupGuide")}</p>
           <h1 className="mt-2 text-2xl font-semibold tracking-normal text-[var(--theme-fg)] sm:text-3xl">
             {translate("devices.connectAPrivateSupervisor")}</h1>

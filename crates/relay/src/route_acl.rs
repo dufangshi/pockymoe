@@ -299,6 +299,7 @@ mod tests {
             workspace_ids: Vec::new(),
             can_create_threads: false,
             project_id: None,
+            allow_terminal: false,
             own_profile: false,
         };
         assert!(!access_allows(&access, &Method::GET, "/api/transport/key"));
@@ -595,5 +596,63 @@ mod automation_acl_tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn org_device_allow_terminal_controls_shell_routes_and_keeps_sign_in_owner_only() {
+        let mut denied = EffectiveAccess {
+            kind: "shared",
+            grant_id: None,
+            share_id: None,
+            scope: "device".into(),
+            thread_id: None,
+            thread_access: "control".into(),
+            workspace_access: "write".into(),
+            workspace_id: None,
+            workspace_scope: Some("all".into()),
+            workspace_ids: Vec::new(),
+            can_create_threads: true,
+            project_id: None,
+            allow_terminal: false,
+            own_profile: false,
+        };
+        assert!(!access_allows(
+            &denied,
+            &Method::POST,
+            "/api/threads/t1/shell"
+        ));
+        assert!(!access_allows(&denied, &Method::GET, "/api/shells"));
+        assert!(!access_allows(
+            &denied,
+            &Method::POST,
+            "/api/shells/s1/terminate"
+        ));
+
+        denied.allow_terminal = true;
+        assert!(access_allows(
+            &denied,
+            &Method::POST,
+            "/api/threads/t1/shell"
+        ));
+        assert!(access_allows(&denied, &Method::GET, "/api/shells"));
+        assert!(access_allows(&denied, &Method::GET, "/api/shells/s1"));
+        assert!(access_allows(
+            &denied,
+            &Method::POST,
+            "/api/shells/s1/terminate"
+        ));
+        // Sign-in shell stays strictly owner-only even with allow_terminal.
+        assert!(!access_allows(
+            &denied,
+            &Method::POST,
+            "/api/shells/sign-in"
+        ));
+        // Read-only thread access never gets terminal even if allow_terminal were true.
+        denied.thread_access = "read".into();
+        assert!(!access_allows(
+            &denied,
+            &Method::POST,
+            "/api/threads/t1/shell"
+        ));
     }
 }

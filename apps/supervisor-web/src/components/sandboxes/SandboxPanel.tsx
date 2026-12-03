@@ -12,7 +12,7 @@ import { Link } from 'react-router-dom';
 import { DeviceStateMark } from '../DeviceStateMark';
 import { DeviceProjectsPanel } from '../projects/DeviceProjectsPanel';
 import { DeviceSetupPanel, SetupSection, type DeviceSetupAccess } from '../deviceSetup/DeviceSetupPanel';
-import { LimitChips } from '../environments/ui';
+import { LimitChips, Tag } from '../environments/ui';
 import { currentAccount } from '../../lib/accountVault';
 import { fetchRelaySession } from '../../lib/api';
 import { devicePageHref } from '../../lib/devicesRoute';
@@ -211,6 +211,10 @@ export function SandboxPanel({ sandboxId, context }: { sandboxId: string; contex
         {context === 'device' && view.online && view.enrolled && assignee ? <Link className="orgs-link" to={workspacesHref(view.deviceId)}>{translate('devices.manageOpen')}<ArrowRight size={12} aria-hidden /></Link> : null}
       </div>
       {spec ? <div className="sandbox-limits"><span className="orgs-muted">{sizeLabel(spec)}</span>
+        <Tag tone={spec.profile === 'locked' ? 'neutral' : 'accent'}>
+          {translate(spec.profile === 'locked' ? 'sandboxes.badgeLocked' : 'sandboxes.badgeStandard')}
+        </Tag>
+        {spec.allowTun ? <Tag tone="warning">{translate('sandboxes.badgeTun')}</Tag> : null}
         <LimitChips limits={{ cpu: spec.cpuMillis / 1000, memoryBytes: spec.memoryBytes, pids: spec.pids, nofile: spec.nofile }}
           observed={held?.resource?.limits ?? null} /></div> : null}
       <p className="orgs-muted" data-testid="sandbox-provisioner-line">{provisioner

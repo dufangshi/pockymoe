@@ -4,9 +4,7 @@ import type { ModelOptionDto, ThreadDto } from '@pockymoe/shared';
 import { useModelPickerSource } from './useModelPickerSource';
 
 const api = vi.hoisted(() => ({ deviceRequest: vi.fn(), interruptThread: vi.fn() }));
-const environments = vi.hoisted(() => ({ fetchThreadEnvironment: vi.fn() }));
 vi.mock('../lib/api', () => api);
-vi.mock('../lib/environmentApi', () => environments);
 
 const thread = { id: 'thread', provider: 'acp', agentId: 'codex', status: 'idle' } as ThreadDto;
 const agent = (id: string, displayName: string, availability: string) =>
@@ -20,7 +18,6 @@ const models = [
 beforeEach(() => {
   vi.clearAllMocks();
   api.interruptThread.mockResolvedValue({});
-  environments.fetchThreadEnvironment.mockResolvedValue({ environment: null });
   api.deviceRequest.mockImplementation(async (_device: string, path: string, init?: RequestInit) => {
     if (path === 'api/config/model-pricing') return { models: { haiku: { contextWindowTokens: 200000, inputUsdPerMillion: 1, outputUsdPerMillion: 5 } } };
     if (path === 'api/agent-runtimes/acp/agents') return agents;
@@ -117,17 +114,12 @@ describe('useModelPickerSource', () => {
     expect(onForked).toHaveBeenCalledWith(expect.objectContaining({ id: 'fork' }));
   });
 
-  it('reads agents itself for a host thread, and none for an isolated one', async () => {
-    const { result, rerender } = renderHook(({ id }) => useModelPickerSource({
-      thread: { ...thread, id }, deviceId: 'device-3', cwd: null, canSwitch: true, onSwitched: vi.fn(),
-    }), { initialProps: { id: 'host' } });
+  it('reads the device agents itself when the page passes none', async () => {
+    const { result } = renderHook(() => useModelPickerSource({
+      thread: { ...thread, id: 'host' }, deviceId: 'device-3', cwd: null, canSwitch: true, onSwitched: vi.fn(),
+    }));
     await waitFor(() => expect(result.current?.switching?.agents.map((entry) => entry.id)).toEqual(['codex', 'claude']));
-    expect(environments.fetchThreadEnvironment).toHaveBeenCalledWith('host', 'device-3');
-
-    environments.fetchThreadEnvironment.mockResolvedValue({ environment: { id: 'env' } });
-    rerender({ id: 'isolated' });
-    await waitFor(() => expect(environments.fetchThreadEnvironment).toHaveBeenCalledWith('isolated', 'device-3'));
-    await waitFor(() => expect(result.current?.switching).toBeUndefined());
+    expect(api.deviceRequest).toHaveBeenCalledWith('device-3', 'api/agent-runtimes/acp/agents', { cache: 'no-store' });
   });
 
   it('offers switching on a legacy Claude-provider thread from before 0.14', async () => {

@@ -448,7 +448,7 @@
 }
 /* The row wraps its controls in .matter-tabs-main / .matter-tabs-end, which sit on the dark chrome;
    only content opening inside the row (the search field) takes the light content tokens. */
-:theme .thread-ui-shell .matter-workbench :is(.matter-tabs-row, .matter-tabs-main, .matter-tabs-end) > :not(.matter-tab-scroll, button, .workbench-thread-picker-actions, .matter-tabs-main, .matter-tabs-end, .matter-tab-add, .matter-connection) {
+:theme .thread-ui-shell .matter-workbench :is(.matter-tabs-row, .matter-tabs-main, .matter-tabs-end) > :not(.matter-tab-scroll, button, .workbench-thread-picker-actions, .matter-tabs-main, .matter-tabs-end, .matter-tab-add, .matter-connection, .matter-inbox-slot) {
   --theme-surface: var(--thread-gc-workspace);
   --theme-surface-strong: var(--thread-gc-surface);
   --theme-muted: var(--thread-gc-muted);
@@ -464,7 +464,21 @@
   --plum-status-running: #2f6fd6;
   color: var(--theme-fg);
 }
-:theme[data-theme-effective='dark'] .thread-ui-shell .matter-workbench :is(.matter-tabs-row, .matter-tabs-main, .matter-tabs-end) > :not(.matter-tab-scroll, button, .workbench-thread-picker-actions, .matter-tabs-main, .matter-tabs-end, .matter-tab-add, .matter-connection) { --plum-shell-focus: #f2c15c; --plum-status-running: #8fc3ff; }
+:theme[data-theme-effective='dark'] .thread-ui-shell .matter-workbench :is(.matter-tabs-row, .matter-tabs-main, .matter-tabs-end) > :not(.matter-tab-scroll, button, .workbench-thread-picker-actions, .matter-tabs-main, .matter-tabs-end, .matter-tab-add, .matter-connection, .matter-inbox-slot) { --plum-shell-focus: #f2c15c; --plum-status-running: #8fc3ff; }
+/* Site inbox chip on the dark plum chrome matches the running-count gold pill. */
+:theme .thread-ui-shell .matter-workbench .matter-inbox-slot .site-inbox-chip {
+  background: rgb(242 193 92 / 16%);
+  border-color: rgb(242 193 92 / 30%);
+  color: #f2c15c;
+}
+:theme .thread-ui-shell .matter-workbench .matter-inbox-slot .site-inbox-chip:active {
+  background: rgb(242 193 92 / 26%);
+}
+@media (hover: hover) {
+  :theme .thread-ui-shell .matter-workbench .matter-inbox-slot .site-inbox-chip:hover {
+    background: rgb(242 193 92 / 24%);
+  }
+}
 /* Tabs other than the open one sit on the dark chrome in both modes: their running halo uses the light blue. */
 :theme .thread-ui-shell .matter-workbench .matter-tab-scroll .matter-group-tab:not([aria-current='page']) { --plum-status-running: #8fc3ff; }
 :theme .thread-ui-shell .matter-workbench .matter-tab-scroll { z-index: 1; height: 40px; align-items: flex-end; box-shadow: none; }

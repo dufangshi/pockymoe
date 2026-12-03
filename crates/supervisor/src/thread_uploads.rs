@@ -119,61 +119,27 @@ fn part_path(target: &PromptAttachmentDir, id: &str) -> PathBuf {
 }
 
 fn append(target: &PromptAttachmentDir, path: &Path, offset: u64, bytes: &[u8]) -> Result<u64> {
-    match &target.context {
-        Some(context) => {
-            use base64::Engine;
-            let answer = context.request(&json!({
-                "op": "appendChunk",
-                "root": target.root,
-                "path": path,
-                "offset": offset,
-                "bytes": base64::engine::general_purpose::STANDARD.encode(bytes),
-            }))?;
-            answer["received"]
-                .as_u64()
-                .ok_or_else(|| anyhow::anyhow!("environment did not report the upload size"))
-        }
-        None => files::append_chunk(&target.root, path, offset, bytes),
-    }
+    files::append_chunk(&target.root, path, offset, bytes)
 }
 
 fn received(target: &PromptAttachmentDir, id: &str) -> Result<u64> {
     let part = part_path(target, id);
-    match &target.context {
-        Some(context) => {
-            let answer = context.request(&json!({"op":"stat","root":target.root,"path":part}))?;
-            Ok(answer["size"].as_u64().unwrap_or(0))
-        }
-        None => Ok(fs::metadata(part).map(|meta| meta.len()).unwrap_or(0)),
-    }
+    Ok(fs::metadata(part).map(|meta| meta.len()).unwrap_or(0))
 }
 
 fn remove_part(target: &PromptAttachmentDir, id: &str) -> Result<()> {
     let part = part_path(target, id);
-    match &target.context {
-        Some(context) => context
-            .request(&json!({"op":"delete","root":target.root,"path":part}))
-            .map(|_| ()),
-        None => match fs::remove_file(part) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
-            _ => Ok(()),
-        },
+    match fs::remove_file(part) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
     }
 }
 
 fn move_into_place(target: &PromptAttachmentDir, id: &str, file_name: &str) -> Result<()> {
     let part = part_path(target, id);
-    let destination = target.dir.join(file_name);
-    match &target.context {
-        Some(context) => context
-            .request(&json!({"op":"move","root":target.root,"path":part,"to":destination}))
-            .map(|_| ()),
-        None => {
-            let destination = files::assert_within(&target.root, &destination)?;
-            fs::rename(part, destination)?;
-            Ok(())
-        }
-    }
+    let destination = files::assert_within(&target.root, &target.dir.join(file_name))?;
+    fs::rename(part, destination)?;
+    Ok(())
 }
 
 fn out_of_space() -> ApiErr {
@@ -270,9 +236,8 @@ pub(crate) async fn begin(
         }
         let target = state.prompt_attachment_dir(&thread).map_err(map_err)?;
         target.ensure().map_err(map_err)?;
-        if target.context.is_none()
-            && files::available_space(&target.dir)
-                .is_some_and(|free| free < input.size.saturating_add(FREE_SPACE_MARGIN))
+        if files::available_space(&target.dir)
+            .is_some_and(|free| free < input.size.saturating_add(FREE_SPACE_MARGIN))
         {
             return Err(out_of_space());
         }

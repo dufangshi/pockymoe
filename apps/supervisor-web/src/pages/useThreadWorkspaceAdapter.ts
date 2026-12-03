@@ -1,5 +1,5 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { useEffect, useMemo, useState, type Dispatch, type SetStateAction } from 'react';
+import { useMemo, type Dispatch, type SetStateAction } from 'react';
 
 import type { ThreadWorkspaceAdapter } from '@pockymoe/thread-ui';
 import {
@@ -22,7 +22,6 @@ import {
   createWorkspaceFile,
 } from '../lib/api';
 import { pathInsideWorkspace } from '../lib/shareRules';
-import { environmentResourceRevision } from '../lib/environmentApi';
 
 interface UseThreadWorkspaceAdapterInput {
   setError: Dispatch<SetStateAction<string | null>>;
@@ -49,16 +48,6 @@ export function useThreadWorkspaceAdapter({
 }: UseThreadWorkspaceAdapterInput): ThreadWorkspaceAdapter | null {
   const { locale: i18nLocale } = useI18n();
   const resourceScopeKey = workspaceResourceScope(deviceId);
-  const [environmentRevision, setEnvironmentRevision] = useState(() => threadId ? environmentResourceRevision(threadId, deviceId) : 0);
-  useEffect(() => {
-    setEnvironmentRevision(threadId ? environmentResourceRevision(threadId, deviceId) : 0);
-    const changed = (event: Event) => {
-      const detail = (event as CustomEvent<{ threadId: string; deviceId?: string | null }>).detail;
-      if (detail?.threadId === threadId && (detail.deviceId ?? 'local') === (deviceId ?? 'local')) setEnvironmentRevision(environmentResourceRevision(threadId, deviceId));
-    };
-    window.addEventListener('pockymoe:environment-changed', changed);
-    return () => window.removeEventListener('pockymoe:environment-changed', changed);
-  }, [threadId, deviceId]);
   return useMemo<ThreadWorkspaceAdapter | null>(() => {
     if (!workspaceId || access === 'none') {
       return null;
@@ -72,7 +61,7 @@ export function useThreadWorkspaceAdapter({
     const insideOrRoot = (path: string) => { if (path !== '' && path !== '.') inside(path); };
     const linkedFiles = allowLinkedFiles && !confined;
     return {
-      resourceScopeKey: threadId ? JSON.stringify([resourceScopeKey, threadId, environmentRevision]) : resourceScopeKey,
+      resourceScopeKey: threadId ? JSON.stringify([resourceScopeKey, threadId]) : resourceScopeKey,
       textRangeRead: false,
       readDocument: async (input) => {
         inside(input.path);
@@ -182,5 +171,5 @@ export function useThreadWorkspaceAdapter({
         }
       },
     };
-  }, [access, allowLinkedFiles, confined, deviceId, setError, workspaceId, threadId, environmentRevision, i18nLocale, resourceScopeKey]);
+  }, [access, allowLinkedFiles, confined, deviceId, setError, workspaceId, threadId, i18nLocale, resourceScopeKey]);
 }

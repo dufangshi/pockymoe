@@ -999,31 +999,19 @@ async fn command_run_outlives_a_dropped_request_and_saves_its_outcome() {
 #[tokio::test]
 async fn command_failing_after_it_is_marked_running_releases_its_slot() {
     let (dir, s, t) = setup().await;
-    // A lineage cycle makes the execution context fail after `running` is saved.
-    s.db.with(|c| {
-        c.execute("UPDATE threads SET parent_thread_id=id WHERE id=?1", [&t])?;
-        Ok(())
-    })
-    .unwrap();
+    // A program that does not exist fails at spawn, after `running` is saved.
     for n in 0..6 {
-        let input: CommandRunInput =
-            serde_json::from_value(json!({"shell":"touch should-not-exist","cwd":".","clientRequestId":format!("cycle-{n}")}))
-                .unwrap();
+        let input: CommandRunInput = serde_json::from_value(json!({
+            "argv":[dir.path().join("no-such-program").to_string_lossy()],
+            "cwd":".","clientRequestId":format!("missing-{n}")
+        }))
+        .unwrap();
         let result = s.command_run(&t, input).await.unwrap();
         assert_eq!(result["state"], "failed", "{result}");
-        assert!(result["error"]
-            .as_str()
-            .unwrap()
-            .contains("execution environment unavailable before spawn"));
+        assert!(result["error"].as_str().unwrap().contains("spawn failed"));
         assert_eq!(result["cleanupPending"], false);
     }
     assert_eq!(active_commands(&s), 0);
-    assert!(!dir.path().join("should-not-exist").exists());
-    s.db.with(|c| {
-        c.execute("UPDATE threads SET parent_thread_id=NULL WHERE id=?1", [&t])?;
-        Ok(())
-    })
-    .unwrap();
     let input: CommandRunInput =
         serde_json::from_value(json!({"argv":["true"],"cwd":"."})).unwrap();
     assert_eq!(

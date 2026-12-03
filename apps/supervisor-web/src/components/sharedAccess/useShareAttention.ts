@@ -34,12 +34,12 @@ export function useShareAttention(items: SharedItem[]) {
   // when one of those changes, not on every portal refresh.
   const signature = items.filter(item => item.direction === 'out').map(item => {
     const row = item.source.row;
-    return [item.key, item.deviceConnected, row.pending === true, row.verifiedAt ?? '', row.threadAccess, row.workspaceAccess, row.expiresAt ?? '',
+    return [item.key, item.deviceConnected, row.acceptanceState ?? 'accepted', row.pending === true, row.verifiedAt ?? '', row.threadAccess, row.workspaceAccess, row.expiresAt ?? '',
       'scope' in row ? `${row.scope}:${row.workspaceScope}:${(row.workspaceIds ?? []).join(',')}:${row.canCreateThreads}` : ''].join('/');
   }).join('|');
   useEffect(() => {
     let active = true;
-    const outgoing = itemsRef.current.filter(item => item.direction === 'out');
+    const outgoing = itemsRef.current.filter(item => item.direction === 'out' && item.source.row.acceptanceState !== 'pending');
     const found = new Map<string, AttentionState>();
     for (const item of outgoing) if (item.source.row.pending === true) found.set(item.key, 'pending');
     const online = outgoing.filter(item => item.deviceConnected === true && !found.has(item.key));

@@ -55,6 +55,8 @@ fn spec() -> SandboxSpec {
         pids: 4096,
         nofile: 65536,
         image: "ghcr.io/dufangshi/pockymoe-sandbox:0.15.0".into(),
+        profile: None,
+        allow_tun: None,
     }
 }
 

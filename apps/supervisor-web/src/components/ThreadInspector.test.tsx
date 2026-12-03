@@ -5,17 +5,12 @@ import { MemoryRouter } from 'react-router-dom';
 const render = (ui: ReactElement) => { const view = baseRender(ui, { wrapper: MemoryRouter }); return view; };
 import { beforeEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
-import * as api from '../lib/environmentApi';
 import * as schedulesData from '../lib/schedules/data';
-import { requestFixture } from '../test/environmentFixtures';
 import { useThreadInspector } from './ThreadInspector';
 
-vi.mock('../lib/environmentApi', async original => ({ ...await original<typeof import('../lib/environmentApi')>(), fetchEnvironmentRequests: vi.fn() }));
 vi.mock('../lib/schedules/data', async original => ({ ...await original<typeof import('../lib/schedules/data')>(), useSchedulesAttention: vi.fn() }));
 // The panels have their own tests; here they only report what they were given.
 vi.mock('./git/ThreadGitPanel', () => ({ ThreadGitPanel: (props: { threadId: string; deviceId?: string | null }) => <p>git {props.deviceId}:{props.threadId}</p> }));
-vi.mock('./environments/ThreadIsolationPanel', async original => ({ ...await original<typeof import('./environments/ThreadIsolationPanel')>(),
-  ThreadIsolationPanel: (props: { thread: { id: string }; deviceId?: string | null; canManage: boolean }) => <p>isolation {props.deviceId}:{props.thread.id}:{String(props.canManage)}</p> }));
 vi.mock('../pages/SchedulesPage', () => ({
   SchedulesContent: (props: { dock?: boolean; contextDeviceId?: string | null; contextThreadId?: string | null }) =>
     <p>schedules dock={String(props.dock)} {props.contextDeviceId}:{props.contextThreadId}</p>,
@@ -28,7 +23,6 @@ type HarnessProps = {
   filesOpen?: boolean;
   closeFiles?: () => boolean | void;
   gitAvailable?: boolean;
-  isolationAvailable?: boolean;
   schedulesAvailable?: boolean;
 };
 function Harness({
@@ -37,7 +31,6 @@ function Harness({
   filesOpen = false,
   closeFiles = () => {},
   gitAvailable = true,
-  isolationAvailable = true,
   schedulesAvailable = true,
 }: HarnessProps) {
   const { toolPanels, inspector } = useThreadInspector({
@@ -45,7 +38,6 @@ function Harness({
     deviceId: device,
     canManage: true,
     gitAvailable,
-    isolationAvailable,
     schedulesAvailable,
     filesOpen,
     closeFiles,
@@ -84,11 +76,10 @@ function Harness({
 
 beforeEach(() => {
   vi.clearAllMocks(); localStorage.clear(); setLocale('en', false);
-  vi.mocked(api.fetchEnvironmentRequests).mockResolvedValue([]);
   vi.mocked(schedulesData.useSchedulesAttention).mockReturnValue(undefined);
 });
 
-it('exposes one rail entry for Git, environments and schedules, defaults to Git, and reopens the last-used view', async () => {
+it('exposes one rail entry for Git and schedules, defaults to Git, and reopens the last-used view', async () => {
   render(<Harness />);
   const rail = screen.getByRole('navigation', { name: 'Rail' });
   const railButtons = within(rail).getAllByRole('button');
@@ -96,7 +87,7 @@ it('exposes one rail entry for Git, environments and schedules, defaults to Git,
   const dockBtn = railButtons[0]!;
   expect(dockBtn).toHaveAttribute('data-panel-id', 'thread-dock');
   expect(dockBtn).toHaveAttribute('aria-label', 'Thread panel');
-  expect(dockBtn).toHaveAttribute('title', 'Thread panel (Git · Environments · Schedules)');
+  expect(dockBtn).toHaveAttribute('title', 'Thread panel (Git · Schedules)');
 
   // First press opens default view (Git).
   fireEvent.click(dockBtn);
@@ -105,13 +96,12 @@ it('exposes one rail entry for Git, environments and schedules, defaults to Git,
   expect(localStorage.getItem('pockymoe.workbench.inspector')).toBe('git');
   expect(localStorage.getItem('pockymoe.workbench.inspector.last')).toBe('git');
 
-  // Header holds a 3-way view switch with icons, names, tooltips and aria-pressed.
+  // Header holds a view switch with icons, names, tooltips and aria-pressed.
   const switcher = screen.getByRole('group', { name: 'Panel views' });
   const gitBtn = within(switcher).getByRole('button', { name: 'Git' });
-  const envBtn = within(switcher).getByRole('button', { name: 'Isolated environments' });
   const schedBtn = within(switcher).getByRole('button', { name: 'Schedules' });
+  expect(within(switcher).getAllByRole('button')).toHaveLength(2);
   expect(gitBtn).toHaveAttribute('aria-pressed', 'true');
-  expect(envBtn).toHaveTextContent('Environments');
   expect(schedBtn).toHaveTextContent('Schedules');
 
   // Switch to Schedules: renders docked SchedulesContent scoped to this device & thread.
@@ -133,19 +123,14 @@ it('exposes one rail entry for Git, environments and schedules, defaults to Git,
   expect(screen.getByRole('complementary', { name: 'Schedules' })).toHaveTextContent('schedules dock=true device-a:one');
 });
 
-it('switches views with arrow keys, Home and End inside the 3-way header switch', () => {
+it('switches views with arrow keys, Home and End inside the header switch', () => {
   render(<Harness />);
   fireEvent.click(screen.getByRole('button', { name: 'Thread panel' }));
   const switcher = screen.getByRole('group', { name: 'Panel views' });
   const gitBtn = within(switcher).getByRole('button', { name: 'Git' });
-  const envBtn = within(switcher).getByRole('button', { name: 'Isolated environments' });
   const schedBtn = within(switcher).getByRole('button', { name: 'Schedules' });
 
   gitBtn.focus();
-  fireEvent.keyDown(switcher, { key: 'ArrowRight' });
-  expect(document.activeElement).toBe(envBtn);
-  expect(screen.getByRole('complementary', { name: 'Isolated environments' })).toBeVisible();
-
   fireEvent.keyDown(switcher, { key: 'ArrowRight' });
   expect(document.activeElement).toBe(schedBtn);
   expect(screen.getByRole('complementary', { name: 'Schedules' })).toBeVisible();
@@ -164,21 +149,17 @@ it('switches views with arrow keys, Home and End inside the 3-way header switch'
   expect(document.activeElement).toBe(schedBtn);
 });
 
-it('aggregates isolation and schedules attention onto the single rail entry and per view in the header switch', async () => {
-  vi.mocked(api.fetchEnvironmentRequests).mockResolvedValue([requestFixture()]);
+it('shows schedules attention on the single rail entry and on its view in the header switch', async () => {
   vi.mocked(schedulesData.useSchedulesAttention).mockReturnValue({ status: 'failed', label: 'Schedules · run failed' });
 
   render(<Harness />);
-  // Combined rail mark picks highest priority ('failed' over 'waiting') and names both reasons.
-  const dockBtn = await screen.findByRole('button', { name: 'Thread panel · Isolated environments · approval needed · Schedules · run failed' });
+  const dockBtn = await screen.findByRole('button', { name: 'Thread panel · Schedules · run failed' });
   expect(dockBtn).toHaveAttribute('data-attention', 'failed');
 
   fireEvent.click(dockBtn);
   const switcher = screen.getByRole('group', { name: 'Panel views' });
-  expect(within(switcher).getByRole('button', { name: 'Isolated environments · approval needed' })).toHaveAttribute('data-attention', 'waiting');
   expect(within(switcher).getByRole('button', { name: 'Schedules · run failed' })).toHaveAttribute('data-attention', 'failed');
   expect(within(switcher).getByRole('button', { name: 'Git' })).not.toHaveAttribute('data-attention');
-  expect(api.fetchEnvironmentRequests).toHaveBeenCalledWith('device-a', 'one', expect.any(AbortSignal));
 });
 
 it('never carries content across threads and falls back cleanly when last view is unavailable', async () => {
@@ -193,7 +174,7 @@ it('never carries content across threads and falls back cleanly when last view i
   expect(screen.getByText('git device-b:two')).toBeVisible();
   expect(screen.queryByText('git device-a:one')).toBeNull();
   expect(screen.getByText('Thread two')).toBeVisible();
-  await waitFor(() => expect(api.fetchEnvironmentRequests).toHaveBeenLastCalledWith('device-b', 'two', expect.any(AbortSignal)));
+  await waitFor(() => expect(screen.getByText('Thread two')).toBeVisible());
 
   fireEvent.click(screen.getByRole('button', { name: 'Close panel' }));
   expect(screen.queryByRole('complementary')).toBeNull();
@@ -226,14 +207,13 @@ it('keeps Files and switches nothing when closing Files is refused', () => {
   expect(localStorage.getItem('pockymoe.workbench.inspector')).toBeNull();
 });
 
-it('sets compactHeader only when the 3-way header switch replaces the title row', () => {
-  function CompactHarness({ isolationAvailable = true, schedulesAvailable = true }: { isolationAvailable?: boolean; schedulesAvailable?: boolean }) {
+it('sets compactHeader only when the header switch replaces the title row', () => {
+  function CompactHarness({ schedulesAvailable = true }: { schedulesAvailable?: boolean }) {
     const { toolPanels, inspector } = useThreadInspector({
       thread: thread('one'),
       deviceId: 'device-a',
       canManage: true,
       gitAvailable: true,
-      isolationAvailable,
       schedulesAvailable,
       filesOpen: false,
       closeFiles: () => {},
@@ -248,6 +228,6 @@ it('sets compactHeader only when the 3-way header switch replaces the title row'
   const view = render(<CompactHarness />);
   fireEvent.click(screen.getByRole('button', { name: 'Toggle dock' }));
   expect(screen.getByTestId('compact-flag')).toHaveTextContent('true');
-  view.rerender(<CompactHarness isolationAvailable={false} schedulesAvailable={false} />);
+  view.rerender(<CompactHarness schedulesAvailable={false} />);
   expect(screen.getByTestId('compact-flag')).toHaveTextContent('false');
 });

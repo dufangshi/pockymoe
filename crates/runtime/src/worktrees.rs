@@ -99,23 +99,6 @@ fn git_options_input_hooks(
     mut input: Option<std::fs::File>,
     allow_hooks: bool,
 ) -> Result<GitOutput> {
-    ensure!(
-        input.is_none() || crate::execution::current().is_none(),
-        "sandbox Git stdin requires an enclosing file operation"
-    );
-    if let Some(value) = crate::execution::file_request(
-        "git",
-        root,
-        "",
-        json!({"args":args,"timeoutSecs":timeout.as_secs(),"env":env,"allowHooks":allow_hooks}),
-    )? {
-        use base64::Engine;
-        return Ok(GitOutput {
-            bytes: base64::engine::general_purpose::STANDARD
-                .decode(value["bytes"].as_str().context("missing Git response")?)?,
-            truncated: value["truncated"].as_bool().unwrap_or(false),
-        });
-    }
     // The host guardian reconstructs commands from argv and closes stdin.
     // Give finite Git input a private file and open it inside the guarded
     // process. Keep every path/argument positional: no shell interpolation.
@@ -804,13 +787,6 @@ impl Supervisor {
                     .context("missing repo name")?
                     .to_string_lossy()
             ));
-        let parent = if let Some(context) = self.execution_context(thread)? {
-            context
-                .manager
-                .managed_worktree_root(&context.environment_id)?
-        } else {
-            parent
-        };
         if parent.exists() {
             ensure!(
                 !parent.symlink_metadata()?.file_type().is_symlink(),
@@ -859,11 +835,7 @@ impl Supervisor {
             })?;
         }
         self.emit_worktree_changed(thread);
-        let setup = crate::source_control::setup::run_after_create(
-            Path::new(&source.path),
-            &path,
-            self.execution_context(thread)?.is_some(),
-        );
+        let setup = crate::source_control::setup::run_after_create(Path::new(&source.path), &path);
         Ok(json!({"workingCopy":copy,"created":true,"sessionCwdUpdated":false,"setup":setup}))
     }
     pub fn observe_worktree_location(
@@ -946,7 +918,6 @@ impl Supervisor {
         });
     }
     pub async fn worktree_use(&self, thread: &str, id: &str) -> Result<Value> {
-        ensure!(!self.environments.request_blocks_turn(thread)?,"environment_migration_pending: cancel the waiting request or use owner failure recovery before changing the worktree");
         self.worktree_copy(thread, id)?;
         let target = self.get_thread(thread)?;
         ensure!(
@@ -1268,36 +1239,27 @@ fn detect_staged_rename_source(root: &Path, target_path: &str) -> Option<String>
 /// An untracked file as a new-file patch (`--- /dev/null`, `+++ b/path`), cut
 /// to `limit` bytes; the flag says whether it was cut.
 fn untracked_patch(root: &Path, path: &str, limit: usize) -> Result<(String, bool)> {
-    let bytes = if let Some(value) =
-        crate::execution::file_request("diffBytes", root, path, json!({"limit":OUTPUT_LIMIT}))?
-    {
-        use base64::Engine;
-        base64::engine::general_purpose::STANDARD
-            .decode(value["bytes"].as_str().context("invalid diff bytes")?)?
+    let target = root.join(path);
+    let parent = target
+        .parent()
+        .context("file has no parent")?
+        .canonicalize()?;
+    ensure!(
+        parent.starts_with(root),
+        "file resolves outside the working copy"
+    );
+    let metadata = target.symlink_metadata()?;
+    let bytes = if metadata.file_type().is_symlink() {
+        std::fs::read_link(&target)?
+            .to_string_lossy()
+            .as_bytes()
+            .to_vec()
     } else {
-        let target = root.join(path);
-        let parent = target
-            .parent()
-            .context("file has no parent")?
-            .canonicalize()?;
-        ensure!(
-            parent.starts_with(root),
-            "file resolves outside the working copy"
-        );
-        let metadata = target.symlink_metadata()?;
-        let bytes = if metadata.file_type().is_symlink() {
-            std::fs::read_link(&target)?
-                .to_string_lossy()
-                .as_bytes()
-                .to_vec()
-        } else {
-            ensure!(metadata.is_file(), "diff target is not a regular file");
-            let mut bytes = Vec::new();
-            std::fs::File::open(target)?
-                .take(OUTPUT_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)?;
-            bytes
-        };
+        ensure!(metadata.is_file(), "diff target is not a regular file");
+        let mut bytes = Vec::new();
+        std::fs::File::open(target)?
+            .take(OUTPUT_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
         bytes
     };
     let mut truncated = bytes.len() > OUTPUT_LIMIT;

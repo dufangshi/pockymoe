@@ -1,7 +1,6 @@
 // One project (`/desktop/projects/:projectId`): its org, members (as the
 // visibility rules allow), the devices attached to it with the reader's own
 // access, and the admins' and owners' actions (docs/orgs-and-projects.md#the-web).
-// The relay's member-added notifications link here.
 import { ErrorMark, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ArrowLeft, ArrowLeftRight, ArrowRight, FolderKanban, Hourglass, MoveLeft, MoveRight, Settings, Unplug } from 'lucide-react';
@@ -20,7 +19,7 @@ import { devicePageHref } from '../../lib/devicesRoute';
 import { loadOrgTrust, revokeAttachment } from '../../lib/orgActions';
 import { orgApi, orgErrorText, type OrgChannel, type OrgProject, type OrgSummary, type ProjectMember } from '../../lib/orgApi';
 import { errorCode, projectApi, projectErrorText, type StoredAttachment } from '../../lib/projectApi';
-import { projectRoleLabel } from '../orgs/parts';
+import { UserAvatar, projectRoleLabel } from '../orgs/parts';
 import '../orgs/orgs.css';
 import '../../components/projects/projects.css';
 
@@ -88,29 +87,33 @@ function AttachedDevice({ data, attachment }: { data: ProjectData; attachment: S
 }
 
 /**
- * Which other projects this one's threads can write to, and in which
- * direction. Only the relay's channel list: the threads a thread can reach
- * come from each target device, end to end encrypted, so they are listed on a
- * device with `pockymoe project threads`, not here.
+ * Which other projects this one's threads can write to, and in which direction.
  */
 export function ProjectMessaging({ data }: { data: ProjectData }) {
   useI18n();
   const id = data.project.id;
-  return <section className="orgs-section" aria-labelledby="project-messaging" data-testid="project-messaging">
-    <h2 className="orgs-section-head" id="project-messaging">{translate('projects.messaging')}</h2>
-    <p className="orgs-text">{translate('projects.messagingLead', { project: data.project.name })}</p>
-    {data.channels.length ? <ul className="orgs-members">{data.channels.map((c) => {
+  return <section className="orgs-settings-card" aria-labelledby="project-messaging" data-testid="project-messaging">
+    <div className="orgs-settings-card-head">
+      <h2 id="project-messaging">{translate('projects.messaging')}</h2>
+      <p>{translate('projects.messagingLead', { project: data.project.name })}</p>
+    </div>
+    {data.channels.length ? <ul className="orgs-channels-grid">{data.channels.map((c) => {
       const mineA = c.projectA === id;
       const other = (mineA ? c.projectBName : c.projectAName) ?? (mineA ? c.projectB : c.projectA).slice(0, 8);
       const [Icon, text] = c.direction === 'both' ? [ArrowLeftRight, translate('projects.channelBoth', { project: other })]
         : mineA ? [MoveRight, translate('projects.channelSends', { project: other })] : [MoveLeft, translate('projects.channelReceives', { project: other })];
-      return <li key={c.channelId} className="orgs-member-row" data-testid="project-channel" data-direction={c.direction === 'both' ? 'both' : mineA ? 'sends' : 'receives'} data-project={other}>
-        <div className="orgs-member-main"><Icon size={15} aria-hidden className="orgs-channel-icon" /><span className="orgs-member-name">{text}</span>
-          {c.direction === 'aToB' ? <span className="orgs-muted">{translate('projects.channelNoReplies')}</span> : null}</div>
+      return <li key={c.channelId} className="orgs-channel-card" data-testid="project-channel" data-direction={c.direction === 'both' ? 'both' : mineA ? 'sends' : 'receives'} data-project={other}>
+        <div className="orgs-channel-main">
+          <span className="orgs-channel-badge"><Icon size={14} aria-hidden /></span>
+          <div className="orgs-channel-text">
+            <span className="orgs-channel-title">{text}</span>
+            {c.direction === 'aToB' ? <span className="orgs-muted">{translate('projects.channelNoReplies')}</span> : null}
+          </div>
+        </div>
       </li>;
     })}</ul> : <p className="orgs-note">{translate('projects.channelsNone', { project: data.project.name })}</p>}
     <p className="orgs-muted">{translate('projects.threadsHint')} <code>pockymoe project threads</code></p>
-    {data.admin ? <p><Link className="orgs-link" to={`/desktop/orgs/${encodeURIComponent(data.org.id)}`}>{translate('projects.manageChannels', { org: data.org.name })}</Link></p> : null}
+    {data.admin ? <p><Link className="orgs-link" to={`/desktop/orgs/${encodeURIComponent(data.org.id)}?tab=projects`}>{translate('projects.manageChannels', { org: data.org.name })}</Link></p> : null}
   </section>;
 }
 
@@ -118,37 +121,62 @@ function ProjectDetail({ projectId }: { projectId: string }) {
   useI18n();
   const { data, error, reload } = useProject(projectId);
   const { devices } = useProjectDevices();
-  const back = (org?: OrgSummary) => <nav className="orgs-breadcrumb"><Link to={org ? `/desktop/orgs/${encodeURIComponent(org.id)}` : '/desktop/orgs'}><ArrowLeft size={14} aria-hidden />{org ? org.name : translate('orgs.allOrgs')}</Link></nav>;
-  if (data === undefined) return <>{back()}{error ? <p className="orgs-note">{translate('orgs.unavailable')}<ErrorMark message={error} onRetry={reload} /></p> : <div className="product-skeleton h-24 w-full" role="status" aria-busy="true" />}</>;
-  if (data === null) return <>{back()}<div className="orgs-empty" data-testid="project-missing">{translate('projects.projectMissing')}</div></>;
+  const back = (org?: OrgSummary) => (
+    <nav className="orgs-breadcrumb">
+      <Link to={org ? `/desktop/orgs/${encodeURIComponent(org.id)}` : '/desktop/orgs'}>
+        <ArrowLeft size={14} aria-hidden />{org ? org.name : translate('orgs.allOrgs')}
+      </Link>
+    </nav>
+  );
+  if (data === undefined) return <>{back()}{error ? <p className="orgs-note">{translate('orgs.unavailable')}<ErrorMark message={error} onRetry={reload} /></p> : <div className="product-skeleton h-28 w-full" role="status" aria-busy="true" />}</>;
+  if (data === null) return <>{back()}<div className="orgs-empty-card" data-testid="project-missing">{translate('projects.projectMissing')}</div></>;
   const pending = (devices ?? []).filter((d) => d.via.projectId === projectId && d.approvalPending);
   const role = data.project.myRole;
   return <div className="orgs-detail projects-page" data-project={data.project.name} data-testid="project-page">
     {back(data.org)}
     <header className="orgs-header">
-      <FolderKanban size={18} aria-hidden />
-      <h1 title={data.project.name}>{data.project.name}</h1>
-      {role ? <span className="orgs-chip">{projectRoleLabel(role)}</span> : null}
-      {data.admin ? <span className="orgs-chip" data-role="admin">{translate('orgs.roleAdmin')}</span> : null}
-      {data.project.closedAt ? <span className="orgs-state" data-state="closed">{translate('orgs.projectClosed')}</span> : null}
+      <div className="orgs-header-identity">
+        <span className="orgs-monogram"><FolderKanban size={20} aria-hidden /></span>
+        <div className="orgs-header-text">
+          <div className="orgs-header-title-row">
+            <h1 title={data.project.name}>{data.project.name}</h1>
+            {role ? <span className="orgs-chip">{projectRoleLabel(role)}</span> : null}
+            {data.admin ? <span className="orgs-chip" data-role="admin">{translate('orgs.roleAdmin')}</span> : null}
+            {data.project.closedAt ? <span className="orgs-state" data-state="closed">{translate('orgs.projectClosed')}</span> : null}
+          </div>
+          <p className="orgs-lead">{translate('projects.pageLead', { org: data.org.name })}</p>
+        </div>
+      </div>
     </header>
-    <p className="orgs-lead">{translate('projects.pageLead', { org: data.org.name })}</p>
-    <section className="orgs-section" aria-labelledby="project-devices">
-      <h2 className="orgs-section-head" id="project-devices">{translate('projects.devices')}</h2>
+
+    <section className="orgs-settings-card" aria-labelledby="project-devices">
+      <div className="orgs-settings-card-head">
+        <h2 id="project-devices">{translate('projects.devices')}</h2>
+      </div>
       {pending.map((d) => <p key={d.attachmentId} className="orgs-member-note" data-tone="warn" data-testid="project-device-pending"><Hourglass size={14} aria-hidden />{translate('projects.waitingForOwner')}</p>)}
       {data.attachments === null ? <p className="orgs-note">{translate('projects.devicesHidden')}</p>
         : data.attachments.length ? <ul className="projects-list">{data.attachments.map((a) => <AttachedDevice key={a.id} data={data} attachment={a} />)}</ul>
           : <p className="orgs-empty">{translate('projects.noDevices')}</p>}
       <p className="orgs-muted">{translate('projects.attachHint')}</p>
     </section>
+
     {data.project.closedAt ? null : <ProjectMessaging data={data} />}
-    <section className="orgs-section" aria-labelledby="project-members">
-      <h2 className="orgs-section-head" id="project-members">{translate('orgs.tabMembers')}</h2>
+
+    <section className="orgs-settings-card" aria-labelledby="project-members">
+      <div className="orgs-settings-card-head">
+        <h2 id="project-members">{translate('orgs.tabMembers')}</h2>
+      </div>
       {data.members === null ? <p className="orgs-note">{translate('orgs.projectMembersHidden')}</p>
-        : data.members.length ? <ul className="orgs-members">{data.members.map((m) => <li key={m.userId} className="orgs-member-row" data-testid="project-page-member" data-member={m.username}>
-          <div className="orgs-member-main"><span className="orgs-member-name">{m.username}{m.userId === data.me ? <span className="orgs-you">{translate('orgs.you')}</span> : null}</span><span className="orgs-muted">{projectRoleLabel(m.role)}</span></div>
-        </li>)}</ul> : <p className="orgs-note">{translate('orgs.projectEmpty')}</p>}
-      {data.admin ? <p><Link className="orgs-link" to={`/desktop/orgs/${encodeURIComponent(data.org.id)}`}>{translate('projects.manageMembers', { org: data.org.name })}</Link></p> : null}
+        : data.members.length ? <div className="orgs-panel"><ul className="orgs-members">{data.members.map((m) => <li key={m.userId} className="orgs-member-row" data-testid="project-page-member" data-member={m.username}>
+          <div className="orgs-member-main">
+            <div className="orgs-member-identity">
+              <UserAvatar name={m.username} size="sm" />
+              <span className="orgs-member-name"><span>{m.username}</span>{m.userId === data.me ? <span className="orgs-you">{translate('orgs.you')}</span> : null}</span>
+            </div>
+            <span className="orgs-chip">{projectRoleLabel(m.role)}</span>
+          </div>
+        </li>)}</ul></div> : <p className="orgs-note">{translate('orgs.projectEmpty')}</p>}
+      {data.admin ? <p><Link className="orgs-link" to={`/desktop/orgs/${encodeURIComponent(data.org.id)}?tab=projects`}>{translate('projects.manageMembers', { org: data.org.name })}</Link></p> : null}
     </section>
   </div>;
 }
@@ -167,7 +195,7 @@ export function ProjectPage() {
   useI18n();
   const desktop = useDesktopWorkspaceLayout();
   if (desktop) return <DesktopProjectPage />;
-  return <div className="product-page !max-w-4xl orgs-page" data-page="project">
+  return <div className="product-page orgs-page" data-page="project">
     <ProductHeader title={translate('projects.pageTitle')} />
     <Content />
   </div>;

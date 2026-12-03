@@ -23,6 +23,8 @@ use uuid::Uuid;
 pub(crate) struct Mapping {
     pub id: String,
     pub port: u16,
+    /// Set only on mappings saved for the removed thread execution
+    /// environments. Such a mapping is refused, never served from host loopback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environment_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,12 +359,6 @@ fn create_mapping(
             "Choose an HTTP service port from 1–65535, excluding the Supervisor port. Labels may contain up to 120 bytes."
         );
     }
-    let environment = thread
-        .map(|t| state.environments.for_thread(t))
-        .transpose()?
-        .flatten();
-    let environment_id = environment.as_ref().map(|e| e.id.clone());
-    let environment_generation = environment.as_ref().map(|e| e.generation);
     let mapping = state.db.with(|conn| {
         // Serialize provenance and mapping creation with local binding/reset writes.
         let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
@@ -387,7 +383,7 @@ fn create_mapping(
         )?;
         let mut mappings: Vec<Mapping> = serde_json::from_str(&saved)?;
         let mut local = local_mappings(&tx)?;
-        let mapping = if let Some(existing) = mappings.iter_mut().find(|m| m.port == port && m.environment_id==environment_id && m.environment_generation==environment_generation) {
+        let mapping = if let Some(existing) = mappings.iter_mut().find(|m| m.port == port && m.environment_id.is_none()) {
             // The latest thread to approve the port decides who else opens it;
             // owner approvals never take it away from that thread's recipients.
             if let Some(thread) = thread {
@@ -403,7 +399,7 @@ fn create_mapping(
         } else {
             if mappings.len() >= 32 { bail!("At most 32 port mappings can be enabled on a device"); }
             let mapping = Mapping {
-                id: Uuid::new_v4().simple().to_string(), port,environment_id:environment_id.clone(),environment_generation,
+                id: Uuid::new_v4().simple().to_string(), port,environment_id:None,environment_generation:None,
                 label: label.trim().to_string(), created_at: pockymoe_protocol::now_rfc3339(),
                 thread_id: thread.map(str::to_owned),
                 preserve_origin: options.preserve_origin.unwrap_or(false),
@@ -606,26 +602,6 @@ pub(crate) fn serving_previews_refusal(action: &str, served: &[Value]) -> String
     )
 }
 
-/// Binding completion must not leave an already connected host preview usable
-/// until the periodic lease watcher runs. Drain every old stream before ACK.
-pub(crate) async fn revoke_thread_mappings(state: &Supervisor, thread: &str) -> Result<()> {
-    let mut pending = Vec::new();
-    for mapping in snapshot(state)
-        .into_iter()
-        .filter(|mapping| mapping.thread_id.as_deref() == Some(thread))
-    {
-        pending.extend(remove_mapping_handles(state, &mapping.id)?);
-    }
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while pending.iter().any(|handle| !handle.is_finished()) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("preview teardown is not confirmed; retry environment binding"))?;
-    Ok(())
-}
-
 /// Why this device will not serve a `preview.open`. The Relay turns it into the
 /// page or status the browser sees, so a stopped local service is not mistaken
 /// for a broken Relay ([port previews](../../../docs/port-previews.md)).
@@ -637,7 +613,7 @@ pub(crate) enum Refusal {
     LeaseRequired,
     /// The mapping was stopped, or belongs to a removed owner browser.
     MappingStopped,
-    /// The mapping's environment changed or is unavailable.
+    /// The mapping was saved for a removed thread execution environment.
     EnvironmentUnavailable,
     /// The mapping already serves `PREVIEW_STREAMS_PER_MAPPING` connections.
     Busy,
@@ -787,9 +763,7 @@ impl std::error::Error for Refusal {}
 
 async fn watch_mapping(state: &Supervisor, mapping: &Mapping, lease: Option<&str>) {
     loop {
-        if !lease_live(state, &mapping.id, lease)
-            || mapping_execution_context(state, mapping).is_err()
-        {
+        if !lease_live(state, &mapping.id, lease) {
             return;
         }
         // Sleep to the exact expiry, while rechecking binding changes and renewed
@@ -849,83 +823,33 @@ async fn connect_preview_socket(
 
 trait PreviewIo: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send {}
 impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send> PreviewIo for T {}
+#[cfg(test)]
 async fn connect(state: &Supervisor, port: u16, ticket: &str) -> Result<()> {
-    connect_target(state, port, ticket, None, None).await
+    connect_target(state, port, ticket, None).await
 }
 async fn connect_mapping(state: &Supervisor, mapping: &Mapping, ticket: &str) -> Result<()> {
-    let context = mapping_execution_context(state, mapping).map_err(|error| {
-        tracing::debug!(%error, port = mapping.port, "port preview environment unavailable");
-        Refusal::EnvironmentUnavailable
-    })?;
+    if mapping.environment_id.is_some() {
+        return Err(Refusal::EnvironmentUnavailable.into());
+    }
     connect_target(
         state,
         mapping.port,
         ticket,
-        context,
         upstream_cookie(state, &mapping.id),
     )
     .await
 }
 
-fn validate_mapping_environment(mapping: &Mapping, bound: Option<(&str, u64)>) -> Result<()> {
-    match (mapping.environment_id.as_deref(), bound) {
-        (None, None) if mapping.environment_generation.is_none() => Ok(()),
-        (Some(expected), Some((actual, generation)))
-            if expected == actual
-                && mapping.environment_generation == Some(generation)
-                && mapping.thread_id.is_some() =>
-        {
-            Ok(())
-        }
-        _ => anyhow::bail!("stale preview execution environment; create a new mapping"),
-    }
-}
-
-pub(crate) fn mapping_execution_context(
-    state: &Supervisor,
-    mapping: &Mapping,
-) -> Result<Option<pockymoe_runtime::execution::ExecutionContext>> {
-    let bound = mapping
-        .thread_id
-        .as_deref()
-        .map(|thread| state.environments.for_thread(thread))
-        .transpose()?
-        .flatten();
-    validate_mapping_environment(
-        mapping,
-        bound
-            .as_ref()
-            .map(|environment| (environment.id.as_str(), environment.generation)),
-    )?;
-    match (&mapping.environment_id, &mapping.thread_id) {
-        (Some(_), Some(thread)) => {
-            let context = state
-                .execution_context(thread)?
-                .ok_or_else(|| anyhow::anyhow!("environment mapping is unbound"))?;
-            context.checked()?;
-            Ok(Some(context))
-        }
-        _ => Ok(None),
-    }
-}
 async fn connect_target(
     state: &Supervisor,
     port: u16,
     ticket: &str,
-    context: Option<pockymoe_runtime::execution::ExecutionContext>,
     cookie: Option<(String, String)>,
 ) -> Result<()> {
     // Before the data channel: a refusal names the reason for the Relay, and a
     // connection that cannot be served never occupies a Relay stream.
     let mut _bridge = None;
-    let upstream: Box<dyn PreviewIo> = if let Some(context) = context {
-        Box::new(
-            context
-                .open_tcp(port)
-                .await
-                .map_err(|_| Refusal::ServiceNotRunning)?,
-        )
-    } else {
+    let upstream: Box<dyn PreviewIo> = {
         let socket = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             match tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await {
                 Ok(s) => Ok(s),
@@ -996,30 +920,6 @@ async fn connect_target(
 #[cfg(test)]
 mod owner_mapping_tests {
     use super::*;
-    #[test]
-    fn preview_provenance_cannot_survive_a_change_of_execution_environment() {
-        let mut mapping = Mapping {
-            id: "preview".into(),
-            port: 18765,
-            label: String::new(),
-            created_at: String::new(),
-            thread_id: Some("thread".into()),
-            environment_id: None,
-            environment_generation: None,
-            preserve_origin: false,
-            embed: false,
-        };
-        assert!(validate_mapping_environment(&mapping, None).is_ok());
-        assert!(validate_mapping_environment(&mapping, Some(("environment", 1))).is_err());
-        mapping.environment_id = Some("environment".into());
-        mapping.environment_generation = Some(1);
-        assert!(validate_mapping_environment(&mapping, Some(("environment", 1))).is_ok());
-        assert!(validate_mapping_environment(&mapping, None).is_err());
-        assert!(validate_mapping_environment(&mapping, Some(("environment", 2))).is_err());
-        assert!(validate_mapping_environment(&mapping, Some(("other", 1))).is_err());
-        mapping.thread_id = None;
-        assert!(validate_mapping_environment(&mapping, Some(("environment", 1))).is_err());
-    }
 
     #[tokio::test]
     async fn unbound_environment_preview_never_opens_host_loopback() {
@@ -1170,7 +1070,7 @@ mod owner_mapping_tests {
     }
     #[tokio::test]
     async fn revocation_and_stop_close_active_preview_tcp_and_websocket() {
-        for action in ["revoke", "stop", "bind"] {
+        for action in ["revoke", "stop"] {
             let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (_dir, state) = crate::tunnel::tests::state_with_relay_url(&format!(
                 "http://{}",
@@ -1178,13 +1078,9 @@ mod owner_mapping_tests {
             ));
             let owner = live_owner(&state);
             let app = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mapping = create_local_mapping(
-                &state,
-                app.local_addr().unwrap().port(),
-                "local",
-                (action == "bind").then_some("bound-thread"),
-            )
-            .unwrap();
+            let mapping =
+                create_local_mapping(&state, app.local_addr().unwrap().port(), "local", None)
+                    .unwrap();
             let lease =
                 create_lease(&state, &mapping.id, MappingAuthority::Tunnel(Some(&owner))).unwrap();
             open(
@@ -1205,18 +1101,8 @@ mod owner_mapping_tests {
                     &[crate::owner_trust::tests::browser_revocation(&owner)],
                 )
                 .unwrap();
-            } else if action == "stop" {
-                remove_mapping(&state, &mapping.id).unwrap();
             } else {
-                let owner_only =
-                    create_local_mapping(&state, 1, "separate owner service", None).unwrap();
-                revoke_thread_mappings(&state, "bound-thread")
-                    .await
-                    .unwrap();
-                assert!(!snapshot(&state).iter().any(|saved| saved.id == mapping.id));
-                assert!(snapshot(&state)
-                    .iter()
-                    .any(|saved| saved.id == owner_only.id));
+                remove_mapping(&state, &mapping.id).unwrap();
             }
             let count = tokio::time::timeout(
                 std::time::Duration::from_secs(1),

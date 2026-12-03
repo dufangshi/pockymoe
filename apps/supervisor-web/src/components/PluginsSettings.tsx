@@ -305,7 +305,7 @@ function PluginList() {
             <ErrorMark message={plugins.error} onRetry={() => void plugins.refresh()} />
           )}
         </span>
-        {/* The same bordered refresh key as Upstreams and Isolated environments. */}
+        {/* The same bordered refresh key as Upstreams and Persistent sandboxes. */}
         <button
           type="button"
           className={iconButton}

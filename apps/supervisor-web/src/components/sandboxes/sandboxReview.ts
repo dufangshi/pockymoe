@@ -1,7 +1,7 @@
 // What a sandbox window's review step says before anything is signed
 // (design §6, worded like the attach review in attachReview.ts).
 import { getLocale, translate } from '@pockymoe/thread-ui/i18n';
-import type { Ceiling, SandboxPreset } from '../../lib/orgProtocol';
+import type { Ceiling, SandboxPreset, SandboxPrivilegeProfile } from '../../lib/orgProtocol';
 import type { ReviewLine } from '../projects/attachReview';
 import { sizeLabel } from './parts';
 import { sandboxSpec, type ReassignBase, type SandboxCaps } from '../../lib/sandboxActions';
@@ -12,9 +12,17 @@ export interface CreateReviewInput {
   name: string; assignee: string; org: string;
   projects: { name: string; ceiling: Ceiling; requireApproval: boolean }[];
   preset: SandboxPreset; image: string;
+  profile?: SandboxPrivilegeProfile; allowTun?: boolean;
   /** The connection's caps, where known: the size is signed within them. */
   caps?: SandboxCaps | null;
   provisioner: string; connection: string;
+}
+
+function profileReviewLine(profile?: SandboxPrivilegeProfile, allowTun?: boolean): ReviewLine {
+  const effective = profile ?? 'standard';
+  if (effective === 'locked') return { id: 'profile', text: translate('sandboxes.review.profileLocked') };
+  if (allowTun) return { id: 'profile', text: translate('sandboxes.review.profileStandardTun'), tone: 'warn' };
+  return { id: 'profile', text: translate('sandboxes.review.profileStandard') };
 }
 
 /** The ceiling as one of the two choices the window offers. */
@@ -32,6 +40,7 @@ export function createReview(input: CreateReviewInput): ReviewLine[] {
     lines.push({ id: `project:${p.name}`, text: p.requireApproval ? `${access} ${translate('sandboxes.review.projectApproval', { assignee: input.assignee })}` : access });
   }
   lines.push({ id: 'size', text: translate('sandboxes.review.size', { size: sizeLabel(sandboxSpec(input.preset, '', input.caps)), provisioner: input.provisioner, connection: input.connection }) });
+  lines.push(profileReviewLine(input.profile, input.allowTun));
   lines.push({ id: 'image', text: translate('sandboxes.review.image', { image: input.image }) });
   lines.push({ id: 'authority', text: translate('sandboxes.localAuthority'), tone: 'warn' });
   lines.push({ id: 'admins', text: translate('sandboxes.review.admins', { org: input.org }) });
@@ -69,6 +78,7 @@ export function baseReview(base: ReassignBase, projectNames: Record<string, stri
   }
   if (head.spec) {
     lines.push({ id: 'base-size', text: translate('sandboxes.review.baseSize', { size: sizeLabel(head.spec) }) });
+    if (head.spec.profile !== undefined) lines.push(profileReviewLine(head.spec.profile, head.spec.allowTun));
     lines.push({ id: 'base-image', text: translate('sandboxes.review.image', { image: head.spec.image }) });
   }
   return lines;

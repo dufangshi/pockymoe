@@ -9,7 +9,7 @@ vi.mock('./signedSharing', () => ({ confirmRecipient: vi.fn() }));
 const h = vi.hoisted(() => ({ api: {} as Record<string, (...args: any[]) => any>, signer: null as unknown, calls: [] as string[] }));
 vi.mock('./orgApi', () => ({ orgApi: h.api, announceOrgsChanged: vi.fn() }));
 vi.mock('./accountVault', () => ({ currentAccount: vi.fn(async () => null), orgRosterPins: vi.fn(async () => ({})), pinOrgRoster: vi.fn(), requireUnlock: vi.fn(async () => h.signer) }));
-const { planAdminRemoval, verifyOrgState, memberAccount, channelEnds, channelAllows, openChannel, revokeChannel, removeAdmin } = await import('./orgActions');
+const { planAdminRemoval, verifyOrgState, memberAccount, channelEnds, channelAllows, openChannel, revokeChannel, removeAdmin, promote, acceptAdminInvitation, declineAdminInvitation, declineGenesis } = await import('./orgActions');
 
 const o = vectors.org;
 const [r1, r2, r3] = o.rosters.map((r) => r.record as org.Roster) as [org.Roster, org.Roster, org.Roster];
@@ -229,5 +229,57 @@ describe('opening and revoking a channel', () => {
     expect(h.calls).toEqual([`revoke ${vectorChannel.channelId}`]);
     expect(r).toMatchObject({ kind: 'channel', subjectId: vectorChannel.channelId, rosterRevision: 3, signerAccountKeyId: admin2 });
     expect(r.revokedAt).toBeGreaterThan(vectorChannel.createdAt);
+  });
+});
+
+describe('admin promotion invitations and genesis decline', () => {
+  it('promote pre-signs revision n+1 and sends an admin invitation instead of directly posting to /rosters', async () => {
+    h.signer = await signerOf('founder');
+    const created: { orgId?: string; targetUserId?: string; roster?: org.Roster } = {};
+    const submitRoster = vi.fn();
+    Object.assign(h.api, {
+      state: async () => state([r1]),
+      submitRoster,
+      createAdminInvitation: async (orgId: string, targetUserId: string, roster: org.Roster) => {
+        created.orgId = orgId;
+        created.targetUserId = targetUserId;
+        created.roster = roster;
+        return { id: 'ai-1', orgId, targetUserId, rosterRevision: roster.revision, rosterHash: await org.rosterHash(roster), status: 'pending' };
+      },
+    });
+    const member = {
+      userId: o.keys.admin2.userId,
+      username: 'admin2',
+      role: 'member' as const,
+      accountKeyId: o.keys.admin2.accountKeyId,
+      currentAccountKeyId: o.keys.admin2.accountKeyId,
+      accountPublicKey: o.keys.admin2.accountPublicKey,
+    };
+    const res = await promote(r1.orgId, member);
+    expect(submitRoster).not.toHaveBeenCalled();
+    expect(created.targetUserId).toBe(o.keys.admin2.userId);
+    expect(created.roster?.revision).toBe(2);
+    expect(created.roster?.admins.map((a) => a.accountKeyId)).toContain(o.keys.admin2.accountKeyId);
+    expect(res).toMatchObject({ id: 'ai-1', status: 'pending', rosterRevision: 2 });
+  });
+
+  it('acceptAdminInvitation verifies the returned roster chain and pins the new head', async () => {
+    const { pinOrgRoster } = await import('./accountVault');
+    vi.mocked(pinOrgRoster).mockClear();
+    Object.assign(h.api, {
+      acceptAdminInvitation: async () => ({
+        id: 'ai-1',
+        status: 'accepted',
+        org: { id: r1.orgId, rosterRevision: 2 },
+        rosterPin: pinOf(1),
+        rosters: [r1, r2],
+      }),
+      declineAdminInvitation: async () => ({ id: 'ai-1', status: 'declined' }),
+      declineGenesis: async () => ({ ok: true, status: 'declined' }),
+    });
+    await acceptAdminInvitation(r1.orgId, 'ai-1');
+    expect(pinOrgRoster).toHaveBeenCalledWith(r1.orgId, pinOf(1), 'org-join');
+    await expect(declineAdminInvitation(r1.orgId, 'ai-1')).resolves.toMatchObject({ status: 'declined' });
+    await expect(declineGenesis(r1.orgId)).resolves.toMatchObject({ ok: true, status: 'declined' });
   });
 });

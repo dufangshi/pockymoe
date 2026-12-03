@@ -73,39 +73,44 @@ pub(super) fn device_shared_for_control(conn: &Connection, device_id: &str) -> b
     shared_for_control(conn, device_id, true)
 }
 
-/// Whether a share or access grant (not a project) lets someone other than the
-/// owner drive agents on the device. Project messaging refuses such a source:
-/// project contributors are the project, a share recipient is not.
+/// Whether a share, access grant or org-level device record (not a project)
+/// lets someone other than the owner drive agents on the device. Project
+/// messaging refuses such a source: project contributors are the project, a
+/// share recipient or an org-device member is not.
 pub(super) fn shared_outside_projects(conn: &Connection, device_id: &str) -> bool {
     shared_for_control(conn, device_id, false)
 }
 
 fn shared_for_control(conn: &Connection, device_id: &str, projects: bool) -> bool {
-    conn.query_row(
-        &format!(
-            "SELECT EXISTS(
-           SELECT 1 FROM relay_shares s JOIN relay_devices d ON d.id=s.device_id
-           WHERE s.device_id=?1 AND s.target_user_id<>d.owner_user_id
-             AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>?2)
-             AND s.pending=0 AND s.thread_access='control'
-           UNION ALL
-           SELECT 1 FROM relay_access_grants g JOIN relay_devices d ON d.id=g.device_id
-           WHERE g.device_id=?1 AND g.target_user_id<>d.owner_user_id
-             AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?2)
-             AND g.pending=0 AND (g.thread_access='control' OR g.can_create_threads=1)
-           UNION ALL
-           SELECT 1 {PROJECT_CONTROL} AND ?4)"
-        ),
-        params![
-            device_id,
-            now_rfc3339(),
-            chrono::Utc::now().timestamp_millis(),
-            projects
-        ],
-        |row| row.get(0),
-    )
-    // Fail closed: an unreadable answer must not open the owner's other devices.
-    .unwrap_or(true)
+    let base = conn
+        .query_row(
+            &format!(
+                "SELECT EXISTS(
+               SELECT 1 FROM relay_shares s JOIN relay_devices d ON d.id=s.device_id
+               WHERE s.device_id=?1 AND s.target_user_id<>d.owner_user_id
+                 AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>?2)
+                 AND s.pending=0 AND s.acceptance_state='accepted' AND s.thread_access='control'
+               UNION ALL
+               SELECT 1 FROM relay_access_grants g JOIN relay_devices d ON d.id=g.device_id
+               WHERE g.device_id=?1 AND g.target_user_id<>d.owner_user_id
+                 AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?2)
+                 AND g.pending=0 AND g.acceptance_state='accepted' AND (g.thread_access='control' OR g.can_create_threads=1)
+               UNION ALL
+               SELECT 1 {PROJECT_CONTROL} AND ?4)"
+            ),
+            params![
+                device_id,
+                now_rfc3339(),
+                chrono::Utc::now().timestamp_millis(),
+                projects
+            ],
+            |row| row.get(0),
+        )
+        // Fail closed: an unreadable answer must not open the owner's other devices.
+        .unwrap_or(true);
+    // Org-level device members are not a project either: they count for both
+    // questions (peer isolation and project messaging sources).
+    base || crate::org_devices::device_shared_for_control(conn, device_id)
 }
 
 /// The shares, grants and project attachments that make
@@ -120,14 +125,14 @@ pub(super) fn control_shares(conn: &Connection, device_id: &str) -> Vec<Value> {
          FROM relay_shares s JOIN relay_devices d ON d.id=s.device_id
          WHERE s.device_id=?1 AND s.target_user_id<>d.owner_user_id
            AND s.revoked_at IS NULL AND (s.expires_at IS NULL OR s.expires_at>?2)
-           AND s.pending=0 AND s.thread_access='control'
+           AND s.pending=0 AND s.acceptance_state='accepted' AND s.thread_access='control'
          UNION ALL
          SELECT 'grant',g.scope,g.thread_id,g.thread_title,g.workspace_id,g.workspace_label,
                 g.target_username,g.thread_access,g.can_create_threads,g.created_at,NULL,NULL
          FROM relay_access_grants g JOIN relay_devices d ON d.id=g.device_id
          WHERE g.device_id=?1 AND g.target_user_id<>d.owner_user_id
            AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at>?2)
-           AND g.pending=0 AND (g.thread_access='control' OR g.can_create_threads=1)
+           AND g.pending=0 AND g.acceptance_state='accepted' AND (g.thread_access='control' OR g.can_create_threads=1)
          UNION ALL
          SELECT 'project',a.scope,NULL,NULL,a.workspace_id,a.workspace_label,
                 u.username,'control',a.can_create_threads,a.created_at,a.project_id,p.name
