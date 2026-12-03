@@ -13,6 +13,19 @@ import { privateKeyFileName } from '../../lib/sshKeyImport';
 import { FormDialog } from '../FormDialog';
 import '../sandboxes/sandboxes.css';
 
+/**
+ * A device whose Supervisor predates key import has no such route: it answers
+ * 404 (no route) or 405. The Web reaches users before the runtime release
+ * reaches every device, so that says to update rather than showing a generic error.
+ * A 404 that names another reason (a relay `device_not_found`) is shown as it is.
+ */
+export function importErrorText(error: unknown) {
+  const status = (error as { statusCode?: unknown } | null)?.statusCode;
+  const code = errorCodeOf(error);
+  if (status === 405 || (status === 404 && (!code || code === 'not_found'))) return translate('sandboxes.importKeyUpdateDevice');
+  return sandboxErrorText(error);
+}
+
 /** The largest file read as a key; the device refuses more than this too. */
 const MAX_KEY_BYTES = 16 * 1024;
 
@@ -72,7 +85,7 @@ export function ImportSshKeyDialog({ deviceId, api, keys, onClose }: {
       setBusy(false);
       onClose(true);
     } catch (e) {
-      setError(sandboxErrorText(e));
+      setError(importErrorText(e));
       setBusy(false);
     }
   };

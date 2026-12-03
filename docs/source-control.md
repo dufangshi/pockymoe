@@ -281,6 +281,8 @@ GitHub CLI sign-in terminal, so they act on the account gh saved;
     logged, and the device overwrites its copy of the key once it has used it.
   - The Web's **Import SSH key…** window (the device's setup panel) names the
     key it would replace and asks before sending `replace`.
+    A device whose Supervisor predates the route answers 404 or 405; the window
+    then says to update the device to import keys.
 - **State.** `GET /api/source-control/git-state` returns `identity`,
   `githubCli` (`installed`, `signInAgentId`, `environment`, accounts with host,
   login, active, state, git protocol and `tokenSource`: `keyring`, `file` or

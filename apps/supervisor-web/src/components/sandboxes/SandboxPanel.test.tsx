@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
@@ -225,4 +225,28 @@ it('closing with a pasted key asks before discarding it', async () => {
   fireEvent.click(within(window).getByRole('button', { name: 'Cancel' }));
   await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Import SSH key' })).toBeNull());
   expect(h.importKey).not.toHaveBeenCalled();
+});
+
+it('a device without the import route (older Supervisor) says to update it, not a generic error', async () => {
+  for (const [statusCode, code] of [[404, undefined], [404, 'not_found'], [405, undefined]] as const) {
+    cleanup();
+    h.importKey.mockClear();
+    const { window, field } = await openImport();
+    h.importKey.mockRejectedValueOnce(Object.assign(new Error('Not Found'), { statusCode, payload: { code }, code }));
+    fireEvent.change(field, { target: { value: fakeOpenSshKey('ssh-rsa') } });
+    fireEvent.click(within(window).getByRole('button', { name: 'Import' }));
+    await waitFor(() => expect(h.importKey).toHaveBeenCalledTimes(1));
+    // ErrorMark announces its reason (role=alert) beside the Import button.
+    expect(await within(window).findByRole('alert')).toHaveTextContent('Update this device to import keys');
+    // The window stays open with the key, so it can be retried after the update.
+    expect(field).toHaveValue(fakeOpenSshKey('ssh-rsa'));
+  }
+});
+
+it('a 404 with another reason (the relay cannot find the device) is not called an old device', async () => {
+  const { window, field } = await openImport();
+  h.importKey.mockRejectedValueOnce(Object.assign(new Error('The device is not connected.'), { statusCode: 404, code: 'device_not_found', payload: { code: 'device_not_found', message: 'The device is not connected.' } }));
+  fireEvent.change(field, { target: { value: fakeOpenSshKey('ssh-rsa') } });
+  fireEvent.click(within(window).getByRole('button', { name: 'Import' }));
+  expect(await within(window).findByRole('alert')).not.toHaveTextContent('Update this device');
 });
