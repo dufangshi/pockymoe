@@ -28,6 +28,8 @@ export interface SharedItem {
   threadAccess: RelayThreadAccessDto;
   workspaceAccess: RelayWorkspaceAccessDto;
   canCreateThreads: boolean;
+  /** The recipient has their own sign-ins on the device (docs/device-profiles.md). */
+  ownProfile: boolean;
   label: string | null;
   createdAt: string;
   expiresAt: string | null;
@@ -55,6 +57,7 @@ function fromShare(row: RelaySessionShareDto, direction: ShareDirection): Shared
     threadAccess: row.threadAccess,
     workspaceAccess: row.workspaceAccess,
     canCreateThreads: false,
+    ownProfile: false,
     label: clean(row.label),
     createdAt: row.createdAt,
     expiresAt: row.expiresAt,
@@ -85,6 +88,7 @@ function fromGrant(row: RelayAccessGrantDto, direction: ShareDirection): SharedI
     threadAccess: row.threadAccess,
     workspaceAccess: row.workspaceAccess,
     canCreateThreads: row.canCreateThreads,
+    ownProfile: row.ownProfile === true,
     label: clean(row.label),
     createdAt: row.createdAt,
     expiresAt: row.expiresAt,

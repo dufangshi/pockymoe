@@ -16,6 +16,7 @@ import {
   updateRelayShare,
 } from '../lib/api';
 import { sharingEditInput, type SharingInput } from '../lib/signedSharing';
+import { ownProfileField, useOwnProfileOffer } from '../lib/ownProfileOffer';
 import { SignedShareDetails } from './SignedShareDetails';
 
 /** The thread a share window is for, on a device the account owns. */
@@ -47,7 +48,7 @@ function errorMessage(caught: unknown, fallback: string) {
     workspace or the whole device (docs/account-key-trust.md#sharing). The thread
     page's share window and a thread's menu use the same one. `onError` hears a
     failed create or revoke, which the thread page also shows above the thread. */
-export function useThreadShares(target: ThreadShareTarget | null, onError?: (message: string) => void) {
+export function useThreadShares(target: ThreadShareTarget | null, onError?: (message: string) => void, open = false) {
   const [state, setState] = useState<ThreadShareState>({ status: 'idle', shares: [], error: null });
   const [busy, setBusy] = useState(false);
   const contexts = useRef(new Map<string, SharingInput>());
@@ -98,6 +99,7 @@ export function useThreadShares(target: ThreadShareTarget | null, onError?: (mes
         id: `grant:${grant.id}`, scope: grant.scope === 'workspace' ? 'workspace' as const : 'device' as const,
         targetUsername: grant.targetUsername, label: grant.label,
         threadAccess: grant.threadAccess, workspaceAccess: grant.workspaceAccess, canCreateThreads: grant.canCreateThreads,
+        ownProfile: grant.ownProfile === true,
         workspaceLabel: grant.workspaceLabel ?? current.workspaceLabel, createdAt: grant.createdAt,
       })));
       setState({ status: 'ready', shares, error: null });
@@ -143,6 +145,8 @@ export function useThreadShares(target: ThreadShareTarget | null, onError?: (mes
       targetIdentifier: input.targetIdentifier, deviceId, workspaceScope: 'all' as const, workspaceIds: [],
       label: input.label ?? null, threadAccess: input.threadAccess, workspaceAccess: input.workspaceAccess,
       canCreateThreads: input.canCreateThreads ?? false,
+      // Their own sign-ins: signed into a version 2 grant only when ticked.
+      ...ownProfileField({ scope: input.scope ?? null, threadAccess: input.threadAccess, canCreateThreads: input.canCreateThreads ?? false, ownProfile: input.ownProfile ?? false }),
     };
     await run(() => input.scope === 'device'
       ? createRelayGrant({ ...grant, scope: 'device' })
@@ -161,10 +165,14 @@ export function useThreadShares(target: ThreadShareTarget | null, onError?: (mes
     const current = targetRef.current;
     const context = contexts.current.get(shareId);
     if (!current || !context) throw new Error(translate('sharing.dialogIncomplete'));
-    if (shareId.startsWith('grant:')) await updateRelayGrant(shareId.slice('grant:'.length), {
-      threadAccess: input.threadAccess, workspaceAccess: input.workspaceAccess, label: input.label ?? null,
-      ...(input.canCreateThreads === undefined ? {} : { canCreateThreads: input.canCreateThreads }),
-    }, context);
+    if (shareId.startsWith('grant:')) {
+      const canCreateThreads = input.canCreateThreads ?? context.canCreateThreads ?? false;
+      await updateRelayGrant(shareId.slice('grant:'.length), {
+        threadAccess: input.threadAccess, workspaceAccess: input.workspaceAccess, label: input.label ?? null,
+        ...(input.canCreateThreads === undefined ? {} : { canCreateThreads: input.canCreateThreads }),
+        ...ownProfileField({ scope: context.scope ?? null, threadAccess: input.threadAccess, canCreateThreads, ownProfile: input.ownProfile ?? context.ownProfile ?? false }),
+      }, context);
+    }
     else await updateRelayShare(shareId, {
       threadAccess: input.threadAccess, workspaceAccess: input.workspaceAccess,
       workspaceId: current.workspaceId, workspaceLabel: current.workspaceLabel,
@@ -178,7 +186,8 @@ export function useThreadShares(target: ThreadShareTarget | null, onError?: (mes
     'workbench.unableToRevokeShare', true,
   ).catch(() => {}), [run]);
 
-  return { state, busy, load, create, update, revoke };
+  const ownProfileOffer = useOwnProfileOffer(target?.deviceId, open);
+  return { state, busy, load, create, update, revoke, ownProfileOffer };
 }
 
 const NO_TURNS = { status: 'ready' as const, data: null, error: null };
@@ -191,9 +200,9 @@ export function ThreadShareDialog({ target, open, onClose }: {
   open: boolean;
   onClose: () => void;
 }) {
-  const shares = useThreadShares(target);
-  const { load } = shares;
   const shown = open && target !== null;
+  const shares = useThreadShares(target, undefined, shown);
+  const { load } = shares;
   useEffect(() => { if (shown) void load(); }, [shown, load, target?.deviceId, target?.threadId]);
   return (
     <ThreadActionsDialog
@@ -211,6 +220,7 @@ export function ThreadShareDialog({ target, open, onClose }: {
       onUpdateShare={shares.update}
       onRevokeShare={shares.revoke}
       deviceShareAvailable
+      ownProfileOffer={shares.ownProfileOffer}
       workspaceShareAvailable={Boolean(target?.workspaceId)}
       workspaceLabel={target?.workspaceLabel ?? null}
     />

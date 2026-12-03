@@ -757,6 +757,8 @@ function SupervisorRoutes({
         <Route path="/" element={<RootRoute />} />
         <Route path="/desktop/devices" element={<Suspense fallback={<DesktopOpening />}>{surface === 'desktop' ? <DesktopDevicesRoute /> : <WebDevicesRoute />}</Suspense>} />
         <Route path="/desktop/devices/:id" element={<Suspense fallback={<DesktopOpening />}>{surface === 'desktop' ? <DesktopDevicesRoute /> : <WebDevicesRoute />}</Suspense>} />
+        {/* A recipient's own setup on a device shared with them (docs/device-profiles.md#web). */}
+        <Route path="/desktop/devices/:id/setup" element={<Suspense fallback={<DesktopOpening />}>{surface === 'desktop' ? <DesktopDevicesRoute /> : <WebDevicesRoute />}</Suspense>} />
         <Route path="/workspaces" element={<WorkspacesPage />} />
         <Route path="/workspaces/new" element={<WorkspaceNewPage />} />
         <Route path="/pull-requests" element={<Suspense fallback={null}><PullRequestsPage /></Suspense>} />

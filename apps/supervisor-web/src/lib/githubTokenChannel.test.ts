@@ -14,22 +14,29 @@ const sources = (dir: string): string[] => readdirSync(dir).flatMap((name) => {
   return statSync(path).isDirectory() ? sources(path) : /\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$/.test(name) ? [path] : [];
 });
 
-it('only gitStateApi names the token route, and only through encryptedDeviceRequest', () => {
+// The owner's routes (`gitStateApi`) and a person's own setup (`profileApi`, docs/device-profiles.md).
+const SECRET_USERS: [file: string, prefix: string][] = [['lib/gitStateApi.ts', 'api/source-control'], ['lib/profileApi.ts', 'api/profile']];
+
+it('only the setup APIs name the token routes, and only through encryptedDeviceRequest', () => {
   const root = join(__dirname, '..');
   const users = sources(root).filter((path) => readFileSync(path, 'utf8').includes('github-token'));
-  expect(users.map((p) => p.slice(root.length + 1))).toEqual(['lib/gitStateApi.ts']);
-  const text = readFileSync(join(root, 'lib/gitStateApi.ts'), 'utf8');
-  const call = text.slice(text.indexOf('saveGitHubToken'));
-  expect(call.slice(0, call.indexOf('\n', call.indexOf('github-token')))).toMatch(/encryptedDeviceRequest<[^>]*>\(deviceId, 'api\/source-control\/github-token'/);
+  expect(users.map((p) => p.slice(root.length + 1)).sort()).toEqual(SECRET_USERS.map(([file]) => file));
+  for (const [file, prefix] of SECRET_USERS) {
+    const text = readFileSync(join(root, file), 'utf8');
+    const call = text.slice(text.indexOf('saveGitHubToken'));
+    expect(call.slice(0, call.indexOf('\n', call.indexOf('github-token')))).toMatch(new RegExp(`encryptedDeviceRequest<[^>]*>\\(deviceId, '${prefix}/github-token'`));
+  }
 });
 
-it('only gitStateApi names the key import route, and only through encryptedDeviceRequest', () => {
+it('only the setup APIs name the key import routes, and only through encryptedDeviceRequest', () => {
   const root = join(__dirname, '..');
   const users = sources(root).filter((path) => readFileSync(path, 'utf8').includes('ssh-key/import'));
-  expect(users.map((p) => p.slice(root.length + 1))).toEqual(['lib/gitStateApi.ts']);
-  const text = readFileSync(join(root, 'lib/gitStateApi.ts'), 'utf8');
-  const call = text.slice(text.indexOf('importSshKey:'));
-  expect(call.slice(0, call.indexOf('\n', call.indexOf('ssh-key/import')))).toMatch(/encryptedDeviceRequest<[^>]*>\(deviceId, 'api\/source-control\/ssh-key\/import'/);
+  expect(users.map((p) => p.slice(root.length + 1)).sort()).toEqual(SECRET_USERS.map(([file]) => file));
+  for (const [file, prefix] of SECRET_USERS) {
+    const text = readFileSync(join(root, file), 'utf8');
+    const call = text.slice(text.indexOf('importSshKey:'));
+    expect(call.slice(0, call.indexOf('\n', call.indexOf('ssh-key/import')))).toMatch(new RegExp(`encryptedDeviceRequest<[^>]*>\\(deviceId, '${prefix}/ssh-key/import'`));
+  }
 });
 
 it('local mode has no encrypted channel: the key is not sent at all', async () => {

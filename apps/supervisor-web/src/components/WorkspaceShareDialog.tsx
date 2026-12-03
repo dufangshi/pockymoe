@@ -13,6 +13,7 @@ import {
   updateRelayGrant,
 } from '../lib/api';
 import { sharingEditInput, type SharingInput } from '../lib/signedSharing';
+import { ownProfileField, useOwnProfileOffer } from '../lib/ownProfileOffer';
 import { SignedShareDetails } from './SignedShareDetails';
 import { useAppShellNav } from './AppShellNavContext';
 
@@ -37,6 +38,7 @@ export function WorkspaceShareDialog({ deviceId, workspace, onClose }: {
   const [busy, setBusy] = useState(false);
   const contexts = useRef(new Map<string, SharingInput>());
   const workspaceId = workspace?.id ?? null;
+  const ownProfileOffer = useOwnProfileOffer(deviceId, workspace !== null);
 
   const load = useCallback(async () => {
     if (!workspaceId) return;
@@ -54,6 +56,7 @@ export function WorkspaceShareDialog({ deviceId, workspace, onClose }: {
           targetUsername: grant.targetUsername, label: grant.label,
           threadAccess: grant.threadAccess, workspaceAccess: grant.workspaceAccess,
           canCreateThreads: grant.canCreateThreads,
+          ownProfile: grant.ownProfile === true,
           workspaceLabel: grant.workspaceLabel ?? workspace?.label ?? null, createdAt: grant.createdAt,
         })),
       });
@@ -84,6 +87,7 @@ export function WorkspaceShareDialog({ deviceId, workspace, onClose }: {
     workspaceId, workspaceLabel: workspace?.label ?? null, workspaceScope: 'all', workspaceIds: [],
     label: input.label ?? null, threadAccess: input.threadAccess, workspaceAccess: input.workspaceAccess,
     canCreateThreads: input.canCreateThreads ?? false,
+    ...ownProfileField({ scope: 'workspace', threadAccess: input.threadAccess, canCreateThreads: input.canCreateThreads ?? false, ownProfile: input.ownProfile ?? false }),
   }), 'workbench.unableToCreateShare'), [deviceId, run, workspace?.label, workspaceId]);
 
   const update = useCallback((shareId: string, input: CreateThreadShareInput) => run(async () => {
@@ -92,6 +96,7 @@ export function WorkspaceShareDialog({ deviceId, workspace, onClose }: {
     await updateRelayGrant(shareId.slice('grant:'.length), {
       threadAccess: input.threadAccess, workspaceAccess: input.workspaceAccess, label: input.label ?? null,
       ...(input.canCreateThreads === undefined ? {} : { canCreateThreads: input.canCreateThreads }),
+      ...ownProfileField({ scope: 'workspace', threadAccess: input.threadAccess, canCreateThreads: input.canCreateThreads ?? context.canCreateThreads ?? false, ownProfile: input.ownProfile ?? context.ownProfile ?? false }),
     }, context);
   }, 'workbench.unableToUpdatePermissions'), [run]);
 
@@ -113,6 +118,7 @@ export function WorkspaceShareDialog({ deviceId, workspace, onClose }: {
       shareAvailable
       shareState={state}
       workspaceOnly
+      ownProfileOffer={ownProfileOffer}
       workspaceLabel={workspace?.label ?? null}
       onCancel={() => { if (!busy) onClose(); }}
       onLoadTurns={noop}

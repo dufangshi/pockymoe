@@ -32,6 +32,8 @@ import {
 import type { BatchDeviceInput } from './batchUpdate';
 import { useBatchSupervisorUpdate } from './useBatchSupervisorUpdate';
 import { SandboxPanel } from '../../components/sandboxes/SandboxPanel';
+import { MySetupPage } from '../../components/deviceSetup/MySetupPage';
+import { PersonalSetupsPanel } from '../../components/deviceSetup/PersonalSetupsPanel';
 import { SandboxDeviceLabel } from '../../components/sandboxes/SandboxDeviceLabel';
 import { HourlyActivityChart, TurnsChart, UsageChart, type ChartSource } from './Charts';
 import { Info, UsagePanel } from './UsagePanel';
@@ -271,6 +273,13 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   </> : null;
   const colours = (children: ReactNode) => <UsageColors deviceIds={index.devices.map(device => device.id)} metrics={metrics}>{children}</UsageColors>;
 
+  // A device shared with me that gives me my own sign-ins: my setup there.
+  if (selected && /^\/desktop\/devices\/[^/]+\/setup\/?$/.test(location.pathname)) {
+    const shared = [...(portal?.sharedDevicesWithMe ?? []), ...(portal?.sharedThreadsWithMe ?? [])].find(row => row.deviceId === selected && !row.revokedAt);
+    const known = index.sharedDevices?.find(entry => entry.id === selected);
+    return <MySetupPage key={selected} deviceId={selected} deviceName={shared?.deviceName || known?.name || selected.slice(0, 8)}
+      connected={shared?.deviceConnected ?? known?.connected} />;
+  }
   if (selected) {
     if (!current) return <div className="pd-page" data-page="device" data-testid="desktop-devices">
       <nav className="pd-breadcrumb"><Link to="/desktop/devices"><ArrowLeft size={14} aria-hidden />{t('desktopDevices.allDevices')}</Link></nav>
@@ -311,7 +320,11 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
           <DeviceProjectsPanel key={`projects:${current.id}`} device={current} sandbox={!!current.sandbox} />
           {/* The relay refuses shares and grants of an org sandbox (`409 sandbox_device`): projects are how others reach it. */}
           {current.sandbox ? <p className="settings-note" data-testid="sandbox-no-shares">{translate('sandboxes.noShares')}</p>
-            : <DeviceManagement key={current.id} pane="access" deviceId={current.id} />}
+            : <>
+              <DeviceManagement key={current.id} pane="access" deviceId={current.id} />
+              {/* People who sign in with their own accounts here (docs/device-profiles.md). */}
+              <PersonalSetupsPanel key={`profiles:${current.id}`} deviceId={current.id} connected={current.connected} />
+            </>}
         </>}
       </div>
       {management.windows}

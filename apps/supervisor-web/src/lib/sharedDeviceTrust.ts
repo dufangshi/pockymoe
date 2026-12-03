@@ -122,7 +122,7 @@ async function deviceDescriptor(deviceId: string, threadId?: string, workspaceId
     if (pending) throw new Error(translate('sharing.incomingPendingText', { name: pending.ownerUsername ?? translate('sharing.pendingSomeone') }));
   }
   if (!response.ok) throw new SharingTrustError('invalid_certificate');
-  const descriptor = await response.json() as { challenge: string; identityKey: string; certificate: DeviceCertificate | null; trust?: { bound?: boolean } };
+  const descriptor = await response.json() as { challenge: string; identityKey: string; certificate: DeviceCertificate | null; trust?: { bound?: boolean; capabilities?: unknown } };
   if (descriptor.challenge !== challenge || typeof descriptor.identityKey !== 'string')
     throw new SharingTrustError('invalid_certificate');
   return descriptor;
@@ -141,6 +141,18 @@ export async function ownerDeviceCertificate(deviceId: string) {
   }
   if ((await boundDevices()).includes(deviceId) || descriptor?.trust?.bound) throw new SharingTrustError('invalid_certificate');
   return null;
+}
+/**
+ * Can the device give a recipient their own sign-ins (docs/device-profiles.md):
+ * only a protected device verifies who acts, and only a Supervisor that accepts
+ * `version: 2` grants says `profiles` in `trust.capabilities`. A hint for what
+ * the share window offers; the relay and the device enforce it.
+ */
+export async function deviceOwnProfileSupport(deviceId: string): Promise<'available' | 'unprotected' | 'update'> {
+  const descriptor = await deviceDescriptor(deviceId);
+  if (!descriptor?.certificate) return 'unprotected';
+  const capabilities = descriptor.trust?.capabilities;
+  return Array.isArray(capabilities) && capabilities.includes('profiles') ? 'available' : 'update';
 }
 export async function isProtectedSharingDevice(deviceId: string) {
   return !!(await ownerDeviceCertificate(deviceId));

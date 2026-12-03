@@ -27,6 +27,7 @@ const filesText = (grant: GrantSummary) => grant.workspaceAccess === 'write'
   ? translate('sharing.readAndEdit')
   : grant.workspaceAccess === 'read' ? translate('sharing.readFiles') : translate('sharing.filesNone');
 const newThreadsText = (grant: GrantSummary) => translate(grant.canCreateThreads ? 'sharing.allowed' : 'sharing.notAllowed');
+const ownProfileText = (grant: GrantSummary) => translate(grant.ownProfile ? 'profiles.reviewYes' : 'profiles.reviewNo');
 const expiryText = (grant: GrantSummary) => grant.expiresAt === null
   ? translate('sharing.noExpiry')
   : new Date(grant.expiresAt).toLocaleString();
@@ -35,6 +36,7 @@ const changeText: Record<GrantChange['field'], [Parameters<typeof translate>[0],
   threadAccess: ['sharing.reviewThreads', threadText],
   workspaceAccess: ['sharing.reviewFiles', filesText],
   canCreateThreads: ['sharing.reviewNewThreads', newThreadsText],
+  ownProfile: ['profiles.reviewOwnProfile', ownProfileText],
   expiresAt: ['sharing.reviewExpiry', expiryText],
   recipient: ['sharing.reviewRecipient', grant => grant.recipient.name],
 };
@@ -64,12 +66,16 @@ function GrantReviewDialog({ review }: {
           <div><dt>{translate('sharing.reviewThreads')}</dt><dd>{threadText(grant)}</dd></div>
           <div><dt>{translate('sharing.reviewFiles')}</dt><dd>{filesText(grant)}</dd></div>
           <div><dt>{translate('sharing.reviewNewThreads')}</dt><dd>{newThreadsText(grant)}</dd></div>
+          {grant.ownProfile || grant.changes?.some(change => change.field === 'ownProfile')
+            ? <div data-testid="grant-review-own-profile"><dt>{translate('profiles.reviewOwnProfile')}</dt><dd>{ownProfileText(grant)}</dd></div> : null}
           <div><dt>{translate('sharing.reviewExpiry')}</dt><dd>{expiryText(grant)}</dd></div>
           <div><dt>{translate('sharing.reviewSafetyCode')}</dt><dd>
             <code>{grant.safetyCode}</code>
             <small>{translate('sharing.reviewSafetyCodeHint')}</small>
           </dd></div>
         </dl>
+        {/* What a setup does and does not protect, said before anything is signed (docs/device-profiles.md). */}
+        {grant.ownProfile ? <p className="grant-review-boundary" data-testid="grant-review-boundary">{translate('profiles.securityBoundary')}</p> : null}
         {grant.changes && grant.changes.length > 0 && (
           <section className="grant-review-changes">
             <h3>{translate('sharing.reviewChangesTitle')}</h3>

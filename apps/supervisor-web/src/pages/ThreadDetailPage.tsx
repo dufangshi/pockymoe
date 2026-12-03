@@ -85,6 +85,7 @@ import {
 import { appSettingsSections, useAppSettingsChrome } from '../components/AppShellSettingsDialog';
 import { IndexedDeviceSwitcher } from '../components/DeviceSwitcher';
 import { ThreadProjectBadge } from '../components/projects/ThreadProjectBadge';
+import { ThreadProfileChip, threadProfileComposer, useThreadProfile } from '../components/deviceSetup/ThreadProfile';
 import { ThreadProjectMail } from '../components/projects/ThreadProjectMail';
 import { DesktopStoreContext } from '../desktop/data/context';
 import { OpenFullPageButton } from '../components/OpenFullPageButton';
@@ -1319,7 +1320,8 @@ export function ThreadDetailPage() {
     create: handleCreateThreadShare,
     update: handleUpdateThreadShare,
     revoke: handleRevokeThreadShare,
-  } = useThreadShares(shareTarget, setError);
+    ownProfileOffer: threadShareOwnProfileOffer,
+  } = useThreadShares(shareTarget, setError, exportDialogOpen && relayThreadCanShare);
   useEffect(() => {
     if (detail?.thread.id && relayThreadCanShare) {
       void loadThreadShares();
@@ -4059,6 +4061,16 @@ export function ThreadDetailPage() {
     };
   }, [activeView]);
 
+  // Whose sign-ins the thread runs with (docs/device-profiles.md): a person's
+  // thread is read-only for anyone but that person and the owner, and for
+  // everyone once their setup is disabled; the device enforces the same.
+  const threadProfile = useThreadProfile({
+    deviceId: relayDeviceRouteActive ? relayRouteDeviceId ?? null : null,
+    profileUserId: detail?.thread.profileUserId,
+    access: relayAccess,
+    owner: relayAccess?.kind === 'owner',
+  });
+  const profileComposer = threadProfileComposer(threadProfile);
   const promptDisabledReason = detail
     ? detail.workspacePathStatus === 'missing'
       ? translate("workbench.restoreThisWorkspacePathOnTheCurrent")
@@ -4068,6 +4080,8 @@ export function ThreadDetailPage() {
         ? relayAccessState.error ?? translate("workbench.unableToVerifyRelayPermissions")
       : relayAccess?.kind === 'shared' && relayAccess.threadAccess === 'read'
         ? translate("workbench.thisSharedSessionIsViewOnly")
+      : profileComposer.disabledReason
+        ? profileComposer.disabledReason
       : !relayThreadCanControl
         ? translate("workbench.checkingRelayPermissions")
       : null
@@ -4163,6 +4177,8 @@ export function ThreadDetailPage() {
       <ThreadProjectBadge access={relayAccess} deviceId={relayRouteDeviceId ?? null} workspaceId={detail?.workspace.id ?? null} />
       {/* Another account's threads wrote to this one through a project: its owner reads that mail here (issue #195). */}
       <ThreadProjectMail access={relayAccess} deviceId={relayRouteDeviceId ?? null} threadId={detail?.thread.id ?? null} />
+      {/* A thread pinned to a person's own sign-ins says whose (docs/device-profiles.md). */}
+      <ThreadProfileChip profile={threadProfile} deviceId={relayRouteDeviceId ?? null} />
       {relayAccess?.kind === 'shared' ? (
         <div
           className="host-secondary-button inline-flex max-w-[10rem] items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium sm:max-w-[16rem]"
@@ -4176,7 +4192,7 @@ export function ThreadDetailPage() {
         </div>
       ) : null}
     </>,
-    [relayAccess, i18nLocale, relayRouteDeviceId, detail?.workspace.id, detail?.thread.id],
+    [relayAccess, i18nLocale, relayRouteDeviceId, detail?.workspace.id, detail?.thread.id, threadProfile],
   );
   const threadActionsButton = <div>
     {relayThreadIsOwner && relayRouteDeviceId && <HostFeatureGate feature="previews"><button aria-label={translate("workbench.portMappings")} title={translate("workbench.portMappings")} onClick={() => setPortsOpen(true)}><Network data-icon="ports" /></button></HostFeatureGate>}
@@ -4346,6 +4362,7 @@ export function ThreadDetailPage() {
         shellAvailable: terminalAvailable,
         disabled: Boolean(promptDisabledReason),
         sendUnavailableReason,
+        notice: promptDisabledReason ? null : profileComposer.notice,
         ...(promptDisabledReason
           ? { disabledPlaceholder: promptDisabledReason }
           : {}),
@@ -4642,6 +4659,7 @@ export function ThreadDetailPage() {
                 onCreateShare: handleCreateThreadShare,
                 onUpdateShare: handleUpdateThreadShare,
                 deviceShareAvailable: true,
+                ownProfileOffer: threadShareOwnProfileOffer,
                 workspaceShareAvailable: Boolean(detail?.workspace.id ?? detail?.thread.workspaceId),
                 workspaceLabel: detail?.workspace.label ?? null,
                 onRevokeShare: handleRevokeThreadShare,
@@ -4682,7 +4700,7 @@ export function ThreadDetailPage() {
       relayDeviceRouteActive,
       shareBusy,
       handleUpdateThreadShare, relayRouteDeviceId, id,
-      threadShareState, relayThreadCanShare,
+      threadShareState, relayThreadCanShare, threadShareOwnProfileOffer,
       detail?.workspace.id, detail?.thread.workspaceId, detail?.workspace.label,
       i18nLocale],
   );

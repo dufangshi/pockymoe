@@ -10,7 +10,7 @@ import { configuredRelayOrigin, relayOrigin, relayUrl, relaySocketUrl, relayFetc
 import { accountRequest, currentBrowser, logoutAccount } from './accountVaultState';
 import { startAccountLogin, setAccountSession, cancelAccountLogin, rememberAccountLogin, type AccountSessionState } from './accountAuth';
 import { confirmWorkspaceDocumentLeave, type WorkspaceDocumentSnapshot, type WorkspaceDocumentSaveInput, type WorkspaceSaveReceipt } from "@pockymoe/thread-ui";
-import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
+import { translate, useI18n, type TranslationKey } from '@pockymoe/thread-ui/i18n';
 import { encryptedBrowserFetch, encryptedRelaySocket, ensureRelayWorker } from './relayTransport';
 import { isTourDevice, isTourRequest, onTourRoute, tourFetch, TourSocket, TOUR_DEVICE_ID } from './tourSandbox/tourDevice';
 import type {
@@ -386,6 +386,17 @@ function fallbackErrorMessage(status: number, statusText?: string) {
   return translate("workbench.requestFailed", { value1: suffix });
 }
 
+/** Personal setups (docs/device-profiles.md): the device's codes in the reader's words. */
+const PROFILE_ERRORS = new Set([
+  'profile_mismatch', 'profile_disabled', 'profile_launch_unavailable', 'profile_harness_unsupported',
+  'profile_key_mismatch', 'profile_unavailable', 'profile_busy', 'profile_enabled', 'profile_not_found',
+  'profile_required', 'profile_host_unsupported', 'profile_connection_refused', 'profile_sign_in_unsupported',
+  'device_unprotected',
+]);
+export function profileErrorText(code: unknown) {
+  return typeof code === 'string' && PROFILE_ERRORS.has(code) ? translate(`profiles.error.${code}` as TranslationKey) : null;
+}
+
 function normalizedApiErrorPayload(
   response: Response,
   payload: Partial<ApiErrorShape> | null | undefined,
@@ -400,7 +411,9 @@ function normalizedApiErrorPayload(
       ? { code: 'share_invitation_pending', message: translate('sharing.invitationPendingText', { name }), details: { share: pending } }
       : { code: 'share_pending', message: translate('sharing.incomingPendingText', { name }), details: { share: pending } };
   }
+  const profileText = profileErrorText(payload?.code);
   const message =
+    profileText ? profileText :
     String(payload?.code) === 'thread_scope_forbidden' ? translate('workbench.treerScopeForbidden') :
     String(payload?.code) === 'grant_denied' ? translate('sharing.grantDenied') :
     String(payload?.code) === 'owner_required' ? translate('sharing.ownerRequired') :

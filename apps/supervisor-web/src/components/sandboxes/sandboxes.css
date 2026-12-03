@@ -28,6 +28,9 @@
 .sandbox-list > li + li { border-top: 1px solid var(--theme-border); }
 .sandbox-list-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: 44px; padding: 6px 10px; font-size: 13px; }
 .sandbox-list-name { flex: 1 1 8rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--theme-fg); }
+/* A sign-in a personal setup does not offer: its greyed key and the reason stay together, and the row stays one line on a phone. */
+.sandbox-list-row[data-sign-in='unavailable'] .sandbox-list-name { flex-basis: 4rem; }
+.sandbox-signin-unavailable { display: inline-flex; align-items: center; gap: 4px; }
 .sandbox-signin { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--theme-fg-muted); white-space: nowrap; }
 .sandbox-signin::before { content: ''; flex: none; width: 8px; height: 8px; border-radius: 50%; border: 1.5px dashed var(--theme-fg-muted); box-sizing: border-box; }
 .sandbox-signin[data-state='signedIn'] { color: var(--status-success-fg); }

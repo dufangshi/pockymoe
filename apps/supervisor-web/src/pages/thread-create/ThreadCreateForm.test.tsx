@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ThreadCreateForm } from './ThreadCreateForm';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 const api = vi.hoisted(() => ({ createInWorktree: vi.fn(), create: vi.fn(), agents: vi.fn(), models: vi.fn(), install: vi.fn(), backends: vi.fn(), workspaces: vi.fn(), catalog: vi.fn(), harness: vi.fn() }));
@@ -278,4 +278,15 @@ it('a scoped agent interface explains the sign-in but cannot open a terminal', a
   const copilot = (await screen.findByText('GitHub Copilot CLI')).closest('label')!;
   expect(copilot).toHaveTextContent('Run copilot login --device-code in a terminal on this device to sign in, then try again.');
   expect(screen.queryByRole('button', { name: /^Sign in to / })).toBeNull();
+});
+describe('a recipient with their own sign-ins (docs/device-profiles.md#launching)', () => {
+  it('sees neither Cursor and Copilot nor the native runtimes', async () => {
+    const { profileHarnessShown } = await import('./ThreadCreateForm');
+    const entry = (model: string, extra: object = {}) => ({ id: model, model, acpAgent: { harnessProtocol: 'acp', ...extra } }) as never;
+    expect(profileHarnessShown(entry('acp:codex', { baseAgentId: 'codex' }))).toBe(true);
+    expect(profileHarnessShown(entry('claude'))).toBe(true);
+    expect(profileHarnessShown(entry('cursor'))).toBe(false);
+    expect(profileHarnessShown(entry('acp:copilot', { baseAgentId: 'copilot' }))).toBe(false);
+    expect(profileHarnessShown(entry('codex', { harnessProtocol: 'native' }))).toBe(false);
+  });
 });

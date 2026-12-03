@@ -991,7 +991,9 @@ signs nothing):
    can honor this share."
 4. **Review device grant** describes the grant that will be signed in words:
    recipient (verified or not), device, scope, conversation and file access, new
-   conversations, expiry and safety code, and for an edit each changed field as
+   conversations, their own sign-ins (with the
+   [not-a-security-boundary](device-profiles.md#not-a-security-boundary)
+   paragraph when given), expiry and safety code, and for an edit each changed field as
    before → after. The exact signed content, with the current device grant next to
    the new one, is folded under technical details. Every value wraps; the dialog
    never scrolls sideways. An unverified recipient needs an explicit

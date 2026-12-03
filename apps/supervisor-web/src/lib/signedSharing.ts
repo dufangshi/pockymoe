@@ -224,6 +224,7 @@ async function approveDeviceGrant(
     threadAccess: value.threadAccess,
     workspaceAccess: value.workspaceAccess,
     canCreateThreads: value.canCreateThreads,
+    ownProfile: value.ownProfile === true,
     expiresAt: value.expiresAt,
   });
   const after = summarize(grant);
@@ -235,6 +236,7 @@ async function approveDeviceGrant(
       ['threadAccess', ['threadAccess']],
       ['workspaceAccess', ['workspaceAccess']],
       ['canCreateThreads', ['canCreateThreads']],
+      ['ownProfile', ['ownProfile']],
       ['expiresAt', ['expiresAt']],
       ['recipient', ['grantee']],
     ] as const).filter(([, keys]) => differs([...keys])).map(([field]) => ({ field, before, after: summarize(grant) }) as GrantChange);
