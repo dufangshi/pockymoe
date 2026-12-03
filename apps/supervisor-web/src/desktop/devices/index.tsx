@@ -1,6 +1,7 @@
 import { DevicesPageTabs, UnprotectedDevicesButton } from './DevicesNavigation';
 import { useAccountShareAttention } from '../../components/sharedAccess/useAccountShareAttention';
 import { sharedItems } from '../../components/sharedAccess/model';
+import { orgAttention, useOrgList } from '../../pages/orgs/useOrgs';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, ArrowRight, CheckCircle2, Monitor, RefreshCw, Timer } from 'lucide-react';
@@ -56,6 +57,7 @@ export interface DevicesPageProps { onRevealDevice?(deviceId: string): void }
 export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   const { t } = useI18n();
   const { portal, attention } = useAccountShareAttention();
+  const { data: orgList } = useOrgList();
   const index = useDesktopSelector(index => index);
   const store = useDesktopStore();
   const navigate = useNavigate();
@@ -315,7 +317,7 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
     </div>);
   }
 
-  const tabs = <DevicesPageTabs devices={devices.length} shared={sharedItems(portal, 'in').length + sharedItems(portal, 'out').length} pending={attention.size} />;
+  const tabs = <DevicesPageTabs devices={devices.length} shared={sharedItems(portal, 'in').length + sharedItems(portal, 'out').length} pending={attention.size} orgs={orgList?.orgs.length} orgsWaiting={orgAttention(orgList)} />;
   if (params.get('tab') === 'shared') return <div className="pd-page" data-testid="desktop-devices">{tabs}<DeviceManagement sharingOnly /></div>;
   return colours(<div className="pd-page" data-page="devices" data-testid="desktop-devices">
     {tabs}

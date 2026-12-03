@@ -1,6 +1,6 @@
-import { useDesktopSurface } from '../desktop/context';
 import { RelayUserMenu } from './RelayUserMenu';
 import { relayModeActive } from '../lib/api';
+import { devicesHref } from '../lib/devicesRoute';
 import { useHostScope } from '../lib/hostCapabilities';
 import {
   ThreadCards,
@@ -17,7 +17,6 @@ import { appSettingsSections, useAppSettingsChrome } from './AppShellSettingsDia
 import {
   currentNewThreadHref,
   currentThreadHref,
-  currentWorkspacesHref,
 } from '../lib/relayRoutes';
 import { ThreadCreateForm } from '../pages/thread-create/ThreadCreateForm';
 import { appUrl } from '../lib/webBase';
@@ -42,7 +41,6 @@ export function ThreadWorkspaceLayout({
   ...props
 }: ThreadWorkspaceLayoutProps) {
   const navigate = useNavigate();
-  const desktopSurface = useDesktopSurface();
   const hostScope = useHostScope();
   const location = useLocation();
   const deviceId = relayDeviceIdFromPath(location.pathname) ?? 'local';
@@ -60,7 +58,7 @@ export function ThreadWorkspaceLayout({
       {...(relayModeActive() && !hostScope ? { renderRailSettings: (open: () => void) => <RelayUserMenu rail onSettings={open} /> } : {})}
       restrictedNavigation={Boolean(hostScope)}
       deviceMonitor={hostScope ? null : <><DeviceMonitor key={deviceId} /><TourLauncherButton /></>}
-      workspaceReturnHref={appUrl(desktopSurface ? '/' : props.workspaceReturnHref ?? currentWorkspacesHref())}
+      workspaceReturnHref={appUrl(props.workspaceReturnHref ?? (relayModeActive() ? devicesHref() : '/workspaces'))}
       settingsSections={props.settingsSections ?? appSettingsSections()}
       settingsTitle={props.settingsTitle ?? settingsChrome.title}
       settingsDescription={props.settingsDescription ?? settingsChrome.description}

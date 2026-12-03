@@ -57,10 +57,9 @@ export function RelayUserMenu({
   useI18n();
   const shellNav = useAppShellNav();
   const { attention } = useAccountShareAttention();
-  // Organizations appear only for accounts in one or invited to one, and only
-  // here, not on the rail: most accounts are in no org (ui-principles §1 exception).
+  // Organizations are shown consistently for every signed-in Relay user; the badge
+  // and avatar dot surface pending invitations and genesis signatures (ui-principles §1).
   const { data: orgList, reload: reloadOrgs } = useOrgList();
-  const showOrgs = Boolean(orgList && (orgList.orgs.length || orgList.invitations.length));
   const orgsWaiting = orgAttention(orgList);
   const tour = useTour();
   const navigate = useNavigate();
@@ -293,10 +292,10 @@ export function RelayUserMenu({
             className="flex h-11 items-center gap-2 rounded-md px-3 text-sm text-[var(--theme-fg)] hover:bg-[var(--theme-hover)] focus-visible:bg-[var(--theme-hover)]">
             <MonitorSmartphone aria-hidden="true" className="h-4 w-4" />{translate('files.deviceManagement')}{attention.size ? <span className="ml-auto devices-page-tab-review">{attention.size}</span> : null}
           </Link>
-          {showOrgs ? <Link to="/desktop/orgs" role="menuitem" onClick={() => closeMenu()}
+          <Link to="/desktop/orgs" role="menuitem" onClick={() => closeMenu()}
             className="flex h-11 items-center gap-2 rounded-md px-3 text-sm text-[var(--theme-fg)] hover:bg-[var(--theme-hover)] focus-visible:bg-[var(--theme-hover)]">
             <Building2 aria-hidden="true" className="h-4 w-4" />{translate('orgs.title')}{orgsWaiting ? <span className="ml-auto devices-page-tab-review" aria-label={translate('orgs.waitingCount', { count: orgsWaiting })}>{orgsWaiting}</span> : null}
-          </Link> : null}
+          </Link>
           <Link to="/schedules" role="menuitem" onClick={() => closeMenu()}
             className="flex h-11 items-center gap-2 rounded-md px-3 text-sm text-[var(--theme-fg)] hover:bg-[var(--theme-hover)] focus-visible:bg-[var(--theme-hover)]">
             <CalendarClock aria-hidden="true" className="h-4 w-4" />{translate('schedules.title')}

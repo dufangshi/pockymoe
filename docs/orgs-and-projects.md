@@ -881,12 +881,11 @@ Org sandboxes (the Sandboxes tab, the sandbox panel and Finish setup) are in
 
 ### Where it appears
 
-The account menu has **Organizations** (`/desktop/orgs`) only for an account
-that is in an org, was named the first admin of one, or has an invitation; for
-everyone else nothing changes. A number on the entry and the avatar's dot count
-what waits for the reader: invitations to answer and a first admin list to
-sign. Invitations are listed there, not in the notification bell: a relay
-notification belongs to a device, and an invitation has none.
+The account menu and the Devices top navigation both include **Organizations**
+(`/desktop/orgs`) for every signed-in Relay account. A number on the entry and
+the avatar's dot count what waits for the reader: invitations to answer and a
+first admin list to sign. Invitations are listed there, not in the notification
+bell: a relay notification belongs to a device, and an invitation has none.
 
 `/desktop/orgs/{orgId}` has the tabs **Projects**, **Members** and, for
 admins, **Activity** (the audit), in the URL as `?tab=`. Admin controls appear

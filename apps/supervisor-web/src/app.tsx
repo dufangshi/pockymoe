@@ -64,7 +64,6 @@ import { onSharePending, SHARE_PENDING_PATH, sharePendingHref } from './lib/shar
 import { DevicesEntryRoute } from './pages/DevicesEntryRoute';
 import { RelayGuidePage } from './pages/RelayGuidePage';
 import { HelpPage } from './pages/HelpPage';
-import { RelayHomePage } from './pages/RelayHomePage';
 import { RelayPortalPage } from './pages/RelayPortalPage';
 import { RelaySettingsPage } from './pages/RelaySettingsPage';
 import { ThreadDetailPage } from './pages/ThreadDetailPage';
@@ -170,8 +169,14 @@ function formatDocumentTitle(pageTitle?: string | null) {
 }
 
 function routeDocumentTitle(pathname: string) {
-  if (pathname === '/' || pathname === '/relay-portal') {
+  if (pathname === '/relay-portal') {
     return translate("workbench.relayPortal");
+  }
+  if (pathname === '/') {
+    return relayModeActive() ? translate("desktopDevices.devices") : translate("workbench.workspaces");
+  }
+  if (pathname.startsWith('/desktop/orgs')) {
+    return translate('orgs.title');
   }
   if (pathname === '/relay-guide') {
     return translate("workbench.relaySetup");
@@ -462,6 +467,10 @@ function AppShell({
     </AppShellNavContext.Provider>
   );
 
+  if (surface !== 'pending' && location.pathname === '/') {
+    return <Navigate to={relayModeActive() ? devicesHref() : '/workspaces'} replace />;
+  }
+
   if (webNavigation) return <AppShellNavContext.Provider value={shellNavValue}><ScopedTourProvider>
     <Suspense fallback={<DesktopOpening />}><WebEntry>
       <BoundedThreadOutlet />
@@ -639,7 +648,7 @@ function AuthGate({ children }: { children: React.ReactNode }) {
   return children;
 }
 
-function RelayGate({ children }: { children: React.ReactNode }) {
+export function RelayGate({ children }: { children: React.ReactNode }) {
   const { locale: i18nLocale } = useI18n();
   const location = useLocation();
   const [state, setState] = useState<
@@ -674,7 +683,8 @@ function RelayGate({ children }: { children: React.ReactNode }) {
   if (state.status === 'checking') {
     return (
       <main className="flex min-h-screen items-center justify-center bg-[var(--app-bg)] px-4 text-sm text-[var(--theme-fg-muted)]">
-        {translate("workbench.checkingRelayAccess")}</main>
+        <DelayedText>{translate("workbench.checkingRelayAccess")}</DelayedText>
+      </main>
     );
   }
 
@@ -714,10 +724,11 @@ function DesktopFrameBoundary({ children, effectiveTheme }: { children: ReactNod
   return surface === 'desktop' ? <Suspense fallback={<DesktopOpening />}><DesktopWindowFrame effectiveTheme={effectiveTheme}>{children}</DesktopWindowFrame></Suspense> : children;
 }
 
-function RootRoute() {
+export function RootRoute() {
   const surface = useHostSurface();
-  const { locale: i18nLocale } = useI18n();
-  return surface === 'desktop' ? null : relayModeActive() ? <RelayHomePage /> : <Navigate to="/workspaces" replace />;
+  return surface === 'desktop'
+    ? null
+    : <Navigate to={relayModeActive() ? devicesHref() : '/workspaces'} replace />;
 }
 
 function SupervisorRoutes({

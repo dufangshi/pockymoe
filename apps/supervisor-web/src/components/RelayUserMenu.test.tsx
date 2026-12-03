@@ -120,10 +120,11 @@ it('opens a phone bottom avatar upward and stays inside the viewport', async () 
   expect(Number.parseFloat(menu.style.top) + 320).toBeLessThanOrEqual(836);
 });
 
-it('offers Organizations only to accounts in an org or invited to one, with what waits for them', async () => {
+it('shows Organizations consistently for signed-in Relay users and surfaces what waits for them', async () => {
   await openMenu();
   await waitFor(() => expect(orgs.list).toHaveBeenCalled());
-  expect(screen.queryByRole('menuitem', { name: /Organizations/ })).toBeNull();
+  const emptyEntry = screen.getByRole('menuitem', { name: 'Organizations' });
+  expect(emptyEntry).toHaveAttribute('href', '/desktop/orgs');
   fireEvent.keyDown(screen.getByRole('menu'), { key: 'Escape' });
   orgs.list.mockResolvedValue({ orgs: [{ id: 'o', name: 'Acme', awaitingGenesis: false }], invitations: [{ id: 'i', status: 'sent' }] });
   const trigger = screen.getByRole('button', { name: /Relay account menu for demo/ });

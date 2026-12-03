@@ -15,6 +15,7 @@ import { useBrowserStateKey } from '../lib/browserStateScope';
 import { TRANSCRIPT_PREFERENCE_EVENT } from '../lib/transcriptPreferences';
 import { SupervisorHeartbeat, SUPERVISOR_HEARTBEAT_TIMEOUT_MS } from '../lib/supervisorHeartbeat';
 import { appUrl } from '../lib/webBase';
+import { devicesHref } from '../lib/devicesRoute';
 import { workbenchUrls } from '../lib/workbenchUrls';
 import { HostFeatureGate, useHostScope, UnscopedOnly } from '../lib/hostCapabilities';
 import { takeThreadAutoSend, useThreadDrafts, useThreadDraftTitle } from './useThreadDrafts';
@@ -200,7 +201,6 @@ import {
   currentThreadHref,
   threadHref,
   currentThreadsHref,
-  currentWorkspacesHref,
   relayDeviceIdFromPath,
   threadIdFromPath,
   workspacesHref,
@@ -4608,7 +4608,7 @@ export function ThreadDetailPage() {
     },
     [navigate, routeKey],
   );
-  const workspaceReturnHref = appUrl(desktopSurface ? '/' : currentWorkspacesHref());
+  const workspaceReturnHref = appUrl(relayModeActive() ? devicesHref() : '/workspaces');
   // A failed turn's error sits behind a mark on its prompt, not again above the thread.
   const pageError = loading ? null : error ?? detail?.thread.lastError ?? null;
   const errorOnPrompt = pageError !== null && (

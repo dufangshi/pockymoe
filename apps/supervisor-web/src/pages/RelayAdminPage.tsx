@@ -12,6 +12,7 @@ import type { RelaySessionDto } from '@pockymoe/shared';
 import { AuthCard, AuthField, AuthShell, AuthSubmit } from '../components/auth/AuthUi';
 import { LoginVerification, usePendingLogin } from '../components/RelaySecurity';
 import { ApiError, enableRelayMode, fetchRelayAdminSession, relayAdminLogin, relayAdminLogout } from '../lib/api';
+import { devicesHref } from '../lib/devicesRoute';
 import { CLASSIC_THEME_ID, pinTheme } from '../lib/themePacks';
 import { adminApi } from './relayAdmin/adminApi';
 import { RelayAdminConsole } from './relayAdmin/RelayAdminConsole';
@@ -193,8 +194,8 @@ export function RelayAdminPage() {
                 <button className="relay-button-primary" onClick={() => void open()} type="button">
                   {translate('admin.retry')}
                 </button>
-                <Link className="relay-button-secondary" to="/">
-                  {translate('admin.relayHome')}
+                <Link className="relay-button-secondary" to={devicesHref()}>
+                  {translate('common.openApp')}
                 </Link>
               </div>
             </div>
