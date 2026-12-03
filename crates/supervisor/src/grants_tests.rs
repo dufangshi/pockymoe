@@ -5,14 +5,14 @@ use crate::owner_trust::{
 };
 use p256::ecdsa::SigningKey;
 use rand::rngs::OsRng;
-fn grantee_material() -> (PinnedAccount, SigningKey, BrowserCertificate, SigningKey) {
+pub(crate) fn grantee_material() -> (PinnedAccount, SigningKey, BrowserCertificate, SigningKey) {
     let account = SigningKey::random(&mut OsRng);
     let browser = SigningKey::random(&mut OsRng);
     let pin = crate::owner_trust::tests::account(&account);
     let cert = crate::owner_trust::tests::browser_certificate(&account, &browser);
     (pin, account, cert, browser)
 }
-fn grant(record: PinnedAccount) -> Grant {
+pub(crate) fn grant(record: PinnedAccount) -> Grant {
     Grant {
         version: 1,
         grant_id: B64.encode([1; 16]),
@@ -53,7 +53,7 @@ pub(crate) async fn request(
         &aad,
     )
 }
-async fn register(state: &Arc<Supervisor>, r: &BrowserCertificate) -> (u64, Value) {
+pub(crate) async fn register(state: &Arc<Supervisor>, r: &BrowserCertificate) -> (u64, Value) {
     let (request, key, aad) = encrypted(
         state,
         "POST",

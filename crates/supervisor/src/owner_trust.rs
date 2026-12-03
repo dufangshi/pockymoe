@@ -322,6 +322,9 @@ pub(crate) fn reject<T>(status: u16, code: &'static str) -> Result<T> {
     Err(Rejection { status, code }.into())
 }
 pub(crate) fn rejection_code(error: &anyhow::Error) -> (u16, &'static str) {
+    if let Some(refusal) = error.downcast_ref::<pockymoe_runtime::profiles::ProfileRefusal>() {
+        return (refusal.status, refusal.code);
+    }
     error
         .downcast_ref::<Rejection>()
         .map(|r| (r.status, r.code))
@@ -335,11 +338,12 @@ pub(crate) fn response(result: Result<Value>) -> Response {
         Ok(v) => Json(v).into_response(),
         Err(e) => {
             let (status, code) = rejection_code(&e);
-            (
-                StatusCode::from_u16(status).unwrap(),
-                Json(json!({"code":code})),
-            )
-                .into_response()
+            // A profile rule also says why, in words the Web can show.
+            let body = match e.downcast_ref::<pockymoe_runtime::profiles::ProfileRefusal>() {
+                Some(refusal) => json!({"code":code,"message":refusal.message}),
+                None => json!({"code":code}),
+            };
+            (StatusCode::from_u16(status).unwrap(), Json(body)).into_response()
         }
     }
 }
@@ -603,6 +607,8 @@ pub(crate) fn owner_endpoint(path: &str) -> bool {
         || path == "/api/transport/device-certificate"
         || path == "/api/transport/grants"
         || path.starts_with("/api/transport/grants/")
+        || path == "/api/transport/profiles"
+        || path.starts_with("/api/transport/profiles/")
         || path == "/api/transport/project-attachments"
         || path.starts_with("/api/transport/project-attachments/")
         || crate::sandboxes::transport_endpoint(path)

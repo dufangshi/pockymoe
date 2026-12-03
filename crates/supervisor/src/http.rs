@@ -65,6 +65,7 @@ pub fn router(state: AppState) -> Router {
     router_with_treer(state, hub)
 }
 pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::Hub>>) -> Router {
+    state.set_profile_authority(Arc::new(crate::grants::GrantProfiles));
     state.start_interaction_worker();
     crate::mcp::start(&state);
     state.start_source_control_worker();
@@ -107,6 +108,14 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             get(crate::owner_trust::trust_endpoint),
         )
         .route("/api/transport/grants", get(crate::grants::list_endpoint))
+        .route(
+            "/api/transport/profiles",
+            get(crate::profiles::list_endpoint),
+        )
+        .route(
+            "/api/transport/profiles/{userId}",
+            delete(crate::profiles::delete_endpoint),
+        )
         .route(
             "/api/transport/grants/{grantId}",
             put(crate::grants::put_endpoint).delete(crate::grants::delete_endpoint),
@@ -903,6 +912,12 @@ pub(crate) fn map_err(e: anyhow::Error) -> ApiErr {
             StatusCode::FORBIDDEN,
             pockymoe_runtime::host_mode::FEATURE_DISABLED_CODE,
             message,
+        )
+    } else if let Some(refusal) = e.downcast_ref::<pockymoe_runtime::profiles::ProfileRefusal>() {
+        err(
+            StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::CONFLICT),
+            refusal.code,
+            refusal.message.clone(),
         )
     } else if e.is::<pockymoe_runtime::worktrees::CheckpointBusy>() {
         err(StatusCode::CONFLICT, "checkpoint_busy", message)
@@ -2035,7 +2050,16 @@ async fn start_thread(
             .await
             .map_err(|e| err(e.status, e.code, e.message))?
     } else {
-        state.create_thread(body.thread).await.map_err(map_err)?
+        // A recipient whose grant gives them their own profile starts their
+        // thread in it (docs/device-profiles.md); everyone else in the owner's.
+        let profile = match principal.as_ref() {
+            Some(p) => crate::profiles::start_profile(&state, &p.0).map_err(map_err)?,
+            None => None,
+        };
+        state
+            .create_thread_for_profile(body.thread, profile)
+            .await
+            .map_err(map_err)?
     };
     Ok(Json(serde_json::to_value(thread).unwrap()))
 }
