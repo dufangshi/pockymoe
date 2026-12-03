@@ -60,7 +60,7 @@ export function shareSignature(kind: ShareKind, row: ShareRow) {
     kind, row.id, row.deviceId, row.deviceConnected === false, row.targetUserId, row.threadId ?? null,
     row.workspaceId ?? null, row.threadAccess, row.workspaceAccess, row.expiresAt ?? null,
     grant.scope ?? 'thread', grant.workspaceScope ?? null, grant.workspaceIds ?? null,
-    grant.canCreateThreads ?? false, row.pending === true, row.verifiedAt ?? null,
+    grant.canCreateThreads ?? false, grant.ownProfile === true, row.pending === true, row.verifiedAt ?? null,
   ]);
 }
 

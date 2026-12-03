@@ -582,6 +582,17 @@ impl RelayStore {
             CREATE INDEX IF NOT EXISTS relay_access_grants_device_scope_idx ON relay_access_grants(device_id, scope);
             ",
         )?;
+        // A grant that gives its recipient their own profile on the device
+        // (docs/account-key-trust.md#grant-values). Additive: older rows keep 0.
+        if conn
+            .prepare("SELECT own_profile FROM relay_access_grants LIMIT 0")
+            .is_err()
+        {
+            conn.execute(
+                "ALTER TABLE relay_access_grants ADD COLUMN own_profile INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS relay_user_profiles (
             user_id TEXT PRIMARY KEY REFERENCES relay_users(id) ON DELETE CASCADE,

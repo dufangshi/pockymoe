@@ -2224,7 +2224,8 @@ fn access_json(access: &EffectiveAccess) -> Value {
         "workspaceAccess": access.workspace_access,
         "workspaceId": access.workspace_id,
         "workspaceScope": access.workspace_scope,
-        "canCreateThreads": access.can_create_threads
+        "canCreateThreads": access.can_create_threads,
+        "ownProfile": access.own_profile
     })
 }
 
@@ -2317,6 +2318,7 @@ fn access_detail(
                     workspace_ids: Vec::new(),
                     can_create_threads: false,
                     project_id: None,
+                    own_profile: false,
                 })
             },
         )
@@ -2346,6 +2348,7 @@ fn access_detail(
                     workspace_ids: Vec::new(),
                     can_create_threads: false,
                     project_id: None,
+                    own_profile: false,
                 })
             },
         )
@@ -2358,7 +2361,7 @@ fn access_detail(
     let mut stmt = conn
         .prepare(
             "SELECT id,scope,thread_id,workspace_id,workspace_scope,workspace_ids,
-                    thread_access,workspace_access,can_create_threads
+                    thread_access,workspace_access,can_create_threads,own_profile
              FROM relay_access_grants
              WHERE target_user_id=?1 AND device_id=?2 AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at>?3) AND pending=?4
@@ -2378,6 +2381,7 @@ fn access_detail(
                 row.get::<_, String>(6)?,
                 row.get::<_, String>(7)?,
                 row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
             ))
         })
         .ok()?;
@@ -2398,8 +2402,16 @@ fn access_detail(
             thread_access,
             workspace_access,
             can_create_threads,
+            own_profile,
         ) = row;
         let selected: Vec<String> = serde_json::from_str(&workspace_ids).unwrap_or_default();
+        // A row stored without the shape check gives no profile.
+        let own_profile = own_profile == 1
+            && pockymoe_protocol::access::own_profile_shape(
+                &scope,
+                &thread_access,
+                can_create_threads == 1,
+            );
         let grant = EffectiveAccess {
             kind: "shared",
             grant_id: Some(id),
@@ -2413,6 +2425,7 @@ fn access_detail(
             workspace_ids: selected,
             can_create_threads: can_create_threads == 1,
             project_id: None,
+            own_profile,
         };
         // Database lookup supplies lineage evidence; the matching rule is shared.
         let lineage = grant
@@ -2585,6 +2598,7 @@ fn registration_access(conn: &Connection, user: &str, device: &str) -> Option<Ef
                     workspace_ids: Vec::new(),
                     can_create_threads: false,
                     project_id: None,
+                    own_profile: false,
                 })
             },
         )
@@ -2622,6 +2636,13 @@ fn device_request_access(
     if access.as_ref().is_some_and(|access| access.kind == "owner") {
         return access;
     }
+    // The caller-scoped profile routes are a route class of their own: only a
+    // live `ownProfile` grant on this device reaches them, and the device
+    // checks its signed grant again. Other callers keep their access, which
+    // `route_acl` refuses there.
+    if pockymoe_protocol::access::profile_route(path) {
+        return profile_access(conn, user, device).or(access);
+    }
     // A provisioner's sandbox paths, for org admins and sandbox assignees
     // (docs/sandboxes.md, Forwarding to P), whatever else they hold there.
     if let Some(access) = sandboxes::provisioner_access(conn, user, device, method.as_str(), path) {
@@ -2646,6 +2667,55 @@ fn device_request_access(
             .then(|| org_access::org_state_pusher(conn, user, device))
             .flatten()
         })
+}
+
+/// The live, approved grant that gives `user` their own profile on `device`
+/// (`own_profile_shape` holds), as the access the profile routes forward with.
+fn profile_access(conn: &Connection, user: &str, device: &str) -> Option<EffectiveAccess> {
+    if !load_user_by_id(conn, user).is_some_and(|user| user.enabled == 1)
+        || sandboxes::is_sandbox_device(conn, device)
+    {
+        return None;
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT id,scope,workspace_id,workspace_scope,thread_access,workspace_access
+             FROM relay_access_grants
+             WHERE target_user_id=?1 AND device_id=?2 AND own_profile=1 AND can_create_threads=1
+               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3) AND pending=0
+             ORDER BY CASE scope WHEN 'device' THEN 2 ELSE 1 END DESC, created_at DESC",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![user, device, now_rfc3339()], |row| {
+            Ok(EffectiveAccess {
+                kind: "shared",
+                grant_id: Some(row.get(0)?),
+                share_id: None,
+                scope: row.get(1)?,
+                thread_id: None,
+                workspace_id: row.get(2)?,
+                workspace_scope: Some(row.get(3)?),
+                workspace_ids: Vec::new(),
+                thread_access: row.get(4)?,
+                workspace_access: row.get(5)?,
+                can_create_threads: true,
+                project_id: None,
+                own_profile: true,
+            })
+        })
+        .ok()?;
+    let found = rows.flatten().find(|access| {
+        pockymoe_protocol::access::own_profile_shape(
+            &access.scope,
+            &access.thread_access,
+            access.can_create_threads,
+        ) && pockymoe_protocol::access::supported_grant_shape(
+            &access.scope,
+            access.workspace_scope.as_deref().unwrap_or("all"),
+        )
+    });
+    found
 }
 
 async fn relay_access(
@@ -2783,7 +2853,7 @@ fn relay_grants_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value
                 COALESCE(d.name,g.device_name),
                 g.scope,g.thread_id,g.thread_title,g.workspace_id,g.workspace_label,g.workspace_scope,
                 g.workspace_ids,g.label,g.thread_access,g.workspace_access,g.can_create_threads,
-                g.created_at,g.revoked_at,g.expires_at,g.pending,g.verified_at
+                g.created_at,g.revoked_at,g.expires_at,g.pending,g.verified_at,g.own_profile
          FROM relay_access_grants g LEFT JOIN relay_devices d ON d.id=g.device_id
          WHERE g.{column}=?1 AND g.revoked_at IS NULL
            AND (g.expires_at IS NULL OR g.expires_at>?2) ORDER BY g.created_at DESC"
@@ -2816,7 +2886,8 @@ fn relay_grants_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value
             "revokedAt": row.get::<_, Option<String>>(19)?,
             "expiresAt": row.get::<_, Option<String>>(20)?,
             "pending": row.get::<_, i64>(21)? != 0,
-            "verifiedAt": row.get::<_, Option<String>>(22)?
+            "verifiedAt": row.get::<_, Option<String>>(22)?,
+            "ownProfile": row.get::<_, i64>(23)? == 1
         }))
     })
     .ok()
@@ -3526,6 +3597,8 @@ struct CreateGrantInput {
     thread_access: Option<String>,
     workspace_access: Option<String>,
     can_create_threads: Option<bool>,
+    /// The recipient's own profile on the device (`access::own_profile_shape`).
+    own_profile: Option<bool>,
     expires_at: Option<String>,
 }
 
@@ -3561,6 +3634,8 @@ async fn create_grant(
         Ok(fields) => fields,
         Err(invalid) => return invalid.into_response(),
     };
+    let can_create_threads = body.can_create_threads.unwrap_or(false);
+    let own_profile = body.own_profile.unwrap_or(false);
     if target_identifier.is_empty() || device_id.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -3638,6 +3713,16 @@ async fn create_grant(
         )
             .into_response();
     }
+    if own_profile {
+        if let Err(invalid) = share_input::own_profile(
+            scope,
+            thread_access,
+            can_create_threads,
+            share_input::device_protected(&conn, &device_id),
+        ) {
+            return invalid.into_response();
+        }
+    }
     let id = Uuid::new_v4().to_string();
     let created_at = now_rfc3339();
     let workspace_ids = serde_json::to_string(&body.workspace_ids.clone().unwrap_or_default())
@@ -3647,8 +3732,9 @@ async fn create_grant(
         "INSERT INTO relay_access_grants
          (id,owner_user_id,owner_username,target_user_id,target_username,device_id,device_name,
           scope,thread_id,thread_title,workspace_id,workspace_label,workspace_scope,workspace_ids,label,
-          thread_access,workspace_access,can_create_threads,created_at,revoked_at,expires_at,pending)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10,?19,?11,?12,?13,?14,?15,?16,?17,NULL,?18,?20)",
+          thread_access,workspace_access,can_create_threads,created_at,revoked_at,expires_at,pending,
+          own_profile)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10,?19,?11,?12,?13,?14,?15,?16,?17,NULL,?18,?20,?21)",
         params![
             id,
             owner.id,
@@ -3665,11 +3751,12 @@ async fn create_grant(
             body.label,
             thread_access,
             workspace_access,
-            body.can_create_threads.unwrap_or(false) as i64,
+            can_create_threads as i64,
             created_at,
             expires_at,
             body.workspace_label,
             pending,
+            own_profile as i64,
         ],
     )
     });
@@ -3721,6 +3808,7 @@ struct UpdateGrantInput {
     thread_access: Option<String>,
     workspace_access: Option<String>,
     can_create_threads: Option<bool>,
+    own_profile: Option<bool>,
     workspace_scope: Option<String>,
     workspace_ids: Option<Vec<String>>,
     #[serde(default, deserialize_with = "nullable_patch_string")]
@@ -3741,19 +3829,38 @@ async fn update_grant(
     else {
         return unauthorized();
     };
-    let current: Option<(String, String)> = match conn
+    type Current = (String, String, String, String, bool, bool);
+    let current: Option<Current> = match conn
         .query_row(
-            "SELECT scope,workspace_scope FROM relay_access_grants
+            "SELECT scope,workspace_scope,device_id,thread_access,can_create_threads,own_profile
+             FROM relay_access_grants
              WHERE id=?1 AND owner_user_id=?2 AND revoked_at IS NULL",
             params![grant_id, owner.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get::<_, i64>(4)? == 1,
+                    row.get::<_, i64>(5)? == 1,
+                ))
+            },
         )
         .optional()
     {
         Ok(current) => current,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
-    let Some((scope, current_workspace_scope)) = current else {
+    let Some((
+        scope,
+        current_workspace_scope,
+        device_id,
+        current_thread_access,
+        current_can_create,
+        current_own_profile,
+    )) = current
+    else {
         return (
             StatusCode::NOT_FOUND,
             Json(ApiError::new("not_found", "Grant not found")),
@@ -3762,12 +3869,14 @@ async fn update_grant(
     };
     let mut patch = share_input::Patch::new();
     let fields = (|| -> std::result::Result<(), share_input::Invalid> {
-        if let Some(access) = body.thread_access.as_deref() {
-            patch.set(
-                "thread_access",
-                share_input::thread_access(Some(access))?.to_owned(),
-            );
-        }
+        let thread_access = match body.thread_access.as_deref() {
+            Some(access) => {
+                let access = share_input::thread_access(Some(access))?;
+                patch.set("thread_access", access.to_owned());
+                access
+            }
+            None => current_thread_access.as_str(),
+        };
         if let Some(access) = body.workspace_access.as_deref() {
             patch.set(
                 "workspace_access",
@@ -3776,6 +3885,19 @@ async fn update_grant(
         }
         if let Some(can) = body.can_create_threads {
             patch.set("can_create_threads", i64::from(can));
+        }
+        if let Some(own) = body.own_profile {
+            patch.set("own_profile", i64::from(own));
+        }
+        // The edited row as a whole must still be able to carry the profile;
+        // an edit that narrows it names `ownProfile: false` too.
+        if body.own_profile.unwrap_or(current_own_profile) {
+            share_input::own_profile(
+                &scope,
+                thread_access,
+                body.can_create_threads.unwrap_or(current_can_create),
+                share_input::device_protected(&conn, &device_id),
+            )?;
         }
         let workspace_scope = match body.workspace_scope.as_deref() {
             Some(value) => {

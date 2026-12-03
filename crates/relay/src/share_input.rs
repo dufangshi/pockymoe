@@ -64,6 +64,36 @@ pub(super) fn grant_shape(scope: &str, workspace_scope: &str) -> Result<(), Inva
     }
 }
 
+/// `ownProfile` only on a grant that lets its recipient start and drive
+/// conversations (`access::own_profile_shape`), and only for a protected
+/// device, the only kind that verifies who acts.
+pub(super) fn own_profile(
+    scope: &str,
+    thread_access: &str,
+    can_create_threads: bool,
+    protected: bool,
+) -> Result<(), Invalid> {
+    if !access::own_profile_shape(scope, thread_access, can_create_threads) {
+        return Err(bad_request(
+            "ownProfile needs a workspace or device grant with control and canCreateThreads",
+        ));
+    }
+    if !protected {
+        return Err(bad_request("ownProfile needs a protected device"));
+    }
+    Ok(())
+}
+
+/// Whether the owner has protected `device` (stored its device certificate).
+pub(super) fn device_protected(conn: &Connection, device: &str) -> bool {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM relay_device_certificates WHERE device_id=?1)",
+        [device],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
 /// An RFC 3339 time with any offset, in the stored form; `None` if it is not one.
 pub(super) fn normalize_expiry(value: &str) -> Option<String> {
     let at = DateTime::parse_from_rfc3339(value.trim())
