@@ -28,7 +28,7 @@ without asking the owner for URLs, environment IDs or image names:
   so the owner pastes one API key (with a link to
   `${localUrl}/dashboard/settings/profile`). The Supervisor verifies the key,
   finds or creates a dedicated `Pockymoe` project/environment in Dokploy, and
-  saves sensible defaults (pinned image `pockymoe-environment-api:2026-12-03`,
+  saves sensible defaults (pinned image `pockymoe-environment-api:2026-11-07`,
   local socket, host-sized CPU/memory defaults, default `allowedRoots`,
   `purposes: ["environments"]`). One-step connect never
   overwrites a connection that serves `sandboxes`; when the default ID or local
@@ -560,10 +560,22 @@ GIT_SSH_COMMAND="/usr/bin/ssh -F none -i /credentials/ssh/id -o IdentitiesOnly=y
 
 `/pockymoe/state/ssh` is created `0700`; `SSH_AUTH_SOCK` is removed from every
 environment process. Only `git` (and tools that honour `GIT_SSH_COMMAND`) use
-the key: a plain `ssh` command in the container does not. The image must contain
-the OpenSSH client (`pockymoe-environment-api:2026-12-03` or newer); with an
-older image the first launch fails with `ssh_client_missing`, and the owner
-updates the connection's image and rebuilds the environment.
+the key: a plain `ssh` command in the container does not.
+
+**Upgrading the image for SSH.** The environment image is built on each device
+from [`containers/environment`](../containers/environment/README.md); it is not
+pulled from a registry. The recipe gained `openssh-client` on 2026-12-03 under
+the same tag, so new connections and environments keep working with an image
+built earlier, and only an environment with the `ssh` mount needs the newer
+build. On an older image its first launch (harness, terminal or command) fails
+with `ssh_client_missing`, naming the fix: on the device run
+
+```sh
+docker build --platform linux/amd64 -t pockymoe-environment-api:2026-11-07 containers/environment
+```
+
+from the Pockymoe source (or rebuild whatever image the connection names), then
+**Rebuild** the environment so it starts from the new image.
 
 All non-broker credentials are absent by default. Agent proposals may request up
 to 16 existing regular files/directories with exact absolute source/target paths,

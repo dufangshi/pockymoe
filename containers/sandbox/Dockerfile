@@ -4,8 +4,8 @@
 #
 # It reuses the environment image's pinned layers instead of copying its
 # recipe, so the harnesses stay identical. Build that image first:
-#   docker build --platform linux/amd64 -t pockymoe-environment-api:2026-12-03 containers/environment
-ARG ENVIRONMENT_IMAGE=pockymoe-environment-api:2026-12-03
+#   docker build --platform linux/amd64 -t pockymoe-environment-api:2026-11-07 containers/environment
+ARG ENVIRONMENT_IMAGE=pockymoe-environment-api:2026-11-07
 FROM ${ENVIRONMENT_IMAGE}
 
 ARG POCKYMOE_VERSION

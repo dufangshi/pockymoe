@@ -43,7 +43,7 @@ export const dokployStatusFixture = (overrides: Partial<DokployStatusDto> = {}):
   serviceName: 'dokploy',
   connected: true,
   connectedConnectionId: 'dokploy-local',
-  defaultImage: 'pockymoe-environment-api:2026-12-03',
+  defaultImage: 'pockymoe-environment-api:2026-11-07',
   defaultImagePulled: true,
   defaultAllowedRoots: ['/projects'],
   defaultLimits: { cpu: 2, memoryBytes: 2 * 1024 ** 3, pids: 512, nofile: 1024 },
@@ -51,7 +51,7 @@ export const dokployStatusFixture = (overrides: Partial<DokployStatusDto> = {}):
   installCommand: 'curl -sSL https://dokploy.com/install.sh | sh',
   canUpdate: true,
   updateCommand: 'docker service update --force --image dokploy/dokploy:v0.30.6 dokploy',
-  pullImageCommand: 'docker image pull pockymoe-environment-api:2026-12-03',
+  pullImageCommand: 'docker image pull pockymoe-environment-api:2026-11-07',
   job: null,
   ...overrides,
 });

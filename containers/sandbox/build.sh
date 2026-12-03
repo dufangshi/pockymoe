@@ -8,7 +8,7 @@
 # checking them against its SHA256SUMS; the container test passes a local build.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-binary="" web="" tag="" environment="pockymoe-environment-api:2026-12-03"
+binary="" web="" tag="" environment="pockymoe-environment-api:2026-11-07"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --binary) binary="$2"; shift 2 ;;

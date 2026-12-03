@@ -1072,7 +1072,7 @@ Node, git, gh and harnesses) with `openssh-client`, the runtime executable at
 image tag is the runtime version. Its entrypoint is `pockymoe container-run`.
 
 ```sh
-docker build --platform linux/amd64 -t pockymoe-environment-api:2026-12-03 containers/environment
+docker build --platform linux/amd64 -t pockymoe-environment-api:2026-11-07 containers/environment
 containers/sandbox/build.sh --binary remote-codex-linux-x64-gnu \
   --web remote-codex-web.zip --tag pockymoe-sandbox:VERSION
 ```

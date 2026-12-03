@@ -75,7 +75,7 @@ it('calls Dokploy detection, one-step connect, jobs, path validation, allow-root
   await connectDokploy({ apiKey: 'synthetic-connect-key', baseUrl: 'http://127.0.0.1:3000' }, null);
   await installDokploy(null);
   await updateDokploy('v0.30.6', null);
-  await pullDokployImage('pockymoe-environment-api:2026-12-03', null);
+  await pullDokployImage('pockymoe-environment-api:2026-11-07', null);
   await validateEnvironmentPath('/srv/data', 'dokploy-local', null);
   await allowEnvironmentRoot('dokploy-local', '/srv/data', null);
   await fetchSignInOptions(null);

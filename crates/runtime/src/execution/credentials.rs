@@ -203,7 +203,7 @@ fn prepare_ssh(request: &mut RunRequest, state: &Path, layout: &SshLayout) -> Re
     }
     ensure!(
         layout.ssh.is_file() && layout.keygen.is_file(),
-        "ssh_client_missing: this environment's image has no OpenSSH client; rebuild the environment with pockymoe-environment-api:2026-12-03 or newer"
+        "ssh_client_missing: this environment's image predates the OpenSSH client needed by the SSH key sign-in. On the device run `docker build --platform linux/amd64 -t pockymoe-environment-api:2026-11-07 containers/environment` from the Pockymoe source (or rebuild the image the connection names), then Rebuild this environment"
     );
     let key = layout.key();
     let mut head = [0u8; 64];

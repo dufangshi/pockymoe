@@ -41,7 +41,7 @@ Build on a dedicated test host when image construction is scheduled:
 
 ```sh
 docker build --platform linux/amd64 \
-  --tag pockymoe-environment-api:2026-12-03 containers/environment
+  --tag pockymoe-environment-api:2026-11-07 containers/environment
 ```
 
 Configure the connection with the resulting explicit image tag or digest. The
@@ -125,11 +125,17 @@ The actual image binaries must still be tested against the real protocol gateway
 ## Rebuild
 
 Keep the base manifests, snapshot timestamp, Node/npm versions and npm lock in
-one reviewed change. A change to the image contents moves the dated tag (today
-`2026-12-03`, the date `openssh-client` was added) in `DEFAULT_HARNESS_IMAGE`
-(`crates/runtime/src/environment/detect.rs`), the sandbox build defaults and the
-docs. Existing connections keep the image they were saved with; the owner
-updates the image in the connection settings. Resolve each new image tag to its Linux amd64 manifest,
+one reviewed change.
+
+The image is not published to a registry: each device builds it from this
+directory, and connections default to the tag above. Changing the recipe keeps
+that tag so existing devices and saved connections go on working; a device
+picks up the change by rebuilding the same tag with the command in [Build and
+runtime contract](#build-and-runtime-contract) and then rebuilding its
+environments. The OpenSSH client (`ssh`, `ssh-keygen`) was added this way on
+2026-12-03 for the SSH key sign-in; an image built before then works for
+everything else, and an environment with the SSH key mount reports
+`ssh_client_missing` with that command until the image is rebuilt. Resolve each new image tag to its Linux amd64 manifest,
 review publisher release notes and update `package.json` with exact versions.
 With the selected Node/npm installed, regenerate only dependency metadata using
 empty configuration files:
