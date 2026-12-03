@@ -400,6 +400,15 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    Migration {
+        version: 35,
+        name: "device_org_devices",
+        // Additive only (docs/orgs-and-projects.md, "Org devices").
+        apply: |conn| {
+            conn.execute_batch(include_str!("device_org_devices.sql"))?;
+            Ok(())
+        },
+    },
 ];
 
 /// The Node Supervisor's migrations, in the order its migrator applied them

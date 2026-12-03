@@ -1,9 +1,9 @@
-/* Isolated environments: the thread window, request review and Settings.
+/* Settings → Persistent sandboxes: Dokploy status, sandbox cards, the create window.
    One vocabulary with Settings → Resources: small uppercase section headings,
    one rounded group per section with hairline rows, label/value facts.
    Theme variables only, so packs restyle it (docs/theme-packs.md). */
 
-.env-panel, .env-settings { display: grid; gap: 22px; min-width: 0; }
+.env-settings { display: grid; gap: 22px; min-width: 0; }
 .env-settings { padding: 4px 0 16px; }
 .env-section { display: grid; gap: 8px; min-width: 0; }
 .env-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; }
@@ -37,7 +37,7 @@ ul.env-list > li + li { border-top: 1px solid var(--theme-border); }
 .env-ok { color: var(--status-success-fg); font-size: 12px; }
 .env-note { display: block; margin-top: 3px; color: var(--theme-fg-muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .env-validation { margin: 0; color: var(--status-danger-fg); font-size: 12px; line-height: 1.5; }
-.env-facts code, .env-row-meta code, .env-note code, .env-hosts code, .env-grant-var code, .env-id code {
+.env-facts code, .env-row-meta code, .env-note code, .env-id code {
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 12px;
 }
 
@@ -48,20 +48,19 @@ ul.env-list > li + li { border-top: 1px solid var(--theme-border); }
   background: transparent; color: var(--theme-fg-soft); font-size: 12.5px; font-weight: 500; white-space: nowrap;
 }
 .env-icon-button { width: 36px; padding: 0; color: var(--theme-fg-muted); }
-.env-button svg, .env-icon-button svg, .env-switch button svg { width: 14px; height: 14px; }
-.env-button.is-danger, .env-danger-button { color: var(--status-danger-fg); }
+.env-button svg, .env-icon-button svg { width: 14px; height: 14px; }
+.env-button.is-danger { color: var(--status-danger-fg); }
 .env-lifecycle .env-button.is-danger { margin-left: 8px; }
 .env-button:active:not(:disabled), .env-icon-button:active:not(:disabled) { background: var(--theme-hover); color: var(--theme-fg); }
 .env-button.is-danger:active:not(:disabled) { background: var(--status-danger-bg); color: var(--status-danger-fg); }
 @media (hover: hover) {
   .env-button:hover:not(:disabled), .env-icon-button:hover:not(:disabled) { background: var(--theme-hover); color: var(--theme-fg); }
-  .env-button.is-danger:hover:not(:disabled), .env-danger-button:hover:not(:disabled) { background: var(--status-danger-bg); color: var(--status-danger-fg); }
+  .env-button.is-danger:hover:not(:disabled) { background: var(--status-danger-bg); color: var(--status-danger-fg); }
 }
-:is(.env-button, .env-icon-button, .env-link, .env-row, .env-expand):focus-visible,
-:is(.env-more, .env-technical) > summary:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: 2px; }
+:is(.env-button, .env-icon-button, .env-expand):focus-visible, :is(.env-technical) > summary:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: 2px; }
 :is(.env-button, .env-icon-button):disabled { opacity: .45; cursor: default; }
-.env-link { padding: 0; border: 0; background: none; color: var(--theme-accent-solid); font-size: 12px; justify-self: start; }
-.env-switch .relay-button-primary, .env-switch .relay-button-secondary, .env-form-actions button, .env-decision-actions button, .env-active button {
+
+.env-form-actions button {
   gap: 6px; min-height: 36px; font-size: 13px;
 }
 
@@ -88,28 +87,20 @@ ul.env-list > li + li { border-top: 1px solid var(--theme-border); }
 }
 .env-state[data-state='error'] { color: var(--status-danger-fg); }
 .env-state[data-state='error'] .env-state-mark { width: 8px; height: 8px; border-radius: 1px; background: var(--status-danger-fg); transform: rotate(45deg); }
-.env-state[data-state='interrupted'] { color: var(--status-warning-fg); }
-.env-state[data-state='interrupted'] .env-state-mark { border-radius: 2px; background: var(--status-warning-fg); }
 .env-state:is([data-state='destroyed'], [data-state='unknown']) { color: var(--theme-fg-muted); }
 .env-state:is([data-state='destroyed'], [data-state='unknown']) .env-state-mark { border: 1.5px dashed var(--theme-fg-muted); opacity: .8; }
 
-
-
 /* Rows: a status, a title with one meta line, and actions at the end. */
-.env-row, .env-item-head {
+.env-item-head {
   display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; min-height: 52px; padding: 8px 12px 8px 14px;
   text-align: left; color: var(--theme-fg);
 }
-.env-row { border: 0; background: transparent; font: inherit; }
-.env-row:active { background: var(--theme-hover); }
-@media (hover: hover) { .env-row:hover { background: var(--theme-hover); } }
+
 .env-row-main { display: grid; gap: 2px; flex: 1; min-width: 0; }
 .env-row-title { overflow: hidden; font-size: 13.5px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .env-row-meta { display: flex; flex-wrap: wrap; gap: 2px 10px; min-width: 0; color: var(--theme-fg-muted); font-size: 12px; }
 .env-row-meta > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.env-row-meta > .env-thread-ref { max-width: 14rem; }
-.env-row-chevron { flex: none; width: 16px; height: 16px; color: var(--theme-fg-muted); }
-.env-request-row[data-state='pending'] .env-row-title { font-weight: 600; }
+
 .env-item { min-width: 0; }
 .env-item[data-state='destroyed'] .env-row-title { color: var(--theme-fg-muted); font-weight: 400; }
 .env-item-head { flex-wrap: wrap; padding-left: 6px; }
@@ -135,47 +126,25 @@ ul.env-list > li + li { border-top: 1px solid var(--theme-border); }
 .env-group > .env-lifecycle { justify-content: flex-start; margin: 0; padding: 10px 14px; }
 
 /* Where the thread runs. */
-.env-location { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 12px 14px; }
-.env-location-icon {
-  display: grid; place-items: center; flex: none; width: 34px; height: 34px; border-radius: 9px;
-  background: var(--theme-surface-strong); color: var(--theme-fg-soft);
-}
-.env-location[data-kind='isolated'] .env-location-icon { background: color-mix(in oklch, var(--theme-accent-solid) 14%, transparent); color: var(--theme-accent-strong, var(--theme-accent-solid)); }
-.env-location-icon svg { width: 18px; height: 18px; }
-.env-location-text { display: grid; gap: 1px; flex: 1; min-width: 0; }
-.env-location-text strong { overflow: hidden; font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.env-location-text span { color: var(--theme-fg-muted); font-size: 12px; overflow-wrap: anywhere; }
 
 /* The request deciding where the thread runs right now. */
-.env-active { display: flex; align-items: center; gap: 10px; padding: 10px 12px 10px 14px; background: var(--status-warning-bg); }
-.env-active[data-state='failed'] { background: var(--status-danger-bg); }
-.env-active:is([data-state='waitingIdle'], [data-state='provisioning']) { background: var(--status-info-bg, var(--theme-surface)); }
-.env-active-text { display: grid; gap: 1px; flex: 1; min-width: 0; font-size: 12px; line-height: 1.45; }
-.env-active-text strong { font-size: 13px; font-weight: 600; }
-.env-active-text span { color: var(--theme-fg-soft); }
 
-.env-switch { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.env-switch .pm-select { flex: 1 1 220px; min-width: 0; }
-.env-create { display: grid; gap: 10px; padding: 12px 14px; border: 1px solid var(--theme-border); border-radius: 10px; background: var(--theme-panel); }
-.env-create .env-note { margin: 0; }
-.env-create-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-.env-create label, .env-form label { display: grid; gap: 5px; min-width: 0; font-size: 12.5px; color: var(--theme-fg-soft); }
-.env-create .pm-select, .env-create input:not([type='checkbox']):not([type='radio']), .env-form input:not([type='checkbox']):not([type='radio']), .env-form textarea { width: 100%; min-width: 0; }
+.env-form label { display: grid; gap: 5px; min-width: 0; font-size: 12.5px; color: var(--theme-fg-soft); }
+.env-form input:not([type='checkbox']):not([type='radio']), .env-form textarea { width: 100%; min-width: 0; }
 .env-form-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .env-form-actions .env-validation { margin-right: auto; }
 
-details.env-technical, details.env-more { min-width: 0; }
-:is(.env-technical, .env-more) > summary {
+details.env-technical { min-width: 0; }
+:is(.env-technical) > summary {
   display: flex; align-items: center; gap: 6px; min-height: 32px; cursor: pointer; list-style: none;
   color: var(--theme-fg-muted); font-size: 12.5px;
 }
-:is(.env-technical, .env-more) > summary::-webkit-details-marker { display: none; }
-:is(.env-technical, .env-more) > summary > svg { flex: none; width: 14px; height: 14px; transition: transform 140ms ease; }
-:is(.env-technical, .env-more)[open] > summary > svg { transform: rotate(90deg); }
-.env-more > summary { min-height: 28px; font-size: 12px; }
-.env-more > p { margin: 2px 0 0; color: var(--theme-fg-muted); font-size: 12px; line-height: 1.55; }
-.env-technical > .env-facts, .env-technical > .env-note, .env-technical > .env-bullets { margin: 4px 0 0 20px; }
-.env-bullets { display: grid; gap: 6px; padding: 0 0 0 16px; color: var(--theme-fg-muted); font-size: 12px; line-height: 1.55; list-style: disc; }
+:is(.env-technical) > summary::-webkit-details-marker { display: none; }
+:is(.env-technical) > summary > svg { flex: none; width: 14px; height: 14px; transition: transform 140ms ease; }
+:is(.env-technical)[open] > summary > svg { transform: rotate(90deg); }
+
+.env-technical > .env-facts, .env-technical > .env-note { margin: 4px 0 0 20px; }
+
 .env-id { display: flex; align-items: flex-start; gap: 4px; min-width: 0; }
 .env-id code { min-width: 0; padding-top: 4px; overflow-wrap: anywhere; word-break: break-all; }
 
@@ -190,64 +159,6 @@ details.env-technical, details.env-more { min-width: 0; }
 .env-stats small { flex-basis: 100%; color: var(--theme-fg-muted); font-size: 11.5px; }
 
 /* Review. */
-.env-review { display: grid; gap: 14px; min-width: 0; }
-.env-request-status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12.5px; color: var(--theme-fg-soft); }
-.env-lead { margin: 0; font-size: 14px; font-weight: 500; line-height: 1.5; }
-.env-review-hint {
-  display: flex; align-items: center; gap: 6px; margin: 0; padding: 8px 12px; border-radius: 8px;
-  background: var(--status-info-bg, var(--theme-surface)); color: var(--theme-fg-soft); font-size: 12.5px; line-height: 1.5;
-}
-.env-review-hint[data-state='failed'] { background: var(--status-danger-bg); }
-.env-review-hint[data-state='ready'] { background: var(--theme-surface); }
-.env-review .env-facts { border-block: 1px solid var(--theme-border); }
-.env-auth { display: grid; gap: 8px; }
-.env-auth-row { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
-.env-auth-row > strong { min-width: 52px; font-size: 13px; font-weight: 600; }
-.env-auth-row > .env-note { flex-basis: 100%; margin: 0; }
-.env-auth-row[data-unused] { opacity: .72; }
-.env-grants { display: grid; gap: 0; margin: 0 0 4px; padding: 0; list-style: none; }
-.env-grant { display: grid; gap: 6px; padding: 10px 0; min-width: 0; }
-.env-grant:first-child { padding-top: 2px; }
-.env-grant + .env-grant { border-top: 1px dashed var(--theme-border); }
-.env-grant-tags { display: flex; flex-wrap: wrap; gap: 4px; }
-.env-grant-paths { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
-.env-grant-path { display: flex; min-width: 0; max-width: 100%; }
-.env-grant-arrow { flex: none; width: 14px; height: 14px; color: var(--theme-fg-muted); }
-.env-grant-var { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--theme-fg-muted); }
-.env-grant-var code { color: var(--theme-fg-soft); }
-.env-grant > .env-note { margin: 0; }
-.env-hosts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.env-hosts li { padding: 2px 8px; border: 1px solid var(--theme-border); border-radius: 6px; background: var(--theme-surface); }
-.env-handoff { display: grid; gap: 4px; }
-.env-handoff blockquote {
-  margin: 0; padding: 2px 0 2px 12px; border-left: 3px solid var(--theme-border-strong, var(--theme-border));
-  color: var(--theme-fg-soft); font-size: 13px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere;
-}
-.env-handoff blockquote[data-folded] { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; overflow: hidden; }
-
-.env-steps { display: flex; gap: 4px; margin: 0; padding: 0; list-style: none; counter-reset: step; }
-.env-steps li {
-  position: relative; display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; padding-top: 8px;
-  color: var(--theme-fg-muted); font-size: 12px; white-space: nowrap;
-}
-.env-steps li::before { content: ''; position: absolute; top: 0; left: 0; right: 0; height: 3px; border-radius: 3px; background: var(--theme-border); }
-.env-steps li > span:not(.sr-only):not(.env-step-dot) { overflow: hidden; text-overflow: ellipsis; }
-.env-step-dot { display: grid; place-items: center; flex: none; width: 14px; height: 14px; border: 1.5px solid currentColor; border-radius: 50%; }
-.env-step-dot svg { width: 9px; height: 9px; stroke-width: 3; }
-.env-steps li[data-step='done'] { color: var(--theme-fg-soft); }
-.env-steps li[data-step='done']::before { background: var(--theme-accent-solid); }
-.env-steps li[data-step='done'] .env-step-dot { border-color: var(--theme-accent-solid); background: var(--theme-accent-solid); color: var(--theme-accent-solid-fg); }
-.env-steps li[data-step='current'] { color: var(--theme-fg); font-weight: 600; }
-.env-steps li[data-step='current']::before { background: linear-gradient(90deg, var(--theme-accent-solid) 50%, var(--theme-border) 50%); }
-.env-steps li[data-step='current'] .env-step-dot { border-color: var(--theme-accent-solid); }
-.env-steps li[data-step='failed'] { color: var(--status-danger-fg); font-weight: 600; }
-.env-steps li[data-step='failed']::before { background: var(--status-danger-fg); }
-.env-steps li[data-step='failed'] .env-step-dot { border-radius: 2px; transform: rotate(45deg) scale(.8); background: var(--status-danger-fg); }
-
-.env-decision { display: grid; gap: 8px; }
-.env-decision-note { margin: 0; color: var(--theme-fg-muted); font-size: 12px; line-height: 1.5; }
-.env-decision-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
-.env-decision-actions .env-danger-button { margin-right: auto; }
 
 /* Forms (connection and budget). */
 .env-form { display: grid; gap: 18px; }
@@ -294,13 +205,12 @@ body:has(.environment-confirmation-focus) > div:has(> [role='dialog'][aria-label
   .environment-window:not(:has(.environment-window-footer)) .environment-window-body { padding-bottom: max(16px, env(safe-area-inset-bottom)); }
   .environment-window-footer { padding: 10px 16px max(12px, env(safe-area-inset-bottom)); }
   .env-fact { grid-template-columns: minmax(0, 1fr); gap: 3px; }
-  .env-create-fields, .env-fieldset, .env-fieldset.is-limits { grid-template-columns: minmax(0, 1fr); }
+  .env-fieldset, .env-fieldset.is-limits { grid-template-columns: minmax(0, 1fr); }
   .env-fieldset.is-limits, .env-fieldset.is-budget { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .env-form input:not([type='checkbox']):not([type='radio']), .env-form textarea, .env-create input:not([type='checkbox']):not([type='radio']) { min-height: 44px; font-size: 16px; }
-  .env-button, .env-switch button, .env-form-actions button, .env-decision-actions button, .env-active button { min-height: 40px; }
+  .env-form input:not([type='checkbox']):not([type='radio']), .env-form textarea { min-height: 44px; font-size: 16px; }
+  .env-button, .env-form-actions button { min-height: 40px; }
   .env-icon-button { width: 40px; min-height: 40px; }
-  .env-decision-actions > button { flex: 1 1 140px; min-height: 44px; }
-  .env-decision-actions .env-danger-button { margin-right: 0; }
+
   .env-form-actions > button { flex: 1 1 120px; }
   .env-stats { grid-template-columns: minmax(0, 1fr); }
   .env-stats > div + div { border-left: 0; border-top: 1px solid var(--theme-border); }
@@ -310,79 +220,20 @@ body:has(.environment-confirmation-focus) > div:has(> [role='dialog'][aria-label
   .env-item-head .env-lifecycle { width: 100%; justify-content: flex-start; padding-left: 8px; }
   .env-item-head:has(> .env-expand) .env-lifecycle { padding-left: 26px; }
   .env-item-details { padding-left: 14px; }
-  .env-steps li { font-size: 11.5px; }
-  .env-active { flex-wrap: wrap; }
-  .env-active > button { margin-left: 26px; }
-  .env-switch > button { flex: 1 1 auto; }
 }
 /* The shared secondary button sets its own color; a destructive one keeps the danger color (UI §11). */
-.env-decision-actions .relay-button-secondary.env-danger-button { border-color: var(--status-danger-border); color: var(--status-danger-fg); }
 
 /* Docked in the workbench's right inspector: a slim tool bar, one scrolling
    column, and a request's decision pinned at the foot. */
-.env-dock { container: env-dock / inline-size; display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; color: var(--theme-fg); background: var(--theme-panel); }
-.env-dock-bar { display: flex; align-items: center; gap: 6px; flex: none; min-height: 40px; padding: 4px 8px 4px 14px; border-bottom: 1px solid var(--theme-border); font-size: 12px; }
-.env-dock-bar > [role='status'] { flex: 1; min-width: 0; }
-.env-dock-scroll { flex: 1; min-height: 0; padding: 14px 14px 18px; overflow-y: auto; overscroll-behavior: contain; }
-.env-dock.is-detail .env-dock-scroll { display: grid; align-content: start; gap: 14px; }
-.env-dock-title { display: grid; gap: 4px; }
-.env-dock-title h3 { margin: 0; font-size: 15px; font-weight: 600; line-height: 1.4; overflow-wrap: anywhere; outline: none; }
-.env-dock-footer { flex: none; padding: 10px 14px 12px; border-top: 1px solid var(--theme-border); background: var(--theme-panel); }
-.env-dock-footer .env-decision-actions { justify-content: flex-end; }
-.env-back {
-  display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 0 8px 0 4px; margin-left: -6px;
-  border: 0; border-radius: 7px; background: transparent; color: var(--theme-fg-soft); font-size: 12.5px; font-weight: 500;
-}
-.env-back svg { width: 15px; height: 15px; }
-.env-back:active:not(:disabled) { background: var(--theme-hover); color: var(--theme-fg); }
-@media (hover: hover) { .env-back:hover:not(:disabled) { background: var(--theme-hover); color: var(--theme-fg); } }
-.env-back:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: 2px; }
-.env-dock .env-steps li { font-size: 11.5px; }
 
 /* A narrow dock stacks label over value and lets buttons share the row. */
 @container env-dock (max-width: 460px) {
   .env-fact { grid-template-columns: minmax(0, 1fr); gap: 3px; }
-  .env-create-fields { grid-template-columns: minmax(0, 1fr); }
-  .env-switch > button { flex: 1 1 auto; }
-  .env-active { flex-wrap: wrap; }
-  .env-active > button { margin-left: 26px; }
-  .env-decision-actions > button { flex: 1 1 140px; }
-  .env-decision-actions .env-danger-button { margin-right: 0; }
-  .env-steps li > span:not(.sr-only):not(.env-step-dot) { font-size: 11px; }
-}
-@media (max-width: 639px) {
-  .env-dock-scroll { padding: 12px 16px 16px; }
-  .env-dock:not(:has(.env-dock-footer)) .env-dock-scroll { padding-bottom: max(16px, env(safe-area-inset-bottom)); }
-  .env-dock-footer { padding: 10px 16px max(12px, env(safe-area-inset-bottom)); }
-  .env-back { min-height: 40px; }
-  .env-switch .pm-select, .env-create .pm-select { min-height: 40px; }
-  .env-decision-actions > button { flex: 1 1 140px; min-height: 44px; }
 }
 
 /* Dock panel (2026-11-25 redesign): one status block for where the thread runs
    now, a short list of places it can run instead, then requests and scope.
    Reasons that block a change are one visible line, not a bare mark. */
-.env-panel.is-dock { gap: 18px; }
-.env-panel.is-dock .env-heading { min-height: 28px; }
-.env-panel.is-dock .env-heading h3 { font-size: 12.5px; color: var(--theme-fg-soft); }
-.env-now-card { display: grid; gap: 10px; min-width: 0; padding: 11px 12px 8px; }
-.env-now-head { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.env-now-icon {
-  display: grid; place-items: center; flex: none; width: 30px; height: 30px; border-radius: 8px;
-  background: var(--theme-surface-strong); color: var(--theme-fg-soft);
-}
-.env-now-head[data-kind='isolated'] .env-now-icon { background: color-mix(in oklch, var(--theme-accent-solid) 14%, transparent); color: var(--theme-accent-strong, var(--theme-accent-solid)); }
-.env-now-icon svg { width: 16px; height: 16px; }
-.env-now-title { display: grid; gap: 1px; flex: 1; min-width: 0; }
-.env-now-title > strong { overflow: hidden; font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
-.env-now-sub { display: flex; align-items: baseline; gap: 4px; min-width: 0; overflow: hidden; color: var(--theme-fg-muted); font-size: 12px; white-space: nowrap; }
-.env-now-sub code { min-width: 0; overflow: hidden; font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11.5px; }
-.env-pill {
-  display: inline-flex; align-items: center; gap: 4px; flex: none; height: 22px; padding: 0 8px; border-radius: 999px;
-  background: var(--theme-surface-strong); color: var(--theme-fg-soft); font-size: 11.5px; font-weight: 500; white-space: nowrap;
-}
-.env-pill svg { width: 12px; height: 12px; }
-.env-pill.is-current { background: color-mix(in oklch, var(--theme-accent-solid) 14%, transparent); color: var(--theme-accent-strong, var(--theme-accent-solid)); }
 
 /* Limits: label + value per chip, so no number stands alone (UI §13). */
 .env-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
@@ -398,71 +249,21 @@ body:has(.environment-confirmation-focus) > div:has(> [role='dialog'][aria-label
 .env-chip.is-verified svg { width: 12px; height: 12px; align-self: center; }
 
 /* One short line: why something is blocked, what a state means, feedback. */
-.env-line { display: flex; align-items: flex-start; gap: 6px; margin: 0; color: var(--theme-fg-soft); font-size: 12.5px; line-height: 1.5; }
-.env-line > svg { flex: none; width: 14px; height: 14px; margin-top: 2px; color: var(--theme-fg-muted); }
-.env-line > span { min-width: 0; overflow-wrap: anywhere; }
-.env-line.is-error { color: var(--status-danger-fg); }
-.env-line.is-feedback { align-items: center; min-height: 24px; }
-.env-line .env-ok { display: inline-flex; align-items: center; gap: 4px; }
-.env-line .env-ok svg { width: 13px; height: 13px; }
-.env-now-card > .env-line[data-state='interrupted'] { color: var(--status-warning-fg); }
-.env-now-card > .env-line[data-state='error'] { color: var(--status-danger-fg); }
-.env-now-card > .env-lifecycle { justify-content: flex-start; margin: 0; }
-.env-now-card > .env-technical > .env-facts { margin-left: 20px; }
+
 .env-button.is-small { min-height: 30px; padding: 0 9px; font-size: 12px; }
 .env-button.is-primary { border-color: var(--theme-accent-solid); background: var(--theme-accent-solid); color: var(--theme-accent-solid-fg, #fff); }
 @media (hover: hover) { .env-button.is-primary:hover:not(:disabled) { background: var(--theme-accent-strong, var(--theme-accent-solid)); color: var(--theme-accent-solid-fg, #fff); } }
 .env-icon-button.is-quiet { width: 30px; min-height: 30px; border-color: transparent; }
 
 /* Places to run: the current one is marked, the others act on a click. */
-.env-targets { display: grid; margin: 0; padding: 0; list-style: none; border: 1px solid var(--theme-border); border-radius: 10px; background: var(--theme-panel); overflow: hidden; }
-.env-targets > li { min-width: 0; }
-.env-targets > li + li { border-top: 1px solid var(--theme-border); }
+
 /* The current place: a tinted row with an accent edge, first in the list. */
-.env-targets > li.is-current { background: color-mix(in oklch, var(--theme-accent-solid) 5%, var(--theme-panel)); box-shadow: inset 3px 0 0 var(--theme-accent-solid); }
-.env-target.is-current .env-target-title { font-weight: 600; }
-.env-target {
-  display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; min-height: 48px; padding: 7px 12px;
-  border: 0; background: transparent; color: var(--theme-fg); font: inherit; text-align: left;
-}
-button.env-target:active:not(:disabled) { background: var(--theme-hover); }
-@media (hover: hover) { button.env-target:hover:not(:disabled) { background: var(--theme-hover); } }
-button.env-target:disabled { cursor: default; }
-button.env-target:disabled .env-target-main, button.env-target:disabled .env-target-icon { opacity: .55; }
-button.env-target:disabled .env-target-go { visibility: hidden; }
-button.env-target:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: -2px; }
-.env-target-icon { display: grid; place-items: center; flex: none; width: 22px; color: var(--theme-fg-muted); }
-.env-target-icon svg { width: 15px; height: 15px; }
-.env-target.is-current .env-target-icon { color: var(--theme-accent-strong, var(--theme-accent-solid)); }
-.env-target-main { display: grid; gap: 1px; flex: 1; min-width: 0; }
-.env-target-title { overflow: hidden; font-size: 13px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
-.env-target-meta { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; color: var(--theme-fg-muted); font-size: 12px; white-space: nowrap; text-overflow: ellipsis; }
-.env-target-meta .env-state { font-size: 12px; }
-.env-target-go { display: inline-flex; align-items: center; gap: 2px; flex: none; color: var(--theme-accent-strong, var(--theme-accent-solid)); font-size: 12px; font-weight: 500; }
-.env-target-go svg { width: 14px; height: 14px; }
-.env-target.is-new .env-target-title { color: var(--theme-accent-strong, var(--theme-accent-solid)); }
-.env-target.is-missing .env-target-title { color: var(--theme-fg-soft); }
+
 /* The missing prerequisite is the point of this row: it wraps, never cut. */
-.env-target.is-missing .env-target-meta { white-space: normal; overflow: visible; }
-.env-target-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin: 0; padding: 0 12px 9px 44px; color: var(--status-warning-fg); font-size: 12px; line-height: 1.45; }
-.env-target-note > span { flex: 1 1 160px; min-width: 0; }
-.env-targets .env-create { gap: 8px; padding: 10px 12px; border: 0; border-radius: 0; background: var(--theme-surface); }
-.env-create-name input:not([type='checkbox']):not([type='radio']) { width: 100%; min-height: 36px; padding: 6px 10px; border-radius: 7px; font-size: 13px; }
-.env-create-note { margin: 0; color: var(--theme-fg-muted); font-size: 12px; line-height: 1.45; }
-.env-targets .env-create .pm-select { width: 100%; }
-.env-scope > .env-facts { margin: 2px 0 0 20px; }
-.env-panel.is-dock .env-active { border-radius: 10px; border: 1px solid var(--status-warning-border, var(--theme-border)); }
-.env-panel.is-dock .env-active[data-state='failed'] { border-color: var(--status-danger-border, var(--theme-border)); }
-.env-panel.is-dock .env-active:is([data-state='waitingIdle'], [data-state='provisioning']) { border-color: var(--theme-border); }
-@container env-dock (max-width: 460px) {
-  .env-now-card .env-lifecycle > .env-button { flex: 0 1 auto; }
-}
+
 @media (max-width: 639px) {
-  .env-target { min-height: 52px; }
   .env-button.is-small { min-height: 36px; }
   .env-icon-button.is-quiet { width: 40px; min-height: 40px; }
-  .env-create-name input:not([type='checkbox']):not([type='radio']) { min-height: 44px; font-size: 16px; }
-  .env-targets .env-create .env-form-actions > button { flex: 1 1 120px; min-height: 44px; }
 }
 
 /* Simplified environments (Dokploy status, one-step connect, three-field create, sign-in mounts). */
@@ -499,10 +300,9 @@ button.env-target:focus-visible { outline: 2px solid var(--theme-accent-solid); 
 }
 
 .env-row-title-line { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px; min-width: 0; }
-.env-now-tags { display: flex; flex-wrap: wrap; gap: 5px 6px; }
+
 .env-fact-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .env-fact-list-item { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
-.env-missing-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; }
 
 /* Advanced settings collapsible disclosure (button-based to stay uniform across all theme packs). */
 .env-advanced {
@@ -543,17 +343,7 @@ button.env-target:focus-visible { outline: 2px solid var(--theme-accent-solid); 
   color: var(--theme-fg); font-size: 13px; font-weight: 600;
 }
 .env-simple-limits-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 12px; }
-.env-simple-disk-row {
-  display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 12px;
-  padding: 7px 10px; border: 1px solid var(--theme-border); border-radius: 7px; background: var(--theme-surface); font-size: 12.5px;
-}
-.env-simple-disk-label { color: var(--theme-fg-soft); font-weight: 500; }
-.env-simple-disk-value { color: var(--theme-fg-muted); }
 
-.env-mount-default-row {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px;
-  padding: 8px 10px; border: 1px solid var(--theme-border); border-radius: 8px; background: var(--theme-surface);
-}
 .env-mount-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .env-mount-item { display: grid; gap: 5px; min-width: 0; }
 .env-mount-controls { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -583,7 +373,7 @@ button.env-target:focus-visible { outline: 2px solid var(--theme-accent-solid); 
 .env-signin-item.is-disabled { opacity: 0.72; background: var(--theme-surface); }
 .env-form label.env-signin-check, .env-signin-check { display: flex; flex-direction: row; align-items: flex-start; gap: 10px; flex: 1 1 220px; min-width: 0; cursor: pointer; }
 .env-signin-item.is-disabled .env-signin-check { cursor: default; }
-.env-signin-check > input[type='checkbox'] { width: 16px; height: 16px; min-height: 16px; padding: 0; margin: 2px 0 0; flex: none; accent-color: var(--theme-accent-solid); }
+.env-signin-check > input:is([type='checkbox'], [type='radio']) { width: 16px; height: 16px; min-height: 16px; padding: 0; margin: 2px 0 0; flex: none; accent-color: var(--theme-accent-solid); }
 .env-signin-main { display: grid; gap: 2px; min-width: 0; }
 .env-signin-title-row { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 6px; font-size: 13px; color: var(--theme-fg); }
 .env-signin-path {
@@ -598,4 +388,19 @@ button.env-target:focus-visible { outline: 2px solid var(--theme-accent-solid); 
   .env-mode-btn { min-height: 36px; min-width: 44px; }
   .env-dokploy-actions { width: 100%; }
   .env-dokploy-actions > .env-button { flex: 1 1 auto; }
+}
+
+/* New persistent sandbox: size presets carry their limits on a second line; the
+   TUN option sits under the profile choice; the Add device command is a short
+   monospace box. */
+.env-size-toggle { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); width: 100%; }
+.env-size-toggle .env-mode-btn { display: grid; gap: 1px; justify-items: center; padding: 5px 6px; min-height: 40px; }
+.env-size-toggle .env-mode-btn small { font-size: 11px; font-weight: 400; color: inherit; opacity: 0.8; white-space: nowrap; }
+.env-tun-check { padding: 2px 2px 0; }
+.env-tun-check.is-disabled { opacity: 0.6; cursor: default; }
+.env-form textarea.env-relay-command { min-height: 64px; resize: vertical; font-family: var(--font-mono, ui-monospace, monospace); line-height: 1.45; }
+/* Phones keep the 16px input size (no zoom on focus). */
+@media (min-width: 640px) { .env-form textarea.env-relay-command { font-size: 12px; } }
+@media (max-width: 639px) {
+  .env-size-toggle { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

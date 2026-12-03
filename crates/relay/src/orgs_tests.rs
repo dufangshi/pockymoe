@@ -212,6 +212,7 @@ impl Fixture {
         let app = Router::new()
             .merge(routes())
             .merge(crate::org_access::routes())
+            .merge(crate::org_devices::routes())
             .merge(crate::project_peer::routes())
             .merge(crate::sandboxes::routes())
             // Device setup, bootstrap, token rotation and certificates.
@@ -244,7 +245,87 @@ impl Fixture {
         }
     }
 
+    /// A request as `who`. A roster revision that adds exactly one admin to
+    /// the stored head goes the way the Web sends it (docs/orgs-and-projects.md):
+    /// an admin invitation from `who` that the added member accepts; the relay
+    /// refuses it as a plain revision. `raw_call` sends it as it is.
     pub(crate) async fn call(
+        &self,
+        method: Method,
+        path: &str,
+        who: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        if method == Method::POST {
+            if let (Some(org), Some(roster)) = (
+                path.strip_prefix("/relay/orgs/")
+                    .and_then(|rest| rest.strip_suffix("/rosters")),
+                body.as_ref().and_then(|b| b.get("roster")),
+            ) {
+                if let Some(target) = self.single_added_admin(org, roster).await {
+                    let (status, invitation) = self
+                        .raw_call(
+                            Method::POST,
+                            &format!("/relay/orgs/{org}/admin-invitations"),
+                            who,
+                            Some(json!({"targetUserId": target.0, "roster": roster})),
+                        )
+                        .await;
+                    if !status.is_success() {
+                        return (status, invitation);
+                    }
+                    let id = invitation["id"].as_str().unwrap().to_string();
+                    return self
+                        .raw_call(
+                            Method::POST,
+                            &format!("/relay/orgs/{org}/admin-invitations/{id}/accept"),
+                            &target.1,
+                            None,
+                        )
+                        .await;
+                }
+            }
+        }
+        self.raw_call(method, path, who, body).await
+    }
+
+    /// The (user ID, username) a revision adds as the only new admin directly
+    /// after the stored head, if it is that and the person has an account.
+    async fn single_added_admin(&self, org: &str, roster: &Value) -> Option<(String, String)> {
+        let roster: Roster = serde_json::from_value(roster.clone()).ok()?;
+        let conn = self.state.store.conn.lock().await;
+        let (revision, head): (i64, String) = conn
+            .query_row(
+                "SELECT revision,roster_json FROM relay_org_rosters WHERE org_id=?1
+                 ORDER BY revision DESC LIMIT 1",
+                [org],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .ok()?;
+        let head: Roster = serde_json::from_str(&head).ok()?;
+        if roster.revision as i64 != revision + 1 || roster.closed {
+            return None;
+        }
+        let added: Vec<&str> = roster
+            .admins
+            .iter()
+            .filter(|a| !head.admins.iter().any(|h| h.user_id == a.user_id))
+            .map(|a| a.user_id.as_str())
+            .collect();
+        let [target] = added.as_slice() else {
+            return None;
+        };
+        let username: String = conn
+            .query_row(
+                "SELECT username FROM relay_users WHERE id=?1",
+                [target],
+                |row| row.get(0),
+            )
+            .ok()?;
+        Some((target.to_string(), username))
+    }
+
+    pub(crate) async fn raw_call(
         &self,
         method: Method,
         path: &str,
@@ -961,7 +1042,7 @@ async fn roster_revisions_promote_only_confirmed_members_and_extend_the_chain() 
     let f = Fixture::new("orgs-rosters").await;
     let (org, r1) = f.org().await;
     let path = format!("/relay/orgs/{org}/rosters");
-    // admin2 is not a member yet.
+    // admin2 is not a member yet: there is nobody to invite.
     let r2 = roster(&org, 2, Some(&r1), &["founder", "admin2"], "founder");
     let (status, body) = f
         .call(
@@ -971,16 +1052,27 @@ async fn roster_revisions_promote_only_confirmed_members_and_extend_the_chain() 
             Some(json!({"roster": v(&r2)})),
         )
         .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    f.join(&org, "admin2").await;
+    // A plain revision never makes anyone an admin; an admin invitation the
+    // member accepts does.
+    let (status, body) = f
+        .raw_call(
+            Method::POST,
+            &path,
+            "founder",
+            Some(json!({"roster": v(&r2)})),
+        )
+        .await;
     assert_eq!(
         (status, code_of(&body)),
-        (StatusCode::CONFLICT, Some("admin_not_member"))
+        (StatusCode::CONFLICT, Some("admin_invitation_required"))
     );
-    f.join(&org, "admin2").await;
     f.join(&org, "member").await;
     // A member cannot sign the next revision; a gap or a broken link is refused.
     let by_member = roster(&org, 2, Some(&r1), &["founder", "member"], "member");
     let (status, body) = f
-        .call(
+        .raw_call(
             Method::POST,
             &path,
             "member",
@@ -2178,8 +2270,11 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
         let conn = store.conn.try_lock().unwrap();
         ensure_schema(&conn).unwrap();
         crate::org_access::ensure_schema(&conn).unwrap();
+        crate::org_devices::ensure_schema(&conn).unwrap();
         crate::sandboxes::ensure_schema(&conn).unwrap();
         for table in [
+            "relay_org_devices",
+            "relay_org_device_policies",
             "relay_org_provisioners",
             "relay_org_sandboxes",
             "relay_org_sandbox_attachments",

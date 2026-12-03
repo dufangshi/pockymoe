@@ -1,4 +1,4 @@
-# Harness environment image
+# Harness base image
 
 This Linux x86_64 image provides Ubuntu 24.04, Git, Python 3, CA certificates,
 Node and the Codex/Claude ACP adapters. It exposes `codex`, `codex-acp`, `claude`
@@ -43,80 +43,19 @@ docker build --platform linux/amd64 \
   --tag pockymoe-environment-api:2026-11-07 containers/environment
 ```
 
-Configure the connection with the resulting explicit image tag or digest. The
-Supervisor supplies `/opt/pockymoe/bin/pockymoe` through a read-only bind and
-overrides the entrypoint with `environment-worker serve`. Its provider supplies
-the numeric checkout UID/GID, read-only root filesystem, a dedicated Docker
-bridge network (`driver: bridge`, open outbound network by default),
-resource limits, private writable `/pockymoe/state`, bridge bind and tmpfs. The
-image defaults to UID/GID 1000 and an ordinary shell for manual inspection; it
-does not run a Supervisor itself. The bound worker must be a compatible Linux
-x86_64 executable; Ubuntu supplies glibc, OpenSSL 3 and the C++/atomic runtimes.
+It is the base of the [sandbox image](../sandbox/Dockerfile)
+([docs](../../docs/sandboxes.md#sandbox-image-and-container-run)), which adds
+the Pockymoe executable, its Web bundle, `openssh-client` and `sudo`; nothing
+runs this image on its own. It defaults to UID/GID 1000, sets `HOME`,
+`CODEX_HOME`, `CLAUDE_CONFIG_DIR` and the XDG directories under
+`/pockymoe/state`, and sets `DISABLE_AUTOUPDATER=1` and
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. Ubuntu supplies glibc, OpenSSL 3
+and the C++/atomic runtimes the Pockymoe executable needs.
 
 Keep both native binaries and the adapters in the immutable image. Do not run
-`npx` to download an adapter at runtime. Build/version metadata checks do not
-prove a native ACP conversation, model compatibility or memory/PID capacity;
-verify those separately with the actual bound worker and enforced limits.
-
-By default the worker sends model traffic through the Supervisor protocol gateway
-and receives only a short-lived gateway capability. Optional native
-file logins instead bind their exact source paths directly and let the pinned
-native CLI refresh them directly over the environment's outbound network; see
-[credential grants](../../docs/environments.md#optional-direct-credential-grants).
-The image contains gh for optional file-backed HTTPS authentication and a
-`codex-subscription` launcher that pins ChatGPT/file/openai startup; it contains no
-login material. Do not pass provider keys,
-mount Docker sockets or CLI homes, add privileges, or enable a host fallback.
-E2B and remote storage replication are outside this image's implementation.
-
-## Gateway configuration
-
-The Supervisor writes the Codex provider configuration in the environment's
-private `CODEX_HOME`; the image includes no `config.toml`. The accepted shape is:
-
-```toml
-model_provider = "pockymoe_environment"
-[model_providers.pockymoe_environment]
-name = "Pockymoe Environment"
-base_url = "http://127.0.0.1:45680/model/codex"
-env_key = "OPENAI_API_KEY"
-wire_api = "responses"
-requires_openai_auth = false
-supports_websockets = false
-```
-
-`OPENAI_API_KEY` names the injected short-lived capability. Codex reads it through
-`env_key`; custom providers default both authentication/UI and WebSocket flags
-above to false ([native source](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/model-provider-info/src/lib.rs#L145),
-[configuration reference](https://developers.openai.com/codex/config-reference)).
-The native client appends `/responses` to the configured base
-([URL construction](https://github.com/openai/codex/blob/rust-v0.167.0/codex-rs/codex-client/src/provider.rs#L55)).
-Codex ACP inherits the environment and resolves its npm Codex dependency by
-default; `CODEX_PATH` is optional ([adapter source](https://github.com/agentclientprotocol/codex-acp/blob/34e08970aa324a2be985f5080674d5aa91d7666f/src/CodexJsonRpcConnection.ts#L34)).
-
-Claude accepts `ANTHROPIC_BASE_URL=http://127.0.0.1:45680/model/claude` and the
-short-lived capability in `ANTHROPIC_AUTH_TOKEN`. It sends a Bearer header and
-appends `/v1/messages`; do not append `/v1` to that base. The ACP adapter spreads
-`process.env` into the SDK query environment ([adapter source](https://github.com/agentclientprotocol/claude-agent-acp/blob/85aec26ef984a421fe8064ce43f60138a3372384/src/acp-agent.ts#L12184),
-[official gateway documentation](https://code.claude.com/docs/en/llm-gateway-connect)).
-No subscription login, `ANTHROPIC_API_KEY` duplicate or executable override is
-required for this API route.
-
-Claude ACP also loads user/project/local settings. The Supervisor's thin ACP
-adapter verifies `@agentclientprotocol/claude-agent-acp` 0.101.0 and supplies the
-fixed broker/capability in both SDK `options.env` and programmatic
-`options.settings.env` on new, load and resume. It clears `apiKeyHelper`, OAuth
-and alternate provider routing while retaining project settings sources,
-permissions and tools. This matches the adapter's own programmatic route
-precedence; ambient environment variables alone are insufficient. An unverified
-adapter version is explicitly unsupported and never falls back to ambient env.
-
-The image and worker set `DISABLE_AUTOUPDATER=1` and
-`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. The worker clears the inherited
-environment before spawning a harness, and the isolated Claude metadata pins
-these values again above project settings. They
-are runtime settings, not credentials or a substitute for file isolation.
-The actual image binaries must still be tested against the real protocol gateway.
+`npx` to download an adapter at runtime. The image contains gh and a
+`codex-subscription` launcher that pins ChatGPT/file/openai startup; it contains
+no login material. Do not add provider keys, Docker sockets or CLI homes to it.
 
 ## Rebuild
 

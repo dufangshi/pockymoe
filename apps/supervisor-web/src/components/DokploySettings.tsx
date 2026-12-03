@@ -1,32 +1,30 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { ChevronRight, Download, Plus, RefreshCw } from 'lucide-react';
 import { ErrorMark } from '@pockymoe/thread-ui';
 import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import type { WorkspaceDto } from '@pockymoe/shared';
-import { deviceRequest, relayModeActive } from '../lib/api';
+import { relayModeActive } from '../lib/api';
 import type { OrgSummary } from '../lib/orgApi';
 import { DesignateProvisionerDialog, useAdminOrgs } from './sandboxes/SandboxDialogs';
 import { useSettingsDevice } from '../lib/settingsDevice';
 import {
-  createEnvironment,
+  createStandaloneSandbox,
   pullDokployImage,
-  servesEnvironments,
+  servesSandboxes,
   testEnvironmentConnection,
-  type CreateEnvironmentInput,
+  type CreateStandaloneSandboxInput,
   type EnvironmentConnectionDto,
-  type EnvironmentDto,
+  type SandboxResourceDto,
 } from '../lib/environmentApi';
 import { environmentText as t } from '../lib/environmentI18n';
-import { EnvironmentRequests } from './environments/EnvironmentRequests';
 import { ConnectionEditor } from './environments/ConnectionEditor';
 import { BudgetEditor } from './environments/BudgetEditor';
 import { EnvironmentCard } from './environments/EnvironmentCard';
 import { EnvironmentConfirmation } from './environments/EnvironmentConfirmation';
-import { CreateEnvironmentDialog, type WorkspaceChoice } from './environments/CreateEnvironmentDialog';
+import { CreateSandboxDialog } from './environments/CreateSandboxDialog';
 import { DokployStatusCard, useDokployStatus } from './environments/DokployStatusCard';
 import { OneClickConnectDialog } from './environments/OneClickConnectDialog';
 import { environmentError, gibValue, useEnvironmentSnapshot } from './environments/model';
-import { SectionHeading, Tag, useThreadTitles } from './environments/ui';
+import { SectionHeading, Tag } from './environments/ui';
 import { SettingsSkeleton } from './SettingsSkeleton';
 import './environments/environments.css';
 
@@ -39,9 +37,10 @@ export function DokploySettings({ deviceId: explicitDeviceId }: { deviceId?: str
   return <DeviceEnvironmentSettings key={deviceId ?? 'local'} deviceId={deviceId} />;
 }
 
-/** Destroyed environments stay listed (their records are retained) after the live ones. */
-const byLiveness = (a: EnvironmentDto, b: EnvironmentDto) =>
-  Number(a.state === 'destroyed') - Number(b.state === 'destroyed') ||
+/** Standalone sandboxes first, then the org sandboxes this device provisions;
+ *  newest change first within each. Deleted records are not listed. */
+const bySandboxKind = (a: SandboxResourceDto, b: SandboxResourceDto) =>
+  Number(a.kind === 'org') - Number(b.kind === 'org') ||
   b.updatedAt.localeCompare(a.updatedAt);
 
 function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
@@ -67,52 +66,27 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
   const [pullBusy, setPullBusy] = useState(false);
   const [pullError, setPullError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  const [workspaces, setWorkspaces] = useState<WorkspaceChoice[]>([]);
 
-  useEffect(() => {
-    if (!createOpen) return;
-    const controller = new AbortController();
-    deviceRequest<WorkspaceDto[]>(deviceId, 'api/workspaces', {
-      cache: 'no-store',
-      signal: controller.signal,
-    })
-      .then(list => {
-        if (!controller.signal.aborted) {
-          setWorkspaces(
-            (list ?? []).map(ws => ({
-              id: ws.id,
-              label: ws.label || ws.absPath,
-              absPath: ws.absPath,
-            })),
-          );
-        }
-      })
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, [createOpen, deviceId]);
-
-  const environments = snapshot?.environments.slice().sort(byLiveness) ?? [];
+  const sandboxes = snapshot?.sandboxes.filter(sandbox => sandbox.state !== 'deleted').sort(bySandboxKind) ?? [];
   // An org admin's own relay device can provision that org's sandboxes (docs/sandboxes.md#web).
   const adminOrgs = useAdminOrgs(!!deviceId && relayModeActive());
   const [designating, setDesignating] = useState<EnvironmentConnectionDto | null>(null);
-  // Thread environments use only connections that serve them; the Advanced list
-  // shows every connection so sandbox ones can be edited and designated.
   const allConnections = snapshot?.connections ?? [];
-  const environmentConnections = allConnections.filter(servesEnvironments);
-  const configuredConnections = environmentConnections.filter(c => c.configured);
-  const running = environments.filter(env => env.state === 'running' || env.state === 'starting').length;
+  const configuredConnections = allConnections.filter(c => c.configured && servesSandboxes(c));
+  const running = sandboxes.filter(sandbox => sandbox.state === 'running' || sandbox.state === 'starting').length;
   const budget = snapshot?.budget;
-  const threadTitles = useThreadTitles(deviceId, environments.length > 0);
   const jobRunning = dokployStatus?.job?.state === 'running';
 
-  const handleCreate = async (input: CreateEnvironmentInput) => {
-    const created = await createEnvironment(input, deviceId);
+  const replaceSandbox = (next: SandboxResourceDto) =>
     setSnapshot(current =>
       current && {
         ...current,
-        environments: [created, ...current.environments.filter(env => env.id !== created.id)],
+        sandboxes: [next, ...current.sandboxes.filter(sandbox => sandbox.id !== next.id)],
       },
     );
+
+  const handleCreate = async (input: CreateStandaloneSandboxInput) => {
+    replaceSandbox(await createStandaloneSandbox(input, deviceId));
     setCreateOpen(false);
     setSaved(true);
   };
@@ -182,20 +156,10 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
         />
       )}
 
-      <EnvironmentRequests
-        deviceId={deviceId}
-        hideWhenEmpty
-        onChanged={refreshAll}
-        environments={snapshot?.environments}
-      />
-
       {snapshot && budget && (
         <>
-          <section className="env-section" aria-label={t('environments')}>
-            <SectionHeading
-              title={t('environments')}
-              count={environments.filter(env => env.state !== 'destroyed').length}
-            >
+          <section className="env-section" aria-label={tr('environments.sandbox.heading')}>
+            <SectionHeading title={tr('environments.sandbox.heading')} count={sandboxes.length}>
               {saved && (
                 <span role="status" className="env-ok">
                   {t('saved')}
@@ -215,31 +179,20 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
                 onClick={() => setCreateOpen(true)}
               >
                 <Plus aria-hidden="true" />
-                {t('newEnvironment')}
+                {tr('environments.sandbox.newAction')}
               </button>
             </SectionHeading>
-            {!environments.length ? (
-              <p className="env-empty">{tr('environments.list.emptySimple')}</p>
+            {!sandboxes.length ? (
+              <p className="env-empty">{tr('environments.sandbox.empty')}</p>
             ) : (
               <div className="env-group env-list">
-                {environments.map(env => (
+                {sandboxes.map(sandbox => (
                   <EnvironmentCard
-                    key={env.id}
-                    environment={env}
+                    key={sandbox.id}
+                    sandbox={sandbox}
                     deviceId={deviceId}
-                    threadTitle={env.threadId ? threadTitles[env.threadId] : undefined}
-                    connection={snapshot.connections.find(c => c.id === env.connectionId)}
-                    onUpdate={next =>
-                      setSnapshot(
-                        current =>
-                          current && {
-                            ...current,
-                            environments: current.environments.map(value =>
-                              value.id === next.id ? next : value,
-                            ),
-                          },
-                      )
-                    }
+                    connection={snapshot.connections.find(c => c.id === sandbox.connectionId)}
+                    onUpdate={replaceSandbox}
                   />
                 ))}
               </div>
@@ -354,19 +307,14 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
                       <dt>{t('cpuShort')}</dt>
                       <dd>
                         <b>{t('coresUnit', { n: formatNumber(budget.maxCpu) })}</b>
-                        <small>
-                          {t('reserved')} {t('coresUnit', { n: formatNumber(budget.reservedCpu) })}
-                        </small>
+                        <small>{t('budgetMax')}</small>
                       </dd>
                     </div>
                     <div>
                       <dt>{t('memoryShort')}</dt>
                       <dd>
                         <b>{t('gibUnit', { n: formatNumber(gibValue(budget.maxMemoryBytes)) })}</b>
-                        <small>
-                          {t('reserved')}{' '}
-                          {t('gibUnit', { n: formatNumber(gibValue(budget.reservedMemoryBytes)) })}
-                        </small>
+                        <small>{t('budgetMax')}</small>
                       </dd>
                     </div>
                   </dl>
@@ -408,9 +356,8 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
       )}
 
       {createOpen && configuredConnections.length > 0 && (
-        <CreateEnvironmentDialog
+        <CreateSandboxDialog
           connections={configuredConnections}
-          workspaces={workspaces}
           deviceId={deviceId}
           onClose={() => setCreateOpen(false)}
           onConnectionUpdated={updated =>
@@ -546,7 +493,6 @@ function ConnectionRow({
         <Tag tone={connection.configured ? 'success' : 'warning'}>
           {t(connection.configured ? 'configured' : 'unconfigured')}
         </Tag>
-        {connection.purposes?.includes('sandboxes') ? <Tag tone="accent">{translate('sandboxes.purposeTag')}</Tag> : null}
         <div className="env-lifecycle">
           {success && (
             <span role="status" className="env-ok">

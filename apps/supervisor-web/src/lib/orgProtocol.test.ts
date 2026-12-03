@@ -40,6 +40,9 @@ it('reproduces every org signing input and hash', async () => {
     expect(await org.sandboxRecordHash(r.record as org.SandboxRecord)).toBe(r.recordHash);
   }
   for (const r of [o.sandbox.assigneeRevocation, o.sandbox.adminRevocation]) expect(org.orgInputs.revocation(r.record as org.OrgRevocation)).toBe(r.signingInput);
+  expect(org.orgInputs.orgDevice(o.orgDevice.record as org.OrgDeviceRecord)).toBe(o.orgDevice.signingInput);
+  expect(org.orgInputs.orgDevicePolicy(o.orgDevicePolicy.record as org.OrgDevicePolicyRecord)).toBe(o.orgDevicePolicy.signingInput);
+  expect(await org.orgDevicePolicyHash(o.orgDevicePolicy.record as org.OrgDevicePolicyRecord)).toBe(o.orgDevicePolicy.policyHash);
 });
 
 it('verifies the vector records and refuses the negative ones', async () => {
@@ -57,6 +60,10 @@ it('verifies the vector records and refuses the negative ones', async () => {
   expect(await org.verifyApproval(o.approval.record as org.OwnerApproval, owner)).toBe(true);
   for (const r of Object.values(o.revocations)) expect(await org.verifyOrgRevocation(r.record as org.OrgRevocation, admin2)).toBe(true);
   expect(await org.verifyChannel(o.channel.record as org.ProjectChannel, admin2)).toBe(true);
+  expect(await org.verifyOrgDevice(o.orgDevice.record as org.OrgDeviceRecord, owner)).toBe(true);
+  expect(await org.verifyOrgDevice(o.orgDevice.record as org.OrgDeviceRecord, admin2)).toBe(false);
+  expect(await org.verifyOrgDevicePolicy(o.orgDevicePolicy.record as org.OrgDevicePolicyRecord, admin2)).toBe(true);
+  expect(await org.verifyOrgDevicePolicy(o.orgDevicePolicy.record as org.OrgDevicePolicyRecord, owner)).toBe(false);
   expect(await org.verifyMembership({ ...cert, role: 'viewer' }, admin2)).toBe(false);
 });
 
@@ -228,6 +235,21 @@ describe('provisioners and sandboxes', () => {
     expect(org.sandboxRevoked([{ ...byAssignee, orgId: o.channel.record.projectA }], r1.orgId, sandboxId)).toBe(false);
   });
 
+  it('signs the privilege profile and TUN flag after the image, both or neither, never TUN when locked', async () => {
+    const c = await chain();
+    const admin = await signerOf('admin2');
+    const withSpec = (extra: Partial<org.SandboxSpec>) => org.signSandboxRecord(admin, { ...sb[0], spec: { ...sb[0].spec!, ...extra } });
+    const tun = await withSpec({ profile: 'standard', allowTun: true });
+    // The same signing input as sandbox_signing_input in org.rs: the two lines follow the image.
+    expect(org.orgInputs.sandbox(tun)).toContain(`\n${sb[0].spec!.image}\nstandard\ntrue\n`);
+    expect(org.orgInputs.sandbox(sb[0])).not.toMatch(/\n(standard|locked)\n(true|false)\n/);
+    expect(await code(org.verifySandboxRecordIn(c, tun, 'new', now))).toBe('ok');
+    expect(await code(org.verifySandboxRecordIn(c, await withSpec({ profile: 'locked', allowTun: false }), 'new', now))).toBe('ok');
+    expect(await code(org.verifySandboxRecordIn(c, await withSpec({ profile: 'locked', allowTun: true }), 'new', now))).toBe('org_record_invalid');
+    expect(await code(org.verifySandboxRecordIn(c, await withSpec({ profile: 'standard' }), 'new', now))).toBe('org_record_invalid');
+    expect(await code(org.verifySandboxRecordIn(c, await withSpec({ allowTun: false }), 'new', now))).toBe('org_record_invalid');
+  });
+
   it('hand-offs follow their predecessor and are capped', async () => {
     const c = await chain();
     const back = await org.handOffSandbox(await signerOf('outsider'), sb[1], keyOf('member'), 1);
@@ -376,5 +398,54 @@ describe('provisioners and sandboxes', () => {
     const former = o.negative.sandboxRevocationByFormerAssignee as org.OrgRevocation;
     expect(await code(org.verifySandboxRevocationIn(frozen, sandboxId, [sb[0]], former, 'new', now))).toBe('ok');
     expect(await code(org.verifySandboxHistory(frozen, [sb[0]], [], 'new', now))).toBe('org_frozen');
+  });
+});
+
+describe('org-level devices and policies', () => {
+  it('verifies vector org device policy, clamping, overrides, and terminal gating', async () => {
+    const chain = await org.VerifiedChain.verify([r1, r2, r3]);
+    const od = o.orgDevice.record as org.OrgDeviceRecord;
+    const odp = o.orgDevicePolicy.record as org.OrgDevicePolicyRecord;
+    expect(await code(org.verifyOrgDevicePolicyIn(chain, odp, 'new'))).toBe('ok');
+    expect(org.policySignerCurrent(chain, odp)).toBe(true);
+
+    // Revocation kind `orgDevice` verifies and revokes the org device.
+    const rev = o.revocations.orgDevice.record as org.OrgRevocation;
+    expect(await code(org.verifyRevocationIn(chain, rev))).toBe('ok');
+    const revs = await org.Revocations.verified(chain, [rev]);
+    expect(revs.orgDeviceRevoked(od)).toBe(true);
+
+    // Override with allowTerminal=true under ceiling allowTerminal=true grants terminal.
+    expect(org.orgDeviceMemberEffectiveAccess(od, odp, 'user-member', true, [odp.projectIds[0]!])).toEqual({
+      threadAccess: 'control', workspaceAccess: 'write', canCreateThreads: true, allowTerminal: true,
+    });
+    // Default access has allowTerminal=false even when ceiling allows it.
+    expect(org.orgDeviceMemberEffectiveAccess(od, odp, 'user-admin2', true, [odp.projectIds[0]!])).toEqual({
+      threadAccess: 'control', workspaceAccess: 'read', canCreateThreads: true, allowTerminal: false,
+    });
+    // Ceiling allowTerminal=false clamps override allowTerminal=true to false.
+    const noTerm = { ...od, ceiling: { ...od.ceiling, allowTerminal: false } };
+    expect(org.orgDeviceMemberEffectiveAccess(noTerm, odp, 'user-member', true, [odp.projectIds[0]!])?.allowTerminal).toBe(false);
+    // Deny override blocks access.
+    expect(org.orgDeviceMemberEffectiveAccess(od, odp, 'user-outsider', true, [odp.projectIds[0]!])).toBeNull();
+    // Without policy, fallback is allMembers read-only and never terminal.
+    expect(org.orgDeviceMemberEffectiveAccess(od, null, 'user-member', true, [])).toEqual({
+      threadAccess: 'read', workspaceAccess: 'read', canCreateThreads: false, allowTerminal: false,
+    });
+
+    // Sign round-trip with canonical sorting.
+    const adminSigner = await signerOf('admin2');
+    const signedPolicy = await org.signOrgDevicePolicy(adminSigner, {
+      orgId: od.orgId, orgDeviceId: od.orgDeviceId, visibility: 'members',
+      projectIds: [odp.projectIds[0]!], // cleared when visibility !== 'projects'
+      memberUserIds: ['user-z', 'user-a', 'user-z'],
+      defaultAccess: { threadAccess: 'control', workspaceAccess: 'read', canCreateThreads: true, allowTerminal: false },
+      overrides: [{ userId: 'user-z', deny: false, allowTerminal: true }, { userId: 'user-a', deny: true }],
+      issuedAt: 1760000008000, rosterRevision: 3,
+    });
+    expect(signedPolicy.projectIds).toEqual([]);
+    expect(signedPolicy.memberUserIds).toEqual(['user-a', 'user-z']);
+    expect(signedPolicy.overrides.map((x) => x.userId)).toEqual(['user-a', 'user-z']);
+    expect(await code(org.verifyOrgDevicePolicyIn(chain, signedPolicy, 'new'))).toBe('ok');
   });
 });

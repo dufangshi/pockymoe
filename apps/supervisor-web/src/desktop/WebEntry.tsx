@@ -26,7 +26,7 @@ export default function WebEntry({ children }: { children: ReactNode }) {
     let cancelled = false, created: DesktopIndexStore | undefined;
     void (async () => {
       const session = await fetchRelaySession();
-      if (!session.authenticated || !session.user) throw new Error('signed out');
+      if (!session.authenticated || !session.user || session.user.role === 'admin') throw new Error('signed out');
       created = new DesktopIndexStore(session.user.id); await created.hydrate();
       if (cancelled) return;
       setStore(created); created.start();

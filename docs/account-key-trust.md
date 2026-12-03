@@ -1058,6 +1058,52 @@ leaves no row. An edit is a single update of every named field: `{id, ok: true}`
 only after the row changed, 404 `not_found` when no live row of the owner has the
 ID, and 500 `internal`, with nothing changed, when the write fails.
 
+### Invitation acceptance & Site Inbox
+
+Newly created shares and access grants never activate silently for the recipient:
+
+1. **Pending recipient acceptance.** `relay_shares` and `relay_access_grants`
+   carry `acceptance_state` (`'accepted'` default for existing legacy rows,
+   `'pending'` for every newly created share or grant), `accepted_at`, and
+   `declined_at`. While `acceptance_state != 'accepted'`, the row grants no
+   access in `effective_access`, device API forwarding, registration, peer
+   access, or portal incoming lists (`sharedWithMe`, `sharedDevicesWithMe`,
+   `sharedThreadsWithMe`). The owner cannot confirm a safety code before the
+   recipient accepts (`409 share_not_accepted`). A request that only such a
+   row would allow (`/relay/access`, `/relay/devices/{id}/api/*`) is refused
+   with 403 `share_invitation_pending` and the same `share` summary as
+   `share_pending` (a row waiting for the safety-code check is named first).
+   The Web then opens the waiting page (`/shared-pending?kind=&id=`), which for
+   an unanswered invitation shows who shared what with **Accept** and
+   **Decline**, and continues with the safety-code wait after accepting.
+2. **Unified Site Inbox.** `GET /relay/inbox` returns `{unreadCount,
+   actionableCount, items}` sorted newest-first across all account-scoped
+   invitations and approvals (`share_invite`, `grant_invite`, `share_confirm`,
+   `org_invite`, `org_invite_approve`, `org_genesis`, `org_admin_invite`,
+   `sandbox_invite`, `project_approval`). Every `actionable: true` item stays
+   counted in `unreadCount` until explicitly accepted, declined, or resolved;
+   `POST /relay/inbox/read` clears only non-actionable informational items:
+   the owner's view of a recipient accepting or declining, and the
+   recipient's view of the owner finishing the safety-code check.
+3. **Accept or decline.** The recipient answers via
+   `POST /relay/{shares|grants}/{id}/accept` or `/decline`:
+   - Accepting with the owner's `requireSafetyCode` disabled marks
+     `acceptance_state = 'accepted'` and activates access immediately. On a
+     protected device the owner's browser signed the device grant when it
+     created the row, as before; acceptance changes only whether the relay
+     forwards, never what the device verifies, so a bound device still
+     requires that signed grant.
+   - Accepting with `requireSafetyCode` enabled marks
+     `acceptance_state = 'accepted'` while keeping `pending = 1`, surfacing an
+     actionable `share_confirm` item in the owner's Site Inbox until the owner
+     confirms the recipient's safety code and signs/installs any bound device
+     grant.
+   - Declining sets `acceptance_state = 'declined'`, `declined_at`, and
+     `revoked_at` so the row never grants access while remaining visible in
+     inbox history. As with leaving a share, a protected device keeps a grant
+     the owner already signed until the owner removes it; the relay no longer
+     forwards for it.
+
 ### Safety-code check
 
 **Safety code.** The first 12 characters of the Crockford base32 encoding of

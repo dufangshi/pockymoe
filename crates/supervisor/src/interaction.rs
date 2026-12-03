@@ -113,19 +113,9 @@ pub(crate) async fn run(
         return crate::mcp::local(state, &input, caller.as_deref()).await;
     }
     let selected = caller.as_deref().or_else(|| input["threadId"].as_str());
-    let _execution = match selected {
-        Some(id) => Some(state.try_hold_execution(id)?),
-        None => None,
-    };
-    let context = match caller.as_deref() {
-        Some(id) => state.execution_context(id)?,
-        None => input["threadId"]
-            .as_str()
-            .map(|id| state.execution_context(id))
-            .transpose()?
-            .flatten(),
-    };
-    pockymoe_runtime::execution::scope(context, run_as(state, input, caller, false)).await
+    let host = selected.map(|id| state.environments.host_process_context(id));
+    pockymoe_runtime::execution::host_process::scope(host, run_as(state, input, caller, false))
+        .await
 }
 
 /// The read/create subset for requests from other devices, after `peer_api`
@@ -179,19 +169,9 @@ async fn run_as(
                 )?)
             }
         }
-        "environmentConnections"
-        | "environmentCreate"
-        | "environmentList"
-        | "environmentStatus"
-        | "environmentShow"
-        | "environmentStart"
-        | "environmentStop"
-        | "environmentDestroy"
-        | "environmentRequest"
-        | "environmentRequests"
-        | "environmentRequestShow"
-        | "environmentRequestCancel" => {
-            crate::environment_requests::cli(state, &input, caller.as_deref(), peer).await
+        "sandboxConnections" | "sandboxCreate" | "sandboxList" | "sandboxStatus"
+        | "sandboxShow" | "sandboxStart" | "sandboxStop" | "sandboxRebuild" | "sandboxDelete" => {
+            crate::environments::cli(state, &input, caller.as_deref(), peer).await
         }
         "previewCreate" | "previewList" | "previewCheck" | "previewStop" => {
             // Only the authenticated credential names the thread, never `fromThreadId`.

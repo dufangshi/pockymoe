@@ -36,11 +36,11 @@ export function sandboxState(view: Pick<SandboxView, 'providerState' | 'tokenPen
 }
 
 /**
- * The sandbox's lifecycle, in the isolated environments' own shapes and
- * always with its word (ui-principles §6 "隔离环境状态"): a sandbox is a
- * Dokploy container like them, never a thread. Closed and deleted share the
- * dashed circle of an ended environment; waiting for the provisioner is the
- * open ring of a transition.
+ * The sandbox's lifecycle, in the persistent sandboxes' own shapes and
+ * always with its word (ui-principles §6 "持久沙盒状态"): a sandbox is a
+ * Dokploy container, never a thread. Closed and deleted share the dashed
+ * circle of an ended sandbox; waiting for the provisioner is the open ring of
+ * a transition.
  */
 export function SandboxStateMark({ view }: { view: Parameters<typeof sandboxState>[0] }) {
   useI18n();

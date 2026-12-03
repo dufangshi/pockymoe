@@ -1,4 +1,5 @@
 import { deviceRequest } from './api';
+import type { SandboxPreset, SandboxPrivilegeProfile } from './orgProtocol';
 
 export type ConnectionPurpose = 'environments' | 'sandboxes';
 
@@ -18,24 +19,30 @@ export interface EnvironmentConnectionDto {
   memoryLimitBytes: number;
   pidsLimit: number;
   nofileLimit: number;
-  /** What the connection serves (docs/environments.md); absent from older Supervisors, meaning environments. */
   purposes?: ConnectionPurpose[];
   dokployServerId?: string | null;
   /** Image repositories a sandbox provisioner may deploy besides the published sandbox image; owner only. */
   sandboxImageRepositories?: string[];
 }
-/** Older Supervisors omit `purposes`; missing means thread environments only. */
-export const servesEnvironments = (connection: Pick<EnvironmentConnectionDto, 'purposes'>) =>
-  !connection.purposes || connection.purposes.includes('environments');
+
+export const servesSandboxes = (connection: Pick<EnvironmentConnectionDto, 'purposes'>) =>
+  !connection.purposes || connection.purposes.includes('sandboxes') || connection.purposes.includes('environments');
+
 export type UpdateEnvironmentConnection = Omit<EnvironmentConnectionDto, 'id' | 'configured'> & { apiKey?: string };
-export interface EnvironmentBudgetDto {
+
+export interface SandboxBudgetDto {
   maxRunning: number;
   maxCpu: number;
   maxMemoryBytes: number;
-  reservedCpu: number;
-  reservedMemoryBytes: number;
 }
-export interface EnvironmentLimits { cpu: number; memoryBytes: number; pids: number; nofile: number }
+
+export interface EnvironmentLimits {
+  cpu: number;
+  memoryBytes: number;
+  pids: number;
+  nofile: number;
+}
+
 export interface PartialEnvironmentLimits {
   cpu?: number | null;
   memoryBytes?: number | null;
@@ -43,50 +50,64 @@ export interface PartialEnvironmentLimits {
   nofile?: number | null;
   diskBytes?: number | null;
 }
+
 export interface ExtraMountSpec {
   source: string;
   readOnly: boolean;
 }
+
 export interface SignInPickSpec {
   harness: string;
   readOnly?: boolean | null;
 }
+
 export interface EnvironmentSignInMountDto {
   harness: string;
   source: string;
   target: string;
   readOnly: boolean;
 }
-export type EnvironmentState = 'creating' | 'stopped' | 'starting' | 'running' | 'stopping' | 'error' | 'destroyed' | 'interrupted';
-export interface EnvironmentDto {
+
+export type SandboxKind = 'org' | 'standalone';
+export type SandboxResourceState = 'stopped' | 'starting' | 'running' | 'stopping' | 'error' | 'deleted';
+
+export interface SandboxVolumesDto {
+  state: string;
+  work: string;
+}
+
+export interface SandboxResourceDto {
   id: string;
   name: string;
   connectionId: string;
-  provider: 'dokploy';
-  threadId: string;
-  workspaceId?: string | null;
-  createdBy?: 'owner' | 'agent' | string;
-  generation: number;
-  state: EnvironmentState;
-  containerId?: string | null;
+  provider: string;
+  kind: SandboxKind;
+  state: SandboxResourceState;
+  image: string;
+  size?: SandboxPreset | null;
+  limits: EnvironmentLimits;
+  profile: SandboxPrivilegeProfile;
+  allowTun: boolean;
   composeId?: string | null;
-  workspacePath: string;
-  worktreePath?: string | null;
-  mounts: { source: string; target: string; readOnly: boolean }[];
+  serverId?: string | null;
+  volumes: SandboxVolumesDto;
   extraMounts?: ExtraMountSpec[];
   signInMounts?: EnvironmentSignInMountDto[];
-  limits: EnvironmentLimits;
-  observedLimits?: EnvironmentLimits | null;
+  accountKey: string;
+  relayConfigured: boolean;
+  enrollmentPending: boolean;
   lastError?: string | null;
-  diskQuotaSupported: false;
+  diskQuotaSupported: boolean;
   createdAt: string;
   updatedAt: string;
 }
+
 export interface EnvironmentsDto {
   connections: EnvironmentConnectionDto[];
-  environments: EnvironmentDto[];
-  budget: EnvironmentBudgetDto;
+  sandboxes: SandboxResourceDto[];
+  budget: SandboxBudgetDto;
 }
+
 export interface DokployJobDto {
   state: 'running' | 'succeeded' | 'failed';
   action: 'install' | 'update' | 'pullImage';
@@ -96,7 +117,9 @@ export interface DokployJobDto {
   startedAt: string;
   finishedAt?: string | null;
 }
+
 export type DokployStatusState = 'notInstalled' | 'stopped' | 'running' | 'unsupportedVersion';
+
 export interface DokployStatusDto {
   state: DokployStatusState;
   dockerAvailable: boolean;
@@ -125,6 +148,7 @@ export interface DokployStatusDto {
   pullImageCommand: string;
   job?: DokployJobDto | null;
 }
+
 export interface ConnectDokployInput {
   apiKey: string;
   baseUrl?: string;
@@ -132,13 +156,16 @@ export interface ConnectDokployInput {
   allowedRoots?: string[];
   image?: string;
 }
+
 export type PathValidationStatus = 'exists' | 'notFound' | 'notDirectory' | 'outsideAllowedRoots' | 'forbidden' | 'invalid';
+
 export interface ValidateEnvironmentPathResponse {
   status: PathValidationStatus;
   canonicalPath?: string | null;
   canAllowRoot: boolean;
   detail?: string | null;
 }
+
 export interface HarnessSignInOptionDto {
   id: string;
   name: string;
@@ -158,62 +185,43 @@ export interface HarnessSignInOptionDto {
   noteKey: string;
   detail?: string | null;
 }
-export interface CreateEnvironmentInput {
+
+export interface CreateStandaloneSandboxInput {
   connectionId?: string;
-  threadId?: string;
-  workspaceId?: string;
   name?: string;
+  size?: SandboxPreset;
   limits?: PartialEnvironmentLimits;
+  image?: string;
+  profile?: SandboxPrivilegeProfile;
+  allowTun?: boolean;
   extraMounts?: ExtraMountSpec[];
   signInPicks?: SignInPickSpec[];
+  relayServerUrl?: string;
+  relayAgentToken?: string;
+  webOrigin?: string;
+  accountKey?: string;
+  enrollSecret?: string;
+  start?: boolean;
 }
-export interface ThreadEnvironmentDto {
-  environment: EnvironmentDto | null;
-  supportedHarnesses: string[];
-  limitations: string[];
-  /** Stable keys for `limitations`, so they can be shown in the reader's language; older Supervisors omit it. */
-  limitationKeys?: string[];
-  /** False when this browser cannot prove it is the owner, so every change would be refused; older Supervisors omit it. */
-  ownerAuthorized?: boolean;
-  /** A failed approved migration holds the thread until its owner retries or restores Host. */
-  fenced?: boolean;
-}
-export type EnvironmentAction = 'start' | 'stop' | 'rebuild' | 'destroy';
-export interface EnvironmentRequestDto {
-  id: string; threadId: string; digest: string;
-  state: 'pending' | 'waitingIdle' | 'provisioning' | 'ready' | 'failed' | 'rejected' | 'cancelled';
-  environmentId: string | null; lastError: string | null; approvedAt: string | null;
-  continuationQueued: boolean; createdAt: string; updatedAt: string;
-  spec: {
-    connection: EnvironmentConnectionDto; threadId: string; workspaceId: string;
-    workspacePath: string; workingPath: string; harness: string; model: string | null; reasoningEffort: string | null;
-    name: string; limits: EnvironmentLimits; egressHosts?: string[];
-    authentication: { codex: 'apiBroker' | 'nativeFile'; claude: 'apiBroker' | 'nativeFile' };
-    credentialMounts: { source: string; target: string; readOnly: boolean; purpose: 'generic' | 'codex' | 'claude' | 'github'; environment: Record<string, string> }[];
-    credentialMountKinds: ('directory' | 'file')[];
-    handoff: string; migration: 'sameThreadFreshSession';
-  };
-}
-export function fetchEnvironmentRequests(deviceId?: string | null, threadId?: string, signal?: AbortSignal) {
-  return deviceRequest<EnvironmentRequestDto[]>(deviceId, `api/environment-requests${threadId ? `?threadId=${encodeURIComponent(threadId)}` : ''}`, { cache: 'no-store', ...(signal ? { signal } : {}) }, threadId);
-}
-export function decideEnvironmentRequest(request: Pick<EnvironmentRequestDto, 'id' | 'digest' | 'threadId'>, action: 'approve' | 'reject' | 'retry' | 'recoverHost', deviceId?: string | null) {
-  return deviceRequest<EnvironmentRequestDto>(deviceId, `api/environment-requests/${encodeURIComponent(request.id)}/${action}`, { method: 'POST', body: JSON.stringify({ digest: request.digest }) }, request.threadId);
-}
-const resourceRevisions = new Map<string, number>();
-const resourceKey = (id: string, deviceId?: string | null) => JSON.stringify([deviceId ?? 'local', id]);
-export const environmentResourceRevision = (id: string, deviceId?: string | null) => resourceRevisions.get(resourceKey(id, deviceId)) ?? 0;
-export function notifyEnvironmentChanged(threadId: string, deviceId?: string | null) {
-  const revision = environmentResourceRevision(threadId, deviceId) + 1;
-  resourceRevisions.set(resourceKey(threadId, deviceId), revision);
-  window.dispatchEvent(new CustomEvent('pockymoe:environment-changed', { detail: { threadId, deviceId, revision } }));
-}
-const root = 'api/environments';
-const threadPath = (id: string) => `api/threads/${encodeURIComponent(id)}/environment`;
-const json = (method: string, body?: unknown): RequestInit => ({ method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 
-export function fetchEnvironments(deviceId?: string | null, signal?: AbortSignal) {
-  return deviceRequest<EnvironmentsDto>(deviceId, root, { cache: 'no-store', ...(signal ? { signal } : {}) });
+export type StandaloneSandboxAction = 'start' | 'stop' | 'rebuild';
+
+const root = 'api/environments';
+const sandboxRoot = 'api/sandboxes';
+const json = (method: string, body?: unknown): RequestInit => ({
+  method,
+  ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+});
+
+/** A device older than persistent sandboxes answers without `sandboxes`
+    (it had thread environments instead): it simply has none yet. */
+export async function fetchEnvironments(deviceId?: string | null, signal?: AbortSignal): Promise<EnvironmentsDto> {
+  const snapshot = await deviceRequest<Partial<EnvironmentsDto>>(deviceId, root, { cache: 'no-store', ...(signal ? { signal } : {}) });
+  return {
+    ...snapshot,
+    connections: snapshot.connections ?? [],
+    sandboxes: snapshot.sandboxes ?? [],
+  } as EnvironmentsDto;
 }
 export function fetchDokployStatus(deviceId?: string | null, signal?: AbortSignal) {
   return deviceRequest<DokployStatusDto>(deviceId, `${root}/dokploy/status`, { cache: 'no-store', ...(signal ? { signal } : {}) });
@@ -241,7 +249,7 @@ export function allowEnvironmentRoot(connectionId: string, path: string, deviceI
   return deviceRequest<EnvironmentConnectionDto>(deviceId, `${root}/connections/${encodeURIComponent(connectionId)}/allow-root`, json('POST', { path }));
 }
 export function fetchSignInOptions(deviceId?: string | null, signal?: AbortSignal) {
-  return deviceRequest<HarnessSignInOptionDto[]>(deviceId, `${root}/sign-in-options`, { cache: 'no-store', ...(signal ? { signal } : {}) });
+  return deviceRequest<HarnessSignInOptionDto[]>(deviceId, `${sandboxRoot}/sign-ins`, { cache: 'no-store', ...(signal ? { signal } : {}) });
 }
 export function saveEnvironmentConnection(id: string, input: UpdateEnvironmentConnection, deviceId?: string | null) {
   // An empty write-only field means keep the stored key, never erase it.
@@ -251,18 +259,19 @@ export function saveEnvironmentConnection(id: string, input: UpdateEnvironmentCo
 export function testEnvironmentConnection(id: string, deviceId?: string | null) {
   return deviceRequest<{ ok: boolean; detail: string }>(deviceId, `${root}/connections/${encodeURIComponent(id)}/test`, json('POST'));
 }
-export function saveEnvironmentBudget(input: EnvironmentBudgetDto, deviceId?: string | null) {
-  return deviceRequest<EnvironmentBudgetDto>(deviceId, `${root}/budget`, json('PUT', input));
+export function saveSandboxBudget(input: SandboxBudgetDto, deviceId?: string | null) {
+  return deviceRequest<SandboxBudgetDto>(deviceId, `${sandboxRoot}/budget`, json('PUT', input));
 }
-export function createEnvironment(input: CreateEnvironmentInput, deviceId?: string | null) {
-  return deviceRequest<EnvironmentDto>(deviceId, root, json('POST', input), input.threadId || undefined);
+export function createStandaloneSandbox(input: CreateStandaloneSandboxInput, deviceId?: string | null) {
+  return deviceRequest<SandboxResourceDto>(deviceId, sandboxRoot, json('POST', input));
 }
-export function actOnEnvironment(id: string, action: EnvironmentAction, deviceId?: string | null) {
-  return deviceRequest<EnvironmentDto>(deviceId, `${root}/${encodeURIComponent(id)}/${action}`, json('POST'));
+export function actOnStandaloneSandbox(id: string, action: StandaloneSandboxAction, deviceId?: string | null, image?: string) {
+  return deviceRequest<SandboxResourceDto>(
+    deviceId,
+    `${sandboxRoot}/${encodeURIComponent(id)}/${action}`,
+    json('POST', action === 'rebuild' && image ? { image } : {}),
+  );
 }
-export function fetchThreadEnvironment(id: string, deviceId?: string | null, signal?: AbortSignal) {
-  return deviceRequest<ThreadEnvironmentDto>(deviceId, threadPath(id), { cache: 'no-store', ...(signal ? { signal } : {}) }, id);
-}
-export function bindThreadEnvironment(id: string, environmentId: string | null, deviceId?: string | null, resetSession?: true) {
-  return deviceRequest<ThreadEnvironmentDto>(deviceId, threadPath(id), json('PUT', { environmentId, ...(resetSession ? { resetSession } : {}) }), id);
+export function deleteStandaloneSandbox(id: string, deviceId?: string | null) {
+  return deviceRequest<SandboxResourceDto>(deviceId, `${sandboxRoot}/${encodeURIComponent(id)}`, json('DELETE'));
 }

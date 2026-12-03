@@ -141,11 +141,7 @@ impl Supervisor {
         let source = workspace.abs_path.clone();
         let target = path.clone();
         let setup = tokio::task::spawn_blocking(move || {
-            crate::source_control::setup::run_after_create(
-                Path::new(&source),
-                Path::new(&target),
-                false,
-            )
+            crate::source_control::setup::run_after_create(Path::new(&source), Path::new(&target))
         })
         .await
         .unwrap_or_else(|_| json!({"completed": false, "error": "Setup worker failed"}));

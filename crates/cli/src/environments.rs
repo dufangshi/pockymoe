@@ -1,10 +1,10 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Result};
 use clap::Subcommand;
 use pockymoe_protocol::{
-    CreateEnvironmentRequest, ExtraMountSpec, PartialEnvironmentLimitsDto, SignInPickSpec,
+    CreateStandaloneSandboxRequest, ExtraMountSpec, PartialEnvironmentLimitsDto,
+    SandboxPrivilegeProfile, SandboxSize, SignInPickSpec,
 };
 use serde_json::{json, Value};
-use std::path::PathBuf;
 
 fn parse_mount_arg(raw: &str) -> Result<ExtraMountSpec> {
     let trimmed = raw.trim();
@@ -38,110 +38,158 @@ fn parse_sign_in_arg(raw: &str) -> Result<SignInPickSpec> {
     Ok(SignInPickSpec { harness, read_only })
 }
 
+fn parse_size(raw: &str) -> Result<SandboxSize> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "small" => Ok(SandboxSize::Small),
+        "medium" => Ok(SandboxSize::Medium),
+        "large" => Ok(SandboxSize::Large),
+        other => bail!("invalid --size `{other}`: expected small, medium, or large"),
+    }
+}
+
+fn parse_profile(raw: &str) -> Result<SandboxPrivilegeProfile> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "standard" => Ok(SandboxPrivilegeProfile::Standard),
+        "locked" => Ok(SandboxPrivilegeProfile::Locked),
+        other => bail!("invalid --profile `{other}`: expected standard or locked"),
+    }
+}
+
 #[derive(Subcommand)]
 pub enum EnvironmentCommand {
-    /// Discover non-secret connections, limits and installed harness sign-in options.
+    /// Discover non-secret Dokploy connections, budgets, and installed host AI sign-in options.
     Connections,
-    /// Create an isolated environment directly (all flags optional).
+    /// Create a persistent standalone Dokploy sandbox container (no Org required).
     #[command(after_long_help = r#"Rules:
-  Owner machine credentials and the owner's local Host threads create environments
-  directly with no owner approval step. Threads running inside an isolated
-  environment, shared/guest threads, project members, and remote peers are refused.
+  Persistent sandboxes are Dokploy-managed standalone Linux containers running an
+  independent Pockymoe instance (`container-run`, `restart: unless-stopped`).
+  Host Supervisor restarts or upgrades NEVER interrupt or rebuild them.
 
-  Every flag is optional:
-    --name NAME                  Auto-generated from workspace if omitted
-    --cpu CORES                  CPU limit (blank uses connection default)
-    --memory GIB                 Memory limit in GiB (blank uses connection default)
-    --mount PATH[:ro|:rw]        Extra directory inside allowedRoots (default: ro)
-    --sign-in HARNESS[:ro|:rw]   Mount an installed harness sign-in (codex, claude,
-                                 github, gemini, grok, deepseek, opencode)
-    --start                      Start the environment immediately after creation
+  Profiles:
+    --profile standard (default)   Runs as UID 1000 with unrestricted in-container `sudo`
+                                   and writable container filesystem (no --privileged).
+    --profile locked               Read-only rootfs + no-new-privileges (disables `sudo`).
+    --allow-tun                    Adds NET_ADMIN + /dev/net/tun (standard profile only;
+                                   enables native Tailscale / WireGuard).
 
-  Extra mounts outside allowedRoots are rejected; only the device owner can extend
-  allowedRoots in Settings -> Environments. Selected sign-in mounts are recorded
-  on the environment and displayed in Web."#)]
+  Optional host mounts (local Dokploy host only):
+    --mount PATH[:ro|:rw]          Host directory inside connection allowedRoots (default: ro)
+    --sign-in HARNESS[:ro|:rw]     Host AI login (codex, claude, github, gemini,
+                                   antigravity, grok, deepseek, opencode)
+
+  Optional Relay registration (the sandbox becomes a device of the account
+  whose Devices → Add device command supplied these values):
+    --relay-url URL [--web-origin URL] [--account-key KEY]
+    with POCKYMOE_SANDBOX_RELAY_TOKEN and POCKYMOE_SANDBOX_ENROLL_SECRET in the
+    environment (or --relay-token / --enroll-secret).
+
+  Only the device owner's own threads, or this computer's CLI credential, may
+  manage sandboxes; shared threads are refused."#)]
     Create {
-        /// Optional environment display name (auto-generated if omitted).
+        /// Optional sandbox display name.
         #[arg(long)]
         name: Option<String>,
-        /// Optional Dokploy connection ID (defaults to the matching connection).
+        /// Optional Dokploy connection ID (defaults to the configured sandbox connection).
         #[arg(long)]
         connection: Option<String>,
-        /// Optional CPU core limit (e.g. 2.0). Omit for connection default.
+        /// Preset size: small (2 CPU / 4 GiB), medium (4 CPU / 8 GiB), or large (8 CPU / 16 GiB).
+        #[arg(long)]
+        size: Option<String>,
+        /// Custom CPU core limit (cannot be combined with --size).
         #[arg(long)]
         cpu: Option<f64>,
-        /// Optional memory limit in GiB (e.g. 4). Omit for connection default.
+        /// Custom memory limit in GiB (cannot be combined with --size).
         #[arg(long)]
         memory: Option<f64>,
-        /// Optional PIDs limit. Omit for connection default.
+        /// Custom PIDs limit (defaults to 4096 when using custom limits).
         #[arg(long)]
         pids: Option<u32>,
-        /// Optional open-file limit. Omit for connection default.
+        /// Custom open-file limit (defaults to 65536 when using custom limits).
         #[arg(long)]
         nofile: Option<u32>,
+        /// Optional pinned sandbox container image (tag or digest).
+        #[arg(long)]
+        image: Option<String>,
+        /// Privilege profile: `standard` (default, allows sudo) or `locked` (read-only, no sudo).
+        #[arg(long, default_value = "standard")]
+        profile: String,
+        /// Grant NET_ADMIN + /dev/net/tun inside the container (standard profile only).
+        #[arg(long)]
+        allow_tun: bool,
         /// Extra host directory to bind mount: PATH[:ro|:rw] (repeatable, default ro).
         #[arg(long = "mount")]
         mounts: Vec<String>,
-        /// Installed harness sign-in to mount: HARNESS[:ro|:rw] (repeatable).
+        /// Host AI sign-in to mount: HARNESS[:ro|:rw] (repeatable).
         #[arg(long = "sign-in")]
         sign_ins: Vec<String>,
-        /// Deprecated and ignored: isolated environments have open outbound network by default.
-        #[arg(long = "egress", hide = true)]
-        egress_hosts: Vec<String>,
-        /// Optional thread ID (owner CLI only; thread CLI always uses its own thread).
+        /// Optional Relay origin URL so the sandbox auto-connects as a standalone device.
         #[arg(long)]
-        thread: Option<String>,
-        /// Optional workspace ID (owner CLI only).
+        relay_url: Option<String>,
+        /// Optional Relay device token. Prefer the environment variable: a flag
+        /// value is visible to other processes on this computer.
+        #[arg(long, env = "POCKYMOE_SANDBOX_RELAY_TOKEN", hide_env_values = true)]
+        relay_token: Option<String>,
+        /// Optional Web origin URL for Relay enrollment.
         #[arg(long)]
-        workspace: Option<String>,
-        /// Start the environment immediately after creating it.
+        web_origin: Option<String>,
+        /// Optional account public key for strict owner binding.
+        #[arg(long)]
+        account_key: Option<String>,
+        /// Optional enrolment secret paired with --account-key (or the
+        /// environment variable, as for the token).
+        #[arg(long, env = "POCKYMOE_SANDBOX_ENROLL_SECRET", hide_env_values = true)]
+        enroll_secret: Option<String>,
+        /// Start and deploy the sandbox container immediately after creation.
         #[arg(long)]
         start: bool,
     },
-    /// List environments visible to this credential (or all environments for owner).
+    /// List all persistent sandboxes on this device.
     List,
-    /// Inspect live state of an environment (or this thread's active/owned environment).
+    /// Inspect status of a persistent sandbox (or full device snapshot when ID is omitted).
     Status {
-        /// Optional environment ID; omits to show this thread's environment or full device snapshot.
+        /// Optional sandbox ID.
         id: Option<String>,
     },
-    /// Inspect an environment (or legacy environment request) by ID.
+    /// Inspect a persistent sandbox by ID.
     Show { id: String },
-    /// Start an environment owned by this thread (or any environment as owner).
+    /// Start a stopped persistent sandbox.
     Start { id: String },
-    /// Stop an environment owned by this thread (or any environment as owner).
+    /// Stop a running persistent sandbox (keeps state and work volumes).
     Stop { id: String },
-    /// Destroy an environment owned by this thread (or any environment as owner).
-    Destroy { id: String },
-    /// Submit a legacy metadata-only migration request (for approval-based migration flows).
-    Request {
+    /// Explicitly rebuild a persistent sandbox container (keeps state and work volumes).
+    Rebuild {
+        id: String,
+        /// Optional new pinned image tag or digest.
         #[arg(long)]
-        spec: PathBuf,
-        #[arg(long)]
-        request_id: Option<String>,
+        image: Option<String>,
     },
-    /// List this authenticated thread's legacy migration requests.
-    Requests,
-    /// Revoke a pending/waiting legacy migration request before the Host fence is established.
-    Cancel { id: String },
+    /// Delete a persistent sandbox and its Docker volumes.
+    #[command(alias = "destroy")]
+    Delete { id: String },
 }
 
 impl EnvironmentCommand {
     fn request(self) -> Result<Value> {
         Ok(match self {
-            Self::Connections => json!({"operation":"environmentConnections"}),
+            Self::Connections => json!({"operation": "sandboxConnections"}),
             Self::Create {
                 name,
                 connection,
+                size,
                 cpu,
                 memory,
                 pids,
                 nofile,
+                image,
+                profile,
+                allow_tun,
                 mounts,
                 sign_ins,
-                egress_hosts,
-                thread,
-                workspace,
+                relay_url,
+                relay_token,
+                web_origin,
+                account_key,
+                enroll_secret,
                 start,
             } => {
                 let extra_mounts = mounts
@@ -152,21 +200,29 @@ impl EnvironmentCommand {
                     .iter()
                     .map(|raw| parse_sign_in_arg(raw))
                     .collect::<Result<Vec<_>>>()?;
-                let memory_bytes = match memory {
-                    Some(gib) => {
-                        ensure!(
-                            gib.is_finite() && gib > 0.0 && gib <= 1024.0,
-                            "--memory must be a finite positive number of GiB"
-                        );
-                        Some((gib * 1024.0 * 1024.0 * 1024.0).round() as u64)
-                    }
-                    None => None,
-                };
-                let limits = if cpu.is_some()
-                    || memory_bytes.is_some()
-                    || pids.is_some()
-                    || nofile.is_some()
-                {
+                let profile = parse_profile(&profile)?;
+                ensure!(
+                    !allow_tun || profile == SandboxPrivilegeProfile::Standard,
+                    "--allow-tun requires --profile standard"
+                );
+                let parsed_size = size.as_deref().map(parse_size).transpose()?;
+                let has_custom =
+                    cpu.is_some() || memory.is_some() || pids.is_some() || nofile.is_some();
+                ensure!(
+                    !(parsed_size.is_some() && has_custom),
+                    "specify either --size or custom resource flags (--cpu/--memory), not both"
+                );
+                let limits = if has_custom {
+                    let memory_bytes = match memory {
+                        Some(gib) => {
+                            ensure!(
+                                gib.is_finite() && gib > 0.0 && gib <= 1024.0,
+                                "--memory must be a finite positive number of GiB"
+                            );
+                            Some((gib * 1024.0 * 1024.0 * 1024.0).round() as u64)
+                        }
+                        None => None,
+                    };
                     Some(PartialEnvironmentLimitsDto {
                         cpu,
                         memory_bytes,
@@ -177,48 +233,44 @@ impl EnvironmentCommand {
                 } else {
                     None
                 };
-                if !egress_hosts.is_empty() {
-                    eprintln!(
-                        "note: --egress is ignored; isolated environments now have open outbound network by default"
-                    );
-                }
-                let spec = CreateEnvironmentRequest {
+                let mut spec = serde_json::to_value(CreateStandaloneSandboxRequest {
                     connection_id: connection.unwrap_or_default(),
-                    thread_id: thread.unwrap_or_default(),
-                    workspace_id: workspace,
                     name,
+                    size: parsed_size,
                     limits,
+                    image,
+                    profile,
+                    allow_tun,
                     extra_mounts,
                     sign_in_picks,
-                    egress_hosts: Vec::new(),
-                };
+                    relay_server_url: relay_url,
+                    relay_agent_token: None,
+                    web_origin,
+                    account_key,
+                    enroll_secret: None,
+                    start,
+                })?;
+                if let Some(token) = relay_token {
+                    spec["relayAgentToken"] = json!(token);
+                }
+                if let Some(secret) = enroll_secret {
+                    spec["enrollSecret"] = json!(secret);
+                }
                 json!({
-                    "operation": "environmentCreate",
+                    "operation": "sandboxCreate",
                     "spec": spec,
                     "start": start,
                 })
             }
-            Self::List => json!({"operation":"environmentList"}),
-            Self::Status { id } => json!({"operation":"environmentStatus","environmentId":id}),
-            Self::Show { id } => json!({"operation":"environmentShow","id":id}),
-            Self::Start { id } => json!({"operation":"environmentStart","environmentId":id}),
-            Self::Stop { id } => json!({"operation":"environmentStop","environmentId":id}),
-            Self::Destroy { id } => json!({"operation":"environmentDestroy","environmentId":id}),
-            Self::Requests => json!({"operation":"environmentRequests"}),
-            Self::Cancel { id } => json!({"operation":"environmentRequestCancel","requestId":id}),
-            Self::Request { spec, request_id } => {
-                let bytes =
-                    std::fs::read(spec).context("cannot read metadata-only environment spec")?;
-                ensure!(
-                    bytes.len() <= 128 * 1024,
-                    "environment spec exceeds 128 KiB"
-                );
-                let mut spec:pockymoe_protocol::ProposeEnvironmentRequest=serde_json::from_slice(&bytes).map_err(|_|anyhow::anyhow!("invalid metadata-only environment spec (unknown fields, including secret values, are rejected)"))?;
-                if let Some(id) = request_id {
-                    spec.client_request_id = Some(id);
-                }
-                json!({"operation":"environmentRequest","spec":spec})
+            Self::List => json!({"operation": "sandboxList"}),
+            Self::Status { id } => json!({"operation": "sandboxStatus", "sandboxId": id}),
+            Self::Show { id } => json!({"operation": "sandboxShow", "id": id}),
+            Self::Start { id } => json!({"operation": "sandboxStart", "sandboxId": id}),
+            Self::Stop { id } => json!({"operation": "sandboxStop", "sandboxId": id}),
+            Self::Rebuild { id, image } => {
+                json!({"operation": "sandboxRebuild", "sandboxId": id, "image": image})
             }
+            Self::Delete { id } => json!({"operation": "sandboxDelete", "sandboxId": id}),
         })
     }
 }
@@ -226,7 +278,6 @@ impl EnvironmentCommand {
 impl crate::threads::Client {
     pub async fn environment(&self, command: EnvironmentCommand) -> Result<Value> {
         let mut input = command.request()?;
-        // The server uses the credential's identity. `from` is advisory only.
         input["fromThreadId"] = json!(self.from);
         self.request(input).await
     }
@@ -244,23 +295,24 @@ mod tests {
     }
 
     #[test]
-    fn create_supports_empty_and_rich_flags() {
-        let bare = Wrapper::try_parse_from(["env", "create"]).unwrap();
+    fn create_supports_standard_sudo_tun_mounts_and_relay_flags() {
+        let bare = Wrapper::try_parse_from(["sandbox", "create"]).unwrap();
         let req = bare.cmd.request().unwrap();
-        assert_eq!(req["operation"], "environmentCreate");
+        assert_eq!(req["operation"], "sandboxCreate");
         assert_eq!(req["start"], false);
-        assert!(req["spec"]["limits"].is_null());
-        assert_eq!(req["spec"]["extraMounts"].as_array().unwrap().len(), 0);
+        assert_eq!(req["spec"]["profile"], "standard");
+        assert_eq!(req["spec"]["allowTun"], false);
 
         let full = Wrapper::try_parse_from([
-            "env",
+            "sandbox",
             "create",
             "--name",
-            "test-box",
-            "--cpu",
-            "2",
-            "--memory",
-            "4",
+            "dev-box",
+            "--size",
+            "medium",
+            "--profile",
+            "standard",
+            "--allow-tun",
             "--mount",
             "/tmp/data:ro",
             "--mount",
@@ -269,41 +321,47 @@ mod tests {
             "codex",
             "--sign-in",
             "claude:rw",
-            "--egress",
-            "api.github.com",
+            "--relay-url",
+            "wss://relay.example",
+            "--relay-token",
+            "rcd_tok",
             "--start",
         ])
         .unwrap();
         let req = full.cmd.request().unwrap();
-        assert_eq!(req["operation"], "environmentCreate");
+        assert_eq!(req["operation"], "sandboxCreate");
         assert_eq!(req["start"], true);
-        assert_eq!(req["spec"]["name"], "test-box");
-        assert_eq!(req["spec"]["limits"]["cpu"], 2.0);
-        assert_eq!(
-            req["spec"]["limits"]["memoryBytes"],
-            4u64 * 1024 * 1024 * 1024
-        );
+        assert_eq!(req["spec"]["name"], "dev-box");
+        assert_eq!(req["spec"]["size"], "medium");
+        assert_eq!(req["spec"]["profile"], "standard");
+        assert_eq!(req["spec"]["allowTun"], true);
         assert_eq!(req["spec"]["extraMounts"][0]["source"], "/tmp/data");
         assert_eq!(req["spec"]["extraMounts"][0]["readOnly"], true);
         assert_eq!(req["spec"]["extraMounts"][1]["source"], "/tmp/out");
         assert_eq!(req["spec"]["extraMounts"][1]["readOnly"], false);
         assert_eq!(req["spec"]["signInPicks"][0]["harness"], "codex");
-        assert!(req["spec"]["signInPicks"][0]["readOnly"].is_null());
         assert_eq!(req["spec"]["signInPicks"][1]["harness"], "claude");
         assert_eq!(req["spec"]["signInPicks"][1]["readOnly"], false);
-        assert_eq!(req["spec"]["egressHosts"].as_array().unwrap().len(), 0);
+        assert_eq!(req["spec"]["relayServerUrl"], "wss://relay.example");
+        assert_eq!(req["spec"]["relayAgentToken"], "rcd_tok");
+
+        let locked_tun =
+            Wrapper::try_parse_from(["sandbox", "create", "--profile", "locked", "--allow-tun"])
+                .unwrap();
+        assert!(locked_tun.cmd.request().is_err());
     }
 
     #[test]
-    fn lifecycle_and_status_subcommands_build_expected_operations() {
+    fn lifecycle_subcommands_build_expected_operations() {
         for (args, expected_op) in [
-            (vec!["env", "list"], "environmentList"),
-            (vec!["env", "status"], "environmentStatus"),
-            (vec!["env", "status", "env-1"], "environmentStatus"),
-            (vec!["env", "show", "env-1"], "environmentShow"),
-            (vec!["env", "start", "env-1"], "environmentStart"),
-            (vec!["env", "stop", "env-1"], "environmentStop"),
-            (vec!["env", "destroy", "env-1"], "environmentDestroy"),
+            (vec!["sandbox", "list"], "sandboxList"),
+            (vec!["sandbox", "status"], "sandboxStatus"),
+            (vec!["sandbox", "show", "sbx-1"], "sandboxShow"),
+            (vec!["sandbox", "start", "sbx-1"], "sandboxStart"),
+            (vec!["sandbox", "stop", "sbx-1"], "sandboxStop"),
+            (vec!["sandbox", "rebuild", "sbx-1"], "sandboxRebuild"),
+            (vec!["sandbox", "delete", "sbx-1"], "sandboxDelete"),
+            (vec!["sandbox", "destroy", "sbx-1"], "sandboxDelete"),
         ] {
             let parsed = Wrapper::try_parse_from(args).unwrap();
             let req = parsed.cmd.request().unwrap();

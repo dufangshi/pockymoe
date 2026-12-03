@@ -11,7 +11,6 @@ fn sandbox_connection(base_url: &str) -> UpdateEnvironmentConnectionRequest {
         base_url: base_url.into(),
         api_key: Some("fixture-secret-should-not-escape".into()),
         dokploy_environment_id: "fixture-env".into(),
-        // A sandbox-only connection needs no worker image and no host storage.
         image: String::new(),
         storage_node: "local".into(),
         docker_host: None,
@@ -19,10 +18,31 @@ fn sandbox_connection(base_url: &str) -> UpdateEnvironmentConnectionRequest {
         allowed_egress_hosts: Vec::new(),
         cpu_limit: 8.0,
         memory_limit_bytes: 16 * 1024 * 1024 * 1024,
-        pids_limit: 128,
-        nofile_limit: 1024,
+        pids_limit: 2048,
+        nofile_limit: 65536,
         purposes: Some(vec![ConnectionPurpose::Sandboxes]),
         dokploy_server_id: Some("srv-1".into()),
+        sandbox_image_repositories: None,
+    }
+}
+
+fn local_sandbox_connection(base_url: &str, root: &Path) -> UpdateEnvironmentConnectionRequest {
+    UpdateEnvironmentConnectionRequest {
+        name: "local-sandboxes".into(),
+        base_url: base_url.into(),
+        api_key: Some("fixture-secret-should-not-escape".into()),
+        dokploy_environment_id: "fixture-env".into(),
+        image: String::new(),
+        storage_node: "local".into(),
+        docker_host: None,
+        allowed_roots: vec![root.to_string_lossy().into_owned()],
+        allowed_egress_hosts: Vec::new(),
+        cpu_limit: 8.0,
+        memory_limit_bytes: 16 * 1024 * 1024 * 1024,
+        pids_limit: 2048,
+        nofile_limit: 65536,
+        purposes: Some(vec![ConnectionPurpose::Sandboxes]),
+        dokploy_server_id: None,
         sandbox_image_repositories: None,
     }
 }
@@ -45,6 +65,10 @@ fn create_request(id: &str, connection_id: &str) -> CreateSandboxResourceRequest
         size: None,
         limits: None,
         image: Some("ghcr.io/dufangshi/pockymoe-sandbox:0.0.1".into()),
+        profile: SandboxPrivilegeProfile::Standard,
+        allow_tun: false,
+        extra_mounts: Vec::new(),
+        sign_in_picks: Vec::new(),
         deployment: deployment("account-a"),
     }
 }
@@ -67,13 +91,28 @@ impl Lab {
         }
     }
 
-    /// One provisioner: its own Supervisor database and sidecar.
     async fn provisioner(&self, name: &str) -> (Arc<EnvironmentManager>, SandboxManager, String) {
         let environments = Arc::new(EnvironmentManager::new(
             &self.root.path().join(format!("{name}.sqlite")),
         ));
         let connection = environments
             .save_connection("new", &sandbox_connection(&self.url))
+            .await
+            .unwrap();
+        let sandboxes = environments.sandboxes();
+        (environments, sandboxes, connection.id)
+    }
+
+    async fn local_provisioner(
+        &self,
+        name: &str,
+        allowed: &Path,
+    ) -> (Arc<EnvironmentManager>, SandboxManager, String) {
+        let environments = Arc::new(EnvironmentManager::new(
+            &self.root.path().join(format!("{name}.sqlite")),
+        ));
+        let connection = environments
+            .save_connection("new", &local_sandbox_connection(&self.url, allowed))
             .await
             .unwrap();
         let sandboxes = environments.sandboxes();
@@ -118,7 +157,6 @@ impl Lab {
 async fn sandbox_lifecycle_uses_the_remote_server_named_volumes_and_its_own_network() {
     let lab = Lab::new().await;
     let (environments, sandboxes, connection) = lab.provisioner("p").await;
-    // A sandbox-only connection is tested without local Docker.
     let test = environments.test_connection(&connection).await.unwrap();
     assert!(test.ok, "{}", test.detail);
     let routes: Vec<_> = lab
@@ -137,12 +175,13 @@ async fn sandbox_lifecycle_uses_the_remote_server_named_volumes_and_its_own_netw
         .unwrap();
     assert_eq!(created.state, SandboxResourceState::Stopped);
     assert_eq!(created.size, Some(SandboxSize::Small));
+    assert_eq!(created.profile, SandboxPrivilegeProfile::Standard);
+    assert!(!created.allow_tun);
     assert_eq!(created.server_id.as_deref(), Some("srv-1"));
     assert!(created.enrollment_pending);
     assert!(lab.calls("/api/compose.create").is_empty());
     let secret = sandboxes.enrollment_secret("sbx-1").unwrap().unwrap();
     assert_eq!(B64.decode(&secret).unwrap().len(), 32);
-    // The response carries no secret.
     let public = serde_json::to_string(&sandboxes.snapshot().unwrap()).unwrap();
     assert!(!public.contains(TOKEN) && !public.contains(&secret));
 
@@ -161,7 +200,12 @@ async fn sandbox_lifecycle_uses_the_remote_server_named_volumes_and_its_own_netw
         update["serviceNetworks"],
         json!([{"serviceName":"supervisor","networkIds":[],"detachDokployNetwork":true}])
     );
-    compose::assert_confined(update["composeFile"].as_str().unwrap());
+    compose::assert_safe_profile(
+        update["composeFile"].as_str().unwrap(),
+        SandboxPrivilegeProfile::Standard,
+        false,
+        false,
+    );
     let env = lab.running_env().unwrap();
     assert_eq!(env["POCKYMOE_ENROLL_SECRET"], secret.as_str());
     assert_eq!(
@@ -172,7 +216,6 @@ async fn sandbox_lifecycle_uses_the_remote_server_named_volumes_and_its_own_netw
     assert_eq!(env["POCKYMOE_HOST"], "127.0.0.1");
     assert_eq!(lab.volumes(), ["pmsbx-sbx-1-state", "pmsbx-sbx-1-work"]);
 
-    // Enrolment removes the secret from the spec without a redeploy.
     let deploys = lab.calls("/api/compose.deploy").len();
     let enrolled = sandboxes.mark_enrolled("sbx-1").await.unwrap();
     assert!(!enrolled.enrollment_pending);
@@ -211,7 +254,6 @@ async fn sandbox_lifecycle_uses_the_remote_server_named_volumes_and_its_own_netw
         .last()
         .unwrap()
         .ends_with(" down --remove-orphans"));
-    // A rebuild keeps both volumes and never re-adds the enrolment secret.
     assert!(!lab.commands().iter().any(|c| c.starts_with("volume rm")));
     assert!(lab
         .running_env()
@@ -232,7 +274,6 @@ async fn sandbox_lifecycle_uses_the_remote_server_named_volumes_and_its_own_netw
     );
     assert!(lab.volumes().is_empty());
     assert!(lab.fixture.lock().unwrap().compose.is_none());
-    // Deleting is idempotent, and the tombstone holds no secret.
     assert_eq!(
         sandboxes.delete("sbx-1").await.unwrap().state,
         SandboxResourceState::Deleted
@@ -242,6 +283,166 @@ async fn sandbox_lifecycle_uses_the_remote_server_named_volumes_and_its_own_netw
             .unwrap();
     assert!(!sidecar.contains(TOKEN));
     assert!(sandboxes.start("sbx-1").await.is_err());
+}
+
+#[tokio::test]
+async fn standalone_persistent_sandbox_supports_sudo_tun_host_mounts_and_survives_restart() {
+    let lab = Lab::new().await;
+    let projects = lab.root.path().join("projects");
+    let app_dir = projects.join("demo-app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    let db = lab.root.path().join("standalone.sqlite");
+
+    let created_id = {
+        let environments = Arc::new(EnvironmentManager::new(&db));
+        let connection = environments
+            .save_connection("new", &local_sandbox_connection(&lab.url, &projects))
+            .await
+            .unwrap();
+        let sandboxes = environments.sandboxes();
+
+        // Locked profile with allowTun must be rejected.
+        assert!(sandboxes
+            .create_standalone(&CreateStandaloneSandboxRequest {
+                connection_id: connection.id.clone(),
+                name: Some("bad-locked-tun".into()),
+                size: Some(SandboxSize::Small),
+                limits: None,
+                image: Some("ghcr.io/dufangshi/pockymoe-sandbox:0.14.23".into()),
+                profile: SandboxPrivilegeProfile::Locked,
+                allow_tun: true,
+                extra_mounts: Vec::new(),
+                sign_in_picks: Vec::new(),
+                relay_server_url: None,
+                relay_agent_token: None,
+                web_origin: None,
+                account_key: None,
+                enroll_secret: None,
+                start: false,
+            })
+            .await
+            .is_err());
+
+        let created = sandboxes
+            .create_standalone(&CreateStandaloneSandboxRequest {
+                connection_id: connection.id.clone(),
+                name: Some("dev-box".into()),
+                size: Some(SandboxSize::Medium),
+                limits: None,
+                image: Some("ghcr.io/dufangshi/pockymoe-sandbox:0.14.23".into()),
+                profile: SandboxPrivilegeProfile::Standard,
+                allow_tun: true,
+                extra_mounts: vec![ExtraMountSpec {
+                    source: app_dir.to_string_lossy().into_owned(),
+                    read_only: false,
+                }],
+                sign_in_picks: Vec::new(),
+                relay_server_url: Some("wss://relay.example".into()),
+                relay_agent_token: Some("rcd_standalone_secret".into()),
+                web_origin: Some("https://web.example".into()),
+                account_key: None,
+                enroll_secret: None,
+                start: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.kind, SandboxKind::Standalone);
+        assert_eq!(created.state, SandboxResourceState::Running);
+        assert_eq!(created.profile, SandboxPrivilegeProfile::Standard);
+        assert!(created.allow_tun);
+        assert!(created.relay_configured);
+        assert_eq!(created.extra_mounts.len(), 1);
+
+        let update = lab
+            .calls("/api/compose.update")
+            .into_iter()
+            .find(|b| b.get("composeFile").is_some())
+            .unwrap();
+        let yaml = update["composeFile"].as_str().unwrap();
+        compose::assert_safe_profile(yaml, SandboxPrivilegeProfile::Standard, true, true);
+        assert!(yaml.contains(
+            &app_dir
+                .canonicalize()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        ));
+        assert!(yaml.contains("POCKYMOE_SANDBOX_MODE: standalone"));
+        let public = serde_json::to_string(&sandboxes.snapshot().unwrap()).unwrap();
+        assert!(!public.contains("rcd_standalone_secret"));
+
+        created.id
+    };
+
+    // Simulated host Supervisor restart: running persistent sandbox stays Running
+    // and no stop/redeploy is sent to Dokploy!
+    let calls_before_restart = lab.fixture.lock().unwrap().calls.len();
+    let restarted_envs = Arc::new(EnvironmentManager::new(&db));
+    let restarted = restarted_envs.sandboxes();
+    let dto = restarted.get(&created_id).unwrap();
+    assert_eq!(dto.state, SandboxResourceState::Running);
+    assert_eq!(dto.kind, SandboxKind::Standalone);
+    assert_eq!(
+        lab.fixture.lock().unwrap().calls.len(),
+        calls_before_restart
+    );
+}
+
+#[tokio::test]
+async fn remote_server_sandboxes_refuse_host_mounts() {
+    let lab = Lab::new().await;
+    let projects = lab.root.path().join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    let (_envs, sandboxes, remote_conn) = lab.provisioner("remote").await;
+    let err = sandboxes
+        .create_standalone(&CreateStandaloneSandboxRequest {
+            connection_id: remote_conn,
+            name: Some("remote-mount".into()),
+            size: Some(SandboxSize::Small),
+            limits: None,
+            image: Some("ghcr.io/dufangshi/pockymoe-sandbox:0.14.23".into()),
+            profile: SandboxPrivilegeProfile::Standard,
+            allow_tun: false,
+            extra_mounts: vec![ExtraMountSpec {
+                source: projects.to_string_lossy().into_owned(),
+                read_only: true,
+            }],
+            sign_in_picks: Vec::new(),
+            relay_server_url: None,
+            relay_agent_token: None,
+            web_origin: None,
+            account_key: None,
+            enroll_secret: None,
+            start: false,
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("remote Dokploy server"), "{err}");
+}
+
+#[tokio::test]
+async fn locked_profile_disables_sudo_with_read_only_root_and_no_new_privileges() {
+    let lab = Lab::new().await;
+    let projects = lab.root.path().join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    let (_envs, sandboxes, conn) = lab.local_provisioner("locked", &projects).await;
+    let mut req = create_request("sbx-locked", &conn);
+    req.profile = SandboxPrivilegeProfile::Locked;
+    req.allow_tun = false;
+    sandboxes.create(&req).await.unwrap();
+    sandboxes.start("sbx-locked").await.unwrap();
+    let update = lab
+        .calls("/api/compose.update")
+        .into_iter()
+        .find(|b| b.get("composeFile").is_some())
+        .unwrap();
+    compose::assert_safe_profile(
+        update["composeFile"].as_str().unwrap(),
+        SandboxPrivilegeProfile::Locked,
+        false,
+        false,
+    );
 }
 
 #[tokio::test]
@@ -303,9 +504,7 @@ async fn reassignment_drops_the_state_volume_and_keeps_work_only_on_request() {
         secret,
         "every assignment escrows a new secret"
     );
-    // The same Dokploy resource is reused throughout.
     assert_eq!(lab.calls("/api/compose.create").len(), 1);
-    // Invalid input is rejected before any provider call.
     let before = lab.fixture.lock().unwrap().calls.len();
     let mut invalid = deployment("account-d");
     invalid.sandbox_record = "not base64url!".into();
@@ -342,7 +541,6 @@ async fn a_new_provisioner_adopts_the_resource_by_its_deterministic_name() {
     let adopted = second.start("sbx-3").await.unwrap();
     assert_eq!(adopted.compose_id.as_deref(), Some("fixture-compose"));
     assert_eq!(lab.calls("/api/compose.create").len(), 1);
-    // Existing volumes are reused, not recreated.
     assert!(!lab.commands().iter().any(|c| c.starts_with("volume rm")));
     assert_eq!(lab.volumes().len(), 2);
 }
@@ -363,7 +561,6 @@ async fn a_lost_create_response_is_recovered_and_never_duplicated() {
         sandboxes.get("sbx-4").unwrap().state,
         SandboxResourceState::Error
     );
-    // While Dokploy hides the resource, the outcome is uncertain: no duplicate.
     assert!(sandboxes.start("sbx-4").await.is_err());
     assert_eq!(lab.calls("/api/compose.create").len(), 1);
     lab.fixture.lock().unwrap().hide_compose = false;
@@ -413,11 +610,9 @@ async fn failed_deployments_are_errors_that_keep_capacity_reserved() {
     let failed = sandboxes.get("sbx-6").unwrap();
     assert_eq!(failed.state, SandboxResourceState::Error);
     assert!(!failed.last_error.unwrap().contains(TOKEN));
-    // The failed sandbox may still be partly up; it still counts.
     let error = sandboxes.start("sbx-7").await.unwrap_err().to_string();
     assert!(error.contains("budget"), "{error}");
     assert_eq!(lab.calls("/api/compose.create").len(), 1);
-    // Retrying the failed one is allowed, and stopping it frees the budget.
     assert_eq!(
         sandboxes.start("sbx-6").await.unwrap().state,
         SandboxResourceState::Running
@@ -427,7 +622,6 @@ async fn failed_deployments_are_errors_that_keep_capacity_reserved() {
         sandboxes.start("sbx-7").await.unwrap().state,
         SandboxResourceState::Running
     );
-    // A budget below current use is refused.
     assert!(sandboxes
         .save_budget(&SandboxBudgetDto {
             max_running: 1,
@@ -479,7 +673,6 @@ async fn limits_are_mandatory_presets_or_explicit_and_capped_by_the_connection()
             .await
             .is_err());
     }
-    // The default image follows the runtime version and can be configured.
     let mut input = create_request("sbx-12", &connection);
     input.image = None;
     assert_eq!(
@@ -502,56 +695,9 @@ async fn limits_are_mandatory_presets_or_explicit_and_capped_by_the_connection()
 }
 
 #[tokio::test]
-async fn connection_purposes_separate_environments_from_sandboxes() {
+async fn connection_server_and_purpose_are_locked_while_owning_sandboxes() {
     let lab = Lab::new().await;
     let (environments, sandboxes, connection) = lab.provisioner("p").await;
-    let saved = environments.get_connection(&connection).unwrap();
-    assert_eq!(saved.purposes, [ConnectionPurpose::Sandboxes]);
-    assert!(saved.allowed_roots.is_empty());
-
-    // A sandbox-only connection cannot run environments.
-    let project = lab.root.path().join("project");
-    std::fs::create_dir_all(&project).unwrap();
-    let error = environments
-        .create(
-            &CreateEnvironmentRequest {
-                connection_id: connection.clone(),
-                thread_id: "thread".into(),
-                name: None,
-                ..Default::default()
-            },
-            &project,
-            &project,
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("not configured for execution environments"),
-        "{error}"
-    );
-
-    // An environment connection still needs its image and storage roots, and
-    // cannot serve sandboxes until the purpose is added.
-    let mut env_only = sandbox_connection(&lab.url);
-    env_only.purposes = None;
-    assert!(environments
-        .save_connection("new", &env_only)
-        .await
-        .is_err());
-    env_only.image = "fixture-worker:1".into();
-    env_only.allowed_roots = vec![project.to_string_lossy().into_owned()];
-    let env_only = environments
-        .save_connection("new", &env_only)
-        .await
-        .unwrap();
-    assert_eq!(env_only.purposes, default_connection_purposes());
-    assert!(sandboxes
-        .create(&create_request("sbx-a", &env_only.id))
-        .await
-        .is_err());
-
-    // Saving without purposes or server keeps the saved ones.
     sandboxes
         .create(&create_request("sbx-b", &connection))
         .await
@@ -567,36 +713,19 @@ async fn connection_purposes_separate_environments_from_sandboxes() {
         .unwrap();
     assert_eq!(renamed.purposes, [ConnectionPurpose::Sandboxes]);
     assert_eq!(renamed.dokploy_server_id.as_deref(), Some("srv-1"));
-    // While it owns a sandbox, its server and purpose are fixed.
+
     let mut moved = rename.clone();
     moved.dokploy_server_id = Some(String::new());
     assert!(environments
         .save_connection(&connection, &moved)
         .await
         .is_err());
-    let mut dropped = rename.clone();
-    dropped.purposes = Some(vec![ConnectionPurpose::Environments]);
-    dropped.image = "fixture-worker:1".into();
-    dropped.allowed_roots = vec![project.to_string_lossy().into_owned()];
-    assert!(environments
-        .save_connection(&connection, &dropped)
-        .await
-        .is_err());
+
     sandboxes.delete("sbx-b").await.unwrap();
     assert!(environments
         .save_connection(&connection, &moved)
         .await
         .is_ok());
-
-    // Connections saved before purposes existed are environment connections.
-    let legacy: EnvironmentConnectionDto = serde_json::from_value(json!({
-        "id":"c","name":"c","baseUrl":"http://d","configured":true,
-        "dokployEnvironmentId":"e","image":"i:1","storageNode":"local",
-        "allowedRoots":[],"cpuLimit":1.0,"memoryLimitBytes":1,"pidsLimit":1,"nofileLimit":1
-    }))
-    .unwrap();
-    assert_eq!(legacy.purposes, [ConnectionPurpose::Environments]);
-    assert!(legacy.dokploy_server_id.is_none());
 }
 
 #[tokio::test]
@@ -638,10 +767,16 @@ fn deployment_env_matches_the_image_contract() {
             name: "n".into(),
             connection_id: "c".into(),
             provider: "dokploy".into(),
+            kind: SandboxKind::Org,
             state: SandboxResourceState::Stopped,
             image: "i:1".into(),
             size: None,
             limits: SandboxSize::Small.limits(),
+            profile: SandboxPrivilegeProfile::Standard,
+            allow_tun: false,
+            extra_mounts: Vec::new(),
+            sign_in_mounts: Vec::new(),
+            relay_configured: true,
             compose_id: None,
             server_id: None,
             volumes: SandboxVolumesDto {
@@ -661,6 +796,9 @@ fn deployment_env_matches_the_image_contract() {
         deploy_pending: false,
         resource_active: false,
         deployment: Some(deployment("account-a")),
+        standalone: None,
+        bind_mounts: Vec::new(),
+        sign_in_env: BTreeMap::new(),
         enroll_secret: Some(new_secret()),
     };
     let env = |record: &SandboxResource| {
@@ -679,7 +817,6 @@ fn deployment_env_matches_the_image_contract() {
     ] {
         assert!(full[required].is_string(), "{required}");
     }
-    // The Web origin is optional; after enrolment only the secret goes.
     record.deployment.as_mut().unwrap().web_origin = None;
     record.enroll_secret = None;
     let enrolled = env(&record);
@@ -690,7 +827,6 @@ fn deployment_env_matches_the_image_contract() {
         full["POCKYMOE_ACCOUNT_KEY"]
     );
 
-    // Relay and Web must be origins over TLS, or plain HTTP to loopback.
     for (relay, ok) in [
         ("wss://relay.example", true),
         ("https://relay.example/", true),
@@ -709,42 +845,7 @@ fn deployment_env_matches_the_image_contract() {
 }
 
 #[tokio::test]
-async fn a_busy_sandbox_blocks_neither_environments_nor_other_sandboxes() {
-    let lab = Lab::new().await;
-    let (environments, sandboxes, connection) = lab.provisioner("p").await;
-    sandboxes
-        .create(&create_request("sbx-busy", &connection))
-        .await
-        .unwrap();
-    let held = sandboxes.lock("sbx-busy").await.unwrap();
-    let quick = std::time::Duration::from_secs(5);
-    tokio::time::timeout(
-        quick,
-        environments.save_budget(&EnvironmentBudgetDto::default()),
-    )
-    .await
-    .expect("environments wait for a sandbox")
-    .unwrap();
-    tokio::time::timeout(
-        quick,
-        sandboxes.create(&create_request("sbx-other", &connection)),
-    )
-    .await
-    .expect("another sandbox waits")
-    .unwrap();
-    // The same sandbox, also through another manager of this sidecar, waits.
-    let other = environments.sandboxes();
-    assert!(tokio::time::timeout(
-        std::time::Duration::from_millis(200),
-        other.start("sbx-busy")
-    )
-    .await
-    .is_err());
-    drop(held);
-}
-
-#[tokio::test]
-async fn respec_changes_what_the_next_deploy_uses_within_caps_and_budget() {
+async fn respec_changes_limits_profile_and_tun_for_next_deploy() {
     let lab = Lab::new().await;
     let (_, sandboxes, connection) = lab.provisioner("p").await;
     sandboxes
@@ -754,20 +855,46 @@ async fn respec_changes_what_the_next_deploy_uses_within_caps_and_budget() {
     let medium = SandboxSize::Medium.limits();
     let image = "ghcr.io/dufangshi/pockymoe-sandbox:0.0.2";
     let dto = sandboxes
-        .respec("sbx-respec", &medium, image, "eyJyZXZpc2lvbiI6Mn0")
+        .respec(
+            "sbx-respec",
+            &medium,
+            image,
+            SandboxPrivilegeProfile::Standard,
+            true,
+            "eyJyZXZpc2lvbiI6Mn0",
+        )
         .await
         .unwrap();
     assert_eq!((dto.limits.clone(), dto.image.as_str()), (medium, image));
+    assert_eq!(dto.profile, SandboxPrivilegeProfile::Standard);
+    assert!(dto.allow_tun);
     assert_eq!(dto.size, None);
-    assert!(
-        lab.calls("/api/compose.update").is_empty(),
-        "nothing is sent to Dokploy"
-    );
-    // The connection's cap and an unpinned image are refused.
+    assert!(lab.calls("/api/compose.update").is_empty());
+
+    // Locked + allowTun is refused.
+    assert!(sandboxes
+        .respec(
+            "sbx-respec",
+            &SandboxSize::Small.limits(),
+            image,
+            SandboxPrivilegeProfile::Locked,
+            true,
+            "eyJ9",
+        )
+        .await
+        .is_err());
+
     let mut huge = SandboxSize::Large.limits();
     huge.cpu = 16.0;
     assert!(sandboxes
-        .respec("sbx-respec", &huge, image, "eyJ9")
+        .respec(
+            "sbx-respec",
+            &huge,
+            image,
+            SandboxPrivilegeProfile::Standard,
+            false,
+            "eyJ9"
+        )
         .await
         .is_err());
     assert!(sandboxes
@@ -775,11 +902,12 @@ async fn respec_changes_what_the_next_deploy_uses_within_caps_and_budget() {
             "sbx-respec",
             &SandboxSize::Small.limits(),
             "ghcr.io/x/y:latest",
+            SandboxPrivilegeProfile::Standard,
+            false,
             "eyJ9"
         )
         .await
         .is_err());
-    // A running sandbox is checked against the budget with its new limits.
     sandboxes.start("sbx-respec").await.unwrap();
     assert!(lab.running_env().unwrap()["POCKYMOE_SANDBOX_RECORD"] == "eyJyZXZpc2lvbiI6Mn0");
     sandboxes
@@ -791,7 +919,14 @@ async fn respec_changes_what_the_next_deploy_uses_within_caps_and_budget() {
         .await
         .unwrap();
     assert!(sandboxes
-        .respec("sbx-respec", &SandboxSize::Large.limits(), image, "eyJ9")
+        .respec(
+            "sbx-respec",
+            &SandboxSize::Large.limits(),
+            image,
+            SandboxPrivilegeProfile::Standard,
+            false,
+            "eyJ9"
+        )
         .await
         .is_err());
 }
@@ -820,7 +955,6 @@ async fn a_rotated_token_redeploys_with_the_same_volumes() {
         "rcd_rotated"
     );
     assert_eq!(lab.volumes(), volumes);
-    // A stopped sandbox only keeps it for its next start.
     sandboxes.stop("sbx-rotate").await.unwrap();
     let deploys = lab.calls("/api/compose.deploy").len();
     sandboxes
@@ -833,7 +967,6 @@ async fn a_rotated_token_redeploys_with_the_same_volumes() {
         lab.running_env().unwrap()["POCKYMOE_RELAY_AGENT_TOKEN"],
         "rcd_later"
     );
-    // A sandbox in `error` is not redeployed by a rotation either.
     sandboxes.stop("sbx-rotate").await.unwrap();
     lab.fixture.lock().unwrap().fail_next_deploy = true;
     assert!(sandboxes.start("sbx-rotate").await.is_err());
@@ -847,4 +980,47 @@ async fn a_rotated_token_redeploys_with_the_same_volumes() {
         .await
         .unwrap();
     assert_eq!(lab.calls("/api/compose.deploy").len(), deploys);
+}
+
+#[tokio::test]
+async fn a_standalone_sandbox_drops_its_enrolment_secret_after_the_first_start() {
+    let lab = Lab::new().await;
+    let (_environments, sandboxes, connection) = lab.provisioner("escrow").await;
+    let secret = "c2VjcmV0LXNlY3JldC1zZWNyZXQtc2VjcmV0LXNlY3JldA";
+    let created = sandboxes
+        .create_standalone(&CreateStandaloneSandboxRequest {
+            connection_id: connection.clone(),
+            relay_server_url: Some("https://relay.example".into()),
+            relay_agent_token: Some(TOKEN.into()),
+            account_key: Some("account-key-of-a-friend".into()),
+            enroll_secret: Some(secret.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(created.enrollment_pending);
+    assert_eq!(created.account_key, "account-key-of-a-friend");
+
+    let started = sandboxes.start(&created.id).await.unwrap();
+    assert_eq!(started.state, SandboxResourceState::Running);
+    assert!(!started.enrollment_pending);
+    // The deploy carried the secret; the spec Dokploy keeps afterwards does not.
+    let specs: Vec<String> = lab
+        .calls("/api/compose.update")
+        .iter()
+        .filter_map(|body| body["composeFile"].as_str().map(str::to_owned))
+        .collect();
+    assert!(specs.first().unwrap().contains(secret));
+    assert!(!specs.last().unwrap().contains(secret));
+    assert!(specs.last().unwrap().contains("POCKYMOE_ACCOUNT_KEY"));
+    let public = serde_json::to_string(&sandboxes.snapshot().unwrap()).unwrap();
+    assert!(!public.contains(secret) && !public.contains(TOKEN));
+
+    // The owner's standalone routes never reach an org sandbox.
+    let org = sandboxes
+        .create(&create_request("org-escrow", &connection))
+        .await
+        .unwrap();
+    assert!(sandboxes.standalone(&created.id).is_ok());
+    assert!(sandboxes.standalone(&org.id).is_err());
 }

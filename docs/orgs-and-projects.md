@@ -60,8 +60,10 @@ the public key.
 | Attachment | Device owner's account key | `{version, attachmentId, deviceId, ownerAccountKeyId, orgId, projectId, rosterPin: {revision, rosterHash}, scope: "device" \| "workspace", workspaceId, ceiling: {threadAccess: "read" \| "control", workspaceAccess: "none" \| "read" \| "write", canCreateThreads}, requireApproval, createdAt, expiresAt, signature}` |
 | Membership certificate | An admin | `{version, orgId, projectId, member, role: "viewer" \| "contributor", issuedAt, rosterRevision, signerAccountKeyId, signature}` |
 | Owner approval | Device owner's account key | `{version, attachmentId, orgId, projectId, memberAccountKeyId, certificateHash, approvedAt, ownerAccountKeyId, signature}` |
-| Org revocation | An admin | `{version, orgId, kind: "membership" \| "attachment" \| "project" \| "channel" \| "sandbox" \| "provisioner", subjectId, revokedAt, rosterRevision, signerAccountKeyId, signature}` |
+| Org revocation | An admin | `{version, orgId, kind: "membership" \| "attachment" \| "project" \| "channel" \| "sandbox" \| "provisioner" \| "orgDevice", subjectId, revokedAt, rosterRevision, signerAccountKeyId, signature}` |
 | Project channel | An admin | `{version, channelId, orgId, projectA, projectB, direction: "both" \| "aToB", createdAt, rosterRevision, signerAccountKeyId, signature}` |
+| Org device | Device owner's account key | `{version, orgDeviceId, deviceId, ownerAccountKeyId, orgId, rosterPin: {revision, rosterHash}, scope: "device" \| "workspace", workspaceId, ceiling: {threadAccess, workspaceAccess, canCreateThreads, allowTerminal}, createdAt, expiresAt, signature}` |
+| Org device policy | An admin | `{version, orgId, orgDeviceId, visibility: "allMembers" \| "projects" \| "members", projectIds, memberUserIds, defaultAccess, overrides, issuedAt, rosterRevision, signerAccountKeyId, signature}` |
 
 `rosterRevision` is the roster revision that the signing admin's browser held.
 
@@ -75,6 +77,8 @@ the public key.
 | Owner approval | `pockymoe-project-approve-v1\n{ownerAccountKeyId}\n{attachmentId}\n{orgId}\n{projectId}\n{memberAccountKeyId}\n{certificateHash}\n{approvedAt}` |
 | Org revocation | `pockymoe-org-revoke-v1\n{orgId}\n{kind}\n{subjectId}\n{revokedAt}\n{rosterRevision}\n{signerAccountKeyId}` |
 | Project channel | `pockymoe-org-channel-v1\n{channelId}\n{orgId}\n{projectA}\n{projectB}\n{direction}\n{createdAt}\n{rosterRevision}\n{signerAccountKeyId}` |
+| Org device | `pockymoe-org-device-v1\n{orgDeviceId}\n{deviceId}\n{ownerAccountKeyId}\n{orgId}\n{rosterPin.revision}\n{rosterPin.rosterHash}\n{scope}\n{workspaceId\|-}\n{threadAccess}\n{workspaceAccess}\n{canCreateThreads}\n{allowTerminal}\n{createdAt}\n{expiresAt\|-}` |
+| Org device policy | `pockymoe-org-device-policy-v1\n{orgId}\n{orgDeviceId}\n{visibility}\n{projectIds.length}` then one line per project ID, `\n{memberUserIds.length}` then one line per user ID, `\n{defaultAccess.threadAccess}\n{defaultAccess.workspaceAccess}\n{defaultAccess.canCreateThreads}\n{defaultAccess.allowTerminal}\n{overrides.length}`, then six lines per override `\n{userId}\n{deny}\n{threadAccess\|-}\n{workspaceAccess\|-}\n{canCreateThreads\|-}\n{allowTerminal\|-}`, then `\n{issuedAt}\n{rosterRevision}\n{signerAccountKeyId}`. Project IDs, user IDs and overrides (by `userId`) are sorted ascending without duplicates. |
 
 Booleans are `true` or `false`. `rosterHash = B64(SHA256(roster signing input))`
 and `certificateHash = B64(SHA256(membership signing input))`. The signature is
@@ -183,10 +187,61 @@ ceiling.
 The row has the shape of a device grant: `scope: "device"` with
 `workspaceScope: "all"`, or `scope: "workspace"` with the attachment's
 `workspaceId`. The rows go into `effective_access_from_rows_in` together with
-grant rows, so access from projects and from shares is a union, and
-`access_allows` applies its fixed rules unchanged (no terminal, owner-only
-routes stay owner-only). Being an org admin gives no access by itself. A closed
-org gives nothing.
+grant rows, so access from projects, org devices and shares is a union, and
+`access_allows` applies its fixed rules unchanged (owner-only routes stay
+owner-only). Terminal routes (`/api/threads/{id}/shell`, `/api/shells/*`,
+WebSocket `shell.*`) stay strictly forbidden on ordinary personal shares and
+project attachments (`allowTerminal: false`), and are permitted for a member
+only when an active `OrgDeviceRecord` **and** its admin-signed
+`OrgDevicePolicyRecord` both explicitly grant `allowTerminal: true` alongside
+`threadAccess: "control"`; harness sign-in shells (`/api/shells/sign-in`),
+web panels and terminal plugins remain owner-only. Being an org admin gives no
+access by itself. A closed org gives nothing.
+
+### Org devices
+
+In addition to attaching a device to a specific project, a device owner who is
+an organization member can attach a regular device directly to the organization
+with an owner-signed `OrgDeviceRecord` (setting an upper-bound ceiling including
+optional `allowTerminal`). Org admins configure visibility (`allMembers`,
+`projects`, or `members`), default permissions, and per-member overrides (deny
+or custom permissions) through an admin-signed `OrgDevicePolicyRecord`, always
+clamped field by field to the owner's ceiling. Before any policy is saved,
+access defaults to `allMembers` read-only (threads and files read, within the
+ceiling; `canCreateThreads: false`, `allowTerminal: false`). The newest policy
+by `issuedAt` counts. When its signer is no longer an admin of the roster head,
+the device gives members nothing until an admin signs a new policy: it never
+falls back to an older or to the default, wider, policy
+(`current_org_device_policy`). A device serves at most one organization across
+both project attachments and org devices.
+
+When access rows are merged, `allowTerminal` survives only from a row whose own
+scope is the merged scope: a workspace-scoped org device that grants the
+terminal, next to a device-wide share, does not open every shell on the device
+(`merge_access`). A terminal runs as the device owner's system account, so it
+reaches every file on the device whatever the workspace scope; the policy
+window says so whenever it grants one.
+
+Only a member whose org key is the account's current, confirmed key counts,
+on the relay and on the device; the device counts roster admins and the
+relay's confirmed member list, never project certificates alone, so removing a
+member ends their access even when no other member is left. Harness sign-in
+shells stay owner-only on the device: a non-owner reaches `/api/shells/{id}`
+and `shell.*` messages only for a thread's shell. A `PATCH` must carry a newer
+`createdAt` than the stored record (`409 stale_org_device`), and a device keeps
+the newer of two policies it is given. On a device that is not protected (the
+relay is its only gate), the relay cannot tell a thread's shell from a sign-in
+shell by its ID, so a member with device-wide terminal access could rename or
+end the owner's sign-in shell there, though not read or type into it.
+
+Relay routes (`crates/relay/src/org_devices.rs`, tables `relay_org_devices` and
+`relay_org_device_policies`): `GET /relay/orgs/{orgId}/devices`,
+`POST /relay/orgs/{orgId}/devices`, `PATCH /relay/orgs/{orgId}/devices/{orgDeviceId}`,
+`PUT /relay/orgs/{orgId}/devices/{orgDeviceId}/policy`, and
+`DELETE /relay/orgs/{orgId}/devices/{orgDeviceId}`. Accessible org devices are
+returned under `orgDevices` in `GET /relay/devices` and `GET /relay/portal` with
+`via: {orgId, orgName, kind: "orgDevice", orgDeviceId}` and pushed to bound
+devices in `relay.org-state`.
 
 ## The relay
 
@@ -218,7 +273,10 @@ operator's routes).
    sends it to `POST /relay/orgs/{orgId}/rosters` `{roster}`. The relay accepts
    it only from that person, signed by the account key their vault holds now,
    and listing exactly them under their own user ID (`genesis_signer_mismatch`
-   otherwise). They become the org's first member, an admin.
+   otherwise). They become the org's first member, an admin. The pending
+   genesis appointment also surfaces in their Site Inbox (`GET /relay/inbox`,
+   `kind: "org_genesis"`), where they can sign & accept or decline via
+   `POST /relay/orgs/{orgId}/genesis/decline`.
 
 ### Roster revisions
 
@@ -275,7 +333,35 @@ Both sides check a safety code (the same code as for shares,
 `POST …/decline` (invitee) and `DELETE /relay/orgs/{orgId}/invitations/{id}`
 (admin) end an invitation. `POST /relay/orgs/{orgId}/members/{userId}/confirm
 {safetyCode}` lets an admin confirm a member's current key again, for example
-after the member started their account over.
+after the member started their account over. Waiting invitations appear in the
+invitee's Site Inbox (`kind: "org_invite"`), and accepted invitations waiting
+for approval appear in org admins' Site Inbox (`kind: "org_invite_approve"`).
+
+Promoting an existing member to admin uses an explicit admin invitation instead
+of committing a roster revision unilaterally:
+
+1. An admin pre-signs `revision n+1` adding the target member to the admin list
+   and posts `{targetUserId, roster}` to
+   `POST /relay/orgs/{orgId}/admin-invitations`. The relay verifies the
+   pre-signed roster validly extends the current head and adds only that
+   confirmed member, storing it as `status = 'pending'` in
+   `relay_org_admin_invitations` without advancing `relay_org_rosters`.
+2. The target member sees `kind: "org_admin_invite"` in `GET /relay/inbox` and
+   confirms via `POST /relay/orgs/{orgId}/admin-invitations/{id}/accept`. The
+   relay re-verifies the pre-signed roster still chains cleanly to the current
+   head (returning `409 roster_changed` if the roster moved in the meantime),
+   commits it to `relay_org_rosters`, updates the member's role to `admin`,
+   pushes `relay.org-state`, and records audit; the member's browser verifies
+   the returned roster chain and pins the new head.
+3. The target member may decline via
+   `POST /relay/orgs/{orgId}/admin-invitations/{id}/decline`, and any admin
+   may cancel a pending invitation via
+   `DELETE /relay/orgs/{orgId}/admin-invitations/{id}`.
+4. A revision sent to `POST /relay/orgs/{orgId}/rosters` that adds an admin is
+   refused with 409 `admin_invitation_required`; removing admins and changing
+   nothing else still go there. An invitation whose revision no longer follows
+   the head (another revision was committed first) or that expired moves to
+   the member's inbox history as `expired`; an admin issues a new one.
 
 Removing a member (`DELETE /relay/orgs/{orgId}/members/{userId}`
 `{roster, revocations}`, admin) needs a signed membership revocation for every
@@ -567,10 +653,15 @@ stores nothing here: the relay alone decides who gets in, as for shares, and
 the device's trust view says it is not protected.
 
 Code: `crates/supervisor/src/projects.rs` (storage, endpoints, ingestion and
-access; tests in `projects_tests.rs`), the project rows in
+access; tests in `projects_tests.rs`), the project and org-device rows in
 `grants::effective_access` and `grants::live_account`, and the
 `relay.org-state` frame in `tunnel.rs`. Tables:
-`crates/runtime/src/device_org_trust.sql` (runtime migration 33).
+`crates/runtime/src/device_org_trust.sql` (runtime migration 33) and
+`crates/runtime/src/device_org_devices.sql` (runtime migration 35: `org_devices`,
+`org_device_policies`, `org_confirmed_members`). Bound devices expose
+`GET/PUT/DELETE /api/transport/org-devices/{orgDeviceId}` (owner-only) and
+enforce owner ceilings, visibility policies, per-member overrides and
+`allowTerminal` locally.
 
 ### Tables
 
@@ -881,17 +972,21 @@ Org sandboxes (the Sandboxes tab, the sandbox panel and Finish setup) are in
 
 ### Where it appears
 
-The account menu has **Organizations** (`/desktop/orgs`) only for an account
-that is in an org, was named the first admin of one, or has an invitation; for
-everyone else nothing changes. A number on the entry and the avatar's dot count
-what waits for the reader: invitations to answer and a first admin list to
-sign. Invitations are listed there, not in the notification bell: a relay
-notification belongs to a device, and an invitation has none.
+The account menu and the Devices top navigation both include **Organizations**
+(`/desktop/orgs`) for every signed-in Relay account. A number on the entry and
+the avatar's dot count what waits for the reader: invitations to answer and a
+first admin list to sign. Invitations are listed there, not in the notification
+bell: a relay notification belongs to a device, and an invitation has none.
 
-`/desktop/orgs/{orgId}` has the tabs **Projects**, **Members** and, for
-admins, **Activity** (the audit), in the URL as `?tab=`. Admin controls appear
-only when the reader's account key is an admin of the roster head the browser
-verified, not because the relay says so.
+`/desktop/orgs/{orgId}` has a centered header with KPI summary strip and the
+tabs **Devices & Sandboxes** (default, unifying org-level devices and org
+sandboxes with visibility/permission dialogs), **Members** (with search/filter
+and a modal invite dialog), **Projects** (card grid + cross-project channels),
+**Activity** (admins only, filterable timeline), and **Settings** (profile,
+safety-code policy, Dokploy provisioner, and Danger Zone for leaving or closing
+the organization), in the URL as `?tab=`. Admin controls appear only when the
+reader's account key is an admin of the roster head the browser verified, not
+because the relay says so.
 
 ### Pins in the vault
 

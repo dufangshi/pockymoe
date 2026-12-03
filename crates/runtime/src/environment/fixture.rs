@@ -1,47 +1,18 @@
-//! In-process Dokploy v0.30.6 for tests: the environments and sandbox tests
-//! here, and, with the `test-support` feature, the Supervisor's provisioner
-//! tests. It answers the procedures the client uses and records each call.
+//! In-memory Dokploy REST API fixture shared by runtime and supervisor sandbox tests.
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use super::docker::QuiesceTarget;
-
-/// In-process Dokploy v0.30.6. Shared with `crate::sandbox` tests, which use
-/// the `supervisor` service shape, named volumes and `composeStatus`.
 #[derive(Default)]
 pub struct FixtureState {
-    pub compose: Option<Value>,
-    pub container: Option<Value>,
     pub calls: Vec<(String, Value)>,
-    pub ignore_lifecycle: bool,
+    pub compose: Option<Value>,
+    pub sandbox_running: Option<Value>,
+    pub volumes: BTreeSet<String>,
     pub lose_create_response: bool,
     pub hide_compose: bool,
-    pub ignore_quiesce: bool,
-    pub daemon_id: Option<String>,
-    pub quiesce_calls: Vec<QuiesceTarget>,
-    pub hold_next_deploy_response: bool,
-    /// Docker named volumes on the fixture's server.
-    pub volumes: std::collections::BTreeSet<String>,
-    /// Environment of the running `supervisor` service (sandboxes).
-    pub sandbox_running: Option<Value>,
-    /// The next deployment job ends with `composeStatus: error`.
     pub fail_next_deploy: bool,
-}
-
-fn declared_volumes(compose: &Value) -> Vec<String> {
-    let yaml: Value = compose["composeFile"]
-        .as_str()
-        .and_then(|v| serde_yaml::from_str(v).ok())
-        .unwrap_or(Value::Null);
-    yaml["volumes"]
-        .as_object()
-        .map(|volumes| {
-            volumes
-                .values()
-                .filter_map(|v| v["name"].as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
+    pub projects: Vec<Value>,
 }
 
 pub async fn api_fixture() -> (
@@ -49,200 +20,212 @@ pub async fn api_fixture() -> (
     Arc<Mutex<FixtureState>>,
     tokio::task::JoinHandle<()>,
 ) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let state = Arc::new(Mutex::new(FixtureState::default()));
-    let server_state = state.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shared = state.clone();
     let task = tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let state = server_state.clone();
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let shared = shared.clone();
             tokio::spawn(async move {
-                let mut data = Vec::new();
-                let mut buffer = [0_u8; 8192];
-                let (header_len, body_len) = loop {
-                    let count = socket.read(&mut buffer).await.unwrap();
-                    if count == 0 {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = stream.read(&mut tmp).await else {
                         return;
+                    };
+                    if n == 0 {
+                        break;
                     }
-                    data.extend_from_slice(&buffer[..count]);
-                    if let Some(end) = data.windows(4).position(|v| v == b"\r\n\r\n") {
-                        let headers = String::from_utf8_lossy(&data[..end]);
-                        let len = headers
-                            .lines()
-                            .find_map(|line| {
-                                line.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .and_then(|v| v.trim().parse::<usize>().ok())
-                            })
-                            .unwrap_or(0);
-                        break (end + 4, len);
-                    }
-                };
-                while data.len() < header_len + body_len {
-                    let count = socket.read(&mut buffer).await.unwrap();
-                    if count == 0 {
-                        return;
-                    }
-                    data.extend_from_slice(&buffer[..count]);
-                }
-                let headers = String::from_utf8_lossy(&data[..header_len]);
-                let first = headers.lines().next().unwrap();
-                let route = first
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap()
-                    .split('?')
-                    .next()
-                    .unwrap();
-                let payload: Value = if body_len == 0 {
-                    json!({})
-                } else {
-                    serde_json::from_slice(&data[header_len..header_len + body_len]).unwrap()
-                };
-                let mut hold_response = false;
-                let response = {
-                    let mut state = state.lock().unwrap();
-                    state.calls.push((route.into(), payload.clone()));
-                    match route {
-                        "/api/project.all" => {
-                            json!([{"name":"Default","projectId":"proj-default","environments":[{"environmentId":"fixture-env","isDefault":true}]}])
-                        }
-                        "/api/project.create" => {
-                            json!({
-                                "project":{"projectId":"proj-pockymoe","name":payload["name"]},
-                                "environment":{"environmentId":"env-pockymoe","name":"production","isDefault":true}
-                            })
-                        }
-                        "/api/environment.create" => {
-                            json!({"environmentId":"env-pockymoe-created","name":payload["name"]})
-                        }
-                        "/api/environment.one" => {
-                            let entries = state.compose.iter().filter(|_| !state.hide_compose)
-                                .map(|compose| json!({"name":compose["name"],"composeId":compose["composeId"]}))
-                                .collect::<Vec<_>>();
-                            json!({"environmentId":"fixture-env","compose":entries})
-                        }
-                        "/api/compose.create" => {
-                            let mut compose = payload.clone();
-                            compose["composeId"] = json!("fixture-compose");
-                            compose["appName"] =
-                                json!(format!("{}-rg1o4a", payload["appName"].as_str().unwrap()));
-                            state.compose = Some(compose.clone());
-                            if std::mem::take(&mut state.lose_create_response) {
-                                // The server committed; the client never receives its identity.
-                                return;
-                            }
-                            compose
-                        }
-                        "/api/compose.one" => state.compose.clone().unwrap_or(Value::Null),
-                        "/api/compose.update" => {
-                            let compose = state.compose.as_mut().unwrap();
-                            for (k, v) in payload.as_object().unwrap() {
-                                compose[k] = v.clone();
-                            }
-                            compose.clone()
-                        }
-                        "/api/compose.deploy" => {
-                            hold_response = std::mem::take(&mut state.hold_next_deploy_response);
-                            let failed = std::mem::take(&mut state.fail_next_deploy);
-                            let compose = state.compose.as_mut().unwrap();
-                            compose["composeStatus"] = json!(if failed { "error" } else { "done" });
-                            let command = compose["command"].as_str().unwrap_or("").to_owned();
-                            if failed {
-                                // A failed job leaves the server as it was.
-                            } else if let Some(names) = command.strip_prefix("volume rm -f ") {
-                                for name in names.split(' ') {
-                                    state.volumes.remove(name);
-                                }
-                            } else if command.ends_with(" down --remove-orphans") {
-                                state.sandbox_running = None;
-                                if !state.ignore_lifecycle {
-                                    state.container = None;
-                                }
-                            } else if command.ends_with(" stop") {
-                                state.sandbox_running = None;
-                                if !state.ignore_lifecycle {
-                                    if let Some(container) = &mut state.container {
-                                        container["State"]["Running"] = json!(false);
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            for line in head.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
                                     }
                                 }
-                            } else {
-                                let compose = state.compose.clone().unwrap();
-                                let yaml: Value =
-                                    serde_yaml::from_str(compose["composeFile"].as_str().unwrap())
-                                        .unwrap();
-                                if yaml["services"]["supervisor"].is_object() {
-                                    state.volumes.extend(declared_volumes(&compose));
-                                    state.sandbox_running =
-                                        Some(yaml["services"]["supervisor"]["environment"].clone());
-                                } else {
-                                    state.container = Some(container_fixture(&compose));
-                                }
                             }
-                            json!(true)
                         }
-                        "/api/compose.cleanQueues" => json!({"success":true}),
-                        "/api/deployment.queueList" => json!([]),
-                        "/api/compose.stop" => {
-                            if let Some(container) = &mut state.container {
-                                container["State"]["Running"] = json!(false);
-                            }
-                            json!(true)
-                        }
-                        "/api/compose.delete" => {
-                            if payload["deleteVolumes"] == true {
-                                for name in state
-                                    .compose
-                                    .as_ref()
-                                    .map(declared_volumes)
-                                    .unwrap_or_default()
-                                {
-                                    state.volumes.remove(&name);
-                                }
-                            }
-                            state.compose = None;
-                            state.container = None;
-                            json!(true)
-                        }
-                        _ => json!({"message":"fixture-secret-should-not-escape"}),
                     }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_len {
+                            break;
+                        }
+                    }
+                }
+                let Some(end) = header_end else { return };
+                let head = String::from_utf8_lossy(&buf[..end]);
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let _method = parts.next().unwrap_or("GET");
+                let raw_path = parts.next().unwrap_or("/");
+                let (route, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+                let body_bytes = &buf[end..(end + content_len).min(buf.len())];
+                let payload: Value = if body_bytes.is_empty() {
+                    let mut map = serde_json::Map::new();
+                    for pair in query.split('&').filter(|p| !p.is_empty()) {
+                        if let Some((k, v)) = pair.split_once('=') {
+                            map.insert(k.to_string(), Value::String(v.to_string()));
+                        }
+                    }
+                    Value::Object(map)
+                } else {
+                    serde_json::from_slice(body_bytes).unwrap_or(Value::Null)
                 };
-                if hold_response {
-                    std::future::pending::<()>().await;
-                }
-                let body = serde_json::to_vec(&response).unwrap();
-                let head=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len());
-                if socket.write_all(head.as_bytes()).await.is_err() {
-                    return;
-                }
-                let _ = socket.write_all(&body).await;
+
+                let (status, response) = handle_fixture(&shared, route, payload);
+                let json = serde_json::to_vec(&response).unwrap();
+                let reply = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    json.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = stream.write_all(&json).await;
             });
         }
     });
-    (format!("http://{address}"), state, task)
+    (format!("http://{addr}"), state, task)
 }
 
-fn container_fixture(compose: &Value) -> Value {
-    let yaml: Value = serde_yaml::from_str(compose["composeFile"].as_str().unwrap()).unwrap();
-    let service = &yaml["services"]["worker"];
-    let network = yaml["networks"]["environment"]["name"]
-        .as_str()
-        .unwrap_or("none");
-    json!({
-        "Id":"a".repeat(64),"State":{"Running":true},
-        "Config":{"User":service["user"],"Image":service["image"],"Labels":service["labels"]},
-        "HostConfig":{
-            "Privileged":false,"NetworkMode":network,"PidMode":"","IpcMode":"private","Init":true,"ReadonlyRootfs":true,
-            "CapDrop":["ALL"],"CapAdd":[],"Devices":[],"DeviceRequests":[],"SecurityOpt":["no-new-privileges:true"],"PortBindings":{},
-            "NanoCpus":(service["cpus"].as_f64().unwrap()*1_000_000_000.0) as u64,
-            "Memory":service["mem_limit"],"MemorySwap":service["memswap_limit"],"PidsLimit":service["pids_limit"],
-            "Ulimits":[{"Name":"nofile","Soft":service["ulimits"]["nofile"]["soft"],"Hard":service["ulimits"]["nofile"]["hard"]}]
-        },
-        "NetworkSettings":{"Networks":{network:{}}},
-        "Mounts":service["volumes"].as_array().unwrap().iter().map(|mount|json!({
-            "Type":"bind","Source":mount["source"],"Destination":mount["target"],"RW":!mount["read_only"].as_bool().unwrap(),"Propagation":"rprivate"
-        })).collect::<Vec<_>>()
-    })
+fn handle_fixture(shared: &Arc<Mutex<FixtureState>>, route: &str, payload: Value) -> (u16, Value) {
+    let mut state = shared.lock().unwrap();
+    state.calls.push((route.to_string(), payload.clone()));
+    match route {
+        "/api/project.all" => (200, Value::Array(state.projects.clone())),
+        "/api/project.create" => {
+            let project_id = "proj-pockymoe".to_string();
+            let env_id = "env-pockymoe".to_string();
+            let project = json!({
+                "projectId": project_id,
+                "name": payload["name"].as_str().unwrap_or("Pockymoe"),
+                "environments": [{"environmentId": env_id, "name": "production", "isDefault": true}]
+            });
+            state.projects.push(project.clone());
+            (
+                200,
+                json!({
+                    "project": { "projectId": project_id },
+                    "environment": { "environmentId": env_id }
+                }),
+            )
+        }
+        "/api/environment.create" => (200, json!({"environmentId": "env-pockymoe"})),
+        "/api/environment.one" => {
+            let env_id = payload["environmentId"]
+                .as_str()
+                .unwrap_or("fixture-env")
+                .to_string();
+            let list = if state.hide_compose {
+                Vec::new()
+            } else {
+                state
+                    .compose
+                    .iter()
+                    .map(|c| {
+                        json!({
+                            "composeId": c["composeId"],
+                            "name": c["name"],
+                        })
+                    })
+                    .collect()
+            };
+            (200, json!({"environmentId": env_id, "compose": list}))
+        }
+        "/api/deployment.queueList" => (200, json!([])),
+        "/api/compose.one" => {
+            if state.hide_compose {
+                return (404, json!({"error": "not found"}));
+            }
+            match &state.compose {
+                Some(c) if c["composeId"] == payload["composeId"] => (200, c.clone()),
+                _ => (404, json!({"error": "not found"})),
+            }
+        }
+        "/api/compose.create" => {
+            let name = payload["name"].as_str().unwrap_or("pmsbx").to_string();
+            let app_name = format!("{name}-rg1o4a");
+            let record = json!({
+                "composeId": "fixture-compose",
+                "name": name,
+                "appName": app_name,
+                "environmentId": payload["environmentId"],
+                "sourceType": "raw",
+                "composeType": "docker-compose",
+                "composeStatus": "idle",
+                "composeFile": payload["composeFile"],
+                "serverId": payload["serverId"],
+                "command": "",
+            });
+            state.compose = Some(record);
+            if state.lose_create_response {
+                state.lose_create_response = false;
+                return (200, json!({}));
+            }
+            (200, json!({"composeId": "fixture-compose"}))
+        }
+        "/api/compose.update" => {
+            let Some(compose) = state.compose.as_mut() else {
+                return (404, json!({"error": "not found"}));
+            };
+            if let Some(file) = payload.get("composeFile") {
+                compose["composeFile"] = file.clone();
+            }
+            if let Some(command) = payload.get("command") {
+                compose["command"] = command.clone();
+            }
+            (200, json!({"ok": true}))
+        }
+        "/api/compose.deploy" => {
+            if state.fail_next_deploy {
+                state.fail_next_deploy = false;
+                if let Some(compose) = state.compose.as_mut() {
+                    compose["composeStatus"] = json!("error");
+                }
+                return (200, json!({"ok": true}));
+            }
+            let Some(compose) = state.compose.clone() else {
+                return (404, json!({"error": "not found"}));
+            };
+            if let Some(record) = state.compose.as_mut() {
+                record["composeStatus"] = json!("done");
+            }
+            let cmd = compose["command"].as_str().unwrap_or("");
+            if cmd.is_empty() {
+                if let Some(yaml) = compose["composeFile"].as_str() {
+                    if let Ok(parsed) = serde_yaml::from_str::<Value>(yaml) {
+                        state.sandbox_running =
+                            Some(parsed["services"]["supervisor"]["environment"].clone());
+                        if let Some(vols) = parsed["volumes"].as_object() {
+                            for (_, cfg) in vols {
+                                if let Some(name) = cfg["name"].as_str() {
+                                    state.volumes.insert(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if cmd.ends_with(" stop") || cmd.ends_with(" down --remove-orphans") {
+                state.sandbox_running = None;
+            } else if let Some(rest) = cmd.strip_prefix("volume rm -f ") {
+                for vol in rest.split_whitespace() {
+                    state.volumes.remove(vol);
+                }
+            }
+            (200, json!({"ok": true}))
+        }
+        "/api/compose.delete" => {
+            state.compose = None;
+            state.sandbox_running = None;
+            (200, json!({"ok": true}))
+        }
+        "/api/compose.cleanQueues" => (200, json!({"ok": true})),
+        _ => (404, json!({"error": "unknown route"})),
+    }
 }

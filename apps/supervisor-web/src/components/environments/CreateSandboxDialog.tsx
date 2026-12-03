@@ -1,12 +1,12 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Check, FolderPlus, KeyRound, Plus, Trash2 } from 'lucide-react';
-import { ErrorMark, PathChip, Select } from '@pockymoe/thread-ui';
+import { ErrorMark, Select } from '@pockymoe/thread-ui';
 import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
 import {
   allowEnvironmentRoot,
   fetchSignInOptions,
   validateEnvironmentPath,
-  type CreateEnvironmentInput,
+  type CreateStandaloneSandboxInput,
   type EnvironmentConnectionDto,
   type ExtraMountSpec,
   type HarnessSignInOptionDto,
@@ -14,16 +14,20 @@ import {
   type ValidateEnvironmentPathResponse,
 } from '../../lib/environmentApi';
 import { environmentText as et } from '../../lib/environmentI18n';
+import type { SandboxPreset, SandboxPrivilegeProfile } from '../../lib/orgProtocol';
+import { parseSandboxSetupCommand } from '../../lib/sandboxSetupCommand';
 import { EnvironmentConfirmation } from './EnvironmentConfirmation';
 import { EnvironmentWindow } from './EnvironmentWindow';
 import { GIB, environmentError, gibValue, positive } from './model';
 import { Tag } from './ui';
 
-export interface WorkspaceChoice {
-  id: string;
-  label: string;
-  absPath: string;
-}
+/** The runtime's size presets (`SandboxSize::limits`); a connection's caps lower them. */
+const PRESETS: Record<SandboxPreset, { cpu: number; memoryGib: number }> = {
+  small: { cpu: 2, memoryGib: 4 },
+  medium: { cpu: 4, memoryGib: 8 },
+  large: { cpu: 8, memoryGib: 16 },
+};
+type SizeChoice = SandboxPreset | 'custom';
 
 type ExtraMountDraft = {
   id: string;
@@ -40,44 +44,32 @@ type SignInDraft = {
 
 let nextMountId = 1;
 
-/** Three-field environment creation window shared by Settings and the thread dock.
- *  Every field is optional: clicking Create immediately works with defaults. */
-export function CreateEnvironmentDialog({
+/** "New persistent sandbox" window (Settings → Persistent sandboxes). Every
+ *  field is optional: Create works with a small standard sandbox. */
+export function CreateSandboxDialog({
   connections,
-  workspaces = [],
-  defaultWorkspaceId,
-  defaultWorkspacePath,
-  threadId,
   deviceId,
-  submitLabel,
-  busy = false,
-  error: externalError,
   onClose,
   onConnectionUpdated,
   onSubmit,
 }: {
   connections: EnvironmentConnectionDto[];
-  workspaces?: WorkspaceChoice[];
-  defaultWorkspaceId?: string | undefined;
-  defaultWorkspacePath?: string | undefined;
-  threadId?: string | undefined;
   deviceId?: string | null | undefined;
-  submitLabel?: string | undefined;
-  busy?: boolean | undefined;
-  error?: string | null | undefined;
   onClose(): void;
   onConnectionUpdated?(connection: EnvironmentConnectionDto): void;
-  onSubmit(input: CreateEnvironmentInput): Promise<void> | void;
+  onSubmit(input: CreateStandaloneSandboxInput): Promise<void> | void;
 }) {
   const { t } = useI18n();
   const formId = useId();
   const [connectionId, setConnectionId] = useState(connections[0]?.id ?? '');
-  const [workspaceId, setWorkspaceId] = useState(
-    defaultWorkspaceId ?? workspaces[0]?.id ?? '',
-  );
   const [name, setName] = useState('');
+  const [size, setSize] = useState<SizeChoice>('small');
   const [cpu, setCpu] = useState('');
   const [memory, setMemory] = useState('');
+  const [profile, setProfile] = useState<SandboxPrivilegeProfile>('standard');
+  const [allowTun, setAllowTun] = useState(false);
+  const [relayCommand, setRelayCommand] = useState('');
+  const [startNow, setStartNow] = useState(true);
   const [mounts, setMounts] = useState<ExtraMountDraft[]>([]);
   const [signInOptions, setSignInOptions] = useState<HarnessSignInOptionDto[]>([]);
   const [signInLoading, setSignInLoading] = useState(true);
@@ -93,9 +85,11 @@ export function CreateEnvironmentDialog({
 
   const activeConnection =
     connections.find(c => c.id === connectionId) ?? connections[0] ?? null;
-  const activeWorkspace =
-    workspaces.find(w => w.id === workspaceId) ?? workspaces[0] ?? null;
-  const shownWorkspacePath = defaultWorkspacePath ?? activeWorkspace?.absPath ?? '';
+  // Host directories and sign-ins exist only on this device: a sandbox on a
+  // remote Dokploy server cannot mount them (the runtime refuses it too).
+  const hostMounts = !activeConnection?.dokployServerId;
+  const relaySetup = relayCommand.trim() ? parseSandboxSetupCommand(relayCommand) : null;
+  const relayInvalid = relayCommand.trim().length > 0 && !relaySetup;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -244,8 +238,10 @@ export function CreateEnvironmentDialog({
     }
   };
 
-  const cpuValid = cpu.trim() === '' || positive(cpu);
+  const custom = size === 'custom';
+  const cpuValid = !custom || cpu.trim() === '' || positive(cpu);
   const memoryValid =
+    !custom ||
     memory.trim() === '' ||
     (positive(memory) && Number.isSafeInteger(Math.round(Number(memory) * GIB)));
   const limitsValid = cpuValid && memoryValid;
@@ -254,11 +250,13 @@ export function CreateEnvironmentDialog({
   const hasInvalidMount = nonEmptyMounts.some(
     item => item.checking || (item.validation !== null && item.validation.status !== 'exists'),
   );
-  const isBusy = busy || submitting;
+  const isBusy = submitting;
   const dirty =
     name.trim().length > 0 ||
-    cpu.trim().length > 0 ||
-    memory.trim().length > 0 ||
+    size !== 'small' ||
+    profile !== 'standard' ||
+    allowTun ||
+    relayCommand.trim().length > 0 ||
     nonEmptyMounts.length > 0 ||
     Object.values(signInDrafts).some(item => item.selected);
 
@@ -268,7 +266,7 @@ export function CreateEnvironmentDialog({
       setLocalError(t('environments.create.limitsInvalid'));
       return;
     }
-    if (hasInvalidMount) {
+    if (hasInvalidMount || relayInvalid) {
       return;
     }
     const extraMounts: ExtraMountSpec[] = nonEmptyMounts.map(item => ({
@@ -281,12 +279,11 @@ export function CreateEnvironmentDialog({
         harness: option.id,
         readOnly: signInDrafts[option.id]?.readOnly ?? option.readOnlySufficient,
       }));
-    const hasLimits = cpu.trim() !== '' || memory.trim() !== '';
-    const payload: CreateEnvironmentInput = {
+    const hasLimits = custom && (cpu.trim() !== '' || memory.trim() !== '');
+    const payload: CreateStandaloneSandboxInput = {
       connectionId: activeConnection.id,
-      ...(threadId ? { threadId } : {}),
-      ...(!threadId && activeWorkspace ? { workspaceId: activeWorkspace.id } : {}),
       ...(name.trim() ? { name: name.trim() } : {}),
+      ...(custom ? {} : { size }),
       ...(hasLimits
         ? {
             limits: {
@@ -297,8 +294,12 @@ export function CreateEnvironmentDialog({
             },
           }
         : {}),
-      ...(extraMounts.length > 0 ? { extraMounts } : {}),
-      ...(signInPicks.length > 0 ? { signInPicks } : {}),
+      profile,
+      allowTun: profile === 'standard' && allowTun,
+      ...(hostMounts && extraMounts.length > 0 ? { extraMounts } : {}),
+      ...(hostMounts && signInPicks.length > 0 ? { signInPicks } : {}),
+      ...(relaySetup ?? {}),
+      start: startNow,
     };
     setSubmitting(true);
     setLocalError(null);
@@ -311,16 +312,19 @@ export function CreateEnvironmentDialog({
     }
   };
 
-  const displayError = externalError || localError;
-  const defaultCpu = activeConnection ? formatNumber(activeConnection.cpuLimit) : '2';
-  const defaultMemory = activeConnection
-    ? formatNumber(gibValue(activeConnection.memoryLimitBytes))
-    : '2';
+  const displayError = localError;
+  // A preset never exceeds the connection's caps; custom fields start from small.
+  const capped = (preset: SandboxPreset) => ({
+    cpu: Math.min(PRESETS[preset].cpu, activeConnection?.cpuLimit ?? Infinity),
+    memoryGib: Math.min(PRESETS[preset].memoryGib, activeConnection ? gibValue(activeConnection.memoryLimitBytes) : Infinity),
+  });
+  const defaultCpu = formatNumber(capped('small').cpu);
+  const defaultMemory = formatNumber(capped('small').memoryGib);
 
   return (
     <EnvironmentWindow
-      title={t('environments.create.title')}
-      subtitle={t('environments.create.subtitle')}
+      title={t('environments.sandbox.createTitle')}
+      subtitle={t('environments.sandbox.createSubtitle')}
       dirty={dirty}
       busy={isBusy}
       onClose={onClose}
@@ -339,11 +343,11 @@ export function CreateEnvironmentDialog({
             type="submit"
             form={formId}
             className="relay-button-primary"
-            disabled={isBusy || !activeConnection || !limitsValid || hasInvalidMount}
+            disabled={isBusy || !activeConnection || !limitsValid || hasInvalidMount || relayInvalid}
           >
             {isBusy
               ? t('environments.create.creating')
-              : submitLabel ?? t('environments.create.submit')}
+              : t('environments.create.submit')}
           </button>
         </div>
       )}
@@ -359,7 +363,7 @@ export function CreateEnvironmentDialog({
       >
         {connections.length > 1 && (
           <label className="env-simple-field">
-            <span>{et('connection')}</span>
+            <span>{t('environments.sandbox.connectionLabel')}</span>
             <Select
               aria-label={et('connection')}
               value={activeConnection?.id ?? ''}
@@ -383,7 +387,7 @@ export function CreateEnvironmentDialog({
             maxLength={120}
             value={name}
             disabled={isBusy}
-            placeholder={t('environments.create.namePlaceholder')}
+            placeholder={t('environments.sandbox.namePlaceholder')}
             onChange={event => {
               setName(event.target.value);
               setLocalError(null);
@@ -392,74 +396,94 @@ export function CreateEnvironmentDialog({
         </label>
 
         <fieldset className="env-simple-section" disabled={isBusy}>
-          <legend>{t('environments.create.limitsLabel')}</legend>
-          <div className="env-simple-limits-grid">
-            <label>
-              <span>{t('environments.create.cpuLabel')}</span>
-              <input
-                className="relay-input"
-                type="number"
-                min="0.01"
-                step="any"
-                value={cpu}
-                aria-invalid={!cpuValid || undefined}
-                placeholder={t('environments.create.defaultPlaceholder', {
-                  value1: defaultCpu,
-                })}
-                onChange={event => {
-                  setCpu(event.target.value);
-                  setLocalError(null);
-                }}
-              />
-            </label>
-            <label>
-              <span>{t('environments.create.memoryLabel')}</span>
-              <input
-                className="relay-input"
-                type="number"
-                min="0.01"
-                step="any"
-                value={memory}
-                aria-invalid={!memoryValid || undefined}
-                placeholder={t('environments.create.defaultPlaceholder', {
-                  value1: defaultMemory,
-                })}
-                onChange={event => {
-                  setMemory(event.target.value);
-                  setLocalError(null);
-                }}
-              />
-            </label>
+          <legend>{t('environments.sandbox.sizeLabel')}</legend>
+          <div className="env-mode-toggle env-size-toggle" role="group" aria-label={t('environments.sandbox.sizeLabel')}>
+            {(['small', 'medium', 'large', 'custom'] as const).map(choice => (
+              <button
+                key={choice}
+                type="button"
+                className={`env-mode-btn${size === choice ? ' is-active' : ''}`}
+                aria-pressed={size === choice}
+                onClick={() => { setSize(choice); setLocalError(null); }}
+              >
+                {choice === 'custom' ? t('environments.sandbox.sizeCustom') : t(`sandboxes.preset.${choice}`)}
+                {choice !== 'custom' && (
+                  <small>{t('environments.sandbox.sizeLine', { cpu: formatNumber(capped(choice).cpu), memory: formatNumber(capped(choice).memoryGib) })}</small>
+                )}
+              </button>
+            ))}
           </div>
-          <div className="env-simple-disk-row">
-            <span className="env-simple-disk-label">{t('environments.create.diskLabel')}</span>
-            <span className="env-simple-disk-value">
-              {t('environments.create.diskUnlimited')}
-            </span>
-          </div>
-          <p className="env-note">{t('environments.create.diskNote')}</p>
+          {custom && (
+            <div className="env-simple-limits-grid">
+              <label>
+                <span>{t('environments.create.cpuLabel')}</span>
+                <input
+                  className="relay-input"
+                  type="number"
+                  min="0.1"
+                  step="any"
+                  value={cpu}
+                  aria-invalid={!cpuValid || undefined}
+                  placeholder={t('environments.create.defaultPlaceholder', { value1: defaultCpu })}
+                  onChange={event => { setCpu(event.target.value); setLocalError(null); }}
+                />
+              </label>
+              <label>
+                <span>{t('environments.create.memoryLabel')}</span>
+                <input
+                  className="relay-input"
+                  type="number"
+                  min="0.0625"
+                  step="any"
+                  value={memory}
+                  aria-invalid={!memoryValid || undefined}
+                  placeholder={t('environments.create.defaultPlaceholder', { value1: defaultMemory })}
+                  onChange={event => { setMemory(event.target.value); setLocalError(null); }}
+                />
+              </label>
+            </div>
+          )}
+          <p className="env-note">{t('environments.sandbox.diskNote')}</p>
         </fieldset>
 
         <fieldset className="env-simple-section" disabled={isBusy}>
+          <legend>{t('environments.sandbox.profileLabel')}</legend>
+          <ul className="env-signin-list">
+            {(['standard', 'locked'] as const).map(choice => (
+              <li key={choice} className="env-signin-item">
+                <label className="env-signin-check">
+                  <input
+                    type="radio"
+                    name={`${formId}-profile`}
+                    checked={profile === choice}
+                    onChange={() => { setProfile(choice); if (choice === 'locked') setAllowTun(false); }}
+                  />
+                  <span className="env-signin-main">
+                    <strong>{t(choice === 'standard' ? 'environments.sandbox.profileStandard' : 'environments.sandbox.profileLocked')}</strong>
+                    <span className="env-note">{t(choice === 'standard' ? 'environments.sandbox.profileStandardHint' : 'environments.sandbox.profileLockedHint')}</span>
+                  </span>
+                </label>
+              </li>
+            ))}
+          </ul>
+          <label className={`env-signin-check env-tun-check${profile === 'locked' ? ' is-disabled' : ''}`}>
+            <input
+              type="checkbox"
+              checked={profile === 'standard' && allowTun}
+              disabled={profile === 'locked'}
+              onChange={event => setAllowTun(event.target.checked)}
+            />
+            <span className="env-signin-main">
+              <strong>{t('environments.sandbox.allowTunLabel')}</strong>
+              <span className="env-note">{t('environments.sandbox.allowTunHint')}</span>
+            </span>
+          </label>
+        </fieldset>
+
+        {!hostMounts && <p className="env-note">{t('environments.sandbox.remoteMountsDisabled')}</p>}
+        {hostMounts && <fieldset className="env-simple-section" disabled={isBusy}>
           <legend>{t('environments.create.mountsLabel')}</legend>
-          {!threadId && workspaces.length > 1 && (
-            <label className="env-simple-field">
-              <span>{t('environments.create.workspaceLabel')}</span>
-              <Select
-                aria-label={t('environments.create.workspaceLabel')}
-                value={activeWorkspace?.id ?? ''}
-                disabled={isBusy}
-                onValueChange={setWorkspaceId}
-                options={workspaces.map(w => ({ value: w.id, label: w.label }))}
-              />
-            </label>
-          )}
-          {shownWorkspacePath && (
-            <div className="env-mount-default-row">
-              <PathChip path={shownWorkspacePath} label={et('copyAbsolutePath')} />
-              <Tag tone="neutral">{t('environments.create.workspaceMountNote')}</Tag>
-            </div>
-          )}
+          <p className="env-note">{t('environments.sandbox.mountsHint')}</p>
           {mounts.length > 0 && (
             <ul className="env-mount-list">
               {mounts.map(item => (
@@ -544,9 +568,9 @@ export function CreateEnvironmentDialog({
             <FolderPlus aria-hidden="true" />
             {t('environments.create.addDirectory')}
           </button>
-        </fieldset>
+        </fieldset>}
 
-        <fieldset className="env-simple-section" disabled={isBusy}>
+        {hostMounts && <fieldset className="env-simple-section" disabled={isBusy}>
           <legend>
             <KeyRound size={13} aria-hidden="true" />
             {t('environments.create.signInLabel')}
@@ -679,7 +703,38 @@ export function CreateEnvironmentDialog({
               })}
             </ul>
           )}
+        </fieldset>}
+
+        <fieldset className="env-simple-section" disabled={isBusy}>
+          <legend>{t('environments.sandbox.relaySectionLabel')}</legend>
+          <p className="env-note">{t('environments.sandbox.relaySectionHint')}</p>
+          <label className="env-simple-field">
+            <span className="sr-only">{t('environments.sandbox.relayCommandLabel')}</span>
+            <textarea
+              className="relay-input env-relay-command"
+              rows={3}
+              spellCheck={false}
+              autoComplete="off"
+              value={relayCommand}
+              aria-invalid={relayInvalid || undefined}
+              placeholder={t('environments.sandbox.relayCommandPlaceholder')}
+              onChange={event => { setRelayCommand(event.target.value); setLocalError(null); }}
+            />
+          </label>
+          {relaySetup ? (
+            <p className="env-mount-status env-ok" role="status">
+              <Check size={13} aria-hidden="true" />
+              <span>{t(relaySetup.accountKey ? 'environments.sandbox.relayParsedBound' : 'environments.sandbox.relayParsed', { value1: new URL(relaySetup.relayServerUrl).host })}</span>
+            </p>
+          ) : relayInvalid ? (
+            <p className="env-mount-status is-invalid" role="status">{t('environments.sandbox.relayCommandInvalid')}</p>
+          ) : null}
         </fieldset>
+
+        <label className="env-signin-check">
+          <input type="checkbox" checked={startNow} disabled={isBusy} onChange={event => setStartNow(event.target.checked)} />
+          <span className="env-signin-main"><strong>{t('environments.sandbox.startImmediately')}</strong></span>
+        </label>
       </form>
       <EnvironmentConfirmation
         open={allowTarget !== null}

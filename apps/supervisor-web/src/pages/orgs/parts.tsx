@@ -1,8 +1,27 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { Ban, CircleAlert, Hourglass, Lock, Snowflake, ShieldAlert, type LucideIcon } from 'lucide-react';
+import { Ban, CheckCircle2, CircleAlert, Hourglass, Lock, Snowflake, ShieldAlert, type LucideIcon } from 'lucide-react';
 import type { ReactNode } from 'react';
 import type { OrgStateName } from '../../lib/orgApi';
 import type { ProjectRole } from '../../lib/orgProtocol';
+
+/** 1–2 uppercase characters (or first CJK character) for an org monogram or user avatar. */
+export function monogramOf(name: string) {
+  const trimmed = name.trim();
+  if (!trimmed) return '?';
+  const chars = [...trimmed];
+  if (chars[0] && /[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(chars[0])) return chars[0];
+  const words = trimmed.split(/[\s._-]+/).filter(Boolean);
+  if (words.length >= 2) return `${[...words[0]!][0] ?? ''}${[...words[1]!][0] ?? ''}`.toUpperCase();
+  return chars.slice(0, 2).join('').toUpperCase();
+}
+
+export function OrgMonogram({ name, size = 'md' }: { name: string; size?: 'sm' | 'md' }) {
+  return <span className={`orgs-monogram${size === 'sm' ? ' is-sm' : ''}`} aria-hidden="true">{monogramOf(name)}</span>;
+}
+
+export function UserAvatar({ name, size = 'md' }: { name: string; size?: 'sm' | 'md' }) {
+  return <span className={`orgs-avatar${size === 'sm' ? ' is-sm' : ''}`} aria-hidden="true">{monogramOf(name)}</span>;
+}
 
 export function OrgRoleChip({ role }: { role: 'admin' | 'member' | null }) {
   useI18n();
@@ -10,15 +29,18 @@ export function OrgRoleChip({ role }: { role: 'admin' | 'member' | null }) {
   return <span className="orgs-chip" data-role={role}>{translate(role === 'admin' ? 'orgs.roleAdmin' : 'orgs.roleMember')}</span>;
 }
 
-const STATE: Partial<Record<OrgStateName, { icon: LucideIcon; label: 'orgs.stateFrozen' | 'orgs.stateClosed' | 'orgs.stateDisabled' | 'orgs.stateAwaitingGenesis' }>> = {
+const STATE: Record<OrgStateName, { icon: LucideIcon; label: 'orgs.stateActive' | 'orgs.stateFrozen' | 'orgs.stateClosed' | 'orgs.stateDisabled' | 'orgs.stateAwaitingGenesis' }> = {
+  active: { icon: CheckCircle2, label: 'orgs.stateActive' },
   frozen: { icon: Snowflake, label: 'orgs.stateFrozen' },
   closed: { icon: Lock, label: 'orgs.stateClosed' },
   disabled: { icon: Ban, label: 'orgs.stateDisabled' },
   awaitingGenesis: { icon: Hourglass, label: 'orgs.stateAwaitingGenesis' },
 };
-/** An org's state other than active: a shape and its word, never colour alone. */
-export function OrgStateBadge({ state }: { state: OrgStateName }) {
+
+/** An org's state: a shape and its word, never colour alone. Pass `showActive` for cards/headers. */
+export function OrgStateBadge({ state, showActive = false }: { state: OrgStateName; showActive?: boolean }) {
   useI18n();
+  if (state === 'active' && !showActive) return null;
   const entry = STATE[state];
   if (!entry) return null;
   const Icon = entry.icon;

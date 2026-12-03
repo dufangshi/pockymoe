@@ -292,7 +292,7 @@ belong to their owner), in local mode those of this device.
 
 - Where it lives:
   - **Thread right dock** (`ThreadInspector.tsx`): inside any owned thread,
-    Schedules shares the right dock with **Git** and **Isolated environments**
+    Schedules shares the right dock with **Git**
     behind a single rail entry (**Thread panel**, which reopens the last-used of
     the three views, defaulting to Git, and closes when pressed again) and a
     three-way header view switch with icons, names, tooltips, `aria-pressed`,

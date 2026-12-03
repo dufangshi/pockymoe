@@ -1,6 +1,7 @@
 import { DevicesPageTabs, UnprotectedDevicesButton } from './DevicesNavigation';
 import { useAccountShareAttention } from '../../components/sharedAccess/useAccountShareAttention';
 import { sharedItems } from '../../components/sharedAccess/model';
+import { orgAttention, useOrgList } from '../../pages/orgs/useOrgs';
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, ArrowRight, CheckCircle2, Monitor, RefreshCw, Timer } from 'lucide-react';
@@ -14,7 +15,8 @@ import { usePendingProtection } from '../../components/DeviceSetupProgress';
 import { deviceActions, type DeviceManageAction } from '../../components/managed/deviceActions';
 import { ManagedObjectMenu } from '../../components/managed/ManagedObjectMenu';
 import { DeviceProjectsPanel } from '../../components/projects/DeviceProjectsPanel';
-import { ProjectDevicesList } from '../../components/projects/ProjectDevicesList';
+import { OrgDevicesList, ProjectDevicesList } from '../../components/projects/ProjectDevicesList';
+import { SiteInboxTrigger } from '../../components/inbox/SiteInboxTrigger';
 import { useDeviceActionHost } from '../../components/managed/useDeviceActionHost';
 import { fetchAgentIsolation } from '../../lib/api';
 import { prefetchDeviceSettings } from '../../lib/deviceSettingsPrefetch';
@@ -56,6 +58,7 @@ export interface DevicesPageProps { onRevealDevice?(deviceId: string): void }
 export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   const { t } = useI18n();
   const { portal, attention } = useAccountShareAttention();
+  const { data: orgList } = useOrgList();
   const index = useDesktopSelector(index => index);
   const store = useDesktopStore();
   const navigate = useNavigate();
@@ -315,14 +318,16 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
     </div>);
   }
 
-  const tabs = <DevicesPageTabs devices={devices.length} shared={sharedItems(portal, 'in').length + sharedItems(portal, 'out').length} pending={attention.size} />;
+  const tabs = <DevicesPageTabs devices={devices.length} shared={sharedItems(portal, 'in').length + sharedItems(portal, 'out').length} pending={attention.size} orgs={orgList?.orgs.length} orgsWaiting={orgAttention(orgList)} />;
   if (params.get('tab') === 'shared') return <div className="pd-page" data-testid="desktop-devices">{tabs}<DeviceManagement sharingOnly /></div>;
   return colours(<div className="pd-page" data-page="devices" data-testid="desktop-devices">
     {tabs}
     <div role="tabpanel" id="devices-page-panel-devices" aria-labelledby="devices-page-tab-devices">
-    <header className="pd-page-header"><h1>{t('desktopDevices.devices')}</h1><span className="pd-device-count" title={t('desktopDevices.deviceCount', { online: devices.filter(d => d.connected).length, total: devices.length })}>{devices.filter(d => d.connected).length}/{devices.length}</span>{statsControlsInHeader && scoped.length ? <>{scopeControl}{rangeControls}</> : null}<div className="pd-header-actions"><UnprotectedDevicesButton devices={portal?.devices ?? []} /><UpdateAllDevicesButton ownedDevices={ownedBatchDevices} classification={batch.classification} checking={batch.checking} checkedAt={batch.checkedAt} run={batch.run} onOpenDialog={() => { setUpdateAllOpen(true); void batch.recheckAll(); }} onFocusSummary={() => { document.getElementById('pd-batch-update-summary')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }} onCheckAgain={() => { void batch.recheckAll(); }} /><button aria-controls="add-device-form" className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button>{nameSaved ? <span role="status">{t('desktopDevices.nameSaved')}</span> : null}{statusInfo}{refreshButton}</div></header>
+    <header className="pd-page-header"><h1>{t('desktopDevices.devices')}</h1><span className="pd-device-count" title={t('desktopDevices.deviceCount', { online: devices.filter(d => d.connected).length, total: devices.length })}>{devices.filter(d => d.connected).length}/{devices.length}</span>{statsControlsInHeader && scoped.length ? <>{scopeControl}{rangeControls}</> : null}<div className="pd-header-actions"><SiteInboxTrigger mode="permanent" /><UnprotectedDevicesButton devices={portal?.devices ?? []} /><UpdateAllDevicesButton ownedDevices={ownedBatchDevices} classification={batch.classification} checking={batch.checking} checkedAt={batch.checkedAt} run={batch.run} onOpenDialog={() => { setUpdateAllOpen(true); void batch.recheckAll(); }} onFocusSummary={() => { document.getElementById('pd-batch-update-summary')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }} onCheckAgain={() => { void batch.recheckAll(); }} /><button aria-controls="add-device-form" className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button>{nameSaved ? <span role="status">{t('desktopDevices.nameSaved')}</span> : null}{statusInfo}{refreshButton}</div></header>
     <BatchUpdateSummary run={batch.run} onRetryFailed={() => batch.retryDevices()} onDismiss={batch.dismissSummary} />
     <section className="pd-device-grid" aria-label={t('desktopDevices.overview')}>{devices.map(d => card(d))}{!devices.length && index.hydrated && !index.refreshing ? <div className="pd-empty"><Monitor size={28} /><h2>{t('desktopDevices.noDevices')}</h2><p>{t('desktopDevices.noDevicesHint')}</p>{/* An empty list offers its first step, as the workspace list does. */}<button className="relay-button-primary pd-add-device" onClick={management.add}>{t('devices.addDevice')}</button></div> : null}</section>
+    {/* Regular devices reached directly through organizations. */}
+    <OrgDevicesList entries={index.orgDevices} />
     {/* Devices of others the account reaches through projects, each via its project (issue #193). */}
     <ProjectDevicesList entries={index.projectDevices} />
     {/* A phone shows its devices first; the account's statistics fold away below them (issue #115). */}
@@ -350,7 +355,7 @@ function useIsolated(device: DesktopDevice | undefined, revision: number) {
 /**
  * Everything about one device, in the settings window's own layout: its name,
  * connection and isolation, then its Supervisor, Harnesses, upstreams, resources,
- * isolated environments and workspace defaults, all acting on this device. The
+ * persistent sandboxes and workspace defaults, all acting on this device. The
  * section is in the address (`?section=`), so a link opens it.
  */
 function DeviceSettingsTab({ deviceId, online, onRenamed }: { deviceId: string; online: boolean; onRenamed: () => void }) {

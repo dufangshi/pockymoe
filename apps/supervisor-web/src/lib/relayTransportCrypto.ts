@@ -251,8 +251,9 @@ async function keyFor(
         code?: string;
         message?: string;
       } | null;
-      if (reportSharePendingBody(failure))
-        throw new TransportError('share_pending', failure?.message ?? translate("workbench.deviceAccessLost"), response.status);
+      const waiting = reportSharePendingBody(failure);
+      if (waiting)
+        throw new TransportError(waiting.invitation ? 'share_invitation_pending' : 'share_pending', failure?.message ?? translate("workbench.deviceAccessLost"), response.status);
       if (
         response.status === 503 &&
         failure?.code === 'service_unavailable' &&

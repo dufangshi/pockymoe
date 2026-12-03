@@ -7,6 +7,7 @@ import { fetchCheckpoints, fetchThreadGitDiff, type TurnCheckpoint } from '../li
 import { buildTurnChangesSource } from '../components/git/turnChanges';
 import { RewindDialog } from '../components/git/RewindDialog';
 import { RelayUserMenu } from '../components/RelayUserMenu';
+import { SiteInboxTrigger } from '../components/inbox/SiteInboxTrigger';
 import { useRetainedRouteActive } from '../desktop/context';
 import { getThreadCaches, hasPreparedThread, rememberThreadDetail, setPinnedThreadCacheKeys } from './threadCaches';
 import { useDesktopSurface, useDesktopWorkbench } from '../desktop/context';
@@ -15,6 +16,7 @@ import { useBrowserStateKey } from '../lib/browserStateScope';
 import { TRANSCRIPT_PREFERENCE_EVENT } from '../lib/transcriptPreferences';
 import { SupervisorHeartbeat, SUPERVISOR_HEARTBEAT_TIMEOUT_MS } from '../lib/supervisorHeartbeat';
 import { appUrl } from '../lib/webBase';
+import { devicesHref } from '../lib/devicesRoute';
 import { workbenchUrls } from '../lib/workbenchUrls';
 import { HostFeatureGate, useHostScope, UnscopedOnly } from '../lib/hostCapabilities';
 import { takeThreadAutoSend, useThreadDrafts, useThreadDraftTitle } from './useThreadDrafts';
@@ -200,7 +202,6 @@ import {
   currentThreadHref,
   threadHref,
   currentThreadsHref,
-  currentWorkspacesHref,
   relayDeviceIdFromPath,
   threadIdFromPath,
   workspacesHref,
@@ -1215,7 +1216,7 @@ export function ThreadDetailPage() {
     return () => controller.abort();
   }, [detail?.thread.id, detail?.thread.updatedAt, relayRouteDeviceId, relayThreadReadsLinkedFiles]);
   const gitOpenFileRef = useRef<((path: string) => void) | null>(null);
-  // Git, isolation, schedules and DSH console dock at the right of the conversation (ThreadInspector).
+  // Git, schedules and DSH console dock at the right of the conversation (ThreadInspector).
   const gitDeviceOffline = Boolean((indexedDevice && !indexedDevice.connected) || realtimeConnection.status === 'offline');
   const openPrimaryDshConsoleAction = useCallback(async () => {
     if (!detail?.thread.id) throw new Error(translate('settings.dshConsoleUnavailable'));
@@ -1236,7 +1237,7 @@ export function ThreadDetailPage() {
     onReviewQuote: quote => gitQuoteScope.current?.insert(quote) ?? false,
     onOpenFile: path => gitOpenFileRef.current?.(path),
     thread: detail?.thread, deviceId: relayRouteDeviceId, deviceOffline: gitDeviceOffline, deviceLabel, canManage: relayThreadIsOwner,
-    gitAvailable: !hostScope && relayThreadReadsLinkedFiles, isolationAvailable: !hostScope,
+    gitAvailable: !hostScope && relayThreadReadsLinkedFiles,
     schedulesAvailable: !hostScope && relayThreadIsOwner,
     dshConsoleAvailable: !hostScope && relayThreadIsOwner && detail?.thread.agentId === 'deepseek',
     openDshConsoleAction: openPrimaryDshConsoleAction,
@@ -4608,7 +4609,7 @@ export function ThreadDetailPage() {
     },
     [navigate, routeKey],
   );
-  const workspaceReturnHref = appUrl(desktopSurface ? '/' : currentWorkspacesHref());
+  const workspaceReturnHref = appUrl(relayModeActive() ? devicesHref() : '/workspaces');
   // A failed turn's error sits behind a mark on its prompt, not again above the thread.
   const pageError = loading ? null : error ?? detail?.thread.lastError ?? null;
   const errorOnPrompt = pageError !== null && (
@@ -4696,7 +4697,7 @@ export function ThreadDetailPage() {
       restrictedNavigation={Boolean(hostScope)}
       scopedSettings={Boolean(hostScope)}
       deviceMonitor={hostScope ? <OpenFullPageButton /> : desktopSurface || !phoneWidth ? <TourLauncherButton /> : <><DeviceMonitor key={relayRouteDeviceId ?? 'local'} /><TourLauncherButton /></>}
-      workbench={workbenchUrls({ ...workbenchNavigation, ...desktopWorkbench, openingKey: openingThread?.key ?? null, openingActive: Boolean(openingThread), ...(sidebarDevice ? { sidebarFooter: sidebarDevice } : {}), ...(sidebarSwitcher ? { sidebarHeader: sidebarSwitcher } : {}), panels: {
+      workbench={workbenchUrls({ ...workbenchNavigation, ...desktopWorkbench, ...(relayModeActive() && !hostScope ? { inboxSlot: <SiteInboxTrigger mode="dynamic" /> } : {}), openingKey: openingThread?.key ?? null, openingActive: Boolean(openingThread), ...(sidebarDevice ? { sidebarFooter: sidebarDevice } : {}), ...(sidebarSwitcher ? { sidebarHeader: sidebarSwitcher } : {}), panels: {
         deviceLabel,
         workspaceLabel: detail?.workspace.label ?? openingMeta.workspaceLabel ?? workbenchNavigation.workspacePath,
         primaryTitle: detail?.thread.title ?? openingMeta.title ?? translate('workbench.openingThread'),

@@ -1,22 +1,32 @@
-//! Harness sign-in mount discovery and expansion built on `CredentialMountProposal`.
+//! Host AI harness sign-in mount discovery and expansion for persistent
+//! Dokploy sandboxes (both standalone and org).
 //! Only inspects filesystem metadata (never reads secret file bodies).
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
 use anyhow::{bail, ensure, Context, Result};
 use pockymoe_protocol::{
-    CredentialMountProposal, CredentialMountPurpose, EnvironmentAuthMode,
-    EnvironmentAuthentication, EnvironmentSignInMountDto, HarnessSignInOptionDto, SignInPickSpec,
+    CredentialMountPurpose, EnvironmentSignInMountDto, HarnessSignInOptionDto, SignInPickSpec,
 };
 
-use super::requests::inspect_credential_tree;
+use super::storage::inspect_credential_tree;
+
+/// Resolved host-to-container bind mount for one selected AI harness sign-in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSignInMount {
+    pub harness: String,
+    pub source: String,
+    pub target: String,
+    pub read_only: bool,
+    pub purpose: CredentialMountPurpose,
+    pub environment: BTreeMap<String, String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct ExpandedSignIns {
-    pub authentication: EnvironmentAuthentication,
-    pub credential_mounts: Vec<CredentialMountProposal>,
+    pub mounts: Vec<ResolvedSignInMount>,
     pub summary: Vec<EnvironmentSignInMountDto>,
 }
 
@@ -146,44 +156,8 @@ fn option_for_harness(
             "claudeNative",
         ),
         "antigravity" => antigravity_option(home, id, name, antigravity_file_storage),
-        "cursor" => HarnessSignInOptionDto {
-            id: id.into(),
-            name: name.into(),
-            installed: true,
-            supported: false,
-            available: false,
-            source_path: display_dir,
-            target_path: None,
-            read_only_sufficient: false,
-            read_only_mode: false,
-            read_only_option_available: false,
-            read_only_source_path: None,
-            read_only_target_path: None,
-            environment_variables: vec![],
-            egress_hosts: vec![],
-            in_default_image: false,
-            note_key: "cursorKeyring".into(),
-            detail: None,
-        },
-        "copilot" => HarnessSignInOptionDto {
-            id: id.into(),
-            name: name.into(),
-            installed: true,
-            supported: false,
-            available: false,
-            source_path: display_dir,
-            target_path: None,
-            read_only_sufficient: false,
-            read_only_mode: false,
-            read_only_option_available: false,
-            read_only_source_path: None,
-            read_only_target_path: None,
-            environment_variables: vec![],
-            egress_hosts: vec![],
-            in_default_image: false,
-            note_key: "copilotKeyring".into(),
-            detail: None,
-        },
+        "cursor" => unsupported_keyring_option(id, name, display_dir, "cursorKeyring"),
+        "copilot" => unsupported_keyring_option(id, name, display_dir, "copilotKeyring"),
         "github" => generic_dir_option(
             id,
             name,
@@ -249,29 +223,37 @@ fn option_for_harness(
             "opencodeFile",
             CredentialMountPurpose::Generic,
         ),
-        _ => HarnessSignInOptionDto {
-            id: id.into(),
-            name: name.into(),
-            installed: true,
-            supported: false,
-            available: false,
-            source_path: display_dir,
-            target_path: None,
-            read_only_sufficient: false,
-            read_only_mode: false,
-            read_only_option_available: false,
-            read_only_source_path: None,
-            read_only_target_path: None,
-            environment_variables: vec![],
-            egress_hosts: vec![],
-            in_default_image: false,
-            note_key: "unsupportedHarnessSignIn".into(),
-            detail: None,
-        },
+        _ => unsupported_keyring_option(id, name, display_dir, "unsupportedHarnessSignIn"),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn unsupported_keyring_option(
+    id: &str,
+    name: &str,
+    display_dir: Option<String>,
+    note_key: &str,
+) -> HarnessSignInOptionDto {
+    HarnessSignInOptionDto {
+        id: id.into(),
+        name: name.into(),
+        installed: true,
+        supported: false,
+        available: false,
+        source_path: display_dir,
+        target_path: None,
+        read_only_sufficient: false,
+        read_only_mode: false,
+        read_only_option_available: false,
+        read_only_source_path: None,
+        read_only_target_path: None,
+        environment_variables: vec![],
+        egress_hosts: vec![],
+        in_default_image: false,
+        note_key: note_key.into(),
+        detail: None,
+    }
+}
+
 fn antigravity_option(
     home: &Path,
     id: &str,
@@ -284,11 +266,6 @@ fn antigravity_option(
     if let Some(file) = ro_file {
         let source = file.to_string_lossy().into_owned();
         let target = crate::antigravity_auth::CONTAINER_TOKEN_TARGET.to_owned();
-        // Single read-only file mount: agy's savingTokenSource keeps refreshed
-        // access tokens in memory even if persisting back to disk fails, Google
-        // refresh tokens do not rotate, and mounting only the token file avoids
-        // exposing host conversations or the cli.log symlink inside
-        // ~/.gemini/antigravity-cli.
         return HarnessSignInOptionDto {
             id: id.into(),
             name: name.into(),
@@ -330,25 +307,12 @@ fn antigravity_option(
             detail: Some("missing".into()),
         };
     }
-    HarnessSignInOptionDto {
-        id: id.into(),
-        name: name.into(),
-        installed: true,
-        supported: false,
-        available: false,
-        source_path: Some(expected_token.to_string_lossy().into_owned()),
-        target_path: None,
-        read_only_sufficient: false,
-        read_only_mode: false,
-        read_only_option_available: false,
-        read_only_source_path: None,
-        read_only_target_path: None,
-        environment_variables: vec![],
-        egress_hosts: vec![],
-        in_default_image: false,
-        note_key: "antigravityKeyring".into(),
-        detail: None,
-    }
+    unsupported_keyring_option(
+        id,
+        name,
+        Some(expected_token.to_string_lossy().into_owned()),
+        "antigravityKeyring",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -371,10 +335,6 @@ fn native_harness_option(
     let dir_usable = canonical_dir.is_some() && dir_tree_err.is_none();
     let file_usable = ro_file.is_some();
     let available = dir_usable || file_usable;
-    // Prefer the read-only single-file slot by default when available: session
-    // files still go to writable `/pockymoe/state/<tool>`, multiple environments
-    // can share the sign-in without an exclusive write lock, and host runtime
-    // sockets inside `~/.codex` / `~/.claude` do not block creation.
     let default_ro = file_usable;
     let detail = if canonical_dir.is_none() {
         Some("missing".into())
@@ -457,21 +417,29 @@ fn generic_dir_option(
     }
 }
 
-/// Expand simplified harness sign-in picks into exact `CredentialMountProposal`s
-/// and `EnvironmentAuthentication`.
+/// Expand simplified harness sign-in picks into validated container bind mounts
+/// and matching container environment variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
+/// `GH_CONFIG_DIR`, `GEMINI_CLI_HOME`, `DSH_HOME`, etc.).
 pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<ExpandedSignIns> {
-    let mut authentication = EnvironmentAuthentication::default();
-    let mut credential_mounts = Vec::new();
+    ensure!(
+        picks.len() <= 16,
+        "at most 16 harness sign-in mounts are supported"
+    );
+    let mut mounts = Vec::new();
     let mut summary = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
 
     for pick in picks {
-        let harness = pick.harness.trim().to_ascii_lowercase();
+        let normalized = match pick.harness.trim().to_ascii_lowercase().as_str() {
+            "gh" => "github".to_owned(),
+            "dsh" => "deepseek".to_owned(),
+            other => other.to_owned(),
+        };
         ensure!(
-            seen.insert(harness.clone()),
-            "duplicate sign-in mount selection: {harness}"
+            seen.insert(normalized.clone()),
+            "duplicate sign-in mount selection: {normalized}"
         );
-        match harness.as_str() {
+        match normalized.as_str() {
             "antigravity" => {
                 let token = crate::antigravity_auth::token_file_path_for_home(home);
                 let file = canonical_existing_file(&token)
@@ -485,13 +453,16 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                 );
                 let source = file.to_string_lossy().into_owned();
                 let target = crate::antigravity_auth::CONTAINER_TOKEN_TARGET.to_owned();
-                authentication.antigravity = EnvironmentAuthMode::NativeFile;
-                credential_mounts.push(CredentialMountProposal {
+                mounts.push(ResolvedSignInMount {
+                    harness: "antigravity".into(),
                     source: source.clone(),
                     target: target.clone(),
                     read_only: true,
                     purpose: CredentialMountPurpose::Antigravity,
-                    environment: BTreeMap::new(),
+                    environment: BTreeMap::from([(
+                        crate::antigravity_auth::FORCE_FILE_STORAGE_ENV.into(),
+                        "true".into(),
+                    )]),
                 });
                 summary.push(EnvironmentSignInMountDto {
                     harness: "antigravity".into(),
@@ -528,6 +499,7 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                         true,
                     )
                 } else {
+                    inspect_credential_tree(&canonical_dir, CredentialMountPurpose::Codex)?;
                     (
                         canonical_dir.to_string_lossy().into_owned(),
                         "/credentials/codex".to_owned(),
@@ -535,8 +507,8 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                         false,
                     )
                 };
-                authentication.codex = EnvironmentAuthMode::NativeFile;
-                credential_mounts.push(CredentialMountProposal {
+                mounts.push(ResolvedSignInMount {
+                    harness: "codex".into(),
                     source: source.clone(),
                     target: target.clone(),
                     read_only,
@@ -574,6 +546,7 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                         true,
                     )
                 } else {
+                    inspect_credential_tree(&canonical_dir, CredentialMountPurpose::Claude)?;
                     (
                         canonical_dir.to_string_lossy().into_owned(),
                         "/credentials/claude".to_owned(),
@@ -581,8 +554,8 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                         false,
                     )
                 };
-                authentication.claude = EnvironmentAuthMode::NativeFile;
-                credential_mounts.push(CredentialMountProposal {
+                mounts.push(ResolvedSignInMount {
+                    harness: "claude".into(),
                     source: source.clone(),
                     target: target.clone(),
                     read_only,
@@ -596,14 +569,16 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                     read_only,
                 });
             }
-            "github" | "gh" => {
+            "github" => {
                 let dir = harness_dir(home, "github").context("gh config dir unavailable")?;
                 let canonical_dir = canonical_existing_dir(&dir)
                     .context("GitHub CLI directory (~/.config/gh) does not exist on this device")?;
+                inspect_credential_tree(&canonical_dir, CredentialMountPurpose::Github)?;
                 let source = canonical_dir.to_string_lossy().into_owned();
                 let target = "/credentials/gh".to_owned();
                 let read_only = pick.read_only.unwrap_or(true);
-                credential_mounts.push(CredentialMountProposal {
+                mounts.push(ResolvedSignInMount {
+                    harness: "github".into(),
                     source: source.clone(),
                     target: target.clone(),
                     read_only,
@@ -618,17 +593,18 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                 });
             }
             "gemini" | "grok" | "deepseek" | "opencode" => {
-                let dir =
-                    harness_dir(home, &harness).context("harness config directory unavailable")?;
+                let dir = harness_dir(home, &normalized)
+                    .context("harness config directory unavailable")?;
                 let canonical_dir = canonical_existing_dir(&dir).with_context(|| {
                     format!(
-                        "{harness} sign-in directory ({}) does not exist on this device",
+                        "{normalized} sign-in directory ({}) does not exist on this device",
                         dir.display()
                     )
                 })?;
+                inspect_credential_tree(&canonical_dir, CredentialMountPurpose::Generic)?;
                 let source = canonical_dir.to_string_lossy().into_owned();
                 let read_only = pick.read_only.unwrap_or(false);
-                let (target, env_key, env_value) = match harness.as_str() {
+                let (target, env_key, env_value) = match normalized.as_str() {
                     "gemini" => (
                         "/credentials/gemini/.gemini".to_owned(),
                         "GEMINI_CLI_HOME",
@@ -651,7 +627,8 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                     ),
                     _ => unreachable!(),
                 };
-                credential_mounts.push(CredentialMountProposal {
+                mounts.push(ResolvedSignInMount {
+                    harness: normalized.clone(),
                     source: source.clone(),
                     target: target.clone(),
                     read_only,
@@ -659,7 +636,7 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                     environment: BTreeMap::from([(env_key.into(), env_value)]),
                 });
                 summary.push(EnvironmentSignInMountDto {
-                    harness,
+                    harness: normalized,
                     source,
                     target,
                     read_only,
@@ -669,11 +646,7 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
         }
     }
 
-    Ok(ExpandedSignIns {
-        authentication,
-        credential_mounts,
-        summary,
-    })
+    Ok(ExpandedSignIns { mounts, summary })
 }
 
 #[cfg(test)]
@@ -693,8 +666,6 @@ mod tests {
         assert!(!options[0].available);
         assert_eq!(options[0].note_key, "antigravityKeyring");
 
-        // When file mode is enabled but no token file exists yet, it is supported
-        // but unavailable (missingOnHost) instead of keyring-only.
         let file_mode_options = discover_for_installed_with_options(
             dir.path(),
             &[("antigravity".into(), "Google Antigravity".into())],
@@ -715,39 +686,17 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("antigravity-oauth-token"), "unexpected: {err}");
-        assert!(err.contains("Google Antigravity"), "unexpected: {err}");
     }
 
     #[test]
-    fn antigravity_token_file_expands_to_read_only_single_file_mount_and_rejects_rw() {
+    fn antigravity_token_file_expands_to_read_only_single_file_mount_with_env_var() {
         let dir = tempfile::tempdir().unwrap();
         let agy_dir = dir.path().join(".gemini/antigravity-cli");
         std::fs::create_dir_all(&agy_dir).unwrap();
         let token = agy_dir.join(crate::antigravity_auth::TOKEN_FILE_NAME);
         std::fs::write(&token, r#"{"refresh_token":"placeholder"}"#).unwrap();
-        // Host agy directories normally contain a cli.log symlink; single-file
-        // mounting must ignore sibling symlinks and host conversation files.
         #[cfg(unix)]
         std::os::unix::fs::symlink("/tmp/nonexistent-agy.log", agy_dir.join("cli.log")).unwrap();
-
-        for file_mode_enabled in [false, true] {
-            let options = discover_for_installed_with_options(
-                dir.path(),
-                &[("antigravity".into(), "Google Antigravity".into())],
-                file_mode_enabled,
-            );
-            assert_eq!(options.len(), 1);
-            assert!(options[0].supported);
-            assert!(options[0].available);
-            assert!(options[0].read_only_sufficient);
-            assert!(options[0].read_only_mode);
-            assert!(!options[0].read_only_option_available);
-            assert_eq!(options[0].note_key, "antigravityNative");
-            assert_eq!(
-                options[0].target_path.as_deref(),
-                Some(crate::antigravity_auth::CONTAINER_TOKEN_TARGET)
-            );
-        }
 
         let expanded = expand_sign_in_picks(
             dir.path(),
@@ -757,21 +706,22 @@ mod tests {
             }],
         )
         .unwrap();
-        assert_eq!(
-            expanded.authentication.antigravity,
-            EnvironmentAuthMode::NativeFile
-        );
-        assert_eq!(expanded.credential_mounts.len(), 1);
-        let mount = &expanded.credential_mounts[0];
+        assert_eq!(expanded.mounts.len(), 1);
+        let mount = &expanded.mounts[0];
         assert!(mount.read_only);
         assert_eq!(mount.purpose, CredentialMountPurpose::Antigravity);
         assert_eq!(
             mount.target,
             crate::antigravity_auth::CONTAINER_TOKEN_TARGET
         );
-        assert!(mount.environment.is_empty());
+        assert_eq!(
+            mount
+                .environment
+                .get(crate::antigravity_auth::FORCE_FILE_STORAGE_ENV)
+                .map(String::as_str),
+            Some("true")
+        );
 
-        // Writable mounting is never permitted for Antigravity.
         let rw_err = expand_sign_in_picks(
             dir.path(),
             &[SignInPickSpec {
@@ -785,14 +735,19 @@ mod tests {
     }
 
     #[test]
-    fn codex_and_claude_expand_both_writable_dir_and_read_only_single_file() {
+    fn codex_claude_gh_and_dsh_expand_with_matching_env_vars() {
         let dir = tempfile::tempdir().unwrap();
         let codex = dir.path().join(".codex");
         let claude = dir.path().join(".claude");
-        std::fs::create_dir_all(&codex).unwrap();
-        std::fs::create_dir_all(&claude).unwrap();
+        let gh = dir.path().join(".config/gh");
+        let dsh = dir.path().join(".dsh");
+        for p in [&codex, &claude, &gh, &dsh] {
+            std::fs::create_dir_all(p).unwrap();
+        }
         std::fs::write(codex.join("auth.json"), "{}").unwrap();
         std::fs::write(claude.join(".credentials.json"), "{}").unwrap();
+        std::fs::write(gh.join("hosts.yml"), "github.com: {}\n").unwrap();
+        std::fs::write(dsh.join("config.json"), "{}").unwrap();
 
         let expanded = expand_sign_in_picks(
             dir.path(),
@@ -805,33 +760,45 @@ mod tests {
                     harness: "claude".into(),
                     read_only: None,
                 },
+                SignInPickSpec {
+                    harness: "gh".into(),
+                    read_only: None,
+                },
+                SignInPickSpec {
+                    harness: "dsh".into(),
+                    read_only: None,
+                },
             ],
         )
         .unwrap();
+        assert_eq!(expanded.mounts.len(), 4);
+        assert_eq!(expanded.mounts[0].target, "/credentials/codex");
+        assert!(!expanded.mounts[0].read_only);
         assert_eq!(
-            expanded.authentication.codex,
-            EnvironmentAuthMode::NativeFile
+            expanded.mounts[0].environment["CODEX_HOME"],
+            "/credentials/codex"
         );
         assert_eq!(
-            expanded.authentication.claude,
-            EnvironmentAuthMode::NativeFile
-        );
-        assert_eq!(expanded.credential_mounts.len(), 2);
-        assert_eq!(expanded.credential_mounts[0].target, "/credentials/codex");
-        assert!(!expanded.credential_mounts[0].read_only);
-        assert_eq!(
-            expanded.credential_mounts[1].target,
+            expanded.mounts[1].target,
             "/pockymoe/state/claude/.credentials.json"
         );
-        assert!(expanded.credential_mounts[1].read_only);
-        let discovered = discover_for_installed(
-            dir.path(),
-            &[
-                ("codex".into(), "OpenAI Codex".into()),
-                ("claude".into(), "Claude Code".into()),
-            ],
+        assert!(expanded.mounts[1].read_only);
+        assert_eq!(
+            expanded.mounts[1].environment["CLAUDE_CONFIG_DIR"],
+            "/pockymoe/state/claude"
         );
-        assert!(discovered.iter().all(|o| o.egress_hosts.is_empty()));
+        assert_eq!(expanded.mounts[2].target, "/credentials/gh");
+        assert!(expanded.mounts[2].read_only);
+        assert_eq!(
+            expanded.mounts[2].environment["GH_CONFIG_DIR"],
+            "/credentials/gh"
+        );
+        assert_eq!(expanded.mounts[3].target, "/credentials/deepseek");
+        assert!(!expanded.mounts[3].read_only);
+        assert_eq!(
+            expanded.mounts[3].environment["DSH_HOME"],
+            "/credentials/deepseek"
+        );
     }
 
     #[cfg(unix)]
@@ -861,10 +828,7 @@ mod tests {
             }],
         )
         .unwrap();
-        assert!(expanded.credential_mounts[0].read_only);
-        assert_eq!(
-            expanded.credential_mounts[0].target,
-            "/pockymoe/state/codex/auth.json"
-        );
+        assert!(expanded.mounts[0].read_only);
+        assert_eq!(expanded.mounts[0].target, "/pockymoe/state/codex/auth.json");
     }
 }

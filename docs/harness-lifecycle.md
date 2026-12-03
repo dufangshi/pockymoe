@@ -11,10 +11,9 @@ Codex app reports the thread as in use until the process exits.
 On Linux the CLI-hosted Supervisor places Host ACP and callback commands under a
 local subreaper guardian. The recorded root PID includes this guardian; it owns
 native/tool descendants and writes a private exit receipt only after reaping them.
-This lets an owner-approved [environment migration](environments.md) prove old
-writers ended across a Supervisor restart. A missing PID is not proof, and legacy
-recovering sessions without receipts cannot migrate automatically. The guardian
-is not an isolation environment.
+This lets stopping a command or terminal prove that its writers ended, also
+across a Supervisor restart. A missing PID is not proof. The guardian is not an
+isolation environment.
 
 The runtime records each load on its session (`acp/release.rs`); the
 Supervisor decides when to release (`service/harness_release.rs`).
@@ -162,10 +161,12 @@ reads.
 ## Worker processes
 
 On Linux every Host command, Git read, terminal and harness runs under a
-guardian, `pockymoe environment-worker host-run <id>` (or `host-shell`), which
+guardian, `pockymoe host-guardian run <id>` (or `shell`), which
 reaps its descendants and signs a receipt when they are gone
-(`execution/host_process.rs`). The guardian, like the managed-environment
-worker, is a child subreaper, so a program whose shell exits first becomes its
+(`execution/host_process.rs`, `execution/guardian.rs`). Guardians started by
+0.14.23 or earlier keep their old `environment-worker host-run|host-shell`
+command line, which an updated Supervisor still recognises when it stops them.
+The guardian is a child subreaper, so a program whose shell exits first becomes its
 child. While the command runs it reaps such adopted children once they exit, on
 `SIGCHLD` and at least once a second, each by its own PID and never the command
 it waits on, whose exit code it reports. Through 0.13.68 they stayed zombies until
@@ -262,45 +263,7 @@ settings, the scripted ACP release (`tests/fixtures/release_agent.py`) and
 process classification. `cargo test -p pockymoe-supervisor processes` and
 `thread_view` cover grants, the WebSocket message and the HTTP endpoints.
 
-## Isolated execution
-
-An environment-bound load uses the worker process domain instead of a host
-harness PID. Its session id, model/effort/health and capability caches include
-environment identity and generation. ACP subprocesses run without a PTY; native
-tools and image/project stdio MCP processes inherit the same namespaces. Host
-MCP registries are never serialized into an isolated ACP session.
-
-The worker is a Linux child subreaper. Cancellation/release signals that worker,
-which kills its process group and descendants, including reparented setsid and
-double-fork children, before removing its lifetime-checked cancellation record.
-ACP terminal commands and Web PTYs have their own worker domains. Terminal
-output retained on the Supervisor is bounded. Environment stop/rebuild/destroy
-releases every bound child harness and PTY, revokes its gateway capabilities,
-fences generation and waits for actual container cleanup. A transport timeout
-is an uncertain outcome; command and file-save journals do not automatically
-replay it.
-
-Environment limits are separate hard cgroup limits shared by its bound threads;
-the host load policy must not use a Docker client PID as harness memory. The
-Supervisor restart and observed container/daemon failure fence execution until
-explicit recovery. The owner starts/rebuilds the environment before resuming a
-thread. A new isolated thread has no native session at creation, so neither
-initialization nor a missing environment can fall back to the host. See
-[environment configuration and compatibility](environments.md).
-
-Changing a thread's execution binding takes an exclusive admission guard.
-Harness loads, hooks, commands, child creation and scoped file/CLI requests take
-read guards before choosing a backend; streaming file responses retain theirs
-until consumption or disconnect. A busy transition returns a conflict and does
-not switch a running command. Before acknowledging a successful switch, the
-Supervisor releases the old native session, terminates the old PTYs, revokes the
-old Host CLI identity and closes the old preview streams. New requests waiting
-for that switch choose the current backend after admission.
-
-Existing open child threads must be closed before changing the parent's binding.
-A historical child without its ancestor's environment cannot resume on Host;
-create a new child from the isolated parent. New children inherit before any
-initialization, and their creation holds the parent's admission guard.
+## Streaming
 
 ACP streaming updates use a bounded queue with backpressure: a full queue pauses
 stdio reading until the mux catches up, preserving update order without closing

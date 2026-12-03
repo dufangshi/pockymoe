@@ -42,7 +42,7 @@ export function ThreadProjectBadge({ access, deviceId, workspaceId }: { access: 
     });
     return () => { active = false; };
   }, [owner, deviceId, workspaceId]);
-  const via = access?.kind === 'shared' && access.via ? [{ projectId: access.via.projectId, projectName: access.via.projectName, orgName: access.via.orgName }] : [];
+  const via = access?.kind === 'shared' && access.via && 'projectId' in access.via ? [{ projectId: access.via.projectId, projectName: access.via.projectName, orgName: access.via.orgName }] : [];
   const badges = owner ? owned : via;
   if (!badges.length) return null;
   return <>{badges.map((b) => {
