@@ -649,6 +649,7 @@ impl Supervisor {
         thread: &str,
         input: &Value,
     ) -> Result<Value> {
+        self.ensure_owner_host_allowed(thread)?;
         let (_, mut repo) = self.source_repository(thread, input["workingCopyId"].as_str())?;
         let number = input["number"].as_u64().context("PR number required")?;
         if let Some(url) = input["url"].as_str() {

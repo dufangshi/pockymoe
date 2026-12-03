@@ -69,6 +69,10 @@ mod compact_tests;
 #[path = "model_probe_tests.rs"]
 mod model_probe_tests;
 
+#[cfg(all(test, unix))]
+#[path = "profile_launch_tests.rs"]
+mod profile_launch_tests;
+
 #[cfg(test)]
 #[path = "effort_tests.rs"]
 mod effort_tests;
@@ -201,8 +205,22 @@ struct Inner {
     effort_probes: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
+/// The person's profile a launch from this task runs in.
+pub(crate) fn host_profile() -> Option<crate::profile_launch::LaunchProfile> {
+    crate::interaction::launch_profile()
+}
+/// Health, sign-in errors, models and learned capabilities are kept per
+/// profile: a profile's Codex can have another plan.
 fn agent_cache_key(agent: &str) -> String {
-    agent.into()
+    match crate::interaction::launch_profile() {
+        Some(profile) => format!("{agent}#{}", crate::profiles::profile_id(&profile.user_id)),
+        None => agent.into(),
+    }
+}
+/// A live process serves only threads of the profile it was started in.
+fn process_profile_matches(process: &AcpProcess) -> bool {
+    crate::interaction::launch_profile().map(|p| p.user_id)
+        == process.profile.as_ref().map(|p| p.0.clone())
 }
 fn process_session_id(live: &LiveSession) -> String {
     format!("{}::{}", live.adapter_id, live.session_id)
@@ -430,7 +448,8 @@ impl AcpRuntime {
             return;
         }
         let (runtime, def, cwd) = (self.detached(), def.clone(), cwd.to_string());
-        tokio::spawn(async move {
+        // The probe runs in the profile of the session that asked for it.
+        tokio::spawn(crate::interaction::in_current_profile(async move {
             let probe = runtime
                 .spawn_session(
                     &def,
@@ -450,7 +469,7 @@ impl AcpRuntime {
             let _probe_process = StartupProcess(Some(live.process.clone()));
             runtime.visit_models(&def.id, &live, &unprobed).await;
             let _ = live.process.shutdown().await;
-        });
+        }));
     }
 
     fn agent_def(&self, agent_id: Option<&str>) -> Result<AcpAgentDef> {
@@ -520,7 +539,10 @@ impl AcpRuntime {
         let adapter = adapter_for(&def.id);
         let mut extra_env = self.launch_environment(def);
         let mut upstream_revision = None;
-        if def.id == "grok" {
+        // The owner's upstreams configure the owner's harness homes; a
+        // profile's harness reads its own settings.
+        let profile = host_profile();
+        if def.id == "grok" && profile.is_none() {
             if let Some(upstreams) = &self.upstreams {
                 if let Some((profile, models)) = upstreams.catalog("grok").await? {
                     upstreams.prepare_grok(&profile, &models)?;
@@ -536,7 +558,10 @@ impl AcpRuntime {
                     &def.base_command,
                     &mut extra_env,
                     &policy,
-                    self.upstreams.as_ref().map(|u| u.directory()),
+                    self.upstreams
+                        .as_ref()
+                        .filter(|_| profile.is_none())
+                        .map(|u| u.directory()),
                 )
                 .await?,
             ))
@@ -594,7 +619,7 @@ impl AcpRuntime {
         } else {
             let (process, updates, requests) = tokio::time::timeout(
                 self.startup_timeout,
-                AcpProcess::spawn(&server_command, cwd, &extra_env),
+                AcpProcess::spawn_harness(Some(&def.id), &server_command, cwd, &extra_env),
             )
             .await
             .map_err(|_| anyhow!("ACP spawn timeout"))??;
@@ -676,14 +701,14 @@ impl AcpRuntime {
                 process
                     .request(
                         "session/load",
-                        json!({ "sessionId": existing, "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated), "_meta": load_meta }),
+                        json!({ "sessionId": existing, "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated, process.profile.is_some()), "_meta": load_meta }),
                     )
                     .await?
             } else if negotiated.resume {
                 process
                     .request(
                         "session/resume",
-                        json!({ "sessionId": existing, "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated), "_meta": load_meta }),
+                        json!({ "sessionId": existing, "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated, process.profile.is_some()), "_meta": load_meta }),
                     )
                     .await?
             } else {
@@ -700,7 +725,7 @@ impl AcpRuntime {
             process
                 .request(
                     "session/new",
-                    json!({ "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated), "_meta": meta }),
+                    json!({ "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated, process.profile.is_some()), "_meta": meta }),
                 )
                 .await?
         };
@@ -925,7 +950,7 @@ impl AcpRuntime {
             .await?;
             let (process, updates, requests) = tokio::time::timeout(
                 self.startup_timeout,
-                AcpProcess::spawn(&server_command, cwd, extra_env),
+                AcpProcess::spawn_harness(Some(&def.id), &server_command, cwd, extra_env),
             )
             .await
             .map_err(|_| anyhow!("ACP spawn timeout"))??;
@@ -958,6 +983,16 @@ impl AcpRuntime {
     }
 
     fn launch_environment(&self, def: &AcpAgentDef) -> Vec<(&'static str, String)> {
+        // A person's profile is the source of its variables: the owner's
+        // upstream keys, home variables, Antigravity sign-in and native-OAuth
+        // switch are never added, rather than added and hidden.
+        if let Some(profile) = host_profile() {
+            let mut env = crate::profile_launch::launch(&profile, Some(&def.id)).set;
+            if def.id == "codex" {
+                env.push(("CODEX_PATH", codex_path_for(def)));
+            }
+            return env;
+        }
         let mut env = extra_env_for(def);
         if def.id == "antigravity" {
             if let Some(auth) = self.inner.antigravity_auth.read().unwrap().as_ref() {
@@ -1080,10 +1115,9 @@ impl AcpRuntime {
         let (cached, configured, process, cwd) = {
             let sessions = self.inner.sessions.lock().await;
             let mut first = None;
-            for session in sessions
-                .values()
-                .filter(|session| session.adapter_id == agent_id)
-            {
+            for session in sessions.values().filter(|session| {
+                session.adapter_id == agent_id && process_profile_matches(&session.process)
+            }) {
                 // Every session shows the efforts of the model it is on now.
                 self.learn_efforts(agent_id, &session.config_options);
                 first.get_or_insert(session);
@@ -1124,7 +1158,9 @@ impl AcpRuntime {
             .lock()
             .await
             .values_mut()
-            .find(|session| session.adapter_id == agent_id)
+            .find(|session| {
+                session.adapter_id == agent_id && process_profile_matches(&session.process)
+            })
         {
             live.harness_models = models.clone();
         }
@@ -1355,7 +1391,7 @@ impl AcpRuntime {
                         json!({
                             "sessionId": live.session_id,
                             "cwd": live.cwd,
-                            "mcpServers": super::mcp_servers::for_session(&live.adapter_id, &live.negotiated),
+                            "mcpServers": super::mcp_servers::for_session(&live.adapter_id, &live.negotiated, process.profile.is_some()),
                             "_meta": meta
                         }),
                     )
@@ -1678,6 +1714,11 @@ impl AcpRuntime {
         let Some(live) = sessions.get_mut(key) else {
             return Ok(());
         };
+        // A profile's Grok never uses the owner's upstreams, so their catalog
+        // changes never restart it.
+        if live.process.profile.is_some() {
+            return Ok(());
+        }
         if live.upstream_revision.as_ref() == Some(&revision) {
             return Ok(());
         }
@@ -1816,6 +1857,12 @@ impl AcpRuntime {
 
 #[async_trait]
 impl AgentRuntime for AcpRuntime {
+    /// ACP adapters run in a person's profile on Linux. Elsewhere harness
+    /// credentials may live in the OS keychain, which profiles share (macOS
+    /// Claude Code), so profile threads stay `profile_launch_unavailable`.
+    fn profile_launch_supported(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
     fn configure_context_inspection(&self, state: Arc<crate::context_inspection::InspectionState>) {
         *self.inner.inspection.write().unwrap() = Some(state);
     }
@@ -2452,7 +2499,8 @@ impl AgentRuntime for AcpRuntime {
                 .cloned();
             if let Some(existing) = existing {
                 let live = &sessions[&existing];
-                if cli_context_matches(&live.process.cli_env)
+                if process_profile_matches(&live.process)
+                    && cli_context_matches(&live.process.cli_env)
                     && (live.active.is_some()
                         || !matches!(live.adapter_id.as_str(), "codex" | "claude" | "deepseek")
                         || self
@@ -3928,13 +3976,13 @@ impl AgentRuntime for AcpRuntime {
                 let mut loaded = process
                     .request(
                         "session/load",
-                        json!({"sessionId":id, "cwd":cwd, "mcpServers":super::mcp_servers::for_session(&adapter_id, &negotiated)}),
+                        json!({"sessionId":id, "cwd":cwd, "mcpServers":super::mcp_servers::for_session(&adapter_id, &negotiated, process.profile.is_some())}),
                     )
                     .await?;
                 loaded["sessionId"] = json!(id);
                 loaded
             } else {
-                let mut params = json!({"sessionId":raw_session, "cwd":cwd, "mcpServers":super::mcp_servers::for_session(&adapter_id, &negotiated)});
+                let mut params = json!({"sessionId":raw_session, "cwd":cwd, "mcpServers":super::mcp_servers::for_session(&adapter_id, &negotiated, process.profile.is_some())});
                 if let Some(meta) = fork_meta {
                     params["_meta"] = meta;
                 }
@@ -5181,6 +5229,7 @@ async fn handle_agent_request_unscoped(
                 })
                 .unwrap_or_default();
             env.extend(process.cli_env.clone());
+            let profile = process.profile.as_ref().map(|p| p.1.clone());
             let output_byte_limit = params
                 .get("outputByteLimit")
                 .and_then(Value::as_u64)
@@ -5198,6 +5247,7 @@ async fn handle_agent_request_unscoped(
                     &args,
                     term_cwd,
                     &env,
+                    profile.as_deref(),
                     output_byte_limit,
                 )
                 .await?;
@@ -5442,11 +5492,33 @@ fn list_command_models(
         return Vec::new();
     };
     let mut command = std::process::Command::new(&parsed.program);
+    // In a person's profile the command runs with the profile's
+    // environment only, as a harness launch does; never for an unreadable one.
+    let profile = match host_profile() {
+        Some(profile) => {
+            if profile.check().is_err() {
+                return Vec::new();
+            }
+            let env = crate::profile_launch::launch(&profile, Some(&def.id));
+            env.apply_std(&mut command);
+            Some(env)
+        }
+        None => None,
+    };
     command
         .env("PATH", super::catalog::child_path())
         .args(&parsed.args);
     for (key, value) in extra_env {
         command.env(key, value);
+    }
+    if let Some(env) = &profile {
+        for key in &env.remove {
+            command.env_remove(key);
+        }
+        for key in crate::child_process::inherited_host_identity() {
+            command.env_remove(key);
+        }
+        command.env("PATH", env.path(&super::catalog::child_path()));
     }
     crate::child_process::hide_std(&mut command);
     let output = command.output().ok();

@@ -226,6 +226,8 @@ pub struct FakeRuntime {
     /// The fake harness uses no sign-ins, so it runs in any profile unless a
     /// test turns this off to stand for a runtime that cannot.
     profile_launch: std::sync::atomic::AtomicBool,
+    /// The launch profile each start and fork ran in (`launch_profile`).
+    launch_profiles: Mutex<Vec<(&'static str, Option<String>)>>,
 }
 
 /// The default work time of a long fake prompt, which E2E suites rely on to
@@ -262,6 +264,7 @@ impl FakeRuntime {
             slow_turn: Mutex::new(SLOW_TURN),
             unloadable: Default::default(),
             profile_launch: std::sync::atomic::AtomicBool::new(true),
+            launch_profiles: Default::default(),
         }
     }
 
@@ -407,6 +410,19 @@ impl FakeRuntime {
     pub fn simulate_process_exit(&self) {
         self.sessions.lock().unwrap().clear();
         self.loads.lock().unwrap().clear();
+    }
+
+    /// The holder of the profile each start and fork ran in, in order.
+    pub fn launch_profiles(&self) -> Vec<(&'static str, Option<String>)> {
+        self.launch_profiles.lock().unwrap().clone()
+    }
+
+    fn record_launch_profile(&self, operation: &'static str) {
+        let profile = crate::interaction::launch_profile().map(|p| p.user_id);
+        self.launch_profiles
+            .lock()
+            .unwrap()
+            .push((operation, profile));
     }
 
     pub fn started_sessions(&self) -> Vec<StartSessionInput> {
@@ -612,6 +628,7 @@ impl AgentRuntime for FakeRuntime {
 
     async fn start_session(&self, input: StartSessionInput) -> Result<StartSessionResult> {
         let id = format!("e2e-session-{}", Uuid::new_v4());
+        self.record_launch_profile("start");
         self.starts.lock().unwrap().push(input.clone());
         // A harness that was there when the thread was created and is gone when
         // its queue runs, so labs can exercise a delegate that cannot start.
@@ -845,6 +862,7 @@ impl AgentRuntime for FakeRuntime {
         Ok(())
     }
     async fn fork_session(&self, session_id: &str) -> Result<StartSessionResult> {
+        self.record_launch_profile("fork");
         if !self.caps().branching.fork {
             bail!("this harness does not support session/fork");
         }

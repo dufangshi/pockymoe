@@ -97,6 +97,9 @@ pub struct AcpProcess {
     pub(crate) context_inspection: bool,
     pub(crate) context_trace_root: Option<std::path::PathBuf>,
     pub(crate) cli_env: Vec<(String, String)>,
+    /// The person's profile it runs in (holder's user ID and environment),
+    /// applied again to the ACP terminals it asks for.
+    pub(crate) profile: Option<(String, Arc<crate::profile_launch::ProfileEnv>)>,
     pub(crate) id: String,
     pub(crate) started_at: String,
     /// Root of the harness process tree (and, on Unix, its process group).
@@ -252,11 +255,40 @@ impl AcpProcess {
         mpsc::Receiver<Value>,
         mpsc::Receiver<(i64, String, Value)>,
     )> {
+        Self::spawn_harness(None, command, cwd, extra_env).await
+    }
+
+    /// `spawn` for a catalog harness. In a person's profile (the task's
+    /// `launch_profile`, on the host), the process starts from the profile's
+    /// launch environment for that harness and without the owner's ambient
+    /// credentials, whatever `extra_env` its caller built.
+    pub async fn spawn_harness(
+        harness: Option<&str>,
+        command: &str,
+        cwd: &str,
+        extra_env: &[(&str, String)],
+    ) -> Result<(
+        Self,
+        mpsc::Receiver<Value>,
+        mpsc::Receiver<(i64, String, Value)>,
+    )> {
+        let profile = match crate::interaction::launch_profile() {
+            Some(profile) => {
+                crate::profile_launch::prepare(&profile, harness)?;
+                let env = crate::profile_launch::launch(&profile, harness);
+                Some((profile.user_id, Arc::new(env)))
+            }
+            None => None,
+        };
         let parsed = parse_spawn_command(command)?;
         let mut cmd = Command::new(&parsed.program);
         #[cfg(unix)]
         cmd.process_group(0);
         crate::child_process::hide_tokio(&mut cmd);
+        // A profile launch starts from the allowlisted environment only.
+        if let Some((_, env)) = &profile {
+            env.apply(&mut cmd);
+        }
         cmd.env("PATH", super::catalog::child_path());
         cmd.args(&parsed.args)
             .current_dir(cwd)
@@ -267,6 +299,7 @@ impl AcpProcess {
         if let Some((_, harness)) = extra_env
             .iter()
             .find(|(key, _)| *key == crate::upstreams::native::CLEAN_OAUTH_ENV)
+            .filter(|_| profile.is_none())
         {
             clear_native_oauth_environment(&mut cmd, harness);
         }
@@ -280,8 +313,21 @@ impl AcpProcess {
         for key in crate::child_process::inherited_host_identity() {
             cmd.env_remove(key);
         }
+        // The owner's ambient credentials, after anything a caller added.
+        if let Some((_, env)) = &profile {
+            env.remove_credentials(&mut cmd);
+        }
         let cli_env = crate::interaction::launch_env();
         cmd.envs(cli_env.iter().cloned());
+        if let Some((_, env)) = &profile {
+            let path = cli_env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "PATH")
+                .map(|(_, path)| std::ffi::OsString::from(path))
+                .unwrap_or_else(super::catalog::child_path);
+            cmd.env("PATH", env.path(&path));
+        }
         let process_id = uuid::Uuid::new_v4().to_string();
         let mut child = crate::execution::host_process::spawn(&mut cmd, &process_id, true, false)
             .await
@@ -346,6 +392,7 @@ impl AcpProcess {
                     .find(|(k, _)| *k == "CODEX_ROLLOUT_TRACE_ROOT")
                     .map(|(_, v)| v.into()),
                 cli_env,
+                profile,
                 id: process_id,
                 started_at: pockymoe_protocol::now_rfc3339(),
                 pid,

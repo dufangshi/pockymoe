@@ -279,6 +279,14 @@ impl Supervisor {
         mut input: Value,
     ) -> Result<Value> {
         self.get_thread(thread)?;
+        // Everything but these local bookkeeping actions reaches the host
+        // with the owner's sign-in, or spends the owner's model keys.
+        if !matches!(
+            action,
+            "cleanup" | "removeWorktree" | "links" | "link" | "unlink" | "unwatch" | "watchStatus"
+        ) {
+            self.ensure_owner_host_allowed(thread)?;
+        }
         match action {
             "publish" => return self.publish_source_repository(thread, &input).await,
             "cleanup" => return self.source_cleanup_suggestions(thread).await,

@@ -31,6 +31,7 @@ mod node_runtime;
 pub mod open_files;
 mod owner_lock;
 pub mod plugins;
+pub mod profile_launch;
 pub mod profiles;
 pub mod publications;
 pub mod restart;

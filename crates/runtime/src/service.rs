@@ -1914,6 +1914,16 @@ impl Supervisor {
                 matches!(provider, Provider::Codex | Provider::Claude).then_some("native"),
             ),
         };
+        // A person's profile runs only through ACP adapters, whose launch
+        // environment it controls: Codex and Claude take their ACP adapter
+        // instead of the native runtime (docs/device-profiles.md).
+        let (agent_id, harness_protocol) = match (&profile, harness_protocol) {
+            (Some(_), Some("native")) => (
+                agent_id.or_else(|| Some(provider.as_str().to_string())),
+                Some("acp"),
+            ),
+            (_, protocol) => (agent_id, protocol),
+        };
         let runtime_agent = agent_id
             .as_deref()
             .map(|agent| pockymoe_protocol::agent_key(agent, harness_protocol));
@@ -1939,9 +1949,11 @@ impl Supervisor {
             profile.as_deref(),
             Some(profile_generation.unwrap_or(0)),
             provider,
+            runtime_agent.as_deref(),
         )?;
         self.mark_profile_used(profile.as_deref());
         let id = Uuid::new_v4().to_string();
+        let _pending_profile = self.stage_thread_profile(&id, profile.as_deref());
         let worktree = match &options.worktree {
             Some(branch) => {
                 let slug = options
@@ -4216,7 +4228,9 @@ impl Supervisor {
             rollback_count,
             reply: fork_reply(&detail.turns, &selected.turn_id),
         };
-        let forked = runtime.fork_session_at(&session, &point).await?;
+        let forked = self
+            .with_thread_profile(Some(id), runtime.fork_session_at(&session, &point))
+            .await?;
         let release_source = forked.release_source;
         let saved = self.persist_forked_thread(
             &detail,
@@ -4264,8 +4278,12 @@ impl Supervisor {
             }
             bail!("this harness does not support session/fork");
         }
-        let forked = runtime
-            .fork_session_at(&session, &crate::actor::ForkPoint::default())
+        let point = crate::actor::ForkPoint::default();
+        let forked = self
+            .with_thread_profile(
+                Some(&detail.thread.id),
+                runtime.fork_session_at(&session, &point),
+            )
             .await?;
         let release_source = forked.release_source;
         let saved = self.persist_forked_thread(detail, forked.session, 0, None, None)?;

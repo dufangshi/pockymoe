@@ -237,6 +237,15 @@ impl AgentRuntime for ProtocolRouter {
     fn provider(&self) -> Provider {
         self.acp.provider()
     }
+    fn profile_launch_supported(&self) -> bool {
+        self.acp.profile_launch_supported()
+    }
+    /// Only the ACP adapter controls a profile's launch environment; the
+    /// native Codex and Claude runtimes do not run in a profile.
+    fn profile_harness_supported(&self, agent: Option<&str>) -> bool {
+        let (backend, agent, protocol) = self.route(agent);
+        protocol == HarnessProtocol::Acp && backend.profile_harness_supported(agent)
+    }
     fn configure_context_inspection(&self, state: Arc<crate::context_inspection::InspectionState>) {
         self.acp.configure_context_inspection(state.clone());
         for backend in self.backends.values() {
@@ -769,6 +778,24 @@ mod tests {
                 .to_string(),
             "acp"
         );
+    }
+    #[test]
+    fn only_acp_adapters_run_in_a_profile() {
+        let (acp, native) = pair();
+        let router = ProtocolRouter::new(acp, None, None)
+            .with_backend("codex", native.clone())
+            .with_backend("claude", native);
+        // The router launches in a profile when its ACP runtime does.
+        assert!(!router.profile_launch_supported());
+        assert!(!router.profile_harness_supported(Some("codex")));
+        assert!(!router.profile_harness_supported(Some("claude")));
+        assert!(!router.profile_harness_supported(None));
+        assert!(router.profile_harness_supported(Some("acp:codex")));
+        assert!(router.profile_harness_supported(Some("acp:claude")));
+        assert!(router.profile_harness_supported(Some("opencode")));
+        let acp = Arc::new(crate::acp::AcpRuntime::catalog(None, 1_000));
+        let router = ProtocolRouter::new(acp, None, None);
+        assert_eq!(router.profile_launch_supported(), cfg!(target_os = "linux"));
     }
     #[tokio::test]
     async fn agent_list_offers_native_agents_and_their_acp_adapters() {

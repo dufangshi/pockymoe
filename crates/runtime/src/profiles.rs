@@ -7,10 +7,12 @@
 //! NULL for the owner's). This module stores profiles and decides whether a
 //! pinned thread may run now.
 //!
-//! The launch environment of a profile is not built yet: until a runtime says
-//! it can launch in one (`AgentRuntime::profile_launch_supported`), a
-//! profile-pinned thread refuses to start a harness with
-//! `profile_launch_unavailable` instead of running on the owner's sign-ins.
+//! A profile's harness runs with the environment of `launch`
+//! (`crate::profile_launch`): its own harness homes, git configuration and
+//! SSH key, without the owner's ambient credentials. A runtime that cannot
+//! launch in a profile (`AgentRuntime::profile_launch_supported`: ACP on
+//! Linux only) refuses with `profile_launch_unavailable` instead of running
+//! on the owner's sign-ins.
 //!
 //! A profile keeps sign-ins and billing apart. It is not a security boundary:
 //! every profile's agents run as the same operating-system user.
@@ -24,6 +26,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+pub use crate::profile_launch as launch;
 
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     // `dir` is the profile's directory name under `<database>.profiles`; times
@@ -149,10 +153,38 @@ impl ProfileRefusal {
         }
     }
     pub fn launch_unavailable() -> Self {
+        let message = if cfg!(target_os = "linux") {
+            "This device cannot run agents with a personal profile yet. Update the device; until then this conversation does not start, so it never uses the owner's sign-ins."
+        } else {
+            "Personal profiles run agents only on Linux devices for now. This conversation does not start on this device, so it never uses the owner's sign-ins."
+        };
         Self {
             status: 409,
             code: "profile_launch_unavailable",
-            message: "This device cannot run agents with a personal profile yet. Update the device; until then this conversation does not start, so it never uses the owner's sign-ins.".into(),
+            message: message.into(),
+        }
+    }
+    pub fn harness_unsupported(agent: &str) -> Self {
+        Self {
+            status: 409,
+            code: "profile_harness_unsupported",
+            message: format!(
+                "{agent} cannot run with a personal profile: its sign-in is kept in the device's shared keyring, or it does not run through an ACP adapter."
+            ),
+        }
+    }
+    pub fn host_unsupported() -> Self {
+        Self {
+            status: 409,
+            code: "profile_host_unsupported",
+            message: "Source-control host actions use the device owner's host sign-in, so a conversation with a personal profile cannot use them. Run gh or git in the conversation instead; they use the profile's own sign-in.".into(),
+        }
+    }
+    pub fn connection_refused() -> Self {
+        Self {
+            status: 409,
+            code: "profile_connection_refused",
+            message: "The device owner's connections and model keys are not available to a conversation with a personal profile.".into(),
         }
     }
     pub fn busy() -> Self {
@@ -476,19 +508,23 @@ impl Supervisor {
             thread.profile_user_id.as_deref(),
             Some(thread.profile_generation.unwrap_or(0)),
             thread.provider,
+            thread.agent_key().as_deref(),
         )
     }
 
     /// May a harness run for a thread pinned to `profile` (of `generation`;
-    /// `None` for the current one) on `provider` now? The owner's profile
-    /// (`None`) always may. A person profile must be live, of that
-    /// generation, and the runtime must be able to launch in it; nothing ever
-    /// falls back to the owner's sign-ins.
+    /// `None` for the current one) on `provider` and `agent` (the runtime's
+    /// agent key) now? The owner's profile (`None`) always may. A person
+    /// profile must be live, of that generation, the harness must not keep
+    /// its sign-in in the shared keyring, and the runtime must be able to
+    /// launch it in the profile; nothing ever falls back to the owner's
+    /// sign-ins.
     pub(crate) fn ensure_profile_launch(
         &self,
         profile: Option<&str>,
         generation: Option<i64>,
         provider: Provider,
+        agent: Option<&str>,
     ) -> Result<()> {
         let Some(user_id) = profile else {
             return Ok(());
@@ -496,8 +532,35 @@ impl Supervisor {
         if !self.profile_live_at(user_id, generation)? {
             return Err(ProfileRefusal::disabled(&self.profile_label(user_id)).into());
         }
-        if !self.runtime(provider)?.profile_launch_supported() {
+        if let Some(agent) = agent.filter(|agent| !launch::harness_supported(agent)) {
+            return Err(ProfileRefusal::harness_unsupported(agent).into());
+        }
+        let runtime = self.runtime(provider)?;
+        if !runtime.profile_launch_supported() {
             return Err(ProfileRefusal::launch_unavailable().into());
+        }
+        if !runtime.profile_harness_supported(agent) {
+            return Err(
+                ProfileRefusal::harness_unsupported(agent.unwrap_or(provider.as_str())).into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuses an action that would use the owner's host sign-in (source
+    /// control) for a thread pinned to a person's profile.
+    pub fn ensure_owner_host_allowed(&self, thread_id: &str) -> Result<()> {
+        if self.thread_launch_profile(thread_id)?.is_some() {
+            return Err(ProfileRefusal::host_unsupported().into());
+        }
+        Ok(())
+    }
+
+    /// Refuses the owner's connections and model keys (the model proxy) to a
+    /// thread pinned to a person's profile.
+    pub fn ensure_owner_connections_allowed(&self, thread_id: &str) -> Result<()> {
+        if self.thread_launch_profile(thread_id)?.is_some() {
+            return Err(ProfileRefusal::connection_refused().into());
         }
         Ok(())
     }

@@ -463,6 +463,12 @@ pub trait AgentRuntime: Send + Sync {
     fn profile_launch_supported(&self) -> bool {
         false
     }
+    /// Whether this runtime launches `agent` (its agent key; `None` for its
+    /// default) in a person's profile. A router answers per backend: only
+    /// ACP adapters run in a profile.
+    fn profile_harness_supported(&self, _agent: Option<&str>) -> bool {
+        true
+    }
     fn configure_context_inspection(
         &self,
         _state: Arc<crate::context_inspection::InspectionState>,
