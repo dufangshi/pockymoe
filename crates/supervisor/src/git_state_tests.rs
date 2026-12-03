@@ -6,11 +6,12 @@ use pockymoe_runtime::source_control::git_state::GitTools;
 use serde_json::json;
 use tower::ServiceExt;
 
-const PATHS: [(&str, &str); 4] = [
+const PATHS: [(&str, &str); 5] = [
     ("GET", "/api/source-control/git-state"),
     ("PUT", "/api/source-control/identity"),
     ("POST", "/api/source-control/ssh-key"),
     ("POST", "/api/source-control/github-token"),
+    ("POST", "/api/source-control/ssh-key/import"),
 ];
 
 /// A temp HOME with a fake `gh` that accepts any token from stdin.
@@ -37,11 +38,29 @@ esac
     GitTools::new(home, gh.to_string_lossy())
 }
 
-fn body_for(method: &str) -> Value {
-    match method {
-        "PUT" => json!({"name": "Ada", "email": "ada@example.com"}),
+fn body_for(method: &str, path: &str) -> Value {
+    match (method, path) {
+        ("PUT", _) => json!({"name": "Ada", "email": "ada@example.com"}),
+        (_, "/api/source-control/ssh-key/import") => {
+            json!({"privateKey": "-----BEGIN OPENSSH PRIVATE KEY-----"})
+        }
         _ => json!({"token": "ghp_owner_token"}),
     }
+}
+
+/// A new private key from ssh-keygen (`None` when it is not installed).
+fn new_key(dir: &std::path::Path, name: &str, passphrase: &str) -> Option<String> {
+    pockymoe_runtime::management::resolve("ssh-keygen").ok()?;
+    let path = dir.join(name);
+    let out = std::process::Command::new("ssh-keygen")
+        .args([
+            "-q", "-t", "ed25519", "-N", passphrase, "-C", "imported", "-f",
+        ])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    Some(std::fs::read_to_string(path).unwrap())
 }
 
 #[tokio::test]
@@ -136,7 +155,7 @@ async fn a_grantee_is_refused_every_git_state_route() {
         let body = if method == "GET" {
             Value::Null
         } else {
-            body_for(method)
+            body_for(method, path)
         };
         let (status, answer) = request(&state, Some(&p), &key, method, path, body).await;
         assert_eq!(status, 403, "{method} {path}: {answer}");
@@ -178,7 +197,7 @@ async fn a_thread_token_opens_none_of_the_routes() {
         let body = if method == "GET" {
             Body::empty()
         } else {
-            Body::from(body_for(method).to_string())
+            Body::from(body_for(method, path).to_string())
         };
         let response = crate::router(state.clone())
             .oneshot(
@@ -283,4 +302,175 @@ async fn a_direct_token_is_accepted_only_from_loopback_and_not_through_a_proxy()
         std::fs::read_to_string(tools.home.join("stored-token")).unwrap(),
         "ghp_direct"
     );
+}
+
+#[tokio::test]
+async fn the_owner_imports_a_key_over_the_encrypted_channel_and_it_is_never_echoed() {
+    let (dir, state, owner, _g, _r, _key, _p) = fixture().await;
+    let tools = temp_tools(dir.path());
+    state.set_git_tools(tools.clone());
+    let Some(first) = new_key(dir.path(), "first", "") else {
+        eprintln!("ssh-keygen is not installed; skipped");
+        return;
+    };
+    let second = new_key(dir.path(), "second", "").unwrap();
+    let locked = new_key(dir.path(), "locked", "secret-pass").unwrap();
+    let owner_key = crate::owner_trust::tests::session_key();
+    let import = |body: Value| {
+        let state = state.clone();
+        let owner = owner.clone();
+        let owner_key = owner_key.clone();
+        async move {
+            request(
+                &state,
+                Some(&owner),
+                &owner_key,
+                "POST",
+                "/api/source-control/ssh-key/import",
+                body,
+            )
+            .await
+        }
+    };
+    let secret_line = |key: &str| key.lines().nth(1).unwrap().to_string();
+
+    let (status, key) = import(json!({"privateKey": first})).await;
+    assert_eq!(status, 200, "{key}");
+    assert_eq!(key["path"], "~/.ssh/id_ed25519.pub");
+    assert!(!key.to_string().contains("PRIVATE"));
+    assert!(!key.to_string().contains(&secret_line(&first)));
+    assert_eq!(
+        std::fs::read_to_string(tools.home.join(".ssh/id_ed25519")).unwrap(),
+        first
+    );
+
+    let (status, body) = import(json!({"privateKey": second})).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("ssh_key_exists"))
+    );
+    assert!(!body.to_string().contains(&secret_line(&second)));
+    let (status, replaced) = import(json!({"privateKey": second, "replace": true})).await;
+    assert_eq!(status, 200, "{replaced}");
+    assert_ne!(replaced["fingerprint"], key["fingerprint"]);
+
+    let (status, body) = import(json!({"privateKey": locked})).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("ssh_key_passphrase"))
+    );
+    assert!(!body.to_string().contains(&secret_line(&locked)));
+    let garbage = "-----BEGIN OPENSSH PRIVATE KEY-----\nZ2FyYmFnZWdhcmJhZ2U=\n-----END OPENSSH PRIVATE KEY-----\n";
+    let (status, body) = import(json!({"privateKey": garbage})).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (400, Some("invalid_input"))
+    );
+    assert!(!body.to_string().contains("Z2FyYmFnZWdhcmJhZ2U"));
+    // The installed key is still the replacement.
+    assert_eq!(
+        std::fs::read_to_string(tools.home.join(".ssh/id_ed25519")).unwrap(),
+        second
+    );
+}
+
+#[tokio::test]
+async fn a_key_through_the_relay_in_plain_text_is_refused() {
+    let (dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
+    let tools = temp_tools(dir.path());
+    state.set_git_tools(tools.clone());
+    let response = crate::tunnel::forward_local(
+        &state,
+        json!({"method":"POST","path":"/api/source-control/ssh-key/import",
+            "headers":{"content-type":"application/json"},
+            "body": json!({"privateKey":"-----BEGIN OPENSSH PRIVATE KEY-----"}).to_string()}),
+        None,
+    )
+    .await;
+    assert_eq!(response["statusCode"], 403, "{response}");
+    let body: Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body["code"], "encryption_required");
+    assert!(!tools.home.join(".ssh").exists());
+}
+
+#[tokio::test]
+async fn a_direct_key_is_accepted_only_from_loopback_and_not_through_a_proxy() {
+    let (dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
+    let tools = temp_tools(dir.path());
+    state.set_git_tools(tools.clone());
+    let Some(key) = new_key(dir.path(), "direct", "") else {
+        return;
+    };
+    // Everything logged meanwhile, at every level, is captured.
+    let logs = Captured::default();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(logs.clone())
+            .finish(),
+    );
+    let login = crate::auth::login(&state.config, "admin", "secret123")
+        .unwrap()
+        .0;
+    let send =
+        |peer: Option<&str>, forwarded: bool| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/api/source-control/ssh-key/import")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {login}"));
+            if forwarded {
+                request = request.header("x-forwarded-for", "203.0.113.9");
+            }
+            let mut request = request
+                .body(Body::from(json!({"privateKey": key}).to_string()))
+                .unwrap();
+            if let Some(peer) = peer {
+                request.extensions_mut().insert(
+                    axum::extract::ConnectInfo::<std::net::SocketAddr>(peer.parse().unwrap()),
+                );
+            }
+            crate::router(state.clone()).oneshot(request)
+        };
+    for (peer, forwarded) in [
+        (None, false),
+        (Some("192.0.2.4:5000"), false),
+        (Some("127.0.0.1:5000"), true),
+    ] {
+        let response = send(peer, forwarded).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{peer:?}");
+        assert!(!tools.home.join(".ssh").exists());
+    }
+    let response = send(Some("127.0.0.1:5000"), false).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        std::fs::read_to_string(tools.home.join(".ssh/id_ed25519")).unwrap(),
+        key
+    );
+    let response = send(Some("127.0.0.1:5000"), false).await.unwrap();
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+    for line in key.lines() {
+        assert!(!logged.contains(line), "logged: {line}");
+    }
+}
+
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
 }

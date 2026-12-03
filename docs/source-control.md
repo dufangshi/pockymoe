@@ -258,6 +258,29 @@ GitHub CLI sign-in terminal, so they act on the account gh saved;
   is moved to a backup until both new files are in place and is put back if a
   move fails. The key has no passphrase, so agents can use it; add the public
   key to the host as a user or deploy key.
+- **Imported SSH key.** `POST /api/source-control/ssh-key/import {privateKey,
+  replace?}` installs an existing private key. It travels like the pasted token
+  (below): only inside the encrypted device channel or on the device itself,
+  the Relay refusing a plain request before it reads the body; the body may be
+  at most 32 KiB and the key 16 KiB.
+  - **Accepted.** One OpenSSH (`BEGIN OPENSSH PRIVATE KEY`) or PEM RSA or EC
+    key without a passphrase: ed25519, ECDSA, or RSA of at least 2048 bits. A
+    key with a passphrase is refused with `ssh_key_passphrase` (agents cannot
+    type it; remove it with `ssh-keygen -p` or generate a dedicated key);
+    anything else, including PKCS#8 and security-key (`sk-`) keys, with
+    `invalid_input`.
+  - **Checked aside.** The key is written to a `0600` file in a staging
+    directory inside `~/.ssh` (made `0700`), and `ssh-keygen -y -P ""` derives
+    its public half there. The staging directory is removed on every path.
+  - **Installed** at the standard name for its type, `~/.ssh/id_ed25519`,
+    `id_ecdsa` or `id_rsa`, with the derived `.pub`, exactly like a generated
+    key: without `replace` a key of that name is refused with `ssh_key_exists`;
+    with `replace` the old pair is backed up until both new files are in place.
+  - **Never echoed.** The answer is the public half (as for a generated key).
+    Errors do not quote the key or ssh-keygen's output; the request body is not
+    logged, and the device overwrites its copy of the key once it has used it.
+  - The Web's **Import SSH key…** window (the device's setup panel) names the
+    key it would replace and asks before sending `replace`.
 - **State.** `GET /api/source-control/git-state` returns `identity`,
   `githubCli` (`installed`, `signInAgentId`, `environment`, accounts with host,
   login, active, state, git protocol and `tokenSource`: `keyring`, `file` or
@@ -332,7 +355,8 @@ All routes below require the owner; local agents use the restricted CLI bridge.
 
 - `GET/PUT /api/source-control/settings`, `POST /api/source-control/scan`
 - `GET /api/source-control/git-state`, `PUT /api/source-control/identity`,
-  `POST /api/source-control/ssh-key`, `POST /api/source-control/github-token`
+  `POST /api/source-control/ssh-key`, `POST /api/source-control/ssh-key/import`,
+  `POST /api/source-control/github-token`
 - `POST /api/source-control/clone`, `GET /api/source-control/jobs/{id}`
 - `GET/POST /api/threads/{id}/pull-requests` (links / create)
 - `POST /api/threads/{id}/source-control/{action}` for PR/issue operations,

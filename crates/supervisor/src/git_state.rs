@@ -9,7 +9,7 @@ use axum::{
     routing::{get, post, put},
     Extension, Json, Router,
 };
-use pockymoe_runtime::source_control::git_state::GitStateError;
+use pockymoe_runtime::source_control::git_state::{self, GitStateError};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -24,6 +24,13 @@ pub(crate) fn routes() -> Router<Arc<Supervisor>> {
         .route("/api/source-control/identity", put(identity))
         .route("/api/source-control/ssh-key", post(ssh_key))
         .route("/api/source-control/github-token", post(github_token))
+        .route(
+            "/api/source-control/ssh-key/import",
+            // The JSON envelope around a key of at most MAX_IMPORTED_KEY_BYTES.
+            post(import_ssh_key).layer(axum::extract::DefaultBodyLimit::max(
+                git_state::MAX_IMPORTED_KEY_BYTES * 2,
+            )),
+        )
 }
 
 /// Who called: the route ACL already admits only the owner; this repeats it
@@ -51,7 +58,10 @@ fn git_err(error: anyhow::Error) -> ApiErr {
         Some(e @ GitStateError::Invalid(_)) => {
             err(StatusCode::BAD_REQUEST, "invalid_input", e.to_string())
         }
-        Some(e @ GitStateError::KeyExists) => {
+        Some(e @ GitStateError::KeyPassphrase) => {
+            err(StatusCode::BAD_REQUEST, "ssh_key_passphrase", e.to_string())
+        }
+        Some(e @ GitStateError::KeyExists(_)) => {
             err(StatusCode::CONFLICT, "ssh_key_exists", e.to_string())
         }
         Some(e @ GitStateError::NotInstalled(_)) => {
@@ -144,7 +154,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for SecretChannel {
                 return Err(err(
                     StatusCode::FORBIDDEN,
                     "encryption_required",
-                    "A token is accepted through the Relay only over the encrypted device channel.",
+                    "A secret (token or key) is accepted through the Relay only over the encrypted device channel.",
                 ));
             }
             return Ok(Self);
@@ -160,7 +170,7 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for SecretChannel {
             return Err(err(
                 StatusCode::FORBIDDEN,
                 "encryption_required",
-                "A token is accepted only on this device itself (loopback) or over the encrypted device channel.",
+                "A secret (token or key) is accepted only on this device itself (loopback) or over the encrypted device channel.",
             ));
         }
         Ok(Self)
@@ -181,6 +191,36 @@ async fn github_token(
         .await
         .map(Json)
         .map_err(git_err)
+}
+
+/// No `Debug`: the key must not reach a log line by accident.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ImportSshKeyBody {
+    private_key: String,
+    #[serde(default)]
+    replace: bool,
+}
+
+/// `POST /api/source-control/ssh-key/import`. Like the token, the key may
+/// come only over `SecretChannel`; the body is overwritten once it is used.
+async fn import_ssh_key(
+    State(s): State<AppState>,
+    principal: Option<Extension<BrowserPrincipal>>,
+    scope: Option<Extension<crate::treer::Scope>>,
+    _channel: SecretChannel,
+    Json(mut body): Json<ImportSshKeyBody>,
+) -> Result<Json<Value>, ApiErr> {
+    let answer = match (Caller { principal, scope }).require_owner() {
+        Ok(()) => s
+            .import_ssh_key(&body.private_key, body.replace)
+            .await
+            .map(Json)
+            .map_err(git_err),
+        Err(refused) => Err(refused),
+    };
+    git_state::wipe(&mut body.private_key);
+    answer
 }
 
 #[cfg(all(test, unix))]

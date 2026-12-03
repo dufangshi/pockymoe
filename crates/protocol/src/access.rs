@@ -119,12 +119,16 @@ pub fn grantee_registration_allowed(method: &str, path: &str, encrypted: bool) -
         )
 }
 
-/// Routes whose request body is a secret (a pasted host token). A browser
-/// sends them only inside the encrypted device envelope; the Relay refuses a
-/// plain request to them before reading its body, and the device refuses a
-/// plain relayed one again (docs/source-control.md).
+/// Routes whose request body is a secret (a pasted host token, an imported
+/// SSH private key). A browser sends them only inside the encrypted device
+/// envelope; the Relay refuses a plain request to them before reading its
+/// body, and the device refuses a plain relayed one again
+/// (docs/source-control.md).
 pub fn sealed_body_route(path: &str) -> bool {
-    path.split('?').next() == Some("/api/source-control/github-token")
+    matches!(
+        path.split('?').next(),
+        Some("/api/source-control/github-token" | "/api/source-control/ssh-key/import")
+    )
 }
 
 /// Read-only previews of host files a conversation links to outside its workspace
@@ -1657,6 +1661,24 @@ mod tests {
 mod source_control_access_tests {
     use super::*;
     #[test]
+    fn secret_bodies_are_sealed_routes() {
+        for path in [
+            "/api/source-control/github-token",
+            "/api/source-control/github-token?x=1",
+            "/api/source-control/ssh-key/import",
+            "/api/source-control/ssh-key/import?replace=1",
+        ] {
+            assert!(sealed_body_route(path), "{path}");
+        }
+        for path in [
+            "/api/source-control/ssh-key",
+            "/api/source-control/git-state",
+            "/api/source-control/ssh-key/import/x",
+        ] {
+            assert!(!sealed_body_route(path), "{path}");
+        }
+    }
+    #[test]
     fn source_control_endpoints_are_owner_only_for_every_verb() {
         for path in [
             "/api/source-control/settings",
@@ -1699,6 +1721,7 @@ mod source_control_access_tests {
             "/api/source-control/pull-requests/guide",
             "/api/source-control/pull-requests/workOn",
             "/api/source-control/pull-request-views",
+            "/api/source-control/ssh-key/import",
         ] {
             for method in ["GET", "POST", "PUT", "DELETE"] {
                 assert!(access_allows(&owner_access(), method, path));

@@ -6,7 +6,8 @@
 //! What never leaves the device through here: private keys, tokens, and the
 //! values of credential helpers (only their kind). A pasted GitHub token goes to
 //! `gh auth login --with-token` on standard input and is not stored, logged or
-//! returned by this module.
+//! returned by this module. An imported SSH private key is written only to
+//! `~/.ssh` (`0600`) and never returned, logged or quoted in an error.
 use super::{hosts, load};
 use crate::Supervisor;
 use anyhow::{anyhow, Context, Result};
@@ -24,6 +25,10 @@ pub const GITHUB_CLI_SIGN_IN_ARGS: [&str; 5] =
     ["auth", "login", "--web", "--git-protocol", "https"];
 /// The key `POST /api/source-control/ssh-key` writes, relative to HOME.
 const SSH_KEY: &str = ".ssh/id_ed25519";
+/// The most an imported private key may be (an RSA 16384-bit key is ~13 KiB).
+pub const MAX_IMPORTED_KEY_BYTES: usize = 16 * 1024;
+/// The smallest RSA key an import accepts.
+const MIN_RSA_BITS: u32 = 2048;
 /// Bounds on what the aggregate reads.
 const MAX_REPOSITORIES: usize = 100;
 const MAX_SSH_KEYS: usize = 32;
@@ -113,8 +118,12 @@ impl GitTools {
 pub enum GitStateError {
     /// 400 `invalid_input`
     Invalid(String),
-    /// 409 `ssh_key_exists`: the key exists and `replace` was not given.
-    KeyExists,
+    /// 400 `ssh_key_passphrase`: an imported key is encrypted; agents cannot
+    /// type its passphrase.
+    KeyPassphrase,
+    /// 409 `ssh_key_exists`: the key (its file name under `~/.ssh`) exists and
+    /// `replace` was not given.
+    KeyExists(String),
     /// 409 `not_installed`
     NotInstalled(&'static str),
     /// 502 `command_failed`: the tool refused; the message holds no secret.
@@ -125,8 +134,12 @@ impl std::fmt::Display for GitStateError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Invalid(message) | Self::Failed(message) => f.write_str(message),
-            Self::KeyExists => f.write_str(
-                "An SSH key already exists at ~/.ssh/id_ed25519. Replace it explicitly to generate a new one.",
+            Self::KeyPassphrase => f.write_str(
+                "This key has a passphrase. Agents cannot type it; remove it with `ssh-keygen -p` or generate a dedicated key.",
+            ),
+            Self::KeyExists(name) => write!(
+                f,
+                "An SSH key already exists at ~/.ssh/{name}. Replace it explicitly to use a new one."
             ),
             Self::NotInstalled(tool) => write!(f, "{tool} is not installed on this device."),
         }
@@ -485,18 +498,12 @@ impl Supervisor {
         let private = tools.home.join(SSH_KEY);
         let public = private.with_extension("pub");
         if !replace && (private.exists() || public.exists()) {
-            return Err(GitStateError::KeyExists.into());
+            return Err(GitStateError::KeyExists("id_ed25519".into()).into());
         }
         let Some(keygen) = crate::acp::resolve_executable("ssh-keygen") else {
             return Err(GitStateError::NotInstalled("ssh-keygen").into());
         };
-        let directory = private.parent().unwrap().to_path_buf();
-        std::fs::create_dir_all(&directory)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
-        }
+        let directory = ssh_directory(&private)?;
         let staging = tempfile::Builder::new()
             .prefix(".pockymoe-keygen-")
             .tempdir_in(&directory)?;
@@ -523,6 +530,103 @@ impl Supervisor {
         describe_key(&tools, &public)
             .await
             .ok_or_else(|| anyhow!("The new key could not be read"))
+    }
+
+    /// `POST /api/source-control/ssh-key/import {privateKey, replace?}`: an
+    /// existing private key (OpenSSH, or PEM RSA or EC) without a passphrase,
+    /// installed at the standard name for its type (`id_ed25519`, `id_ecdsa`,
+    /// `id_rsa`) with the public half `ssh-keygen -y` derives from it. It is
+    /// checked in a `0600` file in a staging directory inside `~/.ssh` and
+    /// installed like a generated key (`install_new`, or `install_replacing`
+    /// with `replace`). Only the public half is returned; no error, log line or
+    /// answer carries the key's text.
+    pub async fn import_ssh_key(&self, private_key: &str, replace: bool) -> Result<Value> {
+        let _write = self.git_state.writes.lock().await;
+        self.forget_git_state().await;
+        let tools = self.git_tools();
+        let mut text = imported_key_text(private_key)?;
+        let Some(keygen) = crate::acp::resolve_executable("ssh-keygen") else {
+            wipe(&mut text);
+            return Err(GitStateError::NotInstalled("ssh-keygen").into());
+        };
+        let probe = tools.home.join(".ssh/id_ed25519");
+        let directory = ssh_directory(&probe).inspect_err(|_| wipe(&mut text))?;
+        let staging = tempfile::Builder::new()
+            .prefix(".pockymoe-import-")
+            .tempdir_in(&directory)
+            .inspect_err(|_| wipe(&mut text))?;
+        let staged = staging.path().join("key");
+        let written = write_private(&staged, &text);
+        wipe(&mut text);
+        written?;
+        let staged_text = staged.to_string_lossy().into_owned();
+        let derived = run(
+            &tools,
+            &keygen,
+            &["-y", "-P", "", "-f", &staged_text],
+            &tools.home,
+            None,
+        )
+        .await?;
+        if !derived.ok {
+            return Err(keygen_refusal(&derived.stderr).into());
+        }
+        let public_line = derived
+            .stdout
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let kind = public_line.split(' ').next().unwrap_or("");
+        let name = match kind {
+            "ssh-ed25519" => "id_ed25519",
+            "ssh-rsa" => "id_rsa",
+            k if k.starts_with("ecdsa-sha2-") => "id_ecdsa",
+            _ => {
+                return Err(GitStateError::Invalid(
+                    "Only ed25519, ECDSA and RSA keys can be imported.".into(),
+                )
+                .into())
+            }
+        };
+        let staged_public = staged.with_extension("pub");
+        std::fs::write(&staged_public, format!("{public_line}\n"))?;
+        if name == "id_rsa" {
+            let public_text = staged_public.to_string_lossy().into_owned();
+            let listed = run(
+                &tools,
+                &keygen,
+                &["-l", "-f", &public_text],
+                &tools.home,
+                None,
+            )
+            .await?;
+            let bits = listed
+                .stdout
+                .split_whitespace()
+                .next()
+                .and_then(|b| b.parse::<u32>().ok());
+            if !listed.ok || bits.is_none_or(|b| b < MIN_RSA_BITS) {
+                return Err(GitStateError::Invalid(format!(
+                    "An RSA key must have at least {MIN_RSA_BITS} bits."
+                ))
+                .into());
+            }
+        }
+        let private = directory.join(name);
+        let public = private.with_extension("pub");
+        if replace {
+            install_replacing(staging.path(), &staged, &private, &staged_public, &public)?;
+        } else {
+            if private.exists() || public.exists() {
+                return Err(GitStateError::KeyExists(name.into()).into());
+            }
+            install_new(&staged, &private, &staged_public, &public)?;
+        }
+        describe_key(&tools, &public)
+            .await
+            .ok_or_else(|| anyhow!("The imported key could not be read"))
     }
 
     /// `POST /api/source-control/github-token {token, hostname?}`: `gh auth
@@ -694,12 +798,108 @@ fn saved_tokens(state: &Supervisor) -> Result<Vec<Value>> {
         .collect())
 }
 
+/// `~/.ssh` (the parent of `private`), created `0700`.
+fn ssh_directory(private: &Path) -> Result<PathBuf> {
+    let directory = private.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(directory)
+}
+
+const PRIVATE_KEY_HEADERS: [&str; 3] = [
+    "-----BEGIN OPENSSH PRIVATE KEY-----",
+    "-----BEGIN RSA PRIVATE KEY-----",
+    "-----BEGIN EC PRIVATE KEY-----",
+];
+
+/// A pasted private key as ssh-keygen reads it: one OpenSSH or PEM (RSA, EC)
+/// block of printable ASCII, LF line ends and a final newline. A PEM key whose
+/// headers say it is encrypted is refused here (`KeyPassphrase`); an encrypted
+/// OpenSSH key is refused when ssh-keygen cannot open it without one.
+fn imported_key_text(pasted: &str) -> Result<String, GitStateError> {
+    let invalid = || {
+        GitStateError::Invalid(
+            "Paste a private key in OpenSSH format (BEGIN OPENSSH PRIVATE KEY) or a PEM RSA or EC key.".into(),
+        )
+    };
+    if pasted.len() > MAX_IMPORTED_KEY_BYTES {
+        return Err(GitStateError::Invalid(format!(
+            "A private key is at most {} KiB.",
+            MAX_IMPORTED_KEY_BYTES / 1024
+        )));
+    }
+    let lines = pasted.trim().lines().map(str::trim_end).collect::<Vec<_>>();
+    let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
+        return Err(invalid());
+    };
+    let Some(header) = PRIVATE_KEY_HEADERS.iter().find(|h| *first == **h) else {
+        if *first == "-----BEGIN ENCRYPTED PRIVATE KEY-----" {
+            return Err(GitStateError::KeyPassphrase);
+        }
+        return Err(invalid());
+    };
+    let footer = header.replace("BEGIN", "END");
+    if lines.len() < 3
+        || *last != footer
+        || lines[1..lines.len() - 1]
+            .iter()
+            .any(|l| l.starts_with("-----") || !l.chars().all(|c| c.is_ascii_graphic() || c == ' '))
+    {
+        return Err(invalid());
+    }
+    if lines
+        .iter()
+        .any(|l| l.starts_with("Proc-Type:") && l.contains("ENCRYPTED"))
+    {
+        return Err(GitStateError::KeyPassphrase);
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    Ok(text)
+}
+
+/// Write a private key to a new `0600` file.
+fn write_private(path: &Path, text: &str) -> Result<()> {
+    use std::io::Write;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Overwrite a secret before its buffer is freed (best effort: copies the
+/// allocator or the request body made earlier are out of reach).
+pub fn wipe(secret: &mut String) {
+    let mut bytes = std::mem::take(secret).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}
+
+/// Why `ssh-keygen -y` could not read an imported key, without its output:
+/// that names the staging path and could, in principle, quote input.
+fn keygen_refusal(stderr: &str) -> GitStateError {
+    if stderr.contains("passphrase") {
+        GitStateError::KeyPassphrase
+    } else {
+        GitStateError::Invalid("ssh-keygen cannot read this private key.".into())
+    }
+}
+
 /// Link a new pair into place without overwriting anything: a key that
 /// appeared since the check wins, and the half linked so far is removed.
 fn install_new(staged: &Path, private: &Path, staged_public: &Path, public: &Path) -> Result<()> {
     let exists = |error: std::io::Error| -> anyhow::Error {
         if error.kind() == std::io::ErrorKind::AlreadyExists {
-            GitStateError::KeyExists.into()
+            let name = private.file_name().unwrap_or_default().to_string_lossy();
+            GitStateError::KeyExists(name.into_owned()).into()
         } else {
             error.into()
         }
