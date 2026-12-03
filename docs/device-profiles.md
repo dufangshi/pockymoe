@@ -337,7 +337,7 @@ keyring), the VS Code tunnel, and anything not in the catalog. The client names
 only the harness, never a command.
 
 The terminal runs with the profile launch environment of that harness (its
-homes, the Antigravity HOME, the `ssh` shims, PATH with the managed installs)
+HOME and tool homes, the `ssh` shims, PATH with the managed installs)
 plus the switches that keep a login from opening a browser on the device, in
 the profile's `home/`. Each sign-in terminal is tagged with its profile: a new
 one replaces only an open sign-in of the same harness in the same profile, so
