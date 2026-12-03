@@ -18,13 +18,17 @@ profile's credential files, and the reverse. Give a profile only to someone you
 would trust with your own sign-ins. A real boundary (an operating-system user or
 a container per profile) is not a goal of this feature.
 
-A profile launch keeps HOME, so whatever a tool finds in the owner's home files
-rather than in a variable or a home the profile sets is still the owner's and
-is shared with every profile. That includes `~/.netrc`, `~/.aws`, Google Cloud
-application-default credentials (`~/.config/gcloud`), `~/.npmrc`, `~/.docker`,
-`~/.kube`, cargo's credentials (`~/.cargo/credentials.toml`), glab's
-configuration, and other CLIs that read the owner's home. An agent that runs
-them uses the owner's sign-in.
+A profile launch sets HOME to the profile's own home, so files tools find
+through `~` (`~/.netrc`, `~/.aws`, `~/.npmrc`, `~/.docker`, `~/.kube`, shell rc
+files, gcloud and glab configuration) are the profile's. What is still shared:
+
+- anything named by an absolute path or found outside HOME: system
+  configuration under `/etc`, and any program or file an agent reaches by the
+  owner's full path;
+- the toolchain directories a launch keeps at the owner's locations (see
+  [Launch environment](#launch-environment)), including what they hold, such
+  as cargo's `credentials.toml` in the owner's `CARGO_HOME`;
+- the owner's `~/.ssh/known_hosts`, trusted read-only.
 
 ## Who has one
 
@@ -152,21 +156,25 @@ the proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY`, also
 lower-case), the CA bundle variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
 `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`)
 and the toolchain homes (`CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`,
-`npm_config_cache`, `npm_config_prefix`, `GOPATH`, `GOMODCACHE`, `GOROOT`,
+`npm_config_prefix`, `NPM_CONFIG_PREFIX`, `GOPATH`, `GOMODCACHE`, `GOROOT`,
 `PNPM_HOME`, `NVM_DIR`, `VOLTA_HOME`, `BUN_INSTALL`, `JAVA_HOME`, `PYENV_ROOT`,
-`XDG_CACHE_HOME`). Everything else is dropped. Pockymoe then adds what it
+`RBENV_ROOT`). The hub's own Treer identity and a proxy equal to its workload
+proxy are left out. Everything else is dropped. Pockymoe then adds what it
 passes on purpose (the thread's `POCKYMOE_*` variables, a bound integration
 identity, the managed PATH, adapter settings) and the profile's own variables.
-HOME stays the owner's, so toolchains and caches stay shared:
+Nothing is copied or linked from the owner's home into the profile.
 
 | Variable | Value |
 | --- | --- |
+| `HOME`, `ZDOTDIR` | `h`: shells (`$SHELL -lc`, Claude's shell snapshot) read the profile's rc files, never the owner's |
+| `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` | `h/.config`, `h/.local/share`, `h/.local/state`, `h/.cache` |
+| `GNUPGHOME` | `h/.gnupg` (created `0700`), with its own agent socket |
 | `CODEX_HOME` | `h/.codex` |
 | `CLAUDE_CONFIG_DIR` | `h/.claude` |
 | `GEMINI_CLI_HOME` | `h` (the CLI appends `.gemini`) |
 | `GROK_HOME` | `h/.grok` |
 | `DSH_HOME` | `h/.dsh` |
-| `OPENCODE_HOME` | `h/.local/share/opencode`; OpenCode also gets `XDG_DATA_HOME=h/.local/share`, `XDG_CONFIG_HOME=h/.config` and `XDG_STATE_HOME=h/.local/state` |
+| `OPENCODE_HOME` | `h/.local/share/opencode` |
 | `GH_CONFIG_DIR` | `h/.config/gh` |
 | `GIT_CONFIG_GLOBAL` | `h/.gitconfig`; git reads neither `~/.gitconfig` nor the XDG file, so the owner's identity and credential helper are not used |
 | `GIT_CONFIG_NOSYSTEM` | `1`: nor the system file, which may hold a credential helper |
@@ -179,14 +187,23 @@ HOME stays the owner's, so toolchains and caches stay shared:
 Before a Codex launch the profile's `h/.codex/config.toml` gets
 `cli_auth_credentials_store = "file"` and `mcp_oauth_credentials_store =
 "file"`, so its sign-in and MCP tokens are files of the profile, never keyring
-entries; the rest of the file is kept, and a file that is not valid TOML
-refuses the launch.
+entries; the rest of the file is kept. A file that is not valid TOML, or a
+`h/.codex` or `config.toml` that is a symbolic link, refuses the launch
+(`profile_codex_config_invalid`, `profile_codex_config_link`).
 
-Antigravity has no home variable, so its launch also sets `HOME=h` and
-`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` (its token is then a file under the
-profile, not in the shared keyring), and pins `CARGO_HOME`, `RUSTUP_HOME`,
-`npm_config_cache`, `GOPATH`, `GOMODCACHE`, `PNPM_HOME` and `XDG_CACHE_HOME` to
-the owner's values, or to their default place under the owner's HOME when unset.
+Because HOME moves, toolchains stay at the owner's real locations: `CARGO_HOME`,
+`RUSTUP_HOME`, `GOPATH`, `GOMODCACHE`, `NVM_DIR`, `PYENV_ROOT`, `RBENV_ROOT`,
+`BUN_INSTALL`, `VOLTA_HOME` and `PNPM_HOME` keep the owner's value, or point to
+their default place under the owner's HOME when that directory exists;
+`NPM_CONFIG_PREFIX` and `npm_config_prefix` only when the owner set them. Only
+toolchains are kept this way, never configuration or credential directories.
+Antigravity also gets `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`, so its token is
+a file under the profile (`h/.gemini/antigravity-cli`), not in the shared
+keyring.
+
+Without a session bus or the owner's runtime directory, `systemctl --user`,
+rootless `podman` and other tools that need the user's systemd or D-Bus session
+do not work in a profile launch.
 
 git's SSH command uses only the profile's keys:
 
@@ -206,9 +223,9 @@ authenticate; it never uses the owner's agent. The owner's known_hosts is
 trusted read-only, and new hosts are recorded in the profile's.
 
 Plain `ssh`, and `scp`, `sftp` and `rsync` that run it, use the same rules:
-`p/bin/ssh` runs the device's ssh with `-F h/.ssh/config` (or `-F none` when
-the profile has none), `IdentitiesOnly`, `IdentityAgent=none`, the profile's
-keys and the same known_hosts; `p/bin/scp` and `p/bin/sftp` run the real ones
+`p/bin/ssh` runs the device's ssh with `-F none` (a profile's own
+`~/.ssh/config` is not supported), `IdentitiesOnly`, `IdentityAgent=none`, the
+profile's keys and the same known_hosts; `p/bin/scp` and `p/bin/sftp` run the real ones
 with `-S p/bin/ssh`. The shims are written again at each launch. A program that
 names the real ssh by its full path bypasses them.
 
@@ -244,9 +261,9 @@ per profile, and a live harness process serves only threads of its own profile.
 | Shared | Per profile | The owner's only |
 | --- | --- | --- |
 | Workspaces, repositories and worktrees | Harness homes, with their sessions, history and own MCP servers | API connections, upstream settings and the model proxy |
-| Toolchains and caches (HOME is unchanged) | gh configuration, `.gitconfig`, SSH keys, ssh config and known_hosts | Source-control host settings and tokens |
+| Toolchains kept at the owner's locations | HOME and everything under it: shell rc files, XDG directories, caches, gh configuration, `.gitconfig`, GnuPG, SSH keys and known_hosts, `.netrc`, `.aws`, `.npmrc`, `.docker`, `.kube` | Source-control host settings and tokens |
 | Harness programs and managed installs | Harness health, sign-in errors and model lists | Native-OAuth switch, Antigravity sign-in settings |
-| Other files in the owner's HOME (`~/.netrc`, `~/.aws`, ...; see [Not a security boundary](#not-a-security-boundary)) | | The device's MCP servers |
+| System configuration (`/etc`) and anything reached by an absolute path; the owner's known_hosts, read-only | | The device's MCP servers |
 
 ### Owner host actions
 

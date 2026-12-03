@@ -171,7 +171,11 @@ async fn a_harness_in_a_profile_starts_with_its_homes_and_without_owner_credenti
     );
     assert!(held["GIT_SSH_COMMAND"]
         .starts_with("ssh -F none -o IdentitiesOnly=yes -o IdentityAgent=none"));
-    assert_eq!(held.get("HOME"), std::env::var("HOME").ok().as_ref());
+    // HOME is the profile's, so the owner's shell rc files are never read.
+    assert_eq!(held["HOME"], home.to_string_lossy());
+    assert_eq!(held["ZDOTDIR"], home.to_string_lossy());
+    assert_eq!(held["GNUPGHOME"], home.join(".gnupg").to_string_lossy());
+    assert!(home.join(".gnupg").is_dir());
     // No keyring: no session bus, and a private runtime directory that exists.
     assert_eq!(held["DBUS_SESSION_BUS_ADDRESS"], "disabled:");
     let run = std::path::Path::new(&held["XDG_RUNTIME_DIR"]);
@@ -207,4 +211,46 @@ async fn a_harness_in_a_profile_starts_with_its_homes_and_without_owner_credenti
     }
     assert_eq!(owners["GH_TOKEN"], "owner-token");
     assert_ne!(owners.get("CODEX_HOME"), held.get("CODEX_HOME"));
+}
+
+#[tokio::test]
+async fn a_model_list_command_runs_in_the_profile_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("models.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\necho \"- home=$HOME\"\necho \"- gh=${GH_TOKEN:-none}\"\necho \"- key=${XAI_API_KEY:-none}\"\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut agent = def("custom", "unused");
+    agent.model_list_command = Some(script.to_string_lossy().into_owned());
+    let extra = vec![("GH_TOKEN", "owner-token".to_string())];
+    let profile = bob(dir.path());
+    let home = profile.home.clone();
+    let models = crate::interaction::with_launch_profile(Some(profile), async {
+        list_command_models(&agent, &extra)
+    })
+    .await;
+    let names = models.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        [
+            format!("home={}", home.display()),
+            "gh=none".into(),
+            "key=none".into()
+        ]
+    );
+    // An unreadable profile runs nothing.
+    let none = crate::interaction::with_launch_profile(Some(LaunchProfile::unavailable()), async {
+        list_command_models(&agent, &extra)
+    })
+    .await;
+    assert!(none.is_empty());
+    // The owner's run keeps what it was given.
+    let owner = list_command_models(&agent, &extra);
+    assert!(owner.iter().any(|m| m.id == "gh=owner-token"));
 }

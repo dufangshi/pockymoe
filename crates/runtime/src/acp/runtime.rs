@@ -5492,11 +5492,33 @@ fn list_command_models(
         return Vec::new();
     };
     let mut command = std::process::Command::new(&parsed.program);
+    // In a person's profile the command runs with the profile's
+    // environment only, as a harness launch does; never for an unreadable one.
+    let profile = match host_profile() {
+        Some(profile) => {
+            if profile.check().is_err() {
+                return Vec::new();
+            }
+            let env = crate::profile_launch::launch(&profile, Some(&def.id));
+            env.apply_std(&mut command);
+            Some(env)
+        }
+        None => None,
+    };
     command
         .env("PATH", super::catalog::child_path())
         .args(&parsed.args);
     for (key, value) in extra_env {
         command.env(key, value);
+    }
+    if let Some(env) = &profile {
+        for key in &env.remove {
+            command.env_remove(key);
+        }
+        for key in crate::child_process::inherited_host_identity() {
+            command.env_remove(key);
+        }
+        command.env("PATH", env.path(&super::catalog::child_path()));
     }
     crate::child_process::hide_std(&mut command);
     let output = command.output().ok();
