@@ -392,3 +392,180 @@ async fn deleting_a_profile_keeps_its_threads_as_read_only_history() {
     assert!(dir.join("home").is_dir());
     assert!(!dir.join("home/.codex").exists());
 }
+
+#[tokio::test]
+async fn profile_threads_run_through_the_acp_adapter() {
+    let f = fixture(true);
+    f.s.ensure_profile(&bob()).unwrap();
+    // Claude with no agent runs natively for the owner, through its ACP
+    // adapter in a person's profile.
+    let owner = f.s.create_thread(f.input.clone()).await.unwrap();
+    assert_eq!(owner.harness_protocol.as_deref(), Some("native"));
+    let held =
+        f.s.create_thread_for_profile(f.input.clone(), Some("bob".into()))
+            .await
+            .unwrap();
+    assert_eq!(held.agent_id.as_deref(), Some("claude"));
+    assert_eq!(held.harness_protocol.as_deref(), Some("acp"));
+    assert_eq!(held.agent_key().as_deref(), Some("acp:claude"));
+}
+
+#[tokio::test]
+async fn keyring_harnesses_are_refused_for_profiles() {
+    let f = fixture(true);
+    f.s.ensure_profile(&bob()).unwrap();
+    for agent in ["cursor", "copilot"] {
+        let mut input = f.input.clone();
+        input.agent_id = Some(agent.into());
+        let before = thread_count(&f.s);
+        assert_eq!(
+            refusal(
+                f.s.create_thread_for_profile(input.clone(), Some("bob".into()))
+                    .await
+                    .unwrap_err()
+            ),
+            "profile_harness_unsupported"
+        );
+        assert_eq!(thread_count(&f.s), before);
+        // The owner may still use them.
+        f.s.create_thread(input).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn profile_threads_cannot_use_the_owner_host_or_connections() {
+    let f = fixture(true);
+    f.s.ensure_profile(&bob()).unwrap();
+    let owner = f.s.create_thread(f.input.clone()).await.unwrap();
+    let held =
+        f.s.create_thread_for_profile(f.input.clone(), Some("bob".into()))
+            .await
+            .unwrap();
+    for action in ["create", "publish", "merge", "watch", "generate", "scan"] {
+        assert_eq!(
+            refusal(
+                f.s.source_control_action(&held.id, action, json!({"number": 1}))
+                    .await
+                    .unwrap_err()
+            ),
+            "profile_host_unsupported",
+            "{action}"
+        );
+    }
+    assert_eq!(
+        refusal(
+            f.s.source_review_action(&held.id, &json!({"number": 1}))
+                .await
+                .unwrap_err()
+        ),
+        "profile_host_unsupported"
+    );
+    // Local bookkeeping stays available.
+    f.s.source_control_action(&held.id, "links", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        refusal(f.s.ensure_owner_connections_allowed(&held.id).unwrap_err()),
+        "profile_connection_refused"
+    );
+    f.s.ensure_owner_host_allowed(&owner.id).unwrap();
+    f.s.ensure_owner_connections_allowed(&owner.id).unwrap();
+    // A child of the person's thread is theirs too.
+    let mut child = f.input.clone();
+    child.parent_thread_id = Some(held.id.clone());
+    let child = f.s.create_thread(child).await.unwrap();
+    assert_eq!(
+        refusal(f.s.ensure_owner_host_allowed(&child.id).unwrap_err()),
+        "profile_host_unsupported"
+    );
+}
+
+/// A real ACP harness started for a pinned thread records its environment.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_pinned_thread_launches_its_harness_in_the_profile_homes() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("agent.py");
+    std::fs::write(
+        &script,
+        format!(
+            "import os,json\nwith open(os.path.join({:?}, 'envs.jsonl'),'a') as f: f.write(json.dumps(dict(os.environ))+'\\n')\n{}",
+            dir.path().to_str().unwrap(),
+            include_str!("../tests/fixtures/fake_acp_agent.py")
+        ),
+    )
+    .unwrap();
+    let python = which::which("python3").unwrap();
+    let mut config = RuntimeConfig::from_env().unwrap();
+    config.database_url = dir.path().join("db.sqlite");
+    config.workspace_root = dir.path().into();
+    config.treer_enabled = false;
+    config.relay_server_url = None;
+    let runtime = Arc::new(crate::acp::AcpRuntime::catalog(
+        Some(shell_words::join([
+            python.to_str().unwrap(),
+            script.to_str().unwrap(),
+        ])),
+        5_000,
+    ));
+    let s = Arc::new(Supervisor::new(
+        config.clone(),
+        Database::open(&config.database_url).unwrap(),
+        vec![runtime],
+    ));
+    s.set_profile_authority(Arc::new(Grants(Arc::new(AtomicBool::new(true)))));
+    s.configure_cli("http://127.0.0.1:1".into());
+    s.ensure_profile(&bob()).unwrap();
+    // An owner credential the Supervisor inherited. Only these tests read it.
+    std::env::set_var("XAI_API_KEY", "owner-xai-key");
+    let ws = s
+        .create_workspace(CreateWorkspaceInput {
+            abs_path: Some(dir.path().to_string_lossy().into()),
+            label: None,
+            git_url: None,
+        })
+        .unwrap();
+    let input = CreateThreadInput {
+        workspace_id: ws.id,
+        title: None,
+        provider: Some(Provider::Acp),
+        agent_id: Some("custom".into()),
+        model: "default".into(),
+        reasoning_effort: None,
+        approval_mode: "yolo".into(),
+        parent_thread_id: None,
+    };
+    let owner = s.create_thread(input.clone()).await.unwrap();
+    let held = s
+        .create_thread_for_profile(input, Some("bob".into()))
+        .await
+        .unwrap();
+    std::env::remove_var("XAI_API_KEY");
+    let envs: Vec<std::collections::BTreeMap<String, String>> =
+        std::fs::read_to_string(dir.path().join("envs.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+    let of = |thread: &str| {
+        envs.iter()
+            .find(|env| env.get("POCKYMOE_THREAD_ID").map(String::as_str) == Some(thread))
+            .unwrap_or_else(|| panic!("no launch recorded for {thread}"))
+    };
+    let home = s.profile_dir("bob").join("home");
+    let path = |relative: &str| home.join(relative).to_string_lossy().into_owned();
+    let bob_env = of(&held.id);
+    assert_eq!(bob_env["CODEX_HOME"], path(".codex"));
+    assert_eq!(bob_env["CLAUDE_CONFIG_DIR"], path(".claude"));
+    assert_eq!(bob_env["GEMINI_CLI_HOME"], home.to_string_lossy());
+    assert_eq!(bob_env["GH_CONFIG_DIR"], path(".config/gh"));
+    assert_eq!(bob_env["GIT_CONFIG_GLOBAL"], path(".gitconfig"));
+    assert!(bob_env["GIT_SSH_COMMAND"].contains(&path(".ssh/id_ed25519")));
+    assert!(!bob_env.contains_key("XAI_API_KEY"));
+    assert!(!bob_env.contains_key("SSH_AUTH_SOCK"));
+    let owner_env = of(&owner.id);
+    assert_eq!(owner_env["XAI_API_KEY"], "owner-xai-key");
+    assert!(owner_env
+        .values()
+        .all(|value| !value.contains(home.to_str().unwrap())));
+}

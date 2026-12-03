@@ -69,6 +69,10 @@ mod compact_tests;
 #[path = "model_probe_tests.rs"]
 mod model_probe_tests;
 
+#[cfg(all(test, unix))]
+#[path = "profile_launch_tests.rs"]
+mod profile_launch_tests;
+
 #[cfg(test)]
 #[path = "effort_tests.rs"]
 mod effort_tests;
@@ -208,18 +212,33 @@ struct Inner {
     effort_probes: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
+/// The person's profile a host launch from this task runs in. An isolated
+/// environment's mounts decide its sign-ins instead.
+pub(crate) fn host_profile() -> Option<crate::profile_launch::LaunchProfile> {
+    crate::interaction::launch_profile().filter(|_| crate::execution::current().is_none())
+}
+/// Health, sign-in errors, models and learned capabilities are kept per
+/// environment and per profile: a profile's Codex can have another plan.
 fn agent_cache_key(agent: &str) -> String {
-    match crate::execution::current() {
-        Some(c) => format!("{agent}@{}/{}", c.environment_id, c.generation),
-        None => agent.into(),
+    match (crate::execution::current(), host_profile()) {
+        (Some(c), _) => format!("{agent}@{}/{}", c.environment_id, c.generation),
+        (None, Some(profile)) => {
+            format!("{agent}#{}", crate::profiles::profile_id(&profile.user_id))
+        }
+        (None, None) => agent.into(),
     }
 }
 fn process_context_matches(process: &AcpProcess) -> bool {
-    match (crate::execution::current(), &process.execution) {
-        (None, None) => true,
-        (Some(a), Some(b)) => a.environment_id == b.environment_id && a.generation == b.generation,
-        _ => false,
-    }
+    let same_profile =
+        host_profile().map(|p| p.user_id) == process.profile.as_ref().map(|p| p.0.clone());
+    same_profile
+        && match (crate::execution::current(), &process.execution) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.environment_id == b.environment_id && a.generation == b.generation
+            }
+            _ => false,
+        }
 }
 fn process_session_id(live: &LiveSession) -> String {
     match &live.process.execution {
@@ -637,7 +656,10 @@ impl AcpRuntime {
             self.launch_environment(def)
         };
         let mut upstream_revision = None;
-        if def.id == "grok" {
+        // The owner's upstreams configure the owner's harness homes; a
+        // profile's harness reads its own settings.
+        let profile = host_profile();
+        if def.id == "grok" && profile.is_none() {
             if let Some(upstreams) = &self.upstreams {
                 if let Some((profile, models)) = upstreams.catalog("grok").await? {
                     upstreams.prepare_grok(&profile, &models)?;
@@ -653,7 +675,10 @@ impl AcpRuntime {
                     &def.base_command,
                     &mut extra_env,
                     &policy,
-                    self.upstreams.as_ref().map(|u| u.directory()),
+                    self.upstreams
+                        .as_ref()
+                        .filter(|_| profile.is_none())
+                        .map(|u| u.directory()),
                 )
                 .await?,
             ))
@@ -719,7 +744,7 @@ impl AcpRuntime {
         } else {
             let (process, updates, requests) = tokio::time::timeout(
                 self.startup_timeout,
-                AcpProcess::spawn(&server_command, cwd, &extra_env),
+                AcpProcess::spawn_harness(Some(&def.id), &server_command, cwd, &extra_env),
             )
             .await
             .map_err(|_| anyhow!("ACP spawn timeout"))??;
@@ -1073,7 +1098,7 @@ impl AcpRuntime {
             .await?;
             let (process, updates, requests) = tokio::time::timeout(
                 self.startup_timeout,
-                AcpProcess::spawn(&server_command, cwd, extra_env),
+                AcpProcess::spawn_harness(Some(&def.id), &server_command, cwd, extra_env),
             )
             .await
             .map_err(|_| anyhow!("ACP spawn timeout"))??;
@@ -1106,6 +1131,16 @@ impl AcpRuntime {
     }
 
     fn launch_environment(&self, def: &AcpAgentDef) -> Vec<(&'static str, String)> {
+        // A person's profile is the source of its variables: the owner's
+        // upstream keys, home variables, Antigravity sign-in and native-OAuth
+        // switch are never added, rather than added and hidden.
+        if let Some(profile) = host_profile() {
+            let mut env = crate::profile_launch::launch(&profile, Some(&def.id)).set;
+            if def.id == "codex" {
+                env.push(("CODEX_PATH", codex_path_for(def)));
+            }
+            return env;
+        }
         let mut env = extra_env_for(def);
         if def.id == "antigravity" {
             if let Some(auth) = self.inner.antigravity_auth.read().unwrap().as_ref() {
@@ -1985,6 +2020,12 @@ impl AcpRuntime {
 
 #[async_trait]
 impl AgentRuntime for AcpRuntime {
+    /// ACP adapters run in a person's profile on Linux. Elsewhere harness
+    /// credentials may live in the OS keychain, which profiles share (macOS
+    /// Claude Code), so profile threads stay `profile_launch_unavailable`.
+    fn profile_launch_supported(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
     fn configure_context_inspection(&self, state: Arc<crate::context_inspection::InspectionState>) {
         *self.inner.inspection.write().unwrap() = Some(state);
     }
@@ -5411,6 +5452,7 @@ async fn handle_agent_request_unscoped(
                 })
                 .unwrap_or_default();
             env.extend(process.cli_env.clone());
+            let profile = process.profile.as_ref().map(|p| p.1.clone());
             let output_byte_limit = params
                 .get("outputByteLimit")
                 .and_then(Value::as_u64)
@@ -5428,6 +5470,7 @@ async fn handle_agent_request_unscoped(
                     &args,
                     term_cwd,
                     &env,
+                    profile.as_deref(),
                     output_byte_limit,
                 )
                 .await?;

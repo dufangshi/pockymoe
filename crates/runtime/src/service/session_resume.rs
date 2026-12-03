@@ -10,7 +10,11 @@ impl Supervisor {
         cwd: Option<&str>,
         reason: HarnessLoadReason,
     ) -> Result<String> {
-        self.ensure_profile_launch(thread.profile_user_id.as_deref(), thread.provider)?;
+        self.ensure_profile_launch(
+            thread.profile_user_id.as_deref(),
+            thread.provider,
+            thread.agent_key().as_deref(),
+        )?;
         let runtime = self.runtime(thread.provider)?;
         let resumed = self
             .with_load(

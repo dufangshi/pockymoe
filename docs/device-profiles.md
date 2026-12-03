@@ -5,9 +5,8 @@ recipient **their own profile**: their own harness sign-ins, git identity, SSH
 key and host token, used by the conversations that person starts on the device.
 The grant field that gives it is `ownProfile` ([grant values](account-key-trust.md#grant-values)).
 
-This is not available in the Web yet. The device stores profiles and pins
-threads to them as described here; harnesses do not run in a person's profile
-yet, so such a thread does not start (see [Launching](#launching)).
+This is not available in the Web yet. The device stores profiles, pins threads
+to them and runs their harnesses in them as described here.
 
 ## Not a security boundary
 
@@ -92,10 +91,111 @@ holder's next conversation starts an empty profile under the same name.
 
 ## Launching
 
-A runtime that cannot yet build a profile's launch environment refuses to start a
-harness for a profile-pinned thread with 409 `profile_launch_unavailable`,
-before any session, worktree or environment exists. It never falls back to the
-owner's sign-ins. Owner-profile threads are unaffected.
+A thread's harness runs in the profile it is pinned to. Every thread operation
+that loads a harness (start, prompt, resume, fork) knows the thread's profile,
+and so does every `pockymoe` command an agent runs from the thread: the
+command inherits the harness's environment, and the device resolves the
+thread from its credential.
+
+Profile launches run on **Linux only**, and only through ACP adapters:
+
+- On another platform a harness may keep its sign-in in the OS keychain, which
+  every profile shares (for example Claude Code on macOS). A profile-pinned
+  thread there refuses to start with 409 `profile_launch_unavailable`.
+- Codex and Claude run through their ACP adapter (`acp:codex`, `acp:claude`)
+  in a person's profile, never the native runtime: a thread a person starts is
+  pinned to the adapter even when the request asks for the native one. A thread
+  that names a native runtime answers 409 `profile_harness_unsupported`.
+- Cursor and Copilot keep their sign-ins in the shared OS keyring and answer 409
+  `profile_harness_unsupported`. Gemini runs with the profile's
+  `GEMINI_CLI_HOME`; only its interactive sign-in is not offered to a profile.
+
+Every refusal comes before any session or worktree exists. Nothing ever falls
+back to the owner's sign-ins. Owner-profile threads are unaffected.
+
+### Launch environment
+
+`h` is the profile's `home/`. A profile launch starts from the Supervisor's
+environment with HOME unchanged, so toolchains and caches stay shared, and sets
+each tool's own home variable instead:
+
+| Variable | Value |
+| --- | --- |
+| `CODEX_HOME` | `h/.codex` |
+| `CLAUDE_CONFIG_DIR` | `h/.claude` |
+| `GEMINI_CLI_HOME` | `h` (the CLI appends `.gemini`) |
+| `GROK_HOME` | `h/.grok` |
+| `DSH_HOME` | `h/.dsh` |
+| `OPENCODE_HOME` | `h/.local/share/opencode`; OpenCode also gets `XDG_DATA_HOME=h/.local/share`, `XDG_CONFIG_HOME=h/.config` and `XDG_STATE_HOME=h/.local/state` |
+| `GH_CONFIG_DIR` | `h/.config/gh` |
+| `GIT_CONFIG_GLOBAL` | `h/.gitconfig`; git reads neither `~/.gitconfig` nor the XDG file, so the owner's identity and credential helper are not used |
+| `GIT_SSH_COMMAND` | see below |
+| `GIT_TERMINAL_PROMPT`, `GH_PROMPT_DISABLED` | `0`, `1` |
+
+Antigravity has no home variable, so its launch also sets `HOME=h` and
+`AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` (its token is then a file under the
+profile, not in the shared keyring), and pins `CARGO_HOME`, `RUSTUP_HOME`,
+`npm_config_cache`, `GOPATH`, `GOMODCACHE`, `PNPM_HOME` and `XDG_CACHE_HOME` to
+the owner's values, or to their default place under the owner's HOME when unset.
+
+git's SSH command uses only the profile's keys:
+
+```text
+ssh -F none -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes \
+    -i h/.ssh/id_ed25519 [-i h/.ssh/id_ecdsa] [-i h/.ssh/id_rsa] \
+    -o 'UserKnownHostsFile=h/.ssh/known_hosts <owner HOME>/.ssh/known_hosts' \
+    -o StrictHostKeyChecking=accept-new
+```
+
+`-F none` skips the owner's `~/.ssh/config`, which may name the owner's key for
+a host; OpenSSH finds `~/.ssh` through the user database, not `$HOME`, so the
+options must be explicit. `id_ed25519` is always named; the others when they
+exist. A key that resolves into the owner's `~/.ssh` (for example through a
+link placed in the profile) is left out. With no key, ssh fails to
+authenticate; it never uses the owner's agent. The owner's known_hosts is
+trusted read-only, and new hosts are recorded in the profile's.
+
+The launch removes the owner's ambient credentials: `SSH_AUTH_SOCK`,
+`SSH_AGENT_PID`, `SSH_ASKPASS`, `GIT_ASKPASS`, `GH_TOKEN`, `GITHUB_TOKEN`,
+`GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GH_HOST`, `GITLAB_TOKEN`,
+`GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`,
+`GIT_COMMITTER_EMAIL`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`,
+`OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_API_KEY`, `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_BASE_URL`, `CLAUDE_CODE_OAUTH_TOKEN`,
+`GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GEMINI_BASE_URL`,
+`GOOGLE_APPLICATION_CREDENTIALS`, `AGY_ADC_AUTH`, `XAI_API_KEY`,
+`DEEPSEEK_API_KEY` and `OPENROUTER_API_KEY`. The ACP terminals the harness
+opens get the same homes and the same removals. This list is best effort: it
+keeps the owner's billing out of a profile's runs by accident, and does not
+stop an agent from reading files ([not a security boundary](#not-a-security-boundary)).
+
+The owner's own machinery is never applied to a profile launch: the API
+connections and upstream settings (they configure the owner's harness homes),
+the Codex upstream directory, the native-OAuth switch and the owner's
+Antigravity sign-in settings. A profile's harness reads its own settings files.
+
+Harness health, sign-in errors, model lists and learned capabilities are kept
+per profile, and a live harness process serves only threads of its own profile.
+
+### What is shared and what is per profile
+
+| Shared | Per profile | The owner's only |
+| --- | --- | --- |
+| Workspaces, repositories and worktrees | Harness homes, with their sessions and history | API connections, upstream settings and the model proxy |
+| Toolchains and caches (HOME is unchanged) | gh configuration, `.gitconfig`, SSH keys and known_hosts | Source-control host settings and tokens |
+| Harness programs and managed installs | Harness health, sign-in errors and model lists | Native-OAuth switch, Antigravity sign-in settings |
+
+### Owner host actions
+
+Source-control host actions use the device's host settings, which hold the
+owner's tokens. For a profile-pinned thread (and its subthreads) they answer
+409 `profile_host_unsupported`, from the Web routes
+(`/api/threads/{id}/pull-requests`, `/api/threads/{id}/source-control/{action}`)
+and from `pockymoe source-control`; only the local bookkeeping actions (`links`,
+`link`, `unlink`, `unwatch`, `watchStatus`, `cleanup`, `removeWorktree`) stay.
+The agent can still run `gh` and `git` itself with the profile's sign-in. The
+model proxy (`pockymoe model …`, `/api/agent-models/…`) spends the owner's
+connections and answers 409 `profile_connection_refused` to such a thread.
 
 ## Owner endpoints
 

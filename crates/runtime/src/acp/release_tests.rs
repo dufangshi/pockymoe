@@ -302,6 +302,7 @@ async fn release_reports_each_runtime_busy_reason() {
             dir.path().into(),
             &[],
             None,
+            None,
         )
         .await
         .unwrap();

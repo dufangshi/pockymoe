@@ -1,0 +1,177 @@
+//! A harness launched in a person's profile (docs/device-profiles.md).
+use super::*;
+use crate::profile_launch::{LaunchProfile, OWNER_CREDENTIALS};
+use std::collections::BTreeMap;
+
+fn bob(dir: &std::path::Path) -> LaunchProfile {
+    LaunchProfile {
+        user_id: "bob".into(),
+        home: dir.join("profiles/bob/home"),
+    }
+}
+
+fn def(id: &str, command: &str) -> AcpAgentDef {
+    AcpAgentDef {
+        id: id.into(),
+        display_name: id.into(),
+        description: String::new(),
+        transport: "acp".into(),
+        base_command: command.into(),
+        server_command: command.into(),
+        install_command: None,
+        model_list_command: None,
+        sign_in_command: None,
+    }
+}
+
+/// An ACP agent that records its environment, then answers like the fake.
+fn recording_agent(dir: &std::path::Path) -> String {
+    let script = dir.join("agent.py");
+    std::fs::write(
+        &script,
+        format!(
+            "import os,json\nwith open(os.path.join({:?}, 'envs.jsonl'),'a') as f: f.write(json.dumps(dict(os.environ))+'\\n')\n{}",
+            dir.to_str().unwrap(),
+            include_str!("../../tests/fixtures/fake_acp_agent.py")
+        ),
+    )
+    .unwrap();
+    let python = which::which("python3").unwrap();
+    shell_words::join([python.to_str().unwrap(), script.to_str().unwrap()])
+}
+
+fn recorded(dir: &std::path::Path) -> Vec<BTreeMap<String, String>> {
+    std::fs::read_to_string(dir.join("envs.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_launch_environment_of_a_profile_comes_from_the_profile_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::Database::open(&dir.path().join("db.sqlite")).unwrap();
+    let auth = Arc::new(
+        crate::antigravity_auth::AntigravityAuthState::new(&db)
+            .with_home_override(dir.path().to_path_buf()),
+    );
+    auth.set_enabled(&db, true).unwrap();
+    let runtime = AcpRuntime::catalog(None, 5_000)
+        .with_upstreams(crate::upstreams::directory(&dir.path().join("db.sqlite")));
+    runtime.configure_antigravity_auth(auth);
+    let profile = bob(dir.path());
+    let home = profile.home.clone();
+    let (codex, claude, antigravity) =
+        crate::interaction::with_launch_profile(Some(profile), async {
+            (
+                runtime.launch_environment(&def("codex", "codex-acp")),
+                runtime.launch_environment(&def("claude", "claude-agent-acp")),
+                runtime.launch_environment(&def("antigravity", "agy acp")),
+            )
+        })
+        .await;
+    let map = |env: &[(&'static str, String)]| -> BTreeMap<&'static str, String> {
+        env.iter().cloned().collect()
+    };
+    let codex = map(&codex);
+    assert_eq!(codex["CODEX_HOME"], home.join(".codex").to_string_lossy());
+    assert!(codex.contains_key("CODEX_PATH"));
+    let claude = map(&claude);
+    assert_eq!(
+        claude["CLAUDE_CONFIG_DIR"],
+        home.join(".claude").to_string_lossy()
+    );
+    // No owner upstream key, base URL or native-OAuth switch.
+    for env in [&codex, &claude] {
+        assert!(env.keys().all(|key| !key.starts_with("ANTHROPIC_")
+            && !key.starts_with("OPENAI_")
+            && *key != crate::upstreams::native::CLEAN_OAUTH_ENV));
+        assert!(env.keys().all(|key| !OWNER_CREDENTIALS.contains(key)));
+    }
+    let antigravity = map(&antigravity);
+    assert_eq!(antigravity["HOME"], home.to_string_lossy());
+    assert_eq!(antigravity["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "true");
+    // The owner's launch is unchanged: no profile home anywhere.
+    let owner = runtime.launch_environment(&def("antigravity", "agy acp"));
+    assert!(owner
+        .iter()
+        .all(|(_, value)| !value.contains("profiles/bob")));
+    assert!(!owner.iter().any(|(key, _)| *key == "HOME"));
+}
+
+#[tokio::test]
+async fn caches_and_live_processes_are_kept_per_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = agent_cache_key("codex");
+    let profile = crate::interaction::with_launch_profile(Some(bob(dir.path())), async {
+        agent_cache_key("codex")
+    })
+    .await;
+    assert_eq!(owner, "codex");
+    assert_eq!(
+        profile,
+        format!("codex#{}", crate::profiles::profile_id("bob"))
+    );
+}
+
+#[tokio::test]
+async fn a_harness_in_a_profile_starts_with_its_homes_and_without_owner_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let command = recording_agent(dir.path());
+    let profile = bob(dir.path());
+    let home = profile.home.clone();
+    // A caller that put owner credentials in the launch: they are removed
+    // after it, whatever it added.
+    let extra = vec![
+        ("GH_TOKEN", "owner-token".to_string()),
+        ("ANTHROPIC_API_KEY", "owner-key".to_string()),
+        ("SSH_AUTH_SOCK", "/tmp/owner-agent".to_string()),
+        ("KEEP", "1".to_string()),
+    ];
+    let cwd = dir.path().to_str().unwrap().to_string();
+    let (process, _, _) = crate::interaction::with_launch_profile(Some(profile), async {
+        AcpProcess::spawn_harness(Some("codex"), &command, &cwd, &extra).await
+    })
+    .await
+    .unwrap();
+    process
+        .request("initialize", json!({"protocolVersion": 1}))
+        .await
+        .unwrap();
+    assert_eq!(process.profile.as_ref().unwrap().0, "bob");
+    process.shutdown().await.unwrap();
+    // The owner's launch of the same thing keeps what it was given.
+    let (owner, _, _) = AcpProcess::spawn_harness(Some("codex"), &command, &cwd, &extra)
+        .await
+        .unwrap();
+    owner
+        .request("initialize", json!({"protocolVersion": 1}))
+        .await
+        .unwrap();
+    assert!(owner.profile.is_none());
+    owner.shutdown().await.unwrap();
+    let envs = recorded(dir.path());
+    let (held, owners) = (&envs[0], &envs[1]);
+    for key in OWNER_CREDENTIALS {
+        assert!(
+            !held.contains_key(*key),
+            "{key} reached the profile's harness"
+        );
+    }
+    assert_eq!(held["KEEP"], "1");
+    assert_eq!(held["CODEX_HOME"], home.join(".codex").to_string_lossy());
+    assert_eq!(
+        held["GH_CONFIG_DIR"],
+        home.join(".config/gh").to_string_lossy()
+    );
+    assert_eq!(
+        held["GIT_CONFIG_GLOBAL"],
+        home.join(".gitconfig").to_string_lossy()
+    );
+    assert!(held["GIT_SSH_COMMAND"]
+        .starts_with("ssh -F none -o IdentitiesOnly=yes -o IdentityAgent=none"));
+    assert_eq!(held.get("HOME"), std::env::var("HOME").ok().as_ref());
+    assert_eq!(owners["GH_TOKEN"], "owner-token");
+    assert_ne!(owners.get("CODEX_HOME"), held.get("CODEX_HOME"));
+}

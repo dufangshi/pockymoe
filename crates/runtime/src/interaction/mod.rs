@@ -88,6 +88,20 @@ pub fn launch_env() -> Vec<(String, String)> {
     CLI_ENV.try_with(Clone::clone).unwrap_or_default()
 }
 
+tokio::task_local! { static PROFILE: Option<crate::profile_launch::LaunchProfile>; }
+/// The person's profile the current thread's harness runs in
+/// (docs/device-profiles.md); `None` for the owner's, and outside a thread.
+pub fn launch_profile() -> Option<crate::profile_launch::LaunchProfile> {
+    PROFILE.try_with(Clone::clone).ok().flatten()
+}
+/// Runs `future` as if in a thread pinned to `profile`.
+pub async fn with_launch_profile<T>(
+    profile: Option<crate::profile_launch::LaunchProfile>,
+    future: impl Future<Output = T>,
+) -> T {
+    PROFILE.scope(profile, future).await
+}
+
 #[derive(Default)]
 pub struct InteractionState {
     pub(crate) admission: crate::execution::admission::Admissions,
@@ -98,6 +112,8 @@ pub struct InteractionState {
     started: AtomicBool,
     paused_threads: std::sync::RwLock<HashSet<String>>,
     thread_env: std::sync::RwLock<std::collections::HashMap<String, Vec<(String, String)>>>,
+    /// Profiles of threads being created, before their row exists.
+    pending_profiles: std::sync::RwLock<std::collections::HashMap<String, String>>,
     timers: std::sync::RwLock<CoordinationTimers>,
 }
 
@@ -112,6 +128,21 @@ impl InteractionState {
 }
 
 pub use pockymoe_protocol::ThreadSendInput as SendInput;
+
+/// Ends a staged profile pin (`stage_thread_profile`) when dropped.
+pub(crate) struct PendingProfile<'a> {
+    state: &'a InteractionState,
+    thread_id: String,
+}
+impl Drop for PendingProfile<'_> {
+    fn drop(&mut self) {
+        self.state
+            .pending_profiles
+            .write()
+            .unwrap()
+            .remove(&self.thread_id);
+    }
+}
 
 impl Supervisor {
     /// Managed callers receive an opaque identity-bound credential. A shell's
@@ -216,11 +247,73 @@ impl Supervisor {
         let host = execution
             .is_none()
             .then(|| self.environments.host_process_context(thread_id));
+        let profile = self.thread_launch_profile(thread_id);
         crate::execution::host_process::scope(
             host,
-            crate::execution::scope(execution, CLI_ENV.scope(env, future)),
+            crate::execution::scope(
+                execution,
+                PROFILE.scope(profile, CLI_ENV.scope(env, future)),
+            ),
         )
         .await
+    }
+
+    /// The person's profile a thread runs in, from its pin
+    /// (`threads.profile_user_id`) or, while it is being created, from the
+    /// pin it will get. Everything launched for the thread, and every
+    /// `pockymoe` call from it, runs in that profile.
+    pub(crate) fn thread_launch_profile(
+        &self,
+        thread_id: &str,
+    ) -> Option<crate::profile_launch::LaunchProfile> {
+        let pending = self
+            .interaction
+            .pending_profiles
+            .read()
+            .unwrap()
+            .get(thread_id)
+            .cloned();
+        let user_id = match pending {
+            Some(user_id) => user_id,
+            None => self
+                .db
+                .with(|c| {
+                    Ok(c.query_row(
+                        "SELECT profile_user_id FROM threads WHERE id=?1",
+                        [thread_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .optional()?
+                    .flatten())
+                })
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, thread_id, "could not read a thread's profile");
+                    None
+                })?,
+        };
+        Some(crate::profile_launch::LaunchProfile {
+            home: self.profile_dir(&user_id).join("home"),
+            user_id,
+        })
+    }
+
+    /// Pins a thread being created to `profile` until its row records it.
+    pub(crate) fn stage_thread_profile(
+        &self,
+        thread_id: &str,
+        profile: Option<&str>,
+    ) -> PendingProfile<'_> {
+        if let Some(user_id) = profile {
+            self.interaction
+                .pending_profiles
+                .write()
+                .unwrap()
+                .insert(thread_id.into(), user_id.into());
+        }
+        PendingProfile {
+            state: &self.interaction,
+            thread_id: thread_id.into(),
+        }
     }
 
     /// Every live integration binding owns its own external credentials.

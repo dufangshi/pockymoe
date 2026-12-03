@@ -102,7 +102,8 @@ fn ensure_may_call(state: &Supervisor, requester: AgentRequester<'_>) -> Result<
                 state.environments.for_thread(thread)?.is_none(),
                 "forbidden: saved connections are not available inside an isolated environment"
             );
-            Ok(())
+            // The owner's keys would pay for a person's profile.
+            state.ensure_owner_connections_allowed(thread)
         }
         _ => bail!("forbidden: saved connections are only available to this device's own agents"),
     }
@@ -230,6 +231,14 @@ fn log(requester: AgentRequester<'_>, c: &Connection, route: &str, status: Statu
 /// Errors in the shape the SDKs print: `{"error":{"message":…}}`.
 fn refuse(error: &anyhow::Error) -> Response {
     let message = error.to_string();
+    if let Some(refusal) = error.downcast_ref::<pockymoe_runtime::profiles::ProfileRefusal>() {
+        let status = StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::CONFLICT);
+        return (
+            status,
+            Json(json!({"error": {"message": refusal.message, "type": "pockymoe_model_proxy", "code": refusal.code}})),
+        )
+            .into_response();
+    }
     let (status, code) = if message.starts_with("forbidden:") {
         (StatusCode::FORBIDDEN, "forbidden")
     } else if message.starts_with("not_found:") || message == "Unsupported model route" {

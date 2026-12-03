@@ -1964,6 +1964,16 @@ impl Supervisor {
                 matches!(provider, Provider::Codex | Provider::Claude).then_some("native"),
             ),
         };
+        // A person's profile runs only through ACP adapters, whose launch
+        // environment it controls: Codex and Claude take their ACP adapter
+        // instead of the native runtime (docs/device-profiles.md).
+        let (agent_id, harness_protocol) = match (&profile, harness_protocol) {
+            (Some(_), Some("native")) => (
+                agent_id.or_else(|| Some(provider.as_str().to_string())),
+                Some("acp"),
+            ),
+            (_, protocol) => (agent_id, protocol),
+        };
         let runtime_agent = agent_id
             .as_deref()
             .map(|agent| pockymoe_protocol::agent_key(agent, harness_protocol));
@@ -1985,9 +1995,10 @@ impl Supervisor {
         let runtime = self.runtime(provider)?;
         // Before a session, worktree or environment exists, so a refusal
         // leaves nothing behind.
-        self.ensure_profile_launch(profile.as_deref(), provider)?;
+        self.ensure_profile_launch(profile.as_deref(), provider, runtime_agent.as_deref())?;
         self.mark_profile_used(profile.as_deref());
         let id = Uuid::new_v4().to_string();
+        let _pending_profile = self.stage_thread_profile(&id, profile.as_deref());
         if let Some(parent) = input.parent_thread_id.as_deref() {
             if self.execution_context(parent)?.is_some() {
                 ensure!(options.worktree.is_none(),"unsupported_environment_delegate_worktree: create a managed worktree before creating the child");
@@ -2479,7 +2490,11 @@ impl Supervisor {
     }
 
     pub fn ensure_prompt_allowed(&self, thread: &ThreadDto) -> Result<()> {
-        self.ensure_profile_launch(thread.profile_user_id.as_deref(), thread.provider)?;
+        self.ensure_profile_launch(
+            thread.profile_user_id.as_deref(),
+            thread.provider,
+            thread.agent_key().as_deref(),
+        )?;
         ensure!(!self.environments.request_blocks_turn(&thread.id)?, "environment_migration_pending: wait for the approved environment or ask its owner to recover it");
         ensure!(
             !self.integration_thread_paused(&thread.id)
@@ -3305,7 +3320,11 @@ impl Supervisor {
             "conflict: integration binding is detached"
         );
         // Also for prompts queued before the profile was disabled.
-        self.ensure_profile_launch(thread.profile_user_id.as_deref(), thread.provider)?;
+        self.ensure_profile_launch(
+            thread.profile_user_id.as_deref(),
+            thread.provider,
+            thread.agent_key().as_deref(),
+        )?;
         self.mark_profile_used(thread.profile_user_id.as_deref());
         // Released only after the turn; the queue drain below takes its own.
         let harness = self.hold_harness(&thread.id).await;

@@ -34,6 +34,7 @@ pub struct AgentTerminals {
 }
 
 impl AgentTerminals {
+    #[allow(clippy::too_many_arguments)]
     pub async fn create(
         &self,
         owner: &str,
@@ -41,6 +42,7 @@ impl AgentTerminals {
         args: &[String],
         cwd: PathBuf,
         env: &[(String, String)],
+        profile: Option<&crate::profile_launch::ProfileEnv>,
         output_byte_limit: Option<usize>,
     ) -> Result<String> {
         let (executable, parsed_args) = if args.is_empty() {
@@ -55,6 +57,12 @@ impl AgentTerminals {
         // identity inherited by the hub before applying the owning process env.
         for key in crate::child_process::inherited_host_identity() {
             cmd.env_remove(key);
+        }
+        // A harness in a person's profile: its terminals get the same homes
+        // and lose the owner's credentials the hub inherited. What the
+        // harness itself passes (`env`) still applies.
+        if let Some(profile) = profile.filter(|_| crate::execution::current().is_none()) {
+            profile.apply(&mut cmd);
         }
         cmd.args(&parsed_args)
             .current_dir(&cwd)
@@ -463,6 +471,50 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_profile_terminal_gets_the_profile_homes_and_not_the_owner_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::profile_launch::launch(
+            &crate::profile_launch::LaunchProfile {
+                user_id: "bob".into(),
+                home: dir.path().join("home"),
+            },
+            Some("codex"),
+        );
+        let terminals = AgentTerminals::default();
+        // The harness passes a variable of its own; the hub's GH_TOKEN (here
+        // simulated by the profile's removal list applying to the inherited
+        // environment) is gone.
+        let id = terminals
+            .create(
+                "owner",
+                "sh",
+                &[
+                    "-c".into(),
+                    "printf '%s|%s|%s|%s' \"$CODEX_HOME\" \"${SSH_AUTH_SOCK-unset}\" \"$GIT_CONFIG_GLOBAL\" \"$OWN\"".into(),
+                ],
+                dir.path().into(),
+                &[("OWN".into(), "harness".into())],
+                Some(&profile),
+                None,
+            )
+            .await
+            .unwrap();
+        terminals.wait_for_exit(&id).await.unwrap();
+        let output = terminals.output(&id).unwrap();
+        let home = dir.path().join("home");
+        assert_eq!(
+            output["output"].as_str().unwrap(),
+            format!(
+                "{}|unset|{}|harness",
+                home.join(".codex").display(),
+                home.join(".gitconfig").display()
+            )
+        );
+        terminals.release(&id);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn exit_is_reported_after_the_final_output_is_collected() {
         let terminals = AgentTerminals::default();
         let id = terminals
@@ -475,6 +527,7 @@ mod tests {
                 ],
                 std::env::temp_dir(),
                 &[],
+                None,
                 None,
             )
             .await
@@ -505,6 +558,7 @@ mod tests {
                 &["-c".into(), "printf ready; sleep 6 &".into()],
                 std::env::temp_dir(),
                 &[],
+                None,
                 None,
             )
             .await
