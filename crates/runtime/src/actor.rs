@@ -456,6 +456,13 @@ pub struct ExecutionUncertain(pub String);
 #[async_trait]
 pub trait AgentRuntime: Send + Sync {
     fn provider(&self) -> Provider;
+    /// Whether a harness can run in a person's profile (docs/device-profiles.md):
+    /// with that profile's sign-ins and none of the owner's. A runtime that
+    /// cannot says so, and profile-pinned threads then refuse to start with
+    /// `profile_launch_unavailable` rather than use the owner's sign-ins.
+    fn profile_launch_supported(&self) -> bool {
+        false
+    }
     fn configure_context_inspection(
         &self,
         _state: Arc<crate::context_inspection::InspectionState>,

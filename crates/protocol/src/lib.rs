@@ -355,6 +355,11 @@ pub struct ThreadDto {
     /// for audit only: it is not a parent and has no control over this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by_thread_id: Option<String>,
+    /// The person whose profile (sign-ins, git identity, keys) the thread runs
+    /// with, pinned when it was created (docs/device-profiles.md). None is the
+    /// device owner's own profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_user_id: Option<String>,
 }
 
 impl ThreadDto {

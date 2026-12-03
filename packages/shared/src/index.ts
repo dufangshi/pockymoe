@@ -1120,6 +1120,8 @@ export interface ThreadDto {
   closedAt?: string | null;
   /** Thread that started this one with `thread create --detach`; audit only, not a parent. */
   createdByThreadId?: string | null;
+  /** The person whose own profile (sign-ins, git identity, keys) the thread runs with; absent for the owner's. */
+  profileUserId?: string | null;
 }
 
 /** A thread's turns (all time), the time they ran in all and since `since`, and its latest prompt. */
