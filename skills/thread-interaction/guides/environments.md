@@ -40,9 +40,14 @@ directory and harness sign-in.
   - `claude`: defaults to read-only `~/.claude/.credentials.json` (`CLAUDE_CONFIG_DIR=/pockymoe/state/claude`); pass `claude:rw` for writable `~/.claude` directory refresh.
   - `github` (`gh`): defaults to read-only `~/.config/gh` (`GH_CONFIG_DIR=/credentials/gh`); pass `github:rw` if legacy `config.yml` needs writes.
   - `gemini`, `grok`, `deepseek`, `opencode`: default to read-write config directories (`GEMINI_CLI_HOME`, `GROK_HOME`, `DSH_HOME`, `OPENCODE_HOME`) because those CLIs write session/state files into their home directory; pass `:ro` to force read-only.
-  - `antigravity`, `cursor`, `copilot`: store credentials in the OS keyring/Keychain and are **unsupported** for directory sign-in mounts.
-- `--egress HOST` (repeatable): optional extra HTTPS CONNECT hostnames.
+  - `antigravity`: read-only `~/.gemini/antigravity-cli/antigravity-oauth-token` when file sign-in storage is enabled in Settings → Harnesses → Google Antigravity.
+  - `cursor`, `copilot`: store credentials in the OS keyring/Keychain and are **unsupported** for directory sign-in mounts.
 - `--start`: start the container immediately after creating the record.
+
+Environments provide file isolation (only mounted directories plus private state)
+on their own per-environment Docker bridge network with ordinary open outbound
+network access by default (DNS, HTTP/HTTPS, SSH, package registries). No egress
+host allowlist is needed.
 
 ## Limits and security boundaries
 

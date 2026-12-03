@@ -46,7 +46,8 @@ docker build --platform linux/amd64 \
 Configure the connection with the resulting explicit image tag or digest. The
 Supervisor supplies `/opt/pockymoe/bin/pockymoe` through a read-only bind and
 overrides the entrypoint with `environment-worker serve`. Its provider supplies
-the numeric checkout UID/GID, read-only root filesystem, `network_mode: none`,
+the numeric checkout UID/GID, read-only root filesystem, a dedicated Docker
+bridge network (`driver: bridge`, open outbound network by default),
 resource limits, private writable `/pockymoe/state`, bridge bind and tmpfs. The
 image defaults to UID/GID 1000 and an ordinary shell for manual inspection; it
 does not run a Supervisor itself. The bound worker must be a compatible Linux
@@ -58,9 +59,9 @@ prove a native ACP conversation, model compatibility or memory/PID capacity;
 verify those separately with the actual bound worker and enforced limits.
 
 By default the worker sends model traffic through the Supervisor protocol gateway
-and receives only a short-lived gateway capability. Optional owner-approved native
+and receives only a short-lived gateway capability. Optional native
 file logins instead bind their exact source paths directly and let the pinned
-native CLI refresh them over approved HTTPS destinations; see
+native CLI refresh them directly over the environment's outbound network; see
 [credential grants](../../docs/environments.md#optional-direct-credential-grants).
 The image contains gh for optional file-backed HTTPS authentication and a
 `codex-subscription` launcher that pins ChatGPT/file/openai startup; it contains no
@@ -114,7 +115,7 @@ The image and worker set `DISABLE_AUTOUPDATER=1` and
 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. The worker clears the inherited
 environment before spawning a harness, and the isolated Claude metadata pins
 these values again above project settings. They
-are runtime settings, not credentials or a substitute for `network_mode: none`.
+are runtime settings, not credentials or a substitute for file isolation.
 The actual image binaries must still be tested against the real protocol gateway.
 
 ## Rebuild

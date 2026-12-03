@@ -227,16 +227,20 @@ pub async fn api_fixture() -> (
 fn container_fixture(compose: &Value) -> Value {
     let yaml: Value = serde_yaml::from_str(compose["composeFile"].as_str().unwrap()).unwrap();
     let service = &yaml["services"]["worker"];
+    let network = yaml["networks"]["environment"]["name"]
+        .as_str()
+        .unwrap_or("none");
     json!({
         "Id":"a".repeat(64),"State":{"Running":true},
         "Config":{"User":service["user"],"Image":service["image"],"Labels":service["labels"]},
         "HostConfig":{
-            "Privileged":false,"NetworkMode":"none","PidMode":"","IpcMode":"private","Init":true,"ReadonlyRootfs":true,
+            "Privileged":false,"NetworkMode":network,"PidMode":"","IpcMode":"private","Init":true,"ReadonlyRootfs":true,
             "CapDrop":["ALL"],"CapAdd":[],"Devices":[],"DeviceRequests":[],"SecurityOpt":["no-new-privileges:true"],"PortBindings":{},
             "NanoCpus":(service["cpus"].as_f64().unwrap()*1_000_000_000.0) as u64,
             "Memory":service["mem_limit"],"MemorySwap":service["memswap_limit"],"PidsLimit":service["pids_limit"],
             "Ulimits":[{"Name":"nofile","Soft":service["ulimits"]["nofile"]["soft"],"Hard":service["ulimits"]["nofile"]["hard"]}]
         },
+        "NetworkSettings":{"Networks":{network:{}}},
         "Mounts":service["volumes"].as_array().unwrap().iter().map(|mount|json!({
             "Type":"bind","Source":mount["source"],"Destination":mount["target"],"RW":!mount["read_only"].as_bool().unwrap(),"Propagation":"rprivate"
         })).collect::<Vec<_>>()

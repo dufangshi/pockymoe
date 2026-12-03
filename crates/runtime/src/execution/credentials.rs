@@ -240,7 +240,7 @@ fn prepare_in(request: &mut RunRequest, state: &Path) -> Result<Vec<File>> {
         for (host, record) in hosts {
             let host = host
                 .as_str()
-                .filter(|h| super::super::environment::requests::valid_egress(h))
+                .filter(|h| super::super::environment::requests::valid_hostname(h))
                 .context("unsupported gh host name")?;
             let token = record
                 .get("oauth_token")

@@ -277,23 +277,15 @@ it('protects edits when closing the nested connection form, and retains them on 
   expect(api.saveEnvironmentConnection).not.toHaveBeenCalled();
 });
 
-it('accepts exact outbound domains, rejects wildcards and sends only the authorized host list', async () => {
+it('hides removed outbound egress fields in connection rows and the connection editor', async () => {
   await open();
   openAdvanced();
+  expect(row().queryByText(/No outbound network|outbound hosts/i)).toBeNull();
   fireEvent.click(row().getByRole('button', { name: 'Edit' }));
-  fireEvent.change(screen.getByLabelText(/Allowed outbound domains/), { target: { value: '*.example.test' } });
+  expect(screen.queryByLabelText(/Allowed outbound domains/i)).toBeNull();
   fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-  expect(api.saveEnvironmentConnection).not.toHaveBeenCalled();
-  expect(screen.getByText('Enter exact domains without a scheme, port, path or wildcard.')).toBeVisible();
-  fireEvent.change(screen.getByLabelText(/Allowed outbound domains/), { target: { value: 'github.com\nregistry.npmjs.org' } });
-  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-  await waitFor(() =>
-    expect(api.saveEnvironmentConnection).toHaveBeenCalledWith(
-      'dokploy-local',
-      expect.objectContaining({ allowedEgressHosts: ['github.com', 'registry.npmjs.org'] }),
-      null,
-    ),
-  );
+  await waitFor(() => expect(api.saveEnvironmentConnection).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(api.saveEnvironmentConnection).mock.calls[0]![1]).not.toHaveProperty('allowedEgressHosts');
 });
 
 it('tests a saved connection and keeps upstream error text out of feedback', async () => {
@@ -468,12 +460,7 @@ it('shows Antigravity file sign-in hint when off and selectable read-only mount 
       readOnlySourcePath: '/home/owner/.gemini/antigravity-cli/antigravity-oauth-token',
       readOnlyTargetPath: '/pockymoe/state/.gemini/antigravity-cli/antigravity-oauth-token',
       environmentVariables: ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'],
-      egressHosts: [
-        'cloudcode-pa.googleapis.com',
-        'daily-cloudcode-pa.googleapis.com',
-        'oauth2.googleapis.com',
-        'www.googleapis.com',
-      ],
+      egressHosts: [],
       inDefaultImage: false,
       noteKey: 'antigravityNative',
       detail: null,

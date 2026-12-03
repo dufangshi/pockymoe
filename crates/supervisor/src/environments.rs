@@ -741,7 +741,6 @@ pub(crate) fn ensure_gateway(state: Arc<Supervisor>, env: &EnvironmentDto) -> Re
         generation: env.generation,
         model_slots: Arc::new(tokio::sync::Semaphore::new(4)),
     };
-    crate::environments_egress::start(gateway.clone())?;
     let router = Router::new()
         .route("/api/cli", post(gateway_cli))
         .route("/model/{harness}/{*path}", axum::routing::any(model))

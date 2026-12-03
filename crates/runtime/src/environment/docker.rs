@@ -675,9 +675,16 @@ pub(super) fn verify_container(
         host["Privileged"] == false,
         "privileged environment rejected"
     );
+    let expected_network = super::compose::network_name(expected.id);
     ensure!(
-        host["NetworkMode"] == "none",
-        "environment networking is not disabled"
+        host["NetworkMode"].as_str() == Some(expected_network.as_str()),
+        "environment network differs from its dedicated bridge"
+    );
+    ensure!(
+        value["NetworkSettings"]["Networks"]
+            .as_object()
+            .is_some_and(|nets| nets.len() == 1 && nets.contains_key(&expected_network)),
+        "environment is attached to unexpected networks"
     );
     ensure!(
         host["PidMode"].as_str().is_some_and(str::is_empty),

@@ -994,11 +994,7 @@ impl EnvironmentManager {
                     .iter()
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect(),
-                allowed_egress_hosts: input
-                    .allowed_egress_hosts
-                    .iter()
-                    .map(|s| s.to_ascii_lowercase())
-                    .collect(),
+                allowed_egress_hosts: Vec::new(),
                 cpu_limit: input.cpu_limit,
                 memory_limit_bytes: input.memory_limit_bytes,
                 pids_limit: input.pids_limit,
@@ -1016,7 +1012,13 @@ impl EnvironmentManager {
                 // adding the sandbox purpose is allowed while environments exist.
                 let environment_view = |dto: &EnvironmentConnectionDto| {
                     let mut value = serde_json::to_value(dto)?;
-                    for field in ["name", "purposes", "dokployServerId", "sandboxImageRepositories"] {
+                    for field in [
+                        "name",
+                        "purposes",
+                        "dokployServerId",
+                        "sandboxImageRepositories",
+                        "allowedEgressHosts",
+                    ] {
                         value[field] = serde_json::Value::Null;
                     }
                     Ok::<_, anyhow::Error>(value)
@@ -1127,33 +1129,22 @@ impl EnvironmentManager {
             projects.push(PathBuf::from(&extra.source));
         }
 
-        let mut egress_hosts = connection.public.allowed_egress_hosts.clone();
-        egress_hosts.extend(input.egress_hosts.iter().cloned());
-        let (authentication, credential_mounts, sign_in_egress, sign_in_mounts) = if input
-            .sign_in_picks
-            .is_empty()
+        let (authentication, credential_mounts, sign_in_mounts) = if input.sign_in_picks.is_empty()
         {
-            (
-                EnvironmentAuthentication::default(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            )
+            (EnvironmentAuthentication::default(), Vec::new(), Vec::new())
         } else {
             let expanded =
                 sign_in::expand_sign_in_picks(&crate::config::home_dir(), &input.sign_in_picks)?;
             (
                 expanded.authentication,
                 expanded.credential_mounts,
-                expanded.egress_hosts,
                 expanded.summary,
             )
         };
-        egress_hosts.extend(sign_in_egress);
-        let profile = if credential_mounts.is_empty() && input.egress_hosts.is_empty() {
+        let profile = if credential_mounts.is_empty() {
             requests::EnvironmentProfile::default()
         } else {
-            self.build_profile(&projects, authentication, &credential_mounts, &egress_hosts)?
+            self.build_profile(&projects, authentication, &credential_mounts)?
         };
 
         let limits = if let Some(partial) = &input.limits {
@@ -2091,23 +2082,6 @@ fn validate_connection(input: &UpdateEnvironmentConnectionRequest) -> Result<()>
         "invalid Dokploy environment identity"
     );
     docker::validate_docker_host(input.docker_host.as_deref())?;
-    ensure!(
-        input.allowed_egress_hosts.len() <= 128
-            && input.allowed_egress_hosts.iter().all(|host| {
-                host.len() <= 253
-                    && host.contains('.')
-                    && !host.ends_with('.')
-                    && host.parse::<std::net::IpAddr>().is_err()
-                    && host.split('.').all(|part| {
-                        !part.is_empty()
-                            && part.len() <= 63
-                            && !part.starts_with('-')
-                            && !part.ends_with('-')
-                            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    })
-            }),
-        "egress hosts must be exact DNS names without wildcards, addresses, credentials or ports"
-    );
     validate_limits(&EnvironmentLimitsDto {
         cpu: input.cpu_limit,
         memory_bytes: input.memory_limit_bytes,
