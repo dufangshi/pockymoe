@@ -602,6 +602,7 @@ impl RelayStore {
         crate::org_devices::ensure_schema(&conn)?;
         crate::project_peer::ensure_schema(&conn)?;
         crate::sandboxes::ensure_schema(&conn)?;
+        crate::site_inbox::ensure_schema(&conn)?;
         share_input::ensure_schema(&conn)?;
         notifications::ensure_schema(&conn)?;
         mobile_auth::ensure_schema(&conn)?;

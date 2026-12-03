@@ -7,6 +7,15 @@ const actions = vi.hoisted(() => ({ settings: vi.fn(), tour: vi.fn(), attention:
 vi.mock('./sharedAccess/useAccountShareAttention', () => ({ useAccountShareAttention: () => ({ attention: new Map(Array.from({ length: actions.attention }, (_, i) => [String(i), 'pending'])) }) }));
 vi.mock('./AppShellNavContext', () => ({ useAppShellNav: () => ({ openSettings: actions.settings }) }));
 vi.mock('./onboarding/TourProvider', () => ({ useTour: () => ({ openHub: actions.tour }) }));
+const inbox = vi.hoisted(() => ({ unreadCount: 0, actionableCount: 0, items: [] as unknown[] }));
+vi.mock('./inbox/useSiteInbox', () => ({
+  useSiteInbox: () => ({ data: inbox, loading: false, error: null, reload: vi.fn() }),
+  announceSiteInboxChanged: vi.fn(),
+  SITE_INBOX_CHANGED: 'pockymoe-site-inbox-changed',
+}));
+vi.mock('./inbox/SiteInboxPanel', () => ({
+  SiteInboxPanel: ({ open }: { open: boolean }) => (open ? <div data-testid="mock-inbox-panel">Inbox panel</div> : null),
+}));
 const orgs = vi.hoisted(() => ({ list: vi.fn(async () => ({ orgs: [] as unknown[], invitations: [] as unknown[] })) }));
 vi.mock('../lib/orgApi', () => ({ orgApi: { list: orgs.list }, orgErrorText: () => 'failed', ORGS_CHANGED: 'pockymoe-orgs-changed' }));
 vi.mock('../lib/api', () => ({
@@ -16,7 +25,7 @@ vi.mock('../lib/api', () => ({
   relayLogout: vi.fn(),
 }));
 
-beforeEach(() => { vi.clearAllMocks(); actions.attention = 0; });
+beforeEach(() => { vi.clearAllMocks(); actions.attention = 0; inbox.unreadCount = 0; inbox.actionableCount = 0; inbox.items = []; });
 afterEach(() => vi.unstubAllGlobals());
 
 async function openMenu() {
@@ -132,4 +141,17 @@ it('offers Organizations only to accounts in an org or invited to one, with what
   expect(entry).toHaveAttribute('href', '/desktop/orgs');
   expect(entry).toHaveTextContent('1');
   await waitFor(() => expect(trigger).toHaveAccessibleName(/Organizations: 1 waiting for you/));
+});
+
+it('always offers permanent Inbox entry with unread badge and opens SiteInboxPanel', async () => {
+  inbox.unreadCount = 3;
+  inbox.actionableCount = 2;
+  render(<MemoryRouter><RelayUserMenu /></MemoryRouter>);
+  const trigger = await screen.findByRole('button', { name: /Relay account menu for demo.*Inbox \(3 unread\)/ });
+  vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue(new DOMRect(12, 0, 44, 44));
+  fireEvent.click(trigger);
+  const entry = screen.getByRole('menuitem', { name: /Inbox/ });
+  expect(entry).toHaveTextContent('3');
+  fireEvent.click(entry);
+  expect(await screen.findByTestId('mock-inbox-panel')).toBeInTheDocument();
 });

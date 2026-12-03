@@ -273,7 +273,10 @@ operator's routes).
    sends it to `POST /relay/orgs/{orgId}/rosters` `{roster}`. The relay accepts
    it only from that person, signed by the account key their vault holds now,
    and listing exactly them under their own user ID (`genesis_signer_mismatch`
-   otherwise). They become the org's first member, an admin.
+   otherwise). They become the org's first member, an admin. The pending
+   genesis appointment also surfaces in their Site Inbox (`GET /relay/inbox`,
+   `kind: "org_genesis"`), where they can sign & accept or decline via
+   `POST /relay/orgs/{orgId}/genesis/decline`.
 
 ### Roster revisions
 
@@ -330,7 +333,35 @@ Both sides check a safety code (the same code as for shares,
 `POST …/decline` (invitee) and `DELETE /relay/orgs/{orgId}/invitations/{id}`
 (admin) end an invitation. `POST /relay/orgs/{orgId}/members/{userId}/confirm
 {safetyCode}` lets an admin confirm a member's current key again, for example
-after the member started their account over.
+after the member started their account over. Waiting invitations appear in the
+invitee's Site Inbox (`kind: "org_invite"`), and accepted invitations waiting
+for approval appear in org admins' Site Inbox (`kind: "org_invite_approve"`).
+
+Promoting an existing member to admin uses an explicit admin invitation instead
+of committing a roster revision unilaterally:
+
+1. An admin pre-signs `revision n+1` adding the target member to the admin list
+   and posts `{targetUserId, roster}` to
+   `POST /relay/orgs/{orgId}/admin-invitations`. The relay verifies the
+   pre-signed roster validly extends the current head and adds only that
+   confirmed member, storing it as `status = 'pending'` in
+   `relay_org_admin_invitations` without advancing `relay_org_rosters`.
+2. The target member sees `kind: "org_admin_invite"` in `GET /relay/inbox` and
+   confirms via `POST /relay/orgs/{orgId}/admin-invitations/{id}/accept`. The
+   relay re-verifies the pre-signed roster still chains cleanly to the current
+   head (returning `409 roster_changed` if the roster moved in the meantime),
+   commits it to `relay_org_rosters`, updates the member's role to `admin`,
+   pushes `relay.org-state`, and records audit; the member's browser verifies
+   the returned roster chain and pins the new head.
+3. The target member may decline via
+   `POST /relay/orgs/{orgId}/admin-invitations/{id}/decline`, and any admin
+   may cancel a pending invitation via
+   `DELETE /relay/orgs/{orgId}/admin-invitations/{id}`.
+4. A revision sent to `POST /relay/orgs/{orgId}/rosters` that adds an admin is
+   refused with 409 `admin_invitation_required`; removing admins and changing
+   nothing else still go there. An invitation whose revision no longer follows
+   the head (another revision was committed first) or that expired moves to
+   the member's inbox history as `expired`; an admin issues a new one.
 
 Removing a member (`DELETE /relay/orgs/{orgId}/members/{userId}`
 `{roster, revocations}`, admin) needs a signed membership revocation for every

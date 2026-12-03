@@ -1,5 +1,6 @@
 import { useDesktopSurface } from '../desktop/context';
 import { RelayUserMenu } from './RelayUserMenu';
+import { SiteInboxTrigger } from './inbox/SiteInboxTrigger';
 import { relayModeActive } from '../lib/api';
 import { useHostScope } from '../lib/hostCapabilities';
 import {
@@ -56,7 +57,16 @@ export function ThreadWorkspaceLayout({
   return (
     <SharedThreadWorkspaceLayout
       {...props}
-      {...(props.workbench ? { workbench: workbenchUrls(props.workbench) } : {})}
+      {...(props.workbench ? {
+        workbench: workbenchUrls({
+          ...props.workbench,
+          ...(props.workbench.inboxSlot !== undefined
+            ? { inboxSlot: props.workbench.inboxSlot }
+            : relayModeActive() && !hostScope
+              ? { inboxSlot: <SiteInboxTrigger mode="dynamic" /> }
+              : {}),
+        }),
+      } : {})}
       {...(relayModeActive() && !hostScope ? { renderRailSettings: (open: () => void) => <RelayUserMenu rail onSettings={open} /> } : {})}
       restrictedNavigation={Boolean(hostScope)}
       deviceMonitor={hostScope ? null : <><DeviceMonitor key={deviceId} /><TourLauncherButton /></>}

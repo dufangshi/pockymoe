@@ -36,7 +36,8 @@ export type ApiErrorCode =
   | 'internal_error'
   | 'invalid_invite_code'
   | 'service_unavailable'
-  | 'share_pending';
+  | 'share_pending'
+  | 'share_invitation_pending';
 
 export interface ApiErrorShape {
   code: ApiErrorCode;
@@ -270,6 +271,10 @@ export interface RelaySessionShareDto {
   pending?: boolean;
   /** When the owner confirmed the recipient's safety code at the relay. */
   verifiedAt?: string | null;
+  /** Recipient invitation acceptance state: pending until recipient explicitly accepts. */
+  acceptanceState?: 'pending' | 'accepted' | 'declined';
+  acceptedAt?: string | null;
+  declinedAt?: string | null;
 }
 
 export interface RelaySessionShareAccessDto {
@@ -357,6 +362,10 @@ export interface RelayAccessGrantDto {
   pending?: boolean;
   /** When the owner confirmed the recipient's safety code at the relay. */
   verifiedAt?: string | null;
+  /** Recipient invitation acceptance state: pending until recipient explicitly accepts. */
+  acceptanceState?: 'pending' | 'accepted' | 'declined';
+  acceptedAt?: string | null;
+  declinedAt?: string | null;
 }
 
 export interface RelayEffectiveAccessDto {
@@ -485,6 +494,44 @@ export interface RelayAdminSummaryDto {
   settings: RelayRegistrationSettingsDto;
   conversationWindowDays: number;
   registrationEnabled: boolean;
+}
+
+export type SiteInboxItemKind =
+  | 'share_invite'
+  | 'grant_invite'
+  | 'share_confirm'
+  | 'org_invite'
+  | 'org_invite_approve'
+  | 'org_genesis'
+  | 'org_admin_invite'
+  | 'sandbox_invite'
+  | 'project_approval';
+
+export interface SiteInboxItemDto {
+  id: string;
+  kind: SiteInboxItemKind;
+  status: string;
+  actionable: boolean;
+  unread: boolean;
+  createdAt: string;
+  updatedAt: string;
+  title: string;
+  summary: string;
+  actorUsername: string | null;
+  orgId?: string | null;
+  orgName?: string | null;
+  deviceId?: string | null;
+  deviceName?: string | null;
+  resourceLabel?: string | null;
+  scope?: string | null;
+  accessSummary?: string | null;
+  payload: Record<string, unknown>;
+}
+
+export interface SiteInboxResponseDto {
+  unreadCount: number;
+  actionableCount: number;
+  items: SiteInboxItemDto[];
 }
 
 export type RelaySupervisorEnvelope =
@@ -2416,4 +2463,8 @@ export interface RelayPendingShareDto {
   label: string | null;
   threadAccess: RelayThreadAccessDto;
   workspaceAccess: RelayWorkspaceAccessDto;
+  /** True when the recipient has not accepted the invitation yet
+      (`share_invitation_pending`); false while it waits for the owner's
+      safety-code check (`share_pending`). */
+  invitation?: boolean;
 }

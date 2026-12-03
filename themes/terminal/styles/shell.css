@@ -169,3 +169,6 @@
 /* Readability overflow and the focused workspace list keep terminal geometry. */
 :theme :is(.thread-map-overflow, .thread-map-readable-list, .thread-map-list-row, .thread-map-list-group, .thread-map-list-older, .thread-map-attention-menu, .thread-map-attention-menu [role='menuitem']) { border-radius: 0; }
 :theme .thread-map-attention[data-responsive] .thread-map-attention-more { border-radius: 0; }
+/* Unified Site Inbox keeps square terminal geometry. */
+:theme :is(.site-inbox-chip, .site-inbox-trigger, .site-inbox-badge, .site-inbox-panel, .site-inbox-card, .site-inbox-tab, .site-inbox-tab-count, .site-inbox-pill, .site-inbox-icon-btn, .site-inbox-admin-pick, .site-inbox-banner) { border-radius: 0; }
+:theme .site-inbox-panel { box-shadow: 4px 4px 0 rgb(0 0 0 / 35%); font-family: var(--term-font); }

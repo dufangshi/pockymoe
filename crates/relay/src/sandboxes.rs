@@ -2564,6 +2564,83 @@ pub(crate) async fn note_lifecycle(
     );
 }
 
+/// A sandbox assigned to a user, for their Site Inbox.
+pub(crate) struct InboxSandboxAssignment {
+    pub(crate) sandbox_id: String,
+    pub(crate) org_id: String,
+    pub(crate) org_name: String,
+    pub(crate) device_id: String,
+    pub(crate) name: String,
+    pub(crate) provider: String,
+    pub(crate) provider_state: String,
+    pub(crate) provisioner_device_id: Option<String>,
+    pub(crate) record_revision: i64,
+    pub(crate) enrolled: bool,
+    pub(crate) deleted_at: Option<String>,
+    pub(crate) actor_username: Option<String>,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+}
+
+/// Sandboxes assigned to `user_id` that have a signed record (pending
+/// enrollment as actionable items; enrolled or closed/deleted as history).
+pub(crate) fn inbox_sandbox_assignments(
+    conn: &Connection,
+    user_id: &str,
+) -> Vec<InboxSandboxAssignment> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT s.id,s.org_id,o.name,s.allocated_device_id,s.name,s.provider,s.provider_state,
+                s.provisioner_device_id,s.record_revision,
+                (s.device_id IS NOT NULL AND EXISTS(
+                  SELECT 1 FROM relay_device_certificates c WHERE c.device_id=s.device_id
+                )) AS enrolled,
+                s.deleted_at,cu.username,s.created_at,s.updated_at,
+                (o.disabled_at IS NULL AND o.closed_at IS NULL AND m.user_id IS NOT NULL) AS org_live
+         FROM relay_org_sandboxes s
+         JOIN relay_orgs o ON o.id=s.org_id
+         LEFT JOIN relay_org_members m ON m.org_id=s.org_id AND m.user_id=?1 AND m.removed_at IS NULL
+         LEFT JOIN relay_users cu ON cu.id=s.created_by_user_id
+         WHERE s.assigned_user_id=?1 AND s.record_json IS NOT NULL
+         ORDER BY s.updated_at DESC, s.id LIMIT 100",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([user_id], |row| {
+        Ok((
+            InboxSandboxAssignment {
+                sandbox_id: row.get(0)?,
+                org_id: row.get(1)?,
+                org_name: row.get(2)?,
+                device_id: row.get(3)?,
+                name: row.get(4)?,
+                provider: row.get(5)?,
+                provider_state: row.get(6)?,
+                provisioner_device_id: row.get(7)?,
+                record_revision: row.get(8)?,
+                enrolled: row.get::<_, i64>(9)? != 0,
+                deleted_at: row.get(10)?,
+                actor_username: row.get(11)?,
+                created_at: row.get(12)?,
+                updated_at: row.get(13)?,
+            },
+            row.get::<_, i64>(14)? != 0,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten()
+        .filter(|(item, org_live)| {
+            // Pending items only surface while the org & membership are live;
+            // already-enrolled or closed/deleted items stay visible in history.
+            let pending = item.deleted_at.is_none()
+                && !item.enrolled
+                && !matches!(item.provider_state.as_str(), "closed" | "deleted");
+            !pending || *org_live
+        })
+        .map(|(item, _)| item)
+        .collect()
+}
+
 /// A device certificate stored for a sandbox device: the assignee enrolled it.
 pub(crate) fn note_enrolled(conn: &Connection, device: &str, user: &str) {
     let Some((id, org)) = conn

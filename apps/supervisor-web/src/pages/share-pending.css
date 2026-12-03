@@ -1,10 +1,14 @@
-/* The recipient's page while a share waits for the owner's safety-code check (SharePendingPage). */
+/* The recipient's page while a share waits for their answer or the owner's safety-code check (SharePendingPage). */
 .share-pending { display: grid; gap: 16px; padding-top: 20px; }
 .share-pending-card { display: grid; gap: 16px; padding: 22px; border: 1px solid var(--theme-border); border-radius: 14px; background: var(--theme-panel); min-width: 0; }
 .share-pending-head { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .share-pending-head h1 { margin: 0; font-size: 19px; font-weight: 650; line-height: 1.3; color: var(--theme-fg); overflow-wrap: anywhere; }
 .share-pending-mark { display: grid; place-items: center; flex: none; width: 40px; height: 40px; border-radius: 12px; background: var(--status-warning-bg); color: var(--status-warning-fg); }
 .share-pending-mark[data-confirmed] { background: var(--status-success-bg); color: var(--status-success-fg); }
+/* An invitation the recipient has not answered yet asks, it does not wait. */
+.share-pending-card[data-invitation] .share-pending-mark { background: var(--theme-accent-soft, var(--theme-surface)); color: var(--theme-accent-strong, var(--theme-accent)); }
+.share-pending-answer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.share-pending-answer > button { min-height: 40px; padding: 0 16px; font-size: 14px; }
 .share-pending-what { display: flex; align-items: flex-start; gap: 8px; margin: 0; font-size: 14px; line-height: 1.5; color: var(--theme-fg-soft, var(--theme-fg-muted)); overflow-wrap: anywhere; }
 .share-pending-what > svg { flex: none; margin-top: 3px; }
 .share-pending-code-box { display: grid; justify-items: center; gap: 10px; padding: 18px 14px; border-radius: 12px; border: 1px dashed var(--theme-border); background: var(--theme-surface); text-align: center; }

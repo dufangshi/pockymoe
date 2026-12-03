@@ -1,0 +1,5 @@
+Summary: One inbox for invitations, and nothing shared or appointed without a yes
+New: **Inbox.** Invitations and approvals that wait for you now gather in one inbox: shares and access offered to you, safety-code checks for people you shared with, organization invitations and the members waiting for your approval, becoming an organization's first admin or an admin, sandbox assignments and project members waiting for your approval. Each item has its own **Accept** and **Decline**. During work it appears only as a small envelope with a count next to the notification bell; the Devices page and the account menu always open it, with a **History** tab.
+Changed: A new thread, workspace or device share starts only after the person you share with accepts it in their inbox. A link to a share they have not accepted asks them to accept or decline first.
+Changed: **Make admin** now sends the member an admin invitation; they become an admin when they accept it.
+Known limits: Shares and access granted before this version stay active without being accepted.

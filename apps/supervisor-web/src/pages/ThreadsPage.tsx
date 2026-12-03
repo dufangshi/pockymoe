@@ -1,4 +1,5 @@
 import { RelayUserMenu } from '../components/RelayUserMenu';
+import { SiteInboxTrigger } from '../components/inbox/SiteInboxTrigger';
 import { useDesktopSurface, useDesktopWorkbench } from '../desktop/context';
 import { useHostScope } from '../lib/hostCapabilities';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -88,6 +89,7 @@ export function ThreadsPage() {
     <MatterWorkbench
       title={workspace?.label ?? translate("workbench.workspace")} homeHref={hostScope ? undefined : appUrl(desktopSurface ? '/' : currentWorkspacesHref())}
       options={workbenchUrls({ ...navigation, ...desktopWorkbench, emptyWorkspace: true, workspacePath: workspace?.absPath ?? '', activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onSearch: () => {}, onNavigate: navigateThread,
+        ...(relayModeActive() && !hostScope ? { inboxSlot: <SiteInboxTrigger mode="dynamic" /> } : {}),
         renderThreadMenu: (thread, context) => <RecentThreadMenu thread={thread} context={context} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigateThread} /> })}
       deviceMonitor={hostScope ? null : <TourLauncherButton />}
       settings={!hostScope && (relayModeActive() && showAccountRail ? <RelayUserMenu rail /> : <button aria-label={translate("workbench.openSettings")} onClick={shell?.openSettings}><Settings data-icon="settings" /></button>)}
