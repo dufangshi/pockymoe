@@ -526,6 +526,84 @@ fn harness_provider(state: &Supervisor, id: &str) -> Result<pockymoe_protocol::P
     )
 }
 
+/// Harnesses whose sign-in a person may run in their own profile
+/// (docs/device-profiles.md#sign-in-terminal): catalog login commands that
+/// exit when the login is done. Gemini's sign-in is its full interactive CLI,
+/// an agent with shell tools, so it is not offered; Cursor and Copilot keep
+/// their sign-in in the shared keyring. The GitHub CLI (`github-cli`) signs
+/// in through its own path.
+pub const PROFILE_SIGN_INS: &[&str] = &["codex", "claude", "grok", "opencode", "antigravity"];
+
+/// The `management_jobs` key of a sign-in: the harness id for the owner,
+/// `<harness>@<pid>` for a person's profile, so one person's result never
+/// shows as another's.
+pub fn sign_in_job_key(id: &str, profile: Option<&crate::profile_launch::LaunchProfile>) -> String {
+    match profile {
+        Some(profile) => format!("{id}@{}", crate::profiles::profile_id(&profile.user_id)),
+        None => id.to_string(),
+    }
+}
+
+/// A person's sign-in terminal for `def`: the catalog command and only the
+/// switches that keep it from opening a browser on the device. The homes come
+/// from the profile launch environment, never the Supervisor's
+/// (`sign_in_environment` would forward the owner's `CODEX_HOME`), and none
+/// of the owner's sign-in settings (Antigravity's) are added. `None` for a
+/// harness a profile cannot sign in here (`PROFILE_SIGN_INS`).
+pub fn profile_sign_in_program(
+    def: &crate::acp::catalog::AcpAgentDef,
+) -> Result<Option<SignInProgram>> {
+    if !PROFILE_SIGN_INS.contains(&def.id.as_str()) {
+        return Ok(None);
+    }
+    let Some(command) = def.sign_in_command.as_deref() else {
+        return Ok(None);
+    };
+    resolve(&def.base_command)?;
+    let parsed = crate::acp::rpc::parse_spawn_command(command)?;
+    let env = crate::acp::catalog::sign_in_environment(def, |_| None);
+    Ok(Some((parsed.program, parsed.args, env)))
+}
+
+/// `check_sign_in` for a person's profile: the same prompt-free ACP check,
+/// launched in the profile (its homes and environment), recorded under the
+/// profile's job key. The owner's Antigravity sign-in state is not touched.
+pub async fn check_profile_sign_in(
+    state: &Supervisor,
+    id: &str,
+    profile: crate::profile_launch::LaunchProfile,
+) {
+    let key = sign_in_job_key(id, Some(&profile));
+    state
+        .management_jobs
+        .lock()
+        .unwrap()
+        .insert(key.clone(), json!({"state":"running","action":"signIn"}));
+    // `invalidate_models` is not called: it clears the owner's upstream
+    // catalogs, which a profile never uses.
+    let value = crate::interaction::with_launch_profile(Some(profile), async {
+        let checked = state
+            .list_models(
+                pockymoe_protocol::Provider::Acp,
+                Some(id),
+                Some(&state.config.workspace_root.to_string_lossy()),
+            )
+            .await
+            .map(|_| ());
+        match (checked, state.harness_sign_in_error(id)) {
+            (_, Some(message)) => {
+                json!({"state":"completed","action":"signIn","signedIn":false,"message":message})
+            }
+            (Ok(()), None) => json!({"state":"completed","action":"signIn","signedIn":true}),
+            (Err(error), None) => {
+                json!({"state":"failed","action":"signIn","error":format!("{error:#}")})
+            }
+        }
+    })
+    .await;
+    state.management_jobs.lock().unwrap().insert(key, value);
+}
+
 /// Mark the harness's sign-in check as running (`check_sign_in` does it too).
 pub fn begin_sign_in_check(state: &Supervisor, id: &str) {
     state
@@ -657,6 +735,40 @@ async fn adapter_inventory(def: &crate::acp::catalog::AcpAgentDef) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_profile_signs_in_only_with_login_commands_that_exit_and_its_own_job() {
+        let defs = crate::acp::builtin_agents(None);
+        for def in &defs {
+            let allowed = super::PROFILE_SIGN_INS.contains(&def.id.as_str());
+            match super::profile_sign_in_program(def) {
+                // Not installed here: only an allowed harness gets that far.
+                Err(_) => assert!(allowed, "{}", def.id),
+                Ok(Some((_, _, env))) => {
+                    assert!(allowed, "{}", def.id);
+                    // No home of the owner's: the profile launch sets them.
+                    assert!(env
+                        .iter()
+                        .all(|(key, _)| !key.ends_with("HOME") && key != "CLAUDE_CONFIG_DIR"));
+                }
+                Ok(None) => assert!(!allowed || def.sign_in_command.is_none(), "{}", def.id),
+            }
+        }
+        // Gemini's sign-in is its interactive agent; Cursor and Copilot keep
+        // their sign-in in the shared keyring.
+        for id in ["gemini", "cursor", "copilot", "vscode-tunnel", "github-cli"] {
+            assert!(!super::PROFILE_SIGN_INS.contains(&id), "{id}");
+        }
+        let profile = crate::profile_launch::LaunchProfile {
+            user_id: "bob".into(),
+            home: "/p/home".into(),
+        };
+        assert_eq!(super::sign_in_job_key("codex", None), "codex");
+        assert_eq!(
+            super::sign_in_job_key("codex", Some(&profile)),
+            format!("codex@{}", crate::profiles::profile_id("bob"))
+        );
+    }
+
     #[test]
     fn antigravity_installs_with_its_official_script_and_updates_itself() {
         assert_eq!(
