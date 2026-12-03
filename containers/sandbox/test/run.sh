@@ -31,7 +31,7 @@ while [[ $# -gt 0 ]]; do
 done
 P=pockymoe-sbx-test
 IMAGE="$P-image:local" RELAY="$P-relay" SANDBOX="$P-sandbox" STATE="$P-state" WORK="$P-work"
-ENVIRONMENT_IMAGE="${POCKYMOE_ENVIRONMENT_IMAGE:-pockymoe-environment-api:2026-11-07}"
+ENVIRONMENT_IMAGE="${POCKYMOE_ENVIRONMENT_IMAGE:-pockymoe-environment-api:2026-12-03}"
 TOKEN="rcd_sbx_test_$(openssl rand -hex 12)"
 ACCOUNT_KEY="$(openssl ecparam -genkey -name prime256v1 2>/dev/null | openssl ec -pubout -outform DER 2>/dev/null | base64 -w0 | tr '+/' '-_' | tr -d '=')"
 SECRET="$(openssl rand 32 | base64 -w0 | tr '+/' '-_' | tr -d '=')"

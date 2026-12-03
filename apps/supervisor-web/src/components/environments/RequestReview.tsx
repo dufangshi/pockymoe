@@ -15,7 +15,8 @@ type Mount = Spec['credentialMounts'][number];
 type Decision = 'approve' | 'reject' | 'retry' | 'recoverHost';
 
 const purposeLabel = (purpose: Mount['purpose']) =>
-  purpose === 'github' ? 'GitHub CLI' : purpose === 'codex' ? 'Codex' : purpose === 'claude' ? 'Claude' : t('purposeGeneric');
+  purpose === 'github' ? 'GitHub CLI' : purpose === 'codex' ? 'Codex' : purpose === 'claude' ? 'Claude'
+    : purpose === 'antigravity' ? 'Antigravity' : purpose === 'ssh' ? 'SSH' : t('purposeGeneric');
 
 /** One decision on a request: busy and failure state, and the explicit
     confirmation before Restore Host destroys computation. */

@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use super::{docker::validate_docker_host, storage};
 
-pub const DEFAULT_HARNESS_IMAGE: &str = "pockymoe-environment-api:2026-11-07";
+pub const DEFAULT_HARNESS_IMAGE: &str = "pockymoe-environment-api:2026-12-03";
 pub const RECOMMENDED_DOKPLOY_VERSION: &str = "v0.30.6";
 pub const SUPPORTED_DOKPLOY_RANGE: &str = "0.30.x";
 pub const DOKPLOY_INSTALL_URL: &str = "https://dokploy.com/install.sh";

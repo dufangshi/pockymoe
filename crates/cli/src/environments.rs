@@ -26,6 +26,19 @@ fn parse_mount_arg(raw: &str) -> Result<ExtraMountSpec> {
 fn parse_sign_in_arg(raw: &str) -> Result<SignInPickSpec> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "sign-in harness cannot be empty");
+    // `ssh:PATH` names one private key under ~/.ssh; plain `ssh` picks the default.
+    if let Some(path) = trimmed
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("ssh:"))
+        .map(|_| trimmed[4..].trim())
+    {
+        ensure!(!path.is_empty(), "ssh sign-in key path cannot be empty");
+        return Ok(SignInPickSpec {
+            harness: "ssh".into(),
+            read_only: None,
+            key_path: Some(path.to_owned()),
+        });
+    }
     let (harness, read_only) = if let Some(prefix) = trimmed.strip_suffix(":ro") {
         (prefix, Some(true))
     } else if let Some(prefix) = trimmed.strip_suffix(":rw") {
@@ -35,7 +48,11 @@ fn parse_sign_in_arg(raw: &str) -> Result<SignInPickSpec> {
     };
     let harness = harness.trim().to_ascii_lowercase();
     ensure!(!harness.is_empty(), "sign-in harness cannot be empty");
-    Ok(SignInPickSpec { harness, read_only })
+    Ok(SignInPickSpec {
+        harness,
+        read_only,
+        key_path: None,
+    })
 }
 
 #[derive(Subcommand)]
@@ -55,6 +72,8 @@ pub enum EnvironmentCommand {
     --mount PATH[:ro|:rw]        Extra directory inside allowedRoots (default: ro)
     --sign-in HARNESS[:ro|:rw]   Mount an installed harness sign-in (codex, claude,
                                  github, gemini, grok, deepseek, opencode)
+    --sign-in ssh[:PATH]         Mount one SSH key from ~/.ssh read-only for git
+                                 (default: id_ed25519, id_ecdsa or id_rsa)
     --start                      Start the environment immediately after creation
 
   Extra mounts outside allowedRoots are rejected; only the device owner can extend
@@ -82,7 +101,7 @@ pub enum EnvironmentCommand {
         /// Extra host directory to bind mount: PATH[:ro|:rw] (repeatable, default ro).
         #[arg(long = "mount")]
         mounts: Vec<String>,
-        /// Installed harness sign-in to mount: HARNESS[:ro|:rw] (repeatable).
+        /// Installed harness sign-in to mount: HARNESS[:ro|:rw] or ssh[:PATH] (repeatable).
         #[arg(long = "sign-in")]
         sign_ins: Vec<String>,
         /// Deprecated and ignored: isolated environments have open outbound network by default.
@@ -269,6 +288,10 @@ mod tests {
             "codex",
             "--sign-in",
             "claude:rw",
+            "--sign-in",
+            "ssh:/home/me/.ssh/id_work",
+            "--sign-in",
+            "ssh",
             "--egress",
             "api.github.com",
             "--start",
@@ -291,6 +314,13 @@ mod tests {
         assert!(req["spec"]["signInPicks"][0]["readOnly"].is_null());
         assert_eq!(req["spec"]["signInPicks"][1]["harness"], "claude");
         assert_eq!(req["spec"]["signInPicks"][1]["readOnly"], false);
+        assert_eq!(req["spec"]["signInPicks"][2]["harness"], "ssh");
+        assert_eq!(
+            req["spec"]["signInPicks"][2]["keyPath"],
+            "/home/me/.ssh/id_work"
+        );
+        assert_eq!(req["spec"]["signInPicks"][3]["harness"], "ssh");
+        assert!(req["spec"]["signInPicks"][3].get("keyPath").is_none());
         assert_eq!(req["spec"]["egressHosts"].as_array().unwrap().len(), 0);
     }
 

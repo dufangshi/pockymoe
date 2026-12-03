@@ -763,7 +763,7 @@ fn operation(input: Value) -> Result<Value> {
             .env("GIT_TERMINAL_PROMPT", "0");
             git.env("GIT_ASKPASS", "")
                 .env("SSH_ASKPASS", "")
-                .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+                .env("GIT_SSH_COMMAND", super::credentials::git_ssh_command());
             if let Some(env) = input["env"].as_array() {
                 for pair in env {
                     if let (Some(key), Some(value)) = (pair[0].as_str(), pair[1].as_str()) {

@@ -86,7 +86,10 @@ pub fn discover_sign_in_options(
     if crate::acp::command_available("gh") {
         installed.push(("github".into(), "GitHub CLI (gh)".into()));
     }
-    discover_for_installed_with_options(&home, &installed, antigravity_file_storage)
+    let mut options =
+        discover_for_installed_with_options(&home, &installed, antigravity_file_storage);
+    options.extend(discover_ssh_options(&home));
+    options
 }
 
 pub fn discover_for_installed(
@@ -164,6 +167,8 @@ fn option_for_harness(
             in_default_image: false,
             note_key: "cursorKeyring".into(),
             detail: None,
+            key_path: None,
+            fingerprint: None,
         },
         "copilot" => HarnessSignInOptionDto {
             id: id.into(),
@@ -183,6 +188,8 @@ fn option_for_harness(
             in_default_image: false,
             note_key: "copilotKeyring".into(),
             detail: None,
+            key_path: None,
+            fingerprint: None,
         },
         "github" => generic_dir_option(
             id,
@@ -267,6 +274,8 @@ fn option_for_harness(
             in_default_image: false,
             note_key: "unsupportedHarnessSignIn".into(),
             detail: None,
+            key_path: None,
+            fingerprint: None,
         },
     }
 }
@@ -307,6 +316,8 @@ fn antigravity_option(
             in_default_image: false,
             note_key: "antigravityNative".into(),
             detail: None,
+            key_path: None,
+            fingerprint: None,
         };
     }
     if file_mode_enabled {
@@ -328,6 +339,8 @@ fn antigravity_option(
             in_default_image: false,
             note_key: "missingOnHost".into(),
             detail: Some("missing".into()),
+            key_path: None,
+            fingerprint: None,
         };
     }
     HarnessSignInOptionDto {
@@ -348,6 +361,8 @@ fn antigravity_option(
         in_default_image: false,
         note_key: "antigravityKeyring".into(),
         detail: None,
+        key_path: None,
+        fingerprint: None,
     }
 }
 
@@ -409,6 +424,8 @@ fn native_harness_option(
             note_key.into()
         },
         detail,
+        key_path: None,
+        fingerprint: None,
     }
 }
 
@@ -454,7 +471,253 @@ fn generic_dir_option(
             note_key.into()
         },
         detail: tree_err.map(|e| e.to_string()),
+        key_path: None,
+        fingerprint: None,
     }
+}
+
+/// Fixed container targets of the SSH sign-in mount. `/credentials/ssh` is
+/// reserved for it; the worker builds `GIT_SSH_COMMAND` from these paths.
+pub const SSH_TARGET_ROOT: &str = "/credentials/ssh";
+pub const SSH_KEY_TARGET: &str = "/credentials/ssh/id";
+pub const SSH_KNOWN_HOSTS_TARGET: &str = "/credentials/ssh/known_hosts";
+/// Keys offered by discovery, in the order `ssh` without a `keyPath` picks them.
+const SSH_KEY_NAMES: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
+const SSH_KEY_MAX_BYTES: u64 = 16 * 1024;
+const SSH_KNOWN_HOSTS_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// Files in `~/.ssh` that are never a private key.
+const SSH_NOT_KEYS: [&str; 7] = [
+    "config",
+    "authorized_keys",
+    "authorized_keys2",
+    "known_hosts",
+    "known_hosts.old",
+    "environment",
+    "rc",
+];
+
+fn ssh_public_path(key: &Path) -> PathBuf {
+    let mut name = key.file_name().unwrap_or_default().to_os_string();
+    name.push(".pub");
+    key.with_file_name(name)
+}
+
+/// The canonical `.ssh` directory of `home`, if it exists.
+pub(crate) fn ssh_directory(home: &Path) -> Option<PathBuf> {
+    canonical_existing_dir(&home.join(".ssh"))
+}
+
+/// Metadata checks for a private key. Never reads the key body: whether it has
+/// a passphrase is checked inside the environment by the worker.
+pub(crate) fn validate_ssh_key_file(path: &Path) -> Result<()> {
+    let meta = path
+        .symlink_metadata()
+        .context("the SSH key does not exist on this device")?;
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "the SSH key must not be a symlink"
+    );
+    ensure!(
+        meta.is_file(),
+        "the SSH key must be a regular file; agent sockets, directories and devices are never mounted"
+    );
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("the SSH key file name is not valid text")?;
+    ensure!(
+        !name.ends_with(".pub") && !SSH_NOT_KEYS.contains(&name),
+        "{name} is not an SSH private key"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(meta.nlink() == 1, "hardlinked SSH keys cannot be mounted");
+        ensure!(
+            meta.uid() == unsafe { libc::geteuid() },
+            "the SSH key must be owned by the user running Pockymoe"
+        );
+        ensure!(
+            meta.mode() & 0o077 == 0,
+            "the SSH key can be read by other users; run chmod 600 on it first"
+        );
+    }
+    ensure!(
+        meta.len() > 0 && meta.len() <= SSH_KEY_MAX_BYTES,
+        "the SSH key is empty or larger than 16 KiB"
+    );
+    ensure!(
+        ssh_public_path(path)
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file()),
+        "the SSH key needs its public key ({name}.pub) beside it"
+    );
+    Ok(())
+}
+
+/// `known_hosts` is mounted read-only beside the key. It is public data, but
+/// it must still be a plain single-link file so the grant stays one file.
+pub(crate) fn validate_ssh_known_hosts_file(path: &Path) -> Result<()> {
+    ensure!(
+        path.file_name().is_some_and(|n| n == "known_hosts"),
+        "only ~/.ssh/known_hosts can be mounted as known hosts"
+    );
+    let meta = path
+        .symlink_metadata()
+        .context("known_hosts does not exist")?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink(),
+        "known_hosts must be a regular file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            meta.nlink() == 1,
+            "a hardlinked known_hosts cannot be mounted"
+        );
+    }
+    ensure!(
+        meta.len() <= SSH_KNOWN_HOSTS_MAX_BYTES,
+        "known_hosts is larger than 4 MiB"
+    );
+    Ok(())
+}
+
+/// `SHA256:…` of the key blob in a public key file, as `ssh-keygen -lf` prints it.
+pub(crate) fn ssh_fingerprint(public: &Path) -> Option<String> {
+    use base64::Engine;
+    use sha2::Digest;
+    let meta = public.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > SSH_KEY_MAX_BYTES {
+        return None;
+    }
+    let text = std::fs::read_to_string(public).ok()?;
+    let blob = text.split_whitespace().nth(1)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(blob)
+        .ok()?;
+    Some(format!(
+        "SHA256:{}",
+        base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha2::Sha256::digest(bytes))
+    ))
+}
+
+/// Resolve a requested key to its canonical path directly inside `home/.ssh`.
+/// Other locations are not accepted in this phase.
+pub(crate) fn resolve_ssh_key(home: &Path, key_path: &str) -> Result<PathBuf> {
+    let directory = ssh_directory(home).context("there is no ~/.ssh directory on this device")?;
+    let raw = match key_path.trim().strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(key_path.trim()),
+    };
+    ensure!(raw.is_absolute(), "the SSH key path must be absolute");
+    let name = raw
+        .file_name()
+        .filter(|n| *n != "." && *n != "..")
+        .context("the SSH key path names no file")?;
+    // A ~/.ssh reached through a symlinked directory resolves to the same place;
+    // the key file itself must not be a link.
+    ensure!(
+        raw.parent().and_then(canonical_existing_dir).as_deref() == Some(directory.as_path()),
+        "SSH keys are accepted only from ~/.ssh on this device"
+    );
+    let path = directory.join(name);
+    validate_ssh_key_file(&path)?;
+    Ok(path)
+}
+
+fn default_ssh_key(home: &Path) -> Result<PathBuf> {
+    let directory = ssh_directory(home).context("there is no ~/.ssh directory on this device")?;
+    let mut first_error = None;
+    for name in SSH_KEY_NAMES {
+        let path = directory.join(name);
+        if path.symlink_metadata().is_err() {
+            continue;
+        }
+        match validate_ssh_key_file(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) => {
+                first_error.get_or_insert(error);
+            }
+        }
+    }
+    Err(first_error.unwrap_or_else(|| {
+        anyhow::anyhow!("no SSH key in ~/.ssh (id_ed25519, id_ecdsa or id_rsa)")
+    }))
+}
+
+fn ssh_option(
+    source: Option<String>,
+    key_path: Option<String>,
+    fingerprint: Option<String>,
+    error: Option<anyhow::Error>,
+    missing: bool,
+) -> HarnessSignInOptionDto {
+    let available = !missing && error.is_none();
+    HarnessSignInOptionDto {
+        id: "ssh".into(),
+        name: "SSH key".into(),
+        installed: true,
+        supported: true,
+        available,
+        source_path: source.clone(),
+        target_path: Some(SSH_KEY_TARGET.into()),
+        read_only_sufficient: true,
+        read_only_mode: true,
+        read_only_option_available: false,
+        read_only_source_path: if available { source } else { None },
+        read_only_target_path: Some(SSH_KEY_TARGET.into()),
+        environment_variables: vec![],
+        egress_hosts: vec![],
+        in_default_image: true,
+        note_key: if missing {
+            "sshKeyMissing"
+        } else if error.is_some() {
+            "sshKeyUnusable"
+        } else {
+            "sshKey"
+        }
+        .into(),
+        detail: error.map(|e| e.to_string()),
+        key_path,
+        fingerprint,
+    }
+}
+
+/// SSH key options in `home/.ssh`: one per standard key file that exists,
+/// usable or not, or one unavailable option when there is none. Reads only
+/// metadata and the public `.pub` file.
+pub fn discover_ssh_options(home: &Path) -> Vec<HarnessSignInOptionDto> {
+    let mut options = Vec::new();
+    let directory = ssh_directory(home);
+    if let Some(directory) = &directory {
+        for name in SSH_KEY_NAMES {
+            let path = directory.join(name);
+            if path.symlink_metadata().is_err() {
+                continue;
+            }
+            let text = path.to_string_lossy().into_owned();
+            options.push(ssh_option(
+                Some(text.clone()),
+                Some(text),
+                ssh_fingerprint(&ssh_public_path(&path)),
+                validate_ssh_key_file(&path).err(),
+                false,
+            ));
+        }
+    }
+    if options.is_empty() {
+        let shown = directory.unwrap_or_else(|| home.join(".ssh"));
+        options.push(ssh_option(
+            Some(shown.to_string_lossy().into_owned()),
+            None,
+            None,
+            None,
+            true,
+        ));
+    }
+    options
 }
 
 /// Expand simplified harness sign-in picks into exact `CredentialMountProposal`s
@@ -471,7 +734,44 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
             seen.insert(harness.clone()),
             "duplicate sign-in mount selection: {harness}"
         );
+        ensure!(
+            pick.key_path.is_none() || harness == "ssh",
+            "keyPath is only valid for the ssh sign-in"
+        );
         match harness.as_str() {
+            "ssh" => {
+                ensure!(
+                    pick.read_only != Some(false),
+                    "SSH keys are always mounted read-only"
+                );
+                let key = match pick.key_path.as_deref() {
+                    Some(path) => resolve_ssh_key(home, path)?,
+                    None => default_ssh_key(home)?,
+                };
+                let mut push = |source: PathBuf, target: &str| {
+                    let source = source.to_string_lossy().into_owned();
+                    credential_mounts.push(CredentialMountProposal {
+                        source: source.clone(),
+                        target: target.into(),
+                        read_only: true,
+                        purpose: CredentialMountPurpose::Ssh,
+                        environment: BTreeMap::new(),
+                    });
+                    summary.push(EnvironmentSignInMountDto {
+                        harness: "ssh".into(),
+                        source,
+                        target: target.into(),
+                        read_only: true,
+                    });
+                };
+                let known_hosts = key.with_file_name("known_hosts");
+                push(key, SSH_KEY_TARGET);
+                // Optional: without it, hosts are accepted on first use into
+                // the environment's own known_hosts.
+                if validate_ssh_known_hosts_file(&known_hosts).is_ok() {
+                    push(known_hosts, SSH_KNOWN_HOSTS_TARGET);
+                }
+            }
             "antigravity" => {
                 let token = crate::antigravity_auth::token_file_path_for_home(home);
                 let file = canonical_existing_file(&token)
@@ -710,6 +1010,7 @@ mod tests {
             &[SignInPickSpec {
                 harness: "antigravity".into(),
                 read_only: None,
+                key_path: None,
             }],
         )
         .unwrap_err()
@@ -754,6 +1055,7 @@ mod tests {
             &[SignInPickSpec {
                 harness: "antigravity".into(),
                 read_only: None,
+                key_path: None,
             }],
         )
         .unwrap();
@@ -777,6 +1079,7 @@ mod tests {
             &[SignInPickSpec {
                 harness: "antigravity".into(),
                 read_only: Some(false),
+                key_path: None,
             }],
         )
         .unwrap_err()
@@ -800,10 +1103,12 @@ mod tests {
                 SignInPickSpec {
                     harness: "codex".into(),
                     read_only: Some(false),
+                    key_path: None,
                 },
                 SignInPickSpec {
                     harness: "claude".into(),
                     read_only: None,
+                    key_path: None,
                 },
             ],
         )
@@ -858,6 +1163,7 @@ mod tests {
             &[SignInPickSpec {
                 harness: "codex".into(),
                 read_only: Some(false),
+                key_path: None,
             }],
         )
         .unwrap();
@@ -866,5 +1172,185 @@ mod tests {
             expanded.credential_mounts[0].target,
             "/pockymoe/state/codex/auth.json"
         );
+    }
+
+    #[cfg(unix)]
+    fn ssh_home() -> (tempfile::TempDir, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let ssh = home.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let ssh = ssh.canonicalize().unwrap();
+        (home, ssh)
+    }
+
+    #[cfg(unix)]
+    fn write_key(ssh: &Path, name: &str, mode: u32) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let key = ssh.join(name);
+        std::fs::write(
+            &key,
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nnot-a-real-key\n-----END OPENSSH PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::write(
+            ssh.join(format!("{name}.pub")),
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA== someone@example\n",
+        )
+        .unwrap();
+        key
+    }
+
+    fn ssh_pick(key_path: Option<&str>, read_only: Option<bool>) -> SignInPickSpec {
+        SignInPickSpec {
+            harness: "ssh".into(),
+            read_only,
+            key_path: key_path.map(str::to_owned),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_discovery_lists_standard_keys_with_fingerprints_and_reasons() {
+        use base64::Engine;
+        use sha2::Digest;
+        use std::os::unix::fs::PermissionsExt;
+        let empty = tempfile::tempdir().unwrap();
+        let missing = discover_ssh_options(empty.path());
+        assert_eq!(missing.len(), 1);
+        assert!(!missing[0].available && missing[0].key_path.is_none());
+        assert_eq!(missing[0].note_key, "sshKeyMissing");
+
+        let (home, ssh) = ssh_home();
+        let good = write_key(&ssh, "id_ed25519", 0o600);
+        write_key(&ssh, "id_rsa", 0o644);
+        // An agent socket at a key name is listed as unusable, never mounted.
+        let _socket = std::os::unix::net::UnixListener::bind(ssh.join("id_ecdsa")).unwrap();
+        let options = discover_ssh_options(home.path());
+        assert_eq!(options.len(), 3);
+        let by_name = |name: &str| {
+            options
+                .iter()
+                .find(|o| o.key_path.as_deref().is_some_and(|p| p.ends_with(name)))
+                .unwrap()
+        };
+        let ed = by_name("id_ed25519");
+        assert!(ed.available && ed.read_only_mode && !ed.read_only_option_available);
+        assert_eq!(ed.note_key, "sshKey");
+        assert_eq!(ed.target_path.as_deref(), Some(SSH_KEY_TARGET));
+        assert_eq!(ed.key_path.as_deref(), Some(good.to_str().unwrap()));
+        let blob = base64::engine::general_purpose::STANDARD
+            .decode("AAAAC3NzaC1lZDI1NTE5AAAAIA==")
+            .unwrap();
+        let expected = format!(
+            "SHA256:{}",
+            base64::engine::general_purpose::STANDARD_NO_PAD.encode(sha2::Sha256::digest(blob))
+        );
+        assert_eq!(ed.fingerprint.as_deref(), Some(expected.as_str()));
+        let rsa = by_name("id_rsa");
+        assert!(!rsa.available);
+        assert_eq!(rsa.note_key, "sshKeyUnusable");
+        assert!(rsa.detail.as_deref().unwrap().contains("chmod 600"));
+        let socket = by_name("id_ecdsa");
+        assert!(!socket.available);
+        assert!(socket.detail.as_deref().unwrap().contains("socket"));
+        // Discovery never reads a private key body into its answer.
+        assert!(!serde_json::to_string(&options)
+            .unwrap()
+            .contains("not-a-real-key"));
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_pick_expands_to_read_only_key_and_known_hosts_at_fixed_targets() {
+        let (home, ssh) = ssh_home();
+        let key = write_key(&ssh, "id_ed25519", 0o600);
+        let expanded = expand_sign_in_picks(home.path(), &[ssh_pick(None, None)]).unwrap();
+        assert_eq!(expanded.credential_mounts.len(), 1);
+        let mount = &expanded.credential_mounts[0];
+        assert_eq!(mount.source, key.to_string_lossy());
+        assert_eq!(mount.target, SSH_KEY_TARGET);
+        assert!(mount.read_only && mount.environment.is_empty());
+        assert_eq!(mount.purpose, CredentialMountPurpose::Ssh);
+        assert_eq!(
+            expanded.authentication,
+            EnvironmentAuthentication::default()
+        );
+
+        std::fs::write(ssh.join("known_hosts"), "github.com ssh-ed25519 AAAA\n").unwrap();
+        let work = write_key(&ssh, "id_work", 0o600);
+        let expanded =
+            expand_sign_in_picks(home.path(), &[ssh_pick(Some("~/.ssh/id_work"), Some(true))])
+                .unwrap();
+        assert_eq!(expanded.credential_mounts.len(), 2);
+        assert_eq!(expanded.credential_mounts[0].source, work.to_string_lossy());
+        assert_eq!(expanded.credential_mounts[1].target, SSH_KNOWN_HOSTS_TARGET);
+        assert!(expanded.credential_mounts[1].read_only);
+        assert!(expanded
+            .summary
+            .iter()
+            .all(|m| m.harness == "ssh" && m.read_only));
+
+        let refuse = |pick: SignInPickSpec| {
+            expand_sign_in_picks(home.path(), &[pick])
+                .unwrap_err()
+                .to_string()
+        };
+        assert!(refuse(ssh_pick(None, Some(false))).contains("read-only"));
+        write_key(&ssh, "config", 0o600);
+        assert!(refuse(ssh_pick(Some("~/.ssh/config"), None)).contains("not an SSH private key"));
+        assert!(refuse(ssh_pick(Some("relative/id"), None)).contains("absolute"));
+        assert!(refuse(SignInPickSpec {
+            harness: "codex".into(),
+            read_only: None,
+            key_path: Some(key.to_string_lossy().into_owned()),
+        })
+        .contains("only valid for the ssh"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_key_validation_refuses_links_loose_modes_outside_paths_and_missing_pub() {
+        let (home, ssh) = ssh_home();
+        let key = write_key(&ssh, "id_ed25519", 0o600);
+        let refuse = |path: &Path| {
+            expand_sign_in_picks(home.path(), &[ssh_pick(Some(path.to_str().unwrap()), None)])
+                .unwrap_err()
+                .to_string()
+        };
+        std::os::unix::fs::symlink(&key, ssh.join("id_link")).unwrap();
+        std::fs::write(ssh.join("id_link.pub"), "ssh-ed25519 AAAA\n").unwrap();
+        assert!(refuse(&ssh.join("id_link")).contains("symlink"));
+
+        let other = tempfile::tempdir().unwrap();
+        let outside = write_key(other.path(), "id_ed25519", 0o600);
+        assert!(refuse(&outside).contains("only from ~/.ssh"));
+
+        let loose = write_key(&ssh, "id_loose", 0o640);
+        assert!(refuse(&loose).contains("chmod 600"));
+
+        let hard = write_key(&ssh, "id_hard", 0o600);
+        std::fs::hard_link(&hard, other.path().join("copy")).unwrap();
+        assert!(refuse(&hard).contains("hardlinked"));
+
+        let lonely = write_key(&ssh, "id_lonely", 0o600);
+        std::fs::remove_file(ssh.join("id_lonely.pub")).unwrap();
+        assert!(refuse(&lonely).contains(".pub"));
+
+        let big = write_key(&ssh, "id_big", 0o600);
+        std::fs::write(&big, vec![b'a'; 17 * 1024]).unwrap();
+        assert!(refuse(&big).contains("16 KiB"));
+
+        let _socket = std::os::unix::net::UnixListener::bind(ssh.join("agent.sock")).unwrap();
+        std::fs::write(ssh.join("agent.sock.pub"), "ssh-ed25519 AAAA\n").unwrap();
+        assert!(refuse(&ssh.join("agent.sock")).contains("socket"));
+
+        // A hardlinked or symlinked known_hosts is left out, not mounted.
+        std::os::unix::fs::symlink("/etc/hostname", ssh.join("known_hosts")).unwrap();
+        let expanded = expand_sign_in_picks(home.path(), &[ssh_pick(None, None)]).unwrap();
+        assert_eq!(expanded.credential_mounts.len(), 1);
     }
 }

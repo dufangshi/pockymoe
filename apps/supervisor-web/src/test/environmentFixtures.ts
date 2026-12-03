@@ -43,7 +43,7 @@ export const dokployStatusFixture = (overrides: Partial<DokployStatusDto> = {}):
   serviceName: 'dokploy',
   connected: true,
   connectedConnectionId: 'dokploy-local',
-  defaultImage: 'pockymoe-environment-api:2026-11-07',
+  defaultImage: 'pockymoe-environment-api:2026-12-03',
   defaultImagePulled: true,
   defaultAllowedRoots: ['/projects'],
   defaultLimits: { cpu: 2, memoryBytes: 2 * 1024 ** 3, pids: 512, nofile: 1024 },
@@ -51,7 +51,7 @@ export const dokployStatusFixture = (overrides: Partial<DokployStatusDto> = {}):
   installCommand: 'curl -sSL https://dokploy.com/install.sh | sh',
   canUpdate: true,
   updateCommand: 'docker service update --force --image dokploy/dokploy:v0.30.6 dokploy',
-  pullImageCommand: 'docker image pull pockymoe-environment-api:2026-11-07',
+  pullImageCommand: 'docker image pull pockymoe-environment-api:2026-12-03',
   job: null,
   ...overrides,
 });
@@ -114,6 +114,46 @@ export const signInOptionsFixture = (): HarnessSignInOptionDto[] => [
     noteKey: 'keyringUnsupported',
     detail: 'Antigravity stores sign-in tokens in the OS keyring/Keychain.',
   },
+];
+
+const sshOption = (name: string, overrides: Partial<HarnessSignInOptionDto> = {}): HarnessSignInOptionDto => ({
+  id: 'ssh',
+  name: 'SSH key',
+  installed: true,
+  supported: true,
+  available: true,
+  sourcePath: `/home/owner/.ssh/${name}`,
+  targetPath: '/credentials/ssh/id',
+  readOnlySufficient: true,
+  readOnlyMode: true,
+  readOnlyOptionAvailable: false,
+  readOnlySourcePath: `/home/owner/.ssh/${name}`,
+  readOnlyTargetPath: '/credentials/ssh/id',
+  environmentVariables: [],
+  egressHosts: [],
+  inDefaultImage: true,
+  noteKey: 'sshKey',
+  detail: null,
+  keyPath: `/home/owner/.ssh/${name}`,
+  fingerprint: `SHA256:${name}Fingerprint0123456789abcdefABCDEF012345`,
+  ...overrides,
+});
+
+/** Two usable keys and one with loose permissions, as discovery lists them. */
+export const sshSignInOptionsFixture = (): HarnessSignInOptionDto[] => [
+  sshOption('id_ed25519'),
+  sshOption('id_ecdsa'),
+  sshOption('id_rsa', {
+    available: false,
+    noteKey: 'sshKeyUnusable',
+    readOnlySourcePath: null,
+    detail: 'the SSH key can be read by other users; run chmod 600 on it first',
+  }),
+];
+
+/** No key in ~/.ssh: one unavailable option. */
+export const sshMissingSignInOptionFixture = (): HarnessSignInOptionDto[] => [
+  sshOption('', { available: false, noteKey: 'sshKeyMissing', sourcePath: '/home/owner/.ssh', readOnlySourcePath: null, keyPath: null, fingerprint: null }),
 ];
 
 export function requestFixture(): EnvironmentRequestDto {

@@ -16,11 +16,12 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
     && rm -f /etc/apt/sources.list \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        ca-certificates curl git gh python3 ripgrep \
+        ca-certificates curl git gh openssh-client python3 ripgrep \
         libatomic1 libgcc-s1 libssl3t64 libstdc++6 \
     && rm -rf /var/lib/apt/lists/* \
     && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx \
+    && test -x /usr/bin/ssh && test -x /usr/bin/ssh-keygen \
     && test "$(node --version)" = v24.22.2 \
     && test "$(npm --version)" = 11.19.1
 

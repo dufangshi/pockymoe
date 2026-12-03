@@ -1208,6 +1208,7 @@ impl EnvironmentManager {
                     CredentialMountPurpose::Claude => Some("claude"),
                     CredentialMountPurpose::Antigravity => Some("antigravity"),
                     CredentialMountPurpose::Github => Some("github"),
+                    CredentialMountPurpose::Ssh => Some("ssh"),
                     CredentialMountPurpose::Generic => {
                         if c.proposal.environment.contains_key("GEMINI_CLI_HOME") {
                             Some("gemini")

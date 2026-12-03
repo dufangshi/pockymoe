@@ -50,6 +50,8 @@ export interface ExtraMountSpec {
 export interface SignInPickSpec {
   harness: string;
   readOnly?: boolean | null;
+  /** Only for `harness: 'ssh'`: the private key in `~/.ssh` to mount. */
+  keyPath?: string;
 }
 export interface EnvironmentSignInMountDto {
   harness: string;
@@ -157,6 +159,10 @@ export interface HarnessSignInOptionDto {
   inDefaultImage: boolean;
   noteKey: string;
   detail?: string | null;
+  /** SSH options only: the private key this option mounts. */
+  keyPath?: string | null;
+  /** SSH options only: `SHA256:…` from the `.pub` beside the key. */
+  fingerprint?: string | null;
 }
 export interface CreateEnvironmentInput {
   connectionId?: string;
@@ -189,7 +195,7 @@ export interface EnvironmentRequestDto {
     workspacePath: string; workingPath: string; harness: string; model: string | null; reasoningEffort: string | null;
     name: string; limits: EnvironmentLimits; egressHosts?: string[];
     authentication: { codex: 'apiBroker' | 'nativeFile'; claude: 'apiBroker' | 'nativeFile' };
-    credentialMounts: { source: string; target: string; readOnly: boolean; purpose: 'generic' | 'codex' | 'claude' | 'github'; environment: Record<string, string> }[];
+    credentialMounts: { source: string; target: string; readOnly: boolean; purpose: 'generic' | 'codex' | 'claude' | 'antigravity' | 'github' | 'ssh'; environment: Record<string, string> }[];
     credentialMountKinds: ('directory' | 'file')[];
     handoff: string; migration: 'sameThreadFreshSession';
   };

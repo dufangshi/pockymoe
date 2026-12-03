@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { CopyButton, ErrorMark, PathChip, getDirtyWorkspaceDocumentCount } from '@pockymoe/thread-ui';
 import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
-import { actOnEnvironment, notifyEnvironmentChanged, type EnvironmentAction, type EnvironmentConnectionDto, type EnvironmentDto } from '../../lib/environmentApi';
+import { actOnEnvironment, notifyEnvironmentChanged, type EnvironmentAction, type EnvironmentConnectionDto, type EnvironmentDto, type EnvironmentSignInMountDto } from '../../lib/environmentApi';
 import { environmentText as t } from '../../lib/environmentI18n';
 import { environmentRequestText as rt } from '../../lib/environmentRequestI18n';
 import { environmentActions, environmentError } from './model';
@@ -18,10 +18,22 @@ const SIGN_IN_LABELS: Record<string, string> = {
   deepseek: 'DeepSeek',
   opencode: 'OpenCode',
   antigravity: 'Antigravity',
+  ssh: 'SSH',
 };
 
 export function signInDisplayName(harness: string): string {
   return SIGN_IN_LABELS[harness.toLowerCase()] ?? harness;
+}
+
+/** The SSH sign-in mounts a key and, beside it, known_hosts; both rows say which. */
+export function signInMountName(mount: EnvironmentSignInMountDto): string {
+  return mount.harness === 'ssh' && mount.target.endsWith('/known_hosts') ? 'SSH known_hosts' : signInDisplayName(mount.harness);
+}
+
+/** One badge per mounted sign-in, even when it mounts several files. */
+export function signInBadgeMounts(mounts: readonly EnvironmentSignInMountDto[]): EnvironmentSignInMountDto[] {
+  const seen = new Set<string>();
+  return mounts.filter(mount => !seen.has(mount.harness) && !!seen.add(mount.harness));
 }
 
 /** Start/stop, rebuild and destroy for one environment. Rebuild and destroy
@@ -79,7 +91,7 @@ export function EnvironmentFacts({ environment: env, connection, showThread = fa
     {signInMounts.length > 0 && <Fact label={tr('environments.card.signInMounts')}>
       <ul className="env-fact-list">
         {signInMounts.map(mount => <li key={`${mount.harness}:${mount.source}`} className="env-fact-list-item">
-          <strong>{signInDisplayName(mount.harness)}</strong>
+          <strong>{signInMountName(mount)}</strong>
           <PathChip path={mount.source} label={t('copyAbsolutePath')} />
           <Tag tone={mount.readOnly ? 'neutral' : 'warning'}>{tr(mount.readOnly ? 'environments.create.signInReadOnlyTag' : 'environments.create.signInReadWriteTag')}</Tag>
         </li>)}
@@ -108,7 +120,7 @@ export function EnvironmentCard({ environment: env, connection, deviceId, onUpda
           <span className="env-row-title-line">
             <span className="env-row-title">{env.name}</span>
             {env.createdBy === 'agent' && <Tag tone="accent">{tr('environments.card.createdByAgent')}</Tag>}
-            {signIns.map(mount => <Tag key={`${mount.harness}:${mount.source}`} tone={mount.readOnly ? 'neutral' : 'warning'}>
+            {signInBadgeMounts(signIns).map(mount => <Tag key={`${mount.harness}:${mount.source}`} tone={mount.readOnly ? 'neutral' : 'warning'}>
               {tr('environments.card.signInBadge', { value1: signInDisplayName(mount.harness) })}
             </Tag>)}
           </span>

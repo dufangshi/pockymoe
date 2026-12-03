@@ -1,7 +1,8 @@
 # Harness environment image
 
-This Linux x86_64 image provides Ubuntu 24.04, Git, Python 3, CA certificates,
-Node and the Codex/Claude ACP adapters. It exposes `codex`, `codex-acp`, `claude`
+This Linux x86_64 image provides Ubuntu 24.04, Git, the GitHub CLI, the
+OpenSSH client, Python 3, CA certificates, Node and the Codex/Claude ACP
+adapters. It exposes `codex`, `codex-acp`, `claude`
 and `claude-agent-acp` on `/usr/local/bin`. It contains no Supervisor executable,
 database, CLI home, login or API credential. The build context is this directory;
 `.dockerignore` admits only the build inputs.
@@ -40,7 +41,7 @@ Build on a dedicated test host when image construction is scheduled:
 
 ```sh
 docker build --platform linux/amd64 \
-  --tag pockymoe-environment-api:2026-11-07 containers/environment
+  --tag pockymoe-environment-api:2026-12-03 containers/environment
 ```
 
 Configure the connection with the resulting explicit image tag or digest. The
@@ -63,7 +64,10 @@ and receives only a short-lived gateway capability. Optional native
 file logins instead bind their exact source paths directly and let the pinned
 native CLI refresh them directly over the environment's outbound network; see
 [credential grants](../../docs/environments.md#optional-direct-credential-grants).
-The image contains gh for optional file-backed HTTPS authentication and a
+The image contains gh for optional file-backed HTTPS authentication, the
+OpenSSH client (`ssh`, `ssh-keygen`) for the optional
+[SSH key sign-in](../../docs/environments.md#harness-sign-in-mounts-quick-picks-and-direct-credential-grants)
+and a
 `codex-subscription` launcher that pins ChatGPT/file/openai startup; it contains no
 login material. Do not pass provider keys,
 mount Docker sockets or CLI homes, add privileges, or enable a host fallback.
@@ -121,7 +125,11 @@ The actual image binaries must still be tested against the real protocol gateway
 ## Rebuild
 
 Keep the base manifests, snapshot timestamp, Node/npm versions and npm lock in
-one reviewed change. Resolve each new image tag to its Linux amd64 manifest,
+one reviewed change. A change to the image contents moves the dated tag (today
+`2026-12-03`, the date `openssh-client` was added) in `DEFAULT_HARNESS_IMAGE`
+(`crates/runtime/src/environment/detect.rs`), the sandbox build defaults and the
+docs. Existing connections keep the image they were saved with; the owner
+updates the image in the connection settings. Resolve each new image tag to its Linux amd64 manifest,
 review publisher release notes and update `package.json` with exact versions.
 With the selected Node/npm installed, regenerate only dependency metadata using
 empty configuration files:

@@ -118,11 +118,140 @@ fn native_lock(tool: &str, state: &Path) -> Result<File> {
     }
 }
 
+/// Where the SSH sign-in mount and the OpenSSH client live. Tests point it at
+/// temporary files; the worker uses [`SshLayout::container`].
+pub(super) struct SshLayout<'a> {
+    /// Directory holding the mounted `id` and optional `known_hosts`.
+    pub mount: &'a Path,
+    pub ssh: &'a Path,
+    pub keygen: &'a Path,
+}
+
+impl SshLayout<'static> {
+    pub(super) fn container() -> Self {
+        Self {
+            mount: Path::new("/credentials/ssh"),
+            ssh: Path::new("/usr/bin/ssh"),
+            keygen: Path::new("/usr/bin/ssh-keygen"),
+        }
+    }
+}
+
+impl SshLayout<'_> {
+    fn key(&self) -> PathBuf {
+        self.mount.join("id")
+    }
+    fn mounted(&self) -> bool {
+        self.key().symlink_metadata().is_ok()
+    }
+}
+
+fn shell_quote(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+/// The `GIT_SSH_COMMAND` for an environment with the SSH sign-in mount: only
+/// the mounted key, never an agent or a config file, and new hosts accepted
+/// once into the environment's own writable `known_hosts`.
+fn ssh_command(state: &Path, layout: &SshLayout) -> Result<String> {
+    let directory = state.join("ssh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .context("cannot prepare the environment's SSH state")?;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&directory)?;
+    let mut known_hosts = directory.join("known_hosts").to_string_lossy().into_owned();
+    let mounted_hosts = layout.mount.join("known_hosts");
+    if mounted_hosts.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        known_hosts.push(' ');
+        known_hosts.push_str(&mounted_hosts.to_string_lossy());
+    }
+    Ok(format!(
+        "{} -F none -i {} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o {} -o StrictHostKeyChecking=accept-new",
+        shell_quote(layout.ssh),
+        shell_quote(&layout.key()),
+        shell_quote(Path::new(&format!("UserKnownHostsFile={known_hosts}"))),
+    ))
+}
+
+/// The SSH command for worker Git operations: the mounted key when there is
+/// one, otherwise plain non-interactive SSH.
+pub(super) fn git_ssh_command() -> String {
+    let layout = SshLayout::container();
+    if layout.mounted() && layout.ssh.exists() {
+        if let Ok(command) = ssh_command(Path::new("/pockymoe/state"), &layout) {
+            return command;
+        }
+    }
+    "ssh -o BatchMode=yes".into()
+}
+
+/// Check the mounted key inside the environment, where reading it is part of
+/// the grant, and point Git at it. Errors are generic and never quote the key.
+fn prepare_ssh(request: &mut RunRequest, state: &Path, layout: &SshLayout) -> Result<bool> {
+    // An agent socket is never forwarded, with or without the mount.
+    request.env.retain(|(k, _)| k != "SSH_AUTH_SOCK");
+    if !layout.mounted() {
+        return Ok(false);
+    }
+    ensure!(
+        layout.ssh.is_file() && layout.keygen.is_file(),
+        "ssh_client_missing: this environment's image has no OpenSSH client; rebuild the environment with pockymoe-environment-api:2026-12-03 or newer"
+    );
+    let key = layout.key();
+    let mut head = [0u8; 64];
+    let read = {
+        use std::io::Read;
+        let mut file = File::open(&key).map_err(|_| {
+            anyhow::anyhow!("unsupported_ssh_key: the mounted SSH key is unreadable")
+        })?;
+        file.read(&mut head).unwrap_or(0)
+    };
+    let first = String::from_utf8_lossy(&head[..read]);
+    ensure!(
+        first.starts_with("-----BEGIN ") && first.contains("PRIVATE KEY-----"),
+        "unsupported_ssh_key: the mounted file is not an SSH private key"
+    );
+    let unlocked = std::process::Command::new(layout.keygen)
+        .args(["-y", "-P", "", "-f"])
+        .arg(&key)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    ensure!(
+        unlocked,
+        "unsupported_ssh_key_passphrase: keys with a passphrase cannot be used by agents"
+    );
+    let command = ssh_command(state, layout)?;
+    request.env.retain(|(k, _)| {
+        !matches!(
+            k.as_str(),
+            "GIT_SSH_COMMAND" | "GIT_SSH" | "GIT_SSH_VARIANT"
+        )
+    });
+    request.env.push(("GIT_SSH_COMMAND".into(), command));
+    Ok(true)
+}
+
 pub(super) fn prepare(request: &mut RunRequest) -> Result<Vec<File>> {
     prepare_in(request, Path::new("/pockymoe/state"))
 }
 fn prepare_in(request: &mut RunRequest, state: &Path) -> Result<Vec<File>> {
+    prepare_with(request, state, &SshLayout::container())
+}
+fn prepare_with(request: &mut RunRequest, state: &Path, ssh: &SshLayout) -> Result<Vec<File>> {
     let mut locks = Vec::new();
+    let ssh_mounted = prepare_ssh(request, state, ssh)?;
     let get = |name: &str| {
         request
             .env
@@ -257,7 +386,9 @@ fn prepare_in(request: &mut RunRequest, state: &Path) -> Result<Vec<File>> {
                         })
                     });
             ensure!(token,"unsupported_gh_store: this hosts.yml refers to a system credential store; a configuration file alone is not authentication");
-            ensure!(record.get("git_protocol").and_then(|v|v.as_str()).is_none_or(|v|v=="https"),"unsupported_gh_git_protocol: SSH requires a separate identity/network/known_hosts adapter");
+            // With the SSH sign-in mount, gh's SSH remotes use that key; the
+            // HTTPS helper below still serves HTTPS remotes.
+            ensure!(record.get("git_protocol").and_then(|v|v.as_str()).is_none_or(|v|v=="https" || (v=="ssh" && ssh_mounted)),"unsupported_gh_git_protocol: gh uses SSH; add the SSH key sign-in to this environment or switch gh to HTTPS");
             config.push_str(&format!(
                 "[credential \"https://{host}\"]\n\thelper = !/usr/bin/gh auth git-credential\n"
             ));
@@ -296,6 +427,14 @@ fn prepare_in(request: &mut RunRequest, state: &Path) -> Result<Vec<File>> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Native locks are `flock`s on close-on-exec files. A child forked by a
+    /// parallel test holds a copy of such a descriptor until it execs, which
+    /// can make a just-released lock look busy. Tests here run one at a time.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn command(directory: &Path, tool: &str) -> RunRequest {
         RunRequest {
             id: uuid::Uuid::new_v4().to_string(),
@@ -321,6 +460,7 @@ mod tests {
     }
     #[test]
     fn native_file_modes_clear_api_precedence_and_keep_refresh_owned_by_the_native_cli() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let private = uuid::Uuid::new_v4().to_string();
@@ -361,6 +501,7 @@ mod tests {
     }
     #[test]
     fn native_config_never_silently_substitutes_api_or_system_keyring_authentication() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let private = uuid::Uuid::new_v4().to_string();
@@ -405,6 +546,7 @@ mod tests {
     #[test]
     fn gh_requires_file_auth_and_installs_a_secret_free_https_helper_instead_of_forwarding_token_env(
     ) {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let private = uuid::Uuid::new_v4().to_string();
@@ -446,6 +588,7 @@ mod tests {
 
     #[test]
     fn antigravity_native_file_validates_oauth_json_and_strips_conflicting_google_env() {
+        let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
         let private = uuid::Uuid::new_v4().to_string();
@@ -515,5 +658,205 @@ mod tests {
         assert!(prepare_in(&mut make_request(), state.path()).is_err());
         drop(locks);
         assert!(prepare_in(&mut make_request(), state.path()).is_ok());
+    }
+
+    fn plain_request(cwd: &Path, env: Vec<(String, String)>) -> RunRequest {
+        RunRequest {
+            id: uuid::Uuid::new_v4().to_string(),
+            argv: vec!["unused".into()],
+            stdin_closed: false,
+            cwd: cwd.to_string_lossy().into(),
+            env,
+        }
+    }
+
+    /// Generates a real key with the test host's ssh-keygen; skipped where the
+    /// OpenSSH client is not installed.
+    #[cfg(unix)]
+    fn keygen_key(dir: &Path, passphrase: &str) -> Option<PathBuf> {
+        let keygen = Path::new("/usr/bin/ssh-keygen");
+        if !keygen.is_file() {
+            eprintln!("skipped: /usr/bin/ssh-keygen is not installed");
+            return None;
+        }
+        std::fs::create_dir_all(dir).unwrap();
+        let key = dir.join("id");
+        let status = std::process::Command::new(keygen)
+            .args(["-q", "-t", "ed25519", "-N", passphrase, "-C", "", "-f"])
+            .arg(&key)
+            .stdin(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::remove_file(dir.join("id.pub")).unwrap();
+        Some(key)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_mount_sets_a_key_only_git_ssh_command_and_never_forwards_an_agent() {
+        let _serial = serial();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mount = work.path().join("credentials-ssh");
+        let layout = SshLayout {
+            mount: &mount,
+            ssh: Path::new("/usr/bin/ssh"),
+            keygen: Path::new("/usr/bin/ssh-keygen"),
+        };
+        let env = || {
+            vec![
+                ("SSH_AUTH_SOCK".into(), "/run/user/1000/agent.sock".into()),
+                ("GIT_SSH_COMMAND".into(), "ssh -A".into()),
+            ]
+        };
+        // Without the mount: the agent socket is still dropped, nothing else set.
+        let mut request = plain_request(work.path(), env());
+        prepare_with(&mut request, state.path(), &layout).unwrap();
+        assert!(!request.env.iter().any(|(k, _)| k == "SSH_AUTH_SOCK"));
+        assert!(!state.path().join("ssh").exists());
+
+        let Some(key) = keygen_key(&mount, "") else {
+            return;
+        };
+        let mut request = plain_request(work.path(), env());
+        prepare_with(&mut request, state.path(), &layout).unwrap();
+        assert!(!request.env.iter().any(|(k, _)| k == "SSH_AUTH_SOCK"));
+        let commands: Vec<_> = request
+            .env
+            .iter()
+            .filter(|(k, _)| k == "GIT_SSH_COMMAND")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(commands.len(), 1);
+        let command = commands[0];
+        for part in [
+            "-F none",
+            &format!("-i '{}'", key.display()),
+            "-o IdentitiesOnly=yes",
+            "-o IdentityAgent=none",
+            "-o BatchMode=yes",
+            "-o StrictHostKeyChecking=accept-new",
+            &format!(
+                "-o 'UserKnownHostsFile={}'",
+                state.path().join("ssh/known_hosts").display()
+            ),
+        ] {
+            assert!(command.contains(part), "{part} missing in {command}");
+        }
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(state.path().join("ssh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // The mounted known_hosts is consulted after the writable one.
+        std::fs::write(mount.join("known_hosts"), "github.com ssh-ed25519 AAAA\n").unwrap();
+        let mut request = plain_request(work.path(), env());
+        prepare_with(&mut request, state.path(), &layout).unwrap();
+        let command = &request
+            .env
+            .iter()
+            .find(|(k, _)| k == "GIT_SSH_COMMAND")
+            .unwrap()
+            .1;
+        assert!(command.contains(&format!(
+            "UserKnownHostsFile={} {}'",
+            state.path().join("ssh/known_hosts").display(),
+            mount.join("known_hosts").display()
+        )));
+        // The command must parse in a shell the way Git runs it.
+        let words = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("set -- {command}; echo $#")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&words.stdout).trim(), "15");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_mount_refuses_passphrase_keys_non_keys_and_images_without_openssh() {
+        let _serial = serial();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mount = work.path().join("credentials-ssh");
+        let layout = SshLayout {
+            mount: &mount,
+            ssh: Path::new("/usr/bin/ssh"),
+            keygen: Path::new("/usr/bin/ssh-keygen"),
+        };
+        let passphrase = uuid::Uuid::new_v4().to_string();
+        let Some(key) = keygen_key(&mount, &passphrase) else {
+            return;
+        };
+        let mut request = plain_request(work.path(), vec![]);
+        let error = prepare_with(&mut request, state.path(), &layout)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("unsupported_ssh_key_passphrase"),
+            "{error}"
+        );
+        let body = std::fs::read_to_string(&key).unwrap();
+        assert!(!error.contains(&passphrase) && !error.contains(body.lines().nth(1).unwrap()));
+
+        std::fs::write(&key, "ssh-ed25519 AAAA public key, not private\n").unwrap();
+        let error = prepare_with(&mut request, state.path(), &layout)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("unsupported_ssh_key:"), "{error}");
+
+        let missing = SshLayout {
+            mount: &mount,
+            ssh: &work.path().join("no-ssh"),
+            keygen: Path::new("/usr/bin/ssh-keygen"),
+        };
+        let error = prepare_with(&mut request, state.path(), &missing)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("ssh_client_missing"), "{error}");
+        assert!(!request.env.iter().any(|(k, _)| k == "GIT_SSH_COMMAND"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh_ssh_protocol_is_accepted_only_with_the_ssh_mount() {
+        let _serial = serial();
+        let gh = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let mount = work.path().join("credentials-ssh");
+        let layout = SshLayout {
+            mount: &mount,
+            ssh: Path::new("/usr/bin/ssh"),
+            keygen: Path::new("/usr/bin/ssh-keygen"),
+        };
+        let private = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            gh.path().join("hosts.yml"),
+            format!("github.com:\n  oauth_token: {private}\n  git_protocol: ssh\n"),
+        )
+        .unwrap();
+        let request = || {
+            plain_request(
+                work.path(),
+                vec![("GH_CONFIG_DIR".into(), gh.path().to_string_lossy().into())],
+            )
+        };
+        let error = prepare_with(&mut request(), state.path(), &layout)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("unsupported_gh_git_protocol"), "{error}");
+        if keygen_key(&mount, "").is_none() {
+            return;
+        }
+        let mut accepted = request();
+        prepare_with(&mut accepted, state.path(), &layout).unwrap();
+        assert!(accepted.env.iter().any(|(k, _)| k == "GIT_SSH_COMMAND"));
+        // HTTPS remotes still get the helper.
+        let helper = std::fs::read_to_string(state.path().join("git-credential-config")).unwrap();
+        assert!(helper.contains("https://github.com") && !helper.contains(&private));
     }
 }

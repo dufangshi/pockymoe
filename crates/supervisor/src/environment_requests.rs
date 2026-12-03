@@ -844,7 +844,7 @@ mod tests {
                     base_url: format!("http://{dokploy_addr}"),
                     api_key: Some(uuid::Uuid::new_v4().to_string()),
                     dokploy_environment_id: "env-1".into(),
-                    image: "pockymoe-environment-api:2026-11-07".into(),
+                    image: "pockymoe-environment-api:2026-12-03".into(),
                     storage_node: "local".into(),
                     docker_host: None,
                     allowed_roots: vec![std::path::Path::new(&open_ws.abs_path)
@@ -1019,7 +1019,7 @@ mod tests {
                     base_url: "http://127.0.0.1:1".into(),
                     api_key: Some(uuid::Uuid::new_v4().to_string()),
                     dokploy_environment_id: "env-1".into(),
-                    image: "pockymoe-environment-api:2026-11-07".into(),
+                    image: "pockymoe-environment-api:2026-12-03".into(),
                     storage_node: "local".into(),
                     docker_host: None,
                     allowed_roots: vec![root],

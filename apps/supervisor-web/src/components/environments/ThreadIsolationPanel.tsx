@@ -10,7 +10,7 @@ import {
 import { environmentText as t, type EnvironmentMessage } from '../../lib/environmentI18n';
 import { environmentRequestText as rt } from '../../lib/environmentRequestI18n';
 import { CreateEnvironmentDialog } from './CreateEnvironmentDialog';
-import { EnvironmentLifecycle, signInDisplayName } from './EnvironmentCard';
+import { EnvironmentLifecycle, signInBadgeMounts, signInDisplayName } from './EnvironmentCard';
 import { EnvironmentConfirmation } from './EnvironmentConfirmation';
 import { OneClickConnectDialog } from './OneClickConnectDialog';
 import { environmentError, environmentHoldsResources, migrationFailure, useEnvironmentSnapshot } from './model';
@@ -350,7 +350,7 @@ function CurrentEnvironment({ environment: env, connection, deviceId, onUpdate, 
     {(env.createdBy === 'agent' || signIns.length > 0) && (
       <div className="env-now-tags">
         {env.createdBy === 'agent' && <Tag tone="accent">{tr('environments.card.createdByAgent')}</Tag>}
-        {signIns.map(mount => <Tag key={`${mount.harness}:${mount.source}`} tone={mount.readOnly ? 'neutral' : 'warning'}>
+        {signInBadgeMounts(signIns).map(mount => <Tag key={`${mount.harness}:${mount.source}`} tone={mount.readOnly ? 'neutral' : 'warning'}>
           {tr('environments.card.signInBadge', { value1: signInDisplayName(mount.harness) })}
         </Tag>)}
       </div>

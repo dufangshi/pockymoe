@@ -28,7 +28,7 @@ without asking the owner for URLs, environment IDs or image names:
   so the owner pastes one API key (with a link to
   `${localUrl}/dashboard/settings/profile`). The Supervisor verifies the key,
   finds or creates a dedicated `Pockymoe` project/environment in Dokploy, and
-  saves sensible defaults (pinned image `pockymoe-environment-api:2026-11-07`,
+  saves sensible defaults (pinned image `pockymoe-environment-api:2026-12-03`,
   local socket, host-sized CPU/memory defaults, default `allowedRoots`,
   `purposes: ["environments"]`). One-step connect never
   overwrites a connection that serves `sandboxes`; when the default ID or local
@@ -265,7 +265,7 @@ the thread dock) or CLI (`pockymoe env`, alias for `pockymoe environment`):
 
 - `pockymoe env connections` discovers non-secret connections, device budget and
   installed harness sign-in options (`signInOptions`).
-- `pockymoe env create [--name N] [--cpu C] [--memory GIB] [--mount PATH[:ro|:rw]] [--sign-in HARNESS[:ro|:rw]] [--start]`
+- `pockymoe env create [--name N] [--cpu C] [--memory GIB] [--mount PATH[:ro|:rw]] [--sign-in HARNESS[:ro|:rw]] [--sign-in ssh[:PATH]] [--start]`
   creates an environment directly with **no owner approval step** when invoked
   by the owner's machine CLI or by a local Host thread belonging to the device
   owner. Every flag is optional (a deprecated `--egress` flag still parses for
@@ -466,7 +466,8 @@ Git status/diff/stage/commit and managed worktrees execute through worker Git.
 Host SSH agents, `.ssh`, global Git helpers and credentialed/global MCP are not
 projected. Local Git operations and public HTTPS/SSH Git fetches work directly
 over the environment's bridge network; optional `gh` file login installs a
-container-local HTTPS credential helper. Private remote Git/MCP authentication
+container-local HTTPS credential helper, and the optional SSH key sign-in mount
+(below) lets Git use one chosen key. Other private remote Git/MCP authentication
 needs its own precise file/config mount or token inside the container; SSH agent
 forwarding remains unsupported. Project/image stdio and network MCP execute
 inside the container. Host plugins, native thread forks, host-home role templates,
@@ -518,7 +519,8 @@ local absolute paths do not become remote mounts.
 ## Harness sign-in mounts (quick picks) and direct credential grants
 
 `GET /api/environments/sign-in-options` inspects installed harnesses on this
-device using filesystem metadata only (never reading credential contents). When
+device using filesystem metadata only (never reading credential contents; the
+SSH key option also reads the public `.pub` for its fingerprint). When
 creating an environment in Web or via `pockymoe env create --sign-in HARNESS`,
 the owner or an owner Host thread can attach installed file-backed sign-ins
 without copying secrets. Every selected mount is stored in `signInMounts` and
@@ -534,12 +536,42 @@ shown on the environment card in Web:
 | `deepseek` (`dsh`) | `~/.dsh` | `/credentials/deepseek` (`DSH_HOME=/credentials/deepseek`) | **RW** | Writes session state in its home directory; optional RO toggle supported. Not bundled in the default harness image. |
 | `opencode` | `~/.local/share/opencode` | `/credentials/opencode` (`OPENCODE_HOME=/credentials/opencode`) | **RW** | Writes session/storage state in its directory; optional RO toggle supported. Not bundled in the default harness image. |
 | `antigravity` | `~/.gemini/antigravity-cli/antigravity-oauth-token` (RO) | `/pockymoe/state/.gemini/antigravity-cli/antigravity-oauth-token` | **RO** | Available when the owner enables **Keep sign-in in a file** in Settings → Harnesses → Google Antigravity (off by default; runs host `agy` launches with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`) and signs in once so the `0600` token file exists. Single-file RO bind keeps container sessions/state writable in `/pockymoe/state/.gemini/antigravity-cli/`, avoids copying credentials or exposing host conversations / `cli.log` symlinks, and works across access-token refreshes (`agy`'s `savingTokenSource` keeps refreshed tokens in memory when disk persistence fails, and Google refresh tokens do not rotate). Not bundled in the default harness image. When file mode is off and no token file exists, reported as `antigravityKeyring`. |
+| `ssh` | `~/.ssh/id_*` (one chosen key) and `~/.ssh/known_hosts` | `/credentials/ssh/id`, `/credentials/ssh/known_hosts` | **RO** | Git uses it through `GIT_SSH_COMMAND` with `-F none`, `IdentitiesOnly` and `IdentityAgent=none`. New hosts are accepted once into the environment's state. Keys with a passphrase are refused. Agent sockets are never forwarded. |
 | `cursor`, `copilot` | OS keyring / Keychain | Unsupported | N/A | Credentials live in the OS keyring/Keychain rather than portable files; directory sign-in mounts are rejected and explained plainly in the UI. |
+
+The `ssh` quick pick lists `id_ed25519`, `id_ecdsa` and `id_rsa` in `~/.ssh`
+that have a `.pub` beside them, with the fingerprint read from the `.pub`;
+`pockymoe env create --sign-in ssh:PATH` names another key directly in `~/.ssh`.
+Discovery and review read only metadata and the public file. A key is accepted
+only as a regular, single-link file owned by the Supervisor's user with no group
+or other permissions (`chmod 600`), at most 16 KiB; symlinks, sockets (including
+agent sockets), `config` and `authorized_keys` are refused. Inside the
+environment the worker reads the key's first line and runs
+`ssh-keygen -y -P ""` on it; a key with a passphrase fails every launch with
+`unsupported_ssh_key_passphrase` and is never logged. It then sets for harness
+processes, terminals and worker Git:
+
+```sh
+GIT_SSH_COMMAND="/usr/bin/ssh -F none -i /credentials/ssh/id -o IdentitiesOnly=yes \
+  -o IdentityAgent=none -o BatchMode=yes \
+  -o 'UserKnownHostsFile=/pockymoe/state/ssh/known_hosts /credentials/ssh/known_hosts' \
+  -o StrictHostKeyChecking=accept-new"
+```
+
+`/pockymoe/state/ssh` is created `0700`; `SSH_AUTH_SOCK` is removed from every
+environment process. Only `git` (and tools that honour `GIT_SSH_COMMAND`) use
+the key: a plain `ssh` command in the container does not. The image must contain
+the OpenSSH client (`pockymoe-environment-api:2026-12-03` or newer); with an
+older image the first launch fails with `ssh_client_missing`, and the owner
+updates the connection's image and rebuilds the environment.
 
 All non-broker credentials are absent by default. Agent proposals may request up
 to 16 existing regular files/directories with exact absolute source/target paths,
-RO/RW, purpose (`generic`, `codex`, `claude`, `antigravity`, `github`) and allowlisted config-path
-pointers. Targets are under `/credentials`; the only state exceptions are native
+RO/RW, purpose (`generic`, `codex`, `claude`, `antigravity`, `github`, `ssh`) and allowlisted config-path
+pointers. Purpose `ssh` is the only way to reach `~/.ssh` (or a personal
+profile's `.ssh`): one read-only key at `/credentials/ssh/id` and optionally
+`known_hosts` at `/credentials/ssh/known_hosts`, with no environment pointer;
+`/credentials/ssh` is reserved for it. Targets are under `/credentials`; the only state exceptions are native
 read-only auth-file slots. Whole HOME, private control-plane/DB/identity storage,
 system/special files, nested symlinks or hardlinks, Docker/SSH sockets, worker/bridge/identity paths and overlapping
 targets are rejected. Symlink/non-normal source paths and source replacement
@@ -584,8 +616,11 @@ grant; a direct directory bind sees native atomic replacements inside it.
 
 `github` projects a file-backed `hosts.yml` directory via `GH_CONFIG_DIR`. The image
 supplies gh and the worker installs a non-secret HTTPS Git helper invoking that
-gh. Ambient GH_TOKEN/GITHUB_TOKEN cannot override it. Keyring-only hosts.yml and
-SSH protocol fail explicitly. The pinned gh 2.45 needs `config.yml` schema
+gh. Ambient GH_TOKEN/GITHUB_TOKEN cannot override it. Keyring-only hosts.yml
+fails explicitly. A host with `git_protocol: ssh` is accepted only when the
+environment also has the `ssh` sign-in mount (`unsupported_gh_git_protocol`
+otherwise); its SSH remotes then use that key, and HTTPS remotes still use the
+helper. The pinned gh 2.45 needs `config.yml` schema
 `version: 1` on a read-only directory. Migrate the original configuration on Host
 first, or submit a new request approving that directory read-write; the worker
 rejects the older read-only schema and never copies credentials to bypass it.

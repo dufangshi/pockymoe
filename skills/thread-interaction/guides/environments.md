@@ -42,6 +42,7 @@ directory and harness sign-in.
   - `gemini`, `grok`, `deepseek`, `opencode`: default to read-write config directories (`GEMINI_CLI_HOME`, `GROK_HOME`, `DSH_HOME`, `OPENCODE_HOME`) because those CLIs write session/state files into their home directory; pass `:ro` to force read-only.
   - `antigravity`: read-only `~/.gemini/antigravity-cli/antigravity-oauth-token` when file sign-in storage is enabled in Settings → Harnesses → Google Antigravity.
   - `cursor`, `copilot`: store credentials in the OS keyring/Keychain and are **unsupported** for directory sign-in mounts.
+  - `ssh[:PATH]`: one private key from `~/.ssh`, read-only, for git over SSH (default `id_ed25519`, `id_ecdsa` or `id_rsa`; the key needs mode `600` and its `.pub` beside it). `~/.ssh/known_hosts` is mounted read-only too; new hosts are accepted once into the environment's own state. Keys with a passphrase are refused, and no SSH agent is forwarded.
 - `--start`: start the container immediately after creating the record.
 
 Environments provide file isolation (only mounted directories plus private state)

@@ -32,6 +32,10 @@ pub enum CredentialMountPurpose {
     Claude,
     Antigravity,
     Github,
+    /// One owner-only SSH private key (`/credentials/ssh/id`) and the owner's
+    /// `known_hosts` (`/credentials/ssh/known_hosts`), both read-only. The
+    /// worker derives `GIT_SSH_COMMAND`; no environment pointer is accepted.
+    Ssh,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +67,10 @@ pub struct SignInPickSpec {
     /// writable only when the harness must write session files there).
     #[serde(default)]
     pub read_only: Option<bool>,
+    /// Only for `harness: "ssh"`: the private key under `~/.ssh` to mount.
+    /// `None` selects the first usable `id_ed25519`, `id_ecdsa` or `id_rsa`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -516,6 +524,12 @@ pub struct HarnessSignInOptionDto {
     pub note_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// SSH options only: the private key this option mounts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+    /// SSH options only: `SHA256:…` fingerprint read from the `.pub` beside the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

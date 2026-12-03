@@ -288,7 +288,14 @@ impl EnvironmentManager {
         for mount in credential_mounts {
             let source = normal_absolute(&mount.source)?;
             let target = normal_absolute(&mount.target)?;
-            self.validate_credential_source_policy(&source)?;
+            self.validate_credential_grant_policy(mount)?;
+            // `/credentials/ssh` belongs to the SSH sign-in mount alone, so no
+            // other grant can place a file the worker would use as a key.
+            ensure!(
+                mount.purpose == CredentialMountPurpose::Ssh
+                    || !overlap(&target, Path::new(sign_in::SSH_TARGET_ROOT)),
+                "/credentials/ssh is reserved for the SSH sign-in mount"
+            );
             let identity = source_identity(&source)?;
             inspect_credential_tree(&source, mount.purpose)?;
             let native_file = !identity.directory
@@ -418,6 +425,19 @@ impl EnvironmentManager {
                         .any(|m| m.proposal.purpose == mount.purpose),
                     "only one mapping per native tool is supported"
                 );
+            } else if mount.purpose == CredentialMountPurpose::Ssh {
+                // The grant policy fixed the target, mode and file shape.
+                ensure!(
+                    !identity.directory,
+                    "the SSH sign-in mount takes single files only"
+                );
+                ensure!(
+                    !profile.credentials.iter().any(|m| {
+                        m.proposal.purpose == CredentialMountPurpose::Ssh
+                            && m.proposal.target == mount.target
+                    }),
+                    "only one SSH key and one known_hosts mapping are supported"
+                );
             } else if mount.purpose == CredentialMountPurpose::Antigravity {
                 ensure!(
                     native_file,
@@ -440,6 +460,18 @@ impl EnvironmentManager {
                 identity,
             });
         }
+        let ssh_key = profile
+            .credentials
+            .iter()
+            .any(|m| m.proposal.target == sign_in::SSH_KEY_TARGET);
+        ensure!(
+            ssh_key
+                || !profile
+                    .credentials
+                    .iter()
+                    .any(|m| m.proposal.purpose == CredentialMountPurpose::Ssh),
+            "known_hosts is mounted only together with an SSH key"
+        );
         for (mode, purpose) in [
             (profile.authentication.codex, CredentialMountPurpose::Codex),
             (
@@ -714,11 +746,72 @@ impl EnvironmentManager {
     }
 
     pub(super) fn validate_credential_source_policy(&self, source: &Path) -> Result<()> {
-        let database = PathBuf::from(
+        self.validate_source_policy(source, false)
+    }
+
+    fn database_path(&self) -> PathBuf {
+        PathBuf::from(
             self.directory
                 .to_string_lossy()
                 .trim_end_matches(".environments"),
+        )
+    }
+
+    /// The `.ssh` directories an SSH sign-in mount may come from: the owner's
+    /// `~/.ssh` and each personal profile's `<db>.profiles/<id>/home/.ssh`.
+    fn ssh_store_allowed(&self, directory: &Path) -> bool {
+        if sign_in::ssh_directory(&crate::config::home_dir()).as_deref() == Some(directory) {
+            return true;
+        }
+        let mut profiles = self.database_path().into_os_string();
+        profiles.push(".profiles");
+        let profiles = PathBuf::from(profiles);
+        let profiles_canonical = profiles.canonicalize().ok();
+        directory.file_name().is_some_and(|n| n == ".ssh")
+            && directory
+                .parent()
+                .filter(|home| home.file_name().is_some_and(|n| n == "home"))
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .is_some_and(|root| root == profiles || Some(root) == profiles_canonical.as_deref())
+    }
+
+    /// Source policy for one grant. Only an SSH sign-in mount may come from an
+    /// `.ssh` store, and only as a read-only private key or `known_hosts` file
+    /// at its fixed target; the rest of the policy still applies to it.
+    pub(super) fn validate_credential_grant_policy(
+        &self,
+        mount: &CredentialMountProposal,
+    ) -> Result<()> {
+        let source = Path::new(&mount.source);
+        if mount.purpose != CredentialMountPurpose::Ssh {
+            return self.validate_source_policy(source, false);
+        }
+        ensure!(
+            mount.read_only && mount.environment.is_empty(),
+            "the SSH sign-in mount is read-only and takes no environment variables"
         );
+        let directory = source
+            .parent()
+            .context("SSH sign-in source has no directory")?;
+        ensure!(
+            self.ssh_store_allowed(directory),
+            "SSH sign-in mounts come only from ~/.ssh or a personal profile's .ssh"
+        );
+        match mount.target.as_str() {
+            sign_in::SSH_KEY_TARGET => sign_in::validate_ssh_key_file(source)?,
+            sign_in::SSH_KNOWN_HOSTS_TARGET => sign_in::validate_ssh_known_hosts_file(source)?,
+            _ => bail!(
+                "the SSH sign-in mount targets only {} and {}",
+                sign_in::SSH_KEY_TARGET,
+                sign_in::SSH_KNOWN_HOSTS_TARGET
+            ),
+        }
+        self.validate_source_policy(source, true)
+    }
+
+    fn validate_source_policy(&self, source: &Path, ssh_store: bool) -> Result<()> {
+        let database = self.database_path();
         let executable = std::env::current_exe()?.canonicalize()?;
         let mut denied = vec![
             self.directory.clone(),
@@ -740,8 +833,10 @@ impl EnvironmentManager {
                 source != home && !home.starts_with(source),
                 "an entire host home or its parent cannot be granted"
             );
+            if !ssh_store {
+                denied.push(home.join(".ssh"));
+            }
             for name in [
-                ".ssh",
                 ".remote-codex",
                 ".config/pockymoe",
                 ".config/remote-codex",
@@ -759,10 +854,13 @@ impl EnvironmentManager {
         );
         // The database WAL/SHM and management/CLI sidecars share this filename
         // prefix; granting the database parent is already caught by overlap.
+        // A profile's .ssh lives under `<db>.profiles`; `ssh_store` means the
+        // caller has already confined the source to such a directory.
         ensure!(
-            !source
-                .to_string_lossy()
-                .starts_with(database.to_string_lossy().as_ref()),
+            ssh_store
+                || !source
+                    .to_string_lossy()
+                    .starts_with(database.to_string_lossy().as_ref()),
             "Supervisor database and identity sidecars cannot be granted"
         );
         Ok(())
@@ -771,7 +869,7 @@ impl EnvironmentManager {
     pub(super) fn validate_credential_sources(&self, profile: &EnvironmentProfile) -> Result<()> {
         for grant in &profile.credentials {
             let source = Path::new(&grant.proposal.source);
-            self.validate_credential_source_policy(source)?;
+            self.validate_credential_grant_policy(&grant.proposal)?;
             ensure!(
                 source_identity(source)? == grant.identity,
                 "credential source identity changed; submit a new proposal for owner review"
@@ -1505,5 +1603,108 @@ mod tests {
             .unwrap();
         assert!(lab.manager.require_fenced_binding("thread").is_ok());
         assert!(!lab.manager.request_blocks_turn("thread").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ssh_mount_is_a_narrow_exception_for_fixed_read_only_targets() {
+        use std::os::unix::fs::PermissionsExt;
+        let lab = Lab::new();
+        // A personal profile's .ssh under `<db>.profiles/<id>/home/.ssh`.
+        let ssh = lab
+            .root
+            .path()
+            .join("supervisor.sqlite.profiles/profile-one/home/.ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        let ssh = ssh.canonicalize().unwrap();
+        let key = ssh.join("id_ed25519");
+        std::fs::write(&key, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(ssh.join("id_ed25519.pub"), "ssh-ed25519 AAAA\n").unwrap();
+        let hosts = ssh.join("known_hosts");
+        std::fs::write(&hosts, "github.com ssh-ed25519 AAAA\n").unwrap();
+        let ssh_mount = |source: &Path, target: &str| CredentialMountProposal {
+            source: source.to_string_lossy().into_owned(),
+            target: target.into(),
+            read_only: true,
+            purpose: CredentialMountPurpose::Ssh,
+            environment: BTreeMap::new(),
+        };
+        let key_mount = ssh_mount(&key, sign_in::SSH_KEY_TARGET);
+        let hosts_mount = ssh_mount(&hosts, sign_in::SSH_KNOWN_HOSTS_TARGET);
+        let propose = |mounts: Vec<CredentialMountProposal>| {
+            let mut input = lab.input();
+            input.client_request_id = Some(uuid::Uuid::new_v4().to_string());
+            input.credential_mounts = mounts;
+            lab.manager
+                .propose(&input, lab.context(&uuid::Uuid::new_v4().to_string()))
+        };
+
+        let request = propose(vec![key_mount.clone(), hosts_mount.clone()]).unwrap();
+        assert_eq!(request.spec.credential_mount_kinds, vec!["file", "file"]);
+        assert!(!serde_json::to_string(&request)
+            .unwrap()
+            .contains("BEGIN OPENSSH"));
+
+        // The exception does not widen generic grants of the same files.
+        for purpose in [
+            CredentialMountPurpose::Generic,
+            CredentialMountPurpose::Github,
+        ] {
+            let mut generic = key_mount.clone();
+            generic.purpose = purpose;
+            generic.target = "/credentials/key".into();
+            assert!(propose(vec![generic]).is_err());
+        }
+        // Only the fixed targets, read-only, without pointers, one each.
+        let mut writable = key_mount.clone();
+        writable.read_only = false;
+        let mut elsewhere = key_mount.clone();
+        elsewhere.target = "/credentials/other".into();
+        let mut pointer = key_mount.clone();
+        pointer
+            .environment
+            .insert("GIT_SSH_COMMAND".into(), sign_in::SSH_KEY_TARGET.into());
+        let mut swapped = hosts_mount.clone();
+        swapped.target = sign_in::SSH_KEY_TARGET.into();
+        for mounts in [
+            vec![writable],
+            vec![elsewhere],
+            vec![pointer],
+            vec![swapped],
+            vec![hosts_mount.clone()],
+            vec![key_mount.clone(), key_mount.clone()],
+            // A generic directory may not occupy the reserved SSH targets.
+            vec![CredentialMountProposal {
+                target: "/credentials/ssh".into(),
+                ..lab.mount("plain", true)
+            }],
+        ] {
+            assert!(propose(mounts).is_err());
+        }
+        // An SSH purpose cannot reach a file outside an .ssh store.
+        let stray = lab.root.path().join("id_ed25519");
+        std::fs::copy(&key, &stray).unwrap();
+        std::fs::set_permissions(&stray, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(lab.root.path().join("id_ed25519.pub"), "ssh-ed25519 AAAA\n").unwrap();
+        assert!(propose(vec![ssh_mount(&stray, sign_in::SSH_KEY_TARGET)]).is_err());
+        // A socket or an agent is never a key.
+        let agent = ssh.join("agent");
+        let _socket = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+        std::fs::write(ssh.join("agent.pub"), "ssh-ed25519 AAAA\n").unwrap();
+        assert!(propose(vec![ssh_mount(&agent, sign_in::SSH_KEY_TARGET)]).is_err());
+
+        // Approval re-checks the key: loosened permissions refuse it.
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let error = lab
+            .manager
+            .decide_request(&request.id, &request.digest, true)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("chmod 600"), "{error}");
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        lab.manager
+            .decide_request(&request.id, &request.digest, true)
+            .unwrap();
     }
 }
