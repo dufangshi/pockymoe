@@ -615,6 +615,167 @@ pub(crate) fn project_rows(conn: &Connection, user: &str, device: Option<&str>) 
         .collect()
 }
 
+/// A member on an attachment with `requireApproval: true`, for the device
+/// owner's Site Inbox (both pending approvals and already-approved history).
+pub(crate) struct OwnerApprovalCandidate {
+    pub(crate) attachment_id: String,
+    pub(crate) org_id: String,
+    pub(crate) org_name: String,
+    pub(crate) project_id: String,
+    pub(crate) project_name: String,
+    pub(crate) device_id: String,
+    pub(crate) device_name: String,
+    pub(crate) scope: String,
+    pub(crate) workspace_id: Option<String>,
+    pub(crate) workspace_label: Option<String>,
+    pub(crate) member_user_id: String,
+    pub(crate) member_username: String,
+    pub(crate) role: String,
+    pub(crate) thread_access: String,
+    pub(crate) workspace_access: String,
+    pub(crate) can_create_threads: bool,
+    pub(crate) added_at: String,
+    pub(crate) approved_at: Option<String>,
+    pub(crate) certificate_hash: String,
+    pub(crate) certificate: Value,
+}
+
+/// Live members on `owner_user_id`'s attachments with `requireApproval: true`.
+/// Uses the exact same liveness, key, revocation and signer checks as
+/// `project_rows`.
+pub(crate) fn owner_approval_candidates(
+    conn: &Connection,
+    owner_user_id: &str,
+) -> Vec<OwnerApprovalCandidate> {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT a.id,a.org_id,o.name,a.project_id,p.name,a.device_id,d.name,
+                a.scope,a.workspace_id,a.workspace_label,a.thread_access,a.workspace_access,
+                a.can_create_threads,pm.user_id,mu.username,pm.role,pm.added_at,pm.certificate_json,
+                sa.sandbox_id
+         FROM relay_project_attachments a
+         LEFT JOIN relay_org_sandbox_attachments sa ON sa.attachment_id=a.id
+         JOIN relay_devices d ON d.id=a.device_id AND d.owner_user_id=a.owner_user_id
+         JOIN relay_account_vaults ov ON ov.user_id=a.owner_user_id AND ov.account_key_id=a.owner_account_key_id
+         JOIN relay_projects p ON p.id=a.project_id AND p.closed_at IS NULL
+         JOIN relay_orgs o ON o.id=a.org_id AND o.closed_at IS NULL AND o.disabled_at IS NULL
+           AND o.roster_revision>0
+         JOIN relay_org_members oom ON oom.org_id=a.org_id AND oom.user_id=a.owner_user_id
+           AND oom.removed_at IS NULL
+         JOIN relay_project_members pm ON pm.project_id=a.project_id
+           AND pm.user_id<>a.owner_user_id AND pm.removed_at IS NULL AND pm.certificate_json IS NOT NULL
+         JOIN relay_users mu ON mu.id=pm.user_id AND mu.enabled=1
+         JOIN relay_org_members om ON om.org_id=a.org_id AND om.user_id=pm.user_id AND om.removed_at IS NULL
+         JOIN relay_account_vaults mv ON mv.user_id=pm.user_id AND mv.account_key_id=pm.account_key_id
+         WHERE a.owner_user_id=?1 AND a.require_approval=1
+           AND a.revoked_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>?2)
+           AND NOT EXISTS (SELECT 1 FROM relay_org_revocations r WHERE r.org_id=a.org_id AND (
+             (r.kind='attachment' AND r.subject_id=a.id)
+             OR (r.kind='project' AND r.subject_id=a.project_id)
+             OR (r.kind='membership' AND r.subject_id=a.project_id||'/'||pm.account_key_id
+                 AND r.revoked_at>pm.certificate_issued_at)))
+         ORDER BY pm.added_at DESC, a.id, pm.user_id",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![owner_user_id, now_ms()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, String>(5)?,
+            row.get::<_, String>(6)?,
+            row.get::<_, String>(7)?,
+            row.get::<_, Option<String>>(8)?,
+            row.get::<_, Option<String>>(9)?,
+            row.get::<_, String>(10)?,
+            row.get::<_, String>(11)?,
+            row.get::<_, bool>(12)?,
+            row.get::<_, String>(13)?,
+            row.get::<_, String>(14)?,
+            row.get::<_, String>(15)?,
+            row.get::<_, String>(16)?,
+            row.get::<_, String>(17)?,
+            row.get::<_, Option<String>>(18)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut signers = Signers::default();
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (
+            attachment_id,
+            org_id,
+            org_name,
+            project_id,
+            project_name,
+            device_id,
+            device_name,
+            scope,
+            workspace_id,
+            workspace_label,
+            ceil_thread,
+            ceil_ws,
+            ceil_create,
+            member_user_id,
+            member_username,
+            role,
+            added_at,
+            cert_json,
+            sandbox_id,
+        ) = row;
+        if let Some(sandbox) = sandbox_id.as_deref() {
+            if !crate::sandboxes::attachment_counts(conn, &mut signers, sandbox) {
+                continue;
+            }
+        }
+        let Ok(cert) = records::parse::<MembershipCertificate>(&cert_json) else {
+            continue;
+        };
+        if !signers.certificate_counts(conn, &cert) {
+            continue;
+        }
+        let hash = records::membership_hash(&cert);
+        let approved_at: Option<String> = conn
+            .query_row(
+                "SELECT created_at FROM relay_project_approvals
+                 WHERE attachment_id=?1 AND certificate_hash=?2 AND member_account_key_id=?3",
+                params![attachment_id, hash, cert.member.account_key_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let ceil = ceiling(&ceil_thread, &ceil_ws, ceil_create);
+        let clamped = records::clamp(role_of(&role), &ceil);
+        out.push(OwnerApprovalCandidate {
+            attachment_id,
+            org_id,
+            org_name,
+            project_id,
+            project_name,
+            device_id,
+            device_name,
+            scope,
+            workspace_id,
+            workspace_label,
+            member_user_id,
+            member_username,
+            role,
+            thread_access: clamped.thread_access.as_str().to_string(),
+            workspace_access: clamped.workspace_access.as_str().to_string(),
+            can_create_threads: clamped.can_create_threads,
+            added_at,
+            approved_at,
+            certificate_hash: hash,
+            certificate: serde_json::from_str(&cert_json).unwrap_or(Value::Null),
+        });
+    }
+    out
+}
+
 /// The owner approved exactly this certificate for this attachment. The
 /// approval's signature was verified when it was stored.
 pub(crate) fn approved(conn: &Connection, attachment: &str, certificate_json: &str) -> bool {

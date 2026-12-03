@@ -40,6 +40,7 @@ import type {
   RelayRegistrationSettingsDto,
   RelaySessionDto,
   RelaySessionShareDto,
+  SiteInboxResponseDto,
   UpdateRelayAccessGrantInput,
   UpdateRelaySessionShareInput,
   RelayUserDto,
@@ -894,6 +895,49 @@ export function leaveRelayShare(shareId: string) {
 /** The recipient gives up a workspace or device shared with them. */
 export function leaveRelayGrant(grantId: string) {
   return request<{ id: string; revokedAt: string }>(`relay/grants/${encodeURIComponent(grantId)}/leave`, { method: 'POST' });
+}
+
+export interface ShareAcceptanceResponse {
+  id: string;
+  acceptanceState: 'accepted' | 'declined';
+  acceptedAt?: string;
+  declinedAt?: string;
+  pending?: boolean;
+  live?: boolean;
+}
+
+export function acceptRelayShare(shareId: string) {
+  return request<ShareAcceptanceResponse>(`relay/shares/${encodeURIComponent(shareId)}/accept`, { method: 'POST' });
+}
+
+export function declineRelayShare(shareId: string) {
+  return request<ShareAcceptanceResponse>(`relay/shares/${encodeURIComponent(shareId)}/decline`, { method: 'POST' });
+}
+
+export function acceptRelayGrant(grantId: string) {
+  return request<ShareAcceptanceResponse>(`relay/grants/${encodeURIComponent(grantId)}/accept`, { method: 'POST' });
+}
+
+export function declineRelayGrant(grantId: string) {
+  return request<ShareAcceptanceResponse>(`relay/grants/${encodeURIComponent(grantId)}/decline`, { method: 'POST' });
+}
+
+export function fetchSiteInbox() {
+  return request<SiteInboxResponseDto>('relay/inbox');
+}
+
+export function markSiteInboxRead(itemIds?: string[]) {
+  return request<{ ok: true; marked: number }>('relay/inbox/read', {
+    method: 'POST',
+    body: JSON.stringify(itemIds ? { itemIds } : {}),
+  });
+}
+
+export function declineProjectApproval(attachmentId: string, certificateHash: string) {
+  return request<{ ok: true; status: 'declined' }>(
+    `relay/inbox/project-approvals/${encodeURIComponent(attachmentId)}/${encodeURIComponent(certificateHash)}/decline`,
+    { method: 'POST' },
+  );
 }
 
 export function createRelayGrant(input: CreateRelayAccessGrantInput) {

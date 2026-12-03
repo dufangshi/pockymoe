@@ -133,30 +133,47 @@ export async function signGenesis(org: OrgSummary, username: string) {
   return done(answer.org);
 }
 
+/** The named first admin declines to initialize this organization. */
+export async function declineGenesis(orgId: string) {
+  return done(await orgApi.declineGenesis(orgId));
+}
+
 /**
- * The invitee confirmed one admin's safety code with that admin. The relay's
- * answer carries the roster chain: it must verify from revision 1, extend any
- * pin I hold, end at the pin I accepted and list the admin I checked.
+ * The invitee accepts an org invitation (confirming an admin's safety code when
+ * required). The relay's answer carries the roster chain: it must verify from
+ * revision 1, extend any pin I hold, end at the pin I accepted and (when
+ * checked) list the admin I checked.
  */
-export async function acceptInvitation(invitation: MyInvitation, adminAccountKeyId: string, code: string) {
-  const admin = invitation.admins.find((a) => a.accountKeyId === adminAccountKeyId);
-  if (!admin || await accountKeyIdOf(admin.accountPublicKey) !== admin.accountKeyId) throw fail('key_unverified');
+export async function acceptInvitation(invitation: MyInvitation, adminAccountKeyId?: string | null, code?: string | null) {
+  let verifiedAdminKeyId: string | undefined;
+  if (adminAccountKeyId) {
+    const admin = invitation.admins.find((a) => a.accountKeyId === adminAccountKeyId);
+    if (!admin || await accountKeyIdOf(admin.accountPublicKey) !== admin.accountKeyId) throw fail('key_unverified');
+    verifiedAdminKeyId = admin.accountKeyId;
+  } else if (invitation.requireSafetyCode) {
+    throw fail('safety_code_required');
+  }
   await requireUnlock('org-join', unlockCause('action', { action: 'org-join' }));
   const held = (await orgRosterPins())[invitation.orgId] ?? null;
-  const answer = await orgApi.accept(invitation.id, { adminAccountKeyId, safetyCode: code, rosterPin: invitation.rosterPin });
+  const answer = await orgApi.accept(invitation.id, {
+    ...(verifiedAdminKeyId ? { adminAccountKeyId: verifiedAdminKeyId } : {}),
+    ...(code ? { safetyCode: code } : {}),
+    rosterPin: invitation.rosterPin,
+  });
   let chain: VerifiedChain;
   try { chain = await VerifiedChain.verify(answer.rosters, held); } catch { throw fail('chain_invalid'); }
   const head = chain.headPin;
-  if (head.revision !== invitation.rosterPin.revision || head.rosterHash !== invitation.rosterPin.rosterHash || !chain.isAdmin(adminAccountKeyId)) throw fail('chain_invalid');
+  if (head.revision !== invitation.rosterPin.revision || head.rosterHash !== invitation.rosterPin.rosterHash
+    || (verifiedAdminKeyId && !chain.isAdmin(verifiedAdminKeyId))) throw fail('chain_invalid');
   await pinOrgRoster(invitation.orgId, head, 'org-join');
   return done(head);
 }
 export const declineInvitation = async (invitation: MyInvitation) => done(await orgApi.decline(invitation.id));
 
-/** An admin confirmed the invitee's code: remember their key here, approve, and promote an invited admin. */
-export async function approveInvitation(orgId: string, invitationId: string, account: { accountKeyId: string; accountPublicKey: string; userId: string }, code: string, promoteAdmin: boolean) {
+/** An admin confirmed the invitee's code: remember their key here, approve, and invite to become admin when invited as admin. */
+export async function approveInvitation(orgId: string, invitationId: string, account: { accountKeyId: string; accountPublicKey: string; userId: string }, code: string | null, promoteAdmin: boolean) {
   if (await accountKeyIdOf(account.accountPublicKey) !== account.accountKeyId) throw fail('key_unverified');
-  await confirmRecipient({ accountKeyId: account.accountKeyId, accountPublicKey: account.accountPublicKey }, account.userId);
+  if (code) await confirmRecipient({ accountKeyId: account.accountKeyId, accountPublicKey: account.accountPublicKey }, account.userId);
   const approved = await orgApi.approveInvitation(orgId, invitationId, code);
   if (approved.accountKeyId !== account.accountKeyId) throw fail('account_key_changed');
   if (promoteAdmin && approved.invitedRole === 'admin') {
@@ -169,15 +186,42 @@ export async function approveInvitation(orgId: string, invitationId: string, acc
 // ---------------------------------------------------------------------------
 // Roster revisions
 
+/**
+ * Invite an existing member to become an admin: pre-sign revision n+1 adding
+ * them and submit it as a pending admin invitation. The roster does not advance
+ * until the member accepts it in their Site Inbox.
+ */
 export async function promote(orgId: string, member: OrgMember) {
   const ctx = await adminContext(orgId);
   if (ctx.chain.frozen) throw fail('org_frozen');
   const account = await memberAccount(member);
   if (ctx.chain.isAdmin(account.accountKeyId)) return;
   const roster = await nextRoster(ctx.chain, ctx.me, [...ctx.chain.head.admins.filter((a) => a.userId !== account.userId), account]);
-  const answer = await orgApi.submitRoster(orgId, roster);
-  await pinSigned(orgId, roster, answer.rosterPin);
-  return done(answer.org);
+  const invitation = await orgApi.createAdminInvitation(orgId, account.userId, roster);
+  return done(invitation);
+}
+
+/** The invited member accepts an admin promotion invitation and pins the committed roster head. */
+export async function acceptAdminInvitation(orgId: string, invitationId: string) {
+  await requireUnlock('org-join', unlockCause('action', { action: 'org-join' }));
+  const held = (await orgRosterPins())[orgId] ?? null;
+  const answer = await orgApi.acceptAdminInvitation(orgId, invitationId);
+  let chain: VerifiedChain;
+  try { chain = await VerifiedChain.verify(answer.rosters, held); } catch { throw fail('chain_invalid'); }
+  const head = chain.headPin;
+  if (head.revision !== answer.rosterPin.revision || head.rosterHash !== answer.rosterPin.rosterHash) {
+    throw fail('chain_invalid');
+  }
+  await pinOrgRoster(orgId, head, 'org-join');
+  return done(answer);
+}
+
+export async function declineAdminInvitation(orgId: string, invitationId: string) {
+  return done(await orgApi.declineAdminInvitation(orgId, invitationId));
+}
+
+export async function cancelAdminInvitation(orgId: string, invitationId: string) {
+  return done(await orgApi.cancelAdminInvitation(orgId, invitationId));
 }
 
 /** Every project's member rows, as admins see them (certificates and their state). */

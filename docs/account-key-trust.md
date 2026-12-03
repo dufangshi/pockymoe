@@ -1038,6 +1038,39 @@ leaves no row. An edit is a single update of every named field: `{id, ok: true}`
 only after the row changed, 404 `not_found` when no live row of the owner has the
 ID, and 500 `internal`, with nothing changed, when the write fails.
 
+### Invitation acceptance & Site Inbox
+
+Newly created shares and access grants never activate silently for the recipient:
+
+1. **Pending recipient acceptance.** `relay_shares` and `relay_access_grants`
+   carry `acceptance_state` (`'accepted'` default for existing legacy rows,
+   `'pending'` for every newly created share or grant), `accepted_at`, and
+   `declined_at`. While `acceptance_state != 'accepted'`, the row grants no
+   access in `effective_access`, device API forwarding, registration, peer
+   access, or portal incoming lists (`sharedWithMe`, `sharedDevicesWithMe`,
+   `sharedThreadsWithMe`). The owner cannot confirm a safety code before the
+   recipient accepts (`409 share_not_accepted`).
+2. **Unified Site Inbox.** `GET /relay/inbox` returns `{unreadCount,
+   actionableCount, items}` sorted newest-first across all account-scoped
+   invitations and approvals (`share_invite`, `grant_invite`, `share_confirm`,
+   `org_invite`, `org_invite_approve`, `org_genesis`, `org_admin_invite`,
+   `sandbox_invite`, `project_approval`). Every `actionable: true` item stays
+   counted in `unreadCount` until explicitly accepted, declined, or resolved;
+   `POST /relay/inbox/read` clears only non-actionable informational items.
+3. **Accept or decline.** The recipient answers via
+   `POST /relay/{shares|grants}/{id}/accept` or `/decline`:
+   - Accepting with the owner's `requireSafetyCode` disabled marks
+     `acceptance_state = 'accepted'` and activates access immediately (on bound
+     devices, the owner's signed `DeviceGrant` stays strictly verified).
+   - Accepting with `requireSafetyCode` enabled marks
+     `acceptance_state = 'accepted'` while keeping `pending = 1`, surfacing an
+     actionable `share_confirm` item in the owner's Site Inbox until the owner
+     confirms the recipient's safety code and signs/installs any bound device
+     grant.
+   - Declining sets `acceptance_state = 'declined'`, `declined_at`, and
+     `revoked_at` so the row never grants access while remaining visible in
+     inbox history.
+
 ### Safety-code check
 
 **Safety code.** The first 12 characters of the Crockford base32 encoding of

@@ -7,6 +7,7 @@ import { fetchCheckpoints, fetchThreadGitDiff, type TurnCheckpoint } from '../li
 import { buildTurnChangesSource } from '../components/git/turnChanges';
 import { RewindDialog } from '../components/git/RewindDialog';
 import { RelayUserMenu } from '../components/RelayUserMenu';
+import { SiteInboxTrigger } from '../components/inbox/SiteInboxTrigger';
 import { useRetainedRouteActive } from '../desktop/context';
 import { getThreadCaches, hasPreparedThread, rememberThreadDetail, setPinnedThreadCacheKeys } from './threadCaches';
 import { useDesktopSurface, useDesktopWorkbench } from '../desktop/context';
@@ -4696,7 +4697,7 @@ export function ThreadDetailPage() {
       restrictedNavigation={Boolean(hostScope)}
       scopedSettings={Boolean(hostScope)}
       deviceMonitor={hostScope ? <OpenFullPageButton /> : desktopSurface || !phoneWidth ? <TourLauncherButton /> : <><DeviceMonitor key={relayRouteDeviceId ?? 'local'} /><TourLauncherButton /></>}
-      workbench={workbenchUrls({ ...workbenchNavigation, ...desktopWorkbench, openingKey: openingThread?.key ?? null, openingActive: Boolean(openingThread), ...(sidebarDevice ? { sidebarFooter: sidebarDevice } : {}), ...(sidebarSwitcher ? { sidebarHeader: sidebarSwitcher } : {}), panels: {
+      workbench={workbenchUrls({ ...workbenchNavigation, ...desktopWorkbench, ...(relayModeActive() && !hostScope ? { inboxSlot: <SiteInboxTrigger mode="dynamic" /> } : {}), openingKey: openingThread?.key ?? null, openingActive: Boolean(openingThread), ...(sidebarDevice ? { sidebarFooter: sidebarDevice } : {}), ...(sidebarSwitcher ? { sidebarHeader: sidebarSwitcher } : {}), panels: {
         deviceLabel,
         workspaceLabel: detail?.workspace.label ?? openingMeta.workspaceLabel ?? workbenchNavigation.workspacePath,
         primaryTitle: detail?.thread.title ?? openingMeta.title ?? translate('workbench.openingThread'),

@@ -1,0 +1,350 @@
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { MemoryRouter } from 'react-router-dom';
+import type { SiteInboxItemDto, SiteInboxResponseDto } from '@pockymoe/shared';
+import { SiteInboxTrigger } from './SiteInboxTrigger';
+import { resetSiteInboxStore } from './useSiteInbox';
+
+const mocks = vi.hoisted(() => ({
+  inbox: { unreadCount: 0, actionableCount: 0, items: [] as SiteInboxItemDto[] } as SiteInboxResponseDto,
+  fetchSiteInbox: vi.fn<() => Promise<SiteInboxResponseDto>>(),
+  markSiteInboxRead: vi.fn<(ids?: string[]) => Promise<{ ok: true; marked: number }>>(async () => ({ ok: true as const, marked: 1 })),
+  acceptRelayShare: vi.fn<(id: string) => Promise<unknown>>(async () => ({ id: 's1', acceptanceState: 'accepted' as const, pending: false, live: true })),
+  declineRelayShare: vi.fn<(id: string) => Promise<unknown>>(async () => ({ id: 's1', acceptanceState: 'declined' as const })),
+  acceptRelayGrant: vi.fn<(id: string) => Promise<unknown>>(async () => ({ id: 'g1', acceptanceState: 'accepted' as const, pending: true, live: false })),
+  declineRelayGrant: vi.fn<(id: string) => Promise<unknown>>(async () => ({ id: 'g1', acceptanceState: 'declined' as const })),
+  declineProjectApproval: vi.fn<(a: string, h: string) => Promise<unknown>>(async () => ({ ok: true as const, status: 'declined' as const })),
+  revokeRelayShare: vi.fn<(id: string) => Promise<unknown>>(async () => ({})),
+  revokeRelayGrant: vi.fn<(id: string) => Promise<unknown>>(async () => ({})),
+  fetchRelaySession: vi.fn<() => Promise<unknown>>(async () => ({ authenticated: true, user: { id: 'u1', username: 'alice' } })),
+  confirmAsync: vi.fn<(opts: unknown) => Promise<boolean>>(async () => true),
+  acceptAdminInvitation: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ id: 'ai1', status: 'accepted' })),
+  declineAdminInvitation: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ id: 'ai1', status: 'declined' })),
+  signGenesis: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ id: 'org1' })),
+  declineGenesis: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ ok: true, status: 'declined' })),
+  acceptInvitation: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ revision: 1, rosterHash: 'h1' })),
+  declineInvitation: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ status: 'declined' })),
+  approveInvitation: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ userId: 'u2', invitedRole: 'member', accountKeyId: 'k2' })),
+  cancelInvitation: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ ok: true })),
+  finishSandboxSetup: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => true),
+  revokeSandbox: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ admin: false, sentToProvisioner: true })),
+  sandboxList: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({
+    provisioner: { deviceId: 'prov-1', delegation: {} },
+    sandboxes: [{ id: 'sbx-1', orgId: 'org1', deviceId: 'sbx-dev', name: 'Build Box', online: true }],
+  })),
+  deviceAttachments: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({
+    attachments: [{
+      id: 'att-1',
+      orgId: 'org1',
+      projectId: 'proj-1',
+      deviceId: 'dev-1',
+      members: [{ userId: 'u2', username: 'bob', role: 'contributor', certificateHash: 'ch-1', approved: false }],
+    }],
+  })),
+  approveMembers: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => []),
+  confirmRecipient: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => undefined),
+  syncDeviceGrant: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => undefined),
+  approveRelayShare: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ id: 's2', pending: false })),
+  safetyCode: vi.fn<(...args: unknown[]) => Promise<string>>(async () => 'VDNZ DB8Z 3HKC'),
+  isProtectedSharingDevice: vi.fn<(...args: unknown[]) => Promise<boolean>>(async () => false),
+}));
+
+vi.mock('../../lib/api', () => ({
+  ApiError: class extends Error {
+    statusCode: number;
+    payload: { code: string; message: string };
+    constructor(statusCode: number, message: string, code = 'error') {
+      super(message);
+      this.statusCode = statusCode;
+      this.payload = { code, message };
+    }
+  },
+  relayModeActive: () => true,
+  fetchSiteInbox: () => mocks.fetchSiteInbox(),
+  markSiteInboxRead: (ids?: string[]) => mocks.markSiteInboxRead(ids),
+  acceptRelayShare: (id: string) => mocks.acceptRelayShare(id),
+  declineRelayShare: (id: string) => mocks.declineRelayShare(id),
+  acceptRelayGrant: (id: string) => mocks.acceptRelayGrant(id),
+  declineRelayGrant: (id: string) => mocks.declineRelayGrant(id),
+  declineProjectApproval: (a: string, h: string) => mocks.declineProjectApproval(a, h),
+  revokeRelayShare: (id: string) => mocks.revokeRelayShare(id),
+  revokeRelayGrant: (id: string) => mocks.revokeRelayGrant(id),
+  fetchRelaySession: () => mocks.fetchRelaySession(),
+}));
+
+vi.mock('@pockymoe/thread-ui', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@pockymoe/thread-ui')>();
+  return {
+    ...actual,
+    confirmAsync: (opts: unknown) => mocks.confirmAsync(opts),
+  };
+});
+
+vi.mock('../../lib/signedSharing', () => ({
+  approveRelayShare: (...args: unknown[]) => mocks.approveRelayShare(...args),
+  confirmRecipient: (...args: unknown[]) => mocks.confirmRecipient(...args),
+  recipientAccount: vi.fn(async () => ({ accountKeyId: 'k2', accountPublicKey: 'pk2' })),
+  safetyCode: (...args: unknown[]) => mocks.safetyCode(...args),
+  syncDeviceGrant: (...args: unknown[]) => mocks.syncDeviceGrant(...args),
+}));
+
+vi.mock('../../lib/sharedDeviceTrust', () => ({
+  isProtectedSharingDevice: (...args: unknown[]) => mocks.isProtectedSharingDevice(...args),
+}));
+
+vi.mock('../../lib/orgActions', () => ({
+  acceptAdminInvitation: (...args: unknown[]) => mocks.acceptAdminInvitation(...args),
+  declineAdminInvitation: (...args: unknown[]) => mocks.declineAdminInvitation(...args),
+  signGenesis: (...args: unknown[]) => mocks.signGenesis(...args),
+  declineGenesis: (...args: unknown[]) => mocks.declineGenesis(...args),
+  acceptInvitation: (...args: unknown[]) => mocks.acceptInvitation(...args),
+  declineInvitation: (...args: unknown[]) => mocks.declineInvitation(...args),
+  approveInvitation: (...args: unknown[]) => mocks.approveInvitation(...args),
+}));
+
+vi.mock('../../lib/orgApi', () => ({
+  ORGS_CHANGED: 'pockymoe-orgs-changed',
+  announceOrgsChanged: vi.fn(),
+  orgErrorText: (e: unknown) => (e instanceof Error ? e.message : 'failed'),
+  orgApi: {
+    cancelInvitation: (...args: unknown[]) => mocks.cancelInvitation(...args),
+  },
+}));
+
+vi.mock('../../lib/projectActions', () => ({
+  approveMembers: (...args: unknown[]) => mocks.approveMembers(...args),
+}));
+
+vi.mock('../../lib/projectApi', () => ({
+  PROJECTS_CHANGED: 'pockymoe-projects-changed',
+  projectApi: {
+    deviceAttachments: (...args: unknown[]) => mocks.deviceAttachments(...args),
+  },
+}));
+
+vi.mock('../../lib/sandboxActions', () => ({
+  finishSandboxSetup: (...args: unknown[]) => mocks.finishSandboxSetup(...args),
+  revokeSandbox: (...args: unknown[]) => mocks.revokeSandbox(...args),
+}));
+
+vi.mock('../../lib/sandboxApi', () => ({
+  SANDBOXES_CHANGED: 'pockymoe-sandboxes-changed',
+  sandboxApi: {
+    list: (...args: unknown[]) => mocks.sandboxList(...args),
+  },
+}));
+
+vi.mock('../SignedShareDetails', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../SignedShareDetails')>();
+  return {
+    ...actual,
+    AccountSafetyCode: () => <div data-testid="account-safety-code">MY-CODE</div>,
+  };
+});
+
+function item(partial: Partial<SiteInboxItemDto> & Pick<SiteInboxItemDto, 'id' | 'kind' | 'title'>): SiteInboxItemDto {
+  return {
+    status: 'pending',
+    actionable: true,
+    unread: true,
+    createdAt: '2026-12-01T10:00:00.000Z',
+    updatedAt: '2026-12-01T10:00:00.000Z',
+    summary: 'Summary text',
+    actorUsername: 'bob',
+    payload: {},
+    ...partial,
+  };
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  resetSiteInboxStore();
+  mocks.inbox = { unreadCount: 0, actionableCount: 0, items: [] };
+  mocks.fetchSiteInbox.mockImplementation(async () => mocks.inbox);
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+describe('SiteInboxTrigger & SiteInboxPanel', () => {
+  it('renders nothing in dynamic mode when unreadCount is 0, and shows a chip when unreadCount > 0', async () => {
+    const view = render(
+      <MemoryRouter>
+        <SiteInboxTrigger mode="dynamic" />
+      </MemoryRouter>,
+    );
+    await waitFor(() => expect(mocks.fetchSiteInbox).toHaveBeenCalled());
+    expect(screen.queryByTestId('site-inbox-dynamic-trigger')).toBeNull();
+    view.unmount();
+
+    resetSiteInboxStore();
+    mocks.inbox = {
+      unreadCount: 2,
+      actionableCount: 2,
+      items: [
+        item({ id: 'share:s1', kind: 'share_invite', title: 'Bob shared Debug API', payload: { shareId: 's1' } }),
+        item({ id: 'promo:ai1', kind: 'org_admin_invite', title: 'Bob invited you as admin', orgId: 'org1', payload: { orgId: 'org1', invitationId: 'ai1', rosterRevision: 2 } }),
+      ],
+    };
+
+    render(
+      <MemoryRouter>
+        <SiteInboxTrigger mode="dynamic" />
+      </MemoryRouter>,
+    );
+    const chip = await screen.findByTestId('site-inbox-dynamic-trigger');
+    expect(chip).toHaveTextContent('2');
+  });
+
+  it('always renders permanent trigger and only marks non-actionable history items as read', async () => {
+    mocks.inbox = {
+      unreadCount: 2,
+      actionableCount: 1,
+      items: [
+        item({ id: 'share:s1', kind: 'share_invite', title: 'Pending share', actionable: true, unread: true, payload: { shareId: 's1' } }),
+        item({ id: 'share_confirm:share:s2:declined', kind: 'share_confirm', title: 'Declined notice', status: 'declined', actionable: false, unread: true, payload: {} }),
+      ],
+    };
+
+    render(
+      <MemoryRouter>
+        <SiteInboxTrigger mode="permanent" />
+      </MemoryRouter>,
+    );
+
+    const trigger = await screen.findByTestId('site-inbox-permanent-trigger');
+    expect(trigger).toHaveTextContent('2');
+    fireEvent.click(trigger);
+
+    expect(await screen.findByTestId('site-inbox-panel')).toBeInTheDocument();
+    // Actionable tab is shown first; actionable item is NOT sent to markSiteInboxRead.
+    expect(screen.getByTestId('inbox-item-share:s1')).toBeInTheDocument();
+    expect(mocks.markSiteInboxRead).not.toHaveBeenCalled();
+
+    // Switching to History marks ONLY the non-actionable informational item as read.
+    fireEvent.click(screen.getByRole('tab', { name: /History/i }));
+    await waitFor(() =>
+      expect(mocks.markSiteInboxRead).toHaveBeenCalledWith(['share_confirm:share:s2:declined']),
+    );
+    expect(screen.getByTestId('inbox-item-share_confirm:share:s2:declined')).toBeInTheDocument();
+
+    // Escape closes the panel.
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => expect(screen.queryByTestId('site-inbox-panel')).toBeNull());
+  });
+
+  it('supports inline accept/decline for share, grant, org admin invite, genesis, sandbox, and project approval', async () => {
+    mocks.inbox = {
+      unreadCount: 6,
+      actionableCount: 6,
+      items: [
+        item({ id: 'share:s1', kind: 'share_invite', title: 'Share invite', payload: { shareId: 's1', ownerUsername: 'bob' } }),
+        item({ id: 'grant:g1', kind: 'grant_invite', title: 'Grant invite', payload: { grantId: 'g1', ownerUsername: 'bob' } }),
+        item({ id: 'org_admin:ai1', kind: 'org_admin_invite', title: 'Admin invite', orgId: 'org1', payload: { orgId: 'org1', invitationId: 'ai1', rosterRevision: 2 } }),
+        item({ id: 'org_gen:org1', kind: 'org_genesis', title: 'Genesis', orgId: 'org1', payload: { org: { id: 'org1', name: 'Acme' } } }),
+        item({ id: 'sbx:sbx-1', kind: 'sandbox_invite', title: 'Sandbox setup', orgId: 'org1', payload: { orgId: 'org1', orgName: 'Acme', sandboxId: 'sbx-1', name: 'Build Box', online: true, provisionerOnline: true } }),
+        item({ id: 'proj:att-1:ch-1', kind: 'project_approval', title: 'Project approval', deviceId: 'dev-1', payload: { attachmentId: 'att-1', deviceId: 'dev-1', deviceName: 'Mac', projectName: 'Core', memberUsername: 'bob', certificateHash: 'ch-1' } }),
+      ],
+    };
+
+    render(
+      <MemoryRouter>
+        <SiteInboxTrigger mode="permanent" />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByTestId('site-inbox-permanent-trigger'));
+
+    // Accept share_invite
+    const shareCard = await screen.findByTestId('inbox-item-share:s1');
+    fireEvent.click(shareCard.querySelector('button.relay-button-primary')!);
+    await waitFor(() => expect(mocks.acceptRelayShare).toHaveBeenCalledWith('s1'));
+
+    // Accept grant_invite (pending safety code -> shows AccountSafetyCode banner)
+    const grantCard = screen.getByTestId('inbox-item-grant:g1');
+    fireEvent.click(grantCard.querySelector('button.relay-button-primary')!);
+    await waitFor(() => expect(mocks.acceptRelayGrant).toHaveBeenCalledWith('g1'));
+    expect(await screen.findByTestId('account-safety-code')).toBeInTheDocument();
+
+    // Accept org_admin_invite
+    const adminCard = screen.getByTestId('inbox-item-org_admin:ai1');
+    fireEvent.click(adminCard.querySelector('button.relay-button-primary')!);
+    await waitFor(() => expect(mocks.acceptAdminInvitation).toHaveBeenCalledWith('org1', 'ai1'));
+
+    // Decline org_genesis
+    const genesisCard = screen.getByTestId('inbox-item-org_gen:org1');
+    fireEvent.click(genesisCard.querySelector('button.relay-button-secondary')!);
+    await waitFor(() => expect(mocks.declineGenesis).toHaveBeenCalledWith('org1'));
+
+    // Finish setup sandbox_invite
+    const sbxCard = screen.getByTestId('inbox-item-sbx:sbx-1');
+    fireEvent.click(sbxCard.querySelector('button.relay-button-primary')!);
+    await waitFor(() => expect(mocks.finishSandboxSetup).toHaveBeenCalled());
+
+    // Decline project_approval (with confirmAsync)
+    const projCard = screen.getByTestId('inbox-item-proj:att-1:ch-1');
+    fireEvent.click(projCard.querySelector('button.relay-button-secondary')!);
+    await waitFor(() => expect(mocks.declineProjectApproval).toHaveBeenCalledWith('att-1', 'ch-1'));
+  });
+
+  it('shows inline SafetyCodeEntry for share_confirm and approves with safety code', async () => {
+    mocks.inbox = {
+      unreadCount: 1,
+      actionableCount: 1,
+      items: [
+        item({
+          id: 'share_confirm:share:s2',
+          kind: 'share_confirm',
+          title: 'Confirm safety code for bob',
+          deviceId: 'dev-1',
+          deviceName: 'Mac',
+          payload: {
+            shareKind: 'share',
+            shareId: 's2',
+            recipientUserId: 'u2',
+            recipientUsername: 'bob',
+            recipientAccountKeyId: 'k2',
+            recipientAccountPublicKey: 'pk2',
+            row: { id: 's2', deviceId: 'dev-1', targetUserId: 'u2', deviceConnected: true },
+          },
+        }),
+      ],
+    };
+
+    render(
+      <MemoryRouter>
+        <SiteInboxTrigger mode="permanent" />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByTestId('site-inbox-permanent-trigger'));
+
+    expect(await screen.findByText('VDNZ DB8Z 3HKC')).toBeInTheDocument();
+    const agreeButton = await screen.findByRole('button', { name: 'They match, confirm' });
+    await act(async () => {
+      fireEvent.click(agreeButton);
+    });
+    await waitFor(() => expect(mocks.confirmRecipient).toHaveBeenCalled());
+    await waitFor(() => expect(mocks.approveRelayShare).toHaveBeenCalledWith('share', 's2', 'VDNZ DB8Z 3HKC'));
+  });
+
+  it('renders as a bottom sheet on phone widths', async () => {
+    vi.stubGlobal('matchMedia', (query: string) => ({
+      matches: query.includes('max-width: 639px'),
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    render(
+      <MemoryRouter>
+        <SiteInboxTrigger mode="permanent" />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByTestId('site-inbox-permanent-trigger'));
+    const panel = await screen.findByTestId('site-inbox-panel');
+    expect(panel.classList.contains('is-sheet')).toBe(true);
+  });
+});

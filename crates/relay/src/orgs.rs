@@ -134,8 +134,34 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
           created_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS relay_org_audit_org_idx ON relay_org_audit(org_id, created_at DESC);
+        CREATE TABLE IF NOT EXISTS relay_org_admin_invitations (
+          id TEXT PRIMARY KEY,
+          org_id TEXT NOT NULL REFERENCES relay_orgs(id) ON DELETE CASCADE,
+          target_user_id TEXT NOT NULL REFERENCES relay_users(id) ON DELETE CASCADE,
+          invited_by_user_id TEXT REFERENCES relay_users(id) ON DELETE SET NULL,
+          roster_revision INTEGER NOT NULL,
+          roster_hash TEXT NOT NULL,
+          roster_json TEXT NOT NULL,
+          status TEXT NOT NULL CHECK (status IN ('pending','accepted','declined','cancelled','expired')),
+          created_at TEXT NOT NULL,
+          responded_at TEXT,
+          expires_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS relay_org_admin_invitations_target_idx
+          ON relay_org_admin_invitations(target_user_id, status);
+        CREATE INDEX IF NOT EXISTS relay_org_admin_invitations_org_idx
+          ON relay_org_admin_invitations(org_id, status);
         ",
     )?;
+    if conn
+        .prepare("SELECT first_admin_declined_at FROM relay_orgs LIMIT 0")
+        .is_err()
+    {
+        conn.execute(
+            "ALTER TABLE relay_orgs ADD COLUMN first_admin_declined_at TEXT",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -145,6 +171,26 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
         .route("/relay/orgs/{org_id}", get(read_org).patch(update_org))
         .route("/relay/orgs/{org_id}/state", get(org_state))
         .route("/relay/orgs/{org_id}/rosters", post(submit_roster))
+        .route(
+            "/relay/orgs/{org_id}/genesis/decline",
+            post(decline_genesis),
+        )
+        .route(
+            "/relay/orgs/{org_id}/admin-invitations",
+            get(list_admin_invitations).post(create_admin_invitation),
+        )
+        .route(
+            "/relay/orgs/{org_id}/admin-invitations/{id}",
+            delete(cancel_admin_invitation),
+        )
+        .route(
+            "/relay/orgs/{org_id}/admin-invitations/{id}/accept",
+            post(accept_admin_invitation),
+        )
+        .route(
+            "/relay/orgs/{org_id}/admin-invitations/{id}/decline",
+            post(decline_admin_invitation),
+        )
         .route("/relay/orgs/{org_id}/members", get(list_members))
         .route(
             "/relay/orgs/{org_id}/members/{user_id}",
@@ -351,6 +397,7 @@ pub(crate) struct Org {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) first_admin: Option<String>,
+    pub(crate) first_admin_declined_at: Option<String>,
     pub(crate) created_at: String,
     pub(crate) disabled_at: Option<String>,
     pub(crate) closed_at: Option<String>,
@@ -361,8 +408,8 @@ pub(crate) struct Org {
 
 pub(crate) fn load_org(conn: &Connection, id: &str) -> Option<Org> {
     conn.query_row(
-        "SELECT id,name,first_admin_user_id,created_at,disabled_at,closed_at,roster_revision,
-                forked_at_revision,require_safety_code
+        "SELECT id,name,first_admin_user_id,first_admin_declined_at,created_at,disabled_at,closed_at,
+                roster_revision,forked_at_revision,require_safety_code
          FROM relay_orgs WHERE id=?1",
         [id],
         |row| {
@@ -370,12 +417,13 @@ pub(crate) fn load_org(conn: &Connection, id: &str) -> Option<Org> {
                 id: row.get(0)?,
                 name: row.get(1)?,
                 first_admin: row.get(2)?,
-                created_at: row.get(3)?,
-                disabled_at: row.get(4)?,
-                closed_at: row.get(5)?,
-                revision: row.get(6)?,
-                forked_at: row.get(7)?,
-                require_code: row.get::<_, i64>(8)? == 1,
+                first_admin_declined_at: row.get(3)?,
+                created_at: row.get(4)?,
+                disabled_at: row.get(5)?,
+                closed_at: row.get(6)?,
+                revision: row.get(7)?,
+                forked_at: row.get(8)?,
+                require_code: row.get::<_, i64>(9)? == 1,
             })
         },
     )
@@ -553,7 +601,7 @@ pub(crate) fn audit(
         "org" => event,
         "roster" if event == "roster.fork" => "org.fork",
         "roster" => "org.roster",
-        "invitation" => "org.invitation",
+        "invitation" | "admin_invitation" => "org.invitation",
         "member" => "org.member",
         "project" => "org.project",
         "attachment" => "org.attachment",
@@ -607,7 +655,9 @@ fn apply_roster(
     let hash = records::roster_hash(&roster);
     let now = now_rfc3339();
     if org.revision == 0 {
-        if org.first_admin.as_deref() != Some(caller.user.id.as_str()) {
+        if org.first_admin.as_deref() != Some(caller.user.id.as_str())
+            || org.first_admin_declined_at.is_some()
+        {
             return Err(not_found("Organization"));
         }
         VerifiedChain::verify(std::slice::from_ref(&roster), None).map_err(org_error)?;
@@ -797,7 +847,8 @@ async fn submit_roster(
     let org = load_org(&conn, &org_id).ok_or_else(|| not_found("Organization"))?;
     // Anyone who is or was a member may offer a revision signed by their own
     // key; the chain decides whether it extends, repeats or forks it.
-    let known = org.first_admin.as_deref() == Some(caller.user.id.as_str())
+    let known = (org.first_admin.as_deref() == Some(caller.user.id.as_str())
+        && org.first_admin_declined_at.is_none())
         || membership(&conn, &org.id, &caller.user.id).is_some();
     if !known {
         return Err(not_found("Organization"));
@@ -828,7 +879,7 @@ async fn submit_roster(
 // ---------------------------------------------------------------------------
 // Orgs
 
-fn org_json(conn: &Connection, org: &Org, role: Option<&str>) -> Value {
+pub(crate) fn org_json(conn: &Connection, org: &Org, role: Option<&str>) -> Value {
     let head_hash: Option<String> = conn
         .query_row(
             "SELECT roster_hash FROM relay_org_rosters WHERE org_id=?1 AND revision=?2",
@@ -863,7 +914,8 @@ async fn list_orgs(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Ap
         .prepare(
             "SELECT o.id,m.role FROM relay_orgs o
              LEFT JOIN relay_org_members m ON m.org_id=o.id AND m.user_id=?1 AND m.removed_at IS NULL
-             WHERE m.user_id IS NOT NULL OR (o.roster_revision=0 AND o.first_admin_user_id=?1)
+             WHERE m.user_id IS NOT NULL
+               OR (o.roster_revision=0 AND o.first_admin_user_id=?1 AND o.first_admin_declined_at IS NULL)
              ORDER BY o.name COLLATE NOCASE, o.id",
         )
         .and_then(|mut stmt| {
@@ -894,7 +946,10 @@ async fn read_org(
     let org = load_org(&conn, &org_id).ok_or_else(|| not_found("Organization"))?;
     let role = match membership(&conn, &org.id, &caller.user.id) {
         Some(m) if !m.removed => Some(m.role),
-        _ if org.revision == 0 && org.first_admin.as_deref() == Some(caller.user.id.as_str()) => {
+        _ if org.revision == 0
+            && org.first_admin.as_deref() == Some(caller.user.id.as_str())
+            && org.first_admin_declined_at.is_none() =>
+        {
             None
         }
         _ => return Err(not_found("Organization")),
@@ -1390,6 +1445,12 @@ fn end_membership(conn: &Connection, org: &str, user: &str) -> std::result::Resu
         params![org, user],
     )
     .map_err(sql)?;
+    conn.execute(
+        "UPDATE relay_org_admin_invitations SET status='cancelled', responded_at=?3
+         WHERE org_id=?1 AND target_user_id=?2 AND status='pending'",
+        params![org, user, now],
+    )
+    .map_err(sql)?;
     Ok(())
 }
 
@@ -1821,7 +1882,10 @@ async fn cancel_invitation(
 
 /// The org's current admins as an invitee checks them: who they are and the
 /// keys whose safety codes they compare.
-fn roster_admins(conn: &Connection, org: &Org) -> std::result::Result<(Value, Value), Fail> {
+pub(crate) fn roster_admins(
+    conn: &Connection,
+    org: &Org,
+) -> std::result::Result<(Value, Value), Fail> {
     let chain = chain(conn, org)?;
     let admins: Vec<Value> = chain
         .head()
@@ -2165,6 +2229,474 @@ async fn approve_invitation(
         "invitedRole": role,
         "projects": projects,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// First-admin genesis decline & member-to-admin promotion invitations
+
+/// The named first admin declines to initialize the org's genesis roster.
+async fn decline_genesis(
+    Path(org_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Api {
+    let conn = state.store.conn.lock().await;
+    let caller = caller(&conn, &state, &headers)?;
+    let org = load_org(&conn, &org_id).ok_or_else(|| not_found("Organization"))?;
+    if org.revision != 0
+        || org.first_admin.as_deref() != Some(caller.user.id.as_str())
+        || org.first_admin_declined_at.is_some()
+        || org.disabled_at.is_some()
+        || org.closed_at.is_some()
+    {
+        return Err(not_found("Organization"));
+    }
+    let now = now_rfc3339();
+    conn.execute(
+        "UPDATE relay_orgs SET first_admin_declined_at=?2
+         WHERE id=?1 AND roster_revision=0 AND first_admin_user_id=?3 AND first_admin_declined_at IS NULL",
+        params![org.id, now, caller.user.id],
+    )
+    .map_err(sql)?;
+    audit(
+        &conn,
+        &org.id,
+        Some(&caller.user.id),
+        "roster.genesis_declined",
+        Some(&caller.user.id),
+        Value::Null,
+    );
+    ok(json!({ "orgId": org.id, "status": "declined", "declinedAt": now }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AdminInvitationInput {
+    target_user_id: String,
+    roster: Value,
+}
+
+fn effective_admin_invite_status(status: &str, expires_at: &str, now: &str) -> String {
+    if status == "pending" && expires_at <= now {
+        "expired".into()
+    } else {
+        status.into()
+    }
+}
+
+/// Lists pending and recent admin promotion invitations for an org (admins only).
+async fn list_admin_invitations(
+    Path(org_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Api {
+    let conn = state.store.conn.lock().await;
+    let caller = caller(&conn, &state, &headers)?;
+    let org = admin_org(&conn, &caller, &org_id)?;
+    let now = now_rfc3339();
+    let items: Vec<Value> = conn
+        .prepare(
+            "SELECT a.id,a.target_user_id,u.username,a.invited_by_user_id,inv.username,
+                    a.roster_revision,a.roster_hash,a.status,a.created_at,a.responded_at,a.expires_at
+             FROM relay_org_admin_invitations a
+             JOIN relay_users u ON u.id=a.target_user_id
+             LEFT JOIN relay_users inv ON inv.id=a.invited_by_user_id
+             WHERE a.org_id=?1 ORDER BY a.created_at DESC, a.id LIMIT 200",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([&org.id], |row| {
+                let status: String = row.get(7)?;
+                let expires_at: String = row.get(10)?;
+                Ok(json!({
+                    "id": row.get::<_, String>(0)?,
+                    "orgId": org.id,
+                    "targetUserId": row.get::<_, String>(1)?,
+                    "targetUsername": row.get::<_, String>(2)?,
+                    "invitedByUserId": row.get::<_, Option<String>>(3)?,
+                    "invitedByUsername": row.get::<_, Option<String>>(4)?,
+                    "rosterRevision": row.get::<_, i64>(5)?,
+                    "rosterHash": row.get::<_, String>(6)?,
+                    "status": effective_admin_invite_status(&status, &expires_at, &now),
+                    "createdAt": row.get::<_, String>(8)?,
+                    "respondedAt": row.get::<_, Option<String>>(9)?,
+                    "expiresAt": expires_at,
+                }))
+            })?
+            .collect()
+        })
+        .map_err(sql)?;
+    ok(json!({ "adminInvitations": items }))
+}
+
+/// An existing admin pre-signs `revision n+1` adding `targetUserId` to the admin
+/// list. The relay verifies it validly extends the current head without
+/// committing it to `relay_org_rosters` yet, storing it as `status = 'pending'`
+/// until the target member explicitly accepts in their Site Inbox.
+async fn create_admin_invitation(
+    Path(org_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+    bytes: Bytes,
+) -> Api {
+    let input: AdminInvitationInput = body(&bytes)?;
+    let conn = state.store.conn.lock().await;
+    let caller = caller(&conn, &state, &headers)?;
+    let org = admin_org(&conn, &caller, &org_id)?;
+    org.writable()?;
+
+    let target_member = match membership(&conn, &org.id, &input.target_user_id) {
+        Some(m) if !m.removed => m,
+        _ => return Err(not_found("Member")),
+    };
+    let Some(target_key) = target_member.key.clone() else {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "member_unconfirmed",
+            "Confirm this member's account key before inviting them to become an admin",
+        ));
+    };
+
+    let (roster, json) = record::<Roster>(&input.roster)?;
+    if roster.org_id != org.id {
+        return Err(org_error(OrgError::OrgMismatch));
+    }
+    if roster.signer_account_key_id != caller.key_id {
+        return Err(fail(
+            StatusCode::FORBIDDEN,
+            "signer_not_caller",
+            "Sign the roster with your own account key",
+        ));
+    }
+    if roster.closed {
+        return Err(bad_request(
+            "An admin promotion invitation cannot close the organization",
+        ));
+    }
+
+    let mut chain = chain(&conn, &org)?;
+    let before: Vec<String> = chain
+        .head()
+        .admins
+        .iter()
+        .map(|a| a.user_id.clone())
+        .collect();
+    if before.iter().any(|uid| uid == &input.target_user_id) {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "already_admin",
+            "This member is already an admin",
+        ));
+    }
+    match chain.accept(&roster) {
+        Ok(ChainUpdate::Extended) => {}
+        Ok(ChainUpdate::Unchanged) => {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "roster_changed",
+                "The roster revision must extend the current head",
+            ));
+        }
+        Err(error) => return Err(org_error(error)),
+    }
+
+    // Verify that this pre-signed revision ONLY adds `targetUserId` (with their
+    // confirmed key) and keeps all existing admins intact.
+    let mut expected_admins = before.clone();
+    expected_admins.push(input.target_user_id.clone());
+    expected_admins.sort();
+    let mut actual_admins: Vec<String> = roster.admins.iter().map(|a| a.user_id.clone()).collect();
+    actual_admins.sort();
+    if actual_admins != expected_admins {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "roster_mismatch",
+            "The pre-signed roster revision must only add this member as an admin",
+        ));
+    }
+    for admin in &roster.admins {
+        match membership(&conn, &org.id, &admin.user_id) {
+            Some(m) if !m.removed && m.key.as_deref() == Some(admin.account_key_id.as_str()) => {}
+            _ => {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "admin_not_member",
+                    "Every admin must be a member whose account key an admin confirmed",
+                ))
+            }
+        }
+    }
+    if !roster
+        .admins
+        .iter()
+        .any(|a| a.user_id == input.target_user_id && a.account_key_id == target_key)
+    {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "account_key_changed",
+            "The target member's account key does not match their confirmed key",
+        ));
+    }
+
+    let id = Uuid::new_v4().to_string();
+    let hash = records::roster_hash(&roster);
+    let now = now_rfc3339();
+    let expires_at = rfc3339_in_days(INVITATION_DAYS);
+    let tx = conn.unchecked_transaction().map_err(sql)?;
+    // Supersede any previous pending admin invitation for the same member.
+    tx.execute(
+        "UPDATE relay_org_admin_invitations SET status='cancelled', responded_at=?3
+         WHERE org_id=?1 AND target_user_id=?2 AND status='pending'",
+        params![org.id, input.target_user_id, now],
+    )
+    .map_err(sql)?;
+    tx.execute(
+        "INSERT INTO relay_org_admin_invitations
+         (id,org_id,target_user_id,invited_by_user_id,roster_revision,roster_hash,roster_json,status,created_at,expires_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,'pending',?8,?9)",
+        params![
+            id,
+            org.id,
+            input.target_user_id,
+            caller.user.id,
+            roster.revision as i64,
+            hash,
+            json,
+            now,
+            expires_at,
+        ],
+    )
+    .map_err(sql)?;
+    audit(
+        &tx,
+        &org.id,
+        Some(&caller.user.id),
+        "admin_invitation.sent",
+        Some(&id),
+        json!({"targetUserId": input.target_user_id, "revision": roster.revision}),
+    );
+    tx.commit().map_err(sql)?;
+    ok(json!({
+        "id": id,
+        "orgId": org.id,
+        "targetUserId": input.target_user_id,
+        "status": "pending",
+        "rosterRevision": roster.revision,
+        "rosterHash": hash,
+        "createdAt": now,
+        "expiresAt": expires_at,
+    }))
+}
+
+/// The target member accepts an admin promotion invitation. Re-verifies that the
+/// pre-signed roster still chains cleanly to the current head, then atomically
+/// commits it to `relay_org_rosters`, updates member roles, pushes org state,
+/// and records audit. Returns `409 roster_changed` if the head moved meanwhile.
+async fn accept_admin_invitation(
+    Path((org_id, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Api {
+    let conn = state.store.conn.lock().await;
+    let caller = caller(&conn, &state, &headers)?;
+    let (org, member) = member_org(&conn, &caller, &org_id)?;
+    org.writable()?;
+    if member.key.as_deref() != Some(caller.key_id.as_str()) {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "account_key_changed",
+            "Your account key changed since it was confirmed; ask an admin to confirm it again",
+        ));
+    }
+    let now = now_rfc3339();
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT roster_json,invited_by_user_id FROM relay_org_admin_invitations
+             WHERE id=?1 AND org_id=?2 AND target_user_id=?3 AND status='pending' AND expires_at>?4",
+            params![id, org.id, caller.user.id, now],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some((roster_json, _invited_by)) = row else {
+        return Err(not_found("Admin invitation"));
+    };
+    let roster: Roster = records::parse(&roster_json).map_err(org_error)?;
+    if roster.org_id != org.id || roster.closed {
+        return Err(org_error(OrgError::OrgMismatch));
+    }
+
+    let mut chain = chain(&conn, &org)?;
+    if roster.revision != chain.head().revision + 1
+        || roster.prev_hash.as_deref() != Some(chain.head_hash())
+    {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "roster_changed",
+            "The organization's admin list changed since this invitation was sent; ask an admin to re-issue it",
+        ));
+    }
+    let before: Vec<String> = chain
+        .head()
+        .admins
+        .iter()
+        .map(|a| a.user_id.clone())
+        .collect();
+    match chain.accept(&roster) {
+        Ok(ChainUpdate::Extended) => {}
+        Ok(ChainUpdate::Unchanged)
+        | Err(OrgError::RosterGap | OrgError::RosterBroken | OrgError::RosterFork { .. }) => {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "roster_changed",
+                "The organization's admin list changed since this invitation was sent; ask an admin to re-issue it",
+            ));
+        }
+        Err(error) => return Err(org_error(error)),
+    }
+    for admin in &roster.admins {
+        match membership(&conn, &org.id, &admin.user_id) {
+            Some(m) if !m.removed && m.key.as_deref() == Some(admin.account_key_id.as_str()) => {}
+            _ => {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "admin_not_member",
+                    "Every admin must be a member whose account key an admin confirmed",
+                ))
+            }
+        }
+    }
+
+    let hash = records::roster_hash(&roster);
+    let after: Vec<String> = roster.admins.iter().map(|a| a.user_id.clone()).collect();
+    let added: Vec<String> = after
+        .iter()
+        .filter(|u| !before.contains(u))
+        .cloned()
+        .collect();
+    let removed: Vec<String> = before
+        .iter()
+        .filter(|u| !after.contains(u))
+        .cloned()
+        .collect();
+    let revision_str = roster.revision.to_string();
+
+    let tx = conn.unchecked_transaction().map_err(sql)?;
+    tx.execute(
+        "INSERT INTO relay_org_rosters(org_id,revision,roster_json,roster_hash,created_at) VALUES (?1,?2,?3,?4,?5)",
+        params![org.id, roster.revision as i64, roster_json, hash, now],
+    )
+    .map_err(sql)?;
+    tx.execute(
+        "UPDATE relay_orgs SET roster_revision=?2 WHERE id=?1",
+        params![org.id, roster.revision as i64],
+    )
+    .map_err(sql)?;
+    tx.execute(
+        "UPDATE relay_org_members SET role=CASE WHEN user_id IN (SELECT value FROM json_each(?2)) THEN 'admin' ELSE 'member' END
+         WHERE org_id=?1 AND removed_at IS NULL",
+        params![org.id, serde_json::to_string(&after).map_err(internal)?],
+    )
+    .map_err(sql)?;
+    tx.execute(
+        "UPDATE relay_org_admin_invitations SET status='accepted', responded_at=?2
+         WHERE id=?1 AND status='pending'",
+        params![id, now],
+    )
+    .map_err(sql)?;
+    audit(
+        &tx,
+        &org.id,
+        Some(&caller.user.id),
+        "admin_invitation.accepted",
+        Some(&id),
+        json!({"revision": roster.revision}),
+    );
+    audit(
+        &tx,
+        &org.id,
+        Some(&caller.user.id),
+        "roster.revision",
+        Some(&revision_str),
+        json!({"revision": roster.revision, "addedAdmins": added, "removedAdmins": removed}),
+    );
+    tx.commit().map_err(sql)?;
+    crate::org_access::schedule_org_push(&state, &org.id);
+
+    let org = load_org(&conn, &org.id).ok_or_else(|| not_found("Organization"))?;
+    let rosters: Vec<Value> = chain
+        .revisions()
+        .iter()
+        .filter_map(|r| serde_json::to_value(r).ok())
+        .collect();
+    ok(json!({
+        "id": id,
+        "status": "accepted",
+        "org": org_json(&conn, &org, Some("admin")),
+        "rosterPin": { "revision": roster.revision, "rosterHash": hash },
+        "rosters": rosters,
+    }))
+}
+
+/// The target member declines an admin promotion invitation.
+async fn decline_admin_invitation(
+    Path((org_id, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Api {
+    let conn = state.store.conn.lock().await;
+    let caller = caller(&conn, &state, &headers)?;
+    let (org, _) = member_org(&conn, &caller, &org_id)?;
+    let now = now_rfc3339();
+    let changed = conn
+        .execute(
+            "UPDATE relay_org_admin_invitations SET status='declined', responded_at=?4
+             WHERE id=?1 AND org_id=?2 AND target_user_id=?3 AND status='pending'",
+            params![id, org.id, caller.user.id, now],
+        )
+        .map_err(sql)?;
+    if changed == 0 {
+        return Err(not_found("Admin invitation"));
+    }
+    audit(
+        &conn,
+        &org.id,
+        Some(&caller.user.id),
+        "admin_invitation.declined",
+        Some(&id),
+        Value::Null,
+    );
+    ok(json!({ "id": id, "status": "declined", "respondedAt": now }))
+}
+
+/// An org admin cancels a pending admin promotion invitation.
+async fn cancel_admin_invitation(
+    Path((org_id, id)): Path<(String, String)>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState>>,
+) -> Api {
+    let conn = state.store.conn.lock().await;
+    let caller = caller(&conn, &state, &headers)?;
+    let org = admin_org(&conn, &caller, &org_id)?;
+    let now = now_rfc3339();
+    let changed = conn
+        .execute(
+            "UPDATE relay_org_admin_invitations SET status='cancelled', responded_at=?3
+             WHERE id=?1 AND org_id=?2 AND status='pending'",
+            params![id, org.id, now],
+        )
+        .map_err(sql)?;
+    if changed == 0 {
+        return Err(not_found("Admin invitation"));
+    }
+    audit(
+        &conn,
+        &org.id,
+        Some(&caller.user.id),
+        "admin_invitation.cancelled",
+        Some(&id),
+        Value::Null,
+    );
+    ok(json!({ "ok": true }))
 }
 
 // ---------------------------------------------------------------------------

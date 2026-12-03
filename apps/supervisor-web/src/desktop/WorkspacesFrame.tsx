@@ -1,4 +1,5 @@
 import { RelayUserMenu } from '../components/RelayUserMenu';
+import { SiteInboxTrigger } from '../components/inbox/SiteInboxTrigger';
 import { relayModeActive } from '../lib/api';
 import { useSyncExternalStore, useMemo, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
@@ -54,6 +55,7 @@ export function WorkspacesFrame({ deviceId, children, sharedOnly }: { deviceId: 
   </div>;
   return <div className="thread-ui-shell thread-ui-viewport-constrained desktop-workspaces-shell" data-theme-effective={shell?.effectiveTheme} data-theme-mode={shell?.themeMode}>
     <MatterWorkbench homeHref={appUrl('/')} title={translate('files.workspaces')} options={workbenchUrls({ ...navigation, ...desktop, workspaceControlsEnabled: false, emptyWorkspace: true, activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onSearch: () => {}, onNavigate: navigateThread,
+      ...(relayModeActive() ? { inboxSlot: <SiteInboxTrigger mode="dynamic" /> } : {}),
       // The one device switcher (issue #115): the account's devices and those shared with it.
       sidebarHeader: <div className="desktop-workspace-device"><IndexedDeviceSwitcher currentId={deviceId} hrefFor={workspacesHref} /></div>,
       sidebarLeading: <>{actions}{desktop.sidebarLeading}</>,

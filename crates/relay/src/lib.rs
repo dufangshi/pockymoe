@@ -31,6 +31,7 @@ mod share_activity;
 mod share_input;
 mod share_presence;
 mod share_verification;
+mod site_inbox;
 mod store;
 mod thread_groups;
 #[cfg(test)]
@@ -302,6 +303,7 @@ pub async fn serve() -> Result<()> {
         )
         .route("/relay/grants/{grant_id}/leave", post(leave_grant))
         .merge(share_verification::routes())
+        .merge(site_inbox::routes())
         .merge(orgs::routes())
         .merge(org_access::routes())
         .merge(project_peer::routes())
@@ -2300,7 +2302,8 @@ fn access_detail(
                  SELECT parent_thread_id,1 FROM relay_thread_lineage WHERE device_id=?2 AND thread_id=?3
                  UNION ALL SELECT t.parent_thread_id,a.depth+1 FROM relay_thread_lineage t JOIN ancestors a ON t.thread_id=a.id AND t.device_id=?2 WHERE a.depth<3
                ) SELECT id FROM ancestors))
-               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?4) AND pending=?5
+               AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?4)
+               AND pending=?5 AND acceptance_state='accepted'
              ORDER BY created_at DESC LIMIT 1",
             params![user_id, device_id, thread_id, now, pending],
             |row| {
@@ -2329,7 +2332,8 @@ fn access_detail(
              FROM relay_shares
              WHERE target_user_id=?1 AND device_id=?2 AND workspace_id=?3
                AND workspace_access<>'none' AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at>?4) AND pending=?5
+               AND (expires_at IS NULL OR expires_at>?4)
+               AND pending=?5 AND acceptance_state='accepted'
              ORDER BY created_at DESC LIMIT 1",
             params![user_id, device_id, workspace_id, now, pending],
             |row| {
@@ -2361,7 +2365,8 @@ fn access_detail(
                     thread_access,workspace_access,can_create_threads
              FROM relay_access_grants
              WHERE target_user_id=?1 AND device_id=?2 AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at>?3) AND pending=?4
+               AND (expires_at IS NULL OR expires_at>?3)
+               AND pending=?4 AND acceptance_state='accepted'
              ORDER BY CASE scope WHEN 'device' THEN 3 WHEN 'workspace' THEN 2 ELSE 1 END DESC,
                       created_at DESC",
         )
@@ -2560,11 +2565,13 @@ fn registration_access(conn: &Connection, user: &str, device: &str) -> Option<Ef
         .query_row(
             "SELECT id,'share', 'thread',thread_id,workspace_id,thread_access,workspace_access
          FROM relay_shares WHERE target_user_id=?1 AND device_id=?2
-           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3) AND pending=0
+           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)
+           AND pending=0 AND acceptance_state='accepted'
          UNION ALL
          SELECT id,'grant',scope,thread_id,workspace_id,thread_access,workspace_access
          FROM relay_access_grants WHERE target_user_id=?1 AND device_id=?2
-           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3) AND pending=0
+           AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)
+           AND pending=0 AND acceptance_state='accepted'
            -- access::supported_grant_shape: a device grant covers all workspaces.
            AND (scope<>'device' OR workspace_scope='all')
          LIMIT 1",
@@ -2735,13 +2742,19 @@ async fn relay_access(
 // snapshot once the device is gone) and the safety-code state are joined in,
 // never looked up row by row.
 fn relay_shares_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value> {
+    let acceptance_filter = if column == "target_user_id" {
+        " AND s.acceptance_state='accepted'"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT s.id,s.owner_user_id,s.owner_username,s.target_user_id,s.target_username,s.device_id,
                 COALESCE(d.name,s.device_name),
                 s.thread_id,s.thread_title,s.workspace_id,s.workspace_label,s.label,s.thread_access,
-                s.workspace_access,s.created_at,s.revoked_at,s.expires_at,s.pending,s.verified_at
+                s.workspace_access,s.created_at,s.revoked_at,s.expires_at,s.pending,s.verified_at,
+                s.acceptance_state,s.accepted_at,s.declined_at
          FROM relay_shares s LEFT JOIN relay_devices d ON d.id=s.device_id
-         WHERE s.{column}=?1 AND s.revoked_at IS NULL
+         WHERE s.{column}=?1 AND s.revoked_at IS NULL{acceptance_filter}
            AND (s.expires_at IS NULL OR s.expires_at>?2) ORDER BY s.created_at DESC"
     );
     let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -2767,7 +2780,10 @@ fn relay_shares_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value
             "revokedAt": row.get::<_, Option<String>>(15)?,
             "expiresAt": row.get::<_, Option<String>>(16)?,
             "pending": row.get::<_, i64>(17)? != 0,
-            "verifiedAt": row.get::<_, Option<String>>(18)?
+            "verifiedAt": row.get::<_, Option<String>>(18)?,
+            "acceptanceState": row.get::<_, String>(19)?,
+            "acceptedAt": row.get::<_, Option<String>>(20)?,
+            "declinedAt": row.get::<_, Option<String>>(21)?
         }))
     })
     .ok()
@@ -2778,14 +2794,20 @@ fn relay_shares_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value
 }
 
 fn relay_grants_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value> {
+    let acceptance_filter = if column == "target_user_id" {
+        " AND g.acceptance_state='accepted'"
+    } else {
+        ""
+    };
     let sql = format!(
         "SELECT g.id,g.owner_user_id,g.owner_username,g.target_user_id,g.target_username,g.device_id,
                 COALESCE(d.name,g.device_name),
                 g.scope,g.thread_id,g.thread_title,g.workspace_id,g.workspace_label,g.workspace_scope,
                 g.workspace_ids,g.label,g.thread_access,g.workspace_access,g.can_create_threads,
-                g.created_at,g.revoked_at,g.expires_at,g.pending,g.verified_at
+                g.created_at,g.revoked_at,g.expires_at,g.pending,g.verified_at,
+                g.acceptance_state,g.accepted_at,g.declined_at
          FROM relay_access_grants g LEFT JOIN relay_devices d ON d.id=g.device_id
-         WHERE g.{column}=?1 AND g.revoked_at IS NULL
+         WHERE g.{column}=?1 AND g.revoked_at IS NULL{acceptance_filter}
            AND (g.expires_at IS NULL OR g.expires_at>?2) ORDER BY g.created_at DESC"
     );
     let Ok(mut stmt) = conn.prepare(&sql) else {
@@ -2816,7 +2838,10 @@ fn relay_grants_for(conn: &Connection, column: &str, user_id: &str) -> Vec<Value
             "revokedAt": row.get::<_, Option<String>>(19)?,
             "expiresAt": row.get::<_, Option<String>>(20)?,
             "pending": row.get::<_, i64>(21)? != 0,
-            "verifiedAt": row.get::<_, Option<String>>(22)?
+            "verifiedAt": row.get::<_, Option<String>>(22)?,
+            "acceptanceState": row.get::<_, String>(23)?,
+            "acceptedAt": row.get::<_, Option<String>>(24)?,
+            "declinedAt": row.get::<_, Option<String>>(25)?
         }))
     })
     .ok()
@@ -3283,8 +3308,8 @@ async fn create_share(
             "INSERT INTO relay_shares
          (id,owner_user_id,owner_username,target_user_id,target_username,device_id,device_name,
           thread_id,thread_title,workspace_id,workspace_label,label,thread_access,workspace_access,
-          created_at,revoked_at,expires_at,pending)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,NULL,?16,?17)",
+          created_at,revoked_at,expires_at,pending,acceptance_state)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,NULL,?16,?17,'pending')",
             params![
                 id,
                 owner.id,
@@ -3313,6 +3338,9 @@ async fn create_share(
     security::audit(&conn, Some(&owner.id), "share.created", Some(&id));
     Json(json!({
         "pending": pending,
+        "acceptanceState": "pending",
+        "acceptedAt": Value::Null,
+        "declinedAt": Value::Null,
         "id": id,
         "ownerUserId": owner.id,
         "ownerUsername": owner.username,
@@ -3647,8 +3675,8 @@ async fn create_grant(
         "INSERT INTO relay_access_grants
          (id,owner_user_id,owner_username,target_user_id,target_username,device_id,device_name,
           scope,thread_id,thread_title,workspace_id,workspace_label,workspace_scope,workspace_ids,label,
-          thread_access,workspace_access,can_create_threads,created_at,revoked_at,expires_at,pending)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10,?19,?11,?12,?13,?14,?15,?16,?17,NULL,?18,?20)",
+          thread_access,workspace_access,can_create_threads,created_at,revoked_at,expires_at,pending,acceptance_state)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,NULL,?10,?19,?11,?12,?13,?14,?15,?16,?17,NULL,?18,?20,'pending')",
         params![
             id,
             owner.id,
@@ -3678,7 +3706,7 @@ async fn create_grant(
         Err(response) => return *response,
     };
     security::audit(&conn, Some(&owner.id), "grant.created", Some(&id));
-    Json(json!({ "id": id, "pending": pending })).into_response()
+    Json(json!({ "id": id, "pending": pending, "acceptanceState": "pending", "acceptedAt": Value::Null, "declinedAt": Value::Null })).into_response()
 }
 
 async fn list_grants(
