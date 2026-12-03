@@ -9,13 +9,12 @@
 //! second guard against a caller that added one back.
 //!
 //! The profile's pseudo-HOME is the *source* of every harness and tool home:
-//! per-tool pointer variables (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`,
-//! `GH_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`, ...). HOME itself stays the owner's,
-//! so toolchains and caches are shared; only Antigravity, which has no home
-//! variable, gets HOME set to the profile's, with the toolchain variables
-//! pinned back to the owner's. The OS keyring is unreachable (no D-Bus
-//! session bus, a private runtime directory), and `ssh`, `scp` and `sftp` on
-//! PATH are shims that use only the profile's keys.
+//! HOME itself (so shells never read the owner's rc files), the XDG
+//! directories and per-tool pointer variables (`CODEX_HOME`,
+//! `CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR`, `GIT_CONFIG_GLOBAL`, ...). Toolchain
+//! variables stay pinned to the owner's real locations. The OS keyring is
+//! unreachable (no D-Bus session bus, a private runtime directory), and
+//! `ssh`, `scp` and `sftp` on PATH are shims that use only the profile's keys.
 //!
 //! This keeps the owner's billing and identity out of a profile's runs by
 //! accident. It is not a security boundary: every profile runs as the same
@@ -105,8 +104,8 @@ pub const INHERITED: &[&str] = &[
     "CARGO_HOME",
     "RUSTUP_HOME",
     "RUSTUP_TOOLCHAIN",
-    "npm_config_cache",
     "npm_config_prefix",
+    "NPM_CONFIG_PREFIX",
     "GOPATH",
     "GOMODCACHE",
     "GOROOT",
@@ -116,7 +115,7 @@ pub const INHERITED: &[&str] = &[
     "BUN_INSTALL",
     "JAVA_HOME",
     "PYENV_ROOT",
-    "XDG_CACHE_HOME",
+    "RBENV_ROOT",
 ];
 
 /// Whether a variable of the Supervisor's environment reaches a profile
@@ -182,16 +181,23 @@ pub fn harness_supported(agent: &str) -> bool {
 /// The SSH keys a profile launch offers, by preference, relative to HOME.
 const KEYS: &[&str] = &["id_ed25519", "id_ecdsa", "id_rsa"];
 
-/// Toolchain variables an Antigravity launch pins to the owner's, because it
-/// moves HOME: (variable, path under the owner's HOME).
-const TOOLCHAIN: &[(&str, &str)] = &[
-    ("CARGO_HOME", ".cargo"),
-    ("RUSTUP_HOME", ".rustup"),
-    ("npm_config_cache", ".npm"),
-    ("GOPATH", "go"),
-    ("GOMODCACHE", "go/pkg/mod"),
-    ("PNPM_HOME", ".local/share/pnpm"),
-    ("XDG_CACHE_HOME", ".cache"),
+/// Toolchains a profile launch keeps at the owner's real locations, because it
+/// moves HOME: (variable, default under the owner's HOME). A variable the
+/// owner set keeps its value; otherwise the default is used when that
+/// directory exists. Only toolchains, never configuration or credentials.
+const TOOLCHAIN: &[(&str, Option<&str>)] = &[
+    ("CARGO_HOME", Some(".cargo")),
+    ("RUSTUP_HOME", Some(".rustup")),
+    ("GOPATH", Some("go")),
+    ("GOMODCACHE", Some("go/pkg/mod")),
+    ("NVM_DIR", Some(".nvm")),
+    ("PYENV_ROOT", Some(".pyenv")),
+    ("RBENV_ROOT", Some(".rbenv")),
+    ("BUN_INSTALL", Some(".bun")),
+    ("VOLTA_HOME", Some(".volta")),
+    ("PNPM_HOME", Some(".local/share/pnpm")),
+    ("NPM_CONFIG_PREFIX", None),
+    ("npm_config_prefix", None),
 ];
 
 /// The launch environment of `harness` (a catalog id; `None` for a process
@@ -212,6 +218,16 @@ pub(crate) fn launch_with(
     let path = |relative: &str| home.join(relative).to_string_lossy().into_owned();
     let dir = home.parent().unwrap_or(home);
     let mut set: Vec<(&'static str, String)> = vec![
+        // HOME is the profile's, so shells (`$SHELL -lc`), rc files, and
+        // every tool that reads `~` (`.netrc`, `.aws`, `.npmrc`, ...) find
+        // the profile's files, never the owner's. Nothing is copied in.
+        ("HOME", home.to_string_lossy().into_owned()),
+        ("ZDOTDIR", home.to_string_lossy().into_owned()),
+        ("XDG_CONFIG_HOME", path(".config")),
+        ("XDG_DATA_HOME", path(".local/share")),
+        ("XDG_STATE_HOME", path(".local/state")),
+        ("XDG_CACHE_HOME", path(".cache")),
+        ("GNUPGHOME", path(".gnupg")),
         ("CODEX_HOME", path(".codex")),
         ("CLAUDE_CONFIG_DIR", path(".claude")),
         // The Gemini CLI appends `.gemini` itself.
@@ -236,29 +252,24 @@ pub(crate) fn launch_with(
             dir.join("run").to_string_lossy().into_owned(),
         ),
     ];
-    match harness {
-        // OpenCode keeps its sign-ins under the XDG data directory.
-        Some("opencode") => set.extend([
-            ("XDG_DATA_HOME", path(".local/share")),
-            ("XDG_CONFIG_HOME", path(".config")),
-            ("XDG_STATE_HOME", path(".local/state")),
-        ]),
-        // Antigravity has no home variable: its token lives under
-        // `~/.gemini/antigravity-cli`, so HOME moves, the token is kept in a
-        // file rather than the shared keyring, and toolchains stay the owner's.
-        Some("antigravity") => {
-            set.push(("HOME", home.to_string_lossy().into_owned()));
-            set.push((
-                crate::antigravity_auth::FORCE_FILE_STORAGE_ENV,
-                "true".into(),
-            ));
-            for (key, relative) in TOOLCHAIN {
-                let value = owner_env(key)
-                    .unwrap_or_else(|| owner_home.join(relative).to_string_lossy().into_owned());
-                set.push((key, value));
-            }
+    for (key, default) in TOOLCHAIN {
+        let value = owner_env(key).or_else(|| {
+            let default = owner_home.join((*default)?);
+            default
+                .is_dir()
+                .then(|| default.to_string_lossy().into_owned())
+        });
+        if let Some(value) = value {
+            set.push((key, value));
         }
-        _ => {}
+    }
+    // Antigravity keeps its token in a file of the profile
+    // (`~/.gemini/antigravity-cli`), not the shared keyring.
+    if harness == Some("antigravity") {
+        set.push((
+            crate::antigravity_auth::FORCE_FILE_STORAGE_ENV,
+            "true".into(),
+        ));
     }
     ProfileEnv {
         set,
@@ -339,6 +350,7 @@ pub fn prepare(profile: &LaunchProfile, harness: Option<&str>) -> anyhow::Result
     profile.check()?;
     let dir = profile.dir();
     private_dir(&dir.join("run"))?;
+    private_dir(&profile.home.join(".gnupg"))?;
     write_shims(profile, &crate::config::home_dir())?;
     if harness == Some("codex") {
         seed_codex_config(&profile.home.join(".codex"))?;
@@ -365,7 +377,7 @@ fn real_program(name: &str, shims: &Path, search: &std::ffi::OsStr) -> Option<Pa
 }
 
 /// `<pid>/bin/{ssh,scp,sftp}`: plain ssh and what runs it use only the
-/// profile's keys, its own `~/.ssh/config` (or none), no agent, and the
+/// profile's keys, no ssh config file (`-F none`), no agent, and the
 /// profile's known_hosts beside the owner's. A program the device does not
 /// have gets no shim.
 fn write_shims(profile: &LaunchProfile, owner_home: &Path) -> anyhow::Result<()> {
@@ -386,16 +398,13 @@ fn write_shims_from(
     let Some(ssh) = real_program("ssh", &bin, search) else {
         return Ok(());
     };
-    let config = profile.home.join(".ssh/config");
-    let config = if config.is_file() {
-        config.to_string_lossy().into_owned()
-    } else {
-        "none".into()
-    };
+    // Never a config file: the owner's `~/.ssh/config` may name the owner's
+    // keys, and a profile's own is not supported.
+    let config = "none";
     let mut line = format!(
         "exec {} -F {}",
         quote(&ssh.to_string_lossy()),
-        quote(&config)
+        quote(config)
     );
     for option in ssh_options(&profile.home, owner_home) {
         line.push(' ');
@@ -439,6 +448,15 @@ fn write_script(path: &Path, body: &str) -> anyhow::Result<()> {
 /// `CODEX_HOME`, never the shared keyring. Set at every launch; the rest of
 /// the file is kept. A file that is not valid TOML refuses the launch.
 fn seed_codex_config(codex_home: &Path) -> anyhow::Result<()> {
+    // A link could point the rewrite at the owner's Codex configuration.
+    for path in [codex_home.to_path_buf(), codex_home.join("config.toml")] {
+        if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            anyhow::bail!(
+                "profile_codex_config_link: {} is a symbolic link; replace it with a directory or file of the profile's own",
+                path.display()
+            );
+        }
+    }
     private_dir(codex_home)?;
     let path = codex_home.join("config.toml");
     let text = match std::fs::read_to_string(&path) {
@@ -498,14 +516,44 @@ impl ProfileEnv {
     /// afterwards, then `remove_credentials` and `path`.
     pub fn apply(&self, command: &mut tokio::process::Command) {
         command.env_clear();
-        let inherited = std::env::vars_os()
-            .filter_map(|(key, value)| Some((key.into_string().ok()?, value)))
-            .filter(|(key, _)| inherited(key));
-        command.envs(inherited);
-        for (key, value) in &self.set {
-            command.env(key, value);
-        }
+        command.envs(self.base());
         self.remove_credentials(command);
+    }
+
+    /// `apply` for a blocking command.
+    pub fn apply_std(&self, command: &mut std::process::Command) {
+        command.env_clear();
+        command.envs(self.base());
+        for key in &self.remove {
+            command.env_remove(key);
+        }
+    }
+
+    /// The allowlisted part of the Supervisor's environment, without the
+    /// hub's own Treer identity or a proxy equal to its workload proxy, and
+    /// the profile's variables after it.
+    fn base(&self) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        self.base_from(
+            std::env::vars_os().filter_map(|(key, value)| Some((key.into_string().ok()?, value))),
+            &crate::child_process::inherited_host_identity(),
+        )
+    }
+
+    fn base_from(
+        &self,
+        vars: impl Iterator<Item = (String, std::ffi::OsString)>,
+        hub: &[String],
+    ) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        let mut env: Vec<_> = vars
+            .filter(|(key, _)| inherited(key) && !hub.contains(key))
+            .map(|(key, value)| (key.into(), value))
+            .collect();
+        env.extend(
+            self.set
+                .iter()
+                .map(|(key, value)| ((*key).into(), value.into())),
+        );
+        env
     }
 
     /// The second guard: the owner's credentials, after anything a caller added.

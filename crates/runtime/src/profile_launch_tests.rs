@@ -6,6 +6,13 @@ fn env_of(env: &ProfileEnv) -> BTreeMap<&'static str, String> {
 }
 
 const PROFILE_HOMES: &[&str] = &[
+    "HOME",
+    "ZDOTDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_CACHE_HOME",
+    "GNUPGHOME",
     "CODEX_HOME",
     "CLAUDE_CONFIG_DIR",
     "GEMINI_CLI_HOME",
@@ -64,8 +71,13 @@ fn every_harness_gets_the_profile_homes_and_loses_the_owner_credentials() {
         assert_eq!(set["DBUS_SESSION_BUS_ADDRESS"], "disabled:");
         assert_eq!(set["XDG_RUNTIME_DIR"], "/db.profiles/pid/run");
         assert_eq!(env.path_prefix, Some(PathBuf::from("/db.profiles/pid/bin")));
-        // HOME stays the owner's: toolchains and caches are shared.
-        assert!(!set.contains_key("HOME"));
+        // HOME, the shell's rc files and the XDG directories are the
+        // profile's, so the owner's shell startup files are never read.
+        assert_eq!(set["HOME"], "/db.profiles/pid/home");
+        assert_eq!(set["ZDOTDIR"], "/db.profiles/pid/home");
+        assert_eq!(set["XDG_CONFIG_HOME"], "/db.profiles/pid/home/.config");
+        assert_eq!(set["XDG_CACHE_HOME"], "/db.profiles/pid/home/.cache");
+        assert_eq!(set["GNUPGHOME"], "/db.profiles/pid/home/.gnupg");
         assert_eq!(env.remove, OWNER_CREDENTIALS);
     }
 }
@@ -120,51 +132,80 @@ fn the_removed_credentials_cover_the_owner_billing_and_identity() {
 }
 
 #[test]
-fn opencode_keeps_its_data_in_the_profile() {
-    let env = launch_with(
-        Path::new("/p/home"),
-        Path::new("/o"),
-        Some("opencode"),
-        |_| None,
-    );
+fn toolchains_stay_at_the_owner_locations() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = dir.path().join("owner");
+    for existing in [".nvm", ".rustup", ".local/share/pnpm"] {
+        std::fs::create_dir_all(owner.join(existing)).unwrap();
+    }
+    let owner_env = |key: &str| match key {
+        "CARGO_HOME" => Some("/opt/cargo".to_string()),
+        "NPM_CONFIG_PREFIX" => Some("/opt/npm".to_string()),
+        _ => None,
+    };
+    let home = dir.path().join("p/home");
+    let env = launch_with(&home, &owner, Some("antigravity"), owner_env);
     let set = env_of(&env);
-    assert_eq!(set["XDG_DATA_HOME"], "/p/home/.local/share");
-    assert_eq!(set["XDG_CONFIG_HOME"], "/p/home/.config");
-    assert_eq!(set["XDG_STATE_HOME"], "/p/home/.local/state");
-    assert!(!set.contains_key("HOME"));
-}
-
-#[test]
-fn antigravity_moves_home_and_pins_the_owner_toolchains() {
-    let owner_env = |key: &str| (key == "CARGO_HOME").then(|| "/opt/cargo".to_string());
-    let env = launch_with(
-        Path::new("/p/home"),
-        Path::new("/home/owner"),
-        Some("antigravity"),
-        owner_env,
-    );
-    let set = env_of(&env);
-    assert_eq!(set["HOME"], "/p/home");
-    assert_eq!(set["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "true");
-    // An owner value wins; an unset one is the owner's default location.
+    // An owner value wins; otherwise the owner's default when it exists.
     assert_eq!(set["CARGO_HOME"], "/opt/cargo");
-    assert_eq!(set["RUSTUP_HOME"], "/home/owner/.rustup");
-    assert_eq!(set["npm_config_cache"], "/home/owner/.npm");
-    assert_eq!(set["GOPATH"], "/home/owner/go");
-    assert_eq!(set["GOMODCACHE"], "/home/owner/go/pkg/mod");
-    assert_eq!(set["PNPM_HOME"], "/home/owner/.local/share/pnpm");
-    assert_eq!(set["XDG_CACHE_HOME"], "/home/owner/.cache");
-    // Every pinned toolchain variable is also one a launch inherits.
+    assert_eq!(set["NPM_CONFIG_PREFIX"], "/opt/npm");
+    assert_eq!(set["NVM_DIR"], owner.join(".nvm").to_string_lossy());
+    assert_eq!(set["RUSTUP_HOME"], owner.join(".rustup").to_string_lossy());
+    assert_eq!(
+        set["PNPM_HOME"],
+        owner.join(".local/share/pnpm").to_string_lossy()
+    );
+    for absent in [
+        "GOPATH",
+        "PYENV_ROOT",
+        "RBENV_ROOT",
+        "BUN_INSTALL",
+        "VOLTA_HOME",
+        "npm_config_prefix",
+    ] {
+        assert!(!set.contains_key(absent), "{absent}");
+    }
+    // Configuration and credentials are never pinned to the owner's.
+    for key in set.keys() {
+        if set[key].starts_with(owner.to_str().unwrap()) {
+            assert!(TOOLCHAIN.iter().any(|(t, _)| t == key), "{key}");
+        }
+    }
     for (key, _) in TOOLCHAIN {
         assert!(inherited(key), "{key}");
     }
-    // Its token lands in the profile.
+    assert_eq!(set["HOME"], home.to_string_lossy());
+    assert_eq!(set["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"], "true");
+    // Antigravity's token lands in the profile.
     assert!(
         crate::antigravity_auth::token_file_path_for_home(Path::new(&set["HOME"]))
-            .starts_with("/p/home")
+            .starts_with(&home)
     );
-    // The owner's Antigravity sign-in switches are not part of it.
     assert!(set.keys().all(|key| !key.starts_with("ANTIGRAVITY")));
+    // Only Antigravity gets the file token switch.
+    let codex = launch_with(&home, &owner, Some("codex"), owner_env);
+    assert!(!env_of(&codex).contains_key("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"));
+}
+
+#[test]
+fn the_hub_identity_and_its_proxy_never_reach_a_profile_launch() {
+    let env = launch_with(Path::new("/p/home"), Path::new("/o"), None, |_| None);
+    let vars = [
+        ("https_proxy", "http://hub-proxy"),
+        ("HTTP_PROXY", "http://other-proxy"),
+        ("TREER_HTTP_PROXY", "http://hub-proxy"),
+        ("LANG", "C.UTF-8"),
+    ]
+    .map(|(k, v)| (k.to_string(), std::ffi::OsString::from(v)));
+    let hub = ["https_proxy".to_string(), "TREER_HTTP_PROXY".to_string()];
+    let base: BTreeMap<_, _> = env.base_from(vars.into_iter(), &hub).into_iter().collect();
+    assert!(!base.contains_key(std::ffi::OsStr::new("https_proxy")));
+    assert!(!base.contains_key(std::ffi::OsStr::new("TREER_HTTP_PROXY")));
+    assert_eq!(
+        base[std::ffi::OsStr::new("HTTP_PROXY")],
+        "http://other-proxy"
+    );
+    assert_eq!(base[std::ffi::OsStr::new("LANG")], "C.UTF-8");
 }
 
 #[test]
@@ -313,10 +354,7 @@ async fn a_real_child_sees_the_profile_and_not_the_owner() {
     assert!(!seen.contains_key("UNLISTED"));
     assert_eq!(seen["CODEX_HOME"], home.join(".codex").to_str().unwrap());
     assert_eq!(seen["DBUS_SESSION_BUS_ADDRESS"], "disabled:");
-    assert_eq!(
-        seen.get("HOME").copied(),
-        std::env::var("HOME").ok().as_deref()
-    );
+    assert_eq!(seen["HOME"], home.to_str().unwrap());
 }
 
 #[test]
@@ -358,6 +396,40 @@ fn codex_keeps_its_tokens_in_files_of_the_profile() {
     // A broken file refuses the launch instead of being replaced.
     std::fs::write(codex.join("config.toml"), "not = [toml").unwrap();
     assert!(seed_codex_config(&codex).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_codex_config_refuses_the_launch() {
+    let dir = tempfile::tempdir().unwrap();
+    let owner = dir.path().join("owner/.codex");
+    std::fs::create_dir_all(&owner).unwrap();
+    std::fs::write(owner.join("config.toml"), "model = \"owner\"\n").unwrap();
+    // The whole directory linked to the owner's.
+    let linked = dir.path().join("a/.codex");
+    std::fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&owner, &linked).unwrap();
+    let error = seed_codex_config(&linked).unwrap_err().to_string();
+    assert!(error.starts_with("profile_codex_config_link"), "{error}");
+    // Only the file linked.
+    let file = dir.path().join("b/.codex");
+    std::fs::create_dir_all(&file).unwrap();
+    std::os::unix::fs::symlink(owner.join("config.toml"), file.join("config.toml")).unwrap();
+    assert!(seed_codex_config(&file)
+        .unwrap_err()
+        .to_string()
+        .starts_with("profile_codex_config_link"));
+    // The owner's file is untouched.
+    assert_eq!(
+        std::fs::read_to_string(owner.join("config.toml")).unwrap(),
+        "model = \"owner\"\n"
+    );
+    // And the launch through `prepare` is refused too.
+    let profile = LaunchProfile {
+        user_id: "bob".into(),
+        home: dir.path().join("a"),
+    };
+    assert!(prepare(&profile, Some("codex")).is_err());
 }
 
 #[cfg(unix)]
@@ -414,16 +486,12 @@ fn plain_ssh_scp_and_sftp_use_only_the_profile_keys() {
             .into_owned())
     );
     assert_eq!(&ssh[ssh.len() - 2..], ["git@example.com", "true"]);
-    // The profile's own ssh config, when it has one.
+    // Never an ssh config file, not even the profile's own.
     std::fs::write(profile.home.join(".ssh/config"), "Host *\n").unwrap();
     write_shims_from(&profile, &owner, &search).unwrap();
     let ssh = shell_words::split(&run("ssh", &["h"])).unwrap();
-    let config = profile
-        .home
-        .join(".ssh/config")
-        .to_string_lossy()
-        .into_owned();
-    assert!(ssh.windows(2).any(|w| w[0] == "-F" && w[1] == config));
+    assert!(ssh.windows(2).any(|w| w[0] == "-F" && w[1] == "none"));
+    assert_eq!(ssh.iter().filter(|a| *a == "-F").count(), 1);
     for name in ["scp", "sftp"] {
         let out = shell_words::split(&run(name, &["a", "b"])).unwrap();
         assert_eq!(

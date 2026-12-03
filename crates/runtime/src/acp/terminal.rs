@@ -62,6 +62,10 @@ impl AgentTerminals {
         // harness itself passes (`env`) still applies.
         if let Some(profile) = profile {
             profile.apply(&mut cmd);
+            // Again after the profile: never the hub's own Treer identity.
+            for key in crate::child_process::inherited_host_identity() {
+                cmd.env_remove(key);
+            }
         }
         cmd.args(&parsed_args)
             .current_dir(&cwd)
