@@ -178,7 +178,7 @@ pub(crate) fn strict(state: &Supervisor) -> bool {
         .unwrap_or(true)
 }
 pub(crate) fn hint(state: &Supervisor) -> Result<Value> {
-    state.db.with(|c| { let pin=pinned_in(c)?; Ok(json!({"bound":pin.is_some(),"strict":c.query_row("SELECT strict FROM device_owner_trust WHERE singleton=1",[],|r|r.get::<_,bool>(0))?,"accountKeyId":pin.map(|p|p.account_key_id),"capabilities":["remote-bind","projects"]})) })
+    state.db.with(|c| { let pin=pinned_in(c)?; Ok(json!({"bound":pin.is_some(),"strict":c.query_row("SELECT strict FROM device_owner_trust WHERE singleton=1",[],|r|r.get::<_,bool>(0))?,"accountKeyId":pin.map(|p|p.account_key_id),"capabilities":["remote-bind","projects","profiles"]})) })
 }
 pub(crate) fn device_id(c: &Connection) -> Result<String> {
     c.query_row(

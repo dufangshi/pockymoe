@@ -1979,6 +1979,7 @@ pub fn attachment_access(a: &Attachment, role: ProjectRole) -> EffectiveAccess {
         workspace_ids: Vec::new(),
         can_create_threads: access.can_create_threads,
         project_id: Some(a.project_id.clone()),
+        own_profile: false,
     }
 }
 
