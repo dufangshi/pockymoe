@@ -87,12 +87,7 @@ pub async fn run(mode: &str, args: &[String]) -> Result<()> {
                     super::credentials::pointer_variable(k)
                         || matches!(
                             k.as_str(),
-                            "POCKYMOE_TOKEN"
-                                | "POCKYMOE_THREAD_ID"
-                                | "POCKYMOE_URL"
-                                | "HTTPS_PROXY"
-                                | "https_proxy"
-                                | "NO_PROXY"
+                            "POCKYMOE_TOKEN" | "POCKYMOE_THREAD_ID" | "POCKYMOE_URL"
                         )
                 })
                 .collect();
@@ -155,18 +150,6 @@ pub async fn run(mode: &str, args: &[String]) -> Result<()> {
 }
 #[cfg(unix)]
 async fn serve() -> Result<()> {
-    let proxy = tokio::net::TcpListener::bind("127.0.0.1:45681").await?;
-    tokio::spawn(async move {
-        while let Ok((mut input, _)) = proxy.accept().await {
-            tokio::spawn(async move {
-                if let Ok(mut output) =
-                    tokio::net::UnixStream::connect("/pockymoe/bridge/egress.sock").await
-                {
-                    let _ = tokio::io::copy_bidirectional(&mut input, &mut output).await;
-                }
-            });
-        }
-    });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:45680").await?;
     loop {
         let (mut input, _) = listener.accept().await?;

@@ -23,15 +23,6 @@ pub const TOKEN_FILE_RELATIVE: &str = ".gemini/antigravity-cli/antigravity-oauth
 pub const CONTAINER_TOKEN_TARGET: &str =
     "/pockymoe/state/.gemini/antigravity-cli/antigravity-oauth-token";
 
-/// Exact HTTPS hosts required by `agy` when authenticating with its Google OAuth
-/// token file inside an isolated environment.
-pub const EGRESS_HOSTS: &[&str] = &[
-    "cloudcode-pa.googleapis.com",
-    "daily-cloudcode-pa.googleapis.com",
-    "oauth2.googleapis.com",
-    "www.googleapis.com",
-];
-
 const KV_ENABLED_KEY: &str = "antigravity_file_token_storage";
 const KV_ENV_IGNORED_KEY: &str = "antigravity_file_token_storage_ignored";
 const PROBE_CACHE_TTL: Duration = Duration::from_secs(30);

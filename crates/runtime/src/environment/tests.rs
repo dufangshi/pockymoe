@@ -235,6 +235,9 @@ async fn lifecycle_is_persistent_generation_fenced_and_retains_data() {
     let bad_fields = [
         ("/HostConfig/Privileged", json!(true)),
         ("/HostConfig/NetworkMode", json!("bridge")),
+        ("/HostConfig/NetworkMode", json!("none")),
+        ("/HostConfig/NetworkMode", json!("host")),
+        ("/HostConfig/NetworkMode", json!("dokploy-network")),
         ("/HostConfig/PidMode", json!("host")),
         ("/HostConfig/IpcMode", json!("host")),
         ("/HostConfig/Init", json!(false)),
@@ -272,6 +275,9 @@ async fn lifecycle_is_persistent_generation_fenced_and_retains_data() {
     let mut extra_mount = original.clone();
     extra_mount["Mounts"].as_array_mut().unwrap().push(json!({"Type":"bind","Source":"/var/run/docker.sock","Destination":"/socket","RW":true,"Propagation":"rprivate"}));
     assert!(docker::verify_container(&extra_mount, &expected(&record)).is_err());
+    let mut attached_dokploy_net = original.clone();
+    attached_dokploy_net["NetworkSettings"]["Networks"]["dokploy-network"] = json!({});
+    assert!(docker::verify_container(&attached_dokploy_net, &expected(&record)).is_err());
     manager
         .validate_generation(&running.id, running.generation)
         .unwrap();
@@ -1609,6 +1615,83 @@ async fn one_step_connect_never_overwrites_sandbox_connection_and_status_ignores
             ConnectionPurpose::Environments,
             ConnectionPurpose::Sandboxes
         ]
+    );
+    task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn existing_legacy_environment_upgrades_to_dedicated_bridge_network_on_next_start() {
+    let root = tempfile::tempdir().unwrap();
+    let project = fixture_project(root.path(), "legacy-repo");
+    let db = root.path().join("db");
+    let (url, fixture, task) = api_fixture().await;
+
+    let env_id = {
+        let manager = EnvironmentManager::new(&db);
+        manager
+            .set_docker_driver(Arc::new(FixtureDocker(fixture.clone())))
+            .unwrap();
+        let conn = manager
+            .save_connection("new", &connection(&url, root.path()))
+            .await
+            .unwrap();
+        let created = manager
+            .create(
+                &CreateEnvironmentRequest {
+                    connection_id: conn.id,
+                    thread_id: "thread-legacy".into(),
+                    name: Some("Legacy offline env".into()),
+                    ..Default::default()
+                },
+                &project,
+                &project,
+            )
+            .await
+            .unwrap();
+        created.id
+    };
+
+    // Simulate a pre-change persisted sidecar containing legacy egress fields.
+    let store_path = db.with_extension("environments").join("resources.json");
+    let mut raw: Value = serde_json::from_slice(&std::fs::read(&store_path).unwrap()).unwrap();
+    for conn in raw["connections"].as_object_mut().unwrap().values_mut() {
+        conn["public"]["allowedEgressHosts"] = json!(["api.github.com"]);
+    }
+    raw["environments"][&env_id]["profile"]["egress_hosts"] = json!(["api.github.com"]);
+    std::fs::write(&store_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+    // Reopen with zero migration and start: deploys with its dedicated bridge network.
+    let manager = EnvironmentManager::new(&db);
+    manager
+        .set_docker_driver(Arc::new(FixtureDocker(fixture.clone())))
+        .unwrap();
+    let started = manager
+        .action(&env_id, EnvironmentAction::Start)
+        .await
+        .unwrap();
+    assert_eq!(started.state, "running");
+    assert_eq!(started.name, "Legacy offline env");
+    let calls = fixture.lock().unwrap().calls.clone();
+    let (_, update) = calls
+        .iter()
+        .rev()
+        .find(|(route, _)| route == "/api/compose.update")
+        .unwrap();
+    assert_eq!(
+        update["serviceNetworks"],
+        json!([{"serviceName":"worker","networkIds":[],"detachDokployNetwork":true}])
+    );
+    let yaml: Value = serde_yaml::from_str(update["composeFile"].as_str().unwrap()).unwrap();
+    let expected_net = compose::network_name(&env_id);
+    assert!(yaml["services"]["worker"].get("network_mode").is_none());
+    assert_eq!(
+        yaml["services"]["worker"]["networks"],
+        json!(["environment"])
+    );
+    assert_eq!(
+        yaml["networks"]["environment"],
+        json!({"name": expected_net, "driver": "bridge"})
     );
     task.abort();
 }

@@ -85,8 +85,8 @@ pub enum EnvironmentCommand {
         /// Installed harness sign-in to mount: HARNESS[:ro|:rw] (repeatable).
         #[arg(long = "sign-in")]
         sign_ins: Vec<String>,
-        /// Optional HTTPS egress hostname to allow (repeatable).
-        #[arg(long = "egress")]
+        /// Deprecated and ignored: isolated environments have open outbound network by default.
+        #[arg(long = "egress", hide = true)]
         egress_hosts: Vec<String>,
         /// Optional thread ID (owner CLI only; thread CLI always uses its own thread).
         #[arg(long)]
@@ -177,6 +177,11 @@ impl EnvironmentCommand {
                 } else {
                     None
                 };
+                if !egress_hosts.is_empty() {
+                    eprintln!(
+                        "note: --egress is ignored; isolated environments now have open outbound network by default"
+                    );
+                }
                 let spec = CreateEnvironmentRequest {
                     connection_id: connection.unwrap_or_default(),
                     thread_id: thread.unwrap_or_default(),
@@ -185,7 +190,7 @@ impl EnvironmentCommand {
                     limits,
                     extra_mounts,
                     sign_in_picks,
-                    egress_hosts,
+                    egress_hosts: Vec::new(),
                 };
                 json!({
                     "operation": "environmentCreate",
@@ -286,6 +291,7 @@ mod tests {
         assert!(req["spec"]["signInPicks"][0]["readOnly"].is_null());
         assert_eq!(req["spec"]["signInPicks"][1]["harness"], "claude");
         assert_eq!(req["spec"]["signInPicks"][1]["readOnly"], false);
+        assert_eq!(req["spec"]["egressHosts"].as_array().unwrap().len(), 0);
     }
 
     #[test]

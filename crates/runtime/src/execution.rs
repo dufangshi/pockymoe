@@ -340,7 +340,6 @@ impl ExecutionContext {
     }
     pub fn launch_env(&self) -> Vec<(String, String)> {
         let token = issue_capability(self);
-        let proxy = format!("http://{token}:sandbox@127.0.0.1:45681");
         let mut env = vec![
             ("POCKYMOE_TOKEN".into(), token.clone()),
             ("REMOTE_CODEX_TOKEN".into(), token),
@@ -348,9 +347,6 @@ impl ExecutionContext {
             ("REMOTE_CODEX_THREAD_ID".into(), self.thread_id.clone()),
             ("POCKYMOE_URL".into(), "http://127.0.0.1:45680".into()),
             ("REMOTE_CODEX_URL".into(), "http://127.0.0.1:45680".into()),
-            ("HTTPS_PROXY".into(), proxy.clone()),
-            ("https_proxy".into(), proxy),
-            ("NO_PROXY".into(), "127.0.0.1,localhost".into()),
         ];
         if let Ok(pointers) = self.manager.credential_environment(&self.environment_id) {
             env.extend(pointers);
@@ -703,5 +699,30 @@ mod tests {
         })
         .await;
         assert!(current().is_none());
+    }
+
+    #[test]
+    fn launch_env_injects_gateway_without_egress_proxy_variables() {
+        let directory = tempfile::tempdir().unwrap();
+        let context = context(directory.path());
+        let env = context.launch_env();
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "POCKYMOE_URL" && v == "http://127.0.0.1:45680"));
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "POCKYMOE_TOKEN" && !v.is_empty()));
+        for forbidden in [
+            "HTTPS_PROXY",
+            "https_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+            "NO_PROXY",
+        ] {
+            assert!(
+                !env.iter().any(|(k, _)| k == forbidden),
+                "launch_env must not inject {forbidden}"
+            );
+        }
     }
 }
