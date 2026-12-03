@@ -168,7 +168,15 @@ pub(crate) fn start_github_cli(
     let before = runtime.spawn(async move { snapshot.with_accounts(&snapshot_tools).await });
     let checker = state.clone();
     let check_tools = tools.clone();
+    let profile_user = profile.as_ref().map(|p| p.user_id.clone());
     let on_exit = Box::new(move || {
+        // A profile deleted or disabled meanwhile is not checked.
+        if profile_user
+            .as_deref()
+            .is_some_and(|user| !checker.profile_live(user).unwrap_or(false))
+        {
+            return;
+        }
         let running = json!({"state":"running","action":"signIn"});
         checker
             .management_jobs
@@ -235,10 +243,9 @@ fn profile_environment(
         .to_string_lossy()
         .into_owned();
     let added = std::iter::once(("PATH".to_string(), path)).chain(added);
-    Ok(env
-        .applied_to(std::env::vars(), added)
-        .into_iter()
-        .collect())
+    // E's launch path: the allowlist without the hub's own identity or
+    // workload proxy, then the profile's variables and `added`.
+    Ok(env.env_map(added).into_iter().collect())
 }
 
 /// `POST /api/profile/sign-in`: a person's sign-in terminal in their own
@@ -296,6 +303,10 @@ pub(crate) fn start_profile(
     let checked = profile.clone();
     let job = pockymoe_runtime::management::sign_in_job_key(&id, Some(&profile));
     let on_exit = Box::new(move || {
+        // A profile deleted or disabled meanwhile is not checked.
+        if !checker.profile_live(&checked.user_id).unwrap_or(false) {
+            return;
+        }
         // Recorded before the window hears of the exit.
         checker
             .management_jobs
@@ -494,6 +505,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn runs_the_catalog_command_in_a_pty_and_checks_the_harness_when_it_ends() {
+        let _hub = crate::shells::SIGN_IN_TESTS.lock().await;
         let (_dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
         let script = _dir.path().join("fake-login");
         std::fs::write(
@@ -642,6 +654,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_github_cli_signs_in_with_gh_auth_login_in_the_git_home() {
+        let _hub = crate::shells::SIGN_IN_TESTS.lock().await;
         use pockymoe_runtime::source_control::git_state::GitTools;
         let (_dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
         let home = _dir.path().join("home");
@@ -730,6 +743,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn closing_the_window_terminates_the_login_and_a_new_one_replaces_an_open_one() {
+        let _hub = crate::shells::SIGN_IN_TESTS.lock().await;
         let (_dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
         let def = AcpAgentDef {
             id: "claude".into(),

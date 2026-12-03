@@ -61,6 +61,16 @@ enum Caller {
 }
 
 impl Caller {
+    /// The workspaces whose repositories this caller's git state probes and
+    /// lists (`None`: all).
+    fn reach(&self) -> Option<&[String]> {
+        match self {
+            Self::Person {
+                reach: Some(reach), ..
+            } => Some(reach),
+            _ => None,
+        }
+    }
     fn home(&self) -> GitHome<'_> {
         match self {
             Self::Owner => GitHome::Owner,
@@ -167,7 +177,10 @@ async fn state(
             scope,
         },
     )?;
-    let value = s.git_state_of(caller.home()).await.map_err(git_err)?;
+    let value = s
+        .git_state_within(caller.home(), caller.reach())
+        .await
+        .map_err(git_err)?;
     Ok(Json(within_reach(value, &caller)))
 }
 
@@ -188,7 +201,10 @@ async fn summary(
             scope,
         },
     )?;
-    let git = s.git_state_of(caller.home()).await.map_err(git_err)?;
+    let git = s
+        .git_state_within(caller.home(), caller.reach())
+        .await
+        .map_err(git_err)?;
     let git = git_state::summarize(&within_reach(git, &caller));
     let profile = match &caller {
         Caller::Owner => None,
@@ -509,7 +525,7 @@ async fn delete_own(
             "The device owner's setup is the device itself; it cannot be deleted.",
         ));
     };
-    s.delete_profile(&holder.user_id)
+    crate::profiles::delete_with_terminals(&s, &holder.user_id)
         .await
         .map(|()| Json(json!({})))
         .map_err(map_err)

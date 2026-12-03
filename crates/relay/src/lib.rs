@@ -5362,9 +5362,14 @@ async fn handle_client_socket(
 
     let (mut sink, mut stream) = socket.split();
     let mut auth_tick = tokio::time::interval(Duration::from_secs(5));
+    // Whether the device checks each terminal itself (strict, over this
+    // encrypted channel): asked once when a terminal message first needs it,
+    // and again after each authorization tick, not for every frame.
+    let mut device_filters: Option<bool> = None;
     loop {
         tokio::select! {
             _ = auth_tick.tick() => {
+                device_filters = None;
                 let conn = state.store.conn.lock().await;
                 if load_user_by_session(&conn, &state.store.session_secret, &session_token).is_none()
                     || (effective_access(&conn, &user_id, &device_id, thread_id.as_deref(), None).is_none()
@@ -5399,16 +5404,26 @@ async fn handle_client_socket(
                             let Some(shell_id) = payload.get("shellId").and_then(Value::as_str) else { break; };
                             // Every non-owner attach is checked, a device-wide org-device
                             // terminal grant included (sign-in shells stay the owner's).
+                            let filters = fresh_access.kind != "owner"
+                                && match device_filters {
+                                    Some(filters) => filters,
+                                    None => {
+                                        let filters = device_filters_shells(&state, &device_id, secure_channel_id.is_some()).await;
+                                        device_filters = Some(filters);
+                                        filters
+                                    }
+                                };
                             if profile_only_terminal(&fresh_access) {
                                 // Only to a device that checks the terminal is the caller's own profile sign-in.
-                                if !device_filters_shells(&state, &device_id, secure_channel_id.is_some()).await { break; }
+                                if !filters { break; }
                                 if kind != "shell.attach" {
                                     let clients = state.clients.read().await;
                                     if !clients.get(&client_id).is_some_and(|c| c.attached_shell_id.as_deref() == Some(shell_id)) { break; }
                                 }
                             } else if kind == "shell.attach" && fresh_access.kind != "owner" {
                                 let scope = thread_id.as_deref().or(message_thread);
-                                if !shared_shell_scope_allowed(&state,&device_id,scope,shell_id,secure_channel_id.is_some()).await { break; }
+                                // A strict device checks the shell itself; otherwise the legacy ownership probe.
+                                if !filters && !shared_shell_scope_allowed(&state,&device_id,scope,shell_id,false).await { break; }
                             } else if kind != "shell.attach" {
                                 let clients = state.clients.read().await;
                                 if !clients.get(&client_id).is_some_and(|c| c.attached_shell_id.as_deref() == Some(shell_id)) { break; }

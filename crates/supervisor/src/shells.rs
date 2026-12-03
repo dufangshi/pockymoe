@@ -225,6 +225,9 @@ struct LiveShell {
     /// The person whose profile a sign-in terminal signs in (their user ID);
     /// `None` for the owner's.
     profile: Option<String>,
+    /// Set when the terminal is ended for good (its profile was deleted or
+    /// disabled): its `on_exit` check does not run.
+    skip_on_exit: Arc<std::sync::atomic::AtomicBool>,
     host_receipt: Option<std::path::PathBuf>,
     workspace_id: String,
     cwd: String,
@@ -299,6 +302,11 @@ pub struct ShellProgram {
     /// profile launch environment); `env` and `env_remove` then apply on top.
     pub full_env: Option<Vec<(String, String)>>,
 }
+
+/// The hub is one per process: tests that open sign-in terminals (which
+/// replace one another by harness and profile) run in turn.
+#[cfg(test)]
+pub(crate) static SIGN_IN_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub fn hub() -> &'static ShellHub {
     static HUB: std::sync::OnceLock<ShellHub> = std::sync::OnceLock::new();
@@ -422,6 +430,8 @@ impl ShellHub {
             cmd.env(key, value);
         }
         let child = pair.slave.spawn_command(cmd)?;
+        let skip_on_exit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let skip_exit_check = skip_on_exit.clone();
         let host_receipt = guardian.map(|(_, path)| path);
         if let Some(path) = &host_receipt {
             pockymoe_runtime::execution::host_process::register_terminal(
@@ -525,7 +535,7 @@ impl ShellHub {
                 let _ = child.wait();
             }
             // Before viewers hear of the exit, so what they read next is current.
-            if let Some(on_exit) = on_exit {
+            if let Some(on_exit) = on_exit.filter(|_| !skip_exit_check.load(Ordering::SeqCst)) {
                 on_exit();
             }
             let replay = output_replay.lock().unwrap();
@@ -558,6 +568,7 @@ impl ShellHub {
                 thread_id: thread_id.into(),
                 sign_in,
                 profile,
+                skip_on_exit,
                 workspace_id: workspace_id.into(),
                 cwd: cwd.into(),
                 tmux_session_name: format!("pockymoe-pty-{id}"),
@@ -642,6 +653,24 @@ impl ShellHub {
         terminated["status"] = json!("exited");
         terminated["updatedAt"] = json!(now_rfc3339());
         Ok(terminated)
+    }
+
+    /// Ends every sign-in terminal of `profile` (deleted, or its grant
+    /// ended) without the sign-in check that would follow: nothing launches
+    /// in that profile any more. Answers how many it ended.
+    pub fn terminate_profile(&self, profile: &str) -> usize {
+        let ids = {
+            let hub = self.inner.lock().unwrap();
+            hub.shells
+                .iter()
+                .filter(|(_, shell)| shell.profile.as_deref() == Some(profile))
+                .map(|(id, shell)| {
+                    shell.skip_on_exit.store(true, Ordering::SeqCst);
+                    id.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+        ids.iter().filter(|id| self.terminate(id).is_ok()).count()
     }
 
     pub fn list_for_thread(&self, thread_id: &str) -> Vec<Value> {

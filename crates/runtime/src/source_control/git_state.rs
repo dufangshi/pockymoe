@@ -198,14 +198,45 @@ pub struct GitStateSummary {
     pub repositories: usize,
 }
 
-/// The last aggregate of each git home, the owner's (`""`) and each
-/// profile's (its user ID) (single flight: one scan at a time), and the gate
-/// that serializes changes (identity, key, token) on every home, held by the
-/// Supervisor.
+/// The state of each git home, the owner's (`""`) and each profile's (its
+/// user ID), held by the Supervisor. Each home has its own locks, so a
+/// person's scan or change never waits on another home's.
 #[derive(Default)]
 pub struct GitStateCell {
+    homes: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<HomeState>>>,
+}
+
+/// One home's last aggregates, by repository reach (single flight: one scan
+/// of the home at a time), and the gate that serializes its changes
+/// (identity, key, token).
+#[derive(Default)]
+struct HomeState {
     last: tokio::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
     writes: tokio::sync::Mutex<()>,
+}
+
+impl GitStateCell {
+    fn home(&self, key: &str) -> std::sync::Arc<HomeState> {
+        self.homes
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default()
+            .clone()
+    }
+}
+
+/// The cache key of a repository reach: `*` for every repository.
+fn reach_key(reach: Option<&[String]>) -> String {
+    match reach {
+        None => "*".into(),
+        Some(reach) => {
+            let mut ids = reach.to_vec();
+            ids.sort();
+            ids.dedup();
+            ids.join("\n")
+        }
+    }
 }
 
 /// Whose git state an operation reads or changes: the device owner's (the
@@ -305,6 +336,7 @@ async fn run_with(
     }
     if let Some(profile) = &tools.profile {
         profile.remove_credentials(&mut cmd);
+        cmd.env("GIT_ATTR_NOSYSTEM", "1");
     }
     let mut child = cmd
         .spawn()
@@ -323,8 +355,11 @@ async fn run_with(
     })
 }
 
-async fn git(tools: &GitTools, cwd: &Path, args: &[&str]) -> Result<Run> {
-    let args = [
+/// The configuration every git run here starts with: no hooks, pager,
+/// external diff or filesystem monitor; for a profile also no attributes
+/// file named by its own `.gitconfig` (a scan of the owner's repositories).
+fn git_config_args(tools: &GitTools) -> Vec<&'static str> {
+    let mut args = vec![
         "-c",
         "core.fsmonitor=false",
         "-c",
@@ -335,11 +370,18 @@ async fn git(tools: &GitTools, cwd: &Path, args: &[&str]) -> Result<Run> {
         "diff.external=",
         "-c",
         "core.untrackedCache=false",
-    ]
-    .iter()
-    .chain(args)
-    .copied()
-    .collect::<Vec<_>>();
+    ];
+    if tools.is_profile() {
+        args.extend(["-c", "core.attributesFile="]);
+    }
+    args
+}
+
+async fn git(tools: &GitTools, cwd: &Path, args: &[&str]) -> Result<Run> {
+    let args = git_config_args(tools)
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>();
     run(tools, Path::new("git"), &args, cwd, None).await
 }
 
@@ -425,15 +467,19 @@ impl Supervisor {
     }
     /// At startup: remove staging directories a crash left in `~/.ssh`.
     pub async fn sweep_ssh_staging(&self) {
-        let _write = self.git_state.writes.lock().await;
+        let owner = self.git_state.home(&GitHome::Owner.key());
+        let _write = owner.writes.lock().await;
         sweep_staging(&self.git_tools().home.join(".ssh"));
     }
     /// Point the git-state routes at another HOME and `gh` (tests, embedders).
     /// A profile's tools keep their own HOME and take this `gh`.
     pub fn set_git_tools(&self, tools: GitTools) {
         *self.git_tools.write().unwrap() = Some(tools);
-        if let Ok(mut last) = self.git_state.last.try_lock() {
-            last.clear();
+        let homes = self.git_state.homes.lock().unwrap().clone();
+        for home in homes.values() {
+            if let Ok(mut last) = home.last.try_lock() {
+                last.clear();
+            }
         }
     }
 
@@ -457,22 +503,35 @@ impl Supervisor {
     /// `git_state` of the owner's home or a profile's
     /// (`GET /api/profile/git-state`).
     pub async fn git_state_of(&self, home: GitHome<'_>) -> Result<Value> {
-        let mut last = self.git_state.last.lock().await;
-        if let Some((at, value)) = last.get(&home.key()) {
+        self.git_state_within(home, None).await
+    }
+
+    /// `git_state_of` listing only the repositories of the workspaces in
+    /// `reach` (`None`: every repository the device knows). Only those are
+    /// probed; checkouts outside any workspace are not in a limited reach.
+    pub async fn git_state_within(
+        &self,
+        home: GitHome<'_>,
+        reach: Option<&[String]>,
+    ) -> Result<Value> {
+        let state = self.git_state.home(&home.key());
+        let mut last = state.last.lock().await;
+        let key = reach_key(reach);
+        if let Some((at, value)) = last.get(&key) {
             if at.elapsed() < STATE_TTL {
                 return Ok(value.clone());
             }
         }
-        let value = self.scan_git_state(home).await?;
-        last.insert(home.key(), (std::time::Instant::now(), value.clone()));
+        let value = self.scan_git_state(home, reach).await?;
+        last.insert(key, (std::time::Instant::now(), value.clone()));
         Ok(value)
     }
 
     async fn forget_git_state(&self, home: GitHome<'_>) {
-        self.git_state.last.lock().await.remove(&home.key());
+        self.git_state.home(&home.key()).last.lock().await.clear();
     }
 
-    async fn scan_git_state(&self, home: GitHome<'_>) -> Result<Value> {
+    async fn scan_git_state(&self, home: GitHome<'_>, reach: Option<&[String]>) -> Result<Value> {
         let tools = self.git_tools_for(home);
         // Saved host tokens are the device's host settings: the owner's.
         let saved = if tools.is_profile() {
@@ -486,7 +545,7 @@ impl Supervisor {
             credential_helpers(&tools),
             github_cli(&tools),
             ssh_keys(&tools),
-            self.known_repositories(&tools),
+            self.known_repositories(&tools, reach),
         );
         let identity = json!({"name": name, "email": email});
         let (repositories, truncated) = repositories?;
@@ -512,8 +571,8 @@ impl Supervisor {
     /// `git_state_summary` of the owner's home or a profile's (the owner's
     /// list of profiles, `GET /api/transport/profiles`).
     pub async fn git_state_summary_of(&self, home: GitHome<'_>) -> Result<GitStateSummary> {
-        if let Ok(last) = self.git_state.last.try_lock() {
-            if let Some((at, value)) = last.get(&home.key()) {
+        if let Ok(last) = self.git_state.home(&home.key()).last.try_lock() {
+            if let Some((at, value)) = last.get(&reach_key(None)) {
                 if at.elapsed() < SUMMARY_MAX_AGE {
                     return Ok(summarize(value));
                 }
@@ -530,7 +589,7 @@ impl Supervisor {
         // keyring or the file; this reads it without asking GitHub.
         let github = std::fs::read_to_string(tools.gh_hosts_file())
             .is_ok_and(|hosts| hosts.lines().any(|l| l.trim_start().starts_with("user:")));
-        let repositories = self.repository_candidates().map_or(0, |c| c.len());
+        let repositories = self.repository_candidates(None).map_or(0, |c| c.len());
         let light = json!({
             "identity": {"name": name, "email": email},
             "githubCli": {"accounts": if github { json!([{"state": "success"}]) } else { json!([]) }},
@@ -555,7 +614,8 @@ impl Supervisor {
         name: Option<&str>,
         email: Option<&str>,
     ) -> Result<Value> {
-        let _write = self.git_state.writes.lock().await;
+        let state = self.git_state.home(&home.key());
+        let _write = state.writes.lock().await;
         self.forget_git_state(home).await;
         let tools = self.git_tools_for(home);
         let name = name.map(|v| single_line("The name", v, 200)).transpose()?;
@@ -616,7 +676,8 @@ impl Supervisor {
         comment: Option<&str>,
         replace: bool,
     ) -> Result<Value> {
-        let _write = self.git_state.writes.lock().await;
+        let state = self.git_state.home(&home.key());
+        let _write = state.writes.lock().await;
         self.forget_git_state(home).await;
         let tools = self.git_tools_for(home);
         let comment = comment
@@ -680,7 +741,8 @@ impl Supervisor {
         private_key: &str,
         replace: bool,
     ) -> Result<Value> {
-        let _write = self.git_state.writes.lock().await;
+        let state = self.git_state.home(&home.key());
+        let _write = state.writes.lock().await;
         self.forget_git_state(home).await;
         let tools = self.git_tools_for(home);
         let mut text = imported_key_text(private_key)?;
@@ -786,7 +848,8 @@ impl Supervisor {
         token: &str,
         hostname: Option<&str>,
     ) -> Result<Value> {
-        let _write = self.git_state.writes.lock().await;
+        let state = self.git_state.home(&home.key());
+        let _write = state.writes.lock().await;
         self.forget_git_state(home).await;
         let tools = self.git_tools_for(home);
         let token = token.trim();
@@ -851,13 +914,19 @@ impl Supervisor {
 
     /// Registered workspaces first, then the git checkouts directly under the
     /// workspace root.
-    fn repository_candidates(&self) -> Result<Vec<Candidate>> {
+    /// Only the workspaces in `reach` when it is given, and then no checkout
+    /// outside a workspace.
+    fn repository_candidates(&self, reach: Option<&[String]>) -> Result<Vec<Candidate>> {
         let mut candidates: Vec<Candidate> = self
             .list_workspaces()?
             .into_iter()
+            .filter(|w| reach.is_none_or(|reach| reach.contains(&w.id)))
             .map(|w| (PathBuf::from(&w.abs_path), Some((w.id, w.label))))
             .filter(|(path, _)| path.is_dir())
             .collect();
+        if reach.is_some() {
+            return Ok(candidates);
+        }
         if let Ok(entries) = std::fs::read_dir(&self.config.workspace_root) {
             let mut found = entries
                 .filter_map(|e| e.ok())
@@ -874,9 +943,13 @@ impl Supervisor {
     /// `MAX_REPOSITORIES`, `REPOSITORY_PARALLELISM` at a time, each within
     /// `REPOSITORY_TIMEOUT` and all within `SCAN_DEADLINE`. One that runs out
     /// of time shows as `readable: false`; one not reached sets `truncated`.
-    async fn known_repositories(&self, tools: &GitTools) -> Result<(Vec<Value>, bool)> {
+    async fn known_repositories(
+        &self,
+        tools: &GitTools,
+        reach: Option<&[String]>,
+    ) -> Result<(Vec<Value>, bool)> {
         use futures_util::StreamExt;
-        let candidates = self.repository_candidates()?;
+        let candidates = self.repository_candidates(reach)?;
         let deadline = tokio::time::Instant::now() + SCAN_DEADLINE;
         let probes = futures_util::stream::iter(candidates)
             .map(|(path, workspace)| async move {

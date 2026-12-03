@@ -775,3 +775,115 @@ fn wiping_a_secret_leaves_it_empty() {
     wipe(&mut secret);
     assert!(secret.is_empty());
 }
+
+fn person(state: &Supervisor, user: &str) -> crate::profile_launch::LaunchProfile {
+    let home = state.profile_dir(user).join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    crate::profile_launch::LaunchProfile {
+        user_id: user.into(),
+        home,
+    }
+}
+
+#[tokio::test]
+async fn each_home_has_its_own_locks_so_a_person_never_waits_on_the_owner() {
+    let (_dir, state, _tools) = fixture();
+    let bob = person(&state, "bob");
+    // The owner's home is busy (a change in progress, a scan running).
+    let owner = state.git_state.home(&GitHome::Owner.key());
+    let _write = owner.writes.lock().await;
+    let _scan = owner.last.lock().await;
+    let answer = tokio::time::timeout(
+        Duration::from_secs(10),
+        state.set_git_identity_of(GitHome::Profile(&bob), Some("Bob"), Some("bob@example.com")),
+    )
+    .await
+    .expect("a person's change does not wait on the owner's lock")
+    .unwrap();
+    assert_eq!(answer["name"], "Bob");
+    let scanned = tokio::time::timeout(
+        Duration::from_secs(10),
+        state.git_state_of(GitHome::Profile(&bob)),
+    )
+    .await
+    .expect("a person's scan does not wait on the owner's scan")
+    .unwrap();
+    assert_eq!(scanned["identity"]["name"], "Bob");
+    // The owner's identity stays unset.
+    drop((_write, _scan));
+    assert_eq!(
+        state.git_state().await.unwrap()["identity"]["name"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn a_limited_reach_probes_only_its_workspaces_and_profile_scans_ignore_attribute_files() {
+    let (dir, state, tools) = fixture();
+    let root = dir.path().join("root");
+    let mut ids = Vec::new();
+    for name in ["mine", "theirs"] {
+        let repo = root.join(name);
+        sh(
+            dir.path(),
+            &tools.home,
+            &["init", "-q", repo.to_str().unwrap()],
+        );
+        ids.push(
+            state
+                .create_workspace(pockymoe_protocol::CreateWorkspaceInput {
+                    abs_path: Some(repo.to_string_lossy().into()),
+                    git_url: None,
+                    label: Some(name.into()),
+                })
+                .unwrap()
+                .id,
+        );
+    }
+    // A checkout directly under the root, in no workspace.
+    sh(
+        dir.path(),
+        &tools.home,
+        &["init", "-q", root.join("loose").to_str().unwrap()],
+    );
+    let bob = person(&state, "bob");
+    let all = state.git_state_of(GitHome::Profile(&bob)).await.unwrap();
+    assert_eq!(all["repositories"].as_array().unwrap().len(), 3, "{all:#}");
+    let reach = vec![ids[0].clone()];
+    let mine = state
+        .git_state_within(GitHome::Profile(&bob), Some(&reach))
+        .await
+        .unwrap();
+    let repositories = mine["repositories"].as_array().unwrap();
+    assert_eq!(repositories.len(), 1, "{mine:#}");
+    assert_eq!(repositories[0]["workspaceId"], json!(ids[0]));
+    assert_eq!(mine["repositoriesTruncated"], false);
+
+    // A profile's tools run git without an attributes file of its own.
+    let fake = dir.path().join("fake-git");
+    std::fs::create_dir_all(&fake).unwrap();
+    let log = dir.path().join("git-runs");
+    std::fs::write(
+        fake.join("git"),
+        format!(
+            "#!/bin/sh\nprintf '%s|%s\\n' \"$*\" \"$GIT_ATTR_NOSYSTEM\" >> {}\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        fake.join("git"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let profile_tools = GitTools::for_profile(&bob);
+    for tools in [&profile_tools, &tools] {
+        let _ = run(tools, &fake.join("git"), &["status"], &bob.home, None).await;
+    }
+    let runs = std::fs::read_to_string(&log).unwrap();
+    let lines: Vec<_> = runs.lines().collect();
+    assert_eq!(lines, ["status|1", "status|"], "{runs}");
+    let attributes = "core.attributesFile=";
+    assert!(git_config_args(&profile_tools).contains(&attributes));
+    assert!(!git_config_args(&tools).contains(&attributes));
+}

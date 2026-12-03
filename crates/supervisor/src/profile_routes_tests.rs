@@ -17,7 +17,8 @@ fn fake_gh(dir: &Path) -> PathBuf {
     std::fs::write(
         &gh,
         r#"#!/bin/sh
-printf '%s|GH_CONFIG_DIR=%s|GIT_CONFIG_GLOBAL=%s|GH_TOKEN=%s\n' "$*" "$GH_CONFIG_DIR" "$GIT_CONFIG_GLOBAL" "$GH_TOKEN" >> "$HOME/gh-runs"
+printf '%s|GH_CONFIG_DIR=%s|GIT_CONFIG_GLOBAL=%s|GH_TOKEN=%s|BROWSER=%s|GH_BROWSER=%s|GH_PROMPT_DISABLED=%s|TREER_AGENT_ID=%s\n' "$*" "$GH_CONFIG_DIR" "$GIT_CONFIG_GLOBAL" "$GH_TOKEN" "$BROWSER" "$GH_BROWSER" "$GH_PROMPT_DISABLED" "$TREER_AGENT_ID" >> "$HOME/gh-runs"
+if [ "$1 $2" = "auth login" ] && [ -n "$GH_BROWSER" ]; then "$GH_BROWSER" https://github.com/login/device; fi
 state="$XDG_CONFIG_HOME/gh/hosts.json"
 case "$1 $2" in
   "auth status") if [ -f "$state" ]; then cat "$state"; else echo '{"hosts":{}}'; fi ;;
@@ -405,6 +406,7 @@ fn wait<T>(mut probe: impl FnMut() -> Option<T>) -> T {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_profile_sign_in_terminal_runs_only_login_commands_in_the_profile() {
+    let _hub = crate::shells::SIGN_IN_TESTS.lock().await;
     let d = device().await;
     let owner = owner_home(&d);
     // Never an interactive agent, the VS Code tunnel, a keyring harness or
@@ -484,6 +486,26 @@ async fn the_profile_sign_in_terminal_runs_only_login_commands_in_the_profile() 
         "{runs}"
     );
     assert_eq!(bobs["shell"]["cwd"], json!(bob.to_string_lossy()));
+    // Non-interactive: no prompts, and the browser only prints the address.
+    let shim = d
+        .state
+        .profile_dir("recipient")
+        .join("bin/pm-print-url")
+        .display()
+        .to_string();
+    let web = runs.lines().find(|l| l.contains("--web")).unwrap();
+    assert!(
+        web.contains(&format!("|BROWSER={shim}|GH_BROWSER={shim}|")),
+        "{web}"
+    );
+    assert!(web.contains("|GH_PROMPT_DISABLED=1|"), "{web}");
+    assert!(web.ends_with("|TREER_AGENT_ID="), "{web}");
+    wait(|| {
+        let (replay, _) = hub.replay(&bobs_id).ok()?;
+        replay
+            .contains("Open this address in your browser: https://github.com/login/device")
+            .then_some(())
+    });
 
     // The WebSocket reaches only the holder's own sign-in terminal.
     let state = &d.state;
@@ -570,4 +592,57 @@ async fn the_profile_sign_in_terminal_runs_only_login_commands_in_the_profile() 
     ));
     hub.terminate(&owners_id).unwrap();
     assert!(!owner.join("stored-token").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_or_disabled_profile_loses_its_sign_in_terminals_without_a_check() {
+    let _hub = crate::shells::SIGN_IN_TESTS.lock().await;
+    let d = device().await;
+    owner_home(&d);
+    let key = format!(
+        "github-cli@{}",
+        pockymoe_runtime::profiles::profile_id("recipient")
+    );
+    let hub = crate::shells::hub();
+    // The holder deletes their profile: the terminal ends, unchecked.
+    let shell = open_github_sign_in(&d).await;
+    let (status, body) = call(&d, Who::Bob, "DELETE", "/api/profile", Value::Null).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(hub.get(&shell).is_err());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(d.state.management_jobs.lock().unwrap().get(&key).is_none());
+    // The owner deletes it (still enabled, so with force).
+    let shell = open_github_sign_in(&d).await;
+    let (status, body) = call(
+        &d,
+        Who::Owner,
+        "DELETE",
+        "/api/transport/profiles/recipient?force=true",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(hub.get(&shell).is_err());
+    // The grant stops giving the profile.
+    let shell = open_github_sign_in(&d).await;
+    let mut narrowed = d.bob_grant.clone();
+    narrowed.own_profile = false;
+    narrowed.version = 1;
+    crate::profiles::tests::put_grant(&d, &narrowed).await;
+    assert!(hub.get(&shell).is_err());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(d.state.management_jobs.lock().unwrap().get(&key).is_none());
+}
+
+async fn open_github_sign_in(d: &Device) -> String {
+    let (status, started) = call(
+        d,
+        Who::Bob,
+        "POST",
+        "/api/profile/sign-in",
+        json!({"agentId": "github-cli"}),
+    )
+    .await;
+    assert_eq!(status, 200, "{started}");
+    started["shell"]["id"].as_str().unwrap().to_owned()
 }

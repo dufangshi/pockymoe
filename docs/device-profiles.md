@@ -184,6 +184,7 @@ Nothing is copied or linked from the owner's home into the profile.
 | `GIT_TERMINAL_PROMPT`, `GH_PROMPT_DISABLED` | `0`, `1` |
 | `DBUS_SESSION_BUS_ADDRESS` | `disabled:`, so no tool reaches the OS keyring, which is the owner's |
 | `XDG_RUNTIME_DIR` | `p/run` (created `0700`), so nothing finds the owner's session bus at `$XDG_RUNTIME_DIR/bus` |
+| `BROWSER`, `GH_BROWSER` | `p/bin/pm-print-url`, which prints the address it is given and exits: nothing opens a browser on the device |
 | `PATH` | `p/bin` first, holding the profile's `ssh`, `scp` and `sftp` (below) |
 
 Before a Codex launch the profile's `h/.codex/config.toml` gets
@@ -318,7 +319,13 @@ environment (the [allowlist](#launch-environment), the profile's
 the owner's credentials). gh keeps the token in the profile's `hosts.yml`
 (`--insecure-storage`), never the shared OS keyring. The git state of a person
 lists no saved host tokens (they are the owner's host settings), and a holder of
-a `workspace` grant sees only the repositories of their grants' workspaces.
+a `workspace` grant sees only the repositories of their grants' workspaces: only
+those are probed, and checkouts outside any workspace are left out. A person's
+scan runs git with `-c core.attributesFile=` and `GIT_ATTR_NOSYSTEM=1`, so no
+attributes file of the profile or the system applies to the owner's
+repositories. Each home (the owner's and each profile's) has its own scan cache
+and its own lock for changes, so one person's scan or change never waits on
+another's.
 
 ## Sign-in terminal
 
@@ -339,12 +346,15 @@ only the harness, never a command.
 The terminal runs with the profile launch environment of that harness (its
 HOME and tool homes, the `ssh` shims, PATH with the managed installs)
 plus the switches that keep a login from opening a browser on the device, in
-the profile's `home/`. Each sign-in terminal is tagged with its profile: a new
+the profile's `home/`, with prompts disabled (`GH_PROMPT_DISABLED`) and the
+browser shim, so a login prints its code and address and waits for nothing on
+the device. Each sign-in terminal is tagged with its profile: a new
 one replaces only an open sign-in of the same harness in the same profile, so
 one person's sign-in never ends the owner's or another person's. When it ends,
 the harness is checked again in the profile, and the result is kept as the
 management job `<harness>@<pid>` (the owner's stay `<harness>`), which
-`GET /api/profile` reports.
+`GET /api/profile` reports. Deleting a profile (by its holder or the owner), or
+a grant change that disables it, ends its sign-in terminals without that check.
 
 Over the WebSocket, the holder's `shell.*` messages and the terminal's output
 pass only for a sign-in terminal tagged with the holder's own profile, while a
