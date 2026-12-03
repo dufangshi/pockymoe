@@ -10,6 +10,7 @@ vi.mock('../../lib/api', async original => ({
   fetchAgentBackendModels: api.models, installOrUpdateAgentBackend: api.install,
   fetchAgentBackends: api.backends, fetchWorkspaces: api.workspaces,
   fetchAgentHarnessCatalog: api.catalog, postThreadHarnessAction: api.harness,
+  relayModeActive: () => relay.on, fetchRelayAccess: relay.access,
 }));
 vi.mock('../../components/HarnessSignInDialog', () => ({
   HarnessSignInDialog: ({ agentId, name, deviceId, onClose }: { agentId: string; name: string; deviceId: string | null; onClose: () => void }) => (
@@ -18,11 +19,13 @@ vi.mock('../../components/HarnessSignInDialog', () => ({
 }));
 vi.mock('../../components/AppShellNavContext', () => ({ useAppShellNav: () => ({ defaultBackend: 'acp' }) }));
 const host = vi.hoisted(() => ({ scoped: false }));
+const relay = vi.hoisted(() => ({ on: false, access: vi.fn() }));
+vi.mock('../../lib/relayRoutes', async original => ({ ...(await original<typeof import('../../lib/relayRoutes')>()), currentRelayDeviceIdFromPath: () => (relay.on ? 'dev' : null) }));
 vi.mock('../../lib/hostCapabilities', () => ({ useHostScope: () => host.scoped ? { kind:'treerAgent' } : null }));
 let installed: boolean;
 const agent = (ready: boolean) => ({ id: 'codex', model: 'codex', displayName: 'OpenAI Codex', isDefault: true, selectionKind: 'agent', acpAgent: { availability: ready ? 'ready' : 'adapter_missing', serverCommand: 'codex-acp', installCommand: 'npm install fixture', statusMessage: 'Ready' } });
 beforeEach(() => {
-  vi.resetAllMocks(); setLocale('en', false); installed = false; host.scoped = false;
+  vi.resetAllMocks(); setLocale('en', false); installed = false; host.scoped = false; relay.on = false;
   api.workspaces.mockResolvedValue([{ id: 'workspace-a', name: 'Project A', absPath: '/project-a' }]);
   api.backends.mockResolvedValue([{ provider: 'acp', displayName: 'ACP', enabled: true, capabilities: { sessions: { resume: true }, turns: { start: true } }, installation: { installed: true } }]);
   api.agents.mockImplementation(async () => [agent(installed)]);
@@ -289,4 +292,20 @@ describe('a recipient with their own sign-ins (docs/device-profiles.md#launching
     expect(profileHarnessShown(entry('acp:copilot', { baseAgentId: 'copilot' }))).toBe(false);
     expect(profileHarnessShown(entry('codex', { harnessProtocol: 'native' }))).toBe(false);
   });
+});
+
+it('draws no harness until it knows who reads the form, then hides what a holder cannot use', async () => {
+  relay.on = true;
+  let answer!: (access: object) => void;
+  relay.access.mockImplementation(() => new Promise(resolve => { answer = resolve; }));
+  installed = true;
+  api.agents.mockImplementation(async () => [agent(true), { ...agent(true), id: 'cursor', model: 'cursor', displayName: 'Cursor', isDefault: false }]);
+  mount();
+  expect(await screen.findByTestId('thread-create-agents-loading')).toBeInTheDocument();
+  expect(screen.queryByText('Cursor')).toBeNull();
+  expect(screen.queryByText('OpenAI Codex')).toBeNull();
+  await act(async () => { answer({ kind: 'shared', ownProfile: true, threadAccess: 'control', workspaceAccess: 'write', shareId: null, workspaceId: null }); });
+  expect(await screen.findByText('OpenAI Codex')).toBeInTheDocument();
+  expect(screen.queryByText('Cursor')).toBeNull();
+  expect(screen.queryByTestId('thread-create-agents-loading')).toBeNull();
 });

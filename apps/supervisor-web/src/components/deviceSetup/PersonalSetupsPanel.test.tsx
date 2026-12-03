@@ -4,7 +4,8 @@ import { deviceRequest } from '../../lib/api';
 import type { OwnedProfile } from '../../lib/profileApi';
 import { PersonalSetupsPanel } from './PersonalSetupsPanel';
 
-const h = vi.hoisted(() => ({ confirm: vi.fn(async (_options: unknown) => true) }));
+const h = vi.hoisted(() => ({ confirm: vi.fn(async (_options: unknown) => true), forget: vi.fn() }));
+vi.mock('./ThreadProfile', () => ({ forgetOwnedProfiles: h.forget }));
 vi.mock('@pockymoe/thread-ui', async (original) => ({ ...(await original<typeof import('@pockymoe/thread-ui')>()), confirmAsync: h.confirm }));
 vi.mock('../../lib/api', async (original) => ({ ...(await original<typeof import('../../lib/api')>()), deviceRequest: vi.fn() }));
 
@@ -39,6 +40,8 @@ it('deletes a live setup only with force, saying so', async () => {
   const [bob] = await screen.findAllByTestId('personal-setup');
   fireEvent.click(within(bob!).getByTestId('personal-setup-delete'));
   await waitFor(() => expect(deviceRequest).toHaveBeenCalledWith('dev', 'api/transport/profiles/bob?force=true', { method: 'DELETE' }));
+  // Thread pages read the list again: the deleted setup's threads turn read-only there.
+  await waitFor(() => expect(h.forget).toHaveBeenCalledWith('dev'));
   expect(h.confirm).toHaveBeenCalledWith(expect.objectContaining({ tone: 'danger', title: "Delete Bob's setup?", description: expect.stringContaining('Bob still has their own sign-ins through your share') }));
 });
 

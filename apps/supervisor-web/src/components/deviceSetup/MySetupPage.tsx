@@ -33,7 +33,8 @@ export function MySetupPage({ deviceId, deviceName, connected }: {
     let active = true;
     fetchProfile(deviceId).then(
       (next) => { if (active) { setSummary(next); setError(null); } },
-      (caught: unknown) => { if (active) setError({ code: errorCodeOf(caught) ?? null, message: sandboxErrorText(caught) }); },
+      // A failed reload says so; it never keeps showing a setup it could not read.
+      (caught: unknown) => { if (active) { setSummary(null); setError({ code: errorCodeOf(caught) ?? null, message: sandboxErrorText(caught) }); } },
     );
     return () => { active = false; };
   }, [deviceId, revision]);

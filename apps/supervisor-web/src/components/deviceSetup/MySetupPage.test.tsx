@@ -91,3 +91,16 @@ it('says when the device gives no setup', async () => {
   page();
   expect(await screen.findByTestId('my-setup-error')).toHaveTextContent('This device has not given you your own setup.');
 });
+
+it('drops the setup it showed when reading it again fails', async () => {
+  page();
+  expect(await screen.findByTestId('sandbox-signins')).toBeVisible();
+  const { ApiError } = await import('../../lib/api');
+  vi.mocked(deviceRequest).mockImplementation(async (_device, path, init) => {
+    if (path === 'api/profile' && (init as RequestInit | undefined)?.method === 'DELETE') return {};
+    throw new ApiError(503, { code: 'device_offline' as never, message: 'offline' });
+  });
+  fireEvent.click(screen.getByTestId('my-setup-delete-button'));
+  expect(await screen.findByTestId('my-setup-error')).toBeVisible();
+  expect(screen.queryByTestId('sandbox-signins')).toBeNull();
+});

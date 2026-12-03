@@ -66,3 +66,18 @@ it('an edit that narrows the grant sends ownProfile false', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Save permissions' }));
   expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ canCreateThreads: false, ownProfile: false }));
 });
+
+it('lets the owner untick an existing grant\'s own sign-ins when the device check failed', async () => {
+  vi.mocked(deviceOwnProfileSupport).mockRejectedValue(new Error('The device must be online.'));
+  const grant = { id: 'g', deviceId: 'dev', scope: 'device', threadAccess: 'control', workspaceAccess: 'write', canCreateThreads: true, ownProfile: true,
+    label: null, expiresAt: null, targetUsername: 'bob', workspaceId: null, workspaceScope: 'all', workspaceIds: [] } as unknown as RelayAccessGrantDto;
+  const onSave = vi.fn();
+  render(<MemoryRouter><GrantPermissionsDialog busy={false} error={null} grant={grant} onClose={() => {}} onSave={onSave} /></MemoryRouter>);
+  const box = within(screen.getByTestId('share-own-profile')).getByRole('checkbox');
+  await waitFor(() => expect(within(screen.getByTestId('share-own-profile')).getByRole('button', { name: 'Why it is unavailable' })).toBeInTheDocument());
+  expect(box).toBeEnabled();
+  fireEvent.click(box);
+  expect(box).toBeDisabled();
+  fireEvent.click(screen.getByRole('button', { name: 'Save permissions' }));
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ ownProfile: false }));
+});

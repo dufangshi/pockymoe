@@ -11,6 +11,7 @@ import { deleteOwnedProfile, fetchOwnedProfiles, type OwnedProfile } from '../..
 import { sandboxErrorText } from '../../lib/sandboxApi';
 import { GitSummaryFacts } from '../sandboxes/SandboxGitSection';
 import { SetupSection } from './DeviceSetupPanel';
+import { forgetOwnedProfiles } from './ThreadProfile';
 import '../../pages/orgs/orgs.css';
 import '../sandboxes/sandboxes.css';
 import './profiles.css';
@@ -63,7 +64,7 @@ export function PersonalSetupsPanel({ deviceId, connected }: { deviceId: string;
       tone: 'danger',
     })) return;
     setBusy(profile.userId); setRowError(null);
-    try { await deleteOwnedProfile(deviceId, profile.userId, live); reload(); }
+    try { await deleteOwnedProfile(deviceId, profile.userId, live); forgetOwnedProfiles(deviceId); reload(); }
     catch (caught) { setRowError({ userId: profile.userId, message: sandboxErrorText(caught) }); }
     finally { setBusy(null); }
   };

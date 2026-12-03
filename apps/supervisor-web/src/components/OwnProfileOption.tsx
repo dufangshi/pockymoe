@@ -23,7 +23,8 @@ export function OwnProfileOption({ offer, checked, onChange }: {
         aria-describedby={hintId}
         checked={checked}
         className="h-4 w-4 accent-[var(--theme-accent)]"
-        disabled={!offer?.available}
+        // Unticking is always allowed, even when the device could not be asked; ticking needs it.
+        disabled={!offer?.available && !checked}
         onChange={(event) => onChange(event.target.checked)}
         type="checkbox"
       />

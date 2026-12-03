@@ -4069,6 +4069,7 @@ export function ThreadDetailPage() {
     profileUserId: detail?.thread.profileUserId,
     access: relayAccess,
     owner: relayAccess?.kind === 'owner',
+    threadCreatedAt: detail?.thread.createdAt,
   });
   const profileComposer = threadProfileComposer(threadProfile);
   const promptDisabledReason = detail

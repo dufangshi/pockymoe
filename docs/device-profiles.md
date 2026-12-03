@@ -384,7 +384,7 @@ Collaborator access and new threads, the shape that can carry it, and says in
 place that everyone on the device runs as the same user. On a device that is not
 protected with the owner's account key, or whose Supervisor does not list
 `profiles` in `trust.capabilities`, it stays greyed with the reason after it.
-Ticked, the grant is signed as `version: 2` with `ownProfile: true`; otherwise
+It can always be unticked; ticking needs the device's answer. Ticked, the grant is signed as `version: 2` with `ownProfile: true`; otherwise
 it stays `version: 1`. An edit that narrows the grant (read-only, no new
 threads) sends `ownProfile: false`. **Review device grant** adds the line
 **Their own sign-ins: Yes. Not a security boundary.** and the full
@@ -408,8 +408,8 @@ is the setup panel of an org sandbox bound to the [profile routes](#profile-rout
   the repositories the grant reaches.
 - **Delete my setup…** asks first, then `DELETE /api/profile`.
 
-The new-thread form hides Cursor, Copilot and the native Codex and Claude
-runtimes from such a recipient (the device pins a person's thread to the ACP
+The new-thread form draws no harness until it knows who reads it, then hides
+Cursor, Copilot and the native Codex and Claude runtimes from such a recipient (the device pins a person's thread to the ACP
 adapter), and a harness that needs a sign-in links to My setup.
 
 **Personal setups.** The owner's device page, **Access** tab, lists the setups on
@@ -431,7 +431,8 @@ composer says "You are prompting Bob's thread; it runs on Bob's sign-ins."; a
 recipient with a setup driving an owner thread reads that it runs on the device
 owner's sign-ins. The composer is read-only, with the reason, for another
 recipient (`profile_mismatch`) and, the owner included, when the setup is
-disabled or deleted. The device's refusals (`profile_mismatch`,
+disabled or deleted, and for the person themselves once their grant no longer
+gives them the setup. The device's refusals (`profile_mismatch`,
 `profile_disabled`, `profile_launch_unavailable`,
 `profile_harness_unsupported` and the other `profile_*` codes) are shown in
 words wherever they surface.

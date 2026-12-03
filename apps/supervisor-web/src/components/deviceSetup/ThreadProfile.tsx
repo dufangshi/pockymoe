@@ -8,7 +8,8 @@ import { KeyRound } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { mySetupHref } from '../../lib/devicesRoute';
-import { fetchOwnedProfiles, fetchProfile, type OwnedProfile } from '../../lib/profileApi';
+import { fetchRelaySession } from '../../lib/api';
+import { fetchOwnedProfiles, type OwnedProfile } from '../../lib/profileApi';
 import { AnchoredPopover } from '../AnchoredPopover';
 import './profiles.css';
 
@@ -33,19 +34,21 @@ function ownedProfiles(deviceId: string) {
   owned.set(deviceId, { at: Date.now(), value });
   return value;
 }
-// The holder's own user ID per device: it does not change while the page lives.
-const mine = new Map<string, Promise<string | null>>();
-function myProfileUser(deviceId: string) {
-  let value = mine.get(deviceId);
-  if (!value) {
-    value = fetchProfile(deviceId).then((summary) => summary.userId ?? null);
-    mine.set(deviceId, value);
-    value.catch(() => mine.delete(deviceId));
+/** The owner deleted or changed a setup: the next thread page reads the list again. */
+export function forgetOwnedProfiles(deviceId?: string) { if (deviceId) owned.delete(deviceId); else owned.clear(); }
+// The reader's own relay user ID: it does not change while the page lives. It
+// tells a recipient their own thread from another person's, also once their
+// grant no longer gives them a setup (they cannot ask /api/profile then).
+let mine: Promise<string | null> | null = null;
+function myUser() {
+  if (!mine) {
+    mine = fetchRelaySession().then((session) => session.user?.id ?? null);
+    mine.catch(() => { mine = null; });
   }
-  return value.catch(() => null);
+  return mine.catch(() => null);
 }
 /** Tests start from nothing. */
-export function forgetThreadProfiles() { owned.clear(); mine.clear(); }
+export function forgetThreadProfiles() { owned.clear(); mine = null; }
 
 /** Pure: the profile from what the page knows. */
 export function threadProfileFrom(input: {
@@ -53,32 +56,39 @@ export function threadProfileFrom(input: {
   owner: boolean;
   /** The reader's access gives them their own setup here. */
   holder: boolean;
-  /** The holder's own user ID on the device, once known. */
+  /** The reader's own user ID, once known. */
   myUserId: string | null;
   /** The owner's list (`null`: not read or not readable). */
   list: OwnedProfile[] | null;
+  /** When the thread was created: a thread older than the setup belongs to a deleted earlier one. */
+  threadCreatedAt?: string | null | undefined;
 }): ThreadProfile | null {
-  const { profileUserId, owner, holder, myUserId, list } = input;
+  const { profileUserId, owner, holder, myUserId, list, threadCreatedAt } = input;
   if (!profileUserId) return holder && !owner ? { kind: 'owner', holderReading: true } : null;
   if (owner) {
     const entry = list?.find((p) => p.userId === profileUserId);
+    const created = threadCreatedAt ? Date.parse(threadCreatedAt) : NaN;
+    // The list names the setup, not which creation of it the thread belongs to:
+    // only a thread at least as new as the setup is known to run in it.
+    const current = Number.isFinite(created) && entry ? created >= entry.createdAt : false;
     return {
       kind: 'person', driver: 'owner', name: entry?.label ?? null,
-      state: !list ? 'unknown' : !entry ? 'deleted' : entry.state === 'active' && !entry.keyMismatch ? 'active' : 'disabled',
+      state: !list ? 'unknown' : !entry ? 'deleted' : entry.state !== 'active' || entry.keyMismatch ? 'disabled' : current ? 'active' : 'unknown',
     };
   }
-  // A recipient reads it: their own, or another person's they may not drive.
-  if (holder && myUserId === profileUserId) return { kind: 'person', driver: 'holder', name: null, state: 'active' };
   // Not known yet (or not readable): say nothing rather than guess; the device decides anyway.
-  if (holder && myUserId === null) return null;
+  if (myUserId === null) return null;
+  // A recipient's own thread: live while their grant gives them the setup, read-only after.
+  if (myUserId === profileUserId) return { kind: 'person', driver: 'holder', name: null, state: holder ? 'active' : 'disabled' };
   return { kind: 'person', driver: 'other', name: null, state: 'unknown' };
 }
 
-export function useThreadProfile({ deviceId, profileUserId, access, owner }: {
+export function useThreadProfile({ deviceId, profileUserId, access, owner, threadCreatedAt }: {
   deviceId: string | null;
   profileUserId: string | null | undefined;
   access: RelayEffectiveAccessDto | null;
   owner: boolean;
+  threadCreatedAt?: string | null | undefined;
 }): ThreadProfile | null {
   const holder = access?.kind === 'shared' && access.ownProfile === true;
   const [list, setList] = useState<OwnedProfile[] | null>(null);
@@ -92,13 +102,14 @@ export function useThreadProfile({ deviceId, profileUserId, access, owner }: {
   }, [deviceId, owner, profileUserId]);
   useEffect(() => {
     setMyUserId(null);
-    if (!deviceId || !holder || !profileUserId) return;
+    // Any recipient: a holder on an owner thread, or anyone on a person's thread.
+    if (!deviceId || owner || access?.kind !== 'shared' || (!profileUserId && !holder)) return;
     let active = true;
-    void myProfileUser(deviceId).then((value) => { if (active) setMyUserId(value); });
+    void myUser().then((value) => { if (active) setMyUserId(value); });
     return () => { active = false; };
-  }, [deviceId, holder, profileUserId]);
-  return useMemo(() => (deviceId ? threadProfileFrom({ profileUserId, owner, holder, myUserId, list }) : null),
-    [deviceId, profileUserId, owner, holder, myUserId, list]);
+  }, [deviceId, owner, access?.kind, holder, profileUserId]);
+  return useMemo(() => (deviceId ? threadProfileFrom({ profileUserId, owner, holder, myUserId, list, threadCreatedAt }) : null),
+    [deviceId, profileUserId, owner, holder, myUserId, list, threadCreatedAt]);
 }
 
 /** The composer: why it is read-only, and the standing line for a driver who is not the setup's holder. */
@@ -108,6 +119,7 @@ export function threadProfileComposer(profile: ThreadProfile | null): { disabled
   const name = profile.name;
   const say = (named: 'profiles.readOnlyDisabled' | 'profiles.readOnlyDeleted' | 'profiles.readOnlyMismatch' | 'profiles.ownerNotice') =>
     name ? translate(named, { name }) : translate(`${named}Unnamed`);
+  if (profile.driver === 'holder' && profile.state === 'disabled') return { disabledReason: translate('profiles.readOnlyMineDisabled'), notice: null };
   if (profile.state === 'disabled') return { disabledReason: say('profiles.readOnlyDisabled'), notice: null };
   if (profile.state === 'deleted') return { disabledReason: say('profiles.readOnlyDeleted'), notice: null };
   if (profile.driver === 'other') return { disabledReason: say('profiles.readOnlyMismatch'), notice: null };

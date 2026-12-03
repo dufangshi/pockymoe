@@ -171,6 +171,9 @@ export function ThreadCreateForm({
   const [allAgentOptions, setAgentOptions] = useState<ModelOptionDto[]>([]);
   // A recipient whose grant gives them their own sign-ins on this device.
   const [profileHolder, setProfileHolder] = useState(false);
+  // Who reads the form is known: until then the harness list is not drawn,
+  // so a holder never sees harnesses they cannot use, or the owner's sign-in hints.
+  const [accessKnown, setAccessKnown] = useState(false);
   const agentOptions = useMemo(() => (profileHolder ? allAgentOptions.filter(profileHarnessShown) : allAgentOptions), [allAgentOptions, profileHolder]);
   const [models, setModels] = useState<ModelOptionDto[]>([]);
   const [provider, setProvider] = useState<AgentBackendIdDto>(defaultBackend);
@@ -218,13 +221,14 @@ export function ThreadCreateForm({
   const [signInOwner, setSignInOwner] = useState(false);
   useEffect(() => {
     setProfileHolder(false);
-    if (hostScope) { setSignInOwner(false); return; }
-    if (!relayModeActive()) { setSignInOwner(true); return; }
-    if (!routeDeviceId) { setSignInOwner(false); return; }
+    setAccessKnown(false);
+    if (hostScope) { setSignInOwner(false); setAccessKnown(true); return; }
+    if (!relayModeActive()) { setSignInOwner(true); setAccessKnown(true); return; }
+    if (!routeDeviceId) { setSignInOwner(false); setAccessKnown(true); return; }
     let cancelled = false;
     fetchRelayAccess({ deviceId: routeDeviceId }).then(
-      (access) => { if (!cancelled) { setSignInOwner(access.kind === 'owner'); setProfileHolder(access.kind === 'shared' && access.ownProfile === true); } },
-      () => { if (!cancelled) setSignInOwner(false); },
+      (access) => { if (!cancelled) { setSignInOwner(access.kind === 'owner'); setProfileHolder(access.kind === 'shared' && access.ownProfile === true); setAccessKnown(true); } },
+      () => { if (!cancelled) { setSignInOwner(false); setAccessKnown(true); } },
     );
     return () => { cancelled = true; };
   }, [routeDeviceId, Boolean(hostScope)]);
@@ -753,7 +757,8 @@ export function ThreadCreateForm({
       {isAcpAgentSelection ? (
         <fieldset>
           <legend className="host-form-label text-xs font-medium">{translate("workbench.agent")}</legend>
-          {protocolAware ? (
+          {!accessKnown ? <div className="product-skeleton mt-2 h-24 w-full rounded-lg" role="status" aria-busy="true" data-testid="thread-create-agents-loading" /> : null}
+          {accessKnown && protocolAware ? (
             <div className="mt-2 flex min-w-0 items-center gap-2">
               <div aria-label={translate("workbench.agent")} className="product-segmented !grid min-w-0 flex-1 grid-cols-3 sm:!flex" role="radiogroup">
                 {[...nativeAgents.map((entry) => ({ value: entry.model, label: entry.displayName })), { value: ACP_GROUP, label: translate("workbench.acpAgentGroup") }].map((choice) => (
@@ -777,7 +782,7 @@ export function ThreadCreateForm({
                 : null}
             </div>
           ) : null}
-          {agentGroup === ACP_GROUP ? <div
+          {accessKnown && agentGroup === ACP_GROUP ? <div
             className={`mt-2 ${compact ? 'max-h-32' : 'max-h-64'} divide-y divide-[var(--theme-border)] overflow-y-auto overscroll-contain rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface)]`}
             role="radiogroup"
             aria-label={translate(protocolAware ? "workbench.acpAgentGroup" : "workbench.agent")}

@@ -1345,7 +1345,8 @@ export function ShareDeviceDialog({
       workspaceAccess,
       canCreateThreads,
       // Signed into a version 2 grant only when ticked (docs/device-profiles.md).
-      ...ownProfileField({ scope: 'device', threadAccess, canCreateThreads, ownProfile }),
+      // A new share gives it only on a device that can.
+      ...ownProfileField({ scope: 'device', threadAccess, canCreateThreads, ownProfile: ownProfile && ownProfileOffer?.available === true }),
     });
   }
 
