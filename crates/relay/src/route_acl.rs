@@ -12,6 +12,11 @@ pub(crate) fn access_allows(access: &EffectiveAccess, method: &Method, path: &st
     if access.kind == "sandbox" {
         return crate::sandboxes::path_allowed(method.as_str(), path);
     }
+    // Profile routes act on the caller's own profile: the owner's, or the one
+    // an `ownProfile` grant gives (docs/account-key-trust.md#grant-values).
+    if pockymoe_protocol::access::profile_route(path) {
+        return access.kind == "owner" || (access.kind == "shared" && access.own_profile);
+    }
     pockymoe_protocol::access::access_allows(access, method.as_str(), path)
 }
 
@@ -294,6 +299,7 @@ mod tests {
             workspace_ids: Vec::new(),
             can_create_threads: false,
             project_id: None,
+            own_profile: false,
         };
         assert!(!access_allows(&access, &Method::GET, "/api/transport/key"));
         let mut device_access = access.clone();

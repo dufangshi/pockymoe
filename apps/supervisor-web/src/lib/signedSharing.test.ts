@@ -141,6 +141,48 @@ describe('signed grant sharing', () => {
     await expect(sharingMutation('grant', 'create', undefined, async () => ({ id: row.id }), chosen)).rejects.toThrow(/rolled back/);
     expect(state.request.mock.calls.some((c) => c[1]?.method === 'PUT')).toBe(false);
   });
+  it('signs ownProfile only in a version 2 grant record and compares it with the device', async () => {
+    const profileRow = {
+      ...row, threadId: null, workspaceId: null, scope: 'device', workspaceScope: 'all', workspaceIds: [],
+      threadAccess: 'control', workspaceAccess: 'write', canCreateThreads: true, ownProfile: true,
+    } as unknown as RelayAccessGrantDto;
+    const signed = grantForRow('grant', profileRow, account, 'profile');
+    expect(signed).toMatchObject({ version: 2, ownProfile: true });
+    // Without the field the record keeps its exact version 1 shape.
+    const plain = grantForRow('grant', { ...profileRow, ownProfile: false }, account, 'profile');
+    expect(plain.version).toBe(1);
+    expect('ownProfile' in plain).toBe(false);
+    // A share never carries it, whatever the row says.
+    const share = grantForRow('share', { ...row, ownProfile: true } as unknown as RelaySessionShareDto, account, 'share');
+    expect([share.version, 'ownProfile' in share]).toEqual([1, false]);
+    // A device holding the grant without the field has old permissions.
+    expect(reconcileGrants([{ kind: 'grant', row: profileRow, account }], [plain])[0]?.state).toBe('different');
+    expect(reconcileGrants([{ kind: 'grant', row: profileRow, account }], [signed])[0]?.state).toBe('active');
+
+    current = profileRow;
+    const chosen = {
+      targetIdentifier: 'Recipient', deviceId: 'device', scope: 'device' as const, workspaceScope: 'all' as const,
+      workspaceIds: [], threadAccess: 'control' as const, workspaceAccess: 'write' as const, canCreateThreads: true,
+    };
+    await sharingMutation('grant', 'create', undefined, async () => ({ id: row.id }), { ...chosen, ownProfile: true });
+    const put = state.request.mock.calls.find((c) => c[1]?.method === 'PUT')!;
+    expect(JSON.parse(put[1].body)).toMatchObject({ version: 2, ownProfile: true, relayRef: { kind: 'grant', id: 'row' } });
+    // A relay row that adds a profile the dialog did not ask for is never signed.
+    state.request.mockClear();
+    await expect(sharingMutation('grant', 'create', undefined, async () => ({ id: row.id }), chosen)).rejects.toThrow(/rolled back/);
+    expect(state.request.mock.calls.some((c) => c[1]?.method === 'PUT')).toBe(false);
+    // Turning the profile off is a permission edit that signs a version 1 record.
+    state.request.mockClear();
+    current = { ...profileRow, ownProfile: false } as RelayAccessGrantDto;
+    const server = state.request.getMockImplementation()!;
+    state.request.mockImplementation(async (path, ...args) =>
+      path === 'api/transport/grants' ? { grants: [signed] } : server(path, ...args));
+    await sharingMutation('grant', 'edit', row.id, async () => ({ id: row.id }),
+      { ...sharingEditInput('grant', profileRow), ownProfile: false });
+    const edit = state.request.mock.calls.find((c) => c[1]?.method === 'PUT')!;
+    const record = JSON.parse(edit[1].body);
+    expect([record.grantId, record.version, 'ownProfile' in record]).toEqual(['profile', 1, false]);
+  });
   it.each(['share', 'grant'] as const)(
     'rolls back a new %s row on device failure and requires a recipient account key',
     async (kind) => {
