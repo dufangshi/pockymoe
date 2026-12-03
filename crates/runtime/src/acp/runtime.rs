@@ -77,12 +77,6 @@ mod profile_launch_tests;
 #[path = "effort_tests.rs"]
 mod effort_tests;
 
-#[path = "isolated_claude.rs"]
-pub(crate) mod isolated_claude;
-
-#[path = "isolated_capabilities.rs"]
-pub(crate) mod isolated_capabilities;
-
 /// How often a turn polls native transcripts (usage, background tasks and
 /// completed queued commands). Every loop wake re-arms the turn's 250 ms
 /// settle and 500 ms process checks, so this must stay well above both.
@@ -129,7 +123,6 @@ enum TurnOutcome {
 
 struct LiveSession {
     process: Arc<AcpProcess>,
-    isolated_claude: Option<isolated_claude::Route>,
     codex_bridge: Option<Arc<super::codex_bridge::CodexBridge>>,
     antigravity_data_dir: Option<PathBuf>,
     dsh: Option<Arc<super::deepseek::Bridge>>,
@@ -212,117 +205,36 @@ struct Inner {
     effort_probes: std::sync::Mutex<HashMap<String, HashSet<String>>>,
 }
 
-/// The person's profile a host launch from this task runs in. An isolated
-/// environment's mounts decide its sign-ins instead.
+/// The person's profile a launch from this task runs in.
 pub(crate) fn host_profile() -> Option<crate::profile_launch::LaunchProfile> {
-    crate::interaction::launch_profile().filter(|_| crate::execution::current().is_none())
+    crate::interaction::launch_profile()
 }
 /// Health, sign-in errors, models and learned capabilities are kept per
-/// environment and per profile: a profile's Codex can have another plan.
+/// profile: a profile's Codex can have another plan.
 fn agent_cache_key(agent: &str) -> String {
-    match (crate::execution::current(), host_profile()) {
-        (Some(c), _) => format!("{agent}@{}/{}", c.environment_id, c.generation),
-        (None, Some(profile)) => {
-            format!("{agent}#{}", crate::profiles::profile_id(&profile.user_id))
-        }
-        (None, None) => agent.into(),
+    match crate::interaction::launch_profile() {
+        Some(profile) => format!("{agent}#{}", crate::profiles::profile_id(&profile.user_id)),
+        None => agent.into(),
     }
 }
-fn process_context_matches(process: &AcpProcess) -> bool {
-    let same_profile =
-        host_profile().map(|p| p.user_id) == process.profile.as_ref().map(|p| p.0.clone());
-    same_profile
-        && match (crate::execution::current(), &process.execution) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.environment_id == b.environment_id && a.generation == b.generation
-            }
-            _ => false,
-        }
+/// A live process serves only threads of the profile it was started in.
+fn process_profile_matches(process: &AcpProcess) -> bool {
+    crate::interaction::launch_profile().map(|p| p.user_id)
+        == process.profile.as_ref().map(|p| p.0.clone())
 }
 fn process_session_id(live: &LiveSession) -> String {
-    match &live.process.execution {
-        Some(c) => format!(
-            "{}::env/{}/{}/{}",
-            live.adapter_id, c.environment_id, c.generation, live.session_id
-        ),
-        None => format!("{}::{}", live.adapter_id, live.session_id),
-    }
+    format!("{}::{}", live.adapter_id, live.session_id)
 }
 
 pub(crate) fn resume_session_identity(
     session: &str,
     default_agent: &str,
-    environment: Option<(&str, u64)>,
 ) -> Result<(String, String, String)> {
-    let (agent, scoped) = session
+    let (agent, raw) = session
         .split_once("::")
         .filter(|(agent, raw)| !agent.is_empty() && !raw.is_empty())
         .unwrap_or((default_agent, session));
-    let raw = if let Some(reference) = scoped.strip_prefix("env/") {
-        let mut parts = reference.splitn(3, '/');
-        let original_environment = parts
-            .next()
-            .context("invalid environment session identity")?;
-        let generation: u64 = parts
-            .next()
-            .context("invalid environment session identity")?
-            .parse()?;
-        let raw = parts
-            .next()
-            .filter(|raw| !raw.is_empty())
-            .context("invalid environment session identity")?;
-        ensure!(
-            environment
-                .is_some_and(|(id, current)| id == original_environment && generation <= current),
-            "environment_session_context_mismatch"
-        );
-        raw
-    } else {
-        ensure!(
-            environment.is_none(),
-            "environment_session_context_mismatch"
-        );
-        scoped
-    };
-    let canonical = match environment {
-        Some((id, generation)) => format!("{agent}::env/{id}/{generation}/{raw}"),
-        None => format!("{agent}::{raw}"),
-    };
-    Ok((agent.into(), raw.into(), canonical))
-}
-
-#[cfg(test)]
-mod environment_resume_tests {
-    use super::resume_session_identity;
-    #[test]
-    fn old_native_state_resumes_only_in_the_same_environment_and_current_generation() {
-        let old = "custom::env/owned/3/native-state";
-        let (agent, native, current) =
-            resume_session_identity(old, "codex", Some(("owned", 4))).unwrap();
-        assert_eq!(
-            (agent.as_str(), native.as_str(), current.as_str()),
-            ("custom", "native-state", "custom::env/owned/4/native-state")
-        );
-        assert!(resume_session_identity(old, "codex", None).is_err());
-        assert!(resume_session_identity(old, "codex", Some(("other", 4))).is_err());
-        assert!(resume_session_identity(old, "codex", Some(("owned", 2))).is_err());
-        assert!(
-            resume_session_identity("custom::native-state", "codex", Some(("owned", 4))).is_err()
-        );
-        assert!(resume_session_identity(
-            "custom::env/owned/invalid/native",
-            "codex",
-            Some(("owned", 4))
-        )
-        .is_err());
-        assert_eq!(
-            resume_session_identity("custom::native-state", "codex", None)
-                .unwrap()
-                .2,
-            "custom::native-state"
-        );
-    }
+    Ok((agent.into(), raw.into(), format!("{agent}::{raw}")))
 }
 
 pub struct AcpRuntime {
@@ -531,9 +443,6 @@ impl AcpRuntime {
     /// Learns the efforts of models no session has shown yet, in a probe session
     /// of its own; the next model list carries them.
     fn probe_efforts_in_background(&self, def: &AcpAgentDef, cwd: &str, models: &[ModelOptionDto]) {
-        if crate::execution::current().is_some() {
-            return;
-        }
         let unprobed = self.claim_unprobed(&def.id, models);
         if unprobed.is_empty() {
             return;
@@ -581,13 +490,7 @@ impl AcpRuntime {
     }
 
     fn scoped_id(agent_id: &str, session_id: &str) -> String {
-        match crate::execution::current() {
-            Some(c) => format!(
-                "{agent_id}::env/{}/{}/{session_id}",
-                c.environment_id, c.generation
-            ),
-            None => format!("{agent_id}::{session_id}"),
-        }
+        format!("{agent_id}::{session_id}")
     }
 
     async fn spawn_session(
@@ -627,34 +530,13 @@ impl AcpRuntime {
         let cwd = harness_cwd(cwd);
         let cwd = cwd.as_ref();
         let yolo = policy.auto_approve();
-        let isolated = crate::execution::current().is_some();
-        if isolated {
-            anyhow::ensure!(
-                matches!(
-                    def.id.as_str(),
-                    "codex" | "claude" | "antigravity" | "custom"
-                ),
-                "unsupported_isolated_harness: {}",
-                def.id
-            );
-        }
-        if !isolated {
-            super::dependencies::ensure(def, false).await?;
-        }
-        let availability = if isolated {
-            "ready"
-        } else {
-            classify_availability(def)
-        };
+        super::dependencies::ensure(def, false).await?;
+        let availability = classify_availability(def);
         if availability != "ready" {
             bail!("{} is not available ({availability})", def.display_name);
         }
         let adapter = adapter_for(&def.id);
-        let mut extra_env = if isolated {
-            crate::execution::isolated_harness_environment(&def.id)?
-        } else {
-            self.launch_environment(def)
-        };
+        let mut extra_env = self.launch_environment(def);
         let mut upstream_revision = None;
         // The owner's upstreams configure the owner's harness homes; a
         // profile's harness reads its own settings.
@@ -669,7 +551,7 @@ impl AcpRuntime {
                 }
             }
         }
-        let codex_bridge = if def.id == "codex" && !isolated {
+        let codex_bridge = if def.id == "codex" {
             Some(Arc::new(
                 super::codex_bridge::CodexBridge::new(
                     &def.base_command,
@@ -685,22 +567,14 @@ impl AcpRuntime {
         } else {
             None
         };
-        let mut server_command = if isolated {
-            match def.id.as_str() {
-                "codex" => "codex-acp".into(),
-                "claude" => "claude-agent-acp".into(),
-                _ => agent_server_command(def, yolo),
-            }
-        } else {
-            agent_server_command(def, yolo)
-        };
+        let mut server_command = agent_server_command(def, yolo);
         let inspection = self
             .inner
             .inspection
             .read()
             .unwrap()
             .clone()
-            .filter(|s| s.enabled() && !isolated);
+            .filter(|s| s.enabled());
         if let Some(state) = &inspection {
             if matches!(def.id.as_str(), "codex" | "claude" | "deepseek") {
                 extra_env.push(("POCKYMOE_CONTEXT_INSPECTION", "1".into()));
@@ -778,18 +652,6 @@ impl AcpRuntime {
                 }),
             )
             .await?;
-        let isolated_claude = if isolated && def.id == "claude" {
-            Some(isolated_claude::Route::verified(&init, &extra_env)?)
-        } else {
-            None
-        };
-        if isolated
-            && extra_env
-                .iter()
-                .any(|(k, v)| *k == "POCKYMOE_ENV_CODEX_NATIVE" && v == "1")
-        {
-            ensure!(init["agentInfo"]["name"].as_str()==Some("@agentclientprotocol/codex-acp") && init["agentInfo"]["version"].as_str()==Some("2.5.0"),"unsupported_environment_codex_adapter: native file authentication requires codex-acp 2.5.0 / Codex 0.167.0");
-        }
         let mut negotiated = negotiate(&init);
         if codex_bridge.is_some() {
             negotiated.fork = true;
@@ -810,7 +672,6 @@ impl AcpRuntime {
         if let Some(info) = &harness_info {
             super::deepseek::patch_capabilities(&mut caps, info, &Value::Null);
         }
-        isolated_capabilities::restrict(&mut caps, isolated);
         let toolbox = adapter.toolbox_items(&caps, &negotiated);
         negotiated.compact = caps.turns.compact;
         negotiated.fork = caps.branching.fork;
@@ -833,10 +694,7 @@ impl AcpRuntime {
             updates_rx,
             requests_rx,
         );
-        let load_meta = match &isolated_claude {
-            Some(route) => route.pin(adapter.session_load_meta())?,
-            None => adapter.session_load_meta(),
-        };
+        let load_meta = adapter.session_load_meta();
         let raw_session = if let Some(existing) = load_id {
             if negotiated.load_session {
                 process
@@ -844,16 +702,14 @@ impl AcpRuntime {
                         "session/load",
                         json!({ "sessionId": existing, "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated), "_meta": load_meta }),
                     )
-                    .await
-                    .map_err(|error| isolated_claude::startup_error(error, isolated_claude.is_some()))?
+                    .await?
             } else if negotiated.resume {
                 process
                     .request(
                         "session/resume",
                         json!({ "sessionId": existing, "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated), "_meta": load_meta }),
                     )
-                    .await
-                    .map_err(|error| isolated_claude::startup_error(error, isolated_claude.is_some()))?
+                    .await?
             } else {
                 bail!("ACP agent does not support session/load or session/resume");
             }
@@ -865,16 +721,12 @@ impl AcpRuntime {
                     meta[key] = value.clone();
                 }
             }
-            if let Some(route) = &isolated_claude {
-                meta = route.pin(meta)?;
-            }
             process
                 .request(
                     "session/new",
                     json!({ "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated), "_meta": meta }),
                 )
-                .await
-                .map_err(|error| isolated_claude::startup_error(error, isolated_claude.is_some()))?
+                .await?
         };
         let session_id = raw_session
             .get("sessionId")
@@ -884,7 +736,7 @@ impl AcpRuntime {
         if session_id.is_empty() {
             bail!("ACP session id missing");
         }
-        if !isolated && def.id == "antigravity" {
+        if def.id == "antigravity" {
             if let Some(auth) = self.inner.antigravity_auth.read().unwrap().as_ref() {
                 if auth.enabled() {
                     if auth.token_file_present() {
@@ -986,7 +838,7 @@ impl AcpRuntime {
                     })
                     .flatten()
             });
-        let antigravity_data_dir = (def.id == "antigravity" && !isolated).then(|| {
+        let antigravity_data_dir = (def.id == "antigravity").then(|| {
             let home = extra_env
                 .iter()
                 .rev()
@@ -997,7 +849,6 @@ impl AcpRuntime {
         });
         let mut live = LiveSession {
             process,
-            isolated_claude,
             codex_bridge,
             antigravity_data_dir,
             dsh,
@@ -1264,7 +1115,7 @@ impl AcpRuntime {
             let sessions = self.inner.sessions.lock().await;
             let mut first = None;
             for session in sessions.values().filter(|session| {
-                session.adapter_id == agent_id && process_context_matches(&session.process)
+                session.adapter_id == agent_id && process_profile_matches(&session.process)
             }) {
                 // Every session shows the efforts of the model it is on now.
                 self.learn_efforts(agent_id, &session.config_options);
@@ -1307,7 +1158,7 @@ impl AcpRuntime {
             .await
             .values_mut()
             .find(|session| {
-                session.adapter_id == agent_id && process_context_matches(&session.process)
+                session.adapter_id == agent_id && process_profile_matches(&session.process)
             })
         {
             live.harness_models = models.clone();
@@ -1412,10 +1263,6 @@ impl AcpRuntime {
                         tracing::warn!(%error, "codex-acp model inventory refresh failed");
                     }
                 }
-                let isolated_claude_model = live.isolated_claude.is_some() && config_id == "model";
-                if isolated_claude_model {
-                    isolated_claude::require_model(&live.config_options, &value)?;
-                }
                 let response = process
                     .request(
                         "session/set_config_option",
@@ -1425,12 +1272,7 @@ impl AcpRuntime {
                             "value": value
                         }),
                     )
-                    .await;
-                let response = if isolated_claude_model {
-                    response.map_err(|_| anyhow!("unsupported_environment_claude_model: the adapter did not accept the requested model; select an advertised model"))?
-                } else {
-                    response?
-                };
+                    .await?;
                 if live.adapter_id == "grok" && config_id == "reasoning_effort" {
                     let actual = response["configOptions"]
                         .as_array()
@@ -1542,10 +1384,6 @@ impl AcpRuntime {
                 }
             }
             SessionSettingOp::LoadWithMeta { meta } => {
-                let meta = match &live.isolated_claude {
-                    Some(route) => route.pin(meta)?,
-                    None => meta,
-                };
                 let response = process
                     .request(
                         "session/load",
@@ -1596,11 +1434,6 @@ impl AcpRuntime {
             Self::store_dsh_session(live, &state);
             return Ok(());
         }
-        let claude_mode = if live.isolated_claude.is_some() {
-            isolated_claude::product_mode(&live.available_modes, &policy)?
-        } else {
-            None
-        };
         // Plan is a separate setting for some harnesses (codex-acp): the
         // permission mode then follows the sandbox alone, and Plan Mode is set
         // through that harness's collaboration option.
@@ -1615,9 +1448,7 @@ impl AcpRuntime {
         } else {
             policy.clone()
         };
-        if let Some(mode_id) =
-            claude_mode.or_else(|| resolve_mode(&live.available_modes, &mode_policy))
-        {
+        if let Some(mode_id) = resolve_mode(&live.available_modes, &mode_policy) {
             if live.current_mode_id.as_deref() != Some(mode_id.as_str()) {
                 Self::apply_setting_op(process, live, SessionSettingOp::SetMode { mode_id })
                     .await?;
@@ -2239,7 +2070,6 @@ impl AgentRuntime for AcpRuntime {
                     super::deepseek::patch_capabilities(&mut caps, info, &live.dsh_session);
                 }
                 apply_config_option_caps(&mut caps, &live.config_options);
-                isolated_capabilities::restrict(&mut caps, live.process.execution.is_some());
                 return caps;
             }
         }
@@ -2348,29 +2178,6 @@ impl AgentRuntime for AcpRuntime {
             Ok(def) => def,
             Err(_) => return Ok(default_model_stub(agent_id.or(self.bound_agent.as_deref()))),
         };
-        if crate::execution::current().is_some() {
-            crate::execution::current().unwrap().checked()?;
-            anyhow::ensure!(
-                matches!(
-                    def.id.as_str(),
-                    "codex" | "claude" | "antigravity" | "custom"
-                ),
-                "unsupported_isolated_harness: {}",
-                def.id
-            );
-            if let Some((models, _)) = self.live_models(&def.id).await {
-                if !models.is_empty() {
-                    return Ok(models);
-                }
-            }
-            if let Some(cwd) = cwd {
-                let models = self.probe_models(&def, cwd).await?;
-                if !models.is_empty() {
-                    return Ok(models);
-                }
-            }
-            return Ok(default_model_stub(Some(&def.id)));
-        }
         // DSH's own ACP options name its models (`["provider","model"]`) and
         // already reflect an applied upstream; plain catalog ids are not values.
         let upstreams = self.upstreams.as_ref().filter(|_| def.id != "deepseek");
@@ -2497,18 +2304,11 @@ impl AgentRuntime for AcpRuntime {
             .map(str::to_string)
             .or_else(|| self.bound_agent.clone())
             .unwrap_or_else(|| "acp".into());
-        let availability = if crate::execution::current().is_some() {
-            if self.inner.health.lock().unwrap().get(&agent_cache_key(&id)) == Some(&None) {
-                "ready"
-            } else {
-                "environment_unverified"
-            }
-        } else {
-            self.agent_def(Some(&id))
-                .ok()
-                .map(|def| classify_availability(&def))
-                .unwrap_or("base_missing")
-        };
+        let availability = self
+            .agent_def(Some(&id))
+            .ok()
+            .map(|def| classify_availability(&def))
+            .unwrap_or("base_missing");
         let effective = if availability == "ready" {
             Some(self.caps_for(Some(&id)).await)
         } else {
@@ -2554,7 +2354,6 @@ impl AgentRuntime for AcpRuntime {
                 super::deepseek::patch_capabilities(&mut caps, info, &live.dsh_session);
             }
             apply_config_option_caps(&mut caps, &live.config_options);
-            isolated_capabilities::restrict(&mut caps, live.process.execution.is_some());
             snapshot.toolbox_items = adapter.toolbox_items(&caps, &negotiated);
             snapshot.effective_capabilities = Some(caps);
             let prompt_capabilities = json!({"image": live.negotiated.image});
@@ -2613,7 +2412,7 @@ impl AgentRuntime for AcpRuntime {
                     return Err(error);
                 }
             } else {
-                let result = Self::apply_setting_op(
+                let _ = Self::apply_setting_op(
                     &live.process.clone(),
                     &mut live,
                     SessionSettingOp::SetConfig {
@@ -2622,10 +2421,6 @@ impl AgentRuntime for AcpRuntime {
                     },
                 )
                 .await;
-                if live.isolated_claude.is_some() && result.is_err() {
-                    let _ = live.process.shutdown().await;
-                    bail!("unsupported_environment_claude_model: the adapter did not accept the requested model; select an advertised model");
-                }
                 live.model = Some(input.model.clone());
             }
         }
@@ -2687,17 +2482,8 @@ impl AgentRuntime for AcpRuntime {
         cwd: Option<&str>,
         settings: SessionSettings,
     ) -> Result<StartSessionResult> {
-        let context = crate::execution::current();
-        if let Some(context) = &context {
-            context.checked()?;
-        }
-        let (agent_id, raw, canonical) = resume_session_identity(
-            session_id,
-            self.bound_agent.as_deref().unwrap_or("codex"),
-            context
-                .as_ref()
-                .map(|context| (context.environment_id.as_str(), context.generation)),
-        )?;
+        let (agent_id, raw, canonical) =
+            resume_session_identity(session_id, self.bound_agent.as_deref().unwrap_or("codex"))?;
         let _lifecycle = self.inner.lifecycle.lock().await;
         let old_process = {
             let mut sessions = self.inner.sessions.lock().await;
@@ -2707,7 +2493,7 @@ impl AgentRuntime for AcpRuntime {
                 .cloned();
             if let Some(existing) = existing {
                 let live = &sessions[&existing];
-                if process_context_matches(&live.process)
+                if process_profile_matches(&live.process)
                     && cli_context_matches(&live.process.cli_env)
                     && (live.active.is_some()
                         || !matches!(live.adapter_id.as_str(), "codex" | "claude" | "deepseek")
@@ -3125,10 +2911,9 @@ impl AgentRuntime for AcpRuntime {
         let mut adapter_usage = super::usage::AdapterUsageAccumulator::default();
         let mut prompt_usage = super::usage::PromptUsageAccumulator::default();
         let mut next_prompt_seq = 1u64;
-        let host_state = process.execution.is_none();
-        let mut usage_reader = (adapter_id == "codex" && host_state)
-            .then(|| super::usage::CodexUsageReader::new(&session_id));
-        let mut claude_usage_reader = (adapter_id == "claude" && host_state)
+        let mut usage_reader =
+            (adapter_id == "codex").then(|| super::usage::CodexUsageReader::new(&session_id));
+        let mut claude_usage_reader = (adapter_id == "claude")
             .then(|| super::claude_usage::ClaudeUsageReader::new(&session_id));
         if let Some(reader) = claude_usage_reader
             .as_mut()
@@ -3146,7 +2931,7 @@ impl AgentRuntime for AcpRuntime {
             .read()
             .unwrap()
             .clone()
-            .filter(|_| !input.hidden && host_state);
+            .filter(|_| !input.hidden);
         let claude_step_context = adapter_id == "claude"
             && process.context_inspection
             && inspection.as_ref().is_some_and(|state| state.enabled());
@@ -4062,10 +3847,6 @@ impl AgentRuntime for AcpRuntime {
             if live.active.is_some() {
                 bail!("conflict: Cannot fork an active turn.");
             }
-            ensure!(
-                live.isolated_claude.is_none(),
-                "unsupported_environment_fork: create a child thread to retain isolation"
-            );
             if !live.negotiated.fork {
                 if live.adapter_id == "antigravity" {
                     bail!(
@@ -4212,7 +3993,6 @@ impl AgentRuntime for AcpRuntime {
             scoped.clone(),
             LiveSession {
                 process,
-                isolated_claude: None,
                 codex_bridge,
                 antigravity_data_dir,
                 dsh: None,
@@ -5279,10 +5059,7 @@ async fn handle_agent_request(
 ) -> Result<()> {
     crate::execution::host_process::scope(
         process.host_guard.clone(),
-        crate::execution::scope(
-            process.execution.clone(),
-            handle_agent_request_unscoped(inner, process, req_id, method, params),
-        ),
+        handle_agent_request_unscoped(inner, process, req_id, method, params),
     )
     .await
 }
@@ -5386,18 +5163,12 @@ async fn handle_agent_request_unscoped(
         }
         "fs/read_text_file" => {
             let path = params.get("path").and_then(Value::as_str).unwrap_or("");
-            let content = if let Some(value) =
-                crate::execution::file_request("readText", &cwd, path, json!({}))?
-            {
-                value["content"].as_str().unwrap_or("").to_string()
+            let content = tokio::fs::read_to_string(if PathBuf::from(path).is_absolute() {
+                PathBuf::from(path)
             } else {
-                tokio::fs::read_to_string(if PathBuf::from(path).is_absolute() {
-                    PathBuf::from(path)
-                } else {
-                    cwd.join(path)
-                })
-                .await?
-            };
+                cwd.join(path)
+            })
+            .await?;
             process
                 .respond(req_id, json!({ "content": content }))
                 .await?;

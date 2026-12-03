@@ -174,8 +174,7 @@ thread, so only the device's owner can open it. The Web shows it with
 `EmbeddedPreview`. The route is owner-only whatever a share or grant allows
 (`terminal_route`): a panel serves a local application that can be a shell.
 It answers 409 with a code when the panel cannot open: `panel_disabled` (the
-plugin is off for the thread), `panel_environment` (the thread runs in an
-isolated environment; panel services run on the device), `panel_needs_relay`
+plugin is off for the thread), `panel_needs_relay`
 (no Relay preview gateway), `panel_not_installed`, `panel_installing`.
 
 Panels follow the same resolved state as everything else here: the device

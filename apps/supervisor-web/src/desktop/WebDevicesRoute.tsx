@@ -39,12 +39,12 @@ function StandaloneWebDevicesRoute() {
     let cancelled = false, created: DesktopIndexStore | undefined;
     if (mobile) {
       // Signed out: the host's index never arrives; send the reader to sign in.
-      void fetchRelaySession().then(session => { if (!cancelled && (!session.authenticated || !session.user)) setSignedOut(true); }).catch(() => { if (!cancelled) setSignedOut(true); });
+      void fetchRelaySession().then(session => { if (!cancelled && (!session.authenticated || !session.user || session.user.role === 'admin')) setSignedOut(true); }).catch(() => { if (!cancelled) setSignedOut(true); });
       return () => { cancelled = true; };
     }
     void (async () => {
       const session = await fetchRelaySession();
-      if (!session.authenticated || !session.user) throw new Error('signed out');
+      if (!session.authenticated || !session.user || session.user.role === 'admin') throw new Error('signed out');
       created = new DesktopIndexStore(session.user.id); await created.hydrate();
       if (cancelled) return;
       setStore(created); created.start();

@@ -1,22 +1,21 @@
-//! Provider-level lifecycle of org sandboxes on Dokploy (design #194 §3, §4).
+//! Provider-level lifecycle of persistent Dokploy sandboxes (both standalone
+//! owner sandboxes without an Org, and Org-managed sandboxes).
 //!
-//! A sandbox is a full, networked Supervisor with its own named volumes and its
-//! own relay identity. It shares the Dokploy client, the connection store and
-//! the limit validators with execution environments, but none of their
-//! fencing, same-storage proofs or local Docker inspection: the container may
-//! run on a remote Dokploy server. Records live in the environments sidecar
-//! (`Store::sandboxes`) under the same process lock and atomic replacement.
-//! Each sandbox has its own operation lock, so a slow deploy blocks neither
-//! environments nor other sandboxes. Every cross-record rule (budget,
-//! connection purpose, identity) is checked inside the atomic store write that
-//! depends on it, so concurrent operations cannot both pass it.
+//! Each sandbox is a full, persistent Linux container (`container-run`,
+//! `restart: unless-stopped`, fixed container name `pmsbx-<id>`, `state` &
+//! `work` named volumes) running its own independent Pockymoe Supervisor.
+//! Host Supervisor restarts/upgrades NEVER interrupt, stop, or rebuild running
+//! sandboxes.
 //!
-//! Authorization (who may create, start, reassign, …) is the caller's job.
-//! This module never returns the relay token or the enrolment secret except
-//! through [`SandboxManager::enrollment_secret`], which the caller must gate.
+//! Records live in the private Dokploy sidecar (`Store::sandboxes`) under a
+//! process lock and atomic replacement. Each sandbox has its own operation
+//! lock, so a slow deploy never blocks other sandboxes.
+//!
+//! Authorization is the caller's job. This module never returns relay tokens or
+//! enrollment secrets except through [`SandboxManager::enrollment_secret`].
 mod compose;
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
@@ -29,8 +28,8 @@ use crate::dokploy::{
     ServiceNetwork,
 };
 use crate::environment::{
-    public_error, validate_limits, validate_worker_image, ConnectionRecord, EnvironmentManager,
-    Store,
+    public_error, sign_in, validate_limits, validate_worker_image, ConnectionRecord,
+    EnvironmentManager, Store,
 };
 
 fn now() -> String {
@@ -39,7 +38,9 @@ fn now() -> String {
 
 const DEPLOY_TIMEOUT: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(500);
-const DESCRIPTION: &str = "Pockymoe org sandbox; state and repositories are named volumes";
+const ORG_DESCRIPTION: &str = "Pockymoe org sandbox; state and repositories are named volumes";
+const STANDALONE_DESCRIPTION: &str =
+    "Pockymoe persistent sandbox; state and repositories are named volumes";
 const NETWORK: ServiceNetwork<'static> = ServiceNetwork {
     service_name: compose::SERVICE,
     // The sandbox gets its own bridge with outbound access, never Dokploy's
@@ -92,7 +93,21 @@ pub fn image_allowed(image: &str, connection: &EnvironmentConnectionDto) -> bool
             .any(|allowed| allowed == repository)
 }
 
-/// Private record in the environments sidecar. Secrets stay here.
+/// Optional Relay bootstrap credentials for a standalone persistent sandbox.
+/// Stored only in the private sidecar; never serialized into responses.
+#[derive(Clone, Default, Serialize, Deserialize)]
+struct StandaloneDeployment {
+    #[serde(default)]
+    relay_server_url: Option<String>,
+    #[serde(default)]
+    relay_agent_token: Option<String>,
+    #[serde(default)]
+    web_origin: Option<String>,
+    #[serde(default)]
+    account_key: Option<String>,
+}
+
+/// Private record in the Dokploy sidecar. Secrets stay here.
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct SandboxResource {
     pub(crate) dto: SandboxResourceDto,
@@ -108,10 +123,20 @@ pub(crate) struct SandboxResource {
     /// Counts against the budget: running, or a provider outcome is uncertain.
     #[serde(default)]
     resource_active: bool,
-    /// Cleared on delete.
+    /// Cleared on delete (Org sandboxes).
     #[serde(default)]
     deployment: Option<SandboxDeploymentInput>,
-    /// Escrowed until the assignee's browser has enrolled the device.
+    /// Cleared on delete (Standalone sandboxes).
+    #[serde(default)]
+    standalone: Option<StandaloneDeployment>,
+    /// Optional validated host bind mounts (sign-ins & allowedRoots dirs).
+    #[serde(default)]
+    bind_mounts: Vec<compose::SandboxBindMount>,
+    /// Non-secret container env vars pointing to mounted sign-in paths.
+    #[serde(default)]
+    sign_in_env: BTreeMap<String, String>,
+    /// Escrowed until the assignee's browser has enrolled the device (org), or
+    /// until the first successful start (standalone).
     #[serde(default)]
     enroll_secret: Option<String>,
 }
@@ -158,6 +183,14 @@ impl SandboxManager {
         Ok(self.record(id)?.dto)
     }
 
+    /// The owner's standalone sandbox. Org sandboxes answer "not found" here:
+    /// their lifecycle follows the org's signed records (`supervisor::sandboxes`).
+    pub fn standalone(&self, id: &str) -> Result<SandboxResourceDto> {
+        let dto = self.get(id)?;
+        ensure!(dto.kind == SandboxKind::Standalone, "sandbox not found");
+        Ok(dto)
+    }
+
     pub async fn save_budget(&self, input: &SandboxBudgetDto) -> Result<SandboxBudgetDto> {
         // No operation lock: the check against current use and the save are
         // one atomic store write.
@@ -181,11 +214,132 @@ impl SandboxManager {
         })
     }
 
-    /// Record a stopped sandbox and escrow a fresh enrolment secret. Nothing is
+    /// Create a standalone persistent sandbox directly on a Dokploy connection
+    /// (NO Org required). Nothing is sent to Dokploy until [`Self::start`].
+    pub async fn create_standalone(
+        &self,
+        input: &CreateStandaloneSandboxRequest,
+    ) -> Result<SandboxResourceDto> {
+        let connection_id = if input.connection_id.trim().is_empty() {
+            self.environments.default_sandbox_connection_id()?
+        } else {
+            input.connection_id.trim().to_owned()
+        };
+        let connection = self.environments.connection(&connection_id)?;
+        ensure!(
+            connection.public.serves(ConnectionPurpose::Sandboxes),
+            "this Dokploy connection is not configured for sandboxes"
+        );
+        ensure!(
+            !input.allow_tun || input.profile == SandboxPrivilegeProfile::Standard,
+            "allowTun is only supported with the standard privilege profile"
+        );
+        let sandbox_id = new_standalone_id();
+        let _operation = self.lock(&sandbox_id).await?;
+        let name = input
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("sandbox-{}", &sandbox_id[4..10]));
+        ensure!(
+            name.len() <= 200 && !name.contains(['\0', '\r', '\n']),
+            "invalid sandbox name"
+        );
+        let (size, limits) =
+            resolve_standalone_limits(input.size, input.limits.as_ref(), &connection)?;
+        let image = input
+            .image
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.default_image.clone());
+        validate_worker_image(&image)?;
+
+        let (bind_mounts, sign_in_env, extra_mounts, sign_in_mounts) = self.resolve_host_mounts(
+            &connection,
+            &input.extra_mounts,
+            &input.sign_in_picks,
+            &crate::config::home_dir(),
+        )?;
+
+        let (standalone, enroll_secret) = validate_standalone_deployment(input)?;
+        let relay_configured = standalone.relay_agent_token.is_some();
+        let account_key = standalone.account_key.clone().unwrap_or_default();
+        let now = now();
+        let dto = SandboxResourceDto {
+            id: sandbox_id.clone(),
+            name,
+            connection_id: connection_id.clone(),
+            provider: "dokploy".into(),
+            kind: SandboxKind::Standalone,
+            state: SandboxResourceState::Stopped,
+            image,
+            size,
+            limits,
+            profile: input.profile,
+            allow_tun: input.allow_tun,
+            compose_id: None,
+            server_id: connection.public.dokploy_server_id.clone(),
+            volumes: SandboxVolumesDto {
+                state: compose::state_volume(&sandbox_id),
+                work: compose::work_volume(&sandbox_id),
+            },
+            extra_mounts,
+            sign_in_mounts,
+            account_key,
+            relay_configured,
+            enrollment_pending: enroll_secret.is_some(),
+            last_error: None,
+            disk_quota_supported: false,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        let created = self.environments.write(|store| {
+            ensure!(
+                store
+                    .connections
+                    .get(&connection_id)
+                    .is_some_and(|c| c.public.serves(ConnectionPurpose::Sandboxes)),
+                "this Dokploy connection is not configured for sandboxes"
+            );
+            store.sandboxes.insert(
+                sandbox_id.clone(),
+                SandboxResource {
+                    dto: dto.clone(),
+                    app_name: compose::app_name(&sandbox_id),
+                    dokploy_app_name: None,
+                    create_pending: false,
+                    deploy_pending: false,
+                    resource_active: false,
+                    deployment: None,
+                    standalone: Some(standalone),
+                    bind_mounts,
+                    sign_in_env,
+                    enroll_secret,
+                },
+            );
+            Ok(dto)
+        })?;
+        drop(_operation);
+        if input.start {
+            self.start(&created.id).await
+        } else {
+            Ok(created)
+        }
+    }
+
+    /// Record a stopped org sandbox and escrow a fresh enrolment secret. Nothing is
     /// sent to Dokploy until [`Self::start`]. Repeating a create for the same
     /// identity and connection returns the existing resource.
     pub async fn create(&self, input: &CreateSandboxResourceRequest) -> Result<SandboxResourceDto> {
         ensure!(valid_id(&input.sandbox_id), "invalid sandbox identity");
+        ensure!(
+            !input.allow_tun || input.profile == SandboxPrivilegeProfile::Standard,
+            "allowTun is only supported with the standard privilege profile"
+        );
         let _operation = self.lock(&input.sandbox_id).await?;
         let connection = self.environments.connection(&input.connection_id)?;
         ensure!(
@@ -209,32 +363,44 @@ impl SandboxManager {
             .unwrap_or_else(|| self.default_image.clone());
         validate_worker_image(&image)?;
         validate_deployment(&input.deployment)?;
+        let (bind_mounts, sign_in_env, extra_mounts, sign_in_mounts) = self.resolve_host_mounts(
+            &connection,
+            &input.extra_mounts,
+            &input.sign_in_picks,
+            &crate::config::home_dir(),
+        )?;
         let now = now();
         let dto = SandboxResourceDto {
             id: input.sandbox_id.clone(),
             name: name.into(),
             connection_id: input.connection_id.clone(),
             provider: "dokploy".into(),
+            kind: SandboxKind::Org,
             state: SandboxResourceState::Stopped,
             image,
             size,
             limits,
+            profile: input.profile,
+            allow_tun: input.allow_tun,
             compose_id: None,
             server_id: connection.public.dokploy_server_id.clone(),
             volumes: SandboxVolumesDto {
                 state: compose::state_volume(&input.sandbox_id),
                 work: compose::work_volume(&input.sandbox_id),
             },
+            extra_mounts,
+            sign_in_mounts,
             account_key: input.deployment.account_key.clone(),
+            relay_configured: true,
             enrollment_pending: true,
             last_error: None,
             disk_quota_supported: false,
             created_at: now.clone(),
             updated_at: now,
         };
+        // Re-check under the store lock: a concurrent connection save may
+        // have removed the purpose since it was read above.
         self.environments.write(|store| {
-            // Re-check under the store lock: a concurrent connection save may
-            // have removed the purpose since it was read above.
             ensure!(
                 store
                     .connections
@@ -261,11 +427,62 @@ impl SandboxManager {
                     deploy_pending: false,
                     resource_active: false,
                     deployment: Some(input.deployment.clone()),
+                    standalone: None,
+                    bind_mounts,
+                    sign_in_env,
                     enroll_secret: Some(new_secret()),
                 },
             );
             Ok(dto)
         })
+    }
+
+    fn resolve_host_mounts(
+        &self,
+        connection: &ConnectionRecord,
+        extra_mounts: &[ExtraMountSpec],
+        sign_in_picks: &[SignInPickSpec],
+        home: &Path,
+    ) -> Result<(
+        Vec<compose::SandboxBindMount>,
+        BTreeMap<String, String>,
+        Vec<ExtraMountSpec>,
+        Vec<EnvironmentSignInMountDto>,
+    )> {
+        if extra_mounts.is_empty() && sign_in_picks.is_empty() {
+            return Ok((Vec::new(), BTreeMap::new(), Vec::new(), Vec::new()));
+        }
+        ensure!(
+            connection.public.dokploy_server_id.is_none(),
+            "host directory and AI sign-in mounts require a local Dokploy connection (not a remote Dokploy server)"
+        );
+        let validated_extra = self
+            .environments
+            .validate_extra_mounts(extra_mounts, &connection.public.allowed_roots)?;
+        let expanded = sign_in::expand_sign_in_picks(home, sign_in_picks)?;
+        let mut bind_mounts = Vec::with_capacity(validated_extra.len() + expanded.mounts.len());
+        let mut sign_in_env = BTreeMap::new();
+        for mount in &expanded.mounts {
+            let source = Path::new(&mount.source);
+            self.environments
+                .validate_credential_source_policy(source)?;
+            bind_mounts.push(compose::SandboxBindMount {
+                source: mount.source.clone(),
+                target: mount.target.clone(),
+                read_only: mount.read_only,
+            });
+            for (k, v) in &mount.environment {
+                sign_in_env.insert(k.clone(), v.clone());
+            }
+        }
+        for mount in &validated_extra {
+            bind_mounts.push(compose::SandboxBindMount {
+                source: mount.source.clone(),
+                target: mount.source.clone(),
+                read_only: mount.read_only,
+            });
+        }
+        Ok((bind_mounts, sign_in_env, validated_extra, expanded.summary))
     }
 
     /// Create or adopt the Dokploy resource by its deterministic name and deploy.
@@ -287,9 +504,9 @@ impl SandboxManager {
             .await
     }
 
-    /// Hand the sandbox to a new assignee: a new state volume always, the work
-    /// volume only if `keepWork`, then deploy with the new token, key, record
-    /// and a newly escrowed enrolment secret.
+    /// Hand an org sandbox to a new assignee: a new state volume always, the
+    /// work volume only if `keepWork`, then deploy with the new token, key,
+    /// record and a newly escrowed enrolment secret.
     pub async fn reassign(
         &self,
         id: &str,
@@ -305,25 +522,31 @@ impl SandboxManager {
     }
 
     /// Replace the relay device token (the relay rotated it, for example for a
-    /// new provisioner). A sandbox that runs is redeployed with it, adopting its Dokploy resource by name if this
-    /// provisioner did not create it; volumes and state stay. A stopped one
-    /// (or that is in `error`) uses it at its next start.
+    /// new provisioner). A sandbox that runs is redeployed with it, adopting its
+    /// Dokploy resource by name if this provisioner did not create it; volumes
+    /// and state stay. A stopped one (or one in `error`) uses it at its next start.
     pub async fn rotate_token(&self, id: &str, token: &str) -> Result<SandboxResourceDto> {
         self.lifecycle(id, Operation::Token(token.into())).await
     }
 
-    /// Replace the limits, image and boot record a later start, rebuild or
-    /// reassignment deploys (a new admin-signed sandbox record). Nothing is sent
-    /// to Dokploy; a running sandbox keeps its container until it is rebuilt.
-    /// The connection's caps apply, and a sandbox that holds capacity is
-    /// checked against the budget with its new limits.
+    /// Replace the limits, image, privilege profile, TUN flag and boot record
+    /// a later start, rebuild or reassignment deploys (a new admin-signed org
+    /// sandbox record). Nothing is sent to Dokploy; a running sandbox keeps its
+    /// container until rebuilt. The connection's caps apply, and a sandbox that
+    /// holds capacity is checked against the budget with its new limits.
     pub async fn respec(
         &self,
         id: &str,
         limits: &EnvironmentLimitsDto,
         image: &str,
+        profile: SandboxPrivilegeProfile,
+        allow_tun: bool,
         sandbox_record: &str,
     ) -> Result<SandboxResourceDto> {
+        ensure!(
+            !allow_tun || profile == SandboxPrivilegeProfile::Standard,
+            "allowTun is only supported with the standard privilege profile"
+        );
         let _operation = self.lock(id).await?;
         let record = self.record(id)?;
         ensure!(
@@ -352,6 +575,8 @@ impl SandboxManager {
             }
             record.dto.limits = limits;
             record.dto.image = image.into();
+            record.dto.profile = profile;
+            record.dto.allow_tun = allow_tun;
             if let Some(deployment) = &mut record.deployment {
                 deployment.sandbox_record = sandbox_record.into();
             }
@@ -495,6 +720,10 @@ impl SandboxManager {
             }
             Operation::Delete => self.delete_inner(id, &api, &connection).await,
         };
+        let result = match result {
+            Ok(()) => self.release_standalone_escrow(id, &api).await,
+            error => error,
+        };
         if let Err(error) = result {
             // Redact the secrets from before and after the operation.
             let message = redact(
@@ -514,6 +743,38 @@ impl SandboxManager {
             bail!("{message}");
         }
         self.get(id)
+    }
+
+    /// A standalone sandbox binds its account on first boot, from the variables
+    /// its container was created with. Once a deploy has succeeded the secret
+    /// is dropped from the record and from the Dokploy spec; restarts and
+    /// rebuilds keep the bound state volume and never need it again.
+    async fn release_standalone_escrow(&self, id: &str, api: &DokployClient) -> Result<()> {
+        let record = self.record(id)?;
+        if record.dto.kind != SandboxKind::Standalone
+            || record.enroll_secret.is_none()
+            || record.dto.state != SandboxResourceState::Running
+        {
+            return Ok(());
+        }
+        self.update(id, |record| {
+            record.enroll_secret = None;
+            record.dto.enrollment_pending = false;
+            Ok(())
+        })?;
+        // The sandbox runs; a failed spec update only leaves the secret in
+        // Dokploy until the next start or rebuild, so it is not an error.
+        if let Some(compose_id) = &record.dto.compose_id {
+            let spec = render(&self.record(id)?)?;
+            if api.update(compose_id, &spec, &NETWORK).await.is_err() {
+                // Dokploy errors may echo the old spec; none of it is logged.
+                tracing::warn!(
+                    sandbox = id,
+                    "the enrolment secret remains in the Dokploy spec until the next start or rebuild"
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn start_inner(
@@ -540,6 +801,10 @@ impl SandboxManager {
             Ok(())
         })?;
         let yaml = render(&record)?;
+        let description = match record.dto.kind {
+            SandboxKind::Org => ORG_DESCRIPTION,
+            SandboxKind::Standalone => STANDALONE_DESCRIPTION,
+        };
         let (compose_id, _) = match self.owned_compose(id, api, connection).await? {
             Some(owned) => owned,
             None => {
@@ -553,7 +818,7 @@ impl SandboxManager {
                         &record.app_name,
                         &yaml,
                         &CreateOptions {
-                            description: DESCRIPTION,
+                            description,
                             server_id: record.dto.server_id.as_deref(),
                         },
                     )
@@ -674,6 +939,7 @@ impl SandboxManager {
             record.deploy_pending = false;
             record.resource_active = false;
             record.deployment = None;
+            record.standalone = None;
             record.enroll_secret = None;
             Ok(())
         })
@@ -748,32 +1014,66 @@ fn client(connection: &ConnectionRecord) -> Result<DokployClient> {
 }
 
 fn render(record: &SandboxResource) -> Result<String> {
-    let deployment = record
-        .deployment
-        .as_ref()
-        .context("sandbox deployment settings are unavailable")?;
-    let mut environment = BTreeMap::from([
-        (
-            "POCKYMOE_RELAY_SERVER_URL",
-            deployment.relay_server_url.clone(),
-        ),
-        (
-            "POCKYMOE_RELAY_AGENT_TOKEN",
-            deployment.relay_agent_token.clone(),
-        ),
-        ("POCKYMOE_ACCOUNT_KEY", deployment.account_key.clone()),
-        ("POCKYMOE_SANDBOX_RECORD", deployment.sandbox_record.clone()),
-    ]);
-    if let Some(origin) = &deployment.web_origin {
-        environment.insert("POCKYMOE_WEB_ORIGIN", origin.clone());
-    }
-    if let Some(secret) = &record.enroll_secret {
-        environment.insert("POCKYMOE_ENROLL_SECRET", secret.clone());
+    let mut environment = record.sign_in_env.clone();
+    match record.dto.kind {
+        SandboxKind::Org => {
+            let deployment = record
+                .deployment
+                .as_ref()
+                .context("sandbox deployment settings are unavailable")?;
+            environment.insert(
+                "POCKYMOE_RELAY_SERVER_URL".into(),
+                deployment.relay_server_url.clone(),
+            );
+            environment.insert(
+                "POCKYMOE_RELAY_AGENT_TOKEN".into(),
+                deployment.relay_agent_token.clone(),
+            );
+            environment.insert(
+                "POCKYMOE_ACCOUNT_KEY".into(),
+                deployment.account_key.clone(),
+            );
+            environment.insert(
+                "POCKYMOE_SANDBOX_RECORD".into(),
+                deployment.sandbox_record.clone(),
+            );
+            if let Some(origin) = &deployment.web_origin {
+                environment.insert("POCKYMOE_WEB_ORIGIN".into(), origin.clone());
+            }
+            if let Some(secret) = &record.enroll_secret {
+                environment.insert("POCKYMOE_ENROLL_SECRET".into(), secret.clone());
+            }
+        }
+        SandboxKind::Standalone => {
+            let standalone = record
+                .standalone
+                .as_ref()
+                .context("standalone sandbox settings are unavailable")?;
+            environment.insert("POCKYMOE_SANDBOX_MODE".into(), "standalone".into());
+            if let Some(url) = &standalone.relay_server_url {
+                environment.insert("POCKYMOE_RELAY_SERVER_URL".into(), url.clone());
+            }
+            if let Some(token) = &standalone.relay_agent_token {
+                environment.insert("POCKYMOE_RELAY_AGENT_TOKEN".into(), token.clone());
+            }
+            if let Some(origin) = &standalone.web_origin {
+                environment.insert("POCKYMOE_WEB_ORIGIN".into(), origin.clone());
+            }
+            if let Some(account_key) = &standalone.account_key {
+                environment.insert("POCKYMOE_ACCOUNT_KEY".into(), account_key.clone());
+            }
+            if let Some(secret) = &record.enroll_secret {
+                environment.insert("POCKYMOE_ENROLL_SECRET".into(), secret.clone());
+            }
+        }
     }
     compose::render(&compose::SandboxSpec {
         id: &record.dto.id,
         image: &record.dto.image,
         limits: &record.dto.limits,
+        profile: record.dto.profile,
+        allow_tun: record.dto.allow_tun,
+        bind_mounts: &record.bind_mounts,
         environment,
     })
 }
@@ -832,6 +1132,12 @@ fn redact(message: &str, connection: &ConnectionRecord, record: &SandboxResource
                 .iter()
                 .map(|d| d.relay_agent_token.as_str()),
         )
+        .chain(
+            record
+                .standalone
+                .iter()
+                .filter_map(|s| s.relay_agent_token.as_deref()),
+        )
         .chain(record.enroll_secret.as_deref());
     for secret in secrets {
         if !secret.is_empty() {
@@ -845,6 +1151,12 @@ fn new_secret() -> String {
     let mut bytes = [0_u8; 32];
     rand::thread_rng().fill_bytes(&mut bytes);
     B64.encode(bytes)
+}
+
+fn new_standalone_id() -> String {
+    let mut bytes = [0_u8; 8];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    format!("sbx-{}", hex::encode(bytes))
 }
 
 /// Resource names are `pmsbx-<id>[-state|-work|-net]`; Dokploy's appName,
@@ -883,41 +1195,95 @@ fn resolve_limits(
     Ok((size, limits))
 }
 
-fn validate_deployment(input: &SandboxDeploymentInput) -> Result<()> {
-    // The same origin rules as `pockymoe container-run`: TLS, or plain HTTP
-    // to loopback only, and no path, query or credentials.
-    let origin = |value: &str, what: &str| -> Result<()> {
-        let url = url::Url::parse(value).map_err(|_| anyhow::anyhow!("invalid {what}"))?;
-        let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+fn resolve_standalone_limits(
+    size: Option<SandboxSize>,
+    partial: Option<&PartialEnvironmentLimitsDto>,
+    connection: &ConnectionRecord,
+) -> Result<(Option<SandboxSize>, EnvironmentLimitsDto)> {
+    if let Some(partial) = partial {
         ensure!(
-            value.len() <= 2048
-                && (matches!(url.scheme(), "https" | "wss")
-                    || (matches!(url.scheme(), "http" | "ws") && loopback))
-                && url.host_str().is_some()
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none()
-                && matches!(url.path(), "" | "/"),
-            "invalid {what}"
+            partial.disk_bytes.is_none(),
+            "Docker named volumes do not support enforceable hard disk quotas"
         );
-        Ok(())
+    }
+    let preset = size.unwrap_or(SandboxSize::Small);
+    let base = preset.limits();
+    let has_custom = partial.is_some_and(|p| {
+        p.cpu.is_some() || p.memory_bytes.is_some() || p.pids.is_some() || p.nofile.is_some()
+    });
+    let mut limits = if let Some(p) = partial {
+        EnvironmentLimitsDto {
+            cpu: p
+                .cpu
+                .unwrap_or_else(|| base.cpu.min(connection.public.cpu_limit)),
+            memory_bytes: p
+                .memory_bytes
+                .unwrap_or_else(|| base.memory_bytes.min(connection.public.memory_limit_bytes)),
+            pids: p.pids.unwrap_or(base.pids),
+            nofile: p.nofile.unwrap_or(base.nofile),
+        }
+    } else {
+        // Preset sizes are capped to the connection's CPU/memory ceiling.
+        EnvironmentLimitsDto {
+            cpu: base.cpu.min(connection.public.cpu_limit),
+            memory_bytes: base.memory_bytes.min(connection.public.memory_limit_bytes),
+            pids: base.pids,
+            nofile: base.nofile,
+        }
     };
-    origin(&input.relay_server_url, "relay server URL")?;
+    // Avoid exceeding connection limits when custom values were explicitly entered.
+    if has_custom {
+        validate_limits(&limits)?;
+        ensure!(
+            limits.cpu <= connection.public.cpu_limit + 0.000001
+                && limits.memory_bytes <= connection.public.memory_limit_bytes,
+            "sandbox limits exceed the connection's CPU or memory cap"
+        );
+        return Ok((None, limits));
+    }
+    limits.cpu = limits.cpu.max(0.1);
+    limits.memory_bytes = limits.memory_bytes.max(64 * 1024 * 1024);
+    validate_limits(&limits)?;
+    Ok((Some(preset), limits))
+}
+
+/// The same origin rules as `pockymoe container-run`: TLS, or plain HTTP to
+/// loopback only, and no path, query or credentials.
+fn validate_origin(value: &str, what: &str) -> Result<()> {
+    let url = url::Url::parse(value).map_err(|_| anyhow::anyhow!("invalid {what}"))?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
+    ensure!(
+        value.len() <= 2048
+            && (matches!(url.scheme(), "https" | "wss")
+                || (matches!(url.scheme(), "http" | "ws") && loopback))
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && matches!(url.path(), "" | "/"),
+        "invalid {what}"
+    );
+    Ok(())
+}
+
+fn validate_token(value: &str, max: usize, what: &str) -> Result<()> {
+    ensure!(
+        !value.is_empty() && value.len() <= max && value.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid {what}"
+    );
+    Ok(())
+}
+
+fn validate_deployment(input: &SandboxDeploymentInput) -> Result<()> {
+    validate_origin(&input.relay_server_url, "relay server URL")?;
     if let Some(web) = &input.web_origin {
         ensure!(!web.starts_with("ws"), "invalid Web origin");
-        origin(web, "Web origin")?;
+        validate_origin(web, "Web origin")?;
     }
-    let token = |value: &str, max: usize, what: &str| -> Result<()> {
-        ensure!(
-            !value.is_empty() && value.len() <= max && value.bytes().all(|b| b.is_ascii_graphic()),
-            "invalid {what}"
-        );
-        Ok(())
-    };
-    token(&input.relay_agent_token, 4096, "relay device token")?;
-    token(&input.account_key, 1024, "account key")?;
-    token(&input.sandbox_record, 256 * 1024, "sandbox record")?;
+    validate_token(&input.relay_agent_token, 4096, "relay device token")?;
+    validate_token(&input.account_key, 1024, "account key")?;
+    validate_token(&input.sandbox_record, 256 * 1024, "sandbox record")?;
     ensure!(
         input
             .sandbox_record
@@ -926,6 +1292,79 @@ fn validate_deployment(input: &SandboxDeploymentInput) -> Result<()> {
         "the sandbox record must be base64url"
     );
     Ok(())
+}
+
+fn validate_standalone_deployment(
+    input: &CreateStandaloneSandboxRequest,
+) -> Result<(StandaloneDeployment, Option<String>)> {
+    let relay_url = input
+        .relay_server_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let relay_token = input
+        .relay_agent_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let web_origin = input
+        .web_origin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let account_key = input
+        .account_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let enroll_secret = input
+        .enroll_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(url) = &relay_url {
+        validate_origin(url, "relay server URL")?;
+    }
+    if let Some(token) = &relay_token {
+        ensure!(
+            relay_url.is_some(),
+            "relayServerUrl is required when relayAgentToken is provided"
+        );
+        validate_token(token, 4096, "relay device token")?;
+    }
+    if let Some(web) = &web_origin {
+        ensure!(!web.starts_with("ws"), "invalid Web origin");
+        validate_origin(web, "Web origin")?;
+    }
+    ensure!(
+        account_key.is_some() == enroll_secret.is_some(),
+        "provide both accountKey and enrollSecret together (or omit both)"
+    );
+    if let Some(key) = &account_key {
+        ensure!(
+            relay_token.is_some(),
+            "relayAgentToken is required when binding a standalone sandbox to an account key"
+        );
+        validate_token(key, 1024, "account key")?;
+    }
+    if let Some(secret) = &enroll_secret {
+        validate_token(secret, 1024, "enrollment secret")?;
+    }
+    Ok((
+        StandaloneDeployment {
+            relay_server_url: relay_url,
+            relay_agent_token: relay_token,
+            web_origin,
+            account_key,
+        },
+        enroll_secret,
+    ))
 }
 
 fn totals(store: &Store, exclude: Option<&str>) -> (f64, u64, u32) {
@@ -963,8 +1402,8 @@ fn ensure_budget(
     Ok(())
 }
 
-/// While a connection provisions sandboxes, the Dokploy endpoint, environment
-/// and server they live on cannot change, and it keeps the sandbox purpose.
+/// While a connection owns active sandboxes, its Dokploy endpoint, environment
+/// and server cannot change, and it keeps the sandbox purpose.
 pub(crate) fn ensure_connection_change_allowed(
     store: &Store,
     old: &EnvironmentConnectionDto,
@@ -989,8 +1428,9 @@ pub(crate) fn ensure_connection_change_allowed(
     Ok(())
 }
 
-/// A Supervisor restart interrupts any operation in flight. Keep capacity
-/// reserved and ask for an explicit start, stop or delete to reconcile.
+/// A Supervisor restart interrupts only an in-flight Dokploy deploy/stop call.
+/// Running persistent sandboxes are NEVER interrupted, stopped, or rebuilt by
+/// a host Supervisor restart!
 pub(crate) fn recover_after_restart(sandboxes: &mut BTreeMap<String, SandboxResource>) {
     for record in sandboxes.values_mut() {
         if matches!(

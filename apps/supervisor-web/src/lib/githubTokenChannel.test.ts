@@ -1,6 +1,6 @@
-// A pasted GitHub token travels only inside the encrypted device channel
-// (docs/source-control.md#git-identity-keys-and-sign-in): no code path may send it
-// in plain text, to the relay or anywhere else.
+// A pasted GitHub token and an imported SSH private key travel only inside the
+// encrypted device channel (docs/source-control.md#git-identity-keys-and-sign-in):
+// no code path may send them in plain text, to the relay or anywhere else.
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -21,6 +21,22 @@ it('only gitStateApi names the token route, and only through encryptedDeviceRequ
   const text = readFileSync(join(root, 'lib/gitStateApi.ts'), 'utf8');
   const call = text.slice(text.indexOf('saveGitHubToken'));
   expect(call.slice(0, call.indexOf('\n', call.indexOf('github-token')))).toMatch(/encryptedDeviceRequest<[^>]*>\(deviceId, 'api\/source-control\/github-token'/);
+});
+
+it('only gitStateApi names the key import route, and only through encryptedDeviceRequest', () => {
+  const root = join(__dirname, '..');
+  const users = sources(root).filter((path) => readFileSync(path, 'utf8').includes('ssh-key/import'));
+  expect(users.map((p) => p.slice(root.length + 1))).toEqual(['lib/gitStateApi.ts']);
+  const text = readFileSync(join(root, 'lib/gitStateApi.ts'), 'utf8');
+  const call = text.slice(text.indexOf('importSshKey:'));
+  expect(call.slice(0, call.indexOf('\n', call.indexOf('ssh-key/import')))).toMatch(/encryptedDeviceRequest<[^>]*>\(deviceId, 'api\/source-control\/ssh-key\/import'/);
+});
+
+it('local mode has no encrypted channel: the key is not sent at all', async () => {
+  const fetch = vi.spyOn(globalThis, 'fetch');
+  await expect(encryptedDeviceRequest('local', 'api/source-control/ssh-key/import', { method: 'POST', body: '{"privateKey":"-----BEGIN OPENSSH PRIVATE KEY-----"}' }))
+    .rejects.toMatchObject({ code: 'encryption_required' });
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it('an encrypted-only request that is not a device route fails before anything is sent', async () => {

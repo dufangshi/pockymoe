@@ -32,7 +32,7 @@ refuse the same JSON.
 | Record | Signed by | Shape |
 | --- | --- | --- |
 | Provisioner delegation | The provisioner's owner, an admin | `{version, orgId, deviceId, ownerAccountKeyId, rosterPin: {revision, rosterHash}, connectionLabel, createdAt, signature}` |
-| Sandbox record | An admin, or the previous revision's assignee for a hand-off | `{version, orgId, sandboxId, deviceId, provisionerDeviceId, revision, prevHash, rosterPin, assignee, projects: [{attachmentId, projectId, ceiling, requireApproval}], spec: {preset: "small" \| "medium" \| "large", cpuMillis, memoryBytes, pids, nofile, image}, keepWorkspace, issuedAt, signerAccountKeyId, signature}` |
+| Sandbox record | An admin, or the previous revision's assignee for a hand-off | `{version, orgId, sandboxId, deviceId, provisionerDeviceId, revision, prevHash, rosterPin, assignee, projects: [{attachmentId, projectId, ceiling, requireApproval}], spec: {preset: "small" \| "medium" \| "large", cpuMillis, memoryBytes, pids, nofile, image, profile?: "standard" \| "locked", allowTun?}, keepWorkspace, issuedAt, signerAccountKeyId, signature}` |
 | Org revocation, `kind: "sandbox"` | An admin, or the assignee of the named revision | The org revocation shape; `subjectId` is `{sandboxId}/{revision}` |
 | Org revocation, `kind: "provisioner"` | An admin | The org revocation shape; `subjectId` is the delegation's `provisionerHash` |
 
@@ -51,12 +51,13 @@ Field shapes beyond the shared ones:
 | `spec.memoryBytes` | 64 MiB to 1 TiB |
 | `spec.pids` | 16 to 65536 |
 | `spec.nofile` | 64 to 1048576 |
+| `spec.profile`, `spec.allowTun` | Both present or both absent; `allowTun` only with `standard`. Absent means `standard` without TUN ([privilege profiles](environments.md#privilege-profiles)) |
 | `createdAt`, `issuedAt`, `revokedAt` | When a verifier first accepts the record, no later than its clock plus 5 minutes; stored records are not checked against the clock again |
 
 `provisionerDeviceId` and `spec` are both set, or both `null` for a sandbox that
 no provisioner deploys. The `spec` limits are those of
-[Dokploy environments](environments.md), with CPU as an integer so that no
-floating-point value is signed. `spec.preset` names the size the admin chose.
+[persistent sandboxes](environments.md#standalone-sandboxes), with CPU as an
+integer so that no floating-point value is signed. `spec.preset` names the size the admin chose.
 The limits may be lower than the preset, because the Dokploy connection caps
 them.
 
@@ -69,7 +70,7 @@ as for an attachment the device owner signs.
 | Record | Input |
 | --- | --- |
 | Provisioner delegation | `pockymoe-org-provisioner-v1\n{orgId}\n{deviceId}\n{ownerAccountKeyId}\n{rosterPin.revision}\n{rosterPin.rosterHash}\n{connectionLabel}\n{createdAt}` |
-| Sandbox record | `pockymoe-org-sandbox-v1\n{orgId}\n{sandboxId}\n{deviceId}\n{provisionerDeviceId\|-}\n{revision}\n{prevHash\|-}\n{rosterPin.revision}\n{rosterPin.rosterHash}\n{assignee.userId}\n{assignee.label}\n{assignee.accountKeyId}\n{assignee.accountPublicKey}\n{projectCount}`, then `\n{attachmentId}\n{projectId}\n{threadAccess}\n{workspaceAccess}\n{canCreateThreads}\n{requireApproval}` for each project in record order, then `\n{preset}\n{cpuMillis}\n{memoryBytes}\n{pids}\n{nofile}\n{image}` or `\n-` without a spec, then `\n{keepWorkspace}\n{issuedAt}\n{signerAccountKeyId}` (`true` or `false`) |
+| Sandbox record | `pockymoe-org-sandbox-v1\n{orgId}\n{sandboxId}\n{deviceId}\n{provisionerDeviceId\|-}\n{revision}\n{prevHash\|-}\n{rosterPin.revision}\n{rosterPin.rosterHash}\n{assignee.userId}\n{assignee.label}\n{assignee.accountKeyId}\n{assignee.accountPublicKey}\n{projectCount}`, then `\n{attachmentId}\n{projectId}\n{threadAccess}\n{workspaceAccess}\n{canCreateThreads}\n{requireApproval}` for each project in record order, then `\n{preset}\n{cpuMillis}\n{memoryBytes}\n{pids}\n{nofile}\n{image}` (followed by `\n{profile}\n{allowTun}` when the spec has them) or `\n-` without a spec, then `\n{keepWorkspace}\n{issuedAt}\n{signerAccountKeyId}` (`true` or `false`) |
 
 `recordHash = B64(SHA256(sandbox signing input))` and
 `provisionerHash = B64(SHA256(provisioner signing input))`.
@@ -798,11 +799,11 @@ catalog (`upstream.directory`), and its `pricing.sync` is refused.
 ## Dokploy provider
 
 `SandboxManager` (`crates/runtime/src/sandbox.rs`) manages sandbox resources on
-Dokploy v0.30.6 for the provisioner. It is a library: callers authorize every
-request. It shares the Dokploy client, the connection store and the limit
-validators with [execution environments](environments.md), but none of their
-fencing, same-storage checks or local Docker inspection, because the container
-may run on a remote Dokploy server.
+Dokploy v0.30.6, for org sandboxes on the provisioner and for the owner's
+[standalone sandboxes](environments.md#standalone-sandboxes) (records with
+`kind: "standalone"`). It is a library: callers authorize every request. It does
+no local Docker inspection, because the container may run on a remote Dokploy
+server.
 
 **Connection.** A sandbox needs a Dokploy connection with the `sandboxes`
 purpose. Its optional `dokployServerId` selects a Dokploy remote server; without
@@ -812,11 +813,10 @@ purpose cannot be removed. `sandboxImageRepositories` lists the image
 repositories (without tag or digest, at most 32) the provisioner may deploy
 besides the published sandbox image; only the device owner edits connections.
 
-**Records.** Sandbox records live in the environments sidecar
-`<database>.environments/resources.json` under `sandboxes`, with the same
-process lock and atomic replacement as environments. Each sandbox has its own
-operation lock, so a long deploy blocks neither environments nor other
-sandboxes; the budget, the connection purpose and the sandbox identity are
+**Records.** Sandbox records live in the Dokploy sidecar
+`<database>.environments/resources.json` under `sandboxes`, with one process
+lock and atomic replacement. Each sandbox has its own operation lock, so a long
+deploy blocks no other sandbox; the budget, the connection purpose and the sandbox identity are
 checked inside the atomic write that depends on them. They keep
 the relay device token, the deployment settings and the escrowed enrolment
 secret. Responses (`SandboxResourceDto`) contain none of them. Errors redact the
@@ -842,17 +842,24 @@ While no resource is visible, it refuses to create a duplicate.
 
 **Compose.** One `supervisor` service:
 
-- user `1000:1000`, `init`, all capabilities dropped, `no-new-privileges`, a
-  read-only root and a 1 GiB tmpfs `/tmp` (mode `1777`), the only writable
-  path besides the volumes;
+- user `1000:1000`, `init`, `privileged: false`, all capabilities dropped and
+  then the record's [privilege profile](environments.md#privilege-profiles):
+  `standard` (the default, also for records without a profile) adds the
+  capabilities `sudo` needs, keeps the container layer writable and leaves
+  `no-new-privileges` off; `locked` keeps a read-only root and sets
+  `no-new-privileges`. `allowTun` adds `NET_ADMIN` and `/dev/net/tun`. A 1 GiB
+  tmpfs `/tmp` (mode `1777`) in both;
 - `restart: unless-stopped`, so running sandboxes do not depend on the
   provisioner;
 - mandatory CPU, memory (equal swap), PID and open-file limits;
 - the two named volumes and its own bridge network with outbound access. The
   service is detached from the Dokploy network, so it cannot reach Traefik or
   other apps there;
-- no published ports, Docker socket or host bind mounts. The Supervisor listens
-  on `127.0.0.1:8787` inside the container.
+- no published ports and no Docker socket. Host bind mounts only when the
+  provisioner's owner chose host directories or sign-ins at creation
+  (`extraMounts`, `signInPicks` on `POST /api/transport/sandboxes`, owner
+  only, kept in the provisioner's `kv` table and checked like a standalone
+  sandbox's). The Supervisor listens on `127.0.0.1:8787` inside the container.
 
 Its environment follows the image's `pockymoe container-run` contract:
 `POCKYMOE_RELAY_SERVER_URL`, `POCKYMOE_RELAY_AGENT_TOKEN`, `POCKYMOE_ACCOUNT_KEY`
@@ -877,9 +884,9 @@ explicit tag other than `latest`, or a digest.
 | `medium` | 4 | 8 GiB | 4096 | 65536 |
 | `large` | 8 | 16 GiB | 4096 | 65536 |
 
-The connection's `cpuLimit` and `memoryLimitBytes` cap them. The provisioner
-has its own budget (`maxRunning`, `maxCpu`, `maxMemoryBytes`; default 4, 16 and
-32 GiB), separate from environments' host reserves. A running sandbox counts
+The connection's `cpuLimit` and `memoryLimitBytes` cap them. The device has one
+sandbox budget (`maxRunning`, `maxCpu`, `maxMemoryBytes`; default 4, 16 and
+32 GiB), shared by org and standalone sandboxes. A running sandbox counts
 against it, and so does one whose last operation failed while a Dokploy
 resource exists. Named volumes have no disk quota (`diskQuotaSupported: false`).
 
@@ -895,7 +902,7 @@ resource is empty and `composeStatus` is `done`; `error` fails the step.
 | Reassign | `down`, fixed `volume rm -f pmsbx-<id>-state` (and `-work` unless `keepWork`), new token, key, record and secret, then Start |
 | Delete | `down`, `volume rm -f` of both volumes, `compose.delete` with `deleteVolumes: true`. The record stays as `deleted` without secrets |
 | Rotate token | Replaces the relay device token; a running sandbox (or one whose last operation failed) is redeployed with it like Start, adopting its resource by name, with the same volumes |
-| Respec | Nothing; replaces the limits, image and boot record that the next start, rebuild or reassignment deploys, within the connection's caps and, for a sandbox that holds capacity, the budget |
+| Respec | Nothing; replaces the limits, image, profile, TUN flag and boot record that the next start, rebuild or reassignment deploys, within the connection's caps and, for a sandbox that holds capacity, the budget |
 
 Fixed commands run through Dokploy's deployment runner on the resource's
 server; no caller command is accepted. A Supervisor restart during an operation
@@ -959,8 +966,12 @@ state only as the sandbox's coarse `sandboxStatus`; the assignee gets **Sign
 in** per harness (the existing sign-in window), and the live git state from the
 sandbox: identity, GitHub CLI accounts and **Sign in with GitHub CLI** (the
 same window with `github-cli`), a pasted GitHub token, SSH keys with **Copy
-public key** and **Generate SSH key** / **Replace key…**, and the repositories
-with their branch and state. While P is offline or waits for the device token,
+public key**, **Generate SSH key** / **Replace key…** and **Import SSH key…**
+(a window to paste a private key or pick its file; replacing a key of the same
+type asks first, naming its fingerprint, and leaving with a pasted key asks
+before discarding it), and the repositories with their branch and state. The
+sign-ins and git sections are the shared `DeviceSetupPanel`
+(`components/deviceSetup/`). While P is offline or waits for the device token,
 the lifecycle buttons are greyed with the reason. If P does not hold a sandbox
 the relay has, admins get **Send to provisioner**, which sends its history.
 
@@ -968,7 +979,7 @@ the relay has, admins get **Send to provisioner**, which sends its history.
 and signed over the roster head this browser verified against its pin
 (`signableChain`):
 
-- **Designating.** On the admin's own device, Settings → Isolated environments,
+- **Designating.** On the admin's own device, Settings → Persistent sandboxes,
   a configured Dokploy connection offers "Use for sandboxes of Acme…". The
   window reviews what it means; **Sign and designate** adds the `sandboxes`
   purpose to the connection if needed, sends the delegation to the device
@@ -1039,12 +1050,12 @@ may come after the Web has loaded the sandbox or not at all (P offline), so the
 Web also shows a deleted sandbox as Closed when its revocation is the
 assignee's, and offers Delete data from what P reports about its volumes.
 
-**The GitHub token** travels only inside the encrypted device channel:
-`encryptedDeviceRequest` marks the request (`requireEncryption`), and the
-transport refuses it (`encryption_required`) instead of falling back to plain
-text for a device without the encrypted transport, for a request that is not a
-device route, and in local mode. `githubTokenChannel.test.ts` checks that no
-other code names the route.
+**The GitHub token and an imported SSH private key** travel only inside the
+encrypted device channel: `encryptedDeviceRequest` marks the request
+(`requireEncryption`), and the transport refuses it (`encryption_required`)
+instead of falling back to plain text for a device without the encrypted
+transport, for a request that is not a device route, and in local mode.
+`githubTokenChannel.test.ts` checks that no other code names either route.
 
 ## Decisions
 
@@ -1066,8 +1077,8 @@ These product rules shape the records and the parts that later use them.
 ## Sandbox image and `container-run`
 
 `containers/sandbox/` builds the container a sandbox runs in. It extends the
-[environment image](../containers/environment/README.md) (same pinned Ubuntu,
-Node, git, gh and harnesses) with `openssh-client`, the runtime executable at
+[harness base image](../containers/environment/README.md) (same pinned Ubuntu,
+Node, git, gh and harnesses) with `openssh-client` and `sudo`, the runtime executable at
 `/opt/pockymoe/bin/pockymoe` and its Web bundle at `/opt/pockymoe/web`. The
 image tag is the runtime version. Its entrypoint is `pockymoe container-run`.
 
@@ -1083,22 +1094,28 @@ release's `remote-codex-web.zip`). The release workflow can publish
 [GitHub runtime releases](github-runtime.md#sandbox-image).
 
 **Running it.** The container runs as user 1000 with an init (`init: true`,
-or `docker run --init`), all capabilities dropped, `no-new-privileges`, a
-read-only root with a writable tmpfs `/tmp` (an extra `/run` tmpfs is
-harmless but not needed), no published ports, no Docker
-socket and no host bind mounts. It needs two named volumes:
+or `docker run --init`) and one of the two
+[privilege profiles](environments.md#privilege-profiles): `standard`, where
+`sudo` works and the container layer is writable, or `locked`, with all
+capabilities dropped, `no-new-privileges` and a read-only root with a writable
+tmpfs `/tmp`. No published ports and no Docker socket. It needs two named
+volumes:
 
 | Volume | Path | Holds |
 | --- | --- | --- |
 | `state` | `/pockymoe/state` (`HOME`) | device configuration and database, identity key, harness logins, gh config, `~/.ssh`, and releases installed by updates |
 | `work` | `/pockymoe/workspace` (`POCKYMOE_WORKSPACE_ROOT`) | repositories |
 
-Nothing else is writable, and nothing else needs to be.
+In the locked profile nothing else is writable, and nothing else needs to be;
+in the standard profile `sudo apt install` writes the container layer, which a
+rebuild discards.
 The image sets `HOME`, `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `XDG_CONFIG_HOME` and
 `XDG_CACHE_HOME` under `/pockymoe/state`, and `NPM_CONFIG_PREFIX` to
 `/pockymoe/state/.local`, so `npm install -g`, gh logins, managed harness
 installs and updated releases all land on the state volume;
-`~/.local/bin` is last on `PATH`, after the system directories. The image has no pip, and no setuid or setgid programs. The Supervisor listens on
+`~/.local/bin` is last on `PATH`, after the system directories. The image has no pip. Its only setuid program is `/usr/bin/sudo` (`4755`);
+`/etc/sudoers.d/pockymoe` lets UID 1000 run any command without a password,
+and `no-new-privileges` in the locked profile makes the kernel ignore it. The Supervisor listens on
 `127.0.0.1:8787` inside the container and reaches users only through the
 relay.
 
@@ -1114,6 +1131,12 @@ relay.
 | `POCKYMOE_WEB_ORIGIN` | optional; the trusted Web origin for enrolment |
 | `POCKYMOE_WORKSPACE_ROOT` | optional; defaults to `/pockymoe/workspace` |
 | `POCKYMOE_SANDBOX_RECORD` | optional; base64url JSON of the admin-signed sandbox record |
+| `POCKYMOE_SANDBOX_MODE` | `standalone` for an owner's standalone sandbox (never together with a sandbox record): the relay URL, token, account key and secret all become optional |
+
+A standalone sandbox without Relay values starts as a local-mode Supervisor;
+with a token it registers like a setup command, and with an account key and
+secret it binds first as below. Relay values added to the environment later
+switch a local one to relay mode on its next start.
 
 It binds the database to the account key with the secret, as `pockymoe bind
 --account-key` does, so strict mode is on before the first relay connection.

@@ -1,6 +1,7 @@
 //! A Host process guardian is not an isolation environment. It is a Linux
-//! subreaper with a durable, metadata-only exit receipt, so an approved migration
-//! can prove that pre-migration writers ended after a Supervisor crash.
+//! subreaper with a durable, metadata-only exit receipt, so stopping a host
+//! process (an automation command, a terminal) can prove that it and every
+//! descendant ended, even after a Supervisor crash.
 use super::RunRequest;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -177,12 +178,18 @@ impl HostProcessContext {
             if process_start(pid).ok() == receipt.start {
                 let command = std::fs::read(format!("/proc/{pid}/cmdline"))?;
                 let fields = command.split(|b| *b == 0).collect::<Vec<_>>();
+                // Guardians started before the rename (0.14.23 and earlier) keep
+                // their `environment-worker host-run|host-shell` command line
+                // until they exit, and an updated Supervisor still stops them.
                 ensure!(
                     fields.len() >= 4
-                        && fields[1] == b"environment-worker"
-                        && matches!(fields[2], b"host-run" | b"host-shell")
+                        && matches!(
+                            (fields[1], fields[2]),
+                            (b"host-guardian", b"run" | b"shell")
+                                | (b"environment-worker", b"host-run" | b"host-shell")
+                        )
                         && fields[3] == receipt.id.as_bytes(),
-                    "Host guardian identity is uncertain; automatic migration is blocked"
+                    "Host guardian identity is uncertain"
                 );
                 signal(
                     pid,
@@ -201,7 +208,7 @@ impl HostProcessContext {
                 if current.stopped {
                     break;
                 }
-                ensure!(tokio::time::Instant::now()<deadline,"Host guardian did not prove all writers stopped; owner process recovery is required before migration");
+                ensure!(tokio::time::Instant::now()<deadline,"Host guardian did not prove all writers stopped; owner process recovery is required");
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
         }
@@ -268,7 +275,7 @@ pub async fn spawn(
         .unwrap_or(std::env::current_dir()?);
     let mut guardian = Command::new(exe);
     guardian
-        .args(["environment-worker", "host-run", id])
+        .args(["host-guardian", "run", id])
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -359,7 +366,7 @@ pub fn spawn_sync(
         .unwrap_or(std::env::current_dir()?);
     let mut guardian = std::process::Command::new(exe);
     guardian
-        .args(["environment-worker", "host-run", id])
+        .args(["host-guardian", "run", id])
         .current_dir(&cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

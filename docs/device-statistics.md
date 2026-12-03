@@ -520,7 +520,7 @@ pages as a computer (issue #115).
 `/desktop/devices/:id` is the one home of a device, with three tabs in the address
 (`?tab=`): Overview (the default: its readings and its statistics), Settings
 (`?tab=settings&section=`: its name, connection, setup commands and token,
-isolation, then Supervisor, Harnesses, upstreams, resources, isolated environments
+isolation, then Supervisor, Harnesses, upstreams, resources, persistent sandboxes
 and workspace defaults, each acting on this device) and Access (who it is shared
 with). The header names the device, its state (online since or last seen, the
 encrypted connection, protection, isolation, shared for control), an Open button

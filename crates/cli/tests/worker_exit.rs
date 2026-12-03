@@ -47,7 +47,7 @@ fn guardian(argv: Option<&[&str]>) -> Guardian {
     };
     write(None);
     let mut child = Command::new(env!("CARGO_BIN_EXE_pockymoe"))
-        .args(["environment-worker", "host-run", &id])
+        .args(["host-guardian", "run", &id])
         .env("POCKYMOE_HOST_PROCESS_RECEIPT", &receipt)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

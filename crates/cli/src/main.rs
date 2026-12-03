@@ -604,16 +604,16 @@ enum PasscodeAction {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Create, inspect, and control isolated environments.
-    #[command(alias = "env")]
-    #[command(after_long_help = r#"More: pockymoe guide environments"#)]
+    /// Create, inspect, and control persistent Dokploy sandboxes.
+    #[command(name = "sandbox", alias = "env", alias = "environment")]
+    #[command(after_long_help = r#"More: pockymoe guide sandboxes"#)]
     Environment {
         #[command(subcommand)]
         command: environments::EnvironmentCommand,
     },
-    /// Internal I/O worker. Never starts or registers a Supervisor.
+    /// Internal Linux host subreaper guardian. Never starts or registers a Supervisor.
     #[command(hide = true)]
-    EnvironmentWorker { mode: String, args: Vec<String> },
+    HostGuardian { mode: String, args: Vec<String> },
 
     /// Bind one Treer Agent to a hub thread and keep its interface registered.
     Attach(attach::Options),
@@ -1010,13 +1010,10 @@ async fn run() -> Result<()> {
                     .await?
             )?
         ),
-        Commands::EnvironmentWorker { mode, args } => {
-            // Exit here, never by returning. A worker reads its launch frame
-            // from stdin on a blocking thread, and dropping the runtime waits
-            // for that read: a worker that was stopped (SIGTERM) or cancelled
-            // then stayed alive, idle, for as long as its parent kept the pipe
-            // open. Thousands of them piled up under a busy Supervisor.
-            let result = pockymoe_runtime::execution::worker::run(&mode, &args).await;
+        Commands::HostGuardian { mode, args } => {
+            // Exit immediately instead of dropping the Tokio runtime while the
+            // blocking stdin reader waits for a launch frame.
+            let result = pockymoe_runtime::execution::guardian::run(&mode, &args).await;
             if let Err(error) = &result {
                 eprintln!("Error: {error:#}");
             }

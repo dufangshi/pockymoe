@@ -54,3 +54,11 @@ it('does not let a relay timestamp suppress the local verification reminder', as
   const { result } = renderHook(() => useShareAttention(items([share('claimed', { verifiedAt: 'relay-claim' })])));
   await waitFor(() => expect(result.current.attention.get('share:claimed')).toBe('unverified'));
 });
+
+it('does not flag outgoing shares whose recipient has not accepted the invitation yet', async () => {
+  const { result } = renderHook(() =>
+    useShareAttention(items([share('unaccepted', { acceptanceState: 'pending', pending: true })])),
+  );
+  await new Promise((done) => setTimeout(done, 20));
+  expect(result.current.attention.size).toBe(0);
+});

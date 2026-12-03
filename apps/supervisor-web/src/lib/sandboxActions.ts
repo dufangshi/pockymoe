@@ -14,7 +14,7 @@ import { type OrgMember, type OrgStateRecord } from './orgApi';
 import {
   newAttachmentId, provisionerHash, provisionerRevoked, rosterAdmin, sandboxRecordHash, verifyProvisionerRevocationIn, verifySandboxSignature, sandboxSubject, signProvisioner, signRevocation, signSandboxRecord,
   handOffSandbox as signHandOff, verifyMembershipIn, verifyProvisionerIn, verifySandboxHistory, VerifiedChain,
-  type Ceiling, type MembershipCertificate, type OrgRevocation, type OrgAccount, type OrgSigner, type ProvisionerDelegation, type SandboxPreset, type SandboxProject, type SandboxRecord, type SandboxSpec,
+  type Ceiling, type MembershipCertificate, type OrgRevocation, type OrgAccount, type OrgSigner, type ProvisionerDelegation, type SandboxPreset, type SandboxPrivilegeProfile, type SandboxProject, type SandboxRecord, type SandboxSpec,
 } from './orgProtocol';
 import { signableChain } from './projectActions';
 import { relayOrigin } from './relayOrigin';
@@ -30,16 +30,30 @@ const done = <T>(value: T) => { announceSandboxesChanged(); return value; };
 // Sizes (docs/sandboxes.md#dokploy-provider). The connection's caps may lower them on P.
 
 const GIB = 2 ** 30;
-export const SANDBOX_PRESETS: Record<SandboxPreset, Omit<SandboxSpec, 'preset' | 'image'>> = {
+export const SANDBOX_PRESETS: Record<SandboxPreset, Omit<SandboxSpec, 'preset' | 'image' | 'profile' | 'allowTun'>> = {
   small: { cpuMillis: 2000, memoryBytes: 4 * GIB, pids: 4096, nofile: 65536 },
   medium: { cpuMillis: 4000, memoryBytes: 8 * GIB, pids: 4096, nofile: 65536 },
   large: { cpuMillis: 8000, memoryBytes: 16 * GIB, pids: 4096, nofile: 65536 },
 };
 /** The connection's caps, when the provisioner's owner can read them: P would lower the limits to them anyway. */
 export interface SandboxCaps { cpuMillis: number; memoryBytes: number }
-export const sandboxSpec = (preset: SandboxPreset, image: string, caps?: SandboxCaps | null): SandboxSpec => {
+export const sandboxSpec = (
+  preset: SandboxPreset,
+  image: string,
+  caps?: SandboxCaps | null,
+  profile?: SandboxPrivilegeProfile,
+  allowTun?: boolean,
+): SandboxSpec => {
   const size = SANDBOX_PRESETS[preset];
-  return { preset, ...size, ...(caps ? { cpuMillis: Math.max(100, Math.min(size.cpuMillis, caps.cpuMillis)), memoryBytes: Math.max(64 * 2 ** 20, Math.min(size.memoryBytes, caps.memoryBytes)) } : {}), image: image.trim() };
+  const resolvedProfile = profile ?? 'standard';
+  const resolvedTun = resolvedProfile === 'standard' ? Boolean(allowTun) : false;
+  return {
+    preset,
+    ...size,
+    ...(caps ? { cpuMillis: Math.max(100, Math.min(size.cpuMillis, caps.cpuMillis)), memoryBytes: Math.max(64 * 2 ** 20, Math.min(size.memoryBytes, caps.memoryBytes)) } : {}),
+    image: image.trim(),
+    ...(profile !== undefined || allowTun !== undefined ? { profile: resolvedProfile, allowTun: resolvedTun } : {}),
+  };
 };
 /** The image a provisioner of this runtime version deploys by default. */
 export const defaultSandboxImage = (version: string) => `ghcr.io/dufangshi/pockymoe-sandbox:${version}`;
@@ -240,6 +254,8 @@ export interface NewSandbox {
   projects: { projectId: string; ceiling: Ceiling; requireApproval: boolean }[];
   preset: SandboxPreset;
   image: string;
+  profile?: SandboxPrivilegeProfile;
+  allowTun?: boolean;
 }
 export type CreateStep = 'relay' | 'sign' | 'provisioner';
 
@@ -273,9 +289,11 @@ export async function createSandbox(orgId: string, input: NewSandbox, provisione
   if (portal?.devices?.some((d) => d.id === created.deviceId) || listed?.sandboxes.some((s) => s.id !== id && s.deviceId === created.deviceId)) throw fail('sandbox_device_mismatch');
   onStep('sign');
   const projects: SandboxProject[] = input.projects.map((x) => ({ attachmentId: newAttachmentId(), projectId: x.projectId, ceiling: normalCeiling(x.ceiling), requireApproval: x.requireApproval }));
+  const profile: SandboxPrivilegeProfile = input.profile ?? 'standard';
+  const allowTun = profile === 'standard' ? Boolean(input.allowTun) : false;
   const record = await signSandboxRecord(me, {
     orgId, sandboxId: id, deviceId: created.deviceId, provisionerDeviceId: p, revision: 1, prevHash: null, rosterPin: chain.headPin,
-    assignee, projects, spec: sandboxSpec(input.preset, image, caps), keepWorkspace: false, issuedAt: Date.now(),
+    assignee, projects, spec: sandboxSpec(input.preset, image, caps, profile, allowTun), keepWorkspace: false, issuedAt: Date.now(),
   });
   const stored = await sandboxApi.putRecord(id, record);
   onStep('provisioner');

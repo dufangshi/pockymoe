@@ -27,17 +27,6 @@ impl Supervisor {
             !resumed.provider_session_id.is_empty(),
             "runtime returned an empty session identity"
         );
-        if let Some(context) = self.execution_context(&thread.id)? {
-            context.checked()?;
-            let expected = format!("env/{}/{}/", context.environment_id, context.generation);
-            ensure!(
-                resumed
-                    .provider_session_id
-                    .split_once("::")
-                    .is_some_and(|(_, raw)| raw.starts_with(&expected)),
-                "resumed session does not belong to the current environment generation"
-            );
-        }
         if resumed.provider_session_id != session {
             self.db.with(|connection| {
                 let changed = connection.execute(

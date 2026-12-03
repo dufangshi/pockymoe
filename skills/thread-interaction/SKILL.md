@@ -16,7 +16,7 @@ delivery state.
 
 | Goal | Start with | Details |
 | --- | --- | --- |
-| Create and manage an isolated environment | `env connections`, then `env create [--mount P] [--sign-in H] [--start]`, `env list`, `env status` | `guide environments` |
+| Create and manage a persistent sandbox (a separate Linux computer) | `sandbox connections`, then `sandbox create [--size S] [--mount P] [--sign-in H] [--start]`, `sandbox list`, `sandbox status` | `guide sandboxes` |
 | Show the user a local web app | `preview create --port P` **before** starting the server; give the user `openUrl` | `guide preview` |
 | Delegate work and collect it | `thread create --name N --kind task --subject S --text-file F`, then `thread wait N`, then `thread close N` | `guide delegate` |
 | Send a peer a result, question, task or correction | `thread send ID --kind K --subject S` | `guide messaging` |

@@ -192,10 +192,6 @@ impl Supervisor {
         copy: Option<&str>,
     ) -> Result<(PathBuf, Repository)> {
         let t = self.get_thread(thread)?;
-        ensure!(
-            self.execution_context(thread)?.is_none(),
-            "Source-control host access is unavailable inside an isolated environment"
-        );
         let root = if let Some(copy) = copy {
             self.worktree_copy(thread, copy)?.path
         } else {
@@ -702,10 +698,6 @@ impl Supervisor {
     }
     async fn publish_source_repository(&self, thread: &str, input: &Value) -> Result<Value> {
         let t = self.get_thread(thread)?;
-        ensure!(
-            self.execution_context(thread)?.is_none(),
-            "Publishing is unavailable in an isolated environment"
-        );
         let root = PathBuf::from(
             self.session_cwd(&t)
                 .unwrap_or(self.get_workspace(&t.workspace_id)?.abs_path),

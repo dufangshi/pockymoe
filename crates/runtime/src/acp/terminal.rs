@@ -18,7 +18,6 @@ const DEFAULT_OUTPUT_BYTE_LIMIT: usize = 1024 * 1024;
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 struct LiveTerminal {
-    execution: Option<crate::execution::ExecutionContext>,
     host_guard: Option<crate::execution::host_process::HostProcessContext>,
     process_id: String,
     /// The harness process that created it.
@@ -61,7 +60,7 @@ impl AgentTerminals {
         // A harness in a person's profile: its terminals get the same homes
         // and lose the owner's credentials the hub inherited. What the
         // harness itself passes (`env`) still applies.
-        if let Some(profile) = profile.filter(|_| crate::execution::current().is_none()) {
+        if let Some(profile) = profile {
             profile.apply(&mut cmd);
         }
         cmd.args(&parsed_args)
@@ -71,43 +70,11 @@ impl AgentTerminals {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let execution = crate::execution::current();
-        let host_guard = execution
-            .is_none()
-            .then(crate::execution::host_process::enabled_context)
-            .flatten();
+        let host_guard = crate::execution::host_process::enabled_context();
         let process_id = Uuid::new_v4().to_string();
-        let mut child = if let Some(context) = &execution {
-            let mut argv = vec![executable];
-            argv.extend(parsed_args);
-            let mut worker_env = context.launch_env();
-            worker_env.extend(env.iter().cloned().filter(|(k, _)| {
-                !matches!(
-                    k.as_str(),
-                    "PATH"
-                        | "POCKYMOE_URL"
-                        | "REMOTE_CODEX_URL"
-                        | "POCKYMOE_TOKEN"
-                        | "REMOTE_CODEX_TOKEN"
-                        | "POCKYMOE_THREAD_ID"
-                        | "REMOTE_CODEX_THREAD_ID"
-                )
-            }));
-            context
-                .spawn(&crate::execution::RunRequest {
-                    id: process_id.clone(),
-                    argv,
-                    cwd: cwd.to_string_lossy().into(),
-                    env: worker_env,
-                    stdin_closed: true,
-                })
-                .await?
-        } else {
-            crate::execution::host_process::spawn(&mut cmd, &process_id, true, true)
-                .await
-                .map_err(|err| anyhow!("failed to spawn ACP terminal command `{command}`: {err}"))?
-        };
-        // Keep the worker transport's stdin open until the finite command exits.
+        let mut child = crate::execution::host_process::spawn(&mut cmd, &process_id, true, true)
+            .await
+            .map_err(|err| anyhow!("failed to spawn ACP terminal command `{command}`: {err}"))?;
         let transport_stdin = child.stdin.take();
         let child_id = child.id().unwrap_or(0);
         let limit = output_byte_limit
@@ -142,7 +109,6 @@ impl AgentTerminals {
         self.inner.lock().unwrap().insert(
             id.clone(),
             LiveTerminal {
-                execution,
                 host_guard,
                 process_id,
                 owner: owner.into(),
@@ -158,9 +124,6 @@ impl AgentTerminals {
         let hub = self.inner.lock().unwrap();
         let term = hub.get(id).ok_or_else(|| anyhow!("terminal not found"))?;
         anyhow::ensure!(term.owner == owner, "foreign ACP terminal");
-        if let Some(context) = &term.execution {
-            context.checked()?;
-        }
         Ok(())
     }
     pub fn output(&self, id: &str) -> Result<Value> {
@@ -199,13 +162,7 @@ impl AgentTerminals {
         let hub = self.inner.lock().unwrap();
         let term = hub.get(id).ok_or_else(|| anyhow!("terminal not found"))?;
         if term.exit_rx.borrow().is_none() && term.child_id > 0 {
-            if let Some(context) = &term.execution {
-                let context = context.clone();
-                let id = term.process_id.clone();
-                tokio::spawn(async move {
-                    let _ = context.kill(&id).await;
-                });
-            } else if let Some(context) = &term.host_guard {
+            if let Some(context) = &term.host_guard {
                 context.stop_process_sync(&term.process_id)?;
             } else {
                 terminate_process(term.child_id)?;
@@ -217,12 +174,7 @@ impl AgentTerminals {
     pub fn release(&self, id: &str) {
         if let Some(term) = self.inner.lock().unwrap().remove(id) {
             if term.exit_rx.borrow().is_none() && term.child_id > 0 {
-                if let Some(context) = term.execution {
-                    let id = term.process_id;
-                    tokio::spawn(async move {
-                        let _ = context.kill(&id).await;
-                    });
-                } else if let Some(context) = term.host_guard {
+                if let Some(context) = term.host_guard {
                     let _ = context.stop_process_sync(&term.process_id);
                 } else {
                     let _ = terminate_process(term.child_id);

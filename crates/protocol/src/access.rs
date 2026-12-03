@@ -18,6 +18,11 @@ pub struct EffectiveAccess {
     /// after a merge, a project among the rows that matched. `None` for the
     /// owner, shares and grants.
     pub project_id: Option<String>,
+    /// Explicitly granted terminal/shell access for an org-level device member.
+    /// Defaults to `false` (including on `owner_access()`, where `kind == "owner"`
+    /// already authorizes every route, so cloned/mutated non-owner rows fail closed).
+    /// Ordinary shares, grants and project attachments always keep this `false`.
+    pub allow_terminal: bool,
     /// The grantee keeps their own profile on this device (sign-ins, git
     /// identity, keys; docs/account-key-trust.md#grant-values). Only a device
     /// or workspace grant with `own_profile_shape` carries it; after a merge,
@@ -102,6 +107,7 @@ pub fn owner_access() -> EffectiveAccess {
         workspace_ids: Vec::new(),
         can_create_threads: true,
         project_id: None,
+        allow_terminal: false,
         own_profile: false,
     }
 }
@@ -143,12 +149,16 @@ pub fn grantee_registration_allowed(method: &str, path: &str, encrypted: bool) -
         )
 }
 
-/// Routes whose request body is a secret (a pasted host token). A browser
-/// sends them only inside the encrypted device envelope; the Relay refuses a
-/// plain request to them before reading its body, and the device refuses a
-/// plain relayed one again (docs/source-control.md).
+/// Routes whose request body is a secret (a pasted host token, an imported
+/// SSH private key). A browser sends them only inside the encrypted device
+/// envelope; the Relay refuses a plain request to them before reading its
+/// body, and the device refuses a plain relayed one again
+/// (docs/source-control.md).
 pub fn sealed_body_route(path: &str) -> bool {
-    path.split('?').next() == Some("/api/source-control/github-token")
+    matches!(
+        path.split('?').next(),
+        Some("/api/source-control/github-token" | "/api/source-control/ssh-key/import")
+    )
 }
 
 /// Read-only previews of host files a conversation links to outside its workspace
@@ -204,6 +214,46 @@ fn workspace_threads_allowed(access: &EffectiveAccess, method: &str) -> bool {
     }
 }
 
+/// Terminal/shell routes allowed for a non-owner ONLY when `access.allow_terminal`
+/// is explicitly true (an active `OrgDeviceRecord` + `OrgDevicePolicyRecord` both
+/// grant `allowTerminal: true`) AND `access.thread_access == "control"`.
+/// Harness sign-in shells, web panels, and terminal plugins remain owner-only.
+fn shared_terminal_path_allowed(access: &EffectiveAccess, method: &str, pathname: &str) -> bool {
+    let segments: Vec<&str> = pathname
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    match segments.as_slice() {
+        ["api", "shells", "sign-in", ..] => false,
+        ["api", "threads", _, "plugins", ..] | ["api", "plugins", ..] => false,
+        ["api", "shells"] => method == "GET" && access.scope == "device",
+        ["api", "shells", _] => {
+            matches!(method, "GET" | "PATCH")
+                && (access.scope == "device"
+                    || (access.scope == "workspace" && access.thread_id.is_some()))
+        }
+        ["api", "shells", _, "terminate"] => {
+            method == "POST"
+                && (access.scope == "device"
+                    || (access.scope == "workspace" && access.thread_id.is_some()))
+        }
+        ["api", "threads", thread_id, "shell", ..]
+        | ["api", "threads", thread_id, "commands", ..] => {
+            (access.scope == "device" || access.thread_id.as_deref() == Some(*thread_id))
+                && matches!(method, "GET" | "POST" | "PATCH" | "DELETE")
+        }
+        ["api", "threads", thread_id, "transport", "shell-scope"] => {
+            method == "GET"
+                && (access.scope == "device" || access.thread_id.as_deref() == Some(*thread_id))
+        }
+        ["api", "workspaces", workspace_id, "terminal" | "terminals" | "shell", ..] => {
+            (access.scope == "device" || access.workspace_id.as_deref() == Some(*workspace_id))
+                && matches!(method, "GET" | "POST" | "PATCH" | "DELETE")
+        }
+        _ => false,
+    }
+}
+
 pub fn access_allows(access: &EffectiveAccess, method: &str, path: &str) -> bool {
     if access.kind == "mcp" {
         return path.split('?').next() == Some("/mcp")
@@ -220,9 +270,14 @@ pub fn access_allows(access: &EffectiveAccess, method: &str, path: &str) -> bool
     {
         return false;
     }
-    // No share or grant ever reaches a terminal, read or control.
+    // Ordinary shares, grants and project attachments never reach a terminal;
+    // org-level device members reach terminal routes only when both the owner's
+    // ceiling and the admin policy explicitly grant `allowTerminal: true` with control.
     if terminal_route(pathname) {
-        return false;
+        if !access.allow_terminal || access.thread_access != "control" {
+            return false;
+        }
+        return shared_terminal_path_allowed(access, method, pathname);
     }
     // Portable history and harness credentials stay owner-only, including previews.
     // A new thread in its own worktree creates a branch and a checkout on the
@@ -605,6 +660,12 @@ pub fn merge_access(
     };
     merged.can_create_threads = matching.iter().any(|grant| grant.can_create_threads);
     merged.project_id = matching.iter().find_map(|grant| grant.project_id.clone());
+    // Terminal access never widens through a merge: only a row whose own scope
+    // is the merged scope can carry it, so a workspace-scoped terminal grant next
+    // to a device-wide read share does not open every shell on the device.
+    merged.allow_terminal = matching.iter().any(|grant| {
+        grant.allow_terminal && grant.thread_access == "control" && grant.scope == merged_scope
+    });
     merged.own_profile = matching.iter().any(|grant| grant.own_profile);
     Some(merged)
 }
@@ -722,8 +783,8 @@ pub fn effective_access_from_rows_in(
     merge_access(false, share, &matching, thread_id, workspace_id)
 }
 
-/// WebSocket messages a browser may send. Terminal messages (`shell.*`) are the
-/// owner's only; shares and grants never attach to, type into or resize a shell.
+/// WebSocket messages a browser may send. Terminal messages (`shell.*`) belong
+/// to the owner, or an org-level device member with `allow_terminal` and `control`.
 pub fn client_message_allowed(access: &EffectiveAccess, kind: &str) -> bool {
     matches!(
         kind,
@@ -734,7 +795,9 @@ pub fn client_message_allowed(access: &EffectiveAccess, kind: &str) -> bool {
             | "shell.input"
             | "shell.resize"
             | "shell.clear"
-    ) && (matches!(kind, "supervisor.ping" | "thread.view") || access.kind == "owner")
+    ) && (matches!(kind, "supervisor.ping" | "thread.view")
+        || access.kind == "owner"
+        || (access.allow_terminal && access.thread_access == "control"))
 }
 
 pub fn outbound_event_in_scope(
@@ -768,6 +831,7 @@ mod tests {
             share_id: None,
             can_create_threads: false,
             project_id: None,
+            allow_terminal: false,
             own_profile: false,
         }
     }
@@ -1184,6 +1248,76 @@ mod tests {
         ] {
             assert!(!terminal_route(path), "{path}");
         }
+    }
+
+    #[test]
+    fn org_device_allow_terminal_unlocks_shells_within_scope_while_keeping_sign_in_and_panels_owner_only(
+    ) {
+        let mut device = shared("device", "control", "write");
+        device.allow_terminal = true;
+        for (method, path) in [
+            ("GET", "/api/threads/root/shell"),
+            ("POST", "/api/threads/root/shell"),
+            ("GET", "/api/threads/root/transport/shell-scope"),
+            ("PATCH", "/api/shells/s1"),
+            ("POST", "/api/shells/s1/terminate"),
+            ("POST", "/api/threads/root/commands"),
+            ("GET", "/api/workspaces/ws/shell"),
+        ] {
+            assert!(access_allows(&device, method, path), "{method} {path}");
+        }
+        for kind in [
+            "shell.attach",
+            "shell.input",
+            "shell.resize",
+            "shell.detach",
+            "shell.clear",
+        ] {
+            assert!(client_message_allowed(&device, kind), "{kind}");
+        }
+        // Sign-in shells, web panels, and terminal plugins stay owner-only even with allow_terminal.
+        for (method, path) in [
+            ("POST", "/api/shells/sign-in"),
+            (
+                "POST",
+                "/api/threads/root/plugins/pockymoe.vscode/panels/editor/open",
+            ),
+            (
+                "GET",
+                "/api/threads/root/plugins/remote-codex.terminal/settings",
+            ),
+            ("PATCH", "/api/plugins/remote-codex.terminal"),
+        ] {
+            assert!(!access_allows(&device, method, path), "{method} {path}");
+        }
+        // Read-only with allow_terminal still refuses terminal routes and WS shell messages.
+        let mut read_only = shared("device", "read", "read");
+        read_only.allow_terminal = true;
+        assert!(!access_allows(
+            &read_only,
+            "POST",
+            "/api/threads/root/shell"
+        ));
+        assert!(!client_message_allowed(&read_only, "shell.attach"));
+        // Workspace-scoped allow_terminal stays inside its workspace / matched thread.
+        let mut ws = workspace_grant("control", "write");
+        ws.allow_terminal = true;
+        ws.thread_id = Some("root".into());
+        assert!(access_allows(&ws, "POST", "/api/threads/root/shell"));
+        assert!(!access_allows(&ws, "POST", "/api/threads/other/shell"));
+        assert!(access_allows(&ws, "GET", "/api/workspaces/ws/shell"));
+        assert!(!access_allows(&ws, "GET", "/api/workspaces/other/shell"));
+        // Merging a normal grant with an allow_terminal grant preserves allow_terminal.
+        let plain = shared("device", "control", "write");
+        let merged = merge_access(false, None, &[plain, device], Some("root"), None).unwrap();
+        assert!(merged.allow_terminal);
+        // A workspace-scoped terminal row next to a device-wide share does not
+        // turn into device-wide terminal access.
+        let device_read = shared("device", "read", "read");
+        let merged = merge_access(false, None, &[device_read, ws], Some("root"), None).unwrap();
+        assert_eq!(merged.scope, "device");
+        assert!(!merged.allow_terminal);
+        assert!(!access_allows(&merged, "GET", "/api/shells"));
     }
 
     #[test]
@@ -1795,6 +1929,24 @@ mod tests {
 mod source_control_access_tests {
     use super::*;
     #[test]
+    fn secret_bodies_are_sealed_routes() {
+        for path in [
+            "/api/source-control/github-token",
+            "/api/source-control/github-token?x=1",
+            "/api/source-control/ssh-key/import",
+            "/api/source-control/ssh-key/import?replace=1",
+        ] {
+            assert!(sealed_body_route(path), "{path}");
+        }
+        for path in [
+            "/api/source-control/ssh-key",
+            "/api/source-control/git-state",
+            "/api/source-control/ssh-key/import/x",
+        ] {
+            assert!(!sealed_body_route(path), "{path}");
+        }
+    }
+    #[test]
     fn source_control_endpoints_are_owner_only_for_every_verb() {
         for path in [
             "/api/source-control/settings",
@@ -1837,6 +1989,7 @@ mod source_control_access_tests {
             "/api/source-control/pull-requests/guide",
             "/api/source-control/pull-requests/workOn",
             "/api/source-control/pull-request-views",
+            "/api/source-control/ssh-key/import",
         ] {
             for method in ["GET", "POST", "PUT", "DELETE"] {
                 assert!(access_allows(&owner_access(), method, path));

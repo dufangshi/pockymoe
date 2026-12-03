@@ -4,7 +4,6 @@ mod bounded_channel;
 mod connections;
 pub mod distribution;
 mod dsh_console;
-mod environment_requests;
 mod environments;
 mod export;
 mod file_documents;
@@ -74,7 +73,6 @@ pub async fn serve(state: Arc<Supervisor>) -> Result<()> {
     state.spawn_execution_observer();
     state.spawn_harness_release();
     state.spawn_storage_retention();
-    environment_requests::spawn_controller(&state);
     let addr: SocketAddr = format!("{}:{}", state.config.host, state.config.port).parse()?;
     let listener = TcpListener::bind(addr).await?;
     let cli = state.configure_cli(format!(
@@ -103,6 +101,11 @@ pub async fn serve(state: Arc<Supervisor>) -> Result<()> {
         });
     }
     thread_uploads::spawn_sweeper(state.clone());
+    // SSH key staging directories a crash left behind (docs/source-control.md).
+    {
+        let state = state.clone();
+        tokio::spawn(async move { state.sweep_ssh_staging().await });
+    }
     // A tunnel the owner left on starts again with the Supervisor (docs/vscode.md).
     pockymoe_runtime::vscode_tunnel::spawn_autostart(state.clone());
     web_panels::spawn_reaper(&state);

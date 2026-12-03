@@ -5,7 +5,6 @@ mod child_delete;
 mod claude_history;
 mod claude_reply_phases;
 mod context;
-mod environment_requests;
 mod generation;
 mod handoff;
 mod thread_worktree;
@@ -310,7 +309,6 @@ fn upsert_legacy_turn_metadata(
 pub struct PromptAttachmentDir {
     pub root: PathBuf,
     pub dir: PathBuf,
-    pub context: Option<crate::execution::ExecutionContext>,
 }
 
 impl PromptAttachmentDir {
@@ -318,14 +316,6 @@ impl PromptAttachmentDir {
     /// large, away from a `git add` in the workspace.
     pub fn ensure(&self) -> Result<()> {
         let ignore = self.root.join(".temp").join("threads").join(".gitignore");
-        if let Some(context) = &self.context {
-            use base64::Engine;
-            let bytes = base64::engine::general_purpose::STANDARD.encode("*\n");
-            context.request(
-                &json!({"op":"writeBytes","root":self.root,"path":ignore,"bytes":bytes}),
-            )?;
-            return Ok(());
-        }
         crate::files::assert_within(&self.root, &self.dir)
             .map_err(|_| anyhow!("Attachments must stay inside the workspace."))?;
         std::fs::create_dir_all(&self.dir)?;
@@ -618,15 +608,8 @@ impl Supervisor {
                 let Some(supervisor) = observer.upgrade() else {
                     break;
                 };
-                let admission = supervisor.hold_execution(&thread).await;
-                let Ok(context) = supervisor.execution_context(&thread) else {
-                    continue;
-                };
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _admission = admission;
-                    crate::execution::blocking_scope(context, || {
-                        supervisor.observe_worktree_locations(&thread, &tool, &locations);
-                    })
+                    supervisor.observe_worktree_locations(&thread, &tool, &locations);
                 })
                 .await;
             }
@@ -1426,7 +1409,7 @@ impl Supervisor {
     pub fn workspace_read_bytes(&self, id: &str, rel: &str) -> Result<(PathBuf, Vec<u8>)> {
         let workspace = self.get_workspace(id)?;
         let (path, bytes) = files::read_bytes(Path::new(&workspace.abs_path), rel)?;
-        if crate::execution::current().is_none() && !path.is_file() {
+        if !path.is_file() {
             bail!("Workspace download path must point to a file.");
         }
         Ok((path, bytes))
@@ -1456,16 +1439,6 @@ impl Supervisor {
     ) -> Result<(String, u64)> {
         let _gate = crate::file_documents::mutation_guard();
         let workspace = self.get_workspace(id)?;
-        if crate::execution::current().is_some() {
-            use base64::Engine;
-            crate::execution::file_request(
-                "writeBytes",
-                Path::new(&workspace.abs_path),
-                rel,
-                json!({"bytes":base64::engine::general_purpose::STANDARD.encode(content)}),
-            )?;
-            return Ok((rel.into(), content.len() as u64));
-        }
         let root = PathBuf::from(&workspace.abs_path).canonicalize()?;
         let path = files::assert_within(&root, Path::new(rel))?;
         if let Some(parent) = path.parent() {
@@ -1820,7 +1793,7 @@ impl Supervisor {
         options: crate::interaction::AgentOptions,
         origin: crate::host_hooks::ThreadOrigin,
     ) -> Result<ThreadDto> {
-        self.create_thread_inner(input, options, None, origin, None, None)
+        self.create_thread_inner(input, options, None, origin, None)
             .await
     }
 
@@ -1838,7 +1811,6 @@ impl Supervisor {
             crate::interaction::AgentOptions::default(),
             None,
             crate::host_hooks::ThreadOrigin::Local,
-            None,
             profile,
         )
         .await
@@ -1859,7 +1831,6 @@ impl Supervisor {
             Some(env),
             crate::host_hooks::ThreadOrigin::Local,
             None,
-            None,
         )
         .await
     }
@@ -1876,33 +1847,6 @@ impl Supervisor {
             Some(env),
             crate::host_hooks::ThreadOrigin::Attached { external_id },
             None,
-            None,
-        )
-        .await
-    }
-
-    /// Record a thread already bound to stopped isolated storage. No native
-    /// initialization runs on the host while its environment is being prepared.
-    pub async fn create_thread_in_environment(
-        &self,
-        input: CreateThreadInput,
-        connection: &str,
-    ) -> Result<ThreadDto> {
-        ensure!(
-            input.parent_thread_id.is_none(),
-            "child threads inherit their parent's environment"
-        );
-        ensure!(
-            !self.config.treer_enabled && self.thread_host.get().is_none(),
-            "unsupported_host_environment: the host integration has no isolated execution adapter"
-        );
-        self.create_thread_inner(
-            input,
-            crate::interaction::AgentOptions::default(),
-            None,
-            crate::host_hooks::ThreadOrigin::Local,
-            Some(connection.to_owned()),
-            None,
         )
         .await
     }
@@ -1913,13 +1857,8 @@ impl Supervisor {
         options: crate::interaction::AgentOptions,
         identity: Option<Vec<(String, String)>>,
         origin: crate::host_hooks::ThreadOrigin,
-        environment_connection: Option<String>,
         profile: Option<String>,
     ) -> Result<ThreadDto> {
-        let _parent_execution = match input.parent_thread_id.as_deref() {
-            Some(parent) => Some(self.hold_execution(parent).await),
-            None => None,
-        };
         let (approval_mode, sandbox_mode) = match input.approval_mode.as_str() {
             "yolo" => ("yolo", "danger-full-access"),
             "guarded" => ("guarded", "workspace-write"),
@@ -1999,12 +1938,6 @@ impl Supervisor {
         self.mark_profile_used(profile.as_deref());
         let id = Uuid::new_v4().to_string();
         let _pending_profile = self.stage_thread_profile(&id, profile.as_deref());
-        if let Some(parent) = input.parent_thread_id.as_deref() {
-            if self.execution_context(parent)?.is_some() {
-                ensure!(options.worktree.is_none(),"unsupported_environment_delegate_worktree: create a managed worktree before creating the child");
-                self.environments.inherit_thread(parent, &id)?;
-            }
-        }
         let worktree = match &options.worktree {
             Some(branch) => {
                 let slug = options
@@ -2021,89 +1954,38 @@ impl Supervisor {
             }
             None => None,
         };
-        let inherited_cwd = if self.environments.for_thread(&id)?.is_some() {
-            input
-                .parent_thread_id
-                .as_deref()
-                .and_then(|p| self.get_thread(p).ok())
-                .and_then(|t| self.session_cwd(&t))
-        } else {
-            None
-        };
         let cwd = worktree
             .as_ref()
             .map(|w| w.path.to_string_lossy().into_owned())
-            .or(inherited_cwd.clone())
             .unwrap_or_else(|| workspace.abs_path.clone());
         if let Some(env) = identity {
             self.stage_thread_cli_identity(&id, env);
         }
-        if let Some(connection) = &environment_connection {
-            let agent = input
-                .agent_id
-                .as_deref()
-                .unwrap_or(if provider == Provider::Claude {
-                    "claude"
-                } else if provider == Provider::Codex {
-                    "codex"
-                } else {
-                    "custom"
-                });
-            ensure!(
-                matches!(agent, "codex" | "claude" | "antigravity" | "custom")
-                    || agent.starts_with("env-fixture"),
-                "unsupported_isolated_harness: {agent}"
-            );
-            let env = self
-                .environments
-                .create(
-                    &pockymoe_protocol::CreateEnvironmentRequest {
-                        connection_id: connection.clone(),
-                        thread_id: id.clone(),
-                        workspace_id: Some(workspace.id.clone()),
-                        name: None,
-                        ..Default::default()
-                    },
-                    Path::new(&workspace.abs_path),
-                    Path::new(&cwd),
-                )
-                .await?;
-            self.environments.bind_thread(&id, Some(&env.id))?;
-        }
-        let started = if environment_connection.is_some() {
-            crate::actor::StartSessionResult {
-                provider_session_id: String::new(),
-                model: Some(input.model.clone()),
-                reasoning_effort: input.reasoning_effort.clone(),
-            }
-        } else {
-            match self
-                .with_load(
-                    &id,
-                    HarnessLoadReason::Create,
-                    runtime.start_session(StartSessionInput {
-                        cwd,
-                        agent_id: runtime_agent.clone(),
-                        model: input.model.clone(),
-                        reasoning_effort: input.reasoning_effort.clone(),
-                        approval_mode: approval_mode.into(),
-                        sandbox_mode: Some(sandbox_mode.into()),
-                    }),
-                )
-                .await
-            {
-                Ok(started) => started,
-                Err(error) => {
-                    self.clear_thread_cli_identity(&id);
-                    let _ = self.environments.bind_thread(&id, None);
-                    if let Some(w) = &worktree {
-                        let _ = crate::interaction::remove_worktree(
-                            Path::new(&workspace.abs_path),
-                            &w.path,
-                        );
-                    }
-                    return Err(error);
+        let started = match self
+            .with_load(
+                &id,
+                HarnessLoadReason::Create,
+                runtime.start_session(StartSessionInput {
+                    cwd,
+                    agent_id: runtime_agent.clone(),
+                    model: input.model.clone(),
+                    reasoning_effort: input.reasoning_effort.clone(),
+                    approval_mode: approval_mode.into(),
+                    sandbox_mode: Some(sandbox_mode.into()),
+                }),
+            )
+            .await
+        {
+            Ok(started) => started,
+            Err(error) => {
+                self.clear_thread_cli_identity(&id);
+                if let Some(w) = &worktree {
+                    let _ = crate::interaction::remove_worktree(
+                        Path::new(&workspace.abs_path),
+                        &w.path,
+                    );
                 }
+                return Err(error);
             }
         };
         let now = now_rfc3339();
@@ -2136,7 +2018,7 @@ impl Supervisor {
                     lineage.depth,
                     options.name,
                     options.role.as_ref().map(|r| &r.name),
-                    worktree.as_ref().map(|w| w.path.to_string_lossy().into_owned()).or(inherited_cwd),
+                    worktree.as_ref().map(|w| w.path.to_string_lossy().into_owned()),
                     harness_protocol,
                     options.detached_from,
                     profile,
@@ -2495,7 +2377,6 @@ impl Supervisor {
             thread.provider,
             thread.agent_key().as_deref(),
         )?;
-        ensure!(!self.environments.request_blocks_turn(&thread.id)?, "environment_migration_pending: wait for the approved environment or ask its owner to recover it");
         ensure!(
             !self.integration_thread_paused(&thread.id)
                 || (self.thread_host.get().is_some() && thread.closed_at.is_some()),
@@ -2829,9 +2710,6 @@ impl Supervisor {
         thread: &ThreadDto,
         turns: &mut [ThreadTurnDto],
     ) -> Result<()> {
-        if self.environments.for_thread(&thread.id)?.is_some() {
-            return Ok(());
-        }
         let grok = thread.agent_id.as_deref() == Some("grok");
         if (!grok
             && thread.provider != Provider::Codex
@@ -3772,9 +3650,6 @@ impl Supervisor {
             return Ok(());
         };
         loop {
-            if self.environments.request_blocks_turn(thread_id)? {
-                return Ok(());
-            }
             if self
                 .update_draining
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -4180,7 +4055,6 @@ impl Supervisor {
         collab: Option<String>,
         sandbox: Option<String>,
     ) -> Result<ThreadDto> {
-        ensure!(!self.environments.request_blocks_turn(id)?,"environment_migration_pending: cancel the waiting request or use owner failure recovery before changing execution settings");
         let thread = self.get_thread(id)?;
         let approval = sandbox.as_deref().map(|mode| {
             if mode == "danger-full-access" {
@@ -4293,10 +4167,6 @@ impl Supervisor {
         mode: &str,
         requested_turn_id: Option<&str>,
     ) -> Result<(ThreadDto, Option<String>, Option<u32>)> {
-        ensure!(
-            self.execution_context(id)?.is_none(),
-            "unsupported_environment_fork: create a child thread to retain isolation"
-        );
         if !matches!(mode, "latest" | "turn") {
             bail!("mode must be latest or turn");
         }
@@ -4653,16 +4523,12 @@ impl Supervisor {
     /// which is what `./.temp/threads/...` in the prompt is relative to.
     pub fn prompt_attachment_dir(&self, thread_id: &str) -> Result<PromptAttachmentDir> {
         let thread = self.get_thread(thread_id)?;
-        let context = self.execution_context(thread_id)?;
-        let root = match &context {
-            Some(context) => context.working_directory.clone(),
-            None => PathBuf::from(
-                self.session_cwd(&thread)
-                    .ok_or_else(|| anyhow!("The thread's workspace no longer exists."))?,
-            ),
-        };
+        let root = PathBuf::from(
+            self.session_cwd(&thread)
+                .ok_or_else(|| anyhow!("The thread's workspace no longer exists."))?,
+        );
         let dir = root.join(".temp").join("threads").join(thread_id);
-        Ok(PromptAttachmentDir { root, dir, context })
+        Ok(PromptAttachmentDir { root, dir })
     }
 
     pub fn prepare_prompt_attachments(
@@ -4676,7 +4542,7 @@ impl Supervisor {
         }
         let target = self.prompt_attachment_dir(thread_id)?;
         target.ensure()?;
-        let PromptAttachmentDir { root, dir, context } = &target;
+        let PromptAttachmentDir { root, dir } = &target;
         // Uploads land inside the workspace even when a link inside it points out.
         let inside = |path: &std::path::Path| {
             crate::files::assert_within(root, path)
@@ -4691,12 +4557,7 @@ impl Supervisor {
                 );
             }
             let safe = sanitize_file_name(&attachment.original_name);
-            if let Some(context) = context {
-                use base64::Engine;
-                context.request(&json!({"op":"writeBytes","root":root,"path":dir.join(&safe),"bytes":base64::engine::general_purpose::STANDARD.encode(&attachment.bytes)}))?;
-            } else {
-                std::fs::write(inside(&dir.join(&safe))?, &attachment.bytes)?;
-            }
+            std::fs::write(inside(&dir.join(&safe))?, &attachment.bytes)?;
             let rel = format!("./.temp/threads/{thread_id}/{safe}");
             let token = if attachment.kind == "photo" {
                 format!("[PHOTO {rel}]")
@@ -5293,11 +5154,6 @@ impl Supervisor {
     /// environment or to chain detached lineages without bound.
     pub(crate) fn ensure_detach_allowed(&self, creator: &str) -> Result<()> {
         let thread = self.get_thread(creator)?;
-        ensure!(
-            self.execution_context(creator)?.is_none(),
-            "forbidden: a thread in an isolated environment cannot create a detached thread; \
-             create a child thread instead, which shares its environment"
-        );
         let root = thread.root_thread_id.clone().unwrap_or(thread.id.clone());
         let (root_detached, recent): (bool, i64) = self.db.with(|conn| {
             let root_detached = conn

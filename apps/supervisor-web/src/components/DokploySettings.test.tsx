@@ -10,9 +10,8 @@ import {
   dokployStatusFixture,
   environmentConnection,
   environmentsFixture,
-  isolatedEnvironment,
-  requestFixture,
   signInOptionsFixture,
+  standaloneSandbox,
 } from '../test/environmentFixtures';
 
 vi.mock('../lib/environmentApi', async original => ({
@@ -26,30 +25,29 @@ vi.mock('../lib/environmentApi', async original => ({
   validateEnvironmentPath: vi.fn(),
   allowEnvironmentRoot: vi.fn(),
   fetchSignInOptions: vi.fn(),
-  createEnvironment: vi.fn(),
-  fetchEnvironmentRequests: vi.fn(),
+  createStandaloneSandbox: vi.fn(),
   saveEnvironmentConnection: vi.fn(),
-  saveEnvironmentBudget: vi.fn(),
+  saveSandboxBudget: vi.fn(),
   testEnvironmentConnection: vi.fn(),
-  actOnEnvironment: vi.fn(),
+  actOnStandaloneSandbox: vi.fn(),
+  deleteStandaloneSandbox: vi.fn(),
 }));
 
 beforeEach(() => {
   vi.clearAllMocks();
   localStorage.clear();
   setLocale('en', false);
-  vi.mocked(api.fetchEnvironmentRequests).mockResolvedValue([]);
   vi.mocked(api.fetchEnvironments).mockResolvedValue(environmentsFixture());
   vi.mocked(api.fetchDokployStatus).mockResolvedValue(dokployStatusFixture());
   vi.mocked(api.fetchSignInOptions).mockResolvedValue(signInOptionsFixture());
   vi.mocked(api.connectDokploy).mockResolvedValue(environmentConnection);
   vi.mocked(api.saveEnvironmentConnection).mockResolvedValue(environmentConnection);
   vi.mocked(api.testEnvironmentConnection).mockResolvedValue({ ok: true, detail: 'redacted' });
-  vi.mocked(api.createEnvironment).mockResolvedValue({
-    ...isolatedEnvironment,
-    id: 'env-new',
-    name: 'pockymoe-1234',
-    threadId: '',
+  vi.mocked(api.createStandaloneSandbox).mockResolvedValue({
+    ...standaloneSandbox,
+    id: 'sbx-new',
+    name: 'sandbox-1234',
+    state: 'stopped',
   });
   vi.mocked(api.validateEnvironmentPath).mockResolvedValue({
     status: 'exists',
@@ -61,10 +59,11 @@ beforeEach(() => {
     ...environmentConnection,
     allowedRoots: ['/projects', '/srv/datasets'],
   });
-  vi.mocked(api.actOnEnvironment).mockImplementation(async (_id, action) => ({
-    ...isolatedEnvironment,
-    state: action === 'destroy' ? 'destroyed' : action === 'stop' ? 'stopped' : 'starting',
+  vi.mocked(api.actOnStandaloneSandbox).mockImplementation(async (_id, action) => ({
+    ...standaloneSandbox,
+    state: action === 'stop' ? 'stopped' : 'starting',
   }));
+  vi.mocked(api.deleteStandaloneSandbox).mockResolvedValue({ ...standaloneSandbox, state: 'deleted' });
 });
 
 async function open() {
@@ -73,7 +72,7 @@ async function open() {
       <SettingsDialog
         open
         onOpenChange={() => {}}
-        sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]}
+        sections={[{ id: 'environments', label: 'Persistent sandboxes', content: <DokploySettings /> }]}
       />
     </MemoryRouter>,
   );
@@ -94,7 +93,7 @@ it('shows zero-input Dokploy status and connects locally with a single API key f
   vi.mocked(api.fetchEnvironments).mockResolvedValue({
     ...environmentsFixture(),
     connections: [],
-    environments: [],
+    sandboxes: [],
   });
   vi.mocked(api.fetchDokployStatus).mockResolvedValue(
     dokployStatusFixture({ connected: false, connectedConnectionId: null }),
@@ -126,92 +125,121 @@ it('shows zero-input Dokploy status and connects locally with a single API key f
   expect(document.body.textContent).not.toContain('synthetic-one-click-key');
 });
 
-it('creates an environment with all fields left blank, validates extra directories, allows outside roots, and picks sign-in mounts', async () => {
+it('creates a small standard sandbox with every field left blank', async () => {
   await open();
-  fireEvent.click(screen.getByRole('button', { name: 'New isolated environment' }));
-  const dialog = within(await screen.findByRole('dialog', { name: 'New isolated environment' }));
-
-  // Antigravity keyring limitation is plainly shown and cannot be checked.
+  fireEvent.click(screen.getByRole('button', { name: 'New persistent sandbox' }));
+  const dialog = within(await screen.findByRole('dialog', { name: 'New persistent sandbox' }));
+  // The keyring limitation is plainly shown and cannot be checked.
   expect(dialog.getByText(/Uses OS keyring \/ Keychain/)).toBeVisible();
-  const antigravityRow = dialog.getByText('Antigravity').closest('li')!;
-  expect(within(antigravityRow).getByRole('checkbox')).toBeDisabled();
-
-  // Clicking Create with nothing filled in works directly.
+  expect(within(dialog.getByText('Antigravity').closest('li')!).getByRole('checkbox')).toBeDisabled();
+  expect(dialog.getByRole('radio', { name: /Standard development/ })).toBeChecked();
   fireEvent.click(dialog.getByRole('button', { name: 'Create' }));
   await waitFor(() =>
-    expect(api.createEnvironment).toHaveBeenCalledWith(
-      { connectionId: 'dokploy-local' },
+    expect(api.createStandaloneSandbox).toHaveBeenCalledWith(
+      { connectionId: 'dokploy-local', size: 'small', profile: 'standard', allowTun: false, start: true },
       null,
     ),
   );
-  await waitFor(() =>
-    expect(screen.queryByRole('dialog', { name: 'New isolated environment' })).toBeNull(),
-  );
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: 'New persistent sandbox' })).toBeNull());
+  expect(await screen.findByRole('article', { name: 'sandbox-1234' })).toBeVisible();
+});
 
-  // Open again to test outside-root one-click allow + sign-in mount pick.
+it('creates a sandbox with a profile, TUN, an allowed directory, a sign-in and a pasted Add device command', async () => {
   vi.mocked(api.validateEnvironmentPath).mockResolvedValueOnce({
     status: 'outsideAllowedRoots',
     canonicalPath: '/srv/datasets',
     canAllowRoot: true,
     detail: null,
   });
-  fireEvent.click(screen.getByRole('button', { name: 'New isolated environment' }));
-  const dialog2 = within(await screen.findByRole('dialog', { name: 'New isolated environment' }));
-  fireEvent.click(dialog2.getByRole('button', { name: 'Add directory' }));
-  fireEvent.change(dialog2.getByPlaceholderText('/path/to/directory'), {
-    target: { value: '/srv/datasets' },
-  });
-  await waitFor(() => expect(dialog2.getByText('Outside allowed mount roots.')).toBeVisible());
-  fireEvent.click(dialog2.getByRole('button', { name: 'Allow this directory' }));
+  await open();
+  fireEvent.click(screen.getByRole('button', { name: 'New persistent sandbox' }));
+  const dialog = within(await screen.findByRole('dialog', { name: 'New persistent sandbox' }));
+  fireEvent.change(dialog.getByLabelText('Name (optional)'), { target: { value: 'gpu-box' } });
+  fireEvent.click(dialog.getByRole('button', { name: /^Large/ }));
+
+  // TUN is a standard-profile option: locking turns it off and disables it.
+  const tun = dialog.getByRole('checkbox', { name: /Allow virtual network interface/ });
+  fireEvent.click(tun);
+  fireEvent.click(dialog.getByRole('radio', { name: /Locked/ }));
+  expect(tun).toBeDisabled();
+  expect(tun).not.toBeChecked();
+  fireEvent.click(dialog.getByRole('radio', { name: /Standard development/ }));
+  fireEvent.click(tun);
+
+  fireEvent.click(dialog.getByRole('button', { name: 'Add directory' }));
+  fireEvent.change(dialog.getByPlaceholderText('/path/to/directory'), { target: { value: '/srv/datasets' } });
+  await waitFor(() => expect(dialog.getByText('Outside allowed mount roots.')).toBeVisible());
+  fireEvent.click(dialog.getByRole('button', { name: 'Allow this directory' }));
   const allowConfirm = within(await screen.findByRole('dialog', { name: 'Allow mounting this directory?' }));
   fireEvent.click(allowConfirm.getByRole('button', { name: 'Allow directory' }));
-  await waitFor(() =>
-    expect(api.allowEnvironmentRoot).toHaveBeenCalledWith('dokploy-local', '/srv/datasets', null),
-  );
-  await waitFor(() => expect(dialog2.getByText('Directory exists and is allowed.')).toBeVisible());
+  await waitFor(() => expect(api.allowEnvironmentRoot).toHaveBeenCalledWith('dokploy-local', '/srv/datasets', null));
+  await waitFor(() => expect(dialog.getByText('Directory exists and is allowed.')).toBeVisible());
+  fireEvent.click(within(dialog.getByText('Codex').closest('li')!).getByRole('checkbox'));
 
-  // Pick Codex sign-in mount (defaults to RO) and submit.
-  const codexRow = dialog2.getByText('Codex').closest('li')!;
-  fireEvent.click(within(codexRow).getByRole('checkbox'));
-  fireEvent.click(dialog2.getByRole('button', { name: 'Create' }));
+  const command = dialog.getByPlaceholderText(/Paste the command/);
+  fireEvent.change(command, { target: { value: 'echo nothing' } });
+  expect(dialog.getByRole('button', { name: 'Create' })).toBeDisabled();
+  fireEvent.change(command, {
+    target: { value: "curl -fsSL 'https://web.example.test/setup.sh' | POCKYMOE_ENROLL_SECRET='secret-1' sh -s -- --relay 'https://relay.example.test' --token 'rcd_0123456789abcdef0123' --port 45679 --web-origin 'https://web.example.test' --account-key 'key-1'" },
+  });
+  expect(dialog.getByText('Connects to relay.example.test as a device bound to the account key')).toBeVisible();
+  fireEvent.click(dialog.getByRole('checkbox', { name: /Start it after creating/ }));
+  fireEvent.click(dialog.getByRole('button', { name: 'Create' }));
   await waitFor(() =>
-    expect(api.createEnvironment).toHaveBeenLastCalledWith(
+    expect(api.createStandaloneSandbox).toHaveBeenCalledWith(
       {
         connectionId: 'dokploy-local',
+        name: 'gpu-box',
+        size: 'large',
+        profile: 'standard',
+        allowTun: true,
         extraMounts: [{ source: '/srv/datasets', readOnly: true }],
         signInPicks: [{ harness: 'codex', readOnly: true }],
+        relayServerUrl: 'https://relay.example.test',
+        relayAgentToken: 'rcd_0123456789abcdef0123',
+        webOrigin: 'https://web.example.test',
+        accountKey: 'key-1',
+        enrollSecret: 'secret-1',
+        start: false,
       },
       null,
     ),
   );
+  expect(JSON.stringify(localStorage)).not.toContain('secret-1');
 });
 
-it('shows agent-created badge and mounted sign-in badges on environment cards', async () => {
+it('hides host mounts for a connection on a remote Dokploy server', async () => {
   vi.mocked(api.fetchEnvironments).mockResolvedValue({
     ...environmentsFixture(),
-    environments: [
-      {
-        ...isolatedEnvironment,
-        id: 'env-agent',
-        name: 'agent-sandbox',
-        createdBy: 'agent',
-        signInMounts: [
-          {
-            harness: 'codex',
-            source: '/home/owner/.codex/auth.json',
-            target: '/pockymoe/state/codex/auth.json',
-            readOnly: true,
-          },
-        ],
-      },
+    connections: [{ ...environmentConnection, dokployServerId: 'remote-1' }],
+  });
+  await open();
+  fireEvent.click(screen.getByRole('button', { name: 'New persistent sandbox' }));
+  const dialog = within(await screen.findByRole('dialog', { name: 'New persistent sandbox' }));
+  expect(dialog.getByText(/only available on a local Dokploy connection/)).toBeVisible();
+  expect(dialog.queryByRole('button', { name: 'Add directory' })).toBeNull();
+});
+
+it('shows profile, TUN, Relay and sign-in badges on sandbox cards and only offers actions for standalone ones', async () => {
+  vi.mocked(api.fetchEnvironments).mockResolvedValue({
+    ...environmentsFixture(),
+    sandboxes: [
+      { ...standaloneSandbox, allowTun: true },
+      { ...standaloneSandbox, id: 'org-1', name: 'org-box', kind: 'org', profile: 'locked', relayConfigured: true },
     ],
   });
   await open();
-  const card = within(screen.getByRole('article', { name: 'agent-sandbox' }));
-  expect(card.getByText('Created by agent')).toBeVisible();
+  const card = within(screen.getByRole('article', { name: 'dev-box' }));
+  expect(card.getByText('Standard · sudo')).toBeVisible();
+  expect(card.getByText('TUN')).toBeVisible();
   expect(card.getByText('Codex sign-in mounted')).toBeVisible();
+  expect(card.getByRole('button', { name: 'Stop' })).toBeVisible();
+  const org = within(screen.getByRole('article', { name: 'org-box' }));
+  expect(org.getByText('Org sandbox')).toBeVisible();
+  expect(org.getByText('Locked')).toBeVisible();
+  expect(org.queryByRole('button', { name: 'Stop' })).toBeNull();
   act(() => setLocale('zh-CN', false));
-  expect(card.getByText('智能体创建')).toBeVisible();
+  expect(card.getByText('标准开发 · sudo')).toBeVisible();
   expect(card.getByText('挂载了 Codex 登录')).toBeVisible();
 });
 
@@ -301,27 +329,25 @@ it('tests a saved connection and keeps upstream error text out of feedback', asy
   await screen.findByText('Connection successful');
 });
 
-it('validates budget reserves and reports the actual lifecycle after explicit destroy confirmation', async () => {
+it('saves the budget and deletes a sandbox only after explicit confirmation', async () => {
   await open();
   openAdvanced();
   fireEvent.click(screen.getByRole('button', { name: 'Edit budget' }));
   const budget = within(screen.getByRole('dialog', { name: 'Edit budget' }));
-  fireEvent.change(budget.getByLabelText('Reserved CPU (cores)'), { target: { value: '999' } });
+  fireEvent.change(budget.getByLabelText('Total CPU budget (cores)'), { target: { value: '0' } });
   expect(budget.getByRole('button', { name: 'Save' })).toBeDisabled();
-  fireEvent.change(budget.getByLabelText('Reserved CPU (cores)'), { target: { value: '2' } });
-  vi.mocked(api.saveEnvironmentBudget).mockResolvedValue({ ...environmentsFixture().budget, reservedCpu: 2 });
+  fireEvent.change(budget.getByLabelText('Total CPU budget (cores)'), { target: { value: '12' } });
+  vi.mocked(api.saveSandboxBudget).mockResolvedValue({ ...environmentsFixture().budget, maxCpu: 12 });
   fireEvent.click(budget.getByRole('button', { name: 'Save' }));
   await screen.findByText('Saved');
-  const env = within(screen.getByRole('article', { name: 'Feature worktree' }));
-  fireEvent.click(env.getByRole('button', { name: 'Destroy' }));
-  expect(api.actOnEnvironment).not.toHaveBeenCalled();
-  const confirm = within(screen.getByRole('dialog', { name: 'Destroy this environment?' }));
-  expect(confirm.getByText(/Keep project files, the original working copy and environment state/)).toBeVisible();
-  fireEvent.click(confirm.getByRole('button', { name: 'Destroy' }));
-  await waitFor(() => expect(api.actOnEnvironment).toHaveBeenCalledWith('env-one', 'destroy', null));
-  await env.findByText('Destroyed');
-  act(() => setLocale('zh-CN', false));
-  expect(env.getByText('已销毁')).toBeVisible();
+  expect(api.saveSandboxBudget).toHaveBeenCalledWith({ maxRunning: 3, maxCpu: 12, maxMemoryBytes: 8 * 1024 ** 3 }, null);
+  const card = within(screen.getByRole('article', { name: 'dev-box' }));
+  fireEvent.click(card.getByRole('button', { name: 'Delete' }));
+  expect(api.deleteStandaloneSandbox).not.toHaveBeenCalled();
+  const confirm = within(screen.getByRole('dialog', { name: 'Delete persistent sandbox dev-box?' }));
+  fireEvent.click(confirm.getByRole('button', { name: 'Delete sandbox' }));
+  await waitFor(() => expect(api.deleteStandaloneSandbox).toHaveBeenCalledWith('sbx-0123456789abcdef', null));
+  await waitFor(() => expect(screen.queryByRole('article', { name: 'dev-box' })).toBeNull());
 });
 
 it('shows a skeleton on first load and renders cached environments immediately on remount', async () => {
@@ -335,12 +361,12 @@ it('shows a skeleton on first load and renders cached environments immediately o
       <SettingsDialog
         open
         onOpenChange={() => {}}
-        sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]}
+        sections={[{ id: 'environments', label: 'Persistent sandboxes', content: <DokploySettings /> }]}
       />
     </MemoryRouter>,
   );
   expect(screen.getByTestId('settings-skeleton')).toBeVisible();
-  expect(await screen.findByRole('article', { name: 'Feature worktree' })).toBeVisible();
+  expect(await screen.findByRole('article', { name: 'dev-box' })).toBeVisible();
   first.unmount();
 
   markDeviceResourceCacheStale();
@@ -349,67 +375,13 @@ it('shows a skeleton on first load and renders cached environments immediately o
       <SettingsDialog
         open
         onOpenChange={() => {}}
-        sections={[{ id: 'environments', label: 'Isolated environments', content: <DokploySettings /> }]}
+        sections={[{ id: 'environments', label: 'Persistent sandboxes', content: <DokploySettings /> }]}
       />
     </MemoryRouter>,
   );
   expect(screen.queryByTestId('settings-skeleton')).toBeNull();
-  expect(screen.getByRole('article', { name: 'Feature worktree' })).toBeVisible();
+  expect(screen.getByRole('article', { name: 'dev-box' })).toBeVisible();
   await act(async () => { resolveRefresh(environmentsFixture()); });
-});
-
-it('never offers a sandbox-only connection for thread environments, but lists it under Advanced', async () => {
-  const sandboxOnly = {
-    ...environmentConnection,
-    id: 'dokploy-sandbox',
-    name: 'Org Sandboxes',
-    purposes: ['sandboxes'] as api.ConnectionPurpose[],
-  };
-  const shared = {
-    ...environmentConnection,
-    id: 'dokploy-shared',
-    name: 'Shared Dokploy',
-    purposes: ['environments', 'sandboxes'] as api.ConnectionPurpose[],
-  };
-  vi.mocked(api.fetchEnvironments).mockResolvedValueOnce({
-    ...environmentsFixture(),
-    connections: [sandboxOnly],
-    environments: [],
-  });
-  const first = render(<DokploySettings />);
-  await screen.findByTestId('dokploy-status-card');
-  expect(screen.getByRole('button', { name: 'New isolated environment' })).toBeDisabled();
-  fireEvent.click(within(screen.getByTestId('env-advanced-settings')).getByRole('button', { name: /Advanced settings/ }));
-  // Advanced lists every connection so a sandbox one can be edited and designated;
-  // it just never counts as a place to create a thread environment.
-  expect(screen.getByRole('article', { name: 'Org Sandboxes' })).toBeVisible();
-  first.unmount();
-  markDeviceResourceCacheStale();
-
-  vi.mocked(api.fetchEnvironments).mockResolvedValueOnce({
-    ...environmentsFixture(),
-    connections: [sandboxOnly, shared],
-    environments: [],
-  });
-  render(<DokploySettings />);
-  await waitFor(() =>
-    expect(screen.getByRole('button', { name: 'New isolated environment' })).toBeEnabled(),
-  );
-  fireEvent.click(within(screen.getByTestId('env-advanced-settings')).getByRole('button', { name: /Advanced settings/ }));
-  expect(screen.getByRole('article', { name: 'Shared Dokploy' })).toBeVisible();
-  expect(screen.getByRole('article', { name: 'Org Sandboxes' })).toBeVisible();
-});
-
-it('keeps pending legacy isolation requests visible and reviewable in Settings', async () => {
-  vi.mocked(api.fetchEnvironmentRequests).mockResolvedValue([requestFixture()]);
-  render(<DokploySettings />);
-  const requests = await screen.findByTestId('environment-requests');
-  const row = within(requests).getByRole('button', { name: /Agent proposal/ });
-  expect(row).toBeVisible();
-  fireEvent.click(row);
-  const dialog = await screen.findByRole('dialog', { name: 'Agent proposal' });
-  expect(within(dialog).getByText('Native file login')).toBeVisible();
-  expect(within(dialog).getByRole('button', { name: 'Approve and migrate when idle' })).toBeEnabled();
 });
 
 it('shows Antigravity file sign-in hint when off and selectable read-only mount when token file exists', async () => {
@@ -428,7 +400,6 @@ it('shows Antigravity file sign-in hint when off and selectable read-only mount 
       readOnlySourcePath: null,
       readOnlyTargetPath: null,
       environmentVariables: [],
-      egressHosts: [],
       inDefaultImage: false,
       noteKey: 'antigravityKeyring',
       detail: null,
@@ -436,8 +407,8 @@ it('shows Antigravity file sign-in hint when off and selectable read-only mount 
   ]);
   const first = render(<DokploySettings />);
   await screen.findByTestId('dokploy-status-card');
-  fireEvent.click(screen.getByRole('button', { name: 'New isolated environment' }));
-  const d1 = within(await screen.findByRole('dialog', { name: 'New isolated environment' }));
+  fireEvent.click(screen.getByRole('button', { name: 'New persistent sandbox' }));
+  const d1 = within(await screen.findByRole('dialog', { name: 'New persistent sandbox' }));
   expect(
     d1.getByText(/Enable file sign-in in Settings → Harnesses → Google Antigravity/),
   ).toBeVisible();
@@ -460,7 +431,6 @@ it('shows Antigravity file sign-in hint when off and selectable read-only mount 
       readOnlySourcePath: '/home/owner/.gemini/antigravity-cli/antigravity-oauth-token',
       readOnlyTargetPath: '/pockymoe/state/.gemini/antigravity-cli/antigravity-oauth-token',
       environmentVariables: ['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'],
-      egressHosts: [],
       inDefaultImage: false,
       noteKey: 'antigravityNative',
       detail: null,
@@ -468,8 +438,8 @@ it('shows Antigravity file sign-in hint when off and selectable read-only mount 
   ]);
   render(<DokploySettings />);
   await screen.findByTestId('dokploy-status-card');
-  fireEvent.click(screen.getByRole('button', { name: 'New isolated environment' }));
-  const d2 = within(await screen.findByRole('dialog', { name: 'New isolated environment' }));
+  fireEvent.click(screen.getByRole('button', { name: 'New persistent sandbox' }));
+  const d2 = within(await screen.findByRole('dialog', { name: 'New persistent sandbox' }));
   const row = d2.getByText('Google Antigravity').closest('li')!;
   const checkbox = within(row).getByRole('checkbox');
   expect(checkbox).toBeEnabled();
@@ -478,7 +448,7 @@ it('shows Antigravity file sign-in hint when off and selectable read-only mount 
   expect(within(row).queryByRole('button', { name: 'RW' })).toBeNull();
   fireEvent.click(d2.getByRole('button', { name: 'Create' }));
   await waitFor(() =>
-    expect(api.createEnvironment).toHaveBeenCalledWith(
+    expect(api.createStandaloneSandbox).toHaveBeenCalledWith(
       expect.objectContaining({
         connectionId: 'dokploy-local',
         signInPicks: [{ harness: 'antigravity', readOnly: true }],

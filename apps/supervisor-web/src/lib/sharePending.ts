@@ -36,11 +36,16 @@ export function pendingShare(value: unknown): RelayPendingShareDto | null {
   };
 }
 
-/** Reads a relay error body; reports and returns the pending share it names. */
+/** Reads a relay error body; reports and returns the pending share it names:
+    one waiting for the owner's safety-code check (`share_pending`) or for the
+    recipient to accept the invitation (`share_invitation_pending`,
+    docs/account-key-trust.md#invitation-acceptance--site-inbox). */
 export function reportSharePendingBody(body: unknown) {
   const payload = body && typeof body === 'object' ? body as Record<string, unknown> : null;
-  if (payload?.code !== 'share_pending') return null;
-  const share = pendingShare(payload.share);
+  const invitation = payload?.code === 'share_invitation_pending';
+  if (payload?.code !== 'share_pending' && !invitation) return null;
+  const found = pendingShare(payload.share);
+  const share = found ? { ...found, invitation } : null;
   // The service worker shares this code and has no window to tell.
   if (share && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent<RelayPendingShareDto>(SHARE_PENDING_EVENT, { detail: share }));
   return share;

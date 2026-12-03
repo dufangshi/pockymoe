@@ -94,7 +94,6 @@ impl Drop for PendingGuard {
 /// runtime starts a fresh one for the next turn.
 pub struct AcpProcess {
     pub(crate) host_guard: Option<crate::execution::host_process::HostProcessContext>,
-    pub(crate) execution: Option<crate::execution::ExecutionContext>,
     pub(crate) context_inspection: bool,
     pub(crate) context_trace_root: Option<std::path::PathBuf>,
     pub(crate) cli_env: Vec<(String, String)>,
@@ -149,13 +148,6 @@ impl AcpProcess {
     }
 
     pub async fn connection_open(&self) -> bool {
-        if self
-            .execution
-            .as_ref()
-            .is_some_and(|c| c.checked().is_err())
-        {
-            return false;
-        }
         let open = self.state.lock().await.closed_reason.is_none();
         open && !self.exited().await.unwrap_or(true)
     }
@@ -171,9 +163,6 @@ impl AcpProcess {
             guard.quiesce_process(&self.id).await?;
             self.cleanup_context_trace();
             return Ok(());
-        }
-        if let Some(context) = &self.execution {
-            let _ = context.kill(&self.id).await;
         }
         let mut child = self.child.lock().await;
         if child.try_wait()?.is_none() {
@@ -194,9 +183,6 @@ impl AcpProcess {
             guard.quiesce_process(&self.id).await?;
             self.cleanup_context_trace();
             return Ok(());
-        }
-        if let Some(context) = &self.execution {
-            let _ = context.kill(&self.id).await;
         }
         let mut child = self.child.lock().await;
         // A root reaped earlier may have freed its PID for another process group.
@@ -286,21 +272,11 @@ impl AcpProcess {
         mpsc::Receiver<Value>,
         mpsc::Receiver<(i64, String, Value)>,
     )> {
-        let execution = crate::execution::current();
-        let profile = super::runtime::host_profile().map(|profile| {
+        let profile = crate::interaction::launch_profile().map(|profile| {
             let env = crate::profile_launch::launch(&profile, harness);
             (profile.user_id, Arc::new(env))
         });
-        let parsed = if execution.is_some() {
-            let mut parts = shell_words::split(command)?;
-            anyhow::ensure!(!parts.is_empty(), "empty command");
-            ParsedCommand {
-                program: parts.remove(0),
-                args: parts,
-            }
-        } else {
-            parse_spawn_command(command)?
-        };
+        let parsed = parse_spawn_command(command)?;
         let mut cmd = Command::new(&parsed.program);
         #[cfg(unix)]
         cmd.process_group(0);
@@ -343,26 +319,9 @@ impl AcpProcess {
         let cli_env = crate::interaction::launch_env();
         cmd.envs(cli_env.iter().cloned());
         let process_id = uuid::Uuid::new_v4().to_string();
-        let mut child = if let Some(context) = &execution {
-            let mut argv = vec![parsed.program.clone()];
-            argv.extend(parsed.args.clone());
-            let mut env = context.launch_env();
-            // These are projected nonsecret settings and short-lived gateway capabilities.
-            env.extend(extra_env.iter().map(|(k, v)| (k.to_string(), v.clone())));
-            context
-                .spawn(&crate::execution::RunRequest {
-                    id: process_id.clone(),
-                    argv,
-                    cwd: cwd.into(),
-                    env,
-                    stdin_closed: false,
-                })
-                .await?
-        } else {
-            crate::execution::host_process::spawn(&mut cmd, &process_id, true, false)
-                .await
-                .with_context(|| format!("spawn ACP `{command}`"))?
-        };
+        let mut child = crate::execution::host_process::spawn(&mut cmd, &process_id, true, false)
+            .await
+            .with_context(|| format!("spawn ACP `{command}`"))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("missing stdin"))?;
         let stdout = child
             .stdout
@@ -388,18 +347,10 @@ impl AcpProcess {
         let (updates_tx, updates_rx) = mpsc::channel(16);
         let (req_tx, req_rx) = mpsc::channel(16);
         let reader_state = state.clone();
-        let host_guard = execution
-            .is_none()
-            .then(crate::execution::host_process::enabled_context)
-            .flatten();
-        let pid = if execution.is_some() {
-            None
-        } else {
-            child.id()
-        };
+        let host_guard = crate::execution::host_process::enabled_context();
+        let pid = child.id();
         let child = Arc::new(Mutex::new(child));
         let reader_child = child.clone();
-        let reader_execution = execution.clone();
         let reader_process_id = process_id.clone();
         let reader_guard = host_guard.clone();
         let reader_tail = stderr_tail.clone();
@@ -417,13 +368,7 @@ impl AcpProcess {
                 }
             };
             close_rpc_state(&reader_state, reason).await;
-            stop_transport(
-                reader_child,
-                reader_execution,
-                reader_guard,
-                reader_process_id,
-            )
-            .await;
+            stop_transport(reader_child, reader_guard, reader_process_id).await;
         });
         spawn_exit_monitor(child.clone(), state.clone(), stderr_tail);
         Ok((
@@ -439,7 +384,6 @@ impl AcpProcess {
                 cli_env,
                 profile,
                 id: process_id,
-                execution,
                 started_at: pockymoe_protocol::now_rfc3339(),
                 pid,
                 stdin: Mutex::new(stdin),
@@ -454,9 +398,6 @@ impl AcpProcess {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        if let Some(context) = &self.execution {
-            context.checked()?;
-        }
         self.request_with_timeout(method, params, timeout_for_method(method))
             .await
     }
@@ -489,9 +430,6 @@ impl AcpProcess {
         params: Value,
         wait: Option<Duration>,
     ) -> Result<futures_util::future::BoxFuture<'static, Result<Value>>> {
-        if let Some(context) = &self.execution {
-            context.checked()?;
-        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         {
@@ -548,9 +486,6 @@ impl AcpProcess {
     }
 
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        if let Some(context) = &self.execution {
-            context.checked()?;
-        }
         self.send(&json!({ "jsonrpc": "2.0", "method": method, "params": params }))
             .await
     }
@@ -580,7 +515,6 @@ impl AcpProcess {
         close_rpc_state(&self.state, reason.clone()).await;
         tokio::spawn(stop_transport(
             self.child.clone(),
-            self.execution.clone(),
             self.host_guard.clone(),
             self.id.clone(),
         ));
@@ -600,13 +534,9 @@ async fn write_frame(stdin: &mut ChildStdin, body: &[u8]) -> std::io::Result<()>
 /// Stop a process whose connection has closed (reader EOF or a failed write).
 async fn stop_transport(
     child: Arc<Mutex<Child>>,
-    execution: Option<crate::execution::ExecutionContext>,
     guard: Option<crate::execution::host_process::HostProcessContext>,
     process_id: String,
 ) {
-    if let Some(context) = execution {
-        let _ = context.kill(&process_id).await;
-    }
     if let Some(guard) = guard {
         let _ = guard.quiesce_process(&process_id).await;
         return;

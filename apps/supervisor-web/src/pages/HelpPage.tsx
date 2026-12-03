@@ -4,6 +4,8 @@ import ReactMarkdown, { type Components } from 'react-markdown';
 import { Link, NavLink, useLocation, useParams } from 'react-router-dom';
 import remarkGfm from 'remark-gfm';
 import { appUrl } from '../lib/webBase';
+import { relayModeActive } from '../lib/api';
+import { devicesHref } from '../lib/devicesRoute';
 
 // Help articles are Markdown per locale. Headings end with `{#anchor}` so the
 // app can link to one answer, for example /help/devices#other-account.
@@ -73,7 +75,7 @@ export function HelpPage() {
         </Link>
         <div className="flex items-center gap-1">
           <LanguageSwitcher className="auth-language" />
-          <Link className="auth-topbar-link inline-flex min-h-11 items-center rounded-lg px-3 text-sm text-[var(--theme-fg-muted)] hover:text-[var(--theme-fg)]" to="/">
+          <Link className="auth-topbar-link inline-flex min-h-11 items-center rounded-lg px-3 text-sm text-[var(--theme-fg-muted)] hover:text-[var(--theme-fg)]" to={relayModeActive() ? devicesHref() : '/workspaces'}>
             {translate('common.openApp')}
           </Link>
         </div>

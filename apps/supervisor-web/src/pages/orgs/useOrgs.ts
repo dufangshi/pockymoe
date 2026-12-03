@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { currentAccount } from '../../lib/accountVault';
 import { fetchRelaySession, relayModeActive } from '../../lib/api';
 import { loadOrgTrust, type OrgTrust } from '../../lib/orgActions';
-import { orgApi, orgErrorText, ORGS_CHANGED, type MyInvitation, type OrgChannel, type OrgInvitation, type OrgMember, type OrgProject, type OrgSummary } from '../../lib/orgApi';
+import { orgApi, orgErrorText, ORGS_CHANGED, type MyInvitation, type OrgChannel, type OrgDeviceItem, type OrgInvitation, type OrgMember, type OrgProject, type OrgSummary } from '../../lib/orgApi';
 
 /** Loads again whenever an org view announces a change. */
 function useOrgsChanged(reload: () => void) {
@@ -47,6 +47,8 @@ export interface OrgData {
   invitations: OrgInvitation[] | null;
   /** Channels between projects as the relay lists them for me (names and status). */
   channels: OrgChannel[];
+  /** Regular devices attached directly to the organization. */
+  orgDevices: OrgDeviceItem[];
   me: { userId: string; accountKeyId: string | null; username: string };
 }
 
@@ -63,13 +65,14 @@ export function useOrg(orgId: string) {
       const me = { userId: session.user?.id ?? account?.userId ?? '', accountKeyId: account?.accountKeyId ?? null, username: session.user?.username ?? '' };
       if (org.awaitingGenesis) {
         const empty: OrgTrust = { chain: null, pin: null, pinStatus: 'unpinned', forkedAt: null, revocations: [], pendingRevocations: [], admin: false, channels: [] };
-        return { org, trust: empty, members: [], projects: [], invitations: null, channels: [], me };
+        return { org, trust: empty, members: [], projects: [], invitations: null, channels: [], orgDevices: [], me };
       }
-      const [{ trust }, members, projects, channels] = await Promise.all([loadOrgTrust(orgId), orgApi.members(orgId), orgApi.projects(orgId),
-        // An older relay has no channels yet: the page shows none.
-        orgApi.channels(orgId).then((r) => r.channels, () => [] as OrgChannel[])]);
+      const [{ trust }, members, projects, channels, orgDevices] = await Promise.all([loadOrgTrust(orgId), orgApi.members(orgId), orgApi.projects(orgId),
+        // An older relay has no channels or org devices yet: the page shows none.
+        orgApi.channels(orgId).then((r) => r.channels, () => [] as OrgChannel[]),
+        orgApi.orgDevices(orgId).then((r) => r.devices, () => [] as OrgDeviceItem[])]);
       const invitations = org.role === 'admin' ? (await orgApi.invitations(orgId)).invitations : null;
-      return { org, trust, members: members.members, projects: projects.projects, invitations, channels, me };
+      return { org, trust, members: members.members, projects: projects.projects, invitations, channels, orgDevices, me };
     })().then((next) => { if (active) { setData(next); setError(null); } })
       .catch((e: unknown) => { if (active) setError(orgErrorText(e)); });
     return () => { active = false; };

@@ -1,7 +1,8 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { ReactNode } from 'react';
 import { ArrowLeft } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation } from 'react-router-dom';
+import { AccountHubTabs } from '../desktop/devices/DevicesNavigation';
 import {
   AppShellMenuButton,
   AppShellNavigationMenu,
@@ -23,8 +24,11 @@ export function ProductHeader({
   actions?: ReactNode;
 }) {
   useI18n();
+  const location = useLocation();
+  const showAccountHub = relayModeActive() && location.pathname.replace(/\/+$/, '') === '/desktop/orgs';
   return (
-    <div className="product-navigation-space">
+    <>
+      <div className="product-navigation-space">
       <header className="product-topbar product-navigation">
         {relayModeActive() ? <RelayUserMenu className="[&>button]:!h-11 [&>button]:!w-11" /> : <div className="relative shrink-0">
           <AppShellMenuButton className="!h-11 !w-11" />
@@ -49,6 +53,8 @@ export function ProductHeader({
         {actions}
 
       </header>
-    </div>
+      </div>
+      {showAccountHub ? <div className="account-hub-bar mobile-account-hub-bar"><AccountHubTabs /></div> : null}
+    </>
   );
 }

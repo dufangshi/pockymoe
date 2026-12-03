@@ -47,8 +47,7 @@ ENV HOME=/pockymoe/state \
     DISABLE_AUTOUPDATER=1 \
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
-# The provider supplies the checkout owner, read-only rootfs, network none,
-# resource limits, writable private state/tmpfs and the read-only worker bind.
+# The base of containers/sandbox, which adds the Pockymoe executable and sudo.
 # No Supervisor executable, database, CLI home or credential is copied here.
 USER 1000:1000
 WORKDIR /pockymoe/workspace

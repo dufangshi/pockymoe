@@ -528,7 +528,7 @@ mod tests {
                 [],
                 |r| r.get(0),
             )?;
-            assert_eq!(version, 35);
+            assert_eq!(version, 36);
             Ok(())
         })
         .unwrap();
