@@ -7,7 +7,6 @@ use sha2::{Digest, Sha256};
 pub(super) struct EnvironmentProfile {
     pub authentication: EnvironmentAuthentication,
     pub credentials: Vec<ApprovedCredential>,
-    pub egress_hosts: Option<Vec<String>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -180,7 +179,7 @@ pub(super) fn inspect_credential_tree(root: &Path, purpose: CredentialMountPurpo
     Ok(())
 }
 
-pub(crate) fn valid_egress(host: &str) -> bool {
+pub(crate) fn valid_hostname(host: &str) -> bool {
     !host.is_empty()
         && host.len() <= 253
         && host.contains('.')
@@ -277,26 +276,14 @@ impl EnvironmentManager {
         projects: &[PathBuf],
         authentication: EnvironmentAuthentication,
         credential_mounts: &[CredentialMountProposal],
-        egress_hosts: &[String],
     ) -> Result<EnvironmentProfile> {
         ensure!(
             credential_mounts.len() <= 16,
             "at most 16 credential mounts may be configured"
         );
-        let mut egress = egress_hosts
-            .iter()
-            .map(|h| h.to_ascii_lowercase())
-            .collect::<Vec<_>>();
-        egress.sort();
-        egress.dedup();
-        ensure!(
-            egress.len() <= 128 && egress.iter().all(|h| valid_egress(h)),
-            "egress must name exact HTTPS DNS hosts; IPs, wildcards, ports and SSH are unsupported"
-        );
         let mut profile = EnvironmentProfile {
             authentication,
             credentials: Vec::new(),
-            egress_hosts: Some(egress.clone()),
         };
         for mount in credential_mounts {
             let source = normal_absolute(&mount.source)?;
@@ -470,25 +457,6 @@ impl EnvironmentManager {
                 .any(|m| m.proposal.purpose == purpose);
             ensure!(mapped==(mode==EnvironmentAuthMode::NativeFile),"native file authentication and its explicit credential mapping must be selected together");
         }
-        if profile.authentication.codex == EnvironmentAuthMode::NativeFile {
-            ensure!(
-                ["auth.openai.com", "chatgpt.com"]
-                    .iter()
-                    .all(|h| egress.iter().any(|e| e == h)),
-                "native Codex requires explicit HTTPS approval for auth.openai.com and chatgpt.com"
-            );
-        }
-        if profile.authentication.claude == EnvironmentAuthMode::NativeFile {
-            ensure!(["api.anthropic.com","platform.claude.com"].iter().all(|h|egress.iter().any(|e|e==h)),"native Claude requires explicit HTTPS approval for api.anthropic.com and platform.claude.com");
-        }
-        if profile.authentication.antigravity == EnvironmentAuthMode::NativeFile {
-            ensure!(
-                crate::antigravity_auth::EGRESS_HOSTS
-                    .iter()
-                    .all(|h| egress.iter().any(|e| e == h)),
-                "native Antigravity requires explicit HTTPS approval for Google OAuth and Cloud Code endpoints"
-            );
-        }
         Ok(profile)
     }
 
@@ -639,7 +607,6 @@ impl EnvironmentManager {
         );
         let mut authentication = input.authentication.clone();
         let mut credential_mounts = input.credential_mounts.clone();
-        let mut egress_hosts = input.egress_hosts.clone();
         if !input.sign_in_picks.is_empty() {
             let expanded =
                 sign_in::expand_sign_in_picks(&crate::config::home_dir(), &input.sign_in_picks)?;
@@ -653,11 +620,8 @@ impl EnvironmentManager {
                 authentication.antigravity = EnvironmentAuthMode::NativeFile;
             }
             credential_mounts.extend(expanded.credential_mounts);
-            egress_hosts.extend(expanded.egress_hosts);
         }
-        let profile =
-            self.build_profile(&projects, authentication, &credential_mounts, &egress_hosts)?;
-        let egress = profile.egress_hosts.clone().unwrap_or_default();
+        let profile = self.build_profile(&projects, authentication, &credential_mounts)?;
         let name = input
             .name
             .as_deref()
@@ -681,7 +645,7 @@ impl EnvironmentManager {
             name,
             limits,
             extra_mounts,
-            egress_hosts: egress,
+            egress_hosts: Vec::new(),
             authentication: profile.authentication.clone(),
             credential_mounts: profile
                 .credentials
@@ -1126,13 +1090,6 @@ impl EnvironmentManager {
             .flat_map(|m| m.proposal.environment)
             .collect())
     }
-    pub fn egress_hosts(&self, id: &str) -> Result<Vec<String>> {
-        let r = self.record(id)?;
-        Ok(r.profile.egress_hosts.unwrap_or(
-            self.get_connection(&r.dto.connection_id)?
-                .allowed_egress_hosts,
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -1419,7 +1376,6 @@ mod tests {
         std::fs::write(&source, uuid::Uuid::new_v4().as_bytes()).unwrap();
         let mut input = lab.input();
         input.authentication.codex = EnvironmentAuthMode::NativeFile;
-        input.egress_hosts = vec!["auth.openai.com".into(), "chatgpt.com".into()];
         input.credential_mounts.push(CredentialMountProposal {
             source: source.to_string_lossy().into_owned(),
             target: "/pockymoe/state/codex/auth.json".into(),
@@ -1441,20 +1397,19 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_single_file_mount_requires_ro_and_google_egress() {
+    fn native_sign_in_mounts_work_without_egress_hosts() {
         let lab = Lab::new();
-        let source = lab
+        let agy_source = lab
             .root
             .path()
             .join(crate::antigravity_auth::TOKEN_FILE_NAME);
-        std::fs::write(&source, r#"{"refresh_token":"placeholder"}"#).unwrap();
+        std::fs::write(&agy_source, r#"{"refresh_token":"placeholder"}"#).unwrap();
 
-        let make_input = |read_only: bool, egress_hosts: Vec<String>| {
+        let make_agy_input = |read_only: bool| {
             let mut input = lab.input();
             input.authentication.antigravity = EnvironmentAuthMode::NativeFile;
-            input.egress_hosts = egress_hosts;
             input.credential_mounts.push(CredentialMountProposal {
-                source: source.to_string_lossy().into_owned(),
+                source: agy_source.to_string_lossy().into_owned(),
                 target: crate::antigravity_auth::CONTAINER_TOKEN_TARGET.into(),
                 read_only,
                 purpose: CredentialMountPurpose::Antigravity,
@@ -1463,36 +1418,45 @@ mod tests {
             input
         };
 
-        let all_egress: Vec<String> = crate::antigravity_auth::EGRESS_HOSTS
-            .iter()
-            .map(|h| (*h).to_owned())
-            .collect();
-        // RW is forbidden.
+        // RW is still forbidden for Antigravity single-file mounts.
         assert!(lab
             .manager
-            .propose(
-                &make_input(false, all_egress.clone()),
-                lab.context("thread")
-            )
+            .propose(&make_agy_input(false), lab.context("thread"))
             .is_err());
-        // Missing egress host is rejected.
-        assert!(lab
-            .manager
-            .propose(
-                &make_input(true, vec!["oauth2.googleapis.com".into()]),
-                lab.context("thread")
-            )
-            .is_err());
-        // Valid RO single-file mount with exact Google egress passes and binds file identity.
+        // Valid RO single-file mount succeeds with NO egress hosts required.
         let request = lab
             .manager
-            .propose(&make_input(true, all_egress), lab.context("thread"))
+            .propose(&make_agy_input(true), lab.context("thread"))
             .unwrap();
         assert_eq!(request.spec.credential_mount_kinds, vec!["file"]);
+        assert!(request.spec.egress_hosts.is_empty());
         assert!(lab
             .manager
             .decide_request(&request.id, &request.digest, true)
             .is_ok());
+
+        // Native Claude single-file mount also succeeds with NO egress hosts required.
+        let claude_source = lab.root.path().join(".credentials.json");
+        std::fs::write(&claude_source, r#"{"claudeAiOauth":{"accessToken":"t"}}"#).unwrap();
+        let mut claude_input = lab.input();
+        claude_input.authentication.claude = EnvironmentAuthMode::NativeFile;
+        claude_input
+            .credential_mounts
+            .push(CredentialMountProposal {
+                source: claude_source.to_string_lossy().into_owned(),
+                target: "/pockymoe/state/claude/.credentials.json".into(),
+                read_only: true,
+                purpose: CredentialMountPurpose::Claude,
+                environment: BTreeMap::from([(
+                    "CLAUDE_CONFIG_DIR".into(),
+                    "/pockymoe/state/claude".into(),
+                )]),
+            });
+        let claude_req = lab
+            .manager
+            .propose(&claude_input, lab.context("thread-claude"))
+            .unwrap();
+        assert!(claude_req.spec.egress_hosts.is_empty());
     }
 
     #[test]

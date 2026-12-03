@@ -29,8 +29,8 @@ without asking the owner for URLs, environment IDs or image names:
   `${localUrl}/dashboard/settings/profile`). The Supervisor verifies the key,
   finds or creates a dedicated `Pockymoe` project/environment in Dokploy, and
   saves sensible defaults (pinned image `pockymoe-environment-api:2026-11-07`,
-  local socket, host-sized CPU/memory defaults, default `allowedRoots`, empty
-  outbound egress, `purposes: ["environments"]`). One-step connect never
+  local socket, host-sized CPU/memory defaults, default `allowedRoots`,
+  `purposes: ["environments"]`). One-step connect never
   overwrites a connection that serves `sandboxes`; when the default ID or local
   URL is already used by a sandbox connection, it allocates a separate
   environments-only connection ID. The API key is write-only and never returned
@@ -43,8 +43,8 @@ without asking the owner for URLs, environment IDs or image names:
   with a confirmation warning that running Dokploy services and isolated
   environments may restart), and explicit versioned image pull
   (`POST /api/environments/dokploy/pull-image`). Manual/remote Dokploy URLs,
-  environment IDs, Docker sockets, allowed roots, outbound domains and device
-  budgets remain editable under **Advanced settings**.
+  environment IDs, Docker sockets, allowed roots and device budgets remain
+  editable under **Advanced settings**.
 
 ## Connections and storage
 
@@ -127,16 +127,36 @@ project mounts retain their original absolute paths. Private state is mounted
 at `/pockymoe/state`; `HOME` and `CODEX_HOME` refer to that state.
 
 Every generation has a separate private `/pockymoe/bridge` directory for the
-Supervisor's restricted Unix gateway sockets. The worker mounts this directory
-read-only, so it can connect but cannot replace socket paths. No long-lived
-credential is placed there. Network mode stays `none`. `allowedEgressHosts` is a
-default-empty list of exact DNS names consumed by the Supervisor's separately
-authorized egress broker; saving that list does not enable Docker networking.
+Supervisor's restricted Unix gateway socket (`gateway.sock`). The worker mounts
+this directory read-only, so it can connect to the Pockymoe CLI and API model
+broker on loopback without replacing socket paths. No long-lived credential is
+placed there, and no `HTTPS_PROXY` is injected.
+
+Each environment runs on its own dedicated Docker bridge network
+(`pockymoe-env-<id>-net`, `driver: bridge`) with ordinary outbound network
+access by default: any host, any port, TCP and UDP, DNS, plain HTTP/HTTPS,
+package registries (`pip`, `npm`, Hugging Face, etc.) and `git` over SSH work
+directly. The container is isolated at the file level and from peer containers:
+distinct environments cannot reach each other's containers, and Dokploy's
+`isolatedDeployment` is disabled while `serviceNetworks` sets
+`detachDokployNetwork: true` so the container is not attached to
+`dokploy-network` and cannot reach Dokploy services by internal Swarm/Docker
+DNS names. Container verification (`docker inspect`) refuses containers whose
+`NetworkMode` or `NetworkSettings.Networks` differs from the environment's own
+bridge network (including `host`, `none`, default `bridge`, or an extra
+`dokploy-network` attachment). Existing environments created under the older
+offline mode switch to their dedicated bridge network automatically on their
+next **Start** or **Rebuild** with no data migration.
+
+Because isolated environments are for **file isolation** rather than network
+isolation, processes inside a container can reach the internet, the host's LAN,
+and host services bound to `0.0.0.0` (or the bridge gateway address) via the
+bridge gateway (for example, Dokploy's dashboard on port `3000` if exposed on
+all interfaces). Services bound strictly to `127.0.0.1` remain unreachable over
+the bridge.
 
 The generated Compose file uses long bind syntax with `create_host_path:
-false`, and escapes Compose variable interpolation in paths. Dokploy's
-`isolatedDeployment` is disabled and the worker's `serviceNetworks` explicitly
-detaches the Dokploy network, so Dokploy does not inject a conflicting network.
+false`, and escapes Compose variable interpolation in paths.
 
 CPU, memory, swap, PIDs and open-file limits are mandatory. Running-count, CPU
 and memory budgets apply across owned active or uncertain resources, in
@@ -245,10 +265,11 @@ the thread dock) or CLI (`pockymoe env`, alias for `pockymoe environment`):
 
 - `pockymoe env connections` discovers non-secret connections, device budget and
   installed harness sign-in options (`signInOptions`).
-- `pockymoe env create [--name N] [--cpu C] [--memory GIB] [--mount PATH[:ro|:rw]] [--sign-in HARNESS[:ro|:rw]] [--egress HOST] [--start]`
+- `pockymoe env create [--name N] [--cpu C] [--memory GIB] [--mount PATH[:ro|:rw]] [--sign-in HARNESS[:ro|:rw]] [--start]`
   creates an environment directly with **no owner approval step** when invoked
   by the owner's machine CLI or by a local Host thread belonging to the device
-  owner. Every flag is optional. Agent-created environments record
+  owner. Every flag is optional (a deprecated `--egress` flag still parses for
+  compatibility and is ignored with a one-line notice). Agent-created environments record
   `createdBy: "agent"` and appear immediately in Settings and the thread dock
   with every extra mount and sign-in mount visible.
 - `pockymoe env list`, `status [ID]`, `show ID`, `start ID`, `stop ID` and
@@ -284,8 +305,8 @@ SHA-256 digest. In the dock the request opens in place with its decision pinned
 at the panel's foot. The review states in words where the thread will run, its
 paths, resources, model,
 per-harness authentication (API broker or native file), every credential
-mapping with its source → target, file/directory and RO/RW, exact HTTPS hosts,
-the migration and the agent's handoff; the full digest and IDs are under
+mapping with its source → target, file/directory and RO/RW, the migration and
+the agent's handoff; the full digest and IDs are under
 **Technical details**. While a request awaits approval, is migrating or has
 failed, the rail entry reads "Isolated environments · approval needed /
 migrating / migration failed" and its icon carries a mark; it is read when the thread's status or
@@ -395,7 +416,8 @@ The worker cannot choose another model, redirect an upstream request, forward
 arbitrary host headers or open the general local HTTP service. Subscription
 OAuth/auth refresh is not proxied by the API broker. Selecting an API profile is
 an explicit user configuration, never an automatic login or billing conversion.
-Native file mode below uses the native CLI and separately approved HTTPS egress.
+Native file mode below uses the native CLI over the environment's ordinary
+outbound network.
 
 For Claude Messages, the broker preserves the SDK's date-shaped
 `anthropic-version` and bounded `anthropic-beta` feature selectors. Missing
@@ -442,11 +464,12 @@ Codex Responses profile and cannot select a Claude credential.
 
 Git status/diff/stage/commit and managed worktrees execute through worker Git.
 Host SSH agents, `.ssh`, global Git helpers and credentialed/global MCP are not
-projected. Local Git operations work; optional approved gh file login installs a
-container-local HTTPS credential helper. Other remote Git/MCP authentication needs
-its own precise file/config mount and approved HTTPS destinations, otherwise it
-fails without network or credentials. SSH forwarding remains unsupported. Networkless project/image stdio MCP naturally executes inside
-the container. Host plugins, native thread forks, host-home role templates,
+projected. Local Git operations and public HTTPS/SSH Git fetches work directly
+over the environment's bridge network; optional `gh` file login installs a
+container-local HTTPS credential helper. Private remote Git/MCP authentication
+needs its own precise file/config mount or token inside the container; SSH agent
+forwarding remains unsupported. Project/image stdio and network MCP execute
+inside the container. Host plugins, native thread forks, host-home role templates,
 legacy delegate `--worktree`, cross-device file transfers and workspace downloads
 have explicit unsupported errors. A child can use the managed-worktree CLI
 within the environment's dedicated root instead. Unrecognized environment CLI
@@ -479,12 +502,15 @@ Treer/externally hosted harness integration has no execution adapter in this
 version. Creating or binding an isolated environment with that integration is
 rejected; enabling it later also blocks execution of retained isolated bindings.
 
-Egress has no container network route. A separate authenticated CONNECT bridge
-allows only configured exact DNS names on port 443, resolves and pins public IPs,
-and rejects private, loopback and metadata addresses. Git and package tools that
-honor `HTTPS_PROXY` can use it; no SSH, UDP, general HTTP proxy or unrestricted
-host network is supplied. The same container remains a shared-kernel Docker
-security boundary, not a VM or an untrusted multi-tenant host boundary. E2B is a
+## Network boundary
+
+Each environment uses its own Docker bridge network (`pockymoe-env-<id>-net`)
+with open outbound connectivity (TCP, UDP, DNS, HTTP, HTTPS, SSH) and no
+`HTTPS_PROXY` broker. Environments cannot reach each other's containers or
+Dokploy's internal `dokploy-network`, while outbound traffic can reach the
+internet, the LAN, and any host service listening on `0.0.0.0` via the bridge
+gateway. The container remains a shared-kernel Docker file-isolation boundary,
+not a VM, network firewall, or untrusted multi-tenant host boundary. E2B is a
 future remote provider and would require an explicit storage/transport adapter;
 local absolute paths do not become remote mounts.
 
@@ -500,14 +526,14 @@ shown on the environment card in Web:
 
 | Harness | Host path | Container target & env pointer | Default mode | Notes |
 | --- | --- | --- | --- | --- |
-| `codex` | `~/.codex/auth.json` (RO) or `~/.codex` (RW) | `/pockymoe/state/codex/auth.json` (`CODEX_HOME=/pockymoe/state/codex`) or `/credentials/codex` (`CODEX_HOME=/credentials/codex`) | **RO** | RO keeps session files in writable `/pockymoe/state/codex` and avoids host daemon sockets/locks; RW enables OAuth refresh when host `~/.codex` has no live sockets. Egress: `auth.openai.com`, `chatgpt.com`. |
-| `claude` | `~/.claude/.credentials.json` (RO) or `~/.claude` (RW) | `/pockymoe/state/claude/.credentials.json` (`CLAUDE_CONFIG_DIR=/pockymoe/state/claude`) or `/credentials/claude` (`CLAUDE_CONFIG_DIR=/credentials/claude`) | **RO** | RO keeps session files in container state; RW enables OAuth refresh. Egress: `api.anthropic.com`, `platform.claude.com`. |
-| `github` (`gh`) | `~/.config/gh` | `/credentials/gh` (`GH_CONFIG_DIR=/credentials/gh`) | **RO** | Requires file-backed `hosts.yml` and `config.yml` schema `version: 1` for RO; optional RW for older schemas. Egress: `github.com`, `api.github.com`. |
+| `codex` | `~/.codex/auth.json` (RO) or `~/.codex` (RW) | `/pockymoe/state/codex/auth.json` (`CODEX_HOME=/pockymoe/state/codex`) or `/credentials/codex` (`CODEX_HOME=/credentials/codex`) | **RO** | RO keeps session files in writable `/pockymoe/state/codex` and avoids host daemon sockets/locks; RW enables OAuth refresh when host `~/.codex` has no live sockets. |
+| `claude` | `~/.claude/.credentials.json` (RO) or `~/.claude` (RW) | `/pockymoe/state/claude/.credentials.json` (`CLAUDE_CONFIG_DIR=/pockymoe/state/claude`) or `/credentials/claude` (`CLAUDE_CONFIG_DIR=/credentials/claude`) | **RO** | RO keeps session files in container state; RW enables OAuth refresh. |
+| `github` (`gh`) | `~/.config/gh` | `/credentials/gh` (`GH_CONFIG_DIR=/credentials/gh`) | **RO** | Requires file-backed `hosts.yml` and `config.yml` schema `version: 1` for RO; optional RW for older schemas. |
 | `gemini` | `~/.gemini` | `/credentials/gemini/.gemini` (`GEMINI_CLI_HOME=/credentials/gemini`) | **RW** | CLI writes session/cache files into its home directory; optional RO toggle supported. Not bundled in the default harness image. |
 | `grok` | `~/.grok` | `/credentials/grok` (`GROK_HOME=/credentials/grok`) | **RW** | Writes session state in its home directory; optional RO toggle supported. Not bundled in the default harness image. |
 | `deepseek` (`dsh`) | `~/.dsh` | `/credentials/deepseek` (`DSH_HOME=/credentials/deepseek`) | **RW** | Writes session state in its home directory; optional RO toggle supported. Not bundled in the default harness image. |
 | `opencode` | `~/.local/share/opencode` | `/credentials/opencode` (`OPENCODE_HOME=/credentials/opencode`) | **RW** | Writes session/storage state in its directory; optional RO toggle supported. Not bundled in the default harness image. |
-| `antigravity` | `~/.gemini/antigravity-cli/antigravity-oauth-token` (RO) | `/pockymoe/state/.gemini/antigravity-cli/antigravity-oauth-token` | **RO** | Available when the owner enables **Keep sign-in in a file** in Settings → Harnesses → Google Antigravity (off by default; runs host `agy` launches with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`) and signs in once so the `0600` token file exists. Single-file RO bind keeps container sessions/state writable in `/pockymoe/state/.gemini/antigravity-cli/`, avoids copying credentials or exposing host conversations / `cli.log` symlinks, and works across access-token refreshes (`agy`'s `savingTokenSource` keeps refreshed tokens in memory when disk persistence fails, and Google refresh tokens do not rotate). Egress: `oauth2.googleapis.com`, `www.googleapis.com`, `daily-cloudcode-pa.googleapis.com`, `cloudcode-pa.googleapis.com`. Not bundled in the default harness image. When file mode is off and no token file exists, reported as `antigravityKeyring`. |
+| `antigravity` | `~/.gemini/antigravity-cli/antigravity-oauth-token` (RO) | `/pockymoe/state/.gemini/antigravity-cli/antigravity-oauth-token` | **RO** | Available when the owner enables **Keep sign-in in a file** in Settings → Harnesses → Google Antigravity (off by default; runs host `agy` launches with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`) and signs in once so the `0600` token file exists. Single-file RO bind keeps container sessions/state writable in `/pockymoe/state/.gemini/antigravity-cli/`, avoids copying credentials or exposing host conversations / `cli.log` symlinks, and works across access-token refreshes (`agy`'s `savingTokenSource` keeps refreshed tokens in memory when disk persistence fails, and Google refresh tokens do not rotate). Not bundled in the default harness image. When file mode is off and no token file exists, reported as `antigravityKeyring`. |
 | `cursor`, `copilot` | OS keyring / Keychain | Unsupported | N/A | Credentials live in the OS keyring/Keychain rather than portable files; directory sign-in mounts are rejected and explained plainly in the UI. |
 
 All non-broker credentials are absent by default. Agent proposals may request up
@@ -567,11 +593,9 @@ Generic grants support tool config-path variables
 and CA file pointers (SSL_CERT_FILE, NODE_EXTRA_CA_CERTS, CURL_CA_BUNDLE), not arbitrary
 Host environment forwarding, executable paths, API token values or identities.
 
-Native Codex requires exact `auth.openai.com` and `chatgpt.com`; Claude requires
-`api.anthropic.com` and `platform.claude.com`. gh/Git and optional features need their
-own explicit HTTPS hosts. The approved request's list replaces connection default
-egress for this environment. TCP/UDP/SSH, private/metadata/management IPs and non-443
-CONNECT remain denied. An expired capability must be renewed by a fresh admitted
+No egress host allowlist is required for Codex, Claude, Antigravity, `gh`, or
+any other harness sign-in: environments connect directly over their dedicated
+bridge network. An expired capability must be renewed by a fresh admitted
 session; a native auth refresh is distinct from gateway capability renewal.
 
 Authentication source contracts checked 2026-11-07: [Codex file/keyring/auth and

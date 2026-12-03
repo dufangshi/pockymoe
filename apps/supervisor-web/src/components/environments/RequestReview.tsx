@@ -104,9 +104,6 @@ export function RequestReviewDetails({ request }: { request: EnvironmentRequestD
             <small className="env-note">{t('direct')} {t('stores')}</small>
           </>}
         </Fact>
-        <Fact label={t('network')} note={spec.egressHosts.length ? t('networkHint') : undefined}>
-          {spec.egressHosts.length ? <ul className="env-hosts">{spec.egressHosts.map(host => <li key={host}><code>{host}</code></li>)}</ul> : <span className="env-dim">{t('offline')}</span>}
-        </Fact>
         <Fact label={t('migration')}>{t('migrationShort')}
           <details className="env-more"><summary><ChevronRight aria-hidden="true" />{t('details')}</summary><p>{t('migrationHint')}</p></details>
         </Fact>

@@ -17,7 +17,6 @@ use super::requests::inspect_credential_tree;
 pub struct ExpandedSignIns {
     pub authentication: EnvironmentAuthentication,
     pub credential_mounts: Vec<CredentialMountProposal>,
-    pub egress_hosts: Vec<String>,
     pub summary: Vec<EnvironmentSignInMountDto>,
 }
 
@@ -131,7 +130,6 @@ fn option_for_harness(
             "/credentials/codex",
             "/pockymoe/state/codex/auth.json",
             "CODEX_HOME",
-            &["auth.openai.com", "chatgpt.com"],
             CredentialMountPurpose::Codex,
             "codexNative",
         ),
@@ -144,7 +142,6 @@ fn option_for_harness(
             "/credentials/claude",
             "/pockymoe/state/claude/.credentials.json",
             "CLAUDE_CONFIG_DIR",
-            &["api.anthropic.com", "platform.claude.com"],
             CredentialMountPurpose::Claude,
             "claudeNative",
         ),
@@ -194,7 +191,6 @@ fn option_for_harness(
             display_dir,
             "/credentials/gh",
             "GH_CONFIG_DIR",
-            &["github.com", "api.github.com"],
             true,
             true,
             true,
@@ -208,7 +204,6 @@ fn option_for_harness(
             display_dir,
             "/credentials/gemini/.gemini",
             "GEMINI_CLI_HOME",
-            &[],
             false,
             false,
             false,
@@ -222,7 +217,6 @@ fn option_for_harness(
             display_dir,
             "/credentials/grok",
             "GROK_HOME",
-            &[],
             false,
             false,
             false,
@@ -236,7 +230,6 @@ fn option_for_harness(
             display_dir,
             "/credentials/deepseek",
             "DSH_HOME",
-            &[],
             false,
             false,
             false,
@@ -250,7 +243,6 @@ fn option_for_harness(
             display_dir,
             "/credentials/opencode",
             "OPENCODE_HOME",
-            &[],
             false,
             false,
             false,
@@ -311,10 +303,7 @@ fn antigravity_option(
             read_only_source_path: Some(source),
             read_only_target_path: Some(target),
             environment_variables: vec![crate::antigravity_auth::FORCE_FILE_STORAGE_ENV.into()],
-            egress_hosts: crate::antigravity_auth::EGRESS_HOSTS
-                .iter()
-                .map(|s| (*s).into())
-                .collect(),
+            egress_hosts: vec![],
             in_default_image: false,
             note_key: "antigravityNative".into(),
             detail: None,
@@ -335,10 +324,7 @@ fn antigravity_option(
             read_only_source_path: None,
             read_only_target_path: Some(crate::antigravity_auth::CONTAINER_TOKEN_TARGET.into()),
             environment_variables: vec![crate::antigravity_auth::FORCE_FILE_STORAGE_ENV.into()],
-            egress_hosts: crate::antigravity_auth::EGRESS_HOSTS
-                .iter()
-                .map(|s| (*s).into())
-                .collect(),
+            egress_hosts: vec![],
             in_default_image: false,
             note_key: "missingOnHost".into(),
             detail: Some("missing".into()),
@@ -375,7 +361,6 @@ fn native_harness_option(
     dir_target: &str,
     file_target: &str,
     env_var: &str,
-    egress: &[&str],
     purpose: CredentialMountPurpose,
     note_key: &str,
 ) -> HarnessSignInOptionDto {
@@ -416,7 +401,7 @@ fn native_harness_option(
         read_only_source_path: ro_file.map(|p| p.to_string_lossy().into_owned()),
         read_only_target_path: Some(file_target.into()),
         environment_variables: vec![env_var.into()],
-        egress_hosts: egress.iter().map(|s| (*s).into()).collect(),
+        egress_hosts: vec![],
         in_default_image: true,
         note_key: if canonical_dir.is_none() {
             "missingOnHost".into()
@@ -435,7 +420,6 @@ fn generic_dir_option(
     display_dir: Option<String>,
     target: &str,
     env_var: &str,
-    egress: &[&str],
     read_only_sufficient: bool,
     read_only_default: bool,
     in_default_image: bool,
@@ -460,7 +444,7 @@ fn generic_dir_option(
         read_only_source_path: canonical_dir.map(|p| p.to_string_lossy().into_owned()),
         read_only_target_path: Some(target.into()),
         environment_variables: vec![env_var.into()],
-        egress_hosts: egress.iter().map(|s| (*s).into()).collect(),
+        egress_hosts: vec![],
         in_default_image,
         note_key: if canonical_dir.is_none() {
             "missingOnHost".into()
@@ -473,12 +457,11 @@ fn generic_dir_option(
     }
 }
 
-/// Expand simplified harness sign-in picks into exact `CredentialMountProposal`s,
-/// `EnvironmentAuthentication`, and required HTTPS egress hosts.
+/// Expand simplified harness sign-in picks into exact `CredentialMountProposal`s
+/// and `EnvironmentAuthentication`.
 pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<ExpandedSignIns> {
     let mut authentication = EnvironmentAuthentication::default();
     let mut credential_mounts = Vec::new();
-    let mut egress_hosts = Vec::new();
     let mut summary = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
 
@@ -503,11 +486,6 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                 let source = file.to_string_lossy().into_owned();
                 let target = crate::antigravity_auth::CONTAINER_TOKEN_TARGET.to_owned();
                 authentication.antigravity = EnvironmentAuthMode::NativeFile;
-                egress_hosts.extend(
-                    crate::antigravity_auth::EGRESS_HOSTS
-                        .iter()
-                        .map(|h| (*h).to_owned()),
-                );
                 credential_mounts.push(CredentialMountProposal {
                     source: source.clone(),
                     target: target.clone(),
@@ -558,7 +536,6 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                     )
                 };
                 authentication.codex = EnvironmentAuthMode::NativeFile;
-                egress_hosts.extend(["auth.openai.com".into(), "chatgpt.com".into()]);
                 credential_mounts.push(CredentialMountProposal {
                     source: source.clone(),
                     target: target.clone(),
@@ -605,7 +582,6 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                     )
                 };
                 authentication.claude = EnvironmentAuthMode::NativeFile;
-                egress_hosts.extend(["api.anthropic.com".into(), "platform.claude.com".into()]);
                 credential_mounts.push(CredentialMountProposal {
                     source: source.clone(),
                     target: target.clone(),
@@ -627,7 +603,6 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
                 let source = canonical_dir.to_string_lossy().into_owned();
                 let target = "/credentials/gh".to_owned();
                 let read_only = pick.read_only.unwrap_or(true);
-                egress_hosts.extend(["github.com".into(), "api.github.com".into()]);
                 credential_mounts.push(CredentialMountProposal {
                     source: source.clone(),
                     target: target.clone(),
@@ -694,12 +669,9 @@ pub fn expand_sign_in_picks(home: &Path, picks: &[SignInPickSpec]) -> Result<Exp
         }
     }
 
-    egress_hosts.sort();
-    egress_hosts.dedup();
     Ok(ExpandedSignIns {
         authentication,
         credential_mounts,
-        egress_hosts,
         summary,
     })
 }
@@ -798,12 +770,6 @@ mod tests {
             crate::antigravity_auth::CONTAINER_TOKEN_TARGET
         );
         assert!(mount.environment.is_empty());
-        for host in crate::antigravity_auth::EGRESS_HOSTS {
-            assert!(
-                expanded.egress_hosts.iter().any(|h| h == host),
-                "missing egress host {host}"
-            );
-        }
 
         // Writable mounting is never permitted for Antigravity.
         let rw_err = expand_sign_in_picks(
@@ -858,16 +824,14 @@ mod tests {
             "/pockymoe/state/claude/.credentials.json"
         );
         assert!(expanded.credential_mounts[1].read_only);
-        assert!(expanded
-            .egress_hosts
-            .contains(&"auth.openai.com".to_owned()));
-        assert!(expanded.egress_hosts.contains(&"chatgpt.com".to_owned()));
-        assert!(expanded
-            .egress_hosts
-            .contains(&"api.anthropic.com".to_owned()));
-        assert!(expanded
-            .egress_hosts
-            .contains(&"platform.claude.com".to_owned()));
+        let discovered = discover_for_installed(
+            dir.path(),
+            &[
+                ("codex".into(), "OpenAI Codex".into()),
+                ("claude".into(), "Claude Code".into()),
+            ],
+        );
+        assert!(discovered.iter().all(|o| o.egress_hosts.is_empty()));
     }
 
     #[cfg(unix)]

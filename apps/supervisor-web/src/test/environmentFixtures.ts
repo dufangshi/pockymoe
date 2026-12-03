@@ -71,7 +71,7 @@ export const signInOptionsFixture = (): HarnessSignInOptionDto[] => [
     readOnlySourcePath: '/home/owner/.codex/auth.json',
     readOnlyTargetPath: '/pockymoe/state/codex/auth.json',
     environmentVariables: ['CODEX_HOME'],
-    egressHosts: ['auth.openai.com', 'chatgpt.com'],
+    egressHosts: [],
     inDefaultImage: true,
     noteKey: 'codexSignIn',
     detail: null,
@@ -90,7 +90,7 @@ export const signInOptionsFixture = (): HarnessSignInOptionDto[] => [
     readOnlySourcePath: '/home/owner/.claude/.credentials.json',
     readOnlyTargetPath: '/pockymoe/state/claude/.credentials.json',
     environmentVariables: ['CLAUDE_CONFIG_DIR'],
-    egressHosts: ['api.anthropic.com', 'platform.claude.com'],
+    egressHosts: [],
     inDefaultImage: true,
     noteKey: 'claudeSignIn',
     detail: null,
@@ -118,6 +118,6 @@ export const signInOptionsFixture = (): HarnessSignInOptionDto[] => [
 
 export function requestFixture(): EnvironmentRequestDto {
   return { id: 'request-one', threadId: 'thread-one', digest: 'a'.repeat(64), state: 'pending', environmentId: null, lastError: null, approvedAt: null, continuationQueued: false, createdAt: '2026-11-07T00:00:00Z', updatedAt: '2026-11-07T00:00:00Z',
-    spec: { connection: environmentConnection, threadId: 'thread-one', workspaceId: 'workspace-one', workspacePath: '/projects/original', workingPath: '/outside/linked-worktree', harness: 'codex', model: 'preserved-model', reasoningEffort: 'max', name: 'Agent proposal', limits: isolatedEnvironment.limits, egressHosts: ['chatgpt.com', 'auth.openai.com', 'github.com'], authentication: { codex: 'nativeFile', claude: 'apiBroker' },
+    spec: { connection: environmentConnection, threadId: 'thread-one', workspaceId: 'workspace-one', workspacePath: '/projects/original', workingPath: '/outside/linked-worktree', harness: 'codex', model: 'preserved-model', reasoningEffort: 'max', name: 'Agent proposal', limits: isolatedEnvironment.limits, egressHosts: [], authentication: { codex: 'nativeFile', claude: 'apiBroker' },
       credentialMounts: [{ source: '/private/native-codex', target: '/credentials/codex', readOnly: false, purpose: 'codex', environment: { CODEX_HOME: '/credentials/codex' } }, { source: '/private/service-file', target: '/credentials/service-file', readOnly: true, purpose: 'generic', environment: {} }], credentialMountKinds: ['directory', 'file'], handoff: 'Keep the original owner constraint. Continue the unfinished work.', migration: 'sameThreadFreshSession' } };
 }

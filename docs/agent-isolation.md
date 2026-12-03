@@ -109,6 +109,13 @@ Direct isolated-environment creation (`pockymoe env create`, see
   membership (`threadAccess: "control"` or `canCreateThreads`), cannot create
   or control isolated environments. Remote peers and threads already running
   inside an isolated environment are also refused.
+- Isolated environments enforce **file isolation** (only configured mounts,
+  private state, non-root user, dropped capabilities, read-only rootfs, no
+  Docker socket) and separate per-environment Docker bridge networks so
+  environments cannot reach each other or Dokploy's internal network. They have
+  ordinary open outbound network access by default (internet, LAN, and host
+  services bound to `0.0.0.0` via the bridge gateway); network isolation is not
+  a goal.
 
 ## Limits
 
