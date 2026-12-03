@@ -1024,3 +1024,169 @@ async fn a_standalone_sandbox_drops_its_enrolment_secret_after_the_first_start()
     assert!(sandboxes.standalone(&created.id).is_ok());
     assert!(sandboxes.standalone(&org.id).is_err());
 }
+
+/// A home whose ~/.ssh is a symlink to a dotfiles directory with one key.
+#[cfg(unix)]
+fn ssh_home(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let home = root.join("home");
+    let dotfiles = root.join("dotfiles/ssh");
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::os::unix::fs::symlink(&dotfiles, home.join(".ssh")).unwrap();
+    let ssh = dotfiles.canonicalize().unwrap();
+    let key = ssh.join("id_ed25519");
+    std::fs::write(&key, "-----BEGIN OPENSSH PRIVATE KEY-----\nprivate-body\n").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(ssh.join("id_ed25519.pub"), "ssh-ed25519 AAAA owner\n").unwrap();
+    std::fs::write(ssh.join("known_hosts"), "github.com ssh-ed25519 AAAA\n").unwrap();
+    (home, ssh)
+}
+
+#[cfg(unix)]
+struct TestHome;
+#[cfg(unix)]
+impl TestHome {
+    fn set(home: &Path) -> Self {
+        crate::environment::TEST_HOME.with(|h| *h.borrow_mut() = Some(home.to_owned()));
+        Self
+    }
+}
+#[cfg(unix)]
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        crate::environment::TEST_HOME.with(|h| *h.borrow_mut() = None);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn standalone_ssh_sign_in_renders_read_only_key_known_hosts_and_git_ssh_command() {
+    if unsafe { libc::geteuid() } != 1000 {
+        eprintln!("skipped: the SSH sign-in requires the device user to be UID 1000");
+        return;
+    }
+    let lab = Lab::new().await;
+    let projects = lab.root.path().join("projects");
+    std::fs::create_dir_all(&projects).unwrap();
+    let (home, ssh) = ssh_home(lab.root.path());
+    let _home = TestHome::set(&home);
+    // Every path in the lab is inside allowedRoots, so only the policy refuses.
+    let (_environments, sandboxes, connection) =
+        lab.local_provisioner("ssh", lab.root.path()).await;
+    let names = std::sync::atomic::AtomicUsize::new(0);
+    let request =
+        |picks: Vec<SignInPickSpec>, mounts: Vec<ExtraMountSpec>| CreateStandaloneSandboxRequest {
+            connection_id: connection.clone(),
+            name: Some(format!(
+                "ssh-box-{}",
+                names.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            )),
+            size: Some(SandboxSize::Small),
+            limits: None,
+            image: Some("ghcr.io/dufangshi/pockymoe-sandbox:0.14.24".into()),
+            profile: SandboxPrivilegeProfile::Standard,
+            allow_tun: false,
+            extra_mounts: mounts,
+            sign_in_picks: picks,
+            relay_server_url: None,
+            relay_agent_token: None,
+            web_origin: None,
+            account_key: None,
+            enroll_secret: None,
+            start: true,
+        };
+    let pick = |key_path: Option<String>| SignInPickSpec {
+        harness: "ssh".into(),
+        read_only: None,
+        key_path,
+    };
+    let created = sandboxes
+        .create_standalone(&request(vec![pick(None)], Vec::new()))
+        .await
+        .unwrap();
+    assert_eq!(created.sign_in_mounts.len(), 2);
+    assert!(created
+        .sign_in_mounts
+        .iter()
+        .all(|m| m.harness == "ssh" && m.read_only));
+
+    let update = lab
+        .calls("/api/compose.update")
+        .into_iter()
+        .find(|b| b.get("composeFile").is_some())
+        .unwrap();
+    let yaml = update["composeFile"].as_str().unwrap();
+    compose::assert_safe_profile(yaml, SandboxPrivilegeProfile::Standard, false, true);
+    assert!(!yaml.contains("private-body"));
+    let value: Value = serde_yaml::from_str(yaml).unwrap();
+    let service = &value["services"]["supervisor"];
+    let volumes = service["volumes"].as_array().unwrap();
+    let bind = |target: &str| {
+        volumes
+            .iter()
+            .find(|v| v["target"] == target)
+            .unwrap_or_else(|| panic!("{target} is not mounted"))
+            .clone()
+    };
+    let key = bind(ssh::KEY_TARGET);
+    assert_eq!(key["type"], "bind");
+    assert_eq!(key["read_only"], true);
+    assert_eq!(
+        key["source"],
+        ssh.join("id_ed25519").to_string_lossy().as_ref()
+    );
+    assert_eq!(bind(ssh::KNOWN_HOSTS_TARGET)["read_only"], true);
+    assert_eq!(
+        service["environment"]["GIT_SSH_COMMAND"],
+        ssh::git_ssh_command(true).as_str()
+    );
+    assert!(service["environment"].get("SSH_AUTH_SOCK").is_none());
+
+    // ~/.ssh stays closed to every other mount, by its spelled or resolved path.
+    for source in [ssh.clone(), home.join(".ssh")] {
+        let error = sandboxes
+            .create_standalone(&request(
+                Vec::new(),
+                vec![ExtraMountSpec {
+                    source: source.to_string_lossy().into_owned(),
+                    read_only: true,
+                }],
+            ))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("forbidden host secret store")
+                || error.contains("sensitive host directory"),
+            "{error}"
+        );
+    }
+    // Keys outside ~/.ssh, writable or with loose permissions are refused.
+    let other = lab.root.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::copy(ssh.join("id_ed25519"), other.join("id_ed25519")).unwrap();
+    std::fs::copy(ssh.join("id_ed25519.pub"), other.join("id_ed25519.pub")).unwrap();
+    for (picks, reason) in [
+        (
+            vec![pick(Some(
+                other.join("id_ed25519").to_string_lossy().into_owned(),
+            ))],
+            "only from ~/.ssh",
+        ),
+        (
+            vec![SignInPickSpec {
+                read_only: Some(false),
+                ..pick(None)
+            }],
+            "read-only",
+        ),
+    ] {
+        let error = sandboxes
+            .create_standalone(&request(picks, Vec::new()))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(reason), "{error}");
+    }
+}

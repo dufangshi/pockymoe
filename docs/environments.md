@@ -143,7 +143,8 @@ Only on a connection without `dokployServerId` (the sandbox runs on this host):
   absolute path. Each must be an existing directory inside the connection's
   `allowedRoots`; duplicates and overlaps are refused. Never allowed: `$HOME`
   itself or a parent of it, `.ssh`, `.gnupg`, `.aws`, `.kube`, `.docker`,
-  `.remote-codex` anywhere in the path, `~/.config`, `~/.codex`, `~/.claude`
+  `.remote-codex` anywhere in the path (and the resolved target of a symlinked
+  `$HOME` or `~/.ssh`), `~/.config`, `~/.codex`, `~/.claude`
   (use sign-in picks), the Supervisor's sidecar, database, CLI config,
   upstreams and executable, Docker sockets, `/proc`, `/sys`, `/dev`, `/run`,
   `/etc`, `/root`, and the sandbox's own paths (`/pockymoe`, `/opt/pockymoe`,
@@ -152,7 +153,7 @@ Only on a connection without `dokployServerId` (the sandbox runs on this host):
   `forbidden`, `invalid`); for a directory outside the roots the owner can
   confirm `POST /api/environments/connections/{id}/allow-root`, which only ever
   adds a root.
-- **`signInPicks`** (`{harness, readOnly?}`) mount this device's harness
+- **`signInPicks`** (`{harness, readOnly?, keyPath?}`) mount this device's harness
   sign-ins, listed by `GET /api/sandboxes/sign-ins`, and set the variable that
   points the harness at them:
 
@@ -163,9 +164,48 @@ Only on a connection without `dokployServerId` (the sandbox runs on this host):
   | `github` | `~/.config/gh` → `/credentials/gh` | the same, writable | `GH_CONFIG_DIR` |
   | `gemini`, `grok`, `deepseek` (DSH), `opencode` | on request | their home directory under `/credentials/…` (default) | `GEMINI_CLI_HOME`, `GROK_HOME`, `DSH_HOME`, `OPENCODE_HOME` |
   | `antigravity` | the token file, when file storage is on (Settings → Harnesses → Google Antigravity) | — | `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` |
+  | `ssh` | one key in `~/.ssh` → `/credentials/ssh/id`, and `~/.ssh/known_hosts` → `/credentials/ssh/known_hosts` | — | `GIT_SSH_COMMAND` |
 
   Cursor and Copilot keep their sign-in in the OS keyring and cannot be
   mounted. A writable mount shares refreshed tokens with the host.
+
+### SSH key for Git
+
+The `ssh` pick is the only way anything from `~/.ssh` reaches a sandbox.
+`GET /api/sandboxes/sign-ins` lists `id_ed25519`, `id_ecdsa` and `id_rsa`
+(with the fingerprint from the `.pub`; private key bodies are never read on the
+host), one option each, with the reason when one cannot be used.
+`keyPath` (or `pockymoe sandbox create --sign-in ssh:PATH`) names another key
+directly in `~/.ssh`. The key must be a regular, single-link file owned by the
+device user, with no group or other permissions (`chmod 600`), at most 16 KiB,
+with its `.pub` beside it. The sandbox runs as UID 1000, so the device user must
+be UID 1000 to mount an owner-only key. Symlinks, sockets (including agent
+sockets), `config` and `authorized_keys` are refused; `~/.ssh` may itself be a
+symlink and is resolved first. `/credentials/ssh` is reserved for this mount.
+
+The sandbox gets, for its Supervisor, harnesses, terminals and Git panel:
+
+```sh
+GIT_SSH_COMMAND="'/usr/bin/ssh' -F none -i '/credentials/ssh/id' -o IdentitiesOnly=yes \
+  -o IdentityAgent=none -o BatchMode=yes \
+  -o 'UserKnownHostsFile=/pockymoe/state/ssh/known_hosts /credentials/ssh/known_hosts' \
+  -o StrictHostKeyChecking=accept-new"
+```
+
+New hosts are accepted once into `/pockymoe/state/ssh/known_hosts` (created
+`0700` in the state volume); `SSH_AUTH_SOCK` is never passed on. At every
+container start `container-run` reads the key's first line and runs
+`ssh-keygen -y -P ""` on it inside the sandbox. A key with a passphrase, a file
+that is not a private key or an image without OpenSSH leaves Git with a
+`GIT_SSH_COMMAND` that fails and prints the reason
+(`unsupported_ssh_key_passphrase`, `unsupported_ssh_key`, `ssh_client_missing`);
+the key is never logged. The passphrase check runs in the sandbox because the
+host does not read private key bodies.
+
+**Agents in the sandbox can read and copy the key.** It has to be readable
+inside the container for `ssh` to use it, so any agent or command there can read
+it, copy it or use it directly. Mount a dedicated deploy key limited to the
+repositories the sandbox needs, not a personal key with wide access.
 
 ## Relay registration
 

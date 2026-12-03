@@ -61,6 +61,23 @@ pub struct EnvironmentManager {
     pub(crate) sandbox_locks: Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
+/// The home whose private stores the mount policy protects. Tests set a
+/// per-thread home instead of changing the process environment.
+pub(crate) fn policy_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = TEST_HOME.with(|h| h.borrow().clone()) {
+        return Some(home);
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 impl EnvironmentManager {
     pub fn host_process_context(
         &self,
@@ -590,6 +607,57 @@ impl EnvironmentManager {
     /// Block sensitive host paths from ever being mounted into a sandbox
     /// (for both AI sign-in mounts and host project directory mounts).
     pub(crate) fn validate_credential_source_policy(&self, source: &Path) -> Result<()> {
+        self.validate_source_policy(source, false)
+    }
+
+    /// Policy for one resolved sign-in mount. Only the SSH sign-in may come
+    /// from `~/.ssh`, and only as a read-only key or `known_hosts` file at its
+    /// fixed target directly in the canonical `~/.ssh`; the rest of the
+    /// policy still applies to it.
+    pub(crate) fn validate_sign_in_mount_policy(
+        &self,
+        mount: &sign_in::ResolvedSignInMount,
+    ) -> Result<()> {
+        let source = Path::new(&mount.source);
+        let reserved = storage::overlap(
+            Path::new(&mount.target),
+            Path::new(sign_in::SSH_TARGET_ROOT),
+        );
+        if mount.purpose != CredentialMountPurpose::Ssh {
+            ensure!(
+                !reserved,
+                "/credentials/ssh is reserved for the SSH sign-in mount"
+            );
+            return self.validate_source_policy(source, false);
+        }
+        ensure!(mount.read_only, "the SSH sign-in mount is read-only");
+        ensure!(
+            mount.environment.keys().all(|k| k == "GIT_SSH_COMMAND"),
+            "the SSH sign-in mount sets only GIT_SSH_COMMAND"
+        );
+        let directory = source
+            .parent()
+            .context("SSH sign-in source has no directory")?;
+        ensure!(
+            policy_home()
+                .and_then(|home| sign_in::ssh_directory(&home))
+                .as_deref()
+                == Some(directory),
+            "SSH sign-in mounts come only from ~/.ssh"
+        );
+        match mount.target.as_str() {
+            sign_in::SSH_KEY_TARGET => sign_in::validate_ssh_key_file(source)?,
+            sign_in::SSH_KNOWN_HOSTS_TARGET => sign_in::validate_ssh_known_hosts_file(source)?,
+            _ => bail!(
+                "the SSH sign-in mount targets only {} and {}",
+                sign_in::SSH_KEY_TARGET,
+                sign_in::SSH_KNOWN_HOSTS_TARGET
+            ),
+        }
+        self.validate_source_policy(source, true)
+    }
+
+    fn validate_source_policy(&self, source: &Path, ssh_store: bool) -> Result<()> {
         let database = PathBuf::from(
             self.directory
                 .to_string_lossy()
@@ -611,25 +679,37 @@ impl EnvironmentManager {
             PathBuf::from("/etc"),
             PathBuf::from("/root"),
         ];
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            let home = home.canonicalize().unwrap_or(home);
-            ensure!(
-                source != home && !home.starts_with(source),
-                "an entire host home or its parent cannot be mounted into a sandbox"
-            );
-            for name in [
-                ".ssh",
-                ".gnupg",
-                ".aws",
-                ".kube",
-                ".docker",
-                ".remote-codex",
-                ".config/pockymoe",
-                ".config/remote-codex",
-                ".local/share/pockymoe",
-                ".local/share/remote-codex",
-            ] {
-                denied.push(home.join(name));
+        if let Some(home) = policy_home() {
+            // Deny both the spelled and the resolved paths: a symlinked HOME or
+            // ~/.ssh must not be reachable through its target.
+            let mut homes = vec![home.clone()];
+            homes.extend(home.canonicalize().ok().filter(|c| *c != home));
+            for home in &homes {
+                ensure!(
+                    source != home && !home.starts_with(source),
+                    "an entire host home or its parent cannot be mounted into a sandbox"
+                );
+                for name in [
+                    ".ssh",
+                    ".gnupg",
+                    ".aws",
+                    ".kube",
+                    ".docker",
+                    ".remote-codex",
+                    ".config/pockymoe",
+                    ".config/remote-codex",
+                    ".local/share/pockymoe",
+                    ".local/share/remote-codex",
+                ] {
+                    if ssh_store && name == ".ssh" {
+                        continue;
+                    }
+                    let entry = home.join(name);
+                    if let Ok(resolved) = entry.canonicalize() {
+                        denied.push(resolved);
+                    }
+                    denied.push(entry);
+                }
             }
         }
         ensure!(
@@ -663,9 +743,7 @@ impl EnvironmentManager {
                 }
             }
         }
-        if let Some(home) =
-            std::env::var_os("HOME").and_then(|home| PathBuf::from(home).canonicalize().ok())
-        {
+        if let Some(home) = policy_home().and_then(|home| home.canonicalize().ok()) {
             ensure!(
                 canonical != home,
                 "the host home directory cannot be mounted as a directory"

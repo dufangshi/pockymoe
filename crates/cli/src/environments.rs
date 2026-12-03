@@ -26,6 +26,19 @@ fn parse_mount_arg(raw: &str) -> Result<ExtraMountSpec> {
 fn parse_sign_in_arg(raw: &str) -> Result<SignInPickSpec> {
     let trimmed = raw.trim();
     ensure!(!trimmed.is_empty(), "sign-in harness cannot be empty");
+    // `ssh:PATH` names one private key in ~/.ssh; plain `ssh` picks the default.
+    if let Some(path) = trimmed
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("ssh:"))
+        .map(|_| trimmed[4..].trim())
+    {
+        ensure!(!path.is_empty(), "ssh sign-in key path cannot be empty");
+        return Ok(SignInPickSpec {
+            harness: "ssh".into(),
+            read_only: None,
+            key_path: Some(path.to_owned()),
+        });
+    }
     let (harness, read_only) = if let Some(prefix) = trimmed.strip_suffix(":ro") {
         (prefix, Some(true))
     } else if let Some(prefix) = trimmed.strip_suffix(":rw") {
@@ -35,7 +48,11 @@ fn parse_sign_in_arg(raw: &str) -> Result<SignInPickSpec> {
     };
     let harness = harness.trim().to_ascii_lowercase();
     ensure!(!harness.is_empty(), "sign-in harness cannot be empty");
-    Ok(SignInPickSpec { harness, read_only })
+    Ok(SignInPickSpec {
+        harness,
+        read_only,
+        key_path: None,
+    })
 }
 
 fn parse_size(raw: &str) -> Result<SandboxSize> {
@@ -76,6 +93,9 @@ pub enum EnvironmentCommand {
     --mount PATH[:ro|:rw]          Host directory inside connection allowedRoots (default: ro)
     --sign-in HARNESS[:ro|:rw]     Host AI login (codex, claude, github, gemini,
                                    antigravity, grok, deepseek, opencode)
+    --sign-in ssh[:PATH]           One SSH key from ~/.ssh, read-only, for git
+                                   (default id_ed25519, id_ecdsa or id_rsa); agents
+                                   in the sandbox can read it: use a deploy key
 
   Optional Relay registration (the sandbox becomes a device of the account
   whose Devices → Add device command supplied these values):
@@ -119,7 +139,7 @@ pub enum EnvironmentCommand {
         /// Extra host directory to bind mount: PATH[:ro|:rw] (repeatable, default ro).
         #[arg(long = "mount")]
         mounts: Vec<String>,
-        /// Host AI sign-in to mount: HARNESS[:ro|:rw] (repeatable).
+        /// Host AI sign-in to mount: HARNESS[:ro|:rw] or ssh[:PATH] (repeatable).
         #[arg(long = "sign-in")]
         sign_ins: Vec<String>,
         /// Optional Relay origin URL so the sandbox auto-connects as a standalone device.
@@ -321,6 +341,8 @@ mod tests {
             "codex",
             "--sign-in",
             "claude:rw",
+            "--sign-in",
+            "ssh:/home/me/.ssh/id_work",
             "--relay-url",
             "wss://relay.example",
             "--relay-token",
@@ -342,6 +364,12 @@ mod tests {
         assert_eq!(req["spec"]["signInPicks"][0]["harness"], "codex");
         assert_eq!(req["spec"]["signInPicks"][1]["harness"], "claude");
         assert_eq!(req["spec"]["signInPicks"][1]["readOnly"], false);
+        assert_eq!(req["spec"]["signInPicks"][2]["harness"], "ssh");
+        assert_eq!(
+            req["spec"]["signInPicks"][2]["keyPath"],
+            "/home/me/.ssh/id_work"
+        );
+        assert!(req["spec"]["signInPicks"][1].get("keyPath").is_none());
         assert_eq!(req["spec"]["relayServerUrl"], "wss://relay.example");
         assert_eq!(req["spec"]["relayAgentToken"], "rcd_tok");
 

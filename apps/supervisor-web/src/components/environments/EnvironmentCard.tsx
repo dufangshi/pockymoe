@@ -6,6 +6,7 @@ import {
   actOnStandaloneSandbox,
   deleteStandaloneSandbox,
   type EnvironmentConnectionDto,
+  type EnvironmentSignInMountDto,
   type SandboxResourceDto,
   type StandaloneSandboxAction,
 } from '../../lib/environmentApi';
@@ -23,10 +24,22 @@ const SIGN_IN_LABELS: Record<string, string> = {
   deepseek: 'DeepSeek',
   opencode: 'OpenCode',
   antigravity: 'Antigravity',
+  ssh: 'SSH',
 };
 
 export function signInDisplayName(harness: string): string {
   return SIGN_IN_LABELS[harness.toLowerCase()] ?? harness;
+}
+
+/** The SSH sign-in mounts a key and, beside it, known_hosts; both rows say which. */
+export function signInMountName(mount: EnvironmentSignInMountDto): string {
+  return mount.harness === 'ssh' && mount.target.endsWith('/known_hosts') ? 'SSH known_hosts' : signInDisplayName(mount.harness);
+}
+
+/** One badge per mounted sign-in, even when it mounts several files. */
+export function signInBadgeMounts(mounts: readonly EnvironmentSignInMountDto[]): EnvironmentSignInMountDto[] {
+  const seen = new Set<string>();
+  return mounts.filter(mount => !seen.has(mount.harness) && !!seen.add(mount.harness));
 }
 
 /** Start/stop, rebuild and delete for one standalone persistent sandbox. */
@@ -142,7 +155,7 @@ export function SandboxResourceFacts({
           <ul className="env-fact-list">
             {signInMounts.map(mount => (
               <li key={`${mount.harness}:${mount.source}`} className="env-fact-list-item">
-                <strong>{signInDisplayName(mount.harness)}</strong>
+                <strong>{signInMountName(mount)}</strong>
                 <PathChip path={mount.source} label={t('copyAbsolutePath')} />
                 <Tag tone={mount.readOnly ? 'neutral' : 'warning'}>
                   {tr(mount.readOnly ? 'environments.create.signInReadOnlyTag' : 'environments.create.signInReadWriteTag')}
@@ -200,7 +213,7 @@ export function EnvironmentCard({
               <Tag tone={sandbox.relayConfigured ? 'success' : 'neutral'}>
                 {tr(sandbox.relayConfigured ? 'environments.sandbox.badgeRelay' : 'environments.sandbox.badgeLocal')}
               </Tag>
-              {signIns.map(mount => (
+              {signInBadgeMounts(signIns).map(mount => (
                 <Tag key={`${mount.harness}:${mount.source}`} tone={mount.readOnly ? 'neutral' : 'warning'}>
                   {tr('environments.card.signInBadge', { value1: signInDisplayName(mount.harness) })}
                 </Tag>
