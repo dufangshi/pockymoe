@@ -25,7 +25,6 @@ it('reviews exact native/generic grants and approves the immutable request on it
   expect(dialog.getByText(/long-term key stays on Host/)).toBeVisible();
   expect(dialog.getByText(/Read-only files cannot persist refresh/)).toBeVisible();
   expect(dialog.getByText('Read and write')).toBeVisible();
-  for (const host of ['chatgpt.com', 'auth.openai.com', 'github.com']) expect(dialog.getByText(host)).toBeVisible();
   expect(dialog.getByText('CODEX_HOME')).toBeVisible();
   expect(dialog.getByText('Keep the original owner constraint. Continue the unfinished work.')).toBeVisible();
   // The full immutable digest stays reviewable and copyable.

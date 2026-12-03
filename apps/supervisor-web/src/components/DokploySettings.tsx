@@ -532,7 +532,6 @@ function ConnectionRow({
       setBusy(false);
     }
   };
-  const egress = connection.allowedEgressHosts?.length ?? 0;
   return (
     <article className="env-item" aria-label={connection.name}>
       <div className="env-item-head">
@@ -542,7 +541,6 @@ function ConnectionRow({
             <span>{connection.baseUrl}</span>
             <code>{connection.image}</code>
             <span>{t('rootsCount', { n: formatNumber(connection.allowedRoots.length) })}</span>
-            <span>{egress ? t('egressCount', { n: formatNumber(egress) }) : t('noEgress')}</span>
           </span>
         </span>
         <Tag tone={connection.configured ? 'success' : 'warning'}>

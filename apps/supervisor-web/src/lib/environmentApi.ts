@@ -14,7 +14,6 @@ export interface EnvironmentConnectionDto {
   storageNode: 'local';
   dockerHost?: string | null;
   allowedRoots: string[];
-  allowedEgressHosts?: string[];
   cpuLimit: number;
   memoryLimitBytes: number;
   pidsLimit: number;
@@ -154,7 +153,7 @@ export interface HarnessSignInOptionDto {
   readOnlySourcePath?: string | null;
   readOnlyTargetPath?: string | null;
   environmentVariables: string[];
-  egressHosts: string[];
+  egressHosts?: string[];
   inDefaultImage: boolean;
   noteKey: string;
   detail?: string | null;
@@ -167,7 +166,6 @@ export interface CreateEnvironmentInput {
   limits?: PartialEnvironmentLimits;
   extraMounts?: ExtraMountSpec[];
   signInPicks?: SignInPickSpec[];
-  egressHosts?: string[];
 }
 export interface ThreadEnvironmentDto {
   environment: EnvironmentDto | null;
@@ -189,7 +187,7 @@ export interface EnvironmentRequestDto {
   spec: {
     connection: EnvironmentConnectionDto; threadId: string; workspaceId: string;
     workspacePath: string; workingPath: string; harness: string; model: string | null; reasoningEffort: string | null;
-    name: string; limits: EnvironmentLimits; egressHosts: string[];
+    name: string; limits: EnvironmentLimits; egressHosts?: string[];
     authentication: { codex: 'apiBroker' | 'nativeFile'; claude: 'apiBroker' | 'nativeFile' };
     credentialMounts: { source: string; target: string; readOnly: boolean; purpose: 'generic' | 'codex' | 'claude' | 'github'; environment: Record<string, string> }[];
     credentialMountKinds: ('directory' | 'file')[];

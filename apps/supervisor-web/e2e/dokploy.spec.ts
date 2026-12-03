@@ -264,6 +264,7 @@ test('saved connection, write-only replacement, budget and lifecycle follow the 
   await connection.getByRole('button', { name: 'Edit', exact: true }).click();
   const editor = page.getByRole('dialog', { name: 'Edit connection', exact: true });
   await expect(editor.getByLabel('API key', { exact: false })).toHaveValue('');
+  await expect(editor.getByLabel('Allowed outbound domains', { exact: false })).toHaveCount(0);
   await editor.getByLabel('Name', { exact: true }).fill('Changed connection');
   await editor.getByRole('button', { name: 'Cancel', exact: true }).click();
   const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' });
@@ -521,12 +522,13 @@ for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of [
       },
     ];
     const isMobile = testInfo.project.name.startsWith('mobile');
-    await page.setViewportSize(isMobile ? { width: 390, height: 844 } : { width: 1280, height: 860 });
+    await page.setViewportSize(isMobile ? { width: 390, height: 844 } : { width: 1440, height: 860 });
     const settings = await openSettings(page, 'zh-CN');
     await expect(page.locator('html')).toHaveAttribute('data-theme-preset', theme);
     await expect(page.locator('html')).toHaveAttribute('data-theme-effective', mode);
-    const directory = path.join(screenshots, isMobile ? 'phone-390x844' : 'desktop-1280x860');
+    const directory = path.join(screenshots, isMobile ? 'phone-390x844' : 'desktop-1440x860');
     await mkdir(directory, { recursive: true });
+    await settings.getByTestId('env-advanced-settings').getByRole('button', { name: /高级设置/ }).click();
     await page.screenshot({ path: path.join(directory, `${theme}-${mode}-settings.png`), animations: 'disabled' });
     const settingsOverflow = await settings.evaluate(node => node.scrollWidth > node.clientWidth + 1);
     expect(settingsOverflow).toBe(false);
@@ -560,9 +562,13 @@ for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of [
       await page.keyboard.press('Escape');
     }
 
-    // Capture the thread dock view.
+    // Capture the thread dock view with scope details expanded so the network line is visible.
     const threadWindow = await openThreadEnvironment(page, 'zh-CN', isMobile);
     await expect(threadWindow).toBeVisible();
+    const scopeSummary = threadWindow.locator('details.env-scope > summary');
+    if (await scopeSummary.isVisible()) {
+      await scopeSummary.click();
+    }
     await page.screenshot({ path: path.join(directory, `${theme}-${mode}-thread-dock.png`), animations: 'disabled' });
     const overflow = await threadWindow.evaluate(node => node.scrollWidth > node.clientWidth + 1);
     expect(overflow).toBe(false);

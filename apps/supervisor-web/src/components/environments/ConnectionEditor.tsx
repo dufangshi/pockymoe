@@ -22,7 +22,6 @@ export function ConnectionEditor({ connection, deviceId, onClose, onSaved }: {
     name: connection?.name ?? '', baseUrl: connection?.baseUrl ?? '', apiKey: '',
     dokployEnvironmentId: connection?.dokployEnvironmentId ?? '', image: connection?.image ?? '',
     dockerHost: connection?.dockerHost ?? '', allowedRoots: connection?.allowedRoots.join('\n') ?? '',
-    allowedEgressHosts: connection?.allowedEgressHosts?.join('\n') ?? '',
     sandboxImageRepositories: connection?.sandboxImageRepositories?.join('\n') ?? '',
     cpu: String(connection?.cpuLimit ?? 1), memory: String((connection?.memoryLimitBytes ?? GIB) / GIB),
     pids: String(connection?.pidsLimit ?? 512), nofile: String(connection?.nofileLimit ?? 1024),
@@ -35,8 +34,6 @@ export function ConnectionEditor({ connection, deviceId, onClose, onSaved }: {
   const dirty = Object.keys(initial).some(key => draft[key as keyof typeof draft] !== initial[key as keyof typeof initial]);
   const change = (field: keyof typeof draft, value: string) => { setDraft(current => ({ ...current, [field]: value })); setError(null); };
   const roots = draft.allowedRoots.split('\n').map(value => value.trim()).filter(Boolean);
-  const egressHosts = draft.allowedEgressHosts.split('\n').map(value => value.trim().toLowerCase()).filter(Boolean);
-  const validEgress = egressHosts.every(host => host.length <= 253 && host.includes('.') && /[a-z]/.test(host) && host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)));
   // Image repositories a sandbox provisioner may deploy besides the published one (docs/sandboxes.md#the-provisioner).
   const imageRepositories = draft.sandboxImageRepositories.split('\n').map(value => value.trim()).filter(Boolean);
   const validRepositories = imageRepositories.length <= 32 && imageRepositories.every(validImageRepository);
@@ -45,7 +42,7 @@ export function ConnectionEditor({ connection, deviceId, onClose, onSaved }: {
   const valid = !!draft.name.trim() && validUrl && !!draft.dokployEnvironmentId.trim() && !!draft.image.trim()
     && (!!connection?.configured || !!draft.apiKey) && roots.length > 0 && roots.every(root => root.startsWith('/') && !root.includes('\0'))
     && positive(draft.cpu) && positive(draft.memory) && positive(draft.pids, true) && positive(draft.nofile, true)
-    && Number.isSafeInteger(Number(draft.memory) * GIB) && validEgress && validRepositories;
+    && Number.isSafeInteger(Number(draft.memory) * GIB) && validRepositories;
   const save = async () => {
     setAttempted(true);
     if (!valid || busy) return;
@@ -55,7 +52,6 @@ export function ConnectionEditor({ connection, deviceId, onClose, onSaved }: {
         name: draft.name.trim(), baseUrl: draft.baseUrl.trim(), ...(draft.apiKey ? { apiKey: draft.apiKey } : {}),
         dokployEnvironmentId: draft.dokployEnvironmentId.trim(), image: draft.image.trim(), storageNode: 'local',
         ...(draft.dockerHost.trim() ? { dockerHost: draft.dockerHost.trim() } : {}), allowedRoots: roots,
-        allowedEgressHosts: [...new Set(egressHosts)],
         // Only sent when it changed, so saving never touches a list another field did not concern.
         ...(draft.sandboxImageRepositories !== initial.sandboxImageRepositories ? { sandboxImageRepositories: [...new Set(imageRepositories)] } : {}),
         cpuLimit: Number(draft.cpu), memoryLimitBytes: Number(draft.memory) * GIB, pidsLimit: Number(draft.pids), nofileLimit: Number(draft.nofile),
@@ -96,8 +92,6 @@ export function ConnectionEditor({ connection, deviceId, onClose, onSaved }: {
       </fieldset>
       <fieldset disabled={busy} className="env-fieldset"><legend>{t('groupAccess')} <span className="env-dim">· {t('localStorage')}</span></legend>
         <label><span>{t('allowedRoots')}</span><textarea className="relay-input" spellCheck={false} value={draft.allowedRoots} onChange={event => change('allowedRoots', event.target.value)} /><small className="env-note">{t('rootsHint')}</small></label>
-        <label><span>{t('allowedEgressHosts')}</span><textarea className="relay-input" spellCheck={false} value={draft.allowedEgressHosts} aria-invalid={!validEgress || undefined} onChange={event => change('allowedEgressHosts', event.target.value)} />
-          {!validEgress ? <small className="env-validation">{t('egressInvalid')}</small> : <small className="env-note">{t('egressHint')}</small>}</label>
         <label><span>{translate('sandboxes.imageRepositories')}</span><textarea className="relay-input" spellCheck={false} value={draft.sandboxImageRepositories} placeholder="registry.example.com/team/pockymoe-sandbox" aria-invalid={!validRepositories || undefined} onChange={event => change('sandboxImageRepositories', event.target.value)} data-testid="sandbox-image-repositories" />
           {!validRepositories ? <small className="env-validation">{translate('sandboxes.imageRepositoriesInvalid')}</small> : <small className="env-note">{translate('sandboxes.imageRepositoriesHint')}</small>}</label>
       </fieldset>
