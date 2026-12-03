@@ -65,7 +65,9 @@ pub fn router(state: AppState) -> Router {
     router_with_treer(state, hub)
 }
 pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::Hub>>) -> Router {
-    state.set_profile_authority(Arc::new(crate::grants::GrantProfiles));
+    if state.set_profile_authority(Arc::new(crate::grants::GrantProfiles)) {
+        crate::profiles::start_release_watch(&state);
+    }
     state.start_interaction_worker();
     crate::mcp::start(&state);
     state.start_source_control_worker();

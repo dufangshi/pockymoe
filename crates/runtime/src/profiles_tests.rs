@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Grants(Arc<AtomicBool>);
 impl ProfileAuthority for Grants {
-    fn live(&self, _: &Connection, user_id: &str) -> Result<bool> {
-        Ok(user_id == "bob" && self.0.load(Ordering::SeqCst))
+    fn live(&self, _: &Connection, user_id: &str, account_key_id: &str) -> Result<bool> {
+        Ok(user_id == "bob" && account_key_id == "bob-key" && self.0.load(Ordering::SeqCst))
     }
 }
 
@@ -273,6 +273,46 @@ async fn a_disabled_profile_refuses_prompts_children_and_automations() {
             })
             .unwrap();
     assert_eq!(turns, 0);
+    // Nor do settings, compaction, goals, harness switches or forks to
+    // another harness touch it.
+    assert_eq!(
+        refusal(
+            f.s.update_settings(&held.id, None, Some("high".into()), None, None, None)
+                .await
+                .unwrap_err()
+        ),
+        "profile_disabled"
+    );
+    assert_eq!(
+        refusal(f.s.compact_thread(&held.id).await.unwrap_err()),
+        "profile_disabled"
+    );
+    assert_eq!(
+        refusal(
+            f.s.thread_goal(&held.id, Some("goal".into()), None, None, false)
+                .await
+                .unwrap_err()
+        ),
+        "profile_disabled"
+    );
+    let target: crate::service::HarnessSwitchInput =
+        serde_json::from_value(json!({"provider":"claude","agentId":"claude"})).unwrap();
+    assert_eq!(
+        refusal(
+            f.s.switch_thread_harness(&held.id, target.clone())
+                .await
+                .unwrap_err()
+        ),
+        "profile_disabled"
+    );
+    assert_eq!(
+        refusal(
+            f.s.fork_thread_to_harness(&held.id, None, target)
+                .await
+                .unwrap_err()
+        ),
+        "profile_disabled"
+    );
     // The owner's own threads are untouched.
     let owner = f.s.create_thread(f.input.clone()).await.unwrap();
     f.s.accept_prompt(&owner.id, &prompt("hi")).await.unwrap();
@@ -387,8 +427,107 @@ async fn deleting_a_profile_keeps_its_threads_as_read_only_history() {
         ),
         "profile_disabled"
     );
-    // The next use starts an empty setup under the same name.
-    f.s.ensure_profile(&bob()).unwrap();
+    // The next use starts an empty setup under the same name, as a new
+    // generation: the old thread stays read-only, a new one runs.
+    let again = f.s.ensure_profile(&bob()).unwrap();
+    assert_eq!(again.generation, 2);
     assert!(dir.join("home").is_dir());
     assert!(!dir.join("home/.codex").exists());
+    assert_eq!(
+        refusal(
+            f.s.accept_prompt(&held.id, &prompt("hi"))
+                .await
+                .unwrap_err()
+        ),
+        "profile_disabled"
+    );
+    let mut child = f.input.clone();
+    child.parent_thread_id = Some(held.id.clone());
+    assert_eq!(
+        refusal(f.s.create_thread(child).await.unwrap_err()),
+        "profile_disabled"
+    );
+    let fresh =
+        f.s.create_thread_for_profile(f.input.clone(), Some("bob".into()))
+            .await
+            .unwrap();
+    f.s.accept_prompt(&fresh.id, &prompt("hi")).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_profile_belongs_to_the_account_key_it_was_created_for() {
+    let f = fixture(true);
+    f.s.ensure_profile(&bob()).unwrap();
+    let rotated = ProfileHolder {
+        account_key_id: "bob-new-key".into(),
+        ..bob()
+    };
+    assert_eq!(
+        refusal(f.s.ensure_profile(&rotated).unwrap_err()),
+        "profile_key_mismatch"
+    );
+    assert_eq!(
+        f.s.profile_record("bob").unwrap().unwrap().account_key_id,
+        "bob-key"
+    );
+    // Deleted by the owner, it starts again for the new key.
+    f.s.delete_profile("bob").await.unwrap();
+    assert_eq!(
+        f.s.ensure_profile(&rotated).unwrap().account_key_id,
+        "bob-new-key"
+    );
+    // The grant check sees the recorded key: here, only "bob-key" is live.
+    assert!(!f.s.profile_live("bob").unwrap());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn harness_homes_are_reported_only_as_real_directories() {
+    let f = fixture(true);
+    f.s.ensure_profile(&bob()).unwrap();
+    let home = f.s.profile_dir("bob").join("home");
+    let elsewhere = f._dir.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("gh")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, home.join(".codex")).unwrap();
+    std::fs::create_dir_all(home.join(".config")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("gh"), home.join(".config/gh")).unwrap();
+    std::fs::create_dir_all(home.join(".claude")).unwrap();
+    assert_eq!(f.s.profile_homes("bob"), vec!["claude"]);
+}
+
+#[tokio::test]
+async fn agents_drive_a_profile_thread_only_from_the_same_profile() {
+    use crate::interaction::AgentRequester;
+    let f = fixture(true);
+    f.s.ensure_profile(&bob()).unwrap();
+    let owner = f.s.create_thread(f.input.clone()).await.unwrap();
+    let held =
+        f.s.create_thread_for_profile(f.input.clone(), Some("bob".into()))
+            .await
+            .unwrap();
+    let mut child = f.input.clone();
+    child.parent_thread_id = Some(held.id.clone());
+    let delegate = f.s.create_thread(child).await.unwrap();
+    // Owner-profile targets are unchanged.
+    for requester in [
+        AgentRequester::Owner,
+        AgentRequester::Thread(&held.id),
+        AgentRequester::Peer,
+    ] {
+        f.s.ensure_agent_drives(requester, &owner.id).unwrap();
+    }
+    f.s.ensure_agent_drives(AgentRequester::Owner, &held.id)
+        .unwrap();
+    f.s.ensure_agent_drives(AgentRequester::Thread(&delegate.id), &held.id)
+        .unwrap();
+    for requester in [
+        AgentRequester::Thread(&owner.id),
+        AgentRequester::Peer,
+        AgentRequester::Outsider,
+    ] {
+        assert_eq!(
+            refusal(f.s.ensure_agent_drives(requester, &held.id).unwrap_err()),
+            "profile_mismatch"
+        );
+    }
 }

@@ -174,39 +174,64 @@ pub(crate) fn live_profile_holder(
             label: r.grant.grantee.label,
         }))
 }
-/// Any live grant gives `user_id` their own profile, whatever key it names.
-fn live_profile_user(c: &Connection, user_id: &str, time: i64) -> Result<bool> {
-    Ok(live_rows(c, time)?
-        .iter()
-        .any(|r| own_profile(&r.grant) && r.grant.grantee.user_id == user_id))
+/// A live grant gives `user_id` their own profile for `account_key_id`.
+fn live_profile_user(
+    c: &Connection,
+    user_id: &str,
+    account_key_id: &str,
+    time: i64,
+) -> Result<bool> {
+    Ok(live_rows(c, time)?.iter().any(|r| {
+        own_profile(&r.grant)
+            && r.grant.grantee.user_id == user_id
+            && r.grant.grantee.account_key_id == account_key_id
+    }))
+}
+/// A live `ownProfile` grant names `user_id` with another account key than
+/// `account_key_id`, the one their profile was created for.
+pub(crate) fn profile_key_mismatch(
+    c: &Connection,
+    user_id: &str,
+    account_key_id: &str,
+) -> Result<bool> {
+    Ok(live_rows(c, owner_trust::now())?.iter().any(|r| {
+        own_profile(&r.grant)
+            && r.grant.grantee.user_id == user_id
+            && r.grant.grantee.account_key_id != account_key_id
+    }))
 }
 /// The runtime's answer to "is this profile live": the device's own grants,
 /// checked at every launch and prompt, so an expired grant disables it too.
 pub(crate) struct GrantProfiles;
 impl ProfileAuthority for GrantProfiles {
-    fn live(&self, c: &Connection, user_id: &str) -> Result<bool> {
-        live_profile_user(c, user_id, owner_trust::now())
+    fn live(&self, c: &Connection, user_id: &str, account_key_id: &str) -> Result<bool> {
+        live_profile_user(c, user_id, account_key_id, owner_trust::now())
     }
 }
 /// The driving rule of a thread pinned to a person's profile
 /// (docs/device-profiles.md): besides the owner, only its holder, while their
 /// grant still gives them that profile, takes control actions on it.
 fn profile_driving(state: &Supervisor, p: &BrowserPrincipal, thread: &str) -> Result<()> {
-    let Some(profile) = state
-        .get_thread(thread)
-        .ok()
-        .and_then(|t| t.profile_user_id)
-    else {
+    // A thread the device cannot find has no profile to check: refuse rather
+    // than let the handler resolve another name for it.
+    let Ok(found) = state.get_thread(thread) else {
+        return owner_trust::reject(404, "not_found");
+    };
+    let Some(profile) = found.profile_user_id else {
         return Ok(());
     };
     let label = state.profile_label(&profile);
     if p.grantee_user_id.as_deref() != Some(profile.as_str()) {
         return Err(ProfileRefusal::mismatch(&label).into());
     }
-    if state
+    // The holder, with the key the profile was created for, and the thread
+    // of the profile's current generation.
+    let holder = state
         .db
-        .with(|c| live_profile_holder(c, p, owner_trust::now()))?
-        .is_none()
+        .with(|c| live_profile_holder(c, p, owner_trust::now()))?;
+    let created_for = state.profile_record(&profile)?.map(|r| r.account_key_id);
+    if holder.is_none_or(|h| Some(h.account_key_id) != created_for)
+        || !state.profile_live_at(&profile, Some(found.profile_generation.unwrap_or(0)))?
     {
         return Err(ProfileRefusal::disabled(&label).into());
     }

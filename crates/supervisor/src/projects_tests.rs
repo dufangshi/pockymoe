@@ -2416,6 +2416,15 @@ async fn org_device_install_policy_clamping_terminal_acl_and_revocation() {
     use pockymoe_protocol::org::{OrgDeviceAccess, OrgDeviceMemberOverride, OrgDeviceVisibility};
 
     let env = env().await;
+    // The thread the terminal checks below name (a control action on a thread
+    // the device does not know is refused).
+    env.state
+        .db
+        .with(|c| {
+            c.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at) VALUES('t1','w','codex','T','web','idle','now','now')", [])?;
+            Ok(())
+        })
+        .unwrap();
     let chain = chain_records();
     let head_pin = pin(chain.last().unwrap());
     let now = owner_trust::now();

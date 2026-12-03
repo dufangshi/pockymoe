@@ -143,6 +143,12 @@ async fn run_as(
     crate::host_policy::require_command(state, &input)?;
     let requester = requester(caller.as_deref(), peer);
     let reach = |thread: &str| state.ensure_agent_reaches_thread(requester, thread);
+    // Delivering to, asking, stopping or ending a thread also follows the
+    // profile driving rule.
+    let drive = |thread: &str| {
+        reach(thread)?;
+        state.ensure_agent_drives(requester, thread)
+    };
     let id = input.get("threadId").and_then(Value::as_str).unwrap_or("");
     // An empty id (an empty `POCKYMOE_THREAD_ID`) names no thread: treat it
     // as omitted rather than as a claim to be someone else.
@@ -316,7 +322,7 @@ async fn run_as(
                     .is_none_or(|from| from == caller),
                 "forbidden: --from cannot override the authenticated parent for deletion"
             );
-            reach(id)?;
+            drive(id)?;
             let served = crate::ports::served_by_thread(state, id).await;
             anyhow::ensure!(
                 served.is_empty() || input["stopPreviewServers"] == true,
@@ -330,7 +336,7 @@ async fn run_as(
             Ok(deleted)
         }
         "send" => {
-            reach(id)?;
+            drive(id)?;
             let mut body = serde_json::from_value::<SendInput>(input.clone())?;
             if let Some(caller) = &caller {
                 anyhow::ensure!(
@@ -382,7 +388,7 @@ async fn run_as(
                 !peer,
                 "forbidden: stopping a thread or changing its queue requires a local credential"
             );
-            reach(id)?;
+            drive(id)?;
             if let Some(caller) = caller.as_deref() {
                 anyhow::ensure!(
                     from.is_none_or(|from| from == caller),
@@ -468,7 +474,7 @@ async fn run_as(
                     .is_none_or(|c| from.is_none_or(|f| f == c)),
                 "forbidden: --from cannot override the authenticated caller for close"
             );
-            reach(id)?;
+            drive(id)?;
             // Closing ends the delegate's whole process tree, including a dev
             // server whose preview link the caller may be about to hand over.
             let served = crate::ports::served_by_thread(state, id).await;
@@ -519,7 +525,7 @@ async fn run_as(
             )
         }
         "ask" => {
-            reach(id)?;
+            drive(id)?;
             let asker = caller.as_deref().or(from).context(
                 "thread ask needs the asking thread's identity; run it from a managed thread or pass --from ID",
             )?;

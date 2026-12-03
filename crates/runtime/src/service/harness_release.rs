@@ -1072,7 +1072,7 @@ impl Supervisor {
         if let Some(session) = &thread.provider_session_id {
             return Ok(session.clone());
         }
-        self.ensure_profile_launch(thread.profile_user_id.as_deref(), thread.provider)?;
+        self.ensure_thread_profile(thread)?;
         let runtime = self.runtime(thread.provider)?.clone();
         let cwd = self
             .session_cwd(thread)

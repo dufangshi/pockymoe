@@ -123,10 +123,36 @@ pub fn resource_id_from_path(path: &str, resource: &str) -> Option<String> {
             {
                 return None;
             }
-            return Some(id.to_string());
+            // The device's router percent-decodes path parameters, so the ACL
+            // must name the same resource the handler will act on.
+            return Some(percent_decode_segment(id));
         }
     }
     None
+}
+
+/// `%XX` sequences decoded, as a path parameter extractor does; anything else
+/// is kept. Invalid UTF-8 is replaced, so it never names a real ID.
+fn percent_decode_segment(segment: &str) -> String {
+    if !segment.contains('%') {
+        return segment.to_string();
+    }
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((high * 16 + low) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn relay_target_allowed(path: &str) -> bool {
@@ -1615,6 +1641,29 @@ mod tests {
             &["other".to_string()],
         )
         .is_none_or(|access| !access.own_profile));
+    }
+
+    #[test]
+    fn resource_ids_are_decoded_like_the_device_router_decodes_them() {
+        assert_eq!(
+            resource_id_from_path("/api/threads/%62ob%2Dthread/prompt", "threads").as_deref(),
+            Some("bob-thread")
+        );
+        assert_eq!(
+            resource_id_from_path("/api/threads/plain/prompt?x=%41", "threads").as_deref(),
+            Some("plain")
+        );
+        for (raw, decoded) in [("a%", "a%"), ("a%4", "a%4"), ("a%zz", "a%zz"), ("%2F", "/")] {
+            assert_eq!(
+                resource_id_from_path(&format!("/api/threads/{raw}"), "threads").as_deref(),
+                Some(decoded),
+                "{raw}"
+            );
+        }
+        // An encoded path never matches a grant's own thread path.
+        let mut grant = shared("thread", "control", "none");
+        grant.thread_id = Some("root".into());
+        assert!(!access_allows(&grant, "POST", "/api/threads/%72oot/prompt"));
     }
 
     #[test]

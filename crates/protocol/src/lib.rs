@@ -360,6 +360,10 @@ pub struct ThreadDto {
     /// device owner's own profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_user_id: Option<String>,
+    /// Which creation of that profile the thread belongs to. Device-internal:
+    /// a thread of a deleted and re-created profile stays read-only.
+    #[serde(skip)]
+    pub profile_generation: Option<i64>,
 }
 
 impl ThreadDto {
