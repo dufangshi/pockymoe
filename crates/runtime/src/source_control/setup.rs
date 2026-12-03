@@ -163,17 +163,13 @@ mod tests {
 
 /// Creation remains inspectable when setup fails: the copy is already registered
 /// and the response includes its path and the failure rather than hiding it.
-pub fn run_after_create(source: &Path, target: &Path, isolated: bool) -> Value {
+pub fn run_after_create(source: &Path, target: &Path) -> Value {
     let source = source.to_owned();
     let target = target.to_owned();
     let result = std::thread::spawn(move || -> Result<Option<Value>> {
         let Some(config) = WorktreeSetup::load(&source)? else {
             return Ok(None);
         };
-        ensure!(
-            !isolated,
-            "Repository setup is unavailable inside an isolated environment"
-        );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

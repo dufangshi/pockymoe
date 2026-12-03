@@ -13,8 +13,6 @@ use serde_json::Value;
 struct Caller {
     owner: bool,
     thread: bool,
-    /// The thread runs in an isolated environment.
-    isolated: bool,
     /// A share, a grant or a guest turn reaches the thread's lineage.
     external: bool,
     /// The owner turned on "Let agents on this device query Plane".
@@ -28,10 +26,6 @@ fn decide(c: Caller) -> Result<()> {
     ensure!(
         c.thread,
         "forbidden: Plane queries are only available to this device's own agents"
-    );
-    ensure!(
-        !c.isolated,
-        "forbidden: Plane queries are not available inside an isolated environment"
     );
     ensure!(
         !c.external,
@@ -55,8 +49,6 @@ fn caller(state: &Supervisor, requester: AgentRequester<'_>) -> Result<Caller> {
         },
         AgentRequester::Thread(thread) => Caller {
             thread: true,
-            isolated: pockymoe_runtime::execution::current().is_some()
-                || state.environments.for_thread(thread)?.is_some(),
             external: crate::grants::lineage_has_external_control(state, thread)?,
             allowed: allowed()?,
             ..Caller::default()
@@ -108,10 +100,6 @@ mod tests {
         assert!(ok(thread));
         assert!(!ok(Caller {
             allowed: false,
-            ..thread
-        }));
-        assert!(!ok(Caller {
-            isolated: true,
             ..thread
         }));
         assert!(!ok(Caller {

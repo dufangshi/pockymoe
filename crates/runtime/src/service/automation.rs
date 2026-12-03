@@ -1791,7 +1791,6 @@ impl Supervisor {
                 |r| r.get(0),
             )?)
         })?;
-        let _execution = self.hold_execution(&thread_id).await;
         let prepared = self.db.with(|c| {
             let (raw, path): (String, String) = c.query_row(
                 "SELECT x.input_json,COALESCE(t.worktree_path,w.abs_path) FROM command_executions x
@@ -1861,57 +1860,14 @@ impl Supervisor {
             cmd.as_std_mut().process_group(0);
         }
         crate::child_process::hide_tokio(&mut cmd);
-        let execution = match self.execution_context(&thread_id) {
-            Ok(execution) => execution,
-            Err(e) => {
-                return self.complete_command(
-                    id,
-                    "failed",
-                    None,
-                    "",
-                    "",
-                    Some(&format!(
-                        "execution environment unavailable before spawn: {e:#}"
-                    )),
-                )
-            }
-        };
-        let host_guard = (execution.is_none() && crate::execution::host_process::is_enabled())
+        let host_guard = crate::execution::host_process::is_enabled()
             .then(|| self.environments.host_process_context(&thread_id));
         let process_id = Uuid::new_v4().to_string();
-        let spawned = if let Some(context) = &execution {
-            let argv = if let Some(shell) = &input.command.shell {
-                vec!["/bin/sh".into(), "-c".into(), shell.clone()]
-            } else {
-                input.command.argv.clone()
-            };
-            let cwd = cwd.to_string_lossy().into_owned();
-            context
-                .spawn(&crate::execution::RunRequest {
-                    id: process_id.clone(),
-                    argv,
-                    cwd,
-                    env: input
-                        .command
-                        .env
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .chain(context.launch_env())
-                        .chain([
-                            ("POCKYMOE_COMMAND_ID".into(), id.into()),
-                            ("REMOTE_CODEX_COMMAND_ID".into(), id.into()),
-                        ])
-                        .collect(),
-                    stdin_closed: true,
-                })
-                .await
-        } else {
-            crate::execution::host_process::scope(
-                Some(self.environments.host_process_context(&thread_id)),
-                crate::execution::host_process::spawn(&mut cmd, &process_id, false, true),
-            )
-            .await
-        };
+        let spawned = crate::execution::host_process::scope(
+            Some(self.environments.host_process_context(&thread_id)),
+            crate::execution::host_process::spawn(&mut cmd, &process_id, false, true),
+        )
+        .await;
         let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
@@ -1925,11 +1881,7 @@ impl Supervisor {
                 )
             }
         };
-        let pid = if execution.is_none() {
-            child.id()
-        } else {
-            None
-        };
+        let pid = child.id();
         let _transport_input = child.stdin.take();
         // Past spawn every path saves an outcome; nothing returns early.
         let out = tokio::spawn(read_bounded(child.stdout.take()));
@@ -1948,10 +1900,6 @@ impl Supervisor {
             Ok(Err(e)) => ("uncertain", None, Some(format!("wait failed: {e}"))),
             Err(_) => ("timedOut", None, Some("command timeout".into())),
         };
-        // The sandbox process domain belongs to the environment, not the host Docker client.
-        if let Some(context) = &execution {
-            let _ = context.kill(&process_id).await;
-        }
         // Clean up the owned process group, including descendants retaining pipes.
         let mut unconfirmed = None;
         if let Some(context) = &host_guard {

@@ -298,48 +298,6 @@ async fn steering_and_interrupt_use_native_turn_identity() {
     }
 }
 
-#[test]
-fn isolated_native_file_requires_the_reviewed_image_codex() {
-    let init = |agent: &str| json!({"userAgent": agent});
-    assert_eq!(
-        super::codex_version(&init(
-            "pockymoe/0.167.0 (Ubuntu 24.4.0; x86_64) unknown (pockymoe; 1)"
-        )),
-        Some("0.167.0")
-    );
-    assert!(super::verify_isolated_native_file(&init("pockymoe/0.167.0 (Ubuntu)")).is_ok());
-    for other in ["pockymoe/0.169.0 (Ubuntu)", "", "pockymoe"] {
-        let error = super::verify_isolated_native_file(&init(other))
-            .unwrap_err()
-            .to_string();
-        assert!(error.starts_with("unsupported_environment_codex_cli"));
-    }
-    assert!(super::isolated_native_file(&[(
-        "POCKYMOE_ENV_CODEX_NATIVE",
-        "1".into()
-    )]));
-    assert!(!super::isolated_native_file(&[(
-        "POCKYMOE_ENV_CODEX",
-        "1".into()
-    )]));
-}
-
-#[test]
-fn isolated_sessions_hide_native_forks_like_acp() {
-    let runtime = super::CodexRuntime::new(
-        pockymoe_protocol::Provider::Acp,
-        std::sync::Arc::new(crate::fake::FakeRuntime::new(
-            pockymoe_protocol::Provider::Acp,
-        )),
-        std::env::temp_dir(),
-    );
-    let host = runtime.session_negotiated_caps(Some("codex"), "codex::abc");
-    assert!(host.branching.fork && host.branching.fork_at && host.branching.hard_rollback);
-    let isolated = runtime.session_negotiated_caps(Some("codex"), "codex::env/e/1/abc");
-    assert!(!isolated.branching.fork && !isolated.branching.fork_at);
-    assert!(isolated.branching.hard_rollback && isolated.turns.steer);
-}
-
 #[tokio::test]
 async fn account_rate_limit_pushes_reach_viewers_during_a_turn() {
     let (_dir, r) = runtime();

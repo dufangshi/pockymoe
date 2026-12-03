@@ -92,18 +92,10 @@ pub(crate) fn token_caller(state: &Supervisor, token: &str) -> Option<Option<Str
     Some(Some(subject.to_owned()))
 }
 
-/// Threads of this device and the owner may call models; other devices and
-/// isolated environments may not.
-fn ensure_may_call(state: &Supervisor, requester: AgentRequester<'_>) -> Result<()> {
+/// Threads of this device and the owner may call models; other devices may not.
+fn ensure_may_call(_state: &Supervisor, requester: AgentRequester<'_>) -> Result<()> {
     match requester {
-        AgentRequester::Owner => Ok(()),
-        AgentRequester::Thread(thread) => {
-            ensure!(
-                state.environments.for_thread(thread)?.is_none(),
-                "forbidden: saved connections are not available inside an isolated environment"
-            );
-            Ok(())
-        }
+        AgentRequester::Owner | AgentRequester::Thread(_) => Ok(()),
         _ => bail!("forbidden: saved connections are only available to this device's own agents"),
     }
 }

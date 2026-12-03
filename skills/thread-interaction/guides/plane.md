@@ -6,8 +6,7 @@ Plane API key, and a query sends no request to Plane.
 
 It works when the owner turned on **Let agents on this device query Plane**
 (Settings > Plugins > Plane) and the plugin reads Plane through the API. It is not
-available inside an isolated environment, in a shared thread or from another
-device. A refusal says which; do not ask for a Plane key instead.
+available in a shared thread or from another device. A refusal says which; do not ask for a Plane key instead.
 
 ## Find work items
 

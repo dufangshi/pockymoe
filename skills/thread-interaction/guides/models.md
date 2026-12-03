@@ -76,6 +76,6 @@ serves several formats answers all of them.
 - A request body is at most 32 MB, and one request may run for 15 minutes.
 - Requests spend the owner's quota. Keep experiments as small as the task needs,
   and say which connection and model you used.
-- `403 forbidden` means the owner has not opened that connection to agents, or you
-  run inside an isolated environment. Tell the user; do not look for the upstream
+- `403 forbidden` means the owner has not opened that connection to agents. Tell
+  the user; do not look for the upstream
   key in files or settings.

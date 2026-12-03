@@ -193,13 +193,11 @@ pub(crate) async fn run(state: &Supervisor, input: &Value, caller: Option<&str>)
                 return Ok(json!({"id":mapping.id,"port":mapping.port,"stopped":true}));
             }
             let mut result = describe(state, &mapping, requested_path)?;
-            let context = crate::ports::mapping_execution_context(state, &mapping)?;
             let ws_path = input["websocketPath"]
                 .as_str()
                 .map(|p| path(Some(p)))
                 .transpose()?;
             result["check"] = check(
-                context,
                 mapping.port,
                 result["origin"].as_str().unwrap(),
                 requested_path,
@@ -235,37 +233,12 @@ fn classify(status: u16, body: &str) -> &'static str {
 }
 
 async fn check(
-    context: Option<pockymoe_runtime::execution::ExecutionContext>,
     port: u16,
     preview_origin: &str,
     requested_path: &str,
     websocket_path: Option<&str>,
 ) -> Result<Value> {
-    if let Some(context) = context {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let forwarded_port = listener.local_addr()?.port();
-        let task = tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
-                let context = context.clone();
-                tokio::spawn(async move {
-                    if let Ok(mut upstream) = context.open_tcp(port).await {
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-                    }
-                });
-            }
-        });
-        let result = check_host(
-            forwarded_port,
-            preview_origin,
-            requested_path,
-            websocket_path,
-        )
-        .await;
-        task.abort();
-        result
-    } else {
-        check_host(port, preview_origin, requested_path, websocket_path).await
-    }
+    check_host(port, preview_origin, requested_path, websocket_path).await
 }
 
 async fn check_host(

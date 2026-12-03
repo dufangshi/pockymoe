@@ -1,5 +1,5 @@
 //! Owner-only device setting and status probes for storing Google Antigravity
-//! (`agy`) sign-in credentials in a plain file (`0600`) so isolated environments
+//! (`agy`) sign-in credentials in a plain file (`0600`) so persistent sandboxes
 //! can mount it. Never reads or logs credential contents or OS keyring items.
 use anyhow::Result;
 use serde::{Deserialize, Serialize};

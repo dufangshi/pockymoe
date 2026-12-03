@@ -90,7 +90,6 @@ pub fn launch_env() -> Vec<(String, String)> {
 
 #[derive(Default)]
 pub struct InteractionState {
-    pub(crate) admission: crate::execution::admission::Admissions,
     pub(crate) host_messaging:
         std::sync::RwLock<Option<Arc<dyn crate::host_messaging::HostMessaging>>>,
     pub context: std::sync::RwLock<Option<CliContext>>,
@@ -151,7 +150,6 @@ impl Supervisor {
     }
 
     pub async fn with_cli_context<T>(&self, thread_id: &str, future: impl Future<Output = T>) -> T {
-        let _execution = self.hold_execution(thread_id).await;
         let context = self.interaction.context.read().unwrap().clone();
         let mut env = context
             .map(|c| {
@@ -190,37 +188,8 @@ impl Supervisor {
                 .cloned()
                 .unwrap_or_default(),
         );
-        let execution = self.execution_context(thread_id).unwrap_or_else(|_| {
-            Some(crate::execution::ExecutionContext {
-                manager: self.environments.clone(),
-                environment_id: String::new(),
-                generation: 0,
-                container_id: None,
-                thread_id: thread_id.into(),
-                upstream_directory: crate::upstreams::directory(&self.config.database_url),
-                workspace_path: std::path::PathBuf::new(),
-                working_directory: std::path::PathBuf::new(),
-            })
-        });
-        if let Some(context) = &execution {
-            let token = crate::execution::issue_capability(context);
-            for (key, value) in &mut env {
-                if matches!(key.as_str(), "POCKYMOE_TOKEN" | "REMOTE_CODEX_TOKEN") {
-                    *value = token.clone();
-                }
-                if matches!(key.as_str(), "POCKYMOE_URL" | "REMOTE_CODEX_URL") {
-                    *value = "http://127.0.0.1:45680".into();
-                }
-            }
-        }
-        let host = execution
-            .is_none()
-            .then(|| self.environments.host_process_context(thread_id));
-        crate::execution::host_process::scope(
-            host,
-            crate::execution::scope(execution, CLI_ENV.scope(env, future)),
-        )
-        .await
+        let host = Some(self.environments.host_process_context(thread_id));
+        crate::execution::host_process::scope(host, CLI_ENV.scope(env, future)).await
     }
 
     /// Every live integration binding owns its own external credentials.

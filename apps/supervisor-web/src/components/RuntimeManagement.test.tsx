@@ -367,7 +367,7 @@ describe('Antigravity file sign-in storage setting', () => {
     );
 
     const toggle = await screen.findByRole('switch', {
-      name: 'Keep sign-in in a file (lets isolated environments use it)',
+      name: 'Keep sign-in in a file (lets sandboxes mount it)',
     });
     expect(toggle).not.toBeChecked();
     expect(screen.getByText(/OAuth token with broad Google Cloud access/)).toBeVisible();
@@ -437,7 +437,7 @@ describe('Antigravity file sign-in storage setting', () => {
           <RuntimeManagement view="harnesses" />
         </MemoryRouter>,
       );
-      expect(await screen.findByRole('switch', { name: '将登录保存在文件中（供隔离环境使用）' })).toBeChecked();
+      expect(await screen.findByRole('switch', { name: '将登录保存在文件中（供沙箱挂载）' })).toBeChecked();
       expect(screen.getByTestId('antigravity-signin-location')).toHaveTextContent('系统密钥环');
       expect(screen.getByRole('alert')).toHaveTextContent(/AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true/);
       expect(screen.queryByText(/Keep sign-in in a file|File mode cannot see/)).toBeNull();

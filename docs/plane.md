@@ -344,7 +344,7 @@ request to Plane.
 **Who may ask.** The owner (the machine's CLI credential, or the `query` and
 `show` device actions) always. A thread on this device only when the owner turned
 on **Let agents on this device query Plane** (`agentQuery`, off by default), and
-never a thread in an isolated environment, a thread whose lineage a share, a grant
+never a thread whose lineage a share, a grant
 or a guest turn reaches, or another device. Refusals start with `forbidden:`.
 Everyone who may ask reads the same data: the projects the plugin reads. What a
 thread fetched this way is part of its conversation, so anyone the thread is
