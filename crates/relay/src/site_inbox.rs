@@ -24,6 +24,27 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
           updated_at TEXT NOT NULL,
           PRIMARY KEY (user_id, item_id)
         );
+        -- What the member of a declined project approval reads: a snapshot of
+        -- the names, so the notice still reads right after a rename or detach.
+        CREATE TABLE IF NOT EXISTS relay_project_approval_declines (
+          attachment_id TEXT NOT NULL,
+          certificate_hash TEXT NOT NULL,
+          member_user_id TEXT NOT NULL REFERENCES relay_users(id) ON DELETE CASCADE,
+          owner_user_id TEXT NOT NULL REFERENCES relay_users(id) ON DELETE CASCADE,
+          org_id TEXT NOT NULL,
+          org_name TEXT NOT NULL,
+          project_id TEXT NOT NULL,
+          project_name TEXT NOT NULL,
+          device_id TEXT NOT NULL,
+          device_name TEXT NOT NULL,
+          scope TEXT NOT NULL,
+          workspace_label TEXT,
+          role TEXT NOT NULL,
+          declined_at TEXT NOT NULL,
+          PRIMARY KEY (attachment_id, certificate_hash)
+        );
+        CREATE INDEX IF NOT EXISTS relay_project_approval_declines_member_idx
+          ON relay_project_approval_declines(member_user_id, declined_at);
         ",
     )?;
     Ok(())
@@ -138,6 +159,7 @@ fn collect_items(conn: &Connection, user_id: &str) -> Vec<SiteInboxItemDto> {
     collect_org_admin_invites(conn, user_id, &now, &read_ids, &mut items);
     collect_sandbox_invites(conn, user_id, &mut items);
     collect_project_approvals(conn, user_id, &decisions, &mut items);
+    collect_project_approval_declines(conn, user_id, &read_ids, &mut items);
 
     // Enforce invariant: every actionable item is ALWAYS unread.
     for item in &mut items {
@@ -1581,6 +1603,96 @@ fn collect_project_approvals(
     }
 }
 
+/// The member's side of a declined project approval: an informational item,
+/// unread until read. It goes away if the owner approves that certificate
+/// after all.
+fn collect_project_approval_declines(
+    conn: &Connection,
+    user_id: &str,
+    read_ids: &HashSet<String>,
+    items: &mut Vec<SiteInboxItemDto>,
+) {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT n.attachment_id,n.certificate_hash,ou.username,n.org_id,n.org_name,n.project_id,
+                n.project_name,n.device_id,n.device_name,n.scope,n.workspace_label,n.role,n.declined_at
+         FROM relay_project_approval_declines n
+         JOIN relay_users ou ON ou.id=n.owner_user_id
+         WHERE n.member_user_id=?1 AND NOT EXISTS (
+           SELECT 1 FROM relay_project_approvals ap
+           WHERE ap.attachment_id=n.attachment_id AND ap.certificate_hash=n.certificate_hash)
+         ORDER BY n.declined_at DESC LIMIT 50",
+    ) else {
+        return;
+    };
+    let Ok(rows) = stmt.query_map([user_id], |row| {
+        Ok((
+            [
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+                row.get(8)?,
+                row.get(9)?,
+            ],
+            row.get::<_, Option<String>>(10)?,
+            row.get::<_, String>(11)?,
+            row.get::<_, String>(12)?,
+        ))
+    }) else {
+        return;
+    };
+    for (fields, workspace_label, role, declined_at) in rows.flatten() {
+        let [attachment_id, certificate_hash, owner, org_id, org_name, project_id, project_name, device_id, device_name, scope] =
+            fields;
+        let item_id = format!("project_approval_declined:{attachment_id}:{certificate_hash}");
+        let resource = match workspace_label.as_deref() {
+            Some(ws) if !ws.trim().is_empty() && scope == "workspace" => {
+                format!("{project_name} ({ws})")
+            }
+            _ => project_name.clone(),
+        };
+        items.push(SiteInboxItemDto {
+            unread: !read_ids.contains(&item_id),
+            id: item_id,
+            kind: "project_approval".to_string(),
+            status: "declined".to_string(),
+            actionable: false,
+            created_at: declined_at.clone(),
+            updated_at: declined_at,
+            title: format!(
+                "{owner} did not approve you using {device_name} through project \"{project_name}\""
+            ),
+            summary: format!("Role: {role}"),
+            actor_username: Some(owner.clone()),
+            org_id: Some(org_id.clone()),
+            org_name: Some(org_name.clone()),
+            device_id: Some(device_id.clone()),
+            device_name: Some(device_name.clone()),
+            resource_label: Some(resource),
+            scope: Some(scope.clone()),
+            access_summary: None,
+            payload: json!({
+                "direction": "incoming",
+                "attachmentId": attachment_id,
+                "orgId": org_id,
+                "orgName": org_name,
+                "projectId": project_id,
+                "projectName": project_name,
+                "deviceId": device_id,
+                "deviceName": device_name,
+                "scope": scope,
+                "workspaceLabel": workspace_label,
+                "ownerUsername": owner,
+                "role": role,
+            }),
+        });
+    }
+}
+
 async fn mark_device_presence(state: &AppState, items: &mut [SiteInboxItemDto]) {
     let sockets = state.sockets.read().await;
     for item in items {
@@ -1750,6 +1862,39 @@ async fn decline_project_approval(
         .is_err()
     {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    // Tell the member, unless this certificate is no longer waiting (an
+    // approval of it exists, or it is not the member's current one).
+    if let Some(c) = org_access::owner_approval_candidates(&conn, &user.id)
+        .into_iter()
+        .find(|c| {
+            c.attachment_id == attachment_id
+                && c.certificate_hash == certificate_hash
+                && c.approved_at.is_none()
+        })
+    {
+        let _ = conn.execute(
+            "INSERT INTO relay_project_approval_declines(attachment_id,certificate_hash,member_user_id,owner_user_id,
+               org_id,org_name,project_id,project_name,device_id,device_name,scope,workspace_label,role,declined_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+             ON CONFLICT(attachment_id,certificate_hash) DO NOTHING",
+            params![
+                c.attachment_id,
+                c.certificate_hash,
+                c.member_user_id,
+                user.id,
+                c.org_id,
+                c.org_name,
+                c.project_id,
+                c.project_name,
+                c.device_id,
+                c.device_name,
+                c.scope,
+                c.workspace_label,
+                c.role,
+                now
+            ],
+        );
     }
     security::audit(
         &conn,

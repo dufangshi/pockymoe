@@ -35,8 +35,12 @@ export function InvitationCard({ invitation }: { invitation: MyInvitation }) {
       await declineInvitation(invitation);
   });
   const by = invitation.invitedByUsername;
-  return <section className="orgs-card" data-tone="attention" aria-label={translate('orgs.invitationTo', { org: invitation.orgName })} data-testid="org-invitation">
-    <h3 className="orgs-card-title"><MailOpen size={16} aria-hidden />{by ? translate('orgs.invitedBy', { name: by, org: invitation.orgName }) : translate('orgs.invitationTo', { org: invitation.orgName })}</h3>
+  const asAdmin = invitation.role === 'admin';
+  const label = translate(asAdmin ? 'orgs.invitationToAdmin' : 'orgs.invitationTo', { org: invitation.orgName });
+  return <section className="orgs-card" data-tone="attention" aria-label={label} data-testid="org-invitation" data-role={invitation.role}>
+    <h3 className="orgs-card-title"><MailOpen size={16} aria-hidden />{by ? translate(asAdmin ? 'orgs.invitedByAdmin' : 'orgs.invitedBy', { name: by, org: invitation.orgName }) : label}</h3>
+    {/* Accepting an invitation to join as admin is the consent to become one (no second step). */}
+    {asAdmin && invitation.status !== 'accepted' ? <p className="orgs-text" data-state="adminConsent">{translate('orgs.adminInviteConsent')}</p> : null}
     {invitation.status === 'accepted' ? <>
       <p className="orgs-text" data-state="accepted">{translate('orgs.acceptedWaiting')}</p>
       <AccountSafetyCode hint={translate('orgs.yourCodeForAdmins')} />

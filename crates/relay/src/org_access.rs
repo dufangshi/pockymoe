@@ -2065,6 +2065,53 @@ async fn device_attachments(
 /// `GET /relay/projects/{projectId}/attachments`: the devices and workspaces
 /// attached to a project, for its members and the org's admins, with whether
 /// each device is online. Admins also get the signed records.
+/// How many devices each project of `org` has attached, as the project's
+/// device list (`project_attachments`) shows them to `user`: live attachments
+/// (not detached or expired) whose owner is still in the org. Devices are
+/// counted distinctly: a workspace-scoped attachment counts as its device, and
+/// a device with several attached workspaces counts once. A member who is not
+/// an admin counts only what that list shows them: their own devices,
+/// attachments without `requireApproval` and those whose owner approved them.
+pub(crate) fn project_device_counts(
+    conn: &Connection,
+    org: &str,
+    user: &str,
+    admin: bool,
+) -> std::result::Result<HashMap<String, usize>, Fail> {
+    use std::collections::HashSet;
+    let rows: Vec<(String, String, String, String, bool)> = conn
+        .prepare(
+            "SELECT a.id,a.project_id,a.device_id,a.owner_user_id,a.require_approval
+             FROM relay_project_attachments a
+             JOIN relay_devices d ON d.id=a.device_id
+             JOIN relay_org_members m ON m.org_id=a.org_id AND m.user_id=a.owner_user_id AND m.removed_at IS NULL
+             WHERE a.org_id=?1 AND a.revoked_at IS NULL AND (a.expires_at IS NULL OR a.expires_at>?2)",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(params![org, now_ms()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })?
+            .collect()
+        })
+        .map_err(sql)?;
+    let approved: HashSet<String> = if admin {
+        HashSet::new()
+    } else {
+        project_rows(conn, user, None)
+            .into_iter()
+            .filter(|row| row.approved)
+            .map(|row| row.attachment_id)
+            .collect()
+    };
+    let mut devices: HashMap<String, HashSet<String>> = HashMap::new();
+    for (id, project, device, owner, require_approval) in rows {
+        if admin || owner == user || !require_approval || approved.contains(&id) {
+            devices.entry(project).or_default().insert(device);
+        }
+    }
+    Ok(devices.into_iter().map(|(p, d)| (p, d.len())).collect())
+}
+
 async fn project_attachments(
     Path(project_id): Path<String>,
     headers: HeaderMap,

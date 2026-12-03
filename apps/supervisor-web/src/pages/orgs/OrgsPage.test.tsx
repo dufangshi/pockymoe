@@ -123,7 +123,7 @@ beforeEach(() => {
   h.trust = trust();
   h.list = { orgs: [], invitations: [] };
   h.members = [{ userId: 'me', username: 'alice', role: 'member' }, { userId: 'boss', username: 'boss', role: 'admin' }];
-  h.projects = [{ id: 'p1', name: 'Web', myRole: 'contributor', memberCount: 2 }];
+  h.projects = [{ id: 'p1', name: 'Web', myRole: 'contributor', memberCount: 2, deviceCount: 3 }];
   h.invitations = [];
   h.channels = [];
   h.orgDevices = [sampleOrgDevice()];
@@ -163,6 +163,8 @@ it('a member lands on Devices & Sandboxes, sees 4 tabs (no Activity), and finds 
   fireEvent.click(within(tabs).getByRole('tab', { name: /Projects/ }));
   expect(await screen.findByText('Web')).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'New project' })).toBeNull();
+  // The attached devices are a labelled figure next to the members.
+  expect(screen.getByTestId('org-project').querySelector('[data-stat="devices"]')).toHaveTextContent('3 devices');
 
   // Switch to Settings: Leave organization lives in Danger Zone.
   fireEvent.click(within(tabs).getByRole('tab', { name: /Settings/ }));

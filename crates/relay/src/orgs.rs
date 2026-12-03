@@ -734,7 +734,9 @@ fn apply_roster(
             let after: Vec<String> = roster.admins.iter().map(|a| a.user_id.clone()).collect();
             // Nobody becomes an admin without saying yes: adding one goes
             // through an admin invitation the member accepts
-            // (`accept_admin_invitation`), never through a plain revision.
+            // (`accept_admin_invitation`), or through approving an invitation
+            // to join as admin that they accepted (`approve_as_admin`, which
+            // passes `expected_admins`), never through a plain revision.
             if expected_admins.is_none() && after.iter().any(|u| !before.contains(u)) {
                 return Err(fail(
                     StatusCode::CONFLICT,
@@ -2217,16 +2219,32 @@ async fn invitation_account(
     ok(json!({"accountKeyId": key, "accountPublicKey": public}))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ApproveInput {
+    safety_code: Option<String>,
+    /// Roster revision n+1 adding the invitee as an admin, signed by the
+    /// approving admin. Only for an invitation whose role is `admin`.
+    roster: Option<Value>,
+}
+
 /// The admin confirms the invitee's safety code; the invitee becomes a member
-/// whose account key is the one confirmed. An admin invitation joins as a
-/// member too: admins sign a roster revision to make them an admin.
+/// whose account key is the one confirmed.
+///
+/// An invitation with role `admin` said "join as admin", so the invitee's
+/// acceptance is their consent: the approving admin may send `roster`, the
+/// next revision adding exactly this invitee (with the key they accepted with)
+/// to the head's admins, and it is committed in the same step. This is the
+/// only way a revision adds an admin without an admin invitation
+/// (`apply_roster`); it is bound to this accepted admin-role invitation and
+/// nothing else. Without `roster` the invitee joins as a member.
 async fn approve_invitation(
     Path((org_id, id)): Path<(String, String)>,
     headers: HeaderMap,
     State(state): State<Arc<AppState>>,
     bytes: Bytes,
 ) -> Api {
-    let input: CodeInput = body(&bytes)?;
+    let input: ApproveInput = body(&bytes)?;
     let conn = state.store.conn.lock().await;
     let caller = caller(&conn, &state, &headers)?;
     let org = admin_org(&conn, &caller, &org_id)?;
@@ -2256,6 +2274,13 @@ async fn approve_invitation(
                 "The invitee's account key changed after they accepted; ask them to accept again.",
             )),
         };
+    if input.roster.is_some() && role != "admin" {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "admin_invitation_required",
+            "This invitation asks them to join as a member; invite them to become an admin after they join",
+        ));
+    }
     let verified = check_code(
         &key,
         input.safety_code.as_deref(),
@@ -2271,6 +2296,10 @@ async fn approve_invitation(
         params![org.id, user, key, now],
     )
     .map_err(sql)?;
+    let promoted = match &input.roster {
+        Some(value) => Some(approve_as_admin(&tx, &org, &caller, value, &user, &key)?),
+        None => None,
+    };
     tx.execute(
         "UPDATE relay_org_invitations SET status='approved',approved_at=?2,verified_at=CASE WHEN ?3 THEN ?2 END WHERE id=?1",
         params![id, now, verified],
@@ -2284,15 +2313,26 @@ async fn approve_invitation(
         Some(&id),
         json!({"verified": verified}),
     );
+    let joined_as = if promoted.is_some() {
+        "admin"
+    } else {
+        "member"
+    };
     audit(
         &tx,
         &org.id,
         Some(&caller.user.id),
         "member.added",
         Some(&user),
-        json!({"role": "member"}),
+        json!({"role": joined_as}),
     );
+    if let Some((roster, applied)) = &promoted {
+        audit_roster(&tx, &org, &caller, roster, applied);
+    }
     tx.commit().map_err(sql)?;
+    if promoted.is_some() {
+        crate::org_access::schedule_org_push(&state, &org.id);
+    }
     let verified_at: Option<String> = conn
         .query_row(
             "SELECT verified_at FROM relay_org_invitations WHERE id=?1",
@@ -2300,16 +2340,78 @@ async fn approve_invitation(
             |row| row.get(0),
         )
         .map_err(sql)?;
-    ok(json!({
+    let mut answer = json!({
         "id": id,
         "status": "approved",
         "userId": user,
-        "role": "member",
+        "role": joined_as,
         "accountKeyId": key,
         "verifiedAt": verified_at,
         "invitedRole": role,
         "projects": projects,
-    }))
+    });
+    if let Some((roster, _)) = &promoted {
+        answer["rosterPin"] =
+            json!({"revision": roster.revision, "rosterHash": records::roster_hash(roster)});
+    }
+    ok(answer)
+}
+
+/// Commit the revision that makes the invitee of an accepted admin-role
+/// invitation an admin, inside the approval's transaction (the invitee is
+/// already a member with `key`). It must follow the head directly (a moved
+/// head is `409 roster_changed`, never a fork), keep every admin of the head
+/// as they are and add only this invitee with the key they accepted with.
+fn approve_as_admin(
+    conn: &Connection,
+    org: &Org,
+    caller: &Caller,
+    value: &Value,
+    user: &str,
+    key: &str,
+) -> std::result::Result<(Roster, Applied), Fail> {
+    let (roster, _) = record::<Roster>(value)?;
+    let chain = chain(conn, org)?;
+    let head = chain.head();
+    if roster.revision != head.revision + 1
+        || roster.prev_hash.as_deref() != Some(chain.head_hash())
+    {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "roster_changed",
+            "The organization's admin list changed; approve again",
+        ));
+    }
+    let mut want: Vec<(&str, &str)> = head
+        .admins
+        .iter()
+        .map(|a| (a.user_id.as_str(), a.account_key_id.as_str()))
+        .collect();
+    want.push((user, key));
+    want.sort();
+    let mut got: Vec<(&str, &str)> = roster
+        .admins
+        .iter()
+        .map(|a| (a.user_id.as_str(), a.account_key_id.as_str()))
+        .collect();
+    got.sort();
+    if roster.closed || head.admins.iter().any(|a| a.user_id == user) || want != got {
+        return Err(fail(
+            StatusCode::BAD_REQUEST,
+            "roster_mismatch",
+            "The roster revision must only add this invitee as an admin",
+        ));
+    }
+    let expected: Vec<String> = want.iter().map(|(u, _)| u.to_string()).collect();
+    let (roster, applied) = apply_roster(conn, org, caller, value, Some(&expected))?;
+    if !matches!(applied, Applied::Extended { .. }) {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "roster_changed",
+            "The organization's admin list changed; approve again",
+        ));
+    }
+    Ok((roster, applied))
 }
 
 // ---------------------------------------------------------------------------
@@ -2859,7 +2961,8 @@ async fn list_projects(
     let caller = caller(&conn, &state, &headers)?;
     let (org, m) = member_org(&conn, &caller, &org_id)?;
     let admin = m.role == "admin";
-    let projects: Vec<Value> = conn
+    let devices = crate::org_access::project_device_counts(&conn, &org.id, &caller.user.id, admin)?;
+    let mut projects: Vec<Value> = conn
         .prepare(
             "SELECT p.id,p.name,p.created_at,p.closed_at,
                     (SELECT COUNT(*) FROM relay_project_members pm WHERE pm.project_id=p.id AND pm.removed_at IS NULL),
@@ -2884,6 +2987,15 @@ async fn list_projects(
             .collect()
         })
         .map_err(sql)?;
+    // Attached devices, for the admins and for the project's own members (who
+    // may open its device list); a closed project has none.
+    for project in &mut projects {
+        if project["closedAt"].is_string() || !(admin || project["myRole"].is_string()) {
+            continue;
+        }
+        let id = project["id"].as_str().unwrap_or_default();
+        project["deviceCount"] = json!(devices.get(id).copied().unwrap_or(0));
+    }
     ok(json!({"projects": projects}))
 }
 

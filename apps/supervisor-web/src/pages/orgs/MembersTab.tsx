@@ -233,13 +233,13 @@ function InvitationRow({ data, invitation }: { data: OrgData; invitation: OrgInv
       </div>
     </div>
     {accepted ? <div className="orgs-member-note">
-      <p>{translate('orgs.approveLead', { name })}</p>
+      <p>{translate(invitation.role === 'admin' ? 'orgs.approveLeadAdmin' : 'orgs.approveLead', { name })}</p>
       <SafetyCodeEntry key={account?.accountKeyId ?? 'loading'} name={name} expected={code} busy={busy || !account} error={error}
         mismatchText={translate('orgs.inviteeCodeMismatch', { name })} onStopSharing={cancel} stopLabel={translate('orgs.cancelInvitation')}
         onApprove={(confirmed) => {
           if (!account || !invitation.userId) return;
           setBusy(true); setError(undefined);
-          void approveInvitation(data.org.id, invitation.id, { ...account, userId: invitation.userId }, confirmed, true)
+          void approveInvitation(data.org.id, invitation.id, { ...account, userId: invitation.userId, label: name }, confirmed, invitation.role)
             .catch((e: unknown) => setError(orgErrorText(e))).finally(() => setBusy(false));
         }} />
     </div> : null}

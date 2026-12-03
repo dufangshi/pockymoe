@@ -91,6 +91,8 @@ export async function loadOrgTrust(orgId: string) {
 /** A pin I may sign over: the chain the relay served extends what my vault holds. */
 export const trusted = (trust: OrgTrust) => !!trust.chain && (trust.pinStatus === 'pinned' || trust.pinStatus === 'ahead' || trust.pinStatus === 'unpinned');
 const fail = (code: string) => Object.assign(new Error(code), { code });
+/** The relay's error code (`ApiError.payload.code`), read loosely so this module does not load the API client. */
+const errorCode = (e: unknown) => (e as { payload?: { code?: unknown } } | null)?.payload?.code;
 
 /** The account named in a record, from what the relay says about a member, after checking it. */
 export async function memberAccount(member: OrgMember): Promise<OrgAccount> {
@@ -175,17 +177,45 @@ export async function acceptInvitation(invitation: MyInvitation, adminAccountKey
 }
 export const declineInvitation = async (invitation: MyInvitation) => done(await orgApi.decline(invitation.id));
 
-/** An admin confirmed the invitee's code: remember their key here, approve, and invite to become admin when invited as admin. */
-export async function approveInvitation(orgId: string, invitationId: string, account: { accountKeyId: string; accountPublicKey: string; userId: string }, code: string | null, promoteAdmin: boolean) {
+/**
+ * An admin confirmed the invitee's code: remember their key here and approve.
+ * The invitee accepted an invitation that said "join as admin", which is their
+ * consent, so approving it also signs revision n+1 adding them to the admins;
+ * the relay commits it in the same step and there is no second invitation
+ * (docs/orgs-and-projects.md#members-and-invitations). If the head moved
+ * meanwhile (`roster_changed`), the chain is read again and signed once more.
+ */
+export async function approveInvitation(
+  orgId: string,
+  invitationId: string,
+  account: { accountKeyId: string; accountPublicKey: string; userId: string; label: string },
+  code: string | null,
+  invitedRole: 'admin' | 'member',
+) {
   if (await accountKeyIdOf(account.accountPublicKey) !== account.accountKeyId) throw fail('key_unverified');
   if (code) await confirmRecipient({ accountKeyId: account.accountKeyId, accountPublicKey: account.accountPublicKey }, account.userId);
-  const approved = await orgApi.approveInvitation(orgId, invitationId, code);
-  if (approved.accountKeyId !== account.accountKeyId) throw fail('account_key_changed');
-  if (promoteAdmin && approved.invitedRole === 'admin') {
-    const member = (await orgApi.members(orgId)).members.find((m) => m.userId === approved.userId);
-    if (member) await promote(orgId, member);
+  if (invitedRole !== 'admin') {
+    const approved = await orgApi.approveInvitation(orgId, invitationId, code);
+    if (approved.accountKeyId !== account.accountKeyId) throw fail('account_key_changed');
+    return done(approved);
   }
-  return done(approved);
+  const admin: OrgAccount = { userId: account.userId, label: account.label, accountKeyId: account.accountKeyId, accountPublicKey: account.accountPublicKey };
+  for (let attempt = 0; ; attempt += 1) {
+    const ctx = await adminContext(orgId);
+    if (ctx.chain.frozen) throw fail('org_frozen');
+    const roster = await nextRoster(ctx.chain, ctx.me, [...ctx.chain.head.admins.filter((a) => a.userId !== admin.userId), admin]);
+    let approved: Awaited<ReturnType<typeof orgApi.approveInvitation>>;
+    try {
+      approved = await orgApi.approveInvitation(orgId, invitationId, code, roster);
+    } catch (e) {
+      if (attempt === 0 && errorCode(e) === 'roster_changed') continue;
+      throw e;
+    }
+    if (approved.accountKeyId !== account.accountKeyId) throw fail('account_key_changed');
+    if (!approved.rosterPin) throw fail('chain_invalid');
+    await pinSigned(orgId, roster, approved.rosterPin);
+    return done(approved);
+  }
 }
 
 // ---------------------------------------------------------------------------

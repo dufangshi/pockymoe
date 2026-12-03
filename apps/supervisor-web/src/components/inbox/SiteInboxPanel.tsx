@@ -144,11 +144,16 @@ function itemTitle(item: SiteInboxItemDto): string {
       if (item.status === 'approved') return translate('inbox.shareConfirmedFor', { actor });
       return translate('inbox.shareConfirmFor', { actor });
     case 'org_invite':
+      if (item.payload.role === 'admin') {
+        return item.actorUsername
+          ? translate('inbox.orgInviteAdminFrom', { actor, org })
+          : translate('inbox.orgInviteAdminNoActor', { org });
+      }
       return item.actorUsername
         ? translate('inbox.orgInviteFrom', { actor, org })
         : translate('inbox.orgInviteNoActor', { org });
     case 'org_invite_approve':
-      return translate('inbox.orgInviteApproveFor', { actor, org });
+      return translate(item.payload.role === 'admin' ? 'inbox.orgInviteApproveAdminFor' : 'inbox.orgInviteApproveFor', { actor, org });
     case 'org_genesis':
       return translate('inbox.orgGenesisTitle', { org });
     case 'org_admin_invite':
@@ -159,6 +164,14 @@ function itemTitle(item: SiteInboxItemDto): string {
     case 'sandbox_invite':
       return translate('inbox.sandboxInviteTitle', { name: resource });
     case 'project_approval':
+      // The member's side of an approval the device owner declined.
+      if (item.payload.direction === 'incoming') {
+        return translate('inbox.projectApprovalDeclined', {
+          actor,
+          project: asString(item.payload.projectName) ?? resource,
+          device: item.deviceName ?? asString(item.payload.deviceName) ?? '',
+        });
+      }
       return translate('inbox.projectApprovalTitle', { actor, project: asString(item.payload.projectName) ?? resource });
     default:
       return item.title;
@@ -537,6 +550,10 @@ function SiteInboxCard({
         <p className="site-inbox-card-summary">
           {translate('inbox.sandboxInviteFrom', { actor: item.actorUsername, org: item.orgName ?? '' })}
         </p>
+      ) : null}
+      {/* Accepting an invitation to join as admin is the consent to become one (no second step). */}
+      {item.kind === 'org_invite' && item.actionable && item.payload.role === 'admin' ? (
+        <p className="site-inbox-card-summary" data-testid="inbox-admin-consent">{translate('orgs.adminInviteConsent')}</p>
       ) : null}
 
       <div className="site-inbox-meta">
@@ -995,9 +1012,9 @@ function OrgInviteApproveControls({ item }: { item: SiteInboxItemDto }) {
       await approveInvitation(
         orgId,
         invitationId,
-        { userId: invitedUserId, accountKeyId, accountPublicKey },
+        { userId: invitedUserId, accountKeyId, accountPublicKey, label: invitedUsername || invitedUserId },
         code,
-        role === 'admin',
+        role,
       );
       announceSiteInboxChanged();
     } catch (caught) {
