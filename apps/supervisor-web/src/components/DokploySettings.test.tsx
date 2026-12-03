@@ -500,6 +500,7 @@ it('offers one SSH key row: a choice of usable keys, unusable ones explained, on
   const row = within(rows[0]!.closest('li')!);
   expect(row.getByText('Read-only')).toBeVisible();
   expect(row.getByText(/Keys with a passphrase are refused/)).toBeVisible();
+  expect(row.getByText(/Agents in the environment can read and copy this key, so use a dedicated deploy key/)).toBeVisible();
   expect(row.getByText('SHA256:id_ed25519Fingerprint0123456789abcdefABCDEF012345')).toBeVisible();
   // The unusable key is named; its reason sits behind the mark.
   fireEvent.click(row.getByRole('button', { name: 'Why it is unavailable' }));

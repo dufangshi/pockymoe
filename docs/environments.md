@@ -536,7 +536,7 @@ shown on the environment card in Web:
 | `deepseek` (`dsh`) | `~/.dsh` | `/credentials/deepseek` (`DSH_HOME=/credentials/deepseek`) | **RW** | Writes session state in its home directory; optional RO toggle supported. Not bundled in the default harness image. |
 | `opencode` | `~/.local/share/opencode` | `/credentials/opencode` (`OPENCODE_HOME=/credentials/opencode`) | **RW** | Writes session/storage state in its directory; optional RO toggle supported. Not bundled in the default harness image. |
 | `antigravity` | `~/.gemini/antigravity-cli/antigravity-oauth-token` (RO) | `/pockymoe/state/.gemini/antigravity-cli/antigravity-oauth-token` | **RO** | Available when the owner enables **Keep sign-in in a file** in Settings → Harnesses → Google Antigravity (off by default; runs host `agy` launches with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`) and signs in once so the `0600` token file exists. Single-file RO bind keeps container sessions/state writable in `/pockymoe/state/.gemini/antigravity-cli/`, avoids copying credentials or exposing host conversations / `cli.log` symlinks, and works across access-token refreshes (`agy`'s `savingTokenSource` keeps refreshed tokens in memory when disk persistence fails, and Google refresh tokens do not rotate). Not bundled in the default harness image. When file mode is off and no token file exists, reported as `antigravityKeyring`. |
-| `ssh` | `~/.ssh/id_*` (one chosen key) and `~/.ssh/known_hosts` | `/credentials/ssh/id`, `/credentials/ssh/known_hosts` | **RO** | Git uses it through `GIT_SSH_COMMAND` with `-F none`, `IdentitiesOnly` and `IdentityAgent=none`. New hosts are accepted once into the environment's state. Keys with a passphrase are refused. Agent sockets are never forwarded. |
+| `ssh` | `~/.ssh/id_*` (one chosen key) and `~/.ssh/known_hosts` | `/credentials/ssh/id`, `/credentials/ssh/known_hosts` | **RO** | Git uses it through `GIT_SSH_COMMAND` with `-F none`, `IdentitiesOnly` and `IdentityAgent=none`. New hosts are accepted once into the environment's state. Agents in the environment can read and copy the key; use a dedicated deploy key. Keys with a passphrase are refused. Agent sockets are never forwarded. |
 | `cursor`, `copilot` | OS keyring / Keychain | Unsupported | N/A | Credentials live in the OS keyring/Keychain rather than portable files; directory sign-in mounts are rejected and explained plainly in the UI. |
 
 The `ssh` quick pick lists `id_ed25519`, `id_ecdsa` and `id_rsa` in `~/.ssh`
@@ -559,8 +559,15 @@ GIT_SSH_COMMAND="/usr/bin/ssh -F none -i /credentials/ssh/id -o IdentitiesOnly=y
 ```
 
 `/pockymoe/state/ssh` is created `0700`; `SSH_AUTH_SOCK` is removed from every
-environment process. Only `git` (and tools that honour `GIT_SSH_COMMAND`) use
-the key: a plain `ssh` command in the container does not.
+environment process.
+
+**The mounted key is exposed to the environment.** It has to be readable inside
+the container (the worker and `ssh` read it), so any agent or command running
+there can read, copy or use it, for example with its own `ssh -i`. The mount
+keeps the key off other environments and keeps agents from using the owner's
+SSH agent; it does not keep the key secret from this environment. Mount a
+dedicated deploy key limited to the repositories the environment needs, not a
+personal key with wide access.
 
 **Upgrading the image for SSH.** The environment image is built on each device
 from [`containers/environment`](../containers/environment/README.md); it is not
@@ -580,8 +587,8 @@ from the Pockymoe source (or rebuild whatever image the connection names), then
 All non-broker credentials are absent by default. Agent proposals may request up
 to 16 existing regular files/directories with exact absolute source/target paths,
 RO/RW, purpose (`generic`, `codex`, `claude`, `antigravity`, `github`, `ssh`) and allowlisted config-path
-pointers. Purpose `ssh` is the only way to reach `~/.ssh` (or a personal
-profile's `.ssh`): one read-only key at `/credentials/ssh/id` and optionally
+pointers. Purpose `ssh` is the only way to reach `~/.ssh`, by its spelled
+or resolved path: one read-only key at `/credentials/ssh/id` and optionally
 `known_hosts` at `/credentials/ssh/known_hosts`, with no environment pointer;
 `/credentials/ssh` is reserved for it. Targets are under `/credentials`; the only state exceptions are native
 read-only auth-file slots. Whole HOME, private control-plane/DB/identity storage,

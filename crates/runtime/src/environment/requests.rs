@@ -194,6 +194,18 @@ pub(crate) fn valid_hostname(host: &str) -> bool {
         && host.parse::<std::net::IpAddr>().is_err()
 }
 
+/// The home whose private stores the source policy protects. Tests set a
+/// per-thread home instead of changing the process environment.
+fn policy_home() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = tests::TEST_HOME.with(|h| h.borrow().clone()) {
+        return Some(home);
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
 impl EnvironmentManager {
     pub fn list_requests(&self, thread: Option<&str>) -> Result<Vec<EnvironmentRequestDto>> {
         self.read(|s| {
@@ -757,23 +769,11 @@ impl EnvironmentManager {
         )
     }
 
-    /// The `.ssh` directories an SSH sign-in mount may come from: the owner's
-    /// `~/.ssh` and each personal profile's `<db>.profiles/<id>/home/.ssh`.
+    /// The only `.ssh` directory an SSH sign-in mount may come from: the
+    /// owner's canonical `~/.ssh`. Personal profiles add theirs when they exist.
     fn ssh_store_allowed(&self, directory: &Path) -> bool {
-        if sign_in::ssh_directory(&crate::config::home_dir()).as_deref() == Some(directory) {
-            return true;
-        }
-        let mut profiles = self.database_path().into_os_string();
-        profiles.push(".profiles");
-        let profiles = PathBuf::from(profiles);
-        let profiles_canonical = profiles.canonicalize().ok();
-        directory.file_name().is_some_and(|n| n == ".ssh")
-            && directory
-                .parent()
-                .filter(|home| home.file_name().is_some_and(|n| n == "home"))
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-                .is_some_and(|root| root == profiles || Some(root) == profiles_canonical.as_deref())
+        policy_home()
+            .is_some_and(|home| sign_in::ssh_directory(&home).as_deref() == Some(directory))
     }
 
     /// Source policy for one grant. Only an SSH sign-in mount may come from an
@@ -796,7 +796,7 @@ impl EnvironmentManager {
             .context("SSH sign-in source has no directory")?;
         ensure!(
             self.ssh_store_allowed(directory),
-            "SSH sign-in mounts come only from ~/.ssh or a personal profile's .ssh"
+            "SSH sign-in mounts come only from ~/.ssh"
         );
         match mount.target.as_str() {
             sign_in::SSH_KEY_TARGET => sign_in::validate_ssh_key_file(source)?,
@@ -828,23 +828,34 @@ impl EnvironmentManager {
             PathBuf::from("/etc"),
             PathBuf::from("/root"),
         ];
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            ensure!(
-                source != home && !home.starts_with(source),
-                "an entire host home or its parent cannot be granted"
-            );
-            if !ssh_store {
-                denied.push(home.join(".ssh"));
-            }
-            for name in [
-                ".remote-codex",
-                ".config/pockymoe",
-                ".config/remote-codex",
-                ".local/share/pockymoe",
-                ".local/share/remote-codex",
-                ".docker",
-            ] {
-                denied.push(home.join(name));
+        if let Some(home) = policy_home() {
+            // Deny both the spelled and the resolved paths: a symlinked HOME or
+            // ~/.ssh must not be reachable through its target.
+            let mut homes = vec![home.clone()];
+            homes.extend(home.canonicalize().ok().filter(|c| *c != home));
+            for home in &homes {
+                ensure!(
+                    source != home && !home.starts_with(source),
+                    "an entire host home or its parent cannot be granted"
+                );
+                for name in [
+                    ".ssh",
+                    ".remote-codex",
+                    ".config/pockymoe",
+                    ".config/remote-codex",
+                    ".local/share/pockymoe",
+                    ".local/share/remote-codex",
+                    ".docker",
+                ] {
+                    if ssh_store && name == ".ssh" {
+                        continue;
+                    }
+                    let entry = home.join(name);
+                    if let Ok(resolved) = entry.canonicalize() {
+                        denied.push(resolved);
+                    }
+                    denied.push(entry);
+                }
             }
         }
         ensure!(!denied.iter().any(|p|overlap(p,source)),"credential source exposes a private control plane, system directory, socket or unsupported SSH store");
@@ -854,13 +865,10 @@ impl EnvironmentManager {
         );
         // The database WAL/SHM and management/CLI sidecars share this filename
         // prefix; granting the database parent is already caught by overlap.
-        // A profile's .ssh lives under `<db>.profiles`; `ssh_store` means the
-        // caller has already confined the source to such a directory.
         ensure!(
-            ssh_store
-                || !source
-                    .to_string_lossy()
-                    .starts_with(database.to_string_lossy().as_ref()),
+            !source
+                .to_string_lossy()
+                .starts_with(database.to_string_lossy().as_ref()),
             "Supervisor database and identity sidecars cannot be granted"
         );
         Ok(())
@@ -1193,6 +1201,22 @@ impl EnvironmentManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    thread_local! {
+        pub(super) static TEST_HOME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+    /// Points the source policy at a temporary home for this test's thread.
+    struct TestHome;
+    impl TestHome {
+        fn set(home: &Path) -> Self {
+            TEST_HOME.with(|h| *h.borrow_mut() = Some(home.to_owned()));
+            Self
+        }
+    }
+    impl Drop for TestHome {
+        fn drop(&mut self) {
+            TEST_HOME.with(|h| *h.borrow_mut() = None);
+        }
+    }
     struct Lab {
         root: tempfile::TempDir,
         manager: EnvironmentManager,
@@ -1610,13 +1634,15 @@ mod tests {
     fn ssh_mount_is_a_narrow_exception_for_fixed_read_only_targets() {
         use std::os::unix::fs::PermissionsExt;
         let lab = Lab::new();
-        // A personal profile's .ssh under `<db>.profiles/<id>/home/.ssh`.
-        let ssh = lab
-            .root
-            .path()
-            .join("supervisor.sqlite.profiles/profile-one/home/.ssh");
-        std::fs::create_dir_all(&ssh).unwrap();
-        let ssh = ssh.canonicalize().unwrap();
+        // The owner's ~/.ssh is a symlink to a dotfiles directory: the mount
+        // names the resolved key, which must still count as ~/.ssh.
+        let home = lab.root.path().join("home");
+        let dotfiles = lab.root.path().join("dotfiles/ssh");
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&dotfiles, home.join(".ssh")).unwrap();
+        let _home = TestHome::set(&home);
+        let ssh = dotfiles.canonicalize().unwrap();
         let key = ssh.join("id_ed25519");
         std::fs::write(&key, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -1682,6 +1708,30 @@ mod tests {
         ] {
             assert!(propose(mounts).is_err());
         }
+        // No other purpose reaches ~/.ssh, by its spelled or its resolved path.
+        for source in [ssh.clone(), home.join(".ssh")] {
+            let mut generic = lab.mount("unused-generic", true);
+            generic.source = source.to_string_lossy().into_owned();
+            generic.target = "/credentials/dotfiles".into();
+            assert!(lab
+                .manager
+                .validate_credential_grant_policy(&generic)
+                .unwrap_err()
+                .to_string()
+                .contains("unsupported SSH store"));
+            std::fs::remove_dir(lab.root.path().join("unused-generic")).unwrap();
+        }
+        // A profile-like `.ssh` under the database prefix is not an SSH store yet.
+        let profile_ssh = lab
+            .root
+            .path()
+            .join("supervisor.sqlite.profiles/profile-one/home/.ssh");
+        std::fs::create_dir_all(&profile_ssh).unwrap();
+        let profile_key = profile_ssh.canonicalize().unwrap().join("id_ed25519");
+        std::fs::copy(&key, &profile_key).unwrap();
+        std::fs::set_permissions(&profile_key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(profile_ssh.join("id_ed25519.pub"), "ssh-ed25519 AAAA\n").unwrap();
+        assert!(propose(vec![ssh_mount(&profile_key, sign_in::SSH_KEY_TARGET)]).is_err());
         // An SSH purpose cannot reach a file outside an .ssh store.
         let stray = lab.root.path().join("id_ed25519");
         std::fs::copy(&key, &stray).unwrap();

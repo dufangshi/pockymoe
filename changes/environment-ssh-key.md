@@ -11,5 +11,6 @@ Changed: The environment image recipe adds the OpenSSH client under the same
   the device (`docker build --platform linux/amd64 -t
   pockymoe-environment-api:2026-11-07 containers/environment`) and then Rebuild
   the environment. Until then it says so when it starts.
-Known limits: Keys with a passphrase are refused, and a key must have mode 600
-  and its `.pub` beside it.
+Known limits: Agents in the environment can read and copy the mounted key; use a
+  dedicated deploy key. Keys with a passphrase are refused, and a key must have
+  mode 600 and its `.pub` beside it.

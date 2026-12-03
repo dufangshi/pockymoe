@@ -27,6 +27,7 @@ const messages = {
   source: ['原存储路径', 'Original storage path'], target: ['环境内路径', 'Path in environment'],
   direct: ['直接绑定原存储，不复制。批准后环境内进程可以读取这些长期凭证。', 'Bound directly from original storage, not copied. After approval, processes in the environment can read these long-term credentials.'],
   refresh: ['原生 CLI 可在此目录刷新登录；目录内全部文件（含配置与历史）可读写，写授权独占至环境销毁，每种工具限一个原生会话。', 'The native CLI refreshes its login here. Every file inside, including config and history, is writable; the write grant stays exclusive until destruction, one native session per tool.'],
+  sshKeyHint: ['环境里的智能体可以读取并复制这把密钥，建议使用专用的部署密钥。', 'Agents in the environment can read and copy this key. Use a dedicated deploy key.'],
   readOnlyHint: ['只读文件不能持久刷新登录；宿主替换该文件后须重新申请。授权不会扩大到父目录。', 'Read-only files cannot persist refresh. Replacing the source file requires a new request; the grant never widens to its parent directory.'],
   readOnlyDirectory: ['目录只读，授权包含其中全部文件；工具不能在原存储持久更新凭证。', 'Read-only directory; the grant includes every file inside and tools cannot persist credential updates.'],
   writableHint: ['工具可直接修改此路径；写授权独占至环境销毁，外部宿主程序不受此锁限制。', 'Tools can modify this path directly. The write grant stays exclusive until destruction; external Host programs ignore this lock.'],

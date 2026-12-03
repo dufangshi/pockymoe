@@ -76,3 +76,15 @@ it('lists pending requests first and translates the review', async () => {
   expect(dialog.getByRole('button', { name: '批准并在空闲后迁移' })).toBeVisible();
   expect(dialog.getByText('原生文件登录')).toBeVisible();
 });
+it('says plainly that a requested SSH key can be read and copied inside the environment', async () => {
+  const request = requestFixture();
+  request.spec.credentialMounts = [{ source: '/home/owner/.ssh/id_ed25519', target: '/credentials/ssh/id', readOnly: true, purpose: 'ssh', environment: {} }];
+  request.spec.credentialMountKinds = ['file'];
+  vi.mocked(api.fetchEnvironmentRequests).mockResolvedValue([request]);
+  render(<EnvironmentRequests />);
+  const dialog = await review();
+  expect(dialog.getByText('SSH')).toBeVisible();
+  expect(dialog.getByText('Agents in the environment can read and copy this key. Use a dedicated deploy key.')).toBeVisible();
+  act(() => setLocale('zh-CN', false));
+  expect(dialog.getByText('环境里的智能体可以读取并复制这把密钥，建议使用专用的部署密钥。')).toBeVisible();
+});

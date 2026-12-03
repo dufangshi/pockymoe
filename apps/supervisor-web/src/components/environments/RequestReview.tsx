@@ -139,7 +139,7 @@ export function RequestReview({ request, deviceId, canManage, onUpdate, onClose,
 
 function Grant({ mount, kind }: { mount: Mount; kind: 'directory' | 'file' }) {
   const native = mount.purpose === 'codex' || mount.purpose === 'claude';
-  const note = mount.readOnly ? (kind === 'file' ? 'readOnlyHint' : 'readOnlyDirectory') : native ? 'refresh' : 'writableHint';
+  const note = mount.purpose === 'ssh' ? 'sshKeyHint' : mount.readOnly ? (kind === 'file' ? 'readOnlyHint' : 'readOnlyDirectory') : native ? 'refresh' : 'writableHint';
   return <li className="env-grant">
     <div className="env-grant-tags">
       <Tag tone="accent">{purposeLabel(mount.purpose)}</Tag>
