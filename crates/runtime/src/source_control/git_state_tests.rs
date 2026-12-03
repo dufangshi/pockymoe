@@ -134,7 +134,7 @@ async fn an_ssh_key_is_generated_once_shows_only_its_public_half_and_is_replaced
     let error = state.generate_ssh_key(None, false).await.unwrap_err();
     assert!(matches!(
         error.downcast_ref::<GitStateError>(),
-        Some(GitStateError::KeyExists)
+        Some(GitStateError::KeyExists(_))
     ));
     assert_eq!(std::fs::read_to_string(&private).unwrap(), private_text);
 
@@ -148,10 +148,20 @@ async fn an_ssh_key_is_generated_once_shows_only_its_public_half_and_is_replaced
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
         names,
-        ["id_ed25519", "id_ed25519.pub"]
-            .map(String::from)
-            .into_iter()
-            .collect()
+        [
+            "id_ed25519",
+            "id_ed25519.pub",
+            "id_ed25519.pockymoe-old",
+            "id_ed25519.pub.pockymoe-old"
+        ]
+        .map(String::from)
+        .into_iter()
+        .collect()
+    );
+    // The replaced pair is kept beside it, private.
+    assert_eq!(
+        std::fs::read_to_string(tools.home.join(".ssh/id_ed25519.pockymoe-old")).unwrap(),
+        private_text
     );
 
     let listed = state.git_state().await.unwrap();
@@ -467,7 +477,7 @@ fn installing_never_clobbers_and_a_failed_replace_restores_the_old_pair() {
     let error = install_new(&staged, &private, &staged_public, &public).unwrap_err();
     assert!(matches!(
         error.downcast_ref::<GitStateError>(),
-        Some(GitStateError::KeyExists)
+        Some(GitStateError::KeyExists(_))
     ));
     assert!(!private.exists());
     assert_eq!(std::fs::read_to_string(&public).unwrap(), "other pub");
@@ -487,4 +497,281 @@ fn installing_never_clobbers_and_a_failed_replace_restores_the_old_pair() {
     install_replacing(&backup, &staged, &private, &staged_public, &public).unwrap();
     assert_eq!(std::fs::read_to_string(&private).unwrap(), "new");
     assert_eq!(std::fs::read_to_string(&public).unwrap(), "new pub");
+    // The old pair is kept as `<name>.pockymoe-old`, 0600.
+    let kept = dir.path().join("key.pockymoe-old");
+    let kept_public = dir.path().join("key.pub.pockymoe-old");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(&kept_public).unwrap(), "old pub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&kept), mode(&kept_public)), (0o600, 0o600));
+    }
+    // A later replace overwrites that backup with the pair it replaces.
+    std::fs::write(&staged, "newer").unwrap();
+    std::fs::write(&staged_public, "newer pub").unwrap();
+    install_replacing(&backup, &staged, &private, &staged_public, &public).unwrap();
+    assert_eq!(std::fs::read_to_string(&private).unwrap(), "newer");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "new");
+    assert_eq!(std::fs::read_to_string(&kept_public).unwrap(), "new pub");
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_staging_directories_are_swept_but_not_links_files_or_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let ssh = dir.path().join(".ssh");
+    std::fs::create_dir_all(ssh.join(".pockymoe-import-abc")).unwrap();
+    std::fs::write(ssh.join(".pockymoe-import-abc/key"), "secret").unwrap();
+    std::fs::create_dir_all(ssh.join(".pockymoe-keygen-xyz")).unwrap();
+    // A link with the prefix to a directory elsewhere: neither it nor its target goes.
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "keep").unwrap();
+    std::os::unix::fs::symlink(&outside, ssh.join(".pockymoe-import-link")).unwrap();
+    std::fs::write(ssh.join(".pockymoe-import-file"), "file").unwrap();
+    std::fs::create_dir_all(ssh.join("other")).unwrap();
+    sweep_staging(&ssh);
+    let left = std::fs::read_dir(&ssh)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        left,
+        [".pockymoe-import-file", ".pockymoe-import-link", "other"]
+            .map(String::from)
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep")).unwrap(),
+        "keep"
+    );
+    // A missing directory is not an error.
+    sweep_staging(&dir.path().join("missing"));
+}
+
+#[tokio::test]
+async fn generating_or_starting_up_sweeps_a_crashed_staging_directory() {
+    let (_dir, state, tools) = fixture();
+    let stale = tools.home.join(".ssh/.pockymoe-import-crashed");
+    std::fs::create_dir_all(&stale).unwrap();
+    state.sweep_ssh_staging().await;
+    assert!(!stale.exists());
+    if crate::acp::resolve_executable("ssh-keygen").is_none() {
+        return;
+    }
+    std::fs::create_dir_all(&stale).unwrap();
+    state.generate_ssh_key(None, false).await.unwrap();
+    assert!(!stale.exists());
+}
+
+/// A fresh key made by ssh-keygen in `dir`: its private text. `extra` adds
+/// arguments (`-m PEM`, `-b 1024`); `passphrase` encrypts it.
+fn made_key(dir: &Path, name: &str, kind: &str, extra: &[&str], passphrase: &str) -> String {
+    let path = dir.join(name);
+    let out = Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            kind,
+            "-N",
+            passphrase,
+            "-C",
+            "imported key",
+            "-f",
+        ])
+        .arg(&path)
+        .args(extra)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    std::fs::read_to_string(path).unwrap()
+}
+
+/// The key's base64 lines (what must never appear in an answer or error),
+/// without the armour, PEM headers and blank lines.
+fn body_lines(key: &str) -> Vec<&str> {
+    key.lines()
+        .filter(|l| !l.starts_with("-----") && !l.contains(':') && l.len() > 16)
+        .collect()
+}
+
+fn ssh_entries(tools: &GitTools) -> std::collections::BTreeSet<String> {
+    std::fs::read_dir(tools.home.join(".ssh"))
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn an_imported_ed25519_key_is_installed_once_and_replaced_only_on_request() {
+    if crate::acp::resolve_executable("ssh-keygen").is_none() {
+        eprintln!("ssh-keygen is not installed; skipped");
+        return;
+    }
+    let (dir, state, tools) = fixture();
+    let first = made_key(dir.path(), "a", "ed25519", &[], "");
+    // Pasted with Windows line ends and surrounding blank lines.
+    let pasted = format!("\n{}\n\n", first.replace('\n', "\r\n"));
+    let key = state.import_ssh_key(&pasted, false).await.unwrap();
+    let private = tools.home.join(".ssh/id_ed25519");
+    assert_eq!(std::fs::read_to_string(&private).unwrap(), first);
+    assert_eq!(key["path"], "~/.ssh/id_ed25519.pub");
+    assert_eq!(key["type"], "ssh-ed25519");
+    assert_eq!(key["comment"], "imported key");
+    assert_eq!(key["hasPrivateKey"], true);
+    assert!(key["fingerprint"].as_str().unwrap().starts_with("SHA256:"));
+    let derived = std::fs::read_to_string(dir.path().join("a.pub")).unwrap();
+    assert_eq!(key["publicKey"], derived.trim());
+    let answer = key.to_string();
+    assert!(!answer.contains("PRIVATE"), "{answer}");
+    for line in body_lines(&first) {
+        assert!(!answer.contains(line));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&private), 0o600);
+        assert_eq!(mode(&tools.home.join(".ssh")), 0o700);
+    }
+
+    // A second key of the same type: refused without `replace`, nothing changes.
+    let second = made_key(dir.path(), "b", "ed25519", &[], "");
+    let error = state.import_ssh_key(&second, false).await.unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<GitStateError>(), Some(GitStateError::KeyExists(n)) if n == "id_ed25519"),
+        "{error:#}"
+    );
+    assert!(!format!("{error:#}").contains(body_lines(&second)[0]));
+    assert_eq!(std::fs::read_to_string(&private).unwrap(), first);
+    // A generated key does not overwrite an imported one either.
+    assert!(state.generate_ssh_key(None, false).await.is_err());
+
+    let replaced = state.import_ssh_key(&second, true).await.unwrap();
+    assert_ne!(replaced["fingerprint"], key["fingerprint"]);
+    assert_eq!(std::fs::read_to_string(&private).unwrap(), second);
+    assert_eq!(
+        ssh_entries(&tools),
+        [
+            "id_ed25519",
+            "id_ed25519.pub",
+            "id_ed25519.pockymoe-old",
+            "id_ed25519.pub.pockymoe-old"
+        ]
+        .map(String::from)
+        .into_iter()
+        .collect()
+    );
+    assert_eq!(
+        std::fs::read_to_string(tools.home.join(".ssh/id_ed25519.pockymoe-old")).unwrap(),
+        first
+    );
+    // The backup is not offered as a key.
+    let listed = state.git_state().await.unwrap();
+    assert_eq!(listed["sshKeys"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_imported_rsa_key_goes_to_id_rsa_and_a_short_one_is_refused() {
+    if crate::acp::resolve_executable("ssh-keygen").is_none() {
+        return;
+    }
+    let (dir, state, tools) = fixture();
+    let short = made_key(dir.path(), "short", "rsa", &["-b", "1024"], "");
+    let error = state.import_ssh_key(&short, false).await.unwrap_err();
+    assert!(
+        matches!(error.downcast_ref::<GitStateError>(), Some(GitStateError::Invalid(m)) if m.contains("2048")),
+        "{error:#}"
+    );
+    assert!(ssh_entries(&tools).is_empty());
+
+    // A PEM ("BEGIN RSA PRIVATE KEY") key, beside an existing ed25519 key.
+    state.generate_ssh_key(None, false).await.unwrap();
+    let pem = made_key(dir.path(), "pem", "rsa", &["-b", "2048", "-m", "PEM"], "");
+    assert!(pem.starts_with("-----BEGIN RSA PRIVATE KEY-----"));
+    let key = state.import_ssh_key(&pem, false).await.unwrap();
+    assert_eq!(key["path"], "~/.ssh/id_rsa.pub");
+    assert_eq!(key["type"], "ssh-rsa");
+    assert_eq!(
+        std::fs::read_to_string(tools.home.join(".ssh/id_rsa")).unwrap(),
+        pem
+    );
+    let listed = state.git_state().await.unwrap();
+    assert_eq!(listed["sshKeys"].as_array().unwrap().len(), 2);
+    assert!(!listed.to_string().contains("PRIVATE"));
+}
+
+#[tokio::test]
+async fn passphrase_keys_and_garbage_are_refused_without_quoting_them() {
+    if crate::acp::resolve_executable("ssh-keygen").is_none() {
+        return;
+    }
+    let (dir, state, tools) = fixture();
+    let openssh = made_key(dir.path(), "enc", "ed25519", &[], "secret-pass");
+    let pem = made_key(
+        dir.path(),
+        "encpem",
+        "rsa",
+        &["-b", "2048", "-m", "PEM"],
+        "secret-pass",
+    );
+    for key in [&openssh, &pem] {
+        let error = state.import_ssh_key(key, false).await.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<GitStateError>(),
+                Some(GitStateError::KeyPassphrase)
+            ),
+            "{error:#}"
+        );
+        let text = format!("{error:#} {error:?}");
+        assert!(text.contains("ssh-keygen -p"), "{text}");
+        for line in body_lines(key) {
+            assert!(!text.contains(line), "{text}");
+        }
+    }
+    let valid = made_key(dir.path(), "ok", "ed25519", &[], "");
+    let mut lines = valid.lines().collect::<Vec<_>>();
+    let tampered_line = "AAAAthisisnotakeybutlookslikebase64AAAAAAAAAAAAAAAAAAAAAAAAAA";
+    lines[1] = tampered_line;
+    let tampered = lines.join("\n");
+    for garbage in [
+        "not a key".to_string(),
+        String::new(),
+        "-----BEGIN OPENSSH PRIVATE KEY-----\n-----END OPENSSH PRIVATE KEY-----".into(),
+        format!("{valid}{valid}"),
+        valid.replace("-----END OPENSSH PRIVATE KEY-----", ""),
+        tampered,
+        format!("ssh-ed25519 {tampered_line}"),
+        "x".repeat(MAX_IMPORTED_KEY_BYTES + 1),
+    ] {
+        let error = state.import_ssh_key(&garbage, false).await.unwrap_err();
+        assert!(
+            matches!(
+                error.downcast_ref::<GitStateError>(),
+                Some(GitStateError::Invalid(_))
+            ),
+            "{error:#}"
+        );
+        let text = format!("{error:#} {error:?}");
+        assert!(
+            !text.contains(tampered_line) && !text.contains("xxxx"),
+            "{text}"
+        );
+    }
+    // Nothing was installed, and no staging directory is left behind.
+    assert!(ssh_entries(&tools).is_empty(), "{:?}", ssh_entries(&tools));
+}
+
+#[test]
+fn wiping_a_secret_leaves_it_empty() {
+    let mut secret = String::from("-----BEGIN OPENSSH PRIVATE KEY-----");
+    wipe(&mut secret);
+    assert!(secret.is_empty());
 }

@@ -904,6 +904,14 @@ pub(crate) fn err(status: StatusCode, code: &str, message: impl Into<String>) ->
     ApiErr(status, ApiError::new(code, message))
 }
 
+impl ApiErr {
+    /// The same refusal with structured `details` beside its code and message.
+    pub(crate) fn with_details(mut self, details: Value) -> Self {
+        self.1.details = Some(details);
+        self
+    }
+}
+
 pub(crate) fn map_err(e: anyhow::Error) -> ApiErr {
     let message = e.to_string();
     if e.is::<pockymoe_runtime::host_mode::FeatureDisabled>() {

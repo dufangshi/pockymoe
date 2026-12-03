@@ -966,8 +966,12 @@ state only as the sandbox's coarse `sandboxStatus`; the assignee gets **Sign
 in** per harness (the existing sign-in window), and the live git state from the
 sandbox: identity, GitHub CLI accounts and **Sign in with GitHub CLI** (the
 same window with `github-cli`), a pasted GitHub token, SSH keys with **Copy
-public key** and **Generate SSH key** / **Replace key…**, and the repositories
-with their branch and state. While P is offline or waits for the device token,
+public key**, **Generate SSH key** / **Replace key…** and **Import SSH key…**
+(a window to paste a private key or pick its file; replacing a key of the same
+type asks first, naming its fingerprint, and leaving with a pasted key asks
+before discarding it), and the repositories with their branch and state. The
+sign-ins and git sections are the shared `DeviceSetupPanel`
+(`components/deviceSetup/`). While P is offline or waits for the device token,
 the lifecycle buttons are greyed with the reason. If P does not hold a sandbox
 the relay has, admins get **Send to provisioner**, which sends its history.
 
@@ -1046,12 +1050,12 @@ may come after the Web has loaded the sandbox or not at all (P offline), so the
 Web also shows a deleted sandbox as Closed when its revocation is the
 assignee's, and offers Delete data from what P reports about its volumes.
 
-**The GitHub token** travels only inside the encrypted device channel:
-`encryptedDeviceRequest` marks the request (`requireEncryption`), and the
-transport refuses it (`encryption_required`) instead of falling back to plain
-text for a device without the encrypted transport, for a request that is not a
-device route, and in local mode. `githubTokenChannel.test.ts` checks that no
-other code names the route.
+**The GitHub token and an imported SSH private key** travel only inside the
+encrypted device channel: `encryptedDeviceRequest` marks the request
+(`requireEncryption`), and the transport refuses it (`encryption_required`)
+instead of falling back to plain text for a device without the encrypted
+transport, for a request that is not a device route, and in local mode.
+`githubTokenChannel.test.ts` checks that no other code names either route.
 
 ## Decisions
 
