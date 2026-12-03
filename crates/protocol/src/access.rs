@@ -176,14 +176,19 @@ pub fn grantee_registration_allowed(method: &str, path: &str, encrypted: bool) -
 }
 
 /// Routes whose request body is a secret (a pasted host token, an imported
-/// SSH private key). A browser sends them only inside the encrypted device
-/// envelope; the Relay refuses a plain request to them before reading its
-/// body, and the device refuses a plain relayed one again
-/// (docs/source-control.md).
+/// SSH private key), the owner's and a personal profile's. A browser sends
+/// them only inside the encrypted device envelope; the Relay refuses a plain
+/// request to them before reading its body, and the device refuses a plain
+/// relayed one again (docs/source-control.md, docs/device-profiles.md).
 pub fn sealed_body_route(path: &str) -> bool {
     matches!(
         path.split('?').next(),
-        Some("/api/source-control/github-token" | "/api/source-control/ssh-key/import")
+        Some(
+            "/api/source-control/github-token"
+                | "/api/source-control/ssh-key/import"
+                | "/api/profile/github-token"
+                | "/api/profile/ssh-key/import"
+        )
     )
 }
 
@@ -810,7 +815,11 @@ pub fn effective_access_from_rows_in(
 }
 
 /// WebSocket messages a browser may send. Terminal messages (`shell.*`) belong
-/// to the owner, or an org-level device member with `allow_terminal` and `control`.
+/// to the owner, or an org-level device member with `allow_terminal` and
+/// `control`. A recipient with `own_profile` may send them too, for the
+/// sign-in terminal of their own profile only: the Relay lets them through and
+/// the device checks each one against the terminal it names
+/// (docs/device-profiles.md#sign-in-terminal).
 pub fn client_message_allowed(access: &EffectiveAccess, kind: &str) -> bool {
     matches!(
         kind,
@@ -823,7 +832,8 @@ pub fn client_message_allowed(access: &EffectiveAccess, kind: &str) -> bool {
             | "shell.clear"
     ) && (matches!(kind, "supervisor.ping" | "thread.view")
         || access.kind == "owner"
-        || (access.allow_terminal && access.thread_access == "control"))
+        || (access.allow_terminal && access.thread_access == "control")
+        || access.own_profile)
 }
 
 pub fn outbound_event_in_scope(
@@ -1928,8 +1938,17 @@ mod tests {
                 kind
             ));
             assert!(client_message_allowed(&owner, kind));
+            // A profile holder's messages pass to the device, which allows
+            // only their own profile's sign-in terminal.
+            let mut holder = shared("device", "control", "write");
+            holder.can_create_threads = true;
+            holder.own_profile = true;
+            assert!(client_message_allowed(&holder, kind));
         }
         assert!(!client_message_allowed(&control, "thread.prompt"));
+        let mut holder = shared("device", "control", "write");
+        holder.own_profile = true;
+        assert!(!client_message_allowed(&holder, "thread.prompt"));
         assert!(outbound_event_in_scope(
             Some("root"),
             None,
@@ -1984,6 +2003,9 @@ mod source_control_access_tests {
             "/api/source-control/github-token?x=1",
             "/api/source-control/ssh-key/import",
             "/api/source-control/ssh-key/import?replace=1",
+            "/api/profile/github-token",
+            "/api/profile/ssh-key/import",
+            "/api/profile/ssh-key/import?replace=1",
         ] {
             assert!(sealed_body_route(path), "{path}");
         }
@@ -1991,6 +2013,9 @@ mod source_control_access_tests {
             "/api/source-control/ssh-key",
             "/api/source-control/git-state",
             "/api/source-control/ssh-key/import/x",
+            "/api/profile/ssh-key",
+            "/api/profile/identity",
+            "/api/profile/sign-in",
         ] {
             assert!(!sealed_body_route(path), "{path}");
         }
