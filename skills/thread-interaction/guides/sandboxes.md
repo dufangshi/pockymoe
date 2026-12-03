@@ -47,6 +47,10 @@ The sandbox appears at once in Settings → Persistent sandboxes.
   `CLAUDE_CONFIG_DIR`, `GH_CONFIG_DIR`, …). Codex, Claude and GitHub default to
   read-only, the others to read-write. Keyring sign-ins (Cursor, Copilot) cannot
   be mounted. Local Dokploy only.
+- `--sign-in ssh[:PATH]`: one SSH key from `~/.ssh` (default `id_ed25519`,
+  `id_ecdsa` or `id_rsa`; mode `600`, `.pub` beside it), read-only, used by Git
+  through `GIT_SSH_COMMAND`. Anything running in the sandbox can read and copy
+  the key, so mount a dedicated deploy key. Keys with a passphrase are refused.
 - Relay: to make the sandbox a device of an account, take the command that
   Devices → Add device shows in that account and pass its values:
   `--relay-url URL --web-origin URL --account-key KEY`, with the token and the

@@ -161,10 +161,12 @@ fn host_sign_in_discovery_and_expansion_work_for_sandbox_mounts() {
             SignInPickSpec {
                 harness: "claude".into(),
                 read_only: Some(false),
+                key_path: None,
             },
             SignInPickSpec {
                 harness: "antigravity".into(),
                 read_only: Some(true),
+                key_path: None,
             },
         ],
     )
@@ -236,4 +238,61 @@ fn a_store_from_the_removed_execution_environments_keeps_its_connections() {
     );
     let saved = std::fs::read_to_string(sidecar.join("resources.json")).unwrap();
     assert!(!saved.contains("\"environments\":{") && !saved.contains("bindings"));
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_ssh_sign_in_reaches_canonical_ssh_and_only_at_its_fixed_targets() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let manager = EnvironmentManager::new(&root.path().join("supervisor.sqlite"));
+    let home = root.path().join("home");
+    let dotfiles = root.path().join("dotfiles/ssh");
+    std::fs::create_dir_all(&dotfiles).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::os::unix::fs::symlink(&dotfiles, home.join(".ssh")).unwrap();
+    let ssh = dotfiles.canonicalize().unwrap();
+    let key = ssh.join("id_ed25519");
+    std::fs::write(&key, "-----BEGIN OPENSSH PRIVATE KEY-----\n").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(ssh.join("id_ed25519.pub"), "ssh-ed25519 AAAA\n").unwrap();
+    TEST_HOME.with(|h| *h.borrow_mut() = Some(home.clone()));
+    let mount = |purpose, source: &Path, target: &str, read_only| sign_in::ResolvedSignInMount {
+        harness: "ssh".into(),
+        source: source.to_string_lossy().into_owned(),
+        target: target.into(),
+        read_only,
+        purpose,
+        environment: Default::default(),
+    };
+    let ssh_purpose = CredentialMountPurpose::Ssh;
+    let generic = CredentialMountPurpose::Generic;
+    let refuse = |m: sign_in::ResolvedSignInMount| {
+        manager
+            .validate_sign_in_mount_policy(&m)
+            .unwrap_err()
+            .to_string()
+    };
+    if unsafe { libc::geteuid() } == 1000 {
+        manager
+            .validate_sign_in_mount_policy(&mount(ssh_purpose, &key, sign_in::SSH_KEY_TARGET, true))
+            .unwrap();
+    }
+    assert!(refuse(mount(generic, &key, "/credentials/key", true))
+        .contains("forbidden host secret store"));
+    assert!(refuse(mount(generic, &ssh, "/credentials/dotfiles", true))
+        .contains("forbidden host secret store"));
+    assert!(manager.validate_credential_source_policy(&ssh).is_err());
+    assert!(refuse(mount(ssh_purpose, &key, "/credentials/other", true)).contains("targets only"));
+    assert!(refuse(mount(ssh_purpose, &key, sign_in::SSH_KEY_TARGET, false)).contains("read-only"));
+    let elsewhere = root.path().join("project");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    assert!(refuse(mount(generic, &elsewhere, "/credentials/ssh/x", true)).contains("reserved"));
+    let stray = root.path().join("id_ed25519");
+    std::fs::copy(&key, &stray).unwrap();
+    assert!(
+        refuse(mount(ssh_purpose, &stray, sign_in::SSH_KEY_TARGET, true))
+            .contains("only from ~/.ssh")
+    );
+    TEST_HOME.with(|h| *h.borrow_mut() = None);
 }

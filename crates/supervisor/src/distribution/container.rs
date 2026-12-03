@@ -437,11 +437,22 @@ pub async fn container_run(enroll: Option<String>) -> Result<()> {
             eprintln!("container-run: first boot bound this device to its assignee's account key; strict mode is on");
         }
     }
+    // The SSH key sign-in is checked here, inside the sandbox, once per
+    // container start: a key with a passphrase or a missing client turns
+    // into a GIT_SSH_COMMAND that fails with the reason.
+    let _ = SSH_COMMAND.set(pockymoe_runtime::sandbox::ssh::prepare(
+        &pockymoe_runtime::sandbox::ssh::Layout::container(),
+    ));
     keep(&config, &env).await
 }
 
+/// `GIT_SSH_COMMAND` for the Supervisor and everything it starts, when the
+/// SSH key sign-in is mounted.
+static SSH_COMMAND: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
 fn spawn(config: &Path, choice: &Choice) -> std::io::Result<tokio::process::Child> {
-    tokio::process::Command::new(&choice.executable)
+    let mut child = tokio::process::Command::new(&choice.executable);
+    child
         .arg("device-run")
         .arg("--config")
         .arg(config)
@@ -453,8 +464,12 @@ fn spawn(config: &Path, choice: &Choice) -> std::io::Result<tokio::process::Chil
         .env_remove("POCKYMOE_ENROLL")
         // device-run takes its database from the configuration only.
         .env_remove("DATABASE_URL")
-        .stdin(std::process::Stdio::null())
-        .spawn()
+        // No SSH agent reaches agents, with or without the key sign-in.
+        .env_remove("SSH_AUTH_SOCK");
+    if let Some(Some(command)) = SSH_COMMAND.get() {
+        child.env("GIT_SSH_COMMAND", command);
+    }
+    child.stdin(std::process::Stdio::null()).spawn()
 }
 
 async fn keep(config: &Path, env: &BTreeMap<String, String>) -> Result<()> {
