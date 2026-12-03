@@ -11,6 +11,8 @@ import {
   environmentConnection,
   environmentsFixture,
   signInOptionsFixture,
+  sshMissingSignInOptionFixture,
+  sshSignInOptionsFixture,
   standaloneSandbox,
 } from '../test/environmentFixtures';
 
@@ -456,4 +458,64 @@ it('shows Antigravity file sign-in hint when off and selectable read-only mount 
       null,
     ),
   );
+});
+
+it('offers one SSH key row: a choice of usable keys, unusable ones explained, one read-only pick', async () => {
+  vi.mocked(api.fetchSignInOptions).mockResolvedValue([...signInOptionsFixture(), ...sshSignInOptionsFixture()]);
+  await open();
+  fireEvent.click(screen.getByRole('button', { name: 'New persistent sandbox' }));
+  const dialog = within(await screen.findByRole('dialog', { name: 'New persistent sandbox' }));
+  const rows = dialog.getAllByText('SSH key for Git');
+  expect(rows).toHaveLength(1);
+  const row = within(rows[0]!.closest('li')!);
+  expect(row.getByText('Read-only')).toBeVisible();
+  expect(row.getByText(/Agents in the sandbox can read and copy this key, so use a dedicated deploy key/)).toBeVisible();
+  expect(row.getByText('SHA256:id_ed25519Fingerprint0123456789abcdefABCDEF012345')).toBeVisible();
+  fireEvent.click(row.getByRole('button', { name: 'Why it is unavailable' }));
+  expect(await screen.findByText("id_rsa can't be mounted")).toBeVisible();
+  expect(screen.getByText(/run chmod 600/)).toBeVisible();
+
+  fireEvent.click(row.getByRole('combobox', { name: 'SSH key' }));
+  fireEvent.click(await screen.findByRole('option', { name: 'id_ecdsa' }));
+  expect(row.getByText('SHA256:id_ecdsaFingerprint0123456789abcdefABCDEF012345')).toBeVisible();
+  fireEvent.click(row.getByRole('checkbox'));
+  fireEvent.click(dialog.getByRole('button', { name: 'Create' }));
+  await waitFor(() =>
+    expect(api.createStandaloneSandbox).toHaveBeenCalledWith(
+      expect.objectContaining({ signInPicks: [{ harness: 'ssh', readOnly: true, keyPath: '/home/owner/.ssh/id_ecdsa' }] }),
+      null,
+    ),
+  );
+});
+
+it('disables the SSH key row when ~/.ssh has no key', async () => {
+  vi.mocked(api.fetchSignInOptions).mockResolvedValue(sshMissingSignInOptionFixture());
+  await open();
+  fireEvent.click(screen.getByRole('button', { name: 'New persistent sandbox' }));
+  const dialog = within(await screen.findByRole('dialog', { name: 'New persistent sandbox' }));
+  const row = within(dialog.getByText('SSH key for Git').closest('li')!);
+  expect(row.getByRole('checkbox')).toBeDisabled();
+  expect(row.getByText('No SSH key in ~/.ssh')).toBeVisible();
+  act(() => setLocale('zh-CN', false));
+  expect(row.getByText('~/.ssh 中没有 SSH 密钥')).toBeVisible();
+});
+
+it('shows one SSH badge for the key and known_hosts, and names each file', async () => {
+  vi.mocked(api.fetchEnvironments).mockResolvedValue({
+    ...environmentsFixture(),
+    sandboxes: [{
+      ...standaloneSandbox,
+      name: 'ssh-box',
+      signInMounts: [
+        { harness: 'ssh', source: '/home/owner/.ssh/id_ed25519', target: '/credentials/ssh/id', readOnly: true },
+        { harness: 'ssh', source: '/home/owner/.ssh/known_hosts', target: '/credentials/ssh/known_hosts', readOnly: true },
+      ],
+    }],
+  });
+  await open();
+  const card = within(screen.getByRole('article', { name: 'ssh-box' }));
+  expect(card.getAllByText('SSH sign-in mounted')).toHaveLength(1);
+  fireEvent.click(card.getByRole('button', { name: /ssh-box/ }));
+  expect(card.getByText('SSH')).toBeVisible();
+  expect(card.getByText('SSH known_hosts')).toBeVisible();
 });

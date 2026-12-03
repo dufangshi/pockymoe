@@ -59,6 +59,8 @@ export interface ExtraMountSpec {
 export interface SignInPickSpec {
   harness: string;
   readOnly?: boolean | null;
+  /** Only for `harness: 'ssh'`: the private key in `~/.ssh` to mount. */
+  keyPath?: string;
 }
 
 export interface EnvironmentSignInMountDto {
@@ -184,6 +186,10 @@ export interface HarnessSignInOptionDto {
   inDefaultImage: boolean;
   noteKey: string;
   detail?: string | null;
+  /** SSH options only: the private key this option mounts. */
+  keyPath?: string | null;
+  /** SSH options only: `SHA256:…` from the `.pub` beside the key. */
+  fingerprint?: string | null;
 }
 
 export interface CreateStandaloneSandboxInput {

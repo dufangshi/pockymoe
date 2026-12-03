@@ -1,6 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { Check, FolderPlus, KeyRound, Plus, Trash2 } from 'lucide-react';
-import { ErrorMark, Select } from '@pockymoe/thread-ui';
+import { ErrorMark, PathChip, Select } from '@pockymoe/thread-ui';
 import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
 import {
   allowEnvironmentRoot,
@@ -40,7 +40,99 @@ type ExtraMountDraft = {
 type SignInDraft = {
   selected: boolean;
   readOnly: boolean;
+  /** The SSH row's chosen key. */
+  keyPath?: string | undefined;
 };
+
+/** Discovery lists one `ssh` option per key in `~/.ssh`; the dialog shows them
+ *  as one row, because an environment mounts at most one key. */
+const SSH = 'ssh';
+const usableSshKeys = (options: readonly HarnessSignInOptionDto[]) =>
+  options.filter(option => option.id === SSH && option.supported && option.available && !!option.keyPath);
+const fileName = (path: string) => path.slice(path.lastIndexOf('/') + 1);
+
+/** The SSH pick for a draft, or none when it is off or its key is gone. */
+export function sshSignInPick(
+  options: readonly HarnessSignInOptionDto[],
+  draft: SignInDraft | undefined,
+): SignInPickSpec | null {
+  if (!draft?.selected) return null;
+  const usable = usableSshKeys(options);
+  const chosen = usable.find(option => option.keyPath === draft.keyPath) ?? usable[0];
+  return chosen?.keyPath ? { harness: SSH, readOnly: true, keyPath: chosen.keyPath } : null;
+}
+
+function SshSignInRow({
+  options,
+  draft,
+  busy,
+  onChange,
+}: {
+  options: readonly HarnessSignInOptionDto[];
+  draft: SignInDraft;
+  busy: boolean;
+  onChange(draft: SignInDraft): void;
+}) {
+  const { t } = useI18n();
+  const usable = usableSshKeys(options);
+  const unusable = options.filter(option => !!option.keyPath && !option.available);
+  const chosen = usable.find(option => option.keyPath === draft.keyPath) ?? usable[0];
+  const selectable = !!chosen?.keyPath;
+  return (
+    <li className={`env-signin-item${!selectable ? ' is-disabled' : ''}`} data-harness={SSH}>
+      <label className="env-signin-check">
+        <input
+          type="checkbox"
+          checked={selectable && draft.selected}
+          disabled={!selectable || busy}
+          onChange={event =>
+            onChange({ ...draft, selected: event.target.checked, keyPath: chosen?.keyPath ?? undefined })
+          }
+        />
+        <span className="env-signin-main">
+          <span className="env-signin-title-row">
+            <strong>{t('environments.create.signInSshTitle')}</strong>
+            {selectable && <Tag tone="neutral">{t('environments.create.signInReadOnlyTag')}</Tag>}
+          </span>
+          <span className="env-note">
+            {t(
+              selectable
+                ? 'environments.create.signInSshNote'
+                : unusable.length > 0
+                  ? 'environments.create.signInSshUnusable'
+                  : 'environments.create.signInSshMissing',
+            )}
+          </span>
+        </span>
+      </label>
+      {unusable.length > 0 && (
+        <ErrorMark
+          kind="unavailable"
+          message={unusable
+            .map(option => t('environments.create.signInSshUnusableKey', { value1: fileName(option.keyPath ?? '') }))
+            .join(' · ')}
+          detail={unusable.map(option => option.detail).filter(Boolean).join('\n') || undefined}
+        />
+      )}
+      {chosen?.keyPath && (
+        <div className="env-signin-key">
+          {usable.length > 1 && (
+            <Select
+              aria-label={t('environments.create.signInSshKeyLabel')}
+              value={chosen.keyPath}
+              disabled={busy}
+              onValueChange={keyPath => onChange({ ...draft, keyPath })}
+              options={usable.map(option => ({ value: option.keyPath ?? '', label: fileName(option.keyPath ?? '') }))}
+            />
+          )}
+          <PathChip path={chosen.keyPath} label={et('copyAbsolutePath')} />
+          {chosen.fingerprint && <code className="env-signin-fingerprint">{chosen.fingerprint}</code>}
+        </div>
+      )}
+    </li>
+  );
+}
+
 
 let nextMountId = 1;
 
@@ -101,7 +193,11 @@ export function CreateSandboxDialog({
         setSignInOptions(list);
         setSignInDrafts(current => {
           const next = { ...current };
+          if (!next[SSH]) {
+            next[SSH] = { selected: false, readOnly: true, keyPath: usableSshKeys(list)[0]?.keyPath ?? undefined };
+          }
           for (const option of list) {
+            if (option.id === SSH) continue;
             if (!next[option.id]) {
               next[option.id] = {
                 selected: false,
@@ -274,11 +370,13 @@ export function CreateSandboxDialog({
       readOnly: item.readOnly,
     }));
     const signInPicks: SignInPickSpec[] = signInOptions
-      .filter(option => option.supported && option.available && signInDrafts[option.id]?.selected)
+      .filter(option => option.id !== SSH && option.supported && option.available && signInDrafts[option.id]?.selected)
       .map(option => ({
         harness: option.id,
         readOnly: signInDrafts[option.id]?.readOnly ?? option.readOnlySufficient,
       }));
+    const sshPick = sshSignInPick(signInOptions, signInDrafts[SSH]);
+    if (sshPick) signInPicks.push(sshPick);
     const hasLimits = custom && (cpu.trim() !== '' || memory.trim() !== '');
     const payload: CreateStandaloneSandboxInput = {
       connectionId: activeConnection.id,
@@ -582,7 +680,7 @@ export function CreateSandboxDialog({
             <p className="env-empty">{t('environments.create.signInEmpty')}</p>
           ) : (
             <ul className="env-signin-list" data-testid="sign-in-options">
-              {signInOptions.map(option => {
+              {signInOptions.filter(option => option.id !== SSH).map(option => {
                 const draft = signInDrafts[option.id] ?? {
                   selected: false,
                   readOnly: option.readOnlySufficient,
@@ -701,6 +799,14 @@ export function CreateSandboxDialog({
                   </li>
                 );
               })}
+              {signInOptions.some(option => option.id === SSH) && (
+                <SshSignInRow
+                  options={signInOptions.filter(option => option.id === SSH)}
+                  draft={signInDrafts[SSH] ?? { selected: false, readOnly: true }}
+                  busy={isBusy}
+                  onChange={draft => setSignInDrafts(current => ({ ...current, [SSH]: draft }))}
+                />
+              )}
             </ul>
           )}
         </fieldset>}

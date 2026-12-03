@@ -14,6 +14,7 @@
 //! Authorization is the caller's job. This module never returns relay tokens or
 //! enrollment secrets except through [`SandboxManager::enrollment_secret`].
 mod compose;
+pub mod ssh;
 
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 
@@ -262,7 +263,7 @@ impl SandboxManager {
             &connection,
             &input.extra_mounts,
             &input.sign_in_picks,
-            &crate::config::home_dir(),
+            &crate::environment::policy_home().unwrap_or_else(crate::config::home_dir),
         )?;
 
         let (standalone, enroll_secret) = validate_standalone_deployment(input)?;
@@ -367,7 +368,7 @@ impl SandboxManager {
             &connection,
             &input.extra_mounts,
             &input.sign_in_picks,
-            &crate::config::home_dir(),
+            &crate::environment::policy_home().unwrap_or_else(crate::config::home_dir),
         )?;
         let now = now();
         let dto = SandboxResourceDto {
@@ -463,9 +464,7 @@ impl SandboxManager {
         let mut bind_mounts = Vec::with_capacity(validated_extra.len() + expanded.mounts.len());
         let mut sign_in_env = BTreeMap::new();
         for mount in &expanded.mounts {
-            let source = Path::new(&mount.source);
-            self.environments
-                .validate_credential_source_policy(source)?;
+            self.environments.validate_sign_in_mount_policy(mount)?;
             bind_mounts.push(compose::SandboxBindMount {
                 source: mount.source.clone(),
                 target: mount.target.clone(),

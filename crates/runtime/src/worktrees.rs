@@ -134,7 +134,10 @@ fn git_options_input_hooks(
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_ASKPASS", "")
         .env("SSH_ASKPASS", "")
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
+        .env(
+            "GIT_SSH_COMMAND",
+            crate::sandbox::ssh::supervisor_git_ssh_command(),
+        )
         .stdin(input.map_or_else(Stdio::null, Stdio::from))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

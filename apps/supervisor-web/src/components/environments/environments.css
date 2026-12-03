@@ -380,6 +380,12 @@ body:has(.environment-confirmation-focus) > div:has(> [role='dialog'][aria-label
   font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11.5px;
   color: var(--theme-fg-soft); overflow-wrap: anywhere;
 }
+.env-signin-key { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; flex: 1 1 100%; min-width: 0; padding-left: 26px; }
+.env-signin-key > .path-chip { min-width: 0; max-width: 100%; }
+.env-signin-fingerprint {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: 11px;
+  color: var(--theme-fg-soft); overflow-wrap: anywhere;
+}
 
 @media (max-width: 639px) {
   .env-simple-limits-grid { grid-template-columns: minmax(0, 1fr); }

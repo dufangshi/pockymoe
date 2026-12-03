@@ -114,3 +114,43 @@ export const signInOptionsFixture = (): HarnessSignInOptionDto[] => [
     detail: 'Antigravity stores sign-in tokens in the OS keyring/Keychain.',
   },
 ];
+
+const sshOption = (name: string, overrides: Partial<HarnessSignInOptionDto> = {}): HarnessSignInOptionDto => ({
+  id: 'ssh',
+  name: 'SSH key',
+  installed: true,
+  supported: true,
+  available: true,
+  sourcePath: `/home/owner/.ssh/${name}`,
+  targetPath: '/credentials/ssh/id',
+  readOnlySufficient: true,
+  readOnlyMode: true,
+  readOnlyOptionAvailable: false,
+  readOnlySourcePath: `/home/owner/.ssh/${name}`,
+  readOnlyTargetPath: '/credentials/ssh/id',
+  environmentVariables: ['GIT_SSH_COMMAND'],
+  egressHosts: [],
+  inDefaultImage: true,
+  noteKey: 'sshKey',
+  detail: null,
+  keyPath: `/home/owner/.ssh/${name}`,
+  fingerprint: `SHA256:${name}Fingerprint0123456789abcdefABCDEF012345`,
+  ...overrides,
+});
+
+/** Two usable keys and one with loose permissions, as discovery lists them. */
+export const sshSignInOptionsFixture = (): HarnessSignInOptionDto[] => [
+  sshOption('id_ed25519'),
+  sshOption('id_ecdsa'),
+  sshOption('id_rsa', {
+    available: false,
+    noteKey: 'sshKeyUnusable',
+    readOnlySourcePath: null,
+    detail: 'the SSH key can be read by other users; run chmod 600 on it first',
+  }),
+];
+
+/** No key in ~/.ssh: one unavailable option. */
+export const sshMissingSignInOptionFixture = (): HarnessSignInOptionDto[] => [
+  sshOption('', { available: false, noteKey: 'sshKeyMissing', sourcePath: '/home/owner/.ssh', readOnlySourcePath: null, keyPath: null, fingerprint: null }),
+];
