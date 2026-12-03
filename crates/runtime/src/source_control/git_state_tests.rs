@@ -859,30 +859,34 @@ async fn a_limited_reach_probes_only_its_workspaces_and_profile_scans_ignore_att
     assert_eq!(repositories[0]["workspaceId"], json!(ids[0]));
     assert_eq!(mine["repositoriesTruncated"], false);
 
-    // A profile's tools run git without an attributes file of its own.
-    let fake = dir.path().join("fake-git");
-    std::fs::create_dir_all(&fake).unwrap();
-    let log = dir.path().join("git-runs");
-    std::fs::write(
-        fake.join("git"),
-        format!(
-            "#!/bin/sh\nprintf '%s|%s\\n' \"$*\" \"$GIT_ATTR_NOSYSTEM\" >> {}\n",
-            log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        fake.join("git"),
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
     let profile_tools = GitTools::for_profile(&bob);
-    for tools in [&profile_tools, &tools] {
-        let _ = run(tools, &fake.join("git"), &["status"], &bob.home, None).await;
+    // The fake git is a shell script, so this part runs only on Unix.
+    #[cfg(unix)]
+    {
+        // A profile's tools run git without an attributes file of its own.
+        let fake = dir.path().join("fake-git");
+        std::fs::create_dir_all(&fake).unwrap();
+        let log = dir.path().join("git-runs");
+        std::fs::write(
+            fake.join("git"),
+            format!(
+                "#!/bin/sh\nprintf '%s|%s\\n' \"$*\" \"$GIT_ATTR_NOSYSTEM\" >> {}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            fake.join("git"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        for tools in [&profile_tools, &tools] {
+            let _ = run(tools, &fake.join("git"), &["status"], &bob.home, None).await;
+        }
+        let runs = std::fs::read_to_string(&log).unwrap();
+        let lines: Vec<_> = runs.lines().collect();
+        assert_eq!(lines, ["status|1", "status|"], "{runs}");
     }
-    let runs = std::fs::read_to_string(&log).unwrap();
-    let lines: Vec<_> = runs.lines().collect();
-    assert_eq!(lines, ["status|1", "status|"], "{runs}");
     let attributes = "core.attributesFile=";
     assert!(git_config_args(&profile_tools).contains(&attributes));
     assert!(!git_config_args(&tools).contains(&attributes));
