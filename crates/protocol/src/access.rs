@@ -18,6 +18,12 @@ pub struct EffectiveAccess {
     /// after a merge, a project among the rows that matched. `None` for the
     /// owner, shares and grants.
     pub project_id: Option<String>,
+    /// The grantee keeps their own profile on this device (sign-ins, git
+    /// identity, keys; docs/account-key-trust.md#grant-values). Only a device
+    /// or workspace grant with `own_profile_shape` carries it; after a merge,
+    /// any matching row that carries it. Never the owner (whose profile is
+    /// implicit), a share or a project row.
+    pub own_profile: bool,
 }
 
 /// The values a share or grant stores. The relay refuses anything else when a
@@ -65,6 +71,23 @@ pub fn supported_grant_shape(scope: &str, workspace_scope: &str) -> bool {
     scope != "device" || workspace_scope == "all"
 }
 
+/// A grant may give its recipient their own profile only when it already lets
+/// them start and drive conversations: a `workspace` or `device` scope with
+/// `threadAccess: control` and `canCreateThreads`. Thread shares never can.
+/// Both the relay and the device refuse `ownProfile` on any other grant, and
+/// ignore it on a row stored without this check.
+pub fn own_profile_shape(scope: &str, thread_access: &str, can_create_threads: bool) -> bool {
+    matches!(scope, "workspace" | "device") && thread_access == "control" && can_create_threads
+}
+
+/// The caller-scoped profile routes (`/api/profile` and below). A route class
+/// of its own: the generic ACL refuses them for every share or grant, and the
+/// relay forwards them only for the owner and an `own_profile` grantee.
+pub fn profile_route(path: &str) -> bool {
+    let pathname = path.split('?').next().unwrap_or(path);
+    pathname == "/api/profile" || pathname.starts_with("/api/profile/")
+}
+
 pub fn owner_access() -> EffectiveAccess {
     EffectiveAccess {
         kind: "owner",
@@ -79,6 +102,7 @@ pub fn owner_access() -> EffectiveAccess {
         workspace_ids: Vec::new(),
         can_create_threads: true,
         project_id: None,
+        own_profile: false,
     }
 }
 
@@ -585,6 +609,7 @@ pub fn merge_access(
     };
     merged.can_create_threads = matching.iter().any(|grant| grant.can_create_threads);
     merged.project_id = matching.iter().find_map(|grant| grant.project_id.clone());
+    merged.own_profile = matching.iter().any(|grant| grant.own_profile);
     Some(merged)
 }
 
@@ -747,6 +772,7 @@ mod tests {
             share_id: None,
             can_create_threads: false,
             project_id: None,
+            own_profile: false,
         }
     }
     fn workspace_grant(thread_access: &str, workspace_access: &str) -> EffectiveAccess {
@@ -1380,6 +1406,118 @@ mod tests {
         assert_eq!(merged.thread_id.as_deref(), Some("child"));
         assert!(merge_access(false, None, &[], None, None).is_none());
     }
+    #[test]
+    fn own_profile_needs_a_workspace_or_device_grant_that_starts_conversations() {
+        for scope in ["workspace", "device"] {
+            assert!(own_profile_shape(scope, "control", true), "{scope}");
+            assert!(!own_profile_shape(scope, "control", false), "{scope}");
+            assert!(!own_profile_shape(scope, "read", true), "{scope}");
+        }
+        assert!(!own_profile_shape("thread", "control", true));
+        assert!(!own_profile_shape("owner", "control", true));
+        assert!(!own_profile_shape("Device", "control", true));
+    }
+
+    #[test]
+    fn merge_carries_own_profile_from_any_matching_grant_only() {
+        assert!(!owner_access().own_profile);
+        let mut profile = shared("device", "control", "write");
+        profile.can_create_threads = true;
+        profile.own_profile = true;
+        let read = shared("thread", "read", "none");
+        // The representative row is the thread grant; the flag still merges in.
+        let merged = merge_access(
+            false,
+            None,
+            &[read.clone(), profile.clone()],
+            Some("child"),
+            None,
+        )
+        .unwrap();
+        assert!(merged.own_profile);
+        assert!(
+            !merge_access(
+                false,
+                None,
+                std::slice::from_ref(&read),
+                Some("child"),
+                None
+            )
+            .unwrap()
+            .own_profile
+        );
+        // The owner has no person profile; a share that answers alone never carries one.
+        assert!(
+            !merge_access(true, None, &[profile.clone()], None, None)
+                .unwrap()
+                .own_profile
+        );
+        assert!(
+            !merge_access(
+                false,
+                Some(read.clone()),
+                &[profile.clone()],
+                Some("child"),
+                None
+            )
+            .unwrap()
+            .own_profile
+        );
+        // A workspace grant with its own profile reaches only its workspace.
+        let mut workspace = workspace_grant("control", "write");
+        workspace.can_create_threads = true;
+        workspace.own_profile = true;
+        let rows = [workspace];
+        let inside = effective_access_from_rows_in(
+            false,
+            &[],
+            &rows,
+            Some("t"),
+            None,
+            &[],
+            &["ws".to_string()],
+        )
+        .unwrap();
+        assert!(inside.own_profile);
+        assert!(effective_access_from_rows_in(
+            false,
+            &[],
+            &rows,
+            Some("t"),
+            None,
+            &[],
+            &["other".to_string()],
+        )
+        .is_none_or(|access| !access.own_profile));
+    }
+
+    #[test]
+    fn profile_routes_are_their_own_class() {
+        for path in [
+            "/api/profile",
+            "/api/profile/git-state",
+            "/api/profile/sign-in?x=1",
+        ] {
+            assert!(profile_route(path), "{path}");
+            assert!(!terminal_route(path), "{path}");
+            assert!(access_allows(&owner_access(), "GET", path), "{path}");
+            // The generic ACL refuses them for every grant, with or without the
+            // flag; the relay and the device authorize them as a route class.
+            let mut profile = shared("device", "control", "write");
+            profile.can_create_threads = true;
+            profile.own_profile = true;
+            assert!(!access_allows(&profile, "GET", path), "{path}");
+        }
+        for path in [
+            "/api/profiles",
+            "/api/profile-x",
+            "/api/threads/t/profile",
+            "/profile",
+        ] {
+            assert!(!profile_route(path), "{path}");
+        }
+    }
+
     #[test]
     fn row_matching_uses_only_three_provided_ancestors_and_scope() {
         let grant = shared("thread", "read", "none");

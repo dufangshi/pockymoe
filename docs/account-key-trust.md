@@ -1001,6 +1001,11 @@ Validation: a recipient key must hash to its ID and must not be the device's own
 key (`grantee_is_owner`); one recipient key maps to one user and public key across
 grants; device-scope grants need `workspaceScope: "all"`; workspace-scope grants
 need a `workspaceId`; shares are thread-scoped; at most 256 grants (`grant_limit`).
+A grant with `ownProfile` must be `version: 2` and have the
+[own-profile shape](#grant-values); every other grant is `version: 1`. A device
+from before profiles accepts only `version: 1`, so it refuses such a grant with
+`invalid_grant` instead of storing it without the field, and the owner's
+browser rolls the relay change back.
 
 ### Grant values
 
@@ -1015,6 +1020,7 @@ values a device accepts in a signed grant (`crates/protocol` access:
 | `workspaceAccess` | `none`, `read`, `write` | `none` |
 | `scope` (grants) | `thread`, `workspace`, `device` | `thread` |
 | `workspaceScope` (grants) | `all`, `selected`; a device grant only `all` | `all` |
+| `ownProfile` (grants) | `true` only on a `workspace` or `device` grant with `threadAccess: control` and `canCreateThreads: true`, for a protected device; `false` | `false` |
 | `expiresAt` | An RFC 3339 date and time with any offset, or `null` (no expiry; `null` in a `PATCH` clears it) | No expiry |
 
 Any other value answers 400 `bad_request` and changes nothing; a misspelled
@@ -1023,6 +1029,20 @@ workspaces has no projection for device lists, search or new threads, so both
 sides refuse it rather than widen it to every workspace. A row stored with that
 combination earlier gives no access at the relay or the device; the owner's only
 accepted edit for it sets `workspaceScope: "all"`.
+
+`ownProfile` gives the recipient their own profile on the device: their own
+harness sign-ins, git identity, SSH key and host token for the conversations they
+start (`access::own_profile_shape`). A profile is useless without starting
+conversations, so both sides refuse it on a thread share or on a grant without
+control and new conversations, and an edit that narrows such a grant must also
+send `ownProfile: false`. Only a protected device verifies who is acting, so the
+relay refuses it for a device without a certificate. A row stored with the flag
+but without that shape gives no profile at the relay or the device. The relay
+reports the flag on grant rows and in `/relay/access` (`ownProfile`), and forwards
+the caller-scoped `/api/profile` routes only for the owner and a recipient with a
+live `ownProfile` grant on that device; the device checks its signed grant again.
+A profile separates identity and billing; it is not a security boundary, because
+every profile's agents run as the device's operating-system user.
 
 The relay stores `expiresAt` as UTC with milliseconds
 (`2026-11-19T08:30:00.000Z`), the form of the current time it compares it with, so
@@ -1402,7 +1422,7 @@ encoded as raw 64-byte `r||s`. Public keys are B64 SPKI DER unless noted.
 | Browser certificate | `{version: 1, accountKeyId, browserId, publicKey, createdAt, signature}`; `browserId` must equal `B64(SHA256(publicKey))` |
 | Device certificate | `{version: 1, accountKeyId, deviceId, identityKey, createdAt, signature}` |
 | Revocation | `{version: 1, accountKeyId, kind: "browser" \| "device", subjectId, revokedAt, signature}` |
-| Grant | `{version: 1, grantId (B64 of 16 bytes), relayRef: {kind: "share" \| "grant", id}, grantee: {userId, label, accountKeyId, accountPublicKey}, scope: "thread" \| "workspace" \| "device", threadId, workspaceId, workspaceScope: "all" \| "selected", workspaceIds, threadAccess: "read" \| "control", workspaceAccess: "none" \| "read" \| "write", canCreateThreads, expiresAt}` |
+| Grant | `{version: 1 \| 2, grantId (B64 of 16 bytes), relayRef: {kind: "share" \| "grant", id}, grantee: {userId, label, accountKeyId, accountPublicKey}, scope: "thread" \| "workspace" \| "device", threadId, workspaceId, workspaceScope: "all" \| "selected", workspaceIds, threadAccess: "read" \| "control", workspaceAccess: "none" \| "read" \| "write", canCreateThreads, expiresAt, ownProfile?: true}`; `ownProfile` is present exactly when `version` is 2 ([grant values](#grant-values)) |
 
 ### Signing inputs
 
@@ -1442,7 +1462,7 @@ senders).
 
 | Endpoint | Auth | Body → response |
 | --- | --- | --- |
-| `GET …/transport/key?challenge=` | None | Key descriptor plus `trust: {bound, strict, accountKeyId, capabilities}` (`capabilities: ["remote-bind", "projects"]`: `remote-bind` when the next endpoint exists, `projects` when the project endpoints below exist) and `certificate` (or `null`); `challenge` is 8 to 128 characters of `[A-Za-z0-9_-]` |
+| `GET …/transport/key?challenge=` | None | Key descriptor plus `trust: {bound, strict, accountKeyId, capabilities}` (`capabilities: ["remote-bind", "projects", "profiles"]`: `remote-bind` when the next endpoint exists, `projects` when the project endpoints below exist, `profiles` when the device accepts `version: 2` grants with `ownProfile`) and `certificate` (or `null`); `challenge` is 8 to 128 characters of `[A-Za-z0-9_-]` |
 | `POST /api/transport/bind` | Encrypted, relay-forwarded owner | `{accountPublicKey, enrollSecret, webOrigin?}` → `{bound: true, accountKeyId, deviceId}`; 409 `already_bound`, 400 `invalid_bind`, 403 `owner_required` or `device_strict_mode` |
 | `POST /api/transport/browser` | Encrypted | Browser certificate, optionally with `memberships: [...]` → `{browserId, role: "owner" \| "grantee"}` |
 | `GET /api/transport/enrollment` | Encrypted | → `{deviceId, identityKey, accountKeyId, mac}` |
