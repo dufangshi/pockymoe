@@ -329,5 +329,5 @@ async fn terminate_descendants(parent: u32) -> Result<()> {
         }
     }
     #[cfg(not(target_os = "linux"))]
-    bail!("process cleanup requires Linux");
+    anyhow::bail!("process cleanup requires Linux");
 }
