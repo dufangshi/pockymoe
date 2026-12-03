@@ -569,3 +569,76 @@ async fn a_pinned_thread_launches_its_harness_in_the_profile_homes() {
         .values()
         .all(|value| !value.contains(home.to_str().unwrap())));
 }
+
+#[tokio::test]
+async fn starts_and_forks_run_in_the_thread_profile() {
+    let f = fixture(true);
+    f.s.ensure_profile(&bob()).unwrap();
+    let held =
+        f.s.create_thread_for_profile(f.input.clone(), Some("bob".into()))
+            .await
+            .unwrap();
+    let owner = f.s.create_thread(f.input.clone()).await.unwrap();
+    let seen = |op: &str| {
+        f.fake
+            .launch_profiles()
+            .into_iter()
+            .filter(|(o, _)| *o == op)
+            .map(|(_, p)| p)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(seen("start"), [Some("bob".to_string()), None]);
+    f.s.fork_thread(&held.id).await.unwrap();
+    f.s.fork_thread(&owner.id).await.unwrap();
+    assert_eq!(seen("fork"), [Some("bob".to_string()), None]);
+}
+
+#[tokio::test]
+async fn a_spawned_task_keeps_the_profile_it_was_started_in() {
+    let profile = crate::profile_launch::LaunchProfile {
+        user_id: "bob".into(),
+        home: "/p/home".into(),
+    };
+    let seen = crate::interaction::with_launch_profile(Some(profile), async {
+        tokio::spawn(crate::interaction::in_current_profile(async {
+            crate::interaction::launch_profile().map(|p| p.user_id)
+        }))
+        .await
+        .unwrap()
+    })
+    .await;
+    assert_eq!(seen.as_deref(), Some("bob"));
+}
+
+#[tokio::test]
+async fn an_unreadable_profile_fails_closed() {
+    let f = fixture(true);
+    f.s.ensure_profile(&bob()).unwrap();
+    let owner = f.s.create_thread(f.input.clone()).await.unwrap();
+    // The pin cannot be read.
+    f.s.db
+        .with(|c| {
+            c.execute_batch("ALTER TABLE threads RENAME COLUMN profile_user_id TO lost")?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(f.s.ensure_owner_host_allowed(&owner.id).is_err());
+    assert!(f.s.ensure_owner_connections_allowed(&owner.id).is_err());
+    assert!(f
+        .s
+        .with_thread_profile(Some(&owner.id), async { Ok(()) })
+        .await
+        .is_err());
+    let profile =
+        f.s.with_cli_context(&owner.id, async { crate::interaction::launch_profile() })
+            .await
+            .unwrap();
+    assert_eq!(profile, crate::profile_launch::LaunchProfile::unavailable());
+    assert!(profile.check().is_err());
+    f.s.db
+        .with(|c| {
+            c.execute_batch("ALTER TABLE threads RENAME COLUMN lost TO profile_user_id")?;
+            Ok(())
+        })
+        .unwrap();
+}

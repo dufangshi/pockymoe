@@ -172,6 +172,39 @@ async fn a_harness_in_a_profile_starts_with_its_homes_and_without_owner_credenti
     assert!(held["GIT_SSH_COMMAND"]
         .starts_with("ssh -F none -o IdentitiesOnly=yes -o IdentityAgent=none"));
     assert_eq!(held.get("HOME"), std::env::var("HOME").ok().as_ref());
+    // No keyring: no session bus, and a private runtime directory that exists.
+    assert_eq!(held["DBUS_SESSION_BUS_ADDRESS"], "disabled:");
+    let run = std::path::Path::new(&held["XDG_RUNTIME_DIR"]);
+    assert_eq!(run, home.parent().unwrap().join("run"));
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(run).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    // The profile's ssh shims come first on PATH.
+    assert_eq!(
+        std::env::split_paths(&held["PATH"]).next(),
+        Some(home.parent().unwrap().join("bin"))
+    );
+    // Codex keeps its tokens in files of the profile.
+    assert!(std::fs::read_to_string(home.join(".codex/config.toml"))
+        .unwrap()
+        .contains("mcp_oauth_credentials_store = \"file\""));
+    // Nothing outside the allowlist, the profile and what was passed.
+    for key in held.keys() {
+        assert!(
+            crate::profile_launch::inherited(key)
+                || extra.iter().any(|(k, _)| k == key)
+                || key == "CODEX_PATH"
+                || crate::profile_launch::launch(&bob(dir.path()), Some("codex"))
+                    .set
+                    .iter()
+                    .any(|(k, _)| k == key),
+            "{key} reached the profile's harness"
+        );
+    }
     assert_eq!(owners["GH_TOKEN"], "owner-token");
     assert_ne!(owners.get("CODEX_HOME"), held.get("CODEX_HOME"));
 }

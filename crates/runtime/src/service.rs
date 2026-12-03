@@ -4218,7 +4218,9 @@ impl Supervisor {
             rollback_count,
             reply: fork_reply(&detail.turns, &selected.turn_id),
         };
-        let forked = runtime.fork_session_at(&session, &point).await?;
+        let forked = self
+            .with_thread_profile(Some(id), runtime.fork_session_at(&session, &point))
+            .await?;
         let release_source = forked.release_source;
         let saved = self.persist_forked_thread(
             &detail,
@@ -4266,8 +4268,12 @@ impl Supervisor {
             }
             bail!("this harness does not support session/fork");
         }
-        let forked = runtime
-            .fork_session_at(&session, &crate::actor::ForkPoint::default())
+        let point = crate::actor::ForkPoint::default();
+        let forked = self
+            .with_thread_profile(
+                Some(&detail.thread.id),
+                runtime.fork_session_at(&session, &point),
+            )
             .await?;
         let release_source = forked.release_source;
         let saved = self.persist_forked_thread(detail, forked.session, 0, None, None)?;

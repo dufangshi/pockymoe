@@ -218,8 +218,13 @@ impl McpServer {
 }
 
 /// The servers for one session of `agent_id`. A registry that cannot be read
-/// yields none, so a broken file never blocks starting a thread.
-pub(crate) fn for_session(agent_id: &str, caps: &NegotiatedCaps) -> Value {
+/// yields none, so a broken file never blocks starting a thread. A session in
+/// a person's profile gets none: the device's servers carry the owner's
+/// headers and environment (docs/device-profiles.md).
+pub(crate) fn for_session(agent_id: &str, caps: &NegotiatedCaps, in_profile: bool) -> Value {
+    if in_profile {
+        return json!([]);
+    }
     match read() {
         Ok(registry) => Value::Array(
             registry
@@ -273,6 +278,28 @@ mod tests {
             mcp_http: http,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_profile_session_gets_none_of_the_device_servers() {
+        // The registry is process-wide; this is the only test that sets it.
+        let dir = tempfile::tempdir().unwrap();
+        configure(&dir.path().join("db.sqlite"));
+        upsert(McpServer {
+            name: "owner-files".into(),
+            transport: "stdio".into(),
+            command: "files-mcp".into(),
+            env: [("TOKEN".to_string(), "owner".to_string())].into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            for_session("codex", &caps(true), false)[0]["env"][0]["value"],
+            "owner"
+        );
+        assert_eq!(for_session("codex", &caps(true), true), json!([]));
+        remove("owner-files").unwrap();
     }
 
     #[test]

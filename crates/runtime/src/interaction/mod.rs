@@ -94,6 +94,10 @@ tokio::task_local! { static PROFILE: Option<crate::profile_launch::LaunchProfile
 pub fn launch_profile() -> Option<crate::profile_launch::LaunchProfile> {
     PROFILE.try_with(Clone::clone).ok().flatten()
 }
+/// Runs `future` in the current task's profile; for a task that is spawned.
+pub fn in_current_profile<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    PROFILE.scope(launch_profile(), future)
+}
 /// Runs `future` as if in a thread pinned to `profile`.
 pub async fn with_launch_profile<T>(
     profile: Option<crate::profile_launch::LaunchProfile>,
@@ -220,7 +224,13 @@ impl Supervisor {
                 .unwrap_or_default(),
         );
         let host = Some(self.environments.host_process_context(thread_id));
-        let profile = self.thread_launch_profile(thread_id);
+        // Fails closed: a profile that cannot be read launches nothing.
+        let profile = self
+            .thread_launch_profile(thread_id)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, thread_id, "could not read a thread's profile");
+                Some(crate::profile_launch::LaunchProfile::unavailable())
+            });
         crate::execution::host_process::scope(
             host,
             PROFILE.scope(profile, CLI_ENV.scope(env, future)),
@@ -235,7 +245,7 @@ impl Supervisor {
     pub(crate) fn thread_launch_profile(
         &self,
         thread_id: &str,
-    ) -> Option<crate::profile_launch::LaunchProfile> {
+    ) -> Result<Option<crate::profile_launch::LaunchProfile>> {
         let pending = self
             .interaction
             .pending_profiles
@@ -244,27 +254,35 @@ impl Supervisor {
             .get(thread_id)
             .cloned();
         let user_id = match pending {
-            Some(user_id) => user_id,
-            None => self
-                .db
-                .with(|c| {
-                    Ok(c.query_row(
-                        "SELECT profile_user_id FROM threads WHERE id=?1",
-                        [thread_id],
-                        |r| r.get::<_, Option<String>>(0),
-                    )
-                    .optional()?
-                    .flatten())
-                })
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, thread_id, "could not read a thread's profile");
-                    None
-                })?,
+            Some(user_id) => Some(user_id),
+            None => self.db.with(|c| {
+                Ok(c.query_row(
+                    "SELECT profile_user_id FROM threads WHERE id=?1",
+                    [thread_id],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+            })?,
         };
-        Some(crate::profile_launch::LaunchProfile {
+        Ok(user_id.map(|user_id| crate::profile_launch::LaunchProfile {
             home: self.profile_dir(&user_id).join("home"),
             user_id,
-        })
+        }))
+    }
+
+    /// Runs `future` in the profile of `thread` (the owner's for `None`),
+    /// for work on a thread's harness outside `with_cli_context`.
+    pub async fn with_thread_profile<T>(
+        &self,
+        thread: Option<&str>,
+        future: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let profile = match thread {
+            Some(thread) => self.thread_launch_profile(thread)?,
+            None => None,
+        };
+        PROFILE.scope(profile, future).await
     }
 
     /// Pins a thread being created to `profile` until its row records it.

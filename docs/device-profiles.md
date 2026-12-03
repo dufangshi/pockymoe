@@ -18,6 +18,14 @@ profile's credential files, and the reverse. Give a profile only to someone you
 would trust with your own sign-ins. A real boundary (an operating-system user or
 a container per profile) is not a goal of this feature.
 
+A profile launch keeps HOME, so whatever a tool finds in the owner's home files
+rather than in a variable or a home the profile sets is still the owner's and
+is shared with every profile. That includes `~/.netrc`, `~/.aws`, Google Cloud
+application-default credentials (`~/.config/gcloud`), `~/.npmrc`, `~/.docker`,
+`~/.kube`, cargo's credentials (`~/.cargo/credentials.toml`), glab's
+configuration, and other CLIs that read the owner's home. An agent that runs
+them uses the owner's sign-in.
+
 ## Who has one
 
 - The **owner** keeps the real HOME as the implicit owner profile. Nothing about
@@ -92,10 +100,13 @@ holder's next conversation starts an empty profile under the same name.
 ## Launching
 
 A thread's harness runs in the profile it is pinned to. Every thread operation
-that loads a harness (start, prompt, resume, fork) knows the thread's profile,
-and so does every `pockymoe` command an agent runs from the thread: the
-command inherits the harness's environment, and the device resolves the
-thread from its credential.
+that loads or forks a harness (start, prompt, resume, fork, rewind, and the
+background model probe it starts) runs in the thread's profile. A `pockymoe`
+command an agent runs from the thread inherits the harness's environment, and
+the device resolves the thread from its credential: the models `pockymoe
+models` lists and `pockymoe thread new` checks are the calling thread's
+profile's. If the device cannot read a thread's profile, nothing launches for
+it (`profile_unavailable`) and the owner-only checks below refuse.
 
 Profile launches run on **Linux only**, and only through ACP adapters:
 
@@ -115,9 +126,20 @@ back to the owner's sign-ins. Owner-profile threads are unaffected.
 
 ### Launch environment
 
-`h` is the profile's `home/`. A profile launch starts from the Supervisor's
-environment with HOME unchanged, so toolchains and caches stay shared, and sets
-each tool's own home variable instead:
+`h` is the profile's `home/` and `p` its directory (`h` is `p/home`). A profile
+launch does not inherit the Supervisor's environment. It keeps only these plain
+settings: `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LANGUAGE`,
+`LC_*`, `TERM`, `COLORTERM`, `TZ`, `TMPDIR`, `TMP`, `TEMP`, `LD_LIBRARY_PATH`,
+the proxy variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, `ALL_PROXY`, also
+lower-case), the CA bundle variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
+`NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`)
+and the toolchain homes (`CARGO_HOME`, `RUSTUP_HOME`, `RUSTUP_TOOLCHAIN`,
+`npm_config_cache`, `npm_config_prefix`, `GOPATH`, `GOMODCACHE`, `GOROOT`,
+`PNPM_HOME`, `NVM_DIR`, `VOLTA_HOME`, `BUN_INSTALL`, `JAVA_HOME`, `PYENV_ROOT`,
+`XDG_CACHE_HOME`). Everything else is dropped. Pockymoe then adds what it
+passes on purpose (the thread's `POCKYMOE_*` variables, a bound integration
+identity, the managed PATH, adapter settings) and the profile's own variables.
+HOME stays the owner's, so toolchains and caches stay shared:
 
 | Variable | Value |
 | --- | --- |
@@ -129,8 +151,18 @@ each tool's own home variable instead:
 | `OPENCODE_HOME` | `h/.local/share/opencode`; OpenCode also gets `XDG_DATA_HOME=h/.local/share`, `XDG_CONFIG_HOME=h/.config` and `XDG_STATE_HOME=h/.local/state` |
 | `GH_CONFIG_DIR` | `h/.config/gh` |
 | `GIT_CONFIG_GLOBAL` | `h/.gitconfig`; git reads neither `~/.gitconfig` nor the XDG file, so the owner's identity and credential helper are not used |
+| `GIT_CONFIG_NOSYSTEM` | `1`: nor the system file, which may hold a credential helper |
 | `GIT_SSH_COMMAND` | see below |
 | `GIT_TERMINAL_PROMPT`, `GH_PROMPT_DISABLED` | `0`, `1` |
+| `DBUS_SESSION_BUS_ADDRESS` | `disabled:`, so no tool reaches the OS keyring, which is the owner's |
+| `XDG_RUNTIME_DIR` | `p/run` (created `0700`), so nothing finds the owner's session bus at `$XDG_RUNTIME_DIR/bus` |
+| `PATH` | `p/bin` first, holding the profile's `ssh`, `scp` and `sftp` (below) |
+
+Before a Codex launch the profile's `h/.codex/config.toml` gets
+`cli_auth_credentials_store = "file"` and `mcp_oauth_credentials_store =
+"file"`, so its sign-in and MCP tokens are files of the profile, never keyring
+entries; the rest of the file is kept, and a file that is not valid TOML
+refuses the launch.
 
 Antigravity has no home variable, so its launch also sets `HOME=h` and
 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true` (its token is then a file under the
@@ -155,7 +187,15 @@ link placed in the profile) is left out. With no key, ssh fails to
 authenticate; it never uses the owner's agent. The owner's known_hosts is
 trusted read-only, and new hosts are recorded in the profile's.
 
-The launch removes the owner's ambient credentials: `SSH_AUTH_SOCK`,
+Plain `ssh`, and `scp`, `sftp` and `rsync` that run it, use the same rules:
+`p/bin/ssh` runs the device's ssh with `-F h/.ssh/config` (or `-F none` when
+the profile has none), `IdentitiesOnly`, `IdentityAgent=none`, the profile's
+keys and the same known_hosts; `p/bin/scp` and `p/bin/sftp` run the real ones
+with `-S p/bin/ssh`. The shims are written again at each launch. A program that
+names the real ssh by its full path bypasses them.
+
+As a second guard after the allowlist, the launch removes the owner's ambient
+credentials by name, even when a caller added one: `SSH_AUTH_SOCK`,
 `SSH_AGENT_PID`, `SSH_ASKPASS`, `GIT_ASKPASS`, `GH_TOKEN`, `GITHUB_TOKEN`,
 `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`, `GH_HOST`, `GITLAB_TOKEN`,
 `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`,
@@ -165,14 +205,18 @@ The launch removes the owner's ambient credentials: `SSH_AUTH_SOCK`,
 `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GEMINI_BASE_URL`,
 `GOOGLE_APPLICATION_CREDENTIALS`, `AGY_ADC_AUTH`, `XAI_API_KEY`,
 `DEEPSEEK_API_KEY` and `OPENROUTER_API_KEY`. The ACP terminals the harness
-opens get the same homes and the same removals. This list is best effort: it
-keeps the owner's billing out of a profile's runs by accident, and does not
+opens get the same allowlist, homes, shims and removals. This is best effort:
+it keeps the owner's billing out of a profile's runs by accident, and does not
 stop an agent from reading files ([not a security boundary](#not-a-security-boundary)).
 
 The owner's own machinery is never applied to a profile launch: the API
-connections and upstream settings (they configure the owner's harness homes),
-the Codex upstream directory, the native-OAuth switch and the owner's
-Antigravity sign-in settings. A profile's harness reads its own settings files.
+connections and upstream settings (they configure the owner's harness homes,
+and a change to them never restarts a profile's harness), the Codex upstream
+directory, the native-OAuth switch, the owner's Antigravity sign-in settings,
+and the device's MCP servers (`pockymoe mcp`), which carry the owner's
+headers and environment: a profile session gets no device MCP servers. A
+profile's harness reads its own settings files, including MCP servers
+configured in its own home.
 
 Harness health, sign-in errors, model lists and learned capabilities are kept
 per profile, and a live harness process serves only threads of its own profile.
@@ -181,9 +225,10 @@ per profile, and a live harness process serves only threads of its own profile.
 
 | Shared | Per profile | The owner's only |
 | --- | --- | --- |
-| Workspaces, repositories and worktrees | Harness homes, with their sessions and history | API connections, upstream settings and the model proxy |
-| Toolchains and caches (HOME is unchanged) | gh configuration, `.gitconfig`, SSH keys and known_hosts | Source-control host settings and tokens |
+| Workspaces, repositories and worktrees | Harness homes, with their sessions, history and own MCP servers | API connections, upstream settings and the model proxy |
+| Toolchains and caches (HOME is unchanged) | gh configuration, `.gitconfig`, SSH keys, ssh config and known_hosts | Source-control host settings and tokens |
 | Harness programs and managed installs | Harness health, sign-in errors and model lists | Native-OAuth switch, Antigravity sign-in settings |
+| Other files in the owner's HOME (`~/.netrc`, `~/.aws`, ...; see [Not a security boundary](#not-a-security-boundary)) | | The device's MCP servers |
 
 ### Owner host actions
 

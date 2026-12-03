@@ -272,15 +272,23 @@ impl AcpProcess {
         mpsc::Receiver<Value>,
         mpsc::Receiver<(i64, String, Value)>,
     )> {
-        let profile = crate::interaction::launch_profile().map(|profile| {
-            let env = crate::profile_launch::launch(&profile, harness);
-            (profile.user_id, Arc::new(env))
-        });
+        let profile = match crate::interaction::launch_profile() {
+            Some(profile) => {
+                crate::profile_launch::prepare(&profile, harness)?;
+                let env = crate::profile_launch::launch(&profile, harness);
+                Some((profile.user_id, Arc::new(env)))
+            }
+            None => None,
+        };
         let parsed = parse_spawn_command(command)?;
         let mut cmd = Command::new(&parsed.program);
         #[cfg(unix)]
         cmd.process_group(0);
         crate::child_process::hide_tokio(&mut cmd);
+        // A profile launch starts from the allowlisted environment only.
+        if let Some((_, env)) = &profile {
+            env.apply(&mut cmd);
+        }
         cmd.env("PATH", super::catalog::child_path());
         cmd.args(&parsed.args)
             .current_dir(cwd)
@@ -288,11 +296,6 @@ impl AcpProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some((_, env)) = &profile {
-            for (key, value) in &env.set {
-                cmd.env(key, value);
-            }
-        }
         if let Some((_, harness)) = extra_env
             .iter()
             .find(|(key, _)| *key == crate::upstreams::native::CLEAN_OAUTH_ENV)
@@ -312,12 +315,19 @@ impl AcpProcess {
         }
         // The owner's ambient credentials, after anything a caller added.
         if let Some((_, env)) = &profile {
-            for key in &env.remove {
-                cmd.env_remove(key);
-            }
+            env.remove_credentials(&mut cmd);
         }
         let cli_env = crate::interaction::launch_env();
         cmd.envs(cli_env.iter().cloned());
+        if let Some((_, env)) = &profile {
+            let path = cli_env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "PATH")
+                .map(|(_, path)| std::ffi::OsString::from(path))
+                .unwrap_or_else(super::catalog::child_path);
+            cmd.env("PATH", env.path(&path));
+        }
         let process_id = uuid::Uuid::new_v4().to_string();
         let mut child = crate::execution::host_process::spawn(&mut cmd, &process_id, true, false)
             .await

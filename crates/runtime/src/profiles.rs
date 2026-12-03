@@ -443,7 +443,7 @@ impl Supervisor {
     /// Refuses an action that would use the owner's host sign-in (source
     /// control) for a thread pinned to a person's profile.
     pub fn ensure_owner_host_allowed(&self, thread_id: &str) -> Result<()> {
-        if self.thread_launch_profile(thread_id).is_some() {
+        if self.thread_launch_profile(thread_id)?.is_some() {
             return Err(ProfileRefusal::host_unsupported().into());
         }
         Ok(())
@@ -452,7 +452,7 @@ impl Supervisor {
     /// Refuses the owner's connections and model keys (the model proxy) to a
     /// thread pinned to a person's profile.
     pub fn ensure_owner_connections_allowed(&self, thread_id: &str) -> Result<()> {
-        if self.thread_launch_profile(thread_id).is_some() {
+        if self.thread_launch_profile(thread_id)?.is_some() {
             return Err(ProfileRefusal::connection_refused().into());
         }
         Ok(())

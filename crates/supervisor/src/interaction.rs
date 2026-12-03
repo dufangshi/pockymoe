@@ -607,9 +607,14 @@ async fn run_as(
             } else {
                 state.config.workspace_root.to_string_lossy().into_owned()
             };
+            // Models as the calling thread's profile sees them.
+            let profile_thread = caller.as_deref().or(from);
             Ok(serde_json::to_value(
                 state
-                    .list_models(provider, input["agentId"].as_str(), Some(&cwd))
+                    .with_thread_profile(
+                        profile_thread,
+                        state.list_models(provider, input["agentId"].as_str(), Some(&cwd)),
+                    )
                     .await?,
             )?)
         }
@@ -692,8 +697,17 @@ async fn run_as(
                 }
             }
             let provider = create.provider.unwrap_or_else(|| state.default_provider());
+            // Validated against the models of the profile the new thread
+            // inherits from its creator.
+            let creator = create
+                .parent_thread_id
+                .clone()
+                .or_else(|| detached_from.clone());
             let models = state
-                .list_models(provider, create.agent_id.as_deref(), Some(&cwd))
+                .with_thread_profile(
+                    creator.as_deref(),
+                    state.list_models(provider, create.agent_id.as_deref(), Some(&cwd)),
+                )
                 .await?;
             let model = models
                 .iter()

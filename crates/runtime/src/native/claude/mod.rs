@@ -219,7 +219,11 @@ impl ClaudeRuntime {
             mcp_sse: true,
             ..Default::default()
         };
-        let servers = crate::acp::mcp_servers::for_session("claude", &caps);
+        let servers = crate::acp::mcp_servers::for_session(
+            "claude",
+            &caps,
+            crate::interaction::launch_profile().is_some(),
+        );
         let mut mcp = serde_json::Map::new();
         for s in servers.as_array().into_iter().flatten() {
             if let Some(name) = s["name"].as_str() {

@@ -448,7 +448,8 @@ impl AcpRuntime {
             return;
         }
         let (runtime, def, cwd) = (self.detached(), def.clone(), cwd.to_string());
-        tokio::spawn(async move {
+        // The probe runs in the profile of the session that asked for it.
+        tokio::spawn(crate::interaction::in_current_profile(async move {
             let probe = runtime
                 .spawn_session(
                     &def,
@@ -468,7 +469,7 @@ impl AcpRuntime {
             let _probe_process = StartupProcess(Some(live.process.clone()));
             runtime.visit_models(&def.id, &live, &unprobed).await;
             let _ = live.process.shutdown().await;
-        });
+        }));
     }
 
     fn agent_def(&self, agent_id: Option<&str>) -> Result<AcpAgentDef> {
@@ -700,14 +701,14 @@ impl AcpRuntime {
                 process
                     .request(
                         "session/load",
-                        json!({ "sessionId": existing, "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated), "_meta": load_meta }),
+                        json!({ "sessionId": existing, "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated, process.profile.is_some()), "_meta": load_meta }),
                     )
                     .await?
             } else if negotiated.resume {
                 process
                     .request(
                         "session/resume",
-                        json!({ "sessionId": existing, "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated), "_meta": load_meta }),
+                        json!({ "sessionId": existing, "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated, process.profile.is_some()), "_meta": load_meta }),
                     )
                     .await?
             } else {
@@ -724,7 +725,7 @@ impl AcpRuntime {
             process
                 .request(
                     "session/new",
-                    json!({ "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated), "_meta": meta }),
+                    json!({ "cwd": cwd, "mcpServers": super::mcp_servers::for_session(&def.id, &negotiated, process.profile.is_some()), "_meta": meta }),
                 )
                 .await?
         };
@@ -1390,7 +1391,7 @@ impl AcpRuntime {
                         json!({
                             "sessionId": live.session_id,
                             "cwd": live.cwd,
-                            "mcpServers": super::mcp_servers::for_session(&live.adapter_id, &live.negotiated),
+                            "mcpServers": super::mcp_servers::for_session(&live.adapter_id, &live.negotiated, process.profile.is_some()),
                             "_meta": meta
                         }),
                     )
@@ -1713,6 +1714,11 @@ impl AcpRuntime {
         let Some(live) = sessions.get_mut(key) else {
             return Ok(());
         };
+        // A profile's Grok never uses the owner's upstreams, so their catalog
+        // changes never restart it.
+        if live.process.profile.is_some() {
+            return Ok(());
+        }
         if live.upstream_revision.as_ref() == Some(&revision) {
             return Ok(());
         }
@@ -3970,13 +3976,13 @@ impl AgentRuntime for AcpRuntime {
                 let mut loaded = process
                     .request(
                         "session/load",
-                        json!({"sessionId":id, "cwd":cwd, "mcpServers":super::mcp_servers::for_session(&adapter_id, &negotiated)}),
+                        json!({"sessionId":id, "cwd":cwd, "mcpServers":super::mcp_servers::for_session(&adapter_id, &negotiated, process.profile.is_some())}),
                     )
                     .await?;
                 loaded["sessionId"] = json!(id);
                 loaded
             } else {
-                let mut params = json!({"sessionId":raw_session, "cwd":cwd, "mcpServers":super::mcp_servers::for_session(&adapter_id, &negotiated)});
+                let mut params = json!({"sessionId":raw_session, "cwd":cwd, "mcpServers":super::mcp_servers::for_session(&adapter_id, &negotiated, process.profile.is_some())});
                 if let Some(meta) = fork_meta {
                     params["_meta"] = meta;
                 }

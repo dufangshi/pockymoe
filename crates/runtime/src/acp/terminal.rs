@@ -65,8 +65,19 @@ impl AgentTerminals {
         }
         cmd.args(&parsed_args)
             .current_dir(&cwd)
-            .envs(env.iter().cloned())
-            .stdin(Stdio::null())
+            .envs(env.iter().cloned());
+        if let Some(profile) = profile {
+            profile.remove_credentials(&mut cmd);
+            let path = env
+                .iter()
+                .rev()
+                .find(|(key, _)| key == "PATH")
+                .map(|(_, path)| std::ffi::OsString::from(path))
+                .or_else(|| std::env::var_os("PATH"))
+                .unwrap_or_default();
+            cmd.env("PATH", profile.path(&path));
+        }
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);

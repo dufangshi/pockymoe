@@ -76,7 +76,9 @@ impl Supervisor {
                     HarnessLoadReason::Fork,
                 )
                 .await?;
-            let rollback = runtime.rewind_session(&session, count).await;
+            let rollback = self
+                .with_thread_profile(Some(&thread.id), runtime.rewind_session(&session, count))
+                .await;
             if let Err(error) = &rollback {
                 ensure!(error.to_string().contains("unsupported_rewind"), "{error}");
             }
@@ -86,13 +88,14 @@ impl Supervisor {
                 let reply = selected
                     .checked_sub(1)
                     .and_then(|i| fork_reply(&detail.turns, &options[i].turn_id));
-                let fork = runtime
-                    .fork_session_at(
-                        &session,
-                        &crate::actor::ForkPoint {
-                            rollback_count: count,
-                            reply,
-                        },
+                let point = crate::actor::ForkPoint {
+                    rollback_count: count,
+                    reply,
+                };
+                let fork = self
+                    .with_thread_profile(
+                        Some(&thread.id),
+                        runtime.fork_session_at(&session, &point),
                     )
                     .await;
                 match fork {
