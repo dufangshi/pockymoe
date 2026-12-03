@@ -146,8 +146,7 @@ pockymoe thread create --detach --title 'Nightly release check' --kind task   --
 - You cannot `stop`, `unqueue`, `close` or `delete` it; you can still read it, wait for
   it and send it work. `--notify-on-complete` sends its result to your inbox.
 - Workspace is yours unless `--workspace`. It starts `guarded` unless you pass
-  `--approval-mode`; it does not inherit yours. From an isolated environment it is
-  refused: create a child instead.
+  `--approval-mode`; it does not inherit yours.
 - No `--name` (names live in a lineage): address it by the returned thread id.
   `--role` and `--worktree` work as for a delegate.
 - Your lineage may create 10 per hour; a lineage started with `--detach` cannot detach

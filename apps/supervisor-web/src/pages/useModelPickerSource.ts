@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ModelOptionDto, ThreadDto } from '@pockymoe/shared';
 import { agentDisplayName, modelFactsFromCatalog, threadAgentKey, type ComposerModelPickerSource, type HandoffSummary } from '@pockymoe/thread-ui';
 import { deviceRequest, interruptThread } from '../lib/api';
-import { fetchThreadEnvironment } from '../lib/environmentApi';
 import type { ModelPricingCatalog } from '../lib/modelPricingApi';
 
 /** How long a listed agent's models are reused before the picker asks again. */
@@ -42,8 +41,7 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
   }, [canSwitch, deviceId]);
   const catalog = pricing && pricing.deviceId === deviceId ? pricing.catalog : null;
 
-  // A pane without the page's agent list reads it, but only for a thread on the
-  // host: an isolated thread's environment cannot run the host's agents.
+  // A pane without the page's agent list reads the device's agents itself.
   const [ownAgents, setOwnAgents] = useState<{ key: string; agents: ModelOptionDto[] }>();
   const ownKey = `${deviceId ?? 'local'}\u0000${thread?.id ?? ''}`;
   // ACP threads, and threads from before 0.14 that were created on the Codex or
@@ -56,12 +54,8 @@ export function useModelPickerSource({ thread, deviceId, cwd, agentOptions, canS
   useEffect(() => {
     if (!readOwn || !thread?.id) return;
     let active = true;
-    const threadId = thread.id;
-    void fetchThreadEnvironment(threadId, deviceId)
-      .then((binding) => binding.environment === null
-        ? deviceRequest<ModelOptionDto[]>(deviceId, 'api/agent-runtimes/acp/agents', { cache: 'no-store' })
-        : [])
-      .catch(() => [])
+    void deviceRequest<ModelOptionDto[]>(deviceId, 'api/agent-runtimes/acp/agents', { cache: 'no-store' })
+      .catch(() => [] as ModelOptionDto[])
       .then((agents) => { if (active) setOwnAgents({ key: ownKey, agents }); });
     return () => { active = false; };
   }, [readOwn, ownKey, thread?.id, deviceId]);

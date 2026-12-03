@@ -216,8 +216,8 @@ and stores the OAuth token with `0600` permissions in
 read the OS keyring, turning it on while signed in via keyring requires a
 one-time sign-in; Pockymoe never reads or copies keyring entries. It shows where
 the sign-in lives (`keyring`, `file`, `both`, or `none`) using file metadata and
-`agy models`, lets isolated environments mount the file read-only
-([Environments](environments.md)), and warns (`envVarIgnored` /
+`agy models`, lets persistent sandboxes mount the file read-only
+([persistent sandboxes](environments.md#host-directories-and-sign-ins)), and warns (`envVarIgnored` /
 `fileStorageIgnored`) if a sign-in succeeds without creating the token file.
 
 DeepSeek Harness and a custom ACP agent have no sign-in command; they get no
@@ -229,7 +229,7 @@ The endpoint is `POST /api/shells/sign-in` with only `{agentId, cols, rows}`; a
 command line from the client is refused. It is a terminal route, so only the
 device owner reaches it (no share or grant, and never a scoped agent interface),
 and it needs a device with a Web terminal (not Windows). The terminal belongs to
-no thread and no isolated environment, uses the ordinary terminal stream, and
+no thread, uses the ordinary terminal stream, and
 one sign-in per harness is open at a time: a new one ends the previous. Its
 output is not logged or sent anywhere but the terminal stream. When the command
 exits, or the window closes and ends it, the device checks the harness again

@@ -222,7 +222,6 @@ struct LiveShell {
     thread_id: String,
     /// The harness a sign-in terminal signs in; such a terminal belongs to no thread.
     sign_in: Option<String>,
-    execution: Option<pockymoe_runtime::execution::ExecutionContext>,
     host_receipt: Option<std::path::PathBuf>,
     workspace_id: String,
     cwd: String,
@@ -289,7 +288,7 @@ impl ShellHub {
         self.spawn(thread_id, workspace_id, cwd, cols, rows, label, None, None)
     }
 
-    /// A terminal on this device, outside any thread or isolated environment,
+    /// A terminal on this device, outside any thread,
     /// that runs a harness's sign-in command and ends with it. One per harness:
     /// a new one replaces a sign-in left open elsewhere. `on_exit` runs once the
     /// process has ended, whether it exited or was terminated.
@@ -301,10 +300,6 @@ impl ShellHub {
         rows: u16,
         on_exit: Box<dyn FnOnce() + Send>,
     ) -> Result<(String, Value)> {
-        anyhow::ensure!(
-            pockymoe_runtime::execution::current().is_none(),
-            "A sign-in terminal runs on the device, not in an isolated environment"
-        );
         let open = self
             .inner
             .lock()
@@ -340,12 +335,7 @@ impl ShellHub {
             pixel_height: 0,
         })?;
         let id = Uuid::new_v4().to_string();
-        let execution = pockymoe_runtime::execution::current();
-        let guardian = if execution.is_none() {
-            pockymoe_runtime::execution::host_process::terminal(&id)?
-        } else {
-            None
-        };
+        let guardian = pockymoe_runtime::execution::host_process::terminal(&id)?;
         let sign_in = program.as_ref().map(|program| program.sign_in.clone());
         let mut program_env = Vec::new();
         let mut program_env_remove = Vec::new();
@@ -355,32 +345,9 @@ impl ShellHub {
             program_env = program.env;
             program_env_remove = program.env_remove;
             command
-        } else if let Some(context) = &execution {
-            let env = context.checked()?;
-            let docker = context.std_docker()?;
-            let mut cmd = CommandBuilder::new(docker.get_program());
-            cmd.args(docker.get_args());
-            cmd.env_clear();
-            cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
-            cmd.args(["exec", "-it", "-w", cwd]);
-            for (key, value) in context.launch_env() {
-                cmd.args(["-e", &format!("{key}={value}")]);
-            }
-            cmd.arg(
-                env.container_id
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("environment container missing"))?,
-            );
-            cmd.args([
-                "/opt/pockymoe/bin/pockymoe",
-                "environment-worker",
-                "shell",
-                &id,
-            ]);
-            cmd
         } else if let Some((exe, path)) = &guardian {
             let mut command = CommandBuilder::new(exe);
-            command.args(["environment-worker", "host-shell", &id, &default_shell()]);
+            command.args(["host-guardian", "shell", &id, &default_shell()]);
             command.env("POCKYMOE_HOST_PROCESS_RECEIPT", path);
             command
         } else {
@@ -390,12 +357,10 @@ impl ShellHub {
         for key in pockymoe_runtime::supervisor_secret_env() {
             cmd.env_remove(key);
         }
-        if execution.is_none() {
-            cmd.cwd(cwd);
-            terminal_env(&mut cmd, |name| std::env::var_os(name));
-            // `codex`, `claude` and their Node right after a first install.
-            cmd.env("PATH", pockymoe_runtime::acp::child_path());
-        }
+        cmd.cwd(cwd);
+        terminal_env(&mut cmd, |name| std::env::var_os(name));
+        // `codex`, `claude` and their Node right after a first install.
+        cmd.env("PATH", pockymoe_runtime::acp::child_path());
         for key in program_env_remove {
             cmd.env_remove(key);
         }
@@ -436,7 +401,6 @@ impl ShellHub {
             last_activity_at: None,
         }));
         let output_metadata = metadata.clone();
-        let output_execution = execution.clone();
         let read_output = move || {
             let mut buf = [0u8; 4096];
             let mut pending = Vec::new();
@@ -444,12 +408,6 @@ impl ShellHub {
                 match reader.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if output_execution
-                            .as_ref()
-                            .is_some_and(|context| context.checked().is_err())
-                        {
-                            break;
-                        }
                         output_counters
                             .pty_bytes_read
                             .fetch_add(n as u64, Ordering::Relaxed);
@@ -501,9 +459,6 @@ impl ShellHub {
             // no longer lists as running, reap it, and tell attached viewers.
             let removed = hub_state.lock().unwrap().shells.remove(&output_id);
             if let Some(shell) = removed {
-                if let Some(context) = &shell.execution {
-                    let _ = context.kill_sync(&output_id);
-                }
                 if let Some(path) = &shell.host_receipt {
                     let _ = pockymoe_runtime::execution::host_process::stop_terminal(path);
                 }
@@ -545,7 +500,6 @@ impl ShellHub {
                 master: Mutex::new(pair.master),
                 child: Mutex::new(child),
                 output: output_tx,
-                execution,
                 host_receipt,
                 thread_id: thread_id.into(),
                 sign_in,
@@ -569,9 +523,6 @@ impl ShellHub {
             .shells
             .get(id)
             .ok_or_else(|| anyhow!("shell not found"))?;
-        if let Some(context) = &shell.execution {
-            context.checked()?;
-        }
         shell.writer.lock().unwrap().write_all(data.as_bytes())?;
         let now = now_rfc3339();
         let mut metadata = shell.metadata.lock().unwrap();
@@ -586,9 +537,6 @@ impl ShellHub {
             .shells
             .get(id)
             .ok_or_else(|| anyhow!("shell not found"))?;
-        if let Some(context) = &shell.execution {
-            context.checked()?;
-        }
         shell.master.lock().unwrap().resize(PtySize {
             rows,
             cols,
@@ -628,10 +576,6 @@ impl ShellHub {
             .shells
             .remove(id)
             .ok_or_else(|| anyhow!("shell not found"))?;
-        let cleanup = shell
-            .execution
-            .as_ref()
-            .map(|context| context.kill_sync(id));
         if let Some(path) = &shell.host_receipt {
             pockymoe_runtime::execution::host_process::stop_terminal(path)?;
         }
@@ -643,33 +587,9 @@ impl ShellHub {
         let mut terminated = Self::shell_value(&shell, id);
         terminated["status"] = json!("exited");
         terminated["updatedAt"] = json!(now_rfc3339());
-        if let Some(result) = cleanup {
-            result?;
-        }
         Ok(terminated)
     }
 
-    pub fn terminate_thread(&self, thread: &str) {
-        let _ = self.terminate_thread_checked(thread);
-    }
-
-    pub fn terminate_thread_checked(&self, thread: &str) -> Result<()> {
-        let ids = self
-            .inner
-            .lock()
-            .unwrap()
-            .shells
-            .iter()
-            .filter(|(_, s)| s.thread_id == thread)
-            .map(|(id, _)| id.clone())
-            .collect::<Vec<_>>();
-        let mut failed = false;
-        for id in ids {
-            failed |= self.terminate(&id).is_err();
-        }
-        anyhow::ensure!(!failed, "thread terminal cleanup could not be confirmed");
-        Ok(())
-    }
     pub fn list_for_thread(&self, thread_id: &str) -> Vec<Value> {
         let hub = self.inner.lock().unwrap();
         hub.shells
@@ -691,9 +611,6 @@ impl ShellHub {
             .shells
             .get(id)
             .ok_or_else(|| anyhow!("shell not found"))?;
-        if let Some(context) = &shell.execution {
-            context.checked()?;
-        }
         let replay = shell.replay.lock().unwrap();
         let receiver = shell.output.subscribe();
         let diagnostics = ShellDiagnostics {
@@ -729,9 +646,6 @@ impl ShellHub {
             .shells
             .get(id)
             .ok_or_else(|| anyhow!("shell not found"))?;
-        if let Some(context) = &shell.execution {
-            context.checked()?;
-        }
         let replay = shell.replay.lock().unwrap();
         Ok((replay.snapshot(), replay.seq))
     }
@@ -787,9 +701,6 @@ impl ShellHub {
             .shells
             .get(id)
             .ok_or_else(|| anyhow!("shell not found"))?;
-        if let Some(context) = &shell.execution {
-            context.checked()?;
-        }
         Ok(Self::shell_value(shell, id))
     }
 
@@ -847,11 +758,6 @@ impl LiveShell {
 
     #[cfg(unix)]
     fn command_running(&self) -> Option<bool> {
-        if self.execution.is_some() {
-            // `docker exec` owns the local terminal; the container's shell is
-            // out of reach, so the caller must assume a command may be running.
-            return None;
-        }
         let foreground = self.master.lock().unwrap().process_group_leader()?;
         let child = i32::try_from(self.child.lock().unwrap().process_id()?).ok()?;
         if foreground == child {

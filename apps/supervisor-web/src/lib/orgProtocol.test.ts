@@ -228,6 +228,21 @@ describe('provisioners and sandboxes', () => {
     expect(org.sandboxRevoked([{ ...byAssignee, orgId: o.channel.record.projectA }], r1.orgId, sandboxId)).toBe(false);
   });
 
+  it('signs the privilege profile and TUN flag after the image, both or neither, never TUN when locked', async () => {
+    const c = await chain();
+    const admin = await signerOf('admin2');
+    const withSpec = (extra: Partial<org.SandboxSpec>) => org.signSandboxRecord(admin, { ...sb[0], spec: { ...sb[0].spec!, ...extra } });
+    const tun = await withSpec({ profile: 'standard', allowTun: true });
+    // The same signing input as sandbox_signing_input in org.rs: the two lines follow the image.
+    expect(org.orgInputs.sandbox(tun)).toContain(`\n${sb[0].spec!.image}\nstandard\ntrue\n`);
+    expect(org.orgInputs.sandbox(sb[0])).not.toMatch(/\n(standard|locked)\n(true|false)\n/);
+    expect(await code(org.verifySandboxRecordIn(c, tun, 'new', now))).toBe('ok');
+    expect(await code(org.verifySandboxRecordIn(c, await withSpec({ profile: 'locked', allowTun: false }), 'new', now))).toBe('ok');
+    expect(await code(org.verifySandboxRecordIn(c, await withSpec({ profile: 'locked', allowTun: true }), 'new', now))).toBe('org_record_invalid');
+    expect(await code(org.verifySandboxRecordIn(c, await withSpec({ profile: 'standard' }), 'new', now))).toBe('org_record_invalid');
+    expect(await code(org.verifySandboxRecordIn(c, await withSpec({ allowTun: false }), 'new', now))).toBe('org_record_invalid');
+  });
+
   it('hand-offs follow their predecessor and are capped', async () => {
     const c = await chain();
     const back = await org.handOffSandbox(await signerOf('outsider'), sb[1], keyOf('member'), 1);

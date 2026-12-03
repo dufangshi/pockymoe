@@ -105,6 +105,8 @@ fn record(assignee: &str, signer: &str, device: &str, provisioner: Option<&str>)
             pids: 4096,
             nofile: 65536,
             image: IMAGE.into(),
+            profile: None,
+            allow_tun: None,
         }),
         keep_workspace: false,
         issued_at: T0 + 200,
@@ -1683,4 +1685,92 @@ async fn an_admin_fresh_revision_then_a_keeping_hand_off_still_starts_fresh() {
     lab.deliver("rcd_dave", Some(&to_dave)).unwrap();
     lab.wait_assignee("dave").await;
     assert!(work_removed(&lab), "bob's repositories do not reach dave");
+}
+
+#[tokio::test]
+async fn org_sandbox_profile_and_tun_propagate_to_compose_and_standalone_http_api_is_owner_only() {
+    let lab = Lab::new().await;
+    assert_eq!(lab.designate().await.0, 200);
+    let (admin, status) = lab.browser("admin2").await;
+    assert_eq!(status, 200);
+
+    // Org sandbox with standard profile + allowTun flows into Dokploy Compose.
+    let mut rec = record("bob", "admin2", SANDBOX_DEVICE, Some(DEVICE));
+    if let Some(spec) = &mut rec.spec {
+        spec.profile = Some(SandboxPrivilegeProfile::Standard);
+        spec.allow_tun = Some(true);
+    }
+    rec.signature = sign("admin2", &org::sandbox_signing_input(&rec));
+    let (status, body) = lab.create(&admin, &rec).await;
+    assert_eq!(status, 200, "{body}");
+    lab.deliver(TOKEN, None).unwrap();
+    lab.wait(SandboxResourceState::Running).await;
+    let compose = lab.fixture.lock().unwrap().compose.clone().unwrap();
+    let yaml = compose["composeFile"].as_str().unwrap();
+    assert!(yaml.contains("NET_ADMIN"), "{yaml}");
+    assert!(yaml.contains("/dev/net/tun:/dev/net/tun"), "{yaml}");
+    assert!(yaml.contains("SETUID"), "{yaml}");
+    assert!(!yaml.contains("no-new-privileges"), "{yaml}");
+
+    // Non-owner org admin cannot request host mounts on org sandbox create.
+    let (status, body) = lab
+        .call(
+            &admin,
+            "POST",
+            "/api/transport/sandboxes",
+            json!({
+                "record": rec,
+                "relayUrl": "wss://relay.example",
+                "signInPicks": [{"harness": "claude"}]
+            }),
+        )
+        .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], "owner_required");
+
+    // Non-owner cannot reach standalone sandbox management HTTP routes.
+    let (status, body) = lab.call(&admin, "GET", "/api/sandboxes", json!({})).await;
+    assert_eq!(status, 403, "{body}");
+
+    // Owner can create, start, stop, rebuild, and delete a standalone persistent sandbox (no org!).
+    let (status, created) = owner_call(
+        &lab.env,
+        "POST",
+        "/api/sandboxes",
+        json!({
+            "connectionId": lab.connection,
+            "name": "my-dev-box",
+            "size": "small",
+            "image": IMAGE,
+            "profile": "standard",
+            "allowTun": false,
+            "start": true
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(created["kind"], "standalone");
+    assert_eq!(created["state"], "running");
+    assert_eq!(created["profile"], "standard");
+    let id = created["id"].as_str().unwrap().to_string();
+
+    let (status, stopped) = owner_call(
+        &lab.env,
+        "POST",
+        &format!("/api/sandboxes/{id}/stop"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{stopped}");
+    assert_eq!(stopped["state"], "stopped");
+
+    let (status, deleted) = owner_call(
+        &lab.env,
+        "DELETE",
+        &format!("/api/sandboxes/{id}"),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{deleted}");
+    assert_eq!(deleted["state"], "deleted");
 }

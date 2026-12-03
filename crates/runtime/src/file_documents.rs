@@ -2,7 +2,7 @@
 //! The process gate covers managed writers. Native shell/IDE writers do not
 //! cooperate: the last version check + rename is deliberately NOT an OS CAS.
 use crate::Supervisor;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{bail, ensure, Result};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -346,14 +346,6 @@ impl Supervisor {
     }
     pub fn file_capabilities(&self, workspace: &str) -> Result<Value> {
         let ws = self.get_workspace(workspace)?;
-        if let Some(value) = crate::execution::file_request(
-            "fileCapabilities",
-            Path::new(&ws.abs_path),
-            "",
-            json!({}),
-        )? {
-            return Ok(value);
-        }
         Ok(
             json!({"workspaceRevision":root_revision(Path::new(&ws.abs_path))?,"conditionalSave":cfg!(target_os="linux"),"documentRead":cfg!(unix),"textRangeRead":false,"maxEditableBytes":MAX_BYTES,"maxEditableLines":MAX_LINES}),
         )
@@ -361,11 +353,6 @@ impl Supervisor {
     pub fn file_document(&self, workspace: &str, path: &str) -> Result<Document> {
         ensure!(cfg!(unix), "unsupportedPlatform");
         let ws = self.get_workspace(workspace)?;
-        if let Some(value) =
-            crate::execution::file_request("document", Path::new(&ws.abs_path), path, json!({}))?
-        {
-            return Ok(serde_json::from_value(value)?);
-        }
         Ok(read_document(Path::new(&ws.abs_path), path)?.0)
     }
     pub fn file_operation(&self, actor: &str, workspace: &str, operation: &str) -> Result<Value> {
@@ -421,22 +408,11 @@ impl Supervisor {
             ensure!(count < 256 && bytes + ((MAX_BYTES * 10) as i64) < 32*1024*1024, "saveJournalFull");
             conn.execute("INSERT INTO file_save_operations(actor,workspace_id,workspace_revision,operation_id,input_digest,result,created_at) VALUES(?1,?2,?3,?4,?5,?6,unixepoch())",params![actor,workspace,revision,input.operation_id,digest,uncertain.to_string()])?; Ok(())
         })?;
-        let attempt = if let Some(context) = crate::execution::current() {
-            let _ = context;
-            crate::execution::file_request(
-                "saveDocument",
-                root,
-                &input.path,
-                json!({"input":input}),
-            )
-            .and_then(|v| v.context("environment missing"))
-        } else {
-            self.commit_document(root, &input, actor, workspace)
-        };
+        let attempt = self.commit_document(root, &input, actor, workspace);
         let result = match attempt {
             Ok(v) => v,
             Err(e) => {
-                json!({"status":if crate::execution::current().is_some(){"uncertain"}else{"failedBeforeWrite"},"code":"documentRejected","message":e.to_string(),"operationId":input.operation_id,"draftRevision":input.draft_revision,"path":input.path})
+                json!({"status":"failedBeforeWrite","code":"documentRejected","message":e.to_string(),"operationId":input.operation_id,"draftRevision":input.draft_revision,"path":input.path})
             }
         };
         // If receipt persistence fails after replacement, leave durable uncertain intent.
@@ -457,12 +433,6 @@ impl Supervisor {
 }
 
 fn execution_revision(root: &Path) -> Result<String> {
-    if let Some(value) = crate::execution::file_request("fileCapabilities", root, "", json!({}))? {
-        return Ok(value["workspaceRevision"]
-            .as_str()
-            .context("invalid workspace revision")?
-            .into());
-    }
     root_revision(root)
 }
 pub(crate) fn commit_document_io(

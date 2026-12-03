@@ -9,7 +9,6 @@ const REASONS: Record<string, TranslationKey> = {
   panel_not_installed: 'workbench.webPanelNotInstalled',
   panel_installing: 'workbench.webPanelInstalling',
   panel_disabled: 'workbench.webPanelDisabled',
-  panel_environment: 'workbench.webPanelEnvironment',
   panel_needs_relay: 'workbench.webPanelNeedsRelay',
 };
 /** Gateway answers that mean the service or its mapping went away: open again. */

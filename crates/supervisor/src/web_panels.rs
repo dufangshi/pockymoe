@@ -109,17 +109,6 @@ pub(crate) async fn open_panel(
             format!("{} is turned off for this thread.", panel.label),
         ));
     }
-    // A panel's service runs on the device, not inside a thread's isolated
-    // environment, where the thread's files and processes are.
-    if state.execution_context(thread)?.is_some() {
-        return Err(unavailable(
-            "panel_environment",
-            format!(
-                "{} is not available in threads that run in an isolated environment.",
-                panel.label
-            ),
-        ));
-    }
     if !state.host_capabilities.previews || state.config.relay_server_url.is_none() {
         return Err(unavailable(
             "panel_needs_relay",

@@ -29,9 +29,9 @@ use pockymoe_protocol::{
         OrgAccount, OrgError, OrgRevocation, ProjectAccess, ProvisionerDelegation, RevocationKind,
         Revocations, SandboxRecord, SandboxUpdate, VerifiedChain,
     },
-    CreateSandboxResourceRequest, EnvironmentLimitsDto, ReassignSandboxResourceRequest,
-    RebuildSandboxResourceRequest, SandboxDeploymentInput, SandboxResourceDto,
-    SandboxResourceState,
+    CreateSandboxResourceRequest, EnvironmentLimitsDto, ExtraMountSpec,
+    ReassignSandboxResourceRequest, RebuildSandboxResourceRequest, SandboxDeploymentInput,
+    SandboxPrivilegeProfile, SandboxResourceDto, SandboxResourceState, SignInPickSpec,
 };
 use pockymoe_runtime::Supervisor;
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
@@ -63,7 +63,9 @@ fn encode_record(r: &SandboxRecord) -> Result<String> {
     Ok(B64.encode(serde_json::to_vec(r)?))
 }
 
-fn limits_of(r: &SandboxRecord) -> Result<(EnvironmentLimitsDto, String)> {
+fn limits_of(
+    r: &SandboxRecord,
+) -> Result<(EnvironmentLimitsDto, String, SandboxPrivilegeProfile, bool)> {
     let spec = r
         .spec
         .as_ref()
@@ -76,6 +78,8 @@ fn limits_of(r: &SandboxRecord) -> Result<(EnvironmentLimitsDto, String)> {
             nofile: spec.nofile,
         },
         spec.image.clone(),
+        spec.effective_profile(),
+        spec.effective_allow_tun(),
     ))
 }
 
@@ -106,15 +110,49 @@ fn record_image_ok(allowed: &[String], r: &SandboxRecord) -> bool {
     r.spec.as_ref().is_none_or(|s| image_ok(allowed, &s.image))
 }
 
-/// The limits and image to deploy for `head`, refusing an image the owner did
-/// not allow.
-fn deployable(state: &Supervisor, head: &SandboxRecord) -> Result<(EnvironmentLimitsDto, String)> {
-    let (limits, image) = limits_of(head)?;
+/// The limits, image, privilege profile, and TUN flag to deploy for `head`,
+/// refusing an image the owner did not allow.
+fn deployable(
+    state: &Supervisor,
+    head: &SandboxRecord,
+) -> Result<(EnvironmentLimitsDto, String, SandboxPrivilegeProfile, bool)> {
+    let (limits, image, profile, allow_tun) = limits_of(head)?;
     anyhow::ensure!(
         image_ok(&allowed_images(state), &image),
         "the sandbox image is not allowed on this provisioner"
     );
-    Ok((limits, image))
+    Ok((limits, image, profile, allow_tun))
+}
+
+#[derive(Default, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrgHostMounts {
+    #[serde(default)]
+    extra_mounts: Vec<ExtraMountSpec>,
+    #[serde(default)]
+    sign_in_picks: Vec<SignInPickSpec>,
+}
+
+fn host_mounts_key(sandbox_id: &str) -> String {
+    format!("sandbox_host_mounts:{sandbox_id}")
+}
+
+fn load_host_mounts(state: &Supervisor, sandbox_id: &str) -> OrgHostMounts {
+    state
+        .db
+        .with(|c| {
+            let raw: Option<String> = c
+                .query_row(
+                    "SELECT value FROM kv WHERE key=?1",
+                    [host_mounts_key(sandbox_id)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(raw
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default())
+        })
+        .unwrap_or_default()
 }
 
 fn parse_history(json: &str) -> Vec<SandboxRecord> {
@@ -1567,6 +1605,12 @@ pub(crate) struct CreateInput {
     pub web_origin: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    /// Optional host directory mounts (provisioner owner only).
+    #[serde(default)]
+    pub extra_mounts: Vec<ExtraMountSpec>,
+    /// Optional host AI sign-in mounts (provisioner owner only).
+    #[serde(default)]
+    pub sign_in_picks: Vec<SignInPickSpec>,
 }
 
 /// What an endpoint leaves running after it answers.
@@ -1621,6 +1665,9 @@ pub(crate) async fn create(
         if !prov.is_admin(p) {
             return owner_trust::reject(403, "sandbox_forbidden");
         }
+        if (!input.extra_mounts.is_empty() || !input.sign_in_picks.is_empty()) && !p.is_owner() {
+            return owner_trust::reject(403, "owner_required");
+        }
         if r.org_id != prov.org_id() {
             return org_reject(OrgError::OrgMismatch);
         }
@@ -1648,6 +1695,16 @@ pub(crate) async fn create(
             "INSERT INTO provisioned_sandboxes(sandbox_id,org_id,resource_id,history_json,relay_url,web_origin,name,awaiting_token,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,'create',?8,?8)",
             params![r.sandbox_id, r.org_id, resource, serde_json::to_string(&history)?, input.relay_url, input.web_origin, input.name, now],
         )?;
+        if !input.extra_mounts.is_empty() || !input.sign_in_picks.is_empty() {
+            let mounts = OrgHostMounts {
+                extra_mounts: input.extra_mounts.clone(),
+                sign_in_picks: input.sign_in_picks.clone(),
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO kv(key,value) VALUES(?1,?2)",
+                params![host_mounts_key(&r.sandbox_id), serde_json::to_string(&mounts)?],
+            )?;
+        }
         tx.commit()?;
         Ok((prov.connection_id, false))
     })?;
@@ -1826,9 +1883,16 @@ pub(crate) async fn put_record(
             Some(Job::Reconcile),
         ));
     }
-    let (limits, image) = deployable(state, &head).map_err(provider_error)?;
+    let (limits, image, profile, allow_tun) = deployable(state, &head).map_err(provider_error)?;
     let dto = manager
-        .respec(&h.resource_id, &limits, &image, &encode_record(&head)?)
+        .respec(
+            &h.resource_id,
+            &limits,
+            &image,
+            profile,
+            allow_tun,
+            &encode_record(&head)?,
+        )
         .await
         .map_err(provider_error)?;
     Ok((
@@ -2235,7 +2299,8 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
     let (operation, result) = if awaiting.as_deref() == Some("create") {
         let result = async {
             let connection_id = connection?.context("this device is no longer the provisioner")?;
-            let (limits, image) = deployable(state, &head)?;
+            let (limits, image, profile, allow_tun) = deployable(state, &head)?;
+            let mounts = load_host_mounts(state, sandbox_id);
             let created = manager
                 .create(&CreateSandboxResourceRequest {
                     sandbox_id: h.resource_id.clone(),
@@ -2244,6 +2309,10 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
                     size: None,
                     limits: Some(limits),
                     image: Some(image),
+                    profile,
+                    allow_tun,
+                    extra_mounts: mounts.extra_mounts,
+                    sign_in_picks: mounts.sign_in_picks,
                     deployment: deployment(&head)?,
                 })
                 .await?;
@@ -2263,10 +2332,17 @@ async fn use_token(state: &Supervisor, sandbox_id: &str) {
         let keep_work = keep_work_for(&h.history, &bound_key);
         let inherited = keep_work.then(|| inherited_from(&h.history, &bound_key));
         let result = async {
-            let (limits, image) = deployable(state, &head)?;
+            let (limits, image, profile, allow_tun) = deployable(state, &head)?;
             let deployment = deployment(&head)?;
             manager
-                .respec(&h.resource_id, &limits, &image, &deployment.sandbox_record)
+                .respec(
+                    &h.resource_id,
+                    &limits,
+                    &image,
+                    profile,
+                    allow_tun,
+                    &deployment.sandbox_record,
+                )
                 .await?;
             let reassigned = manager
                 .reassign(
@@ -2382,9 +2458,16 @@ pub(crate) async fn run(state: Arc<Supervisor>, job: Job) {
             let result = async {
                 let _operation = operation_lock(&state, &id).await;
                 let (h, head) = ensure_deployable(&state, &id)?;
-                let (limits, image) = deployable(&state, &head)?;
+                let (limits, image, profile, allow_tun) = deployable(&state, &head)?;
                 manager
-                    .respec(&h.resource_id, &limits, &image, &encode_record(&head)?)
+                    .respec(
+                        &h.resource_id,
+                        &limits,
+                        &image,
+                        profile,
+                        allow_tun,
+                        &encode_record(&head)?,
+                    )
                     .await?;
                 manager.start(&h.resource_id).await
             }
@@ -2404,9 +2487,16 @@ pub(crate) async fn run(state: Arc<Supervisor>, job: Job) {
             let result = async {
                 let _operation = operation_lock(&state, &id).await;
                 let (h, head) = ensure_deployable(&state, &id)?;
-                let (limits, image) = deployable(&state, &head)?;
+                let (limits, image, profile, allow_tun) = deployable(&state, &head)?;
                 manager
-                    .respec(&h.resource_id, &limits, &image, &encode_record(&head)?)
+                    .respec(
+                        &h.resource_id,
+                        &limits,
+                        &image,
+                        profile,
+                        allow_tun,
+                        &encode_record(&head)?,
+                    )
                     .await?;
                 manager
                     .rebuild(&h.resource_id, &RebuildSandboxResourceRequest::default())
@@ -2472,6 +2562,9 @@ pub(crate) async fn reconcile(state: &Supervisor) {
                         "UPDATE provisioned_sandboxes SET pending_action=CASE WHEN pending_action=?2 THEN NULL ELSE pending_action END, volumes_deleted=volumes_deleted OR ?3, updated_at=?4 WHERE sandbox_id=?1",
                         params![sandbox_id, action, deleted, now()],
                     )?;
+                    if deleted {
+                        c.execute("DELETE FROM kv WHERE key=?1", [host_mounts_key(&sandbox_id)])?;
+                    }
                     Ok(())
                 });
                 if action == "close" && !deleted {

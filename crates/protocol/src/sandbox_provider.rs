@@ -1,9 +1,59 @@
-//! Provider-level sandbox resources held by a provisioner device (#194).
+//! Provider-level persistent sandbox resources held by a Dokploy host device.
 //! Secrets occur only in input; responses never contain them. Org records,
-//! delegation and access rules live elsewhere; this is the Dokploy side only.
+//! delegation and access rules live in `crate::org`; this module holds the
+//! Dokploy provider wire types shared by standalone and org sandboxes.
 use serde::{Deserialize, Serialize};
 
-use crate::EnvironmentLimitsDto;
+use crate::{
+    EnvironmentLimitsDto, EnvironmentSignInMountDto, ExtraMountSpec, PartialEnvironmentLimitsDto,
+    SignInPickSpec,
+};
+
+/// Container privilege profile for persistent Dokploy sandboxes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SandboxPrivilegeProfile {
+    /// Default developer sandbox: non-root UID 1000, writable rootfs,
+    /// unrestricted container-internal `sudo` (capabilities limited to what
+    /// `sudo` and package installs need; never `privileged: true`).
+    #[default]
+    Standard,
+    /// Hardened read-only sandbox: read-only rootfs, all capabilities dropped,
+    /// and `no-new-privileges:true` (disables `/usr/bin/sudo` at the kernel
+    /// boundary using the exact same image).
+    Locked,
+}
+
+impl SandboxPrivilegeProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Locked => "locked",
+        }
+    }
+}
+
+impl std::str::FromStr for SandboxPrivilegeProfile {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "standard" => Ok(Self::Standard),
+            "locked" => Ok(Self::Locked),
+            _ => Err("unsupported sandbox privilege profile (expected standard or locked)"),
+        }
+    }
+}
+
+/// Whether a Dokploy sandbox is managed for an organization or directly by a
+/// device owner without an organization.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SandboxKind {
+    #[default]
+    Org,
+    Standalone,
+}
 
 /// Size presets. The connection's `cpuLimit` and `memoryLimitBytes` cap them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,8 +84,21 @@ impl SandboxSize {
     }
 }
 
-/// What the sandbox's Supervisor needs at boot. The provisioner keeps it in its
-/// private sidecar so it can redeploy; responses never include it.
+impl std::str::FromStr for SandboxSize {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "small" => Ok(Self::Small),
+            "medium" => Ok(Self::Medium),
+            "large" => Ok(Self::Large),
+            _ => Err("unsupported sandbox size (expected small, medium, or large)"),
+        }
+    }
+}
+
+/// What an org sandbox's Supervisor needs at boot. The provisioner keeps it in
+/// its private sidecar so it can redeploy; responses never include it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SandboxDeploymentInput {
@@ -77,7 +140,89 @@ pub struct CreateSandboxResourceRequest {
     /// Defaults to the sandbox image of this runtime's version.
     #[serde(default)]
     pub image: Option<String>,
+    /// Privilege profile (`standard` default with sudo, or `locked`).
+    #[serde(default)]
+    pub profile: SandboxPrivilegeProfile,
+    /// Optional `/dev/net/tun` + `NET_ADMIN` (only valid with `standard`).
+    #[serde(default)]
+    pub allow_tun: bool,
+    /// Optional provisioner-approved host directories inside `allowedRoots`.
+    #[serde(default)]
+    pub extra_mounts: Vec<ExtraMountSpec>,
+    /// Optional provisioner-approved host AI sign-in mounts.
+    #[serde(default)]
+    pub sign_in_picks: Vec<SignInPickSpec>,
     pub deployment: SandboxDeploymentInput,
+}
+
+/// Owner request to create a standalone persistent Dokploy sandbox (no Org required).
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateStandaloneSandboxRequest {
+    /// Optional Dokploy connection ID; defaults to the single/matching connection.
+    #[serde(default)]
+    pub connection_id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Preset size (`small` default when neither `size` nor `limits` is set).
+    #[serde(default)]
+    pub size: Option<SandboxSize>,
+    /// Optional custom CPU/memory/pids/nofile overrides.
+    #[serde(default)]
+    pub limits: Option<PartialEnvironmentLimitsDto>,
+    /// Defaults to the sandbox image of this runtime's version.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Privilege profile (`standard` default with sudo, or `locked`).
+    #[serde(default)]
+    pub profile: SandboxPrivilegeProfile,
+    /// Optional `/dev/net/tun` + `NET_ADMIN` (only valid with `standard`).
+    #[serde(default)]
+    pub allow_tun: bool,
+    /// Optional host directories inside the connection's `allowedRoots`.
+    #[serde(default)]
+    pub extra_mounts: Vec<ExtraMountSpec>,
+    /// Optional host AI sign-in mounts discovered on this device.
+    #[serde(default)]
+    pub sign_in_picks: Vec<SignInPickSpec>,
+    /// Optional Relay server URL for auto-connecting as a standalone device.
+    #[serde(default)]
+    pub relay_server_url: Option<String>,
+    /// Optional write-only Relay device token (`rcd_...`).
+    #[serde(default, skip_serializing)]
+    pub relay_agent_token: Option<String>,
+    /// Optional trusted Web origin for account key enrollment.
+    #[serde(default)]
+    pub web_origin: Option<String>,
+    /// Optional account public key for strict binding on first boot.
+    #[serde(default)]
+    pub account_key: Option<String>,
+    /// Optional write-only enrollment secret paired with `account_key`.
+    #[serde(default, skip_serializing)]
+    pub enroll_secret: Option<String>,
+    /// Start immediately after creation.
+    #[serde(default)]
+    pub start: bool,
+}
+
+impl std::fmt::Debug for CreateStandaloneSandboxRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateStandaloneSandboxRequest")
+            .field("connection_id", &self.connection_id)
+            .field("name", &self.name)
+            .field("size", &self.size)
+            .field("profile", &self.profile)
+            .field("allow_tun", &self.allow_tun)
+            .field(
+                "relay_agent_token",
+                &self.relay_agent_token.as_ref().map(|_| "[redacted]"),
+            )
+            .field(
+                "enroll_secret",
+                &self.enroll_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -125,18 +270,32 @@ pub struct SandboxResourceDto {
     pub name: String,
     pub connection_id: String,
     pub provider: String,
+    #[serde(default)]
+    pub kind: SandboxKind,
     pub state: SandboxResourceState,
     pub image: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<SandboxSize>,
     pub limits: EnvironmentLimitsDto,
+    #[serde(default)]
+    pub profile: SandboxPrivilegeProfile,
+    #[serde(default)]
+    pub allow_tun: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_id: Option<String>,
     pub volumes: SandboxVolumesDto,
-    /// The assignee key the current state volume binds to.
+    #[serde(default)]
+    pub extra_mounts: Vec<ExtraMountSpec>,
+    #[serde(default)]
+    pub sign_in_mounts: Vec<EnvironmentSignInMountDto>,
+    /// The account key the current state volume binds to (empty for unbound standalone).
+    #[serde(default)]
     pub account_key: String,
+    /// Whether Relay device credentials are configured for this sandbox.
+    #[serde(default)]
+    pub relay_configured: bool,
     /// True while the provisioner holds an enrolment secret in escrow.
     pub enrollment_pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -147,7 +306,7 @@ pub struct SandboxResourceDto {
     pub updated_at: String,
 }
 
-/// The provisioner's own budget, separate from environments' host reserves.
+/// Resource budget across Dokploy sandboxes hosted by this device.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SandboxBudgetDto {
@@ -171,4 +330,28 @@ impl Default for SandboxBudgetDto {
 pub struct SandboxResourcesDto {
     pub sandboxes: Vec<SandboxResourceDto>,
     pub budget: SandboxBudgetDto,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standalone_request_redacts_secrets_and_defaults_to_standard_profile() {
+        let req: CreateStandaloneSandboxRequest = serde_json::from_value(serde_json::json!({
+            "name": "dev-box",
+            "relayServerUrl": "https://relay.example.test",
+            "relayAgentToken": "rcd_secret_token",
+            "enrollSecret": "enroll_secret_value"
+        }))
+        .unwrap();
+        assert_eq!(req.profile, SandboxPrivilegeProfile::Standard);
+        assert!(!req.allow_tun);
+        let serialized = serde_json::to_string(&req).unwrap();
+        assert!(!serialized.contains("rcd_secret_token"));
+        assert!(!serialized.contains("enroll_secret_value"));
+        let debug = format!("{req:?}");
+        assert!(!debug.contains("rcd_secret_token"));
+        assert!(!debug.contains("enroll_secret_value"));
+    }
 }

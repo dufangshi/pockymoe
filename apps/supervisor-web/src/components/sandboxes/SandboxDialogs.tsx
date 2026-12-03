@@ -9,7 +9,7 @@ import { FormDialog } from '../FormDialog';
 import { fetchRelayPortal } from '../../lib/api';
 import type { EnvironmentConnectionDto } from '../../lib/environmentApi';
 import { orgApi, type OrgMember, type OrgProject, type OrgSummary } from '../../lib/orgApi';
-import type { Ceiling, SandboxPreset, SandboxRecord } from '../../lib/orgProtocol';
+import type { Ceiling, SandboxPreset, SandboxPrivilegeProfile, SandboxRecord } from '../../lib/orgProtocol';
 import {
   createSandbox, defaultSandboxImage, designateProvisioner, handOffTargets, provisionerCaps, provisionerVersion, reassignBase, sandboxSpec, signHandOffRecord, signReassign, submitRecord, validSandboxImage,
   type CreateStep, type HandOffTarget, type ReassignBase, type SandboxCaps,
@@ -60,6 +60,8 @@ export function CreateSandboxDialog({ org, members, projects, provisioner, sandb
   const [name, setName] = useState('');
   const [assigneeId, setAssigneeId] = useState('');
   const [preset, setPreset] = useState<SandboxPreset>('small');
+  const [profile, setProfile] = useState<SandboxPrivilegeProfile>('standard');
+  const [allowTun, setAllowTun] = useState(false);
   const [chosen, setChosen] = useState<ProjectChoice[]>([]);
   const newest = useMemo(() => [...sandboxes].filter((s) => s.record?.spec).sort((a, b) => (b.record!.issuedAt - a.record!.issuedAt))[0]?.record?.spec?.image ?? '', [sandboxes]);
   const [image, setImage] = useState(newest);
@@ -88,16 +90,16 @@ export function CreateSandboxDialog({ org, members, projects, provisioner, sandb
   const nameTaken = sandboxes.some((s) => !s.deletedAt && s.name === trimmed);
   const ready = trimmed.length > 0 && [...trimmed].length <= 80 && !nameTaken && !!member && memberConfirmed(member) && validSandboxImage(image);
   const lines = useMemo(() => member ? createReview({
-    name: trimmed, assignee: member.username, org: org.name, preset, caps, image: image.trim(), provisioner: provisioner.deviceName ?? provisioner.deviceId.slice(0, 8), connection: provisioner.connectionLabel,
+    name: trimmed, assignee: member.username, org: org.name, preset, profile, allowTun: profile === 'standard' && allowTun, caps, image: image.trim(), provisioner: provisioner.deviceName ?? provisioner.deviceId.slice(0, 8), connection: provisioner.connectionLabel,
     projects: chosen.map((c) => ({ name: open.find((p) => p.id === c.projectId)?.name ?? c.projectId, ceiling: ceilingOf(c), requireApproval: c.requireApproval })),
-  }) : [], [member, trimmed, org.name, preset, caps, image, provisioner, chosen, open]);
+  }) : [], [member, trimmed, org.name, preset, profile, allowTun, caps, image, provisioner, chosen, open]);
   const toggle = (projectId: string, on: boolean) => setChosen((list) => on ? [...list, { projectId, access: 'view', canCreateThreads: false, requireApproval: false }] : list.filter((c) => c.projectId !== projectId));
   const update = (projectId: string, patch: Partial<ProjectChoice>) => setChosen((list) => list.map((c) => c.projectId === projectId ? { ...c, ...patch } : c));
   const sign = async () => {
     if (!member) return;
     setBusy(true); setError(undefined); setStep('progress'); setProgress('relay');
     try {
-      const done = await run(() => createSandbox(org.id, { name: trimmed, member, preset, image, caps, projects: chosen.map((c) => ({ projectId: c.projectId, ceiling: ceilingOf(c), requireApproval: c.requireApproval })) }, provisioner, setProgress));
+      const done = await run(() => createSandbox(org.id, { name: trimmed, member, preset, profile, allowTun: profile === 'standard' && allowTun, image, caps, projects: chosen.map((c) => ({ projectId: c.projectId, ceiling: ceilingOf(c), requireApproval: c.requireApproval })) }, provisioner, setProgress));
       setResult({ sentToProvisioner: done.sentToProvisioner }); setProgress('done');
     } catch (e) { setError(sandboxErrorText(e)); setStep('review'); setProgress(null); }
     finally { setBusy(false); }
@@ -114,6 +116,13 @@ export function CreateSandboxDialog({ org, members, projects, provisioner, sandb
       <div className="projects-field"><span className="projects-label">{translate('sandboxes.size')}</span>
         <Segmented label={translate('sandboxes.size')} value={preset} onChange={setPreset} options={(['small', 'medium', 'large'] as const).map((p) => ({ value: p, label: translate(`sandboxes.preset.${p}`) }))} />
         <small className="orgs-muted">{sizeLabel(sandboxSpec(preset, '', caps))}{caps && (caps.cpuMillis < SANDBOX_PRESETS[preset].cpuMillis || caps.memoryBytes < SANDBOX_PRESETS[preset].memoryBytes) ? ` · ${translate('sandboxes.cappedByConnection')}` : ''}</small></div>
+      <div className="projects-field"><span className="projects-label">{translate('sandboxes.profile')}</span>
+        <Segmented label={translate('sandboxes.profile')} value={profile} onChange={(next) => { setProfile(next); if (next !== 'standard') setAllowTun(false); }}
+          options={[{ value: 'standard', label: translate('sandboxes.profileStandard') }, { value: 'locked', label: translate('sandboxes.profileLocked') }]} />
+        <small className="orgs-muted">{translate(profile === 'standard' ? 'sandboxes.profileStandardHint' : 'sandboxes.profileLockedHint')}</small>
+        <label className="projects-check"><input type="checkbox" checked={profile === 'standard' && allowTun} disabled={profile !== 'standard'} onChange={(e) => setAllowTun(e.target.checked)} />
+          <span>{translate('sandboxes.allowTun')}</span></label>
+        <small className="orgs-muted">{translate('sandboxes.allowTunHint')}</small></div>
       <fieldset className="projects-field sandbox-projects"><legend className="projects-label">{translate('sandboxes.projects')}</legend>
         {open.length ? open.map((p) => {
           const c = chosen.find((x) => x.projectId === p.id);

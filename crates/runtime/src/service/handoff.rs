@@ -400,16 +400,6 @@ impl Supervisor {
             !matches!(before.status.as_str(), "running" | "recovering"),
             "conflict: Stop the thread before switching harnesses"
         );
-        if self.execution_context(id)?.is_some() {
-            ensure!(
-                matches!(
-                    target.agent_id.as_str(),
-                    "codex" | "claude" | "antigravity" | "custom"
-                ),
-                "unsupported_isolated_harness: {}",
-                target.agent_id
-            );
-        }
         ensure!(
             self.stored_goal(id)?
                 .is_none_or(|goal| !matches!(goal.status.as_str(), "active" | "paused")),
@@ -544,10 +534,6 @@ impl Supervisor {
         ensure!(
             detail.thread.status != "running",
             "conflict: Stop the thread before forking"
-        );
-        ensure!(
-            self.execution_context(id)?.is_none(),
-            "unsupported_environment_fork: create a child thread to retain isolation"
         );
         let count = match turn_id {
             Some(turn) => detail

@@ -44,7 +44,17 @@ export interface ProvisionerDelegation {
 /** An org-managed, whole-device attachment of a sandbox. */
 export interface SandboxProject { attachmentId: string; projectId: string; ceiling: Ceiling; requireApproval: boolean }
 export type SandboxPreset = 'small' | 'medium' | 'large';
-export interface SandboxSpec { preset: SandboxPreset; cpuMillis: number; memoryBytes: number; pids: number; nofile: number; image: string }
+export type SandboxPrivilegeProfile = 'standard' | 'locked';
+export interface SandboxSpec {
+  preset: SandboxPreset;
+  cpuMillis: number;
+  memoryBytes: number;
+  pids: number;
+  nofile: number;
+  image: string;
+  profile?: SandboxPrivilegeProfile;
+  allowTun?: boolean;
+}
 export interface SandboxRecord {
   version: 1; orgId: string; sandboxId: string; deviceId: string; provisionerDeviceId: string | null; revision: number; prevHash: string | null;
   rosterPin: RosterPin; assignee: OrgAccount; projects: SandboxProject[]; spec: SandboxSpec | null;
@@ -99,7 +109,10 @@ export const orgInputs = {
     r.revision, opt(r.prevHash), r.rosterPin.revision, r.rosterPin.rosterHash, r.assignee.userId, r.assignee.label, r.assignee.accountKeyId,
     r.assignee.accountPublicKey, r.projects.length,
     ...r.projects.flatMap((p) => [p.attachmentId, p.projectId, p.ceiling.threadAccess, p.ceiling.workspaceAccess, p.ceiling.canCreateThreads, p.requireApproval]),
-    ...(r.spec ? [r.spec.preset, r.spec.cpuMillis, r.spec.memoryBytes, r.spec.pids, r.spec.nofile, r.spec.image] : ['-']),
+    ...(r.spec ? [
+      r.spec.preset, r.spec.cpuMillis, r.spec.memoryBytes, r.spec.pids, r.spec.nofile, r.spec.image,
+      ...(r.spec.profile !== undefined && r.spec.allowTun !== undefined ? [r.spec.profile, r.spec.allowTun] : []),
+    ] : ['-']),
     r.keepWorkspace, r.issuedAt, r.signerAccountKeyId),
 };
 
@@ -423,11 +436,24 @@ const ceilingShape = (c: Ceiling) => exactKeys(c, RECORD_KEYS.ceiling) && (c.thr
   && (c.workspaceAccess === 'none' || c.workspaceAccess === 'read' || c.workspaceAccess === 'write')
   && typeof c.canCreateThreads === 'boolean' && (!c.canCreateThreads || c.threadAccess === 'control');
 // The environments limit validators' ranges, as in org.rs.
-const specShape = (s: SandboxSpec) => exactKeys(s, RECORD_KEYS.spec) && (s.preset === 'small' || s.preset === 'medium' || s.preset === 'large')
-  && Number.isInteger(s.cpuMillis) && s.cpuMillis >= 100 && s.cpuMillis <= 1024000
-  && Number.isSafeInteger(s.memoryBytes) && s.memoryBytes >= 64 * 2 ** 20 && s.memoryBytes <= 2 ** 40
-  && Number.isInteger(s.pids) && s.pids >= 16 && s.pids <= 65536
-  && Number.isInteger(s.nofile) && s.nofile >= 64 && s.nofile <= 1048576 && validToken(s.image);
+const specShape = (s: SandboxSpec) => {
+  const keys = Object.keys(s);
+  const baseKeys = RECORD_KEYS.spec;
+  const extendedKeys = [...baseKeys, 'profile', 'allowTun'];
+  const validShape = (keys.length === baseKeys.length && exactKeys(s, baseKeys))
+    || (keys.length === extendedKeys.length && exactKeys(s, extendedKeys));
+  if (!validShape) return false;
+  if (s.profile !== undefined || s.allowTun !== undefined) {
+    if (s.profile !== 'standard' && s.profile !== 'locked') return false;
+    if (typeof s.allowTun !== 'boolean') return false;
+    if (s.allowTun && s.profile !== 'standard') return false;
+  }
+  return (s.preset === 'small' || s.preset === 'medium' || s.preset === 'large')
+    && Number.isInteger(s.cpuMillis) && s.cpuMillis >= 100 && s.cpuMillis <= 1024000
+    && Number.isSafeInteger(s.memoryBytes) && s.memoryBytes >= 64 * 2 ** 20 && s.memoryBytes <= 2 ** 40
+    && Number.isInteger(s.pids) && s.pids >= 16 && s.pids <= 65536
+    && Number.isInteger(s.nofile) && s.nofile >= 64 && s.nofile <= 1048576 && validToken(s.image);
+};
 
 async function checkSandboxShape(r: SandboxRecord, admission: 'new' | 'stored', now: number) {
   if (r.version !== 1) throw new OrgError('org_record_version');

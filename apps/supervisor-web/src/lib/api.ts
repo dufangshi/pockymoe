@@ -1738,9 +1738,7 @@ export function fetchThreadShellState(id: string,
   return deviceRequest<ThreadShellStateDto>(deviceId, `api/threads/${id}/shell`);
 }
 
-// Web-owned until the backend's environment contract is exported by shared types.
-export type CreateThreadWithEnvironmentInput = CreateThreadInput & { environmentConnectionId?: string };
-export function createThread(input: CreateThreadWithEnvironmentInput) {
+export function createThread(input: CreateThreadInput) {
   return request<ThreadDto>('api/threads/start', {
     method: 'POST',
     body: JSON.stringify(input),

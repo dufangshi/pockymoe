@@ -1,13 +1,13 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import {
+  actOnStandaloneSandbox,
   allowEnvironmentRoot,
-  bindThreadEnvironment,
   connectDokploy,
-  createEnvironment,
+  createStandaloneSandbox,
+  deleteStandaloneSandbox,
   fetchDokployStatus,
   fetchSignInOptions,
-  fetchThreadEnvironment,
   installDokploy,
   pullDokployImage,
   saveEnvironmentConnection,
@@ -15,7 +15,7 @@ import {
   validateEnvironmentPath,
 } from './environmentApi';
 import { environmentConnection } from '../test/environmentFixtures';
-import { createThread, fetchWorkspaceDocument, saveWorkspaceDocument, fetchWorkspaceSaveOperation, createWorkspaceFile, fetchWorkspaceFileTree, fetchWorkspaceFilePreview, uploadWorkspaceFile, renameWorkspaceNode, deleteWorkspaceNode, downloadWorkspaceFile, buildWorkspaceRawFileUrl } from './api';
+import { fetchWorkspaceDocument, saveWorkspaceDocument, fetchWorkspaceSaveOperation, createWorkspaceFile, fetchWorkspaceFileTree, fetchWorkspaceFilePreview, uploadWorkspaceFile, renameWorkspaceNode, deleteWorkspaceNode, downloadWorkspaceFile, buildWorkspaceRawFileUrl } from './api';
 
 const calls: { url: string; init?: RequestInit }[] = [];
 beforeEach(() => {
@@ -35,23 +35,18 @@ it('omits a blank write-only key and sends a replacement only in the PUT body', 
   expect(calls[1]!.url).not.toContain('synthetic-key-only');
   expect(JSON.stringify(localStorage)).not.toContain('synthetic-key-only');
 });
-it('scopes create/read/bind to the device and makes session reset explicit', async () => {
-  await fetchThreadEnvironment('thread one', null);
-  await createEnvironment({ threadId: 'thread one', connectionId: 'c' }, null);
-  await bindThreadEnvironment('thread one', 'env', null);
-  await bindThreadEnvironment('thread one', 'env', null, true);
-  expect(calls[0]!.url).toContain('api/threads/thread%20one/environment');
-  expect(JSON.parse(String(calls[1]!.init!.body))).toEqual({ threadId: 'thread one', connectionId: 'c' });
-  expect(JSON.parse(String(calls[2]!.init!.body))).toEqual({ environmentId: 'env' });
-  expect(JSON.parse(String(calls[3]!.init!.body))).toEqual({ environmentId: 'env', resetSession: true });
-});
-it('carries an optional isolation connection in the initial thread creation request', async () => {
-  const input = { workspaceId: 'workspace', model: 'model', approvalMode: 'yolo' as const };
-  await createThread({ ...input, environmentConnectionId: 'dokploy-local' });
-  expect(calls[0]!.url).toContain('/api/threads/start');
-  expect(JSON.parse(String(calls[0]!.init!.body))).toEqual({ ...input, environmentConnectionId: 'dokploy-local' });
-  await createThread(input);
-  expect(JSON.parse(String(calls[1]!.init!.body))).not.toHaveProperty('environmentConnectionId');
+it('creates and drives standalone sandboxes on the device without leaking write-only secrets into the URL', async () => {
+  await createStandaloneSandbox({ name: 'dev box', profile: 'standard', allowTun: true, relayAgentToken: 'synthetic-token', enrollSecret: 'synthetic-secret', start: true }, null);
+  await actOnStandaloneSandbox('sbx one', 'stop', null);
+  await actOnStandaloneSandbox('sbx one', 'rebuild', null, 'ghcr.io/dufangshi/pockymoe-sandbox:1.2.3');
+  await deleteStandaloneSandbox('sbx one', null);
+  const paths = calls.map(call => decodeURIComponent(new URL(call.url, location.origin).pathname));
+  expect(paths.every(path => path.endsWith('/api/sandboxes') || path.includes('/api/sandboxes/sbx one'))).toBe(true);
+  expect(paths.slice(1)).toEqual(expect.arrayContaining([expect.stringMatching(/sbx one\/stop$/), expect.stringMatching(/sbx one\/rebuild$/)]));
+  expect(calls.map(call => call.init?.method)).toEqual(['POST', 'POST', 'POST', 'DELETE']);
+  expect(JSON.parse(String(calls[0]!.init!.body))).toMatchObject({ name: 'dev box', profile: 'standard', allowTun: true, start: true });
+  expect(JSON.parse(String(calls[2]!.init!.body))).toEqual({ image: 'ghcr.io/dufangshi/pockymoe-sandbox:1.2.3' });
+  for (const call of calls) expect(call.url).not.toMatch(/synthetic-(token|secret)/);
 });
 it('preserves thread context on every workspace file endpoint without changing the submitted save', async () => {
   const save = { path: 'a.md', operationId: 'op', draftRevision: 1, content: 'hello' } as Parameters<typeof saveWorkspaceDocument>[1];
@@ -75,7 +70,7 @@ it('calls Dokploy detection, one-step connect, jobs, path validation, allow-root
   await connectDokploy({ apiKey: 'synthetic-connect-key', baseUrl: 'http://127.0.0.1:3000' }, null);
   await installDokploy(null);
   await updateDokploy('v0.30.6', null);
-  await pullDokployImage('pockymoe-environment-api:2026-11-07', null);
+  await pullDokployImage('ghcr.io/dufangshi/pockymoe-sandbox:0.14.23', null);
   await validateEnvironmentPath('/srv/data', 'dokploy-local', null);
   await allowEnvironmentRoot('dokploy-local', '/srv/data', null);
   await fetchSignInOptions(null);
@@ -87,7 +82,7 @@ it('calls Dokploy detection, one-step connect, jobs, path validation, allow-root
     '/api/environments/dokploy/pull-image',
     '/api/environments/validate-path',
     '/api/environments/connections/dokploy-local/allow-root',
-    '/api/environments/sign-in-options',
+    '/api/sandboxes/sign-ins',
   ]);
   expect(JSON.parse(String(calls[1]!.init!.body))).toEqual({
     apiKey: 'synthetic-connect-key',

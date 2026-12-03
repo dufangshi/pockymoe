@@ -60,7 +60,7 @@ impl Supervisor {
             })
             .map(|f| f["path"].clone())
             .collect::<Vec<_>>());
-        // rev-parse works in linked worktrees and environment workers too.
+        // rev-parse works in linked worktrees too.
         status["operation"] = json!(
             if git(root, &["rev-parse", "--verify", "MERGE_HEAD"]).is_ok() {
                 Some("merge")
@@ -542,11 +542,6 @@ impl Supervisor {
     }
 }
 pub(crate) fn apply_hunk(root: &Path, action: &str, patch: &str) -> Result<()> {
-    if crate::execution::file_request("gitHunk", root, "", json!({"action":action,"patch":patch}))?
-        .is_some()
-    {
-        return Ok(());
-    }
     ensure!(
         matches!(action, "stage" | "unstage" | "discard"),
         "invalid hunk action"

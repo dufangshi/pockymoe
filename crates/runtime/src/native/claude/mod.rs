@@ -1,6 +1,5 @@
 //! Native Claude Code stream-json runtime. ACP remains an independent backend.
 mod completion;
-mod isolated;
 mod mapping;
 mod permissions;
 mod pump;
@@ -11,7 +10,7 @@ mod tests;
 mod transport;
 
 use crate::actor::*;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use async_trait::async_trait;
 use pockymoe_protocol::*;
 use serde_json::{json, Value};
@@ -215,22 +214,12 @@ impl ClaudeRuntime {
                 args.extend(["--resume-session-at".into(), at.into()]);
             }
         }
-        let isolated = isolated::Launch::current()?;
-        if let Some(launch) = &isolated {
-            args.extend(launch.args());
-        }
         let caps = crate::acp::NegotiatedCaps {
             mcp_http: true,
             mcp_sse: true,
             ..Default::default()
         };
-        // The isolated projection refused a nonempty host registry already; the
-        // host registry is never converted for a container session.
-        let servers = if isolated.is_some() {
-            json!([])
-        } else {
-            crate::acp::mcp_servers::for_session("claude", &caps)
-        };
+        let servers = crate::acp::mcp_servers::for_session("claude", &caps);
         let mut mcp = serde_json::Map::new();
         for s in servers.as_array().into_iter().flatten() {
             if let Some(name) = s["name"].as_str() {
@@ -249,31 +238,11 @@ impl ClaudeRuntime {
         if !mcp.is_empty() {
             args.extend(["--mcp-config".into(), json!({"mcpServers":mcp}).to_string()]);
         }
-        let process = match &isolated {
-            Some(launch) => {
-                Process::spawn_isolated(&launch.context, &args, cwd, launch.env.clone()).await?
-            }
-            None => Process::spawn(&self.command, cwd, &args, clean).await?,
-        };
+        let process = Process::spawn(&self.command, cwd, &args, clean).await?;
         let init = match process.request(json!({"subtype":"initialize","hooks":{},"sdkMcpServers":[],"agents":{},"forwardSubagentText":false})).await {
             Ok(init) => init,
             Err(e) => { process.stop().await; return Err(e); }
         };
-        if isolated.is_some() {
-            if let Err(error) = isolated::verify(&init) {
-                process.stop().await;
-                return Err(error);
-            }
-            if let Some(model) = settings.model.as_deref().filter(|m| !m.is_empty()) {
-                // The broker admits exactly the thread model; a model the CLI does
-                // not advertise fails here rather than at the first prompt.
-                let advertised = parse_models(&init["models"]);
-                if !advertised.iter().any(|m| m.id == model) {
-                    process.stop().await;
-                    bail!("unsupported_environment_claude_model: select an advertised model");
-                }
-            }
-        }
         let spawned_mode = init["current_permission_mode"]
             .as_str()
             .unwrap_or(permission_mode(&settings))
@@ -480,10 +449,7 @@ impl ClaudeRuntime {
                 return Ok(session.models.clone());
             }
         }
-        let id = isolated::session_id(
-            crate::execution::current().as_ref(),
-            &uuid::Uuid::new_v4().to_string(),
-        );
+        let id = format!("claude::{}", uuid::Uuid::new_v4());
         self.load(
             &id,
             cwd.unwrap_or("."),
@@ -691,56 +657,17 @@ impl ClaudeRuntime {
         Ok(())
     }
 }
-/// The native store's session UUID. An environment-scoped identity
-/// (`claude::env/{environment}/{generation}/{raw}`) is accepted only inside the
-/// matching environment context; a host identity only on the host.
+/// The native store's session UUID.
 fn raw_id(id: &str) -> Result<&str> {
-    let context = crate::execution::current();
-    raw_in(
-        id,
-        context
-            .as_ref()
-            .map(|c| (c.environment_id.as_str(), c.generation)),
-    )
-}
-fn raw_in<'a>(id: &'a str, context: Option<(&str, u64)>) -> Result<&'a str> {
-    let scoped = id.strip_prefix("claude::").unwrap_or(id);
-    let (raw, environment) = match scoped.strip_prefix("env/") {
-        Some(reference) => {
-            let mut parts = reference.splitn(3, '/');
-            let environment = parts.next().unwrap_or("");
-            let generation = parts.next().and_then(|g| g.parse::<u64>().ok());
-            let raw = parts.next().unwrap_or("");
-            ensure!(
-                !environment.is_empty() && generation.is_some(),
-                "Invalid environment Claude session identity"
-            );
-            (raw, Some((environment, generation.unwrap_or(0))))
-        }
-        None => (scoped, None),
-    };
+    let raw = id.strip_prefix("claude::").unwrap_or(id);
     ensure!(
         !raw.contains("::") && !raw.contains('/') && !raw.is_empty(),
         "Invalid Claude session identity"
     );
-    match (environment, context) {
-        (None, None) => {}
-        (Some((environment, generation)), Some((current, current_generation))) => ensure!(
-            current == environment && generation <= current_generation,
-            "environment_session_context_mismatch"
-        ),
-        _ => bail!("environment_session_context_mismatch"),
-    }
     Ok(raw)
 }
-/// The identity a session has in the current context: environment sessions are
-/// re-scoped to the current generation, like ACP's `resume_session_identity`.
 fn canonical_id(id: &str) -> Result<String> {
-    let raw = raw_id(id)?;
-    Ok(isolated::session_id(
-        crate::execution::current().as_ref(),
-        raw,
-    ))
+    Ok(format!("claude::{}", raw_id(id)?))
 }
 fn policy(settings: &SessionSettings) -> crate::acp::ProductSessionPolicy {
     crate::acp::ProductSessionPolicy {
@@ -889,11 +816,7 @@ impl AgentRuntime for ClaudeRuntime {
     }
     fn negotiated_caps(&self, _agent: Option<&str>) -> AgentProviderCapabilitiesDto {
         let features = self.features.lock().unwrap().clone();
-        caps(
-            &features.commands,
-            features.fast,
-            crate::execution::current().is_some(),
-        )
+        caps(&features.commands, features.fast)
     }
     fn session_negotiated_caps(
         &self,
@@ -905,19 +828,13 @@ impl AgentRuntime for ClaudeRuntime {
             .try_lock()
             .ok()
             .and_then(|sessions| sessions.get(session_id).cloned());
-        let mut caps = match session {
+        match session {
             Some(s) => caps(
                 &s.commands.lock().unwrap(),
                 self.features.lock().unwrap().fast,
-                session_id.contains("::env/"),
             ),
             None => self.negotiated_caps(agent),
-        };
-        crate::acp::runtime::isolated_capabilities::restrict(
-            &mut caps,
-            session_id.contains("::env/"),
-        );
-        caps
+        }
     }
     fn toolbox(&self, _agent: Option<&str>) -> Vec<ToolboxItemDto> {
         let features = self.features.lock().unwrap().clone();
@@ -953,19 +870,14 @@ impl AgentRuntime for ClaudeRuntime {
             provider: self.provider(),
             agent_id: "claude".into(),
             availability: "available".into(),
-            negotiated: Some(
-                json!({"protocol":"stream-json","isolatedExecution":crate::execution::current().is_some()}),
-            ),
+            negotiated: Some(json!({"protocol":"stream-json"})),
             effective_capabilities: Some(self.negotiated_caps(None)),
             toolbox_items: self.toolbox(None),
         })
     }
     async fn start_session(&self, input: StartSessionInput) -> Result<StartSessionResult> {
         self.load(
-            &isolated::session_id(
-                crate::execution::current().as_ref(),
-                &uuid::Uuid::new_v4().to_string(),
-            ),
+            &format!("claude::{}", uuid::Uuid::new_v4()),
             &input.cwd,
             SessionSettings {
                 model: Some(input.model),
@@ -1500,12 +1412,6 @@ impl AgentRuntime for ClaudeRuntime {
             .session)
     }
     async fn fork_session_at(&self, id: &str, point: &ForkPoint) -> Result<ForkResult> {
-        // Like ACP: a fork would be a new, unbound thread and cannot inherit
-        // the environment's thread-bound grants. Never scan host stores for it.
-        ensure!(
-            !id.contains("::env/"),
-            "unsupported_environment_fork: native forks are unavailable for isolated threads"
-        );
         let s = self.session(id).await?;
         let _op = s.operation.try_lock().map_err(|_| TurnRunning)?;
         let original_at = point.reply.as_ref().and_then(|r| r.message_id.as_deref());
@@ -1516,10 +1422,7 @@ impl AgentRuntime for ClaudeRuntime {
             point.rollback_count == 0 || at.is_some(),
             "Claude fork at a prior turn requires the native message UUID"
         );
-        let new = isolated::session_id(
-            crate::execution::current().as_ref(),
-            &uuid::Uuid::new_v4().to_string(),
-        );
+        let new = format!("claude::{}", uuid::Uuid::new_v4());
         let settings = s.settings.lock().await.clone();
         let session = self
             .load(&new, &s.cwd, settings, Some(id), Some(at))
@@ -1550,11 +1453,7 @@ impl AgentRuntime for ClaudeRuntime {
 }
 /// Capabilities as the ACP Claude adapter computes them (`ClaudeAdapter`),
 /// plus what the native protocol adds: input during a turn, fork at a reply.
-fn caps(
-    commands: &[crate::acp::NegotiatedCommand],
-    fast: bool,
-    isolated: bool,
-) -> AgentProviderCapabilitiesDto {
+fn caps(commands: &[crate::acp::NegotiatedCommand], fast: bool) -> AgentProviderCapabilitiesDto {
     use crate::acp::HarnessAdapter;
     let negotiated = crate::acp::NegotiatedCaps {
         load_session: true,
@@ -1578,7 +1477,6 @@ fn caps(
     caps.sessions.import_local = true;
     // Live MCP server state from Claude itself (`mcp_status`); ACP has none.
     caps.management.mcp_status = true;
-    crate::acp::runtime::isolated_capabilities::restrict(&mut caps, isolated);
     caps
 }
 

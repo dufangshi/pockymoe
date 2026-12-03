@@ -106,33 +106,22 @@ impl CodexRuntime {
         Notifications,
         tokio::sync::mpsc::Receiver<(i64, String, Value)>,
     )> {
-        let isolated = crate::execution::current().is_some();
-        let mut env = if isolated {
-            crate::execution::isolated_harness_environment("codex")?
-        } else if crate::upstreams::native::oauth_selected(&self.upstreams, "codex") {
+        let mut env = if crate::upstreams::native::oauth_selected(&self.upstreams, "codex") {
             vec![(crate::upstreams::native::CLEAN_OAUTH_ENV, "codex".into())]
         } else {
             vec![]
         };
-        // An approved native file login runs the image's launcher, which pins
-        // ChatGPT/file/openai startup exactly as codex-acp's CODEX_PATH does.
-        let native_file = isolated && isolated_native_file(&env);
-        let command = if native_file {
-            ISOLATED_SUBSCRIPTION_LAUNCHER.into()
-        } else if isolated {
-            "codex".into()
-        } else {
-            self.command
-                .clone()
-                .or_else(|| std::env::var("CODEX_COMMAND").ok())
-                .unwrap_or_else(|| "codex".into())
-        };
+        let command = self
+            .command
+            .clone()
+            .or_else(|| std::env::var("CODEX_COMMAND").ok())
+            .unwrap_or_else(|| "codex".into());
         if let Some(state) = self
             .inspection
             .read()
             .unwrap()
             .as_ref()
-            .filter(|s| s.enabled() && !isolated)
+            .filter(|s| s.enabled())
         {
             let root = state
                 .root
@@ -149,21 +138,11 @@ impl CodexRuntime {
                 root.to_string_lossy().into_owned(),
             ));
         }
-        // Live turn settings (`turn/settings/update`) are behind a Codex feature
-        // that is read when a thread starts; the environment image's older Codex
-        // does not have it, so isolated turns take changes from the next turn.
-        let launch = if isolated {
-            format!("{command} app-server")
-        } else {
-            format!("{command} app-server -c features.step_model_switching=true -c suppress_unstable_features_warning=true")
-        };
+        let launch = format!("{command} app-server -c features.step_model_switching=true -c suppress_unstable_features_warning=true");
         let (process, updates, requests) = AcpProcess::spawn(&launch, cwd, &env).await?;
         let process = Arc::new(process);
         let mut updates = Notifications::new(updates);
-        let initialized = updates.request(&process,"initialize",json!({"clientInfo":{"name":"pockymoe","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await
-            .and_then(|init| {
-                if native_file { verify_isolated_native_file(&init) } else { Ok(()) }
-            });
+        let initialized = updates.request(&process,"initialize",json!({"clientInfo":{"name":"pockymoe","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})).await;
         if let Err(e) = initialized {
             let _ = process.shutdown().await;
             return Err(e);
@@ -197,13 +176,7 @@ impl CodexRuntime {
         let raw = response["thread"]["id"]
             .as_str()
             .context("Codex thread id missing")?;
-        let id = match &process.execution {
-            Some(context) => format!(
-                "codex::env/{}/{}/{raw}",
-                context.environment_id, context.generation
-            ),
-            None => crate::import_id::scoped_session_id("codex", raw),
-        };
+        let id = crate::import_id::scoped_session_id("codex", raw);
         let now = chrono::Utc::now();
         let intent = load_intent();
         let loaded = LoadedSession {
@@ -303,13 +276,12 @@ impl AgentRuntime for CodexRuntime {
         self.fallback.list_agents().await
     }
     async fn capabilities(&self, _agent: Option<&str>) -> Result<AgentCapabilitySnapshotDto> {
-        let isolated = crate::execution::current().is_some();
         let command = self
             .command
             .clone()
             .or_else(|| std::env::var("CODEX_COMMAND").ok())
             .unwrap_or_else(|| "codex".into());
-        let available = isolated || crate::acp::command_available(&command);
+        let available = crate::acp::command_available(&command);
         let caps = self.negotiated_caps(Some("codex"));
         Ok(AgentCapabilitySnapshotDto {
             provider: self.provider,
@@ -331,23 +303,14 @@ impl AgentRuntime for CodexRuntime {
         caps.controls.performance_mode = true;
         caps.controls.goals = true;
         caps.controls.live_model_switch = true;
-        crate::acp::runtime::isolated_capabilities::restrict(
-            &mut caps,
-            crate::execution::current().is_some(),
-        );
         caps
     }
     fn session_negotiated_caps(
         &self,
         agent: Option<&str>,
-        session_id: &str,
+        _session_id: &str,
     ) -> AgentProviderCapabilitiesDto {
-        let mut caps = self.negotiated_caps(agent);
-        crate::acp::runtime::isolated_capabilities::restrict(
-            &mut caps,
-            session_id.contains("::env/"),
-        );
-        caps
+        self.negotiated_caps(agent)
     }
     fn toolbox(&self, agent: Option<&str>) -> Vec<ToolboxItemDto> {
         native_toolbox(&self.negotiated_caps(agent))
@@ -391,14 +354,7 @@ impl AgentRuntime for CodexRuntime {
         cwd: Option<&str>,
         settings: SessionSettings,
     ) -> Result<StartSessionResult> {
-        let context = crate::execution::current();
-        let (_, raw, _canonical) = crate::acp::resume_session_identity(
-            id,
-            "codex",
-            context
-                .as_ref()
-                .map(|c| (c.environment_id.as_str(), c.generation)),
-        )?;
+        let (_, raw, _canonical) = crate::acp::resume_session_identity(id, "codex")?;
         if let Ok(session) = self.session(id) {
             if session.process.connection_open().await {
                 return Ok(StartSessionResult {
@@ -474,11 +430,9 @@ impl AgentRuntime for CodexRuntime {
         }
         // The rollout reader also accounts for requests made by Codex subagents,
         // which are absent from the parent's app-server token counter.
-        let mut usage_reader = session
-            .process
-            .execution
-            .is_none()
-            .then(|| crate::acp::CodexUsageReader::new(native_raw(&input.provider_session_id)));
+        let mut usage_reader = Some(crate::acp::CodexUsageReader::new(native_raw(
+            &input.provider_session_id,
+        )));
         let mut usage_tick = tokio::time::interval(Duration::from_millis(250));
         let mut announcer = crate::subscription::Announcer::default();
         let mut settled = std::collections::HashSet::<i64>::new();
@@ -883,12 +837,6 @@ impl AgentRuntime for CodexRuntime {
         }
     }
     async fn fork_session(&self, id: &str) -> Result<StartSessionResult> {
-        // Like ACP: a fork would be a new, unbound thread and cannot inherit
-        // the environment's thread-bound grants.
-        anyhow::ensure!(
-            !id.contains("::env/"),
-            "unsupported_environment_fork: native forks are unavailable for isolated threads"
-        );
         let s = self.session(id)?;
         let settings = s.settings.read().unwrap().clone();
         self.load("thread/fork", Some(native_raw(id)), &s.cwd, settings)
@@ -1336,37 +1284,6 @@ fn approval_description(method: &str, params: &Value) -> Result<Option<String>> 
 
 const COMPACTION_DEADLINE: Duration = Duration::from_secs(15 * 60);
 
-/// The environment image's launcher and the Codex release reviewed with it
-/// (`containers/environment`). ACP gates the same login on codex-acp 2.5.0.
-const ISOLATED_SUBSCRIPTION_LAUNCHER: &str = "/opt/pockymoe/bin/codex-subscription";
-const ISOLATED_NATIVE_FILE_CODEX: &str = "0.167.0";
-
-fn isolated_native_file(env: &[(&str, String)]) -> bool {
-    env.iter()
-        .any(|(k, v)| *k == "POCKYMOE_ENV_CODEX_NATIVE" && v == "1")
-}
-
-/// `userAgent` is `<client>/<codex version> (<os>) ...`.
-fn codex_version(init: &Value) -> Option<&str> {
-    init["userAgent"]
-        .as_str()?
-        .split_whitespace()
-        .next()?
-        .rsplit_once('/')
-        .map(|(_, version)| version)
-}
-
-fn verify_isolated_native_file(init: &Value) -> Result<()> {
-    anyhow::ensure!(
-        codex_version(init) == Some(ISOLATED_NATIVE_FILE_CODEX),
-        "unsupported_environment_codex_cli: native file authentication requires the environment image's Codex {ISOLATED_NATIVE_FILE_CODEX}"
-    );
-    Ok(())
-}
-
 fn native_raw(id: &str) -> &str {
-    let raw = crate::import_id::raw_session_id(id);
-    raw.strip_prefix("env/")
-        .and_then(|s| s.splitn(3, '/').nth(2))
-        .unwrap_or(raw)
+    crate::import_id::raw_session_id(id)
 }

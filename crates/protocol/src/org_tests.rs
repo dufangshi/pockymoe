@@ -306,6 +306,8 @@ fn sandbox_with(edit: impl FnOnce(&mut SandboxRecord)) -> SandboxRecord {
             pids: 4096,
             nofile: 65536,
             image: "ghcr.io/dufangshi/pockymoe-sandbox:0.14.10".into(),
+            profile: None,
+            allow_tun: None,
         }),
         keep_workspace: false,
         issued_at: T0 + 9000,
@@ -2906,4 +2908,79 @@ fn a_hand_off_may_choose_to_keep_the_workspace_but_nothing_else() {
     let mut value = serde_json::to_value(&keeping).unwrap();
     value.as_object_mut().unwrap().remove("keepWorkspace");
     assert!(parse::<SandboxRecord>(&value.to_string()).is_err());
+}
+
+#[test]
+fn sandbox_spec_profile_and_tun_are_signed_validated_and_preserved_across_handoffs() {
+    use crate::SandboxPrivilegeProfile;
+
+    let chain = chain();
+    let standard_tun = sandbox_with(|r| {
+        let s = r.spec.as_mut().unwrap();
+        s.profile = Some(SandboxPrivilegeProfile::Standard);
+        s.allow_tun = Some(true);
+    });
+    assert!(sandbox_signing_input(&standard_tun).contains("\nstandard\ntrue\nfalse\n"));
+    verify_sandbox_record(&chain, &standard_tun, Admission::New, NOW).unwrap();
+    assert_eq!(
+        standard_tun.spec.as_ref().unwrap().effective_profile(),
+        SandboxPrivilegeProfile::Standard
+    );
+    assert!(standard_tun.spec.as_ref().unwrap().effective_allow_tun());
+
+    let locked = sandbox_with(|r| {
+        let s = r.spec.as_mut().unwrap();
+        s.profile = Some(SandboxPrivilegeProfile::Locked);
+        s.allow_tun = Some(false);
+    });
+    assert!(sandbox_signing_input(&locked).contains("\nlocked\nfalse\nfalse\n"));
+    verify_sandbox_record(&chain, &locked, Admission::New, NOW).unwrap();
+
+    // Locked profile cannot enable TUN.
+    let locked_tun = sandbox_with(|r| {
+        let s = r.spec.as_mut().unwrap();
+        s.profile = Some(SandboxPrivilegeProfile::Locked);
+        s.allow_tun = Some(true);
+    });
+    assert_eq!(
+        verify_sandbox_record(&chain, &locked_tun, Admission::New, NOW),
+        Err(OrgError::InvalidField("allowTun"))
+    );
+
+    // Partial extension (only profile or only allowTun) is refused.
+    let partial_profile = sandbox_with(|r| {
+        r.spec.as_mut().unwrap().profile = Some(SandboxPrivilegeProfile::Standard);
+    });
+    assert_eq!(
+        verify_sandbox_record(&chain, &partial_profile, Admission::New, NOW),
+        Err(OrgError::InvalidField("allowTun"))
+    );
+    let partial_tun = sandbox_with(|r| {
+        r.spec.as_mut().unwrap().allow_tun = Some(false);
+    });
+    assert_eq!(
+        verify_sandbox_record(&chain, &partial_tun, Admission::New, NOW),
+        Err(OrgError::InvalidField("profile"))
+    );
+
+    // A hand-off cannot escalate privilege profile or enable TUN.
+    let history = vec![locked.clone()];
+    let escalated = sign_sandbox(
+        next_of(&locked, |r| {
+            r.assignee = account("outsider");
+            let s = r.spec.as_mut().unwrap();
+            s.profile = Some(SandboxPrivilegeProfile::Standard);
+            s.allow_tun = Some(true);
+        }),
+        "member",
+    );
+    assert_eq!(update(&chain, &history, &escalated), Err(OrgError::HandOff));
+
+    // Legacy v1 record without profile/allowTun still defaults to standard / no TUN.
+    let legacy = sandbox();
+    assert_eq!(
+        legacy.spec.as_ref().unwrap().effective_profile(),
+        SandboxPrivilegeProfile::Standard
+    );
+    assert!(!legacy.spec.as_ref().unwrap().effective_allow_tun());
 }

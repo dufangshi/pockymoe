@@ -78,8 +78,8 @@ its content.
 
 Who can call: a thread of this device, with its model key or its CLI credential, for the
 connections opened to agents; the computer's own CLI credential, for every
-connection. Requests arriving through the Relay, from another device, or from a
-thread in an isolated environment are refused. A share recipient who can prompt a
+connection. Requests arriving through the Relay or from another device are
+refused. A share recipient who can prompt a
 thread can make its agent spend an open connection's quota, as with the harness's
 own model: open only connections you accept that for.
 

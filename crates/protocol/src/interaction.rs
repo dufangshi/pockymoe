@@ -8,9 +8,9 @@ pub const THREAD_INTERACTION_SKILL: &str =
 pub const THREAD_INTERACTION_GUIDES: &[(&str, &str, &str)] = &[
     ("pr", "Pull requests, issues and PR watch", include_str!("../../../skills/thread-interaction/guides/pr.md")),
     (
-        "environments",
-        "Propose isolation, optional credential mappings and same-thread migration for owner approval",
-        include_str!("../../../skills/thread-interaction/guides/environments.md"),
+        "sandboxes",
+        "Persistent Dokploy sandboxes: create, start, stop, rebuild, delete; profiles, TUN, host mounts and Relay",
+        include_str!("../../../skills/thread-interaction/guides/sandboxes.md"),
     ),
     (
         "preview",

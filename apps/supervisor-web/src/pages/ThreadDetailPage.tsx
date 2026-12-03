@@ -1215,7 +1215,7 @@ export function ThreadDetailPage() {
     return () => controller.abort();
   }, [detail?.thread.id, detail?.thread.updatedAt, relayRouteDeviceId, relayThreadReadsLinkedFiles]);
   const gitOpenFileRef = useRef<((path: string) => void) | null>(null);
-  // Git, isolation, schedules and DSH console dock at the right of the conversation (ThreadInspector).
+  // Git, schedules and DSH console dock at the right of the conversation (ThreadInspector).
   const gitDeviceOffline = Boolean((indexedDevice && !indexedDevice.connected) || realtimeConnection.status === 'offline');
   const openPrimaryDshConsoleAction = useCallback(async () => {
     if (!detail?.thread.id) throw new Error(translate('settings.dshConsoleUnavailable'));
@@ -1236,7 +1236,7 @@ export function ThreadDetailPage() {
     onReviewQuote: quote => gitQuoteScope.current?.insert(quote) ?? false,
     onOpenFile: path => gitOpenFileRef.current?.(path),
     thread: detail?.thread, deviceId: relayRouteDeviceId, deviceOffline: gitDeviceOffline, deviceLabel, canManage: relayThreadIsOwner,
-    gitAvailable: !hostScope && relayThreadReadsLinkedFiles, isolationAvailable: !hostScope,
+    gitAvailable: !hostScope && relayThreadReadsLinkedFiles,
     schedulesAvailable: !hostScope && relayThreadIsOwner,
     dshConsoleAvailable: !hostScope && relayThreadIsOwner && detail?.thread.agentId === 'deepseek',
     openDshConsoleAction: openPrimaryDshConsoleAction,

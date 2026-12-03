@@ -350,7 +350,7 @@ function useIsolated(device: DesktopDevice | undefined, revision: number) {
 /**
  * Everything about one device, in the settings window's own layout: its name,
  * connection and isolation, then its Supervisor, Harnesses, upstreams, resources,
- * isolated environments and workspace defaults, all acting on this device. The
+ * persistent sandboxes and workspace defaults, all acting on this device. The
  * section is in the address (`?section=`), so a link opens it.
  */
 function DeviceSettingsTab({ deviceId, online, onRenamed }: { deviceId: string; online: boolean; onRenamed: () => void }) {

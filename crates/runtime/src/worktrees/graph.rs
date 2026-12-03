@@ -189,10 +189,6 @@ fn parse_numstat_totals(raw: &str) -> (u64, u64) {
 }
 
 fn count_untracked_lines(root: &Path, paths: &[String]) -> u64 {
-    // Avoid direct host filesystem reads inside sandboxed execution workers.
-    if crate::execution::current().is_some() {
-        return 0;
-    }
     let mut lines = 0u64;
     for rel in paths.iter().take(MAX_UNTRACKED_COUNT_FILES) {
         let target = root.join(rel);

@@ -503,7 +503,9 @@ pub struct SandboxProject {
 
 /// The container a provisioner deploys: a size preset, its mandatory limits
 /// (as `EnvironmentLimitsDto`, with CPU in thousandths so the signed value is
-/// an integer) and the image reference.
+/// an integer), the image reference, and optional privilege profile / TUN flag
+/// (omitted in legacy v1 records; when present, both `profile` and `allowTun`
+/// are signed into the record).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SandboxSpec {
@@ -513,6 +515,23 @@ pub struct SandboxSpec {
     pub pids: u32,
     pub nofile: u32,
     pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<crate::SandboxPrivilegeProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_tun: Option<bool>,
+}
+
+impl SandboxSpec {
+    /// Effective container privilege profile (`standard` by default).
+    pub fn effective_profile(&self) -> crate::SandboxPrivilegeProfile {
+        self.profile
+            .unwrap_or(crate::SandboxPrivilegeProfile::Standard)
+    }
+
+    /// Effective `/dev/net/tun` flag (`false` by default).
+    pub fn effective_allow_tun(&self) -> bool {
+        self.allow_tun.unwrap_or(false)
+    }
 }
 
 /// One revision of an org-owned sandbox device: who it is assigned to, the
@@ -744,15 +763,20 @@ pub fn sandbox_signing_input(r: &SandboxRecord) -> String {
     }
     match &r.spec {
         None => out.push_str("\n-"),
-        Some(s) => out.push_str(&format!(
-            "\n{}\n{}\n{}\n{}\n{}\n{}",
-            s.preset.as_str(),
-            s.cpu_millis,
-            s.memory_bytes,
-            s.pids,
-            s.nofile,
-            s.image,
-        )),
+        Some(s) => {
+            out.push_str(&format!(
+                "\n{}\n{}\n{}\n{}\n{}\n{}",
+                s.preset.as_str(),
+                s.cpu_millis,
+                s.memory_bytes,
+                s.pids,
+                s.nofile,
+                s.image,
+            ));
+            if let (Some(profile), Some(allow_tun)) = (s.profile, s.allow_tun) {
+                out.push_str(&format!("\n{}\n{}", profile.as_str(), allow_tun));
+            }
+        }
     }
     out.push_str(&format!(
         "\n{}\n{}\n{}",
@@ -1510,7 +1534,18 @@ fn check_spec(s: &SandboxSpec) -> OrgResult<()> {
     )?;
     field((16..=65536).contains(&s.pids), "pids")?;
     field((64..=1_048_576).contains(&s.nofile), "nofile")?;
-    field(valid_token(&s.image), "image")
+    field(valid_token(&s.image), "image")?;
+    // Either both privilege fields are omitted (legacy v1 record) or both are
+    // explicitly signed; `allowTun` is only valid with the `standard` profile.
+    match (s.profile, s.allow_tun) {
+        (None, None) => Ok(()),
+        (Some(profile), Some(allow_tun)) => field(
+            !allow_tun || profile == crate::SandboxPrivilegeProfile::Standard,
+            "allowTun",
+        ),
+        (Some(_), None) => Err(OrgError::InvalidField("allowTun")),
+        (None, Some(_)) => Err(OrgError::InvalidField("profile")),
+    }
 }
 
 fn check_sandbox_shape(r: &SandboxRecord, admission: Admission, now: i64) -> OrgResult<()> {
