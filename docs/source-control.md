@@ -369,6 +369,10 @@ All routes below require the owner; local agents use the restricted CLI bridge.
 - `GET /api/source-control/git-state`, `PUT /api/source-control/identity`,
   `POST /api/source-control/ssh-key`, `POST /api/source-control/ssh-key/import`,
   `POST /api/source-control/github-token`
+
+A recipient with their own profile has the same git-state routes for that
+profile under `/api/profile/*` ([device profiles](device-profiles.md#profile-routes)),
+with the same sealed-body rule for the token and the imported key.
 - `POST /api/source-control/clone`, `GET /api/source-control/jobs/{id}`
 - `GET/POST /api/threads/{id}/pull-requests` (links / create)
 - `POST /api/threads/{id}/source-control/{action}` for PR/issue operations,

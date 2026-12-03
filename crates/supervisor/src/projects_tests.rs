@@ -2807,6 +2807,8 @@ async fn org_device_terminals_reach_thread_shells_only_and_end_with_membership()
                 env: Vec::new(),
                 env_remove: Vec::new(),
                 sign_in: "org-device-test".into(),
+                profile: None,
+                full_env: None,
             },
             cwd,
             80,

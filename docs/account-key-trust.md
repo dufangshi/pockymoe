@@ -960,7 +960,14 @@ the cleartext message type of every forwarded WebSocket message, so recipients o
 older devices lose `shell.*` too once the relay is updated. The Web hides the
 terminal panel, its buttons and its plugin switch from recipients. This is a fixed
 rule, not a share option; a whole-device share that used the terminal before loses
-it.
+it. The one exception is the [profile sign-in terminal](device-profiles.md#sign-in-terminal):
+a recipient with a live `ownProfile` grant may open a window that runs a fixed
+catalog login command (never a shell, never Gemini's interactive sign-in) in their
+own profile. The relay lets `shell.*` through for such a recipient only to a
+strict device over the encrypted channel, and forwards shell output only for the
+terminal that client attached to; the device allows each message and event only
+for a sign-in terminal tagged with the caller's own profile. Every other shell,
+including the owner's sign-in terminals, stays refused.
 
 **Files stay in the workspace.** Thread and workspace shares reach files only
 through their workspace's `/api/workspaces/{id}/files/*` routes, where every path

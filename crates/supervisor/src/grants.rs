@@ -174,6 +174,54 @@ pub(crate) fn live_profile_holder(
             label: r.grant.grantee.label,
         }))
 }
+/// The workspaces whose repositories a profile holder's git state lists:
+/// `None` (all) with a live device grant, else the workspaces of their live
+/// workspace grants. Thread shares reach no repository list.
+pub(crate) fn profile_workspace_reach(
+    c: &Connection,
+    p: &BrowserPrincipal,
+    time: i64,
+) -> Result<Option<Vec<String>>> {
+    let Some(user) = &p.grantee_user_id else {
+        return Ok(Some(Vec::new()));
+    };
+    let mut reach = Vec::new();
+    for row in live_rows(c, time)? {
+        let g = row.grant;
+        if g.relay_ref.kind != "grant"
+            || &g.grantee.user_id != user
+            || g.grantee.account_key_id != p.account_key_id
+        {
+            continue;
+        }
+        match g.scope.as_str() {
+            "device" => return Ok(None),
+            "workspace" => reach.extend(g.workspace_id),
+            _ => {}
+        }
+    }
+    Ok(Some(reach))
+}
+/// `grants::authorize_path` for the profile route class
+/// (docs/device-profiles.md#profile-routes): the owner, or a recipient whose
+/// live grant gives them their own profile. Everyone else: 403
+/// `profile_required` with another live grant, else `grant_denied`.
+fn authorize_profile_route(state: &Supervisor, p: &BrowserPrincipal) -> Result<()> {
+    if p.is_owner() {
+        return Ok(());
+    }
+    if state
+        .db
+        .with(|c| live_profile_holder(c, p, owner_trust::now()))?
+        .is_some()
+    {
+        return Ok(());
+    }
+    if has_live_grant(state, p)? {
+        return owner_trust::reject(403, "profile_required");
+    }
+    owner_trust::reject(403, "grant_denied")
+}
 /// A live grant gives `user_id` their own profile for `account_key_id`.
 fn live_profile_user(
     c: &Connection,
@@ -559,6 +607,11 @@ pub(crate) fn authorize_path(
     if owner_only(path) {
         return owner_trust::reject(403, "owner_required");
     }
+    // The profile route class acts on the caller's own profile; its handlers
+    // resolve which (`profile_routes`).
+    if access::profile_route(path) {
+        return authorize_profile_route(state, p);
+    }
     // The sandbox route class: its handlers check the role each operation
     // needs (docs/sandboxes.md, "On a device").
     if crate::sandboxes::route(path) {
@@ -639,6 +692,17 @@ pub(crate) fn websocket_message_allowed(
         return true;
     }
     let kind = message["type"].as_str().unwrap_or_default();
+    // The one terminal a recipient reaches: the sign-in terminal of their own
+    // profile (docs/device-profiles.md#sign-in-terminal), while a live grant
+    // gives them that profile. Any other sign-in terminal stays the owner's.
+    if kind.starts_with("shell.") {
+        if let Some(profile) = message["shellId"]
+            .as_str()
+            .and_then(|shell| crate::shells::hub().sign_in_profile(shell))
+        {
+            return own_profile_shell(state, p, &profile);
+        }
+    }
     let shell_thread = message["shellId"].as_str().and_then(thread_shell);
     if kind.starts_with("shell.") && shell_thread.is_none() {
         return false;
@@ -653,7 +717,22 @@ pub(crate) fn websocket_message_allowed(
     effective_access(state, p, target, None)
         .ok()
         .flatten()
-        .is_some_and(|a| access::client_message_allowed(&a, kind))
+        .is_some_and(|mut a| {
+            // `ownProfile` reaches only the profile's own sign-in terminal
+            // (above), never a thread's shell.
+            a.own_profile = false;
+            access::client_message_allowed(&a, kind)
+        })
+}
+/// `profile` (a sign-in terminal's) is the caller's own, live profile.
+fn own_profile_shell(state: &Supervisor, p: &BrowserPrincipal, profile: &str) -> bool {
+    p.grantee_user_id.as_deref() == Some(profile)
+        && state
+            .db
+            .with(|c| live_profile_holder(c, p, owner_trust::now()))
+            .ok()
+            .flatten()
+            .is_some_and(|holder| holder.user_id == profile)
 }
 pub(crate) fn websocket_event_allowed(
     state: &Supervisor,
@@ -665,6 +744,10 @@ pub(crate) fn websocket_event_allowed(
         return true;
     }
     let shell = event["shellId"].as_str();
+    // The output of the caller's own profile sign-in terminal.
+    if let Some(profile) = shell.and_then(|shell| crate::shells::hub().sign_in_profile(shell)) {
+        return own_profile_shell(state, p, &profile);
+    }
     let shell_thread = shell.and_then(thread_shell);
     let thread = shell_thread
         .as_deref()

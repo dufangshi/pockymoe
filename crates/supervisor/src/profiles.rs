@@ -62,10 +62,22 @@ pub(crate) fn start_release_watch(state: &Arc<Supervisor>) {
     });
 }
 
-fn summary(
+async fn summary(
     state: &Supervisor,
     record: &pockymoe_runtime::profiles::ProfileRecord,
 ) -> Result<Value> {
+    // The coarse git summary of the profile's home (`GitTools::for_profile`):
+    // whether an identity is set and which kinds of credential exist, never
+    // the name, e-mail, account or key.
+    let profile = pockymoe_runtime::profiles::launch::LaunchProfile {
+        home: state.profile_dir(&record.user_id).join("home"),
+        user_id: record.user_id.clone(),
+    };
+    let git = state
+        .git_state_summary_of(
+            pockymoe_runtime::source_control::git_state::GitHome::Profile(&profile),
+        )
+        .await?;
     let live = state.profile_live(&record.user_id)?;
     let key_mismatch = state.db.with(|c| {
         crate::grants::profile_key_mismatch(c, &record.user_id, &record.account_key_id)
@@ -82,6 +94,7 @@ fn summary(
         "sizeBytes": state.profile_size(&record.user_id),
         "harnessHomes": state.profile_homes(&record.user_id),
         "pinnedThreads": state.profile_threads(&record.user_id)?.len(),
+        "git": git,
     }))
 }
 
@@ -93,13 +106,15 @@ pub(crate) async fn list_endpoint(
     Extension(p): Extension<BrowserPrincipal>,
 ) -> Response {
     owner_trust::response(if p.is_owner() {
-        state.profile_records().and_then(|records| {
-            let profiles = records
-                .iter()
-                .map(|record| summary(&state, record))
-                .collect::<Result<Vec<_>>>()?;
+        async {
+            let records = state.profile_records()?;
+            let profiles = futures_util::future::try_join_all(
+                records.iter().map(|record| summary(&state, record)),
+            )
+            .await?;
             Ok(json!({ "profiles": profiles }))
-        })
+        }
+        .await
     } else {
         owner_trust::reject(403, "owner_required")
     })
@@ -150,4 +165,4 @@ pub(crate) async fn delete_endpoint(
 
 #[cfg(test)]
 #[path = "profiles_tests.rs"]
-mod tests;
+pub(crate) mod tests;

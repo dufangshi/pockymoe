@@ -222,6 +222,9 @@ struct LiveShell {
     thread_id: String,
     /// The harness a sign-in terminal signs in; such a terminal belongs to no thread.
     sign_in: Option<String>,
+    /// The person whose profile a sign-in terminal signs in (their user ID);
+    /// `None` for the owner's.
+    profile: Option<String>,
     host_receipt: Option<std::path::PathBuf>,
     workspace_id: String,
     cwd: String,
@@ -243,6 +246,27 @@ struct ShellMetadata {
 #[derive(Default)]
 struct HubState {
     shells: HashMap<String, LiveShell>,
+    /// Profile sign-in terminals that ended recently, by id, with their
+    /// profile: the holder still receives the `shell.exited` that follows.
+    ended_profile_sign_ins: std::collections::VecDeque<(String, String)>,
+}
+
+/// How many ended profile sign-in terminals `HubState` remembers.
+const ENDED_PROFILE_SIGN_INS: usize = 64;
+
+impl HubState {
+    /// Takes a shell out of the hub, remembering a profile sign-in's profile.
+    fn remove(&mut self, id: &str) -> Option<LiveShell> {
+        let removed = self.shells.remove(id)?;
+        if let Some(profile) = removed.profile.clone() {
+            if self.ended_profile_sign_ins.len() == ENDED_PROFILE_SIGN_INS {
+                self.ended_profile_sign_ins.pop_front();
+            }
+            self.ended_profile_sign_ins
+                .push_back((id.to_string(), profile));
+        }
+        Some(removed)
+    }
 }
 
 pub struct ShellHub {
@@ -268,6 +292,12 @@ pub struct ShellProgram {
     pub env_remove: Vec<String>,
     /// The harness it signs in (`signIn` in the terminal's JSON).
     pub sign_in: String,
+    /// The person's profile it signs in (their user ID, `profile` in the
+    /// terminal's JSON); `None` for the owner's.
+    pub profile: Option<String>,
+    /// The terminal's whole environment, replacing the Supervisor's (a
+    /// profile launch environment); `env` and `env_remove` then apply on top.
+    pub full_env: Option<Vec<(String, String)>>,
 }
 
 pub fn hub() -> &'static ShellHub {
@@ -289,9 +319,10 @@ impl ShellHub {
     }
 
     /// A terminal on this device, outside any thread,
-    /// that runs a harness's sign-in command and ends with it. One per harness:
-    /// a new one replaces a sign-in left open elsewhere. `on_exit` runs once the
-    /// process has ended, whether it exited or was terminated.
+    /// that runs a harness's sign-in command and ends with it. One per harness
+    /// and profile: a new one replaces a sign-in of the same harness in the
+    /// same profile left open elsewhere, never another profile's. `on_exit`
+    /// runs once the process has ended, whether it exited or was terminated.
     pub fn create_sign_in(
         &self,
         program: ShellProgram,
@@ -306,7 +337,10 @@ impl ShellHub {
             .unwrap()
             .shells
             .iter()
-            .filter(|(_, shell)| shell.sign_in.as_deref() == Some(program.sign_in.as_str()))
+            .filter(|(_, shell)| {
+                shell.sign_in.as_deref() == Some(program.sign_in.as_str())
+                    && shell.profile == program.profile
+            })
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         for id in open {
@@ -337,13 +371,16 @@ impl ShellHub {
         let id = Uuid::new_v4().to_string();
         let guardian = pockymoe_runtime::execution::host_process::terminal(&id)?;
         let sign_in = program.as_ref().map(|program| program.sign_in.clone());
+        let profile = program.as_ref().and_then(|program| program.profile.clone());
         let mut program_env = Vec::new();
         let mut program_env_remove = Vec::new();
+        let mut full_env = None;
         let mut cmd = if let Some(program) = program {
             let mut command = CommandBuilder::new(&program.program);
             command.args(&program.args);
             program_env = program.env;
             program_env_remove = program.env_remove;
+            full_env = program.full_env;
             command
         } else if let Some((exe, path)) = &guardian {
             let mut command = CommandBuilder::new(exe);
@@ -353,14 +390,31 @@ impl ShellHub {
         } else {
             CommandBuilder::new(default_shell())
         };
+        if let Some(env) = &full_env {
+            // A profile's terminal: its launch environment only (it carries
+            // PATH), with the terminal's own switches.
+            cmd.env_clear();
+            for (key, value) in env {
+                cmd.env(key, value);
+            }
+        }
         // The owner's shell, but not the Supervisor's own credentials.
         for key in pockymoe_runtime::supervisor_secret_env() {
             cmd.env_remove(key);
         }
         cmd.cwd(cwd);
-        terminal_env(&mut cmd, |name| std::env::var_os(name));
-        // `codex`, `claude` and their Node right after a first install.
-        cmd.env("PATH", pockymoe_runtime::acp::child_path());
+        let base = full_env.unwrap_or_default();
+        terminal_env(&mut cmd, |name| match base.is_empty() {
+            true => std::env::var_os(name),
+            false => base
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.into()),
+        });
+        if base.is_empty() {
+            // `codex`, `claude` and their Node right after a first install.
+            cmd.env("PATH", pockymoe_runtime::acp::child_path());
+        }
         for key in program_env_remove {
             cmd.env_remove(key);
         }
@@ -457,7 +511,7 @@ impl ShellHub {
             }
             // The process ended (`exit`, a crash or terminate). Drop the entry so it
             // no longer lists as running, reap it, and tell attached viewers.
-            let removed = hub_state.lock().unwrap().shells.remove(&output_id);
+            let removed = hub_state.lock().unwrap().remove(&output_id);
             if let Some(shell) = removed {
                 if let Some(path) = &shell.host_receipt {
                     let _ = pockymoe_runtime::execution::host_process::stop_terminal(path);
@@ -503,6 +557,7 @@ impl ShellHub {
                 host_receipt,
                 thread_id: thread_id.into(),
                 sign_in,
+                profile,
                 workspace_id: workspace_id.into(),
                 cwd: cwd.into(),
                 tmux_session_name: format!("pockymoe-pty-{id}"),
@@ -573,7 +628,6 @@ impl ShellHub {
             .inner
             .lock()
             .unwrap()
-            .shells
             .remove(id)
             .ok_or_else(|| anyhow!("shell not found"))?;
         if let Some(path) = &shell.host_receipt {
@@ -601,6 +655,20 @@ impl ShellHub {
 
     pub(crate) fn get(&self, id: &str) -> Result<Value> {
         self.shell_json(id)
+    }
+
+    /// The profile a sign-in terminal signs in, live or ended recently
+    /// (`None` for any other terminal, an owner's sign-in, or an unknown one).
+    pub(crate) fn sign_in_profile(&self, id: &str) -> Option<String> {
+        let hub = self.inner.lock().unwrap();
+        match hub.shells.get(id) {
+            Some(shell) => shell.sign_in.as_ref().and(shell.profile.clone()),
+            None => hub
+                .ended_profile_sign_ins
+                .iter()
+                .find(|(ended, _)| ended == id)
+                .map(|(_, profile)| profile.clone()),
+        }
     }
 
     /// Snapshot recent output and subscribe to live output for this shell under
@@ -728,6 +796,8 @@ impl ShellHub {
             // Empty for a sign-in terminal, which belongs to no thread.
             "threadId": shell.thread_id,
             "signIn": shell.sign_in,
+            // The person's profile a sign-in terminal signs in.
+            "profile": shell.profile,
             "workspaceId": shell.workspace_id,
             "label": metadata.label,
             "tmuxSessionName": shell.tmux_session_name,
