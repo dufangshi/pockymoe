@@ -1299,6 +1299,7 @@ async fn owner_account(
         crate::org_access::project_rows(&conn, &user.id, Some(&id))
             .iter()
             .any(|row| row.approved)
+            || !crate::org_devices::member_rows(&conn, &user.id, Some(&id)).is_empty()
     };
     if !crate::auth_api::certificates::can_read(&conn, &user.id, &id)? && !project() {
         return Err(failure(

@@ -440,6 +440,39 @@ impl Signers {
             key,
         ) && lists(self.roster(conn, &c.org_id, head).as_ref(), key)
     }
+
+    /// Whether a stored org-device policy still grants, by the device's rule
+    /// (same signer rule as `certificate_counts`).
+    pub(crate) fn policy_counts(
+        &mut self,
+        conn: &Connection,
+        p: &pockymoe_protocol::org::OrgDevicePolicyRecord,
+    ) -> bool {
+        if p.issued_at > now_ms() + orgs::CLOCK_SKEW_MS {
+            return false;
+        }
+        let Some((head, fork, forks)) = self.org(conn, &p.org_id) else {
+            return false;
+        };
+        let key = p.signer_account_key_id.as_str();
+        if !lists(
+            self.roster(conn, &p.org_id, p.roster_revision).as_ref(),
+            key,
+        ) || !lists(self.roster(conn, &p.org_id, head).as_ref(), key)
+        {
+            return false;
+        }
+        match fork {
+            None => true,
+            Some(at) => {
+                at > 1
+                    && lists(self.roster(conn, &p.org_id, at - 1).as_ref(), key)
+                    && lists(self.roster(conn, &p.org_id, at).as_ref(), key)
+                    && !forks.is_empty()
+                    && forks.iter().all(|f| lists(Some(f), key))
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -666,7 +699,8 @@ pub(crate) fn org_state_pusher(
             params![user, device],
             |row| row.get(0),
         )
-        .unwrap_or(false);
+        .unwrap_or(false)
+        || crate::org_devices::org_state_pusher(conn, user, device);
     admin.then(|| {
         let mut access = owner_access();
         access.kind = "shared";
@@ -737,8 +771,11 @@ fn device_orgs(conn: &Connection, device: &str) -> std::result::Result<Vec<Strin
     .and_then(|mut stmt| stmt.query_map([device], |row| row.get::<_, String>(0))?.collect())
     .map_err(sql)
     .map(|mut orgs: Vec<String>| {
-        // A provisioner and a sandbox get their org without an attachment.
-        for org in crate::sandboxes::device_orgs(conn, device) {
+        // A provisioner, sandbox, or org-level device gets its org without a project attachment.
+        for org in crate::sandboxes::device_orgs(conn, device)
+            .into_iter()
+            .chain(crate::org_devices::device_orgs(conn, device))
+        {
             if !orgs.contains(&org) {
                 orgs.push(org);
             }
@@ -756,7 +793,10 @@ fn org_devices(conn: &Connection, org: &str) -> Vec<String> {
         )
         .and_then(|mut stmt| stmt.query_map([org], |row| row.get(0))?.collect())
         .unwrap_or_default();
-    for device in crate::sandboxes::org_devices(conn, org) {
+    for device in crate::sandboxes::org_devices(conn, org)
+        .into_iter()
+        .chain(crate::org_devices::org_device_ids(conn, org))
+    {
         if !devices.contains(&device) {
             devices.push(device);
         }
@@ -792,7 +832,7 @@ fn org_frame(
         if org.revision == 0 {
             continue;
         }
-        let projects: Vec<String> = conn
+        let mut projects: Vec<String> = conn
             .prepare(
                 "SELECT DISTINCT project_id FROM relay_project_attachments
                  WHERE device_id=?1 AND org_id=?2 AND revoked_at IS NULL ORDER BY 1",
@@ -802,6 +842,13 @@ fn org_frame(
                     .collect()
             })
             .map_err(sql)?;
+        let has_org_device = crate::org_devices::has_live_in_org(conn, device, &org.id);
+        let channel_projects = projects.clone();
+        for pid in crate::org_devices::policy_projects(conn, device, &org.id) {
+            if !projects.contains(&pid) {
+                projects.push(pid);
+            }
+        }
         // An owner no longer in the org: the device still gets the rosters and
         // revocations it needs to process a detach, but no certificates or
         // approvals.
@@ -817,14 +864,17 @@ fn org_frame(
         // against its membership revocations too (project messaging).
         let mut revocation_projects = projects.clone();
         revocation_projects.extend(crate::project_peer::linked_projects(
-            conn, &org.id, &projects,
+            conn,
+            &org.id,
+            &channel_projects,
         ));
         let view = StateView {
             revocation_projects,
-            channel_projects: projects.clone(),
+            channel_projects,
             projects: if owner_in_org { projects } else { Vec::new() },
             device: owner_in_org.then_some(device),
             sandboxes: crate::sandboxes::device_scope(conn, device, &org.id),
+            org_device_members: owner_in_org && has_org_device,
             ..Default::default()
         };
         states.push(orgs::state_value(conn, &org, &view)?);
@@ -859,7 +909,9 @@ pub(crate) async fn org_state_request(
     let live = live_attachment_in(&conn, device, org)
         .inspect_err(|_| tracing::warn!(%device, "Org state request could not be checked"))
         .ok()?;
-    if !live && crate::sandboxes::device_scope(&conn, device, org) == crate::sandboxes::Scope::None
+    if !live
+        && !crate::org_devices::has_live_in_org(&conn, device, org)
+        && crate::sandboxes::device_scope(&conn, device, org) == crate::sandboxes::Scope::None
     {
         return None;
     }
@@ -1102,10 +1154,18 @@ fn owner_key(conn: &Connection, caller: &Caller) -> std::result::Result<AccountK
     })
 }
 
-/// The org of the device's other live attachments: one device serves the
-/// projects of at most one org, whatever the scope, since workspaces on one
-/// device are not a boundary. Detached, revoked, expired attachments and those
+/// The org of the device's other live attachments or org-level device records:
+/// one device serves at most one org, whatever the scope, since workspaces on
+/// one device are not a boundary. Detached, revoked, expired records and those
 /// of closed projects or orgs give way.
+pub(crate) fn device_org_for_any(
+    conn: &Connection,
+    device: &str,
+    except: &str,
+) -> std::result::Result<Option<String>, Fail> {
+    device_org(conn, device, except)
+}
+
 fn device_org(
     conn: &Connection,
     device: &str,
@@ -1123,18 +1183,23 @@ fn device_org(
     if sandbox.is_some() {
         return Ok(sandbox);
     }
-    conn.query_row(
-        "SELECT a.org_id FROM relay_project_attachments a
-         JOIN relay_projects p ON p.id=a.project_id AND p.closed_at IS NULL
-         JOIN relay_orgs o ON o.id=a.org_id AND o.closed_at IS NULL
-         WHERE a.device_id=?1 AND a.id<>?2 AND a.revoked_at IS NULL
-           AND (a.expires_at IS NULL OR a.expires_at>?3)
-         ORDER BY a.created_at LIMIT 1",
-        params![device, except, now_ms()],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(sql)
+    let project_org: Option<String> = conn
+        .query_row(
+            "SELECT a.org_id FROM relay_project_attachments a
+             JOIN relay_projects p ON p.id=a.project_id AND p.closed_at IS NULL
+             JOIN relay_orgs o ON o.id=a.org_id AND o.closed_at IS NULL
+             WHERE a.device_id=?1 AND a.id<>?2 AND a.revoked_at IS NULL
+               AND (a.expires_at IS NULL OR a.expires_at>?3)
+             ORDER BY a.created_at LIMIT 1",
+            params![device, except, now_ms()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    if project_org.is_some() {
+        return Ok(project_org);
+    }
+    crate::org_devices::device_org(conn, device, except)
 }
 
 fn label(value: Option<&str>) -> std::result::Result<Option<String>, Fail> {

@@ -1,4 +1,4 @@
-import type { DeviceMetricsDto, RelayProjectDeviceDto, ThreadActionRequestDto, ThreadActivityResponseDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
+import type { DeviceMetricsDto, RelayOrgDeviceDto, RelayProjectDeviceDto, ThreadActionRequestDto, ThreadActivityResponseDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
 export interface DesktopDevice {
   id: string; name: string; connected: boolean; lastHeartbeatAt: string | null; cachedAt?: string;
   unavailableSince?: string; activityStale?: boolean; missingFromPortal?: boolean;
@@ -27,6 +27,8 @@ export interface DesktopIndex {
   sharedDevices?: readonly SharedDesktopDevice[];
   /** Devices reached through projects (`projectDevices`), listed under their project; not indexed either. */
   projectDevices?: readonly RelayProjectDeviceDto[];
+  /** Regular devices reached directly through organizations (`orgDevices`); not indexed either. */
+  orgDevices?: readonly RelayOrgDeviceDto[];
   workspaces: readonly DesktopWorkspace[]; threads: readonly DesktopThread[];
   activity: Readonly<Record<string, ThreadActivityResponseDto>>;
   extras: Readonly<Record<string, DesktopExtra>>;

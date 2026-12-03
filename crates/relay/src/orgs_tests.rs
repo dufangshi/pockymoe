@@ -212,6 +212,7 @@ impl Fixture {
         let app = Router::new()
             .merge(routes())
             .merge(crate::org_access::routes())
+            .merge(crate::org_devices::routes())
             .merge(crate::project_peer::routes())
             .merge(crate::sandboxes::routes())
             // Device setup, bootstrap, token rotation and certificates.
@@ -2178,8 +2179,11 @@ fn the_schema_is_additive_idempotent_and_never_blocks_user_deletion() {
         let conn = store.conn.try_lock().unwrap();
         ensure_schema(&conn).unwrap();
         crate::org_access::ensure_schema(&conn).unwrap();
+        crate::org_devices::ensure_schema(&conn).unwrap();
         crate::sandboxes::ensure_schema(&conn).unwrap();
         for table in [
+            "relay_org_devices",
+            "relay_org_device_policies",
             "relay_org_provisioners",
             "relay_org_sandboxes",
             "relay_org_sandbox_attachments",

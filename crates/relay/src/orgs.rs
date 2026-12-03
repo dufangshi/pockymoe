@@ -117,7 +117,7 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS relay_project_members_user_idx ON relay_project_members(user_id);
         CREATE TABLE IF NOT EXISTS relay_org_revocations (
           org_id TEXT NOT NULL REFERENCES relay_orgs(id) ON DELETE CASCADE,
-          kind TEXT NOT NULL CHECK (kind IN ('membership','attachment','project','channel')),
+          kind TEXT NOT NULL CHECK (kind IN ('membership','attachment','project','channel','orgDevice')),
           subject_id TEXT NOT NULL,
           revocation_json TEXT NOT NULL,
           revoked_at INTEGER NOT NULL,
@@ -136,6 +136,39 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS relay_org_audit_org_idx ON relay_org_audit(org_id, created_at DESC);
         ",
     )?;
+    // Upgrade existing relay DBs whose relay_org_revocations CHECK constraint
+    // predates `orgDevice`.
+    let rev_sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='relay_org_revocations'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if rev_sql
+        .as_deref()
+        .is_some_and(|s| !s.contains("'orgDevice'"))
+    {
+        // One transaction: a failure leaves the old table as it was.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS relay_org_revocations_new;
+             CREATE TABLE relay_org_revocations_new (
+               org_id TEXT NOT NULL REFERENCES relay_orgs(id) ON DELETE CASCADE,
+               kind TEXT NOT NULL CHECK (kind IN ('membership','attachment','project','channel','orgDevice')),
+               subject_id TEXT NOT NULL,
+               revocation_json TEXT NOT NULL,
+               revoked_at INTEGER NOT NULL,
+               created_at TEXT NOT NULL,
+               PRIMARY KEY (org_id, kind, subject_id)
+             );
+             INSERT INTO relay_org_revocations_new(org_id,kind,subject_id,revocation_json,revoked_at,created_at)
+               SELECT org_id,kind,subject_id,revocation_json,revoked_at,created_at FROM relay_org_revocations;
+             DROP TABLE relay_org_revocations;
+             ALTER TABLE relay_org_revocations_new RENAME TO relay_org_revocations;",
+        )?;
+        tx.commit()?;
+    }
     Ok(())
 }
 
@@ -877,6 +910,24 @@ async fn list_orgs(headers: HeaderMap, State(state): State<Arc<AppState>>) -> Ap
             let org = load_org(&conn, id)?;
             let mut value = org_json(&conn, &org, role.as_deref());
             value["namedFirstAdmin"] = json!(role.is_none());
+            if role.is_some() {
+                let count = |sql: &str| -> i64 {
+                    conn.query_row(sql, [&org.id], |row| row.get(0)).unwrap_or(0)
+                };
+                value["memberCount"] = json!(count(
+                    "SELECT COUNT(*) FROM relay_org_members WHERE org_id=?1 AND removed_at IS NULL"
+                ));
+                value["projectCount"] = json!(count(
+                    "SELECT COUNT(*) FROM relay_projects WHERE org_id=?1 AND closed_at IS NULL"
+                ));
+                let org_dev_count = count(
+                    "SELECT COUNT(*) FROM relay_org_devices WHERE org_id=?1 AND revoked_at IS NULL",
+                );
+                let sb_count = count(
+                    "SELECT COUNT(*) FROM relay_org_sandboxes WHERE org_id=?1 AND deleted_at IS NULL",
+                );
+                value["deviceCount"] = json!(org_dev_count + sb_count);
+            }
             Some(value)
         })
         .collect();
@@ -910,6 +961,11 @@ async fn read_org(
     value["projectCount"] = json!(count(
         "SELECT COUNT(*) FROM relay_projects WHERE org_id=?1 AND closed_at IS NULL"
     ));
+    let org_dev_count =
+        count("SELECT COUNT(*) FROM relay_org_devices WHERE org_id=?1 AND revoked_at IS NULL");
+    let sb_count =
+        count("SELECT COUNT(*) FROM relay_org_sandboxes WHERE org_id=?1 AND deleted_at IS NULL");
+    value["deviceCount"] = json!(org_dev_count + sb_count);
     ok(value)
 }
 
@@ -993,6 +1049,8 @@ pub(crate) struct StateView<'a> {
     /// Sandbox records, sandbox and provisioner revocations and the
     /// provisioner (docs/sandboxes.md, Frames).
     pub(crate) sandboxes: crate::sandboxes::Scope,
+    /// Include the confirmed member list for a device with live org-level device records.
+    pub(crate) org_device_members: bool,
 }
 
 /// The org state browsers verify, pin and push to devices, and the relay sends
@@ -1104,6 +1162,18 @@ pub(crate) fn state_value(
             &org.id,
             &view.sandboxes,
         )?);
+        let has_members = map
+            .get("members")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let dev_parts = crate::org_devices::state_parts(
+            conn,
+            &org.id,
+            view.all,
+            view.device,
+            view.org_device_members && !has_members,
+        )?;
+        map.extend(dev_parts);
     }
     Ok(value)
 }
@@ -1170,6 +1240,7 @@ async fn org_state(
         } else {
             crate::sandboxes::Scope::Assigned(caller.user.id.clone())
         },
+        org_device_members: member.role == "admin",
     };
     ok(state_value(&conn, &org, &view)?)
 }
@@ -2791,6 +2862,7 @@ async fn submit_revocations(
                 .map(|(p, _)| p.to_string()),
             RevocationKind::Project => Some(revocation.subject_id.clone()),
             RevocationKind::Attachment
+            | RevocationKind::OrgDevice
             | RevocationKind::Channel
             | RevocationKind::Sandbox
             | RevocationKind::Provisioner => None,
@@ -2834,6 +2906,15 @@ async fn submit_revocations(
             RevocationKind::Attachment => {
                 tx.execute(
                     "UPDATE relay_project_attachments SET revoked_at=COALESCE(revoked_at,?3),
+                       revoked_by_user_id=COALESCE(revoked_by_user_id,?4)
+                     WHERE id=?1 AND org_id=?2",
+                    params![revocation.subject_id, org.id, now, caller.user.id],
+                )
+                .map_err(sql)?;
+            }
+            RevocationKind::OrgDevice => {
+                tx.execute(
+                    "UPDATE relay_org_devices SET revoked_at=COALESCE(revoked_at,?3),
                        revoked_by_user_id=COALESCE(revoked_by_user_id,?4)
                      WHERE id=?1 AND org_id=?2",
                     params![revocation.subject_id, org.id, now, caller.user.id],

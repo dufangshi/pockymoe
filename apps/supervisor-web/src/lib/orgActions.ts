@@ -6,10 +6,15 @@ import { currentAccount, orgRosterPins, pinOrgRoster, requireUnlock } from './ac
 import { unlockCause } from './unlockCause';
 import {
   accountKeyIdOf, certificateSignerCurrent, membershipSubject, nextRoster, OrgError, Revocations, rosterAdmin, rosterHash,
-  signChannel, signMembership, signRevocation, signRoster, verifyChannel, verifyChannelIn, VerifiedChain,
-  type MembershipCertificate, type OrgAccount, type OrgRevocation, type OrgSigner, type ProjectChannel, type ProjectRole, type RevocationKind, type Roster, type RosterPin,
+  signChannel, signMembership, signOrgDevice, signOrgDevicePolicy, signRevocation, signRoster, verifyChannel, verifyChannelIn, VerifiedChain,
+  type AttachmentScope, type MembershipCertificate, type OrgAccount, type OrgDeviceAccess, type OrgDeviceMemberOverride, type OrgDeviceVisibility,
+  type OrgRevocation, type OrgSigner, type ProjectChannel, type ProjectRole, type RevocationKind, type Roster, type RosterPin,
 } from './orgProtocol';
-import { announceOrgsChanged, orgApi, type MyInvitation, type OrgMember, type OrgProject, type OrgStateRecord, type OrgSummary, type ProjectMember } from './orgApi';
+import { announceOrgsChanged, orgApi, type MyInvitation, type OrgDeviceItem, type OrgMember, type OrgProject, type OrgStateRecord, type OrgSummary, type ProjectMember } from './orgApi';
+
+const announceProjectsChanged = () => {
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event('pockymoe-projects-changed'));
+};
 
 /** How the chain the relay served relates to the pin in my vault. */
 export type PinStatus = 'pinned' | 'ahead' | 'unpinned' | 'rollback' | 'mismatch' | 'invalid';
@@ -451,4 +456,198 @@ export async function resignChannel(orgId: string, channelId: string) {
   const at = after(old.createdAt);
   const revocation = await signRevocation(ctx.me, { orgId, kind: 'channel', subjectId: channelId, revokedAt: at, rosterRevision: ctx.chain.head.revision });
   return done(await reopenChannel(ctx, old, at, revocation));
+}
+
+// ---------------------------------------------------------------------------
+// Org settings & closure
+
+export async function updateOrgSettings(orgId: string, body: { name?: string; requireSafetyCode?: boolean }) {
+  return done(await orgApi.updateOrg(orgId, body));
+}
+
+/** An admin permanently closes an organization by signing a closing roster with no admins. */
+export async function closeOrganization(orgId: string) {
+  const ctx = await adminContext(orgId);
+  if (ctx.chain.frozen) throw fail('org_frozen');
+  const roster = await nextRoster(ctx.chain, ctx.me, [], Date.now(), true);
+  const answer = await orgApi.submitRoster(orgId, roster);
+  await pinSigned(orgId, roster, answer.rosterPin);
+  return done(answer.org);
+}
+
+// ---------------------------------------------------------------------------
+// Org-level devices (owner-signed ceiling + admin-signed visibility & policy)
+
+function randomOrgDeviceId(): string {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  let binary = '';
+  for (const byte of bytes) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function normalizeIds(ids: readonly string[]) {
+  return [...new Set(ids.map((v) => v.trim()).filter(Boolean))].sort();
+}
+
+function normalizeOverrides(overrides: readonly OrgDeviceMemberOverride[]) {
+  const seen = new Map<string, OrgDeviceMemberOverride>();
+  for (const o of overrides) {
+    const userId = o.userId.trim();
+    if (!userId) continue;
+    seen.set(userId, o.deny
+      ? { userId, deny: true }
+      : {
+          userId,
+          deny: false,
+          ...(o.threadAccess ? { threadAccess: o.threadAccess } : {}),
+          ...(o.workspaceAccess ? { workspaceAccess: o.workspaceAccess } : {}),
+          ...(o.canCreateThreads !== undefined ? { canCreateThreads: o.canCreateThreads } : {}),
+          ...(o.allowTerminal !== undefined ? { allowTerminal: o.allowTerminal } : {}),
+        });
+  }
+  return [...seen.values()].sort((a, b) => a.userId.localeCompare(b.userId));
+}
+
+export interface AddOrgDeviceDraft {
+  orgId: string;
+  deviceId: string;
+  deviceConnected?: boolean;
+  scope: AttachmentScope;
+  workspaceId: string | null;
+  workspaceLabel?: string | null;
+  ceiling: OrgDeviceAccess;
+  expiresAt: number | null;
+  /** Optional initial policy signed when the caller is also an org admin. */
+  initialPolicy?: {
+    visibility: OrgDeviceVisibility;
+    projectIds: string[];
+    memberUserIds: string[];
+    defaultAccess: OrgDeviceAccess;
+    overrides?: OrgDeviceMemberOverride[];
+  };
+}
+
+export async function addDeviceToOrg(draft: AddOrgDeviceDraft) {
+  const me = await signer();
+  const { trust } = await loadOrgTrust(draft.orgId);
+  if (!trusted(trust)) throw fail(trust.pinStatus === 'invalid' ? 'chain_invalid' : 'roster_pin_mismatch');
+  const chain = trust.chain!;
+  if (chain.frozen) throw fail('org_frozen');
+  const now = Date.now();
+  const orgDeviceId = randomOrgDeviceId();
+  const orgDevice = await signOrgDevice(me, {
+    orgDeviceId,
+    orgId: draft.orgId,
+    deviceId: draft.deviceId,
+    scope: draft.scope,
+    workspaceId: draft.scope === 'workspace' ? draft.workspaceId : null,
+    ceiling: draft.ceiling,
+    rosterPin: chain.headPin,
+    createdAt: now,
+    expiresAt: draft.expiresAt,
+  });
+  let policy = undefined;
+  if (draft.initialPolicy && chain.isAdmin(me.accountKeyId)) {
+    policy = await signOrgDevicePolicy(me, {
+      orgId: draft.orgId,
+      orgDeviceId,
+      visibility: draft.initialPolicy.visibility,
+      projectIds: draft.initialPolicy.visibility === 'projects' ? normalizeIds(draft.initialPolicy.projectIds) : [],
+      memberUserIds: draft.initialPolicy.visibility === 'members' ? normalizeIds(draft.initialPolicy.memberUserIds) : [],
+      defaultAccess: draft.initialPolicy.defaultAccess,
+      overrides: normalizeOverrides(draft.initialPolicy.overrides ?? []),
+      issuedAt: now + 1,
+      rosterRevision: chain.head.revision,
+    });
+  }
+  const answer = await orgApi.addOrgDevice(draft.orgId, {
+    orgDevice,
+    ...(policy ? { policy } : {}),
+    ...(draft.workspaceLabel ? { workspaceLabel: draft.workspaceLabel } : {}),
+  });
+  if (draft.deviceConnected !== false) {
+    await orgApi.installOrgDeviceOnDevice(draft.deviceId, answer.deviceInstall).catch(() => {});
+  }
+  announceProjectsChanged();
+  return done(answer);
+}
+
+export async function updateOrgDeviceCeiling(
+  orgId: string,
+  item: OrgDeviceItem,
+  next: { ceiling: OrgDeviceAccess; expiresAt: number | null; workspaceLabel?: string | null },
+) {
+  const me = await signer();
+  const { trust } = await loadOrgTrust(orgId);
+  if (!trusted(trust)) throw fail(trust.pinStatus === 'invalid' ? 'chain_invalid' : 'roster_pin_mismatch');
+  const chain = trust.chain!;
+  if (chain.frozen) throw fail('org_frozen');
+  const orgDevice = await signOrgDevice(me, {
+    orgDeviceId: item.id,
+    orgId,
+    deviceId: item.deviceId,
+    scope: item.scope,
+    workspaceId: item.scope === 'workspace' ? item.workspaceId : null,
+    ceiling: next.ceiling,
+    rosterPin: chain.headPin,
+    createdAt: after(item.record?.createdAt),
+    expiresAt: next.expiresAt,
+  });
+  const answer = await orgApi.updateOrgDevice(orgId, item.id, {
+    orgDevice,
+    ...(next.workspaceLabel !== undefined && next.workspaceLabel !== null ? { workspaceLabel: next.workspaceLabel } : {}),
+  });
+  if (item.deviceConnected) {
+    await orgApi.installOrgDeviceOnDevice(item.deviceId, answer.deviceInstall).catch(() => {});
+  }
+  announceProjectsChanged();
+  return done(answer);
+}
+
+export interface OrgDevicePolicyDraft {
+  visibility: OrgDeviceVisibility;
+  projectIds: string[];
+  memberUserIds: string[];
+  defaultAccess: OrgDeviceAccess;
+  overrides: OrgDeviceMemberOverride[];
+}
+
+export async function saveOrgDevicePolicy(orgId: string, item: OrgDeviceItem, draft: OrgDevicePolicyDraft) {
+  const ctx = await adminContext(orgId);
+  if (ctx.chain.frozen) throw fail('org_frozen');
+  const policy = await signOrgDevicePolicy(ctx.me, {
+    orgId,
+    orgDeviceId: item.id,
+    visibility: draft.visibility,
+    projectIds: draft.visibility === 'projects' ? normalizeIds(draft.projectIds) : [],
+    memberUserIds: draft.visibility === 'members' ? normalizeIds(draft.memberUserIds) : [],
+    defaultAccess: draft.defaultAccess,
+    overrides: normalizeOverrides(draft.overrides),
+    issuedAt: after(item.policy?.issuedAt),
+    rosterRevision: ctx.chain.head.revision,
+  });
+  const updated = await orgApi.putOrgDevicePolicy(orgId, item.id, policy);
+  announceProjectsChanged();
+  return done(updated);
+}
+
+export async function removeOrgDevice(orgId: string, item: OrgDeviceItem, asOwner: boolean) {
+  if (asOwner) {
+    await orgApi.removeOrgDevice(orgId, item.id);
+    if (item.deviceConnected) {
+      await orgApi.uninstallOrgDeviceOnDevice(item.deviceId, item.id).catch(() => {});
+    }
+  } else {
+    const ctx = await adminContext(orgId);
+    const revocation = await signRevocation(ctx.me, {
+      orgId,
+      kind: 'orgDevice',
+      subjectId: item.id,
+      revokedAt: after(item.record?.createdAt),
+      rosterRevision: ctx.chain.head.revision,
+    });
+    await orgApi.removeOrgDevice(orgId, item.id, revocation);
+  }
+  announceProjectsChanged();
+  return done(true);
 }

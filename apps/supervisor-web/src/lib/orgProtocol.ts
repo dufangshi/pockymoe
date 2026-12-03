@@ -13,10 +13,12 @@ export interface Roster {
   closed: boolean; createdAt: number; signerAccountKeyId: string; signature: string;
 }
 export interface RosterPin { revision: number; rosterHash: string }
-export interface Ceiling { threadAccess: 'read' | 'control'; workspaceAccess: 'none' | 'read' | 'write'; canCreateThreads: boolean }
+export type AttachmentScope = 'device' | 'workspace';
+export type WorkspaceAccess = 'none' | 'read' | 'write';
+export interface Ceiling { threadAccess: 'read' | 'control'; workspaceAccess: WorkspaceAccess; canCreateThreads: boolean }
 export interface Attachment {
   version: 1; attachmentId: string; deviceId: string; ownerAccountKeyId: string; orgId: string; projectId: string;
-  rosterPin: RosterPin; scope: 'device' | 'workspace'; workspaceId: string | null; ceiling: Ceiling;
+  rosterPin: RosterPin; scope: AttachmentScope; workspaceId: string | null; ceiling: Ceiling;
   requireApproval: boolean; createdAt: number; expiresAt: number | null; signature: string;
 }
 export type ProjectRole = 'viewer' | 'contributor';
@@ -28,7 +30,33 @@ export interface OwnerApproval {
   version: 1; attachmentId: string; orgId: string; projectId: string; memberAccountKeyId: string;
   certificateHash: string; approvedAt: number; ownerAccountKeyId: string; signature: string;
 }
-export type RevocationKind = 'membership' | 'attachment' | 'project' | 'channel' | 'sandbox' | 'provisioner';
+export type RevocationKind = 'membership' | 'attachment' | 'project' | 'channel' | 'sandbox' | 'provisioner' | 'orgDevice';
+export type OrgDeviceVisibility = 'allMembers' | 'projects' | 'members';
+export interface OrgDeviceAccess {
+  threadAccess: 'read' | 'control';
+  workspaceAccess: 'none' | 'read' | 'write';
+  canCreateThreads: boolean;
+  allowTerminal: boolean;
+}
+export interface OrgDeviceRecord {
+  version: 1; orgDeviceId: string; deviceId: string; ownerAccountKeyId: string; orgId: string;
+  rosterPin: RosterPin; scope: 'device' | 'workspace'; workspaceId: string | null;
+  ceiling: OrgDeviceAccess; createdAt: number; expiresAt: number | null; signature: string;
+}
+export interface OrgDeviceMemberOverride {
+  userId: string;
+  deny: boolean;
+  threadAccess?: 'read' | 'control' | null;
+  workspaceAccess?: 'none' | 'read' | 'write' | null;
+  canCreateThreads?: boolean | null;
+  allowTerminal?: boolean | null;
+}
+export interface OrgDevicePolicyRecord {
+  version: 1; orgId: string; orgDeviceId: string; visibility: OrgDeviceVisibility;
+  projectIds: string[]; memberUserIds: string[]; defaultAccess: OrgDeviceAccess;
+  overrides: OrgDeviceMemberOverride[]; issuedAt: number; rosterRevision: number;
+  signerAccountKeyId: string; signature: string;
+}
 export interface OrgRevocation {
   version: 1; orgId: string; kind: RevocationKind; subjectId: string;
   revokedAt: number; rosterRevision: number; signerAccountKeyId: string; signature: string;
@@ -79,11 +107,15 @@ export const MAX_ROSTER_REVISIONS = 1024;
 const MAX_ROSTER_BYTES = 64 * 1024;
 const MAX_TOKEN_BYTES = 256;
 const MAX_RECORD_BYTES = 8 * 1024;
+const MAX_POLICY_BYTES = 32 * 1024;
 export const MAX_SANDBOX_PROJECTS = 16;
 export const MAX_SANDBOX_HISTORY = 64;
+export const MAX_POLICY_PROJECTS = 64;
+export const MAX_POLICY_MEMBERS = 256;
+export const MAX_POLICY_OVERRIDES = 128;
 export const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
 
-const opt = (v: string | number | null) => (v === null ? '-' : String(v));
+const opt = (v: string | number | boolean | null | undefined) => (v === null || v === undefined ? '-' : String(v));
 const lines = (...parts: (string | number | boolean)[]) => parts.map(String).join('\n');
 export type Unsigned<T> = Omit<T, 'version' | 'signature'>;
 
@@ -114,6 +146,14 @@ export const orgInputs = {
       ...(r.spec.profile !== undefined && r.spec.allowTun !== undefined ? [r.spec.profile, r.spec.allowTun] : []),
     ] : ['-']),
     r.keepWorkspace, r.issuedAt, r.signerAccountKeyId),
+  orgDevice: (d: Unsigned<OrgDeviceRecord>) => lines('pockymoe-org-device-v1', d.orgDeviceId, d.deviceId, d.ownerAccountKeyId,
+    d.orgId, d.rosterPin.revision, d.rosterPin.rosterHash, d.scope, opt(d.workspaceId), d.ceiling.threadAccess,
+    d.ceiling.workspaceAccess, d.ceiling.canCreateThreads, d.ceiling.allowTerminal, d.createdAt, opt(d.expiresAt)),
+  orgDevicePolicy: (p: Unsigned<OrgDevicePolicyRecord>) => lines('pockymoe-org-device-policy-v1', p.orgId, p.orgDeviceId, p.visibility,
+    p.projectIds.length, ...p.projectIds, p.memberUserIds.length, ...p.memberUserIds,
+    p.defaultAccess.threadAccess, p.defaultAccess.workspaceAccess, p.defaultAccess.canCreateThreads, p.defaultAccess.allowTerminal,
+    p.overrides.length, ...p.overrides.flatMap((o) => [o.userId, o.deny, opt(o.threadAccess), opt(o.workspaceAccess), opt(o.canCreateThreads), opt(o.allowTerminal)]),
+    p.issuedAt, p.rosterRevision, p.signerAccountKeyId),
 };
 
 export const rosterHash = (r: Unsigned<Roster>) => hash64(utf8(orgInputs.roster(r)));
@@ -122,6 +162,7 @@ export const membershipSubject = (projectId: string, accountKeyId: string) => `$
 export const sandboxRecordHash = (r: Unsigned<SandboxRecord>) => hash64(utf8(orgInputs.sandbox(r)));
 export const provisionerHash = (d: Unsigned<ProvisionerDelegation>) => hash64(utf8(orgInputs.provisioner(d)));
 export const sandboxSubject = (sandboxId: string, revision: number) => `${sandboxId}/${revision}`;
+export const orgDevicePolicyHash = (p: Unsigned<OrgDevicePolicyRecord>) => hash64(utf8(orgInputs.orgDevicePolicy(p)));
 
 // ---------------------------------------------------------------------------
 // Field shapes (org.rs `valid_*`)
@@ -304,7 +345,7 @@ export async function verifyRevocationIn(chain: VerifiedChain, r: OrgRevocation)
   if (r.version !== 1) throw new OrgError('org_record_version');
   field(validUuid(r.orgId) && validTime(r.revokedAt) && validRevision(r.rosterRevision));
   const subject = r.kind === 'membership' ? (() => { const [p, k, ...rest] = r.subjectId.split('/'); return !rest.length && validUuid(p ?? '') && validB64(k ?? '', 32); })()
-    : r.kind === 'attachment' ? validB64(r.subjectId, 16)
+    : r.kind === 'attachment' || r.kind === 'orgDevice' ? validB64(r.subjectId, 16)
       : r.kind === 'project' || r.kind === 'channel' ? validUuid(r.subjectId) : false;
   field(subject);
   if (r.orgId !== chain.orgId) throw new OrgError('org_mismatch');
@@ -349,6 +390,7 @@ export class Revocations {
   channelRevoked(c: ProjectChannel) { return this.projectClosed(c.projectA) || this.projectClosed(c.projectB) || this.has('channel', c.channelId); }
   /** An admin ended the sandbox; the assignee's revocations need the record (`sandboxRevoked`). */
   sandboxClosed(sandboxId: string) { return this.has('sandbox', sandboxId); }
+  orgDeviceRevoked(d: Pick<OrgDeviceRecord, 'orgDeviceId'>) { return this.has('orgDevice', d.orgDeviceId); }
 }
 
 // ---------------------------------------------------------------------------
@@ -637,6 +679,88 @@ export function attachmentAccess(a: Attachment, role: ProjectRole) {
   return { scope: a.scope, workspaceId: a.scope === 'workspace' ? a.workspaceId : null, ...clamp(role, a.ceiling) };
 }
 
+const orgDeviceAccessShape = (a: OrgDeviceAccess) => !!a && typeof a === 'object'
+  && (a.threadAccess === 'read' || a.threadAccess === 'control')
+  && (a.workspaceAccess === 'none' || a.workspaceAccess === 'read' || a.workspaceAccess === 'write')
+  && typeof a.canCreateThreads === 'boolean' && typeof a.allowTerminal === 'boolean'
+  && (!a.canCreateThreads || a.threadAccess === 'control')
+  && (!a.allowTerminal || a.threadAccess === 'control');
+
+/** Clamp a policy's requested org-device access to the owner's ceiling (`clamp_org_device_access`). */
+export function clampOrgDeviceAccess(requested: OrgDeviceAccess, ceiling: OrgDeviceAccess): OrgDeviceAccess {
+  const threadAccess = THREAD[Math.min(THREAD.indexOf(requested.threadAccess), THREAD.indexOf(ceiling.threadAccess))]!;
+  return {
+    threadAccess,
+    workspaceAccess: FILES[Math.min(FILES.indexOf(requested.workspaceAccess), FILES.indexOf(ceiling.workspaceAccess))]!,
+    canCreateThreads: requested.canCreateThreads && ceiling.canCreateThreads && threadAccess === 'control',
+    allowTerminal: requested.allowTerminal && ceiling.allowTerminal && threadAccess === 'control',
+  };
+}
+
+/** Fallback access when no admin policy is signed yet: allMembers read-only within ceiling, never terminal. */
+export function defaultUnconfiguredOrgDeviceAccess(ceiling: OrgDeviceAccess): OrgDeviceAccess {
+  return clampOrgDeviceAccess({ threadAccess: 'read', workspaceAccess: 'read', canCreateThreads: false, allowTerminal: false }, ceiling);
+}
+
+/** Compute a member's effective access on an org device (`org_device_member_effective_access`). */
+export function orgDeviceMemberEffectiveAccess(
+  device: Pick<OrgDeviceRecord, 'orgId' | 'orgDeviceId' | 'ceiling'>,
+  policy: OrgDevicePolicyRecord | null | undefined,
+  userId: string,
+  isOrgMember: boolean,
+  memberProjectIds: readonly string[] = [],
+): OrgDeviceAccess | null {
+  if (!isOrgMember) return null;
+  if (!policy) return defaultUnconfiguredOrgDeviceAccess(device.ceiling);
+  if (policy.orgId !== device.orgId || policy.orgDeviceId !== device.orgDeviceId) return null;
+  const override = policy.overrides.find((o) => o.userId === userId);
+  if (override?.deny) return null;
+  const visible = policy.visibility === 'allMembers'
+    || (policy.visibility === 'projects' && policy.projectIds.some((pid) => memberProjectIds.includes(pid)))
+    || (policy.visibility === 'members' && policy.memberUserIds.includes(userId));
+  if (!visible) return null;
+  const requested: OrgDeviceAccess = {
+    threadAccess: override?.threadAccess ?? policy.defaultAccess.threadAccess,
+    workspaceAccess: override?.workspaceAccess ?? policy.defaultAccess.workspaceAccess,
+    canCreateThreads: override?.canCreateThreads ?? policy.defaultAccess.canCreateThreads,
+    allowTerminal: override?.allowTerminal ?? policy.defaultAccess.allowTerminal,
+  };
+  return clampOrgDeviceAccess(requested, device.ceiling);
+}
+
+export async function verifyOrgDevicePolicyIn(chain: VerifiedChain, p: OrgDevicePolicyRecord, admission: 'new' | 'stored' = 'new') {
+  if (p.version !== 1) throw new OrgError('org_record_version');
+  if (utf8(JSON.stringify(p)).length > MAX_POLICY_BYTES) throw new OrgError('org_record_too_large');
+  field(validUuid(p.orgId) && validB64(p.orgDeviceId, 16));
+  field(p.visibility === 'allMembers' || p.visibility === 'projects' || p.visibility === 'members');
+  field(Array.isArray(p.projectIds) && p.projectIds.length <= MAX_POLICY_PROJECTS);
+  field(p.visibility === 'projects' || p.projectIds.length === 0);
+  p.projectIds.forEach((pid, i) => { field(validUuid(pid)); if (i > 0) field(p.projectIds[i - 1]! < pid); });
+  field(Array.isArray(p.memberUserIds) && p.memberUserIds.length <= MAX_POLICY_MEMBERS);
+  field(p.visibility === 'members' || p.memberUserIds.length === 0);
+  p.memberUserIds.forEach((uid, i) => { field(validToken(uid)); if (i > 0) field(p.memberUserIds[i - 1]! < uid); });
+  field(orgDeviceAccessShape(p.defaultAccess));
+  field(Array.isArray(p.overrides) && p.overrides.length <= MAX_POLICY_OVERRIDES);
+  p.overrides.forEach((o, i) => {
+    field(validToken(o.userId) && typeof o.deny === 'boolean');
+    if (o.deny) field(!o.threadAccess && !o.workspaceAccess && o.canCreateThreads == null && o.allowTerminal == null);
+    if (i > 0) field(p.overrides[i - 1]!.userId < o.userId);
+  });
+  field(validTime(p.issuedAt) && validRevision(p.rosterRevision));
+  grantGate(chain, p.orgId, admission);
+  await verifyAdminSigned(chain, p.rosterRevision, p.signerAccountKeyId, orgInputs.orgDevicePolicy(p), p.signature, true);
+}
+
+/** Whether a policy's signer still counts (same rule as `certificateSignerCurrent`). */
+export function policySignerCurrent(chain: VerifiedChain, p: OrgDevicePolicyRecord) {
+  const key = p.signerAccountKeyId;
+  const at = (n: number) => { const r = chain.rosterAt(n); return !!r && !!rosterAdmin(r, key); };
+  if (!at(p.rosterRevision) || !chain.isAdmin(key)) return false;
+  const fork = chain.forkedAt;
+  if (fork === null) return true;
+  return fork > 1 && at(fork - 1) && at(fork) && chain.forks.length > 0 && chain.forks.every((f) => !!rosterAdmin(f, key));
+}
+
 // ---------------------------------------------------------------------------
 // Single-record signature checks under a known key
 
@@ -653,6 +777,10 @@ export const verifyChannel = (c: ProjectChannel, adminPublicKey: string) =>
   c.version === 1 && verify(adminPublicKey, c.signature, orgInputs.channel(c));
 export const verifySandboxSignature = (r: SandboxRecord, signerPublicKey: string) =>
   r.version === 1 && verify(signerPublicKey, r.signature, orgInputs.sandbox(r));
+export const verifyOrgDevice = (d: OrgDeviceRecord, ownerPublicKey: string) =>
+  d.version === 1 && verify(ownerPublicKey, d.signature, orgInputs.orgDevice(d));
+export const verifyOrgDevicePolicy = (p: OrgDevicePolicyRecord, adminPublicKey: string) =>
+  p.version === 1 && verify(adminPublicKey, p.signature, orgInputs.orgDevicePolicy(p));
 
 // ---------------------------------------------------------------------------
 // Signing (the browser builds each record only from the reader's choices)
@@ -716,7 +844,36 @@ export async function handOffSandbox(signer: OrgSigner, held: SandboxRecord, ass
   return signSandboxRecord(signer, { orgId, sandboxId, deviceId, provisionerDeviceId, revision: held.revision + 1, prevHash: await sandboxRecordHash(held),
     rosterPin, assignee, projects, spec, keepWorkspace, issuedAt: Math.max(now, held.issuedAt) });
 }
-/** A new sandbox or attachment ID: B64 of 16 random bytes (a detached ID is never reused). */
+/** An org-level device record, signed by the device owner's account key. */
+export async function signOrgDevice(signer: OrgSigner, fields: Omit<Unsigned<OrgDeviceRecord>, 'ownerAccountKeyId'>): Promise<OrgDeviceRecord> {
+  const d: Unsigned<OrgDeviceRecord> = { ...fields, ownerAccountKeyId: signer.accountKeyId };
+  return { version: 1, ...d, signature: await signer.sign(orgInputs.orgDevice(d)) };
+}
+/** An org-level device policy record, signed by an org admin (sorts lists into canonical order). */
+export async function signOrgDevicePolicy(signer: OrgSigner, fields: Omit<Unsigned<OrgDevicePolicyRecord>, 'signerAccountKeyId'>): Promise<OrgDevicePolicyRecord> {
+  const sortUnique = (xs: string[]) => [...new Set(xs)].sort();
+  const overrides = [...fields.overrides]
+    .sort((a, b) => (a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0))
+    .map((o) => o.deny
+      ? { userId: o.userId, deny: true, threadAccess: null, workspaceAccess: null, canCreateThreads: null, allowTerminal: null }
+      : {
+          userId: o.userId,
+          deny: false,
+          threadAccess: o.threadAccess ?? null,
+          workspaceAccess: o.workspaceAccess ?? null,
+          canCreateThreads: o.canCreateThreads ?? null,
+          allowTerminal: o.allowTerminal ?? null,
+        });
+  const p: Unsigned<OrgDevicePolicyRecord> = {
+    ...fields,
+    projectIds: fields.visibility === 'projects' ? sortUnique(fields.projectIds) : [],
+    memberUserIds: fields.visibility === 'members' ? sortUnique(fields.memberUserIds) : [],
+    overrides,
+    signerAccountKeyId: signer.accountKeyId,
+  };
+  return { version: 1, ...p, signature: await signer.sign(orgInputs.orgDevicePolicy(p)) };
+}
+/** A new sandbox, org device, or attachment ID: B64 of 16 random bytes (a detached ID is never reused). */
 export const newAttachmentId = () => encode64(crypto.getRandomValues(new Uint8Array(16)));
 
 /**
