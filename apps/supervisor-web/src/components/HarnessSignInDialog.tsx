@@ -19,6 +19,7 @@ import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import type { ShellEventEnvelope, ShellSessionDto } from '@pockymoe/shared';
 import { connectShellSocket, request } from '../lib/api';
 import { displaySignInUrl, parseSignInOutput, type PasteKind } from '../lib/signInParser';
+import type { ProfileSummary, SignInRoute } from '../lib/profileApi';
 import { FormDialog } from './FormDialog';
 import './harness-sign-in.css';
 
@@ -253,9 +254,16 @@ export function HarnessSignInDialog({
   provider,
   name,
   onClose,
+  route = 'device',
 }: {
   deviceId: string | null;
   agentId: string;
+  /**
+   * `profile`: the caller's own setup (`/api/profile/sign-in`), the one
+   * terminal a recipient with their own sign-ins reaches; its result is read
+   * from `GET /api/profile` (docs/device-profiles.md#sign-in-terminal).
+   */
+  route?: SignInRoute;
   /** The VS Code tunnel's account: `github` or `microsoft`. */
   provider?: 'github' | 'microsoft';
   name: string;
@@ -290,10 +298,11 @@ export function HarnessSignInDialog({
 
   const terminate = useCallback(
     (id: string) =>
-      request(`${apiRoot}/shells/${encodeURIComponent(id)}/terminate`, { method: 'POST' }).catch(
-        () => undefined,
-      ),
-    [apiRoot],
+      (route === 'profile'
+        ? request(`${apiRoot}/profile/sign-in/${encodeURIComponent(id)}`, { method: 'DELETE' })
+        : request(`${apiRoot}/shells/${encodeURIComponent(id)}/terminate`, { method: 'POST' })
+      ).catch(() => undefined),
+    [apiRoot, route],
   );
 
   useEffect(() => {
@@ -301,7 +310,7 @@ export function HarnessSignInDialog({
     if (!started.current || started.current.attempt !== attempt) {
       started.current = {
         attempt,
-        promise: request<Started>(`${apiRoot}/shells/sign-in`, {
+        promise: request<Started>(route === 'profile' ? `${apiRoot}/profile/sign-in` : `${apiRoot}/shells/sign-in`, {
           method: 'POST',
           body: JSON.stringify(provider ? { agentId, provider } : { agentId }),
         }),
@@ -338,7 +347,7 @@ export function HarnessSignInDialog({
         void pending.then(({ shell }) => terminate(shell.id), () => undefined);
       }, 0);
     };
-  }, [apiRoot, agentId, provider, attempt, terminate]);
+  }, [apiRoot, agentId, provider, attempt, terminate, route]);
 
   const handleShellExit = useCallback(() => {
     finished.current = true;
@@ -409,10 +418,13 @@ export function HarnessSignInDialog({
     let stopped = false;
     const poll = async () => {
       try {
-        const jobs = await request<Record<string, SignInJob>>(`${apiRoot}/management/jobs`, {
-          cache: 'no-store',
-        });
-        const job = jobs[agentId];
+        // A setup's results are its own (`<harness>@<pid>`); the device reports them with the setup.
+        const job = route === 'profile'
+          ? await request<ProfileSummary>(`${apiRoot}/profile`, { cache: 'no-store' }).then((summary) =>
+            agentId === 'github-cli' ? summary.githubCliJob : summary.harnesses.find((h) => h.id === agentId)?.job)
+          : (await request<Record<string, SignInJob>>(`${apiRoot}/management/jobs`, {
+            cache: 'no-store',
+          }))[agentId];
         if (!stopped && job?.action === 'signIn' && job.state !== 'running') {
           setPhase((current) =>
             current.at === 'checking' ? { ...current, at: 'checked', job } : current,
@@ -429,7 +441,7 @@ export function HarnessSignInDialog({
       stopped = true;
       window.clearTimeout(timer);
     };
-  }, [phase.at, apiRoot, agentId]);
+  }, [phase.at, apiRoot, agentId, route]);
 
   const terminalAdapter = useMemo(
     () => ({

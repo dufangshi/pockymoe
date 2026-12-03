@@ -137,6 +137,8 @@
 :theme .thread-ui-shell form[data-composer-layout][data-agent][data-composer-busy]::before { transform: translateY(58%); }
 /* The marks above the composer's corner (a failure, the wakes bell) stand beside her, not on her. */
 :theme .thread-ui-shell .thread-composer-error-tag:not(.flex-row-reverse):has(~ form[data-composer-layout][data-agent]) { padding-left: 88px; }
+/* So does the standing note above the composer (whose sign-ins the thread runs with). */
+:theme .thread-ui-shell .thread-composer-notice:has(~ form[data-composer-layout][data-agent]) { padding-left: 88px; }
 /* Queued slips and the phone pane switch take the space above the pocket. */
 :theme .thread-ui-shell .thread-graph-composer-layer:is(:has(> .thread-composer-pending-queue), :has(.thread-pane-switch)) form[data-agent]::before { display: none; }
 

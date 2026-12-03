@@ -57,7 +57,7 @@ it('describes the grant in words, lists changed fields and folds the signed cont
     safetyCode: 'AAAA BBBB CCCC',
     scope: 'device' as const, workspaceScope: 'all' as const, workspaceCount: 0,
     threadAccess: 'control' as const, workspaceAccess: 'read' as const,
-    canCreateThreads: false, expiresAt: null,
+    canCreateThreads: false, ownProfile: false, expiresAt: null,
   };
   const before = { ...summary, threadAccess: 'read' as const };
   render(<SharingApprovalDialog />);
@@ -79,4 +79,43 @@ it('describes the grant in words, lists changed fields and folds the signed cont
   expect(details).toHaveTextContent('"workspaceScope":"all"');
   fireEvent.click(screen.getByRole('button', { name: 'Sign and share' }));
   expect(await result).toBe(true);
+});
+
+it('says a grant gives their own sign-ins and that it is not a security boundary', async () => {
+  const summary = {
+    device: { name: 'build box', id: 'device-1' },
+    recipient: { name: 'Bob', userId: 'user-2' },
+    safetyCode: 'AAAA BBBB CCCC',
+    scope: 'device' as const, workspaceScope: 'all' as const, workspaceCount: 0,
+    threadAccess: 'control' as const, workspaceAccess: 'write' as const,
+    canCreateThreads: true, ownProfile: true, expiresAt: null,
+  };
+  render(<SharingApprovalDialog />);
+  let result!: Promise<boolean>;
+  act(() => { result = requestGrantReview({ description: '{"version":2,"ownProfile":true}', recipientVerified: true, summary }); });
+  expect(screen.getByTestId('grant-review-own-profile')).toHaveTextContent('Their own sign-ins' + 'Yes. Not a security boundary.');
+  const boundary = screen.getByTestId('grant-review-boundary');
+  expect(boundary).toHaveTextContent('It is not a security boundary.');
+  expect(boundary).toHaveTextContent('Give a setup only to someone you would trust with your own sign-ins.');
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(await result).toBe(false);
+});
+
+it('names a removed own-profile as a change, and has no boundary note without one', async () => {
+  const after = {
+    device: { name: 'build box', id: 'device-1' },
+    recipient: { name: 'Bob', userId: 'user-2' },
+    safetyCode: 'AAAA BBBB CCCC',
+    scope: 'device' as const, workspaceScope: 'all' as const, workspaceCount: 0,
+    threadAccess: 'read' as const, workspaceAccess: 'read' as const,
+    canCreateThreads: true, ownProfile: false, expiresAt: null,
+  };
+  const before = { ...after, threadAccess: 'control' as const, ownProfile: true };
+  render(<SharingApprovalDialog />);
+  let result!: Promise<boolean>;
+  act(() => { result = requestGrantReview({ description: '{}', recipientVerified: true, summary: { ...after, changes: [{ field: 'ownProfile', before, after }] } }); });
+  expect(screen.queryByTestId('grant-review-boundary')).toBeNull();
+  expect(screen.getByRole('dialog')).toHaveTextContent('Their own sign-ins' + 'Yes. Not a security boundary. → No');
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  expect(await result).toBe(false);
 });

@@ -1,4 +1,6 @@
 import './device-management.css';
+import { OwnProfileOption } from './OwnProfileOption';
+import { ownProfileField, ownProfileShape, useOwnProfileOffer } from '../lib/ownProfileOffer';
 import { sharingEditInput } from '../lib/signedSharing';
 import { OrphanDeviceGrants } from '../components/SignedShareDetails';
 import { requireUnlock } from '../lib/accountVault';
@@ -669,6 +671,7 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
       threadAccess: RelayThreadAccessDto;
       workspaceAccess: RelayWorkspaceAccessDto;
       canCreateThreads: boolean;
+      ownProfile: boolean;
     },
   ) {
     setBusy(`grant:create:${device.id}`);
@@ -698,6 +701,7 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
       threadAccess: RelayThreadAccessDto;
       workspaceAccess: RelayWorkspaceAccessDto;
       canCreateThreads: boolean;
+      ownProfile: boolean;
       expiresAt: string | null;
     },
   ) {
@@ -1316,9 +1320,12 @@ export function ShareDeviceDialog({
     threadAccess: RelayThreadAccessDto;
     workspaceAccess: RelayWorkspaceAccessDto;
     canCreateThreads: boolean;
+    ownProfile: boolean;
   }) => void;
 }) {
   const { locale: i18nLocale } = useI18n();
+  const ownProfileOffer = useOwnProfileOffer(device.id);
+  const [ownProfile, setOwnProfile] = useState(false);
   const [targetIdentifier, setTargetIdentifier] = useState('');
   const [label, setLabel] = useState('');
   const [threadAccess, setThreadAccess] =
@@ -1337,6 +1344,9 @@ export function ShareDeviceDialog({
       threadAccess,
       workspaceAccess,
       canCreateThreads,
+      // Signed into a version 2 grant only when ticked (docs/device-profiles.md).
+      // A new share gives it only on a device that can.
+      ...ownProfileField({ scope: 'device', threadAccess, canCreateThreads, ownProfile: ownProfile && ownProfileOffer?.available === true }),
     });
   }
 
@@ -1407,6 +1417,8 @@ export function ShareDeviceDialog({
               type="checkbox"
             />
           </label>
+          {ownProfileShape({ scope: 'device', threadAccess, canCreateThreads })
+            ? <OwnProfileOption offer={ownProfileOffer} checked={ownProfile} onChange={setOwnProfile} /> : null}
         </div>
         <div className="mt-5 flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
           <button
@@ -1451,6 +1463,7 @@ export function GrantPermissionsDialog({
     threadAccess: RelayThreadAccessDto;
     workspaceAccess: RelayWorkspaceAccessDto;
     canCreateThreads: boolean;
+    ownProfile: boolean;
     expiresAt: string | null;
   }) => void;
 }) {
@@ -1468,9 +1481,11 @@ export function GrantPermissionsDialog({
     toDatetimeLocalValue(grant.expiresAt),
   );
   const canCreateThreadsAvailable = grant.scope !== 'thread';
+  const [ownProfile, setOwnProfile] = useState(grant.ownProfile === true);
+  const ownProfileOffer = useOwnProfileOffer(grant.scope === 'thread' ? null : grant.deviceId);
   const workspaceAccessLocked = grant.scope === 'thread' && !grant.workspaceId;
 
-  const { requestClose: onClose, confirmation } = useManagementClose(label !== (grant.label ?? '') || threadAccess !== grant.threadAccess || workspaceAccess !== grant.workspaceAccess || canCreateThreads !== grant.canCreateThreads || expiresAt !== toDatetimeLocalValue(grant.expiresAt), close);
+  const { requestClose: onClose, confirmation } = useManagementClose(label !== (grant.label ?? '') || threadAccess !== grant.threadAccess || workspaceAccess !== grant.workspaceAccess || canCreateThreads !== grant.canCreateThreads || ownProfile !== (grant.ownProfile === true) || expiresAt !== toDatetimeLocalValue(grant.expiresAt), close);
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -1479,6 +1494,8 @@ export function GrantPermissionsDialog({
       threadAccess,
       workspaceAccess: workspaceAccessLocked ? 'none' : workspaceAccess,
       canCreateThreads: canCreateThreadsAvailable ? canCreateThreads : false,
+      // A narrowed grant gives no setup: the relay wants `false` with it.
+      ...ownProfileField({ scope: grant.scope, threadAccess, canCreateThreads, ownProfile }),
       expiresAt: fromDatetimeLocalValue(expiresAt),
     });
   }
@@ -1545,6 +1562,8 @@ export function GrantPermissionsDialog({
               />
             </label>
           ) : null}
+          {ownProfileShape({ scope: grant.scope, threadAccess, canCreateThreads })
+            ? <OwnProfileOption offer={ownProfileOffer} checked={ownProfile} onChange={setOwnProfile} /> : null}
           <label className="block text-sm text-[var(--theme-fg-soft)]">
             {translate("devices.expiration")}<input
               aria-label={translate("devices.expiration")}

@@ -14,6 +14,7 @@ import {
   Inbox,
   KeyRound,
   List,
+  UserCog,
   LogOut,
   MessageSquare,
   Monitor,
@@ -31,6 +32,8 @@ import {
 import { useEffect, useId, useMemo, useState, type ReactNode } from 'react';
 import { AccountSafetyCode, SignedShareDetails } from '../SignedShareDetails';
 import { useOpeningThreadKey } from '../../lib/openingThread';
+import { Link } from 'react-router-dom';
+import { mySetupHref } from '../../lib/devicesRoute';
 import {
   filterItems,
   groupByDevice,
@@ -309,6 +312,7 @@ function ShareDetail({ id, item, busy, actions }: { id: string; item: SharedItem
       <dl className="shared-detail-grid">
         <div><dt>{translate(item.direction === 'in' ? 'sharing.sharedBy' : 'sharing.sharedWith')}</dt><dd><Avatar name={item.personName} />{item.personName}</dd></div>
         <div><dt>{translate('sharing.permissions')}</dt><dd><AccessPills item={item} /></dd></div>
+        {item.ownProfile ? <div data-testid="shared-own-profile"><dt>{translate('profiles.shareDetail')}</dt><dd>{translate('profiles.shareDetailYes')}</dd></div> : null}
         <div><dt>{translate('sharing.deviceLabel')}</dt><dd><Presence connected={item.deviceConnected} name={item.deviceName} /></dd></div>
         {item.workspaceLabel && item.scope !== 'device' ? <div><dt>{translate('sharing.kindWorkspace')}</dt><dd>{item.workspaceLabel}</dd></div> : null}
         {item.label && item.label !== item.title ? <div><dt>{translate('sharing.labelField')}</dt><dd>{item.label}</dd></div> : null}
@@ -330,6 +334,8 @@ function ShareDetail({ id, item, busy, actions }: { id: string; item: SharedItem
             {waiting
               ? <button type="button" className="shared-action" data-tone="primary" onClick={() => actions.onShowCode(item)}><KeyRound size={15} aria-hidden="true" />{translate('sharing.showMyCode')}</button>
               : <button type="button" className="shared-action" data-tone="primary" disabled={item.deviceConnected !== true} onClick={() => actions.onOpen(item)}><ArrowUpRight size={15} aria-hidden="true" />{translate('sharing.open')}</button>}
+            {/* Their own sign-ins on the device: the one place to set them up (docs/device-profiles.md). */}
+            {item.ownProfile && !waiting ? <Link className="shared-action" to={mySetupHref(item.deviceId)} data-testid="shared-my-setup"><UserCog size={15} aria-hidden="true" />{translate('profiles.mySetup')}</Link> : null}
             <span className="shared-detail-spacer" />
             <button type="button" className="shared-action" data-tone="danger" disabled={busy} onClick={() => actions.onLeave(item)}><LogOut size={15} aria-hidden="true" />{translate('sharing.leaveAccess')}</button>
           </>

@@ -1,0 +1,17 @@
+/* Personal setups (docs/device-profiles.md). Theme tokens only; theme packs
+   restyle, never hide meaning (docs/theme-packs.md). */
+
+/* The thread header's chip: whose sign-ins the thread runs with. It is not a
+   thread status mark (ui-principles §6). */
+.thread-profile-chip { display: inline-flex; flex: none; align-items: center; gap: 4px; max-width: 12rem; cursor: pointer; }
+.thread-profile-chip > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thread-profile-chip:focus-visible { outline: 2px solid var(--theme-accent-ring, var(--theme-accent)); outline-offset: 1px; }
+/* On a phone the chip keeps only its icon; the words stay its accessible name and its card (ui-principles §13). */
+@media (max-width: 639px) {
+  .thread-profile-chip { position: relative; padding: 4px 6px; }
+  .thread-profile-chip > span { display: none; }
+  .thread-profile-chip::after { content: ''; position: absolute; inset: -8px -4px; }
+}
+
+/* The owner's list of personal setups, after the shares in a device's Access tab. */
+.personal-setups-section { margin-top: 16px; }

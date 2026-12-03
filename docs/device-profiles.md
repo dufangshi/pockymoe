@@ -5,10 +5,10 @@ recipient **their own profile**: their own harness sign-ins, git identity, SSH
 key and host token, used by the conversations that person starts on the device.
 The grant field that gives it is `ownProfile` ([grant values](account-key-trust.md#grant-values)).
 
-This is not available in the Web yet. The device stores profiles, pins threads
-to them, runs their harnesses in them, and serves the
+The owner gives it in the share window ([Web](#web)); the device stores
+profiles, pins threads to them, runs their harnesses in them, and serves the
 [profile routes](#profile-routes) and the [sign-in terminal](#sign-in-terminal)
-as described here.
+as described here. The Web calls a profile a person's **setup**.
 
 ## Not a security boundary
 
@@ -372,3 +372,67 @@ Both are owner-only, over the encrypted device channel
 | --- | --- |
 | `GET /api/transport/profiles` | `{profiles: [{userId, label, state: "active" \| "disabled", keyMismatch, createdAt, lastUsedAt, sizeBytes, harnessHomes, pinnedThreads, git}]}`; times in Unix milliseconds; `harnessHomes` lists the harness and tool homes that exist in the profile (`codex`, `claude`, `gemini`, `grok`, `dsh`, `opencode`, `antigravity`, `github-cli`, `ssh`), which is not proof of a sign-in; symbolic links are not followed. `git` is the coarse git summary of the profile's home (`{identity, credentials, repositories}`: whether a name and e-mail are set, the kinds of credential present, the repository count). Deleted profiles are left out. No names, emails, accounts or keys from the files |
 | `DELETE /api/transport/profiles/{userId}[?force=true]` | Marks the profile deleted (no turn starts and no re-creation from then on), ends its harness processes, then deletes its directory → `{}`; a failure after the mark leaves it deleted. Its threads stay as read-only history. 409 `profile_enabled` while a live grant still gives the profile, unless `force=true`; 409 `profile_busy` while one of its threads runs; 404 `profile_not_found` |
+
+## Web
+
+The Web calls a profile a person's **setup** ("My setup", "Personal setups").
+
+**Giving it.** The device share window, the thread's share window (workspace or
+whole device) and the workspace share window have **Their own sign-ins** under
+**Can create new threads**. It shows only for a workspace or device grant with
+Collaborator access and new threads, the shape that can carry it, and says in
+place that everyone on the device runs as the same user. On a device that is not
+protected with the owner's account key, or whose Supervisor does not list
+`profiles` in `trust.capabilities`, it stays greyed with the reason after it.
+It can always be unticked; ticking needs the device's answer. Ticked, the grant is signed as `version: 2` with `ownProfile: true`; otherwise
+it stays `version: 1`. An edit that narrows the grant (read-only, no new
+threads) sends `ownProfile: false`. **Review device grant** adds the line
+**Their own sign-ins: Yes. Not a security boundary.** and the full
+[not-a-security-boundary](#not-a-security-boundary) paragraph before anything is
+signed; a change of it is listed with the other changes. The share's details
+under **Sharing** say **Own sign-ins: Yes** on both sides.
+
+**My setup.** For a recipient whose grant gives it, the share's details under
+**Sharing → Shared with me** have **My setup**, which opens
+`/desktop/devices/{deviceId}/setup`: "Your sign-ins on {device}. Conversations
+you start here use them. The owner and their agents can read these files." It
+is the setup panel of an org sandbox bound to the [profile routes](#profile-routes):
+
+- **Sign-ins**, one row per harness, with **Sign in** opening the sign-in window
+  on `POST /api/profile/sign-in` (ended with `DELETE /api/profile/sign-in/{id}`,
+  its result read from `GET /api/profile`). Gemini (its sign-in is the
+  interactive agent), Cursor and Copilot (shared keyring) stay greyed with the
+  reason.
+- **Git**: identity, **Sign in with GitHub CLI**, a pasted token and an imported
+  SSH key (both only over the encrypted device channel), **Generate SSH key** and
+  the repositories the grant reaches.
+- **Delete my setup…** asks first, then `DELETE /api/profile`.
+
+The new-thread form draws no harness until it knows who reads it, then hides
+Cursor, Copilot and the native Codex and Claude runtimes from such a recipient (the device pins a person's thread to the ACP
+adapter), and a harness that needs a sign-in links to My setup.
+
+**Personal setups.** The owner's device page, **Access** tab, lists the setups on
+the device after the shares, from `GET /api/transport/profiles`: the person,
+**Active**, **Disabled** or **Account key changed**, created, last used, the
+number of conversations, size, which harness and tool homes exist, and the
+coarse git summary. Active setups come first. **Delete setup…** asks first,
+naming the person, the size and the conversations that stay as read-only
+history; while the grant still gives the setup it says so and deletes with
+`force=true`. A setup whose person now uses another account key can only be
+deleted; their next conversation starts a new one. The section is absent while
+nobody has a setup, on an offline device and on a Supervisor without the route.
+
+**Threads.** A thread pinned to a person shows a chip in its header: **Your
+sign-ins** for that person, **Bob's sign-ins** for the owner (the name from the
+owner's list), **Someone else's sign-ins** for another reader; tapping it says
+the full sentence. When the owner drives such a thread, a muted line above the
+composer says "You are prompting Bob's thread; it runs on Bob's sign-ins."; a
+recipient with a setup driving an owner thread reads that it runs on the device
+owner's sign-ins. The composer is read-only, with the reason, for another
+recipient (`profile_mismatch`) and, the owner included, when the setup is
+disabled or deleted, and for the person themselves once their grant no longer
+gives them the setup. The device's refusals (`profile_mismatch`,
+`profile_disabled`, `profile_launch_unavailable`,
+`profile_harness_unsupported` and the other `profile_*` codes) are shown in
+words wherever they surface.

@@ -19,6 +19,14 @@ export function devicePageHref(deviceId: string, tab: DevicePageTab = 'overview'
   return `/desktop/devices/${encodeURIComponent(deviceId)}${search ? `?${search}` : ''}`;
 }
 
+/**
+ * A recipient's own setup on a device shared with them (docs/device-profiles.md):
+ * their sign-ins, git identity and keys there.
+ */
+export function mySetupHref(deviceId: string) {
+  return `/desktop/devices/${encodeURIComponent(deviceId)}/setup`;
+}
+
 /** Where a device's settings live: the Settings tab of its page, at `section` if given. */
 export function deviceSettingsHref(deviceId: string, section?: string) {
   return devicePageHref(deviceId, 'settings', section);

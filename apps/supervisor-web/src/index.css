@@ -3049,6 +3049,8 @@ main:has(.product-navigation) { padding-top: 0 !important; }
 .grant-review-acknowledge { display: flex; align-items: flex-start; gap: 8px; font-size: 13px; line-height: 1.5; }
 .grant-review-acknowledge input { margin-top: 3px; }
 .grant-review-note { color: var(--theme-fg-muted); font-size: 12.5px; }
+/* What a personal setup does not protect: a safety fact, always shown with the grant (docs/device-profiles.md). */
+.grant-review-boundary { margin: 0; padding: 10px 12px; border: 1px solid var(--status-warning-border, var(--theme-border)); border-radius: 10px; background: var(--status-warning-bg, transparent); color: var(--theme-fg); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
 .grant-review-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 @media (max-width: 639px) {
   .grant-review-actions > button { flex: 1 1 140px; min-height: 44px; }

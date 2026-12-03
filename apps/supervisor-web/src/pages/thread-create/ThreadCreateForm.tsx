@@ -2,7 +2,8 @@ import { useHostScope } from '../../lib/hostCapabilities';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { Select, ErrorMark, PathChip, agentDisplayName, formatReasoningEffortLabel, matchesSendModKey } from '@pockymoe/thread-ui';
 import type { FormEvent, ReactNode } from 'react';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { mySetupHref } from '../../lib/devicesRoute';
 import { seedThreadDraft } from '../useThreadDrafts';
 import { Link } from 'react-router-dom';
 
@@ -86,6 +87,19 @@ class RunModeNotApplied extends Error {
 const ACP_GROUP = 'acp';
 const isNativeEntry = (entry: ModelOptionDto) => entry.acpAgent?.harnessProtocol === 'native';
 
+/** Harnesses that keep their sign-in in the device's shared keyring cannot run with a person's own sign-ins (docs/device-profiles.md#launching). */
+const PROFILE_UNSUPPORTED = new Set(['cursor', 'copilot']);
+/**
+ * What a recipient with their own sign-ins may pick: not Cursor or Copilot,
+ * and Codex and Claude only as their ACP adapters (the device pins a person's
+ * thread to the adapter even when the native one is asked for).
+ */
+export function profileHarnessShown(entry: ModelOptionDto) {
+  if (isNativeEntry(entry)) return false;
+  const id = (entry.acpAgent?.baseAgentId ?? entry.model).replace(/^acp:/, '');
+  return !PROFILE_UNSUPPORTED.has(id);
+}
+
 /** The worktree thread exists; its repository setup failed. Say why, then open it on request. */
 class WorktreeSetupFailed extends Error {
   constructor(readonly detail: string) {
@@ -154,7 +168,13 @@ export function ThreadCreateForm({
   const hostScope = useHostScope();
   const [workspaces, setWorkspaces] = useState<WorkspaceDto[]>([]);
   const [backends, setBackends] = useState<AgentBackendDto[]>([]);
-  const [agentOptions, setAgentOptions] = useState<ModelOptionDto[]>([]);
+  const [allAgentOptions, setAgentOptions] = useState<ModelOptionDto[]>([]);
+  // A recipient whose grant gives them their own sign-ins on this device.
+  const [profileHolder, setProfileHolder] = useState(false);
+  // Who reads the form is known: until then the harness list is not drawn,
+  // so a holder never sees harnesses they cannot use, or the owner's sign-in hints.
+  const [accessKnown, setAccessKnown] = useState(false);
+  const agentOptions = useMemo(() => (profileHolder ? allAgentOptions.filter(profileHarnessShown) : allAgentOptions), [allAgentOptions, profileHolder]);
   const [models, setModels] = useState<ModelOptionDto[]>([]);
   const [provider, setProvider] = useState<AgentBackendIdDto>(defaultBackend);
   const [workspaceId, setWorkspaceId] = useState('');
@@ -200,13 +220,15 @@ export function ThreadCreateForm({
   const [signInEntry, setSignInEntry] = useState<ModelOptionDto | null>(null);
   const [signInOwner, setSignInOwner] = useState(false);
   useEffect(() => {
-    if (hostScope) { setSignInOwner(false); return; }
-    if (!relayModeActive()) { setSignInOwner(true); return; }
-    if (!routeDeviceId) { setSignInOwner(false); return; }
+    setProfileHolder(false);
+    setAccessKnown(false);
+    if (hostScope) { setSignInOwner(false); setAccessKnown(true); return; }
+    if (!relayModeActive()) { setSignInOwner(true); setAccessKnown(true); return; }
+    if (!routeDeviceId) { setSignInOwner(false); setAccessKnown(true); return; }
     let cancelled = false;
     fetchRelayAccess({ deviceId: routeDeviceId }).then(
-      (access) => { if (!cancelled) setSignInOwner(access.kind === 'owner'); },
-      () => { if (!cancelled) setSignInOwner(false); },
+      (access) => { if (!cancelled) { setSignInOwner(access.kind === 'owner'); setProfileHolder(access.kind === 'shared' && access.ownProfile === true); setAccessKnown(true); } },
+      () => { if (!cancelled) { setSignInOwner(false); setAccessKnown(true); } },
     );
     return () => { cancelled = true; };
   }, [routeDeviceId, Boolean(hostScope)]);
@@ -221,6 +243,11 @@ export function ThreadCreateForm({
       /* The list keeps its last state; reopening the form reloads it. */
     }
   }
+  // A hidden harness never stays chosen: pick the first one the holder may use.
+  useEffect(() => {
+    if (!profileHolder || !agentId || agentOptions.some((entry) => entry.model === agentId)) return;
+    setAgentId(pickReadyAgent(agentOptions)?.model ?? '');
+  }, [profileHolder, agentOptions, agentId]);
   const alive = useRef(true);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
@@ -730,7 +757,8 @@ export function ThreadCreateForm({
       {isAcpAgentSelection ? (
         <fieldset>
           <legend className="host-form-label text-xs font-medium">{translate("workbench.agent")}</legend>
-          {protocolAware ? (
+          {!accessKnown ? <div className="product-skeleton mt-2 h-24 w-full rounded-lg" role="status" aria-busy="true" data-testid="thread-create-agents-loading" /> : null}
+          {accessKnown && protocolAware ? (
             <div className="mt-2 flex min-w-0 items-center gap-2">
               <div aria-label={translate("workbench.agent")} className="product-segmented !grid min-w-0 flex-1 grid-cols-3 sm:!flex" role="radiogroup">
                 {[...nativeAgents.map((entry) => ({ value: entry.model, label: entry.displayName })), { value: ACP_GROUP, label: translate("workbench.acpAgentGroup") }].map((choice) => (
@@ -754,7 +782,7 @@ export function ThreadCreateForm({
                 : null}
             </div>
           ) : null}
-          {agentGroup === ACP_GROUP ? <div
+          {accessKnown && agentGroup === ACP_GROUP ? <div
             className={`mt-2 ${compact ? 'max-h-32' : 'max-h-64'} divide-y divide-[var(--theme-border)] overflow-y-auto overscroll-contain rounded-lg border border-[var(--theme-border)] bg-[var(--theme-surface)]`}
             role="radiogroup"
             aria-label={translate(protocolAware ? "workbench.acpAgentGroup" : "workbench.agent")}
@@ -822,6 +850,16 @@ export function ThreadCreateForm({
                     >
                       {translate('workbench.signInAction')}
                     </button>
+                  ) : null}
+                  {/* A recipient signs in to their own setup, on its page (docs/device-profiles.md#web). */}
+                  {signInNeeded && profileHolder && routeDeviceId ? (
+                    <Link
+                      to={mySetupHref(routeDeviceId)}
+                      className="host-secondary-button my-auto inline-flex min-h-11 shrink-0 items-center rounded-md border px-3 text-xs font-medium transition"
+                      data-testid="thread-create-my-setup"
+                    >
+                      {translate('profiles.mySetup')}
+                    </Link>
                   ) : null}
                   {!hostScope && adapterMissing && meta?.installCommand ? (
                     <button

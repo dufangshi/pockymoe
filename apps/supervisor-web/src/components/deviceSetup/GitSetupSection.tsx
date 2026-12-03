@@ -12,6 +12,10 @@ import { threadsHref } from '../../lib/relayRoutes';
 import { sandboxErrorText } from '../../lib/sandboxApi';
 import { ImportSshKeyDialog } from './ImportSshKeyDialog';
 
+/** The few sentences that name the place: a sandbox, or a person's own setup on a shared device. */
+type Wording = 'sshHint' | 'githubTokenNote' | 'ghNotInstalled' | 'replaceKeyBody';
+const words = (variant: 'sandbox' | 'profile', key: Wording) => translate(variant === 'profile' ? `profiles.${key}` : `sandboxes.${key}`);
+
 function IdentityForm({ deviceId, api, state, onSaved }: { deviceId: string; api: DeviceSetupApi; state: GitState; onSaved: () => void }) {
   useI18n();
   const [name, setName] = useState(state.identity.name ?? '');
@@ -46,7 +50,7 @@ function IdentityForm({ deviceId, api, state, onSaved }: { deviceId: string; api
  * Paste a GitHub token. It is sent only through the encrypted device channel
  * (`api.saveGitHubToken`); the field is cleared once it is sent.
  */
-function TokenForm({ deviceId, api, onSaved }: { deviceId: string; api: DeviceSetupApi; onSaved: () => void }) {
+function TokenForm({ deviceId, api, onSaved, variant }: { deviceId: string; api: DeviceSetupApi; onSaved: () => void; variant: 'sandbox' | 'profile' }) {
   useI18n();
   const [token, setToken] = useState('');
   const [host, setHost] = useState('');
@@ -64,7 +68,7 @@ function TokenForm({ deviceId, api, onSaved }: { deviceId: string; api: DeviceSe
   return <form className="sandbox-form" onSubmit={submit} data-testid="sandbox-git-token" autoComplete="off">
     <label>{translate('sandboxes.githubToken')}<input className="relay-input" type="password" value={token} autoComplete="off" spellCheck={false} onChange={(e) => { setToken(e.target.value); setSaved(false); }} /></label>
     <label>{translate('sandboxes.githubHost')}<input className="relay-input" value={host} placeholder="github.com" spellCheck={false} onChange={(e) => setHost(e.target.value)} /></label>
-    <p className="settings-note">{translate('sandboxes.githubTokenNote')}</p>
+    <p className="settings-note">{words(variant, 'githubTokenNote')}</p>
     <div className="sandbox-form-actions">
       {saved ? <span className="orgs-saved" role="status">{translate('sandboxes.saved')}</span> : null}
       {error ? <ErrorMark message={error} /> : null}
@@ -74,7 +78,7 @@ function TokenForm({ deviceId, api, onSaved }: { deviceId: string; api: DeviceSe
 }
 
 /** The live view, read from the device (owner-only routes through `api`); `onSignIn` opens the GitHub CLI sign-in. */
-export function GitSetupSection({ deviceId, onSignIn, api = gitStateApi }: { deviceId: string; onSignIn: () => void; api?: DeviceSetupApi }) {
+export function GitSetupSection({ deviceId, onSignIn, api = gitStateApi, variant = 'sandbox' }: { deviceId: string; onSignIn: () => void; api?: DeviceSetupApi; variant?: 'sandbox' | 'profile' }) {
   useI18n();
   const [state, setState] = useState<GitState | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -91,9 +95,9 @@ export function GitSetupSection({ deviceId, onSignIn, api = gitStateApi }: { dev
   }, [api, deviceId, revision]);
   if (!state) return error ? <p className="orgs-note">{translate('sandboxes.unavailable')}<ErrorMark message={error} onRetry={reload} /></p> : <div className="product-skeleton h-24 w-full" role="status" aria-busy="true" />;
   const generate = async (replace: boolean) => {
-    if (replace && !await confirmAsync({ title: translate('sandboxes.replaceKeyTitle'), description: translate('sandboxes.replaceKeyBody'), confirmLabel: translate('sandboxes.replaceKey') })) return;
+    if (replace && !await confirmAsync({ title: translate('sandboxes.replaceKeyTitle'), description: words(variant, 'replaceKeyBody'), confirmLabel: translate('sandboxes.replaceKey') })) return;
     setBusy(true); setKeyError(undefined); setImported(false);
-    try { await api.generateSshKey(deviceId, { comment: 'pockymoe-sandbox', ...(replace ? { replace } : {}) }); reload(); }
+    try { await api.generateSshKey(deviceId, { comment: variant === 'profile' ? 'pockymoe' : 'pockymoe-sandbox', ...(replace ? { replace } : {}) }); reload(); }
     catch (e) { setKeyError(sandboxErrorText(e)); }
     finally { setBusy(false); }
   };
@@ -112,9 +116,9 @@ export function GitSetupSection({ deviceId, onSignIn, api = gitStateApi }: { dev
       </li>)}</ul> : <p className="orgs-muted">{translate('sandboxes.ghNone')}</p>}
       <div className="sandbox-actions">
         <button type="button" className="relay-button-secondary min-h-10 px-4 text-sm" disabled={!gh.installed} onClick={onSignIn}>{translate('sandboxes.ghSignIn')}</button>
-        {!gh.installed ? <ErrorMark kind="unavailable" message={translate('sandboxes.ghNotInstalled')} /> : null}
+        {!gh.installed ? <ErrorMark kind="unavailable" message={words(variant, 'ghNotInstalled')} /> : null}
       </div>
-      <details className="sandbox-token"><summary className="settings-summary">{translate('sandboxes.githubTokenToggle')}</summary><TokenForm deviceId={deviceId} api={api} onSaved={reload} /></details>
+      <details className="sandbox-token"><summary className="settings-summary">{translate('sandboxes.githubTokenToggle')}</summary><TokenForm deviceId={deviceId} api={api} onSaved={reload} variant={variant} /></details>
     </div>
     <div className="sandbox-subsection">
       <h4>{translate('sandboxes.sshTitle')}</h4>
@@ -132,7 +136,7 @@ export function GitSetupSection({ deviceId, onSignIn, api = gitStateApi }: { dev
         {keyError ? <ErrorMark message={keyError} /> : null}
         {imported ? <span className="orgs-saved" role="status">{translate('sandboxes.keyImported')}</span> : null}
       </div>
-      <p className="settings-hint">{translate('sandboxes.sshHint')}</p>
+      <p className="settings-hint">{words(variant, 'sshHint')}</p>
       {importing ? <ImportSshKeyDialog deviceId={deviceId} api={api} keys={state.sshKeys}
         onClose={(done) => { setImporting(false); if (done) { setImported(true); reload(); } }} /> : null}
     </div>

@@ -9,12 +9,14 @@ export interface GrantSummary {
   threadAccess: 'read' | 'control';
   workspaceAccess: 'none' | 'read' | 'write';
   canCreateThreads: boolean;
+  /** Their own sign-ins on the device (a version 2 grant); not a security boundary. */
+  ownProfile: boolean;
   expiresAt: number | null;
   /** Fields that differ from the grant now on the device; absent for a new one. */
   changes?: GrantChange[];
 }
 export interface GrantChange {
-  field: 'scope' | 'threadAccess' | 'workspaceAccess' | 'canCreateThreads' | 'expiresAt' | 'recipient';
+  field: 'scope' | 'threadAccess' | 'workspaceAccess' | 'canCreateThreads' | 'ownProfile' | 'expiresAt' | 'recipient';
   before: GrantSummary;
   after: GrantSummary;
 }

@@ -543,3 +543,42 @@ describe('HarnessSignInDialog card flow', () => {
     expect(within(dialog).getByRole('button', { name: 'Retry' })).toBeVisible();
   });
 });
+
+describe('HarnessSignInDialog in a personal setup (docs/device-profiles.md#sign-in-terminal)', () => {
+  it('starts, ends and checks the sign-in only through /api/profile', async () => {
+    let profileJob: unknown = { action: 'signIn', state: 'running' };
+    api.request.mockImplementation(async (path: string) => {
+      if (path.endsWith('/profile/sign-in')) return { agentId: 'claude', command: 'claude /login', shell: { id: 'p-1', status: 'running' } };
+      if (path.endsWith('/profile')) return { kind: 'person', state: 'active', harnesses: [{ id: 'claude', job: profileJob }], git: {} };
+      return {};
+    });
+    const closed = vi.fn();
+    render(<MemoryRouter><HarnessSignInDialog deviceId="a" agentId="claude" name="Claude" route="profile" onClose={closed} /></MemoryRouter>);
+    const dialog = await screen.findByRole('dialog', { name: 'Sign in to Claude' });
+    expect(api.request).toHaveBeenCalledWith('relay/devices/a/api/profile/sign-in', { method: 'POST', body: JSON.stringify({ agentId: 'claude' }) });
+    await waitFor(() => expect(mockSockets.list.length).toBe(1));
+    act(() => {
+      mockSockets.list[0]!.emitEvent({ type: 'shell.exited', shellId: 'p-1', timestamp: new Date().toISOString(), payload: { threadId: '', state: 'exited' } });
+    });
+    expect(await within(dialog).findByText(/Checking the sign-in/)).toBeVisible();
+    profileJob = { action: 'signIn', state: 'completed', signedIn: true };
+    expect(await within(dialog).findByText('Signed in to Claude', {}, { timeout: 3000 })).toBeVisible();
+    // The owner's routes are never asked.
+    // (An earlier test's window may still end its own sign-in late; count from this one's start.)
+    const all = api.request.mock.calls.map((call) => String(call[0]));
+    const paths = all.slice(all.indexOf('relay/devices/a/api/profile/sign-in'));
+    expect(paths.filter((path) => path.startsWith('relay/devices/a/') && (path.includes('/shells/') || path.includes('/management/')))).toEqual([]);
+  });
+
+  it('closing a running setup sign-in ends it with DELETE /api/profile/sign-in/{id}', async () => {
+    api.request.mockImplementation(async (path: string) => {
+      if (path.endsWith('/profile/sign-in')) return { agentId: 'github-cli', command: 'gh auth login', shell: { id: 'p-2', status: 'running' } };
+      return {};
+    });
+    render(<MemoryRouter><HarnessSignInDialog deviceId="a" agentId="github-cli" name="GitHub CLI" route="profile" onClose={() => {}} /></MemoryRouter>);
+    const dialog = await screen.findByRole('dialog', { name: 'Sign in to GitHub CLI' });
+    await waitFor(() => expect(mockSockets.list.length).toBe(1));
+    fireEvent.click(dialog.querySelector('[data-dialog-cancel]')!);
+    await waitFor(() => expect(api.request).toHaveBeenCalledWith('relay/devices/a/api/profile/sign-in/p-2', { method: 'DELETE' }));
+  });
+});

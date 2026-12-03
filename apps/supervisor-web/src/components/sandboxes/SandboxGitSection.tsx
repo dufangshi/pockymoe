@@ -2,6 +2,7 @@
 // summary the sandbox reports. Its assignee gets the live state and controls
 // from the shared setup panel (`../deviceSetup/GitSetupSection`).
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
+import type { ReactNode } from 'react';
 import { type SandboxStatus } from '../../lib/sandboxApi';
 
 const KINDS = { githubCli: 'sandboxes.credGithubCli', ssh: 'sandboxes.credSsh', credentialHelper: 'sandboxes.credHelper', savedToken: 'sandboxes.credSavedToken' } as const;
@@ -10,10 +11,17 @@ const KINDS = { githubCli: 'sandboxes.credGithubCli', ssh: 'sandboxes.credSsh', 
 export function GitSummary({ status }: { status: SandboxStatus | null }) {
   useI18n();
   if (!status) return <p className="orgs-muted">{translate('sandboxes.statusUnknown')}</p>;
-  const { git } = status;
+  return <GitSummaryFacts git={status.git} />;
+}
+
+/** The coarse git summary itself; also a person's setup as the device owner sees it. */
+export function GitSummaryFacts({ git, before }: { git: { identity: boolean; credentials: readonly string[]; repositories: number }; before?: ReactNode }) {
+  useI18n();
+  const kinds = git.credentials.filter((k): k is keyof typeof KINDS => k in KINDS);
   return <dl className="sandbox-facts" data-testid="sandbox-git-summary">
+    {before}
     <div className="sandbox-fact"><dt>{translate('sandboxes.gitIdentity')}</dt><dd>{translate(git.identity ? 'sandboxes.gitIdentitySet' : 'sandboxes.gitIdentityMissing')}</dd></div>
-    <div className="sandbox-fact"><dt>{translate('sandboxes.gitCredentials')}</dt><dd>{git.credentials.length ? git.credentials.map((k) => translate(KINDS[k])).join(translate('sandboxes.listSeparator')) : translate('sandboxes.gitNoCredentials')}</dd></div>
+    <div className="sandbox-fact"><dt>{translate('sandboxes.gitCredentials')}</dt><dd>{kinds.length ? kinds.map((k) => translate(KINDS[k])).join(translate('sandboxes.listSeparator')) : translate('sandboxes.gitNoCredentials')}</dd></div>
     <div className="sandbox-fact"><dt>{translate('sandboxes.gitRepositories')}</dt><dd>{translate('sandboxes.repositoryCount', { count: git.repositories })}</dd></div>
   </dl>;
 }
