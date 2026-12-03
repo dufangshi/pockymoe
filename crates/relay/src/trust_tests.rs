@@ -246,7 +246,7 @@ async fn browser_device_and_compat_routes_forward_owner_session_headers() {
 }
 
 #[tokio::test]
-async fn a_plain_token_request_is_refused_before_it_is_forwarded() {
+async fn a_plain_secret_request_is_refused_before_it_is_forwarded() {
     let fixture = Fixture::new("sealed-token-route").await;
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     fixture.state.sockets.write().await.insert(
@@ -258,15 +258,32 @@ async fn a_plain_token_request_is_refused_before_it_is_forwarded() {
             last_heartbeat_at: now_rfc3339(),
         },
     );
-    for path in [
-        "/relay/devices/device/api/source-control/github-token",
-        "/relay/api/source-control/github-token",
-        "/relay/devices/device/api/source-control/github-token?x=1",
+    for (path, body) in [
+        (
+            "/relay/devices/device/api/source-control/github-token",
+            r#"{"token":"ghp_plain"}"#,
+        ),
+        (
+            "/relay/api/source-control/github-token",
+            r#"{"token":"ghp_plain"}"#,
+        ),
+        (
+            "/relay/devices/device/api/source-control/github-token?x=1",
+            r#"{"token":"ghp_plain"}"#,
+        ),
+        (
+            "/relay/devices/device/api/source-control/ssh-key/import",
+            r#"{"privateKey":"-----BEGIN OPENSSH PRIVATE KEY-----\nplain\n-----END OPENSSH PRIVATE KEY-----\n"}"#,
+        ),
+        (
+            "/relay/api/source-control/ssh-key/import",
+            r#"{"privateKey":"plain","replace":true}"#,
+        ),
     ] {
         let response = fixture
             .request(Method::POST, path, Some("owner"))
             .header("content-type", "application/json")
-            .body(r#"{"token":"ghp_plain"}"#)
+            .body(body)
             .send()
             .await
             .unwrap();

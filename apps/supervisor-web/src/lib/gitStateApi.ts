@@ -1,6 +1,6 @@
 // A device's git identity, keys and repositories (docs/source-control.md#git-identity-keys-and-sign-in).
-// Owner-only device routes. The pasted GitHub token goes only through
-// `encryptedDeviceRequest`: never a plain relay or network request.
+// Owner-only device routes. The pasted GitHub token and an imported SSH private
+// key go only through `encryptedDeviceRequest`: never a plain relay or network request.
 import { deviceRequest, encryptedDeviceRequest } from './api';
 
 export interface GitStateAccount { host: string; login: string; active: boolean; state: string; gitProtocol?: string | null; tokenSource?: 'keyring' | 'file' | 'environment' | string | null }
@@ -30,4 +30,10 @@ export const gitStateApi = {
   /** Encrypted device channel only (`encryption_required` otherwise); the device pipes it to `gh auth login --with-token`. */
   saveGitHubToken: (deviceId: string, token: string, hostname?: string) =>
     encryptedDeviceRequest<unknown>(deviceId, 'api/source-control/github-token', json('POST', hostname ? { token, hostname } : { token })),
+  /** Encrypted device channel only, like the token; answers the public half only (`ssh_key_exists` without `replace`, `ssh_key_passphrase`). */
+  importSshKey: (deviceId: string, privateKey: string, replace: boolean) =>
+    encryptedDeviceRequest<GitStateSshKey>(deviceId, 'api/source-control/ssh-key/import', json('POST', replace ? { privateKey, replace } : { privateKey })),
 };
+
+/** The git-state calls the setup panel makes (`gitStateApi` for the owner's device; a profile API later). */
+export type DeviceSetupApi = typeof gitStateApi;
