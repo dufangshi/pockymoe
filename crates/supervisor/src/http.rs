@@ -120,6 +120,15 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             put(crate::projects::put_endpoint).delete(crate::projects::delete_endpoint),
         )
         .route(
+            "/api/transport/org-devices",
+            get(crate::projects::org_devices_list_endpoint),
+        )
+        .route(
+            "/api/transport/org-devices/{orgDeviceId}",
+            put(crate::projects::put_org_device_endpoint)
+                .delete(crate::projects::delete_org_device_endpoint),
+        )
+        .route(
             "/api/transport/org-state",
             put(crate::projects::org_state_endpoint),
         )

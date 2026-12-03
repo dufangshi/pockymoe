@@ -30,6 +30,8 @@ pub const REVOCATION_DOMAIN: &str = "pockymoe-org-revoke-v1";
 pub const CHANNEL_DOMAIN: &str = "pockymoe-org-channel-v1";
 pub const PROVISIONER_DOMAIN: &str = "pockymoe-org-provisioner-v1";
 pub const SANDBOX_DOMAIN: &str = "pockymoe-org-sandbox-v1";
+pub const ORG_DEVICE_DOMAIN: &str = "pockymoe-org-device-v1";
+pub const ORG_DEVICE_POLICY_DOMAIN: &str = "pockymoe-org-device-policy-v1";
 
 /// Admins in one roster revision.
 pub const MAX_ADMINS: usize = 64;
@@ -39,12 +41,20 @@ pub const MAX_ROSTER_REVISIONS: u64 = 1024;
 pub const MAX_ROSTER_BYTES: usize = 64 * 1024;
 /// Serialized size of every other org record.
 pub const MAX_RECORD_BYTES: usize = 8 * 1024;
+/// Serialized size of an org device policy record (lists projects, members and overrides).
+pub const MAX_POLICY_BYTES: usize = 32 * 1024;
 /// User IDs, labels, device and workspace IDs.
 pub const MAX_TOKEN_BYTES: usize = 256;
 /// Largest time and revision a JavaScript verifier represents exactly.
 pub const MAX_SAFE_INTEGER: i64 = (1 << 53) - 1;
 /// Project entries in one sandbox record (a full record stays under 8 KiB).
 pub const MAX_SANDBOX_PROJECTS: usize = 16;
+/// Project IDs in one org device policy record.
+pub const MAX_POLICY_PROJECTS: usize = 64;
+/// Member user IDs in one org device policy record.
+pub const MAX_POLICY_MEMBERS: usize = 256;
+/// Per-member overrides in one org device policy record.
+pub const MAX_POLICY_OVERRIDES: usize = 128;
 /// Revisions of one sandbox from the newest admin-signed one: the hand-offs
 /// after it are capped by this.
 pub const MAX_SANDBOX_HISTORY: usize = 64;
@@ -279,6 +289,8 @@ pub enum RevocationKind {
     Channel,
     Sandbox,
     Provisioner,
+    #[serde(rename = "orgDevice")]
+    OrgDevice,
 }
 
 impl RevocationKind {
@@ -290,6 +302,27 @@ impl RevocationKind {
             Self::Channel => "channel",
             Self::Sandbox => "sandbox",
             Self::Provisioner => "provisioner",
+            Self::OrgDevice => "orgDevice",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OrgDeviceVisibility {
+    #[serde(rename = "allMembers")]
+    AllMembers,
+    #[serde(rename = "projects")]
+    Projects,
+    #[serde(rename = "members")]
+    Members,
+}
+
+impl OrgDeviceVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AllMembers => "allMembers",
+            Self::Projects => "projects",
+            Self::Members => "members",
         }
     }
 }
@@ -547,6 +580,78 @@ pub struct SandboxRecord {
     pub signature: String,
 }
 
+/// Access ceiling or policy grant for an org-level device. Unlike project
+/// attachments, org devices can explicitly authorize terminal/shell access when
+/// both the device owner's ceiling AND the org admin's policy set `allowTerminal: true`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrgDeviceAccess {
+    pub thread_access: ThreadAccess,
+    pub workspace_access: WorkspaceAccess,
+    pub can_create_threads: bool,
+    pub allow_terminal: bool,
+}
+
+/// "This device (or this workspace) serves org O directly, up to this ceiling",
+/// signed by the device owner's account key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrgDeviceRecord {
+    pub version: u32,
+    /// B64 of 16 random bytes (same shape as `attachmentId`).
+    pub org_device_id: String,
+    pub device_id: String,
+    pub owner_account_key_id: String,
+    pub org_id: String,
+    pub roster_pin: RosterPin,
+    pub scope: AttachmentScope,
+    #[serde(deserialize_with = "present")]
+    pub workspace_id: Option<String>,
+    pub ceiling: OrgDeviceAccess,
+    pub created_at: i64,
+    #[serde(deserialize_with = "present")]
+    pub expires_at: Option<i64>,
+    pub signature: String,
+}
+
+/// Per-member access override (or explicit deny) inside an `OrgDevicePolicyRecord`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrgDeviceMemberOverride {
+    pub user_id: String,
+    pub deny: bool,
+    #[serde(default)]
+    pub thread_access: Option<ThreadAccess>,
+    #[serde(default)]
+    pub workspace_access: Option<WorkspaceAccess>,
+    #[serde(default)]
+    pub can_create_threads: Option<bool>,
+    #[serde(default)]
+    pub allow_terminal: Option<bool>,
+}
+
+/// Admin-signed visibility and permission policy for an org-level device.
+/// Effective permissions are always clamped to the owner's `OrgDeviceRecord.ceiling`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OrgDevicePolicyRecord {
+    pub version: u32,
+    pub org_id: String,
+    pub org_device_id: String,
+    pub visibility: OrgDeviceVisibility,
+    /// Canonical ascending unique project UUIDs (used when `visibility == Projects`).
+    pub project_ids: Vec<String>,
+    /// Canonical ascending unique user IDs (used when `visibility == Members`).
+    pub member_user_ids: Vec<String>,
+    pub default_access: OrgDeviceAccess,
+    /// Canonical ascending unique by `userId`.
+    pub overrides: Vec<OrgDeviceMemberOverride>,
+    pub issued_at: i64,
+    pub roster_revision: u64,
+    pub signer_account_key_id: String,
+    pub signature: String,
+}
+
 /// An optional field that must still be present (as `null`), so Rust and the
 /// browser refuse the same JSON.
 fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -584,6 +689,12 @@ impl OrgRecord for ProvisionerDelegation {
 }
 impl OrgRecord for SandboxRecord {
     const MAX_BYTES: usize = MAX_RECORD_BYTES;
+}
+impl OrgRecord for OrgDeviceRecord {
+    const MAX_BYTES: usize = MAX_RECORD_BYTES;
+}
+impl OrgRecord for OrgDevicePolicyRecord {
+    const MAX_BYTES: usize = MAX_POLICY_BYTES;
 }
 
 /// Parse a record from JSON, refusing oversized input before decoding.
@@ -759,6 +870,73 @@ pub fn sandbox_signing_input(r: &SandboxRecord) -> String {
         r.keep_workspace, r.issued_at, r.signer_account_key_id
     ));
     out
+}
+
+pub fn org_device_signing_input(d: &OrgDeviceRecord) -> String {
+    format!(
+        "{ORG_DEVICE_DOMAIN}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+        d.org_device_id,
+        d.device_id,
+        d.owner_account_key_id,
+        d.org_id,
+        d.roster_pin.revision,
+        d.roster_pin.roster_hash,
+        d.scope.as_str(),
+        opt(d.workspace_id.as_deref()),
+        d.ceiling.thread_access.as_str(),
+        d.ceiling.workspace_access.as_str(),
+        d.ceiling.can_create_threads,
+        d.ceiling.allow_terminal,
+        d.created_at,
+        opt(d.expires_at),
+    )
+}
+
+pub fn org_device_policy_signing_input(p: &OrgDevicePolicyRecord) -> String {
+    let mut out = format!(
+        "{ORG_DEVICE_POLICY_DOMAIN}\n{}\n{}\n{}\n{}",
+        p.org_id,
+        p.org_device_id,
+        p.visibility.as_str(),
+        p.project_ids.len(),
+    );
+    for pid in &p.project_ids {
+        out.push('\n');
+        out.push_str(pid);
+    }
+    out.push_str(&format!("\n{}", p.member_user_ids.len()));
+    for uid in &p.member_user_ids {
+        out.push('\n');
+        out.push_str(uid);
+    }
+    out.push_str(&format!(
+        "\n{}\n{}\n{}\n{}\n{}",
+        p.default_access.thread_access.as_str(),
+        p.default_access.workspace_access.as_str(),
+        p.default_access.can_create_threads,
+        p.default_access.allow_terminal,
+        p.overrides.len(),
+    ));
+    for o in &p.overrides {
+        out.push_str(&format!(
+            "\n{}\n{}\n{}\n{}\n{}\n{}",
+            o.user_id,
+            o.deny,
+            opt(o.thread_access.map(ThreadAccess::as_str)),
+            opt(o.workspace_access.map(WorkspaceAccess::as_str)),
+            opt(o.can_create_threads),
+            opt(o.allow_terminal),
+        ));
+    }
+    out.push_str(&format!(
+        "\n{}\n{}\n{}",
+        p.issued_at, p.roster_revision, p.signer_account_key_id
+    ));
+    out
+}
+
+pub fn org_device_policy_hash(p: &OrgDevicePolicyRecord) -> String {
+    sha256_b64(&org_device_policy_signing_input(p))
 }
 
 pub fn sha256_b64(input: &str) -> String {
@@ -1199,7 +1377,7 @@ pub fn verify_revocation(chain: &VerifiedChain, r: &OrgRevocation) -> OrgResult<
             .subject_id
             .split_once('/')
             .is_some_and(|(project, key)| valid_uuid(project) && valid_b64(key, 32)),
-        RevocationKind::Attachment => valid_b64(&r.subject_id, 16),
+        RevocationKind::Attachment | RevocationKind::OrgDevice => valid_b64(&r.subject_id, 16),
         // They need the sandbox's records or a head-admin check:
         // `verify_sandbox_revocation`, `verify_provisioner_revocation`.
         RevocationKind::Sandbox | RevocationKind::Provisioner => {
@@ -1364,6 +1542,142 @@ pub fn verify_approval(
         &owner.account_public_key,
         &approval_signing_input(a),
         &a.signature,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Org-level devices and policies
+
+fn check_org_device_access(a: &OrgDeviceAccess, field_name: &'static str) -> OrgResult<()> {
+    field(
+        (!a.can_create_threads || a.thread_access == ThreadAccess::Control)
+            && (!a.allow_terminal || a.thread_access == ThreadAccess::Control),
+        field_name,
+    )
+}
+
+fn check_org_device_shape(d: &OrgDeviceRecord) -> OrgResult<()> {
+    version(d.version)?;
+    field(valid_b64(&d.org_device_id, 16), "orgDeviceId")?;
+    field(valid_token(&d.device_id), "deviceId")?;
+    field(valid_b64(&d.owner_account_key_id, 32), "ownerAccountKeyId")?;
+    field(valid_uuid(&d.org_id), "orgId")?;
+    field(valid_revision(d.roster_pin.revision), "rosterPin")?;
+    field(valid_b64(&d.roster_pin.roster_hash, 32), "rosterPin")?;
+    match (d.scope, &d.workspace_id) {
+        (AttachmentScope::Device, None) => {}
+        (AttachmentScope::Workspace, Some(id)) if valid_token(id) => {}
+        _ => return Err(OrgError::InvalidField("workspaceId")),
+    }
+    check_org_device_access(&d.ceiling, "ceiling")?;
+    field(valid_time(d.created_at), "createdAt")?;
+    if let Some(expires) = d.expires_at {
+        field(valid_time(expires) && expires > d.created_at, "expiresAt")?;
+    }
+    Ok(())
+}
+
+/// Owner signature, device, expiry, the one-org rule and the roster pin for an
+/// org-level device record.
+pub fn verify_org_device(
+    chain: &VerifiedChain,
+    d: &OrgDeviceRecord,
+    ctx: &AttachmentContext,
+) -> OrgResult<()> {
+    check_org_device_shape(d)?;
+    check_key(ctx.owner)?;
+    if d.owner_account_key_id != ctx.owner.account_key_id {
+        return Err(OrgError::WrongOwner);
+    }
+    if d.device_id != ctx.device_id {
+        return Err(OrgError::WrongDevice);
+    }
+    if ctx.device_org.is_some_and(|org| org != d.org_id) {
+        return Err(OrgError::OtherOrg);
+    }
+    if d.org_id != chain.org_id() {
+        return Err(OrgError::OrgMismatch);
+    }
+    chain.check_pin(&d.roster_pin)?;
+    verify_signature(
+        &ctx.owner.account_public_key,
+        &org_device_signing_input(d),
+        &d.signature,
+    )
+    .map_err(|e| match e {
+        OrgError::BadSignature => OrgError::WrongOwner,
+        e => e,
+    })?;
+    if d.expires_at.is_some_and(|expires| ctx.now >= expires) {
+        return Err(OrgError::Expired);
+    }
+    Ok(())
+}
+
+/// Admin-signed visibility and permission policy for an org-level device.
+pub fn verify_org_device_policy(
+    chain: &VerifiedChain,
+    p: &OrgDevicePolicyRecord,
+    admission: Admission,
+) -> OrgResult<()> {
+    version(p.version)?;
+    field(valid_uuid(&p.org_id), "orgId")?;
+    field(valid_b64(&p.org_device_id, 16), "orgDeviceId")?;
+    field(p.project_ids.len() <= MAX_POLICY_PROJECTS, "projectIds")?;
+    field(
+        p.visibility == OrgDeviceVisibility::Projects || p.project_ids.is_empty(),
+        "projectIds",
+    )?;
+    for pid in &p.project_ids {
+        field(valid_uuid(pid), "projectIds")?;
+    }
+    field(
+        p.project_ids.windows(2).all(|w| w[0] < w[1]),
+        "projectIds",
+    )?;
+    field(
+        p.member_user_ids.len() <= MAX_POLICY_MEMBERS,
+        "memberUserIds",
+    )?;
+    field(
+        p.visibility == OrgDeviceVisibility::Members || p.member_user_ids.is_empty(),
+        "memberUserIds",
+    )?;
+    for uid in &p.member_user_ids {
+        field(valid_token(uid), "memberUserIds")?;
+    }
+    field(
+        p.member_user_ids.windows(2).all(|w| w[0] < w[1]),
+        "memberUserIds",
+    )?;
+    check_org_device_access(&p.default_access, "defaultAccess")?;
+    field(p.overrides.len() <= MAX_POLICY_OVERRIDES, "overrides")?;
+    for o in &p.overrides {
+        field(valid_token(&o.user_id), "overrides")?;
+        if o.deny {
+            field(
+                o.thread_access.is_none()
+                    && o.workspace_access.is_none()
+                    && o.can_create_threads.is_none()
+                    && o.allow_terminal.is_none(),
+                "overrides",
+            )?;
+        }
+    }
+    field(
+        p.overrides.windows(2).all(|w| w[0].user_id < w[1].user_id),
+        "overrides",
+    )?;
+    field(valid_time(p.issued_at), "issuedAt")?;
+    field(valid_revision(p.roster_revision), "rosterRevision")?;
+    grant_gate(chain, &p.org_id, admission)?;
+    verify_admin_signed(
+        chain,
+        p.roster_revision,
+        &p.signer_account_key_id,
+        &org_device_policy_signing_input(p),
+        &p.signature,
+        true,
     )
 }
 
@@ -1943,6 +2257,9 @@ impl Revocations {
             || self.project_closed(&c.project_b)
             || self.has(RevocationKind::Channel, &c.channel_id)
     }
+    pub fn org_device_revoked(&self, d: &OrgDeviceRecord) -> bool {
+        self.has(RevocationKind::OrgDevice, &d.org_device_id)
+    }
 }
 
 /// Field-wise minimum of the member's role and the owner's ceiling.
@@ -1979,7 +2296,233 @@ pub fn attachment_access(a: &Attachment, role: ProjectRole) -> EffectiveAccess {
         workspace_ids: Vec::new(),
         can_create_threads: access.can_create_threads,
         project_id: Some(a.project_id.clone()),
+        allow_terminal: false,
     }
+}
+
+/// Clamp a policy's requested access to the device owner's ceiling.
+/// Terminal access requires BOTH `requested.allow_terminal` AND `ceiling.allow_terminal`
+/// AND `thread_access == Control`.
+pub fn clamp_org_device_access(
+    requested: &OrgDeviceAccess,
+    ceiling: &OrgDeviceAccess,
+) -> OrgDeviceAccess {
+    let thread_access = requested.thread_access.min(ceiling.thread_access);
+    let workspace_access = requested.workspace_access.min(ceiling.workspace_access);
+    let can_create_threads = requested.can_create_threads
+        && ceiling.can_create_threads
+        && thread_access == ThreadAccess::Control;
+    let allow_terminal = requested.allow_terminal
+        && ceiling.allow_terminal
+        && thread_access == ThreadAccess::Control;
+    OrgDeviceAccess {
+        thread_access,
+        workspace_access,
+        can_create_threads,
+        allow_terminal,
+    }
+}
+
+/// Fallback access when an `OrgDeviceRecord` has no signed `OrgDevicePolicyRecord`
+/// yet: read-only for all org members within the owner's ceiling, never terminal.
+pub fn default_unconfigured_org_device_access(ceiling: &OrgDeviceAccess) -> OrgDeviceAccess {
+    clamp_org_device_access(
+        &OrgDeviceAccess {
+            thread_access: ThreadAccess::Read,
+            workspace_access: WorkspaceAccess::Read,
+            can_create_threads: false,
+            allow_terminal: false,
+        },
+        ceiling,
+    )
+}
+
+/// Compute a member's effective `OrgDeviceAccess` on `device` given an optional
+/// verified `policy`, whether the caller is an org member, and the open projects
+/// the caller belongs to. Returns `None` if denied or outside visibility.
+pub fn org_device_member_effective_access(
+    device: &OrgDeviceRecord,
+    policy: Option<&OrgDevicePolicyRecord>,
+    user_id: &str,
+    is_org_member: bool,
+    member_project_ids: &[String],
+) -> Option<OrgDeviceAccess> {
+    if !is_org_member {
+        return None;
+    }
+    let Some(policy) = policy else {
+        return Some(default_unconfigured_org_device_access(&device.ceiling));
+    };
+    if policy.org_id != device.org_id || policy.org_device_id != device.org_device_id {
+        return None;
+    }
+    let member_override = policy.overrides.iter().find(|o| o.user_id == user_id);
+    if member_override.is_some_and(|o| o.deny) {
+        return None;
+    }
+    let visible = match policy.visibility {
+        OrgDeviceVisibility::AllMembers => true,
+        OrgDeviceVisibility::Projects => policy
+            .project_ids
+            .iter()
+            .any(|pid| member_project_ids.iter().any(|mp| mp == pid)),
+        OrgDeviceVisibility::Members => policy.member_user_ids.iter().any(|uid| uid == user_id),
+    };
+    if !visible {
+        return None;
+    }
+    let mut requested = policy.default_access;
+    if let Some(o) = member_override {
+        if let Some(ta) = o.thread_access {
+            requested.thread_access = ta;
+        }
+        if let Some(wa) = o.workspace_access {
+            requested.workspace_access = wa;
+        }
+        if let Some(ct) = o.can_create_threads {
+            requested.can_create_threads = ct;
+        }
+        if let Some(at) = o.allow_terminal {
+            requested.allow_terminal = at;
+        }
+    }
+    Some(clamp_org_device_access(&requested, &device.ceiling))
+}
+
+/// Convert a resolved `OrgDeviceAccess` on an `OrgDeviceRecord` into a
+/// grant-shaped `EffectiveAccess` row for `effective_access_from_rows_in`.
+pub fn org_device_row_access(
+    device: &OrgDeviceRecord,
+    effective: &OrgDeviceAccess,
+) -> EffectiveAccess {
+    EffectiveAccess {
+        kind: "shared",
+        grant_id: None,
+        share_id: None,
+        scope: device.scope.as_str().to_string(),
+        thread_id: None,
+        thread_access: effective.thread_access.as_str().to_string(),
+        workspace_access: effective.workspace_access.as_str().to_string(),
+        workspace_id: match device.scope {
+            AttachmentScope::Device => None,
+            AttachmentScope::Workspace => device.workspace_id.clone(),
+        },
+        workspace_scope: Some("all".to_string()),
+        workspace_ids: Vec::new(),
+        can_create_threads: effective.can_create_threads,
+        project_id: None,
+        allow_terminal: effective.allow_terminal && effective.thread_access == ThreadAccess::Control,
+    }
+}
+
+/// One org-level device access row with its attribution.
+#[derive(Clone, Debug)]
+pub struct OrgDeviceAccessRow {
+    pub org_id: String,
+    pub org_device_id: String,
+    pub effective: OrgDeviceAccess,
+    pub access: EffectiveAccess,
+}
+
+/// Pure device-side computation of org-level device access rows for `member`.
+/// Every `OrgDeviceRecord` and `OrgDevicePolicyRecord` is verified again against
+/// `owner` and `chain`; revoked, expired or invalid records give nothing.
+///
+/// `is_org_member` tells whether `(member.user_id, member.account_key_id)` is a
+/// confirmed member of `chain.org_id()` (for example in the roster, a live
+/// membership certificate, or the relay-delivered confirmed member roster).
+/// `memberships` provides the verified project memberships for `visibility == Projects`.
+#[allow(clippy::too_many_arguments)]
+pub fn org_device_access(
+    chain: &VerifiedChain,
+    org_devices: &[OrgDeviceRecord],
+    policies: &[OrgDevicePolicyRecord],
+    memberships: &[MembershipCertificate],
+    revocations_list: &[OrgRevocation],
+    owner: &AccountKey,
+    device_id: &str,
+    member: Member,
+    is_org_member: bool,
+    now: i64,
+) -> OrgResult<Vec<OrgDeviceAccessRow>> {
+    let ctx = AttachmentContext {
+        owner,
+        device_id,
+        device_org: None,
+        now,
+    };
+    let owner_signed = |d: &OrgDeviceRecord| {
+        check_org_device_shape(d).is_ok()
+            && d.owner_account_key_id == owner.account_key_id
+            && d.device_id == device_id
+            && verify_signature(
+                &owner.account_public_key,
+                &org_device_signing_input(d),
+                &d.signature,
+            )
+            .is_ok()
+    };
+    if org_devices
+        .iter()
+        .any(|d| d.org_id != chain.org_id() && owner_signed(d))
+    {
+        return Err(OrgError::OtherOrg);
+    }
+    if chain.is_closed() || !is_org_member {
+        return Ok(Vec::new());
+    }
+    let revocations = Revocations::verified(chain, revocations_list);
+    // Collect open projects where `member` holds a live verified membership certificate.
+    let mut project_ids: Vec<String> = Vec::new();
+    let mut by_project: std::collections::HashMap<&str, &MembershipCertificate> =
+        std::collections::HashMap::new();
+    for c in memberships {
+        if c.org_id == chain.org_id()
+            && c.member.user_id == member.user_id
+            && c.member.account_key_id == member.account_key_id
+            && verify_membership(chain, c, Admission::Stored).is_ok()
+            && !revocations.membership_revoked(c)
+        {
+            match by_project.get(c.project_id.as_str()) {
+                Some(prev) if prev.issued_at >= c.issued_at => {}
+                _ => {
+                    by_project.insert(c.project_id.as_str(), c);
+                }
+            }
+        }
+    }
+    for pid in by_project.keys() {
+        if !revocations.project_closed(pid) {
+            project_ids.push((*pid).to_string());
+        }
+    }
+    let mut rows = Vec::new();
+    for d in org_devices {
+        if verify_org_device(chain, d, &ctx).is_err() || revocations.org_device_revoked(d) {
+            continue;
+        }
+        // Pick the newest valid verified policy for this org device.
+        let policy = policies
+            .iter()
+            .filter(|p| {
+                p.org_id == d.org_id
+                    && p.org_device_id == d.org_device_id
+                    && verify_org_device_policy(chain, p, Admission::Stored).is_ok()
+            })
+            .max_by_key(|p| p.issued_at);
+        let Some(effective) =
+            org_device_member_effective_access(d, policy, member.user_id, true, &project_ids)
+        else {
+            continue;
+        };
+        rows.push(OrgDeviceAccessRow {
+            org_id: d.org_id.clone(),
+            org_device_id: d.org_device_id.clone(),
+            access: org_device_row_access(d, &effective),
+            effective,
+        });
+    }
+    Ok(rows)
 }
 
 /// One project access row with its attribution.

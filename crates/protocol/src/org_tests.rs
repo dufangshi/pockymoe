@@ -422,6 +422,8 @@ fn org_vectors() -> Value {
     let a = attachment();
     let p = approval(&a, &cert);
     let ch = channel("admin2", 3);
+    let od = org_device_record();
+    let odp = org_device_policy_record(&od.org_device_id);
     let revocations = [
         revocation(
             RevocationKind::Membership,
@@ -439,6 +441,13 @@ fn org_vectors() -> Value {
         ),
         revocation(RevocationKind::Project, PROJECT_B, T0 + 6000, "admin2", 3),
         revocation(RevocationKind::Channel, CHANNEL, T0 + 6000, "admin2", 3),
+        revocation(
+            RevocationKind::OrgDevice,
+            &od.org_device_id,
+            T0 + 6000,
+            "admin2",
+            3,
+        ),
     ];
     let removed_admin_revision = roster(
         4,
@@ -501,6 +510,8 @@ fn org_vectors() -> Value {
     membership_entry["certificateHash"] = json!(membership_hash(&cert));
     let mut fork_entry = entry(&fork, roster_signing_input(&fork));
     fork_entry["rosterHash"] = json!(roster_hash(&fork));
+    let mut odp_entry = entry(&odp, org_device_policy_signing_input(&odp));
+    odp_entry["policyHash"] = json!(org_device_policy_hash(&odp));
     json!({
         "conventions": "See docs/orgs-and-projects.md. The device owner is `account`; the device is `deviceCertificate.certificate.deviceId`. Signatures are RFC 6979 deterministic (Rust p256), so Rust reproduces them byte for byte; WebCrypto signatures differ but verify.",
         "keys": {
@@ -517,7 +528,10 @@ fn org_vectors() -> Value {
             "attachment": entry(&revocations[1], revocation_signing_input(&revocations[1])),
             "project": entry(&revocations[2], revocation_signing_input(&revocations[2])),
             "channel": entry(&revocations[3], revocation_signing_input(&revocations[3])),
+            "orgDevice": entry(&revocations[4], revocation_signing_input(&revocations[4])),
         },
+        "orgDevice": entry(&od, org_device_signing_input(&od)),
+        "orgDevicePolicy": odp_entry,
         "provisioner": d_entry,
         "provisionerRevocation": entry(&d_revocation, revocation_signing_input(&d_revocation)),
         "sandbox": {
@@ -2906,4 +2920,203 @@ fn a_hand_off_may_choose_to_keep_the_workspace_but_nothing_else() {
     let mut value = serde_json::to_value(&keeping).unwrap();
     value.as_object_mut().unwrap().remove("keepWorkspace");
     assert!(parse::<SandboxRecord>(&value.to_string()).is_err());
+}
+
+fn org_device_record() -> OrgDeviceRecord {
+    let chain = chain();
+    let device_id = vectors()["deviceCertificate"]["certificate"]["deviceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut d = OrgDeviceRecord {
+        version: 1,
+        org_device_id: B64.encode([22u8; 16]),
+        device_id,
+        owner_account_key_id: owner().account_key_id,
+        org_id: ORG.into(),
+        roster_pin: chain.head_pin(),
+        scope: AttachmentScope::Device,
+        workspace_id: None,
+        ceiling: OrgDeviceAccess {
+            thread_access: ThreadAccess::Control,
+            workspace_access: WorkspaceAccess::Write,
+            can_create_threads: true,
+            allow_terminal: true,
+        },
+        created_at: T0 + 7000,
+        expires_at: Some(T0 + 86_400_000),
+        signature: String::new(),
+    };
+    d.signature = sign("owner", &org_device_signing_input(&d));
+    d
+}
+
+fn org_device_policy_record(org_device_id: &str) -> OrgDevicePolicyRecord {
+    let mut p = OrgDevicePolicyRecord {
+        version: 1,
+        org_id: ORG.into(),
+        org_device_id: org_device_id.into(),
+        visibility: OrgDeviceVisibility::Projects,
+        project_ids: vec![PROJECT.into(), PROJECT_B.into()],
+        member_user_ids: vec![],
+        default_access: OrgDeviceAccess {
+            thread_access: ThreadAccess::Control,
+            workspace_access: WorkspaceAccess::Read,
+            can_create_threads: true,
+            allow_terminal: false,
+        },
+        overrides: vec![
+            OrgDeviceMemberOverride {
+                user_id: "user-member".into(),
+                deny: false,
+                thread_access: Some(ThreadAccess::Control),
+                workspace_access: Some(WorkspaceAccess::Write),
+                can_create_threads: Some(true),
+                allow_terminal: Some(true),
+            },
+            OrgDeviceMemberOverride {
+                user_id: "user-outsider".into(),
+                deny: true,
+                thread_access: None,
+                workspace_access: None,
+                can_create_threads: None,
+                allow_terminal: None,
+            },
+        ],
+        issued_at: T0 + 7500,
+        roster_revision: 3,
+        signer_account_key_id: kid("admin2"),
+        signature: String::new(),
+    };
+    p.signature = sign("admin2", &org_device_policy_signing_input(&p));
+    p
+}
+
+#[test]
+fn org_device_and_policy_verify_clamp_and_enforce_terminal_gate() {
+    let chain = chain();
+    let owner = owner();
+    let od = org_device_record();
+    let odp = org_device_policy_record(&od.org_device_id);
+    let device_id = od.device_id.clone();
+    let ctx = AttachmentContext {
+        owner: &owner,
+        device_id: &device_id,
+        device_org: None,
+        now: T0 + 8000,
+    };
+    verify_org_device(&chain, &od, &ctx).unwrap();
+    verify_org_device_policy(&chain, &odp, Admission::New).unwrap();
+
+    // Terminal requires BOTH ceiling.allow_terminal AND policy allow_terminal.
+    let member_eff = org_device_member_effective_access(
+        &od,
+        Some(&odp),
+        "user-member",
+        true,
+        &[PROJECT.into()],
+    )
+    .unwrap();
+    assert!(member_eff.allow_terminal);
+    assert_eq!(member_eff.workspace_access, WorkspaceAccess::Write);
+
+    // Without override, default policy has allow_terminal: false even though ceiling allows it.
+    let admin_eff = org_device_member_effective_access(
+        &od,
+        Some(&odp),
+        "user-admin2",
+        true,
+        &[PROJECT.into()],
+    )
+    .unwrap();
+    assert!(!admin_eff.allow_terminal);
+    assert_eq!(admin_eff.workspace_access, WorkspaceAccess::Read);
+
+    // Owner ceiling allow_terminal: false clamps policy override allow_terminal: true to false!
+    let mut no_term = od.clone();
+    no_term.ceiling.allow_terminal = false;
+    no_term.signature = sign("owner", &org_device_signing_input(&no_term));
+    let clamped = org_device_member_effective_access(
+        &no_term,
+        Some(&odp),
+        "user-member",
+        true,
+        &[PROJECT.into()],
+    )
+    .unwrap();
+    assert!(!clamped.allow_terminal);
+
+    // Explicit deny override blocks access even if member belongs to project.
+    assert!(org_device_member_effective_access(
+        &od,
+        Some(&odp),
+        "user-outsider",
+        true,
+        &[PROJECT.into()],
+    )
+    .is_none());
+
+    // Member outside projectIds gets no access under Projects visibility.
+    assert!(org_device_member_effective_access(
+        &od,
+        Some(&odp),
+        "user-member",
+        true,
+        &[],
+    )
+    .is_none());
+
+    // Without policy, fallback is allMembers read-only and NEVER terminal.
+    let unconfigured = org_device_member_effective_access(&od, None, "user-member", true, &[]).unwrap();
+    assert_eq!(unconfigured.thread_access, ThreadAccess::Read);
+    assert!(!unconfigured.can_create_threads);
+    assert!(!unconfigured.allow_terminal);
+
+    // org_device_access integrates verification, revocation, and project memberships.
+    let cert = member_cert();
+    let rows = org_device_access(
+        &chain,
+        std::slice::from_ref(&od),
+        std::slice::from_ref(&odp),
+        std::slice::from_ref(&cert),
+        &[],
+        &owner,
+        &device_id,
+        Member {
+            user_id: "user-member",
+            account_key_id: &kid("member"),
+        },
+        true,
+        T0 + 8000,
+    )
+    .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].access.allow_terminal);
+
+    // Revoking the orgDevice ends access immediately.
+    let rev = revocation(
+        RevocationKind::OrgDevice,
+        &od.org_device_id,
+        T0 + 8500,
+        "admin2",
+        3,
+    );
+    verify_revocation(&chain, &rev).unwrap();
+    let rows_after = org_device_access(
+        &chain,
+        std::slice::from_ref(&od),
+        std::slice::from_ref(&odp),
+        std::slice::from_ref(&cert),
+        std::slice::from_ref(&rev),
+        &owner,
+        &device_id,
+        Member {
+            user_id: "user-member",
+            account_key_id: &kid("member"),
+        },
+        true,
+        T0 + 9000,
+    )
+    .unwrap();
+    assert!(rows_after.is_empty());
 }

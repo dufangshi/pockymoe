@@ -369,10 +369,39 @@ export interface RelayEffectiveAccessDto {
   workspaceId: string | null;
   workspaceScope?: RelayWorkspaceScopeDto | null;
   canCreateThreads?: boolean;
-  /** Where the access comes from; `project` names the project in `via`. Absent from older relays. */
-  source?: 'owner' | 'share' | 'grant' | 'project';
+  /** True only when an org device record and policy both explicitly permit terminal routes. */
+  allowTerminal?: boolean;
+  /** Where the access comes from; `project` or `orgDevice` names the origin in `via`. Absent from older relays. */
+  source?: 'owner' | 'share' | 'grant' | 'project' | 'orgDevice';
   projectId?: string | null;
-  via?: RelayProjectViaDto | null;
+  via?: RelayProjectViaDto | RelayOrgDeviceViaDto | null;
+}
+
+/** The organization an org-level device row comes from. */
+export interface RelayOrgDeviceViaDto {
+  orgId: string;
+  orgName: string;
+  kind: 'orgDevice';
+  orgDeviceId: string;
+}
+
+/** A regular device reached directly through an organization (`orgDevices`). */
+export interface RelayOrgDeviceDto {
+  orgDeviceId: string;
+  deviceId: string;
+  deviceName: string;
+  ownerUserId: string;
+  ownerUsername: string;
+  scope: 'device' | 'workspace';
+  workspaceId?: string | null;
+  workspaceLabel?: string | null;
+  visibility: 'allMembers' | 'projects' | 'members';
+  threadAccess: RelayThreadAccessDto;
+  workspaceAccess: RelayWorkspaceAccessDto;
+  canCreateThreads: boolean;
+  allowTerminal: boolean;
+  deviceConnected?: boolean;
+  via: RelayOrgDeviceViaDto;
 }
 
 /** The project a device row comes from (docs/orgs-and-projects.md#project-access). */
@@ -443,6 +472,8 @@ export interface RelayPortalSummaryDto {
   grantsByMe?: RelayAccessGrantDto[];
   /** Devices reached through projects; listed there, not as shared. Absent from older relays. */
   projectDevices?: RelayProjectDeviceDto[];
+  /** Regular devices reached directly through organizations; absent from older relays. */
+  orgDevices?: RelayOrgDeviceDto[];
 }
 
 export interface RelayAdminSummaryDto {

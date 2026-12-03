@@ -3,7 +3,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import { attachReview } from './attachReview';
-import { DeviceSwitcher, switcherProjectDevices } from '../DeviceSwitcher';
+import { DeviceSwitcher, switcherOrgDevices, switcherProjectDevices } from '../DeviceSwitcher';
 import { deviceActions } from '../managed/deviceActions';
 
 const h = vi.hoisted(() => ({
@@ -203,5 +203,33 @@ describe('device menus and the switcher', () => {
     fireEvent.click(screen.getByRole('button'));
     fireEvent.click(await screen.findByRole('menuitemradio', { name: /mac/ }));
     expect(navigate).toHaveBeenCalledWith('/devices/mac/threads?workspaceId=w1');
+  });
+
+  it('lists regular org devices cleanly alongside own and project devices in DeviceSwitcher', async () => {
+    const navigate = vi.fn();
+    const orgDevices = switcherOrgDevices([{
+      orgDeviceId: 'od-1',
+      deviceId: 'dev-build',
+      deviceName: 'Build Mac',
+      ownerUserId: 'boss',
+      ownerUsername: 'boss',
+      scope: 'device',
+      workspaceId: null,
+      workspaceLabel: null,
+      visibility: 'allMembers',
+      threadAccess: 'control',
+      workspaceAccess: 'read',
+      canCreateThreads: true,
+      allowTerminal: true,
+      deviceConnected: true,
+      via: { orgId: 'org-1', orgName: 'Acme', kind: 'orgDevice', orgDeviceId: 'od-1' },
+    }]);
+    render(<DeviceSwitcher devices={[{ id: 'own', name: 'laptop', connected: true }]} orgDevices={orgDevices} currentId="dev-build" hrefFor={(id) => `/devices/${id}/workspaces`} navigate={navigate} />);
+    expect(screen.getByRole('button', { name: /Build Mac/ })).toHaveTextContent('Acme');
+    fireEvent.click(screen.getByRole('button', { name: /Build Mac/ }));
+    const items = await screen.findAllByRole('menuitemradio');
+    expect(items.map((i) => `${i.querySelector('.managed-menu-label')!.textContent}|${i.querySelector('.managed-menu-detail')?.textContent ?? ''}`)).toEqual(['laptop|', 'Build Mac|Acme · boss']);
+    fireEvent.click(items[1]!);
+    expect(navigate).toHaveBeenCalledWith('/devices/dev-build/workspaces');
   });
 });

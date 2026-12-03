@@ -2410,3 +2410,201 @@ async fn sandbox_and_provisioner_revocations_are_refused_on_devices() {
         [json!("org_record_invalid"), json!("org_record_invalid")]
     );
 }
+
+#[tokio::test]
+async fn org_device_install_policy_clamping_terminal_acl_and_revocation() {
+    use pockymoe_protocol::org::{OrgDeviceAccess, OrgDeviceMemberOverride, OrgDeviceVisibility};
+
+    let env = env().await;
+    let chain = chain_records();
+    let head_pin = pin(chain.last().unwrap());
+    let now = owner_trust::now();
+    let od_id = B64.encode([77u8; 16]);
+
+    // 1. Owner installs OrgDeviceRecord with allowTerminal: false via PUT /api/transport/org-devices/{id}.
+    let mut rec = OrgDeviceRecord {
+        version: 1,
+        org_device_id: od_id.clone(),
+        org_id: ORG.into(),
+        device_id: DEVICE.into(),
+        scope: AttachmentScope::Device,
+        workspace_id: None,
+        ceiling: OrgDeviceAccess {
+            thread_access: ThreadAccess::Control,
+            workspace_access: WorkspaceAccess::Write,
+            can_create_threads: true,
+            allow_terminal: false,
+        },
+        roster_pin: head_pin.clone(),
+        created_at: now,
+        expires_at: None,
+        owner_account_key_id: kid("owner"),
+        signature: String::new(),
+    };
+    rec.signature = sign("owner", &org::org_device_signing_input(&rec));
+
+    let path = format!("/api/transport/org-devices/{od_id}");
+    let (status, body) = owner_call(
+        &env,
+        "PUT",
+        &path,
+        json!({"orgDevice": rec, "rosters": chain}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "live");
+
+    // 2. Deliver confirmed org members over internal ingest (simulating relay.org-state tunnel frame).
+    let member_acct = account("member");
+    let outsider_acct = account("outsider");
+    let member_state = OrgStateInput {
+        org_id: Some(ORG.into()),
+        members: Some(vec![
+            json!({
+                "userId": member_acct.user_id,
+                "label": member_acct.label,
+                "accountKeyId": member_acct.account_key_id,
+                "accountPublicKey": member_acct.account_public_key,
+            }),
+            json!({
+                "userId": outsider_acct.user_id,
+                "label": outsider_acct.label,
+                "accountKeyId": outsider_acct.account_key_id,
+                "accountPublicKey": outsider_acct.account_public_key,
+            }),
+        ]),
+        ..Default::default()
+    };
+    let rep = env.state.db.with(|c| ingest(c, &member_state, now)).unwrap();
+    assert!(rep.changed);
+
+    // Before any policy: confirmed org member gets allMembers read-only, never terminal.
+    let member_principal = BrowserPrincipal {
+        browser_id: "b-member".into(),
+        account_key_id: member_acct.account_key_id.clone(),
+        grantee_user_id: Some(member_acct.user_id.clone()),
+    };
+    let eff = crate::grants::effective_access(&env.state, &member_principal, None, None)
+        .unwrap()
+        .expect("default read-only access");
+    assert_eq!(eff.thread_access, "read");
+    assert!(!eff.allow_terminal);
+    assert!(crate::grants::authorize_path(
+        &env.state,
+        &member_principal,
+        "POST",
+        "/api/threads/t1/shell"
+    )
+    .is_err());
+
+    // 3. Push admin policy granting control + allowTerminal: true to member, denying outsider.
+    let mut member_ids = vec![member_acct.user_id.clone(), outsider_acct.user_id.clone()];
+    member_ids.sort();
+    let mut pol = OrgDevicePolicyRecord {
+        version: 1,
+        org_id: ORG.into(),
+        org_device_id: od_id.clone(),
+        visibility: OrgDeviceVisibility::Members,
+        project_ids: vec![],
+        member_user_ids: member_ids,
+        default_access: OrgDeviceAccess {
+            thread_access: ThreadAccess::Control,
+            workspace_access: WorkspaceAccess::Read,
+            can_create_threads: true,
+            allow_terminal: true,
+        },
+        overrides: vec![OrgDeviceMemberOverride {
+            user_id: outsider_acct.user_id.clone(),
+            deny: true,
+            thread_access: None,
+            workspace_access: None,
+            can_create_threads: None,
+            allow_terminal: None,
+        }],
+        issued_at: now + 10,
+        roster_revision: 3,
+        signer_account_key_id: kid("admin2"),
+        signature: String::new(),
+    };
+    pol.signature = sign("admin2", &org::org_device_policy_signing_input(&pol));
+    let (status, rep) = push(&env, json!({"orgDevicePolicies": [pol]})).await;
+    assert_eq!((status, rep["accepted"].as_u64()), (200, Some(1)), "{rep}");
+
+    // Ceiling still has allowTerminal: false -> member gets control, NOT terminal!
+    let eff = crate::grants::effective_access(&env.state, &member_principal, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(eff.thread_access, "control");
+    assert!(!eff.allow_terminal);
+    assert!(crate::grants::authorize_path(
+        &env.state,
+        &member_principal,
+        "POST",
+        "/api/threads/t1/shell"
+    )
+    .is_err());
+
+    // Outsider is denied by override.
+    let outsider_principal = BrowserPrincipal {
+        browser_id: "b-outsider".into(),
+        account_key_id: outsider_acct.account_key_id.clone(),
+        grantee_user_id: Some(outsider_acct.user_id.clone()),
+    };
+    assert!(
+        crate::grants::effective_access(&env.state, &outsider_principal, None, None)
+            .unwrap()
+            .is_none()
+    );
+
+    // 4. Owner widens ceiling to allowTerminal: true -> now BOTH ceiling AND policy allow terminal!
+    let mut rec2 = rec.clone();
+    rec2.ceiling.allow_terminal = true;
+    rec2.created_at = now + 20;
+    rec2.signature = sign("owner", &org::org_device_signing_input(&rec2));
+    let (status, rep) = push(&env, json!({"orgDevices": [rec2]})).await;
+    assert_eq!((status, rep["accepted"].as_u64()), (200, Some(1)), "{rep}");
+
+    let eff = crate::grants::effective_access(&env.state, &member_principal, None, None)
+        .unwrap()
+        .unwrap();
+    assert!(eff.allow_terminal);
+    assert!(crate::grants::authorize_path(
+        &env.state,
+        &member_principal,
+        "POST",
+        "/api/threads/t1/shell"
+    )
+    .is_ok());
+    // Sign-in shell remains strictly owner-only!
+    assert!(crate::grants::authorize_path(
+        &env.state,
+        &member_principal,
+        "POST",
+        "/api/shells/sign-in"
+    )
+    .is_err());
+
+    // 5. GET /api/transport/org-devices shows the installed org device & policy.
+    let (status, summary) =
+        owner_call(&env, "GET", "/api/transport/org-devices", Value::Null).await;
+    assert_eq!(status, 200);
+    assert_eq!(summary["orgDevices"].as_array().unwrap().len(), 1);
+    assert_eq!(summary["orgDevices"][0]["status"], "live");
+    assert!(summary["orgDevices"][0]["policy"].is_object());
+
+    // 6. Admin revokes the orgDevice -> access drops immediately!
+    let rev = revocation(RevocationKind::OrgDevice, &od_id, now + 30, "admin2", 3);
+    let (status, rep) = push(&env, json!({"revocations": [rev]})).await;
+    assert_eq!((status, rep["accepted"].as_u64()), (200, Some(1)), "{rep}");
+    assert!(
+        crate::grants::effective_access(&env.state, &member_principal, None, None)
+            .unwrap()
+            .is_none()
+    );
+
+    // 7. Owner DELETE cleans up org_devices and org_device_policies.
+    let (status, _) = owner_call(&env, "DELETE", &path, Value::Null).await;
+    assert_eq!(status, 200);
+    let (_, summary) = owner_call(&env, "GET", "/api/transport/org-devices", Value::Null).await;
+    assert_eq!(summary["orgDevices"].as_array().unwrap().len(), 0);
+}

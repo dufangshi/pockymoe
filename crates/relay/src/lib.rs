@@ -18,6 +18,7 @@ mod oauth;
 #[cfg(test)]
 mod oauth_invite_tests;
 mod org_access;
+mod org_devices;
 mod orgs;
 mod peer;
 mod preferences;
@@ -304,6 +305,7 @@ pub async fn serve() -> Result<()> {
         .merge(share_verification::routes())
         .merge(orgs::routes())
         .merge(org_access::routes())
+        .merge(org_devices::routes())
         .merge(project_peer::routes())
         .merge(sandboxes::routes())
         .route("/relay/devices/{device_id}/api/{*rest}", any(device_api))
@@ -2171,6 +2173,14 @@ async fn project_devices(state: &AppState, user_id: &str) -> Vec<Value> {
     rows
 }
 
+/// Devices the user reaches directly through an organization, with whether each is online.
+async fn accessible_org_devices(state: &AppState, user_id: &str) -> Vec<Value> {
+    let mut rows = org_devices::accessible_devices_json(&*state.store.conn.lock().await, user_id);
+    let sockets = state.sockets.read().await;
+    share_presence::mark_connected(|device| sockets.contains_key(device), &mut rows);
+    rows
+}
+
 async fn list_devices(
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
@@ -2185,7 +2195,8 @@ async fn list_devices(
     };
     let devices = list_user_devices(&state, &user.id).await;
     let project_devices = project_devices(&state, &user.id).await;
-    Json(json!({ "devices": devices, "projectDevices": project_devices })).into_response()
+    let org_devices = accessible_org_devices(&state, &user.id).await;
+    Json(json!({ "devices": devices, "projectDevices": project_devices, "orgDevices": org_devices })).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -2224,7 +2235,8 @@ fn access_json(access: &EffectiveAccess) -> Value {
         "workspaceAccess": access.workspace_access,
         "workspaceId": access.workspace_id,
         "workspaceScope": access.workspace_scope,
-        "canCreateThreads": access.can_create_threads
+        "canCreateThreads": access.can_create_threads,
+        "allowTerminal": access.kind == "owner" || access.allow_terminal
     })
 }
 
@@ -2262,13 +2274,30 @@ fn access_rows(
         .map(|(access, _)| access)
 }
 
-/// Owner, then a thread share, then grants and project rows merged by highest
-/// scope and access (`merge_access`): access from shares, grants and projects
-/// is a union, and neither narrows another. Project rows are the member's role
-/// clamped to each live attachment's ceiling (`org_access::project_rows`); they
-/// never wait for a safety code, so `pending` lookups leave them out. The
-/// second value is the project row the answer's representative came from, if
-/// any, else the first project row that matched.
+#[derive(Clone, Debug)]
+enum AccessVia {
+    Project(org_access::ProjectRow),
+    OrgDevice(org_devices::OrgDeviceRow),
+}
+
+impl AccessVia {
+    fn via(&self) -> Value {
+        match self {
+            Self::Project(row) => row.via(),
+            Self::OrgDevice(row) => row.via(),
+        }
+    }
+    fn project_id(&self) -> Option<String> {
+        match self {
+            Self::Project(row) => Some(row.project_id.clone()),
+            Self::OrgDevice(_) => None,
+        }
+    }
+}
+
+/// Owner, then a thread share, then grants, project rows and org-device rows
+/// merged by highest scope and access (`merge_access`): access from shares,
+/// grants, projects and org devices is a union, and neither narrows another.
 fn access_detail(
     conn: &Connection,
     user_id: &str,
@@ -2276,7 +2305,7 @@ fn access_detail(
     thread_id: Option<&str>,
     workspace_id: Option<&str>,
     pending: bool,
-) -> Option<(EffectiveAccess, Option<org_access::ProjectRow>)> {
+) -> Option<(EffectiveAccess, Option<AccessVia>)> {
     if !load_user_by_id(conn, user_id).is_some_and(|user| user.enabled == 1) {
         return None;
     }
@@ -2317,6 +2346,7 @@ fn access_detail(
                     workspace_ids: Vec::new(),
                     can_create_threads: false,
                     project_id: None,
+                    allow_terminal: false,
                 })
             },
         )
@@ -2346,6 +2376,7 @@ fn access_detail(
                     workspace_ids: Vec::new(),
                     can_create_threads: false,
                     project_id: None,
+                    allow_terminal: false,
                 })
             },
         )
@@ -2386,7 +2417,7 @@ fn access_detail(
     let thread_workspaces = thread_id
         .map(|thread| thread_groups::workspaces(conn, device_id, thread))
         .unwrap_or_default();
-    let mut matching: Vec<(EffectiveAccess, Option<org_access::ProjectRow>)> = Vec::new();
+    let mut matching: Vec<(EffectiveAccess, Option<AccessVia>)> = Vec::new();
     for row in rows.flatten().filter(|_| !sandbox) {
         let (
             id,
@@ -2413,6 +2444,7 @@ fn access_detail(
             workspace_ids: selected,
             can_create_threads: can_create_threads == 1,
             project_id: None,
+            allow_terminal: false,
         };
         // Database lookup supplies lineage evidence; the matching rule is shared.
         let lineage = grant
@@ -2445,7 +2477,18 @@ fn access_detail(
                     &thread_workspaces,
                 )
             {
-                matching.push((row.access.clone(), Some(row)));
+                matching.push((row.access.clone(), Some(AccessVia::Project(row))));
+            }
+        }
+        for row in org_devices::member_rows(conn, user_id, Some(device_id)) {
+            if pockymoe_protocol::access::grant_matches_in(
+                &row.access,
+                thread_id,
+                workspace_id,
+                &[],
+                &thread_workspaces,
+            ) {
+                matching.push((row.access.clone(), Some(AccessVia::OrgDevice(row))));
             }
         }
         // Grants come first within a scope (the sort is stable), so the
@@ -2481,9 +2524,9 @@ pub(crate) fn owns_device(conn: &Connection, device: &str, user: &str) -> bool {
         && sandboxes::owner_may_use(conn, device, user)
 }
 
-/// Where an answer of `access_detail` comes from: `owner`, `share`, `grant`
-/// or `project`.
-fn access_source(access: &EffectiveAccess, via: Option<&org_access::ProjectRow>) -> &'static str {
+/// Where an answer of `access_detail` comes from: `owner`, `share`, `grant`,
+/// `project`, or `orgDevice`.
+fn access_source(access: &EffectiveAccess, via: Option<&AccessVia>) -> &'static str {
     if access.kind == "owner" {
         "owner"
     } else if access.share_id.is_some() {
@@ -2491,7 +2534,10 @@ fn access_source(access: &EffectiveAccess, via: Option<&org_access::ProjectRow>)
     } else if access.grant_id.is_some() || via.is_none() {
         "grant"
     } else {
-        "project"
+        match via {
+            Some(AccessVia::OrgDevice(_)) => "orgDevice",
+            _ => "project",
+        }
     }
 }
 
@@ -2585,6 +2631,7 @@ fn registration_access(conn: &Connection, user: &str, device: &str) -> Option<Ef
                     workspace_ids: Vec::new(),
                     can_create_threads: false,
                     project_id: None,
+                    allow_terminal: false,
                 })
             },
         )
@@ -2594,6 +2641,7 @@ fn registration_access(conn: &Connection, user: &str, device: &str) -> Option<Ef
     shared
         .filter(|_| !sandboxes::is_sandbox_device(conn, device))
         .or_else(|| org_access::registration_row(conn, user, device))
+        .or_else(|| org_devices::registration_row(conn, user, device))
 }
 
 /// The self-verifying org-state push, which org admins may deliver to a device
@@ -2683,10 +2731,8 @@ async fn relay_access(
     ) {
         let mut value = access_json(&access);
         value["source"] = json!(access_source(&access, via.as_ref()));
-        value["projectId"] = json!(via.as_ref().map(|row| row.project_id.clone()));
-        value["via"] = via
-            .as_ref()
-            .map_or(Value::Null, org_access::ProjectRow::via);
+        value["projectId"] = json!(via.as_ref().and_then(AccessVia::project_id));
+        value["via"] = via.as_ref().map_or(Value::Null, AccessVia::via);
         return Json(value).into_response();
     }
     if sandboxes::provisioner_reader(&conn, &user.id, &device_id) {
@@ -2874,6 +2920,7 @@ async fn portal(
         "user": user_json(&user),
         "devices": list_user_devices(&state, &user.id).await,
         "projectDevices": project_devices(&state, &user.id).await,
+        "orgDevices": accessible_org_devices(&state, &user.id).await,
         "sharedWithMe": shared_with_me,
         "sharedByMe": shared_by_me,
         "sharedDevicesWithMe": shared_devices_with_me,
@@ -5086,7 +5133,7 @@ async fn handle_client_socket(
                         }
                         if kind.starts_with("shell.") {
                             let Some(shell_id) = payload.get("shellId").and_then(Value::as_str) else { break; };
-                            if kind == "shell.attach" && fresh_access.kind == "shared" {
+                            if kind == "shell.attach" && fresh_access.kind == "shared" && fresh_access.scope != "device" {
                                 let Some(scope) = thread_id.as_deref().or(message_thread) else { break; };
                                 if scope.contains(['/', '?', '#']) { break; }
                                 if !shared_shell_scope_allowed(&state,&device_id,scope,shell_id,secure_channel_id.is_some()).await { break; }
@@ -5224,7 +5271,7 @@ async fn forward_server_message_to_client(
     ) {
         return;
     }
-    let (authorized, owner) = {
+    let (authorized, terminal_ok) = {
         let conn = state.store.conn.lock().await;
         let access = effective_access(
             &conn,
@@ -5237,11 +5284,14 @@ async fn forward_server_message_to_client(
             access.is_some()
                 && load_user_by_session(&conn, &state.store.session_secret, &session_token)
                     .is_some(),
-            access.is_some_and(|access| access.kind == "owner"),
+            access.is_some_and(|access| {
+                access.kind == "owner"
+                    || (access.allow_terminal && access.thread_access == "control")
+            }),
         )
     };
-    // Terminal output is the owner's only (`access::terminal_route`).
-    if authorized && !owner && terminal_event(payload) {
+    // Terminal output requires owner or an explicit org-device `allowTerminal` grant.
+    if authorized && !terminal_ok && terminal_event(payload) {
         return;
     }
     let text = payload.to_string();

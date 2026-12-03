@@ -15,7 +15,8 @@ use pockymoe_protocol::{
     access::EffectiveAccess,
     org::{
         self, AccountKey, Admission, Attachment, AttachmentContext, ChainUpdate, Member,
-        MembershipCertificate, OrgError, OrgRecord, OrgRevocation, OrgState, OwnerApproval,
+        MembershipCertificate, OrgDeviceAccessRow, OrgDevicePolicyRecord, OrgDeviceRecord,
+        OrgDeviceVisibility, OrgError, OrgRecord, OrgRevocation, OrgState, OwnerApproval,
         ProjectAccess, ProjectChannel, RevocationKind, Revocations, Roster, RosterPin,
         VerifiedChain,
     },
@@ -31,6 +32,8 @@ use std::{
 
 /// Attachments on one device.
 pub(crate) const MAX_ATTACHMENTS: u64 = 64;
+/// Org-level device records on one device.
+pub(crate) const MAX_ORG_DEVICES: u64 = 64;
 /// Stored membership certificates per org.
 pub(crate) const MAX_MEMBERSHIPS: u64 = 1024;
 /// Owner approvals per attachment.
@@ -75,6 +78,10 @@ pub(crate) struct OrgStateInput {
     pub revocations: Vec<Value>,
     #[serde(default)]
     pub channels: Vec<Value>,
+    #[serde(default)]
+    pub org_devices: Vec<Value>,
+    #[serde(default)]
+    pub org_device_policies: Vec<Value>,
     /// Sandbox records (docs/sandboxes.md, "Frames"):
     /// `[{sandboxId, history, handOffsFrozen, handOffForks}]`.
     #[serde(default)]
@@ -115,6 +122,23 @@ pub(crate) struct AttachInput {
     /// The org's revocations (as in its state), applied with the attachment, so
     /// a project closed or a member removed before this device knew the org is
     /// never honoured, not even until the next org-state push.
+    #[serde(default)]
+    pub revocations: Vec<Value>,
+}
+
+/// Body of `PUT /api/transport/org-devices/{orgDeviceId}`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct OrgDeviceInstallInput {
+    pub org_device: Value,
+    /// Optional initial admin policy record installed alongside the org device.
+    #[serde(default)]
+    pub policy: Option<Value>,
+    /// The org's roster chain from revision 1, at least up to `rosterPin`.
+    #[serde(default)]
+    pub rosters: Vec<Value>,
+    #[serde(default)]
+    pub resolve_fork: bool,
     #[serde(default)]
     pub revocations: Vec<Value>,
 }
@@ -369,6 +393,9 @@ fn purge_org(c: &Connection, org_id: &str) -> Result<()> {
             [org_id],
         )?;
         c.execute("DELETE FROM project_attachments WHERE org_id=?1", [org_id])?;
+        c.execute("DELETE FROM org_device_policies WHERE org_id=?1", [org_id])?;
+        c.execute("DELETE FROM org_devices WHERE org_id=?1", [org_id])?;
+        c.execute("DELETE FROM org_confirmed_members WHERE org_id=?1", [org_id])?;
         return Ok(());
     }
     c.execute(
@@ -377,6 +404,9 @@ fn purge_org(c: &Connection, org_id: &str) -> Result<()> {
     )?;
     for table in [
         "project_attachments",
+        "org_device_policies",
+        "org_devices",
+        "org_confirmed_members",
         "org_rosters",
         "org_trust_state",
         "project_memberships",
@@ -389,8 +419,56 @@ fn purge_org(c: &Connection, org_id: &str) -> Result<()> {
 
 /// Delete every org record except tombstones (`pockymoe bind --reset`).
 pub(crate) fn reset_in(c: &Connection) -> Result<()> {
-    c.execute_batch("DELETE FROM project_approvals; DELETE FROM project_attachments; DELETE FROM org_rosters; DELETE FROM org_trust_state; DELETE FROM project_memberships; DELETE FROM project_channels; DELETE FROM sandbox_provisioner; DELETE FROM sandbox_identity; DELETE FROM sandbox_org_members;")?;
+    c.execute_batch("DELETE FROM project_approvals; DELETE FROM project_attachments; DELETE FROM org_device_policies; DELETE FROM org_devices; DELETE FROM org_confirmed_members; DELETE FROM org_rosters; DELETE FROM org_trust_state; DELETE FROM project_memberships; DELETE FROM project_channels; DELETE FROM sandbox_provisioner; DELETE FROM sandbox_identity; DELETE FROM sandbox_org_members;")?;
     Ok(())
+}
+
+fn org_devices(c: &Connection) -> Result<Vec<(OrgDeviceRecord, i64, String)>> {
+    let rows = c
+        .prepare("SELECT record_json,created_at,created_by FROM org_devices ORDER BY created_at,org_device_id")?
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(s, at, by)| serde_json::from_str(&s).ok().map(|d| (d, at, by)))
+        .collect())
+}
+
+fn org_device_policies_of(c: &Connection, org_id: &str) -> Result<Vec<OrgDevicePolicyRecord>> {
+    json_rows(
+        c,
+        "SELECT policy_json FROM org_device_policies WHERE org_id=?1 ORDER BY issued_at DESC, org_device_id",
+        org_id,
+    )
+}
+
+#[derive(Clone, Debug)]
+struct ConfirmedMember {
+    user_id: String,
+    account_key_id: String,
+    account_public_key: String,
+}
+
+fn confirmed_members_of(c: &Connection, org_id: &str) -> Result<Vec<ConfirmedMember>> {
+    let rows = c
+        .prepare(
+            "SELECT user_id,account_key_id,account_public_key FROM org_confirmed_members WHERE org_id=?1 ORDER BY user_id",
+        )?
+        .query_map([org_id], |r| {
+            Ok(ConfirmedMember {
+                user_id: r.get(0)?,
+                account_key_id: r.get(1)?,
+                account_public_key: r.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 fn attachments(c: &Connection) -> Result<Vec<(Attachment, i64, String)>> {
@@ -596,6 +674,9 @@ impl OrgStateInput {
             all.approvals.extend(org.approvals.iter().cloned());
             all.revocations.extend(org.revocations.iter().cloned());
             all.channels.extend(org.channels.iter().cloned());
+            all.org_devices.extend(org.org_devices.iter().cloned());
+            all.org_device_policies
+                .extend(org.org_device_policies.iter().cloned());
             all.sandbox_records
                 .extend(org.sandbox_records.iter().cloned());
             all.sandbox_revocations
@@ -653,6 +734,11 @@ fn known_orgs(c: &Connection) -> Result<BTreeMap<String, StoredOrg>> {
         .prepare("SELECT DISTINCT org_id FROM project_attachments")?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    known.extend(
+        c.prepare("SELECT DISTINCT org_id FROM org_devices")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?,
+    );
     known.extend(crate::sandboxes::held_orgs(c)?);
     known.sort_unstable();
     known.dedup();
@@ -718,6 +804,7 @@ fn revocation_code(e: &OrgError) -> &'static str {
 /// no attached project or attachment, no stored certificate or channel.
 const UNHELD: &str = "NOT ((r.kind='project' AND EXISTS(SELECT 1 FROM project_attachments a WHERE a.org_id=r.org_id AND a.project_id=r.subject_id)) \
     OR (r.kind='attachment' AND EXISTS(SELECT 1 FROM project_attachments a WHERE a.org_id=r.org_id AND a.attachment_id=r.subject_id)) \
+    OR (r.kind='orgDevice' AND EXISTS(SELECT 1 FROM org_devices od WHERE od.org_id=r.org_id AND od.org_device_id=r.subject_id)) \
     OR (r.kind='membership' AND EXISTS(SELECT 1 FROM project_memberships m WHERE m.org_id=r.org_id AND m.project_id||'/'||m.account_key_id=r.subject_id)) \
     OR (r.kind='channel' AND EXISTS(SELECT 1 FROM project_channels ch WHERE ch.org_id=r.org_id AND ch.channel_id=r.subject_id)) \
     OR r.kind IN ('sandbox','provisioner') \
@@ -797,6 +884,11 @@ fn revocation_held(
                 params![r.org_id, r.subject_id],
             )? || crate::sandboxes::managed(c, &r.org_id, None, Some(&r.subject_id))?
         }
+        RevocationKind::OrgDevice => exists(
+            c,
+            "SELECT EXISTS(SELECT 1 FROM org_devices WHERE org_id=?1 AND org_device_id=?2)",
+            params![r.org_id, r.subject_id],
+        )?,
         RevocationKind::Membership => {
             r.subject_id.split_once('/').is_some_and(|(project, key)| {
                 incoming_members.contains(&(project.to_string(), key.to_string()))
@@ -851,6 +943,8 @@ pub(crate) fn ingest_with(
         input.approvals.len(),
         input.revocations.len(),
         input.channels.len(),
+        input.org_devices.len(),
+        input.org_device_policies.len(),
     ];
     if sizes.iter().any(|n| *n > MAX_PUSH_ITEMS) {
         return owner_trust::reject(429, "org_state_limit");
@@ -865,6 +959,10 @@ pub(crate) fn ingest_with(
         records(&input.memberships, "membership", &mut report);
     let approvals: Vec<OwnerApproval> = records(&input.approvals, "approval", &mut report);
     let channels: Vec<ProjectChannel> = records(&input.channels, "channel", &mut report);
+    let org_device_recs: Vec<OrgDeviceRecord> =
+        records(&input.org_devices, "org_device", &mut report);
+    let org_device_policies: Vec<OrgDevicePolicyRecord> =
+        records(&input.org_device_policies, "org_device_policy", &mut report);
     if input.sandbox_records.len() > MAX_PUSH_ITEMS
         || input.sandbox_revocations.len() > MAX_PUSH_ITEMS
         || input.provisioner_revocations.len() > MAX_PUSH_ITEMS
@@ -892,6 +990,48 @@ pub(crate) fn ingest_with(
     crate::sandboxes::ingest_designation(&tx, input_orgs, &mut report)?;
     crate::sandboxes::bootstrap_chain(&tx, &rosters, &mut report, now)?;
     let mut orgs = known_orgs(&tx)?;
+    // Store confirmed org members delivered over the authenticated relay tunnel.
+    for state in input_orgs {
+        let (Some(org_id), Some(members)) = (&state.org_id, &state.members) else {
+            continue;
+        };
+        if !orgs.contains_key(org_id) {
+            continue;
+        }
+        let prev: Vec<(String, String)> = tx
+            .prepare(
+                "SELECT user_id,account_key_id FROM org_confirmed_members WHERE org_id=?1 ORDER BY user_id,account_key_id",
+            )?
+            .query_map([org_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut next: Vec<(String, String, String, String)> = members
+            .iter()
+            .take(MAX_PUSH_ITEMS)
+            .filter_map(|m| {
+                let user_id = m["userId"].as_str()?.to_owned();
+                let label = m["label"].as_str().unwrap_or(&user_id).to_owned();
+                let account_key_id = m["accountKeyId"].as_str()?.to_owned();
+                let account_public_key = m["accountPublicKey"].as_str()?.to_owned();
+                (org::account_key_id(&account_public_key).ok()? == account_key_id
+                    && !user_id.is_empty())
+                .then_some((user_id, label, account_key_id, account_public_key))
+            })
+            .collect();
+        next.sort_by(|a, b| (&a.0, &a.2).cmp(&(&b.0, &b.2)));
+        next.dedup_by(|a, b| a.2 == b.2);
+        let next_keys: Vec<(String, String)> =
+            next.iter().map(|(u, _, k, _)| (u.clone(), k.clone())).collect();
+        if prev != next_keys {
+            tx.execute("DELETE FROM org_confirmed_members WHERE org_id=?1", [org_id])?;
+            for (user_id, label, account_key_id, account_public_key) in next {
+                tx.execute(
+                    "INSERT INTO org_confirmed_members(org_id,account_key_id,user_id,label,account_public_key,received_at) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![org_id, account_key_id, user_id, label, account_public_key, now],
+                )?;
+            }
+            report.changed = true;
+        }
+    }
     for r in &rosters {
         match orgs.get_mut(&r.org_id) {
             Some(stored) => offer_roster(&tx, stored, r, &mut report, true, &mut budget, now)?,
@@ -1009,15 +1149,141 @@ pub(crate) fn ingest_with(
         return Ok(report);
     };
     let orgs = known_orgs(&tx)?;
+    let device = owner_trust::device_id(&tx).ok();
     let mut changed = false;
+    let mut revoked: HashMap<String, Revocations> = HashMap::new();
+    // Sync owner-signed org-device ceiling updates pushed over org-state for
+    // org devices already installed on this device.
+    for od in &org_device_recs {
+        let Some(stored) = orgs.get(&od.org_id) else {
+            report.refuse("org_device", Some(&od.org_id), "org_unknown");
+            continue;
+        };
+        let Some(device_id) = device.as_deref() else {
+            continue;
+        };
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT record_json FROM org_devices WHERE org_device_id=?1 AND org_id=?2",
+                params![od.org_device_id, od.org_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(existing_json) = existing else {
+            report.refuse("org_device", Some(&od.org_id), "org_device_unknown");
+            continue;
+        };
+        let new_json = serde_json::to_string(od)?;
+        if existing_json == new_json {
+            report.unchanged += 1;
+            continue;
+        }
+        if od.created_at > now + MAX_CLOCK_SKEW_MS {
+            report.refuse("org_device", Some(&od.org_id), "org_record_future");
+            continue;
+        }
+        if let Ok(prev) = serde_json::from_str::<OrgDeviceRecord>(&existing_json) {
+            if od.created_at < prev.created_at {
+                report.unchanged += 1;
+                continue;
+            }
+        }
+        if budget.exhausted() {
+            report.refuse("org_device", Some(&od.org_id), "org_state_budget");
+            continue;
+        }
+        let ctx = AttachmentContext {
+            owner: &owner,
+            device_id,
+            device_org: Some(&od.org_id),
+            now,
+        };
+        if let Err(e) = org::verify_org_device(&stored.chain, od, &ctx) {
+            budget.note(&e);
+            report.refuse("org_device", Some(&od.org_id), e.code());
+            continue;
+        }
+        if !revoked.contains_key(&od.org_id) {
+            let all = revocations_of(&tx, &od.org_id)?;
+            revoked.insert(od.org_id.clone(), Revocations::verified(&stored.chain, &all));
+        }
+        if revoked[&od.org_id].org_device_revoked(od) {
+            report.refuse("org_device", Some(&od.org_id), "org_revoked");
+            continue;
+        }
+        tx.execute(
+            "UPDATE org_devices SET record_json=?2 WHERE org_device_id=?1",
+            params![od.org_device_id, new_json],
+        )?;
+        report.accept();
+        changed = true;
+    }
+
+    // Ingest admin-signed org-device policies BEFORE memberships so policies
+    // with `visibility: "projects"` immediately qualify those projects' certificates.
+    for p in &org_device_policies {
+        let Some(stored) = orgs.get(&p.org_id) else {
+            report.refuse("org_device_policy", Some(&p.org_id), "org_unknown");
+            continue;
+        };
+        if !exists(
+            &tx,
+            "SELECT EXISTS(SELECT 1 FROM org_devices WHERE org_device_id=?1 AND org_id=?2)",
+            params![p.org_device_id, p.org_id],
+        )? {
+            report.refuse("org_device_policy", Some(&p.org_id), "org_device_unknown");
+            continue;
+        }
+        if p.issued_at > now + MAX_CLOCK_SKEW_MS {
+            report.refuse("org_device_policy", Some(&p.org_id), "org_record_future");
+            continue;
+        }
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT issued_at,policy_json FROM org_device_policies WHERE org_device_id=?1",
+                [&p.org_device_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let json = serde_json::to_string(p)?;
+        if existing
+            .as_ref()
+            .is_some_and(|(at, old)| *old == json || *at >= p.issued_at)
+        {
+            report.unchanged += 1;
+            continue;
+        }
+        if budget.exhausted() {
+            report.refuse("org_device_policy", Some(&p.org_id), "org_state_budget");
+            continue;
+        }
+        if let Err(e) = org::verify_org_device_policy(&stored.chain, p, Admission::New) {
+            budget.note(&e);
+            report.refuse("org_device_policy", Some(&p.org_id), e.code());
+            continue;
+        }
+        tx.execute(
+            "INSERT INTO org_device_policies(org_device_id,org_id,policy_json,issued_at) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(org_device_id) DO UPDATE SET org_id=excluded.org_id,policy_json=excluded.policy_json,issued_at=excluded.issued_at",
+            params![p.org_device_id, p.org_id, json, p.issued_at],
+        )?;
+        report.accept();
+        changed = true;
+    }
+
     let attached = |org_id: &str, project: &str| -> Result<bool> {
-        Ok(exists(
+        if exists(
             &tx,
             "SELECT EXISTS(SELECT 1 FROM project_attachments WHERE org_id=?1 AND project_id=?2)",
             params![org_id, project],
-        )? || crate::sandboxes::managed(&tx, org_id, Some(project), None)?)
+        )? || crate::sandboxes::managed(&tx, org_id, Some(project), None)?
+        {
+            return Ok(true);
+        }
+        Ok(org_device_policies_of(&tx, org_id)?.into_iter().any(|p| {
+            p.visibility == OrgDeviceVisibility::Projects && p.project_ids.iter().any(|id| id == project)
+        }))
     };
-    let mut revoked: HashMap<String, Revocations> = HashMap::new();
     for m in &memberships {
         let Some(stored) = orgs.get(&m.org_id) else {
             report.refuse("membership", Some(&m.org_id), "org_unknown");
@@ -1266,6 +1532,148 @@ fn attachment_status(
     }
 }
 
+fn org_device_status(
+    chain: Option<&VerifiedChain>,
+    revocations: Option<&Revocations>,
+    od: &OrgDeviceRecord,
+    owner: &AccountKey,
+    device: &str,
+    now: i64,
+) -> &'static str {
+    let Some(chain) = chain else {
+        return "invalid";
+    };
+    let ctx = AttachmentContext {
+        owner,
+        device_id: device,
+        device_org: None,
+        now,
+    };
+    match org::verify_org_device(chain, od, &ctx) {
+        Err(OrgError::Expired) => "expired",
+        Err(_) => "invalid",
+        Ok(()) if chain.is_closed() => "closed",
+        Ok(()) if revocations.is_some_and(|r| r.org_device_revoked(od)) => "revoked",
+        Ok(()) => "live",
+    }
+}
+
+/// One org per device across both project attachments and org-level devices:
+/// a live record of another org refuses this one; dead ones (revoked, expired,
+/// closed) and their org's records give way.
+fn enforce_single_org(
+    tx: &Transaction<'_>,
+    target_org_id: &str,
+    owner: &AccountKey,
+    device: &str,
+    now: i64,
+) -> Result<()> {
+    let stored_attachments = attachments(tx)?;
+    let stored_devices = org_devices(tx)?;
+    let mut others: Vec<String> = Vec::new();
+    for (other, _, _) in &stored_attachments {
+        if other.org_id != target_org_id && !others.contains(&other.org_id) {
+            others.push(other.org_id.clone());
+        }
+    }
+    for (other, _, _) in &stored_devices {
+        if other.org_id != target_org_id && !others.contains(&other.org_id) {
+            others.push(other.org_id.clone());
+        }
+    }
+    for other in &others {
+        let stored = load_org(tx, other)?;
+        let revocations = stored.as_ref().map(|s| {
+            Revocations::verified(&s.chain, &revocations_of(tx, other).unwrap_or_default())
+        });
+        let live_attachment = stored_attachments.iter().any(|(o, _, _)| {
+            &o.org_id == other
+                && attachment_status(
+                    stored.as_ref().map(|s| &s.chain),
+                    revocations.as_ref(),
+                    o,
+                    owner,
+                    device,
+                    now,
+                ) == "live"
+        });
+        let live_org_device = stored_devices.iter().any(|(o, _, _)| {
+            &o.org_id == other
+                && org_device_status(
+                    stored.as_ref().map(|s| &s.chain),
+                    revocations.as_ref(),
+                    o,
+                    owner,
+                    device,
+                    now,
+                ) == "live"
+        });
+        if live_attachment || live_org_device {
+            return org_reject(OrgError::OtherOrg);
+        }
+    }
+    for other in &others {
+        purge_org(tx, other)?;
+    }
+    Ok(())
+}
+
+fn admit_owner_chain(
+    tx: &Transaction<'_>,
+    org_id: &str,
+    rosters: &[Roster],
+    pin: &RosterPin,
+    resolve_fork: bool,
+    now: i64,
+) -> Result<VerifiedChain> {
+    match load_org(tx, org_id)? {
+        None => {
+            let chain = VerifiedChain::verify(rosters, Some(pin)).or_else(org_reject)?;
+            for r in chain.revisions() {
+                store_roster(tx, r)?;
+            }
+            store_owner_pin(tx, org_id, pin, now, true)?;
+            Ok(chain)
+        }
+        Some(mut stored) => {
+            let mut report = IngestReport::default();
+            let mut budget = Budget::default();
+            for r in rosters.iter().filter(|r| r.org_id == org_id) {
+                offer_roster(tx, &mut stored, r, &mut report, !resolve_fork, &mut budget, now)?;
+            }
+            match stored.chain.forked_at() {
+                Some(fork) if resolve_fork => {
+                    if pin.revision < fork {
+                        return org_reject(OrgError::RosterFork { revision: fork });
+                    }
+                    let chain = VerifiedChain::verify(rosters, Some(pin)).or_else(org_reject)?;
+                    tx.execute("DELETE FROM org_rosters WHERE org_id=?1", [org_id])?;
+                    for r in chain.revisions() {
+                        store_roster(tx, r)?;
+                    }
+                    tx.execute(
+                        "UPDATE org_trust_state SET forked_at=NULL,fork_json=NULL,updated_at=?2 WHERE org_id=?1",
+                        params![org_id, now],
+                    )?;
+                    store_owner_pin(tx, org_id, pin, now, true)?;
+                    tracing::warn!(org_id = %org_id, revision = pin.revision, "owner resolved org roster fork");
+                    Ok(chain)
+                }
+                fork => {
+                    if let Err(e) = stored.chain.check_pin(pin) {
+                        if let Some(revision) = fork {
+                            return org_reject(OrgError::RosterFork { revision });
+                        }
+                        return org_reject(e);
+                    }
+                    store_owner_pin(tx, org_id, pin, now, false)?;
+                    Ok(stored.chain)
+                }
+            }
+        }
+    }
+}
+
 /// `new` gives no one more than `old` did: same place, a ceiling no higher.
 fn narrows(old: &Attachment, new: &Attachment) -> bool {
     old.org_id == new.org_id
@@ -1336,96 +1744,9 @@ fn install(
         return owner_trust::reject(409, "attachment_limit");
     }
 
-    // One org per device: a live attachment of another org refuses this one;
-    // dead ones (revoked, expired, closed) and their org's records give way.
-    let mut others: Vec<String> = Vec::new();
-    for (other, _, _) in attachments(&tx)? {
-        if other.org_id == a.org_id || others.contains(&other.org_id) {
-            continue;
-        }
-        others.push(other.org_id.clone());
-    }
-    for other in &others {
-        let stored = load_org(&tx, other)?;
-        let revocations = stored.as_ref().map(|s| {
-            Revocations::verified(&s.chain, &revocations_of(&tx, other).unwrap_or_default())
-        });
-        let live = attachments(&tx)?.iter().any(|(o, _, _)| {
-            &o.org_id == other
-                && attachment_status(
-                    stored.as_ref().map(|s| &s.chain),
-                    revocations.as_ref(),
-                    o,
-                    &owner,
-                    &device,
-                    now,
-                ) == "live"
-        });
-        if live {
-            return org_reject(OrgError::OtherOrg);
-        }
-    }
-    for other in &others {
-        purge_org(&tx, other)?;
-    }
+    enforce_single_org(&tx, &a.org_id, &owner, &device, now)?;
 
-    let chain = match load_org(&tx, &a.org_id)? {
-        None => {
-            let chain = VerifiedChain::verify(&rosters, Some(&a.roster_pin)).or_else(org_reject)?;
-            for r in chain.revisions() {
-                store_roster(&tx, r)?;
-            }
-            store_owner_pin(&tx, &a.org_id, &a.roster_pin, now, true)?;
-            chain
-        }
-        Some(mut stored) => {
-            let mut report = IngestReport::default();
-            let mut budget = Budget::default();
-            for r in rosters.iter().filter(|r| r.org_id == a.org_id) {
-                offer_roster(
-                    &tx,
-                    &mut stored,
-                    r,
-                    &mut report,
-                    !input.resolve_fork,
-                    &mut budget,
-                    now,
-                )?;
-            }
-            match stored.chain.forked_at() {
-                Some(fork) if input.resolve_fork => {
-                    if a.roster_pin.revision < fork {
-                        return org_reject(OrgError::RosterFork { revision: fork });
-                    }
-                    let chain =
-                        VerifiedChain::verify(&rosters, Some(&a.roster_pin)).or_else(org_reject)?;
-                    tx.execute("DELETE FROM org_rosters WHERE org_id=?1", [&a.org_id])?;
-                    for r in chain.revisions() {
-                        store_roster(&tx, r)?;
-                    }
-                    tx.execute(
-                        "UPDATE org_trust_state SET forked_at=NULL,fork_json=NULL,updated_at=?2 WHERE org_id=?1",
-                        params![a.org_id, now],
-                    )?;
-                    store_owner_pin(&tx, &a.org_id, &a.roster_pin, now, true)?;
-                    tracing::warn!(org_id = %a.org_id, revision = a.roster_pin.revision, "owner resolved org roster fork");
-                    chain
-                }
-                fork => {
-                    if let Err(e) = stored.chain.check_pin(&a.roster_pin) {
-                        if let Some(revision) = fork {
-                            // Nothing is stored: the owner must choose a branch
-                            // (a fork proof still freezes when pushed as org state).
-                            return org_reject(OrgError::RosterFork { revision });
-                        }
-                        return org_reject(e);
-                    }
-                    store_owner_pin(&tx, &a.org_id, &a.roster_pin, now, false)?;
-                    stored.chain
-                }
-            }
-        }
-    };
+    let chain = admit_owner_chain(&tx, &a.org_id, &rosters, &a.roster_pin, input.resolve_fork, now)?;
     if chain.is_closed() {
         return org_reject(OrgError::OrgClosed);
     }
@@ -1515,6 +1836,183 @@ fn remove(c: &Connection, id: &str, now: i64) -> Result<Value> {
             "SELECT count(*) FROM project_attachments WHERE org_id=?1",
             &org_id,
         )? == 0
+            && count(
+                &tx,
+                "SELECT count(*) FROM org_devices WHERE org_id=?1",
+                &org_id,
+            )? == 0
+        {
+            purge_org(&tx, &org_id)?;
+        }
+    }
+    crate::grants::revoke_orphans(&tx, now)?;
+    tx.commit()?;
+    Ok(json!({}))
+}
+
+fn install_org_device(
+    c: &Connection,
+    id: &str,
+    input: &OrgDeviceInstallInput,
+    principal: &BrowserPrincipal,
+    now: i64,
+) -> Result<Value> {
+    if !principal.is_owner() {
+        return owner_trust::reject(403, "owner_required");
+    }
+    let od: OrgDeviceRecord = record(&input.org_device).or_else(org_reject)?;
+    if od.org_device_id != id {
+        return owner_trust::reject(400, "org_record_invalid");
+    }
+    if input.rosters.len() as u64 > org::MAX_ROSTER_REVISIONS {
+        return owner_trust::reject(400, "roster_too_long");
+    }
+    let rosters = parse_rosters(&input.rosters).or_else(org_reject)?;
+    if input.revocations.len() > MAX_PUSH_ITEMS {
+        return owner_trust::reject(429, "org_state_limit");
+    }
+    let sent = input
+        .revocations
+        .iter()
+        .map(record::<OrgRevocation>)
+        .collect::<org::OrgResult<Vec<_>>>()
+        .or_else(org_reject)?;
+    let policy_opt: Option<OrgDevicePolicyRecord> = match &input.policy {
+        Some(v) if !v.is_null() => Some(record(v).or_else(org_reject)?),
+        _ => None,
+    };
+    let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    let Some(owner) = owner_key(&tx)? else {
+        return owner_trust::reject(409, "device_not_bound");
+    };
+    let device = owner_trust::device_id(&tx)?;
+    if crate::sandboxes::identity_org(&tx)?.is_some() {
+        return owner_trust::reject(409, "sandbox_device");
+    }
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT created_at FROM org_devices WHERE org_device_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if existing.is_none()
+        && tx.query_row("SELECT count(*) FROM org_devices", [], |r| {
+            r.get::<_, u64>(0)
+        })? >= MAX_ORG_DEVICES
+    {
+        return owner_trust::reject(409, "org_device_limit");
+    }
+
+    enforce_single_org(&tx, &od.org_id, &owner, &device, now)?;
+
+    let chain = admit_owner_chain(
+        &tx,
+        &od.org_id,
+        &rosters,
+        &od.roster_pin,
+        input.resolve_fork,
+        now,
+    )?;
+    if chain.is_closed() {
+        return org_reject(OrgError::OrgClosed);
+    }
+    let ctx = AttachmentContext {
+        owner: &owner,
+        device_id: &device,
+        device_org: Some(&od.org_id),
+        now,
+    };
+    if let Err(e) = org::verify_org_device(&chain, &od, &ctx) {
+        return org_reject(e);
+    }
+    if let Some(p) = &policy_opt {
+        if p.org_id != od.org_id || p.org_device_id != od.org_device_id {
+            return owner_trust::reject(400, "policy_mismatch");
+        }
+        if p.issued_at > now + MAX_CLOCK_SKEW_MS {
+            return owner_trust::reject(400, "org_record_future");
+        }
+        if let Err(e) = org::verify_org_device_policy(&chain, p, Admission::New) {
+            return org_reject(e);
+        }
+    }
+    let fork: Option<Roster> = tx
+        .query_row(
+            "SELECT fork_json FROM org_trust_state WHERE org_id=?1 AND forked_at IS NOT NULL",
+            [&od.org_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok());
+    let admins = admins_of(&chain, fork.as_ref());
+    let mut kept = Vec::new();
+    for r in sent {
+        if r.org_id != od.org_id {
+            return org_reject(OrgError::OrgMismatch);
+        }
+        if !admins.contains(&r.signer_account_key_id) {
+            continue;
+        }
+        if let Err(e) = admit_revocation(&chain, &admins, &r, now) {
+            return owner_trust::reject(status_of(&e), revocation_code(&e));
+        }
+        kept.push(r);
+    }
+    let mut known = revocations_of(&tx, &od.org_id)?;
+    known.extend(kept);
+    if Revocations::verified(&chain, &known).org_device_revoked(&od) {
+        return org_reject(OrgError::Revoked);
+    }
+    tx.execute(
+        "INSERT INTO org_devices(org_device_id,org_id,record_json,created_at,created_by) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(org_device_id) DO UPDATE SET org_id=excluded.org_id,record_json=excluded.record_json",
+        params![id, od.org_id, serde_json::to_string(&od)?, existing.unwrap_or(now), principal.actor()],
+    )?;
+    if let Some(p) = &policy_opt {
+        tx.execute(
+            "INSERT INTO org_device_policies(org_device_id,org_id,policy_json,issued_at) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(org_device_id) DO UPDATE SET org_id=excluded.org_id,policy_json=excluded.policy_json,issued_at=excluded.issued_at",
+            params![p.org_device_id, p.org_id, serde_json::to_string(p)?, p.issued_at],
+        )?;
+    }
+    crate::grants::revoke_orphans(&tx, now)?;
+    tx.commit()?;
+    Ok(json!({
+        "orgDevice": od,
+        "policy": policy_opt,
+        "createdAt": existing.unwrap_or(now),
+        "createdBy": principal.actor(),
+        "status": "live",
+    }))
+}
+
+fn remove_org_device(c: &Connection, id: &str, now: i64) -> Result<Value> {
+    let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+    let org_id: Option<String> = tx
+        .query_row(
+            "SELECT org_id FROM org_devices WHERE org_device_id=?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    tx.execute(
+        "DELETE FROM org_device_policies WHERE org_device_id=?1",
+        [id],
+    )?;
+    tx.execute("DELETE FROM org_devices WHERE org_device_id=?1", [id])?;
+    if let Some(org_id) = org_id {
+        if count(
+            &tx,
+            "SELECT count(*) FROM project_attachments WHERE org_id=?1",
+            &org_id,
+        )? == 0
+            && count(
+                &tx,
+                "SELECT count(*) FROM org_devices WHERE org_id=?1",
+                &org_id,
+            )? == 0
         {
             purge_org(&tx, &org_id)?;
         }
@@ -1532,19 +2030,24 @@ struct LoadedOrg {
     memberships: Vec<MembershipCertificate>,
     approvals: Vec<OwnerApproval>,
     revocations: Vec<OrgRevocation>,
+    org_device_policies: Vec<OrgDevicePolicyRecord>,
+    confirmed_members: Vec<ConfirmedMember>,
 }
 
 struct Snapshot {
     generation: i64,
     owner: Option<AccountKey>,
     device: Option<String>,
-    /// The next attachment expiry: access is computed again from then on.
+    /// The next attachment or org-device expiry: access is computed again from then on.
     valid_until: i64,
     attachments: Vec<Attachment>,
+    /// Org-level device records installed on this device.
+    org_devices: Vec<OrgDeviceRecord>,
     /// A sandbox's org-managed attachments (`sandboxes::managed_attachments`).
     managed: Vec<Attachment>,
     orgs: Vec<LoadedOrg>,
     members: Mutex<HashMap<MemberKey, Arc<Vec<ProjectAccess>>>>,
+    org_device_members: Mutex<HashMap<MemberKey, Arc<Vec<OrgDeviceAccessRow>>>>,
 }
 
 /// `(userId, accountKeyId)` of a member.
@@ -1588,30 +2091,40 @@ fn snapshot(c: &Connection, now: i64) -> Result<Arc<Snapshot>> {
         }
     }
     let mut attachments: Vec<Attachment> = attachments(c)?.into_iter().map(|(a, _, _)| a).collect();
-    // One org per device: a sandbox honours only its own org's attachments.
+    let mut stored_org_devices: Vec<OrgDeviceRecord> =
+        org_devices(c)?.into_iter().map(|(d, _, _)| d).collect();
+    // One org per device: a sandbox honours only its own org's attachments and never normal org devices.
     let sandbox_org = crate::sandboxes::identity_org(c)?;
     if let Some(org) = &sandbox_org {
         attachments.retain(|a| &a.org_id == org);
+        stored_org_devices.clear();
     }
     let mut org_ids: Vec<&str> = attachments.iter().map(|a| a.org_id.as_str()).collect();
+    org_ids.extend(stored_org_devices.iter().map(|d| d.org_id.as_str()));
     org_ids.extend(sandbox_org.as_deref());
     org_ids.sort_unstable();
     org_ids.dedup();
     let mut orgs = Vec::new();
     for id in org_ids {
         if let Some(stored) = load_org(c, id)? {
-            // A frozen org fails closed: only certificates every branch's
+            // A frozen org fails closed: only records every branch's
             // admins stand behind still count.
             let fork = stored.fork_roster();
             let memberships = memberships_of(c, id)?
                 .into_iter()
                 .filter(|m| fork_safe(&stored.chain, fork.as_ref(), &m.signer_account_key_id))
                 .collect();
+            let org_device_policies = org_device_policies_of(c, id)?
+                .into_iter()
+                .filter(|p| fork_safe(&stored.chain, fork.as_ref(), &p.signer_account_key_id))
+                .collect();
             orgs.push(LoadedOrg {
                 chain: stored.chain,
                 memberships,
                 approvals: approvals_of(c, id)?,
                 revocations: revocations_of(c, id)?,
+                org_device_policies,
+                confirmed_members: confirmed_members_of(c, id)?,
             });
         }
     }
@@ -1627,6 +2140,7 @@ fn snapshot(c: &Connection, now: i64) -> Result<Arc<Snapshot>> {
     let valid_until = attachments
         .iter()
         .filter_map(|a| a.expires_at)
+        .chain(stored_org_devices.iter().filter_map(|d| d.expires_at))
         .filter(|at| *at > now)
         .min()
         .unwrap_or(i64::MAX);
@@ -1636,9 +2150,11 @@ fn snapshot(c: &Connection, now: i64) -> Result<Arc<Snapshot>> {
         device,
         valid_until,
         attachments,
+        org_devices: stored_org_devices,
         managed,
         orgs,
         members: Mutex::default(),
+        org_device_members: Mutex::default(),
     });
     if cacheable {
         CACHE
@@ -1700,7 +2216,99 @@ fn rows_for(
     rows
 }
 
-/// The grant-shaped rows (with `project_id`) a member gets on this device.
+fn is_org_member(o: &LoadedOrg, user_id: &str, account_key_id: &str) -> bool {
+    if o.chain
+        .head()
+        .admins
+        .iter()
+        .any(|a| a.user_id == user_id && a.account_key_id == account_key_id)
+    {
+        return true;
+    }
+    if !o.confirmed_members.is_empty() {
+        return o
+            .confirmed_members
+            .iter()
+            .any(|m| m.user_id == user_id && m.account_key_id == account_key_id);
+    }
+    // Before confirmed_members arrives over the tunnel, a verified non-revoked
+    // project membership certificate proves org membership too.
+    let revoked = Revocations::verified(&o.chain, &o.revocations);
+    o.memberships.iter().any(|m| {
+        m.member.user_id == user_id
+            && m.member.account_key_id == account_key_id
+            && !revoked.membership_revoked(m)
+            && org::verify_membership(&o.chain, m, Admission::Stored).is_ok()
+    })
+}
+
+fn org_device_rows_for(
+    snap: &Snapshot,
+    user_id: &str,
+    account_key_id: &str,
+    now: i64,
+) -> Arc<Vec<OrgDeviceAccessRow>> {
+    let key = (user_id.to_string(), account_key_id.to_string());
+    if let Some(rows) = snap.org_device_members.lock().unwrap().get(&key) {
+        return rows.clone();
+    }
+    let mut rows = Vec::new();
+    if let (Some(owner), Some(device)) = (&snap.owner, &snap.device) {
+        if owner.account_key_id != account_key_id && !snap.org_devices.is_empty() {
+            // One org per device across both project attachments and org devices.
+            let mut live_orgs = std::collections::HashSet::new();
+            for o in &snap.orgs {
+                let rev = Revocations::verified(&o.chain, &o.revocations);
+                if snap.attachments.iter().any(|a| {
+                    a.org_id == o.chain.org_id()
+                        && attachment_status(Some(&o.chain), Some(&rev), a, owner, device, now)
+                            == "live"
+                }) || snap.org_devices.iter().any(|d| {
+                    d.org_id == o.chain.org_id()
+                        && org_device_status(Some(&o.chain), Some(&rev), d, owner, device, now)
+                            == "live"
+                }) {
+                    live_orgs.insert(o.chain.org_id());
+                }
+            }
+            if live_orgs.len() <= 1 {
+                for o in &snap.orgs {
+                    let member = Member {
+                        user_id,
+                        account_key_id,
+                    };
+                    let in_org = is_org_member(o, user_id, account_key_id);
+                    match org::org_device_access(
+                        &o.chain,
+                        &snap.org_devices,
+                        &o.org_device_policies,
+                        &o.memberships,
+                        &o.revocations,
+                        owner,
+                        device,
+                        member,
+                        in_org,
+                        now,
+                    ) {
+                        Ok(found) => rows.extend(found),
+                        Err(_) => {
+                            rows.clear();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let rows = Arc::new(rows);
+    snap.org_device_members
+        .lock()
+        .unwrap()
+        .insert(key, rows.clone());
+    rows
+}
+
+/// The grant-shaped rows (project attachments + org-level devices) a member gets on this device.
 pub(crate) fn member_access(
     c: &Connection,
     user_id: &str,
@@ -1708,24 +2316,52 @@ pub(crate) fn member_access(
     now: i64,
 ) -> Result<Vec<EffectiveAccess>> {
     let snap = snapshot(c, now)?;
-    Ok(rows_for(&snap, user_id, account_key_id, now)
+    let mut out: Vec<EffectiveAccess> = rows_for(&snap, user_id, account_key_id, now)
         .iter()
         .map(|p| p.access.clone())
-        .collect())
+        .collect();
+    out.extend(
+        org_device_rows_for(&snap, user_id, account_key_id, now)
+            .iter()
+            .map(|r| r.access.clone()),
+    );
+    Ok(out)
 }
 
-/// All live project-access rows held by any non-owner project member on this device.
+/// All live project-access and org-device rows held by any non-owner org member on this device.
 pub(crate) fn all_member_access(c: &Connection, now: i64) -> Result<Vec<EffectiveAccess>> {
     let snap = snapshot(c, now)?;
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for org in &snap.orgs {
-        for m in &org.memberships {
-            if seen.insert((m.member.user_id.clone(), m.member.account_key_id.clone())) {
+        let mut keys: Vec<(String, String)> = org
+            .memberships
+            .iter()
+            .map(|m| (m.member.user_id.clone(), m.member.account_key_id.clone()))
+            .collect();
+        keys.extend(
+            org.chain
+                .head()
+                .admins
+                .iter()
+                .map(|a| (a.user_id.clone(), a.account_key_id.clone())),
+        );
+        keys.extend(
+            org.confirmed_members
+                .iter()
+                .map(|m| (m.user_id.clone(), m.account_key_id.clone())),
+        );
+        for (uid, kid) in keys {
+            if seen.insert((uid.clone(), kid.clone())) {
                 out.extend(
-                    rows_for(&snap, &m.member.user_id, &m.member.account_key_id, now)
+                    rows_for(&snap, &uid, &kid, now)
                         .iter()
                         .map(|p| p.access.clone()),
+                );
+                out.extend(
+                    org_device_rows_for(&snap, &uid, &kid, now)
+                        .iter()
+                        .map(|r| r.access.clone()),
                 );
             }
         }
@@ -1733,8 +2369,8 @@ pub(crate) fn all_member_access(c: &Connection, now: i64) -> Result<Vec<Effectiv
     Ok(out)
 }
 
-/// The account of a member with live project access here, from their newest
-/// certificate: the project half of `grants::live_account`.
+/// The account of a member with live project or org-device access here: the
+/// org half of `grants::live_account`.
 pub(crate) fn live_member(
     c: &Connection,
     account_key_id: &str,
@@ -1749,7 +2385,9 @@ pub(crate) fn live_member(
         .collect();
     candidates.sort_by_key(|m| std::cmp::Reverse(m.issued_at));
     for m in candidates {
-        if !rows_for(&snap, &m.member.user_id, account_key_id, now).is_empty() {
+        if !rows_for(&snap, &m.member.user_id, account_key_id, now).is_empty()
+            || !org_device_rows_for(&snap, &m.member.user_id, account_key_id, now).is_empty()
+        {
             return Ok(Some((
                 PinnedAccount {
                     account_key_id: m.member.account_key_id.clone(),
@@ -1759,15 +2397,40 @@ pub(crate) fn live_member(
             )));
         }
     }
+    for o in &snap.orgs {
+        for admin in &o.chain.head().admins {
+            if admin.account_key_id == account_key_id
+                && (!rows_for(&snap, &admin.user_id, account_key_id, now).is_empty()
+                    || !org_device_rows_for(&snap, &admin.user_id, account_key_id, now).is_empty())
+            {
+                return Ok(Some((
+                    PinnedAccount {
+                        account_key_id: admin.account_key_id.clone(),
+                        account_public_key: admin.account_public_key.clone(),
+                    },
+                    admin.user_id.clone(),
+                )));
+            }
+        }
+        for m in &o.confirmed_members {
+            if m.account_key_id == account_key_id
+                && !org_device_rows_for(&snap, &m.user_id, account_key_id, now).is_empty()
+            {
+                return Ok(Some((
+                    PinnedAccount {
+                        account_key_id: m.account_key_id.clone(),
+                        account_public_key: m.account_public_key.clone(),
+                    },
+                    m.user_id.clone(),
+                )));
+            }
+        }
+    }
     Ok(None)
 }
 
-/// The member keys a certificate names for this account key, whether it gives
-/// access or not: those this device holds and those `brought` with the
-/// registration. A registration that verifies under one of them but gets no
-/// access is refused as `membership_not_valid` rather than as an unknown
-/// account. Checking the browser certificate under the key first keeps this
-/// from telling anyone else which keys the device knows.
+/// The member keys a certificate, confirmed org member list, or roster head
+/// names for this account key.
 pub(crate) fn member_keys(
     c: &Connection,
     account_key_id: &str,
@@ -1782,12 +2445,30 @@ pub(crate) fn member_keys(
         .filter_map(|key| key.transpose())
         .collect::<rusqlite::Result<_>>()?;
     keys.extend(
+        c.prepare(
+            "SELECT DISTINCT account_public_key FROM org_confirmed_members WHERE account_key_id=?1 LIMIT 16",
+        )?
+        .query_map([account_key_id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?,
+    );
+    // Admins of stored rosters are cryptographically attested in the head revision.
+    if let Ok(orgs) = known_orgs(c) {
+        for stored in orgs.values() {
+            for admin in &stored.chain.head().admins {
+                if admin.account_key_id == account_key_id {
+                    keys.push(admin.account_public_key.clone());
+                }
+            }
+        }
+    }
+    keys.extend(
         brought
             .iter()
             .filter(|m| m["member"]["accountKeyId"] == account_key_id)
             .filter_map(|m| m["member"]["accountPublicKey"].as_str().map(str::to_owned))
             .take(16),
     );
+    keys.sort();
     keys.dedup();
     Ok(keys
         .into_iter()
@@ -1798,15 +2479,43 @@ pub(crate) fn member_keys(
         .collect())
 }
 
-/// The label an admin certified for a member, from the newest certificate.
+/// The label an admin certified or confirmed for a member.
 pub(crate) fn member_label(c: &Connection, user_id: &str) -> Result<Option<String>> {
-    Ok(c.query_row(
-        "SELECT json_extract(certificate_json,'$.member.label') FROM project_memberships WHERE json_extract(certificate_json,'$.member.userId')=?1 ORDER BY issued_at DESC LIMIT 1",
-        [user_id],
-        |r| r.get(0),
-    )
-    .optional()?
-    .flatten())
+    if let Some(label) = c
+        .query_row(
+            "SELECT json_extract(certificate_json,'$.member.label') FROM project_memberships WHERE json_extract(certificate_json,'$.member.userId')=?1 ORDER BY issued_at DESC LIMIT 1",
+            [user_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten()
+    {
+        return Ok(Some(label));
+    }
+    if let Some(label) = c
+        .query_row(
+            "SELECT label FROM org_confirmed_members WHERE user_id=?1 ORDER BY received_at DESC LIMIT 1",
+            [user_id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        return Ok(Some(label));
+    }
+    if let Ok(orgs) = known_orgs(c) {
+        for stored in orgs.values() {
+            if let Some(admin) = stored
+                .chain
+                .head()
+                .admins
+                .iter()
+                .find(|a| a.user_id == user_id)
+            {
+                return Ok(Some(admin.label.clone()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------
@@ -1897,7 +2606,7 @@ pub(crate) fn messaging_view(c: &Connection, now: i64) -> Result<Option<Messagin
 /// What this device will honour, independent of the relay.
 pub(crate) fn summary(c: &Connection, now: i64) -> Result<Value> {
     let Some(owner) = owner_key(c)? else {
-        return Ok(json!({"attachments":[],"orgs":[],"memberships":[]}));
+        return Ok(json!({"attachments":[],"orgDevices":[],"orgs":[],"memberships":[]}));
     };
     let device: Option<String> = c.query_row(
         "SELECT relay_device_id FROM device_owner_trust WHERE singleton=1",
@@ -1906,7 +2615,9 @@ pub(crate) fn summary(c: &Connection, now: i64) -> Result<Value> {
     )?;
     let device = device.unwrap_or_default();
     let stored = attachments(c)?;
+    let stored_org_devices = org_devices(c)?;
     let mut org_ids: Vec<String> = stored.iter().map(|(a, _, _)| a.org_id.clone()).collect();
+    org_ids.extend(stored_org_devices.iter().map(|(d, _, _)| d.org_id.clone()));
     org_ids.sort_unstable();
     org_ids.dedup();
     let snap = snapshot(c, now)?;
@@ -1955,11 +2666,43 @@ pub(crate) fn summary(c: &Connection, now: i64) -> Result<Value> {
             json!({"attachment":a,"createdAt":created_at,"createdBy":created_by,"status":status})
         })
         .collect();
+    let policies_by_id: HashMap<String, OrgDevicePolicyRecord> = org_ids
+        .iter()
+        .flat_map(|id| org_device_policies_of(c, id).unwrap_or_default())
+        .map(|p| (p.org_device_id.clone(), p))
+        .collect();
+    let org_devices_json: Vec<Value> = stored_org_devices
+        .iter()
+        .map(|(od, created_at, created_by)| {
+            let held = chains.get(&od.org_id);
+            let status = org_device_status(
+                held.map(|h| &h.0),
+                held.map(|h| &h.1),
+                od,
+                &owner,
+                &device,
+                now,
+            );
+            let policy = policies_by_id.get(&od.org_device_id);
+            json!({
+                "orgDevice": od,
+                "policy": policy,
+                "createdAt": created_at,
+                "createdBy": created_by,
+                "status": status,
+            })
+        })
+        .collect();
     let revocations: u64 = c.query_row("SELECT count(*) FROM org_revocations", [], |r| r.get(0))?;
     let channels: u64 = c.query_row("SELECT count(*) FROM project_channels", [], |r| r.get(0))?;
-    Ok(
-        json!({"attachments":attachments,"orgs":orgs,"memberships":memberships,"revocations":revocations,"channels":channels}),
-    )
+    Ok(json!({
+        "attachments": attachments,
+        "orgDevices": org_devices_json,
+        "orgs": orgs,
+        "memberships": memberships,
+        "revocations": revocations,
+        "channels": channels,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2032,6 +2775,70 @@ pub(crate) async fn delete_endpoint(
 ) -> Response {
     let result = if p.is_owner() {
         state.db.with(|c| remove(c, &id, owner_trust::now()))
+    } else {
+        owner_trust::reject(403, "owner_required")
+    };
+    if result.is_ok() {
+        crate::ports::close_unauthorized(&state);
+        crate::secure_transport::invalidate_unauthorized_channels(&state);
+    }
+    owner_trust::response(result)
+}
+
+pub(crate) async fn org_devices_list_endpoint(
+    State(state): State<Arc<Supervisor>>,
+    Extension(_): Extension<owner_trust::EncryptedOwnerRequest>,
+    Extension(p): Extension<BrowserPrincipal>,
+) -> Response {
+    owner_trust::response(if p.is_owner() {
+        state.db.with(|c| summary(c, owner_trust::now()))
+    } else {
+        owner_trust::reject(403, "owner_required")
+    })
+}
+
+pub(crate) async fn put_org_device_endpoint(
+    State(state): State<Arc<Supervisor>>,
+    Extension(_): Extension<owner_trust::EncryptedOwnerRequest>,
+    Extension(p): Extension<BrowserPrincipal>,
+    Path(id): Path<String>,
+    input: Result<Json<OrgDeviceInstallInput>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(input)) = input else {
+        return owner_trust::response(owner_trust::reject(400, "org_record_malformed"));
+    };
+    let result = state.db.with(|c| {
+        let now = owner_trust::now();
+        let installed = install_org_device(c, &id, &input, &p, now)?;
+        if !input.revocations.is_empty() {
+            let revocations = OrgStateInput {
+                revocations: input.revocations.clone(),
+                ..Default::default()
+            };
+            ingest(c, &revocations, now)?;
+        }
+        Ok(installed)
+    });
+    if result.is_ok() {
+        crate::ports::close_unauthorized(&state);
+        if let Some(org) = input.org_device["orgId"].as_str() {
+            request_org_state(&state, org);
+        }
+    }
+    crate::secure_transport::invalidate_unauthorized_channels(&state);
+    owner_trust::response(result)
+}
+
+pub(crate) async fn delete_org_device_endpoint(
+    State(state): State<Arc<Supervisor>>,
+    Extension(_): Extension<owner_trust::EncryptedOwnerRequest>,
+    Extension(p): Extension<BrowserPrincipal>,
+    Path(id): Path<String>,
+) -> Response {
+    let result = if p.is_owner() {
+        state
+            .db
+            .with(|c| remove_org_device(c, &id, owner_trust::now()))
     } else {
         owner_trust::reject(403, "owner_required")
     };
