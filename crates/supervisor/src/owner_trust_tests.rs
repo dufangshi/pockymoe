@@ -276,7 +276,7 @@ async fn remote_bind_capability_is_present_in_device_and_peer_descriptors() {
         let descriptor: Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
         assert_eq!(
             descriptor["trust"]["capabilities"],
-            json!(["remote-bind", "projects"])
+            json!(["remote-bind", "projects", "profiles"])
         );
     }
 }

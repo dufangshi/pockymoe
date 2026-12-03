@@ -35,6 +35,7 @@ fn grant(record: PinnedAccount) -> Grant {
         workspace_access: "none".into(),
         can_create_threads: false,
         expires_at: None,
+        own_profile: false,
     }
 }
 pub(crate) async fn request(
@@ -1866,5 +1867,114 @@ async fn a_workspace_grant_lists_starts_and_opens_threads_only_in_its_workspace(
             .await
             .0,
         403
+    );
+}
+#[tokio::test]
+async fn own_profile_grants_are_version_two_with_the_profile_shape() {
+    let (_dir, state, owner, g, _r, _key, p) = fixture().await;
+    let owner_key = crate::owner_trust::tests::session_key();
+    let mut profile = g.clone();
+    profile.grant_id = B64.encode([7; 16]);
+    profile.relay_ref = RelayRef {
+        kind: "grant".into(),
+        id: "device-grant".into(),
+    };
+    profile.scope = "device".into();
+    profile.thread_id = None;
+    profile.workspace_id = None;
+    profile.workspace_scope = "all".into();
+    profile.thread_access = "control".into();
+    profile.can_create_threads = true;
+    profile.own_profile = true;
+    let path = format!("/api/transport/grants/{}", profile.grant_id);
+    let put_grant = |grant: &Grant| {
+        request(
+            &state,
+            Some(&owner),
+            &owner_key,
+            "PUT",
+            &path,
+            serde_json::to_value(grant).unwrap(),
+        )
+    };
+    // Version 1 cannot carry the field: a device that knows only version 1
+    // refuses the whole record rather than storing it without the field.
+    for version in [1, 3] {
+        let mut bad = profile.clone();
+        bad.version = version;
+        assert_eq!(
+            put_grant(&bad).await,
+            (400, json!({"code":"invalid_grant"})),
+            "{version}"
+        );
+    }
+    let mut plain = profile.clone();
+    plain.version = 2;
+    plain.own_profile = false;
+    assert_eq!(
+        put_grant(&plain).await,
+        (400, json!({"code":"invalid_grant"}))
+    );
+    profile.version = 2;
+    type Change = (&'static str, fn(&mut Grant));
+    let changes: [Change; 3] = [
+        ("thread", |g| {
+            g.scope = "thread".into();
+            g.thread_id = Some("root".into());
+        }),
+        ("read", |g| g.thread_access = "read".into()),
+        ("no new threads", |g| g.can_create_threads = false),
+    ];
+    for (field, change) in changes {
+        let mut bad = profile.clone();
+        change(&mut bad);
+        assert_eq!(
+            put_grant(&bad).await,
+            (400, json!({"code":"invalid_grant"})),
+            "{field}"
+        );
+    }
+    let (status, body) = put_grant(&profile).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["grant"]["version"], 2);
+    assert_eq!(body["grant"]["ownProfile"], true);
+    // A version 1 record keeps its exact shape: no `ownProfile` field.
+    let (_, listed) = request(
+        &state,
+        Some(&owner),
+        &owner_key,
+        "GET",
+        "/api/transport/grants",
+        Value::Null,
+    )
+    .await;
+    let listed = listed["grants"].as_array().unwrap();
+    let plain = listed
+        .iter()
+        .find(|row| row["grantId"] == g.grant_id)
+        .unwrap();
+    assert!(plain.get("ownProfile").is_none());
+    let access = effective_access(&state, &p, None, None).unwrap().unwrap();
+    assert_eq!(access.scope, "device");
+    assert!(access.own_profile);
+    // A row stored without the shape check gives no profile.
+    profile.thread_access = "read".into();
+    state
+        .db
+        .with(|c| {
+            c.execute(
+                "UPDATE device_grants SET grant_json=?2 WHERE grant_id=?1",
+                params![profile.grant_id, serde_json::to_string(&profile)?],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let access = effective_access(&state, &p, None, None).unwrap().unwrap();
+    assert!(!access.own_profile);
+    assert!(
+        !effective_access(&state, &owner, None, None)
+            .unwrap()
+            .unwrap()
+            .own_profile
     );
 }

@@ -318,6 +318,8 @@ export interface CreateRelayAccessGrantInput {
   threadAccess: RelayThreadAccessDto;
   workspaceAccess: RelayWorkspaceAccessDto;
   canCreateThreads?: boolean;
+  /** The recipient's own profile on the device: a workspace or device grant with control and canCreateThreads, on a protected device. */
+  ownProfile?: boolean;
   expiresAt?: string | null;
 }
 
@@ -329,6 +331,7 @@ export interface UpdateRelayAccessGrantInput {
   threadAccess?: RelayThreadAccessDto | undefined;
   workspaceAccess?: RelayWorkspaceAccessDto | undefined;
   canCreateThreads?: boolean | undefined;
+  ownProfile?: boolean | undefined;
   expiresAt?: string | null | undefined;
 }
 
@@ -352,6 +355,8 @@ export interface RelayAccessGrantDto {
   threadAccess: RelayThreadAccessDto;
   workspaceAccess: RelayWorkspaceAccessDto;
   canCreateThreads: boolean;
+  /** The recipient keeps their own profile on the device. Absent from older relays. */
+  ownProfile?: boolean;
   createdAt: string;
   revokedAt: string | null;
   expiresAt: string | null;
@@ -380,6 +385,8 @@ export interface RelayEffectiveAccessDto {
   canCreateThreads?: boolean;
   /** True only when an org device record and policy both explicitly permit terminal routes. */
   allowTerminal?: boolean;
+  /** A grant here gives this account its own profile on the device. Absent from older relays. */
+  ownProfile?: boolean;
   /** Where the access comes from; `project` or `orgDevice` names the origin in `via`. Absent from older relays. */
   source?: 'owner' | 'share' | 'grant' | 'project' | 'orgDevice';
   projectId?: string | null;

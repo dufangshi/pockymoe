@@ -1508,4 +1508,166 @@ mod tests {
         assert_eq!(portal["sharedByMe"][0]["deviceName"], "Laptop");
         assert_eq!(portal["grantsByMe"][0]["deviceName"], "Laptop");
     }
+
+    #[tokio::test]
+    async fn own_profile_grants_need_the_profile_shape_and_a_protected_device() {
+        let (f, [owner, alice, bob]) = Fixture::new("share-own-profile").await;
+        f.call(
+            Method::PATCH,
+            "/relay/account/preferences",
+            &owner,
+            Some(json!({"requireSafetyCode": false})),
+        )
+        .await;
+        let profile = json!({
+            "targetIdentifier": "alice", "deviceId": "dev", "scope": "device",
+            "threadAccess": "control", "canCreateThreads": true, "ownProfile": true
+        });
+        // An unprotected device cannot verify who acts, so it gets no profiles.
+        let (status, _) = f
+            .call(Method::POST, "/relay/grants", &owner, Some(profile.clone()))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        f.exec(
+            "INSERT INTO relay_device_certificates(device_id,certificate_json) VALUES ('dev','{}')",
+        )
+        .await;
+        for change in [
+            json!({"scope": "thread", "threadId": "t1"}),
+            json!({"threadAccess": "read"}),
+            json!({"canCreateThreads": false}),
+            json!({"canCreateThreads": null}),
+        ] {
+            let mut input = profile.clone();
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            let (status, _) = f
+                .call(Method::POST, "/relay/grants", &owner, Some(input))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{change}");
+        }
+        assert_eq!(
+            f.sql::<i64>("SELECT COUNT(*) FROM relay_access_grants")
+                .await,
+            0
+        );
+        let (status, grant) = f
+            .call(Method::POST, "/relay/grants", &owner, Some(profile.clone()))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let grant_path = format!("/relay/grants/{}", grant["id"].as_str().unwrap());
+        let (_, plain) = f
+            .call(
+                Method::POST,
+                "/relay/grants",
+                &owner,
+                Some(json!({
+                    "targetIdentifier": "bob", "deviceId": "dev", "scope": "device",
+                    "threadAccess": "control", "canCreateThreads": true
+                })),
+            )
+            .await;
+        assert!(plain["id"].is_string());
+        // A grant gives nothing until its recipient accepts it
+        // (docs/account-key-trust.md#invitation-acceptance): no profile either.
+        let (_, access) = f
+            .call(Method::GET, "/relay/access?deviceId=dev", &alice, None)
+            .await;
+        assert_ne!(access["ownProfile"], true);
+        let (status, _) = f
+            .call(Method::GET, "/relay/devices/dev/api/profile", &alice, None)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        for (user, id) in [(&alice, &grant["id"]), (&bob, &plain["id"])] {
+            let (status, _) = f
+                .call(
+                    Method::POST,
+                    &format!("/relay/grants/{}/accept", id.as_str().unwrap()),
+                    user,
+                    None,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (_, portal) = f.call(Method::GET, "/relay/portal", &owner, None).await;
+        let own = |user: &str| {
+            portal["grantsByMe"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["targetUsername"] == user)
+                .unwrap()["ownProfile"]
+                .clone()
+        };
+        assert_eq!((own("alice"), own("bob")), (json!(true), json!(false)));
+        let (_, access) = f
+            .call(Method::GET, "/relay/access?deviceId=dev", &alice, None)
+            .await;
+        assert_eq!(access["ownProfile"], true);
+        let (_, access) = f
+            .call(Method::GET, "/relay/access?deviceId=dev", &bob, None)
+            .await;
+        assert_eq!(access["ownProfile"], false);
+        // Profile routes are forwarded only for the profile's holder; the
+        // device is offline here, so forwarding answers 503.
+        for path in [
+            "/relay/devices/dev/api/profile",
+            "/relay/devices/dev/api/profile/git-state",
+        ] {
+            let (status, _) = f.call(Method::GET, path, &alice, None).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{path}");
+            let (status, _) = f.call(Method::GET, path, &bob, None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        }
+        // An edit that narrows the grant must also turn the profile off.
+        for change in [
+            json!({"threadAccess": "read"}),
+            json!({"canCreateThreads": false}),
+        ] {
+            let (status, _) = f
+                .call(Method::PATCH, &grant_path, &owner, Some(change.clone()))
+                .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{change}");
+        }
+        let (status, _) = f
+            .call(
+                Method::PATCH,
+                &grant_path,
+                &owner,
+                Some(json!({"threadAccess": "read", "ownProfile": false})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = f
+            .call(
+                Method::PATCH,
+                &grant_path,
+                &owner,
+                Some(json!({"ownProfile": true})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = f
+            .call(
+                Method::PATCH,
+                &grant_path,
+                &owner,
+                Some(json!({"threadAccess": "control", "ownProfile": true})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        // A row stored without the shape check gives no profile and no route.
+        f.exec("UPDATE relay_access_grants SET thread_access='read' WHERE own_profile=1")
+            .await;
+        let (_, access) = f
+            .call(Method::GET, "/relay/access?deviceId=dev", &alice, None)
+            .await;
+        assert_eq!(access["ownProfile"], false);
+        let (status, _) = f
+            .call(Method::GET, "/relay/devices/dev/api/profile", &alice, None)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
 }

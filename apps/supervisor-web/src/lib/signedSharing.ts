@@ -22,8 +22,11 @@ export { safetyCode } from './accountVault';
 
 export type ShareKind = 'share' | 'grant';
 export type ShareRow = RelaySessionShareDto | RelayAccessGrantDto;
+/** The device grant record (docs/account-key-trust.md#records). `ownProfile`
+    is present, and the record `version: 2`, only when it gives the recipient
+    their own profile; a device without profiles refuses such a record. */
 export interface DeviceGrant {
-  version: 1;
+  version: 1 | 2;
   grantId: string;
   relayRef: { kind: ShareKind; id: string };
   grantee: { userId: string; label: string; accountKeyId: string; accountPublicKey: string };
@@ -36,6 +39,7 @@ export interface DeviceGrant {
   workspaceAccess: 'none' | 'read' | 'write';
   canCreateThreads: boolean;
   expiresAt: number | null;
+  ownProfile?: true;
 }
 const collection = (kind: ShareKind) =>
   kind === 'share' ? 'shares' : 'grants';
@@ -121,8 +125,10 @@ export function grantForRow(
   grantId = encode64(crypto.getRandomValues(new Uint8Array(16))),
 ): DeviceGrant {
   const grant = kind === 'grant' ? (row as RelayAccessGrantDto) : undefined;
+  // Only a grant row carries it; the device refuses it on any other shape.
+  const ownProfile = grant?.ownProfile === true;
   return {
-    version: 1,
+    version: ownProfile ? 2 : 1,
     grantId,
     relayRef: { kind, id: row.id },
     grantee: {
@@ -140,6 +146,7 @@ export function grantForRow(
     workspaceAccess: row.workspaceAccess,
     canCreateThreads: grant?.canCreateThreads ?? false,
     expiresAt: row.expiresAt ? Date.parse(row.expiresAt) : null,
+    ...(ownProfile ? { ownProfile: true as const } : {}),
   };
 }
 // All inputs are snapshotted before any async relay operation. Relay fields are
@@ -161,6 +168,7 @@ export function sharingEditInput(kind: ShareKind, row: ShareRow): SharingInput {
     scope: grant?.scope ?? 'thread', threadId: row.threadId ?? null,
     workspaceId: row.workspaceId ?? null, workspaceScope: grant?.workspaceScope ?? 'all',
     workspaceIds: [...(grant?.workspaceIds ?? [])], canCreateThreads: grant?.canCreateThreads ?? false,
+    ...(kind === 'grant' ? { ownProfile: grant?.ownProfile === true } : {}),
     threadAccess: row.threadAccess, workspaceAccess: row.workspaceAccess, expiresAt: row.expiresAt ?? null,
   };
 }
@@ -187,6 +195,7 @@ async function approveDeviceGrant(
       threadAccess: grant.threadAccess,
       workspaceAccess: grant.workspaceAccess,
       canCreateThreads: grant.canCreateThreads,
+      ...(grant.ownProfile ? { ownProfile: true } : {}),
     }),
     value4: grant.expiresAt === null
       ? translate('sharing.noExpiry')
@@ -298,7 +307,7 @@ export async function sharingMutation<T>(
   // Metadata refreshes must never re-authorize access from a portal row.
   const permissionFields = [
     'workspaceId', 'workspaceScope', 'workspaceIds', 'threadAccess',
-    'workspaceAccess', 'canCreateThreads', 'expiresAt',
+    'workspaceAccess', 'canCreateThreads', 'expiresAt', 'ownProfile',
   ];
   if (operation === 'edit' && !permissionFields.some((key) => key in input))
     return mutate();
@@ -384,6 +393,7 @@ function grantPermissions(grant: DeviceGrant) {
     grant.workspaceAccess,
     grant.canCreateThreads,
     grant.expiresAt,
+    grant.ownProfile === true,
   ]);
 }
 export function reconcileGrants(

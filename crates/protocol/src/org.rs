@@ -2363,6 +2363,7 @@ pub fn attachment_access(a: &Attachment, role: ProjectRole) -> EffectiveAccess {
         can_create_threads: access.can_create_threads,
         project_id: Some(a.project_id.clone()),
         allow_terminal: false,
+        own_profile: false,
     }
 }
 
@@ -2479,6 +2480,8 @@ pub fn org_device_row_access(
         project_id: None,
         allow_terminal: effective.allow_terminal
             && effective.thread_access == ThreadAccess::Control,
+        // An org device never gives a member their own profile (only a grant does).
+        own_profile: false,
     }
 }
 

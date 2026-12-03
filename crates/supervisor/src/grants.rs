@@ -44,6 +44,11 @@ pub(crate) struct Grant {
     pub workspace_access: String,
     pub can_create_threads: bool,
     pub expires_at: Option<i64>,
+    /// The recipient's own profile on this device. Only a `version: 2` record
+    /// carries it, so a device without profiles refuses the record with
+    /// `invalid_grant` instead of storing it without the field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_profile: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,8 +141,15 @@ fn supported_workspace_scope(g: &Grant) -> bool {
     // The relay applies the same rule (docs/account-key-trust.md#grant-values).
     access::supported_grant_shape(&g.scope, &g.workspace_scope)
 }
+/// `ownProfile` on a grant that can carry it (docs/account-key-trust.md#grant-values);
+/// a stored row without that shape gives no profile.
+fn own_profile(g: &Grant) -> bool {
+    g.own_profile && access::own_profile_shape(&g.scope, &g.thread_access, g.can_create_threads)
+}
 fn validate(c: &Connection, id: &str, g: &Grant) -> Result<()> {
-    let good = g.version == 1
+    // Version 2 exactly when the record carries `ownProfile`.
+    let good = g.version == if g.own_profile { 2 } else { 1 }
+        && (!g.own_profile || own_profile(g))
         && id == g.grant_id
         && B64
             .decode(id)
@@ -250,6 +262,7 @@ fn row_access(g: &Grant) -> EffectiveAccess {
         can_create_threads: g.can_create_threads,
         project_id: None,
         allow_terminal: false,
+        own_profile: own_profile(g),
     }
 }
 fn lineage(c: &Connection, target: Option<&str>) -> Result<Vec<String>> {
