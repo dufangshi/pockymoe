@@ -213,8 +213,15 @@ const json = (method: string, body?: unknown): RequestInit => ({
   ...(body === undefined ? {} : { body: JSON.stringify(body) }),
 });
 
-export function fetchEnvironments(deviceId?: string | null, signal?: AbortSignal) {
-  return deviceRequest<EnvironmentsDto>(deviceId, root, { cache: 'no-store', ...(signal ? { signal } : {}) });
+/** A device older than persistent sandboxes answers without `sandboxes`
+    (it had thread environments instead): it simply has none yet. */
+export async function fetchEnvironments(deviceId?: string | null, signal?: AbortSignal): Promise<EnvironmentsDto> {
+  const snapshot = await deviceRequest<Partial<EnvironmentsDto>>(deviceId, root, { cache: 'no-store', ...(signal ? { signal } : {}) });
+  return {
+    ...snapshot,
+    connections: snapshot.connections ?? [],
+    sandboxes: snapshot.sandboxes ?? [],
+  } as EnvironmentsDto;
 }
 export function fetchDokployStatus(deviceId?: string | null, signal?: AbortSignal) {
   return deviceRequest<DokployStatusDto>(deviceId, `${root}/dokploy/status`, { cache: 'no-store', ...(signal ? { signal } : {}) });
