@@ -699,6 +699,16 @@ fn apply_roster(
         Ok(ChainUpdate::Unchanged) => Ok((roster, Applied::Unchanged)),
         Ok(ChainUpdate::Extended) => {
             let after: Vec<String> = roster.admins.iter().map(|a| a.user_id.clone()).collect();
+            // Nobody becomes an admin without saying yes: adding one goes
+            // through an admin invitation the member accepts
+            // (`accept_admin_invitation`), never through a plain revision.
+            if expected_admins.is_none() && after.iter().any(|u| !before.contains(u)) {
+                return Err(fail(
+                    StatusCode::CONFLICT,
+                    "admin_invitation_required",
+                    "Invite the member to become an admin; they become one when they accept",
+                ));
+            }
             if let Some(expected) = expected_admins {
                 let mut want = expected.to_vec();
                 let mut got = after.clone();

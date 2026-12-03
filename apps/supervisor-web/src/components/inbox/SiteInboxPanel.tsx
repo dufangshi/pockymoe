@@ -105,6 +105,66 @@ function kindLabel(kind: SiteInboxItemKind): string {
   return translate(`inbox.kind.${kind}` as TranslationKey);
 }
 
+/** What the access lets the person do, in the reader's language (the relay's
+    `accessSummary` is a fixed English token list). */
+function accessText(item: SiteInboxItemDto): string | null {
+  const source = (item.payload.row && typeof item.payload.row === 'object'
+    ? item.payload.row
+    : item.payload) as Record<string, unknown>;
+  const parts: string[] = [];
+  if (item.kind === 'org_invite' || item.kind === 'org_invite_approve') {
+    return translate(item.payload.role === 'admin' ? 'orgs.roleAdmin' : 'orgs.roleMember');
+  }
+  if (item.kind === 'org_admin_invite' || item.kind === 'org_genesis') return translate('orgs.roleAdmin');
+  if (item.kind === 'project_approval') {
+    parts.push(translate(item.payload.role === 'contributor' ? 'orgs.contributor' : 'orgs.viewer'));
+  }
+  if (source.threadAccess === 'control' || source.threadAccess === 'read') {
+    parts.push(translate(source.threadAccess === 'control' ? 'inbox.accessControl' : 'inbox.accessRead'));
+  }
+  if (source.workspaceAccess === 'write') parts.push(translate('sharing.filesWrite'));
+  else if (source.workspaceAccess === 'read') parts.push(translate('sharing.filesRead'));
+  if (source.canCreateThreads === true) parts.push(translate('sharing.newThreadsShort'));
+  return parts.length ? parts.join(' · ') : null;
+}
+
+/** The card's headline, built from the item's kind and fields so it follows
+    the reader's language; the relay's English `title` is only a fallback. */
+function itemTitle(item: SiteInboxItemDto): string {
+  const actor = item.actorUsername ?? translate('sharing.pendingSomeone');
+  const resource = item.resourceLabel ?? '';
+  const org = item.orgName ?? asString(item.payload.orgName) ?? '';
+  switch (item.kind) {
+    case 'share_invite':
+    case 'grant_invite':
+      return translate(item.status === 'accepted' ? 'inbox.shareStartedTitle' : 'inbox.shareInviteFrom', { actor, resource });
+    case 'share_confirm':
+      if (item.status === 'declined') return translate('inbox.shareDeclinedBy', { actor, resource });
+      if (item.status === 'accepted') return translate('inbox.shareAcceptedBy', { actor, resource });
+      if (item.status === 'approved') return translate('inbox.shareConfirmedFor', { actor });
+      return translate('inbox.shareConfirmFor', { actor });
+    case 'org_invite':
+      return item.actorUsername
+        ? translate('inbox.orgInviteFrom', { actor, org })
+        : translate('inbox.orgInviteNoActor', { org });
+    case 'org_invite_approve':
+      return translate('inbox.orgInviteApproveFor', { actor, org });
+    case 'org_genesis':
+      return translate('inbox.orgGenesisTitle', { org });
+    case 'org_admin_invite':
+      if (item.payload.direction === 'outgoing') return translate('inbox.orgAdminInviteAnswered', { actor, org });
+      return item.actorUsername
+        ? translate('inbox.orgAdminInviteFrom', { actor, org })
+        : translate('inbox.orgAdminInviteNoActor', { org });
+    case 'sandbox_invite':
+      return translate('inbox.sandboxInviteTitle', { name: resource });
+    case 'project_approval':
+      return translate('inbox.projectApprovalTitle', { actor, project: asString(item.payload.projectName) ?? resource });
+    default:
+      return item.title;
+  }
+}
+
 function asString(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null;
 }
@@ -225,7 +285,13 @@ export function SiteInboxPanel({
         8,
         align,
       );
-      setPosition(next);
+      // `popoverPosition` answers the whole viewport as room; keep the panel's
+      // own cap and stop above the bottom margin from where it opens.
+      setPosition({
+        ...next,
+        maxWidth: Math.min(420, next.maxWidth),
+        maxHeight: Math.max(240, Math.min(620, view.top + view.height - 12 - next.top)),
+      });
     }
     const handleScroll = (event: Event) => {
       if (!panelRef.current?.contains(event.target as Node)) place();
@@ -433,6 +499,7 @@ function SiteInboxCard({
   onShareAcceptedPending: (owner: string) => void;
 }) {
   const Icon = KIND_ICON[item.kind] ?? Mail;
+  const access = accessText(item);
   const formattedTime = useMemo(() => {
     try {
       return formatDate(item.updatedAt || item.createdAt, { dateStyle: 'short', timeStyle: 'short' });
@@ -465,13 +532,17 @@ function SiteInboxCard({
         </time>
       </div>
 
-      <p className="site-inbox-card-title">{item.title}</p>
-      {item.summary ? <p className="site-inbox-card-summary">{item.summary}</p> : null}
+      <p className="site-inbox-card-title">{itemTitle(item)}</p>
+      {item.kind === 'sandbox_invite' && item.actorUsername ? (
+        <p className="site-inbox-card-summary">
+          {translate('inbox.sandboxInviteFrom', { actor: item.actorUsername, org: item.orgName ?? '' })}
+        </p>
+      ) : null}
 
       <div className="site-inbox-meta">
-        {item.orgName ? <span className="site-inbox-pill">{item.orgName}</span> : null}
-        {item.deviceName ? <span className="site-inbox-pill">{item.deviceName}</span> : null}
-        {item.accessSummary ? <span className="site-inbox-pill">{item.accessSummary}</span> : null}
+        {item.orgName && item.kind !== 'sandbox_invite' ? <span className="site-inbox-pill">{item.orgName}</span> : null}
+        {item.deviceName && item.kind !== 'sandbox_invite' ? <span className="site-inbox-pill">{item.deviceName}</span> : null}
+        {access ? <span className="site-inbox-pill">{access}</span> : null}
       </div>
 
       {item.actionable ? (

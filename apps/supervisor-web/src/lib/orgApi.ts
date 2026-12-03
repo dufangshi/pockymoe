@@ -74,7 +74,7 @@ export const orgApi = {
   state: (orgId: string) => relay<OrgStateRecord>(`orgs/${id(orgId)}/state`),
   submitRoster: (orgId: string, roster: Roster) => relay<{ org: OrgSummary; unchanged: boolean; rosterPin: RosterPin }>(`orgs/${id(orgId)}/rosters`, json('POST', { roster })),
   declineGenesis: (orgId: string) => relay<{ ok: true; status: 'declined' }>(`orgs/${id(orgId)}/genesis/decline`, json('POST')),
-  adminInvitations: (orgId: string) => relay<{ invitations: OrgAdminInvitation[] }>(`orgs/${id(orgId)}/admin-invitations`),
+  adminInvitations: (orgId: string) => relay<{ adminInvitations: OrgAdminInvitation[] }>(`orgs/${id(orgId)}/admin-invitations`),
   createAdminInvitation: (orgId: string, targetUserId: string, roster: Roster) => relay<OrgAdminInvitation>(`orgs/${id(orgId)}/admin-invitations`, json('POST', { targetUserId, roster })),
   acceptAdminInvitation: (orgId: string, invitationId: string) => relay<{ id: string; status: 'accepted'; org: OrgSummary; rosterPin: RosterPin; rosters: Roster[] }>(`orgs/${id(orgId)}/admin-invitations/${id(invitationId)}/accept`, json('POST')),
   declineAdminInvitation: (orgId: string, invitationId: string) => relay<{ id: string; status: 'declined' }>(`orgs/${id(orgId)}/admin-invitations/${id(invitationId)}/decline`, json('POST')),
@@ -110,7 +110,7 @@ export const orgApi = {
 export const ORGS_CHANGED = 'pockymoe-orgs-changed';
 export const announceOrgsChanged = () => window.dispatchEvent(new Event(ORGS_CHANGED));
 
-const KNOWN = new Set(['account_key_changed', 'admin_not_member', 'already_admin', 'already_member', 'genesis_declined', 'genesis_signer_mismatch', 'invitation_limit',
+const KNOWN = new Set(['account_key_changed', 'admin_invitation_required', 'admin_not_member', 'already_admin', 'already_member', 'genesis_declined', 'genesis_signer_mismatch', 'invitation_limit',
   'last_admin', 'member_unconfirmed', 'not_an_admin', 'org_admin_required', 'org_awaiting_genesis', 'org_closed', 'org_disabled',
   'org_fork', 'org_frozen', 'project_closed', 'project_limit', 'project_name_taken', 'recipient_account_missing', 'revocation_limit',
   'roster_changed', 'roster_pin_mismatch', 'roster_below_pin', 'safety_code_mismatch', 'safety_code_required', 'stale_certificate',

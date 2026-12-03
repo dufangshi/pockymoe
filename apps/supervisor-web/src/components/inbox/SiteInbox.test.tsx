@@ -332,6 +332,30 @@ describe('SiteInboxTrigger & SiteInboxPanel', () => {
     await waitFor(() => expect(mocks.approveRelayShare).toHaveBeenCalledWith('share', 's2', 'VDNZ DB8Z 3HKC'));
   });
 
+  it('titles cards from the item kind and fields, not the relay English title', async () => {
+    mocks.inbox = {
+      unreadCount: 2,
+      actionableCount: 1,
+      items: [
+        item({ id: 'share_invite:s1', kind: 'share_invite', title: 'RELAY TEXT', resourceLabel: 'Debug API', deviceName: 'Mac',
+          payload: { shareId: 's1', threadAccess: 'control', workspaceAccess: 'write' } }),
+        item({ id: 'share_confirm:share:s2:declined', kind: 'share_confirm', title: 'RELAY TEXT', status: 'declined', actionable: false,
+          resourceLabel: 'Notes', actorUsername: 'carol', payload: { row: { threadAccess: 'read', workspaceAccess: 'none' } } }),
+      ],
+    };
+    render(
+      <MemoryRouter>
+        <SiteInboxTrigger mode="permanent" />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByTestId('site-inbox-permanent-trigger'));
+    expect(await screen.findByText('bob wants to share “Debug API” with you')).toBeVisible();
+    expect(screen.getByText('Control · Edit files')).toBeVisible();
+    expect(screen.queryByText('RELAY TEXT')).toBeNull();
+    fireEvent.click(screen.getByRole('tab', { name: /History/ }));
+    expect(await screen.findByText('carol declined “Notes”')).toBeVisible();
+  });
+
   it('renders as a bottom sheet on phone widths', async () => {
     vi.stubGlobal('matchMedia', (query: string) => ({
       matches: query.includes('max-width: 639px'),

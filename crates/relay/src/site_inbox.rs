@@ -129,8 +129,8 @@ fn collect_items(conn: &Connection, user_id: &str) -> Vec<SiteInboxItemDto> {
     let decisions = load_decisions(conn, user_id);
     let mut items = Vec::new();
 
-    collect_incoming_shares(conn, user_id, &now, &mut items);
-    collect_incoming_grants(conn, user_id, &now, &mut items);
+    collect_incoming_shares(conn, user_id, &now, &read_ids, &mut items);
+    collect_incoming_grants(conn, user_id, &now, &read_ids, &mut items);
     collect_owner_share_confirms(conn, user_id, &now, &read_ids, &mut items);
     collect_org_invites(conn, user_id, &now, &read_ids, &mut items);
     collect_org_invite_approvals(conn, user_id, &now, &mut items);
@@ -173,6 +173,7 @@ fn collect_incoming_shares(
     conn: &Connection,
     user_id: &str,
     now: &str,
+    read_ids: &HashSet<String>,
     items: &mut Vec<SiteInboxItemDto>,
 ) {
     let Ok(mut stmt) = conn.prepare(
@@ -182,7 +183,8 @@ fn collect_incoming_shares(
                 s.pending,s.verified_at,s.acceptance_state,s.accepted_at,s.declined_at
          FROM relay_shares s LEFT JOIN relay_devices d ON d.id=s.device_id
          WHERE s.target_user_id=?1
-         ORDER BY s.created_at DESC LIMIT 100",
+         ORDER BY (s.acceptance_state='pending' AND s.revoked_at IS NULL) DESC, s.created_at DESC
+         LIMIT 100",
     ) else {
         return;
     };
@@ -236,6 +238,10 @@ fn collect_incoming_shares(
             declined_at,
         ) = row;
         let expired = expires_at.as_deref().is_some_and(|exp| exp <= now);
+        let item_id = format!("share_invite:{id}");
+        // The owner's safety-code check finishing is news the recipient did
+        // not cause: it stays unread until they look at it.
+        let started = acceptance_state == "accepted" && !pending && verified_at.is_some();
         let (status, actionable, updated_at) = if acceptance_state == "pending" {
             if revoked_at.is_some() || expired {
                 continue;
@@ -277,11 +283,11 @@ fn collect_incoming_shares(
             .unwrap_or_else(|| thread_id.chars().take(8).collect());
         let access = access_summary_text(&thread_access, &workspace_access, false);
         items.push(SiteInboxItemDto {
-            id: format!("share_invite:{id}"),
+            unread: actionable || (started && !read_ids.contains(&item_id)),
+            id: item_id,
             kind: "share_invite".to_string(),
             status: status.to_string(),
             actionable,
-            unread: actionable,
             created_at,
             updated_at,
             title: format!("{owner} shared thread \"{resource}\""),
@@ -324,6 +330,7 @@ fn collect_incoming_grants(
     conn: &Connection,
     user_id: &str,
     now: &str,
+    read_ids: &HashSet<String>,
     items: &mut Vec<SiteInboxItemDto>,
 ) {
     let Ok(mut stmt) = conn.prepare(
@@ -334,7 +341,8 @@ fn collect_incoming_grants(
                 g.pending,g.verified_at,g.acceptance_state,g.accepted_at,g.declined_at
          FROM relay_access_grants g LEFT JOIN relay_devices d ON d.id=g.device_id
          WHERE g.target_user_id=?1
-         ORDER BY g.created_at DESC LIMIT 100",
+         ORDER BY (g.acceptance_state='pending' AND g.revoked_at IS NULL) DESC, g.created_at DESC
+         LIMIT 100",
     ) else {
         return;
     };
@@ -396,6 +404,10 @@ fn collect_incoming_grants(
             declined_at,
         ) = row;
         let expired = expires_at.as_deref().is_some_and(|exp| exp <= now);
+        let item_id = format!("grant_invite:{id}");
+        // The owner's safety-code check finishing is news the recipient did
+        // not cause: it stays unread until they look at it.
+        let started = acceptance_state == "accepted" && !pending && verified_at.is_some();
         let (status, actionable, updated_at) = if acceptance_state == "pending" {
             if revoked_at.is_some() || expired {
                 continue;
@@ -450,11 +462,11 @@ fn collect_incoming_grants(
             _ => format!("{owner} shared thread \"{resource}\""),
         };
         items.push(SiteInboxItemDto {
-            id: format!("grant_invite:{id}"),
+            unread: actionable || (started && !read_ids.contains(&item_id)),
+            id: item_id,
             kind: "grant_invite".to_string(),
             status: status.to_string(),
             actionable,
-            unread: actionable,
             created_at,
             updated_at,
             title,
@@ -515,7 +527,9 @@ fn collect_owner_share_confirms(
          LEFT JOIN relay_devices d ON d.id=s.device_id
          LEFT JOIN relay_account_vaults v ON v.user_id=s.target_user_id
          WHERE s.owner_user_id=?1
-         ORDER BY s.created_at DESC LIMIT 100",
+         ORDER BY (s.acceptance_state='accepted' AND s.pending=1 AND s.revoked_at IS NULL) DESC,
+                  s.created_at DESC
+         LIMIT 100",
     ) {
         if let Ok(rows) = stmt.query_map([user_id], |row| {
             Ok((
@@ -714,7 +728,9 @@ fn collect_owner_share_confirms(
          LEFT JOIN relay_devices d ON d.id=g.device_id
          LEFT JOIN relay_account_vaults v ON v.user_id=g.target_user_id
          WHERE g.owner_user_id=?1
-         ORDER BY g.created_at DESC LIMIT 100",
+         ORDER BY (g.acceptance_state='accepted' AND g.pending=1 AND g.revoked_at IS NULL) DESC,
+                  g.created_at DESC
+         LIMIT 100",
     ) {
         if let Ok(rows) = stmt.query_map([user_id], |row| {
             Ok((
@@ -1258,7 +1274,8 @@ fn collect_org_admin_invites(
         "SELECT a.id,a.org_id,o.name,a.invited_by_user_id,inv.username,
                 a.roster_revision,a.roster_hash,a.status,a.created_at,a.responded_at,a.expires_at,
                 (o.disabled_at IS NULL AND o.closed_at IS NULL AND o.roster_revision>0
-                 AND o.forked_at_revision IS NULL AND m.user_id IS NOT NULL) AS org_live
+                 AND o.forked_at_revision IS NULL AND m.user_id IS NOT NULL) AS org_live,
+                o.roster_revision
          FROM relay_org_admin_invitations a
          JOIN relay_orgs o ON o.id=a.org_id
          LEFT JOIN relay_org_members m ON m.org_id=a.org_id AND m.user_id=?1 AND m.removed_at IS NULL
@@ -1280,6 +1297,7 @@ fn collect_org_admin_invites(
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, String>(10)?,
                 row.get::<_, i64>(11)? != 0,
+                row.get::<_, i64>(12)?,
             ))
         }) {
             for row in rows.flatten() {
@@ -1296,12 +1314,19 @@ fn collect_org_admin_invites(
                     responded_at,
                     expires_at,
                     org_live,
+                    head_revision,
                 ) = row;
                 let expired = raw_status == "pending" && expires_at.as_str() <= now;
+                // A pre-signed revision only commits directly after the head
+                // it was signed against; once the roster moved, accepting
+                // would fail with `roster_changed`, so it is history.
+                let current = roster_revision == head_revision + 1;
                 let item_id = format!("org_admin_invite:{id}");
                 let (status, actionable, unread, updated_at) =
-                    if raw_status == "pending" && !expired && org_live {
+                    if raw_status == "pending" && !expired && org_live && current {
                         ("pending", true, true, created_at.clone())
+                    } else if raw_status == "pending" {
+                        ("expired", false, false, created_at.clone())
                     } else if raw_status == "accepted" || raw_status == "declined" {
                         (
                             raw_status.as_str(),
@@ -1624,7 +1649,7 @@ async fn mark_read(
                     StatusCode::BAD_REQUEST,
                     Json(ApiError::new(
                         "bad_request",
-                        &format!("Invalid request: {error}"),
+                        format!("Invalid request: {error}"),
                     )),
                 )
                     .into_response();

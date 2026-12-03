@@ -153,33 +153,58 @@ pub(super) fn refusal(
     thread_id: Option<&str>,
     workspace_id: Option<&str>,
 ) -> Option<Response> {
-    let matched = crate::pending_access(conn, user_id, device_id, thread_id, workspace_id)
-        .and_then(|access| match (access.share_id, access.grant_id) {
-            (Some(id), _) => Some((false, id)),
-            (_, Some(id)) => Some((true, id)),
-            _ => None,
-        });
+    let row_of = |access: EffectiveAccess| match (access.share_id, access.grant_id) {
+        (Some(id), _) => Some((false, id)),
+        (_, Some(id)) => Some((true, id)),
+        _ => None,
+    };
     // A path that names no thread or workspace (registration, the device's
-    // own lists) points at the newest pending row on the device, if the user
-    // has nothing live there.
-    let (grant, id) = match matched {
-        Some(found) => found,
-        None if thread_id.is_none() && workspace_id.is_none() => {
-            newest_pending(conn, user_id, device_id)?
-        }
-        None => return None,
+    // own lists) points at the newest waiting row on the device, if the user
+    // has nothing live there. A row past acceptance that waits for the
+    // safety-code check comes before one the recipient has not accepted yet.
+    let unnamed = thread_id.is_none() && workspace_id.is_none();
+    let checking = crate::pending_access(conn, user_id, device_id, thread_id, workspace_id)
+        .and_then(row_of)
+        .or_else(|| {
+            unnamed
+                .then(|| newest_waiting(conn, user_id, device_id, false))
+                .flatten()
+        });
+    let (invitation, (grant, id)) = match checking {
+        Some(found) => (false, found),
+        None => (
+            true,
+            crate::invitation_access(conn, user_id, device_id, thread_id, workspace_id)
+                .and_then(row_of)
+                .or_else(|| {
+                    unnamed
+                        .then(|| newest_waiting(conn, user_id, device_id, true))
+                        .flatten()
+                })?,
+        ),
     };
     let share = pending_summary(conn, grant, &id)?;
     let owner = share["ownerUsername"]
         .as_str()
         .unwrap_or("The owner")
         .to_owned();
+    let (code, message) = if invitation {
+        (
+            "share_invitation_pending",
+            format!("Accept {owner}'s invitation in your inbox first; this shared access has not started."),
+        )
+    } else {
+        (
+            "share_pending",
+            format!("{owner} has not confirmed your safety code yet, so this shared access has not started."),
+        )
+    };
     Some(
         (
             StatusCode::FORBIDDEN,
             Json(json!({
-                "code": "share_pending",
-                "message": format!("{owner} has not confirmed your safety code yet, so this shared access has not started."),
+                "code": code,
+                "message": message,
                 "share": share,
             })),
         )
@@ -187,17 +212,31 @@ pub(super) fn refusal(
     )
 }
 
-fn newest_pending(conn: &Connection, user_id: &str, device_id: &str) -> Option<(bool, String)> {
+/// The newest row on the device that waits for the safety-code check
+/// (`invitation = false`) or for the recipient to accept it (`true`).
+fn newest_waiting(
+    conn: &Connection,
+    user_id: &str,
+    device_id: &str,
+    invitation: bool,
+) -> Option<(bool, String)> {
+    let waiting = if invitation {
+        "acceptance_state='pending'"
+    } else {
+        "pending=1 AND acceptance_state='accepted'"
+    };
     conn.query_row(
-        "SELECT kind,id FROM (
+        &format!(
+            "SELECT kind,id FROM (
            SELECT 0 AS kind,id,created_at FROM relay_shares
-           WHERE target_user_id=?1 AND device_id=?2 AND pending=1 AND acceptance_state='accepted'
+           WHERE target_user_id=?1 AND device_id=?2 AND {waiting}
              AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)
            UNION ALL
            SELECT 1,id,created_at FROM relay_access_grants
-           WHERE target_user_id=?1 AND device_id=?2 AND pending=1 AND acceptance_state='accepted'
+           WHERE target_user_id=?1 AND device_id=?2 AND {waiting}
              AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?3)
-         ) ORDER BY created_at DESC LIMIT 1",
+         ) ORDER BY created_at DESC LIMIT 1"
+        ),
         params![user_id, device_id, now_rfc3339()],
         |row| Ok((row.get::<_, i64>(0)? == 1, row.get::<_, String>(1)?)),
     )

@@ -2237,7 +2237,26 @@ fn effective_access(
     thread_id: Option<&str>,
     workspace_id: Option<&str>,
 ) -> Option<EffectiveAccess> {
-    access_rows(conn, user_id, device_id, thread_id, workspace_id, false)
+    access_rows(
+        conn,
+        user_id,
+        device_id,
+        thread_id,
+        workspace_id,
+        RowState::Live,
+    )
+}
+
+/// Which share and grant rows an access lookup reads. Only `Live` rows give
+/// access; the others only explain a refusal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowState {
+    /// Accepted by the recipient and past the safety-code check.
+    Live = 0,
+    /// Accepted by the recipient, waiting for the owner's safety-code check.
+    Check = 1,
+    /// Not accepted (or declined) by the recipient yet.
+    Invitation = 2,
 }
 
 /// The same rules over shares and grants that wait for the owner's safety-code
@@ -2249,7 +2268,33 @@ fn pending_access(
     thread_id: Option<&str>,
     workspace_id: Option<&str>,
 ) -> Option<EffectiveAccess> {
-    access_rows(conn, user_id, device_id, thread_id, workspace_id, true)
+    access_rows(
+        conn,
+        user_id,
+        device_id,
+        thread_id,
+        workspace_id,
+        RowState::Check,
+    )
+}
+
+/// The same rules over shares and grants the recipient has not accepted yet
+/// (docs/account-key-trust.md#invitation-acceptance); only for a refusal.
+fn invitation_access(
+    conn: &Connection,
+    user_id: &str,
+    device_id: &str,
+    thread_id: Option<&str>,
+    workspace_id: Option<&str>,
+) -> Option<EffectiveAccess> {
+    access_rows(
+        conn,
+        user_id,
+        device_id,
+        thread_id,
+        workspace_id,
+        RowState::Invitation,
+    )
 }
 
 fn access_rows(
@@ -2258,9 +2303,9 @@ fn access_rows(
     device_id: &str,
     thread_id: Option<&str>,
     workspace_id: Option<&str>,
-    pending: bool,
+    state: RowState,
 ) -> Option<EffectiveAccess> {
-    access_detail(conn, user_id, device_id, thread_id, workspace_id, pending)
+    access_detail(conn, user_id, device_id, thread_id, workspace_id, state)
         .map(|(access, _)| access)
 }
 
@@ -2268,7 +2313,7 @@ fn access_rows(
 /// scope and access (`merge_access`): access from shares, grants and projects
 /// is a union, and neither narrows another. Project rows are the member's role
 /// clamped to each live attachment's ceiling (`org_access::project_rows`); they
-/// never wait for a safety code, so `pending` lookups leave them out. The
+/// never wait for a safety code or an acceptance, so only `Live` lookups read them. The
 /// second value is the project row the answer's representative came from, if
 /// any, else the first project row that matched.
 fn access_detail(
@@ -2277,12 +2322,12 @@ fn access_detail(
     device_id: &str,
     thread_id: Option<&str>,
     workspace_id: Option<&str>,
-    pending: bool,
+    state: RowState,
 ) -> Option<(EffectiveAccess, Option<org_access::ProjectRow>)> {
     if !load_user_by_id(conn, user_id).is_some_and(|user| user.enabled == 1) {
         return None;
     }
-    let owned = !pending && owns_device(conn, device_id, user_id);
+    let owned = state == RowState::Live && owns_device(conn, device_id, user_id);
     if owned {
         return Some((owner_access(), None));
     }
@@ -2303,9 +2348,10 @@ fn access_detail(
                  UNION ALL SELECT t.parent_thread_id,a.depth+1 FROM relay_thread_lineage t JOIN ancestors a ON t.thread_id=a.id AND t.device_id=?2 WHERE a.depth<3
                ) SELECT id FROM ancestors))
                AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?4)
-               AND pending=?5 AND acceptance_state='accepted'
+               AND (CASE WHEN ?5=2 THEN acceptance_state='pending'
+                         ELSE pending=?5 AND acceptance_state='accepted' END)
              ORDER BY created_at DESC LIMIT 1",
-            params![user_id, device_id, thread_id, now, pending],
+            params![user_id, device_id, thread_id, now, state as i64],
             |row| {
                 Ok(EffectiveAccess {
                     kind: "shared",
@@ -2333,9 +2379,10 @@ fn access_detail(
              WHERE target_user_id=?1 AND device_id=?2 AND workspace_id=?3
                AND workspace_access<>'none' AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at>?4)
-               AND pending=?5 AND acceptance_state='accepted'
+               AND (CASE WHEN ?5=2 THEN acceptance_state='pending'
+                         ELSE pending=?5 AND acceptance_state='accepted' END)
              ORDER BY created_at DESC LIMIT 1",
-            params![user_id, device_id, workspace_id, now, pending],
+            params![user_id, device_id, workspace_id, now, state as i64],
             |row| {
                 Ok(EffectiveAccess {
                     kind: "shared",
@@ -2366,13 +2413,14 @@ fn access_detail(
              FROM relay_access_grants
              WHERE target_user_id=?1 AND device_id=?2 AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at>?3)
-               AND pending=?4 AND acceptance_state='accepted'
+               AND (CASE WHEN ?4=2 THEN acceptance_state='pending'
+                         ELSE pending=?4 AND acceptance_state='accepted' END)
              ORDER BY CASE scope WHEN 'device' THEN 3 WHEN 'workspace' THEN 2 ELSE 1 END DESC,
                       created_at DESC",
         )
         .ok()?;
     let rows = stmt
-        .query_map(params![user_id, device_id, now, pending], |row| {
+        .query_map(params![user_id, device_id, now, state as i64], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -2439,7 +2487,7 @@ fn access_detail(
             matching.push((grant, None));
         }
     }
-    if !pending {
+    if state == RowState::Live {
         for row in org_access::project_rows(conn, user_id, Some(device_id)) {
             if row.approved
                 && pockymoe_protocol::access::grant_matches_in(
@@ -2686,7 +2734,7 @@ async fn relay_access(
         &device_id,
         query.thread_id.as_deref(),
         query.workspace_id.as_deref(),
-        false,
+        RowState::Live,
     ) {
         let mut value = access_json(&access);
         value["source"] = json!(access_source(&access, via.as_ref()));

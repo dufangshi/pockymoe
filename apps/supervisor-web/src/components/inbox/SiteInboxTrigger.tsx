@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useLocation } from 'react-router-dom';
 import { Mail } from 'lucide-react';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -6,6 +6,19 @@ import { relayModeActive } from '../../lib/api';
 import { useSiteInbox } from './useSiteInbox';
 import { SiteInboxPanel } from './SiteInboxPanel';
 import './site-inbox.css';
+
+// Permanent triggers on screen. A page that shows one (the Devices header)
+// already shows the count, so the dynamic chip in the topbar steps aside.
+let permanentMounted = 0;
+const permanentListeners = new Set<() => void>();
+function setPermanentMounted(delta: number) {
+  permanentMounted += delta;
+  for (const listener of permanentListeners) listener();
+}
+function subscribePermanent(listener: () => void) {
+  permanentListeners.add(listener);
+  return () => permanentListeners.delete(listener);
+}
 
 export interface SiteInboxTriggerProps {
   /**
@@ -30,9 +43,17 @@ export function SiteInboxTrigger({
   const triggerRef = useRef<HTMLButtonElement>(null);
   const location = useLocation();
 
+  const permanentOnScreen = useSyncExternalStore(subscribePermanent, () => permanentMounted > 0, () => false);
+
   useEffect(() => {
     setOpen(false);
   }, [location.pathname]);
+
+  useEffect(() => {
+    if (mode !== 'permanent' || !enabled) return;
+    setPermanentMounted(1);
+    return () => setPermanentMounted(-1);
+  }, [mode, enabled]);
 
   if (!enabled) {
     return null;
@@ -40,7 +61,7 @@ export function SiteInboxTrigger({
 
   const unreadCount = data?.unreadCount ?? 0;
 
-  if (mode === 'dynamic' && unreadCount === 0 && !open) {
+  if (mode === 'dynamic' && (unreadCount === 0 || permanentOnScreen) && !open) {
     return null;
   }
 

@@ -217,8 +217,9 @@ async fn share_and_grant_require_recipient_acceptance_and_drive_inbox_unread_rul
     assert_eq!(created["pending"], true);
     let share_id = created["id"].as_str().unwrap().to_string();
 
-    // Unaccepted share grants NO access and does not appear in portal sharedWithMe.
-    let (status, _) = f
+    // Unaccepted share grants NO access and does not appear in portal sharedWithMe;
+    // the refusal names the invitation so the Web can offer to accept it.
+    let (status, refused) = f
         .call(
             Method::GET,
             "/relay/access?deviceId=dev-founder&threadId=thread-1",
@@ -227,6 +228,19 @@ async fn share_and_grant_require_recipient_acceptance_and_drive_inbox_unread_rul
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refused["code"], "share_invitation_pending", "{refused}");
+    assert_eq!(refused["share"]["id"], share_id.as_str());
+    assert_eq!(refused["share"]["kind"], "share");
+    let (status, refused) = f
+        .call(
+            Method::GET,
+            "/relay/devices/dev-founder/api/threads/thread-1",
+            "member",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refused["code"], "share_invitation_pending", "{refused}");
     let (status, portal) = f.call(Method::GET, "/relay/portal", "member", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(portal["sharedWithMe"].as_array().unwrap().len(), 0);
@@ -304,6 +318,25 @@ async fn share_and_grant_require_recipient_acceptance_and_drive_inbox_unread_rul
         .await;
     assert_eq!(status, StatusCode::OK, "{approved}");
     assert_eq!(approved["pending"], false);
+
+    // The owner's check finishing is news to the recipient: unread until read.
+    let member_inbox = f.inbox("member").await;
+    assert_eq!(member_inbox["unreadCount"], 1, "{member_inbox}");
+    assert_eq!(member_inbox["actionableCount"], 0);
+    let started = &member_inbox["items"][0];
+    assert_eq!(started["kind"], "share_invite");
+    assert_eq!(started["status"], "accepted");
+    assert_eq!(started["unread"], true);
+    let (status, _) = f
+        .call(
+            Method::POST,
+            "/relay/inbox/read",
+            "member",
+            Some(json!({ "itemIds": [started["id"]] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(f.inbox("member").await["unreadCount"], 0);
 
     let (status, access) = f
         .call(
@@ -646,6 +679,35 @@ async fn org_genesis_invites_and_admin_promotion_invitations_flow_through_site_i
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{stale}");
     assert_eq!(stale["code"], "roster_changed");
+    // The stale invitation is history in admin2's inbox, not something to act on.
+    let admin2_inbox = f.inbox("admin2").await;
+    let stale_item = admin2_inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == format!("org_admin_invite:{promo2_id}"))
+        .cloned()
+        .unwrap();
+    assert_eq!(stale_item["status"], "expired");
+    assert_eq!(stale_item["actionable"], false);
+    // A plain roster revision cannot make admin2 an admin behind their back.
+    let r3_plain = roster(
+        &org_id,
+        3,
+        Some(&r2_member),
+        &["founder", "member", "admin2"],
+        "founder",
+    );
+    let (status, refused) = f
+        .call(
+            Method::POST,
+            &format!("/relay/orgs/{org_id}/rosters"),
+            "founder",
+            Some(json!({ "roster": v(&r3_plain) })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "admin_invitation_required");
 
     // Founder re-issues for admin2 chained to rev 2, then admin2 declines.
     let r3_admin2 = roster(

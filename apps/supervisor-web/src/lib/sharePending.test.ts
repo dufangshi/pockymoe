@@ -27,8 +27,23 @@ it('turns the relay refusal into one event naming the waiting share, and an erro
   } finally {
     stop();
   }
-  expect(seen).toEqual([refusal.share]);
+  expect(seen).toEqual([{ ...refusal.share, invitation: false }]);
   expect(sharePendingHref(refusal.share as never)).toBe('/shared-pending?kind=grant&id=g1');
+});
+
+it('names a share the recipient has not accepted yet as an invitation', async () => {
+  vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ ...refusal, code: 'share_invitation_pending' }, { status: 403 })));
+  const seen: unknown[] = [];
+  const stop = onSharePending(share => seen.push(share));
+  try {
+    await expect(request('api/workspaces/web/threads')).rejects.toMatchObject({
+      statusCode: 403,
+      payload: { code: 'share_invitation_pending', message: 'owner invited you. Accept the invitation to start this shared access.' },
+    });
+  } finally {
+    stop();
+  }
+  expect(seen).toEqual([{ ...refusal.share, invitation: true }]);
 });
 
 it('ignores other refusals and malformed shares', async () => {

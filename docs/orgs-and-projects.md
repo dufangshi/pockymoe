@@ -302,6 +302,11 @@ of committing a roster revision unilaterally:
    `POST /relay/orgs/{orgId}/admin-invitations/{id}/decline`, and any admin
    may cancel a pending invitation via
    `DELETE /relay/orgs/{orgId}/admin-invitations/{id}`.
+4. A revision sent to `POST /relay/orgs/{orgId}/rosters` that adds an admin is
+   refused with 409 `admin_invitation_required`; removing admins and changing
+   nothing else still go there. An invitation whose revision no longer follows
+   the head (another revision was committed first) or that expired moves to
+   the member's inbox history as `expired`; an admin issues a new one.
 
 Removing a member (`DELETE /relay/orgs/{orgId}/members/{userId}`
 `{roster, revocations}`, admin) needs a signed membership revocation for every

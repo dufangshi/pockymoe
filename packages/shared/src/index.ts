@@ -36,7 +36,8 @@ export type ApiErrorCode =
   | 'internal_error'
   | 'invalid_invite_code'
   | 'service_unavailable'
-  | 'share_pending';
+  | 'share_pending'
+  | 'share_invitation_pending';
 
 export interface ApiErrorShape {
   code: ApiErrorCode;
@@ -2431,4 +2432,8 @@ export interface RelayPendingShareDto {
   label: string | null;
   threadAccess: RelayThreadAccessDto;
   workspaceAccess: RelayWorkspaceAccessDto;
+  /** True when the recipient has not accepted the invitation yet
+      (`share_invitation_pending`); false while it waits for the owner's
+      safety-code check (`share_pending`). */
+  invitation?: boolean;
 }

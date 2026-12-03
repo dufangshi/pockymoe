@@ -395,11 +395,10 @@ function normalizedApiErrorPayload(
   // the recipient their code (lib/sharePending.ts).
   const pending = reportSharePendingBody(payload);
   if (pending) {
-    return {
-      code: 'share_pending',
-      message: translate('sharing.incomingPendingText', { name: pending.ownerUsername ?? translate('sharing.pendingSomeone') }),
-      details: { share: pending },
-    };
+    const name = pending.ownerUsername ?? translate('sharing.pendingSomeone');
+    return pending.invitation
+      ? { code: 'share_invitation_pending', message: translate('sharing.invitationPendingText', { name }), details: { share: pending } }
+      : { code: 'share_pending', message: translate('sharing.incomingPendingText', { name }), details: { share: pending } };
   }
   const message =
     String(payload?.code) === 'thread_scope_forbidden' ? translate('workbench.treerScopeForbidden') :
