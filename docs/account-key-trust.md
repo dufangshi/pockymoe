@@ -370,7 +370,7 @@ no running service. A running Supervisor applies the change at once.
 | `--account-key KEY` with `POCKYMOE_ENROLL_SECRET` or `--enroll-stdin` | Bind and turn on strict mode. Bound to the same key: stores the new secret, unless the device already holds a valid certificate for its current identity, in which case enrollment stays complete; a stored certificate for another identity is deleted. Bound to another key: refuses ("use pockymoe bind --reset to replace it"). Also deletes the device's live links that have no encryption key ([public links](#public-links)). Standard input is read up to 1024 bytes. |
 | `--web-origin URL` | With `--account-key`. Stored with the binding. HTTPS origin without path, query, fragment or credentials (HTTP only for `localhost`, `127.0.0.1`, `[::1]`). Defaults to env `POCKYMOE_WEB_ORIGIN`. |
 | `--status` | Prints the device identity fingerprint (`SHA-256 <B64 of SHA-256 of the identity key>`), then `Web origin (installation hint): <origin>` when one is stored, a notice when the relay assigned a different device ID, and `Bound to account <fingerprint>. Strict mode: on.` or `Not bound. Strict mode: off.` |
-| `--reset` | Asks for confirmation, then deletes the pinned key, enrollment secret, device certificate, stored Web origin, browser registrations and their preview leases, grants, project attachments and the org records they trusted (roster chains, certificates, approvals, channels), peer registrations, port mappings created by browsers and the device-ID mismatch status, and turns strict mode off. Revocation tombstones (account and org), threads, local port mappings and their leases, the identity key and the relay device ID remain. Combine with `--account-key` to rebind to another key in one step. |
+| `--reset` | Asks for confirmation, then deletes the pinned key, enrollment secret, device certificate, stored Web origin, browser registrations and their preview leases, grants, project attachments and the org records they trusted (roster chains, certificates, approvals, channels), peer registrations, port mappings created by browsers and the device-ID mismatch status, and turns strict mode off. Revocation tombstones (account and org), threads, local port mappings and their leases, the identity key and the relay device ID remain. [Personal profiles](device-profiles.md) keep their files but lose the account key they were created for, so they stay disabled until the owner deletes them. Combine with `--account-key` to rebind to another key in one step. |
 | `--yes` | With `--reset`, skips the prompt. |
 | `--database PATH` | Supervisor database (env `POCKYMOE_DATABASE_PATH`, default `~/.remote-codex/relay-supervisor.sqlite`). |
 
@@ -945,7 +945,9 @@ with them: **Leave** in the row's details asks first, then
 relay exactly like the owner's revoke (only the recipient named on the row can
 call it; the relay records `shared_access_left` in its security log). A protected
 device keeps the owner's signed grant, but the relay no longer forwards for it;
-the owner sees it as still active on the device and removes it there.
+the owner sees it as still active on the device and removes it there. Until then
+a recipient's [own profile](device-profiles.md) stays enabled, so automations on
+their conversations keep running with it.
 
 **No terminal for recipients.** No share or grant, read or control, reaches a
 terminal: thread shells (`/api/threads/{id}/shell`, the relay's
@@ -1042,7 +1044,10 @@ reports the flag on grant rows and in `/relay/access` (`ownProfile`), and forwar
 the caller-scoped `/api/profile` routes only for the owner and a recipient with a
 live `ownProfile` grant on that device; the device checks its signed grant again.
 A profile separates identity and billing; it is not a security boundary, because
-every profile's agents run as the device's operating-system user.
+every profile's agents run as the device's operating-system user. On the device,
+the recipient's conversations are pinned to their profile, only they and the
+owner drive them, and they turn read-only when no live grant gives the profile
+any more ([personal profiles](device-profiles.md)).
 
 The relay stores `expiresAt` as UTC with milliseconds
 (`2026-11-19T08:30:00.000Z`), the form of the current time it compares it with, so
@@ -1518,6 +1523,8 @@ senders).
 | `GET /api/transport/grants` | Owner | → `{grants: [grant + createdAt, createdBy]}` |
 | `PUT /api/transport/grants/{grantId}` | Owner | Grant → `{grant}` (with `createdAt`, `createdBy`) |
 | `DELETE /api/transport/grants/{grantId}` | Owner | → `{}` |
+| `GET /api/transport/profiles` | Owner | → `{profiles: [{userId, label, state, keyMismatch, createdAt, lastUsedAt, sizeBytes, harnessHomes, pinnedThreads}]}` ([personal profiles](device-profiles.md#owner-endpoints)) |
+| `DELETE /api/transport/profiles/{userId}` | Owner | `?force=true` while the profile's grant is live → `{}`; 409 `profile_enabled` or `profile_busy`, 404 `profile_not_found`, 500 `profile_delete_failed` |
 | `GET /api/transport/project-attachments` | Owner | → `{attachments, orgs, memberships, revocations, channels}` ([orgs and projects](orgs-and-projects.md#attaching)) |
 | `PUT /api/transport/project-attachments/{attachmentId}` | Owner | `{attachment, rosters, resolveFork?, revocations?}` → `{attachment, createdAt, createdBy, status}`; 409 `device_in_other_org`, `org_fork`, `org_revoked`, `attachment_limit` |
 | `DELETE /api/transport/project-attachments/{attachmentId}` | Owner | → `{}` |

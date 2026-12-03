@@ -8,7 +8,11 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use pockymoe_protocol::access::{self, EffectiveAccess};
-use pockymoe_runtime::{db::Database, Supervisor};
+use pockymoe_runtime::{
+    db::Database,
+    profiles::{ProfileAuthority, ProfileHolder, ProfileRefusal},
+    Supervisor,
+};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -145,6 +149,93 @@ fn supported_workspace_scope(g: &Grant) -> bool {
 /// a stored row without that shape gives no profile.
 fn own_profile(g: &Grant) -> bool {
     g.own_profile && access::own_profile_shape(&g.scope, &g.thread_access, g.can_create_threads)
+}
+/// The verified caller's own profile: a live grant for this exact user and
+/// account key that carries `ownProfile` (docs/device-profiles.md). Project
+/// rows never do. The label is the newest such grant's account name.
+pub(crate) fn live_profile_holder(
+    c: &Connection,
+    p: &BrowserPrincipal,
+    time: i64,
+) -> Result<Option<ProfileHolder>> {
+    let Some(user) = &p.grantee_user_id else {
+        return Ok(None);
+    };
+    Ok(live_rows(c, time)?
+        .into_iter()
+        .find(|r| {
+            own_profile(&r.grant)
+                && &r.grant.grantee.user_id == user
+                && r.grant.grantee.account_key_id == p.account_key_id
+        })
+        .map(|r| ProfileHolder {
+            user_id: r.grant.grantee.user_id,
+            account_key_id: r.grant.grantee.account_key_id,
+            label: r.grant.grantee.label,
+        }))
+}
+/// A live grant gives `user_id` their own profile for `account_key_id`.
+fn live_profile_user(
+    c: &Connection,
+    user_id: &str,
+    account_key_id: &str,
+    time: i64,
+) -> Result<bool> {
+    Ok(live_rows(c, time)?.iter().any(|r| {
+        own_profile(&r.grant)
+            && r.grant.grantee.user_id == user_id
+            && r.grant.grantee.account_key_id == account_key_id
+    }))
+}
+/// A live `ownProfile` grant names `user_id` with another account key than
+/// `account_key_id`, the one their profile was created for.
+pub(crate) fn profile_key_mismatch(
+    c: &Connection,
+    user_id: &str,
+    account_key_id: &str,
+) -> Result<bool> {
+    Ok(live_rows(c, owner_trust::now())?.iter().any(|r| {
+        own_profile(&r.grant)
+            && r.grant.grantee.user_id == user_id
+            && r.grant.grantee.account_key_id != account_key_id
+    }))
+}
+/// The runtime's answer to "is this profile live": the device's own grants,
+/// checked at every launch and prompt, so an expired grant disables it too.
+pub(crate) struct GrantProfiles;
+impl ProfileAuthority for GrantProfiles {
+    fn live(&self, c: &Connection, user_id: &str, account_key_id: &str) -> Result<bool> {
+        live_profile_user(c, user_id, account_key_id, owner_trust::now())
+    }
+}
+/// The driving rule of a thread pinned to a person's profile
+/// (docs/device-profiles.md): besides the owner, only its holder, while their
+/// grant still gives them that profile, takes control actions on it.
+fn profile_driving(state: &Supervisor, p: &BrowserPrincipal, thread: &str) -> Result<()> {
+    // A thread the device cannot find has no profile to check: refuse rather
+    // than let the handler resolve another name for it.
+    let Ok(found) = state.get_thread(thread) else {
+        return owner_trust::reject(404, "not_found");
+    };
+    let Some(profile) = found.profile_user_id else {
+        return Ok(());
+    };
+    let label = state.profile_label(&profile);
+    if p.grantee_user_id.as_deref() != Some(profile.as_str()) {
+        return Err(ProfileRefusal::mismatch(&label).into());
+    }
+    // The holder, with the key the profile was created for, and the thread
+    // of the profile's current generation.
+    let holder = state
+        .db
+        .with(|c| live_profile_holder(c, p, owner_trust::now()))?;
+    let created_for = state.profile_record(&profile)?.map(|r| r.account_key_id);
+    if holder.is_none_or(|h| Some(h.account_key_id) != created_for)
+        || !state.profile_live_at(&profile, Some(found.profile_generation.unwrap_or(0)))?
+    {
+        return Err(ProfileRefusal::disabled(&label).into());
+    }
+    Ok(())
 }
 fn validate(c: &Connection, id: &str, g: &Grant) -> Result<()> {
     // Version 2 exactly when the record carries `ownProfile`.
@@ -437,6 +528,7 @@ pub(crate) fn owner_only(path: &str) -> bool {
         || path.starts_with("/api/transport/trust")
         || path.starts_with("/api/transport/device-certificate")
         || path.starts_with("/api/transport/grants")
+        || path.starts_with("/api/transport/profiles")
         || path.starts_with("/api/transport/project-attachments")
         || path.starts_with("/api/transport/org-devices")
         || path.starts_with("/api/transport/sandbox-provisioner")
@@ -490,6 +582,14 @@ pub(crate) fn authorize_path(
     if effective_access(state, p, thread.as_deref(), workspace.as_deref())?
         .is_some_and(|a| access::access_allows(&a, method, path))
     {
+        // A control action (a write a read grant could not make) on a thread
+        // pinned to someone's profile follows the driving rule; reads do not.
+        let pathname = path.split('?').next().unwrap_or(path);
+        if let Some(thread) = thread.as_deref().filter(|t| {
+            method != "GET" && !access::shared_thread_path_allowed(method, pathname, t, false)
+        }) {
+            profile_driving(state, p, thread)?;
+        }
         return Ok(());
     }
     // Runtime metadata names no thread or workspace: any live grant reads it,
@@ -621,6 +721,7 @@ pub(crate) async fn put_endpoint(
     let result = put(&state.db, &id, &g, &p, owner_trust::now());
     if result.is_ok() {
         crate::secure_transport::invalidate_unauthorized_channels(&state);
+        crate::profiles::release_disabled(&state).await;
     }
     owner_trust::response(result)
 }
@@ -637,6 +738,7 @@ pub(crate) async fn delete_endpoint(
     };
     if result.is_ok() {
         crate::secure_transport::invalidate_unauthorized_channels(&state);
+        crate::profiles::release_disabled(&state).await;
     }
     owner_trust::response(result)
 }

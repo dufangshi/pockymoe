@@ -5,14 +5,14 @@ use crate::owner_trust::{
 };
 use p256::ecdsa::SigningKey;
 use rand::rngs::OsRng;
-fn grantee_material() -> (PinnedAccount, SigningKey, BrowserCertificate, SigningKey) {
+pub(crate) fn grantee_material() -> (PinnedAccount, SigningKey, BrowserCertificate, SigningKey) {
     let account = SigningKey::random(&mut OsRng);
     let browser = SigningKey::random(&mut OsRng);
     let pin = crate::owner_trust::tests::account(&account);
     let cert = crate::owner_trust::tests::browser_certificate(&account, &browser);
     (pin, account, cert, browser)
 }
-fn grant(record: PinnedAccount) -> Grant {
+pub(crate) fn grant(record: PinnedAccount) -> Grant {
     Grant {
         version: 1,
         grant_id: B64.encode([1; 16]),
@@ -53,7 +53,7 @@ pub(crate) async fn request(
         &aad,
     )
 }
-async fn register(state: &Arc<Supervisor>, r: &BrowserCertificate) -> (u64, Value) {
+pub(crate) async fn register(state: &Arc<Supervisor>, r: &BrowserCertificate) -> (u64, Value) {
     let (request, key, aad) = encrypted(
         state,
         "POST",
@@ -659,6 +659,14 @@ async fn thread_lineage_and_route_access_are_local_read_and_control() {
 #[tokio::test]
 async fn harness_processes_settings_and_thread_view_follow_grant_scope() {
     let (_dir, state, owner, mut g, _r, key, p) = fixture().await;
+    // The shared thread exists: a control action on an unknown thread is refused.
+    state
+        .db
+        .with(|c| {
+            c.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at) VALUES('root','w','codex','Root','web','idle','now','now')", [])?;
+            Ok(())
+        })
+        .unwrap();
     let owner_key = crate::owner_trust::tests::session_key();
     let settings = "/api/harness-resources/settings";
     let (status, body) = request(

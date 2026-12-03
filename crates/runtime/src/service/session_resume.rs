@@ -10,6 +10,7 @@ impl Supervisor {
         cwd: Option<&str>,
         reason: HarnessLoadReason,
     ) -> Result<String> {
+        self.ensure_thread_profile(thread)?;
         let runtime = self.runtime(thread.provider)?;
         let resumed = self
             .with_load(

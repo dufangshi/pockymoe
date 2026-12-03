@@ -409,6 +409,14 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
             Ok(())
         },
     },
+    Migration {
+        version: 36,
+        name: "identity_profiles",
+        // Additive only: personal profiles on a shared device
+        // (docs/device-profiles.md). NULL `profile_user_id` is the owner's
+        // profile, so every existing thread and turn keeps its behaviour.
+        apply: crate::profiles::migrate,
+    },
 ];
 
 /// The Node Supervisor's migrations, in the order its migrator applied them
@@ -1154,7 +1162,7 @@ fn table_names(conn: &Connection) -> Result<HashSet<String>> {
     Ok(names)
 }
 
-fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
+pub(crate) fn table_columns(conn: &Connection, table: &str) -> Result<HashSet<String>> {
     let mut stmt = conn.prepare("SELECT name FROM pragma_table_info(?1)")?;
     let columns = stmt
         .query_map(params![table], |row| row.get::<_, String>(0))?
