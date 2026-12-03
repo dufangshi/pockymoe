@@ -270,6 +270,10 @@ fn refresh_registration(config: &Path, env: &BTreeMap<String, String>) -> Result
                 obj.remove("POCKYMOE_MODE");
             }
             setup::new_registration(&mut saved, &origin, token, PORT, web_origin.as_deref());
+            // `new_registration` puts the database under HOME; a sandbox keeps
+            // the one it already has beside the configuration (`first_boot`).
+            saved["POCKYMOE_DATABASE_PATH"] =
+                json!(config.with_file_name("relay-supervisor.sqlite"));
             changed = true;
         }
     }
@@ -683,6 +687,10 @@ mod tests {
         refresh_registration(&config, &relay_env).unwrap();
         let updated = read_device_config(&config).unwrap();
         assert!(updated.get("POCKYMOE_MODE").is_none());
+        assert_eq!(
+            updated["POCKYMOE_DATABASE_PATH"], saved["POCKYMOE_DATABASE_PATH"],
+            "switching to Relay keeps the sandbox's database"
+        );
         assert_eq!(updated["POCKYMOE_RELAY_AGENT_TOKEN"], "rcd_standalone");
         assert!(require_binding(&config, &relay_env).is_ok());
 
