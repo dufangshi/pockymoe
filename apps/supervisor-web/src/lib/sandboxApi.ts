@@ -110,7 +110,7 @@ const KNOWN = new Set(['name_taken', 'assignee_unconfirmed', 'provisioner_requir
   'sandbox_not_found', 'provisioner_inactive', 'sandbox_awaiting_token', 'sandbox_provider_error', 'sandbox_forbidden',
   'enrollment_missing', 'connection_not_found', 'connection_not_for_sandboxes', 'provisioner_in_use', 'sandbox_device',
   'sandbox_exists', 'sandbox_revocation_required', 'no_provisioner', 'provisioner_untrusted', 'provisioner_offline',
-  'not_assignee', 'handoff_target_unknown', 'encryption_required', 'ssh_key_exists', 'enrollment_failed', 'sandbox_offline', 'account_missing', 'sandbox_image_not_allowed', 'rate_limited', 'sandbox_image_not_in_record', 'sandbox_container']);
+  'not_assignee', 'handoff_target_unknown', 'encryption_required', 'ssh_key_exists', 'ssh_key_passphrase', 'enrollment_failed', 'sandbox_offline', 'account_missing', 'sandbox_image_not_allowed', 'rate_limited', 'sandbox_image_not_in_record', 'sandbox_container']);
 
 export const errorCodeOf = (error: unknown) => error instanceof ApiError ? error.payload.code : (error as { code?: string } | null)?.code;
 

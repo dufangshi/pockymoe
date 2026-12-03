@@ -3,6 +3,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
 import type { SandboxView } from '../../lib/sandboxApi';
+import { fakeOpenSshKey } from '../../test/sshKeyFixtures';
 
 const h = vi.hoisted(() => ({
   me: { userId: 'bob', accountKeyId: 'KEY-BOB' },
@@ -14,6 +15,7 @@ const h = vi.hoisted(() => ({
     repositories: [{ path: '/pockymoe/workspace/api', label: 'api', workspaceId: null, branch: 'main', upstream: 'origin/main', ahead: 1, behind: 0, dirty: 2, lastCommitAt: null }],
   })),
   saveToken: vi.fn(async () => ({})),
+  importKey: vi.fn(async (..._args: [string, string, boolean]) => ({}) as unknown),
   actions: { sandboxLifecycle: vi.fn(async () => ({})), revokeSandbox: vi.fn(async () => ({ admin: false, sentToProvisioner: true })), deleteSandboxData: vi.fn(async () => ({})),
     finishSandboxSetup: vi.fn(async () => true), sendToProvisioner: vi.fn(async () => true), provisionedSandbox: vi.fn(async () => null),
     verifiedHead: vi.fn(async () => ({})) },
@@ -28,7 +30,7 @@ vi.mock('../../lib/orgApi', async (original) => ({ ...(await original<typeof imp
 vi.mock('../../lib/sandboxApi', async (original) => ({ ...(await original<typeof import('../../lib/sandboxApi')>()),
   sandboxApi: { get: async () => ({ sandbox: h.view, audit: [] }), list: async () => ({ sandboxes: [h.view], provisioner: { deviceId: 'dev-p', deviceName: 'build-server', connectionLabel: 'dokploy', online: true, delegation: {} } }), redeliverToken: vi.fn() } }));
 vi.mock('../../lib/sandboxActions', async (original) => ({ ...(await original<typeof import('../../lib/sandboxActions')>()), ...h.actions }));
-vi.mock('../../lib/gitStateApi', () => ({ gitStateApi: { get: h.git, saveGitHubToken: h.saveToken, setIdentity: vi.fn(), generateSshKey: vi.fn() } }));
+vi.mock('../../lib/gitStateApi', () => ({ gitStateApi: { get: h.git, saveGitHubToken: h.saveToken, setIdentity: vi.fn(), generateSshKey: vi.fn(), importSshKey: h.importKey } }));
 vi.mock('../HarnessSignInDialog', () => ({ HarnessSignInDialog: ({ agentId }: { agentId: string }) => <div role="dialog" data-testid="sign-in-window">{agentId}</div> }));
 vi.mock('../projects/DeviceProjectsPanel', () => ({ DeviceProjectsPanel: ({ sandbox }: { sandbox?: boolean }) => <section data-testid="device-projects" data-sandbox={String(!!sandbox)} /> }));
 
@@ -47,7 +49,7 @@ beforeEach(() => {
   setLocale('en', false);
   h.me = { userId: 'bob', accountKeyId: 'KEY-BOB' };
   h.view = sandbox();
-  for (const fn of [...Object.values(h.actions), h.git, h.saveToken, h.confirm]) fn.mockClear();
+  for (const fn of [...Object.values(h.actions), h.git, h.saveToken, h.confirm, h.importKey]) fn.mockClear();
 });
 
 const show = (context: 'org' | 'device' = 'device') => render(<MemoryRouter><SandboxPanel sandboxId="SBX" context={context} /></MemoryRouter>);
@@ -154,4 +156,73 @@ it('a name only from a history that verifies; otherwise "a previous assignee"', 
   expect(await screen.findByTestId('sandbox-workspace-inherited')).toHaveTextContent('inherited from a previous assignee.');
   h.actions.provisionedSandbox.mockResolvedValue(null);
   h.actions.verifiedHead.mockResolvedValue({} as never);
+});
+
+const openImport = async () => {
+  show();
+  await screen.findByTestId('sandbox-git-live');
+  fireEvent.click(screen.getByRole('button', { name: 'Import SSH key…' }));
+  const window = await screen.findByRole('dialog', { name: 'Import SSH key' });
+  const field = within(window).getByLabelText('Private key');
+  expect(field).toHaveAttribute('autocomplete', 'off');
+  expect(field).toHaveAttribute('spellcheck', 'false');
+  return { window, field };
+};
+
+it('Import SSH key… sends the pasted key only through the encrypted import call, then clears it', async () => {
+  const { window, field } = await openImport();
+  expect(window).toHaveTextContent('Sent only over the encrypted device channel');
+  const key = fakeOpenSshKey('ssh-rsa');
+  const loads = h.git.mock.calls.length;
+  fireEvent.change(field, { target: { value: key } });
+  fireEvent.click(within(window).getByRole('button', { name: 'Import' }));
+  // No id_rsa yet: nothing to replace, so no question.
+  await waitFor(() => expect(h.importKey).toHaveBeenCalledWith('dev-sbx', key, false));
+  expect(h.confirm).not.toHaveBeenCalled();
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Import SSH key' })).toBeNull());
+  expect(screen.getByText('Key imported.')).toHaveAttribute('role', 'status');
+  await waitFor(() => expect(h.git.mock.calls.length).toBeGreaterThan(loads));
+  // Opened again, the window starts empty.
+  fireEvent.click(screen.getByRole('button', { name: 'Import SSH key…' }));
+  expect(within(await screen.findByRole('dialog', { name: 'Import SSH key' })).getByLabelText('Private key')).toHaveValue('');
+});
+
+it('replacing a key of the same type asks first, naming the key it replaces', async () => {
+  const { window, field } = await openImport();
+  const key = fakeOpenSshKey('ssh-ed25519');
+  fireEvent.change(field, { target: { value: key } });
+  h.confirm.mockResolvedValueOnce(false);
+  fireEvent.click(within(window).getByRole('button', { name: 'Import' }));
+  await waitFor(() => expect(h.confirm).toHaveBeenCalledTimes(1));
+  expect(h.confirm.mock.calls[0]![0]).toMatchObject({ title: 'Replace the SSH key?', tone: 'danger', confirmLabel: 'Replace' });
+  expect(h.confirm.mock.calls[0]![0].description).toContain('~/.ssh/id_ed25519 (SHA256:abc)');
+  // Declined: nothing is sent and the key stays in the field.
+  expect(h.importKey).not.toHaveBeenCalled();
+  expect(field).toHaveValue(key);
+  fireEvent.click(within(window).getByRole('button', { name: 'Import' }));
+  await waitFor(() => expect(h.importKey).toHaveBeenCalledWith('dev-sbx', key, true));
+});
+
+it('a key the window cannot tell: the device says one exists, it asks, then replaces', async () => {
+  const { window, field } = await openImport();
+  const key = '-----BEGIN OPENSSH PRIVATE KEY-----\nunreadable\n-----END OPENSSH PRIVATE KEY-----';
+  h.importKey.mockRejectedValueOnce(Object.assign(new Error('exists'), { code: 'ssh_key_exists' }));
+  fireEvent.change(field, { target: { value: key } });
+  fireEvent.click(within(window).getByRole('button', { name: 'Import' }));
+  await waitFor(() => expect(h.importKey).toHaveBeenCalledTimes(2));
+  expect(h.importKey.mock.calls.map((c) => c[2])).toEqual([false, true]);
+  expect(h.confirm.mock.calls[0]![0].description).toMatch(/replaces the existing key of the same type/);
+});
+
+it('closing with a pasted key asks before discarding it', async () => {
+  const { window, field } = await openImport();
+  fireEvent.change(field, { target: { value: fakeOpenSshKey('ssh-ed25519') } });
+  h.confirm.mockResolvedValueOnce(false);
+  fireEvent.click(within(window).getByRole('button', { name: 'Cancel' }));
+  await waitFor(() => expect(h.confirm).toHaveBeenCalledTimes(1));
+  expect(h.confirm.mock.calls[0]![0]).toMatchObject({ title: 'Discard the pasted key?' });
+  expect(screen.getByRole('dialog', { name: 'Import SSH key' })).toBeInTheDocument();
+  fireEvent.click(within(window).getByRole('button', { name: 'Cancel' }));
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Import SSH key' })).toBeNull());
+  expect(h.importKey).not.toHaveBeenCalled();
 });

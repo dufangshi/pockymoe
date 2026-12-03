@@ -1,7 +1,8 @@
 // One org sandbox (docs/sandboxes.md#web, design §6): its state and lifecycle,
-// its assignment, its harness sign-ins and its git state. The same component
-// serves an org admin (`/desktop/orgs/:orgId/sandboxes/:sandboxId`) and the
-// assignee (the Sandbox tab of the device's own page). Admins see only the
+// its assignment, its harness sign-ins and its git state (the shared
+// `DeviceSetupPanel`). The same component serves an org admin
+// (`/desktop/orgs/:orgId/sandboxes/:sandboxId`) and the assignee (the Sandbox
+// tab of the device's own page). Admins see only the
 // coarse status the sandbox reports; the assignee gets the controls.
 import { ErrorMark, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -10,9 +11,8 @@ import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { DeviceStateMark } from '../DeviceStateMark';
 import { DeviceProjectsPanel } from '../projects/DeviceProjectsPanel';
-import { HarnessSignInDialog } from '../HarnessSignInDialog';
+import { DeviceSetupPanel, SetupSection, type DeviceSetupAccess } from '../deviceSetup/DeviceSetupPanel';
 import { LimitChips } from '../environments/ui';
-import { agentDisplayName } from '@pockymoe/thread-ui';
 import { currentAccount } from '../../lib/accountVault';
 import { fetchRelaySession } from '../../lib/api';
 import { devicePageHref } from '../../lib/devicesRoute';
@@ -24,7 +24,7 @@ import {
 } from '../../lib/sandboxActions';
 import { SANDBOXES_CHANGED, sandboxApi, sandboxErrorText, type OrgProvisioner, type ProvisionedSandbox, type SandboxAuditItem, type SandboxView } from '../../lib/sandboxApi';
 import { ReassignDialog } from './SandboxDialogs';
-import { SandboxGitSection, GitSummary } from './SandboxGitSection';
+import { GitSummary } from './SandboxGitSection';
 import { SandboxNotice, SandboxStateMark, sandboxState, sizeLabel } from './parts';
 
 export interface SandboxData {
@@ -93,13 +93,6 @@ function useProvisioned(data: SandboxData | null) {
   return { held, inheritedFrom };
 }
 
-function Section({ title, children, testId }: { title: string; children: ReactNode; testId?: string }) {
-  return <section className="sandbox-section" aria-label={title} data-testid={testId}>
-    <h3 className="sandbox-section-head">{title}</h3>
-    {children}
-  </section>;
-}
-
 function Fact({ label, children }: { label: string; children: ReactNode }) {
   return <div className="sandbox-fact"><dt>{label}</dt><dd>{children}</dd></div>;
 }
@@ -156,7 +149,6 @@ export function SandboxPanel({ sandboxId, context }: { sandboxId: string; contex
   const [actionError, setActionError] = useState<string>();
   const [notice, setNotice] = useState<string | null>(null);
   const [reassigning, setReassigning] = useState(false);
-  const [signingIn, setSigningIn] = useState<string | null>(null);
   if (!data) return error ? <p className="orgs-note">{translate('sandboxes.unavailable')}<ErrorMark message={error} onRetry={reload} /></p>
     : <div className="product-skeleton h-40 w-full" role="status" aria-busy="true" />;
   const { view, provisioner, admin, assignee } = data;
@@ -194,6 +186,10 @@ export function SandboxPanel({ sandboxId, context }: { sandboxId: string; contex
   const setup = needsSetup(view, data.me);
   const spec = view.record?.spec ?? null;
   const harnesses = view.status?.harnesses ?? [];
+  // Only the assignee signs in and changes git, with their own accounts; admins see the state.
+  const setupAccess: DeviceSetupAccess = assignee && !ended
+    ? view.online && view.enrolled ? { kind: 'live' } : { kind: 'blocked', reason: translate(!view.enrolled ? 'sandboxes.needsSetupFirst' : 'sandboxes.sandboxOffline') }
+    : { kind: 'readOnly', ...(!assignee ? { hint: translate('sandboxes.signInsAdminHint') } : {}), gitSummary: <GitSummary status={view.status} /> };
 
   return <div className="sandbox-panel" data-testid="sandbox-panel" data-role={admin && assignee ? 'both' : admin ? 'admin' : assignee ? 'assignee' : 'viewer'} data-sandbox={view.name}>
     {setup ? <SandboxNotice tone="warn" testId="sandbox-setup-notice" action={<FinishSetupButton data={data} onDone={reload} />}>
@@ -206,7 +202,7 @@ export function SandboxPanel({ sandboxId, context }: { sandboxId: string; contex
     {missingOnP ? <SandboxNotice tone="warn" testId="sandbox-missing-on-provisioner" action={<button type="button" className="relay-button-secondary min-h-9 px-3 text-xs" disabled={!!busy} onClick={() => run('send', () => sendToProvisioner(view, provisioner))}>{translate('sandboxes.sendToProvisioner')}</button>}>
       {translate('sandboxes.missingOnProvisioner')}</SandboxNotice> : null}
 
-    <Section title={translate('sandboxes.sectionState')} testId="sandbox-state">
+    <SetupSection title={translate('sandboxes.sectionState')} testId="sandbox-state">
       <div className="sandbox-state-row">
         <SandboxStateMark view={view} />
         <DeviceStateMark state={view.online ? 'online' : 'offline'} />
@@ -237,9 +233,9 @@ export function SandboxPanel({ sandboxId, context }: { sandboxId: string; contex
       </div> : null}
       {actionError ? <p className="sandbox-error"><ErrorMark message={actionError} /></p> : null}
       {notice ? <p className="orgs-muted" role="status">{notice}</p> : null}
-    </Section>
+    </SetupSection>
 
-    <Section title={translate('sandboxes.sectionAssignment')} testId="sandbox-assignment">
+    <SetupSection title={translate('sandboxes.sectionAssignment')} testId="sandbox-assignment">
       <dl className="sandbox-facts">
         <Fact label={translate('sandboxes.assignee')}>{view.assignee ? <>{view.assignee.username}{view.assignee.userId === data.me.userId ? <span className="orgs-you">{translate('orgs.you')}</span> : null}</> : translate('sandboxes.unassigned')}</Fact>
         {admin ? <Fact label={translate('sandboxes.createdBy')}>{data.members.find((m) => m.userId === view.createdByUserId)?.username ?? translate('orgs.someone')}</Fact> : null}
@@ -254,35 +250,15 @@ export function SandboxPanel({ sandboxId, context }: { sandboxId: string; contex
       {admin && data.audit.length ? <details className="sandbox-activity"><summary className="settings-summary">{translate('sandboxes.activity')}</summary>
         <ul className="orgs-audit">{data.audit.slice(0, 20).map((item) => <li key={item.id}><time dateTime={item.at}>{new Date(item.at).toLocaleString()}</time><span>{auditText(item)}</span></li>)}</ul>
       </details> : null}
-    </Section>
+    </SetupSection>
 
     {/* The assignee approves project members here (access above read always needs it on a sandbox). */}
     {assignee && !ended && context === 'device' ? <div className="sandbox-section sandbox-projects-section"><DeviceProjectsPanel device={{ id: view.deviceId, name: view.name, connected: view.online }} sandbox /></div> : null}
 
-    <Section title={translate('sandboxes.sectionSignIns')} testId="sandbox-signins">
-      {!harnesses.length ? <p className="orgs-muted">{translate(view.status ? 'sandboxes.noHarnesses' : 'sandboxes.statusUnknown')}</p>
-        : <ul className="sandbox-list">{harnesses.map((h) => <li key={h.id} className="sandbox-list-row" data-harness={h.id} data-sign-in={h.signIn}>
-          <span className="sandbox-list-name">{agentDisplayName(h.id)}</span>
-          <span className="sandbox-signin" data-state={h.signIn}>{translate(h.signIn === 'signedIn' ? 'sandboxes.signedIn' : h.signIn === 'needed' ? 'sandboxes.signInNeeded' : 'sandboxes.signInUnknown')}</span>
-          {/* Only the assignee signs in, with their own accounts; admins see the state. */}
-          {assignee && !ended && view.online && view.enrolled ? <button type="button" className={h.signIn === 'needed' ? 'relay-button-primary min-h-9 px-3 text-xs' : 'relay-button-secondary min-h-9 px-3 text-xs'}
-            onClick={() => setSigningIn(h.id)}>{translate('sandboxes.signIn')}</button> : null}
-        </li>)}</ul>}
-      {/* Signing in needs the sandbox running and set up: one line for the whole list (ui-principles §11). */}
-      {assignee && !ended && harnesses.length && (!view.online || !view.enrolled) ? <p className="orgs-muted">{translate(!view.enrolled ? 'sandboxes.needsSetupFirst' : 'sandboxes.sandboxOffline')}</p> : null}
-      {!assignee ? <p className="settings-hint">{translate('sandboxes.signInsAdminHint')}</p> : null}
-    </Section>
-
-    <Section title={translate('sandboxes.sectionGit')} testId="sandbox-git">
-      {assignee && !ended
-        ? view.online && view.enrolled ? <SandboxGitSection deviceId={view.deviceId} onSignIn={() => setSigningIn('github-cli')} /> : <p className="orgs-muted">{translate(!view.enrolled ? 'sandboxes.needsSetupFirst' : 'sandboxes.sandboxOffline')}</p>
-        : <GitSummary status={view.status} />}
-    </Section>
+    <DeviceSetupPanel deviceId={view.deviceId} harnesses={view.status ? harnesses : null} access={setupAccess} onSignInClosed={reload} />
 
     <p className="settings-note sandbox-authority" data-testid="sandbox-authority"><Box size={14} aria-hidden />{translate('sandboxes.localAuthority')}</p>
 
     {reassigning ? <ReassignDialog data={data} onClose={(changed) => { setReassigning(false); if (changed) reload(); }} /> : null}
-    {signingIn ? <HarnessSignInDialog deviceId={view.deviceId} agentId={signingIn} name={signingIn === 'github-cli' ? translate('sandboxes.githubCli') : agentDisplayName(signingIn)}
-      onClose={() => { setSigningIn(null); reload(); }} /> : null}
   </div>;
 }
