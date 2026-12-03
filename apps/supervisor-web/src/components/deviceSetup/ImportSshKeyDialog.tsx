@@ -1,15 +1,16 @@
 // Import an existing SSH private key (docs/source-control.md#git-identity-keys-and-sign-in).
 // The key is pasted or read from a file, sent only through the encrypted device
 // channel (`api.importSshKey`), and kept only in this window's state: cleared on
-// success, on close and when the window goes away. Replacing a key of the same
-// type asks first, naming the key it replaces.
+// success, on close and when the window goes away. It is always sent without
+// `replace` first: only when the device answers that a key of that type exists
+// (`ssh_key_exists`, naming the file in `details.name`) does the window ask,
+// naming that key, and then replace it. Nothing is guessed from the pasted text.
 import { ErrorMark, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { FileUp } from 'lucide-react';
 import { useId, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import type { DeviceSetupApi, GitStateSshKey } from '../../lib/gitStateApi';
 import { errorCodeOf, sandboxErrorText } from '../../lib/sandboxApi';
-import { privateKeyFileName } from '../../lib/sshKeyImport';
 import { FormDialog } from '../FormDialog';
 import '../sandboxes/sandboxes.css';
 
@@ -24,6 +25,14 @@ export function importErrorText(error: unknown) {
   const code = errorCodeOf(error);
   if (status === 405 || (status === 404 && (!code || code === 'not_found'))) return translate('sandboxes.importKeyUpdateDevice');
   return sandboxErrorText(error);
+}
+
+/** A key type as people say it: ed25519, ECDSA, RSA. */
+function keyTypeLabel(type: string) {
+  if (type === 'ssh-ed25519') return 'ed25519';
+  if (type === 'ssh-rsa') return 'RSA';
+  if (type.startsWith('ecdsa-')) return 'ECDSA';
+  return type;
 }
 
 /** The largest file read as a key; the device refuses more than this too. */
@@ -52,12 +61,13 @@ export function ImportSshKeyDialog({ deviceId, api, keys, onClose }: {
     onClose(imported);
   };
 
-  const confirmReplace = (name: string | null) => {
-    const existing = name ? keys.find((k) => k.path?.endsWith(`/${name}.pub`)) : undefined;
+  /** Ask before replacing the key the device named (`details.name`), or a generic question without a name. */
+  const confirmReplace = (name: unknown) => {
+    const existing = typeof name === 'string' && /^id_[a-z0-9]+$/.test(name) ? keys.find((k) => k.path?.endsWith(`/${name}.pub`)) : undefined;
     return confirmAsync({
       title: translate('sandboxes.replaceKeyTitle'),
-      description: name && existing
-        ? translate('sandboxes.importReplaceBody', { name, fingerprint: existing.fingerprint })
+      description: existing
+        ? translate('sandboxes.importReplaceBody', { type: keyTypeLabel(existing.type), name: name as string, fingerprint: existing.fingerprint })
         : translate('sandboxes.importReplaceBodyUnknown'),
       confirmLabel: translate('sandboxes.replaceKey'),
       tone: 'danger',
@@ -67,17 +77,14 @@ export function ImportSshKeyDialog({ deviceId, api, keys, onClose }: {
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (!key.trim() || busy) return;
-    const name = privateKeyFileName(key);
-    const replace = !!name && keys.some((k) => k.path?.endsWith(`/${name}.pub`));
-    if (replace && !await confirmReplace(name)) return;
     setBusy(true); setError(undefined);
     try {
-      try { await api.importSshKey(deviceId, key, replace); }
+      try { await api.importSshKey(deviceId, key, false); }
       catch (e) {
-        // A type this window could not tell: the device says it exists; ask, then replace.
-        if (replace || errorCodeOf(e) !== 'ssh_key_exists') throw e;
+        if (errorCodeOf(e) !== 'ssh_key_exists') throw e;
         setBusy(false);
-        if (!await confirmReplace(null)) return;
+        const details = (e as { payload?: { details?: Record<string, unknown> } }).payload?.details;
+        if (!await confirmReplace(details?.name)) return;
         setBusy(true);
         await api.importSshKey(deviceId, key, true);
       }

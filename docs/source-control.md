@@ -255,8 +255,14 @@ GitHub CLI sign-in terminal, so they act on the account gh saved;
   The pair is generated in a staging directory beside it. Without `replace` it
   is hard-linked into place, which never overwrites: an existing key, or one that
   appears meanwhile, is refused with `ssh_key_exists`. With `replace` the old pair
-  is moved to a backup until both new files are in place and is put back if a
-  move fails. The key has no passphrase, so agents can use it; add the public
+  is moved aside until both new files are in place and is put back if a move
+  fails; once the new pair is in place, the old one is kept as
+  `~/.ssh/id_ed25519.pockymoe-old` and `id_ed25519.pub.pockymoe-old` (`0600`),
+  replacing an older backup. Backups are not listed as keys and ssh does not
+  use them. Staging directories (`.pockymoe-keygen-*`, `.pockymoe-import-*`)
+  that a crash left in `~/.ssh` are removed at startup and before each
+  generate or import: only real directories owned by the Supervisor's user,
+  never through a symlink. The key has no passphrase, so agents can use it; add the public
   key to the host as a user or deploy key.
 - **Imported SSH key.** `POST /api/source-control/ssh-key/import {privateKey,
   replace?}` installs an existing private key. It travels like the pasted token
@@ -274,13 +280,17 @@ GitHub CLI sign-in terminal, so they act on the account gh saved;
     its public half there. The staging directory is removed on every path.
   - **Installed** at the standard name for its type, `~/.ssh/id_ed25519`,
     `id_ecdsa` or `id_rsa`, with the derived `.pub`, exactly like a generated
-    key: without `replace` a key of that name is refused with `ssh_key_exists`;
-    with `replace` the old pair is backed up until both new files are in place.
+    key: without `replace` a key of that name is refused with `ssh_key_exists`
+    (`details.name` names the file); with `replace` the old pair is kept as
+    `<name>.pockymoe-old` and `<name>.pub.pockymoe-old`, as for a generated
+    key (above).
   - **Never echoed.** The answer is the public half (as for a generated key).
     Errors do not quote the key or ssh-keygen's output; the request body is not
     logged, and the device overwrites its copy of the key once it has used it.
-  - The Web's **Import SSH key…** window (the device's setup panel) names the
-    key it would replace and asks before sending `replace`.
+  - The Web's **Import SSH key…** window (the device's setup panel) always
+    sends without `replace` first; only after `ssh_key_exists` does it ask,
+    naming the file the device named, and then send `replace`. It does not
+    guess the type from the pasted text.
     A device whose Supervisor predates the route answers 404 or 405; the window
     then says to update the device to import keys.
 - **State.** `GET /api/source-control/git-state` returns `identity`,

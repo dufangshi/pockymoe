@@ -61,8 +61,11 @@ fn git_err(error: anyhow::Error) -> ApiErr {
         Some(e @ GitStateError::KeyPassphrase) => {
             err(StatusCode::BAD_REQUEST, "ssh_key_passphrase", e.to_string())
         }
-        Some(e @ GitStateError::KeyExists(_)) => {
+        Some(e @ GitStateError::KeyExists(name)) => {
+            // `details.name`: the file under ~/.ssh the device would replace,
+            // so a confirmation names what the device decided, not a guess.
             err(StatusCode::CONFLICT, "ssh_key_exists", e.to_string())
+                .with_details(serde_json::json!({ "name": name }))
         }
         Some(e @ GitStateError::NotInstalled(_)) => {
             err(StatusCode::CONFLICT, "not_installed", e.to_string())

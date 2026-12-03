@@ -148,10 +148,20 @@ async fn an_ssh_key_is_generated_once_shows_only_its_public_half_and_is_replaced
         .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(
         names,
-        ["id_ed25519", "id_ed25519.pub"]
-            .map(String::from)
-            .into_iter()
-            .collect()
+        [
+            "id_ed25519",
+            "id_ed25519.pub",
+            "id_ed25519.pockymoe-old",
+            "id_ed25519.pub.pockymoe-old"
+        ]
+        .map(String::from)
+        .into_iter()
+        .collect()
+    );
+    // The replaced pair is kept beside it, private.
+    assert_eq!(
+        std::fs::read_to_string(tools.home.join(".ssh/id_ed25519.pockymoe-old")).unwrap(),
+        private_text
     );
 
     let listed = state.git_state().await.unwrap();
@@ -487,6 +497,74 @@ fn installing_never_clobbers_and_a_failed_replace_restores_the_old_pair() {
     install_replacing(&backup, &staged, &private, &staged_public, &public).unwrap();
     assert_eq!(std::fs::read_to_string(&private).unwrap(), "new");
     assert_eq!(std::fs::read_to_string(&public).unwrap(), "new pub");
+    // The old pair is kept as `<name>.pockymoe-old`, 0600.
+    let kept = dir.path().join("key.pockymoe-old");
+    let kept_public = dir.path().join("key.pub.pockymoe-old");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(&kept_public).unwrap(), "old pub");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&kept), mode(&kept_public)), (0o600, 0o600));
+    }
+    // A later replace overwrites that backup with the pair it replaces.
+    std::fs::write(&staged, "newer").unwrap();
+    std::fs::write(&staged_public, "newer pub").unwrap();
+    install_replacing(&backup, &staged, &private, &staged_public, &public).unwrap();
+    assert_eq!(std::fs::read_to_string(&private).unwrap(), "newer");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "new");
+    assert_eq!(std::fs::read_to_string(&kept_public).unwrap(), "new pub");
+}
+
+#[cfg(unix)]
+#[test]
+fn stale_staging_directories_are_swept_but_not_links_files_or_others() {
+    let dir = tempfile::tempdir().unwrap();
+    let ssh = dir.path().join(".ssh");
+    std::fs::create_dir_all(ssh.join(".pockymoe-import-abc")).unwrap();
+    std::fs::write(ssh.join(".pockymoe-import-abc/key"), "secret").unwrap();
+    std::fs::create_dir_all(ssh.join(".pockymoe-keygen-xyz")).unwrap();
+    // A link with the prefix to a directory elsewhere: neither it nor its target goes.
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep"), "keep").unwrap();
+    std::os::unix::fs::symlink(&outside, ssh.join(".pockymoe-import-link")).unwrap();
+    std::fs::write(ssh.join(".pockymoe-import-file"), "file").unwrap();
+    std::fs::create_dir_all(ssh.join("other")).unwrap();
+    sweep_staging(&ssh);
+    let left = std::fs::read_dir(&ssh)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        left,
+        [".pockymoe-import-file", ".pockymoe-import-link", "other"]
+            .map(String::from)
+            .into_iter()
+            .collect()
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep")).unwrap(),
+        "keep"
+    );
+    // A missing directory is not an error.
+    sweep_staging(&dir.path().join("missing"));
+}
+
+#[tokio::test]
+async fn generating_or_starting_up_sweeps_a_crashed_staging_directory() {
+    let (_dir, state, tools) = fixture();
+    let stale = tools.home.join(".ssh/.pockymoe-import-crashed");
+    std::fs::create_dir_all(&stale).unwrap();
+    state.sweep_ssh_staging().await;
+    assert!(!stale.exists());
+    if crate::acp::resolve_executable("ssh-keygen").is_none() {
+        return;
+    }
+    std::fs::create_dir_all(&stale).unwrap();
+    state.generate_ssh_key(None, false).await.unwrap();
+    assert!(!stale.exists());
 }
 
 /// A fresh key made by ssh-keygen in `dir`: its private text. `extra` adds
@@ -580,11 +658,23 @@ async fn an_imported_ed25519_key_is_installed_once_and_replaced_only_on_request(
     assert_eq!(std::fs::read_to_string(&private).unwrap(), second);
     assert_eq!(
         ssh_entries(&tools),
-        ["id_ed25519", "id_ed25519.pub"]
-            .map(String::from)
-            .into_iter()
-            .collect()
+        [
+            "id_ed25519",
+            "id_ed25519.pub",
+            "id_ed25519.pockymoe-old",
+            "id_ed25519.pub.pockymoe-old"
+        ]
+        .map(String::from)
+        .into_iter()
+        .collect()
     );
+    assert_eq!(
+        std::fs::read_to_string(tools.home.join(".ssh/id_ed25519.pockymoe-old")).unwrap(),
+        first
+    );
+    // The backup is not offered as a key.
+    let listed = state.git_state().await.unwrap();
+    assert_eq!(listed["sshKeys"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]

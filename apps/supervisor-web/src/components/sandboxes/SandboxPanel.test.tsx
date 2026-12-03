@@ -187,31 +187,45 @@ it('Import SSH key… sends the pasted key only through the encrypted import cal
   expect(within(await screen.findByRole('dialog', { name: 'Import SSH key' })).getByLabelText('Private key')).toHaveValue('');
 });
 
-it('replacing a key of the same type asks first, naming the key it replaces', async () => {
+const exists = (name?: string) => Object.assign(new Error('exists'), { code: 'ssh_key_exists', payload: { code: 'ssh_key_exists', ...(name ? { details: { name } } : {}) } });
+
+it('replacing asks only after the device says a key exists, naming the key the device named', async () => {
   const { window, field } = await openImport();
   const key = fakeOpenSshKey('ssh-ed25519');
   fireEvent.change(field, { target: { value: key } });
+  h.importKey.mockRejectedValueOnce(exists('id_ed25519'));
   h.confirm.mockResolvedValueOnce(false);
   fireEvent.click(within(window).getByRole('button', { name: 'Import' }));
   await waitFor(() => expect(h.confirm).toHaveBeenCalledTimes(1));
+  // The first send never asks to replace: nothing is guessed from the pasted text.
+  expect(h.importKey.mock.calls[0]![2]).toBe(false);
   expect(h.confirm.mock.calls[0]![0]).toMatchObject({ title: 'Replace the SSH key?', tone: 'danger', confirmLabel: 'Replace' });
-  expect(h.confirm.mock.calls[0]![0].description).toContain('~/.ssh/id_ed25519 (SHA256:abc)');
-  // Declined: nothing is sent and the key stays in the field.
-  expect(h.importKey).not.toHaveBeenCalled();
+  const description = h.confirm.mock.calls[0]![0].description;
+  expect(description).toContain('the existing ed25519 key ~/.ssh/id_ed25519 (SHA256:abc)');
+  expect(description).toContain('.pockymoe-old');
+  // Declined: nothing more is sent and the key stays in the field.
+  expect(h.importKey).toHaveBeenCalledTimes(1);
   expect(field).toHaveValue(key);
+  h.importKey.mockRejectedValueOnce(exists('id_ed25519'));
   fireEvent.click(within(window).getByRole('button', { name: 'Import' }));
-  await waitFor(() => expect(h.importKey).toHaveBeenCalledWith('dev-sbx', key, true));
+  await waitFor(() => expect(h.importKey).toHaveBeenCalledTimes(3));
+  expect(h.importKey.mock.calls[2]).toEqual(['dev-sbx', key, true]);
 });
 
-it('a key the window cannot tell: the device says one exists, it asks, then replaces', async () => {
-  const { window, field } = await openImport();
-  const key = '-----BEGIN OPENSSH PRIVATE KEY-----\nunreadable\n-----END OPENSSH PRIVATE KEY-----';
-  h.importKey.mockRejectedValueOnce(Object.assign(new Error('exists'), { code: 'ssh_key_exists' }));
-  fireEvent.change(field, { target: { value: key } });
-  fireEvent.click(within(window).getByRole('button', { name: 'Import' }));
-  await waitFor(() => expect(h.importKey).toHaveBeenCalledTimes(2));
-  expect(h.importKey.mock.calls.map((c) => c[2])).toEqual([false, true]);
-  expect(h.confirm.mock.calls[0]![0].description).toMatch(/replaces the existing key of the same type/);
+it('a key named by the device that this page does not list gets the generic question', async () => {
+  for (const reply of [exists(), exists('id_rsa'), exists('../../etc/x')]) {
+    cleanup();
+    h.importKey.mockClear(); h.confirm.mockClear();
+    const { window, field } = await openImport();
+    h.importKey.mockRejectedValueOnce(reply);
+    fireEvent.change(field, { target: { value: fakeOpenSshKey('ssh-ed25519') } });
+    fireEvent.click(within(window).getByRole('button', { name: 'Import' }));
+    await waitFor(() => expect(h.importKey).toHaveBeenCalledTimes(2));
+    expect(h.importKey.mock.calls.map((c) => c[2])).toEqual([false, true]);
+    const description = h.confirm.mock.calls[0]![0].description;
+    expect(description).toMatch(/replaces the existing key of its type/);
+    expect(description).not.toMatch(/id_|SHA256/);
+  }
 });
 
 it('closing with a pasted key asks before discarding it', async () => {

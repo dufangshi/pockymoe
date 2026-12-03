@@ -27,6 +27,12 @@ pub const GITHUB_CLI_SIGN_IN_ARGS: [&str; 5] =
 const SSH_KEY: &str = ".ssh/id_ed25519";
 /// The most an imported private key may be (an RSA 16384-bit key is ~13 KiB).
 pub const MAX_IMPORTED_KEY_BYTES: usize = 16 * 1024;
+/// Name prefixes of the staging directories generate and import make in
+/// `~/.ssh`; one left by a crash is removed (`sweep_staging`).
+const STAGING_PREFIXES: [&str; 2] = [".pockymoe-keygen-", ".pockymoe-import-"];
+/// Suffix of the pair a replace keeps (`id_ed25519.pockymoe-old`,
+/// `id_ed25519.pub.pockymoe-old`); the next replace overwrites it.
+pub const BACKUP_SUFFIX: &str = ".pockymoe-old";
 /// The smallest RSA key an import accepts.
 const MIN_RSA_BITS: u32 = 2048;
 /// Bounds on what the aggregate reads.
@@ -350,6 +356,11 @@ impl Supervisor {
             .clone()
             .unwrap_or_else(GitTools::system)
     }
+    /// At startup: remove staging directories a crash left in `~/.ssh`.
+    pub async fn sweep_ssh_staging(&self) {
+        let _write = self.git_state.writes.lock().await;
+        sweep_staging(&self.git_tools().home.join(".ssh"));
+    }
     /// Point the git-state routes at another HOME and `gh` (tests, embedders).
     pub fn set_git_tools(&self, tools: GitTools) {
         *self.git_tools.write().unwrap() = Some(tools);
@@ -505,7 +516,7 @@ impl Supervisor {
         };
         let directory = ssh_directory(&private)?;
         let staging = tempfile::Builder::new()
-            .prefix(".pockymoe-keygen-")
+            .prefix(STAGING_PREFIXES[0])
             .tempdir_in(&directory)?;
         let staged = staging.path().join("id_ed25519");
         let staged_public = staged.with_extension("pub");
@@ -552,7 +563,7 @@ impl Supervisor {
         let probe = tools.home.join(".ssh/id_ed25519");
         let directory = ssh_directory(&probe).inspect_err(|_| wipe(&mut text))?;
         let staging = tempfile::Builder::new()
-            .prefix(".pockymoe-import-")
+            .prefix(STAGING_PREFIXES[1])
             .tempdir_in(&directory)
             .inspect_err(|_| wipe(&mut text))?;
         let staged = staging.path().join("key");
@@ -798,7 +809,9 @@ fn saved_tokens(state: &Supervisor) -> Result<Vec<Value>> {
         .collect())
 }
 
-/// `~/.ssh` (the parent of `private`), created `0700`.
+/// `~/.ssh` (the parent of `private`), created `0700`, without staging
+/// directories left by an earlier run (callers hold the write gate, so no
+/// other generate or import is staging meanwhile).
 fn ssh_directory(private: &Path) -> Result<PathBuf> {
     let directory = private.parent().unwrap().to_path_buf();
     std::fs::create_dir_all(&directory)?;
@@ -807,7 +820,42 @@ fn ssh_directory(private: &Path) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
     }
+    sweep_staging(&directory);
     Ok(directory)
+}
+
+/// Remove the staging directories (`STAGING_PREFIXES`) directly in `ssh`:
+/// only real directories (a symlink is left alone, and `remove_dir_all` does
+/// not follow links inside) owned by this process's user. Best effort.
+pub fn sweep_staging(ssh: &Path) {
+    let Ok(entries) = std::fs::read_dir(ssh) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !STAGING_PREFIXES.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if meta.uid() != unsafe { libc::geteuid() } {
+                continue;
+            }
+        }
+        if let Err(error) = std::fs::remove_dir_all(&path) {
+            tracing::warn!(path = %path.display(), %error, "could not remove an SSH key staging directory");
+        }
+    }
 }
 
 const PRIVATE_KEY_HEADERS: [&str; 3] = [
@@ -913,7 +961,9 @@ fn install_new(staged: &Path, private: &Path, staged_public: &Path, public: &Pat
 }
 
 /// Replace the pair, keeping the old one in `backup` until both new files are
-/// in place; a failed move puts the old pair back.
+/// in place; a failed move puts the old pair back. Afterwards the old pair
+/// stays beside the new one as `<name>.pockymoe-old` and
+/// `<name>.pub.pockymoe-old` (`0600`, replacing an older backup).
 fn install_replacing(
     backup: &Path,
     staged: &Path,
@@ -948,6 +998,26 @@ fn install_replacing(
             let _ = std::fs::rename(&old_public, public);
         }
         return Err(error.into());
+    }
+    for (had, old, kept) in [
+        (had_private, &old_private, private),
+        (had_public, &old_public, public),
+    ] {
+        if !had {
+            continue;
+        }
+        let mut name = kept.file_name().unwrap_or_default().to_os_string();
+        name.push(BACKUP_SUFFIX);
+        let kept = kept.with_file_name(name);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(old, std::fs::Permissions::from_mode(0o600));
+        }
+        // The new key is in place; a backup that cannot be kept is only logged.
+        if let Err(error) = std::fs::rename(old, &kept) {
+            tracing::warn!(path = %kept.display(), %error, "could not keep the replaced SSH key");
+        }
     }
     Ok(())
 }

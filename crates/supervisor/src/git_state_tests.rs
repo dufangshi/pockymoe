@@ -349,6 +349,8 @@ async fn the_owner_imports_a_key_over_the_encrypted_channel_and_it_is_never_echo
         (status, body["code"].as_str()),
         (409, Some("ssh_key_exists"))
     );
+    // The device names the file it would replace.
+    assert_eq!(body["details"]["name"], "id_ed25519");
     assert!(!body.to_string().contains(&secret_line(&second)));
     let (status, replaced) = import(json!({"privateKey": second, "replace": true})).await;
     assert_eq!(status, 200, "{replaced}");
