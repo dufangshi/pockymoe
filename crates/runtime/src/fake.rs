@@ -223,6 +223,9 @@ pub struct FakeRuntime {
     slow_turn: Mutex<Duration>,
     /// Sessions of the `e2e-missing-harness` agent: created, but never loadable.
     unloadable: Mutex<std::collections::HashSet<String>>,
+    /// The fake harness uses no sign-ins, so it runs in any profile unless a
+    /// test turns this off to stand for a runtime that cannot.
+    profile_launch: std::sync::atomic::AtomicBool,
 }
 
 /// The default work time of a long fake prompt, which E2E suites rely on to
@@ -258,7 +261,14 @@ impl FakeRuntime {
             pending: Default::default(),
             slow_turn: Mutex::new(SLOW_TURN),
             unloadable: Default::default(),
+            profile_launch: std::sync::atomic::AtomicBool::new(true),
         }
+    }
+
+    /// Stand for a runtime that cannot launch in a personal profile.
+    pub fn set_profile_launch(&self, supported: bool) {
+        self.profile_launch
+            .store(supported, std::sync::atomic::Ordering::SeqCst);
     }
 
     async fn controlled_turn(
@@ -515,6 +525,11 @@ fn emit(
 impl AgentRuntime for FakeRuntime {
     fn provider(&self) -> Provider {
         self.provider
+    }
+
+    fn profile_launch_supported(&self) -> bool {
+        self.profile_launch
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn descriptor(&self) -> AgentBackendDto {

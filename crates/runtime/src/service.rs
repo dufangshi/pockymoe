@@ -343,6 +343,8 @@ pub struct Supervisor {
     pub context_inspection: Arc<crate::context_inspection::InspectionState>,
     pub antigravity_auth: Arc<crate::antigravity_auth::AntigravityAuthState>,
     pub(crate) thread_host: std::sync::OnceLock<Arc<dyn crate::host_hooks::ThreadHost>>,
+    /// Answers whether a person profile's grant is live (`profiles`).
+    pub(crate) profile_authority: std::sync::OnceLock<Arc<dyn crate::profiles::ProfileAuthority>>,
     automation_gate: tokio::sync::Mutex<()>,
     /// Last availability sweep: wake epoch and time (see `automation_tick`).
     automation_sweep: std::sync::Mutex<Option<(i64, std::time::Instant)>>,
@@ -508,6 +510,7 @@ impl Supervisor {
             context_steps: crate::context_steps::ContextSteps::new(&config.database_url),
             local_access: std::sync::RwLock::new(local_access),
             thread_host: Default::default(),
+            profile_authority: Default::default(),
             automation_gate: Default::default(),
             automation_sweep: Default::default(),
             plugins: Default::default(),
@@ -1790,7 +1793,27 @@ impl Supervisor {
         options: crate::interaction::AgentOptions,
         origin: crate::host_hooks::ThreadOrigin,
     ) -> Result<ThreadDto> {
-        self.create_thread_inner(input, options, None, origin).await
+        self.create_thread_inner(input, options, None, origin, None)
+            .await
+    }
+
+    /// A thread a person starts, pinned to `profile` (their user ID when their
+    /// grant gives them their own profile; None for the owner's). The caller
+    /// resolves it from the request's verified identity, never from the body
+    /// (docs/device-profiles.md).
+    pub async fn create_thread_for_profile(
+        &self,
+        input: CreateThreadInput,
+        profile: Option<String>,
+    ) -> Result<ThreadDto> {
+        self.create_thread_inner(
+            input,
+            crate::interaction::AgentOptions::default(),
+            None,
+            crate::host_hooks::ThreadOrigin::Local,
+            profile,
+        )
+        .await
     }
 
     pub async fn create_thread_with_cli_identity(
@@ -1807,6 +1830,7 @@ impl Supervisor {
             crate::interaction::AgentOptions::default(),
             Some(env),
             crate::host_hooks::ThreadOrigin::Local,
+            None,
         )
         .await
     }
@@ -1822,6 +1846,7 @@ impl Supervisor {
             crate::interaction::AgentOptions::default(),
             Some(env),
             crate::host_hooks::ThreadOrigin::Attached { external_id },
+            None,
         )
         .await
     }
@@ -1832,6 +1857,7 @@ impl Supervisor {
         options: crate::interaction::AgentOptions,
         identity: Option<Vec<(String, String)>>,
         origin: crate::host_hooks::ThreadOrigin,
+        profile: Option<String>,
     ) -> Result<ThreadDto> {
         let (approval_mode, sandbox_mode) = match input.approval_mode.as_str() {
             "yolo" => ("yolo", "danger-full-access"),
@@ -1852,6 +1878,28 @@ impl Supervisor {
         if let Some(name) = &options.name {
             self.ensure_agent_name_free(lineage.root.as_deref(), name)?;
         }
+        // A thread runs with its creator's profile: an agent's subthread,
+        // delegate or detached thread with the creating thread's, a person's
+        // with the one their request resolved (docs/device-profiles.md).
+        // The creator's generation too: a thread pinned before its profile was
+        // deleted and created again stays with the old, read-only one.
+        let (profile, profile_generation) = match input
+            .parent_thread_id
+            .as_deref()
+            .or(options.detached_from.as_deref())
+        {
+            Some(creator) => {
+                let creator = self.get_thread(creator)?;
+                (creator.profile_user_id, creator.profile_generation)
+            }
+            None => {
+                let generation = match &profile {
+                    Some(user) => self.profile_record(user)?.map(|saved| saved.generation),
+                    None => None,
+                };
+                (profile, generation)
+            }
+        };
         let provider = input.provider.unwrap_or_else(|| self.default_provider());
         // `acp:codex` picks Codex's ACP adapter; plain `codex` (and no agent,
         // which means Codex) runs natively. The choice is pinned on the thread.
@@ -1885,6 +1933,14 @@ impl Supervisor {
             .try_read()
             .map_err(|_| anyhow!("conflict: Harness maintenance in progress"))?;
         let runtime = self.runtime(provider)?;
+        // Before a session, worktree or environment exists, so a refusal
+        // leaves nothing behind.
+        self.ensure_profile_launch(
+            profile.as_deref(),
+            Some(profile_generation.unwrap_or(0)),
+            provider,
+        )?;
+        self.mark_profile_used(profile.as_deref());
         let id = Uuid::new_v4().to_string();
         let worktree = match &options.worktree {
             Some(branch) => {
@@ -1947,8 +2003,8 @@ impl Supervisor {
                 "INSERT INTO threads(id, workspace_id, provider, agent_id, provider_session_id, source, title, model,
                     reasoning_effort, collaboration_mode, approval_mode, sandbox_mode, status, created_at, updated_at,
                     parent_thread_id, root_thread_id, lineage_depth, agent_name, agent_role, worktree_path, harness_protocol,
-                    created_by_thread_id)
-                 VALUES (?1,?2,?3,?4,?5,'supervisor',?6,?7,?8,'default',?9,?10,'idle',?11,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                    created_by_thread_id, profile_user_id, profile_generation)
+                 VALUES (?1,?2,?3,?4,?5,'supervisor',?6,?7,?8,'default',?9,?10,'idle',?11,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
                 params![
                     id,
                     input.workspace_id,
@@ -1969,6 +2025,8 @@ impl Supervisor {
                     worktree.as_ref().map(|w| w.path.to_string_lossy().into_owned()),
                     harness_protocol,
                     options.detached_from,
+                    profile,
+                    profile.as_ref().and(profile_generation),
                 ],
             )?;
             if let Some(role) = &options.role {
@@ -2319,6 +2377,7 @@ impl Supervisor {
     }
 
     pub fn ensure_prompt_allowed(&self, thread: &ThreadDto) -> Result<()> {
+        self.ensure_thread_profile(thread)?;
         ensure!(
             !self.integration_thread_paused(&thread.id)
                 || (self.thread_host.get().is_some() && thread.closed_at.is_some()),
@@ -3139,6 +3198,9 @@ impl Supervisor {
             !self.integration_thread_paused(&thread.id),
             "conflict: integration binding is detached"
         );
+        // Also for prompts queued before the profile was disabled.
+        self.ensure_thread_profile(&thread)?;
+        self.mark_profile_used(thread.profile_user_id.as_deref());
         // Released only after the turn; the queue drain below takes its own.
         let harness = self.hold_harness(&thread.id).await;
         self.ensure_not_updating()?;
@@ -3232,8 +3294,8 @@ impl Supervisor {
             conn.execute(
                 "INSERT INTO thread_turns(
                    id, thread_id, status, model, reasoning_effort,
-                   display_prompt, started_at, ordinal, pricing_model_key, pricing_tier_key, origin
-                 ) VALUES (?1,?2,'inProgress',?3,?4,?5,?6,?7,?3,?8,?9)",
+                   display_prompt, started_at, ordinal, pricing_model_key, pricing_tier_key, origin, profile_user_id
+                 ) VALUES (?1,?2,'inProgress',?3,?4,?5,?6,?7,?3,?8,?9,?10)",
                 params![
                     turn_id,
                     thread.id,
@@ -3243,7 +3305,8 @@ impl Supervisor {
                     now,
                     ordinal,
                     if thread.fast_mode { "fast" } else { "standard" },
-                    turn_origin
+                    turn_origin,
+                    thread.profile_user_id
                 ],
             )?;
             let mut user_item = ThreadHistoryItemDto {
@@ -3267,6 +3330,11 @@ impl Supervisor {
                 }}
             }
             user_item.extra.insert("origin".into(), json!(origin));
+            // Whose sign-ins the turn ran with, so a reader can tell when the
+            // owner drove a person's thread (docs/device-profiles.md).
+            if let Some(profile) = &thread.profile_user_id {
+                user_item.extra.insert("profileUserId".into(), json!(profile));
+            }
             if let Some(sender) = goal_submission.as_ref().and_then(|g| g.sender.as_ref()) {
                 user_item.extra.insert("sender".into(), serde_json::to_value(sender)?);
             }
@@ -3985,6 +4053,7 @@ impl Supervisor {
         sandbox: Option<String>,
     ) -> Result<ThreadDto> {
         let thread = self.get_thread(id)?;
+        self.ensure_thread_profile(&thread)?;
         let approval = sandbox.as_deref().map(|mode| {
             if mode == "danger-full-access" {
                 "yolo".to_string()
@@ -4255,8 +4324,8 @@ impl Supervisor {
             conn.execute(
                 "INSERT INTO threads(id, workspace_id, provider, agent_id, provider_session_id, source, title, model,
                     reasoning_effort, collaboration_mode, approval_mode, status, created_at, updated_at, sandbox_mode, fast_mode,
-                    harness_protocol)
-                 VALUES (?1,?2,?3,?4,?5,'supervisor',?6,?7,?8,?11,?9,'idle',?10,?10,?12,?13,?14)",
+                    harness_protocol, profile_user_id, profile_generation)
+                 VALUES (?1,?2,?3,?4,?5,'supervisor',?6,?7,?8,?11,?9,'idle',?10,?10,?12,?13,?14,?15,?16)",
                 params![
                     new_id,
                     detail.thread.workspace_id,
@@ -4271,7 +4340,10 @@ impl Supervisor {
                     detail.thread.collaboration_mode,
                     detail.thread.sandbox_mode,
                     detail.thread.fast_mode,
-                    detail.thread.harness_protocol
+                    detail.thread.harness_protocol,
+                    // A fork reloads a session that lives in the source's profile.
+                    detail.thread.profile_user_id,
+                    detail.thread.profile_generation
                 ],
             )?;
             let mut copied_turns = HashMap::new();
@@ -4333,7 +4405,7 @@ impl Supervisor {
                         turn.id
                     ],
                 )?;
-                conn.execute("UPDATE thread_turns SET provider=?2,agent_id=?3 WHERE id=?1",params![new_turn_id,turn.provider.map(Provider::as_str),turn.agent_id])?;
+                conn.execute("UPDATE thread_turns SET provider=?2,agent_id=?3,profile_user_id=(SELECT profile_user_id FROM thread_turns WHERE id=?4) WHERE id=?1",params![new_turn_id,turn.provider.map(Provider::as_str),turn.agent_id,turn.id])?;
                 upsert_legacy_turn_metadata(
                     conn,
                     &new_id,
@@ -4374,6 +4446,7 @@ impl Supervisor {
     pub async fn compact_thread(&self, id: &str) -> Result<ThreadDto> {
         let _harness = self.hold_harness(id).await;
         let thread = self.get_thread(id)?;
+        self.ensure_thread_profile(&thread)?;
         let session = thread
             .provider_session_id
             .clone()
@@ -4509,6 +4582,7 @@ impl Supervisor {
         if objective.as_deref().is_some_and(|s| s.trim().is_empty()) {
             bail!("objective must not be empty");
         }
+        self.ensure_thread_profile(&self.get_thread(id)?)?;
         if token_budget == Some(Some(0)) {
             bail!("tokenBudget must be positive");
         }
@@ -4620,6 +4694,7 @@ impl Supervisor {
     ) -> Result<serde_json::Value> {
         let _harness = self.hold_harness(id).await;
         let thread = self.get_thread(id)?;
+        self.ensure_thread_profile(&thread)?;
         // None until the first prompt when an unsaved first session was released.
         let session = thread.provider_session_id.clone();
         let runtime = self.runtime(thread.provider)?;
@@ -5235,6 +5310,8 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> ThreadDto {
         closed_at: row.get(29).unwrap_or(None),
         created_by_thread_id: row.get(30).unwrap_or(None),
         harness_protocol: None,
+        profile_user_id: row.get(32).unwrap_or(None),
+        profile_generation: row.get(33).unwrap_or(None),
     };
     thread.harness_protocol = harness_protocol(&thread, row.get(31).unwrap_or(None));
     thread
@@ -5442,5 +5519,6 @@ const THREAD_SELECT: &str = "SELECT t.id, t.workspace_id, t.provider, t.agent_id
                         t.summary_text, t.last_error, t.created_at, t.updated_at, t.last_turn_started_at, t.last_turn_completed_at,
                         t.is_pinned, t.context_usage_json, t.parent_thread_id, t.root_thread_id, t.lineage_depth,
                         (SELECT COUNT(*) FROM threads d WHERE d.root_thread_id = t.id),
-                        t.agent_name, t.agent_role, t.worktree_path, t.closed_at, t.created_by_thread_id, t.harness_protocol
+                        t.agent_name, t.agent_role, t.worktree_path, t.closed_at, t.created_by_thread_id, t.harness_protocol,
+                        t.profile_user_id, t.profile_generation
                  FROM threads t";

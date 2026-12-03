@@ -65,6 +65,9 @@ pub fn router(state: AppState) -> Router {
     router_with_treer(state, hub)
 }
 pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::Hub>>) -> Router {
+    if state.set_profile_authority(Arc::new(crate::grants::GrantProfiles)) {
+        crate::profiles::start_release_watch(&state);
+    }
     state.start_interaction_worker();
     crate::mcp::start(&state);
     state.start_source_control_worker();
@@ -106,6 +109,14 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             get(crate::owner_trust::trust_endpoint),
         )
         .route("/api/transport/grants", get(crate::grants::list_endpoint))
+        .route(
+            "/api/transport/profiles",
+            get(crate::profiles::list_endpoint),
+        )
+        .route(
+            "/api/transport/profiles/{userId}",
+            delete(crate::profiles::delete_endpoint),
+        )
         .route(
             "/api/transport/grants/{grantId}",
             put(crate::grants::put_endpoint).delete(crate::grants::delete_endpoint),
@@ -919,6 +930,12 @@ pub(crate) fn map_err(e: anyhow::Error) -> ApiErr {
             StatusCode::FORBIDDEN,
             pockymoe_runtime::host_mode::FEATURE_DISABLED_CODE,
             message,
+        )
+    } else if let Some(refusal) = e.downcast_ref::<pockymoe_runtime::profiles::ProfileRefusal>() {
+        err(
+            StatusCode::from_u16(refusal.status).unwrap_or(StatusCode::CONFLICT),
+            refusal.code,
+            refusal.message.clone(),
         )
     } else if e.is::<pockymoe_runtime::worktrees::CheckpointBusy>() {
         err(StatusCode::CONFLICT, "checkpoint_busy", message)
@@ -1969,6 +1986,7 @@ async fn start_workspace_thread(
     Path(id): Path<String>,
     State(state): State<AppState>,
     scope: Option<axum::Extension<crate::treer::Scope>>,
+    principal: Option<axum::Extension<crate::owner_trust::BrowserPrincipal>>,
     Json(mut body): Json<Value>,
 ) -> Result<Json<Value>, ApiErr> {
     match body.get("workspaceId") {
@@ -1984,14 +2002,24 @@ async fn start_workspace_thread(
     }
     let body: CreateThreadInput = serde_json::from_value(body)
         .map_err(|error| err(StatusCode::BAD_REQUEST, "bad_request", &error.to_string()))?;
-    start_thread(State(state), scope, Json(body)).await
+    start_thread(State(state), scope, principal, Json(body)).await
 }
 
 async fn start_thread(
     State(state): State<AppState>,
     scope: Option<axum::Extension<crate::treer::Scope>>,
+    principal: Option<axum::Extension<crate::owner_trust::BrowserPrincipal>>,
     Json(body): Json<CreateThreadInput>,
 ) -> Result<Json<Value>, ApiErr> {
+    // A subthread takes its parent's profile, so only the owner names a parent
+    // here; a recipient could otherwise start one in someone else's profile.
+    if body.parent_thread_id.is_some() && principal.as_ref().is_some_and(|p| !p.0.is_owner()) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the device owner can start a subthread here.",
+        ));
+    }
     let thread = if let Some(scope) = scope {
         scope
             .hub
@@ -1999,7 +2027,16 @@ async fn start_thread(
             .await
             .map_err(|e| err(e.status, e.code, e.message))?
     } else {
-        state.create_thread(body).await.map_err(map_err)?
+        // A recipient whose grant gives them their own profile starts their
+        // thread in it (docs/device-profiles.md); everyone else in the owner's.
+        let profile = match principal.as_ref() {
+            Some(p) => crate::profiles::start_profile(&state, &p.0).map_err(map_err)?,
+            None => None,
+        };
+        state
+            .create_thread_for_profile(body, profile)
+            .await
+            .map_err(map_err)?
     };
     Ok(Json(serde_json::to_value(thread).unwrap()))
 }
