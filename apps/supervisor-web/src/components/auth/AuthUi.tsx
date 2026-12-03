@@ -7,6 +7,7 @@ import { Check, Copy, Download, Eye, EyeOff } from 'lucide-react';
 import { useId, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { relayUrl } from '../../lib/relayOrigin';
+import { devicesHref } from '../../lib/devicesRoute';
 import type { OAuthProviderName } from '../../lib/signInOutcome';
 
 // Building blocks shared by every sign-in, setup and unlock screen. The page
@@ -17,7 +18,7 @@ export function AuthShell({ children }: { children: ReactNode }) {
   return (
     <main className="auth-shell flex min-h-[100dvh] flex-col bg-[var(--app-bg)] text-[var(--app-fg)]" data-page="relay-portal">
       <header className="auth-topbar mx-auto flex w-full max-w-5xl items-center justify-between gap-3 px-4 py-4 sm:px-6">
-        <Link className="auth-brand flex min-h-11 items-center gap-2.5 text-[15px] font-semibold text-[var(--theme-fg)]" to="/">
+        <Link className="auth-brand flex min-h-11 items-center gap-2.5 text-[15px] font-semibold text-[var(--theme-fg)]" to={devicesHref()}>
           <img alt="" className="h-8 w-8 rounded-lg" src={appUrl('icon-192.png?v=pockymoe')} />
           <span>Pockymoe</span>
         </Link>

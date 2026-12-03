@@ -197,7 +197,7 @@ with reduced motion; only short request animations need a reduced-motion rule.
 **Neutral hooks** that Classic ignores:
 
 - outer pages: `data-page` on the page root (`workspaces`, `devices`,
-  `relay-home`, `relay-portal`, `relay-guide`, `login`, `account`, `admin`,
+  `relay-portal`, `relay-guide`, `login`, `account`, `admin`,
   `thread-import`, `port-preview`);
 - relay admin console: none. The console and its sign-in (`/relay-admin`)
   always show Classic, in the light or dark mode the browser chose, whatever

@@ -2,7 +2,7 @@ import { RelayUserMenu } from '../components/RelayUserMenu';
 import { SiteInboxTrigger } from '../components/inbox/SiteInboxTrigger';
 import { relayModeActive } from '../lib/api';
 import { useSyncExternalStore, useMemo, type ReactNode } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { FileInput, GitPullRequest, LayoutDashboard, Plus, Settings } from 'lucide-react';
 import { MatterWorkbench, Select } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -10,6 +10,8 @@ import { useDesktopSurface, useDesktopWorkbench } from './context';
 import { useDesktopSelector } from './data';
 import { useWorkbenchNavigation } from '../pages/useWorkbenchNavigation';
 import { appUrl } from '../lib/webBase';
+import { devicesHref } from '../lib/devicesRoute';
+import { AccountHubTabs } from './devices/DevicesNavigation';
 import { workbenchUrls } from '../lib/workbenchUrls';
 import { currentRelayScopedPath, relayDeviceIdFromPath, relayScopedPath, threadIdFromPath, workspacesHref } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread, threadKeyFromHref } from '../lib/openingThread';
@@ -36,7 +38,8 @@ export function WorkspacesFrame({ deviceId, children, sharedOnly }: { deviceId: 
   const navigation = useWorkbenchNavigation(null, threads, deviceId, undefined, { sharesDeviceThreads: true });
   const desktop = useDesktopWorkbench(navigation);
   const surface = useDesktopSurface();
-  const shell = useAppShellNav(); const navigate = useNavigate();
+  const shell = useAppShellNav(); const navigate = useNavigate(); const location = useLocation();
+  const showAccountHub = relayModeActive() && location.pathname.replace(/\/+$/, '') === '/desktop/orgs';
   const navigateThread = (href: string) => {
     const targetKey = threadKeyFromHref(href);
     if (targetKey && isOpeningThread(targetKey)) return;
@@ -54,14 +57,17 @@ export function WorkspacesFrame({ deviceId, children, sharedOnly }: { deviceId: 
     <button onClick={surface?.openMap}><LayoutDashboard size={16} aria-hidden />{translate('workbench.threadMap')}</button>
   </div>;
   return <div className="thread-ui-shell thread-ui-viewport-constrained desktop-workspaces-shell" data-theme-effective={shell?.effectiveTheme} data-theme-mode={shell?.themeMode}>
-    <MatterWorkbench homeHref={appUrl('/')} title={translate('files.workspaces')} options={workbenchUrls({ ...navigation, ...desktop, workspaceControlsEnabled: false, emptyWorkspace: true, activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onSearch: () => {}, onNavigate: navigateThread,
+    <MatterWorkbench homeHref={appUrl(relayModeActive() ? devicesHref() : '/workspaces')} title={translate('files.workspaces')} options={workbenchUrls({ ...navigation, ...desktop, workspaceControlsEnabled: false, emptyWorkspace: true, activeView: 'chat', terminalEnabled: false, onViewChange: () => {}, onSearch: () => {}, onNavigate: navigateThread,
       ...(relayModeActive() ? { inboxSlot: <SiteInboxTrigger mode="dynamic" /> } : {}),
       // The one device switcher (issue #115): the account's devices and those shared with it.
       sidebarHeader: <div className="desktop-workspace-device"><IndexedDeviceSwitcher currentId={deviceId} hrefFor={workspacesHref} /></div>,
       sidebarLeading: <>{actions}{desktop.sidebarLeading}</>,
       renderThreadMenu: (thread, context) => <RecentThreadMenu thread={thread} context={context} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigateThread} />,
     })} settings={relayModeActive() ? <RelayUserMenu rail /> : <button aria-label={translate('desktopShell.settings')} onClick={shell?.openSettings}><Settings data-icon="settings" /></button>} newThread={null} actions={null} threadMenu={null} connection={null} explorer={null} revealExplorer={0}>
-      <div className="desktop-workspaces-scroll">{children}</div>
+      <div className="desktop-workspaces-scroll">
+        {showAccountHub ? <div className="account-hub-bar desktop-account-hub-bar"><AccountHubTabs /></div> : null}
+        {children}
+      </div>
     </MatterWorkbench>
   </div>;
 }

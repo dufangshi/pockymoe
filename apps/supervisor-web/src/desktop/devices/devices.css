@@ -186,9 +186,60 @@
 .pd-usage-number > span:first-child { text-align: right; }
 .pd-usage-number > span:last-child { text-align: left; min-height: 20px; }
 /* Same segmented navigation as the range selector, with semantic tab selection. */
-.pd-page > .devices-page-tabs { width: max-content; margin-block: 12px; }
-.pd-page > .devices-page-tabs button { min-height: 40px; display: flex; align-items: center; gap: 8px; }
-.pd-page > .devices-page-tabs button[aria-selected="true"] { background: var(--theme-hover); color: var(--theme-fg); }
+:is(.pd-page, .account-hub-bar) > .pd-segment.devices-page-tabs {
+  --pd-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+  margin-block: 12px;
+  padding: 2px;
+  border: 1px solid var(--theme-border);
+  border-radius: var(--pd-radius);
+  font-variant-numeric: tabular-nums;
+}
+:root[data-theme-preset="terminal"] :is(.pd-page, .account-hub-bar) > .pd-segment.devices-page-tabs { --pd-radius: 0px; }
+:is(.pd-page, .account-hub-bar) > .pd-segment.devices-page-tabs > [role="tab"] {
+  min-height: 40px;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 0;
+  padding: 0 11px;
+  border: 0;
+  border-bottom: 0;
+  border-radius: calc(var(--pd-radius) - 2px);
+  background: transparent;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--theme-fg-muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+:is(.pd-page, .account-hub-bar) > .pd-segment.devices-page-tabs > [role="tab"][aria-selected="true"] {
+  background: var(--theme-hover);
+  color: var(--theme-fg);
+}
+:is(.pd-page, .account-hub-bar) > .pd-segment.devices-page-tabs > [role="tab"]:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: 2px;
+}
+@media (hover: hover) {
+  :is(.pd-page, .account-hub-bar) > .pd-segment.devices-page-tabs > [role="tab"][aria-selected="false"]:hover {
+    color: var(--theme-fg);
+  }
+}
+.devices-page-tabs .devices-page-tab-count { min-width: 20px; padding: 0 6px; border-radius: 9px; font-size: 11.5px; line-height: 18px; text-align: center; background: var(--theme-muted); color: var(--theme-fg-soft, var(--theme-fg-muted)); }
+.devices-page-tabs .devices-page-tab-review { padding: 0 7px; border-radius: 9px; font-size: 11.5px; line-height: 18px; background: var(--status-warning-bg); color: var(--status-warning-fg); }
+:root[data-theme-preset='terminal'] .devices-page-tabs :is(.devices-page-tab-count, .devices-page-tab-review) { border-radius: 0; }
+.desktop-account-hub-bar { box-sizing: border-box; padding: 20px 32px 0; width: 100%; max-width: 944px; margin: 0; }
+.desktop-account-hub-bar > .pd-segment.devices-page-tabs { margin-block: 0; }
+.desktop-account-hub-bar + .desktop-workspaces-content { padding-top: 16px; }
+@media (max-width: 899px) { .desktop-account-hub-bar { padding-inline: 20px; } }
+.mobile-account-hub-bar > .pd-segment.devices-page-tabs { margin-block: 0; }
 .pd-page-header { min-height: 44px; height: auto; flex-wrap: wrap; padding-bottom: 10px; }
 /* An isolated device: a small lock after its name, as on the phone's device rows. */
 .pd-page .pd-protect-badge { border: 0; display: inline-flex; flex: none; gap: 3px; align-items: center; min-height: 20px; font-size: 10px; font-weight: 600; color: var(--status-warning-fg); background: color-mix(in oklch, var(--status-warning-fg) 12%, transparent); border-radius: 4px; padding: 0 5px; white-space: nowrap; cursor: pointer; }
