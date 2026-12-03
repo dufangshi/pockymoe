@@ -22,8 +22,7 @@ agent.
 Plan, sandbox, fast mode and reasoning effort reset; the approval mode stays in
 effect. The effort slider under the note shows the target model's levels (the
 pending pick's, else the agent's default model's); the level chosen there
-applies with the switch when the picked model offers it, else its default. Harnesses unavailable in an
-isolated execution environment are refused. The rail lists only agents ready on
+applies with the switch when the picked model offers it, else its default. The rail lists only agents ready on
 the device and is shown only to the thread's owner; a split pane offers the same
 picker for its own thread and device.
 

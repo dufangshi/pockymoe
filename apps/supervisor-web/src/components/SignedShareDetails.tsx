@@ -50,7 +50,7 @@ interface ShareCheck {
 
 /** One state, one sentence and one action (docs/account-key-trust.md#safety-code-check). */
 export type ShareState =
-  | 'pending' | 'missing' | 'different' | 'changed' | 'noAccount' | 'unverified' | 'verified';
+  | 'waitingAccept' | 'pending' | 'missing' | 'different' | 'changed' | 'noAccount' | 'unverified' | 'verified';
 
 /** The fields a check depends on. A portal refresh builds new row objects every
     few seconds; equal content must neither clear nor reload the details. */
@@ -60,7 +60,7 @@ export function shareSignature(kind: ShareKind, row: ShareRow) {
     kind, row.id, row.deviceId, row.deviceConnected === false, row.targetUserId, row.threadId ?? null,
     row.workspaceId ?? null, row.threadAccess, row.workspaceAccess, row.expiresAt ?? null,
     grant.scope ?? 'thread', grant.workspaceScope ?? null, grant.workspaceIds ?? null,
-    grant.canCreateThreads ?? false, grant.ownProfile === true, row.pending === true, row.verifiedAt ?? null,
+    grant.canCreateThreads ?? false, row.acceptanceState ?? 'accepted', grant.ownProfile === true, row.pending === true, row.verifiedAt ?? null,
   ]);
 }
 
@@ -82,6 +82,7 @@ async function loadCheck(kind: ShareKind, row: ShareRow): Promise<ShareCheck> {
 }
 
 export function shareState(row: ShareRow, check: ShareCheck | undefined): ShareState | null {
+  if (row.acceptanceState === 'pending') return 'waitingAccept';
   if (row.pending === true) return 'pending';
   if (!check) return null;
   if (check.protectedDevice && !check.account) return 'noAccount';
@@ -91,7 +92,7 @@ export function shareState(row: ShareRow, check: ShareCheck | undefined): ShareS
   return check.verifiedHere ? 'verified' : 'unverified';
 }
 
-const STATE_ICON = { pending: Hourglass, missing: ShieldAlert, different: ShieldAlert, changed: ShieldAlert, noAccount: ShieldAlert, unverified: ShieldQuestion, verified: ShieldCheck };
+const STATE_ICON = { waitingAccept: Hourglass, pending: Hourglass, missing: ShieldAlert, different: ShieldAlert, changed: ShieldAlert, noAccount: ShieldAlert, unverified: ShieldQuestion, verified: ShieldCheck };
 
 /** The owner's view of one share's trust: a single status with what it means
     for the recipient and the one action that fixes it. */
@@ -208,6 +209,13 @@ export function SignedShareDetails({
 
   let body: { title: string; text?: string; action?: React.ReactNode; tone: 'warn' | 'ok' | 'muted' } | null = null;
   switch (state) {
+    case 'waitingAccept':
+      body = {
+        tone: 'muted',
+        title: translate('sharing.stateWaitingAcceptTitle', { name }),
+        text: translate('sharing.stateWaitingAcceptText', { name }),
+      };
+      break;
     case 'pending':
       body = check?.account || !check
         ? {

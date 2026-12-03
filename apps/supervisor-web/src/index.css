@@ -3078,6 +3078,8 @@ main:has(.product-navigation) { padding-top: 0 !important; }
 /* One footer for form windows: a lead action on the left, then Cancel and the primary action at the end (UI §1). */
 .form-dialog-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--theme-border); }
 .form-dialog-actions-lead { margin-right: auto; }
+/* A long form window scrolls in the middle and keeps its actions in view at the bottom (UI §4). */
+.host-secondary-window-body .form-dialog-actions { position: sticky; bottom: 0; z-index: 1; padding-bottom: 2px; background: var(--theme-panel); }
 @media (max-width: 639px) { .form-dialog-actions > button:not(.error-mark):not(.form-dialog-actions-lead) { flex: 1; } }
 .host-secondary-window > [data-slot='dialog-close'] { display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; top: 12px; right: 12px; }
 @media (max-width: 639px) {

@@ -8,19 +8,11 @@ use anyhow::{ensure, Result};
 use reqwest::{header::HeaderValue, Client, Method};
 use serde_json::{json, Value};
 
-/// How a raw Compose resource is created. Environments use
-/// [`CreateOptions::ENVIRONMENT`]; it keeps the historical request unchanged.
+/// How a raw Compose resource is created on Dokploy.
 pub(crate) struct CreateOptions<'a> {
     pub description: &'a str,
     /// `None` deploys on the Dokploy host itself (`serverId: null`).
     pub server_id: Option<&'a str>,
-}
-
-impl CreateOptions<'static> {
-    pub const ENVIRONMENT: Self = Self {
-        description: "Pockymoe execution environment; project and state storage are external",
-        server_id: None,
-    };
 }
 
 /// The managed service and its network policy for `compose.update`.
@@ -28,13 +20,6 @@ pub(crate) struct ServiceNetwork<'a> {
     pub service_name: &'a str,
     /// Keep Dokploy from attaching its shared internal network.
     pub detach_dokploy_network: bool,
-}
-
-impl ServiceNetwork<'static> {
-    pub const ENVIRONMENT: Self = Self {
-        service_name: "worker",
-        detach_dokploy_network: true,
-    };
 }
 
 pub(crate) struct DokployClient {
@@ -188,7 +173,7 @@ impl DokployClient {
                         .create_environment(
                             project_id,
                             "production",
-                            "Pockymoe isolated execution environments",
+                            "Pockymoe persistent sandboxes",
                         )
                         .await;
                 }
@@ -197,18 +182,14 @@ impl DokployClient {
         let (project_id, env_id) = self
             .create_project(
                 "Pockymoe",
-                "Dedicated project for Pockymoe isolated execution environments",
+                "Dedicated project for Pockymoe persistent sandboxes",
             )
             .await?;
         if let Some(env_id) = env_id {
             return Ok(env_id);
         }
-        self.create_environment(
-            &project_id,
-            "production",
-            "Pockymoe isolated execution environments",
-        )
-        .await
+        self.create_environment(&project_id, "production", "Pockymoe persistent sandboxes")
+            .await
     }
 
     pub async fn compose(&self, id: &str) -> Result<Value> {
@@ -431,27 +412,8 @@ pub(crate) fn find_owned_compose(
     Ok(matches.pop())
 }
 
-/// Environments: the resource must run on the Dokploy host itself, because
-/// execution needs the Supervisor's own storage.
-pub(crate) fn verify_owned_compose(
-    value: &Value,
-    name: &str,
-    environment: &str,
-    expected_app_name: Option<&str>,
-) -> Result<String> {
-    ensure!(
-        value["name"] == name && value["environmentId"] == environment,
-        "Dokploy resource ownership differs"
-    );
-    ensure!(
-        value.get("serverId") == Some(&Value::Null),
-        "remote Dokploy execution has no same-storage adapter"
-    );
-    verify_owned_shape(value, name, expected_app_name)
-}
-
 /// Sandboxes: the resource must be on the configured server (`None` is the
-/// Dokploy host). It brings its own named volumes, so a remote server is fine.
+/// Dokploy host).
 pub(crate) fn verify_owned_compose_on_server(
     value: &Value,
     name: &str,
@@ -506,27 +468,40 @@ fn verify_owned_shape(
 mod tests {
     use super::*;
 
-    /// The client was extracted from environments; their requests must stay
-    /// byte-identical to the historical literals.
     #[test]
-    fn environment_requests_are_unchanged_by_the_extraction() {
+    fn sandbox_compose_payloads_match_dokploy_contract() {
         assert_eq!(
-            create_payload("env", "app", "yaml", &CreateOptions::ENVIRONMENT),
+            create_payload(
+                "env",
+                "pmsbx-a",
+                "yaml",
+                &CreateOptions {
+                    description: "sandbox",
+                    server_id: None,
+                },
+            ),
             json!({
-                "name":"app", "appName":"app", "environmentId":"env",
-                "description":"Pockymoe execution environment; project and state storage are external",
+                "name":"pmsbx-a", "appName":"pmsbx-a", "environmentId":"env",
+                "description":"sandbox",
                 "sourceType":"raw", "composeType":"docker-compose", "composeFile":"yaml",
                 "serverId":null
             })
         );
         assert_eq!(
-            update_payload("id", "yaml", &ServiceNetwork::ENVIRONMENT),
+            update_payload(
+                "id",
+                "yaml",
+                &ServiceNetwork {
+                    service_name: "supervisor",
+                    detach_dokploy_network: true,
+                },
+            ),
             json!({
                 "composeId":"id", "sourceType":"raw", "composeType":"docker-compose",
                 "composeFile":"yaml", "autoDeploy":false, "randomize":false,
                 "isolatedDeployment":false, "isolatedDeploymentsVolume":false,
                 "createEnvFile":false, "env":"", "command":"",
-                "serviceNetworks":[{"serviceName":"worker","networkIds":[],"detachDokployNetwork":true}]
+                "serviceNetworks":[{"serviceName":"supervisor","networkIds":[],"detachDokployNetwork":true}]
             })
         );
     }
@@ -544,7 +519,6 @@ mod tests {
         assert!(
             verify_owned_compose_on_server(&owned, "pmsbx-a", "env", Some("other"), None).is_err()
         );
-        assert!(verify_owned_compose(&owned, "pmsbx-a", "env", None).is_err());
         let mut local = owned.clone();
         local["serverId"] = Value::Null;
         assert!(verify_owned_compose_on_server(&local, "pmsbx-a", "env", None, None).is_ok());

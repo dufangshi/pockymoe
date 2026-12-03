@@ -1,29 +1,31 @@
 import type {
   DokployStatusDto,
   EnvironmentConnectionDto,
-  EnvironmentDto,
-  EnvironmentRequestDto,
   EnvironmentsDto,
   HarnessSignInOptionDto,
+  SandboxResourceDto,
 } from '../lib/environmentApi';
 
 export const environmentConnection: EnvironmentConnectionDto = {
   id: 'dokploy-local', name: 'Local Dokploy', baseUrl: 'https://dokploy.example.test', configured: true,
   dokployEnvironmentId: 'development', image: 'example/agent:1.0', storageNode: 'local', dockerHost: null,
-  allowedRoots: ['/projects'], cpuLimit: 2, memoryLimitBytes: 2 * 1024 ** 3, pidsLimit: 512, nofileLimit: 1024,
+  allowedRoots: ['/projects'], cpuLimit: 8, memoryLimitBytes: 16 * 1024 ** 3, pidsLimit: 4096, nofileLimit: 65536,
+  purposes: ['sandboxes'],
 };
-export const isolatedEnvironment: EnvironmentDto = {
-  id: 'env-one', name: 'Feature worktree', connectionId: 'dokploy-local', provider: 'dokploy', threadId: 'thread-one',
-  workspaceId: 'workspace-one', createdBy: 'owner',
-  generation: 1, state: 'stopped', workspacePath: '/projects/pockymoe', worktreePath: '/projects/pockymoe.worktrees/feature',
-  mounts: [{ source: '/projects/pockymoe.worktrees/feature', target: '/workspace', readOnly: false }],
-  extraMounts: [], signInMounts: [],
-  limits: { cpu: 2, memoryBytes: 2 * 1024 ** 3, pids: 512, nofile: 1024 }, observedLimits: null, diskQuotaSupported: false,
+export const standaloneSandbox: SandboxResourceDto = {
+  id: 'sbx-0123456789abcdef', name: 'dev-box', connectionId: 'dokploy-local', provider: 'dokploy', kind: 'standalone',
+  state: 'running', image: 'ghcr.io/dufangshi/pockymoe-sandbox:0.14.23', size: 'small',
+  limits: { cpu: 2, memoryBytes: 4 * 1024 ** 3, pids: 4096, nofile: 65536 },
+  profile: 'standard', allowTun: false, composeId: 'compose-1', serverId: null,
+  volumes: { state: 'pmsbx-sbx-0123456789abcdef-state', work: 'pmsbx-sbx-0123456789abcdef-work' },
+  extraMounts: [{ source: '/projects/pockymoe', readOnly: false }],
+  signInMounts: [{ harness: 'codex', source: '/home/owner/.codex/auth.json', target: '/pockymoe/state/codex/auth.json', readOnly: true }],
+  accountKey: '', relayConfigured: true, enrollmentPending: false, lastError: null, diskQuotaSupported: false,
   createdAt: '2026-11-07T00:00:00Z', updatedAt: '2026-11-07T00:00:00Z',
 };
 export const environmentsFixture = (): EnvironmentsDto => ({
-  connections: [structuredClone(environmentConnection)], environments: [structuredClone(isolatedEnvironment)],
-  budget: { maxRunning: 3, maxCpu: 8, maxMemoryBytes: 8 * 1024 ** 3, reservedCpu: 1, reservedMemoryBytes: 1024 ** 3 },
+  connections: [structuredClone(environmentConnection)], sandboxes: [structuredClone(standaloneSandbox)],
+  budget: { maxRunning: 3, maxCpu: 8, maxMemoryBytes: 8 * 1024 ** 3 },
 });
 
 export const dokployStatusFixture = (overrides: Partial<DokployStatusDto> = {}): DokployStatusDto => ({
@@ -43,7 +45,7 @@ export const dokployStatusFixture = (overrides: Partial<DokployStatusDto> = {}):
   serviceName: 'dokploy',
   connected: true,
   connectedConnectionId: 'dokploy-local',
-  defaultImage: 'pockymoe-environment-api:2026-11-07',
+  defaultImage: 'ghcr.io/dufangshi/pockymoe-sandbox:0.14.23',
   defaultImagePulled: true,
   defaultAllowedRoots: ['/projects'],
   defaultLimits: { cpu: 2, memoryBytes: 2 * 1024 ** 3, pids: 512, nofile: 1024 },
@@ -51,7 +53,7 @@ export const dokployStatusFixture = (overrides: Partial<DokployStatusDto> = {}):
   installCommand: 'curl -sSL https://dokploy.com/install.sh | sh',
   canUpdate: true,
   updateCommand: 'docker service update --force --image dokploy/dokploy:v0.30.6 dokploy',
-  pullImageCommand: 'docker image pull pockymoe-environment-api:2026-11-07',
+  pullImageCommand: 'docker image pull ghcr.io/dufangshi/pockymoe-sandbox:0.14.23',
   job: null,
   ...overrides,
 });
@@ -71,8 +73,7 @@ export const signInOptionsFixture = (): HarnessSignInOptionDto[] => [
     readOnlySourcePath: '/home/owner/.codex/auth.json',
     readOnlyTargetPath: '/pockymoe/state/codex/auth.json',
     environmentVariables: ['CODEX_HOME'],
-    egressHosts: [],
-    inDefaultImage: true,
+        inDefaultImage: true,
     noteKey: 'codexSignIn',
     detail: null,
   },
@@ -90,8 +91,7 @@ export const signInOptionsFixture = (): HarnessSignInOptionDto[] => [
     readOnlySourcePath: '/home/owner/.claude/.credentials.json',
     readOnlyTargetPath: '/pockymoe/state/claude/.credentials.json',
     environmentVariables: ['CLAUDE_CONFIG_DIR'],
-    egressHosts: [],
-    inDefaultImage: true,
+        inDefaultImage: true,
     noteKey: 'claudeSignIn',
     detail: null,
   },
@@ -109,15 +109,8 @@ export const signInOptionsFixture = (): HarnessSignInOptionDto[] => [
     readOnlySourcePath: null,
     readOnlyTargetPath: null,
     environmentVariables: [],
-    egressHosts: [],
-    inDefaultImage: false,
+        inDefaultImage: false,
     noteKey: 'keyringUnsupported',
     detail: 'Antigravity stores sign-in tokens in the OS keyring/Keychain.',
   },
 ];
-
-export function requestFixture(): EnvironmentRequestDto {
-  return { id: 'request-one', threadId: 'thread-one', digest: 'a'.repeat(64), state: 'pending', environmentId: null, lastError: null, approvedAt: null, continuationQueued: false, createdAt: '2026-11-07T00:00:00Z', updatedAt: '2026-11-07T00:00:00Z',
-    spec: { connection: environmentConnection, threadId: 'thread-one', workspaceId: 'workspace-one', workspacePath: '/projects/original', workingPath: '/outside/linked-worktree', harness: 'codex', model: 'preserved-model', reasoningEffort: 'max', name: 'Agent proposal', limits: isolatedEnvironment.limits, egressHosts: [], authentication: { codex: 'nativeFile', claude: 'apiBroker' },
-      credentialMounts: [{ source: '/private/native-codex', target: '/credentials/codex', readOnly: false, purpose: 'codex', environment: { CODEX_HOME: '/credentials/codex' } }, { source: '/private/service-file', target: '/credentials/service-file', readOnly: true, purpose: 'generic', environment: {} }], credentialMountKinds: ['directory', 'file'], handoff: 'Keep the original owner constraint. Continue the unfinished work.', migration: 'sameThreadFreshSession' } };
-}

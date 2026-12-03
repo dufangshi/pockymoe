@@ -24,13 +24,12 @@ vi.mock('../lib/api', () => ({
 }));
 import { useThreadWorkspaceAdapter } from './useThreadWorkspaceAdapter';
 import * as api from '../lib/api';
-import { notifyEnvironmentChanged } from '../lib/environmentApi';
 it('reports an unsupported download from the server through the workbench error channel', async () => {
   const setError = vi.fn();
-  vi.mocked(api.downloadWorkspaceFile).mockRejectedValueOnce(new api.ApiError(501, { code: 'internal_error', message: 'Archive downloads are unsupported in this isolated environment.' }));
+  vi.mocked(api.downloadWorkspaceFile).mockRejectedValueOnce(new api.ApiError(501, { code: 'internal_error', message: 'Archive downloads are unsupported on this device.' }));
   const { result } = renderHook(() => useThreadWorkspaceAdapter({ setError, workspaceId: 'w', deviceId: 'device', threadId: 'isolated-thread' }));
   await result.current!.downloadNode!({ threadId: 'other-thread', workspaceId: 'w', path: 'docs', kind: 'directory' });
-  expect(setError).toHaveBeenLastCalledWith('Archive downloads are unsupported in this isolated environment.');
+  expect(setError).toHaveBeenLastCalledWith('Archive downloads are unsupported on this device.');
   expect(api.downloadWorkspaceFile).toHaveBeenCalledWith('w', { path: 'docs' }, 'device', undefined, 'isolated-thread', undefined);
 });
 describe('workspace adapter source identity', () => {
@@ -68,17 +67,14 @@ describe('workspace adapter source identity', () => {
     expect(result.current?.textRangeRead).toBe(false);
   });
 });
-it('binds file requests and cache identity to the captured thread and invalidates after an environment switch', async () => {
+it('binds file requests and cache identity to the captured thread', async () => {
   const { result } = renderHook(() => useThreadWorkspaceAdapter({ setError: vi.fn(), workspaceId: 'w', deviceId: 'device', threadId: 'bound-thread' }));
   const before = result.current!;
   await before.listTree({ threadId: 'wrong-thread', workspaceId: 'wrong-workspace' });
   expect(api.fetchWorkspaceFileTree).toHaveBeenCalledWith('w', { path: '' }, 'device', 'bound-thread');
   await before.saveDocument!({ threadId: 'wrong-thread', workspaceId: 'w', path: 'a.md', operationId: 'op', draftRevision: 1, content: 'draft' } as never);
   expect(api.saveWorkspaceDocument).toHaveBeenCalledWith('w', expect.objectContaining({ path: 'a.md' }), 'device', 'bound-thread');
-  act(() => notifyEnvironmentChanged('bound-thread', 'other-device'));
-  expect(result.current!.resourceScopeKey).toBe(before.resourceScopeKey);
-  act(() => notifyEnvironmentChanged('bound-thread', 'device'));
-  expect(result.current!.resourceScopeKey).not.toBe(before.resourceScopeKey);
+  expect(before.resourceScopeKey).toContain('bound-thread');
 });
 it('captures both device and workspace through focus changes and an in-flight save', async () => {
   const setError = vi.fn();

@@ -40,6 +40,7 @@ import type {
   RelayRegistrationSettingsDto,
   RelaySessionDto,
   RelaySessionShareDto,
+  SiteInboxResponseDto,
   UpdateRelayAccessGrantInput,
   UpdateRelaySessionShareInput,
   RelayUserDto,
@@ -394,11 +395,10 @@ function normalizedApiErrorPayload(
   // the recipient their code (lib/sharePending.ts).
   const pending = reportSharePendingBody(payload);
   if (pending) {
-    return {
-      code: 'share_pending',
-      message: translate('sharing.incomingPendingText', { name: pending.ownerUsername ?? translate('sharing.pendingSomeone') }),
-      details: { share: pending },
-    };
+    const name = pending.ownerUsername ?? translate('sharing.pendingSomeone');
+    return pending.invitation
+      ? { code: 'share_invitation_pending', message: translate('sharing.invitationPendingText', { name }), details: { share: pending } }
+      : { code: 'share_pending', message: translate('sharing.incomingPendingText', { name }), details: { share: pending } };
   }
   const message =
     String(payload?.code) === 'thread_scope_forbidden' ? translate('workbench.treerScopeForbidden') :
@@ -894,6 +894,49 @@ export function leaveRelayShare(shareId: string) {
 /** The recipient gives up a workspace or device shared with them. */
 export function leaveRelayGrant(grantId: string) {
   return request<{ id: string; revokedAt: string }>(`relay/grants/${encodeURIComponent(grantId)}/leave`, { method: 'POST' });
+}
+
+export interface ShareAcceptanceResponse {
+  id: string;
+  acceptanceState: 'accepted' | 'declined';
+  acceptedAt?: string;
+  declinedAt?: string;
+  pending?: boolean;
+  live?: boolean;
+}
+
+export function acceptRelayShare(shareId: string) {
+  return request<ShareAcceptanceResponse>(`relay/shares/${encodeURIComponent(shareId)}/accept`, { method: 'POST' });
+}
+
+export function declineRelayShare(shareId: string) {
+  return request<ShareAcceptanceResponse>(`relay/shares/${encodeURIComponent(shareId)}/decline`, { method: 'POST' });
+}
+
+export function acceptRelayGrant(grantId: string) {
+  return request<ShareAcceptanceResponse>(`relay/grants/${encodeURIComponent(grantId)}/accept`, { method: 'POST' });
+}
+
+export function declineRelayGrant(grantId: string) {
+  return request<ShareAcceptanceResponse>(`relay/grants/${encodeURIComponent(grantId)}/decline`, { method: 'POST' });
+}
+
+export function fetchSiteInbox() {
+  return request<SiteInboxResponseDto>('relay/inbox');
+}
+
+export function markSiteInboxRead(itemIds?: string[]) {
+  return request<{ ok: true; marked: number }>('relay/inbox/read', {
+    method: 'POST',
+    body: JSON.stringify(itemIds ? { itemIds } : {}),
+  });
+}
+
+export function declineProjectApproval(attachmentId: string, certificateHash: string) {
+  return request<{ ok: true; status: 'declined' }>(
+    `relay/inbox/project-approvals/${encodeURIComponent(attachmentId)}/${encodeURIComponent(certificateHash)}/decline`,
+    { method: 'POST' },
+  );
 }
 
 export function createRelayGrant(input: CreateRelayAccessGrantInput) {
@@ -1738,9 +1781,7 @@ export function fetchThreadShellState(id: string,
   return deviceRequest<ThreadShellStateDto>(deviceId, `api/threads/${id}/shell`);
 }
 
-// Web-owned until the backend's environment contract is exported by shared types.
-export type CreateThreadWithEnvironmentInput = CreateThreadInput & { environmentConnectionId?: string };
-export function createThread(input: CreateThreadWithEnvironmentInput) {
+export function createThread(input: CreateThreadInput) {
   return request<ThreadDto>('api/threads/start', {
     method: 'POST',
     body: JSON.stringify(input),

@@ -82,9 +82,6 @@ Only the device's owner, on a desktop width:
   as the DSH console's does ([who can open a mapping](port-previews.md#who-can-open-a-mapping)).
   It is embeddable (`embed`) and is removed when the server stops.
 - It follows the plugin's switch: the device's, and the thread's own override.
-- Threads that run in an isolated environment do not get it: the server runs on
-  the device, not inside the environment where the thread's files and processes
-  are. The panel says so instead of opening.
 - It needs the Relay's preview gateway; the Supervisor's own local Web does not
   offer it.
 

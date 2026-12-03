@@ -98,8 +98,8 @@ Refusals are `403 forbidden` with a message naming the isolated workspace or
 device. Listings (`thread list`, `device workspaces`) leave out what the caller
 cannot reach.
 
-Direct isolated-environment creation (`pockymoe env create`, see
-[environments.md](environments.md)) enforces the same boundaries:
+Persistent sandboxes (`pockymoe sandbox create`, see
+[environments.md](environments.md)) enforce the same boundaries:
 
 - An extra directory mount (`--mount`) that overlaps an isolated workspace (or
   a parent directory containing one) is refused for threads outside that
@@ -107,15 +107,9 @@ Direct isolated-environment creation (`pockymoe env create`, see
 - Threads whose lineage contains a `guest` turn, or whose thread, ancestor, or
   workspace is covered by a live controllable share, grant, or verified project
   membership (`threadAccess: "control"` or `canCreateThreads`), cannot create
-  or control isolated environments. Remote peers and threads already running
-  inside an isolated environment are also refused.
-- Isolated environments enforce **file isolation** (only configured mounts,
-  private state, non-root user, dropped capabilities, read-only rootfs, no
-  Docker socket) and separate per-environment Docker bridge networks so
-  environments cannot reach each other or Dokploy's internal network. They have
-  ordinary open outbound network access by default (internet, LAN, and host
-  services bound to `0.0.0.0` via the bridge gateway); network isolation is not
-  a goal.
+  or control sandboxes: a sandbox can mount the owner's sign-ins and enrol to
+  any account. Remote peers and Supervisors running inside a sandbox are also
+  refused.
 
 ## Limits
 

@@ -1,6 +1,6 @@
 import { useHostScope } from '../../lib/hostCapabilities';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { Select, ErrorMark, PathChip, agentDisplayName, agentKeyBase, formatReasoningEffortLabel, matchesSendModKey } from '@pockymoe/thread-ui';
+import { Select, ErrorMark, PathChip, agentDisplayName, formatReasoningEffortLabel, matchesSendModKey } from '@pockymoe/thread-ui';
 import type { FormEvent, ReactNode } from 'react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { seedThreadDraft } from '../useThreadDrafts';
@@ -38,9 +38,6 @@ import {
 } from '../../lib/api';
 import { workspaceShare } from '../../lib/shareRules';
 import { currentRelayDeviceIdFromPath, currentRelayScopedPath } from '../../lib/relayRoutes';
-import { actOnEnvironment, fetchEnvironments, fetchThreadEnvironment, notifyEnvironmentChanged, servesEnvironments, type EnvironmentConnectionDto } from '../../lib/environmentApi';
-import { environmentText as environmentLabel } from '../../lib/environmentI18n';
-import { environmentError } from '../../components/environments/model';
 import { worktreeNameFromTitle, worktreePathPreview, worktreeText } from '../../lib/worktreeI18n';
 
 function canStart(backend: AgentBackendDto) {
@@ -83,12 +80,6 @@ class RunModeNotApplied extends Error {
   }
 }
 
-/** Creation succeeded. Retain that thread and retry only its environment startup. */
-class EnvironmentNotStarted extends Error {}
-
-/** Agents (and their ACP variants, `acp:codex`) an isolated environment runs. */
-const isolatedAgentIds = ['codex', 'claude'];
-
 /* Runtimes that list `harnessProtocol` run Codex and Claude natively by default: the
    form offers them first and the ACP agents (ACP Codex and Claude among them) under
    one "ACP agent" choice. Older runtimes list every agent flat, as before. */
@@ -103,13 +94,6 @@ class WorktreeSetupFailed extends Error {
 }
 
 const requestId = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-
-// The isolation contract supports these ACP agents without probing the Host.
-const isolatedAcpDefaults: ModelOptionDto[] = ['codex', 'claude'].map(id => ({
-  id, model: id, displayName: id === 'codex' ? 'OpenAI Codex' : 'Claude Code',
-  description: '', isDefault: id === 'codex', hidden: false,
-  supportedReasoningEfforts: [], defaultReasoningEffort: null, selectionKind: 'agent',
-}));
 
 function Field({
   id,
@@ -184,12 +168,7 @@ export function ThreadCreateForm({
   const [runMode, setRunMode] = useState('');
   // Created, but startup or run mode still has to be applied: never create twice.
   const [created, setCreated] = useState<ThreadDto | null>(null);
-  const [environmentDeviceId] = useState(currentRelayDeviceIdFromPath);
-  const [environmentConnectionId, setEnvironmentConnectionId] = useState('');
-  const [environmentConnections, setEnvironmentConnections] = useState<EnvironmentConnectionDto[]>([]);
-  const [environmentLoading, setEnvironmentLoading] = useState(true);
-  const [environmentLoadError, setEnvironmentLoadError] = useState<string | null>(null);
-  const [environmentLoadAttempt, setEnvironmentLoadAttempt] = useState(0);
+  const [routeDeviceId] = useState(currentRelayDeviceIdFromPath);
   // A new thread in its own worktree (docs/worktrees.md); the request id makes a
   // retried submit return the first worktree instead of creating a second.
   const [worktreeOn, setWorktreeOn] = useState(false);
@@ -223,14 +202,14 @@ export function ThreadCreateForm({
   useEffect(() => {
     if (hostScope) { setSignInOwner(false); return; }
     if (!relayModeActive()) { setSignInOwner(true); return; }
-    if (!environmentDeviceId) { setSignInOwner(false); return; }
+    if (!routeDeviceId) { setSignInOwner(false); return; }
     let cancelled = false;
-    fetchRelayAccess({ deviceId: environmentDeviceId }).then(
+    fetchRelayAccess({ deviceId: routeDeviceId }).then(
       (access) => { if (!cancelled) setSignInOwner(access.kind === 'owner'); },
       () => { if (!cancelled) setSignInOwner(false); },
     );
     return () => { cancelled = true; };
-  }, [environmentDeviceId, Boolean(hostScope)]);
+  }, [routeDeviceId, Boolean(hostScope)]);
   async function afterSignIn() {
     setSignInEntry(null);
     try {
@@ -249,41 +228,20 @@ export function ThreadCreateForm({
   const acpAdvertised = backends.some((backend) => backend.provider === 'acp');
   const selectedWorkspace = workspaces.find((workspace) => workspace.id === workspaceId) ?? null;
   const selectedModel = models.find((entry) => entry.model === model) ?? null;
-  const isolatedCreation = Boolean(environmentConnectionId);
-  const visibleAgentOptions = isolatedCreation
-    ? [...agentOptions, ...isolatedAcpDefaults.filter(entry => !agentOptions.some(agent => agent.model === entry.model))]
-    : agentOptions;
   const isAcpAgentSelection =
-    provider === 'acp' && visibleAgentOptions.some((entry) => entry.selectionKind === 'agent');
-  const selectedAgent = visibleAgentOptions.find((entry) => entry.model === agentId) ?? null;
-  const protocolAware = visibleAgentOptions.some((entry) => Boolean(entry.acpAgent?.harnessProtocol));
-  const nativeAgents = protocolAware ? visibleAgentOptions.filter(isNativeEntry) : [];
-  const acpAgents = protocolAware ? visibleAgentOptions.filter((entry) => !isNativeEntry(entry)) : visibleAgentOptions;
+    provider === 'acp' && agentOptions.some((entry) => entry.selectionKind === 'agent');
+  const selectedAgent = agentOptions.find((entry) => entry.model === agentId) ?? null;
+  const protocolAware = agentOptions.some((entry) => Boolean(entry.acpAgent?.harnessProtocol));
+  const nativeAgents = protocolAware ? agentOptions.filter(isNativeEntry) : [];
+  const acpAgents = protocolAware ? agentOptions.filter((entry) => !isNativeEntry(entry)) : agentOptions;
   const agentGroup = selectedAgent && isNativeEntry(selectedAgent) ? selectedAgent.model : ACP_GROUP;
   // Only the ACP harness to choose from: the agent choice below says everything.
   const backendChoiceHidden = (protocolAware || agentsByProtocol) && provider === 'acp';
-  const backendCanStart = (backend: AgentBackendDto) => isolatedCreation ? backend.enabled : canStart(backend);
+
   const fieldsLocked = busy || Boolean(created);
-  // Owner threads on the host only: shares, host scopes and isolated environments make no worktrees.
-  const worktreeAvailable = !hostScope && !sharedWorkspaceId && !isolatedCreation;
+  // Owner threads on the host only: shares and host scopes make no worktrees.
+  const worktreeAvailable = !hostScope && !sharedWorkspaceId;
   const useWorktree = worktreeAvailable && worktreeOn;
-  const environmentSupported = provider === 'codex' || provider === 'claude'
-    || (provider === 'acp' && (!agentId || isolatedAgentIds.includes(agentKeyBase(agentId)) || selectedAgent?.acpAgent?.transport === 'custom'));
-  const environmentUnavailable = sharedWorkspaceId ? environmentLabel('readOnly')
-    : !environmentSupported ? environmentLabel('unsupportedHarness')
-    : environmentConnectionId && !environmentConnections.some(connection => connection.id === environmentConnectionId && connection.configured) ? environmentLabel('setupHint') : null;
-
-  useEffect(() => {
-    if (hostScope || sharedWorkspaceId) { setEnvironmentConnections([]); setEnvironmentLoading(false); return; }
-    const controller = new AbortController();
-    setEnvironmentLoading(true); setEnvironmentLoadError(null);
-    void fetchEnvironments(environmentDeviceId, controller.signal).then(snapshot => {
-      if (!controller.signal.aborted) setEnvironmentConnections(snapshot.connections.filter(connection => connection.configured && servesEnvironments(connection)));
-    }).catch(cause => { if (!controller.signal.aborted) setEnvironmentLoadError(environmentError(cause, 'loadFailed')); })
-      .finally(() => { if (!controller.signal.aborted) setEnvironmentLoading(false); });
-    return () => controller.abort();
-  }, [environmentDeviceId, environmentLoadAttempt, Boolean(hostScope), sharedWorkspaceId]);
-
   function applyModels(records: ModelOptionDto[]) {
     const next = pickModel(records);
     setModels(records);
@@ -352,12 +310,6 @@ export function ThreadCreateForm({
   }, [defaultBackend, initialWorkspaceId, hostScope, loadAttempt]);
 
   useEffect(() => {
-    if (isolatedCreation) {
-      // Keep known IDs; Host model/agent endpoints execute local probes.
-      if (provider === 'acp') setAgentId(current => current || isolatedAcpDefaults[0]!.model);
-      setRunModes([]); setRunMode('');
-      return;
-    }
     if (!provider || !workspaceId) {
       return;
     }
@@ -409,10 +361,10 @@ export function ThreadCreateForm({
       cancelled = true;
       controller.abort();
     };
-  }, [provider, workspaceId, selectedWorkspace?.absPath, modelsAttempt, isolatedCreation]);
+  }, [provider, workspaceId, selectedWorkspace?.absPath, modelsAttempt]);
 
   useEffect(() => {
-    if (isolatedCreation || provider !== 'acp' || !agentId || !selectedWorkspace) {
+    if (provider !== 'acp' || !agentId || !selectedWorkspace) {
       return;
     }
     let cancelled = false;
@@ -457,7 +409,7 @@ export function ThreadCreateForm({
       cancelled = true;
       controller.abort();
     };
-  }, [agentId, provider, selectedWorkspace, selectedAgent?.acpAgent?.availability, modelsAttempt, isolatedCreation]);
+  }, [agentId, provider, selectedWorkspace, selectedAgent?.acpAgent?.availability, modelsAttempt]);
 
   async function reloadBackends(nextProvider: AgentBackendIdDto = provider) {
     const records = await fetchAgentBackends();
@@ -478,7 +430,6 @@ export function ThreadCreateForm({
   }
 
   async function handleRuntimeAction(backend: AgentBackendDto) {
-    if (isolatedCreation) return;
     const action = backend.installation.installed ? 'update' : 'install';
     setRuntimeBusyProvider(backend.provider);
     setError(null);
@@ -499,38 +450,16 @@ export function ThreadCreateForm({
 
   async function createSelectedThread(nextModel = model, nextEffort = reasoningEffort) {
     const trimmed = title.trim();
-    // The backend binds isolation before it initializes any native session.
     const input = {
       workspaceId, provider, ...(provider === 'acp' ? { agentId } : {}), model: nextModel,
       ...(nextEffort ? { reasoningEffort: nextEffort } : {}), approvalMode: 'yolo',
       ...(trimmed ? { title: trimmed } : {}),
-      ...(environmentConnectionId ? { environmentConnectionId } : {}),
     } as const;
     const thread = created ?? await (sharedWorkspaceId && sharedWorkspaceId === workspaceId
       ? createWorkspaceThread(sharedWorkspaceId, input)
       : useWorktree ? createInWorktree(input)
       : createThread(input));
     if (!alive.current) return;
-    if (environmentConnectionId) {
-      // Preserve the thread before any GET/start failure; all retries reuse it.
-      setCreated(thread);
-      try {
-        const binding = await fetchThreadEnvironment(thread.id, environmentDeviceId);
-        if (!alive.current) return;
-        const environment = binding.environment;
-        if (!environment || environment.connectionId !== environmentConnectionId || environment.threadId !== thread.id) {
-          throw new EnvironmentNotStarted(environmentLabel('createdEnvironmentMissing'));
-        }
-        if (environment.state !== 'running' && environment.state !== 'starting') {
-          if (!['stopped', 'error', 'interrupted'].includes(environment.state)) throw new EnvironmentNotStarted(environmentLabel('createdEnvironmentNotReady'));
-          const started = await actOnEnvironment(environment.id, 'start', environmentDeviceId);
-          if (!['running', 'starting'].includes(started.state)) throw new EnvironmentNotStarted(environmentLabel('createdEnvironmentNotReady'));
-        }
-        notifyEnvironmentChanged(thread.id, environmentDeviceId);
-      } catch (caught) {
-        throw caught instanceof EnvironmentNotStarted ? caught : new EnvironmentNotStarted(environmentError(caught));
-      }
-    }
     if (!alive.current) return;
     const mode = runModes.find((entry) => entry.id === runMode);
     // Always explicit: the cached default can be stale once DSH's own default changes.
@@ -555,12 +484,9 @@ export function ThreadCreateForm({
   }
   function chooseAgentGroup(group: string) {
     if (group !== ACP_GROUP) { setAgentId(group); return; }
-    const next = isolatedCreation
-      ? acpAgents.find((entry) => entry.model === lastAcpAgent.current) ?? acpAgents[0]
-      : pickReadyAgent(acpAgents, lastAcpAgent.current);
+    const next = pickReadyAgent(acpAgents, lastAcpAgent.current);
     setAgentId(next?.model ?? '');
   }
-  // Never isolated (useWorktree excludes it), so the input carries no environment.
   async function createInWorktree(thread: Parameters<typeof createThread>[0]) {
     const options = {
       ...(worktreeBranch.trim() ? { branch: worktreeBranch.trim() } : {}),
@@ -583,7 +509,7 @@ export function ThreadCreateForm({
     setAdapterPrompt({ entry, createAfter });
   }
   async function confirmAdapterInstall() {
-    if (!adapterPrompt || busy || isolatedCreation) return;
+    if (!adapterPrompt || busy) return;
     const { entry, createAfter } = adapterPrompt;
     setBusy(true);
     setInstallingAgentId(entry.id);
@@ -614,13 +540,12 @@ export function ThreadCreateForm({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (busy) return;
-    if (environmentConnectionId && environmentUnavailable) { setError({ at: 'create', message: environmentUnavailable }); return; }
-    if (!selectedBackend || !backendCanStart(selectedBackend)) {
+    if (!selectedBackend || !canStart(selectedBackend)) {
       setError({ at: 'create', message: translate("workbench.chooseAnAvailableBackendBeforeCreatingA") });
       return;
     }
     if (hostScope && selectedAgent?.acpAgent?.availability === 'adapter_missing') return;
-    if (!isolatedCreation && provider === 'acp' && selectedAgent?.acpAgent?.availability === 'adapter_missing') {
+    if (provider === 'acp' && selectedAgent?.acpAgent?.availability === 'adapter_missing') {
       askAdapterInstall(selectedAgent, true);
       return;
     }
@@ -634,10 +559,8 @@ export function ThreadCreateForm({
         message: caught instanceof WorktreeSetupFailed ? caught.message
           : caught instanceof RunModeNotApplied
           ? translate("workbench.dshRunModeNotApplied", { value1: errorText(caught.cause, '') })
-          : caught instanceof EnvironmentNotStarted ? environmentLabel('createdEnvironmentFailed')
-          : isolatedCreation ? environmentError(caught)
           : errorText(caught, translate("workbench.unableToCreateThread")),
-        ...(caught instanceof EnvironmentNotStarted ? { detail: caught.message } : caught instanceof WorktreeSetupFailed ? { detail: caught.detail } : {}),
+        ...(caught instanceof WorktreeSetupFailed ? { detail: caught.detail } : {}),
       });
     } finally {
       setBusy(false);
@@ -651,7 +574,7 @@ export function ThreadCreateForm({
     );
   }
 
-  const backendUnavailable = selectedBackend && !backendCanStart(selectedBackend);
+  const backendUnavailable = selectedBackend && !canStart(selectedBackend);
   const selectedBackendAction = selectedBackend?.installation.installed ? translate("workbench.update") : translate("workbench.install");
   const selectedBackendActionAvailable = !hostScope && selectedBackend
     ? selectedBackend.installation.installed
@@ -707,9 +630,9 @@ export function ThreadCreateForm({
             className={controlClass}
           >
             {backends.map((backend) => (
-              <option key={backend.provider} value={backend.provider} disabled={!backendCanStart(backend)}>
+              <option key={backend.provider} value={backend.provider} disabled={!canStart(backend)}>
                 {backend.displayName}
-                {backendCanStart(backend) ? '' : translate("workbench.notAvailable")}
+                {canStart(backend) ? '' : translate("workbench.notAvailable")}
               </option>
             ))}
             {!acpAdvertised ? (
@@ -729,7 +652,7 @@ export function ThreadCreateForm({
                   <input
                     checked={selected}
                     className="sr-only"
-                    disabled={!backendCanStart(backend) || fieldsLocked || runtimeBusyProvider !== null}
+                    disabled={!canStart(backend) || fieldsLocked || runtimeBusyProvider !== null}
                     name={`${formId}-backend`}
                     onChange={() => setProvider(backend.provider)}
                     type="radio"
@@ -742,7 +665,7 @@ export function ThreadCreateForm({
           </div>
         )}
 
-        {selectedBackend && provider !== 'acp' && !isolatedCreation ? (
+        {selectedBackend && provider !== 'acp' ? (
           <div className="mt-3 flex flex-col gap-2 border-b border-[var(--theme-border)] pb-4 sm:flex-row sm:items-center sm:justify-between">
             <p className="flex min-w-0 items-center gap-1.5 text-xs leading-5 text-[var(--theme-fg-muted)]">
               {selectedBackend.installation.installed
@@ -769,7 +692,7 @@ export function ThreadCreateForm({
             ) : null}
           </div>
         ) : null}
-        {!acpAdvertised && !isolatedCreation ? (
+        {!acpAdvertised ? (
           <p className="mt-2 text-xs leading-5 text-[var(--theme-fg-muted)]">
             {translate("workbench.aCPIsNotEnabledOnThisSupervisor")}<code className="mx-1 font-mono">acp</code>
             {translate("workbench.to")} <code className="font-mono">POCKYMOE_ENABLED_AGENT_PROVIDERS</code>.
@@ -826,7 +749,7 @@ export function ThreadCreateForm({
                 ))}
               </div>
               {/* A native agent needs only its own CLI; without it, say so here. */}
-              {!isolatedCreation && selectedAgent && isNativeEntry(selectedAgent) && selectedAgent.acpAgent?.availability !== 'ready'
+              {selectedAgent && isNativeEntry(selectedAgent) && selectedAgent.acpAgent?.availability !== 'ready'
                 ? <ErrorMark kind="unavailable" message={translate("workbench.baseAgentMissing")} detail={selectedAgent.acpAgent?.baseCommand || undefined} />
                 : null}
             </div>
@@ -838,14 +761,14 @@ export function ThreadCreateForm({
           >
             {acpAgents.map((entry) => {
               const meta = entry.acpAgent;
-              const ready = isolatedCreation || meta?.availability === 'ready' || meta?.availability === 'adapter_missing';
+              const ready = meta?.availability === 'ready' || meta?.availability === 'adapter_missing';
               const adapterMissing = meta?.availability === 'adapter_missing';
               const installing = installingAgentId === entry.id || meta?.busy === true;
-              const signInNeeded = !isolatedCreation && meta?.availability === 'ready' && meta.connectionStatus === 'sign_in_required';
+              const signInNeeded = meta?.availability === 'ready' && meta.connectionStatus === 'sign_in_required';
               const canSignIn = signInNeeded && signInOwner && Boolean(meta?.signInCommand);
               const selected = entry.model === agentId;
               const statusLabel =
-                isolatedCreation ? environmentLabel('harnessUnverified') : meta?.availability === 'base_missing'
+                meta?.availability === 'base_missing'
                   ? translate("workbench.baseAgentMissing")
                   : adapterMissing
                     ? translate("workbench.adapterNeeded")
@@ -855,7 +778,7 @@ export function ThreadCreateForm({
               return (
                 <div key={entry.id} className="flex min-w-0 items-stretch gap-2 px-2 py-2">
                   <label
-                    title={isolatedCreation ? undefined : meta?.statusMessage}
+                    title={meta?.statusMessage}
                     className={`product-radio-option relative min-w-0 flex-1 rounded-md px-2.5 py-2 text-left outline-none transition ${
                       selected
                         ? 'bg-[var(--theme-surface-strong)] text-[var(--theme-fg)]'
@@ -877,9 +800,9 @@ export function ThreadCreateForm({
                       <span className="truncate font-medium">{agentDisplayName(entry.model, entry.displayName)}</span>
                       <span className="host-pill rounded-full px-2 py-0.5 text-[0.68rem]">{statusLabel}</span>
                     </span>
-                    {!isolatedCreation && <span className="mt-1 block truncate font-mono text-[0.68rem] text-[var(--theme-fg-muted)]">
+                    <span className="mt-1 block truncate font-mono text-[0.68rem] text-[var(--theme-fg-muted)]">
                       {meta?.serverCommand ?? translate("workbench.unavailable")}
-                    </span>}
+                    </span>
                     {/* How to sign in stays visible: a title is not reachable by touch. */}
                     {signInNeeded && <span className="mt-1 block text-[0.68rem] leading-4 text-[var(--theme-fg-muted)]">
                       {canSignIn
@@ -900,7 +823,7 @@ export function ThreadCreateForm({
                       {translate('workbench.signInAction')}
                     </button>
                   ) : null}
-                  {!hostScope && !isolatedCreation && adapterMissing && meta?.installCommand ? (
+                  {!hostScope && adapterMissing && meta?.installCommand ? (
                     <button
                       type="button"
                       onClick={() => askAdapterInstall(entry, false)}
@@ -916,21 +839,6 @@ export function ThreadCreateForm({
           </div> : null}
         </fieldset>
       ) : null}
-
-      {!hostScope && <Field id={`${formId}-environment`} label={environmentLabel('executionEnvironment')}>
-        <Select id={`${formId}-environment`} value={environmentConnectionId} disabled={fieldsLocked || environmentLoading || runtimeBusyProvider !== null}
-          onValueChange={value => { setEnvironmentConnectionId(value); setError(null); }} className={controlClass}
-          options={[
-            { value: '', label: environmentLabel('host') },
-            ...environmentConnections.map(connection => ({ value: connection.id, label: connection.name, disabled: !environmentSupported || !!sharedWorkspaceId })),
-          ]} />
-        <div className="mt-1.5 flex items-start gap-1.5 text-xs leading-5 text-[var(--theme-fg-muted)]">
-          <span>{environmentLoading ? environmentLabel('loading') : environmentLabel('newThreadEnvironmentHint')}</span>
-          {environmentUnavailable ? <ErrorMark kind="unavailable" message={environmentUnavailable} />
-            : environmentLoadError ? <ErrorMark kind="unavailable" message={environmentLoadError} onRetry={() => setEnvironmentLoadAttempt(value => value + 1)} />
-              : !environmentLoading && !environmentConnections.length ? <ErrorMark kind="unavailable" message={environmentLabel('setupHint')} /> : null}
-        </div>
-      </Field>}
 
       {worktreeAvailable ? (
         <div className="thread-create-worktree">
@@ -978,12 +886,7 @@ export function ThreadCreateForm({
 
       <div className={selectedModel?.supportedReasoningEfforts.length ? 'grid gap-5 sm:grid-cols-2' : ''}>
         <Field id={`${formId}-thread-model`} label={translate("workbench.model")}>
-          {isolatedCreation ? <>
-            <input id={`${formId}-thread-model`} value={model} disabled={fieldsLocked}
-              onChange={event => { setModel(event.target.value); setReasoningEffort(null); }}
-              className={controlClass} autoComplete="off" spellCheck={false} />
-            <p className="mt-1.5 text-xs leading-5 text-[var(--theme-fg-muted)]">{environmentLabel('isolatedModelHint')}</p>
-          </> : <Select
+          <Select
             id={`${formId}-thread-model`}
             value={model}
             disabled={fieldsLocked || models.length === 0}
@@ -1004,7 +907,7 @@ export function ThreadCreateForm({
                 {entry.displayName}
               </option>
             ))}
-          </Select>}
+          </Select>
         </Field>
 
         {selectedModel && selectedModel.supportedReasoningEfforts.length > 0 ? (
@@ -1060,7 +963,7 @@ export function ThreadCreateForm({
 
       {signInEntry && (
         <HarnessSignInDialog
-          deviceId={relayModeActive() ? environmentDeviceId : null}
+          deviceId={relayModeActive() ? routeDeviceId : null}
           agentId={signInEntry.id}
           name={signInEntry.displayName}
           onClose={() => void afterSignIn()}
@@ -1087,13 +990,12 @@ export function ThreadCreateForm({
           type="submit"
           disabled={
             busy ||
-            Boolean(environmentConnectionId && environmentUnavailable) ||
             Boolean(hostScope && selectedAgent?.acpAgent?.availability === 'adapter_missing') ||
             !selectedBackend ||
-            !backendCanStart(selectedBackend) ||
+            !canStart(selectedBackend) ||
             !workspaceId ||
-            (isolatedCreation ? !model.trim() : selectedAgent?.acpAgent?.availability !== 'adapter_missing' && (!model || !selectedModel)) ||
-            (!isolatedCreation && provider === 'acp' && !['ready', 'adapter_missing'].includes(selectedAgent?.acpAgent?.availability ?? ''))
+            (selectedAgent?.acpAgent?.availability !== 'adapter_missing' && (!model || !selectedModel)) ||
+            (provider === 'acp' && !['ready', 'adapter_missing'].includes(selectedAgent?.acpAgent?.availability ?? ''))
           }
           className={
             compact
@@ -1101,8 +1003,8 @@ export function ThreadCreateForm({
               : 'ui-action-primary min-h-11 rounded-md px-5 font-semibold transition disabled:cursor-not-allowed'
           }
         >
-          {busy ? created && environmentConnectionId ? environmentLabel('startingCreatedEnvironment') : translate("workbench.creating")
-            : created ? environmentConnectionId ? environmentLabel('retryEnvironmentStart') : setupFailed ? worktreeText('openThread') : translate("workbench.retryRunMode")
+          {busy ? translate("workbench.creating")
+            : created ? setupFailed ? worktreeText('openThread') : translate("workbench.retryRunMode")
             : firstPrompt.trim() ? translate("workbench.createAndSend") : translate("workbench.createThread_ea3fa3")}
         </button>
         {error && error.at !== 'runtime' ? (

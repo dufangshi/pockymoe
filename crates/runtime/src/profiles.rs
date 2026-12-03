@@ -56,7 +56,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// `<database>.profiles`: a sidecar that starts with the database path, so the
-/// isolated-environment source policy, which refuses anything under that
+/// sandbox credential-mount source policy, which refuses anything under that
 /// prefix, never mounts a profile.
 pub fn root(database: &Path) -> PathBuf {
     let mut path = database.as_os_str().to_owned();
@@ -466,7 +466,7 @@ mod tests {
                 [],
                 |r| r.get(0),
             )?;
-            assert_eq!(version, 35);
+            assert_eq!(version, 36);
             Ok(())
         })
         .unwrap();
@@ -477,7 +477,7 @@ mod tests {
         let database = Path::new("/data/supervisor.sqlite");
         let profiles = root(database);
         assert_eq!(profiles, Path::new("/data/supervisor.sqlite.profiles"));
-        // The environment source policy refuses anything with this prefix.
+        // The sandbox mount source policy refuses anything with this prefix.
         assert!(profiles
             .to_string_lossy()
             .starts_with(database.to_string_lossy().as_ref()));

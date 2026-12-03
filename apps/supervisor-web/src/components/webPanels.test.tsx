@@ -10,7 +10,6 @@ import { useThreadInspector } from './ThreadInspector';
 import { visibleWebPanels } from './webPanels';
 import { WebPanelView } from './WebPanelView';
 
-vi.mock('../lib/environmentApi', async original => ({ ...await original<typeof import('../lib/environmentApi')>(), fetchEnvironmentRequests: vi.fn().mockResolvedValue([]) }));
 vi.mock('./git/ThreadGitPanel', () => ({ ThreadGitPanel: () => <p>git</p> }));
 vi.mock('./EmbeddedPreview', () => ({ EmbeddedPreview: (props: { mappingId: string; path: string; title: string; lease?: { leaseId: string } }) =>
   <iframe title={props.title} data-mapping={props.mappingId} data-path={props.path} data-lease={props.lease?.leaseId ?? ''} /> }));
@@ -49,7 +48,7 @@ describe('which threads get a web panel', () => {
 
 function Harness({ webPanels }: { webPanels: typeof panel[] }) {
   const { toolPanels, inspector } = useThreadInspector({ thread: { id: 'one', title: 'Thread one', status: 'idle', provider: 'codex', agentId: 'codex', providerSessionId: null, updatedAt: '2026-11-29', parentThreadId: null },
-    deviceId: 'device-a', canManage: true, gitAvailable: true, isolationAvailable: false, webPanels, filesOpen: false, closeFiles: () => {} });
+    deviceId: 'device-a', canManage: true, gitAvailable: true, webPanels, filesOpen: false, closeFiles: () => {} });
   return <>
     <nav>{toolPanels.map(entry => <button key={entry.id} aria-label={entry.label} aria-pressed={entry.active} onClick={entry.onToggle}>{entry.icon}</button>)}</nav>
     {inspector && <aside aria-label={inspector.title}>{inspector.content}</aside>}

@@ -47,7 +47,7 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [VS Code through Remote Tunnels](vscode.md): the owner's official VS Code on vscode.dev, install, sign-in, running, privacy
 - [Worktree management](worktrees.md): thread working copies, actual cwd and controlled execution
 - [Agent isolation](agent-isolation.md): keep agents outside a device or workspace out of it
-- [Dokploy execution environments](environments.md): same-storage mounts, lifecycle, limits and worker isolation
+- [Dokploy connections and persistent sandboxes](environments.md): standalone sandboxes, sudo/locked/TUN profiles, host sign-in and directory mounts, Relay registration
 - [Org sandboxes](sandboxes.md): org-owned devices assigned to one member; provisioner delegations, sandbox records, hand-offs and revocations; the provisioner's Dokploy provider, compose shape, volumes, reassignment and enrolment escrow; the sandbox image and its `container-run` keeper (not available in the product yet)
 - [Thread event and item schema](thread-event-schema.md)
 - [Thread text summary API](thread-summary.md): compact chronological public prose and context filters

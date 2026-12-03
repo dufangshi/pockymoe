@@ -97,7 +97,7 @@ checkout before the new session starts; see [thread interaction](thread-interact
 ## New thread in its own worktree
 
 The new-thread form has a **New worktree** switch for the device owner (not for
-shares, host-integrated forms or isolated environments). On, it shows where the
+shares or host-integrated forms). On, it shows where the
 checkout goes and two optional fields: **Branch** (default `agent/NAME`; an
 existing branch is checked out as is) and **Base** (where a new branch starts,
 default `HEAD`). The thread's session starts in the new checkout. When the

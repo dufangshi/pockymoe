@@ -1,7 +1,7 @@
 import { PullRequestsPanel } from './git/pr/PullRequestsPanel';
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { AppWindow, Box, CalendarClock, Code2, GitBranch, PanelRight, RotateCw } from 'lucide-react';
+import { AppWindow, CalendarClock, Code2, GitBranch, PanelRight, RotateCw } from 'lucide-react';
 import type { WebPanelContribution, WorkbenchInspector, WorkbenchToolPanel } from '@pockymoe/thread-ui';
 import { StatusMark } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -12,13 +12,11 @@ import { SchedulesContent } from '../pages/SchedulesPage';
 import { DshConsoleEmbed } from './DshConsoleEmbed';
 import type { DshConsoleTarget } from './DshHarnessPanel';
 import { ThreadGitPanel } from './git/ThreadGitPanel';
-import { ThreadIsolationPanel, isolationMenuLabel, useIsolationAttention } from './environments/ThreadIsolationPanel';
-import { requestMark } from './environments/ui';
 import { WebPanelView } from './WebPanelView';
 import { webPanelView } from './webPanels';
 import './thread-inspector.css';
 
-export type DockBuiltInView = 'git' | 'isolation' | 'schedules';
+export type DockBuiltInView = 'git' | 'schedules';
 export type InspectorView = DockBuiltInView | 'dsh-console' | `panel:${string}`;
 
 // Open state and last-used built-in view are stored separately (per browser):
@@ -29,7 +27,7 @@ const STORAGE_KEY = 'pockymoe.workbench.inspector';
 const LAST_VIEW_KEY = 'pockymoe.workbench.inspector.last';
 
 const isBuiltInView = (value: string | null | undefined): value is DockBuiltInView =>
-  value === 'git' || value === 'isolation' || value === 'schedules';
+  value === 'git' || value === 'schedules';
 
 const readOpenView = (): DockBuiltInView | null => {
   try {
@@ -51,11 +49,8 @@ const readLastView = (): DockBuiltInView => {
   }
 };
 
-const attentionRank = (status: string | undefined) =>
-  status === 'failed' ? 3 : status === 'waiting' ? 2 : status === 'running' ? 1 : 0;
-
 /**
- * The workbench's right dock for Git, isolated environments, schedules and
+ * The workbench's right dock for Git, schedules and
  * plugin web panels. Left stays navigation (rail and thread list), the center
  * the conversation; this dock inspects the open thread beside it without
  * covering it. A single rail entry toggles the built-in views (reopening the
@@ -70,7 +65,6 @@ export function useThreadInspector({
   deviceLabel,
   canManage,
   gitAvailable,
-  isolationAvailable,
   schedulesAvailable = canManage,
   dshConsoleAvailable = false,
   openDshConsoleAction,
@@ -91,7 +85,6 @@ export function useThreadInspector({
   onOpenFile?: ((path: string) => void) | undefined;
   canManage: boolean;
   gitAvailable: boolean;
-  isolationAvailable: boolean;
   schedulesAvailable?: boolean;
   /** Owner-only DeepSeek Harness embedded console in the thread dock (desktop & phone). */
   dshConsoleAvailable?: boolean;
@@ -151,26 +144,17 @@ export function useThreadInspector({
 
   const builtInViews: DockBuiltInView[] = [
     ...(gitAvailable ? (['git'] as const) : []),
-    ...(isolationAvailable ? (['isolation'] as const) : []),
     ...(schedulesAvailable ? (['schedules'] as const) : []),
   ];
 
   const panel = webPanels.find(entry => webPanelView(entry) === view);
   const shown: InspectorView | null =
     view === 'git' && gitAvailable ? 'git'
-      : view === 'isolation' && isolationAvailable ? 'isolation'
-        : view === 'schedules' && schedulesAvailable ? 'schedules'
+      : view === 'schedules' && schedulesAvailable ? 'schedules'
           : view === 'dsh-console' && dshConsoleAvailable && openDshConsoleAction ? 'dsh-console'
             : panel ? webPanelView(panel) : null;
   const shownBuiltIn = isBuiltInView(shown) ? shown : null;
 
-  const isolationAttention = useIsolationAttention(
-    isolationAvailable ? thread?.id : undefined,
-    thread?.status,
-    deviceId,
-    shown === 'isolation',
-  );
-  const isolationMark = isolationAttention ? requestMark(isolationAttention.state) : undefined;
   const schedulesAttention = useSchedulesAttention(
     schedulesAvailable ? thread?.id : undefined,
     deviceId,
@@ -178,9 +162,7 @@ export function useThreadInspector({
     shown === 'schedules',
   );
 
-  const combinedAttention = attentionRank(isolationMark) >= attentionRank(schedulesAttention?.status)
-    ? isolationMark
-    : schedulesAttention?.status;
+  const combinedAttention = schedulesAttention?.status;
 
   const toggleBuiltInDock = () => {
     if (shownBuiltIn) { setView(null); return; }
@@ -196,16 +178,12 @@ export function useThreadInspector({
     setView(next);
   };
 
-  const isolationLabel = isolationMenuLabel(isolationAttention);
   const schedulesLabel = schedulesAttention ? schedulesAttention.label : translate('schedules.title');
 
   const viewSummary = builtInViews
-    .map(item => (item === 'git' ? 'Git' : item === 'isolation' ? et('shortTitle') : translate('schedules.title')))
+    .map(item => (item === 'git' ? 'Git' : translate('schedules.title')))
     .join(' · ');
-  const attentionReasons = [
-    isolationAttention ? isolationLabel : null,
-    schedulesAttention ? schedulesAttention.label : null,
-  ].filter(Boolean).join(' · ');
+  const attentionReasons = schedulesAttention ? schedulesAttention.label : '';
   const dockShortLabel = translate('workbench.threadDock');
   const dockLabel = attentionReasons
     ? translate('workbench.threadDockAttention', { reason: attentionReasons })
@@ -240,16 +218,6 @@ export function useThreadInspector({
     if (id === 'git') {
       return { id, label: 'Git', ariaLabel: 'Git', title: 'Git', icon: <GitBranch aria-hidden="true" /> };
     }
-    if (id === 'isolation') {
-      return {
-        id,
-        label: et('shortTitle'),
-        ariaLabel: isolationLabel,
-        title: isolationLabel,
-        icon: <Box aria-hidden="true" />,
-        attention: isolationMark,
-      };
-    }
     return {
       id,
       label: translate('schedules.title'),
@@ -265,13 +233,11 @@ export function useThreadInspector({
     id: shown,
     title: shown === 'git'
       ? 'Git'
-      : shown === 'isolation'
-        ? et('title')
-        : shown === 'schedules'
-          ? translate('schedules.title')
-          : shown === 'dsh-console'
-            ? translate('settings.dshConsoleTitle')
-            : (panel && shown === webPanelView(panel) ? panel.label : et('title')),
+      : shown === 'schedules'
+        ? translate('schedules.title')
+        : shown === 'dsh-console'
+          ? translate('settings.dshConsoleTitle')
+          : panel?.label ?? '',
     subtitle: thread.title,
     compactHeader: Boolean(shownBuiltIn && switchItems.length > 1),
     actions: shownBuiltIn && switchItems.length > 1
@@ -306,9 +272,9 @@ export function useThreadInspector({
               reloadToken={dshConsoleReload}
             />
           )
-          : shown === 'isolation' || !panel || !deviceId
-            ? <ThreadIsolationPanel key={`isolation:${scope}`} thread={thread} deviceId={deviceId} canManage={canManage} />
-            : <WebPanelView key={`${shown}:${scope}`} deviceId={deviceId} threadId={thread.id} panel={panel} />,
+          : panel && deviceId
+            ? <WebPanelView key={`${shown}:${scope}`} deviceId={deviceId} threadId={thread.id} panel={panel} />
+            : null,
     onClose: () => setView(null),
   } : null;
 
@@ -328,8 +294,7 @@ export function useThreadInspector({
   };
 }
 
-/** Single rail entry icon for the right thread dock (Git, isolated environments,
-    schedules). Any view needing attention shows the highest-priority thread
+/** Single rail entry icon for the right thread dock (Git and schedules). Any view needing attention shows the highest-priority thread
     status mark itself (failed diamond, waiting bubble, running ring; UI §6). */
 function DockRailIcon({ attention }: { attention: string | undefined }) {
   return (
@@ -349,7 +314,7 @@ interface InspectorSwitchItem {
   attention?: string | undefined;
 }
 
-/** Three-way view switch inside the dock header: icons and names, tooltips,
+/** View switch inside the dock header: icons and names, tooltips,
     `aria-pressed`, per-view attention marks, and arrow/Home/End navigation. */
 function InspectorSwitch({
   items,

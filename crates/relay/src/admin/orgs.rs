@@ -11,6 +11,7 @@ fn org_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         id: row.get(0)?,
         name: row.get(1)?,
         first_admin: row.get(2)?,
+        first_admin_declined_at: None,
         created_at: row.get(4)?,
         disabled_at: row.get(5)?,
         closed_at: row.get(6)?,

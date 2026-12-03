@@ -328,70 +328,6 @@
 :theme [data-page='devices'] [role='tabpanel'] section h2 { font-size: 15px; font-family: var(--plum-font); font-weight: 800; }
 :theme [data-page='devices'] .product-empty.product-list { padding-top: 16px; }
 
-/* ── Relay home ───────────────────────────────────────────────────────── */
-
-/* A hero with the pocket friends, one line of status, a title and one action. */
-:theme [data-page='relay-home'] > div > section:first-of-type {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  grid-template-areas: 'status art' 'title art' 'action art';
-  align-content: center;
-  column-gap: 32px;
-  padding-block: 56px 40px;
-}
-:theme [data-page='relay-home'] > div > section:first-of-type::after {
-  content: '';
-  grid-area: art;
-  align-self: center;
-  width: 240px;
-  height: 170px;
-  background: url("asset:assets/pocket-friends.webp") center / contain no-repeat;
-}
-:theme [data-page='relay-home'] > div > section:first-of-type > div:first-child {
-  grid-area: status;
-  justify-self: start;
-  padding: 4px 12px 4px 10px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--theme-hover) 70%, transparent);
-  font-size: 12.5px;
-  font-weight: 700;
-}
-:theme [data-page='relay-home'] > div > section:first-of-type > h1 { grid-area: title; margin-top: 14px; font-family: var(--plum-display); font-size: 34px; font-weight: 600; line-height: 1.15; }
-:theme [data-page='relay-home'] > div > section:first-of-type > p { display: none; }
-:theme [data-page='relay-home'] > div > section:first-of-type > :is(a, div[role='alert'], div[aria-hidden]) { grid-area: action; justify-self: start; }
-:theme [data-page='relay-home'] > div > section:first-of-type > a { min-height: 44px; margin-top: 22px; padding-inline: 18px 16px; border-radius: 999px; font-weight: 700; }
-/* Connection path: three numbered steps in a row, titles only. */
-:theme [data-page='relay-home'] > div > section:last-of-type { border-top: 1.5px dashed var(--plum-page-rule); }
-:theme [data-page='relay-home'] > div > section:last-of-type > div { grid-template-columns: 1fr; }
-:theme [data-page='relay-home'] > div > section:last-of-type h2 { font-size: 11px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; color: var(--theme-fg-muted); }
-:theme [data-page='relay-home'] > div > section:last-of-type h2 + p { display: none; }
-:theme [data-page='relay-home'] > div > section:last-of-type ol {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  border: 0;
-}
-:theme [data-page='relay-home'] > div > section:last-of-type ol > li {
-  grid-template-columns: 32px minmax(0, 1fr);
-  align-items: center;
-  padding: 0 !important;
-  border: 0;
-}
-:theme [data-page='relay-home'] > div > section:last-of-type ol > li > :first-child {
-  display: grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  background: color-mix(in srgb, var(--theme-accent-solid) 22%, transparent);
-  color: var(--theme-accent-strong);
-  font-family: var(--plum-display);
-  font-size: 13px;
-  font-weight: 600;
-}
-:theme [data-page='relay-home'] > div > section:last-of-type ol > li p + p { display: none; }
-:theme [data-page='relay-home'] > div > section:last-of-type ol > li p { font-size: 13px; font-weight: 700; }
-
 /* ── Sign-in (relay portal and server login) ─────────────────────────── */
 
 /* The one card on these pages: a cream note with the pocket friends on top. */
@@ -623,10 +559,6 @@
   :theme [data-page='devices'] article.device-row .relay-button-primary { width: 44px; min-height: 44px; flex-grow: 0; padding: 0; gap: 0; border-radius: 14px; font-size: 0; }
   :theme [data-page='devices'] article.device-row .relay-button-primary svg { width: 19px; height: 19px; }
   :theme :is([data-page='devices'], .device-management-embedded) .shared-access-tabs { display: grid; overflow: visible; }
-  :theme [data-page='relay-home'] > div > section:first-of-type { grid-template-columns: 1fr; grid-template-areas: 'art' 'status' 'title' 'action'; padding-block: 24px 28px; }
-  :theme [data-page='relay-home'] > div > section:first-of-type::after { justify-self: center; width: 200px; height: 140px; margin-bottom: 14px; }
-  :theme [data-page='relay-home'] > div > section:first-of-type > h1 { font-size: 27px; }
-  :theme [data-page='relay-home'] > div > section:last-of-type ol { grid-template-columns: 1fr; gap: 10px; }
   :theme :is([data-page='relay-portal'], [data-page='login']) section:is(.rounded-lg, .rounded-xl, .auth-card) { margin-top: 56px; padding: 64px 18px 20px; }
   :theme :is([data-page='relay-portal'], [data-page='login']) section:is(.rounded-lg, .rounded-xl, .auth-card)::before { top: -52px; width: 140px; height: 100px; }
   :theme [data-page='relay-portal'] > header > a:last-child { min-height: 44px; height: 44px; }

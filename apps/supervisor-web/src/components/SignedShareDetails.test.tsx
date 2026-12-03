@@ -102,6 +102,12 @@ function confirmCode() {
   fireEvent.click(screen.getByRole('button', { name: 'They match, confirm' }));
 }
 
+it('shows waiting-for-recipient-acceptance state before showing safety code confirmation', async () => {
+  render(<SignedShareDetails kind="share" row={{ ...row, acceptanceState: 'pending', pending: true }} />);
+  expect(await screen.findByText('Waiting for Recipient to accept')).toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: 'They match, confirm' })).toBeNull();
+});
+
 it('shows the candidate code, never verifies a mismatch, and confirms the exact key before signing and approval', async () => {
   const stop = vi.fn();
   render(<SignedShareDetails kind="share" row={{ ...row, pending: true }} onStopSharing={stop} />);

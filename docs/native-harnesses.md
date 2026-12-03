@@ -126,17 +126,6 @@ adapter, even when the native runtime is selected.
 harness configuration or isolated launch environment. Protocol settings contain
 no credentials.
 
-### Isolated environments
-
-Native Codex runs `codex app-server` through the environment worker with the
-same projection as codex-acp: the API broker's short-lived capability and
-worker-written provider configuration, or an approved native file login. A file
-login starts the image's `codex-subscription` launcher (ChatGPT, file store,
-`openai` provider) and requires Codex 0.167.0, as ACP requires codex-acp
-2.5.0. Native forks are hidden, like ACP. The image's Codex 0.167.0 sends no
-tools for models it does not know (for example `gpt-6.1-sol`) on either
-protocol; choose a model that release knows, or rebuild the image.
-
 Codex releases that expose `thread/revert` use paginated native turn IDs for
 rewind. This preserves Codex history boundaries without rewriting rollout files.
 
@@ -224,19 +213,6 @@ message counted once, with its final `message_delta` counts. Context occupancy
 streams from the main agent's latest request, against the window Claude reports
 (`get_context_usage` at load, then the result's `modelUsage`).
 
-In an isolated environment native Claude starts the
-image's `claude` through the environment worker and takes exactly the ACP
-adapter's route (`acp/isolated_claude.rs`): the API broker capability or the
-approved native file login, pinned both in the process environment and in the
-CLI's `--settings` tier, which is where the Agent SDK puts `options.env` and
-`options.settings`. API-key, OAuth-token, helper and alternate-provider
-selectors are cleared; project rules, tools and settings sources are kept. The
-CLI must report Claude Code 2.1.318 (the image's Agent SDK 0.3.318 binary) and
-the thread model must be one it advertises. Host credentials, the host MCP
-registry and host Claude homes are never used; native forks are hidden, like
-ACP. A host native Claude process stops through its Host guardian, whose
-receipt is the proof a migration into an environment requires.
-
 SDK-hosted MCP servers and SDK callback hooks are not registered; other control
 callbacks fail closed. Claude's own configured subprocess MCP servers, hooks,
 agents and project instructions continue to load normally, and the device MCP
@@ -281,8 +257,6 @@ and keep the evidence with the release notes. Status as of 2026-11-26:
 | Shared session store: ACP → native → ACP on one thread, same session ID, history recalled | pass | pass |
 | Tool use, file edit with diff, guarded approval, interrupt, steering, resume after a Supervisor restart | pass | pass |
 | Rewind (native rollback or fork-swap) and Git turn checkpoints | pass | pass |
-| Isolated environment: API broker, restart and resume, rewind, guarded approval, protocol switch on one thread, no host credentials or homes | pass (scripted upstream through the real broker) | pass (real model with a native file login; scripted upstream through the real broker) |
-| Isolated environment with an approved native file login | gated, not run (no ChatGPT file login on the lab host) | pass |
 | Turn lifecycle events identical to ACP (`thread.turn.started` / `completed`) | pass | pass |
 | Token usage, context, cost and plan allowance identical to ACP for the same prompts; allowance live during a turn | pass (scripted upstream, real CLI) | pass (same JSONL billing reader as ACP; output counts equal in the side-by-side lab; allowance live from `rate_limit_event`) |
 | Plan and performance modes reach the model | pass (Codex Plan Mode instructions, fast service tier) | pass (plan) |

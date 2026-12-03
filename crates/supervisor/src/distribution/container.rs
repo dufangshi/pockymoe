@@ -36,10 +36,11 @@ const STOP_GRACE: Duration = Duration::from_secs(8);
 /// What the provisioner passes in the container environment (design §4.1).
 #[derive(Debug, PartialEq)]
 struct Bootstrap {
-    relay_origin: String,
-    token: String,
-    account_key: String,
-    enroll: String,
+    standalone: bool,
+    relay_origin: Option<String>,
+    token: Option<String>,
+    account_key: Option<String>,
+    enroll: Option<String>,
     web_origin: Option<String>,
     workspace_root: PathBuf,
     /// `POCKYMOE_SANDBOX_RECORD`, base64url JSON of the admin-signed record.
@@ -77,7 +78,59 @@ fn relay_origin(raw: &str) -> Result<String> {
     Ok(url.origin().ascii_serialization())
 }
 
+fn is_standalone_env(env: &BTreeMap<String, String>) -> bool {
+    non_empty(env, "POCKYMOE_SANDBOX_MODE") == Some("standalone")
+        && non_empty(env, "POCKYMOE_SANDBOX_RECORD").is_none()
+}
+
 fn bootstrap(env: &BTreeMap<String, String>, enroll: Option<String>) -> Result<Bootstrap> {
+    let standalone = is_standalone_env(env);
+    let workspace_root =
+        PathBuf::from(non_empty(env, "POCKYMOE_WORKSPACE_ROOT").unwrap_or(WORKSPACE));
+    ensure!(
+        workspace_root.is_absolute(),
+        "POCKYMOE_WORKSPACE_ROOT must be absolute"
+    );
+    let web_origin = non_empty(env, "POCKYMOE_WEB_ORIGIN")
+        .map(crate::owner_trust::validate_web_origin)
+        .transpose()?;
+    let enroll = enroll
+        .map(|s| s.trim().to_owned())
+        .filter(|secret| !secret.is_empty());
+
+    if standalone {
+        let relay = non_empty(env, "POCKYMOE_RELAY_SERVER_URL")
+            .map(relay_origin)
+            .transpose()?;
+        let token = non_empty(env, "POCKYMOE_RELAY_AGENT_TOKEN").map(str::to_owned);
+        ensure!(
+            token.is_none() || relay.is_some(),
+            "POCKYMOE_RELAY_SERVER_URL is required when POCKYMOE_RELAY_AGENT_TOKEN is set"
+        );
+        let account_key = non_empty(env, "POCKYMOE_ACCOUNT_KEY").map(str::to_owned);
+        ensure!(
+            account_key.is_some() == enroll.is_some(),
+            "POCKYMOE_ACCOUNT_KEY and POCKYMOE_ENROLL_SECRET must be provided together"
+        );
+        if let (Some(key), Some(secret)) = (&account_key, &enroll) {
+            ensure!(
+                token.is_some(),
+                "POCKYMOE_RELAY_AGENT_TOKEN is required when binding a standalone sandbox"
+            );
+            crate::owner_trust::validate_binding(key, secret)?;
+        }
+        return Ok(Bootstrap {
+            standalone: true,
+            relay_origin: relay,
+            token,
+            account_key,
+            enroll,
+            web_origin,
+            workspace_root,
+            sandbox_record: None,
+        });
+    }
+
     let required = |key: &str| {
         non_empty(env, key)
             .map(str::to_owned)
@@ -88,27 +141,18 @@ fn bootstrap(env: &BTreeMap<String, String>, enroll: Option<String>) -> Result<B
     // Strict mode from the first connection: the device never trusts the relay
     // for its owner, so the assignee key and enrolment secret are mandatory.
     let account_key = required("POCKYMOE_ACCOUNT_KEY")?;
-    let enroll = enroll
-        .filter(|secret| !secret.trim().is_empty())
-        .context("POCKYMOE_ENROLL_SECRET is required on the first boot of a sandbox")?;
+    let enroll =
+        enroll.context("POCKYMOE_ENROLL_SECRET is required on the first boot of a sandbox")?;
     crate::owner_trust::validate_binding(&account_key, &enroll)?;
-    let web_origin = non_empty(env, "POCKYMOE_WEB_ORIGIN")
-        .map(crate::owner_trust::validate_web_origin)
-        .transpose()?;
-    let workspace_root =
-        PathBuf::from(non_empty(env, "POCKYMOE_WORKSPACE_ROOT").unwrap_or(WORKSPACE));
-    ensure!(
-        workspace_root.is_absolute(),
-        "POCKYMOE_WORKSPACE_ROOT must be absolute"
-    );
     let sandbox_record = non_empty(env, "POCKYMOE_SANDBOX_RECORD")
         .map(decode_record)
         .transpose()?;
     Ok(Bootstrap {
-        relay_origin,
-        token,
-        account_key,
-        enroll,
+        standalone: false,
+        relay_origin: Some(relay_origin),
+        token: Some(token),
+        account_key: Some(account_key),
+        enroll: Some(enroll),
         web_origin,
         workspace_root,
         sandbox_record,
@@ -144,13 +188,26 @@ pub fn pending_sandbox_record(config: &Path) -> PathBuf {
 /// interrupted first boot runs again (binding the same key again is a no-op).
 fn first_boot(config: &Path, boot: &Bootstrap) -> Result<()> {
     let mut saved = json!({});
-    setup::new_registration(
-        &mut saved,
-        &boot.relay_origin,
-        &boot.token,
-        PORT,
-        boot.web_origin.as_deref(),
-    );
+    if let (Some(relay_origin), Some(token)) = (&boot.relay_origin, &boot.token) {
+        setup::new_registration(
+            &mut saved,
+            relay_origin,
+            token,
+            PORT,
+            boot.web_origin.as_deref(),
+        );
+    } else {
+        ensure!(
+            boot.standalone,
+            "Relay registration is required for non-standalone sandboxes"
+        );
+        saved["POCKYMOE_MODE"] = json!("local");
+        saved["POCKYMOE_HOST"] = json!("127.0.0.1");
+        saved["POCKYMOE_PORT"] = json!(PORT.to_string());
+    }
+    if boot.standalone {
+        saved["POCKYMOE_SANDBOX_MODE"] = json!("standalone");
+    }
     saved["POCKYMOE_WORKSPACE_ROOT"] = json!(boot.workspace_root);
     // Beside the configuration, as setup puts it (HOME/.remote-codex).
     let database = config.with_file_name("relay-supervisor.sqlite");
@@ -158,12 +215,19 @@ fn first_boot(config: &Path, boot: &Bootstrap) -> Result<()> {
     private_dir(config.parent().context("Missing configuration directory")?)?;
     std::fs::create_dir_all(&boot.workspace_root)
         .with_context(|| format!("Create {}", boot.workspace_root.display()))?;
-    crate::owner_trust::bind_account(
-        &database,
-        &boot.account_key,
-        &boot.enroll,
-        boot.web_origin.as_deref(),
-    )?;
+    if let (Some(account_key), Some(enroll)) = (&boot.account_key, &boot.enroll) {
+        crate::owner_trust::bind_account(
+            &database,
+            account_key,
+            enroll,
+            boot.web_origin.as_deref(),
+        )?;
+    } else {
+        ensure!(
+            boot.standalone,
+            "Account binding is required for non-standalone sandboxes"
+        );
+    }
     if let Some(record) = &boot.sandbox_record {
         write(
             &pending_sandbox_record(config),
@@ -190,6 +254,26 @@ fn refresh_registration(config: &Path, env: &BTreeMap<String, String>) -> Result
     if let Some(token) = non_empty(env, "POCKYMOE_RELAY_AGENT_TOKEN") {
         if saved["POCKYMOE_RELAY_AGENT_TOKEN"].as_str() != Some(token) {
             saved["POCKYMOE_RELAY_AGENT_TOKEN"] = json!(token);
+            changed = true;
+        }
+    }
+    if let (Some(raw), Some(token)) = (
+        non_empty(env, "POCKYMOE_RELAY_SERVER_URL"),
+        non_empty(env, "POCKYMOE_RELAY_AGENT_TOKEN"),
+    ) {
+        if saved["POCKYMOE_MODE"].as_str() == Some("local") {
+            let origin = relay_origin(raw)?;
+            let web_origin = non_empty(env, "POCKYMOE_WEB_ORIGIN")
+                .map(crate::owner_trust::validate_web_origin)
+                .transpose()?;
+            if let Some(obj) = saved.as_object_mut() {
+                obj.remove("POCKYMOE_MODE");
+            }
+            setup::new_registration(&mut saved, &origin, token, PORT, web_origin.as_deref());
+            // `new_registration` puts the database under HOME; a sandbox keeps
+            // the one it already has beside the configuration (`first_boot`).
+            saved["POCKYMOE_DATABASE_PATH"] =
+                json!(config.with_file_name("relay-supervisor.sqlite"));
             changed = true;
         }
     }
@@ -231,7 +315,19 @@ fn check_binding(status: &Value, account_key: Option<&str>) -> Result<()> {
 }
 
 fn require_binding(config: &Path, env: &BTreeMap<String, String>) -> Result<PathBuf> {
+    let saved = read_device_config(config)?;
     let database = supervisor_database(config)?;
+    let standalone = saved["POCKYMOE_SANDBOX_MODE"].as_str() == Some("standalone")
+        && !pending_sandbox_record(config).exists()
+        && non_empty(env, "POCKYMOE_SANDBOX_RECORD").is_none();
+    if standalone {
+        let status = crate::owner_trust::binding_status(&database)?;
+        let expected_key = non_empty(env, "POCKYMOE_ACCOUNT_KEY");
+        if expected_key.is_some() || status["bound"] == true {
+            check_binding(&status, expected_key)?;
+        }
+        return Ok(database);
+    }
     check_binding(
         &crate::owner_trust::binding_status(&database)?,
         non_empty(env, "POCKYMOE_ACCOUNT_KEY"),
@@ -331,8 +427,15 @@ pub async fn container_run(enroll: Option<String>) -> Result<()> {
     if config.exists() {
         refresh_registration(&config, &env)?;
     } else {
-        first_boot(&config, &bootstrap(&env, enroll)?)?;
-        eprintln!("container-run: first boot bound this device to its assignee's account key; strict mode is on");
+        let boot = bootstrap(&env, enroll)?;
+        let standalone = boot.standalone;
+        let bound = boot.account_key.is_some();
+        first_boot(&config, &boot)?;
+        if standalone && !bound {
+            eprintln!("container-run: first boot initialized standalone persistent sandbox");
+        } else {
+            eprintln!("container-run: first boot bound this device to its assignee's account key; strict mode is on");
+        }
     }
     keep(&config, &env).await
 }
@@ -536,7 +639,11 @@ mod tests {
     #[test]
     fn first_boot_requires_the_relay_token_account_key_and_secret() {
         let boot = bootstrap(&required(), Some(secret())).unwrap();
-        assert_eq!(boot.relay_origin, "https://relay.example.test");
+        assert!(!boot.standalone);
+        assert_eq!(
+            boot.relay_origin.as_deref(),
+            Some("https://relay.example.test")
+        );
         assert_eq!(boot.workspace_root, Path::new(WORKSPACE));
         assert_eq!(boot.sandbox_record, None);
         for missing in [
@@ -551,6 +658,49 @@ mod tests {
         }
         assert!(bootstrap(&required(), None).is_err());
         assert!(bootstrap(&required(), Some("short".into())).is_err());
+    }
+
+    #[test]
+    fn standalone_sandbox_boots_locally_or_with_optional_relay() {
+        let home = tempfile::tempdir().unwrap();
+        let config = home.path().join(".remote-codex/relay-supervisor.json");
+        let work = home.path().join("work");
+        let local_env = env(&[
+            ("POCKYMOE_SANDBOX_MODE", "standalone"),
+            ("POCKYMOE_WORKSPACE_ROOT", work.to_str().unwrap()),
+        ]);
+        let boot = bootstrap(&local_env, None).unwrap();
+        assert!(boot.standalone);
+        assert!(boot.relay_origin.is_none());
+        first_boot(&config, &boot).unwrap();
+        let saved = read_device_config(&config).unwrap();
+        assert_eq!(saved["POCKYMOE_MODE"], "local");
+        assert_eq!(saved["POCKYMOE_SANDBOX_MODE"], "standalone");
+        assert!(require_binding(&config, &local_env).is_ok());
+
+        // Upgrading standalone config with Relay credentials switches it to relay mode.
+        let relay_env = env(&[
+            ("POCKYMOE_SANDBOX_MODE", "standalone"),
+            ("POCKYMOE_RELAY_SERVER_URL", "wss://relay.example.test"),
+            ("POCKYMOE_RELAY_AGENT_TOKEN", "rcd_standalone"),
+        ]);
+        refresh_registration(&config, &relay_env).unwrap();
+        let updated = read_device_config(&config).unwrap();
+        assert!(updated.get("POCKYMOE_MODE").is_none());
+        assert_eq!(
+            updated["POCKYMOE_DATABASE_PATH"], saved["POCKYMOE_DATABASE_PATH"],
+            "switching to Relay keeps the sandbox's database"
+        );
+        assert_eq!(updated["POCKYMOE_RELAY_AGENT_TOKEN"], "rcd_standalone");
+        assert!(require_binding(&config, &relay_env).is_ok());
+
+        // An org sandbox record always refuses standalone bypass.
+        let mut org_bypass = local_env.clone();
+        org_bypass.insert(
+            "POCKYMOE_SANDBOX_RECORD".into(),
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"sandboxId":"s"}"#),
+        );
+        assert!(bootstrap(&org_bypass, None).is_err());
     }
 
     #[test]

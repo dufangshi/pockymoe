@@ -201,7 +201,7 @@ impl EventBus {
         bus
     }
 
-    pub fn emit(&self, mut event: ThreadEventEnvelope) {
+    pub fn emit(&self, event: ThreadEventEnvelope) {
         if let Some(scope) = &self.scope {
             if !scope.open.load(std::sync::atomic::Ordering::SeqCst)
                 || event.thread_id != scope.thread_id

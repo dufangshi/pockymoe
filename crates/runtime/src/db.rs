@@ -402,6 +402,15 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 35,
+        name: "device_org_devices",
+        // Additive only (docs/orgs-and-projects.md, "Org devices").
+        apply: |conn| {
+            conn.execute_batch(include_str!("device_org_devices.sql"))?;
+            Ok(())
+        },
+    },
+    Migration {
+        version: 36,
         name: "identity_profiles",
         // Additive only: personal profiles on a shared device
         // (docs/device-profiles.md). NULL `profile_user_id` is the owner's
