@@ -133,6 +133,8 @@ function MemberRow({ data, member, admin, frozen, onRemoveAdmin }: { data: OrgDa
   useI18n();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  // Making someone an admin sends them an invitation; they become one when they accept it.
+  const [adminInviteSent, setAdminInviteSent] = useState(false);
   const isAdmin = data.trust.chain?.head.admins.some((a) => a.userId === member.userId) ?? member.role === 'admin';
   const me = member.userId === data.me.userId;
   const lastAdmin = isAdmin && (data.trust.chain?.head.admins.length ?? 0) <= 1;
@@ -142,7 +144,7 @@ function MemberRow({ data, member, admin, frozen, onRemoveAdmin }: { data: OrgDa
   const items: ManagedAction[] = [];
   if (admin && !me) {
     if (!isAdmin) {
-      items.push({ id: 'promote', label: translate('orgs.makeAdmin'), icon: <ShieldPlus size={15} />, disabled: frozen, ...(frozen ? { disabledReason: translate('orgs.frozenNoRoster') } : {}), onSelect: () => run(() => promote(data.org.id, member)) });
+      items.push({ id: 'promote', label: translate('orgs.makeAdmin'), icon: <ShieldPlus size={15} />, disabled: frozen, ...(frozen ? { disabledReason: translate('orgs.frozenNoRoster') } : {}), onSelect: () => run(async () => { setAdminInviteSent(false); await promote(data.org.id, member); setAdminInviteSent(true); }) });
     } else {
       items.push({ id: 'demote', label: translate('orgs.removeAdminMenu'), icon: <ShieldMinus size={15} />, disabled: frozen || lastAdmin, ...(frozen ? { disabledReason: translate('orgs.frozenNoRoster') } : lastAdmin ? { disabledReason: translate('orgs.error.last_admin') } : {}), onSelect: () => onRemoveAdmin(member, false) });
     }
@@ -183,6 +185,7 @@ function MemberRow({ data, member, admin, frozen, onRemoveAdmin }: { data: OrgDa
         {items.length ? <ManagedObjectMenu name={member.username} items={items} className="orgs-menu" /> : null}
       </div>
     </div>
+    {adminInviteSent && !isAdmin ? <p className="orgs-member-note" role="status" data-state="adminInviteSent">{translate('orgs.adminInviteSent', { name: member.username })}</p> : null}
     {keyChanged ? <div className="orgs-member-note" data-tone="warn" data-state="keyChanged">
       <p>{translate('orgs.memberKeyChanged', { name: member.username })}</p>
       <SafetyCodeEntry name={member.username} expected={code} busy={busy} mismatchText={translate('orgs.memberCodeMismatch', { name: member.username })} onApprove={(confirmed) => run(() => confirmMemberKey(data.org.id, member, confirmed))} />
@@ -219,7 +222,9 @@ function InvitationRow({ data, invitation }: { data: OrgData; invitation: OrgInv
         <span className="orgs-member-name">{name}</span>
       </div>
       <div className="orgs-member-meta">
-        <OrgRoleChip role={invitation.role} />
+        {invitation.role === 'admin'
+          ? <span className="orgs-chip" data-role="admin">{translate('orgs.members.adminInvitation')}</span>
+          : <OrgRoleChip role="member" />}
         <span className={`orgs-tag${accepted ? ' is-control' : ''}`}>
           {translate(accepted ? 'orgs.invitationAccepted' : 'orgs.invitationSent')}
         </span>

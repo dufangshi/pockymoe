@@ -21,6 +21,7 @@ const h = vi.hoisted(() => ({
     acceptInvitation: vi.fn(async () => ({})),
     signGenesis: vi.fn(async () => ({})),
     resignPendingRevocations: vi.fn(async () => ({})),
+    promote: vi.fn(async () => ({})),
     openChannel: vi.fn(async () => ({})),
     revokeChannel: vi.fn(async () => ({})),
     resignChannel: vi.fn(async () => ({})),
@@ -257,6 +258,20 @@ it('granting the terminal says it runs as the owner\'s system account', async ()
   fireEvent.click(within(dialog).getAllByRole('radio', { name: 'Work' })[0]!);
   fireEvent.click(within(dialog).getByRole('checkbox', { name: /Allow terminal/ }));
   expect(within(dialog).getByTestId('org-device-terminal-warning')).toHaveTextContent("runs as the device owner's system account");
+});
+
+it('making a member admin sends an invitation and says so', async () => {
+  h.org = org({ role: 'admin' });
+  h.trust = trust({ admin: true, chain: { head: { admins: [{ userId: 'me', accountKeyId: 'KEY-ME' }] } } as never });
+  h.members = [{ userId: 'me', username: 'alice', role: 'admin' }, { userId: 'bob', username: 'bob', role: 'member' }];
+  renderAt('/desktop/orgs/org-1?tab=members');
+  fireEvent.click(await screen.findByRole('button', { name: 'More actions for bob' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Make admin' }));
+  expect(await screen.findByRole('status')).toHaveTextContent('Admin invitation sent to bob');
+  expect(h.actions.promote).toHaveBeenCalledWith('org-1', expect.objectContaining({ userId: 'bob' }));
+  // bob stays a member until he accepts.
+  const bob = screen.getAllByTestId('org-member').find((row) => row.dataset.member === 'bob')!;
+  expect(within(bob).queryByText('Admin')).toBeNull();
 });
 
 it('a frozen org says what happened, what still works and links the explanation', async () => {
