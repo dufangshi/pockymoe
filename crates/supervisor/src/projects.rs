@@ -395,7 +395,10 @@ fn purge_org(c: &Connection, org_id: &str) -> Result<()> {
         c.execute("DELETE FROM project_attachments WHERE org_id=?1", [org_id])?;
         c.execute("DELETE FROM org_device_policies WHERE org_id=?1", [org_id])?;
         c.execute("DELETE FROM org_devices WHERE org_id=?1", [org_id])?;
-        c.execute("DELETE FROM org_confirmed_members WHERE org_id=?1", [org_id])?;
+        c.execute(
+            "DELETE FROM org_confirmed_members WHERE org_id=?1",
+            [org_id],
+        )?;
         return Ok(());
     }
     c.execute(
@@ -1019,10 +1022,15 @@ pub(crate) fn ingest_with(
             .collect();
         next.sort_by(|a, b| (&a.0, &a.2).cmp(&(&b.0, &b.2)));
         next.dedup_by(|a, b| a.2 == b.2);
-        let next_keys: Vec<(String, String)> =
-            next.iter().map(|(u, _, k, _)| (u.clone(), k.clone())).collect();
+        let next_keys: Vec<(String, String)> = next
+            .iter()
+            .map(|(u, _, k, _)| (u.clone(), k.clone()))
+            .collect();
         if prev != next_keys {
-            tx.execute("DELETE FROM org_confirmed_members WHERE org_id=?1", [org_id])?;
+            tx.execute(
+                "DELETE FROM org_confirmed_members WHERE org_id=?1",
+                [org_id],
+            )?;
             for (user_id, label, account_key_id, account_public_key) in next {
                 tx.execute(
                     "INSERT INTO org_confirmed_members(org_id,account_key_id,user_id,label,account_public_key,received_at) VALUES(?1,?2,?3,?4,?5,?6)",
@@ -1205,7 +1213,10 @@ pub(crate) fn ingest_with(
         }
         if !revoked.contains_key(&od.org_id) {
             let all = revocations_of(&tx, &od.org_id)?;
-            revoked.insert(od.org_id.clone(), Revocations::verified(&stored.chain, &all));
+            revoked.insert(
+                od.org_id.clone(),
+                Revocations::verified(&stored.chain, &all),
+            );
         }
         if revoked[&od.org_id].org_device_revoked(od) {
             report.refuse("org_device", Some(&od.org_id), "org_revoked");
@@ -1281,7 +1292,8 @@ pub(crate) fn ingest_with(
             return Ok(true);
         }
         Ok(org_device_policies_of(&tx, org_id)?.into_iter().any(|p| {
-            p.visibility == OrgDeviceVisibility::Projects && p.project_ids.iter().any(|id| id == project)
+            p.visibility == OrgDeviceVisibility::Projects
+                && p.project_ids.iter().any(|id| id == project)
         }))
     };
     for m in &memberships {
@@ -1639,7 +1651,15 @@ fn admit_owner_chain(
             let mut report = IngestReport::default();
             let mut budget = Budget::default();
             for r in rosters.iter().filter(|r| r.org_id == org_id) {
-                offer_roster(tx, &mut stored, r, &mut report, !resolve_fork, &mut budget, now)?;
+                offer_roster(
+                    tx,
+                    &mut stored,
+                    r,
+                    &mut report,
+                    !resolve_fork,
+                    &mut budget,
+                    now,
+                )?;
             }
             match stored.chain.forked_at() {
                 Some(fork) if resolve_fork => {
@@ -1746,7 +1766,14 @@ fn install(
 
     enforce_single_org(&tx, &a.org_id, &owner, &device, now)?;
 
-    let chain = admit_owner_chain(&tx, &a.org_id, &rosters, &a.roster_pin, input.resolve_fork, now)?;
+    let chain = admit_owner_chain(
+        &tx,
+        &a.org_id,
+        &rosters,
+        &a.roster_pin,
+        input.resolve_fork,
+        now,
+    )?;
     if chain.is_closed() {
         return org_reject(OrgError::OrgClosed);
     }
@@ -1971,9 +1998,11 @@ fn install_org_device(
         params![id, od.org_id, serde_json::to_string(&od)?, existing.unwrap_or(now), principal.actor()],
     )?;
     if let Some(p) = &policy_opt {
+        // Keep a newer stored policy, as `ingest_with` does.
         tx.execute(
             "INSERT INTO org_device_policies(org_device_id,org_id,policy_json,issued_at) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(org_device_id) DO UPDATE SET org_id=excluded.org_id,policy_json=excluded.policy_json,issued_at=excluded.issued_at",
+             ON CONFLICT(org_device_id) DO UPDATE SET org_id=excluded.org_id,policy_json=excluded.policy_json,issued_at=excluded.issued_at
+             WHERE excluded.issued_at>org_device_policies.issued_at",
             params![p.org_device_id, p.org_id, serde_json::to_string(p)?, p.issued_at],
         )?;
     }
@@ -2031,6 +2060,8 @@ struct LoadedOrg {
     approvals: Vec<OwnerApproval>,
     revocations: Vec<OrgRevocation>,
     org_device_policies: Vec<OrgDevicePolicyRecord>,
+    /// Org devices whose stored policy is not fork-safe: they fail closed.
+    fork_blocked: Vec<String>,
     confirmed_members: Vec<ConfirmedMember>,
 }
 
@@ -2114,16 +2145,21 @@ fn snapshot(c: &Connection, now: i64) -> Result<Arc<Snapshot>> {
                 .into_iter()
                 .filter(|m| fork_safe(&stored.chain, fork.as_ref(), &m.signer_account_key_id))
                 .collect();
-            let org_device_policies = org_device_policies_of(c, id)?
-                .into_iter()
-                .filter(|p| fork_safe(&stored.chain, fork.as_ref(), &p.signer_account_key_id))
-                .collect();
+            // A policy not every branch's admins stand behind is not dropped
+            // (that would fall back to the unconfigured default): its org
+            // device gives no one access.
+            let (org_device_policies, fork_blocked): (Vec<_>, Vec<_>) =
+                org_device_policies_of(c, id)?.into_iter().partition(|p| {
+                    fork_safe(&stored.chain, fork.as_ref(), &p.signer_account_key_id)
+                });
+            let fork_blocked = fork_blocked.into_iter().map(|p| p.org_device_id).collect();
             orgs.push(LoadedOrg {
                 chain: stored.chain,
                 memberships,
                 approvals: approvals_of(c, id)?,
                 revocations: revocations_of(c, id)?,
                 org_device_policies,
+                fork_blocked,
                 confirmed_members: confirmed_members_of(c, id)?,
             });
         }
@@ -2225,21 +2261,13 @@ fn is_org_member(o: &LoadedOrg, user_id: &str, account_key_id: &str) -> bool {
     {
         return true;
     }
-    if !o.confirmed_members.is_empty() {
-        return o
-            .confirmed_members
-            .iter()
-            .any(|m| m.user_id == user_id && m.account_key_id == account_key_id);
-    }
-    // Before confirmed_members arrives over the tunnel, a verified non-revoked
-    // project membership certificate proves org membership too.
-    let revoked = Revocations::verified(&o.chain, &o.revocations);
-    o.memberships.iter().any(|m| {
-        m.member.user_id == user_id
-            && m.member.account_key_id == account_key_id
-            && !revoked.membership_revoked(m)
-            && org::verify_membership(&o.chain, m, Admission::Stored).is_ok()
-    })
+    // Only the relay's confirmed member list (`relay.org-state` over the
+    // tunnel) names other members. No fallback to project certificates: the
+    // list a member was removed from may be empty, and an empty list must
+    // not let the certificates a removed member still holds back in.
+    o.confirmed_members
+        .iter()
+        .any(|m| m.user_id == user_id && m.account_key_id == account_key_id)
 }
 
 fn org_device_rows_for(
@@ -2290,7 +2318,11 @@ fn org_device_rows_for(
                         in_org,
                         now,
                     ) {
-                        Ok(found) => rows.extend(found),
+                        Ok(found) => rows.extend(
+                            found
+                                .into_iter()
+                                .filter(|row| !o.fork_blocked.contains(&row.org_device_id)),
+                        ),
                         Err(_) => {
                             rows.clear();
                             break;

@@ -1,17 +1,18 @@
-Summary: Organization-level devices with configurable visibility and redesigned Organization UI
-New: **Org-level devices.** Device owners who belong to an organization can now
-  attach regular devices directly to the organization with a signed access
-  ceiling (including optional terminal access). Organization admins configure
-  visibility (all members, specific projects, or specific members), default
-  permissions, and per-member overrides within the owner's ceiling, enforced
-  both on the relay and locally on bound devices. Terminal access remains
-  strictly disabled on personal shares and project attachments and is unlocked
-  for org members only when both the owner ceiling and admin policy explicitly
-  permit it.
-Changed: **Organization management UI.** Rewrote the Organizations index,
-  organization detail pages, and project pages with a centered layout, summary
-  KPI strip, unified **Devices & Sandboxes** default tab, modal member
-  invitations with search/filters, project cards, filterable activity timeline,
-  and a dedicated **Settings** tab housing profile, security policy, Dokploy
-  provisioner status, and Danger Zone actions. Accessible org devices now also
-  appear in the Devices page and Device Switcher.
+Summary: Devices join an organization directly, and the organization pages are redesigned
+New: **Organization devices.** A device owner in an organization adds a device
+  (or one workspace) to it with a signed ceiling: threads, files, new threads
+  and, optionally, the terminal. Admins choose who sees it (everyone, some
+  projects or some members), the default access and per-member exceptions,
+  always within the owner's ceiling. The relay and the device both enforce it.
+  The terminal opens only when both the owner and an admin allow it; shares
+  and projects never open it.
+Changed: **Organization pages.** One header with the tab's main action, a
+  summary row, and the tabs Devices & Sandboxes (the default), Members (search,
+  filters, invite window), Projects, Activity (filters, relative times) and
+  Settings (name, safety codes, the Dokploy provisioner and a danger zone for
+  leaving or closing). Devices you reach through an organization also appear on
+  the Devices page and in the device switcher.
+Known limits: A terminal runs as the device owner's system account, so a
+  workspace-scoped organization device that grants it reaches the whole device.
+  On a device that is not protected, such a member could also rename or end
+  the owner's harness sign-in terminal, though not read or type into it.

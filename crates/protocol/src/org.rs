@@ -1620,6 +1620,40 @@ pub fn verify_org_device_policy(
     p: &OrgDevicePolicyRecord,
     admission: Admission,
 ) -> OrgResult<()> {
+    verify_org_device_policy_signed(chain, p, admission, true)
+}
+
+/// The newest policy for `d` among `policies`, by `issuedAt`.
+///
+/// `Ok(None)`: no policy was ever signed for the device, so the unconfigured
+/// default applies. `Err`: the newest correctly signed policy no longer counts
+/// (its signer left the admins), and the device fails closed instead of
+/// falling back to an older or the default, wider, policy.
+pub fn current_org_device_policy<'a>(
+    chain: &VerifiedChain,
+    d: &OrgDeviceRecord,
+    policies: &'a [OrgDevicePolicyRecord],
+) -> OrgResult<Option<&'a OrgDevicePolicyRecord>> {
+    let newest = policies
+        .iter()
+        .filter(|p| {
+            p.org_id == d.org_id
+                && p.org_device_id == d.org_device_id
+                && verify_org_device_policy_signed(chain, p, Admission::Stored, false).is_ok()
+        })
+        .max_by_key(|p| p.issued_at);
+    match newest {
+        None => Ok(None),
+        Some(p) => verify_org_device_policy(chain, p, Admission::Stored).map(|()| Some(p)),
+    }
+}
+
+fn verify_org_device_policy_signed(
+    chain: &VerifiedChain,
+    p: &OrgDevicePolicyRecord,
+    admission: Admission,
+    current: bool,
+) -> OrgResult<()> {
     version(p.version)?;
     field(valid_uuid(&p.org_id), "orgId")?;
     field(valid_b64(&p.org_device_id, 16), "orgDeviceId")?;
@@ -1631,10 +1665,7 @@ pub fn verify_org_device_policy(
     for pid in &p.project_ids {
         field(valid_uuid(pid), "projectIds")?;
     }
-    field(
-        p.project_ids.windows(2).all(|w| w[0] < w[1]),
-        "projectIds",
-    )?;
+    field(p.project_ids.windows(2).all(|w| w[0] < w[1]), "projectIds")?;
     field(
         p.member_user_ids.len() <= MAX_POLICY_MEMBERS,
         "memberUserIds",
@@ -1677,7 +1708,7 @@ pub fn verify_org_device_policy(
         &p.signer_account_key_id,
         &org_device_policy_signing_input(p),
         &p.signature,
-        true,
+        current,
     )
 }
 
@@ -2411,7 +2442,8 @@ pub fn org_device_row_access(
         workspace_ids: Vec::new(),
         can_create_threads: effective.can_create_threads,
         project_id: None,
-        allow_terminal: effective.allow_terminal && effective.thread_access == ThreadAccess::Control,
+        allow_terminal: effective.allow_terminal
+            && effective.thread_access == ThreadAccess::Control,
     }
 }
 
@@ -2501,15 +2533,9 @@ pub fn org_device_access(
         if verify_org_device(chain, d, &ctx).is_err() || revocations.org_device_revoked(d) {
             continue;
         }
-        // Pick the newest valid verified policy for this org device.
-        let policy = policies
-            .iter()
-            .filter(|p| {
-                p.org_id == d.org_id
-                    && p.org_device_id == d.org_device_id
-                    && verify_org_device_policy(chain, p, Admission::Stored).is_ok()
-            })
-            .max_by_key(|p| p.issued_at);
+        let Ok(policy) = current_org_device_policy(chain, d, policies) else {
+            continue;
+        };
         let Some(effective) =
             org_device_member_effective_access(d, policy, member.user_id, true, &project_ids)
         else {

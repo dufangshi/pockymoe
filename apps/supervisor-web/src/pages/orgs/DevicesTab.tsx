@@ -1,13 +1,13 @@
 import { ErrorMark, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import {
-  ArrowRight, Box, Eye, FolderOpen, Monitor, Play, Plus, RefreshCw, Search, Shield, SlidersHorizontal, Square, Terminal, Trash2, UserRoundCog,
+  ArrowRight, Box, Eye, Folder, FolderOpen, Monitor, Play, Plus, RefreshCw, Search, Shield, SlidersHorizontal, Square, Terminal, Trash2, UserRound, UserRoundCog,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { DeviceStateMark } from '../../components/DeviceStateMark';
 import { projectDeviceHref } from '../../components/DeviceSwitcher';
-import { ManagedObjectMenu, type ManagedAction } from '../../components/managed/ManagedObjectMenu';
+import { ManagedObjectMenu, useManagedObjectMenu, type ManagedAction } from '../../components/managed/ManagedObjectMenu';
 import { CreateSandboxDialog, ReassignDialog } from '../../components/sandboxes/SandboxDialogs';
 import { FinishSetupButton, type SandboxData } from '../../components/sandboxes/SandboxPanel';
 import { SandboxNotice, SandboxStateMark, sandboxState, sizeLabel } from '../../components/sandboxes/parts';
@@ -25,7 +25,8 @@ export type DeviceFilter = 'all' | 'devices' | 'sandboxes';
 
 function visibilityLabel(item: OrgDeviceItem): string {
   const policy = item.policy;
-  if (!policy || policy.visibility === 'allMembers') return translate('orgs.devices.visAllMembers');
+  if (!policy) return translate('orgs.devices.visUnconfigured');
+  if (policy.visibility === 'allMembers') return translate('orgs.devices.visAllMembers');
   if (policy.visibility === 'projects') return translate('orgs.devices.visProjects', { count: policy.projectIds.length });
   return translate('orgs.devices.visMembers', { count: policy.memberUserIds.length });
 }
@@ -72,6 +73,8 @@ function OrgDeviceCard({
   useI18n();
   const navigate = useNavigate();
   const [error, setError] = useState<string>();
+  // The same menu from the ⋯ key, a right click and a long press on the card (§3).
+  const menu = useManagedObjectMenu();
   const mine = item.ownerUserId === data.me.userId;
   const href = projectDeviceHref({ id: item.deviceId, workspaceId: item.scope === 'workspace' ? item.workspaceId : null });
   const canOpen = mine || Boolean(item.effectiveAccess);
@@ -126,26 +129,28 @@ function OrgDeviceCard({
   }
 
   return (
-    <li className="orgs-device-card" data-testid="org-device-card" data-device={item.deviceName} data-kind="device">
+    <li className="orgs-device-card" data-testid="org-device-card" data-device={item.deviceName} data-kind="device" data-offline={item.deviceConnected ? undefined : 'true'} {...menu.rowProps}>
       <div className="orgs-device-card-head">
-        <div className="orgs-device-title-block">
-          <div className="orgs-device-name-row">
-            <DeviceStateMark showLabel={false} state={item.deviceConnected ? 'online' : 'offline'} />
-            {canOpen ? (
-              <Link to={href} className="orgs-device-name" title={item.deviceName}>{item.deviceName}</Link>
-            ) : (
-              <span className="orgs-device-name" title={item.deviceName}>{item.deviceName}</span>
-            )}
-            <span className="orgs-tag is-device"><Monitor size={11} aria-hidden />{translate('orgs.devices.typeDevice')}</span>
-          </div>
-          <div className="orgs-device-meta">
-            <span className="orgs-device-meta-item"><Eye size={12} aria-hidden />{visibilityLabel(item)}</span>
-            {item.scope === 'workspace' ? (
-              <span className="orgs-device-meta-item">· {item.workspaceLabel ?? item.workspaceId}</span>
-            ) : null}
-          </div>
-        </div>
-        {menuItems.length ? <ManagedObjectMenu name={item.deviceName} items={menuItems} className="orgs-menu" /> : null}
+        <DeviceStateMark showLabel={false} state={item.deviceConnected ? 'online' : 'offline'} />
+        {canOpen ? (
+          <Link to={href} className="orgs-device-name" title={item.deviceName}>{item.deviceName}</Link>
+        ) : (
+          <span className="orgs-device-name" title={item.deviceName}>{item.deviceName}</span>
+        )}
+        {canOpen ? (
+          <Link to={href} className="orgs-icon-button orgs-device-open" aria-label={translate('orgs.devices.openDevice', { device: item.deviceName })} title={translate('orgs.devices.openDevice', { device: item.deviceName })}>
+            <ArrowRight size={14} aria-hidden />
+          </Link>
+        ) : null}
+        {menuItems.length ? <ManagedObjectMenu ref={menu.ref} name={item.deviceName} items={menuItems} className="orgs-icon-button orgs-menu" /> : null}
+      </div>
+      <div className="orgs-device-meta">
+        <span className="orgs-tag is-device"><Monitor size={11} aria-hidden />{translate('orgs.devices.typeDevice')}</span>
+        {/* Who else sees it is the admins' and the owner's business; a member sees what they get. */}
+        {admin || mine ? <span className="orgs-device-meta-item"><Eye size={12} aria-hidden />{visibilityLabel(item)}</span> : null}
+        {item.scope === 'workspace' ? (
+          <span className="orgs-device-meta-item" title={item.workspaceLabel ?? item.workspaceId ?? ''}><Folder size={12} aria-hidden />{item.workspaceLabel ?? item.workspaceId}</span>
+        ) : null}
       </div>
 
       <AccessTags access={shownAccess} />
@@ -161,27 +166,12 @@ function OrgDeviceCard({
         </div>
       ) : null}
 
-      {error ? <ErrorMark message={error} /> : null}
-
       <div className="orgs-device-footer">
-        <span className="orgs-device-owner">
-          {mine ? translate('projects.yourDevice') : translate('projects.ownedBy', { owner: item.ownerUsername })}
-          {mine ? <span className="orgs-you">{translate('orgs.you')}</span> : null}
+        <span className="orgs-device-owner" title={mine ? undefined : item.ownerUsername}>
+          <UserRound size={12} aria-hidden />
+          {mine ? translate('orgs.devices.ownerYou') : translate('orgs.devices.ownerOther', { owner: item.ownerUsername })}
         </span>
-        <div className="orgs-device-footer-actions">
-          {admin && writable ? (
-            <button type="button" className="relay-button-secondary min-h-8 px-2.5 text-xs" onClick={() => onConfigurePolicy(item)}>
-              <SlidersHorizontal size={12} aria-hidden />
-              {translate('orgs.devices.configurePolicyMenu').replace(/…$/, '')}
-            </button>
-          ) : null}
-          {canOpen ? (
-            <Link to={href} className="relay-button-primary min-h-8 px-3 text-xs">
-              {translate('devices.manageOpen')}
-              <ArrowRight size={12} aria-hidden />
-            </Link>
-          ) : null}
-        </div>
+        {error ? <ErrorMark message={error} /> : null}
       </div>
     </li>
   );
@@ -203,6 +193,7 @@ function OrgSandboxCard({
   useI18n();
   const navigate = useNavigate();
   const [error, setError] = useState<string>();
+  const menu = useManagedObjectMenu();
   const mine = view.assignee?.userId === data.me.userId && !view.deletedAt;
   const state = sandboxState(view);
   const ended = state === 'closed' || state === 'deleted' || Boolean(view.deletedAt);
@@ -254,23 +245,27 @@ function OrgSandboxCard({
     });
   }
 
+  const size = view.record?.spec ? sizeLabel(view.record.spec) : null;
   return (
-    <li className="orgs-device-card" data-testid="org-sandbox" data-sandbox={view.name} data-state={state} data-ended={ended ? 'true' : undefined} data-kind="sandbox">
+    <li className="orgs-device-card" data-testid="org-sandbox" data-sandbox={view.name} data-state={state} data-ended={ended ? 'true' : undefined} data-kind="sandbox" {...menu.rowProps}>
       <div className="orgs-device-card-head">
-        <div className="orgs-device-title-block">
-          <div className="orgs-device-name-row">
-            {!ended ? <DeviceStateMark showLabel={false} state={view.online ? 'online' : 'offline'} /> : null}
-            <Link to={href} className="orgs-device-name" title={view.name}>{view.name}</Link>
-            <span className="orgs-tag is-sandbox"><Box size={11} aria-hidden />{translate('orgs.devices.typeSandbox')}</span>
-          </div>
-          <div className="orgs-device-meta">
-            <SandboxStateMark view={view} />
-            <span>· {sizeLabel(view.record?.spec)}</span>
-            {projects.length ? <span title={projects.join(', ')}>· {projects.join(', ')}</span> : null}
-          </div>
-        </div>
-        <ManagedObjectMenu name={view.name} items={items} className="orgs-menu" />
+        {!ended ? <DeviceStateMark showLabel={false} state={view.online ? 'online' : 'offline'} /> : null}
+        <Link to={href} className="orgs-device-name" title={view.name}>{view.name}</Link>
+        <Link to={href} className="orgs-icon-button orgs-device-open" aria-label={translate('orgs.devices.openDevice', { device: view.name })} title={translate('orgs.devices.openDevice', { device: view.name })}>
+          <ArrowRight size={14} aria-hidden />
+        </Link>
+        <ManagedObjectMenu ref={menu.ref} name={view.name} items={items} className="orgs-icon-button orgs-menu" />
       </div>
+      <div className="orgs-device-meta">
+        <span className="orgs-tag is-sandbox"><Box size={11} aria-hidden />{translate('orgs.devices.typeSandbox')}</span>
+        <SandboxStateMark view={view} />
+        {size ? <span className="orgs-device-meta-item">{size}</span> : null}
+      </div>
+      {projects.length ? (
+        <div className="orgs-device-tags">
+          {projects.map((name, i) => <span key={`${name}-${i}`} className="orgs-tag"><FolderOpen size={11} aria-hidden />{name}</span>)}
+        </div>
+      ) : null}
 
       {!ended && view.record && !view.enrolled ? (
         <div className="orgs-device-tags">
@@ -278,21 +273,14 @@ function OrgSandboxCard({
         </div>
       ) : null}
 
-      {error ? <ErrorMark message={error} /> : null}
-
       <div className="orgs-device-footer">
         <span className="orgs-device-owner">
+          <UserRound size={12} aria-hidden />
           {view.assignee?.username
-            ? translate('orgs.devices.visAssigned', { name: view.assignee.username })
+            ? translate('orgs.devices.visAssigned', { name: mine ? translate('orgs.you') : view.assignee.username })
             : translate('sandboxes.unassigned')}
-          {mine ? <span className="orgs-you">{translate('orgs.you')}</span> : null}
         </span>
-        <div className="orgs-device-footer-actions">
-          <Link to={href} className="relay-button-primary min-h-8 px-3 text-xs">
-            {translate('devices.manageOpen')}
-            <ArrowRight size={12} aria-hidden />
-          </Link>
-        </div>
+        {error ? <ErrorMark message={error} /> : null}
       </div>
     </li>
   );
@@ -306,6 +294,8 @@ export function DevicesTab({
   initialFilter = 'all',
   addDeviceOpen,
   setAddDeviceOpen,
+  createSandboxOpen,
+  setCreateSandboxOpen,
 }: {
   data: OrgData;
   sandboxes: SandboxList | null;
@@ -314,6 +304,8 @@ export function DevicesTab({
   initialFilter?: DeviceFilter;
   addDeviceOpen: boolean;
   setAddDeviceOpen: (open: boolean) => void;
+  createSandboxOpen: boolean;
+  setCreateSandboxOpen: (open: boolean) => void;
 }) {
   useI18n();
   const admin = data.trust.admin;
@@ -322,7 +314,6 @@ export function DevicesTab({
   const [query, setQuery] = useState('');
   const [editingCeiling, setEditingCeiling] = useState<OrgDeviceItem | null>(null);
   const [configuringPolicy, setConfiguringPolicy] = useState<OrgDeviceItem | null>(null);
-  const [creatingSandbox, setCreatingSandbox] = useState(false);
   const [reassigning, setReassigning] = useState<SandboxView | null>(null);
 
   const liveOrgDevices = useMemo(
@@ -413,25 +404,12 @@ export function DevicesTab({
               className="orgs-search-input"
               value={query}
               placeholder={translate('orgs.devices.searchPlaceholder')}
+              aria-label={translate('orgs.devices.searchPlaceholder')}
               onChange={(e) => setQuery(e.target.value)}
             />
           </label>
         </div>
 
-        <div className="orgs-toolbar-right">
-          {writable ? (
-            <button type="button" className="relay-button-primary min-h-9 px-3 text-sm" onClick={() => setAddDeviceOpen(true)}>
-              <Plus size={14} aria-hidden />
-              {translate('orgs.devices.addDevice')}
-            </button>
-          ) : null}
-          {admin && writable && sandboxes?.provisioner ? (
-            <button type="button" className="relay-button-secondary min-h-9 px-3 text-sm" onClick={() => setCreatingSandbox(true)}>
-              <Box size={14} aria-hidden />
-              {translate('sandboxes.new')}
-            </button>
-          ) : null}
-        </div>
       </div>
 
       {sandboxesError && filter === 'sandboxes' ? (
@@ -474,7 +452,7 @@ export function DevicesTab({
                 {translate('orgs.devices.addDevice')}
               </button>
               {admin && sandboxes?.provisioner ? (
-                <button type="button" className="relay-button-secondary min-h-9 px-3 text-sm" onClick={() => setCreatingSandbox(true)}>
+                <button type="button" className="relay-button-secondary min-h-9 px-3 text-sm" onClick={() => setCreateSandboxOpen(true)}>
                   <Box size={14} aria-hidden />
                   {translate('sandboxes.new')}
                 </button>
@@ -505,14 +483,14 @@ export function DevicesTab({
       {addDeviceOpen ? <AddOrgDeviceDialog data={data} onClose={() => setAddDeviceOpen(false)} /> : null}
       {editingCeiling ? <AddOrgDeviceDialog data={data} editing={editingCeiling} onClose={() => setEditingCeiling(null)} /> : null}
       {configuringPolicy ? <OrgDevicePolicyDialog data={data} item={configuringPolicy} onClose={() => setConfiguringPolicy(null)} /> : null}
-      {creatingSandbox && sandboxes?.provisioner ? (
+      {createSandboxOpen && sandboxes?.provisioner ? (
         <CreateSandboxDialog
           org={data.org}
           members={data.members}
           projects={data.projects}
           provisioner={sandboxes.provisioner}
           sandboxes={sandboxes.sandboxes}
-          onClose={(changed) => { setCreatingSandbox(false); if (changed) reloadSandboxes(); }}
+          onClose={(changed) => { setCreateSandboxOpen(false); if (changed) reloadSandboxes(); }}
         />
       ) : null}
       {reassigning ? (

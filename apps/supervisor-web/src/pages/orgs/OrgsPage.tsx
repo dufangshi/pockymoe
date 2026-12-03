@@ -4,7 +4,7 @@
 // (`/desktop/orgs/:orgId/sandboxes/:sandboxId`).
 import { ErrorMark } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { ArrowLeft, ExternalLink, FolderKanban, MailOpen, Monitor, Plus, Users } from 'lucide-react';
+import { ArrowLeft, Box, ExternalLink, FolderKanban, MailOpen, Monitor, Plus, Users } from 'lucide-react';
 import { useEffect, useState, type ReactNode } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ProductHeader } from '../../components/ProductHeader';
@@ -69,6 +69,7 @@ function OrgDetail({ orgId }: { orgId: string }) {
   const [addDeviceOpen, setAddDeviceOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
   const [createProjectOpen, setCreateProjectOpen] = useState(false);
+  const [createSandboxOpen, setCreateSandboxOpen] = useState(false);
 
   const rawRequested = params.get('tab');
   // Keep `?tab=sandboxes` working cleanly by opening Devices pre-filtered to Sandboxes.
@@ -99,6 +100,9 @@ function OrgDetail({ orgId }: { orgId: string }) {
   const adminCount = data.trust.chain?.head.admins.length ?? data.members.filter((m) => m.role === 'admin').length;
   const openProjects = data.projects.filter((p) => !p.closedAt).length;
   const pendingInvites = (data.invitations ?? []).filter((i) => i.status === 'sent' || i.status === 'accepted').length;
+  // Accepted invitations wait for an admin to compare safety codes with the invitee.
+  const invitesWaitingForMe = (data.invitations ?? []).filter((i) => i.status === 'accepted').length;
+  const liveChannels = data.channels.filter((c) => c.status === 'live').length;
 
   const label = {
     devices: 'orgs.tabDevices',
@@ -114,15 +118,22 @@ function OrgDetail({ orgId }: { orgId: string }) {
     projects: openProjects,
   };
 
+  // One place for a tab's main actions: the header, never repeated in the tab's toolbar.
   let headerCta: ReactNode = null;
   if (!data.org.awaitingGenesis) {
     if (tab === 'devices' && writable) {
-      headerCta = (
+      headerCta = <>
+        {admin && sandboxes.list?.provisioner ? (
+          <button type="button" className="relay-button-secondary min-h-10 px-3.5 text-sm" onClick={() => setCreateSandboxOpen(true)}>
+            <Box size={15} aria-hidden />
+            {translate('sandboxes.new')}
+          </button>
+        ) : null}
         <button type="button" className="relay-button-primary min-h-10 px-3.5 text-sm" onClick={() => setAddDeviceOpen(true)}>
           <Plus size={15} aria-hidden />
           {translate('orgs.devices.addDevice')}
         </button>
-      );
+      </>;
     } else if (tab === 'members' && admin && writableAdmin) {
       headerCta = (
         <button type="button" className="relay-button-primary min-h-10 px-3.5 text-sm" onClick={() => setInviteOpen(true)}>
@@ -165,8 +176,8 @@ function OrgDetail({ orgId }: { orgId: string }) {
             <span>{translate('orgs.kpiDevices')}</span>
             <Monitor size={15} aria-hidden className="orgs-kpi-icon" />
           </div>
-          <div className="orgs-kpi-value">{onlineDevices}/{totalDevices}</div>
-          <div className="orgs-kpi-sub">{translate('orgs.kpiDevicesSub', { online: onlineDevices, total: totalDevices })}</div>
+          <div className="orgs-kpi-value">{totalDevices}</div>
+          <div className="orgs-kpi-sub">{totalDevices ? translate('orgs.kpiDevicesSub', { online: onlineDevices, total: totalDevices }) : translate('orgs.kpiDevicesNone')}</div>
         </div>
         <div className="orgs-kpi-card">
           <div className="orgs-kpi-head">
@@ -174,7 +185,7 @@ function OrgDetail({ orgId }: { orgId: string }) {
             <Users size={15} aria-hidden className="orgs-kpi-icon" />
           </div>
           <div className="orgs-kpi-value">{data.members.length}</div>
-          <div className="orgs-kpi-sub">{translate('orgs.kpiMembersSub', { admins: adminCount, total: data.members.length })}</div>
+          <div className="orgs-kpi-sub">{translate('orgs.kpiMembersSub', { count: adminCount })}</div>
         </div>
         <div className="orgs-kpi-card">
           <div className="orgs-kpi-head">
@@ -182,7 +193,7 @@ function OrgDetail({ orgId }: { orgId: string }) {
             <FolderKanban size={15} aria-hidden className="orgs-kpi-icon" />
           </div>
           <div className="orgs-kpi-value">{openProjects}</div>
-          <div className="orgs-kpi-sub">{translate('orgs.kpiProjectsSub', { count: openProjects })}</div>
+          <div className="orgs-kpi-sub">{translate('orgs.kpiProjectsSub', { count: liveChannels })}</div>
         </div>
         {admin ? (
           <div className="orgs-kpi-card">
@@ -191,7 +202,7 @@ function OrgDetail({ orgId }: { orgId: string }) {
               <MailOpen size={15} aria-hidden className="orgs-kpi-icon" />
             </div>
             <div className="orgs-kpi-value">{pendingInvites}</div>
-            <div className="orgs-kpi-sub">{translate('orgs.kpiInvitationsSub', { count: pendingInvites })}</div>
+            <div className="orgs-kpi-sub">{invitesWaitingForMe ? translate('orgs.kpiInvitationsSub', { count: invitesWaitingForMe }) : translate('orgs.kpiInvitationsNone')}</div>
           </div>
         ) : null}
       </section>
@@ -232,6 +243,8 @@ function OrgDetail({ orgId }: { orgId: string }) {
             initialFilter={rawRequested === 'sandboxes' ? 'sandboxes' : 'all'}
             addDeviceOpen={addDeviceOpen}
             setAddDeviceOpen={setAddDeviceOpen}
+            createSandboxOpen={createSandboxOpen}
+            setCreateSandboxOpen={setCreateSandboxOpen}
           />
         ) : tab === 'members' ? (
           <MembersTab data={data} inviteOpen={inviteOpen} setInviteOpen={setInviteOpen} />

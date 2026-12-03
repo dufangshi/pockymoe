@@ -2475,7 +2475,11 @@ async fn org_device_install_policy_clamping_terminal_acl_and_revocation() {
         ]),
         ..Default::default()
     };
-    let rep = env.state.db.with(|c| ingest(c, &member_state, now)).unwrap();
+    let rep = env
+        .state
+        .db
+        .with(|c| ingest(c, &member_state, now))
+        .unwrap();
     assert!(rep.changed);
 
     // Before any policy: confirmed org member gets allMembers read-only, never terminal.
@@ -2607,4 +2611,249 @@ async fn org_device_install_policy_clamping_terminal_acl_and_revocation() {
     assert_eq!(status, 200);
     let (_, summary) = owner_call(&env, "GET", "/api/transport/org-devices", Value::Null).await;
     assert_eq!(summary["orgDevices"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn org_device_tables_reach_a_database_from_before_them_and_a_new_one() {
+    use pockymoe_runtime::db::Database;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("org-devices.sqlite");
+    let tables = [
+        "org_devices",
+        "org_device_policies",
+        "org_confirmed_members",
+    ];
+    let check = |db: &Database| {
+        db.with(|c| {
+            assert_eq!(
+                c.query_row(
+                    "SELECT name FROM __remote_codex_runtime_migrations WHERE version=35",
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "device_org_devices"
+            );
+            for table in tables {
+                let n: u64 =
+                    c.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+                assert_eq!(n, 0, "{table}");
+            }
+            // Writes move the generation that invalidates cached access.
+            let generation = |c: &rusqlite::Connection| {
+                c.query_row("SELECT generation FROM org_trust_generation", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            };
+            let before = generation(c)?;
+            c.execute(
+                "INSERT INTO org_confirmed_members VALUES('org','key','user','label','spki',1)",
+                [],
+            )?;
+            c.execute("DELETE FROM org_confirmed_members", [])?;
+            assert_eq!(generation(c)?, before + 2);
+            Ok(())
+        })
+        .unwrap();
+    };
+    // A new database.
+    let db = Database::open(&path).unwrap();
+    check(&db);
+    // A bound device from before org devices (version 34), with org trust rows.
+    db.with(|c| {
+        c.execute_batch(
+            "DROP TABLE org_devices; DROP TABLE org_device_policies; DROP TABLE org_confirmed_members;
+             DELETE FROM __remote_codex_runtime_migrations WHERE version>=35;",
+        )?;
+        c.execute(
+            "INSERT INTO org_revocations VALUES('org','project','p',1,'{}')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let db = Database::open(&path).unwrap();
+        check(&db);
+        db.with(|c| {
+            assert_eq!(
+                c.query_row("SELECT count(*) FROM org_revocations", [], |r| r
+                    .get::<_, u64>(0))?,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn org_device_terminals_reach_thread_shells_only_and_end_with_membership() {
+    use crate::grants::{
+        authorize_path, effective_access, websocket_event_allowed, websocket_message_allowed,
+    };
+    use pockymoe_protocol::org::{OrgDeviceAccess, OrgDeviceVisibility};
+
+    let env = env().await;
+    let chain = chain_records();
+    let now = owner_trust::now();
+    let od_id = B64.encode([78u8; 16]);
+    let full = OrgDeviceAccess {
+        thread_access: ThreadAccess::Control,
+        workspace_access: WorkspaceAccess::Write,
+        can_create_threads: true,
+        allow_terminal: true,
+    };
+    let mut rec = OrgDeviceRecord {
+        version: 1,
+        org_device_id: od_id.clone(),
+        org_id: ORG.into(),
+        device_id: DEVICE.into(),
+        scope: AttachmentScope::Device,
+        workspace_id: None,
+        ceiling: full,
+        roster_pin: pin(chain.last().unwrap()),
+        created_at: now,
+        expires_at: None,
+        owner_account_key_id: kid("owner"),
+        signature: String::new(),
+    };
+    rec.signature = sign("owner", &org::org_device_signing_input(&rec));
+    let mut policy = OrgDevicePolicyRecord {
+        version: 1,
+        org_id: ORG.into(),
+        org_device_id: od_id.clone(),
+        visibility: OrgDeviceVisibility::AllMembers,
+        project_ids: vec![],
+        member_user_ids: vec![],
+        default_access: full,
+        overrides: vec![],
+        issued_at: now,
+        roster_revision: 3,
+        signer_account_key_id: kid("admin2"),
+        signature: String::new(),
+    };
+    policy.signature = sign("admin2", &org::org_device_policy_signing_input(&policy));
+    let (status, body) = owner_call(
+        &env,
+        "PUT",
+        &format!("/api/transport/org-devices/{od_id}"),
+        json!({"orgDevice": rec, "policy": policy, "rosters": chain}),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let who = |name: &str| BrowserPrincipal {
+        browser_id: format!("browser-{name}"),
+        account_key_id: kid(name),
+        grantee_user_id: Some(account(name).user_id),
+    };
+    let member = who("member");
+    let members = |names: &[&str]| OrgStateInput {
+        org_id: Some(ORG.into()),
+        members: Some(
+            names
+                .iter()
+                .map(|name| {
+                    let a = account(name);
+                    json!({
+                        "userId": a.user_id,
+                        "label": a.label,
+                        "accountKeyId": a.account_key_id,
+                        "accountPublicKey": a.account_public_key,
+                    })
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let reaches = |p: &BrowserPrincipal| {
+        effective_access(&env.state, p, Some("in-project"), None)
+            .unwrap()
+            .is_some()
+    };
+    // Before the relay names any member, only the roster's admins count.
+    assert!(!reaches(&member));
+    assert!(reaches(&who("admin2")));
+    ingest_now(&env, members(&["member"]));
+    assert!(reaches(&member));
+    let access = effective_access(&env.state, &member, Some("in-project"), None)
+        .unwrap()
+        .unwrap();
+    assert!(access.allow_terminal);
+
+    // A thread's terminal is reachable; a harness sign-in terminal, which
+    // belongs to no thread, stays the owner's on every path.
+    let cwd = env.state.config.workspace_root.join(WORKSPACE);
+    let cwd = cwd.to_str().unwrap();
+    let (thread_shell, _) = crate::shells::hub()
+        .create("in-project", WORKSPACE, cwd, 80, 24, None)
+        .unwrap();
+    let (sign_in_shell, _) = crate::shells::hub()
+        .create_sign_in(
+            crate::shells::ShellProgram {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "sleep 30".into()],
+                env: Vec::new(),
+                env_remove: Vec::new(),
+                sign_in: "org-device-test".into(),
+            },
+            cwd,
+            80,
+            24,
+            Box::new(|| {}),
+        )
+        .unwrap();
+    for (shell, allowed) in [(&thread_shell, true), (&sign_in_shell, false)] {
+        for (method, path) in [
+            ("PATCH", format!("/api/shells/{shell}")),
+            ("POST", format!("/api/shells/{shell}/terminate")),
+        ] {
+            assert_eq!(
+                authorize_path(&env.state, &member, method, &path).is_ok(),
+                allowed,
+                "{method} {path}"
+            );
+        }
+        for kind in ["shell.attach", "shell.input", "shell.resize"] {
+            assert_eq!(
+                websocket_message_allowed(
+                    &env.state,
+                    &member,
+                    None,
+                    &json!({"type": kind, "shellId": shell})
+                ),
+                allowed,
+                "{kind}"
+            );
+        }
+        assert_eq!(
+            websocket_event_allowed(
+                &env.state,
+                &member,
+                None,
+                &json!({"type": "shell.output", "shellId": shell, "payload": {"data": "x"}})
+            ),
+            allowed
+        );
+    }
+    crate::shells::hub().terminate(&sign_in_shell).unwrap();
+
+    // The relay's next list without the member (or an empty one) ends access
+    // at once; it does not fall back to anything else.
+    ingest_now(&env, members(&["outsider"]));
+    assert!(!reaches(&member));
+    assert!(authorize_path(
+        &env.state,
+        &member,
+        "PATCH",
+        &format!("/api/shells/{thread_shell}")
+    )
+    .is_err());
+    ingest_now(&env, members(&["member"]));
+    assert!(reaches(&member));
+    ingest_now(&env, members(&[]));
+    assert!(!reaches(&member));
+    crate::shells::hub().terminate(&thread_shell).unwrap();
 }

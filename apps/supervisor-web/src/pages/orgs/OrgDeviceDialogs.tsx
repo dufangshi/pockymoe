@@ -1,16 +1,36 @@
 import type { RelayDeviceDto, WorkspaceDto } from '@pockymoe/shared';
 import { ErrorMark, Select } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { Plus, Shield, Terminal, X } from 'lucide-react';
-import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { AlertTriangle, Plus, Shield, Terminal, X } from 'lucide-react';
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { FormDialog } from '../../components/FormDialog';
 import { fetchRelayPortal, request } from '../../lib/api';
 import { addDeviceToOrg, saveOrgDevicePolicy, updateOrgDeviceCeiling } from '../../lib/orgActions';
 import { orgErrorText, type OrgDeviceItem } from '../../lib/orgApi';
+import '../../components/projects/projects.css';
 import { clampOrgDeviceAccess, type AttachmentScope, type OrgDeviceAccess, type OrgDeviceMemberOverride, type OrgDeviceVisibility, type WorkspaceAccess } from '../../lib/orgProtocol';
 import type { OrgData } from './useOrgs';
 
 const WS_RANK: Record<WorkspaceAccess, number> = { none: 0, read: 1, write: 2 };
+
+/** One boolean of a ceiling or policy, drawn like the project attach dialog's (`projects-check`). */
+function CheckRow({ label, hint, icon, checked, disabled, unavailable, onChange }: {
+  label: string; hint?: string; icon?: ReactNode; checked: boolean; disabled?: boolean; unavailable?: string | undefined; onChange: (checked: boolean) => void;
+}) {
+  return <label className="projects-check orgs-check-row">
+    <input type="checkbox" checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+    <span><b>{icon}{label}</b>{hint ? <small>{hint}</small> : null}</span>
+    {unavailable ? <ErrorMark kind="unavailable" message={unavailable} /> : null}
+  </label>;
+}
+
+/** A terminal is the device owner's system account: say so wherever one is granted. */
+function TerminalWarning() {
+  return <p className="orgs-member-note" data-tone="warn" role="note" data-testid="org-device-terminal-warning">
+    <AlertTriangle size={14} aria-hidden />
+    <span>{translate('orgs.devices.terminalWarning')}</span>
+  </p>;
+}
 
 export function orgAccessSummary(access: OrgDeviceAccess): string {
   const parts: string[] = [
@@ -191,7 +211,7 @@ export function AddOrgDeviceDialog({
 
             {deviceId ? (
               <div className="orgs-field">
-                <span className="orgs-field-label" id="org-device-scope">{translate('projects.scope')}</span>
+                <span className="orgs-field-label" id="org-device-scope">{translate('orgs.devices.scopeLabel')}</span>
                 <span className="product-segmented" role="radiogroup" aria-labelledby="org-device-scope">
                   {(['device', 'workspace'] as const).map((s) => (
                     <button
@@ -267,35 +287,24 @@ export function AddOrgDeviceDialog({
             </span>
           </div>
 
-          <label className={`orgs-switch-row${!control ? ' is-disabled' : ''}`}>
-            <span className="orgs-switch-copy">
-              <span className="orgs-switch-label">{translate('projects.canCreateThreads')}</span>
-              {!control ? <span className="orgs-switch-hint">{translate('projects.canCreateNeedsControl')}</span> : null}
-            </span>
-            <input
-              type="checkbox"
-              className="orgs-checkbox-box"
-              disabled={!control}
-              checked={control && canCreateThreads}
-              onChange={(e) => setCanCreateThreads(e.target.checked)}
-            />
-          </label>
+          <CheckRow
+            label={translate('projects.canCreateThreads')}
+            disabled={!control}
+            unavailable={!control ? translate('projects.canCreateNeedsControl') : undefined}
+            checked={control && canCreateThreads}
+            onChange={setCanCreateThreads}
+          />
 
-          <label className={`orgs-switch-row${!control ? ' is-disabled' : ''}`}>
-            <span className="orgs-switch-copy">
-              <span className="orgs-switch-label">{translate('orgs.devices.allowTerminal')}</span>
-              <span className="orgs-switch-hint">
-                {translate(control ? 'orgs.devices.allowTerminalCeilingHint' : 'orgs.devices.allowTerminalNeedsControl')}
-              </span>
-            </span>
-            <input
-              type="checkbox"
-              className="orgs-checkbox-box"
-              disabled={!control}
-              checked={control && allowTerminal}
-              onChange={(e) => setAllowTerminal(e.target.checked)}
-            />
-          </label>
+          <CheckRow
+            label={translate('orgs.devices.allowTerminal')}
+            hint={translate('orgs.devices.allowTerminalCeilingHint')}
+            icon={<Terminal size={13} aria-hidden />}
+            disabled={!control}
+            unavailable={!control ? translate('orgs.devices.allowTerminalNeedsControl') : undefined}
+            checked={control && allowTerminal}
+            onChange={setAllowTerminal}
+          />
+          {control && allowTerminal ? <TerminalWarning /> : null}
         </div>
 
         <div className="orgs-field">
@@ -570,40 +579,23 @@ export function OrgDevicePolicyDialog({
             </span>
           </div>
 
-          <label className={`orgs-switch-row${!control || !ceiling.canCreateThreads ? ' is-disabled' : ''}`}>
-            <span className="orgs-switch-copy">
-              <span className="orgs-switch-label">{translate('projects.canCreateThreads')}</span>
-              {!control ? <span className="orgs-switch-hint">{translate('projects.canCreateNeedsControl')}</span> : null}
-            </span>
-            <input
-              type="checkbox"
-              className="orgs-checkbox-box"
-              disabled={!control || !ceiling.canCreateThreads}
-              checked={control && defaultAccess.canCreateThreads}
-              onChange={(e) => updateDefault({ canCreateThreads: e.target.checked })}
-            />
-          </label>
+          <CheckRow
+            label={translate('projects.canCreateThreads')}
+            disabled={!control || !ceiling.canCreateThreads}
+            unavailable={!control ? translate('projects.canCreateNeedsControl') : !ceiling.canCreateThreads ? translate('orgs.devices.createBlockedByCeiling') : undefined}
+            checked={control && defaultAccess.canCreateThreads}
+            onChange={(canCreateThreads) => updateDefault({ canCreateThreads })}
+          />
 
-          <label className={`orgs-switch-row${!terminalAllowedByCeiling || !control ? ' is-disabled' : ''}`}>
-            <span className="orgs-switch-copy">
-              <span className="orgs-switch-label">
-                <Terminal size={13} aria-hidden style={{ display: 'inline', verticalAlign: '-2px', marginRight: 5 }} />
-                {translate('orgs.devices.allowTerminal')}
-              </span>
-              {!terminalAllowedByCeiling ? (
-                <span className="orgs-switch-hint">{translate('orgs.devices.allowTerminalBlockedByCeiling')}</span>
-              ) : !control ? (
-                <span className="orgs-switch-hint">{translate('orgs.devices.allowTerminalNeedsControl')}</span>
-              ) : null}
-            </span>
-            <input
-              type="checkbox"
-              className="orgs-checkbox-box"
-              disabled={!terminalAllowedByCeiling || !control}
-              checked={terminalAllowedByCeiling && control && defaultAccess.allowTerminal}
-              onChange={(e) => updateDefault({ allowTerminal: e.target.checked })}
-            />
-          </label>
+          <CheckRow
+            label={translate('orgs.devices.allowTerminal')}
+            icon={<Terminal size={13} aria-hidden />}
+            disabled={!terminalAllowedByCeiling || !control}
+            unavailable={!terminalAllowedByCeiling ? translate('orgs.devices.allowTerminalBlockedByCeiling') : !control ? translate('orgs.devices.allowTerminalNeedsControl') : undefined}
+            checked={terminalAllowedByCeiling && control && defaultAccess.allowTerminal}
+            onChange={(allowTerminal) => updateDefault({ allowTerminal })}
+          />
+          {terminalAllowedByCeiling && ((control && defaultAccess.allowTerminal) || overrides.some((o) => !o.deny && o.allowTerminal)) ? <TerminalWarning /> : null}
         </div>
 
         <div className="orgs-field-box">

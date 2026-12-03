@@ -3009,26 +3009,16 @@ fn org_device_and_policy_verify_clamp_and_enforce_terminal_gate() {
     verify_org_device_policy(&chain, &odp, Admission::New).unwrap();
 
     // Terminal requires BOTH ceiling.allow_terminal AND policy allow_terminal.
-    let member_eff = org_device_member_effective_access(
-        &od,
-        Some(&odp),
-        "user-member",
-        true,
-        &[PROJECT.into()],
-    )
-    .unwrap();
+    let member_eff =
+        org_device_member_effective_access(&od, Some(&odp), "user-member", true, &[PROJECT.into()])
+            .unwrap();
     assert!(member_eff.allow_terminal);
     assert_eq!(member_eff.workspace_access, WorkspaceAccess::Write);
 
     // Without override, default policy has allow_terminal: false even though ceiling allows it.
-    let admin_eff = org_device_member_effective_access(
-        &od,
-        Some(&odp),
-        "user-admin2",
-        true,
-        &[PROJECT.into()],
-    )
-    .unwrap();
+    let admin_eff =
+        org_device_member_effective_access(&od, Some(&odp), "user-admin2", true, &[PROJECT.into()])
+            .unwrap();
     assert!(!admin_eff.allow_terminal);
     assert_eq!(admin_eff.workspace_access, WorkspaceAccess::Read);
 
@@ -3057,17 +3047,13 @@ fn org_device_and_policy_verify_clamp_and_enforce_terminal_gate() {
     .is_none());
 
     // Member outside projectIds gets no access under Projects visibility.
-    assert!(org_device_member_effective_access(
-        &od,
-        Some(&odp),
-        "user-member",
-        true,
-        &[],
-    )
-    .is_none());
+    assert!(
+        org_device_member_effective_access(&od, Some(&odp), "user-member", true, &[],).is_none()
+    );
 
     // Without policy, fallback is allMembers read-only and NEVER terminal.
-    let unconfigured = org_device_member_effective_access(&od, None, "user-member", true, &[]).unwrap();
+    let unconfigured =
+        org_device_member_effective_access(&od, None, "user-member", true, &[]).unwrap();
     assert_eq!(unconfigured.thread_access, ThreadAccess::Read);
     assert!(!unconfigured.can_create_threads);
     assert!(!unconfigured.allow_terminal);
@@ -3119,4 +3105,54 @@ fn org_device_and_policy_verify_clamp_and_enforce_terminal_gate() {
     )
     .unwrap();
     assert!(rows_after.is_empty());
+}
+
+#[test]
+fn a_policy_whose_signer_left_the_admins_fails_closed_instead_of_widening() {
+    let chain = chain();
+    let owner = owner();
+    let od = org_device_record();
+    // The founder signed a members-only policy at revision 2, then left at revision 3.
+    let mut stale = org_device_policy_record(&od.org_device_id);
+    stale.visibility = OrgDeviceVisibility::Members;
+    stale.project_ids = vec![];
+    stale.member_user_ids = vec!["user-admin2".into()];
+    stale.roster_revision = 2;
+    stale.signer_account_key_id = kid("founder");
+    stale.signature = sign("founder", &org_device_policy_signing_input(&stale));
+    assert_eq!(
+        verify_org_device_policy(&chain, &stale, Admission::Stored),
+        Err(OrgError::SignerNotAdmin)
+    );
+    assert!(current_org_device_policy(&chain, &od, std::slice::from_ref(&stale)).is_err());
+    // An older, wider policy from a current admin does not take over either.
+    let mut older = org_device_policy_record(&od.org_device_id);
+    older.visibility = OrgDeviceVisibility::AllMembers;
+    older.project_ids = vec![];
+    older.issued_at = stale.issued_at - 100;
+    older.signature = sign("admin2", &org_device_policy_signing_input(&older));
+    let both = [older.clone(), stale.clone()];
+    assert!(current_org_device_policy(&chain, &od, &both).is_err());
+    assert_eq!(
+        current_org_device_policy(&chain, &od, std::slice::from_ref(&older)).unwrap(),
+        Some(&older)
+    );
+    assert_eq!(current_org_device_policy(&chain, &od, &[]).unwrap(), None);
+    let rows = org_device_access(
+        &chain,
+        std::slice::from_ref(&od),
+        &both,
+        &[],
+        &[],
+        &owner,
+        &od.device_id,
+        Member {
+            user_id: "user-member",
+            account_key_id: &kid("member"),
+        },
+        true,
+        T0 + 8000,
+    )
+    .unwrap();
+    assert!(rows.is_empty());
 }

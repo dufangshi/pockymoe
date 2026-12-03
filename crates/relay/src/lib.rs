@@ -2196,7 +2196,10 @@ async fn list_devices(
     let devices = list_user_devices(&state, &user.id).await;
     let project_devices = project_devices(&state, &user.id).await;
     let org_devices = accessible_org_devices(&state, &user.id).await;
-    Json(json!({ "devices": devices, "projectDevices": project_devices, "orgDevices": org_devices })).into_response()
+    Json(
+        json!({ "devices": devices, "projectDevices": project_devices, "orgDevices": org_devices }),
+    )
+    .into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -5021,7 +5024,7 @@ async fn client_ws_compat(
 async fn shared_shell_scope_allowed(
     state: &Arc<AppState>,
     device: &str,
-    thread: &str,
+    thread: Option<&str>,
     shell: &str,
     secure_channel: bool,
 ) -> bool {
@@ -5035,7 +5038,12 @@ async fn shared_shell_scope_allowed(
     if device_filters {
         return true;
     }
-    // Retain relay shell ownership checks for legacy and unpaired channels.
+    // Retain relay shell ownership checks for legacy and unpaired channels:
+    // there a shell is reached only through a thread it belongs to, so a
+    // thread-less shell (a harness sign-in) never is.
+    let Some(thread) = thread.filter(|thread| !thread.contains(['/', '?', '#'])) else {
+        return false;
+    };
     internal_forward_json(
         state,
         device,
@@ -5133,9 +5141,10 @@ async fn handle_client_socket(
                         }
                         if kind.starts_with("shell.") {
                             let Some(shell_id) = payload.get("shellId").and_then(Value::as_str) else { break; };
-                            if kind == "shell.attach" && fresh_access.kind == "shared" && fresh_access.scope != "device" {
-                                let Some(scope) = thread_id.as_deref().or(message_thread) else { break; };
-                                if scope.contains(['/', '?', '#']) { break; }
+                            // Every non-owner attach is checked, a device-wide org-device
+                            // terminal grant included (sign-in shells stay the owner's).
+                            if kind == "shell.attach" && fresh_access.kind != "owner" {
+                                let scope = thread_id.as_deref().or(message_thread);
                                 if !shared_shell_scope_allowed(&state,&device_id,scope,shell_id,secure_channel_id.is_some()).await { break; }
                             } else if kind != "shell.attach" {
                                 let clients = state.clients.read().await;
@@ -5526,6 +5535,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unpaired_shell_attach_without_a_thread_is_refused_without_asking_the_device() {
+        // A device-wide org-device terminal grant still reaches shells only
+        // through their thread on a channel the device does not filter, so
+        // a sign-in terminal (no thread) is never attached there.
+        let (state, dir) = test_app_state("shell-no-thread");
+        assert!(!shared_shell_scope_allowed(&state, "device", None, "shell", false).await);
+        assert!(!shared_shell_scope_allowed(&state, "device", Some("a/b"), "shell", false).await);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[tokio::test]
     async fn strict_encrypted_shells_skip_plaintext_probe_and_unpaired_shells_keep_scope_checks() {
         for (secure, strict, shell_present, expected) in [
             (true, true, false, true),
@@ -5547,8 +5567,14 @@ mod tests {
             );
             let request_state = state.clone();
             let task = tokio::spawn(async move {
-                shared_shell_scope_allowed(&request_state, "device", "thread", "shell", secure)
-                    .await
+                shared_shell_scope_allowed(
+                    &request_state,
+                    "device",
+                    Some("thread"),
+                    "shell",
+                    secure,
+                )
+                .await
             });
             if secure {
                 let request: Value = serde_json::from_str(&requests.recv().await.unwrap()).unwrap();

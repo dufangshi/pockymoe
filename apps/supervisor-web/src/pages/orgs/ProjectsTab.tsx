@@ -1,6 +1,6 @@
 import { ErrorMark, Select, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { ArrowRight, ChevronDown, ChevronUp, FolderKanban, Pencil, Plus, Trash2, UserMinus, Users } from 'lucide-react';
+import { ArrowRight, ArrowLeftRight, ChevronDown, ChevronRight, FolderKanban, Pencil, Plus, Trash2, UserMinus, Users } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { FormDialog } from '../../components/FormDialog';
@@ -138,6 +138,7 @@ function ProjectCard({ data, project, admin, frozen, expandedByDefault }: { data
     { id: 'close', label: translate('orgs.closeProjectMenu'), icon: <Trash2 size={15} />, tone: 'danger', separator: true, onSelect: () => void close() },
   ] : [];
   const live = members?.filter((m) => !m.removedAt) ?? [];
+  const channelCount = data.channels.filter((c) => c.status === 'live' && (c.projectA === project.id || c.projectB === project.id)).length;
 
   return <li className="orgs-project-card" data-project={project.name} data-testid="org-project">
     <div className="orgs-project-card-head">
@@ -149,6 +150,7 @@ function ProjectCard({ data, project, admin, frozen, expandedByDefault }: { data
           {project.memberCount !== undefined ? (
             <span className="orgs-org-stat"><Users size={12} aria-hidden />{translate('orgs.memberCount', { count: project.memberCount })}</span>
           ) : null}
+          {channelCount ? <span className="orgs-org-stat"><ArrowLeftRight size={12} aria-hidden />{translate('orgs.projects.channelCount', { count: channelCount })}</span> : null}
           {project.closedAt ? <span className="orgs-state" data-state="closed">{translate('orgs.projectClosed')}</span> : null}
         </div>
       </div>
@@ -157,8 +159,8 @@ function ProjectCard({ data, project, admin, frozen, expandedByDefault }: { data
     </div>
 
     <div className="orgs-project-card-actions">
-      <button type="button" className="relay-button-secondary min-h-8 px-2.5 text-xs" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        {open ? <ChevronUp size={13} aria-hidden /> : <ChevronDown size={13} aria-hidden />}
+      <button type="button" className="orgs-disclosure-button" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        {open ? <ChevronDown size={14} aria-hidden /> : <ChevronRight size={14} aria-hidden />}
         {translate(open ? 'orgs.projects.hideMembers' : 'orgs.projects.manageMembers')}
       </button>
       <Link to={href} className="orgs-link text-xs">
@@ -197,19 +199,6 @@ export function ProjectsTab({
   const closed = data.projects.filter((p) => p.closedAt);
 
   return <div className="orgs-tab" data-testid="org-projects-tab">
-    {admin && writable ? (
-      <div className="orgs-toolbar">
-        <div className="orgs-toolbar-left">
-          <h2 className="orgs-section-head">{translate('orgs.tabProjects')}</h2>
-        </div>
-        <div className="orgs-toolbar-right">
-          <button type="button" className="relay-button-primary min-h-9 px-3 text-sm" onClick={() => setCreating(true)}>
-            <Plus size={14} aria-hidden />{translate('orgs.newProject')}
-          </button>
-        </div>
-      </div>
-    ) : null}
-
     {open.length ? (
       <ul className="orgs-project-grid">
         {open.map((p) => <ProjectCard key={p.id} data={data} project={p} admin={admin && writable} frozen={frozen} expandedByDefault={false} />)}

@@ -864,7 +864,9 @@ fn org_frame(
         // against its membership revocations too (project messaging).
         let mut revocation_projects = projects.clone();
         revocation_projects.extend(crate::project_peer::linked_projects(
-            conn, &org.id, &channel_projects,
+            conn,
+            &org.id,
+            &channel_projects,
         ));
         let view = StateView {
             revocation_projects,

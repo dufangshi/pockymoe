@@ -1,6 +1,6 @@
 import { ErrorMark, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { CheckCircle2, KeyRound, MailOpen, Plus, Search, ShieldMinus, ShieldPlus, UserMinus, Users, X } from 'lucide-react';
+import { CheckCircle2, KeyRound, MailOpen, Search, ShieldMinus, ShieldPlus, UserMinus, Users, X } from 'lucide-react';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { FormDialog } from '../../components/FormDialog';
 import { ManagedObjectMenu, type ManagedAction } from '../../components/managed/ManagedObjectMenu';
@@ -305,18 +305,11 @@ export function MembersTab({
             className="orgs-search-input"
             value={query}
             placeholder={translate('orgs.members.searchPlaceholder')}
+            aria-label={translate('orgs.members.searchPlaceholder')}
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
       </div>
-      {admin && writable ? (
-        <div className="orgs-toolbar-right">
-          <button type="button" className="relay-button-primary min-h-9 px-3 text-sm" onClick={() => setInviteOpen(true)}>
-            <Plus size={14} aria-hidden />
-            {translate('orgs.members.inviteButton')}
-          </button>
-        </div>
-      ) : null}
     </div>
 
     {filter !== 'pending' ? (

@@ -78,7 +78,7 @@ the public key.
 | Org revocation | `pockymoe-org-revoke-v1\n{orgId}\n{kind}\n{subjectId}\n{revokedAt}\n{rosterRevision}\n{signerAccountKeyId}` |
 | Project channel | `pockymoe-org-channel-v1\n{channelId}\n{orgId}\n{projectA}\n{projectB}\n{direction}\n{createdAt}\n{rosterRevision}\n{signerAccountKeyId}` |
 | Org device | `pockymoe-org-device-v1\n{orgDeviceId}\n{deviceId}\n{ownerAccountKeyId}\n{orgId}\n{rosterPin.revision}\n{rosterPin.rosterHash}\n{scope}\n{workspaceId\|-}\n{threadAccess}\n{workspaceAccess}\n{canCreateThreads}\n{allowTerminal}\n{createdAt}\n{expiresAt\|-}` |
-| Org device policy | `pockymoe-org-device-policy-v1\n{orgId}\n{orgDeviceId}\n{visibility}\n{projectIdsCount}...{memberUserIdsCount}...{defaultAccess}\n{overridesCount}...{issuedAt}\n{rosterRevision}\n{signerAccountKeyId}` |
+| Org device policy | `pockymoe-org-device-policy-v1\n{orgId}\n{orgDeviceId}\n{visibility}\n{projectIds.length}` then one line per project ID, `\n{memberUserIds.length}` then one line per user ID, `\n{defaultAccess.threadAccess}\n{defaultAccess.workspaceAccess}\n{defaultAccess.canCreateThreads}\n{defaultAccess.allowTerminal}\n{overrides.length}`, then six lines per override `\n{userId}\n{deny}\n{threadAccess\|-}\n{workspaceAccess\|-}\n{canCreateThreads\|-}\n{allowTerminal\|-}`, then `\n{issuedAt}\n{rosterRevision}\n{signerAccountKeyId}`. Project IDs, user IDs and overrides (by `userId`) are sorted ascending without duplicates. |
 
 Booleans are `true` or `false`. `rosterHash = B64(SHA256(roster signing input))`
 and `certificateHash = B64(SHA256(membership signing input))`. The signature is
@@ -207,9 +207,32 @@ optional `allowTerminal`). Org admins configure visibility (`allMembers`,
 `projects`, or `members`), default permissions, and per-member overrides (deny
 or custom permissions) through an admin-signed `OrgDevicePolicyRecord`, always
 clamped field by field to the owner's ceiling. Before any policy is saved,
-access defaults to `allMembers` read-only (`workspaceAccess: "none"`,
-`canCreateThreads: false`, `allowTerminal: false`). A device serves at most one
-organization across both project attachments and org devices.
+access defaults to `allMembers` read-only (threads and files read, within the
+ceiling; `canCreateThreads: false`, `allowTerminal: false`). The newest policy
+by `issuedAt` counts. When its signer is no longer an admin of the roster head,
+the device gives members nothing until an admin signs a new policy: it never
+falls back to an older or to the default, wider, policy
+(`current_org_device_policy`). A device serves at most one organization across
+both project attachments and org devices.
+
+When access rows are merged, `allowTerminal` survives only from a row whose own
+scope is the merged scope: a workspace-scoped org device that grants the
+terminal, next to a device-wide share, does not open every shell on the device
+(`merge_access`). A terminal runs as the device owner's system account, so it
+reaches every file on the device whatever the workspace scope; the policy
+window says so whenever it grants one.
+
+Only a member whose org key is the account's current, confirmed key counts,
+on the relay and on the device; the device counts roster admins and the
+relay's confirmed member list, never project certificates alone, so removing a
+member ends their access even when no other member is left. Harness sign-in
+shells stay owner-only on the device: a non-owner reaches `/api/shells/{id}`
+and `shell.*` messages only for a thread's shell. A `PATCH` must carry a newer
+`createdAt` than the stored record (`409 stale_org_device`), and a device keeps
+the newer of two policies it is given. On a device that is not protected (the
+relay is its only gate), the relay cannot tell a thread's shell from a sign-in
+shell by its ID, so a member with device-wide terminal access could rename or
+end the owner's sign-in shell there, though not read or type into it.
 
 Relay routes (`crates/relay/src/org_devices.rs`, tables `relay_org_devices` and
 `relay_org_device_policies`): `GET /relay/orgs/{orgId}/devices`,

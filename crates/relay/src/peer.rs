@@ -73,9 +73,10 @@ pub(super) fn device_shared_for_control(conn: &Connection, device_id: &str) -> b
     shared_for_control(conn, device_id, true)
 }
 
-/// Whether a share or access grant (not a project) lets someone other than the
-/// owner drive agents on the device. Project messaging refuses such a source:
-/// project contributors are the project, a share recipient is not.
+/// Whether a share, access grant or org-level device record (not a project)
+/// lets someone other than the owner drive agents on the device. Project
+/// messaging refuses such a source: project contributors are the project, a
+/// share recipient or an org-device member is not.
 pub(super) fn shared_outside_projects(conn: &Connection, device_id: &str) -> bool {
     shared_for_control(conn, device_id, false)
 }
@@ -107,7 +108,9 @@ fn shared_for_control(conn: &Connection, device_id: &str, projects: bool) -> boo
         )
         // Fail closed: an unreadable answer must not open the owner's other devices.
         .unwrap_or(true);
-    base || (projects && crate::org_devices::device_shared_for_control(conn, device_id))
+    // Org-level device members are not a project either: they count for both
+    // questions (peer isolation and project messaging sources).
+    base || crate::org_devices::device_shared_for_control(conn, device_id)
 }
 
 /// The shares, grants and project attachments that make

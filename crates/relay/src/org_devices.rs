@@ -18,9 +18,9 @@ use crate::orgs::{
 };
 use axum::routing::put;
 use pockymoe_protocol::org::{
-    self as records, AccountKey, Admission, AttachmentContext, AttachmentScope,
-    MembershipCertificate, OrgDeviceAccess, OrgDevicePolicyRecord, OrgDeviceRecord,
-    OrgDeviceVisibility, OrgError, RevocationKind, ThreadAccess, WorkspaceAccess,
+    self as records, AccountKey, Admission, AttachmentContext, MembershipCertificate,
+    OrgDeviceAccess, OrgDevicePolicyRecord, OrgDeviceRecord, OrgDeviceVisibility, OrgError,
+    RevocationKind, ThreadAccess, WorkspaceAccess,
 };
 
 /// Live org-level device records per physical device.
@@ -116,8 +116,7 @@ struct StoredDevice {
     revoked_at: Option<String>,
 }
 
-const COLUMNS: &str =
-    "d.id,d.org_id,d.device_id,d.owner_user_id,d.owner_account_key_id,d.scope,
+const COLUMNS: &str = "d.id,d.org_id,d.device_id,d.owner_user_id,d.owner_account_key_id,d.scope,
      d.workspace_id,d.workspace_label,d.thread_access,d.workspace_access,
      d.can_create_threads,d.allow_terminal,d.record_json,d.expires_at,
      d.created_at,d.updated_at,d.revoked_at";
@@ -352,7 +351,11 @@ impl OrgDeviceRow {
 
 /// Org-level device access rows `user` gets on `device` (or every device when
 /// `None`). The device owner's own rows are left out (owners have owner access).
-pub(crate) fn member_rows(conn: &Connection, user: &str, device: Option<&str>) -> Vec<OrgDeviceRow> {
+pub(crate) fn member_rows(
+    conn: &Connection,
+    user: &str,
+    device: Option<&str>,
+) -> Vec<OrgDeviceRow> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT od.id,od.org_id,o.name,od.device_id,d.name,od.owner_user_id,ou.username,
                 od.workspace_label,od.record_json,p.policy_json
@@ -363,6 +366,9 @@ pub(crate) fn member_rows(conn: &Connection, user: &str, device: Option<&str>) -
          JOIN relay_orgs o ON o.id=od.org_id AND o.closed_at IS NULL AND o.disabled_at IS NULL
            AND o.roster_revision>0
          JOIN relay_org_members om ON om.org_id=od.org_id AND om.user_id=?1 AND om.removed_at IS NULL
+         -- Only a confirmed member key counts, as on the device (`members` in
+         -- `state_parts`): an unconfirmed or rotated key gets nothing.
+         JOIN relay_account_vaults mv ON mv.user_id=om.user_id AND mv.account_key_id=om.account_key_id
          JOIN relay_org_members oom ON oom.org_id=od.org_id AND oom.user_id=od.owner_user_id
            AND oom.removed_at IS NULL
          LEFT JOIN relay_org_device_policies p ON p.org_device_id=od.id
@@ -546,7 +552,10 @@ pub(crate) fn policy_projects(conn: &Connection, device: &str, org: &str) -> Vec
              JOIN relay_org_devices od ON od.id=p.org_device_id
              WHERE od.device_id=?1 AND od.org_id=?2 AND od.revoked_at IS NULL",
         )
-        .and_then(|mut stmt| stmt.query_map(params![device, org], |r| r.get(0))?.collect())
+        .and_then(|mut stmt| {
+            stmt.query_map(params![device, org], |r| r.get(0))?
+                .collect()
+        })
         .unwrap_or_default();
     let mut projects = Vec::new();
     for raw in jsons {
@@ -903,6 +912,8 @@ async fn list_org_devices(
         let caller = caller(&conn, &state, &headers)?;
         let (org, member) = orgs::member_org(&conn, &caller, &org_id)?;
         let admin = member.role == "admin";
+        // Access needs the member's confirmed key, as in `member_rows`.
+        let confirmed = member.key.as_deref() == Some(caller.key_id.as_str());
         let rows: Vec<(StoredDevice, String, String)> = conn
             .prepare(&format!(
                 "SELECT {COLUMNS}, rd.name, u.username
@@ -929,12 +940,10 @@ async fn list_org_devices(
             }
             let policy = load_policy(&conn, &stored.id)?;
             let is_owner = stored.owner_user_id == caller.user.id;
-            let live_policy = policy
-                .as_ref()
-                .filter(|p| signers.policy_counts(&conn, p));
-            let effective = if is_owner {
-                None
-            } else if policy.is_some() && live_policy.is_none() {
+            let live_policy = policy.as_ref().filter(|p| signers.policy_counts(&conn, p));
+            // A stored policy whose signer no longer counts gives members
+            // nothing (fail closed), as in `member_rows`.
+            let effective = if is_owner || (policy.is_some() && live_policy.is_none()) {
                 None
             } else if stored.status(&conn, &org) == "live" {
                 stored.record().and_then(|rec| {
@@ -942,7 +951,7 @@ async fn list_org_devices(
                         &rec,
                         live_policy,
                         &caller.user.id,
-                        true,
+                        confirmed,
                         &my_projects,
                     )
                 })
@@ -953,11 +962,13 @@ async fn list_org_devices(
                 continue;
             }
             ids.push(stored.device_id.clone());
+            // Other members' overrides and lists are for admins and the owner.
+            let shown_policy = policy.as_ref().filter(|_| admin || is_owner);
             out.push(device_view_json(
                 &conn,
                 &org,
                 &stored,
-                policy.as_ref(),
+                shown_policy,
                 &mut signers,
                 &device_name,
                 &owner_username,
@@ -1148,6 +1159,9 @@ async fn add_org_device(
             None,
         );
         view["deviceInstall"] = device_install(&conn, &org, &stored.record_json, pol_ref)?;
+        // The device also asks once the owner's browser installs the record
+        // (`relay.org-state.request`); this covers a policy signed with it.
+        org_access::schedule_device_push(&state, &stored.device_id);
         (view, stored.device_id)
     };
     response["deviceConnected"] = json!(state.sockets.read().await.contains_key(&device_id));
@@ -1191,6 +1205,18 @@ async fn update_org_device(
                 StatusCode::BAD_REQUEST,
                 "org_device_mismatch",
                 "The record must keep this orgDeviceId, deviceId and orgId",
+            ));
+        }
+        // Devices keep the newest record (`createdAt`), so an older one would
+        // never reach them.
+        if stored
+            .record()
+            .is_some_and(|prev| rec.created_at <= prev.created_at)
+        {
+            return Err(fail(
+                StatusCode::CONFLICT,
+                "stale_org_device",
+                "A newer record is already stored; sign again",
             ));
         }
         let workspace_label = match input.workspace_label.as_deref() {
@@ -1260,8 +1286,7 @@ async fn update_org_device(
             true,
             None,
         );
-        view["deviceInstall"] =
-            device_install(&conn, &org, &updated.record_json, policy.as_ref())?;
+        view["deviceInstall"] = device_install(&conn, &org, &updated.record_json, policy.as_ref())?;
         (view, updated.device_id)
     };
     response["deviceConnected"] = json!(state.sockets.read().await.contains_key(&device_id));
@@ -1453,7 +1478,7 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
     use pockymoe_protocol::org::{
         org_device_policy_signing_input, org_device_signing_input, revocation_signing_input,
-        OrgDeviceMemberOverride, OrgRevocation, RosterPin,
+        AttachmentScope, OrgDeviceMemberOverride, OrgRevocation, RosterPin,
     };
 
     async fn add_device_for(f: &Fixture, owner_name: &str, device_id: &str, name: &str) {
@@ -1461,8 +1486,14 @@ mod tests {
         let conn = f.state.store.conn.lock().await;
         conn.execute(
             "INSERT INTO relay_devices(id,owner_user_id,name,token_hash,token_preview,created_at)
-             VALUES (?1,?2,?3,'hash','prev',?4)",
-            params![device_id, owner_user, name, now_rfc3339()],
+             VALUES (?1,?2,?3,?4,'prev',?5)",
+            params![
+                device_id,
+                owner_user,
+                name,
+                format!("hash-{device_id}"),
+                now_rfc3339()
+            ],
         )
         .unwrap();
         drop(conn);
@@ -1496,6 +1527,7 @@ mod tests {
         rec
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sign_policy(
         admin_name: &str,
         org_id: &str,
@@ -1699,7 +1731,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             let frame_val: Value = serde_json::from_str(&frame).unwrap();
-            assert_eq!(frame_val["orgs"][0]["orgDevices"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                frame_val["orgs"][0]["orgDevices"].as_array().unwrap().len(),
+                1
+            );
             assert_eq!(
                 frame_val["orgs"][0]["orgDevicePolicies"]
                     .as_array()
@@ -1707,7 +1742,10 @@ mod tests {
                     .len(),
                 1
             );
-            assert!(!frame_val["orgs"][0]["members"].as_array().unwrap().is_empty());
+            assert!(!frame_val["orgs"][0]["members"]
+                .as_array()
+                .unwrap()
+                .is_empty());
         }
 
         // GET /relay/devices & /relay/portal list orgDevices for member.
@@ -1771,5 +1809,580 @@ mod tests {
             )
             .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    fn ceiling(thread: ThreadAccess, terminal: bool) -> OrgDeviceAccess {
+        OrgDeviceAccess {
+            thread_access: thread,
+            workspace_access: WorkspaceAccess::Write,
+            can_create_threads: thread == ThreadAccess::Control,
+            allow_terminal: terminal,
+        }
+    }
+
+    fn all_members_policy(
+        signer: &str,
+        org_id: &str,
+        od_id: &str,
+        revision: u64,
+        terminal: bool,
+        issued_at: i64,
+    ) -> OrgDevicePolicyRecord {
+        sign_policy(
+            signer,
+            org_id,
+            od_id,
+            revision,
+            OrgDeviceVisibility::AllMembers,
+            vec![],
+            vec![],
+            ceiling(ThreadAccess::Control, terminal),
+            vec![],
+            issued_at,
+        )
+    }
+
+    async fn status_of(f: &Fixture, who: &str, path: &str) -> (StatusCode, Value) {
+        f.call(Method::GET, path, who, None).await
+    }
+
+    #[tokio::test]
+    async fn org_device_writes_are_owner_or_admin_only_and_stay_in_their_org() {
+        let f = Fixture::new("org-devices-authz").await;
+        let (org_id, genesis) = f.org().await;
+        let pin = RosterPin {
+            revision: genesis.revision,
+            roster_hash: pockymoe_protocol::org::roster_hash(&genesis),
+        };
+        f.join(&org_id, "member").await;
+        f.join(&org_id, "admin2").await;
+        add_device_for(&f, "member", "dev-member", "Member PC").await;
+        add_device_for(&f, "founder", "dev-founder", "Founder PC").await;
+
+        // A record for a device the signer does not own is refused, and so is
+        // a record for the caller's own device signed with someone else's key.
+        let od_id = B64.encode([51u8; 16]);
+        let foreign = sign_org_device(
+            "founder",
+            &org_id,
+            "dev-member",
+            &od_id,
+            pin.clone(),
+            ceiling(ThreadAccess::Control, true),
+            now_ms(),
+        );
+        let (status, body) = f
+            .call(
+                Method::POST,
+                &format!("/relay/orgs/{org_id}/devices"),
+                "founder",
+                Some(json!({ "orgDevice": foreign })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        let mut forged = foreign.clone();
+        forged.owner_account_key_id = account("member").account_key_id;
+        let (status, body) = f
+            .call(
+                Method::POST,
+                &format!("/relay/orgs/{org_id}/devices"),
+                "member",
+                Some(json!({ "orgDevice": forged })),
+            )
+            .await;
+        assert!(status.is_client_error(), "{status} {body}");
+        // An outsider of the org cannot add even their own device.
+        add_device_for(&f, "outsider", "dev-outsider", "Outsider PC").await;
+        let outsider_rec = sign_org_device(
+            "outsider",
+            &org_id,
+            "dev-outsider",
+            &B64.encode([52u8; 16]),
+            pin.clone(),
+            ceiling(ThreadAccess::Read, false),
+            now_ms(),
+        );
+        let (status, _) = f
+            .call(
+                Method::POST,
+                &format!("/relay/orgs/{org_id}/devices"),
+                "outsider",
+                Some(json!({ "orgDevice": outsider_rec })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // A plain member adds their own device, but may not sign its policy.
+        let rec = sign_org_device(
+            "member",
+            &org_id,
+            "dev-member",
+            &od_id,
+            pin.clone(),
+            ceiling(ThreadAccess::Control, true),
+            now_ms(),
+        );
+        let member_policy =
+            all_members_policy("member", &org_id, &od_id, pin.revision, true, now_ms());
+        let (status, body) = f
+            .call(
+                Method::POST,
+                &format!("/relay/orgs/{org_id}/devices"),
+                "member",
+                Some(json!({ "orgDevice": rec, "policy": member_policy })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        let (status, body) = f
+            .call(
+                Method::POST,
+                &format!("/relay/orgs/{org_id}/devices"),
+                "member",
+                Some(json!({ "orgDevice": rec })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{body}");
+        let (status, body) = f
+            .call(
+                Method::PUT,
+                &format!("/relay/orgs/{org_id}/devices/{od_id}/policy"),
+                "member",
+                Some(json!({ "policy": member_policy })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            f.sql::<i64>("SELECT COUNT(*) FROM relay_org_device_policies")
+                .await,
+            0
+        );
+        // Unconfigured: read-only for other members, never a terminal.
+        let (status, access) = status_of(&f, "admin2", "/relay/access?deviceId=dev-member").await;
+        assert_eq!(status, StatusCode::OK, "{access}");
+        assert_eq!(access["threadAccess"], "read");
+        assert_eq!(access["allowTerminal"], false);
+
+        // Only the owner patches the record; an admin is not the owner.
+        let patched = sign_org_device(
+            "member",
+            &org_id,
+            "dev-member",
+            &od_id,
+            pin.clone(),
+            ceiling(ThreadAccess::Control, false),
+            now_ms() + 5,
+        );
+        let (status, _) = f
+            .call(
+                Method::PATCH,
+                &format!("/relay/orgs/{org_id}/devices/{od_id}"),
+                "founder",
+                Some(json!({ "orgDevice": patched })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // An older record than the stored one is refused.
+        let stale = sign_org_device(
+            "member",
+            &org_id,
+            "dev-member",
+            &od_id,
+            pin.clone(),
+            ceiling(ThreadAccess::Read, false),
+            now_ms() - 60_000,
+        );
+        let (status, body) = f
+            .call(
+                Method::PATCH,
+                &format!("/relay/orgs/{org_id}/devices/{od_id}"),
+                "member",
+                Some(json!({ "orgDevice": stale })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+        // The admin of another org cannot reach this org's device through
+        // their own org, and is not an admin here.
+        let other = f
+            .ok(
+                Method::POST,
+                "/relay/admin/orgs",
+                "op",
+                Some(json!({"name": "Other", "firstAdmin": "outsider"})),
+            )
+            .await;
+        let other_id = other["id"].as_str().unwrap().to_string();
+        let other_genesis =
+            crate::orgs::tests::roster(&other_id, 1, None, &["outsider"], "outsider");
+        f.ok(
+            Method::POST,
+            &format!("/relay/orgs/{other_id}/rosters"),
+            "outsider",
+            Some(json!({"roster": serde_json::to_value(&other_genesis).unwrap()})),
+        )
+        .await;
+        let other_policy = all_members_policy("outsider", &other_id, &od_id, 1, true, now_ms() + 6);
+        let (status, _) = f
+            .call(
+                Method::PUT,
+                &format!("/relay/orgs/{other_id}/devices/{od_id}/policy"),
+                "outsider",
+                Some(json!({ "policy": other_policy })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = f
+            .call(
+                Method::PUT,
+                &format!("/relay/orgs/{org_id}/devices/{od_id}/policy"),
+                "outsider",
+                Some(json!({ "policy": other_policy })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = f
+            .call(
+                Method::DELETE,
+                &format!("/relay/orgs/{other_id}/devices/{od_id}"),
+                "outsider",
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = status_of(&f, "outsider", "/relay/access?deviceId=dev-member").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // An admin's policy for this org is accepted, signed by the caller only.
+        let by_founder =
+            all_members_policy("founder", &org_id, &od_id, pin.revision, true, now_ms() + 7);
+        let (status, body) = f
+            .call(
+                Method::PUT,
+                &format!("/relay/orgs/{org_id}/devices/{od_id}/policy"),
+                "admin2",
+                Some(json!({ "policy": by_founder })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        f.ok(
+            Method::PUT,
+            &format!("/relay/orgs/{org_id}/devices/{od_id}/policy"),
+            "founder",
+            Some(json!({ "policy": by_founder })),
+        )
+        .await;
+        // A plain member lists the device with their access, without the policy.
+        let listed = f
+            .ok(
+                Method::GET,
+                &format!("/relay/orgs/{org_id}/devices"),
+                "admin2",
+                None,
+            )
+            .await;
+        assert_eq!(listed["devices"].as_array().unwrap().len(), 1);
+        assert!(listed["devices"][0]["policy"].is_null());
+        assert_eq!(
+            listed["devices"][0]["effectiveAccess"]["threadAccess"],
+            "control"
+        );
+        // A non-member of the org is refused the list.
+        let (status, _) = f
+            .call(
+                Method::GET,
+                &format!("/relay/orgs/{org_id}/devices"),
+                "nokey",
+                None,
+            )
+            .await;
+        assert!(status.is_client_error());
+
+        // An admin removes someone else's device only with a signed revocation.
+        let (status, body) = f
+            .call(
+                Method::DELETE,
+                &format!("/relay/orgs/{org_id}/devices/{od_id}"),
+                "founder",
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        // A plain member who is not the owner cannot remove it at all.
+        let (status, _) = f
+            .call(
+                Method::DELETE,
+                &format!("/relay/orgs/{org_id}/devices/{od_id}"),
+                "admin2",
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // The owner detaches without a signature.
+        f.ok(
+            Method::DELETE,
+            &format!("/relay/orgs/{org_id}/devices/{od_id}"),
+            "member",
+            Some(json!({})),
+        )
+        .await;
+        let (status, _) = status_of(&f, "admin2", "/relay/access?deviceId=dev-member").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn terminal_needs_both_ceiling_and_policy_and_removed_members_lose_access() {
+        let f = Fixture::new("org-devices-terminal").await;
+        let (org_id, genesis) = f.org().await;
+        let pin = RosterPin {
+            revision: genesis.revision,
+            roster_hash: pockymoe_protocol::org::roster_hash(&genesis),
+        };
+        f.join(&org_id, "member").await;
+        add_device_for(&f, "founder", "dev-t", "Terminal box").await;
+        let od_id = B64.encode([61u8; 16]);
+        let terminal_allowed = |access: &Value| access["allowTerminal"] == true;
+        let mut at = now_ms();
+        let mut next = || {
+            at += 10;
+            at
+        };
+
+        // Ceiling allows a terminal, the policy does not: no terminal.
+        let rec = sign_org_device(
+            "founder",
+            &org_id,
+            "dev-t",
+            &od_id,
+            pin.clone(),
+            ceiling(ThreadAccess::Control, true),
+            next(),
+        );
+        let no_terminal =
+            all_members_policy("founder", &org_id, &od_id, pin.revision, false, next());
+        f.ok(
+            Method::POST,
+            &format!("/relay/orgs/{org_id}/devices"),
+            "founder",
+            Some(json!({ "orgDevice": rec, "policy": no_terminal })),
+        )
+        .await;
+        let access = f
+            .ok(Method::GET, "/relay/access?deviceId=dev-t", "member", None)
+            .await;
+        assert_eq!(access["threadAccess"], "control");
+        assert!(!terminal_allowed(&access));
+        let check = |terminal: bool| {
+            let f = &f;
+            async move {
+                let conn = f.state.store.conn.lock().await;
+                let eff = crate::effective_access(
+                    &conn,
+                    &account("member").user_id,
+                    "dev-t",
+                    Some("t1"),
+                    None,
+                )
+                .unwrap();
+                assert_eq!(eff.allow_terminal, terminal);
+                assert_eq!(
+                    crate::route_acl::access_allows(&eff, &Method::POST, "/api/threads/t1/shell"),
+                    terminal
+                );
+                assert_eq!(
+                    pockymoe_protocol::access::client_message_allowed(&eff, "shell.input"),
+                    terminal
+                );
+            }
+        };
+        check(false).await;
+
+        // Both allow it: a terminal, with control.
+        let both = all_members_policy("founder", &org_id, &od_id, pin.revision, true, next());
+        f.ok(
+            Method::PUT,
+            &format!("/relay/orgs/{org_id}/devices/{od_id}/policy"),
+            "founder",
+            Some(json!({ "policy": both })),
+        )
+        .await;
+        check(true).await;
+
+        // A per-member override takes it away again (read, still clamped).
+        let with_override = sign_policy(
+            "founder",
+            &org_id,
+            &od_id,
+            pin.revision,
+            OrgDeviceVisibility::AllMembers,
+            vec![],
+            vec![],
+            ceiling(ThreadAccess::Control, true),
+            vec![OrgDeviceMemberOverride {
+                user_id: account("member").user_id,
+                deny: false,
+                thread_access: Some(ThreadAccess::Read),
+                workspace_access: None,
+                can_create_threads: None,
+                allow_terminal: None,
+            }],
+            next(),
+        );
+        f.ok(
+            Method::PUT,
+            &format!("/relay/orgs/{org_id}/devices/{od_id}/policy"),
+            "founder",
+            Some(json!({ "policy": with_override })),
+        )
+        .await;
+        check(false).await;
+        // A replayed older policy is refused.
+        let (status, _) = f
+            .call(
+                Method::PUT,
+                &format!("/relay/orgs/{org_id}/devices/{od_id}/policy"),
+                "founder",
+                Some(json!({ "policy": both })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let both = all_members_policy("founder", &org_id, &od_id, pin.revision, true, next());
+        f.ok(
+            Method::PUT,
+            &format!("/relay/orgs/{org_id}/devices/{od_id}/policy"),
+            "founder",
+            Some(json!({ "policy": both })),
+        )
+        .await;
+        check(true).await;
+
+        // The device push carries the record, the policy and the members.
+        {
+            let conn = f.state.store.conn.lock().await;
+            // Members with control isolate the device from the owner's others
+            // and keep it from being a project messaging source.
+            assert!(crate::peer::device_shared_for_control(&conn, "dev-t"));
+            assert!(crate::peer::shared_outside_projects(&conn, "dev-t"));
+            let frame: Value = serde_json::from_str(
+                &crate::org_access::device_frame(&conn, "dev-t")
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            let members = frame["orgs"][0]["members"].as_array().unwrap().clone();
+            assert!(members
+                .iter()
+                .any(|m| m["userId"] == account("member").user_id.as_str()));
+        }
+
+        // Only a confirmed member key counts, as on the device.
+        let set_key = |key: Option<String>| {
+            let f = &f;
+            let org_id = org_id.clone();
+            async move {
+                f.state
+                    .store
+                    .conn
+                    .lock()
+                    .await
+                    .execute(
+                        "UPDATE relay_org_members SET account_key_id=?2 WHERE org_id=?1 AND user_id=?3",
+                        params![org_id, key, account("member").user_id],
+                    )
+                    .unwrap();
+            }
+        };
+        set_key(None).await;
+        let (status, _) = status_of(&f, "member", "/relay/access?deviceId=dev-t").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        set_key(Some(account("member").account_key_id)).await;
+        check(true).await;
+
+        // Removing the member from the org takes the access away at once, and
+        // the next push no longer names them.
+        f.ok(
+            Method::DELETE,
+            &format!("/relay/orgs/{org_id}/members/{}", account("member").user_id),
+            "founder",
+            Some(json!({})),
+        )
+        .await;
+        let (status, _) = status_of(&f, "member", "/relay/access?deviceId=dev-t").await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let devices = f.ok(Method::GET, "/relay/devices", "member", None).await;
+        assert_eq!(devices["orgDevices"].as_array().unwrap().len(), 0);
+        {
+            let conn = f.state.store.conn.lock().await;
+            assert!(crate::effective_access(
+                &conn,
+                &account("member").user_id,
+                "dev-t",
+                Some("t1"),
+                None
+            )
+            .is_none());
+            let frame: Value = serde_json::from_str(
+                &crate::org_access::device_frame(&conn, "dev-t")
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(!frame["orgs"][0]["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["userId"] == account("member").user_id.as_str()));
+        }
+    }
+
+    #[test]
+    fn an_old_revocations_table_gains_the_org_device_kind_and_keeps_its_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        conn.execute_batch(
+            "CREATE TABLE relay_users (id TEXT PRIMARY KEY);
+             CREATE TABLE relay_devices (id TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+        crate::orgs::ensure_schema(&conn).unwrap();
+        // A relay from before org devices: the old CHECK, with a stored row.
+        conn.execute_batch(
+            "INSERT INTO relay_orgs(id,name,created_at) VALUES ('o1','Acme','now');
+             DROP TABLE relay_org_revocations;
+             CREATE TABLE relay_org_revocations (
+               org_id TEXT NOT NULL REFERENCES relay_orgs(id) ON DELETE CASCADE,
+               kind TEXT NOT NULL CHECK (kind IN ('membership','attachment','project','channel')),
+               subject_id TEXT NOT NULL,
+               revocation_json TEXT NOT NULL,
+               revoked_at INTEGER NOT NULL,
+               created_at TEXT NOT NULL,
+               PRIMARY KEY (org_id, kind, subject_id)
+             );
+             INSERT INTO relay_org_revocations VALUES ('o1','project','p1','{}',5,'now');",
+        )
+        .unwrap();
+        let insert =
+            "INSERT INTO relay_org_revocations VALUES ('o1','orgDevice','d1','{}',6,'now')";
+        assert!(conn.execute(insert, []).is_err());
+        crate::orgs::ensure_schema(&conn).unwrap();
+        crate::orgs::ensure_schema(&conn).unwrap();
+        ensure_schema(&conn).unwrap();
+        let kept: String = conn
+            .query_row(
+                "SELECT subject_id FROM relay_org_revocations WHERE kind='project'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, "p1");
+        conn.execute(insert, []).unwrap();
+        // Foreign keys still hold after the rebuild.
+        conn.execute("DELETE FROM relay_orgs WHERE id='o1'", [])
+            .unwrap();
+        let left: i64 = conn
+            .query_row("SELECT COUNT(*) FROM relay_org_revocations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(left, 0);
     }
 }

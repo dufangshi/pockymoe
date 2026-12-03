@@ -180,7 +180,7 @@ export function SettingsTab({ data, sandboxes }: { data: OrgData; sandboxes: San
             </span>
             <input
               type="checkbox"
-              className="orgs-checkbox-box"
+              role="switch"
               disabled={safetyBusy}
               checked={data.org.requireSafetyCode}
               onChange={(e) => toggleSafetyCode(e.target.checked)}

@@ -145,7 +145,11 @@ it('a member lands on Devices & Sandboxes, sees 4 tabs (no Activity), and finds 
   ]);
   // Default tab is Devices & Sandboxes showing accessible org device.
   expect(screen.getByTestId('org-device-card')).toHaveTextContent('Studio Mac');
-  expect(screen.getByTestId('org-device-card')).toHaveTextContent('All members');
+  // A member sees what they get and whose device it is; who else sees it is the admins' business.
+  expect(screen.getByTestId('org-device-card')).toHaveTextContent('Owner boss');
+  expect(screen.getByTestId('org-device-card')).not.toHaveTextContent('All members');
+  // The header holds the tab's one main action; the toolbar does not repeat it.
+  expect(screen.getAllByRole('button', { name: 'Add device' })).toHaveLength(1);
 
   // Switch to Members: clean list without inline invite form or floating Leave button.
   fireEvent.click(within(tabs).getByRole('tab', { name: /Members/ }));
@@ -220,17 +224,39 @@ it('policy dialog clamps terminal toggle to owner ceiling and saves admin-config
   expect(cards[1]).toHaveTextContent('Terminal');
 
   // Open policy dialog on device whose owner ceiling does NOT allow terminal.
-  fireEvent.click(within(cards[0]!).getByRole('button', { name: 'Visibility & permissions' }));
+  fireEvent.click(within(cards[0]!).getByRole('button', { name: 'More actions for Locked Box' }));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Visibility & permissions…' }));
   const dialog = await screen.findByRole('dialog', { name: 'Visibility & permissions — Locked Box' });
-  const termCheckbox = within(dialog).getByLabelText(/Allow terminal access/);
+  const termCheckbox = within(dialog).getByRole('checkbox', { name: /Allow terminal/ });
   expect(termCheckbox).toBeDisabled();
-  expect(dialog).toHaveTextContent("Disabled: the device owner's ceiling does not allow terminal access.");
+  // The reason sits behind the unavailable mark right after the disabled box (ui-principles §11).
+  fireEvent.click(termCheckbox.closest('label')!.querySelector('.error-mark')!);
+  expect(await screen.findByText("The device owner's ceiling does not allow the terminal.")).toBeInTheDocument();
+  expect(within(dialog).queryByTestId('org-device-terminal-warning')).toBeNull();
   fireEvent.click(within(dialog).getByRole('button', { name: 'Sign & save policy' }));
   await waitFor(() => expect(h.actions.saveOrgDevicePolicy).toHaveBeenCalledWith(
     'org-1',
     expect.objectContaining({ id: 'od-no-term' }),
     expect.objectContaining({ visibility: 'allMembers', defaultAccess: expect.objectContaining({ allowTerminal: false }) }),
   ));
+});
+
+it('granting the terminal says it runs as the owner\'s system account', async () => {
+  h.org = org({ role: 'admin' });
+  h.trust = trust({ admin: true, chain: { head: { admins: [{ userId: 'me', accountKeyId: 'KEY-ME' }] } } as never });
+  h.orgDevices = [sampleOrgDevice({ id: 'od-term', deviceName: 'Term Box', policy: null, ceiling: { threadAccess: 'control', workspaceAccess: 'write', canCreateThreads: true, allowTerminal: true } })];
+  renderAt('/desktop/orgs/org-1');
+  const card = await screen.findByTestId('org-device-card');
+  expect(card).toHaveTextContent('Not configured · everyone reads');
+  fireEvent.contextMenu(card);
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Visibility & permissions…' }));
+  const dialog = await screen.findByRole('dialog', { name: 'Visibility & permissions — Term Box' });
+  expect(within(dialog).queryByTestId('org-device-terminal-warning')).toBeNull();
+  // Unconfigured devices start read-only; the terminal needs "Work" first.
+  expect(within(dialog).getByRole('checkbox', { name: /Allow terminal/ })).toBeDisabled();
+  fireEvent.click(within(dialog).getAllByRole('radio', { name: 'Work' })[0]!);
+  fireEvent.click(within(dialog).getByRole('checkbox', { name: /Allow terminal/ }));
+  expect(within(dialog).getByTestId('org-device-terminal-warning')).toHaveTextContent("runs as the device owner's system account");
 });
 
 it('a frozen org says what happened, what still works and links the explanation', async () => {

@@ -149,8 +149,10 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
         .as_deref()
         .is_some_and(|s| !s.contains("'orgDevice'"))
     {
-        conn.execute_batch(
-            "BEGIN IMMEDIATE;
+        // One transaction: a failure leaves the old table as it was.
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "DROP TABLE IF EXISTS relay_org_revocations_new;
              CREATE TABLE relay_org_revocations_new (
                org_id TEXT NOT NULL REFERENCES relay_orgs(id) ON DELETE CASCADE,
                kind TEXT NOT NULL CHECK (kind IN ('membership','attachment','project','channel','orgDevice')),
@@ -160,11 +162,12 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
                created_at TEXT NOT NULL,
                PRIMARY KEY (org_id, kind, subject_id)
              );
-             INSERT INTO relay_org_revocations_new SELECT * FROM relay_org_revocations;
+             INSERT INTO relay_org_revocations_new(org_id,kind,subject_id,revocation_json,revoked_at,created_at)
+               SELECT org_id,kind,subject_id,revocation_json,revoked_at,created_at FROM relay_org_revocations;
              DROP TABLE relay_org_revocations;
-             ALTER TABLE relay_org_revocations_new RENAME TO relay_org_revocations;
-             COMMIT;",
+             ALTER TABLE relay_org_revocations_new RENAME TO relay_org_revocations;",
         )?;
+        tx.commit()?;
     }
     Ok(())
 }
@@ -958,12 +961,10 @@ async fn read_org(
     value["projectCount"] = json!(count(
         "SELECT COUNT(*) FROM relay_projects WHERE org_id=?1 AND closed_at IS NULL"
     ));
-    let org_dev_count = count(
-        "SELECT COUNT(*) FROM relay_org_devices WHERE org_id=?1 AND revoked_at IS NULL",
-    );
-    let sb_count = count(
-        "SELECT COUNT(*) FROM relay_org_sandboxes WHERE org_id=?1 AND deleted_at IS NULL",
-    );
+    let org_dev_count =
+        count("SELECT COUNT(*) FROM relay_org_devices WHERE org_id=?1 AND revoked_at IS NULL");
+    let sb_count =
+        count("SELECT COUNT(*) FROM relay_org_sandboxes WHERE org_id=?1 AND deleted_at IS NULL");
     value["deviceCount"] = json!(org_dev_count + sb_count);
     ok(value)
 }

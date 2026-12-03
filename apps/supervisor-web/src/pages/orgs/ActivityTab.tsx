@@ -1,4 +1,4 @@
-import { ErrorMark } from '@pockymoe/thread-ui';
+import { ErrorMark, formatRelativeTime, useVisibleClock } from '@pockymoe/thread-ui';
 import { translate, useI18n, type TranslationKey } from '@pockymoe/thread-ui/i18n';
 import { Box, FolderKanban, Monitor, Shield, Users } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
@@ -65,6 +65,8 @@ export function ActivityTab({ data }: { data: OrgData }) {
   const [more, setMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
+  // Relative times move on every minute while the list is on screen (ui-principles §7).
+  const now = useVisibleClock(true, 60_000);
   const reload = useCallback(() => setRevision((r) => r + 1), []);
   useEffect(() => { window.addEventListener(ORGS_CHANGED, reload); return () => window.removeEventListener(ORGS_CHANGED, reload); }, [reload]);
   useEffect(() => {
@@ -118,7 +120,7 @@ export function ActivityTab({ data }: { data: OrgData }) {
             <div className="orgs-timeline-body">
               <span className="orgs-timeline-text">{auditText(item, data)}</span>
             </div>
-            <time className="orgs-timeline-time" dateTime={item.at}>{format.format(new Date(item.at))}</time>
+            <time className="orgs-timeline-time" dateTime={item.at} title={format.format(new Date(item.at))}>{formatRelativeTime(item.at, now)}</time>
           </li>
         ))}
       </ol>

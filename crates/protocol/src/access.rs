@@ -632,9 +632,12 @@ pub fn merge_access(
     };
     merged.can_create_threads = matching.iter().any(|grant| grant.can_create_threads);
     merged.project_id = matching.iter().find_map(|grant| grant.project_id.clone());
-    merged.allow_terminal = matching
-        .iter()
-        .any(|grant| grant.allow_terminal && grant.thread_access == "control");
+    // Terminal access never widens through a merge: only a row whose own scope
+    // is the merged scope can carry it, so a workspace-scoped terminal grant next
+    // to a device-wide read share does not open every shell on the device.
+    merged.allow_terminal = matching.iter().any(|grant| {
+        grant.allow_terminal && grant.thread_access == "control" && grant.scope == merged_scope
+    });
     Some(merged)
 }
 
@@ -1218,7 +1221,8 @@ mod tests {
     }
 
     #[test]
-    fn org_device_allow_terminal_unlocks_shells_within_scope_while_keeping_sign_in_and_panels_owner_only() {
+    fn org_device_allow_terminal_unlocks_shells_within_scope_while_keeping_sign_in_and_panels_owner_only(
+    ) {
         let mut device = shared("device", "control", "write");
         device.allow_terminal = true;
         for (method, path) in [
@@ -1244,8 +1248,14 @@ mod tests {
         // Sign-in shells, web panels, and terminal plugins stay owner-only even with allow_terminal.
         for (method, path) in [
             ("POST", "/api/shells/sign-in"),
-            ("POST", "/api/threads/root/plugins/pockymoe.vscode/panels/editor/open"),
-            ("GET", "/api/threads/root/plugins/remote-codex.terminal/settings"),
+            (
+                "POST",
+                "/api/threads/root/plugins/pockymoe.vscode/panels/editor/open",
+            ),
+            (
+                "GET",
+                "/api/threads/root/plugins/remote-codex.terminal/settings",
+            ),
             ("PATCH", "/api/plugins/remote-codex.terminal"),
         ] {
             assert!(!access_allows(&device, method, path), "{method} {path}");
@@ -1253,7 +1263,11 @@ mod tests {
         // Read-only with allow_terminal still refuses terminal routes and WS shell messages.
         let mut read_only = shared("device", "read", "read");
         read_only.allow_terminal = true;
-        assert!(!access_allows(&read_only, "POST", "/api/threads/root/shell"));
+        assert!(!access_allows(
+            &read_only,
+            "POST",
+            "/api/threads/root/shell"
+        ));
         assert!(!client_message_allowed(&read_only, "shell.attach"));
         // Workspace-scoped allow_terminal stays inside its workspace / matched thread.
         let mut ws = workspace_grant("control", "write");
@@ -1267,6 +1281,13 @@ mod tests {
         let plain = shared("device", "control", "write");
         let merged = merge_access(false, None, &[plain, device], Some("root"), None).unwrap();
         assert!(merged.allow_terminal);
+        // A workspace-scoped terminal row next to a device-wide share does not
+        // turn into device-wide terminal access.
+        let device_read = shared("device", "read", "read");
+        let merged = merge_access(false, None, &[device_read, ws], Some("root"), None).unwrap();
+        assert_eq!(merged.scope, "device");
+        assert!(!merged.allow_terminal);
+        assert!(!access_allows(&merged, "GET", "/api/shells"));
     }
 
     #[test]

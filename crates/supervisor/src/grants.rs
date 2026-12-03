@@ -459,16 +459,20 @@ pub(crate) fn authorize_path(
     if crate::sandboxes::route(path) {
         return crate::sandboxes::authorize(state, p);
     }
-    let thread = access::resource_id_from_path(path, "threads").or_else(|| {
-        let shell_id = access::resource_id_from_path(path, "shells")?;
-        if shell_id == "sign-in" {
-            return None;
-        }
-        crate::shells::hub()
-            .get(&shell_id)
-            .ok()
-            .and_then(|s| s["threadId"].as_str().map(str::to_owned))
-    });
+    // A shell route is authorized through the thread the shell belongs to; a
+    // shell of no thread (a harness sign-in) or an unknown one is the owner's.
+    let shell_route = path
+        .strip_prefix("/api/shells/")
+        .and_then(|rest| rest.split(['/', '?']).next())
+        .filter(|id| !id.is_empty());
+    let shell_thread = match shell_route {
+        Some(shell_id) => match thread_shell(shell_id) {
+            Some(thread) => Some(thread),
+            None => return owner_trust::reject(403, "owner_required"),
+        },
+        None => None,
+    };
+    let thread = access::resource_id_from_path(path, "threads").or(shell_thread);
     let workspace = access::resource_id_from_path(path, "workspaces");
     if effective_access(state, p, thread.as_deref(), workspace.as_deref())?
         .is_some_and(|a| access::access_allows(&a, method, path))
@@ -482,6 +486,18 @@ pub(crate) fn authorize_path(
         return Ok(());
     }
     owner_trust::reject(403, "grant_denied")
+}
+/// The thread a live shell belongs to; `None` for an unknown shell and for a
+/// sign-in terminal, which belongs to no thread and stays the owner's.
+fn thread_shell(shell_id: &str) -> Option<String> {
+    let shell = crate::shells::hub().get(shell_id).ok()?;
+    if !shell["signIn"].is_null() {
+        return None;
+    }
+    shell["threadId"]
+        .as_str()
+        .filter(|thread| !thread.is_empty())
+        .map(str::to_owned)
 }
 fn has_live_grant(state: &Supervisor, p: &BrowserPrincipal) -> Result<bool> {
     state.db.with(|c| {
@@ -510,10 +526,7 @@ pub(crate) fn websocket_message_allowed(
         return true;
     }
     let kind = message["type"].as_str().unwrap_or_default();
-    let shell_thread = message["shellId"]
-        .as_str()
-        .and_then(|id| crate::shells::hub().get(id).ok())
-        .and_then(|s| s["threadId"].as_str().map(str::to_owned));
+    let shell_thread = message["shellId"].as_str().and_then(thread_shell);
     if kind.starts_with("shell.") && shell_thread.is_none() {
         return false;
     }
@@ -539,9 +552,7 @@ pub(crate) fn websocket_event_allowed(
         return true;
     }
     let shell = event["shellId"].as_str();
-    let shell_thread = shell
-        .and_then(|id| crate::shells::hub().get(id).ok())
-        .and_then(|s| s["threadId"].as_str().map(str::to_owned));
+    let shell_thread = shell.and_then(thread_shell);
     let thread = shell_thread
         .as_deref()
         .or(event["threadId"].as_str())

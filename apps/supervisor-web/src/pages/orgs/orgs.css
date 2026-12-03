@@ -634,23 +634,29 @@
 
 .orgs-device-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
   list-style: none;
   margin: 0;
   padding: 0;
 }
 
+/* Compact like the Devices page cards (`pd-device-card`): name row with the
+   open arrow and the one ⋯, then type and reach, then what members get. */
 .orgs-device-card {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 16px;
-  border-radius: 12px;
+  gap: 8px;
+  padding: 10px 12px 10px;
+  border-radius: 10px;
   border: 1px solid var(--theme-border);
   background: var(--theme-panel);
   min-width: 0;
-  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  transition: border-color 0.14s ease;
+}
+
+.orgs-device-card[data-offline='true'] {
+  background: color-mix(in oklch, var(--theme-fg) 2%, var(--theme-panel));
 }
 
 .orgs-device-card[data-ended='true'] {
@@ -659,44 +665,41 @@
 
 .orgs-device-card-head {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  min-width: 0;
-}
-
-.orgs-device-title-block {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.orgs-device-name-row {
-  display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   min-width: 0;
-  flex-wrap: wrap;
+  min-height: 28px;
+}
+
+.orgs-device-card-head .orgs-icon-button {
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+}
+
+.orgs-device-open {
+  margin-left: auto;
 }
 
 .orgs-device-name {
-  font-size: 15px;
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 14px;
   font-weight: 600;
   color: var(--theme-fg);
   text-decoration: none;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 100%;
 }
 
 .orgs-device-meta {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px 10px;
   flex-wrap: wrap;
-  font-size: 12.5px;
+  min-width: 0;
+  font-size: 12px;
   color: var(--theme-fg-muted);
 }
 
@@ -704,23 +707,31 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.orgs-device-meta-item > svg {
+  flex: none;
 }
 
 .orgs-device-tags {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
 }
 
 .orgs-device-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-top: 10px;
+  gap: 6px;
+  min-height: 20px;
   margin-top: auto;
-  border-top: 1px solid var(--theme-border);
+  padding-top: 2px;
 }
 
 .orgs-device-owner {
@@ -728,18 +739,15 @@
   color: var(--theme-fg-muted);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.orgs-device-footer-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
+.orgs-device-owner > svg {
+  flex: none;
 }
 
 /* --- Members Panel & Rows ------------------------------------------------- */
@@ -824,6 +832,29 @@
 .orgs-member-note[data-tone='warn'] {
   border-color: var(--status-warning-border);
   background: var(--status-warning-bg);
+}
+
+.orgs-member-note[data-testid='org-device-terminal-warning'] {
+  flex-direction: row;
+  align-items: flex-start;
+  color: var(--status-warning-fg);
+  line-height: 1.5;
+}
+
+.orgs-member-note[data-testid='org-device-terminal-warning'] > svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.orgs-check-row b {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.orgs-check-row .error-mark,
+.orgs-check-row > button {
+  align-self: center;
 }
 
 .orgs-member-note p {
@@ -916,6 +947,39 @@
   padding: 10px 16px;
   border-top: 1px solid var(--theme-border);
   background: var(--theme-surface);
+}
+
+.orgs-disclosure-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 32px;
+  padding: 0 6px 0 2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--theme-fg-soft);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.orgs-disclosure-button:focus-visible {
+  outline: 2px solid var(--theme-accent-ring);
+  outline-offset: 1px;
+}
+
+@media (hover: hover) {
+  .orgs-disclosure-button:hover {
+    color: var(--theme-fg);
+    background: var(--theme-hover);
+  }
+}
+
+@media (max-width: 639px) {
+  .orgs-disclosure-button {
+    min-height: 40px;
+  }
 }
 
 .orgs-project-body {
@@ -1059,10 +1123,21 @@
 /* --- Settings Tab & Grouped Cards ---------------------------------------- */
 
 .orgs-settings-stack {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
   gap: 16px;
-  max-width: 780px;
+}
+
+/* Wide cards (the provisioner, the danger zone) span both columns. */
+.orgs-settings-stack > :is([data-testid='org-settings-provisioner'], [data-testid='org-danger-zone']) {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 899px) {
+  .orgs-settings-stack {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .orgs-settings-card {
@@ -1262,6 +1337,25 @@
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+
+/* Labels stack over their field in every org window (the sandbox, channel and
+   name windows rely on it); check rows and choice rows stay on one line. */
+.orgs-form label:not(.projects-check, .orgs-check-pill, .orgs-switch-row) {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--theme-fg-soft);
+}
+
+.orgs-form .orgs-choice label {
+  flex-direction: row;
+}
+
+.orgs-form .relay-input {
+  min-height: 40px;
+  width: 100%;
 }
 
 .orgs-field {
@@ -1615,9 +1709,51 @@
     gap: 16px;
   }
 
+  /* Four small tiles in one row: label and figure only (the sub-line and the
+     icon need a big tile to be worth their space). */
   .orgs-kpi-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 10px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .orgs-kpi-card {
+    padding: 8px 9px;
+    gap: 2px;
+  }
+
+  .orgs-kpi-head {
+    font-size: 11px;
+    line-height: 1.3;
+  }
+
+  .orgs-kpi-head {
+    align-items: flex-start;
+  }
+
+  .orgs-kpi-icon,
+  .orgs-kpi-sub {
+    display: none;
+  }
+
+  .orgs-kpi-value {
+    font-size: 18px;
+  }
+
+  /* Five tabs fit a phone without scrolling once the counts (also in the
+     tiles above) step aside. */
+  .orgs-tabs {
+    gap: 0;
+  }
+
+  .orgs-tabs [role='tab'] {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding: 8px 6px;
+    min-height: 44px;
+  }
+
+  .orgs-tab-count {
+    display: none;
   }
 
   .orgs-index-grid,
@@ -1635,18 +1771,26 @@
     width: 100%;
   }
 
+  .orgs-device-card-head .orgs-icon-button {
+    width: 40px;
+    height: 40px;
+  }
+
   .orgs-search {
     max-width: none;
     width: 100%;
   }
 
+  /* The time goes under the text, never under the avatar. */
   .orgs-timeline-item {
-    flex-wrap: wrap;
-    align-items: flex-start;
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr);
+    align-items: start;
+    column-gap: 10px;
+    row-gap: 2px;
   }
 
   .orgs-timeline-time {
-    width: 100%;
-    padding-left: 40px;
+    grid-column: 3;
   }
 }
