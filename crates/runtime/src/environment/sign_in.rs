@@ -437,6 +437,17 @@ pub use crate::sandbox::ssh::{
 /// The sandbox user; a mounted key must be readable by it.
 #[cfg(unix)]
 const SANDBOX_UID: u32 = 1000;
+
+/// The UID a mounted key must belong to. Unit tests run as whatever user the
+/// test runner is (UID 1001 on GitHub runners), so they use that instead.
+#[cfg(unix)]
+fn sandbox_uid() -> u32 {
+    if cfg!(test) {
+        unsafe { libc::geteuid() }
+    } else {
+        SANDBOX_UID
+    }
+}
 /// Keys offered by discovery, in the order `ssh` without a `keyPath` picks them.
 const SSH_KEY_NAMES: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
 const SSH_KEY_MAX_BYTES: u64 = 16 * 1024;
@@ -495,7 +506,7 @@ pub(crate) fn validate_ssh_key_file(path: &Path) -> Result<()> {
         );
         // The sandbox runs as UID 1000 and reads the key through the bind.
         ensure!(
-            meta.uid() == SANDBOX_UID,
+            meta.uid() == sandbox_uid(),
             "the sandbox runs as UID 1000 and cannot read an owner-only key of UID {}",
             meta.uid()
         );
