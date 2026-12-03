@@ -172,6 +172,10 @@ pub(crate) async fn cli(
             state
                 .ensure_agent_reaches_thread(AgentRequester::Peer, id)
                 .map_err(map_err)?;
+            // Another device never drives a thread pinned to a person's profile.
+            state
+                .ensure_agent_drives(AgentRequester::Peer, id)
+                .map_err(map_err)?;
             let body = serde_json::from_value::<SendInput>(input.clone())
                 .map_err(|e| map_err(e.into()))?;
             let mut receipt = state

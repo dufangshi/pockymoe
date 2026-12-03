@@ -659,6 +659,14 @@ async fn thread_lineage_and_route_access_are_local_read_and_control() {
 #[tokio::test]
 async fn harness_processes_settings_and_thread_view_follow_grant_scope() {
     let (_dir, state, owner, mut g, _r, key, p) = fixture().await;
+    // The shared thread exists: a control action on an unknown thread is refused.
+    state
+        .db
+        .with(|c| {
+            c.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at) VALUES('root','w','codex','Root','web','idle','now','now')", [])?;
+            Ok(())
+        })
+        .unwrap();
     let owner_key = crate::owner_trust::tests::session_key();
     let settings = "/api/harness-resources/settings";
     let (status, body) = request(

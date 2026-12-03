@@ -472,3 +472,133 @@ async fn only_the_owner_lists_and_deletes_profiles() {
     .await;
     assert_eq!(status, 200);
 }
+
+#[tokio::test]
+async fn encoded_or_unknown_thread_ids_never_skip_the_driving_rule() {
+    let d = device().await;
+    let held = start(&d, Who::Bob).await["id"].as_str().unwrap().to_owned();
+    // The handler would decode `%xx`; the access check decodes it the same way.
+    let encoded: String = held.bytes().map(|b| format!("%{b:02X}")).collect();
+    let refused = prompt(&d, Who::Carol, &encoded).await;
+    assert_eq!(refused.0, 403, "{}", refused.1);
+    let first = format!("%{:02X}{}", held.as_bytes()[0], &held[1..]);
+    assert_eq!(prompt(&d, Who::Carol, &first).await.0, 403);
+    // A thread the device does not know is refused, not waved through.
+    assert_eq!(
+        code(&prompt(&d, Who::Carol, "no-such-thread").await),
+        (404, "not_found")
+    );
+    assert_eq!(prompt(&d, Who::Bob, &held).await.0, 200);
+}
+
+#[tokio::test]
+async fn recipients_cannot_name_a_parent_thread_when_starting_one() {
+    let d = device().await;
+    let held = start(&d, Who::Bob).await["id"].as_str().unwrap().to_owned();
+    let body = json!({"workspaceId":d.workspace,"provider":"codex","model":"ios-e2e-stream","approvalMode":"yolo","parentThreadId":held});
+    for who in [Who::Carol, Who::Bob] {
+        let refused = call(&d, who, "POST", "/api/threads/start", body.clone()).await;
+        assert_eq!(code(&refused), (403, "forbidden"));
+    }
+    let (status, child) = call(&d, Who::Owner, "POST", "/api/threads/start", body).await;
+    assert_eq!(status, 200, "{child}");
+    assert_eq!(child["profileUserId"], "recipient");
+}
+
+#[tokio::test]
+async fn agents_message_a_profile_thread_only_from_the_same_profile() {
+    let d = device().await;
+    let held = start(&d, Who::Bob).await["id"].as_str().unwrap().to_owned();
+    let owners = start(&d, Who::Owner).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let send = |caller: Option<String>, target: String| {
+        let state = d.state.clone();
+        async move {
+            crate::interaction::run(
+                &state,
+                json!({"operation":"send","threadId":target,"text":"hello"}),
+                caller,
+            )
+            .await
+        }
+    };
+    let refused = send(Some(owners.clone()), held.clone()).await.unwrap_err();
+    assert_eq!(
+        refused
+            .downcast_ref::<pockymoe_runtime::profiles::ProfileRefusal>()
+            .map(|r| r.code),
+        Some("profile_mismatch")
+    );
+    // The machine's own credential acts for the owner.
+    send(None, held.clone()).await.unwrap();
+    // A profile thread may still message owner threads.
+    send(Some(held.clone()), owners.clone()).await.unwrap();
+}
+
+#[tokio::test]
+async fn resetting_the_binding_disables_every_person_profile() {
+    let d = device().await;
+    let held = start(&d, Who::Bob).await["id"].as_str().unwrap().to_owned();
+    assert!(d.state.profile_live("recipient").unwrap());
+    crate::owner_trust::reset_account_trust(&d.state.config.database_url).unwrap();
+    assert!(!d.state.profile_live("recipient").unwrap());
+    let kept = d.state.profile_record("recipient").unwrap().unwrap();
+    assert_eq!(kept.account_key_id, "");
+    assert!(kept.deleted_at.is_none());
+    assert!(d.state.profile_dir("recipient").join("home").is_dir());
+    let refused = d
+        .state
+        .accept_prompt(
+            &held,
+            &serde_json::from_value(json!({"prompt":"hi"})).unwrap(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refused
+            .downcast_ref::<pockymoe_runtime::profiles::ProfileRefusal>()
+            .map(|r| r.code),
+        Some("profile_disabled")
+    );
+}
+
+#[tokio::test]
+async fn the_owner_list_reports_a_grant_for_another_account_key() {
+    let d = device().await;
+    start(&d, Who::Bob).await;
+    d.state
+        .db
+        .with(|c| {
+            c.execute(
+                "UPDATE identity_profiles SET account_key_id='older-key' WHERE user_id='recipient'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (_, listed) = call(
+        &d,
+        Who::Owner,
+        "GET",
+        "/api/transport/profiles",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(listed["profiles"][0]["keyMismatch"], true);
+    assert_eq!(listed["profiles"][0]["state"], "disabled");
+    // Bob's next thread is refused rather than run in a profile made for another key.
+    let (status, body) = call(
+        &d,
+        Who::Bob,
+        "POST",
+        "/api/threads/start",
+        json!({"workspaceId":d.workspace,"provider":"codex","model":"ios-e2e-stream","approvalMode":"yolo"}),
+    )
+    .await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("profile_key_mismatch"))
+    );
+}

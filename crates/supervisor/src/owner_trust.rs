@@ -912,6 +912,17 @@ fn reset_in(tx: &Connection) -> Result<()> {
     tx.execute_batch("DELETE FROM preview_leases WHERE browser_id IS NOT NULL; DELETE FROM browser_registrations; DELETE FROM device_certificates; DELETE FROM device_grants; DELETE FROM peer_certificates; DELETE FROM owner_port_mappings; DELETE FROM kv WHERE key='relayTrustStatus'; UPDATE device_owner_trust SET account_key_id=NULL,account_public_key=NULL,enroll_secret=NULL,bound_at=NULL,web_origin=NULL,strict=0 WHERE singleton=1;")?;
     // Attachments were signed by the old key; org tombstones stay.
     crate::projects::reset_in(tx)?;
+    // Personal profiles lose the key they were created for: disabled, files
+    // kept, and no grant from a later binding re-enables one until the owner
+    // deletes it (docs/device-profiles.md). A running Supervisor ends their
+    // harness processes at its next profile check.
+    let has_profiles: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='identity_profiles')", [], |r| r.get(0))?;
+    if has_profiles {
+        tx.execute(
+            "UPDATE identity_profiles SET account_key_id='' WHERE deleted_at IS NULL",
+            [],
+        )?;
+    }
     Ok(())
 }
 

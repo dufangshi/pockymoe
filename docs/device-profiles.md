@@ -45,17 +45,23 @@ them uses the owner's sign-in.
     home/                       0700; the profile's pseudo-HOME
 ```
 
-The directory is named by user ID, not by account key, so a key rotation keeps
-the setup. It is created the first time the recipient starts a conversation with
-a live `ownProfile` grant. It sits under the database path, which the isolated
-environment source policy refuses, so no agent's credential proposal can mount
-it. `pockymoe bind --reset` removes grants but not profiles: they become
-disabled and stay until deleted.
+The directory is created the first time the recipient starts a conversation
+with a live `ownProfile` grant. It sits under the database path, which the
+sandbox credential-mount source policy refuses, so no agent's credential
+proposal can mount it.
+
+A profile belongs to the account key it was created for. A live grant that names
+the same user with another key does not enable it: their next conversation is
+refused with 409 `profile_key_mismatch`, and the owner's list marks the profile
+`keyMismatch` until the owner deletes it. `pockymoe bind --reset` removes grants
+and clears every profile's key: the profiles become disabled, their files stay,
+and no grant from a later binding enables them until they are deleted.
 
 The device records each profile in `identity_profiles` (user ID, account key ID,
-label, directory name, created, last used, deleted). `threads.profile_user_id`
-names the profile a thread is pinned to (NULL for the owner's), and
-`thread_turns.profile_user_id` the profile each turn ran with.
+label, directory name, created, last used, deleted, generation).
+`threads.profile_user_id` names the profile a thread is pinned to (NULL for the
+owner's) and `threads.profile_generation` which creation of it;
+`thread_turns.profile_user_id` names the profile each turn ran with.
 
 ## Which profile a thread uses
 
@@ -71,7 +77,9 @@ A thread is pinned when it is created and keeps its profile.
 | A harness switch | Unchanged |
 
 The request body cannot choose a profile; the device resolves it from the signed
-browser identity. Automations and goals run on their thread's profile. The thread
+browser identity. Only the owner may name a `parentThreadId` when starting a
+thread over HTTP (403 `forbidden` for anyone else), since a subthread takes its
+parent's profile. Automations and goals run on their thread's profile. The thread
 DTO reports `profileUserId` for a person's profile, and the prompt item of each
 turn carries `profileUserId` too, so a reader can tell when the owner drove a
 person's thread.
@@ -84,18 +92,28 @@ person's thread.
   their grant reaches, as before.
 - **Anyone else** may read a person's thread under their own grant, but every
   control action on it (prompt, goal, steer, respond, fork, interrupt, settings,
-  automations, uploads) answers 403 `profile_mismatch`.
+  automations, uploads) answers 403 `profile_mismatch`. A control action on a
+  thread the device does not know answers 404 `not_found`; thread IDs in paths
+  are percent-decoded before the check, as the handlers decode them.
+- **Agents** follow the same rule. A message, question, stop, close or delete
+  for a thread pinned to a person (`pockymoe thread send`, `ask`, `stop`, the
+  MCP tools that use them) comes only from a thread pinned to the same profile;
+  the machine's own credential acts for the owner and may. Another device never
+  drives such a thread. Anything else answers `profile_mismatch`.
 
 ## Disabled profiles
 
 A profile is disabled when no live grant gives it any more: the grant was
 removed, expired, narrowed or edited to drop `ownProfile`, or the profile was
 deleted. Its threads become read-only for everyone, the owner included: prompts,
-goals, automation runs, new subthreads, forks and harness loads answer 409
-`profile_disabled`. When a grant changes or is removed, the device also ends the
-harness processes of disabled profiles. The files stay until someone deletes
-them; a later live grant enables the same profile again. After a deletion, the
-holder's next conversation starts an empty profile under the same name.
+goals, automation runs, settings, compaction, harness switches, new subthreads,
+forks and harness loads answer 409 `profile_disabled`. The device ends the
+harness processes of disabled profiles when a grant changes or is removed, and
+once a minute for grants that expired or were removed by `bind --reset`. The
+files stay until someone deletes them; a later live grant enables the same
+profile again. After a deletion, the holder's next conversation starts an empty
+profile under the same name as a new generation; threads of the deleted one stay
+read-only.
 
 ## Launching
 
@@ -249,5 +267,5 @@ Both are owner-only, over the encrypted device channel
 
 | Endpoint | Response |
 | --- | --- |
-| `GET /api/transport/profiles` | `{profiles: [{userId, label, state: "active" \| "disabled", createdAt, lastUsedAt, sizeBytes, harnessHomes, pinnedThreads}]}`; times in Unix milliseconds; `harnessHomes` lists the harness and tool homes that exist in the profile (`codex`, `claude`, `gemini`, `grok`, `dsh`, `opencode`, `antigravity`, `github-cli`, `ssh`), which is not proof of a sign-in. Deleted profiles are left out. No names, emails, accounts or keys from the files |
-| `DELETE /api/transport/profiles/{userId}[?force=true]` | Ends the profile's harness processes, deletes its directory and marks it deleted → `{}`. Its threads stay as read-only history. 409 `profile_enabled` while a live grant still gives the profile, unless `force=true`; 409 `profile_busy` while one of its threads runs; 404 `profile_not_found` |
+| `GET /api/transport/profiles` | `{profiles: [{userId, label, state: "active" \| "disabled", keyMismatch, createdAt, lastUsedAt, sizeBytes, harnessHomes, pinnedThreads}]}`; times in Unix milliseconds; `harnessHomes` lists the harness and tool homes that exist in the profile (`codex`, `claude`, `gemini`, `grok`, `dsh`, `opencode`, `antigravity`, `github-cli`, `ssh`), which is not proof of a sign-in; symbolic links are not followed. Deleted profiles are left out. No names, emails, accounts or keys from the files |
+| `DELETE /api/transport/profiles/{userId}[?force=true]` | Marks the profile deleted (no turn starts and no re-creation from then on), ends its harness processes, then deletes its directory → `{}`; a failure after the mark leaves it deleted. Its threads stay as read-only history. 409 `profile_enabled` while a live grant still gives the profile, unless `force=true`; 409 `profile_busy` while one of its threads runs; 404 `profile_not_found` |

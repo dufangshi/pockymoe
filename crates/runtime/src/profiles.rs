@@ -32,7 +32,9 @@ pub use crate::profile_launch as launch;
 pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     // `dir` is the profile's directory name under `<database>.profiles`; times
     // are Unix milliseconds. A deleted profile keeps its row (`deleted_at`) so
-    // its pinned threads still name their holder.
+    // its pinned threads still name their holder. `account_key_id` is the key
+    // the profile was created for; `generation` counts its re-creations after
+    // a deletion, and a thread is pinned to one generation.
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS identity_profiles(
            user_id TEXT PRIMARY KEY,
@@ -41,14 +43,17 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
            dir TEXT NOT NULL,
            created_at INTEGER NOT NULL,
            last_used_at INTEGER,
-           deleted_at INTEGER);",
+           deleted_at INTEGER,
+           generation INTEGER NOT NULL DEFAULT 1);",
     )?;
-    for table in ["threads", "thread_turns"] {
-        if !crate::db::table_columns(conn, table)?.contains("profile_user_id") {
-            conn.execute(
-                &format!("ALTER TABLE {table} ADD COLUMN profile_user_id TEXT"),
-                [],
-            )?;
+    for (table, column) in [
+        ("threads", "profile_user_id TEXT"),
+        ("threads", "profile_generation INTEGER"),
+        ("thread_turns", "profile_user_id TEXT"),
+    ] {
+        let name = column.split(' ').next().unwrap_or(column);
+        if !crate::db::table_columns(conn, table)?.contains(name) {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column}"), [])?;
         }
     }
     conn.execute(
@@ -60,7 +65,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
 }
 
 /// `<database>.profiles`: a sidecar that starts with the database path, so the
-/// isolated-environment source policy, which refuses anything under that
+/// sandbox credential-mount source policy, which refuses anything under that
 /// prefix, never mounts a profile.
 pub fn root(database: &Path) -> PathBuf {
     let mut path = database.as_os_str().to_owned();
@@ -69,8 +74,7 @@ pub fn root(database: &Path) -> PathBuf {
 }
 
 /// A profile's directory name: the first 22 characters of the unpadded
-/// base64url SHA-256 of the holder's relay user ID. Named by user, not by
-/// account key, so a key rotation keeps the setup.
+/// base64url SHA-256 of the holder's relay user ID.
 pub fn profile_id(user_id: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(user_id.as_bytes()))[..22].to_owned()
 }
@@ -108,14 +112,16 @@ pub struct ProfileRecord {
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub deleted_at: Option<i64>,
+    pub generation: i64,
 }
 
 /// Whether a person profile is live, answered from the device's grants. The
 /// Supervisor installs it (`Supervisor::set_profile_authority`); without one
 /// every person profile counts as disabled.
 pub trait ProfileAuthority: Send + Sync {
-    /// `user_id` holds a live grant with `ownProfile` on this device.
-    fn live(&self, conn: &Connection, user_id: &str) -> Result<bool>;
+    /// `user_id` holds a live grant with `ownProfile` on this device for the
+    /// account key `account_key_id`.
+    fn live(&self, conn: &Connection, user_id: &str, account_key_id: &str) -> Result<bool>;
 }
 
 /// A profile rule refused the request. `code` is the API error code.
@@ -188,6 +194,13 @@ impl ProfileRefusal {
             message: "A conversation that uses this profile is running. Stop it first.".into(),
         }
     }
+    pub fn key_mismatch() -> Self {
+        Self {
+            status: 409,
+            code: "profile_key_mismatch",
+            message: "This person's grant names another account key than the one their profile on this device was created for. The device owner must delete that profile first.".into(),
+        }
+    }
     pub fn enabled() -> Self {
         Self {
             status: 409,
@@ -221,10 +234,38 @@ fn record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProfileRecord> {
         created_at: row.get(4)?,
         last_used_at: row.get(5)?,
         deleted_at: row.get(6)?,
+        generation: row.get(7)?,
     })
 }
 
-const RECORD: &str = "SELECT user_id,account_key_id,label,dir,created_at,last_used_at,deleted_at FROM identity_profiles";
+const RECORD: &str = "SELECT user_id,account_key_id,label,dir,created_at,last_used_at,deleted_at,generation FROM identity_profiles";
+
+/// Profiles being deleted: `ensure_profile` refuses them until the files are
+/// gone, so a deletion never removes a directory created after it began.
+static DELETING: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+struct Deleting(String);
+impl Drop for Deleting {
+    fn drop(&mut self) {
+        DELETING.lock().unwrap().remove(&self.0);
+    }
+}
+
+/// `path` is a real directory under `home`: no component is a symbolic link.
+fn real_dir_under(home: &Path, path: &str) -> bool {
+    let mut current = home.to_path_buf();
+    if !std::fs::symlink_metadata(&current).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    for part in path.split('/') {
+        current.push(part);
+        if !std::fs::symlink_metadata(&current).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+    }
+    true
+}
 
 /// Bytes in regular files under `dir`, without following symbolic links.
 fn size_of(dir: &Path) -> u64 {
@@ -242,9 +283,15 @@ fn size_of(dir: &Path) -> u64 {
 }
 
 impl Supervisor {
-    /// Installs the grant check behind `profile_live`. The first one stays.
-    pub fn set_profile_authority(&self, authority: Arc<dyn ProfileAuthority>) {
-        let _ = self.profile_authority.set(authority);
+    /// Installs the grant check behind `profile_live`. The first one stays;
+    /// answers whether this call installed it.
+    pub fn set_profile_authority(&self, authority: Arc<dyn ProfileAuthority>) -> bool {
+        self.profile_authority.set(authority).is_ok()
+    }
+
+    /// One device's profile in `DELETING` (a process may hold several).
+    fn deleting_key(&self, user_id: &str) -> String {
+        format!("{}\n{user_id}", self.profiles_root().display())
     }
 
     pub fn profiles_root(&self) -> PathBuf {
@@ -276,28 +323,56 @@ impl Supervisor {
         })
     }
 
-    /// The profile exists, is not deleted, and its holder's grant is live.
+    /// The profile exists, is not deleted or being deleted, and a live grant
+    /// gives it to its holder for the account key it was created for.
     pub fn profile_live(&self, user_id: &str) -> Result<bool> {
+        self.profile_live_at(user_id, None)
+    }
+
+    /// As `profile_live`, and for `Some(generation)` also of that generation:
+    /// a thread pinned before a deletion stays read-only after a re-creation.
+    pub fn profile_live_at(&self, user_id: &str, generation: Option<i64>) -> Result<bool> {
         let Some(authority) = self.profile_authority.get() else {
             return Ok(false);
         };
+        if DELETING
+            .lock()
+            .unwrap()
+            .contains(&self.deleting_key(user_id))
+        {
+            return Ok(false);
+        }
         self.db.with(|c| {
-            let present = c
-                .query_row(
-                    "SELECT deleted_at IS NULL FROM identity_profiles WHERE user_id=?1",
-                    [user_id],
-                    |r| r.get::<_, bool>(0),
-                )
+            let Some(saved) = c
+                .query_row(&format!("{RECORD} WHERE user_id=?1"), [user_id], record)
                 .optional()?
-                .unwrap_or(false);
-            Ok(present && authority.live(c, user_id)?)
+            else {
+                return Ok(false);
+            };
+            Ok(saved.deleted_at.is_none()
+                && generation.is_none_or(|g| g == saved.generation)
+                && authority.live(c, user_id, &saved.account_key_id)?)
         })
     }
 
     /// The holder's profile, created on first use: the directory with its
     /// pseudo-HOME (each level `0700`), `profile.json` (no secrets) and the
-    /// row. A deleted profile comes back empty under the same name.
+    /// row. A deleted profile comes back empty under the same name, as a new
+    /// generation. A profile created for another account key of the same user
+    /// is refused (`profile_key_mismatch`) until the owner deletes it.
     pub fn ensure_profile(&self, holder: &ProfileHolder) -> Result<ProfileRecord> {
+        if DELETING
+            .lock()
+            .unwrap()
+            .contains(&self.deleting_key(&holder.user_id))
+        {
+            return Err(ProfileRefusal::busy().into());
+        }
+        if self.profile_record(&holder.user_id)?.is_some_and(|saved| {
+            saved.deleted_at.is_none() && saved.account_key_id != holder.account_key_id
+        }) {
+            return Err(ProfileRefusal::key_mismatch().into());
+        }
         let dir = profile_id(&holder.user_id);
         let root = self.profiles_root();
         let path = root.join(&dir);
@@ -309,10 +384,13 @@ impl Supervisor {
             c.execute(
                 "INSERT INTO identity_profiles(user_id,account_key_id,label,dir,created_at,last_used_at,deleted_at)
                  VALUES(?1,?2,?3,?4,?5,NULL,NULL)
-                 ON CONFLICT(user_id) DO UPDATE SET account_key_id=excluded.account_key_id,label=excluded.label,
+                 ON CONFLICT(user_id) DO UPDATE SET
+                   account_key_id=CASE WHEN deleted_at IS NULL THEN account_key_id ELSE excluded.account_key_id END,
+                   label=excluded.label,
                    dir=excluded.dir,
                    created_at=CASE WHEN deleted_at IS NULL THEN created_at ELSE excluded.created_at END,
                    last_used_at=CASE WHEN deleted_at IS NULL THEN last_used_at END,
+                   generation=CASE WHEN deleted_at IS NULL THEN generation ELSE generation+1 END,
                    deleted_at=NULL",
                 params![holder.user_id, holder.account_key_id, holder.label, dir, time],
             )?;
@@ -334,12 +412,13 @@ impl Supervisor {
         Ok(saved)
     }
 
-    /// The harness and tool homes that exist in a profile (`HOMES`).
+    /// The harness and tool homes that exist in a profile (`HOMES`), as real
+    /// directories: symbolic links are never followed.
     pub fn profile_homes(&self, user_id: &str) -> Vec<&'static str> {
         let home = self.profile_dir(user_id).join("home");
         HOMES
             .iter()
-            .filter(|(_, path)| home.join(path).is_dir())
+            .filter(|(_, path)| real_dir_under(&home, path))
             .map(|(id, _)| *id)
             .collect()
     }
@@ -370,59 +449,87 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Deletes the profile's files and marks the row deleted. Its threads stay
-    /// as read-only history. Refused with `profile_busy` while one runs.
+    /// Deletes the profile: marks the row deleted first (so no turn starts
+    /// and no re-creation happens from then on), then ends its harness
+    /// processes, then removes the files. Its threads stay as read-only
+    /// history. Refused with `profile_busy` while one runs. A failure after
+    /// the mark leaves the profile deleted, never active.
     pub async fn delete_profile(&self, user_id: &str) -> Result<()> {
-        let Some(saved) = self.profile_record(user_id)? else {
-            return Err(anyhow!("profile not found"));
-        };
-        if saved.deleted_at.is_some() {
-            return Err(anyhow!("profile not found"));
-        }
-        let running = self.db.with(|c| {
-            Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM threads WHERE profile_user_id=?1 AND status IN ('running','recovering'))",
-                [user_id],
-                |r| r.get::<_, bool>(0),
-            )?)
-        })?;
-        if running {
+        let key = self.deleting_key(user_id);
+        if !DELETING.lock().unwrap().insert(key.clone()) {
             return Err(ProfileRefusal::busy().into());
         }
+        let _deleting = Deleting(key);
+        self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let present = tx
+                .query_row(
+                    "SELECT deleted_at IS NULL FROM identity_profiles WHERE user_id=?1",
+                    [user_id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(false);
+            if !present {
+                return Err(anyhow!("profile not found"));
+            }
+            let running: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM threads WHERE profile_user_id=?1 AND status IN ('running','recovering'))",
+                [user_id],
+                |r| r.get(0),
+            )?;
+            if running {
+                return Err(ProfileRefusal::busy().into());
+            }
+            tx.execute(
+                "UPDATE identity_profiles SET deleted_at=?2 WHERE user_id=?1",
+                params![user_id, now()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })?;
         self.release_profile_threads(user_id).await?;
         // The name is derived again, never read from the row, so a damaged
         // row cannot point the removal elsewhere.
         let path = self.profile_dir(user_id);
         match std::fs::remove_dir_all(&path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).with_context(|| format!("remove {}", path.display())),
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
         }
-        self.db.with(|c| {
-            c.execute(
-                "UPDATE identity_profiles SET deleted_at=?2 WHERE user_id=?1",
-                params![user_id, now()],
-            )?;
-            Ok(())
-        })
     }
 
-    /// May a harness run for a thread pinned to `profile` on `provider` and
-    /// `agent` (the runtime's agent key) now? The owner's profile (`None`)
-    /// always may. A person profile must be live, the harness must not keep
+    /// May a harness run for `thread` now (`ensure_profile_launch`)?
+    pub(crate) fn ensure_thread_profile(
+        &self,
+        thread: &pockymoe_protocol::ThreadDto,
+    ) -> Result<()> {
+        self.ensure_profile_launch(
+            thread.profile_user_id.as_deref(),
+            Some(thread.profile_generation.unwrap_or(0)),
+            thread.provider,
+            thread.agent_key().as_deref(),
+        )
+    }
+
+    /// May a harness run for a thread pinned to `profile` (of `generation`;
+    /// `None` for the current one) on `provider` and `agent` (the runtime's
+    /// agent key) now? The owner's profile (`None`) always may. A person
+    /// profile must be live, of that generation, the harness must not keep
     /// its sign-in in the shared keyring, and the runtime must be able to
     /// launch it in the profile; nothing ever falls back to the owner's
     /// sign-ins.
     pub(crate) fn ensure_profile_launch(
         &self,
         profile: Option<&str>,
+        generation: Option<i64>,
         provider: Provider,
         agent: Option<&str>,
     ) -> Result<()> {
         let Some(user_id) = profile else {
             return Ok(());
         };
-        if !self.profile_live(user_id)? {
+        if !self.profile_live_at(user_id, generation)? {
             return Err(ProfileRefusal::disabled(&self.profile_label(user_id)).into());
         }
         if let Some(agent) = agent.filter(|agent| !launch::harness_supported(agent)) {
@@ -475,6 +582,33 @@ impl Supervisor {
         }
     }
 
+    /// The driving rule for agents (docs/device-profiles.md): a message,
+    /// question or stop for a thread pinned to a person's profile comes only
+    /// from a thread pinned to that same profile. The owner (the Web or the
+    /// machine's own credential) is exempt; another device never is.
+    pub fn ensure_agent_drives(
+        &self,
+        requester: crate::interaction::AgentRequester<'_>,
+        target: &str,
+    ) -> Result<()> {
+        use crate::interaction::AgentRequester;
+        let Some(profile) = self.get_thread(target)?.profile_user_id else {
+            return Ok(());
+        };
+        let allowed = match requester {
+            AgentRequester::Owner => true,
+            AgentRequester::Thread(caller) => {
+                self.get_thread(caller)?.profile_user_id.as_deref() == Some(profile.as_str())
+            }
+            AgentRequester::Outsider | AgentRequester::Peer => false,
+        };
+        if allowed {
+            Ok(())
+        } else {
+            Err(ProfileRefusal::mismatch(&self.profile_label(&profile)).into())
+        }
+    }
+
     /// The holder's account name as the profile recorded it.
     pub fn profile_label(&self, user_id: &str) -> String {
         self.profile_record(user_id)
@@ -509,6 +643,7 @@ mod tests {
             for table in ["threads", "thread_turns"] {
                 assert!(crate::db::table_columns(c, table)?.contains("profile_user_id"));
             }
+            assert!(crate::db::table_columns(c, "threads")?.contains("profile_generation"));
             let columns = crate::db::table_columns(c, "identity_profiles")?;
             for column in [
                 "user_id",
@@ -518,6 +653,7 @@ mod tests {
                 "created_at",
                 "last_used_at",
                 "deleted_at",
+                "generation",
             ] {
                 assert!(columns.contains(column), "{column}");
             }
@@ -539,7 +675,7 @@ mod tests {
         let database = Path::new("/data/supervisor.sqlite");
         let profiles = root(database);
         assert_eq!(profiles, Path::new("/data/supervisor.sqlite.profiles"));
-        // The environment source policy refuses anything with this prefix.
+        // The sandbox mount source policy refuses anything with this prefix.
         assert!(profiles
             .to_string_lossy()
             .starts_with(database.to_string_lossy().as_ref()));

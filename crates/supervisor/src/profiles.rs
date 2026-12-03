@@ -41,13 +41,40 @@ pub(crate) async fn release_disabled(state: &Supervisor) {
     }
 }
 
+/// Grants also end by expiry, and `pockymoe bind --reset` removes them from
+/// outside the process: once a minute, end the harness processes of profiles
+/// that are no longer live. Holds the Supervisor weakly.
+pub(crate) fn start_release_watch(state: &Arc<Supervisor>) {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let weak = Arc::downgrade(state);
+    runtime.spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            release_disabled(&state).await;
+        }
+    });
+}
+
 fn summary(
     state: &Supervisor,
     record: &pockymoe_runtime::profiles::ProfileRecord,
 ) -> Result<Value> {
     let live = state.profile_live(&record.user_id)?;
+    let key_mismatch = state.db.with(|c| {
+        crate::grants::profile_key_mismatch(c, &record.user_id, &record.account_key_id)
+    })?;
     Ok(json!({
         "userId": record.user_id,
+        // A live grant names this person with another account key than the
+        // profile was created for; the profile stays disabled until deleted.
+        "keyMismatch": key_mismatch,
         "label": record.label,
         "state": if live { "active" } else { "disabled" },
         "createdAt": record.created_at,

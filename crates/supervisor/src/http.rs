@@ -65,7 +65,9 @@ pub fn router(state: AppState) -> Router {
     router_with_treer(state, hub)
 }
 pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::Hub>>) -> Router {
-    state.set_profile_authority(Arc::new(crate::grants::GrantProfiles));
+    if state.set_profile_authority(Arc::new(crate::grants::GrantProfiles)) {
+        crate::profiles::start_release_watch(&state);
+    }
     state.start_interaction_worker();
     crate::mcp::start(&state);
     state.start_source_control_worker();
@@ -2009,6 +2011,15 @@ async fn start_thread(
     principal: Option<axum::Extension<crate::owner_trust::BrowserPrincipal>>,
     Json(body): Json<CreateThreadInput>,
 ) -> Result<Json<Value>, ApiErr> {
+    // A subthread takes its parent's profile, so only the owner names a parent
+    // here; a recipient could otherwise start one in someone else's profile.
+    if body.parent_thread_id.is_some() && principal.as_ref().is_some_and(|p| !p.0.is_owner()) {
+        return Err(err(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Only the device owner can start a subthread here.",
+        ));
+    }
     let thread = if let Some(scope) = scope {
         scope
             .hub

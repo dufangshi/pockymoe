@@ -387,6 +387,7 @@ impl Supervisor {
             ..target
         };
         let before = self.get_thread(id)?;
+        self.ensure_thread_profile(&before)?;
         if before.provider == target.provider
             && before.agent_id.as_deref() == Some(agent)
             && before.harness_protocol != protocol
@@ -531,6 +532,8 @@ impl Supervisor {
         target: HarnessSwitchInput,
     ) -> Result<ThreadDto> {
         let detail = self.get_thread_detail(id, None).await?;
+        // The fork keeps the source's profile, so it needs that profile live.
+        self.ensure_thread_profile(&detail.thread)?;
         ensure!(
             detail.thread.status != "running",
             "conflict: Stop the thread before forking"
