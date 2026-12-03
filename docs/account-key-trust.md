@@ -1097,8 +1097,15 @@ Newly created shares and access grants never activate silently for the recipient
    `sandbox_invite`, `project_approval`). Every `actionable: true` item stays
    counted in `unreadCount` until explicitly accepted, declined, or resolved;
    `POST /relay/inbox/read` clears only non-actionable informational items:
-   the owner's view of a recipient accepting or declining, and the
-   recipient's view of the owner finishing the safety-code check.
+   the owner's view of a recipient accepting or declining, the
+   recipient's view of the owner finishing the safety-code check, and a
+   project member's view of the device owner declining their approval
+   (`project_approval` with `payload.direction: "incoming"`).
+   An `org_invite` carries the invited role; an invitation to join as admin
+   says so on the card before the invitee accepts, because accepting it is
+   their consent to become an admin: the approving admin commits the roster
+   revision that adds them, with no second invitation
+   ([orgs](orgs-and-projects.md#members-and-invitations)).
 3. **Accept or decline.** The recipient answers via
    `POST /relay/{shares|grants}/{id}/accept` or `/decline`:
    - Accepting with the owner's `requireSafetyCode` disabled marks

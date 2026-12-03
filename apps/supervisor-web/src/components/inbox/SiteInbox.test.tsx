@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryRouter } from 'react-router-dom';
 import type { SiteInboxItemDto, SiteInboxResponseDto } from '@pockymoe/shared';
@@ -354,6 +354,43 @@ describe('SiteInboxTrigger & SiteInboxPanel', () => {
     expect(screen.queryByText('RELAY TEXT')).toBeNull();
     fireEvent.click(screen.getByRole('tab', { name: /History/ }));
     expect(await screen.findByText('carol declined “Notes”')).toBeVisible();
+  });
+
+  it('says when an invitation joins as admin, and tells a member their project approval was declined', async () => {
+    mocks.inbox = {
+      unreadCount: 3,
+      actionableCount: 2,
+      items: [
+        item({ id: 'org_invite:i1', kind: 'org_invite', title: 'RELAY TEXT', orgName: 'Acme', actorUsername: 'carol',
+          payload: { id: 'i1', orgId: 'org1', orgName: 'Acme', role: 'admin', status: 'sent', requireSafetyCode: false, admins: [], rosterPin: { revision: 1, rosterHash: 'h' } } }),
+        item({ id: 'org_invite_approve:i2', kind: 'org_invite_approve', title: 'RELAY TEXT', orgName: 'Acme', actorUsername: 'dave',
+          payload: { invitationId: 'i2', orgId: 'org1', invitedUserId: 'u4', invitedUsername: 'dave', role: 'admin', requireSafetyCode: false, accountKeyId: 'k4', accountPublicKey: 'pk4' } }),
+        item({ id: 'project_approval_declined:att-1:ch-1', kind: 'project_approval', title: 'RELAY TEXT', status: 'declined', actionable: false,
+          actorUsername: 'alice', deviceName: 'laptop', orgName: 'Acme',
+          payload: { direction: 'incoming', projectName: 'Web', deviceName: 'laptop', role: 'viewer' } }),
+      ],
+    };
+    render(
+      <MemoryRouter>
+        <SiteInboxTrigger mode="permanent" />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByTestId('site-inbox-permanent-trigger'));
+    expect(await screen.findByText('carol invited you to join “Acme” as an admin')).toBeVisible();
+    expect(screen.getByTestId('inbox-admin-consent')).toHaveTextContent('Accepting means you agree to become an admin.');
+    expect(screen.getByText('Approve dave joining “Acme” as an admin')).toBeVisible();
+    // Approving an admin-role invitation approves it as admin in one step.
+    const approveCard = screen.getByTestId('inbox-item-org_invite_approve:i2');
+    fireEvent.click(within(approveCard).getByRole('button', { name: 'Approve' }));
+    await waitFor(() => expect(mocks.approveInvitation).toHaveBeenCalledWith(
+      'org1', 'i2', { userId: 'u4', accountKeyId: 'k4', accountPublicKey: 'pk4', label: 'dave' }, null, 'admin'));
+
+    fireEvent.click(screen.getByRole('tab', { name: /History/ }));
+    const declined = await screen.findByTestId('inbox-item-project_approval_declined:att-1:ch-1');
+    expect(within(declined).getByText('alice did not approve you using laptop through project “Web”')).toBeVisible();
+    expect(within(declined).getByText('Declined')).toBeVisible();
+    expect(within(declined).queryByRole('button', { name: 'Approve' })).toBeNull();
+    expect(declined).toHaveAttribute('data-unread', 'true');
   });
 
   it('renders as a bottom sheet on phone widths', async () => {

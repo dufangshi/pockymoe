@@ -35,7 +35,11 @@ export interface OrgAdminInvitation {
   rosterRevision: number; rosterHash: string; status: 'pending' | 'accepted' | 'declined' | 'cancelled' | 'expired';
   createdAt: string; expiresAt: string; respondedAt?: string | null;
 }
-export interface OrgProject { id: string; name: string; myRole: 'viewer' | 'contributor' | null; createdAt?: string; closedAt?: string | null; memberCount?: number }
+export interface OrgProject {
+  id: string; name: string; myRole: 'viewer' | 'contributor' | null; createdAt?: string; closedAt?: string | null; memberCount?: number;
+  /** Distinct devices with a live attachment, as the project's device list shows them to me (admins and the project's members; not for closed projects). */
+  deviceCount?: number;
+}
 export interface ProjectMember {
   userId: string; username: string; role: 'viewer' | 'contributor';
   accountKeyId?: string | null; certificate?: MembershipCertificate | null; addedAt?: string; removedAt?: string | null;
@@ -135,7 +139,8 @@ export const orgApi = {
   invite: (orgId: string, login: string, role: 'admin' | 'member') => relay<{ ok: true }>(`orgs/${id(orgId)}/invitations`, json('POST', { login, role, projects: [] })),
   cancelInvitation: (orgId: string, invitationId: string) => relay<{ ok: true }>(`orgs/${id(orgId)}/invitations/${id(invitationId)}`, json('DELETE')),
   invitationAccount: (orgId: string, invitationId: string) => relay<{ accountKeyId: string; accountPublicKey: string }>(`orgs/${id(orgId)}/invitations/${id(invitationId)}/recipient-account`),
-  approveInvitation: (orgId: string, invitationId: string, safetyCode: string | null) => relay<{ userId: string; invitedRole: 'admin' | 'member'; accountKeyId: string }>(`orgs/${id(orgId)}/invitations/${id(invitationId)}/approve`, json('POST', safetyCode ? { safetyCode } : {})),
+  /** `roster` (revision n+1 adding the invitee) only for an invitation whose role is admin; the relay commits it with the approval. */
+  approveInvitation: (orgId: string, invitationId: string, safetyCode: string | null, roster?: Roster) => relay<{ userId: string; role: 'admin' | 'member'; invitedRole: 'admin' | 'member'; accountKeyId: string; rosterPin?: RosterPin }>(`orgs/${id(orgId)}/invitations/${id(invitationId)}/approve`, json('POST', { ...(safetyCode ? { safetyCode } : {}), ...(roster ? { roster } : {}) })),
   myInvitations: () => relay<{ invitations: MyInvitation[] }>('invitations'),
   accept: (invitationId: string, body: { adminAccountKeyId?: string; safetyCode?: string; rosterPin: RosterPin }) => relay<{ orgId: string; rosters: Roster[]; rosterPin: RosterPin }>(`invitations/${id(invitationId)}/accept`, json('POST', body)),
   decline: (invitationId: string) => relay<{ status: 'declined' }>(`invitations/${id(invitationId)}/decline`, json('POST')),

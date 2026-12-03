@@ -1,6 +1,6 @@
 import { ErrorMark, Select, confirmAsync } from '@pockymoe/thread-ui';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { ArrowRight, ArrowLeftRight, ChevronDown, ChevronRight, FolderKanban, Pencil, Plus, Trash2, UserMinus, Users } from 'lucide-react';
+import { ArrowRight, ArrowLeftRight, ChevronDown, ChevronRight, FolderKanban, Monitor, Pencil, Plus, Trash2, UserMinus, Users } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { FormDialog } from '../../components/FormDialog';
@@ -149,6 +149,9 @@ function ProjectCard({ data, project, admin, frozen, expandedByDefault }: { data
           {project.myRole ? <span className="orgs-chip">{projectRoleLabel(project.myRole)}</span> : null}
           {project.memberCount !== undefined ? (
             <span className="orgs-org-stat"><Users size={12} aria-hidden />{translate('orgs.memberCount', { count: project.memberCount })}</span>
+          ) : null}
+          {project.deviceCount !== undefined ? (
+            <span className="orgs-org-stat" data-stat="devices"><Monitor size={12} aria-hidden />{translate('orgs.deviceCount', { count: project.deviceCount })}</span>
           ) : null}
           {channelCount ? <span className="orgs-org-stat"><ArrowLeftRight size={12} aria-hidden />{translate('orgs.projects.channelCount', { count: channelCount })}</span> : null}
           {project.closedAt ? <span className="orgs-state" data-state="closed">{translate('orgs.projectClosed')}</span> : null}

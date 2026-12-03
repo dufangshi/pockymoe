@@ -891,6 +891,86 @@ async fn sandbox_assignments_and_project_approvals_appear_in_site_inbox() {
     assert_eq!(declined_item["status"], "declined");
     assert_eq!(declined_item["actionable"], false);
 
+    // The member learns of it: an informational item, unread until read.
+    let notice_id = format!("project_approval_declined:{attachment_id}:{cert_hash}");
+    let member_inbox = f.inbox("member").await;
+    let notice = member_inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == notice_id)
+        .expect("member sees the declined approval");
+    assert_eq!(notice["kind"], "project_approval");
+    assert_eq!(notice["status"], "declined");
+    assert_eq!(notice["actionable"], false);
+    assert_eq!(notice["unread"], true);
+    assert_eq!(notice["actorUsername"], "founder");
+    assert_eq!(notice["deviceName"], "Founder Mac");
+    assert_eq!(notice["payload"]["direction"], "incoming");
+    assert_eq!(notice["payload"]["projectName"], "Core");
+    assert_eq!(notice["payload"]["role"], "contributor");
+    assert!(notice["payload"].get("certificate").is_none());
+    let unread_before = member_inbox["unreadCount"].as_u64().unwrap();
+    // Declining again adds nothing; the owner sees no such notice.
+    let (status, _) = f
+        .call(
+            Method::POST,
+            &format!("/relay/inbox/project-approvals/{attachment_id}/{cert_hash}/decline"),
+            "founder",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let count = |inbox: &Value| {
+        inbox["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|i| i["id"] == notice_id)
+            .count()
+    };
+    assert_eq!(count(&f.inbox("member").await), 1);
+    assert_eq!(count(&f.inbox("founder").await), 0);
+    let (status, read) = f
+        .call(
+            Method::POST,
+            "/relay/inbox/read",
+            "member",
+            Some(json!({ "itemIds": [notice_id] })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{read}");
+    assert_eq!(read["unreadCount"], unread_before - 1);
+    let member_inbox = f.inbox("member").await;
+    let notice = member_inbox["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == notice_id)
+        .unwrap();
+    assert_eq!(notice["unread"], false);
+
+    // The project list counts attached devices: the admin sees the founder's
+    // laptop; the member, still not approved there, sees none.
+    let (_, projects) = f
+        .call(
+            Method::GET,
+            &format!("/relay/orgs/{org_id}/projects"),
+            "founder",
+            None,
+        )
+        .await;
+    assert_eq!(projects["projects"][0]["deviceCount"], 1, "{projects}");
+    let (_, projects) = f
+        .call(
+            Method::GET,
+            &format!("/relay/orgs/{org_id}/projects"),
+            "member",
+            None,
+        )
+        .await;
+    assert_eq!(projects["projects"][0]["deviceCount"], 0, "{projects}");
+
     // Insert a pending sandbox assignment for member (provisioner + org_sandbox row).
     {
         let conn = f.state.store.conn.lock().await;

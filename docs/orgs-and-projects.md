@@ -307,9 +307,10 @@ whether or not the login names an account and whether or not that person is
 already a member or invited. An unknown login is kept as an invitation nobody
 can accept, so the admins' list (which shows the login as typed) does not tell
 the cases apart either. Invitations expire after 14 days; at most 100 wait per
-org. `role` and `projects` are what the admin intends: an invitee always joins
-as a member, and admins then sign a roster revision or membership
-certificates.
+org. `role` and `projects` are what the admin intends: an invitee joins as a
+member, unless the invitation's role is `admin` and the approving admin commits
+the revision that adds them (step 3); project memberships are certificates
+admins sign afterwards.
 
 Both sides check a safety code (the same code as for shares,
 [account key trust](account-key-trust.md#safety-code-check)):
@@ -326,16 +327,33 @@ Both sides check a safety code (the same code as for shares,
    the invitee's account key at that moment.
 3. An admin reads the invitee's key with
    `GET /relay/orgs/{orgId}/invitations/{id}/recipient-account` and approves
-   with `POST …/approve {safetyCode}`, the invitee's code, required in the same
-   way. A key that changed since acceptance is refused (`account_key_changed`).
-   The invitee becomes a member whose confirmed account key is that key.
+   with `POST …/approve {safetyCode, roster?}`, the invitee's code, required in
+   the same way. A key that changed since acceptance is refused
+   (`account_key_changed`). The invitee becomes a member whose confirmed
+   account key is that key; the answer has `role` (what they joined as) and
+   `invitedRole`.
+
+   An invitation with role `admin` said "join as admin", so the invitee's
+   acceptance is their consent to become one. The approving admin's browser
+   then sends `roster`: revision n+1, signed by that admin, listing the head's
+   admins unchanged plus the invitee with the key they accepted with. The
+   relay commits it in the same transaction as the approval (role `admin`,
+   `rosterPin` in the answer, `relay.org-state` pushed); there is no second
+   invitation. It is refused, and nothing is approved, when the invitation's
+   role is `member` (`409 admin_invitation_required`), when the revision adds
+   anyone else, drops or changes an admin, or closes the org
+   (`roster_mismatch`), and when it does not directly follow the head
+   (`409 roster_changed`; never recorded as a fork). The Web then reads the
+   chain again and signs once more. Without `roster` an admin invitation
+   joins as a member.
 
 `POST …/decline` (invitee) and `DELETE /relay/orgs/{orgId}/invitations/{id}`
 (admin) end an invitation. `POST /relay/orgs/{orgId}/members/{userId}/confirm
 {safetyCode}` lets an admin confirm a member's current key again, for example
 after the member started their account over. Waiting invitations appear in the
-invitee's Site Inbox (`kind: "org_invite"`), and accepted invitations waiting
-for approval appear in org admins' Site Inbox (`kind: "org_invite_approve"`).
+invitee's Site Inbox (`kind: "org_invite"`, with `payload.role`), and accepted
+invitations waiting for approval appear in org admins' Site Inbox
+(`kind: "org_invite_approve"`).
 
 Promoting an existing member to admin uses an explicit admin invitation instead
 of committing a roster revision unilaterally:
@@ -359,7 +377,8 @@ of committing a roster revision unilaterally:
    `DELETE /relay/orgs/{orgId}/admin-invitations/{id}`.
 4. A revision sent to `POST /relay/orgs/{orgId}/rosters` that adds an admin is
    refused with 409 `admin_invitation_required`; removing admins and changing
-   nothing else still go there. An invitation whose revision no longer follows
+   nothing else still go there. Approving an accepted invitation to join as
+   admin (step 3 above) is the only other way an admin is added. An invitation whose revision no longer follows
    the head (another revision was committed first) or that expired moves to
    the member's inbox history as `expired`; an admin issues a new one.
 
@@ -381,6 +400,15 @@ Admins create (`POST /relay/orgs/{orgId}/projects {name}`) and rename
 characters, and an org has at most 256 open projects. Closing one
 (`DELETE /relay/projects/{id} {revocation}`) needs the admin's signed `project`
 revocation.
+
+`GET /relay/orgs/{orgId}/projects` lists them. Each open project carries
+`deviceCount` for admins and for the project's own members: the number of
+distinct devices with a live attachment (not detached or expired, owner still
+in the org) that the project's device list shows the reader. A device counts
+once however many of its workspaces are attached, so a workspace attachment
+counts as its device; a member who is not an admin does not count attachments
+still waiting for the owner's approval of them. The Projects tab shows it as
+"3 devices" next to the member count.
 
 `PUT /relay/projects/{id}/members/{userId} {role, certificate, revocation?}`
 adds a member or changes their role. The certificate must:
@@ -460,6 +488,16 @@ signed `attachment` revocation, which is stored and reaches devices. A
 revocation in `POST /relay/orgs/{orgId}/revocations` detaches the same way.
 The relay stops forwarding for a detached attachment at once; the owner's
 browser removes it from the device with an owner-signed `DELETE`.
+
+When the owner declines a member's approval in their Site Inbox
+(`POST /relay/inbox/project-approvals/{attachmentId}/{certificateHash}/decline`),
+the member gets an informational inbox item (`kind: "project_approval"`,
+`status: "declined"`, `payload.direction: "incoming"`, ID
+`project_approval_declined:{attachmentId}:{certificateHash}`): "alice did not
+approve you using laptop through project Web". It holds the owner, project,
+device and role (names as they were when declined, in
+`relay_project_approval_declines`), never the certificate, is unread until read
+and goes away if the owner approves that certificate later.
 
 For an attachment with `requireApproval`, the owner sends their signed
 approvals with `PUT /relay/attachments/{id}/approvals {approvals}` (1 to 64,
@@ -597,8 +635,8 @@ and the person added are not told about their own devices.
 
 | Who | Sees |
 | --- | --- |
-| Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, their own certificates and the revocations that name no member or are about their own projects or key (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role), and those projects' attached devices, and the live channels of those projects |
-| Org admin | Also members' confirmed account keys and the key each member's vault holds now with its public key (`GET /relay/orgs/{orgId}/members`: `accountKeyId`, `currentAccountKeyId`, `accountPublicKey`), which admins' browsers sign into certificates and roster revisions after checking it hashes to the confirmed key; invitations, closed projects and member counts, every certificate and owner approval, attachment records, and the audit |
+| Org member | The org, its member list (username and role), every open project's name and their own role in it, the roster chain, fork evidence, their own certificates and the revocations that name no member or are about their own projects or key (`GET /relay/orgs/{orgId}/state`). The members of projects they are in (username and role), and those projects' attached devices (and their number, `deviceCount`), and the live channels of those projects |
+| Org admin | Also each open project's `deviceCount` (below) and members' confirmed account keys and the key each member's vault holds now with its public key (`GET /relay/orgs/{orgId}/members`: `accountKeyId`, `currentAccountKeyId`, `accountPublicKey`), which admins' browsers sign into certificates and roster revisions after checking it hashes to the confirmed key; invitations, closed projects and member counts, every certificate and owner approval, attachment records, and the audit |
 | Owner of an attached device | As a member, also every certificate and membership revocation of the projects their devices are attached to and the approvals of their attachments; their devices' attachments and members. An owner who left the org gets only their live attachments (in the org state's `attachments`, everything else empty, and without members in the device's attachment list) to detach them; their attachments give nobody access any more |
 | Anyone else | Nothing: org and project routes answer `404` |
 
@@ -636,6 +674,7 @@ security audit as an `org.*` event that names only the org's ID.
 | `relay_org_audit` | The org's audit |
 | `relay_project_attachments` | Owner-signed attachments, verbatim, with their scope, ceiling, approval setting, expiry and when and by whom they were detached |
 | `relay_project_approvals` | Owner approvals, verbatim, per attachment and certificate hash |
+| `relay_project_approval_declines` | Approvals an owner declined, per attachment and certificate hash, with the member and the names they read |
 | `relay_device_capabilities` | What each device reported in the first heartbeat of its latest connection |
 | `relay_project_channels` | Admin-signed channels between projects, verbatim, with who opened them ([project messaging](#channels-on-the-relay)) |
 | `relay_org_provisioners`, `relay_org_sandboxes`, `relay_org_sandbox_attachments`, `relay_org_sandbox_revocations`, `relay_org_provisioner_revocations` | Org sandboxes and the provisioner ([sandboxes](sandboxes.md#audit-and-tables)) |
@@ -1015,8 +1054,17 @@ same "They match, confirm" and "They do not match" choices). Confirming accepts
 with that admin's key, the code and the roster pin shown; the browser verifies
 the chain the answer carries, checks that it ends at that pin and lists that
 admin, and pins it. The invitee then shows their own code. The admin sees the
-accepted invitation with the invitee's code, compares it, and approves; an
-invitation as Admin then also signs the roster revision that promotes them.
+accepted invitation with the invitee's code, compares it, and approves.
+
+An invitation as Admin says so wherever the invitee sees it ("carol invited
+you to join Acme as an admin", in the inbox card and on the organizations
+page) with "Accepting means you agree to become an admin", and the admin's
+approval card says "Approve dave joining Acme as an admin". Approving it signs
+the roster revision that adds them, which the relay commits with the approval:
+the invitee is an admin at once, with nothing more to accept. If another admin
+changed the admin list meanwhile, the browser reads the chain again and signs
+once more; a second change shows the error. Making an existing member an admin
+still sends them an admin invitation to accept.
 
 ### Admin actions
 

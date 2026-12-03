@@ -1177,6 +1177,260 @@ async fn roster_revisions_promote_only_confirmed_members_and_extend_the_chain() 
         .is_admin(&kid("admin2")));
 }
 
+/// An invitation that says "join as admin", once the invitee accepted it, is
+/// their consent: the approving admin commits the revision adding them in the
+/// same step. Nothing wider: not for a member-role invitation, not for anyone
+/// besides the invitee, and not from a stale head.
+#[tokio::test]
+async fn approving_an_accepted_admin_invitation_commits_the_admin_revision() {
+    let f = Fixture::new("orgs-admin-approval").await;
+    let (org, r1) = f.org().await;
+    let invite = |who: &'static str, role: &'static str| {
+        let f = &f;
+        let org = org.clone();
+        async move {
+            f.ok(
+                Method::POST,
+                &format!("/relay/orgs/{org}/invitations"),
+                "founder",
+                Some(json!({"login": who, "role": role})),
+            )
+            .await;
+            let mine = f.ok(Method::GET, "/relay/invitations", who, None).await;
+            let invitation = &mine["invitations"][0];
+            assert_eq!(invitation["role"], role);
+            let id = invitation["id"].as_str().unwrap().to_string();
+            f.ok(
+                Method::POST,
+                &format!("/relay/invitations/{id}/accept"),
+                who,
+                Some(json!({"adminAccountKeyId": kid("founder"), "safetyCode": code("founder")})),
+            )
+            .await;
+            format!("/relay/orgs/{org}/invitations/{id}/approve")
+        }
+    };
+    let roles = |members: &Value| -> Vec<(String, String)> {
+        let mut out: Vec<_> = members["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                (
+                    m["username"].as_str().unwrap().to_string(),
+                    m["role"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let members_path = format!("/relay/orgs/{org}/members");
+
+    // A member-role invitation cannot carry an admin revision.
+    let approve_member = invite("member", "member").await;
+    let r2_member = roster(&org, 2, Some(&r1), &["founder", "member"], "founder");
+    let (status, body) = f
+        .call(
+            Method::POST,
+            &approve_member,
+            "founder",
+            Some(json!({"safetyCode": code("member"), "roster": v(&r2_member)})),
+        )
+        .await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::CONFLICT, Some("admin_invitation_required"))
+    );
+    let joined = f
+        .ok(
+            Method::POST,
+            &approve_member,
+            "founder",
+            Some(json!({"safetyCode": code("member")})),
+        )
+        .await;
+    assert_eq!(
+        (joined["role"].clone(), joined["invitedRole"].clone()),
+        (json!("member"), json!("member"))
+    );
+    assert!(joined.get("rosterPin").is_none());
+
+    // admin2 is invited as an admin and accepts.
+    let approve_admin = invite("admin2", "admin").await;
+    // Adding an unrelated member too, or instead, is refused and changes nothing.
+    for admins in [
+        &["founder", "admin2", "member"][..],
+        &["founder", "member"][..],
+    ] {
+        let wider = roster(&org, 2, Some(&r1), admins, "founder");
+        let (status, body) = f
+            .call(
+                Method::POST,
+                &approve_admin,
+                "founder",
+                Some(json!({"safetyCode": code("admin2"), "roster": v(&wider)})),
+            )
+            .await;
+        assert_eq!(
+            (status, code_of(&body)),
+            (StatusCode::BAD_REQUEST, Some("roster_mismatch")),
+            "{admins:?}"
+        );
+    }
+    // Dropping an existing admin is not "only adding the invitee" either.
+    let swap = roster(&org, 2, Some(&r1), &["admin2"], "founder");
+    let (status, body) = f
+        .call(
+            Method::POST,
+            &approve_admin,
+            "founder",
+            Some(json!({"safetyCode": code("admin2"), "roster": v(&swap)})),
+        )
+        .await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::BAD_REQUEST, Some("roster_mismatch"))
+    );
+    assert_eq!(
+        roles(&f.ok(Method::GET, &members_path, "founder", None).await),
+        vec![
+            ("founder".into(), "admin".into()),
+            ("member".into(), "member".into())
+        ]
+    );
+    // A plain revision still cannot add the member as an admin.
+    let (status, body) = f
+        .raw_call(
+            Method::POST,
+            &format!("/relay/orgs/{org}/rosters"),
+            "founder",
+            Some(json!({"roster": v(&r2_member)})),
+        )
+        .await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::CONFLICT, Some("admin_invitation_required"))
+    );
+
+    // One step: approving commits revision 2 with admin2 as an admin.
+    let r2 = roster(&org, 2, Some(&r1), &["founder", "admin2"], "founder");
+    let approved = f
+        .ok(
+            Method::POST,
+            &approve_admin,
+            "founder",
+            Some(json!({"safetyCode": code("admin2"), "roster": v(&r2)})),
+        )
+        .await;
+    assert_eq!(approved["role"], "admin");
+    assert_eq!(approved["invitedRole"], "admin");
+    assert_eq!(
+        approved["rosterPin"],
+        json!({"revision": 2, "rosterHash": records::roster_hash(&r2)})
+    );
+    assert_eq!(
+        roles(&f.ok(Method::GET, &members_path, "admin2", None).await),
+        vec![
+            ("admin2".into(), "admin".into()),
+            ("founder".into(), "admin".into()),
+            ("member".into(), "member".into())
+        ]
+    );
+    let pending: i64 = f
+        .sql("SELECT COUNT(*) FROM relay_org_admin_invitations")
+        .await;
+    assert_eq!(pending, 0, "no second invitation to accept");
+    let state = f
+        .ok(
+            Method::GET,
+            &format!("/relay/orgs/{org}/state"),
+            "admin2",
+            None,
+        )
+        .await;
+    let chain: Vec<Roster> = serde_json::from_value(state["rosters"].clone()).unwrap();
+    assert!(VerifiedChain::verify(&chain, None)
+        .unwrap()
+        .is_admin(&kid("admin2")));
+
+    // The head moved since the approving admin signed: refused cleanly, no
+    // fork, and the invitee is not let in.
+    let approve_outsider = invite("outsider", "admin").await;
+    let stale = roster(&org, 2, Some(&r1), &["founder", "outsider"], "founder");
+    let (status, body) = f
+        .call(
+            Method::POST,
+            &approve_outsider,
+            "founder",
+            Some(json!({"safetyCode": code("outsider"), "roster": v(&stale)})),
+        )
+        .await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::CONFLICT, Some("roster_changed"))
+    );
+    let state = f
+        .ok(
+            Method::GET,
+            &format!("/relay/orgs/{org}/state"),
+            "founder",
+            None,
+        )
+        .await;
+    assert_eq!(state["state"], "active");
+    assert_eq!(state["forks"].as_array().map_or(0, Vec::len), 0);
+    assert!(
+        !roles(&f.ok(Method::GET, &members_path, "founder", None).await)
+            .iter()
+            .any(|(name, _)| name == "outsider")
+    );
+    // Signed on the new head, it goes through.
+    let r3 = roster(
+        &org,
+        3,
+        Some(&r2),
+        &["founder", "admin2", "outsider"],
+        "admin2",
+    );
+    let (status, body) = f
+        .call(
+            Method::POST,
+            &approve_outsider,
+            "founder",
+            Some(json!({"safetyCode": code("outsider"), "roster": v(&r3)})),
+        )
+        .await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::FORBIDDEN, Some("signer_not_caller")),
+        "the approving admin signs it"
+    );
+    let r3 = roster(
+        &org,
+        3,
+        Some(&r2),
+        &["founder", "admin2", "outsider"],
+        "founder",
+    );
+    f.ok(
+        Method::POST,
+        &approve_outsider,
+        "founder",
+        Some(json!({"safetyCode": code("outsider"), "roster": v(&r3)})),
+    )
+    .await;
+    let audit = f
+        .ok(
+            Method::GET,
+            &format!("/relay/orgs/{org}/audit"),
+            "founder",
+            None,
+        )
+        .await;
+    assert!(audit.to_string().contains("roster.revision"));
+}
+
 #[tokio::test]
 async fn membership_certificates_are_verified_against_the_stored_chain() {
     let f = Fixture::new("orgs-memberships").await;
