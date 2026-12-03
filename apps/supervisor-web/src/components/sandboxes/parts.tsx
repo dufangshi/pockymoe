@@ -37,7 +37,7 @@ export function sandboxState(view: Pick<SandboxView, 'providerState' | 'tokenPen
 
 /**
  * The sandbox's lifecycle, in the persistent sandboxes' own shapes and
- * always with its word (ui-principles §6 "持久沙箱状态"): a sandbox is a
+ * always with its word (ui-principles §6 "持久沙盒状态"): a sandbox is a
  * Dokploy container, never a thread. Closed and deleted share the dashed
  * circle of an ended sandbox; waiting for the provisioner is the open ring of
  * a transition.
