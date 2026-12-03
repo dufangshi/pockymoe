@@ -101,6 +101,11 @@ pub async fn serve(state: Arc<Supervisor>) -> Result<()> {
         });
     }
     thread_uploads::spawn_sweeper(state.clone());
+    // SSH key staging directories a crash left behind (docs/source-control.md).
+    {
+        let state = state.clone();
+        tokio::spawn(async move { state.sweep_ssh_staging().await });
+    }
     // A tunnel the owner left on starts again with the Supervisor (docs/vscode.md).
     pockymoe_runtime::vscode_tunnel::spawn_autostart(state.clone());
     web_panels::spawn_reaper(&state);

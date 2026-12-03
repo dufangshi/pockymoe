@@ -49,6 +49,12 @@
 .sandbox-form .settings-note, .sandbox-form-actions, .sandbox-form .sandbox-field-error { grid-column: 1 / -1; }
 .sandbox-form-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
 .sandbox-field-error { font-size: 12px; color: var(--status-danger-fg); }
+.sandbox-import-key { display: flex; flex-direction: column; gap: 12px; }
+.sandbox-import-key > label { font-size: 13px; color: var(--theme-fg-soft); }
+.sandbox-import-key-field { width: 100%; min-height: 9rem; resize: vertical; font-family: var(--font-mono, ui-monospace, monospace); font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-all; }
+.sandbox-import-key .sandbox-actions { margin: 0; }
+/* The window is rendered at the page root, outside .sandbox-panel's note size. */
+.sandbox-import-key .settings-note { margin: 0; font-size: 12px; line-height: 1.5; }
 .sandbox-token > summary { min-height: 36px; font-size: 13px; color: var(--theme-fg-soft); cursor: pointer; }
 .sandbox-token[open] > summary { margin-bottom: 8px; }
 .sandbox-activity > summary { min-height: 36px; font-size: 13px; color: var(--theme-fg-soft); cursor: pointer; }
