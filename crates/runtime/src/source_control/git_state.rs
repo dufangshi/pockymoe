@@ -63,12 +63,18 @@ pub const GH_ENVIRONMENT: [&str; 6] = [
 
 /// Where git, ssh-keygen and gh run: the Supervisor's HOME and the `gh` on its
 /// PATH. Tests and embedders point it elsewhere (`set_git_tools`); an override
-/// also isolates `XDG_CONFIG_HOME` under that HOME.
+/// also isolates `XDG_CONFIG_HOME` under that HOME. A person's profile
+/// (`for_profile`) runs them in its pseudo-HOME with the environment of a
+/// profile launch (docs/device-profiles.md).
 #[derive(Clone, Debug)]
 pub struct GitTools {
     pub home: PathBuf,
     pub gh: String,
     isolated: bool,
+    /// A person's profile: every tool runs with the profile launch's
+    /// environment (`crate::profile_launch::ProfileEnv`), never the
+    /// Supervisor's, and gh keeps its token in the profile's files.
+    profile: Option<crate::profile_launch::ProfileEnv>,
 }
 
 impl GitTools {
@@ -77,6 +83,7 @@ impl GitTools {
             home,
             gh: gh.into(),
             isolated: true,
+            profile: None,
         }
     }
     fn system() -> Self {
@@ -84,7 +91,31 @@ impl GitTools {
             home: crate::config::home_dir(),
             gh: "gh".into(),
             isolated: false,
+            profile: None,
         }
+    }
+    /// The tools of a person's profile: HOME is the profile's pseudo-HOME
+    /// (so `git config --global`, gh's `hosts.yml` and `~/.ssh` are the
+    /// profile's), and every run starts from the profile launch environment:
+    /// the allowlist of plain settings, the profile's own `GIT_CONFIG_GLOBAL`,
+    /// `GH_CONFIG_DIR`, `GIT_SSH_COMMAND` and no keyring, and none of the
+    /// owner's credentials.
+    pub fn for_profile(profile: &crate::profile_launch::LaunchProfile) -> Self {
+        Self {
+            home: profile.home.clone(),
+            gh: "gh".into(),
+            isolated: true,
+            profile: Some(crate::profile_launch::launch(profile, None)),
+        }
+    }
+    /// The same tools with another `gh` (tests point it at a fake one).
+    pub fn with_gh(mut self, gh: impl Into<String>) -> Self {
+        self.gh = gh.into();
+        self
+    }
+    /// These tools act on a person's profile.
+    pub fn is_profile(&self) -> bool {
+        self.profile.is_some()
     }
     /// The `gh` executable, when it is installed.
     pub fn gh_program(&self) -> Option<PathBuf> {
@@ -167,12 +198,63 @@ pub struct GitStateSummary {
     pub repositories: usize,
 }
 
-/// The last aggregate (single flight: one scan at a time) and the gate that
-/// serializes changes (identity, key, token), held by the Supervisor.
+/// The state of each git home, the owner's (`""`) and each profile's (its
+/// user ID), held by the Supervisor. Each home has its own locks, so a
+/// person's scan or change never waits on another home's.
 #[derive(Default)]
 pub struct GitStateCell {
-    last: tokio::sync::Mutex<Option<(std::time::Instant, Value)>>,
+    homes: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<HomeState>>>,
+}
+
+/// One home's last aggregates, by repository reach (single flight: one scan
+/// of the home at a time), and the gate that serializes its changes
+/// (identity, key, token).
+#[derive(Default)]
+struct HomeState {
+    last: tokio::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
     writes: tokio::sync::Mutex<()>,
+}
+
+impl GitStateCell {
+    fn home(&self, key: &str) -> std::sync::Arc<HomeState> {
+        self.homes
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default()
+            .clone()
+    }
+}
+
+/// The cache key of a repository reach: `*` for every repository.
+fn reach_key(reach: Option<&[String]>) -> String {
+    match reach {
+        None => "*".into(),
+        Some(reach) => {
+            let mut ids = reach.to_vec();
+            ids.sort();
+            ids.dedup();
+            ids.join("\n")
+        }
+    }
+}
+
+/// Whose git state an operation reads or changes: the device owner's (the
+/// Supervisor's HOME, `set_git_tools`) or a person's profile.
+#[derive(Clone, Copy, Debug)]
+pub enum GitHome<'a> {
+    Owner,
+    Profile(&'a crate::profile_launch::LaunchProfile),
+}
+
+impl GitHome<'_> {
+    /// The key of its cached aggregate.
+    fn key(&self) -> String {
+        match self {
+            Self::Owner => String::new(),
+            Self::Profile(profile) => profile.user_id.clone(),
+        }
+    }
 }
 
 /// The output of one tool run.
@@ -201,16 +283,22 @@ async fn run_with(
     timeout: Duration,
 ) -> Result<Run> {
     let mut cmd = tokio::process::Command::new(program);
+    // A profile's tools start from the profile launch environment (an
+    // allowlist of the Supervisor's, the profile's own homes and SSH command).
+    if let Some(profile) = &tools.profile {
+        profile.apply(&mut cmd);
+    } else {
+        cmd.env(
+            "GIT_SSH_COMMAND",
+            crate::sandbox::ssh::supervisor_git_ssh_command(),
+        );
+    }
     cmd.args(args)
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GH_PROMPT_DISABLED", "1")
         .env("GH_NO_UPDATE_NOTIFIER", "1")
-        .env(
-            "GIT_SSH_COMMAND",
-            crate::sandbox::ssh::supervisor_git_ssh_command(),
-        )
         .env_remove("GIT_ASKPASS")
         .env_remove("SSH_ASKPASS")
         .stdin(if input.is_some() {
@@ -240,7 +328,15 @@ async fn run_with(
     .into_iter()
     .chain(GH_ENVIRONMENT)
     {
+        // A profile points these at its own files on purpose.
+        if tools.profile.is_some() && matches!(key, "GIT_CONFIG_GLOBAL" | "GH_CONFIG_DIR") {
+            continue;
+        }
         cmd.env_remove(key);
+    }
+    if let Some(profile) = &tools.profile {
+        profile.remove_credentials(&mut cmd);
+        cmd.env("GIT_ATTR_NOSYSTEM", "1");
     }
     let mut child = cmd
         .spawn()
@@ -259,8 +355,11 @@ async fn run_with(
     })
 }
 
-async fn git(tools: &GitTools, cwd: &Path, args: &[&str]) -> Result<Run> {
-    let args = [
+/// The configuration every git run here starts with: no hooks, pager,
+/// external diff or filesystem monitor; for a profile also no attributes
+/// file named by its own `.gitconfig` (a scan of the owner's repositories).
+fn git_config_args(tools: &GitTools) -> Vec<&'static str> {
+    let mut args = vec![
         "-c",
         "core.fsmonitor=false",
         "-c",
@@ -271,11 +370,18 @@ async fn git(tools: &GitTools, cwd: &Path, args: &[&str]) -> Result<Run> {
         "diff.external=",
         "-c",
         "core.untrackedCache=false",
-    ]
-    .iter()
-    .chain(args)
-    .copied()
-    .collect::<Vec<_>>();
+    ];
+    if tools.is_profile() {
+        args.extend(["-c", "core.attributesFile="]);
+    }
+    args
+}
+
+async fn git(tools: &GitTools, cwd: &Path, args: &[&str]) -> Result<Run> {
+    let args = git_config_args(tools)
+        .into_iter()
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>();
     run(tools, Path::new("git"), &args, cwd, None).await
 }
 
@@ -361,45 +467,85 @@ impl Supervisor {
     }
     /// At startup: remove staging directories a crash left in `~/.ssh`.
     pub async fn sweep_ssh_staging(&self) {
-        let _write = self.git_state.writes.lock().await;
+        let owner = self.git_state.home(&GitHome::Owner.key());
+        let _write = owner.writes.lock().await;
         sweep_staging(&self.git_tools().home.join(".ssh"));
     }
     /// Point the git-state routes at another HOME and `gh` (tests, embedders).
+    /// A profile's tools keep their own HOME and take this `gh`.
     pub fn set_git_tools(&self, tools: GitTools) {
         *self.git_tools.write().unwrap() = Some(tools);
-        if let Ok(mut last) = self.git_state.last.try_lock() {
-            *last = None;
+        let homes = self.git_state.homes.lock().unwrap().clone();
+        for home in homes.values() {
+            if let Ok(mut last) = home.last.try_lock() {
+                last.clear();
+            }
+        }
+    }
+
+    /// The tools of `home`: the owner's (`git_tools`), or a profile's
+    /// (`GitTools::for_profile`) with the same `gh`.
+    pub fn git_tools_for(&self, home: GitHome<'_>) -> GitTools {
+        match home {
+            GitHome::Owner => self.git_tools(),
+            GitHome::Profile(profile) => {
+                GitTools::for_profile(profile).with_gh(self.git_tools().gh)
+            }
         }
     }
 
     /// `GET /api/source-control/git-state`. One scan at a time; a scan less
     /// than `STATE_TTL` old answers again, and a change clears it.
     pub async fn git_state(&self) -> Result<Value> {
-        let mut last = self.git_state.last.lock().await;
-        if let Some((at, value)) = last.as_ref() {
+        self.git_state_of(GitHome::Owner).await
+    }
+
+    /// `git_state` of the owner's home or a profile's
+    /// (`GET /api/profile/git-state`).
+    pub async fn git_state_of(&self, home: GitHome<'_>) -> Result<Value> {
+        self.git_state_within(home, None).await
+    }
+
+    /// `git_state_of` listing only the repositories of the workspaces in
+    /// `reach` (`None`: every repository the device knows). Only those are
+    /// probed; checkouts outside any workspace are not in a limited reach.
+    pub async fn git_state_within(
+        &self,
+        home: GitHome<'_>,
+        reach: Option<&[String]>,
+    ) -> Result<Value> {
+        let state = self.git_state.home(&home.key());
+        let mut last = state.last.lock().await;
+        let key = reach_key(reach);
+        if let Some((at, value)) = last.get(&key) {
             if at.elapsed() < STATE_TTL {
                 return Ok(value.clone());
             }
         }
-        let value = self.scan_git_state().await?;
-        *last = Some((std::time::Instant::now(), value.clone()));
+        let value = self.scan_git_state(home, reach).await?;
+        last.insert(key, (std::time::Instant::now(), value.clone()));
         Ok(value)
     }
 
-    async fn forget_git_state(&self) {
-        *self.git_state.last.lock().await = None;
+    async fn forget_git_state(&self, home: GitHome<'_>) {
+        self.git_state.home(&home.key()).last.lock().await.clear();
     }
 
-    async fn scan_git_state(&self) -> Result<Value> {
-        let tools = self.git_tools();
-        let saved = saved_tokens(self)?;
+    async fn scan_git_state(&self, home: GitHome<'_>, reach: Option<&[String]>) -> Result<Value> {
+        let tools = self.git_tools_for(home);
+        // Saved host tokens are the device's host settings: the owner's.
+        let saved = if tools.is_profile() {
+            Vec::new()
+        } else {
+            saved_tokens(self)?
+        };
         let (name, email, helpers, github, ssh, repositories) = tokio::join!(
             global_config(&tools, "user.name"),
             global_config(&tools, "user.email"),
             credential_helpers(&tools),
             github_cli(&tools),
             ssh_keys(&tools),
-            self.known_repositories(&tools),
+            self.known_repositories(&tools, reach),
         );
         let identity = json!({"name": name, "email": email});
         let (repositories, truncated) = repositories?;
@@ -419,14 +565,20 @@ impl Supervisor {
     /// otherwise (or while a scan runs) local reads only: no network, no
     /// repository status.
     pub async fn git_state_summary(&self) -> Result<GitStateSummary> {
-        if let Ok(last) = self.git_state.last.try_lock() {
-            if let Some((at, value)) = last.as_ref() {
+        self.git_state_summary_of(GitHome::Owner).await
+    }
+
+    /// `git_state_summary` of the owner's home or a profile's (the owner's
+    /// list of profiles, `GET /api/transport/profiles`).
+    pub async fn git_state_summary_of(&self, home: GitHome<'_>) -> Result<GitStateSummary> {
+        if let Ok(last) = self.git_state.home(&home.key()).last.try_lock() {
+            if let Some((at, value)) = last.get(&reach_key(None)) {
                 if at.elapsed() < SUMMARY_MAX_AGE {
                     return Ok(summarize(value));
                 }
             }
         }
-        let tools = self.git_tools();
+        let tools = self.git_tools_for(home);
         let (name, email, helpers, ssh) = tokio::join!(
             global_config(&tools, "user.name"),
             global_config(&tools, "user.email"),
@@ -437,12 +589,12 @@ impl Supervisor {
         // keyring or the file; this reads it without asking GitHub.
         let github = std::fs::read_to_string(tools.gh_hosts_file())
             .is_ok_and(|hosts| hosts.lines().any(|l| l.trim_start().starts_with("user:")));
-        let repositories = self.repository_candidates().map_or(0, |c| c.len());
+        let repositories = self.repository_candidates(None).map_or(0, |c| c.len());
         let light = json!({
             "identity": {"name": name, "email": email},
             "githubCli": {"accounts": if github { json!([{"state": "success"}]) } else { json!([]) }},
             "credentialHelpers": helpers,
-            "savedTokens": saved_tokens(self)?,
+            "savedTokens": if tools.is_profile() { Vec::new() } else { saved_tokens(self)? },
             "sshKeys": ssh,
             "repositories": vec![Value::Null; repositories.min(MAX_REPOSITORIES)],
         });
@@ -452,9 +604,20 @@ impl Supervisor {
     /// `PUT /api/source-control/identity {name, email}`: `git config --global`.
     /// An empty value unsets it; an absent one leaves it.
     pub async fn set_git_identity(&self, name: Option<&str>, email: Option<&str>) -> Result<Value> {
-        let _write = self.git_state.writes.lock().await;
-        self.forget_git_state().await;
-        let tools = self.git_tools();
+        self.set_git_identity_of(GitHome::Owner, name, email).await
+    }
+
+    /// `set_git_identity` in the owner's home or a profile's.
+    pub async fn set_git_identity_of(
+        &self,
+        home: GitHome<'_>,
+        name: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<Value> {
+        let state = self.git_state.home(&home.key());
+        let _write = state.writes.lock().await;
+        self.forget_git_state(home).await;
+        let tools = self.git_tools_for(home);
         let name = name.map(|v| single_line("The name", v, 200)).transpose()?;
         let email = email
             .map(|v| single_line("The e-mail", v, 254))
@@ -502,9 +665,21 @@ impl Supervisor {
     /// with `replace` the old pair is kept as a backup until both new files
     /// are in place, and put back if a move fails.
     pub async fn generate_ssh_key(&self, comment: Option<&str>, replace: bool) -> Result<Value> {
-        let _write = self.git_state.writes.lock().await;
-        self.forget_git_state().await;
-        let tools = self.git_tools();
+        self.generate_ssh_key_of(GitHome::Owner, comment, replace)
+            .await
+    }
+
+    /// `generate_ssh_key` in the owner's home or a profile's.
+    pub async fn generate_ssh_key_of(
+        &self,
+        home: GitHome<'_>,
+        comment: Option<&str>,
+        replace: bool,
+    ) -> Result<Value> {
+        let state = self.git_state.home(&home.key());
+        let _write = state.writes.lock().await;
+        self.forget_git_state(home).await;
+        let tools = self.git_tools_for(home);
         let comment = comment
             .map(|v| single_line("The comment", v, 200))
             .transpose()?
@@ -555,9 +730,21 @@ impl Supervisor {
     /// with `replace`). Only the public half is returned; no error, log line or
     /// answer carries the key's text.
     pub async fn import_ssh_key(&self, private_key: &str, replace: bool) -> Result<Value> {
-        let _write = self.git_state.writes.lock().await;
-        self.forget_git_state().await;
-        let tools = self.git_tools();
+        self.import_ssh_key_of(GitHome::Owner, private_key, replace)
+            .await
+    }
+
+    /// `import_ssh_key` into the owner's home or a profile's.
+    pub async fn import_ssh_key_of(
+        &self,
+        home: GitHome<'_>,
+        private_key: &str,
+        replace: bool,
+    ) -> Result<Value> {
+        let state = self.git_state.home(&home.key());
+        let _write = state.writes.lock().await;
+        self.forget_git_state(home).await;
+        let tools = self.git_tools_for(home);
         let mut text = imported_key_text(private_key)?;
         let Some(keygen) = crate::acp::resolve_executable("ssh-keygen") else {
             wipe(&mut text);
@@ -648,9 +835,23 @@ impl Supervisor {
     /// then `gh auth setup-git` so git uses it over HTTPS. Returns the GitHub
     /// CLI state, never the token.
     pub async fn save_github_token(&self, token: &str, hostname: Option<&str>) -> Result<Value> {
-        let _write = self.git_state.writes.lock().await;
-        self.forget_git_state().await;
-        let tools = self.git_tools();
+        self.save_github_token_of(GitHome::Owner, token, hostname)
+            .await
+    }
+
+    /// `save_github_token` in the owner's home or a profile's. A profile's gh
+    /// keeps the token in its own `hosts.yml` (`--insecure-storage`), never
+    /// the OS keyring, which every profile shares.
+    pub async fn save_github_token_of(
+        &self,
+        home: GitHome<'_>,
+        token: &str,
+        hostname: Option<&str>,
+    ) -> Result<Value> {
+        let state = self.git_state.home(&home.key());
+        let _write = state.writes.lock().await;
+        self.forget_git_state(home).await;
+        let tools = self.git_tools_for(home);
         let token = token.trim();
         if token.is_empty() || token.len() > 1024 || !token.chars().all(|c| c.is_ascii_graphic()) {
             return Err(GitStateError::Invalid("Paste the token as one line.".into()).into());
@@ -660,18 +861,22 @@ impl Supervisor {
         let gh = tools
             .gh_program()
             .ok_or(GitStateError::NotInstalled("The GitHub CLI (gh)"))?;
+        let mut login_args = vec![
+            "auth",
+            "login",
+            "--with-token",
+            "--hostname",
+            hostname,
+            "--git-protocol",
+            "https",
+        ];
+        if tools.is_profile() {
+            login_args.push("--insecure-storage");
+        }
         let login = run(
             &tools,
             &gh,
-            &[
-                "auth",
-                "login",
-                "--with-token",
-                "--hostname",
-                hostname,
-                "--git-protocol",
-                "https",
-            ],
+            &login_args,
             &tools.home,
             Some(format!("{token}\n").as_bytes()),
         )
@@ -709,13 +914,19 @@ impl Supervisor {
 
     /// Registered workspaces first, then the git checkouts directly under the
     /// workspace root.
-    fn repository_candidates(&self) -> Result<Vec<Candidate>> {
+    /// Only the workspaces in `reach` when it is given, and then no checkout
+    /// outside a workspace.
+    fn repository_candidates(&self, reach: Option<&[String]>) -> Result<Vec<Candidate>> {
         let mut candidates: Vec<Candidate> = self
             .list_workspaces()?
             .into_iter()
+            .filter(|w| reach.is_none_or(|reach| reach.contains(&w.id)))
             .map(|w| (PathBuf::from(&w.abs_path), Some((w.id, w.label))))
             .filter(|(path, _)| path.is_dir())
             .collect();
+        if reach.is_some() {
+            return Ok(candidates);
+        }
         if let Ok(entries) = std::fs::read_dir(&self.config.workspace_root) {
             let mut found = entries
                 .filter_map(|e| e.ok())
@@ -732,9 +943,13 @@ impl Supervisor {
     /// `MAX_REPOSITORIES`, `REPOSITORY_PARALLELISM` at a time, each within
     /// `REPOSITORY_TIMEOUT` and all within `SCAN_DEADLINE`. One that runs out
     /// of time shows as `readable: false`; one not reached sets `truncated`.
-    async fn known_repositories(&self, tools: &GitTools) -> Result<(Vec<Value>, bool)> {
+    async fn known_repositories(
+        &self,
+        tools: &GitTools,
+        reach: Option<&[String]>,
+    ) -> Result<(Vec<Value>, bool)> {
         use futures_util::StreamExt;
-        let candidates = self.repository_candidates()?;
+        let candidates = self.repository_candidates(reach)?;
         let deadline = tokio::time::Instant::now() + SCAN_DEADLINE;
         let probes = futures_util::stream::iter(candidates)
             .map(|(path, workspace)| async move {
@@ -1122,8 +1337,10 @@ async fn credential_helpers(tools: &GitTools) -> Vec<Value> {
 async fn github_cli(tools: &GitTools) -> Value {
     // Removed from every gh run here; named so the owner knows other tools
     // of the Supervisor (such as `gh api` for host features) may use them.
+    // A profile's tools never see them.
     let environment = GH_ENVIRONMENT
         .iter()
+        .filter(|_| !tools.is_profile())
         .filter(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
         .collect::<Vec<_>>();
     let Some(gh) = tools.gh_program() else {

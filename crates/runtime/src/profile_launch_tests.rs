@@ -27,6 +27,8 @@ const PROFILE_HOMES: &[&str] = &[
     "GH_PROMPT_DISABLED",
     "DBUS_SESSION_BUS_ADDRESS",
     "XDG_RUNTIME_DIR",
+    "BROWSER",
+    "GH_BROWSER",
 ];
 
 #[test]
@@ -70,6 +72,9 @@ fn every_harness_gets_the_profile_homes_and_loses_the_owner_credentials() {
         // The keyring is unreachable: no session bus, a private runtime dir.
         assert_eq!(set["DBUS_SESSION_BUS_ADDRESS"], "disabled:");
         assert_eq!(set["XDG_RUNTIME_DIR"], "/db.profiles/pid/run");
+        // No browser opens on the device: logins print their address.
+        assert_eq!(set["BROWSER"], "/db.profiles/pid/bin/pm-print-url");
+        assert_eq!(set["GH_BROWSER"], "/db.profiles/pid/bin/pm-print-url");
         assert_eq!(env.path_prefix, Some(PathBuf::from("/db.profiles/pid/bin")));
         // HOME, the shell's rc files and the XDG directories are the
         // profile's, so the owner's shell startup files are never read.
@@ -619,5 +624,49 @@ fn keyring_harnesses_cannot_run_in_a_profile() {
         "custom",
     ] {
         assert!(harness_supported(agent), "{agent}");
+    }
+}
+
+#[test]
+fn the_browser_shim_prints_the_address_and_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = LaunchProfile {
+        user_id: "bob".into(),
+        home: dir.path().join("pid/home"),
+    };
+    std::fs::create_dir_all(&profile.home).unwrap();
+    write_shims_from(&profile, dir.path(), std::ffi::OsStr::new("")).unwrap();
+    let shim = dir.path().join("pid/bin").join(BROWSER_SHIM);
+    let out = std::process::Command::new(&shim)
+        .arg("https://github.com/login/device")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Open this address in your browser: https://github.com/login/device\n"
+    );
+}
+
+#[test]
+fn the_env_map_drops_the_hubs_identity_and_the_owners_credentials() {
+    let env = launch_with(
+        Path::new("/db.profiles/pid/home"),
+        Path::new("/home/owner"),
+        Some("codex"),
+        |_| None,
+    );
+    let map = env.env_map([
+        ("PATH".to_string(), "/usr/bin".to_string()),
+        ("GH_TOKEN".to_string(), "owner".to_string()),
+        ("NO_BROWSER".to_string(), "true".to_string()),
+    ]);
+    assert_eq!(map["PATH"], "/db.profiles/pid/bin:/usr/bin");
+    assert_eq!(map["NO_BROWSER"], "true");
+    assert!(!map.contains_key("GH_TOKEN"));
+    assert_eq!(map["CODEX_HOME"], "/db.profiles/pid/home/.codex");
+    for key in crate::child_process::inherited_host_identity() {
+        assert!(!map.contains_key(&key), "{key}");
     }
 }

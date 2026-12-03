@@ -6,6 +6,7 @@
 //! and so does the GitHub CLI (`agentId: "github-cli"`, docs/source-control.md).
 use axum::{extract::State, http::StatusCode, Json};
 use pockymoe_runtime::acp::AcpAgentDef;
+use pockymoe_runtime::profiles::launch::LaunchProfile;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -58,7 +59,7 @@ pub(crate) async fn create(
         ));
     }
     if body.agent_id == pockymoe_runtime::source_control::git_state::GITHUB_CLI {
-        return start_github_cli(&state, body.cols, body.rows).map(Json);
+        return start_github_cli(&state, None, body.cols, body.rows).map(Json);
     }
     let def = pockymoe_runtime::acp::builtin_agents(state.config.acp_command.as_deref())
         .into_iter()
@@ -105,6 +106,8 @@ pub(crate) fn start_vscode_tunnel(
                 env: vec![],
                 env_remove: vec![],
                 sign_in: vscode_tunnel::JOB.into(),
+                profile: None,
+                full_env: None,
             },
             &home.to_string_lossy(),
             cols,
@@ -120,19 +123,26 @@ pub(crate) fn start_vscode_tunnel(
 }
 
 /// The GitHub CLI's device-code sign-in, `gh auth login --web --git-protocol
-/// https`, in the git-state HOME (`GitTools`). gh prints the one-time code and
-/// URL in the terminal and then configures itself as git's HTTPS credential
-/// helper. When it ends, `gh auth status` decides the `github-cli` job.
+/// https`, in the git-state HOME (`GitTools`): the owner's, or for `profile`
+/// the profile's, where gh also gets `--insecure-storage` so the token lands
+/// in the profile's `hosts.yml`, never the shared OS keyring. gh prints the
+/// one-time code and URL in the terminal and then configures itself as git's
+/// HTTPS credential helper. When it ends, `gh auth status` decides the
+/// `github-cli` job (`github-cli@<pid>` for a profile).
 pub(crate) fn start_github_cli(
     state: &AppState,
+    profile: Option<LaunchProfile>,
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<Value, ApiErr> {
     use pockymoe_runtime::source_control::git_state::{
-        github_cli_sign_in_result, GithubCliSnapshot, GH_ENVIRONMENT, GITHUB_CLI,
+        github_cli_sign_in_result, GitHome, GithubCliSnapshot, GH_ENVIRONMENT, GITHUB_CLI,
         GITHUB_CLI_SIGN_IN_ARGS,
     };
-    let tools = state.git_tools();
+    let tools = state.git_tools_for(match &profile {
+        Some(profile) => GitHome::Profile(profile),
+        None => GitHome::Owner,
+    });
     let program = tools.gh_program().ok_or_else(|| {
         err(
             StatusCode::CONFLICT,
@@ -141,6 +151,15 @@ pub(crate) fn start_github_cli(
         )
     })?;
     let (cols, rows) = size(cols, rows)?;
+    let mut args = GITHUB_CLI_SIGN_IN_ARGS.map(String::from).to_vec();
+    let full_env = match &profile {
+        Some(profile) => {
+            args.push("--insecure-storage".into());
+            Some(profile_environment(profile, None, tools.env())?)
+        }
+        None => None,
+    };
+    let job = pockymoe_runtime::management::sign_in_job_key(GITHUB_CLI, profile.as_ref());
     let runtime = tokio::runtime::Handle::current();
     // What gh had before, so an abandoned login is not taken for a new one:
     // the hosts file's time now, its working accounts in the background.
@@ -149,31 +168,46 @@ pub(crate) fn start_github_cli(
     let before = runtime.spawn(async move { snapshot.with_accounts(&snapshot_tools).await });
     let checker = state.clone();
     let check_tools = tools.clone();
+    let profile_user = profile.as_ref().map(|p| p.user_id.clone());
     let on_exit = Box::new(move || {
+        // A profile deleted or disabled meanwhile is not checked.
+        if profile_user
+            .as_deref()
+            .is_some_and(|user| !checker.profile_live(user).unwrap_or(false))
+        {
+            return;
+        }
         let running = json!({"state":"running","action":"signIn"});
         checker
             .management_jobs
             .lock()
             .unwrap()
-            .insert(GITHUB_CLI.into(), running);
+            .insert(job.clone(), running);
         runtime.spawn(async move {
             let before = before.await.unwrap_or_default();
             let value = github_cli_sign_in_result(&check_tools, &before).await;
-            checker
-                .management_jobs
-                .lock()
-                .unwrap()
-                .insert(GITHUB_CLI.into(), value);
+            checker.management_jobs.lock().unwrap().insert(job, value);
         });
     });
+    let command = format!("gh {}", args.join(" "));
     let (_, shell) = crate::shells::hub()
         .create_sign_in(
             crate::shells::ShellProgram {
                 program: program.to_string_lossy().into_owned(),
-                args: GITHUB_CLI_SIGN_IN_ARGS.map(String::from).to_vec(),
-                env: tools.env(),
-                env_remove: GH_ENVIRONMENT.map(String::from).to_vec(),
+                args,
+                env: if full_env.is_some() {
+                    Vec::new()
+                } else {
+                    tools.env()
+                },
+                env_remove: if full_env.is_some() {
+                    Vec::new()
+                } else {
+                    GH_ENVIRONMENT.map(String::from).to_vec()
+                },
                 sign_in: GITHUB_CLI.into(),
+                profile: profile.as_ref().map(|p| p.user_id.clone()),
+                full_env,
             },
             &tools.home.to_string_lossy(),
             cols,
@@ -183,7 +217,126 @@ pub(crate) fn start_github_cli(
         .map_err(map_err)?;
     Ok(json!({
         "agentId": GITHUB_CLI,
-        "command": format!("gh {}", GITHUB_CLI_SIGN_IN_ARGS.join(" ")),
+        "command": command,
+        "shell": shell,
+    }))
+}
+
+/// A profile sign-in terminal's whole environment: the profile launch
+/// environment of `harness` (an allowlist of the Supervisor's, the profile's
+/// homes, no keyring, none of the owner's credentials), PATH with the managed
+/// installs and the profile's `ssh` first, then `added`.
+fn profile_environment(
+    profile: &LaunchProfile,
+    harness: Option<&str>,
+    added: Vec<(String, String)>,
+) -> Result<Vec<(String, String)>, ApiErr> {
+    pockymoe_runtime::profiles::launch::prepare(profile, harness).map_err(|error| {
+        err(
+            StatusCode::CONFLICT,
+            "profile_unavailable",
+            format!("{error:#}"),
+        )
+    })?;
+    let env = pockymoe_runtime::profiles::launch::launch(profile, harness);
+    let path = pockymoe_runtime::acp::child_path()
+        .to_string_lossy()
+        .into_owned();
+    let added = std::iter::once(("PATH".to_string(), path)).chain(added);
+    // E's launch path: the allowlist without the hub's own identity or
+    // workload proxy, then the profile's variables and `added`.
+    Ok(env.env_map(added).into_iter().collect())
+}
+
+/// `POST /api/profile/sign-in`: a person's sign-in terminal in their own
+/// profile (docs/device-profiles.md#sign-in-terminal). The exception to "no
+/// terminal for recipients": only a catalog login command that exits
+/// (`management::PROFILE_SIGN_INS`) or the GitHub CLI's, never a shell, never
+/// Gemini (its sign-in is the interactive agent itself) or the VS Code tunnel,
+/// run with the profile's launch environment in the profile's home. It
+/// replaces only an open sign-in of the same harness in the same profile.
+pub(crate) fn start_profile(
+    state: &AppState,
+    profile: LaunchProfile,
+    agent_id: &str,
+    cols: Option<u16>,
+    rows: Option<u16>,
+) -> Result<Value, ApiErr> {
+    if !cfg!(unix) {
+        return Err(err(
+            StatusCode::NOT_IMPLEMENTED,
+            "terminal_unavailable",
+            "This device has no Web terminal.",
+        ));
+    }
+    if agent_id == pockymoe_runtime::source_control::git_state::GITHUB_CLI {
+        return start_github_cli(state, Some(profile), cols, rows);
+    }
+    let unsupported = || {
+        err(
+            StatusCode::FORBIDDEN,
+            "profile_sign_in_unsupported",
+            "This sign-in is not available in a personal profile: only a harness login that ends by itself runs here, never an interactive agent or a shell.",
+        )
+    };
+    if !pockymoe_runtime::management::PROFILE_SIGN_INS.contains(&agent_id) {
+        return Err(unsupported());
+    }
+    let def = pockymoe_runtime::acp::builtin_agents(state.config.acp_command.as_deref())
+        .into_iter()
+        .find(|def| def.id == agent_id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, "not_found", "Unknown harness."))?;
+    let (program, args, switches) = pockymoe_runtime::management::profile_sign_in_program(&def)
+        .map_err(|error| {
+            err(
+                StatusCode::CONFLICT,
+                "harness_unavailable",
+                format!("{error:#}"),
+            )
+        })?
+        .ok_or_else(unsupported)?;
+    let (cols, rows) = size(cols, rows)?;
+    let full_env = profile_environment(&profile, Some(&def.id), switches)?;
+    let runtime = tokio::runtime::Handle::current();
+    let checker = state.clone();
+    let id = def.id.clone();
+    let checked = profile.clone();
+    let job = pockymoe_runtime::management::sign_in_job_key(&id, Some(&profile));
+    let on_exit = Box::new(move || {
+        // A profile deleted or disabled meanwhile is not checked.
+        if !checker.profile_live(&checked.user_id).unwrap_or(false) {
+            return;
+        }
+        // Recorded before the window hears of the exit.
+        checker
+            .management_jobs
+            .lock()
+            .unwrap()
+            .insert(job, json!({"state":"running","action":"signIn"}));
+        runtime.spawn(async move {
+            pockymoe_runtime::management::check_profile_sign_in(&checker, &id, checked).await;
+        });
+    });
+    let (_, shell) = crate::shells::hub()
+        .create_sign_in(
+            crate::shells::ShellProgram {
+                program,
+                args,
+                env: Vec::new(),
+                env_remove: Vec::new(),
+                sign_in: def.id.clone(),
+                profile: Some(profile.user_id.clone()),
+                full_env: Some(full_env),
+            },
+            &profile.home.to_string_lossy(),
+            cols,
+            rows,
+            on_exit,
+        )
+        .map_err(map_err)?;
+    Ok(json!({
+        "agentId": def.id,
+        "command": def.sign_in_command,
         "shell": shell,
     }))
 }
@@ -245,6 +398,8 @@ pub(crate) fn start(
                 env,
                 env_remove: vec![],
                 sign_in: def.id.clone(),
+                profile: None,
+                full_env: None,
             },
             &home.to_string_lossy(),
             cols,
@@ -350,6 +505,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn runs_the_catalog_command_in_a_pty_and_checks_the_harness_when_it_ends() {
+        let _hub = crate::shells::SIGN_IN_TESTS.lock().await;
         let (_dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
         let script = _dir.path().join("fake-login");
         std::fs::write(
@@ -498,6 +654,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn the_github_cli_signs_in_with_gh_auth_login_in_the_git_home() {
+        let _hub = crate::shells::SIGN_IN_TESTS.lock().await;
         use pockymoe_runtime::source_control::git_state::GitTools;
         let (_dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
         let home = _dir.path().join("home");
@@ -586,6 +743,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn closing_the_window_terminates_the_login_and_a_new_one_replaces_an_open_one() {
+        let _hub = crate::shells::SIGN_IN_TESTS.lock().await;
         let (_dir, state) = crate::tunnel::tests::state_with_relay_url("http://127.0.0.1:1");
         let def = AcpAgentDef {
             id: "claude".into(),

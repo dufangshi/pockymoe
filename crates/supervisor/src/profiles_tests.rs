@@ -9,22 +9,22 @@ use pockymoe_runtime::Supervisor;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-struct Device {
-    _dir: tempfile::TempDir,
-    state: Arc<Supervisor>,
-    owner: BrowserPrincipal,
-    owner_key: SigningKey,
+pub(crate) struct Device {
+    pub(crate) _dir: tempfile::TempDir,
+    pub(crate) state: Arc<Supervisor>,
+    pub(crate) owner: BrowserPrincipal,
+    pub(crate) owner_key: SigningKey,
     /// Bob: a device grant with control, new threads and his own profile.
-    bob: BrowserPrincipal,
-    bob_key: SigningKey,
-    bob_grant: Grant,
+    pub(crate) bob: BrowserPrincipal,
+    pub(crate) bob_key: SigningKey,
+    pub(crate) bob_grant: Grant,
     /// Carol: the same grant without a profile.
-    carol: BrowserPrincipal,
-    carol_key: SigningKey,
-    workspace: String,
+    pub(crate) carol: BrowserPrincipal,
+    pub(crate) carol_key: SigningKey,
+    pub(crate) workspace: String,
 }
 
-fn device_grant(mut g: Grant, id: u8, own_profile: bool) -> Grant {
+pub(crate) fn device_grant(mut g: Grant, id: u8, own_profile: bool) -> Grant {
     g.grant_id = B64.encode([id; 16]);
     g.relay_ref = RelayRef {
         kind: "grant".into(),
@@ -41,7 +41,7 @@ fn device_grant(mut g: Grant, id: u8, own_profile: bool) -> Grant {
     g
 }
 
-async fn put_grant(d: &Device, g: &Grant) {
+pub(crate) async fn put_grant(d: &Device, g: &Grant) {
     let path = format!("/api/transport/grants/{}", g.grant_id);
     let (status, body) = request(
         &d.state,
@@ -55,7 +55,7 @@ async fn put_grant(d: &Device, g: &Grant) {
     assert_eq!(status, 200, "{body}");
 }
 
-async fn device() -> Device {
+pub(crate) async fn device() -> Device {
     let (dir, state, owner, share, _cert, bob_key, bob) = fixture().await;
     let owner_key = session_key();
     let workspace = state
@@ -95,13 +95,19 @@ async fn device() -> Device {
 }
 
 #[derive(Clone, Copy)]
-enum Who {
+pub(crate) enum Who {
     Owner,
     Bob,
     Carol,
 }
 
-async fn call(d: &Device, who: Who, method: &str, path: &str, body: Value) -> (u64, Value) {
+pub(crate) async fn call(
+    d: &Device,
+    who: Who,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (u64, Value) {
     let (p, key) = match who {
         Who::Owner => (&d.owner, &d.owner_key),
         Who::Bob => (&d.bob, &d.bob_key),
@@ -110,7 +116,7 @@ async fn call(d: &Device, who: Who, method: &str, path: &str, body: Value) -> (u
     request(&d.state, Some(p), key, method, path, body).await
 }
 
-async fn start(d: &Device, who: Who) -> Value {
+pub(crate) async fn start(d: &Device, who: Who) -> Value {
     let (status, body) = call(
         d,
         who,
@@ -134,7 +140,7 @@ async fn prompt(d: &Device, who: Who, thread: &str) -> (u64, Value) {
     .await
 }
 
-fn code(response: &(u64, Value)) -> (u64, &str) {
+pub(crate) fn code(response: &(u64, Value)) -> (u64, &str) {
     (response.0, response.1["code"].as_str().unwrap_or_default())
 }
 

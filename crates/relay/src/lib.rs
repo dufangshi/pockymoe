@@ -5139,7 +5139,16 @@ async fn client_ws(
                 &device_id,
                 query.thread_id.as_deref(),
                 None,
-            )?;
+            )
+            // A device-wide socket for the sign-in terminal of the caller's
+            // own profile (docs/device-profiles.md#sign-in-terminal).
+            .or_else(|| {
+                query
+                    .thread_id
+                    .is_none()
+                    .then(|| profile_access(&conn, &user.id, &device_id))
+                    .flatten()
+            })?;
             Some((user, access))
         })
     };
@@ -5226,6 +5235,52 @@ async fn client_ws_compat(
     .into_response()
 }
 
+/// The access a client socket's message or event is checked with: the
+/// caller's effective access, or for a terminal message or event it does not
+/// allow, the grant that gives the caller their own profile. That reaches
+/// only the profile's sign-in terminal, which the device checks per terminal
+/// (`profile_shell_allowed`).
+fn socket_access(
+    conn: &Connection,
+    user: &str,
+    device: &str,
+    thread: Option<&str>,
+    terminal: bool,
+) -> Option<EffectiveAccess> {
+    let access = effective_access(conn, user, device, thread, None);
+    if !terminal {
+        return access;
+    }
+    match access {
+        Some(access)
+            if access.kind == "owner"
+                || (access.allow_terminal && access.thread_access == "control") =>
+        {
+            Some(access)
+        }
+        other => profile_access(conn, user, device).or(other),
+    }
+}
+
+/// Terminal messages that reach a socket only through `ownProfile` (not the
+/// owner's, nor an org device's `allowTerminal`) pass only to a strict device
+/// over an encrypted channel: the device then checks that the terminal is the
+/// caller's own profile sign-in. A legacy or unpaired channel never carries
+/// them.
+fn profile_only_terminal(access: &EffectiveAccess) -> bool {
+    access.kind != "owner"
+        && !(access.allow_terminal && access.thread_access == "control")
+        && access.own_profile
+}
+
+async fn device_filters_shells(state: &Arc<AppState>, device: &str, secure_channel: bool) -> bool {
+    secure_channel
+        && internal_forward_json(state, device, "GET", "/api/transport/key", None)
+            .await
+            .ok()
+            .is_some_and(|key| key["trust"]["strict"] == true)
+}
+
 async fn shared_shell_scope_allowed(
     state: &Arc<AppState>,
     device: &str,
@@ -5235,12 +5290,7 @@ async fn shared_shell_scope_allowed(
 ) -> bool {
     // This hint chooses a redundant routing probe; the strict device always
     // authenticates the channel and authorizes the shell against its own grants.
-    let device_filters = secure_channel
-        && internal_forward_json(state, device, "GET", "/api/transport/key", None)
-            .await
-            .ok()
-            .is_some_and(|key| key["trust"]["strict"] == true);
-    if device_filters {
+    if device_filters_shells(state, device, secure_channel).await {
         return true;
     }
     // Retain relay shell ownership checks for legacy and unpaired channels:
@@ -5312,12 +5362,18 @@ async fn handle_client_socket(
 
     let (mut sink, mut stream) = socket.split();
     let mut auth_tick = tokio::time::interval(Duration::from_secs(5));
+    // Whether the device checks each terminal itself (strict, over this
+    // encrypted channel): asked once when a terminal message first needs it,
+    // and again after each authorization tick, not for every frame.
+    let mut device_filters: Option<bool> = None;
     loop {
         tokio::select! {
             _ = auth_tick.tick() => {
+                device_filters = None;
                 let conn = state.store.conn.lock().await;
                 if load_user_by_session(&conn, &state.store.session_secret, &session_token).is_none()
-                    || effective_access(&conn, &user_id, &device_id, thread_id.as_deref(), None).is_none() { break; }
+                    || (effective_access(&conn, &user_id, &device_id, thread_id.as_deref(), None).is_none()
+                        && (thread_id.is_some() || profile_access(&conn, &user_id, &device_id).is_none())) { break; }
             }
             incoming = stream.next() => {
                 match incoming {
@@ -5330,12 +5386,12 @@ async fn handle_client_socket(
                         let fresh_access = {
                             let conn = state.store.conn.lock().await;
                             if load_user_by_session(&conn, &state.store.session_secret, &session_token).is_none() { break; }
-                            effective_access(
+                            socket_access(
                                 &conn,
                                 &user_id,
                                 &device_id,
                                 thread_id.as_deref().or(message_thread),
-                                None,
+                                kind.starts_with("shell."),
                             )
                         };
                         let Some(fresh_access) = fresh_access else {
@@ -5348,9 +5404,26 @@ async fn handle_client_socket(
                             let Some(shell_id) = payload.get("shellId").and_then(Value::as_str) else { break; };
                             // Every non-owner attach is checked, a device-wide org-device
                             // terminal grant included (sign-in shells stay the owner's).
-                            if kind == "shell.attach" && fresh_access.kind != "owner" {
+                            let filters = fresh_access.kind != "owner"
+                                && match device_filters {
+                                    Some(filters) => filters,
+                                    None => {
+                                        let filters = device_filters_shells(&state, &device_id, secure_channel_id.is_some()).await;
+                                        device_filters = Some(filters);
+                                        filters
+                                    }
+                                };
+                            if profile_only_terminal(&fresh_access) {
+                                // Only to a device that checks the terminal is the caller's own profile sign-in.
+                                if !filters { break; }
+                                if kind != "shell.attach" {
+                                    let clients = state.clients.read().await;
+                                    if !clients.get(&client_id).is_some_and(|c| c.attached_shell_id.as_deref() == Some(shell_id)) { break; }
+                                }
+                            } else if kind == "shell.attach" && fresh_access.kind != "owner" {
                                 let scope = thread_id.as_deref().or(message_thread);
-                                if !shared_shell_scope_allowed(&state,&device_id,scope,shell_id,secure_channel_id.is_some()).await { break; }
+                                // A strict device checks the shell itself; otherwise the legacy ownership probe.
+                                if !filters && !shared_shell_scope_allowed(&state,&device_id,scope,shell_id,false).await { break; }
                             } else if kind != "shell.attach" {
                                 let clients = state.clients.read().await;
                                 if !clients.get(&client_id).is_some_and(|c| c.attached_shell_id.as_deref() == Some(shell_id)) { break; }
@@ -5485,14 +5558,20 @@ async fn forward_server_message_to_client(
     ) {
         return;
     }
+    let terminal = terminal_event(payload);
+    // The terminal this client attached to (a profile holder's own sign-in
+    // terminal, which the device checked when it was attached).
+    let attached = attached_shell
+        .as_deref()
+        .is_some_and(|shell| payload.get("shellId").and_then(Value::as_str) == Some(shell));
     let (authorized, terminal_ok) = {
         let conn = state.store.conn.lock().await;
-        let access = effective_access(
+        let access = socket_access(
             &conn,
             &user_id,
             device_id,
             configured_thread.as_deref().or(event_thread),
-            None,
+            terminal,
         );
         (
             access.is_some()
@@ -5501,11 +5580,13 @@ async fn forward_server_message_to_client(
             access.is_some_and(|access| {
                 access.kind == "owner"
                     || (access.allow_terminal && access.thread_access == "control")
+                    || (access.own_profile && attached)
             }),
         )
     };
-    // Terminal output requires owner or an explicit org-device `allowTerminal` grant.
-    if authorized && !terminal_ok && terminal_event(payload) {
+    // Terminal output requires owner, an explicit org-device `allowTerminal`
+    // grant, or the caller's own profile sign-in terminal they attached to.
+    if authorized && !terminal_ok && terminal {
         return;
     }
     let text = payload.to_string();

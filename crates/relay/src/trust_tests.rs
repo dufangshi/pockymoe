@@ -71,6 +71,83 @@ async fn shared_encrypted_socket_events_keep_thread_terminal_and_revocation_boun
     assert!(!f.state.clients.read().await.contains_key("viewer"));
 }
 
+#[tokio::test]
+async fn a_profile_holder_reaches_only_the_terminal_they_attached_to_through_a_strict_device() {
+    let f = Fixture::new("profile-sign-in-terminal").await;
+    {
+        let conn = f.state.store.conn.lock().await;
+        // The workspace guest's grant gives them their own profile.
+        conn.execute(
+            "UPDATE relay_access_grants SET thread_access='control',can_create_threads=1,own_profile=1
+             WHERE id='workspace-guest'",
+            [],
+        )
+        .unwrap();
+        // A terminal message names no thread: only the profile grant allows it,
+        // and only as a profile-only terminal the device must check.
+        let holder = socket_access(&conn, "workspace-guest", "device", None, true).unwrap();
+        assert!(holder.own_profile);
+        assert!(profile_only_terminal(&holder));
+        for kind in [
+            "shell.attach",
+            "shell.input",
+            "shell.resize",
+            "shell.detach",
+        ] {
+            assert!(
+                pockymoe_protocol::access::client_message_allowed(&holder, kind),
+                "{kind}"
+            );
+        }
+        // Without a terminal, nothing changes: no thread, no access.
+        assert!(socket_access(&conn, "workspace-guest", "device", None, false).is_none());
+        // A grant without the profile still sends no terminal message.
+        let other = socket_access(&conn, "device-guest", "device", None, true).unwrap();
+        assert!(!other.own_profile);
+        assert!(!pockymoe_protocol::access::client_message_allowed(
+            &other,
+            "shell.attach"
+        ));
+        // The owner is never a profile-only terminal.
+        let owner = socket_access(&conn, "owner", "device", None, true).unwrap();
+        assert!(!profile_only_terminal(&owner));
+    }
+    let connection_id = Uuid::new_v4();
+    let mut receivers = Vec::new();
+    for user in ["workspace-guest", "device-guest"] {
+        let (tx, received) = tokio::sync::mpsc::channel(8);
+        f.state.clients.write().await.insert(
+            user.into(),
+            ClientSocket {
+                tx,
+                device_id: "device".into(),
+                supervisor_connection_id: connection_id,
+                user_id: user.into(),
+                thread_id: None,
+                attached_shell_id: Some("sign-in".into()),
+                session_token: f.tokens[user].clone(),
+            },
+        );
+        receivers.push(received);
+    }
+    let sealed = |kind: &str, shell: &str| {
+        json!({"type":kind,"threadId":null,"shellId":shell,
+            "encrypted":{"version":1,"channelId":"channel","sequence":1,"body":"opaque"}})
+    };
+    let own = sealed("shell.output", "sign-in");
+    forward_server_message_to_client(&f.state, "device", connection_id, "workspace-guest", &own)
+        .await;
+    assert_eq!(receivers[0].try_recv().unwrap(), own.to_string());
+    // Another terminal's output never reaches the holder.
+    let other = sealed("shell.output", "owner-terminal");
+    forward_server_message_to_client(&f.state, "device", connection_id, "workspace-guest", &other)
+        .await;
+    assert!(receivers[0].try_recv().is_err());
+    // A recipient without the profile gets no terminal output, attached or not.
+    forward_server_message_to_client(&f.state, "device", connection_id, "device-guest", &own).await;
+    assert!(receivers[1].try_recv().is_err());
+}
+
 pub(super) struct Fixture {
     pub state: Arc<AppState>,
     pub base: String,
@@ -278,6 +355,19 @@ async fn a_plain_secret_request_is_refused_before_it_is_forwarded() {
         (
             "/relay/api/source-control/ssh-key/import",
             r#"{"privateKey":"plain","replace":true}"#,
+        ),
+        // A personal profile's secrets (docs/device-profiles.md).
+        (
+            "/relay/devices/device/api/profile/github-token",
+            r#"{"token":"ghp_plain"}"#,
+        ),
+        (
+            "/relay/devices/device/api/profile/ssh-key/import",
+            r#"{"privateKey":"plain"}"#,
+        ),
+        (
+            "/relay/api/profile/ssh-key/import?replace=1",
+            r#"{"privateKey":"plain"}"#,
         ),
     ] {
         let response = fixture

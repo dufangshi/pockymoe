@@ -6,7 +6,9 @@ key and host token, used by the conversations that person starts on the device.
 The grant field that gives it is `ownProfile` ([grant values](account-key-trust.md#grant-values)).
 
 This is not available in the Web yet. The device stores profiles, pins threads
-to them and runs their harnesses in them as described here.
+to them, runs their harnesses in them, and serves the
+[profile routes](#profile-routes) and the [sign-in terminal](#sign-in-terminal)
+as described here.
 
 ## Not a security boundary
 
@@ -182,6 +184,7 @@ Nothing is copied or linked from the owner's home into the profile.
 | `GIT_TERMINAL_PROMPT`, `GH_PROMPT_DISABLED` | `0`, `1` |
 | `DBUS_SESSION_BUS_ADDRESS` | `disabled:`, so no tool reaches the OS keyring, which is the owner's |
 | `XDG_RUNTIME_DIR` | `p/run` (created `0700`), so nothing finds the owner's session bus at `$XDG_RUNTIME_DIR/bus` |
+| `BROWSER`, `GH_BROWSER` | `p/bin/pm-print-url`, which prints the address it is given and exits: nothing opens a browser on the device |
 | `PATH` | `p/bin` first, holding the profile's `ssh`, `scp` and `sftp` (below) |
 
 Before a Codex launch the profile's `h/.codex/config.toml` gets
@@ -277,6 +280,89 @@ The agent can still run `gh` and `git` itself with the profile's sign-in. The
 model proxy (`pockymoe model …`, `/api/agent-models/…`) spends the owner's
 connections and answers 409 `profile_connection_refused` to such a thread.
 
+## Profile routes
+
+The caller-scoped routes act on the caller's own profile: for the owner, the
+device's own setup (the same as the owner-only `/api/source-control/*`
+git-state routes); for a recipient whose live grant gives them their own
+profile, that profile, created on first use. Anyone else gets 403
+`profile_required` (with another live grant) or `grant_denied`; a scoped agent
+interface, a thread's CLI token and another device never reach them. On a
+device that is not bound to an account key the device cannot verify who acts,
+so a recipient there gets 403 `device_unprotected`. The relay forwards them only
+for the owner and a recipient with a live `ownProfile` grant; the device checks
+its signed grant again.
+
+| Method and path | Body | Result |
+| --- | --- | --- |
+| `GET /api/profile` | | `{kind: "owner" \| "person", userId?, label?, state: "active" \| "disabled", harnesses: [{id, name, supported, signInAvailable, signIn: "signedIn" \| "needed" \| "unknown", job}], githubCliJob, git}`; `git` is the coarse summary (`identity`, credential kinds, repository count) |
+| `GET /api/profile/git-state` | | As `GET /api/source-control/git-state`, for the profile |
+| `PUT /api/profile/identity` | `{name?, email?}` | The profile's global git identity |
+| `POST /api/profile/ssh-key` | `{comment?, replace?}` | An ed25519 key in the profile's `~/.ssh` |
+| `POST /api/profile/ssh-key/import` | `{privateKey, replace?}` | Sealed body (below) |
+| `POST /api/profile/github-token` | `{token, hostname?}` | Sealed body; gh signs in with `--insecure-storage` |
+| `POST /api/profile/sign-in` | `{agentId, cols?, rows?}` | The [sign-in terminal](#sign-in-terminal) |
+| `DELETE /api/profile/sign-in/{shellId}` | | Ends a sign-in terminal of the caller's profile; any other terminal is 404 `shell_not_found` |
+| `DELETE /api/profile` | | The holder deletes their own profile's files, as the owner's delete without `force` ([owner endpoints](#owner-endpoints)); 409 `profile_busy` while one of its threads runs. The owner's answers 400 `owner_profile` |
+
+The validation and answers are those of the owner's routes
+([source control](source-control.md#git-identity-keys-and-sign-in)). The token
+and the imported key are sealed bodies: the relay refuses a plain request to
+`/api/profile/github-token` or `/api/profile/ssh-key/import` before reading its
+body, and the device refuses a plain relayed one and a direct one that is not
+from loopback (403 `encryption_required`).
+
+For a person's profile, git, gh and ssh-keygen run with HOME set to the
+profile's `home/`, `XDG_CONFIG_HOME` under it, and the profile launch
+environment (the [allowlist](#launch-environment), the profile's
+`GIT_CONFIG_GLOBAL`, `GH_CONFIG_DIR` and `GIT_SSH_COMMAND`, no keyring, none of
+the owner's credentials). gh keeps the token in the profile's `hosts.yml`
+(`--insecure-storage`), never the shared OS keyring. The git state of a person
+lists no saved host tokens (they are the owner's host settings), and a holder of
+a `workspace` grant sees only the repositories of their grants' workspaces: only
+those are probed, and checkouts outside any workspace are left out. A person's
+scan runs git with `-c core.attributesFile=` and `GIT_ATTR_NOSYSTEM=1`, so no
+attributes file of the profile or the system applies to the owner's
+repositories. Each home (the owner's and each profile's) has its own scan cache
+and its own lock for changes, so one person's scan or change never waits on
+another's.
+
+## Sign-in terminal
+
+`POST /api/profile/sign-in` is the only terminal a recipient reaches, an
+exception to [no terminal for recipients](account-key-trust.md). For a person's
+profile it runs only:
+
+- the catalog login command of `codex`, `claude`, `grok`, `opencode` or
+  `antigravity`, which ends when the login is done; or
+- `gh auth login --web --git-protocol https --insecure-storage` for
+  `agentId: "github-cli"`.
+
+Everything else answers 403 `profile_sign_in_unsupported`: Gemini (its sign-in
+is the interactive agent itself, with shell tools), Cursor and Copilot (shared
+keyring), the VS Code tunnel, and anything not in the catalog. The client names
+only the harness, never a command.
+
+The terminal runs with the profile launch environment of that harness (its
+HOME and tool homes, the `ssh` shims, PATH with the managed installs)
+plus the switches that keep a login from opening a browser on the device, in
+the profile's `home/`, with prompts disabled (`GH_PROMPT_DISABLED`) and the
+browser shim, so a login prints its code and address and waits for nothing on
+the device. Each sign-in terminal is tagged with its profile: a new
+one replaces only an open sign-in of the same harness in the same profile, so
+one person's sign-in never ends the owner's or another person's. When it ends,
+the harness is checked again in the profile, and the result is kept as the
+management job `<harness>@<pid>` (the owner's stay `<harness>`), which
+`GET /api/profile` reports. Deleting a profile (by its holder or the owner), or
+a grant change that disables it, ends its sign-in terminals without that check.
+
+Over the WebSocket, the holder's `shell.*` messages and the terminal's output
+pass only for a sign-in terminal tagged with the holder's own profile, while a
+live grant gives them that profile. The relay forwards them only to a strict
+device over the encrypted channel, and output only for the terminal that client
+attached to. A thread's shell, the owner's sign-in terminals and `/api/shells/*`
+stay the owner's.
+
 ## Owner endpoints
 
 Both are owner-only, over the encrypted device channel
@@ -284,5 +370,5 @@ Both are owner-only, over the encrypted device channel
 
 | Endpoint | Response |
 | --- | --- |
-| `GET /api/transport/profiles` | `{profiles: [{userId, label, state: "active" \| "disabled", keyMismatch, createdAt, lastUsedAt, sizeBytes, harnessHomes, pinnedThreads}]}`; times in Unix milliseconds; `harnessHomes` lists the harness and tool homes that exist in the profile (`codex`, `claude`, `gemini`, `grok`, `dsh`, `opencode`, `antigravity`, `github-cli`, `ssh`), which is not proof of a sign-in; symbolic links are not followed. Deleted profiles are left out. No names, emails, accounts or keys from the files |
+| `GET /api/transport/profiles` | `{profiles: [{userId, label, state: "active" \| "disabled", keyMismatch, createdAt, lastUsedAt, sizeBytes, harnessHomes, pinnedThreads, git}]}`; times in Unix milliseconds; `harnessHomes` lists the harness and tool homes that exist in the profile (`codex`, `claude`, `gemini`, `grok`, `dsh`, `opencode`, `antigravity`, `github-cli`, `ssh`), which is not proof of a sign-in; symbolic links are not followed. `git` is the coarse git summary of the profile's home (`{identity, credentials, repositories}`: whether a name and e-mail are set, the kinds of credential present, the repository count). Deleted profiles are left out. No names, emails, accounts or keys from the files |
 | `DELETE /api/transport/profiles/{userId}[?force=true]` | Marks the profile deleted (no turn starts and no re-creation from then on), ends its harness processes, then deletes its directory → `{}`; a failure after the mark leaves it deleted. Its threads stay as read-only history. 409 `profile_enabled` while a live grant still gives the profile, unless `force=true`; 409 `profile_busy` while one of its threads runs; 404 `profile_not_found` |

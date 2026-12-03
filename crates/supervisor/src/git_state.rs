@@ -53,7 +53,7 @@ impl Caller {
     }
 }
 
-fn git_err(error: anyhow::Error) -> ApiErr {
+pub(crate) fn git_err(error: anyhow::Error) -> ApiErr {
     match error.downcast_ref::<GitStateError>() {
         Some(e @ GitStateError::Invalid(_)) => {
             err(StatusCode::BAD_REQUEST, "invalid_input", e.to_string())

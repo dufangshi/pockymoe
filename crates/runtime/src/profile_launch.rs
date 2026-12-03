@@ -178,6 +178,11 @@ pub fn harness_supported(agent: &str) -> bool {
     !UNSUPPORTED_HARNESSES.contains(&agent)
 }
 
+/// The profile's `BROWSER` and `GH_BROWSER` (in `<pid>/bin`): prints the
+/// address it is given and exits, so no tool opens a browser on the device
+/// or waits for one.
+pub const BROWSER_SHIM: &str = "pm-print-url";
+
 /// The SSH keys a profile launch offers, by preference, relative to HOME.
 const KEYS: &[&str] = &["id_ed25519", "id_ecdsa", "id_rsa"];
 
@@ -250,6 +255,22 @@ pub(crate) fn launch_with(
         (
             "XDG_RUNTIME_DIR",
             dir.join("run").to_string_lossy().into_owned(),
+        ),
+        // No browser on the device: a login prints its address instead
+        // (`BROWSER_SHIM`), for the reader to open on their own machine.
+        (
+            "BROWSER",
+            dir.join("bin")
+                .join(BROWSER_SHIM)
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        (
+            "GH_BROWSER",
+            dir.join("bin")
+                .join(BROWSER_SHIM)
+                .to_string_lossy()
+                .into_owned(),
         ),
     ];
     for (key, default) in TOOLCHAIN {
@@ -395,6 +416,10 @@ fn write_shims_from(
 ) -> anyhow::Result<()> {
     let bin = profile.dir().join("bin");
     private_dir(&bin)?;
+    write_script(
+        &bin.join(BROWSER_SHIM),
+        "printf 'Open this address in your browser: %s\\n' \"$*\"",
+    )?;
     let Some(ssh) = real_program("ssh", &bin, search) else {
         return Ok(());
     };
@@ -431,7 +456,7 @@ fn write_script(path: &Path, body: &str) -> anyhow::Result<()> {
     let staged = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
     std::fs::write(
         &staged,
-        format!("#!/bin/sh\n# A personal profile's ssh (docs/device-profiles.md); rewritten at each launch.\n{body}\n"),
+        format!("#!/bin/sh\n# A personal profile's shim (docs/device-profiles.md); rewritten at each launch.\n{body}\n"),
     )?;
     #[cfg(unix)]
     {
@@ -553,6 +578,30 @@ impl ProfileEnv {
                 .iter()
                 .map(|(key, value)| ((*key).into(), value.into())),
         );
+        env
+    }
+
+    /// The whole environment of a child that is not a `Command` (a PTY):
+    /// `base` (the allowlist, without the hub's own identity, and the
+    /// profile's variables), then `added`, without the owner's credentials,
+    /// and PATH with the profile's shims first.
+    pub fn env_map(
+        &self,
+        added: impl IntoIterator<Item = (String, String)>,
+    ) -> BTreeMap<String, String> {
+        let mut env: BTreeMap<String, String> = self
+            .base()
+            .into_iter()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect();
+        env.extend(added);
+        for key in &self.remove {
+            env.remove(*key);
+        }
+        if let Some(path) = env.get("PATH").cloned() {
+            let path = self.path(std::ffi::OsStr::new(&path));
+            env.insert("PATH".into(), path.to_string_lossy().into_owned());
+        }
         env
     }
 

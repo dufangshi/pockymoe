@@ -37,6 +37,8 @@ pub(crate) async fn release_disabled(state: &Supervisor) {
             if let Err(error) = state.release_profile_threads(&record.user_id).await {
                 tracing::warn!(%error, "could not release a disabled profile");
             }
+            // Its sign-in terminals too, without their sign-in check.
+            crate::shells::hub().terminate_profile(&record.user_id);
         }
     }
 }
@@ -62,10 +64,22 @@ pub(crate) fn start_release_watch(state: &Arc<Supervisor>) {
     });
 }
 
-fn summary(
+async fn summary(
     state: &Supervisor,
     record: &pockymoe_runtime::profiles::ProfileRecord,
 ) -> Result<Value> {
+    // The coarse git summary of the profile's home (`GitTools::for_profile`):
+    // whether an identity is set and which kinds of credential exist, never
+    // the name, e-mail, account or key.
+    let profile = pockymoe_runtime::profiles::launch::LaunchProfile {
+        home: state.profile_dir(&record.user_id).join("home"),
+        user_id: record.user_id.clone(),
+    };
+    let git = state
+        .git_state_summary_of(
+            pockymoe_runtime::source_control::git_state::GitHome::Profile(&profile),
+        )
+        .await?;
     let live = state.profile_live(&record.user_id)?;
     let key_mismatch = state.db.with(|c| {
         crate::grants::profile_key_mismatch(c, &record.user_id, &record.account_key_id)
@@ -82,6 +96,7 @@ fn summary(
         "sizeBytes": state.profile_size(&record.user_id),
         "harnessHomes": state.profile_homes(&record.user_id),
         "pinnedThreads": state.profile_threads(&record.user_id)?.len(),
+        "git": git,
     }))
 }
 
@@ -93,13 +108,15 @@ pub(crate) async fn list_endpoint(
     Extension(p): Extension<BrowserPrincipal>,
 ) -> Response {
     owner_trust::response(if p.is_owner() {
-        state.profile_records().and_then(|records| {
-            let profiles = records
-                .iter()
-                .map(|record| summary(&state, record))
-                .collect::<Result<Vec<_>>>()?;
+        async {
+            let records = state.profile_records()?;
+            let profiles = futures_util::future::try_join_all(
+                records.iter().map(|record| summary(&state, record)),
+            )
+            .await?;
             Ok(json!({ "profiles": profiles }))
-        })
+        }
+        .await
     } else {
         owner_trust::reject(403, "owner_required")
     })
@@ -135,7 +152,7 @@ pub(crate) async fn delete_endpoint(
         if !query.force && state.profile_live(&user_id)? {
             return Err(pockymoe_runtime::profiles::ProfileRefusal::enabled().into());
         }
-        match state.delete_profile(&user_id).await {
+        match delete_with_terminals(&state, &user_id).await {
             Ok(()) => Ok(json!({})),
             Err(error) if error.is::<pockymoe_runtime::profiles::ProfileRefusal>() => Err(error),
             Err(error) => {
@@ -148,6 +165,16 @@ pub(crate) async fn delete_endpoint(
     owner_trust::response(result)
 }
 
+/// Deletes a profile (`Supervisor::delete_profile`) after ending its sign-in
+/// terminals without their sign-in check, and again after, for one opened
+/// meanwhile.
+pub(crate) async fn delete_with_terminals(state: &Supervisor, user_id: &str) -> Result<()> {
+    crate::shells::hub().terminate_profile(user_id);
+    let deleted = state.delete_profile(user_id).await;
+    crate::shells::hub().terminate_profile(user_id);
+    deleted
+}
+
 #[cfg(test)]
 #[path = "profiles_tests.rs"]
-mod tests;
+pub(crate) mod tests;
