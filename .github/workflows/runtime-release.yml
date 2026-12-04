@@ -31,6 +31,11 @@ on:
         options:
           - dry-run
           - latest
+      windows:
+        description: Also build, test and publish Windows x64 (only when the owner asks; without it Windows devices keep the newest release that has a Windows build)
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -110,40 +115,50 @@ jobs:
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: python3 scripts/runtime-validation.py --base "$BASE_SHA" --head "$GITHUB_SHA" --validation "$VALIDATION"
 
+  # Windows is built only when the owner asks for it (input `windows`): its
+  # build takes far longer than the others and few devices run it. A release
+  # without it has no Windows asset; Windows devices and setup.ps1 then use
+  # the newest release that has one.
+  platforms:
+    name: Plan native platforms
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      keys: ${{ steps.plan.outputs.keys }}
+    steps:
+      - name: Choose the native builds
+        id: plan
+        env:
+          WINDOWS: ${{ inputs.windows }}
+          PLATFORMS: |
+            [
+              {"key": "darwin-arm64", "runner": "macos-15", "target": "aarch64-apple-darwin",
+               "cargo_target": "aarch64-apple-darwin", "binary": "pockymoe", "runnable": true, "linux": false},
+              {"key": "linux-arm64-gnu", "runner": "ubuntu-24.04", "target": "aarch64-unknown-linux-gnu.2.28",
+               "cargo_target": "aarch64-unknown-linux-gnu", "binary": "pockymoe", "runnable": false, "linux": true},
+              {"key": "linux-x64-gnu", "runner": "ubuntu-24.04", "target": "x86_64-unknown-linux-gnu.2.28",
+               "cargo_target": "x86_64-unknown-linux-gnu", "binary": "pockymoe", "runnable": true, "linux": true},
+              {"key": "win32-x64-msvc", "runner": "windows-2022", "target": "x86_64-pc-windows-msvc",
+               "cargo_target": "x86_64-pc-windows-msvc", "binary": "pockymoe.exe", "runnable": true, "linux": false}
+            ]
+        run: |
+          set -euo pipefail
+          case "$WINDOWS" in true|false) ;; *) echo "::error::Unexpected windows input: $WINDOWS"; exit 1 ;; esac
+          matrix="$(jq -c --argjson windows "$WINDOWS" 'map(select($windows or .key != "win32-x64-msvc"))' <<<"$PLATFORMS")"
+          keys="$(jq -r 'map(.key) | join(",")' <<<"$matrix")"
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+          echo "keys=${keys}" >> "$GITHUB_OUTPUT"
+          if [ "$WINDOWS" = true ]; then note='includes Windows x64'; else note='has no Windows build (not requested)'; fi
+          echo "Native platforms: ${keys//,/, }. This release ${note}." >> "$GITHUB_STEP_SUMMARY"
+
   native:
     name: Native ${{ matrix.key }}
+    needs: platforms
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - key: darwin-arm64
-            runner: macos-15
-            target: aarch64-apple-darwin
-            cargo_target: aarch64-apple-darwin
-            binary: pockymoe
-            runnable: true
-            linux: false
-          - key: linux-arm64-gnu
-            runner: ubuntu-24.04
-            target: aarch64-unknown-linux-gnu.2.28
-            cargo_target: aarch64-unknown-linux-gnu
-            binary: pockymoe
-            runnable: false
-            linux: true
-          - key: linux-x64-gnu
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu.2.28
-            cargo_target: x86_64-unknown-linux-gnu
-            binary: pockymoe
-            runnable: true
-            linux: true
-          - key: win32-x64-msvc
-            runner: windows-2022
-            target: x86_64-pc-windows-msvc
-            cargo_target: x86_64-pc-windows-msvc
-            binary: pockymoe.exe
-            runnable: true
-            linux: false
+        include: ${{ fromJSON(needs.platforms.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 50
     steps:
@@ -176,14 +191,6 @@ jobs:
         if: matrix.linux
         shell: bash
         run: python -m pip install 'cargo-zigbuild==0.23.4'
-
-      - name: Validate native PowerShell setup syntax
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $parseErrors = $null
-          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'scripts/setup.ps1'), [ref]$null, [ref]$parseErrors) | Out-Null
-          if ($parseErrors.Count -gt 0) { throw ($parseErrors | Out-String) }
 
       - name: Select native Perl for vendored OpenSSL on Windows
         if: runner.os == 'Windows'
@@ -334,7 +341,7 @@ jobs:
 
   package:
     name: Assemble complete native release
-    needs: [verify, native, web]
+    needs: [platforms, verify, native, web]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -345,10 +352,12 @@ jobs:
           path: artifacts/web
       - uses: actions/download-artifact@v4
         with:
-          pattern: '{darwin-arm64,linux-arm64-gnu,linux-x64-gnu,win32-x64-msvc}'
+          pattern: '{${{ needs.platforms.outputs.keys }}}'
           path: artifacts/native
       - name: Assemble versioned binaries, Web and checksums
-        run: python3 scripts/prepare-runtime-release.py --artifacts-dir artifacts/native --web-dir artifacts/web --out release-assets
+        env:
+          WINDOWS: ${{ inputs.windows }}
+        run: python3 scripts/prepare-runtime-release.py --artifacts-dir artifacts/native --web-dir artifacts/web --out release-assets --windows "$WINDOWS"
       - name: Scan all release artifacts, including unpacked Web
         run: python3 scripts/check-production-address.py release-assets
       - name: Verify native bootstrap regressions
@@ -356,6 +365,13 @@ jobs:
           sh -n scripts/setup.sh
           node --test scripts/native-setup.test.mjs
           python3 scripts/prepare-runtime-release.test.py
+      # Every release carries setup.ps1, with or without a Windows build.
+      - name: Validate native PowerShell setup syntax
+        shell: pwsh
+        run: |
+          $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $PWD 'scripts/setup.ps1'), [ref]$null, [ref]$parseErrors) | Out-Null
+          if ($parseErrors.Count -gt 0) { throw ($parseErrors | Out-String) }
       - uses: actions/upload-artifact@v4
         with:
           name: pockymoe-runtime-${{ github.sha }}
@@ -400,6 +416,13 @@ jobs:
           version="$(cat release-assets/runtime-version.txt)"
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           tag="v${version}"
+          # The notes say whether this version has a Windows build.
+          cp docs/runtime-release-notes.md release-notes.md
+          if [ -f release-assets/remote-codex-win32-x64-msvc-cli.exe ]; then
+            printf '\n**Platforms:** Linux x64 and ARM64, macOS on Apple Silicon and Windows x64.\n' >> release-notes.md
+          else
+            printf '\n**Platforms:** Linux x64 and ARM64 and macOS on Apple Silicon. This version has no Windows build: Windows devices stay on the newest version that has one.\n' >> release-notes.md
+          fi
           if gh release view "${tag}" >/dev/null 2>&1; then
             target=$(gh release view "${tag}" --json targetCommitish --jq .targetCommitish)
             test "${target}" = "${GITHUB_SHA}" || {
@@ -416,7 +439,7 @@ jobs:
             gh release create "${tag}" release-assets/* \
               --target "${GITHUB_SHA}" --latest \
               --title "Pockymoe ${version}" \
-              --notes-file docs/runtime-release-notes.md
+              --notes-file release-notes.md
           fi
 
   # The sandbox image (docs/sandboxes.md) for this release. Publishing it is

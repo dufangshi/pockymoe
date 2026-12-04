@@ -3,6 +3,7 @@
 
     python3 scripts/ship.py check                 # preflight only, changes nothing
     python3 scripts/ship.py release               # bump, PR, merge, release, verify
+    python3 scripts/ship.py release --windows     # the same, with a Windows build
 
 `release` runs on the branch that holds the work (its pull request becomes the
 release) or on main (it makes a small `release/X.Y.Z` pull request). It:
@@ -17,6 +18,10 @@ release) or on main (it makes a small `release/X.Y.Z` pull request). It:
    runtime release (which deploys the relay first when relay code changed)
    and follows it to the end;
 6. verifies the published assets, checksum and version.
+
+A release builds Windows only with `--windows`, which the owner asks for: the
+Windows build is slow and few devices run it. Without it the release has no
+Windows asset and Windows devices keep the newest release that has one.
 
 Every wait polls GitHub every few seconds and ends as soon as the state is
 decided, so a failure is reported when it happens. Run it in the background
@@ -46,9 +51,14 @@ SECTIONS = ("New", "Changed", "Fixed", "Known limits")
 CLOSING = "Update a device from Settings → Check/Update."
 ASSETS = {
     "remote-codex-darwin-arm64", "remote-codex-linux-arm64-gnu", "remote-codex-linux-x64-gnu",
-    "remote-codex-win32-x64-msvc-cli.exe", "remote-codex-web.zip", "runtime-version.txt",
-    "setup.sh", "setup.ps1", "SHA256SUMS",
+    "remote-codex-web.zip", "runtime-version.txt", "setup.sh", "setup.ps1", "SHA256SUMS",
 }
+WINDOWS_ASSET = "remote-codex-win32-x64-msvc-cli.exe"
+# A device updates with the updater of the version it runs. Up to 0.14.27 that
+# updater refused a release without every platform's build, so a release may
+# skip Windows only once the published latest is this version or newer; the
+# release of this version itself must include Windows.
+FIRST_WINDOWS_OPTIONAL = "0.14.28"
 LOCAL_ASSET = {("Linux", "x86_64"): "remote-codex-linux-x64-gnu", ("Linux", "aarch64"): "remote-codex-linux-arm64-gnu",
                ("Darwin", "arm64"): "remote-codex-darwin-arm64"}
 POLL_SECONDS = 8
@@ -79,16 +89,40 @@ def gh_json(*args):
 
 # --- version and notes: pure functions, tested in ship.test.py -----------------
 
+def version_key(version):
+    return tuple(int(part) for part in version.split("."))
+
+
 def next_version(latest, requested=None):
     """The patch after the latest published release, or the requested version if newer."""
-    current = tuple(int(part) for part in latest.split("."))
+    current = version_key(latest)
     if requested is None:
         return f"{current[0]}.{current[1]}.{current[2] + 1}"
     if not re.fullmatch(r"\d+\.\d+\.\d+", requested):
         raise Stop(f"{requested} is not a MAJOR.MINOR.PATCH version")
-    if tuple(int(part) for part in requested.split(".")) <= current:
+    if version_key(requested) <= current:
         raise Stop(f"{requested} is not newer than the published {latest}")
     return requested
+
+
+def build_windows(latest, requested):
+    """Whether the next release builds Windows: when asked, and while devices
+    on the published `latest` would refuse a release without it."""
+    if requested:
+        return True
+    if version_key(latest) < version_key(FIRST_WINDOWS_OPTIONAL):
+        raise Stop(f"devices on {latest} refuse a release without a Windows build (their updater wants every "
+                   f"platform), so this release must include Windows: run again with --windows. Releases after "
+                   f"{FIRST_WINDOWS_OPTIONAL} may skip it.")
+    return False
+
+
+def expected_assets(windows):
+    return ASSETS | {WINDOWS_ASSET} if windows else set(ASSETS)
+
+
+def platforms_text(windows):
+    return "Linux x64/ARM64, macOS and Windows x64" if windows else "Linux x64/ARM64 and macOS, without Windows"
 
 
 def with_version(name, text, version):
@@ -187,7 +221,7 @@ def latest_release():
     versions = [t["tagName"][1:] for t in tags if re.fullmatch(r"v\d+\.\d+\.\d+", t["tagName"])]
     if not versions:
         raise Stop("no published runtime release found")
-    return max(versions, key=lambda v: tuple(int(p) for p in v.split(".")))
+    return max(versions, key=version_key)
 
 
 def releases_in_flight(own_pr=None):
@@ -282,10 +316,24 @@ def wait_for_gate(sha):
         time.sleep(POLL_SECONDS)
 
 
-def dispatch_release(sha, ui, relay):
+def require_tolerant_updater():
+    """Stop unless FIRST_WINDOWS_OPTIONAL was really released with the updater
+    that accepts a release without Windows (another release may have taken
+    that version first)."""
+    tag = f"v{FIRST_WINDOWS_OPTIONAL}"
+    run("git", "fetch", "--force", "-q", "origin", f"refs/tags/{tag}:refs/tags/{tag}", check=False)
+    shipped = run("git", "show", f"{tag}:scripts/ship.py", check=False).stdout
+    if f'FIRST_WINDOWS_OPTIONAL = "{FIRST_WINDOWS_OPTIONAL}"' not in shipped:
+        raise Stop(f"{tag} was released without the updater that accepts a release without Windows. Set "
+                   "FIRST_WINDOWS_OPTIONAL in scripts/ship.py to the first release that has it, and include "
+                   "Windows until then: run again with --windows.")
+
+
+def dispatch_release(sha, ui, relay, windows):
     before = {r["databaseId"] for r in gh_json("run", "list", "-R", REPOSITORY, "--workflow", "runtime-release.yml", "--limit", "20", "--json", "databaseId")}
     run("gh", "workflow", "run", "runtime-release.yml", "-R", REPOSITORY, "--ref", "main",
-        "-f", "channel=latest", "-f", "validation=auto", "-f", f"relay={relay}", "-f", f"thread_ui_sha={ui}")
+        "-f", "channel=latest", "-f", "validation=auto", "-f", f"relay={relay}", "-f", f"thread_ui_sha={ui}",
+        "-f", f"windows={'true' if windows else 'false'}")
     for _ in range(40):
         time.sleep(3)
         for item in gh_json("run", "list", "-R", REPOSITORY, "--workflow", "runtime-release.yml", "--limit", "20", "--json", "databaseId,headSha"):
@@ -318,12 +366,13 @@ def follow_run(run_id):
         time.sleep(POLL_SECONDS)
 
 
-def verify_release(version, sha):
+def verify_release(version, sha, windows):
     tag = f"v{version}"
     release = gh_json("release", "view", tag, "-R", REPOSITORY, "--json", "assets,targetCommitish,isDraft")
     names = {asset["name"] for asset in release["assets"]}
-    if release["isDraft"] or release["targetCommitish"] != sha or not ASSETS <= names:
-        raise Stop(f"{tag} is incomplete: target {release['targetCommitish'][:8]}, missing {sorted(ASSETS - names)}")
+    expected = expected_assets(windows)
+    if release["isDraft"] or release["targetCommitish"] != sha or not expected <= names:
+        raise Stop(f"{tag} is incomplete: target {release['targetCommitish'][:8]}, missing {sorted(expected - names)}")
     if latest_release() != version:
         raise Stop(f"{tag} was published but is not the latest release")
     asset = LOCAL_ASSET.get((platform.system(), platform.machine()))
@@ -342,7 +391,7 @@ def verify_release(version, sha):
             if version not in reported:
                 raise Stop(f"{asset} reports {reported!r}, not {version}")
             say(f"  {asset}: checksum matches, reports {reported}")
-    say(f"  {tag}: {len(names)} assets, latest, target {sha[:8]}")
+    say(f"  {tag}: {len(names)} assets ({platforms_text(WINDOWS_ASSET in names)}), latest, target {sha[:8]}")
 
 
 def release(args):
@@ -350,8 +399,11 @@ def release(args):
     number = open_pull_request(branch) if branch != "main" else None
     latest, ui = preflight(number)
     version = next_version(latest, args.version)
+    windows = build_windows(latest, args.windows)
+    if not windows:
+        require_tolerant_updater()
     started = time.time()
-    say(f"releasing {version} (latest published: {latest}; shared UI {ui[:8]})")
+    say(f"releasing {version} for {platforms_text(windows)} (latest published: {latest}; shared UI {ui[:8]})")
     git("fetch", "-q", "origin", "main")
     if branch == "main":
         branch = f"release/{version}"
@@ -383,9 +435,9 @@ def release(args):
     sha = wait_for_merge(number)
     say(f"merged as {sha[:8]}")
     wait_for_gate(sha)
-    run_id = dispatch_release(sha, ui, args.relay)
+    run_id = dispatch_release(sha, ui, args.relay, windows)
     follow_run(run_id)
-    verify_release(version, sha)
+    verify_release(version, sha, windows)
     say(f"released {version} in {(time.time() - started) / 60:.1f} min. Devices update from Settings → Check/Update.")
 
 
@@ -399,12 +451,16 @@ def main():
     ship.add_argument("--relay", choices=["auto", "deploy", "skip"], default="auto")
     ship.add_argument("--force", action="store_true",
                       help="release although no device-side file changed (only when the owner asked)")
+    ship.add_argument("--windows", action="store_true",
+                      help="also build and publish Windows x64 (only when the owner asked, or when required)")
     args = parser.parse_args()
     os.chdir(ROOT)
     try:
         if args.command == "check":
             latest, ui = preflight()
-            say(f"ready: latest published {latest}, next {next_version(latest)}, shared UI {ui[:8]}, nothing else in flight")
+            windows = "required (--windows)" if version_key(latest) < version_key(FIRST_WINDOWS_OPTIONAL) else "only with --windows"
+            say(f"ready: latest published {latest}, next {next_version(latest)}, Windows build {windows}, "
+                f"shared UI {ui[:8]}, nothing else in flight")
         else:
             release(args)
     except Stop as stop:

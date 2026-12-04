@@ -1,5 +1,5 @@
 use super::{
-    releases::{self},
+    releases::{self, version_parts},
     service, setup, *,
 };
 use anyhow::{bail, ensure};
@@ -216,7 +216,20 @@ async fn action(context: ContextData, action: &str) -> Result<Value> {
     let version = if action == "restart" {
         context.running_version.clone()
     } else {
-        releases::latest().await?
+        // GitHub latest may have no build for this platform (Windows is built
+        // only on request); `latestVersion` is then the newest release that
+        // has one, or the running version when none is newer.
+        let available = releases::available().await?;
+        let (version, note) = releases::offer(
+            &available,
+            &context.running_version,
+            releases::platform_label(),
+        )?;
+        base["githubLatestVersion"] = json!(available.latest);
+        if let Some(note) = note.filter(|_| base["reason"].is_null()) {
+            base["reason"] = json!(note);
+        }
+        version
     };
     base["latestVersion"] = json!(version);
     if action != "restart" && version_parts(&version)? < version_parts(&context.running_version)? {
@@ -336,14 +349,6 @@ async fn verify(plan: &Plan) -> Result<Value> {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     bail!("Updated Supervisor did not become healthy and reconnect. Check the service log.")
-}
-fn version_parts(version: &str) -> Result<(u32, u32, u32)> {
-    let normalized = releases::stable_version(version)?;
-    let parts = normalized
-        .split('.')
-        .map(str::parse::<u32>)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok((parts[0], parts[1], parts[2]))
 }
 struct WorkerCleanup {
     plan: PathBuf,

@@ -15,7 +15,11 @@ Secrets remain masked and are not written to Manager settings or logs.
 
 The Manager downloads the latest versioned native Rust runtime from GitHub,
 verifies its checksum and reported version, and calls native setup to install
-the matching Web bundle and establish account trust. It does not install Node,
+the matching Web bundle and establish account trust. A runtime release may have no
+Windows build ([Windows builds](github-runtime.md#windows-builds)); while the latest
+one has none, connecting a new device or migrating an old runtime in the Manager
+fails, and the PowerShell setup command, which falls back to the newest release
+with a Windows build, works instead. Fixing this needs a Manager release. It does not install Node,
 the retired Pockymoe npm package, or a specific Agent. Install/configure Agents
 in Web Settings. Classic and Plum themes each have light/dark variants; the
 selection is saved per Windows user.
@@ -77,6 +81,7 @@ of legacy configuration and device identity. Tests require
 `POCKYMOE_DEVICE_MANAGER_TEST_ROOT`; never point it at a real user profile.
 
 The dedicated `windows-manager-release.yml` runs these gates and uploads the EXE,
-checksum and screenshots. After reviewing artifacts, dispatch it on main with
+checksum and screenshots. Its native lifecycle test uses the newest runtime release
+that has a Windows build, which need not be GitHub latest. After reviewing artifacts, dispatch it on main with
 `publish=true`. It creates an immutable Manager tag/release, without runtime or
 npm publishing. The EXE is currently unsigned; users can verify its SHA-256.

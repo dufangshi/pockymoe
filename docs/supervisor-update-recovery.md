@@ -2,7 +2,7 @@
 
 When a Supervisor is already running, prefer its device-scoped management API (the same API as Settings → Supervisor → Check updates / Update). See [AGENTS.md](../AGENTS.md). Do not replace its native executable and kill its process independently when this API is available.
 
-- `POST /api/management/supervisor/check`: installed/running/latest versions and update availability.
+- `POST /api/management/supervisor/check`: installed/running/latest versions and update availability. `latestVersion` is the newest release with this device's build and `githubLatestVersion` the GitHub latest; they differ only when a release has no Windows build ([Windows builds](github-runtime.md#windows-builds)).
 - `POST /api/management/supervisor/restart`: restart the currently running version without downloading or installing a package, then continue only tasks paused by this restart.
 - `POST /api/management/supervisor/update`: check availability, return `202` with a preparing job, then continue independently of the HTTP connection.
 - `GET /api/management/supervisor`: progress, resulting version, failure details, process identity and uptime.

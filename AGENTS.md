@@ -42,7 +42,8 @@ Never cut a runtime release for a Web-only change, and never release "to be safe
 whose diff has no device-side change gives devices nothing and costs every owner an update.
 `scripts/ship.py release` refuses such a release unless the owner asked for one (`--force`).
 
-- Follow the [release-runtime skill](.agents/skills/release-runtime/SKILL.md) for runtime releases and installed-version problems. GitHub Releases are authoritative. A release is immutable and contains every platform; do not publish npm packages.
+- Follow the [release-runtime skill](.agents/skills/release-runtime/SKILL.md) for runtime releases and installed-version problems. GitHub Releases are authoritative. A release is immutable; do not publish npm packages.
+- A runtime release builds Windows only when the owner explicitly asks for it (`ship.py release --windows`), or when `ship.py` requires it for the transition. Otherwise it has no Windows asset and Windows devices stay on the newest release that has one ([Windows builds](docs/github-runtime.md#windows-builds)).
 - The Windows Device Manager is released independently. Bump or release it only when its own UI, installer, tray/startup or self-update behavior changes, never for a runtime fix, and mark its releases `--latest=false`.
 - The public Web UI is a GitHub Pages site that `pages-deploy.yml` builds on pushes to `main` with the shared UI at the SHA in `thread-ui.sha`; the relay is API-only.
 - After a Web or shared UI change, push the shared UI and update `thread-ui.sha` on `main`. A runtime release deploys the relay itself when relay code changed; dispatch `relay-deploy.yml` from `main` only for a relay change that ships without a release.
