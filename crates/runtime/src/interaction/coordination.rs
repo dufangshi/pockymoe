@@ -26,6 +26,9 @@ pub struct CoordinationTimers {
     /// Failures in one period after which the worker stops trying the queue
     /// on its own (`parked`): only new queued work starts another period.
     pub give_up_failures: u32,
+    /// How often the worker re-reads a deferred queue's record: the longest a
+    /// newly queued message waits before a parked or backing-off queue is tried.
+    pub deferred_recheck: Duration,
 }
 
 impl CoordinationTimers {
@@ -37,6 +40,7 @@ impl CoordinationTimers {
         start_retry: Duration::from_secs(5),
         retry_max: Duration::from_secs(15 * 60),
         give_up_failures: 12,
+        deferred_recheck: Duration::from_secs(5),
     };
 
     /// The pause after the `failures`-th failure of a period.
@@ -119,15 +123,16 @@ pub(crate) fn record_start_failure(
     Ok(())
 }
 
-/// Whether the worker should leave `thread`'s queue alone now: its last start
-/// failed less than the backoff pause ago, or its period reached
-/// `give_up_failures` (parked). Work queued after the last failure is tried at
-/// once, so a person or coordinator can always retry by sending again.
+/// How long the worker should leave `thread`'s queue alone before reading this
+/// again (`None`: try it now). It is deferred while its last start failed less
+/// than the backoff pause ago, or once its period reached `give_up_failures`
+/// (parked). Work queued after the last failure is tried at the next check, so
+/// a person or coordinator can always retry by sending again.
 pub(crate) fn start_deferred(
     conn: &Connection,
     thread: &str,
     timers: CoordinationTimers,
-) -> Result<bool> {
+) -> Result<Option<Duration>> {
     let Some(record) = conn
         .query_row(
             "SELECT value FROM kv WHERE key=?1",
@@ -137,10 +142,10 @@ pub(crate) fn start_deferred(
         .optional()?
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(last) = record["lastAt"].as_str() else {
-        return Ok(false);
+        return Ok(None);
     };
     let newest: Option<String> = conn.query_row(
         "SELECT MAX(created_at) FROM thread_pending_steers WHERE thread_id=?1 AND delivery='continuation'",
@@ -152,14 +157,17 @@ pub(crate) fn start_deferred(
         .and_then(|newest| seconds_between(last, newest))
         .is_some_and(|gap| gap > 0.0)
     {
-        return Ok(false);
+        return Ok(None);
     }
     let failures = record["failures"].as_u64().unwrap_or(0);
     if failures >= u64::from(timers.give_up_failures) {
-        return Ok(true);
+        return Ok(Some(timers.deferred_recheck));
     }
-    Ok(seconds_between(last, &now_rfc3339())
-        .is_some_and(|age| age < timers.retry_delay(failures).as_secs_f64()))
+    let age = seconds_between(last, &now_rfc3339())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let remaining = timers.retry_delay(failures).as_secs_f64() - age;
+    Ok((remaining > 0.0).then(|| Duration::from_secs_f64(remaining).min(timers.deferred_recheck)))
 }
 
 /// A turn started: the queue is no longer failing.

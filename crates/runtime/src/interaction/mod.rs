@@ -848,6 +848,9 @@ impl Supervisor {
             let mut next_plugin_background = std::time::Instant::now();
             let mut next_command_cleanup = std::time::Instant::now();
             let mut next_receipt_prune = std::time::Instant::now();
+            // Queues whose record said "not yet", so the 250 ms pass does not
+            // re-read a parked queue's record forever.
+            let mut deferred = std::collections::HashMap::<String, std::time::Instant>::new();
             let cleanup_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -921,6 +924,7 @@ impl Supervisor {
                 let Ok(ids) = ids else {
                     continue;
                 };
+                deferred.retain(|id, _| ids.contains(id));
                 for id in ids {
                     if state.integration_thread_paused(&id)
                         && !(state.thread_host.get().is_some()
@@ -932,12 +936,28 @@ impl Supervisor {
                     // until new work arrives, instead of starting a harness (and
                     // its guardian) every few seconds for as long as it fails.
                     let timers = state.interaction.timers();
-                    if state
-                        .db
-                        .with(|c| coordination::start_deferred(c, &id, timers))
-                        .unwrap_or(true)
+                    if deferred
+                        .get(&id)
+                        .is_some_and(|until| std::time::Instant::now() < *until)
                     {
                         continue;
+                    }
+                    match state
+                        .db
+                        .with(|c| coordination::start_deferred(c, &id, timers))
+                    {
+                        Ok(None) => {
+                            deferred.remove(&id);
+                        }
+                        Ok(Some(wait)) => {
+                            deferred.insert(id, std::time::Instant::now() + wait);
+                            continue;
+                        }
+                        Err(_) => {
+                            deferred
+                                .insert(id, std::time::Instant::now() + timers.deferred_recheck);
+                            continue;
+                        }
                     }
                     if !running.lock().unwrap().insert(id.clone()) {
                         continue;

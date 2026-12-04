@@ -44,6 +44,7 @@ const FAST: CoordinationTimers = CoordinationTimers {
     start_retry: Duration::from_millis(50),
     retry_max: Duration::from_millis(200),
     give_up_failures: u32::MAX,
+    deferred_recheck: Duration::from_millis(50),
 };
 
 fn open(dir: &Path, fake: Arc<FakeRuntime>) -> Arc<Supervisor> {
@@ -315,6 +316,7 @@ async fn a_queue_that_keeps_failing_backs_off_then_parks_until_new_work() {
         start_retry: Duration::from_millis(40),
         retry_max: Duration::from_millis(80),
         give_up_failures: 4,
+        deferred_recheck: Duration::from_millis(50),
     });
     let ws = workspace(&s);
     let lead = root(&s, &ws).await;
