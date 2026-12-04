@@ -8,7 +8,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 use tokio::time::{timeout, timeout_at, Instant};
 
 /// Deadline for one outgoing frame, including the wait for the shared stdin
@@ -109,7 +109,7 @@ pub struct AcpProcess {
     pub(crate) pid: Option<u32>,
     stdin: Mutex<ChildStdin>,
     write_timeout: Duration,
-    child: Arc<Mutex<Child>>,
+    child: ChildControl,
     state: Arc<Mutex<RpcState>>,
     next_id: AtomicI64,
 }
@@ -167,12 +167,10 @@ impl AcpProcess {
             self.cleanup_context_trace();
             return Ok(());
         }
-        let mut child = self.child.lock().await;
-        if child.try_wait()?.is_none() {
-            terminate_tree(&child);
-            if child.try_wait()?.is_none() {
-                child.kill().await?;
-            }
+        if !self.exited().await? {
+            self.child.stop(Stop::Tree).await?;
+            self.child.stop(Stop::Root).await?;
+            self.child.exit().await;
         }
         self.cleanup_context_trace();
         Ok(())
@@ -187,9 +185,8 @@ impl AcpProcess {
             self.cleanup_context_trace();
             return Ok(());
         }
-        let mut child = self.child.lock().await;
         // A root reaped earlier may have freed its PID for another process group.
-        let running = child.try_wait()?.is_none();
+        let running = !self.exited().await?;
         // Tool commands may run in their own session or process group (Claude's
         // Bash commands, codex-code-mode-host). Record the tree while it is
         // intact; once the adapter exits they are reparented and unreachable.
@@ -203,13 +200,10 @@ impl AcpProcess {
             None => Vec::new(),
         };
         if running {
-            terminate_tree(&child);
+            self.child.stop(Stop::Tree).await?;
             #[cfg(unix)]
             crate::harness_processes::signal(&tree, libc::SIGTERM);
-            let deadline = tokio::time::Instant::now() + grace;
-            while child.try_wait()?.is_none() && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+            let _ = timeout(grace, self.child.exit()).await;
         }
         #[cfg(unix)]
         if let Some(pid) = self.pid.filter(|_| running) {
@@ -223,8 +217,9 @@ impl AcpProcess {
                     .unwrap_or_default();
             crate::harness_processes::signal(&late, libc::SIGKILL);
         }
-        if child.try_wait()?.is_none() {
-            child.kill().await?;
+        if !self.exited().await? {
+            self.child.stop(Stop::Root).await?;
+            self.child.exit().await;
         }
         self.cleanup_context_trace();
         Ok(())
@@ -349,7 +344,17 @@ impl AcpProcess {
         let reader_state = state.clone();
         let host_guard = crate::execution::host_process::enabled_context();
         let pid = child.id();
-        let child = Arc::new(Mutex::new(child));
+        let context_trace_root: Option<std::path::PathBuf> = extra_env
+            .iter()
+            .find(|(k, _)| *k == "CODEX_ROLLOUT_TRACE_ROOT")
+            .map(|(_, v)| v.into());
+        let child = spawn_exit_monitor(
+            child,
+            host_guard.is_none(),
+            state.clone(),
+            stderr_tail.clone(),
+            context_trace_root.clone(),
+        );
         let reader_child = child.clone();
         let reader_process_id = process_id.clone();
         let reader_guard = host_guard.clone();
@@ -370,16 +375,6 @@ impl AcpProcess {
             close_rpc_state(&reader_state, reason).await;
             stop_transport(reader_child, reader_guard, reader_process_id).await;
         });
-        let context_trace_root: Option<std::path::PathBuf> = extra_env
-            .iter()
-            .find(|(k, _)| *k == "CODEX_ROLLOUT_TRACE_ROOT")
-            .map(|(_, v)| v.into());
-        spawn_exit_monitor(
-            child.clone(),
-            state.clone(),
-            stderr_tail,
-            context_trace_root.clone(),
-        );
         Ok((
             Self {
                 host_guard,
@@ -527,8 +522,24 @@ impl AcpProcess {
         Err(anyhow!(reason))
     }
 
+    /// Whether the process has exited. It never waits: the exit is published
+    /// by the task that owns the process as soon as it happens.
     pub async fn exited(&self) -> Result<bool> {
-        Ok(self.child.lock().await.try_wait()?.is_some())
+        match self.child.exited() {
+            None => Ok(false),
+            Some(Exit::Status(_)) => Ok(true),
+            Some(Exit::Unknown(err)) => Err(anyhow!(err)),
+        }
+    }
+
+    /// Resolves when the process exits (an error when waiting for it failed).
+    pub(crate) async fn wait_exit(&self) -> Result<()> {
+        match self.child.exit().await {
+            Some(Exit::Status(_)) => Ok(()),
+            Some(Exit::Unknown(err)) => Err(anyhow!(err)),
+            // The owner stopped without an exit: the runtime is shutting down.
+            None => std::future::pending().await,
+        }
     }
 }
 
@@ -539,7 +550,7 @@ async fn write_frame(stdin: &mut ChildStdin, body: &[u8]) -> std::io::Result<()>
 
 /// Stop a process whose connection has closed (reader EOF or a failed write).
 async fn stop_transport(
-    child: Arc<Mutex<Child>>,
+    child: ChildControl,
     guard: Option<crate::execution::host_process::HostProcessContext>,
     process_id: String,
 ) {
@@ -547,11 +558,8 @@ async fn stop_transport(
         let _ = guard.quiesce_process(&process_id).await;
         return;
     }
-    let mut child = child.lock().await;
-    if child.try_wait().ok().flatten().is_none() {
-        terminate_tree(&child);
-        let _ = child.start_kill();
-    }
+    drop(child.send(Stop::Tree));
+    drop(child.send(Stop::Root));
 }
 
 async fn read_loop(
@@ -737,16 +745,13 @@ impl StderrTail {
 }
 
 /// Wait briefly for a process whose stdout closed to report its exit.
-async fn settle_exit(child: &Arc<Mutex<Child>>) -> Option<std::process::ExitStatus> {
-    for _ in 0..20 {
-        if let Ok(Some(status)) = child.lock().await.try_wait() {
-            // Let the stderr reader take the last bytes the process wrote.
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            return Some(status);
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    None
+async fn settle_exit(child: &ChildControl) -> Option<std::process::ExitStatus> {
+    let Ok(Some(Exit::Status(status))) = timeout(Duration::from_secs(1), child.exit()).await else {
+        return None;
+    };
+    // Let the stderr reader take the last bytes the process wrote.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    Some(status)
 }
 
 fn exit_reason(
@@ -781,38 +786,135 @@ fn remove_context_trace(root: &std::path::Path) {
     }
 }
 
+/// How a harness root process ended, as the task that owns it saw it.
+#[derive(Clone, Debug)]
+enum Exit {
+    Status(std::process::ExitStatus),
+    /// Waiting for it failed; whether it still runs is unknown.
+    Unknown(String),
+}
+
+/// A signal for the root process, sent by the task that owns it.
+enum Stop {
+    /// SIGTERM to its process group (Windows: end the tree at once).
+    Tree,
+    /// SIGKILL to the root itself.
+    Root,
+}
+
+type StopRequest = (Stop, oneshot::Sender<std::io::Result<()>>);
+
+/// The harness root process. One task owns the `Child`: it waits for the exit
+/// (tokio waits on a pidfd or SIGCHLD, so nothing polls), publishes it here and
+/// sends every signal. Only it reaps the process, so no signal can reach
+/// another process that inherited a reaped PID.
+#[derive(Clone)]
+struct ChildControl {
+    stops: mpsc::UnboundedSender<StopRequest>,
+    exit: watch::Receiver<Option<Exit>>,
+}
+
+impl ChildControl {
+    /// The exit, when it has happened.
+    fn exited(&self) -> Option<Exit> {
+        self.exit.borrow().clone()
+    }
+
+    /// Waits for the exit. `None` when the owner stopped without one, which
+    /// happens only as the runtime shuts down.
+    async fn exit(&self) -> Option<Exit> {
+        let mut exit = self.exit.clone();
+        let exited = exit.wait_for(Option::is_some).await.ok()?;
+        exited.clone()
+    }
+
+    /// Asks the owner to signal the process, without waiting for it.
+    fn send(&self, stop: Stop) -> oneshot::Receiver<std::io::Result<()>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.stops.send((stop, tx));
+        rx
+    }
+
+    /// Signals the process and returns the signal's result. A process that
+    /// has exited is left alone (`Ok`).
+    async fn stop(&self, stop: Stop) -> std::io::Result<()> {
+        self.send(stop).await.unwrap_or(Ok(()))
+    }
+}
+
+/// Signals the process tree if the runtime drops the owner before the process
+/// ended, as `AcpProcess`'s own drop would have.
+struct OwnedChild {
+    child: Child,
+    stop_tree_on_drop: bool,
+}
+
+impl Drop for OwnedChild {
+    fn drop(&mut self) {
+        // `id()` is `None` once the process has been reaped.
+        if self.stop_tree_on_drop && self.child.id().is_some() {
+            terminate_tree(&self.child);
+        }
+    }
+}
+
 fn spawn_exit_monitor(
-    child: Arc<Mutex<Child>>,
+    child: Child,
+    stop_tree_on_drop: bool,
     state: Arc<Mutex<RpcState>>,
     stderr_tail: Arc<std::sync::Mutex<StderrTail>>,
     context_trace_root: Option<std::path::PathBuf>,
-) {
+) -> ChildControl {
+    let (stops_tx, mut stops) = mpsc::unbounded_channel::<StopRequest>();
+    let (exit_tx, exit) = watch::channel(None);
     tokio::spawn(async move {
-        loop {
-            let status = {
-                let mut child = child.lock().await;
-                child.try_wait()
-            };
-            match status {
-                Ok(Some(status)) => {
-                    // Let the reader dispatch any response already buffered before the exit.
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    let head = format!("ACP process exited ({status})");
-                    close_rpc_state(&state, exit_reason(&head, None, &stderr_tail)).await;
-                    // An exit nobody asked for leaves no shutdown to clean up after it.
-                    if let Some(root) = &context_trace_root {
-                        remove_context_trace(root);
+        let mut owned = OwnedChild {
+            child,
+            stop_tree_on_drop,
+        };
+        let mut asking = true;
+        let exit = loop {
+            tokio::select! {
+                status = owned.child.wait() => break match status {
+                    Ok(status) => Exit::Status(status),
+                    Err(err) => Exit::Unknown(err.to_string()),
+                },
+                stop = stops.recv(), if asking => match stop {
+                    Some((Stop::Tree, reply)) => {
+                        terminate_tree(&owned.child);
+                        let _ = reply.send(Ok(()));
                     }
-                    break;
+                    Some((Stop::Root, reply)) => {
+                        let _ = reply.send(owned.child.start_kill());
+                    }
+                    // Every handle is gone; the process still gets reaped here.
+                    None => asking = false,
+                },
+            }
+        };
+        // Signals asked for from now on have nothing to reach.
+        drop(stops);
+        let _ = exit_tx.send(Some(exit.clone()));
+        match exit {
+            Exit::Status(status) => {
+                // Let the reader dispatch any response already buffered before the exit.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let head = format!("ACP process exited ({status})");
+                close_rpc_state(&state, exit_reason(&head, None, &stderr_tail)).await;
+                // An exit nobody asked for leaves no shutdown to clean up after it.
+                if let Some(root) = &context_trace_root {
+                    remove_context_trace(root);
                 }
-                Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
-                Err(err) => {
-                    close_rpc_state(&state, format!("failed to inspect ACP process: {err}")).await;
-                    break;
-                }
+            }
+            Exit::Unknown(err) => {
+                close_rpc_state(&state, format!("failed to inspect ACP process: {err}")).await
             }
         }
     });
+    ChildControl {
+        stops: stops_tx,
+        exit,
+    }
 }
 
 fn terminate_tree(child: &Child) {
@@ -843,17 +945,8 @@ impl Drop for AcpProcess {
         if self.host_guard.is_some() {
             return;
         }
-        if let Ok(mut child) = self.child.try_lock() {
-            terminate_tree(&child);
-            let _ = child.start_kill();
-        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let child = self.child.clone();
-            handle.spawn(async move {
-                let mut child = child.lock().await;
-                terminate_tree(&child);
-                let _ = child.start_kill();
-            });
-        }
+        drop(self.child.send(Stop::Tree));
+        drop(self.child.send(Stop::Root));
     }
 }
 
@@ -1251,6 +1344,123 @@ mod tests {
         // The runtime's "is this session loaded" check reads this without waiting.
         assert!(process.connection_closed_now());
         assert!(!process.connection_open().await);
+    }
+
+    #[tokio::test]
+    async fn an_exit_is_reported_when_it_happens_and_needs_no_stopping() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("exit_on_input.py");
+        std::fs::write(&script, "import sys\nsys.stdin.readline()\nsys.exit(3)\n").unwrap();
+        let (process, _updates, _requests) =
+            AcpProcess::spawn(&python_command(&script), dir.path().to_str().unwrap(), &[])
+                .await
+                .expect("spawn process");
+        assert!(!process.exited().await.unwrap());
+        assert!(process.connection_open().await);
+        let started = std::time::Instant::now();
+        process.notify("exit", json!({})).await.unwrap();
+        timeout(Duration::from_secs(5), process.wait_exit())
+            .await
+            .expect("the exit is reported without anyone asking")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(process.exited().await.unwrap());
+        assert!(!process.connection_open().await);
+        // Nothing is left to signal: stopping an exited process just succeeds.
+        timeout(Duration::from_secs(2), process.shutdown())
+            .await
+            .unwrap()
+            .unwrap();
+        timeout(
+            Duration::from_secs(2),
+            process.terminate(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    /// Whether `pid` has ended (gone, or a zombie no one has reaped yet).
+    #[cfg(target_os = "linux")]
+    fn ended(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn until_ended(pid: u32) -> bool {
+        timeout(Duration::from_secs(5), async {
+            while !ended(pid) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn terminate_kills_a_tree_that_ignores_sigterm_after_the_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("stubborn.py");
+        // The tool inherits the ignored SIGTERM, as a stubborn tool would.
+        std::fs::write(
+            &script,
+            "import json, signal, subprocess, sys, time\n\
+             signal.signal(signal.SIGTERM, signal.SIG_IGN)\n\
+             tool = subprocess.Popen(['sleep', '30'])\n\
+             print(json.dumps({'method': '_tool', 'params': {'pid': tool.pid}}), flush=True)\n\
+             time.sleep(30)\n",
+        )
+        .unwrap();
+        let (process, mut updates, _requests) =
+            AcpProcess::spawn(&python_command(&script), dir.path().to_str().unwrap(), &[])
+                .await
+                .expect("spawn process");
+        let root = process.pid.unwrap();
+        let tool = timeout(Duration::from_secs(5), updates.recv())
+            .await
+            .unwrap()
+            .unwrap()["pid"]
+            .as_u64()
+            .unwrap() as u32;
+        let started = std::time::Instant::now();
+        timeout(
+            Duration::from_secs(5),
+            process.terminate(Duration::from_millis(200)),
+        )
+        .await
+        .expect("terminate ends after its grace")
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        assert!(process.exited().await.unwrap());
+        assert!(until_ended(root).await, "the adapter was killed and reaped");
+        assert!(until_ended(tool).await, "its tool was killed with it");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dropping_a_process_stops_and_reaps_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("hang.py");
+        std::fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
+        let (process, _updates, _requests) =
+            AcpProcess::spawn(&python_command(&script), dir.path().to_str().unwrap(), &[])
+                .await
+                .expect("spawn process");
+        let pid = process.pid.unwrap();
+        assert!(!ended(pid));
+        drop(process);
+        // The owner reaps it, so not even a zombie remains.
+        timeout(Duration::from_secs(5), async {
+            while std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a dropped process is stopped and reaped");
     }
 
     #[tokio::test]

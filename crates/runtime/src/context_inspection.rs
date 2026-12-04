@@ -756,10 +756,43 @@ impl CodexAnalyzer {
     }
 }
 
+/// How often the trace directories are listed again even though none of them
+/// changed, for a file system that reports modification times late.
+const TRACE_RESCAN: std::time::Duration = std::time::Duration::from_secs(30);
+/// A directory changed this recently may change again within the same tick of
+/// its file system's clock (a few milliseconds on Linux, two seconds on FAT)
+/// without its time moving, so it is listed again until it is this old.
+const TRACE_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// A `trace.jsonl` under the trace root and how much of it has been read.
+struct TraceFile {
+    path: PathBuf,
+    offset: u64,
+}
+
+/// The directories a `trace.jsonl` can appear in (the root and the bundle
+/// folders under it) with the modification times seen when they were listed.
+/// A new file changes its directory's time, so while none changed the list of
+/// traces is complete and nothing needs listing again.
+struct TraceScan {
+    at: std::time::Instant,
+    /// Every directory was older than `TRACE_SETTLE` when listed.
+    settled: bool,
+    dirs: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+}
+
 pub(crate) struct CodexTraceReader {
     root: PathBuf,
     session: String,
-    offsets: HashMap<PathBuf, u64>,
+    traces: Vec<TraceFile>,
+    scan: Option<TraceScan>,
+    /// Bytes of complete trace lines read so far, by any caller: the observer
+    /// reads faster while this grows and backs off while it does not.
+    progress: u64,
+    #[cfg(test)]
+    listed: usize,
+    #[cfg(test)]
+    opened: usize,
     analyzer: CodexAnalyzer,
     latest: Option<Value>,
     context: Option<Value>,
@@ -788,7 +821,13 @@ impl CodexTraceReader {
         Self {
             root,
             session,
-            offsets: Default::default(),
+            traces: Vec::new(),
+            scan: None,
+            progress: 0,
+            #[cfg(test)]
+            listed: 0,
+            #[cfg(test)]
+            opened: 0,
             analyzer: Default::default(),
             latest: None,
             context: None,
@@ -805,18 +844,88 @@ impl CodexTraceReader {
             self.context = Some(json!({"modelContextWindow":window}));
         }
     }
+    /// Bytes of complete trace lines read so far.
+    pub fn progress(&self) -> u64 {
+        self.progress
+    }
+    /// Lists the trace files again when a directory that could hold a new one
+    /// changed (or the backstop interval passed); otherwise keeps the list.
+    fn refresh_traces(&mut self) {
+        fn modified(path: &Path) -> Option<std::time::SystemTime> {
+            std::fs::metadata(path).and_then(|m| m.modified()).ok()
+        }
+        let current = self.scan.as_ref().is_some_and(|scan| {
+            scan.settled
+                && scan.at.elapsed() < TRACE_RESCAN
+                && scan.dirs.iter().all(|(dir, seen)| modified(dir) == *seen)
+        });
+        if current {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.listed += 1;
+        }
+        // Times are taken before each directory is read, so a file added
+        // during the listing still shows as a change next time.
+        let mut dirs = vec![(self.root.clone(), modified(&self.root))];
+        let mut found = Vec::new();
+        for entry in walkdir::WalkDir::new(&self.root)
+            .min_depth(1)
+            .max_depth(3)
+            .into_iter()
+            // A bundle's payload folder only ever holds payloads, often many.
+            .filter_entry(|e| !(e.depth() == 2 && e.file_name() == "payloads"))
+            .filter_map(Result::ok)
+        {
+            if entry.file_type().is_dir() {
+                if entry.depth() < 3 {
+                    let time = entry.metadata().ok().and_then(|m| m.modified().ok());
+                    dirs.push((entry.into_path(), time));
+                }
+            } else if entry.file_name() == "trace.jsonl" {
+                found.push(entry.into_path());
+            }
+        }
+        let mut known = std::mem::take(&mut self.traces);
+        self.traces = found
+            .into_iter()
+            .map(|path| {
+                let offset = known
+                    .iter()
+                    .position(|t| t.path == path)
+                    .map_or(0, |i| known.swap_remove(i).offset);
+                TraceFile { path, offset }
+            })
+            .collect();
+        let now = std::time::SystemTime::now();
+        let settled = dirs.iter().all(|(_, time)| {
+            time.and_then(|time| now.duration_since(time).ok())
+                .is_some_and(|age| age >= TRACE_SETTLE)
+        });
+        self.scan = Some(TraceScan {
+            at: std::time::Instant::now(),
+            settled,
+            dirs,
+        });
+    }
     pub fn poll(&mut self) -> Vec<Value> {
         use std::io::{BufRead, BufReader, Seek, SeekFrom};
         let mut out = Vec::new();
-        for entry in walkdir::WalkDir::new(&self.root)
-            .max_depth(3)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name() == "trace.jsonl")
-        {
-            let path = entry.path().to_path_buf();
-            let offset = *self.offsets.get(&path).unwrap_or(&0);
-            let Ok(mut file) = std::fs::File::open(&path) else {
+        self.refresh_traces();
+        let mut traces = std::mem::take(&mut self.traces);
+        for trace in &mut traces {
+            let path = trace.path.as_path();
+            let offset = trace.offset;
+            // Nothing was appended since the last read: do not open the file.
+            if !std::fs::metadata(path).is_ok_and(|m| m.len() > offset) {
+                continue;
+            }
+            #[cfg(test)]
+            {
+                self.opened += 1;
+            }
+            let Ok(mut file) = std::fs::File::open(path) else {
                 continue;
             };
             if file.seek(SeekFrom::Start(offset)).is_err() {
@@ -968,8 +1077,10 @@ impl CodexTraceReader {
                 // Requests contain private context and are unnecessary after aggregation.
                 let _ = std::fs::remove_file(request_path);
             }
-            self.offsets.insert(path, position);
+            self.progress += position - offset;
+            trace.offset = position;
         }
+        self.traces = traces;
         out
     }
     /// The analysed request with the provider's totals: the response's output is
@@ -1458,6 +1569,58 @@ mod tests {
                 .sum::<u64>(),
             900
         );
+    }
+    /// Moves a directory's modification time an hour back, so the reader
+    /// treats it as settled rather than just created.
+    #[cfg(unix)]
+    fn age(dir: &Path) {
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(hour_ago)
+            .unwrap();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_trace_is_neither_listed_nor_opened_again() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("bundle");
+        std::fs::create_dir_all(bundle.join("payloads")).unwrap();
+        let line = format!("{}\n", json!({"payload":{"type":"history_item_accepted"}}));
+        std::fs::write(bundle.join("trace.jsonl"), &line).unwrap();
+        age(dir.path());
+        age(&bundle);
+        let mut reader = CodexTraceReader::new(dir.path().into(), "session".into());
+        reader.poll();
+        assert_eq!((reader.listed, reader.opened), (1, 1));
+        assert_eq!(reader.progress(), line.len() as u64);
+        // Nothing changed: no listing, no open.
+        reader.poll();
+        reader.poll();
+        assert_eq!((reader.listed, reader.opened), (1, 1));
+        // Payloads come and go in their own folder, which is not watched.
+        std::fs::write(bundle.join("payloads/1.json"), "{}").unwrap();
+        reader.poll();
+        assert_eq!((reader.listed, reader.opened), (1, 1));
+        // An appended line is read from where the last read stopped.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(bundle.join("trace.jsonl"))
+            .unwrap()
+            .write_all(line.as_bytes())
+            .unwrap();
+        reader.poll();
+        assert_eq!((reader.listed, reader.opened), (1, 2));
+        assert_eq!(reader.progress(), 2 * line.len() as u64);
+        // A new bundle changes the root: it is listed and only it is opened.
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(second.join("trace.jsonl"), &line).unwrap();
+        reader.poll();
+        assert_eq!((reader.listed, reader.opened), (2, 3));
+        assert_eq!(reader.progress(), 3 * line.len() as u64);
+        assert_eq!(reader.traces.len(), 2);
     }
     #[test]
     fn trace_correlates_response_and_discards_private_payloads() {
