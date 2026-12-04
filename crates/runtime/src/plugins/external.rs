@@ -438,6 +438,44 @@ pub(crate) struct ExternalRuns {
     // Runs of different actions finish concurrently; their history update must not race.
     history: std::sync::Mutex<()>,
     last_tick: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Loaded manifests by plugin id, with the manifest file's size and
+    /// modification time when it was read. The schedule tick runs every
+    /// second; a manifest is read again only when its file changes.
+    modules:
+        std::sync::Mutex<std::collections::HashMap<String, (ManifestStamp, Arc<ExternalPlugin>)>>,
+    /// When each schedule (plugin id, action) is next due, from its last
+    /// recorded start, so the tick reads the database only once one is due.
+    due: std::sync::Mutex<std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>>,
+}
+
+/// What identifies a manifest file's contents without reading it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ManifestStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl ManifestStamp {
+    fn of(dir: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(dir.join(MANIFEST_FILE)).ok()?;
+        Some(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+impl ExternalRuns {
+    /// Drops what is remembered about a plugin's schedules and manifest, when
+    /// it is turned on or off, updated or removed.
+    pub(crate) fn forget(&self, id: &str) {
+        let prefix = run_key(id, "");
+        self.due
+            .lock()
+            .unwrap()
+            .retain(|key, _| !key.starts_with(&prefix));
+        self.modules.lock().unwrap().remove(id);
+    }
 }
 
 struct RunGuard<'a>(&'a ExternalRuns, String);
@@ -454,9 +492,31 @@ impl Supervisor {
         Ok(plugin)
     }
 
-    fn external_module(&self, id: &str) -> Result<ExternalPlugin> {
+    fn external_module(&self, id: &str) -> Result<Arc<ExternalPlugin>> {
         self.external_plugin(id)?;
-        ExternalPlugin::load(&plugins_dir(&self.config.database_url).join(id))
+        let dir = plugins_dir(&self.config.database_url).join(id);
+        let stamp = ManifestStamp::of(&dir);
+        if let (Some(stamp), Some((saved, module))) =
+            (stamp, self.external_runs.modules.lock().unwrap().get(id))
+        {
+            if *saved == stamp {
+                return Ok(module.clone());
+            }
+        }
+        let module = Arc::new(ExternalPlugin::load(&dir)?);
+        match stamp {
+            Some(stamp) => {
+                self.external_runs
+                    .modules
+                    .lock()
+                    .unwrap()
+                    .insert(id.into(), (stamp, module.clone()));
+            }
+            None => {
+                self.external_runs.modules.lock().unwrap().remove(id);
+            }
+        }
+        Ok(module)
     }
 
     /// Register every installed plugin at startup. A broken one is skipped, not fatal.
@@ -565,6 +625,7 @@ impl Supervisor {
         record["updatedAt"] = json!(pockymoe_protocol::now_rfc3339());
         self.db.set_kv(&key, &record.to_string())?;
         self.plugins.replace_external(Arc::new(plugin));
+        self.external_runs.forget(id);
         self.get_plugin(id)
     }
 
@@ -572,6 +633,7 @@ impl Supervisor {
     pub fn remove_external_plugin(&self, id: &str, purge_data: bool) -> Result<()> {
         self.external_plugin(id)?;
         self.plugins.remove_external(id)?;
+        self.external_runs.forget(id);
         let now = pockymoe_protocol::now_rfc3339();
         self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -690,22 +752,54 @@ impl Supervisor {
         }
         let now = chrono::Utc::now();
         for plugin in self.plugins.snapshot() {
-            if plugin.source() != "external" || !self.plugin_enabled(plugin.id(), false) {
+            if plugin.source() != "external" {
                 continue;
             }
             let Ok(module) = self.external_module(plugin.id()) else {
                 continue;
             };
+            // Only this tick records a schedule's start, so the time it is
+            // next due can be kept here instead of read every second.
+            let waiting = |action: &str| {
+                self.external_runs
+                    .due
+                    .lock()
+                    .unwrap()
+                    .get(&run_key(plugin.id(), action))
+                    .is_some_and(|due| now < *due)
+            };
+            if module.manifest.schedules.iter().all(|s| waiting(&s.action)) {
+                continue;
+            }
+            if !self.plugin_enabled(plugin.id(), false) {
+                // Turning it on forgets this (`ExternalRuns::forget`).
+                let later = now + chrono::Duration::seconds(MIN_SCHEDULE_SECONDS as i64);
+                let mut due = self.external_runs.due.lock().unwrap();
+                for schedule in &module.manifest.schedules {
+                    due.insert(run_key(plugin.id(), &schedule.action), later);
+                }
+                continue;
+            }
             for schedule in &module.manifest.schedules {
+                if waiting(&schedule.action) {
+                    continue;
+                }
                 let key = format!("plugin:{}:schedule:{}", plugin.id(), schedule.action);
-                let due = self
+                let every = chrono::Duration::seconds(schedule.every_seconds as i64);
+                let last = self
                     .db
                     .get_kv(&key)?
                     .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
-                    .is_none_or(|at| {
-                        (now - at.with_timezone(&chrono::Utc)).num_seconds()
-                            >= schedule.every_seconds as i64
-                    });
+                    .map(|at| at.with_timezone(&chrono::Utc));
+                let due =
+                    last.is_none_or(|at| (now - at).num_seconds() >= schedule.every_seconds as i64);
+                if let Some(at) = last.filter(|_| !due) {
+                    self.external_runs
+                        .due
+                        .lock()
+                        .unwrap()
+                        .insert(run_key(plugin.id(), &schedule.action), at + every);
+                }
                 let busy = self
                     .external_runs
                     .running
@@ -717,6 +811,11 @@ impl Supervisor {
                 }
                 // Recording the start first means a crash skips a tick instead of repeating it.
                 self.db.set_kv(&key, &now.to_rfc3339())?;
+                self.external_runs
+                    .due
+                    .lock()
+                    .unwrap()
+                    .insert(run_key(plugin.id(), &schedule.action), now + every);
                 let state = self.clone();
                 let id = plugin.id().to_string();
                 let action = schedule.action.clone();
@@ -800,4 +899,81 @@ async fn git(cwd: &Path, args: &[&str]) -> Result<String> {
         String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    fn write_manifest(dir: &Path, version: &str) {
+        std::fs::write(
+            dir.join(MANIFEST_FILE),
+            json!({"schemaVersion":1,"id":"tester.cache","name":"Cache","version":version,
+                "entry":["./run.sh"],"actions":[{"name":"tick"}],
+                "schedules":[{"action":"tick","everySeconds":3600}]})
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn manifests_and_schedule_times_are_read_again_only_when_they_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = crate::service::automation::tests::supervisor(dir.path());
+        let plugin = plugins_dir(&s.config.database_url).join("tester.cache");
+        std::fs::create_dir_all(&plugin).unwrap();
+        write_manifest(&plugin, "1.0.0");
+        s.load_external_plugins();
+        let first = s.external_module("tester.cache").unwrap();
+        assert!(Arc::ptr_eq(
+            &first,
+            &s.external_module("tester.cache").unwrap()
+        ));
+        write_manifest(&plugin, "1.0.10");
+        let changed = s.external_module("tester.cache").unwrap();
+        assert!(
+            !Arc::ptr_eq(&first, &changed),
+            "an edited manifest is read again"
+        );
+        assert_eq!(changed.manifest.version, "1.0.10");
+
+        // A schedule that ran a moment ago: read once, then it waits in memory.
+        s.set_plugin_enabled("tester.cache", true).unwrap();
+        s.db.set_kv(
+            "plugin:tester.cache:schedule:tick",
+            &chrono::Utc::now().to_rfc3339(),
+        )
+        .unwrap();
+        let tick = |s: &Arc<Supervisor>| {
+            *s.external_runs.last_tick.lock().unwrap() = None;
+            let statements = s.db.count_statements();
+            s.external_plugin_tick().unwrap();
+            statements.load(Ordering::SeqCst)
+        };
+        assert!(tick(&s) > 0);
+        assert_eq!(tick(&s), 0, "not due: no database read");
+        assert!(!s.external_action_running("tester.cache", "tick"));
+        // Turning it off forgets that; off, it is looked at again only later.
+        s.set_plugin_enabled("tester.cache", false).unwrap();
+        assert!(tick(&s) > 0);
+        assert_eq!(tick(&s), 0);
+        // Removing the record (as removal does) makes it due once forgotten.
+        s.set_plugin_enabled("tester.cache", true).unwrap();
+        s.db.with(|c| {
+            c.execute(
+                "DELETE FROM kv WHERE key='plugin:tester.cache:schedule:tick'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        s.external_runs.forget("tester.cache");
+        tick(&s);
+        assert!(s
+            .db
+            .get_kv("plugin:tester.cache:schedule:tick")
+            .unwrap()
+            .is_some());
+    }
 }

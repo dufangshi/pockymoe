@@ -336,6 +336,9 @@ due automations and plugin schedules, and does the periodic upkeep above.
   between a turn's end and their delivery, the Plane plugin's background task
   (turning a plugin on or off starts or stops it directly), the unread-mail
   reminder and held command cleanup. Every 10 minutes: Host guardian receipts.
+- **Plugin schedules** keep each installed plugin's manifest until its file
+  changes and each schedule's next due time in memory, so the per-second check
+  reads neither disk nor database until a schedule is due.
 
 ## Peer communication policy and inbox snapshots
 
