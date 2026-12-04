@@ -87,6 +87,8 @@ async fn thread(s: &Supervisor) -> String {
 
 #[derive(Clone, Debug)]
 struct Request {
+    method: String,
+    body: Value,
     path: String,
     query: HashMap<String, String>,
     headers: HashMap<String, String>,
@@ -112,18 +114,32 @@ async fn serve(handler: Handler, log: Arc<Mutex<Vec<Request>>>) -> String {
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     }
                 }
-                let text = String::from_utf8_lossy(&buf).to_string();
+                let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let text = String::from_utf8_lossy(&buf[..split]).to_string();
+                let length: usize = text
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < split + length {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let body = serde_json::from_slice(&buf[split..]).unwrap_or(Value::Null);
                 let mut lines = text.split("\r\n");
-                let target = lines
-                    .next()
-                    .unwrap_or("")
-                    .split(' ')
-                    .nth(1)
-                    .unwrap_or("/")
-                    .to_string();
+                let first = lines.next().unwrap_or("").to_string();
+                let method = first.split(' ').next().unwrap_or("GET").to_string();
+                let target = first.split(' ').nth(1).unwrap_or("/").to_string();
                 let (path, query) = target.split_once('?').unwrap_or((&target, ""));
                 let url = url::Url::parse(&format!("http://x{path}?{query}")).unwrap();
                 let request = Request {
+                    method,
+                    body,
                     path: path.to_string(),
                     query: url
                         .query_pairs()
@@ -522,6 +538,8 @@ struct PlaneData {
     reverse: bool,
     /// (module id, project id, name, work item ids)
     modules: Vec<(String, String, String, Vec<String>)>,
+    /// Bodies of work items and comments created through the API.
+    posted: Vec<(String, Value)>,
 }
 
 const PROJECT: &str = "11111111-0000-0000-0000-00000000000a";
@@ -568,7 +586,78 @@ async fn plane_api(data: Arc<Mutex<PlaneData>>, log: Arc<Mutex<Vec<Request>>>) -
             let slice: Vec<Value> = rows.iter().skip(n * per).take(per).cloned().collect();
             json!({"results": slice, "next_cursor": format!("{per}:{}:0", n + 1), "next_page_results": rows.len() > (n + 1) * per})
         };
+        if r.method == "POST" {
+            d.posted.push((path.clone(), r.body.clone()));
+            if path.ends_with("/comments/") {
+                return (201, json!({"id": "comment-new"}), vec![]);
+            }
+            let project = path.split('/').nth(2).unwrap_or("").to_string();
+            let duplicate = r.body["external_id"].is_string()
+                && d.items.iter().any(|i| {
+                    i["external_source"] == r.body["external_source"]
+                        && i["external_id"] == r.body["external_id"]
+                });
+            if duplicate {
+                return (
+                    409,
+                    json!({"error": "already exists", "id": "existing-id"}),
+                    vec![],
+                );
+            }
+            let seq = 100 + d.items.len() as i64;
+            let id = format!("99999999-0000-0000-0000-{seq:012}");
+            let state = match r.body["state"].as_str() {
+                Some("s2") => json!({"id": "s2", "name": "In Progress", "group": "started"}),
+                _ => json!({"id": "s1", "name": "Todo", "group": "unstarted"}),
+            };
+            let labels: Vec<Value> = r.body["labels"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|l| json!({"id": l, "name": if l == "l-bug" {"Bug"} else {"UI"}}))
+                .collect();
+            let assignees: Vec<Value> = r.body["assignees"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|a| match a.as_str() {
+                    Some("u1") => {
+                        json!({"id": "u1", "display_name": "ada", "email": "ada@example.com"})
+                    }
+                    _ => json!({"id": a, "display_name": "bot", "email": "bot@example.com"}),
+                })
+                .collect();
+            d.items.push(json!({"id": id, "sequence_id": seq, "name": r.body["name"],
+                "description_html": r.body["description_html"], "priority": r.body["priority"].as_str().unwrap_or("none"),
+                "updated_at": "2026-12-03T10:00:00Z", "created_at": "2026-12-03T10:00:00Z",
+                "state": state, "labels": labels, "assignees": assignees, "parent": r.body["parent"],
+                "external_source": r.body["external_source"], "external_id": r.body["external_id"],
+                "project": {"id": project, "identifier": "PROJ", "name": "Project"},
+                "created_by": {"id": "u3", "display_name": "bot", "email": "bot@example.com"}}));
+            // Plane answers with ids, not expanded objects.
+            return (
+                201,
+                json!({"id": id, "sequence_id": seq, "project": project, "name": r.body["name"]}),
+                vec![],
+            );
+        }
         match path.as_str() {
+            p if p.ends_with("/labels/") => (
+                200,
+                page(vec![
+                    json!({"id": "l-bug", "name": "Bug"}),
+                    json!({"id": "l-ui", "name": "UI"}),
+                ]),
+                vec![],
+            ),
+            p if p.ends_with("/states/") => (
+                200,
+                page(vec![
+                    json!({"id": "s1", "name": "Todo"}),
+                    json!({"id": "s2", "name": "In Progress"}),
+                ]),
+                vec![],
+            ),
             "/api/v1/users/me/" => (
                 200,
                 json!({"id": "u1", "display_name": "ada", "email": "ada@example.com"}),
@@ -1765,4 +1854,414 @@ async fn the_first_connect_keeps_the_epoch_its_probe_reported() {
         probed,
         "no spurious \"feed epoch changed\""
     );
+}
+
+// ---- creating work items (docs/plane.md#creating-work-items) -------------------
+
+async fn writable(
+    projects: Vec<&str>,
+) -> (
+    tempfile::TempDir,
+    Arc<Supervisor>,
+    Arc<Mutex<PlaneData>>,
+    Arc<Mutex<Vec<Request>>>,
+    String,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let data = Arc::new(Mutex::new(PlaneData {
+        key: KEY.into(),
+        ..Default::default()
+    }));
+    data.lock()
+        .unwrap()
+        .items
+        .push(indexed_item(1, "2026-11-20T10:00:00Z", &["Bug"], None));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let url = plane_api(data.clone(), log.clone()).await;
+    let id = save_connection(&s, "plane_api", &url, KEY);
+    save_settings(
+        &s,
+        json!({"source": "api", "connectionId": id, "workspace": "acme", "projects": projects,
+            "apiPollSeconds": 10, "apiRequestsPerMinute": 600, "pollWaitSeconds": 0}),
+    );
+    (dir, s, data, log, url)
+}
+
+#[tokio::test]
+async fn create_resolves_names_links_slack_and_updates_the_index() {
+    let (_dir, s, data, log, url) = writable(vec![PROJECT]).await;
+    let input = json!({"project": "proj", "title": "Login fails on Safari",
+        "description": "## Steps\n1. open <script>\n2. **crash**", "assignees": ["me", "ADA@example.com"],
+        "labels": ["bug"], "state": "in progress", "priority": "High", "parent": "PROJ-1",
+        "slackRef": "slack:T012:C034:1764800000.123456", "allowUnknownRef": true,
+        "footer": {"threadTitle": "Triage", "threadUrl": "https://web.example/devices/d1/threads/t1", "owner": "aiwei", "device": "mac"}});
+    let off = action(&s, "create", input.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(off.contains("plugin is off"), "{off}");
+    action(&s, "connect", json!({"startFrom": "now"}))
+        .await
+        .unwrap();
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, true).unwrap();
+    until(&s, "the first full sync", || {
+        plane::index::Index::open(&plane::data_dir(&s))
+            .and_then(|i| i.status())
+            .is_ok_and(|st| st["items"] == 1 && st["ready"] == true)
+    })
+    .await;
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, false).unwrap();
+    s.builtin_plugin_background_tick();
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, true).unwrap();
+
+    let out = action(&s, "create", input.clone()).await.unwrap();
+    assert_eq!(out["identifier"], "PROJ-101");
+    assert_eq!(out["url"], format!("{url}/acme/browse/PROJ-101/"));
+    assert_eq!(
+        out["text"],
+        format!(
+            "Created PROJ-101: {url}/acme/browse/PROJ-101/\n{}",
+            plane::SLACK_LINK_NOTE
+        )
+    );
+    assert!(out["note"]
+        .as_str()
+        .unwrap()
+        .contains("TRIAGE_LINK_CREATORS"));
+    assert_eq!(out["externalId"], "T012:C034:1764800000.123456");
+    assert_eq!(out["indexed"], true);
+    let posted = data.lock().unwrap().posted.clone();
+    let (path, body) = &posted[0];
+    assert_eq!(path, &format!("/projects/{PROJECT}/work-items/"));
+    assert_eq!(body["name"], "Login fails on Safari");
+    assert_eq!(
+        body["assignees"],
+        json!(["u1"]),
+        "me and ada are the same member"
+    );
+    assert_eq!(body["labels"], json!(["l-bug"]));
+    assert_eq!(body["state"], "s2");
+    assert_eq!(body["priority"], "high");
+    assert_eq!(body["parent"], "88888888-0000-0000-0000-000000000001");
+    assert_eq!(body["external_source"], "slack");
+    assert_eq!(body["external_id"], "T012:C034:1764800000.123456");
+    let html = body["description_html"].as_str().unwrap();
+    assert!(html.starts_with("<h3>Steps</h3><ol><li><p>open &lt;script&gt;</p></li><li><p><strong>crash</strong></p></li></ol>"), "{html}");
+    assert!(html.ends_with("<p><em>Created by the Pockymoe thread <a href=\"https://web.example/devices/d1/threads/t1\">Triage</a> (owner: aiwei, device: mac).</em></p>"), "{html}");
+    // The key went only to Plane.
+    assert!(log
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|r| r.headers.get("x-api-key") == Some(&KEY.to_string())));
+    // The new item is in the index at once.
+    let index = plane::index::Index::open(&plane::data_dir(&s)).unwrap();
+    let item = index.by_identifier("PROJ-101").unwrap().unwrap();
+    assert_eq!(item.labels, vec!["Bug".to_string()]);
+    assert_eq!(item.state_name.as_deref(), Some("In Progress"));
+
+    // One work item per Slack message, unless asked.
+    let again = action(&s, "create", input.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        again.starts_with("conflict: PROJ-101 was already created for this Slack message"),
+        "{again}"
+    );
+    let mut forced = input.clone();
+    forced["allowDuplicate"] = json!(true);
+    let plane_says = action(&s, "create", forced).await.unwrap_err().to_string();
+    assert!(
+        plane_says.starts_with("conflict: Plane already has a work item"),
+        "{plane_says}"
+    );
+
+    // Names that do not resolve stop the request before anything is written.
+    for (patch, want) in [
+        (
+            json!({"labels": ["nope"]}),
+            "no label named \"nope\"; it has: Bug, UI",
+        ),
+        (json!({"state": "Done"}), "no state named \"Done\""),
+        (
+            json!({"assignees": ["grace"]}),
+            "no member of the Plane workspace is named \"grace\"",
+        ),
+        (json!({"project": "ZZZ"}), "no Plane project ZZZ"),
+        (json!({"parent": "PROJ-77"}), "no work item PROJ-77"),
+    ] {
+        let mut bad = input.clone();
+        bad.as_object_mut().unwrap().remove("slackRef");
+        for (k, v) in patch.as_object().unwrap() {
+            bad[k] = v.clone();
+        }
+        let error = action(&s, "create", bad).await.unwrap_err().to_string();
+        assert!(error.contains(want), "{want}: {error}");
+    }
+    assert_eq!(
+        data.lock().unwrap().posted.len(),
+        2,
+        "only the two creates were posted"
+    );
+
+    // Comments carry the same footer.
+    let out = action(
+        &s,
+        "comment",
+        json!({"identifier": "proj-101", "body": "Fixed in **#12**", "bodyFormat": "markdown",
+        "footer": {"threadTitle": "Triage"}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["identifier"], "PROJ-101");
+    let (path, body) = data.lock().unwrap().posted.last().cloned().unwrap();
+    assert_eq!(
+        path,
+        format!("/projects/{PROJECT}/work-items/99999999-0000-0000-0000-000000000101/comments/")
+    );
+    assert_eq!(body["comment_html"], "<p>Fixed in <strong>#12</strong></p><p><em>Commented by the Pockymoe thread “Triage”.</em></p>");
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, false).unwrap();
+    s.builtin_plugin_background_tick();
+}
+
+#[tokio::test]
+async fn create_is_limited_per_hour_and_to_the_projects_the_plugin_reads() {
+    let other = "11111111-0000-0000-0000-00000000000b";
+    let (_dir, s, data, _log, _url) = writable(vec![other]).await;
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, true).unwrap();
+    let outside = action(&s, "create", json!({"project": "PROJ", "title": "x"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        outside.contains("not one of the projects the Plane plugin reads"),
+        "{outside}"
+    );
+    save_settings(
+        &s,
+        json!({"connectionId": save_connection(&s, "plane_api", &_url, KEY), "workspace": "acme"}),
+    );
+    for n in 1..plane::create::CREATES_PER_HOUR {
+        action(
+            &s,
+            "create",
+            json!({"project": "PROJ", "title": format!("item {n}")}),
+        )
+        .await
+        .unwrap();
+    }
+    let limited = action(
+        &s,
+        "create",
+        json!({"project": "PROJ", "title": "one more"}),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        limited.starts_with("rate_limited: at most 20 work items an hour"),
+        "{limited}"
+    );
+    assert_eq!(
+        data.lock().unwrap().posted.len(),
+        plane::create::CREATES_PER_HOUR - 1
+    );
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, false).unwrap();
+    s.builtin_plugin_background_tick();
+}
+
+#[tokio::test]
+async fn the_bridge_source_writes_with_its_own_plane_connection() {
+    let (_dir, s, data, _log, url) = writable(vec![]).await;
+    let feed = bridge(vec![]).await;
+    let feed_id = save_connection(&s, "plane_feed", &feed.url, TOKEN);
+    save_settings(
+        &s,
+        json!({"source": "bridge", "connectionId": feed_id, "workspace": "acme"}),
+    );
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, true).unwrap();
+    let missing = action(&s, "create", json!({"project": "PROJ", "title": "x"}))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("Agent writes"), "{missing}");
+    let status = action(&s, "status", json!({})).await.unwrap();
+    assert_eq!(status["writes"]["available"], false);
+    // A feed connection cannot be the write connection.
+    let current = s.plugin_settings(PLANE_PLUGIN_ID).unwrap();
+    let mut values = current.values.clone();
+    values["writeConnectionId"] = json!(feed_id);
+    assert!(s
+        .save_plugin_settings(
+            PLANE_PLUGIN_ID,
+            PluginSettings {
+                revision: current.revision,
+                values
+            }
+        )
+        .is_err());
+    let api_id = save_connection(&s, "plane_api", &url, KEY);
+    save_settings(
+        &s,
+        json!({"source": "bridge", "connectionId": feed_id, "workspace": "acme", "writeConnectionId": api_id}),
+    );
+    let unknown = json!({"project": "PROJ", "title": "From Slack", "slackRef": "slack:T1:C2:1764800000.000001"});
+    let error = action(&s, "create", unknown.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("not_found: this device has not received the Slack report"),
+        "{error}"
+    );
+    let mut thread_asks = unknown.clone();
+    thread_asks["callerLineage"] = json!(["t-x"]);
+    thread_asks["allowUnknownRef"] = json!(true);
+    let error = action(&s, "create", thread_asks)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("use the ref line of a Slack report in your inbox"),
+        "{error}"
+    );
+    let mut owner_asks = unknown.clone();
+    owner_asks["allowUnknownRef"] = json!(true);
+    let out = action(&s, "create", owner_asks).await.unwrap();
+    assert_eq!(out["identifier"], "PROJ-101");
+    assert_eq!(
+        out["indexed"], false,
+        "the bridge source keeps no index of its own"
+    );
+    assert!(
+        out["warning"].is_null(),
+        "an unknown report is not called private"
+    );
+    // A report from a private channel: created, with a warning.
+    plane::store::Store::open(&plane::data_dir(&s))
+        .unwrap()
+        .remember(&[json!({"id": 9, "key": "slack.report:T1:G2:1764800000.000002", "type": "slack.report",
+            "ref": "slack:T1:G2:1764800000.000002", "slack": {"channelId": "G2", "isPrivate": true}})])
+        .unwrap();
+    let out = action(
+        &s,
+        "create",
+        json!({"project": "PROJ", "title": "Private", "slackRef": "slack:T1:G2:1764800000.000002"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["privateChannel"], true);
+    assert!(
+        out["warning"].as_str().unwrap().contains("private channel"),
+        "{out}"
+    );
+    // Delivered to the triage thread: its lineage may use it, another thread not.
+    let reference = "slack:T1:C2:1764800000.000003";
+    let store = plane::store::Store::open(&plane::data_dir(&s)).unwrap();
+    store
+        .remember(&[
+            json!({"id": 10, "key": "slack.report:T1:C2:1764800000.000003", "type": "slack.report",
+        "ref": reference, "slack": {"channelId": "C2", "isPrivate": false}}),
+        ])
+        .unwrap();
+    store
+        .append_journal(&[
+            json!({"k": "d-1", "t": "delivered", "rule": "slack bugs", "eventId": 10,
+        "eventKey": "slack.report:T1:C2:1764800000.000003", "thread": "t-triage", "ts": 1.0}),
+        ])
+        .unwrap();
+    let ask = |lineage: Value| json!({"project": "PROJ", "title": "Lineage", "slackRef": reference, "callerLineage": lineage});
+    let other = action(&s, "create", ask(json!(["t-other", "t-root"])))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(other.starts_with("forbidden: the Slack report slack:T1:C2:1764800000.000003 was delivered to another thread"), "{other}");
+    let out = action(&s, "create", ask(json!(["t-child", "t-triage"])))
+        .await
+        .unwrap();
+    assert_eq!(out["privateChannel"], false);
+    assert_eq!(
+        data.lock().unwrap().posted[0].1["external_id"],
+        "T1:C2:1764800000.000001"
+    );
+    let status = action(&s, "status", json!({})).await.unwrap();
+    assert_eq!(status["writes"]["available"], true);
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, false).unwrap();
+    s.builtin_plugin_background_tick();
+}
+
+/// FEED.md revision 4: a `slack.report` reaches the rule's thread through the
+/// bridge, once per message; unknown types pass by.
+#[tokio::test]
+async fn bridge_slack_reports_reach_the_triage_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path());
+    let triage = thread(&s).await;
+    let feed = bridge(vec![]).await;
+    let id = save_connection(&s, "plane_feed", &feed.url, TOKEN);
+    save_settings(
+        &s,
+        json!({"source": "bridge", "connectionId": id, "pollWaitSeconds": 1, "rules": [
+            {"name": "slack bugs", "events": ["slack.report"], "match": {"slackChannels": ["el-agente-benchmark"]},
+             "deliver": {"thread": triage, "mode": "inbox", "once": true}},
+        ]}),
+    );
+    action(&s, "connect", json!({})).await.unwrap();
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, true).unwrap();
+    let report = |id: i64, ts: &str, channel: &str| {
+        json!({
+            "id": id, "key": format!("slack.report:T012:C034:{ts}"), "type": "slack.report",
+            "occurredAt": "2026-12-03T10:00:00Z", "origin": "slack", "enrichment": "full",
+            "slack": {"teamId": "T012", "channelId": "C034", "channelName": channel, "ts": ts, "threadTs": null,
+                "permalink": "https://acme.slack.com/archives/C034/p1764800000123456", "trigger": "bug_tag"},
+            "reporter": {"slackUserId": "U056", "name": "Varinia", "planeMemberId": null, "email": null},
+            "text": "[bug] the benchmark page is blank", "ref": format!("slack:T012:C034:{ts}"),
+        })
+    };
+    feed.events.lock().unwrap().extend([
+        report(1, "1764800000.123456", "el-agente-benchmark"),
+        json!({"id": 2, "key": "future:2", "type": "slack.reaction", "origin": "slack"}),
+        report(3, "1764800001.000001", "random"),
+        report(4, "1764800000.123456", "el-agente-benchmark"),
+    ]);
+    until(&s, "the cursor past every event", || {
+        state(&s)["cursor"] == 4
+    })
+    .await;
+    let rows = inbox(&s, &triage);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        rows[0]["subject"],
+        "Slack report in #el-agente-benchmark (bug_tag)"
+    );
+    assert_eq!(rows[0]["fromPlugin"], PLANE_PLUGIN_ID);
+    let read = s
+        .inbox_read(&triage, &json!({"messageId": rows[0]["id"]}))
+        .unwrap()
+        .to_string();
+    assert!(
+        read.contains("ref: slack:T012:C034:1764800000.123456"),
+        "{read}"
+    );
+    assert!(
+        read.contains("| [bug] the benchmark page is blank"),
+        "{read}"
+    );
+    let dry = action(
+        &s,
+        "test",
+        json!({"identifier": "slack:T012:C034:1764800000.123456"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dry["event"]["identifier"],
+        "slack:T012:C034:1764800000.123456"
+    );
+    assert_eq!(dry["results"][0]["matched"], true);
+    assert_eq!(dry["results"][0]["wouldSend"], false, "already delivered");
+    s.set_plugin_enabled(PLANE_PLUGIN_ID, false).unwrap();
+    s.builtin_plugin_background_tick();
 }

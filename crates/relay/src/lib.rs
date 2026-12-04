@@ -4975,6 +4975,7 @@ async fn handle_supervisor_with_timeout(
     let last_frame = state.presence.connected(&device_id, connection_id);
     state.metrics.connected(&device_id, connection_id);
     let device_name = peer::device_name(&state, &device_id).await;
+    let owner_name = peer::owner_name(&state, &device_id).await;
     let (mut sink, mut stream) = socket.split();
     let greeting = Message::Text(
         json!({
@@ -4982,6 +4983,7 @@ async fn handle_supervisor_with_timeout(
             "timestamp": connected_at,
             "deviceId": device_id,
             "deviceName": device_name,
+            "ownerName": owner_name,
             "portPreviewBaseUrl": state.preview.base.as_ref().map(url::Url::as_str),
             "publicBaseUrl": state.oauth.public_base_url
         })

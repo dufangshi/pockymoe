@@ -24,6 +24,9 @@ pub(crate) struct RelayIdentity {
     pub device_name: String,
     pub port_preview_base_url: Option<String>,
     pub public_base_url: Option<String>,
+    /// The owner's name on the relay (its username), for text that says whose
+    /// device this is. Older relays do not send it.
+    pub owner_name: Option<String>,
 }
 
 /// A decrypted reply from another device's `/api/peer/...` handler.
@@ -459,6 +462,7 @@ pub(crate) mod tests {
             device_name: format!("Device {device_id}"),
             port_preview_base_url: None,
             public_base_url: None,
+            owner_name: None,
         }));
         (connection, outbound)
     }

@@ -1,8 +1,0 @@
-Summary: People you share a device with can use their own sign-ins on it
-New: **Their own sign-ins on a shared device.** When you share a whole device or a workspace as a Collaborator who can create new threads, tick **Their own sign-ins**: their conversations then use their own Codex, Claude, GitHub and git identity and SSH key instead of yours. **Review device grant** says it before you sign. It needs a device protected with your account key and updated to this release.
-New: **My setup.** Someone you gave their own sign-ins opens **My setup** from the share under **Sharing**: they sign in to their harnesses and GitHub CLI, set their git identity, paste a GitHub token, generate or import an SSH key, and can delete their setup.
-New: **Personal setups** in a device's **Access** tab list who has their own setup there, whether it is active, when it was used and roughly what is set up, with **Delete setup…**.
-New: A conversation that runs with someone's own sign-ins says whose in its header. When you prompt such a conversation as the owner, a line above the message box says it runs on their sign-ins; when their access ends it becomes read-only.
-Known limits: A personal setup is not a security boundary. Everyone's agents run as the same user on the device and can read each other's sign-in files, yours included: give it only to someone you would trust with your own sign-ins.
-Known limits: Conversations with someone's own sign-ins run on Linux devices only. Gemini, Cursor and Copilot cannot be signed in to a personal setup; Cursor and Copilot are not offered to such a person.
-Known limits: When the person's account key changes, their setup stays disabled until you delete it.

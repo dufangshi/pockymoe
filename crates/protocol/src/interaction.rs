@@ -64,8 +64,13 @@ pub const THREAD_INTERACTION_GUIDES: &[(&str, &str, &str)] = &[
     ),
     (
         "plane",
-        "Find and read Plane work items through this device's Plane plugin",
+        "Find, read and create Plane work items through this device's Plane plugin",
         include_str!("../../../skills/thread-interaction/guides/plane.md"),
+    ),
+    (
+        "slack-triage",
+        "Turn Slack bug reports into Plane work items: the triage thread, its rules file and the 30-minute run",
+        include_str!("../../../skills/thread-interaction/guides/slack-triage.md"),
     ),
     (
         "automation",

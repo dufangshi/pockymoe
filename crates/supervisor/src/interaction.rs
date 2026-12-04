@@ -245,10 +245,13 @@ async fn run_as(
         "modelList" | "modelAccess" | "modelComplete" => {
             crate::model_proxy::cli(state, &input, requester).await
         }
-        // Read-only Plane work items from the Plane plugin's index: the owner,
-        // or a local thread once the owner allows it; never an isolated
-        // environment, a shared thread or a peer.
-        "planeQuery" | "planeShow" => crate::plane_cli::cli(state, &input, requester).await,
+        // Plane work items through the Plane plugin: reading its index, and
+        // creating items and comments with its key behind a separate switch.
+        // The owner, or a local thread once the owner allows it; never a
+        // shared thread or a peer.
+        "planeQuery" | "planeShow" | "planeCreate" | "planeComment" => {
+            crate::plane_cli::cli(state, &input, requester).await
+        }
         // Read-only, from this device's verified records; a thread sees only
         // the projects its own workspace is in.
         "deviceProjects" | "projectList" | "projectShow" => {

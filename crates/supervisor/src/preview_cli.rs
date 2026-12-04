@@ -371,6 +371,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             public_base_url: Some("https://remote.example.test".into()),
+            owner_name: None,
         }));
         state.relay_connected.store(true, Ordering::SeqCst);
         crate::owner_trust::tests::live_owner(&state);
@@ -411,6 +412,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             public_base_url: Some("https://remote.example.test".into()),
+            owner_name: None,
         }));
         state.relay_connected.store(true, Ordering::SeqCst);
         let machine = state.configure_cli("http://127.0.0.1:0".into()).token;
@@ -484,6 +486,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             public_base_url: Some("https://remote.example.test".into()),
+            owner_name: None,
         }));
         state.relay_connected.store(true, Ordering::SeqCst);
         let create = json!({"operation":"previewCreate","port":4020});
@@ -562,6 +565,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             public_base_url: Some("https://remote.example.test".into()),
+            owner_name: None,
         }));
         state.relay_connected.store(true, Ordering::SeqCst);
         let create =
@@ -596,6 +600,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             public_base_url: Some("https://remote.example.test".into()),
+            owner_name: None,
         }));
         state.relay_connected.store(true, Ordering::SeqCst);
         let create = |embed: Value| json!({"operation":"previewCreate","port":4021,"embed":embed});
@@ -638,6 +643,7 @@ mod tests {
             device_name: "Device".into(),
             port_preview_base_url: Some("https://example.test".into()),
             public_base_url: Some("https://remote.example.test".into()),
+            owner_name: None,
         }));
         state.relay_connected.store(true, Ordering::SeqCst);
         let create =
