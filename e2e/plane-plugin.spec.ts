@@ -192,7 +192,7 @@ test('connect, write rules in the form, and deliver Plane changes as mail and a 
     await expect(counts.getByRole('listitem').filter({ hasText: NEW_WORK })).toContainText('2 matched · 2 delivered');
     await expect(counts.getByRole('listitem').filter({ hasText: AGENT })).toContainText('1 matched · 1 delivered');
     // The dry run shows that event 1 for PROJ-2 was already delivered.
-    await status.getByLabel('Work item', { exact: true }).fill('PROJ-2');
+    await status.getByLabel('Work item or Slack ref', { exact: true }).fill('PROJ-2');
     await status.getByRole('button', { name: 'Try', exact: true }).click();
     await expect(status.getByText(/matches, but would not send: already delivered/).first()).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath('plane-settings.png'), fullPage: true });
@@ -219,7 +219,7 @@ test('connect, write rules in the form, and deliver Plane changes as mail and a 
           await d.getByRole('button', { name: 'Cancel' }).click();
           await d.getByRole('heading', { name: 'Status', exact: true }).scrollIntoViewIfNeeded();
           await shot('status');
-          await d.getByLabel('Work item', { exact: true }).fill('PROJ-2');
+          await d.getByLabel('Work item or Slack ref', { exact: true }).fill('PROJ-2');
           await d.getByRole('button', { name: 'Try', exact: true }).click();
           await d.locator('.plane-dry-results li').first().scrollIntoViewIfNeeded();
           await shot('dryrun');
@@ -231,3 +231,58 @@ test('connect, write rules in the form, and deliver Plane changes as mail and a 
     server.close();
   }
 });
+
+test('a Slack report rule and the agent write switch are saved from the form', async ({ page, request }) => {
+  test.setTimeout(SHOTS ? 600_000 : 120_000);
+  const triage = await startThread(request, 'Slack triage');
+  const current = await (await request.get(`${base()}/api/plugins/pockymoe.plane/settings`)).json();
+  expect((await request.put(`${base()}/api/plugins/pockymoe.plane/settings`, {
+    data: { revision: current.revision, values: { ...current.values, source: 'bridge', connectionId: '', agentCreate: false, rules: [] } },
+  })).ok()).toBeTruthy();
+  const name = `slack bugs ${RUN}`;
+  const dialog = await openPlaneSettings(page);
+  await expect(dialog.getByRole('heading', { name: 'Agent writes', exact: true })).toBeVisible();
+  await expect(dialog.getByText('Plane API connection for writes')).toBeVisible();
+  await dialog.getByRole('checkbox', { name: 'Let agents create Plane work items' }).check();
+  await dialog.getByRole('button', { name: 'Add', exact: true }).click();
+  await dialog.getByLabel('Name', { exact: true }).fill(name);
+  await dialog.getByRole('radio', { name: 'Slack reports' }).click();
+  await expect(dialog.getByText('Projects (identifiers)')).toHaveCount(0);
+  await dialog.getByLabel('Channels').fill('bugs, C0123ABCD');
+  await dialog.getByRole('checkbox', { name: '[bug] in the message' }).check();
+  await dialog.getByRole('radio', { name: 'Private only' }).click();
+  await dialog.getByLabel('Thread', { exact: true }).fill(triage);
+  await dialog.getByRole('checkbox', { name: 'Send each work item to this thread only once' }).check();
+  await dialog.getByRole('button', { name: 'Done' }).click();
+  await expect(dialog.getByRole('listitem').filter({ hasText: name })).toContainText('Slack report → Inbox · once');
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click();
+  await expect(dialog.getByText('Saved', { exact: true })).toBeVisible();
+  const saved = await (await request.get(`${base()}/api/plugins/pockymoe.plane/settings`)).json();
+  expect(saved.values.agentCreate).toBe(true);
+  expect(saved.values.rules[0]).toEqual({ name, enabled: true, events: ['slack.report'],
+    match: { slackChannels: ['bugs', 'C0123ABCD'], triggers: ['bug_tag'], slackPrivate: true },
+    deliver: { thread: triage, mode: 'inbox', kind: 'status', once: true } });
+  if (SHOTS) await shots(page);
+});
+
+/** The write switch and the Slack rule form in every theme, light and dark, desktop and phone width. */
+async function shots(page: Page) {
+  const dir = path.resolve('.scratch/screens/plane-triage');
+  await mkdir(dir, { recursive: true });
+  for (const theme of ['classic', 'plum-pocket', 'terminal']) for (const mode of ['light', 'dark']) {
+    await page.addInitScript(({ theme, mode }) => { localStorage.setItem('pockymoe-theme-preset', theme); localStorage.setItem('remote-codex-theme-mode', mode); }, { theme, mode });
+    for (const [width, height] of [[1440, 900], [390, 844]] as const) {
+      await page.setViewportSize({ width, height });
+      const d = await openPlaneSettings(page);
+      await expect(page.locator('html')).toHaveAttribute('data-theme-preset', theme);
+      const shot = (name: string) => page.screenshot({ path: `${dir}/${theme}-${mode}-${width}-${name}.png` });
+      await d.getByRole('heading', { name: 'Agent writes', exact: true }).evaluate(e => e.scrollIntoView({ block: 'start' }));
+      await shot('writes');
+      await d.getByRole('listitem').filter({ hasText: 'slack bugs' }).getByRole('button', { name: 'Edit', exact: true }).click();
+      await d.getByText('Rule for', { exact: true }).evaluate(e => e.scrollIntoView({ block: 'start' }));
+      await shot('slack-rule');
+      await d.getByText('Channels', { exact: true }).evaluate(e => e.scrollIntoView({ block: 'start' }));
+      await shot('slack-rule-2');
+    }
+  }
+}

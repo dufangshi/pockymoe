@@ -2,13 +2,17 @@
 //! read Plane work items from the Plane plugin's local index
 //! (docs/plane.md#querying-work-items). The Plane key stays in the plugin's
 //! saved connection; the answer is read-only Plane data.
+//!
+//! `planeCreate` and `planeComment` write to Plane with the plugin's API
+//! connection (docs/plane.md#creating-work-items), behind their own owner
+//! switch and an hourly limit the plugin keeps.
 use std::sync::Arc;
 
 use anyhow::{bail, ensure, Result};
 use pockymoe_runtime::{interaction::AgentRequester, plugins::plane::PLANE_PLUGIN_ID, Supervisor};
 use serde_json::Value;
 
-/// What decides whether a caller may read Plane data.
+/// What decides whether a caller may read or write Plane data.
 #[derive(Debug, Default, Clone, Copy)]
 struct Caller {
     owner: bool,
@@ -17,6 +21,42 @@ struct Caller {
     external: bool,
     /// The owner turned on "Let agents on this device query Plane".
     allowed: bool,
+    /// The owner turned on "Let agents create Plane work items".
+    create_allowed: bool,
+    /// The thread runs on a person's profile (docs/device-profiles.md).
+    profile: bool,
+    /// This device is an org sandbox.
+    sandbox: bool,
+}
+
+/// Who may create work items and comment: the owner, or a thread of this
+/// device that nobody else can drive, on the owner's own login, on a device
+/// that is not an org sandbox, once the owner turned writes on.
+fn decide_write(c: Caller) -> Result<()> {
+    if c.owner {
+        return Ok(());
+    }
+    ensure!(
+        c.thread,
+        "forbidden: creating Plane work items is only available to this device's own agents"
+    );
+    ensure!(
+        !c.external,
+        "forbidden: Plane writes are not available to shared threads, guest turns or threads others can control"
+    );
+    ensure!(
+        !c.profile,
+        "forbidden: a thread running on a person's profile cannot use the owner's Plane connection"
+    );
+    ensure!(
+        !c.sandbox,
+        "forbidden: Plane writes are not available on an org sandbox"
+    );
+    ensure!(
+        c.create_allowed,
+        "forbidden: the owner has not let agents create Plane work items (Settings > Plugins > Plane: Let agents create Plane work items)"
+    );
+    Ok(())
 }
 
 fn decide(c: Caller) -> Result<()> {
@@ -39,22 +79,60 @@ fn decide(c: Caller) -> Result<()> {
 }
 
 fn caller(state: &Supervisor, requester: AgentRequester<'_>) -> Result<Caller> {
-    let allowed = || -> Result<bool> {
-        Ok(state.plugin_settings(PLANE_PLUGIN_ID)?.values["agentQuery"] == true)
-    };
     Ok(match requester {
         AgentRequester::Owner => Caller {
             owner: true,
             ..Caller::default()
         },
-        AgentRequester::Thread(thread) => Caller {
-            thread: true,
-            external: crate::grants::lineage_has_external_control(state, thread)?,
-            allowed: allowed()?,
-            ..Caller::default()
-        },
+        AgentRequester::Thread(thread) => {
+            let settings = state.plugin_settings(PLANE_PLUGIN_ID)?.values;
+            Caller {
+                owner: false,
+                thread: true,
+                external: crate::grants::lineage_has_external_control(state, thread)?,
+                allowed: settings["agentQuery"] == true,
+                create_allowed: settings["agentCreate"] == true,
+                // Refused for a profile thread (and when that cannot be read).
+                profile: state.ensure_owner_connections_allowed(thread).is_err(),
+                sandbox: crate::sandboxes::sandbox_mode(state),
+            }
+        }
         _ => Caller::default(),
     })
+}
+
+/// The footer's facts, from the credential: the calling thread, a link to its
+/// page when a Web origin is known, the owner's relay name and the device.
+fn footer(state: &Supervisor, requester: AgentRequester<'_>) -> Value {
+    let identity = crate::peer_link::relay_identity(state);
+    let mut footer = serde_json::json!({
+        "owner": identity.as_ref().and_then(|i| i.owner_name.clone()),
+        "device": identity.as_ref().map(|i| i.device_name.clone()).filter(|n| !n.is_empty()),
+    });
+    if let AgentRequester::Thread(thread) = requester {
+        if let Ok(t) = state.get_thread(thread) {
+            footer["threadTitle"] = serde_json::json!(t
+                .agent_name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .unwrap_or(t.title));
+        }
+        let origin = state.config.web_origin.clone().or_else(|| {
+            crate::owner_trust::binding_status(&state.config.database_url)
+                .ok()
+                .and_then(|b| b["webOrigin"].as_str().map(str::to_owned))
+        });
+        if let Some(origin) =
+            origin.filter(|o| o.starts_with("https://") || o.starts_with("http://"))
+        {
+            let origin = origin.trim_end_matches('/');
+            footer["threadUrl"] = serde_json::json!(match &identity {
+                Some(i) => format!("{origin}/devices/{}/threads/{thread}", i.device_id),
+                None => format!("{origin}/threads/{thread}"),
+            });
+        }
+    }
+    footer
 }
 
 pub(crate) async fn cli(
@@ -62,17 +140,29 @@ pub(crate) async fn cli(
     input: &Value,
     requester: AgentRequester<'_>,
 ) -> Result<Value> {
-    decide(caller(state, requester)?)?;
     let action = match input["operation"].as_str() {
         Some("planeQuery") => "query",
         Some("planeShow") => "show",
+        Some("planeCreate") => "create",
+        Some("planeComment") => "comment",
         _ => bail!("unknown Plane operation"),
     };
+    let write = matches!(action, "create" | "comment");
+    let who = caller(state, requester)?;
+    if write {
+        decide_write(who)?;
+    } else {
+        decide(who)?;
+    }
     let mut query = input.clone();
     if let Some(object) = query.as_object_mut() {
-        for key in ["operation", "threadId", "fromThreadId"] {
+        for key in ["operation", "threadId", "fromThreadId", "footer"] {
             object.remove(key);
         }
+    }
+    if write {
+        // Only the credential says who asked, never the input.
+        query["footer"] = footer(state, requester);
     }
     state
         .run_builtin_device_action(PLANE_PLUGIN_ID, action, query)
@@ -107,6 +197,46 @@ mod tests {
             ..thread
         }));
         assert!(!ok(Caller::default()), "peers and outsiders");
+    }
+
+    #[test]
+    fn writes_need_their_own_switch_and_refuse_every_borrowed_thread() {
+        let ok = |c: Caller| decide_write(c).is_ok();
+        let thread = Caller {
+            thread: true,
+            create_allowed: true,
+            ..Caller::default()
+        };
+        assert!(ok(Caller {
+            owner: true,
+            ..Caller::default()
+        }));
+        assert!(ok(thread));
+        assert!(
+            !ok(Caller {
+                create_allowed: false,
+                allowed: true,
+                ..thread
+            }),
+            "the query switch does not allow writes"
+        );
+        for refused in [
+            Caller {
+                external: true,
+                ..thread
+            },
+            Caller {
+                profile: true,
+                ..thread
+            },
+            Caller {
+                sandbox: true,
+                ..thread
+            },
+            Caller::default(),
+        ] {
+            assert!(!ok(refused), "{refused:?}");
+        }
     }
 
     fn set_agent_query(state: &Supervisor, on: bool) {
@@ -178,5 +308,90 @@ mod tests {
             shared.starts_with("forbidden: Plane queries are not available to shared"),
             "{shared}"
         );
+    }
+
+    fn set(state: &Supervisor, key: &str, on: bool) {
+        let current = state.plugin_settings(PLANE_PLUGIN_ID).unwrap();
+        let mut values = current.values.clone();
+        values[key] = json!(on);
+        state
+            .save_plugin_settings(
+                PLANE_PLUGIN_ID,
+                pockymoe_runtime::plugins::PluginSettings {
+                    revision: current.revision,
+                    values,
+                },
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn creating_work_items_has_its_own_switch() {
+        let f = setup().await;
+        let s = &f.state;
+        let own = thread(s, &f.open).await;
+        let create = json!({"operation": "planeCreate", "project": "CLOUD", "title": "Crash",
+            "footer": {"threadTitle": "forged", "owner": "someone else"}});
+        let reached = |e: anyhow::Error| e.to_string().contains("Plane plugin is off");
+        // The owner reaches the plugin (off here); a thread needs the switch.
+        assert!(reached(cli(&f, None, create.clone()).await.unwrap_err()));
+        set(s, "agentQuery", true);
+        let refused = cli(&f, Some(&own), create.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.starts_with("forbidden: the owner has not let agents create Plane work items"),
+            "{refused}"
+        );
+        set(s, "agentCreate", true);
+        assert!(reached(
+            cli(&f, Some(&own), create.clone()).await.unwrap_err()
+        ));
+        assert!(reached(
+            cli(
+                &f,
+                Some(&own),
+                json!({"operation": "planeComment", "identifier": "CLOUD-1", "body": "hi"})
+            )
+            .await
+            .unwrap_err()
+        ));
+        let peer = crate::interaction::run_from_peer(s, create.clone())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            peer.starts_with("forbidden: creating Plane work items is only"),
+            "{peer}"
+        );
+        let guest = thread(s, &f.open).await;
+        s.db.with(|c| {
+            c.execute(
+                "INSERT INTO thread_turns(id,thread_id,status,ordinal,display_prompt,origin) VALUES('g2',?1,'completed',1,'hi','guest')",
+                [&guest],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let shared = cli(&f, Some(&guest), create).await.unwrap_err().to_string();
+        assert!(
+            shared.starts_with("forbidden: Plane writes are not available to shared"),
+            "{shared}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_footer_comes_from_the_credential() {
+        let f = setup().await;
+        let own = thread(&f.state, &f.open).await;
+        let footer = footer(&f.state, AgentRequester::Thread(&own));
+        assert!(footer["threadTitle"].is_string(), "{footer}");
+        assert!(
+            footer.get("threadUrl").is_none(),
+            "no Web origin known: {footer}"
+        );
+        let owner = super::footer(&f.state, AgentRequester::Owner);
+        assert!(owner.get("threadTitle").is_none(), "{owner}");
     }
 }

@@ -103,6 +103,81 @@ mod tests {
     }
 
     #[test]
+    fn plane_create_flags_become_the_operation_input() {
+        let file = std::env::temp_dir().join(format!("pockymoe-plane-{}.md", std::process::id()));
+        std::fs::write(&file, "## Steps\n1. open").unwrap();
+        let cli = Cli::try_parse_from([
+            "pockymoe",
+            "plane",
+            "create",
+            "--project",
+            "CLOUD",
+            "--title",
+            "Login fails",
+            "--description-file",
+            file.to_str().unwrap(),
+            "--assignee",
+            "me",
+            "--assignee",
+            "ada@example.com",
+            "--label",
+            "Bug",
+            "--priority",
+            "high",
+            "--state",
+            "Todo",
+            "--parent",
+            "CLOUD-12",
+            "--slack-ref",
+            "slack:T012:C034:1764800000.123456",
+        ])
+        .unwrap();
+        let Commands::Plane {
+            command: plane::PlaneCommand::Create(create),
+        } = cli.command
+        else {
+            panic!("expected plane create")
+        };
+        let input = create.input().unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(input["operation"], "planeCreate");
+        assert_eq!(input["description"], "## Steps\n1. open");
+        assert_eq!(input["descriptionFormat"], "markdown");
+        assert_eq!(
+            input["assignees"],
+            serde_json::json!(["me", "ada@example.com"])
+        );
+        assert_eq!(input["slackRef"], "slack:T012:C034:1764800000.123456");
+        assert!(input.get("allowDuplicate").is_none());
+        assert!(
+            input.get("footer").is_none(),
+            "the Supervisor writes the footer"
+        );
+        assert!(Cli::try_parse_from([
+            "pockymoe",
+            "plane",
+            "create",
+            "--project",
+            "C",
+            "--title",
+            "t",
+            "--allow-duplicate"
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "pockymoe",
+            "plane",
+            "comment",
+            "CLOUD-1",
+            "--body-file",
+            "-",
+            "--format",
+            "plain"
+        ])
+        .is_ok());
+    }
+
+    #[test]
     fn host_mode_flag_parses_for_all_startup_commands() {
         for args in [
             vec!["supervisor", "--host-mode", "hosted"],
@@ -653,8 +728,8 @@ enum Commands {
         #[command(subcommand)]
         command: models::ModelCommand,
     },
-    /// Read Plane work items from this device's Plane plugin, without its key.
-    #[command(after_long_help = r#"More: pockymoe guide plane"#)]
+    /// Read and create Plane work items through this device's Plane plugin, without its key.
+    #[command(after_long_help = r#"More: pockymoe guide plane, pockymoe guide slack-triage"#)]
     Plane {
         #[command(subcommand)]
         command: plane::PlaneCommand,

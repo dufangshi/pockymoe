@@ -76,3 +76,57 @@ fn query_prints_the_text_and_json_prints_the_structure() {
     assert_eq!(body["operation"], "planeShow");
     assert_eq!(body["identifier"], "cloud-1");
 }
+
+#[test]
+fn create_sends_the_description_file_and_prints_the_link() {
+    let answer = r#"{"text":"Created CLOUD-47: https://plane.example.com/acme/browse/CLOUD-47/","identifier":"CLOUD-47","url":"https://plane.example.com/acme/browse/CLOUD-47/","externalId":"T012:C034:1764800000.123456"}"#;
+    let dir = std::env::temp_dir().join(format!("pockymoe-plane-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("report.md");
+    std::fs::write(&file, "Steps:\n- open\n- crash").unwrap();
+    let (url, worker) = serve_once(answer);
+    let out = run(
+        &url,
+        &[
+            "plane",
+            "create",
+            "--project",
+            "CLOUD",
+            "--title",
+            "Login fails",
+            "--description-file",
+            file.to_str().unwrap(),
+            "--label",
+            "Bug",
+            "--slack-ref",
+            "slack:T012:C034:1764800000.123456",
+        ],
+    );
+    assert_eq!(
+        out.trim(),
+        "Created CLOUD-47: https://plane.example.com/acme/browse/CLOUD-47/"
+    );
+    let body: serde_json::Value = serde_json::from_str(&worker.join().unwrap()).unwrap();
+    assert_eq!(body["operation"], "planeCreate");
+    assert_eq!(body["description"], "Steps:\n- open\n- crash");
+    assert_eq!(body["slackRef"], "slack:T012:C034:1764800000.123456");
+
+    let (url, worker) = serve_once(answer);
+    let out = run(
+        &url,
+        &[
+            "plane",
+            "comment",
+            "CLOUD-47",
+            "--body-file",
+            file.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    let printed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(printed["identifier"], "CLOUD-47");
+    let body: serde_json::Value = serde_json::from_str(&worker.join().unwrap()).unwrap();
+    assert_eq!(body["operation"], "planeComment");
+    assert_eq!(body["bodyFormat"], "markdown");
+    let _ = std::fs::remove_dir_all(&dir);
+}
