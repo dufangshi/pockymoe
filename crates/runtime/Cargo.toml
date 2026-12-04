@@ -49,6 +49,9 @@ uuid.workspace = true
 walkdir.workspace = true
 which.workspace = true
 zip.workspace = true
+# Codex rollout trace payload shards (schema 3) are Zstandard streams read as
+# they grow. The C library is compiled with `cc`, like the bundled SQLite.
+zstd = { version = "0.13", default-features = false }
 tempfile = "3"
 sysinfo = { version = "=0.36.1", default-features = false, features = ["system", "component"] }
 csv = "1"

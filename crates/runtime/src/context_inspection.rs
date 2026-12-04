@@ -13,6 +13,10 @@ use std::{
     },
 };
 
+mod trace_cleanup;
+mod trace_v3;
+pub use trace_cleanup::sweep_traces;
+
 const SETTINGS_KEY: &str = "context-inspection-settings";
 pub struct InspectionState {
     enabled: AtomicBool,
@@ -421,6 +425,58 @@ struct ResponseOutput {
     tool_call_items: u64,
 }
 
+/// What `learn` needs from a response, so the response itself need not be
+/// kept: its totals and, per item it wrote, the id and readable size.
+#[derive(Default)]
+pub(crate) struct ResponseSummary {
+    input: Option<u64>,
+    total: Option<u64>,
+    output: u64,
+    reasoning: u64,
+    items: usize,
+    reasoning_items: u64,
+    blobs: Vec<(Box<str>, u64)>,
+    texts: Vec<(Option<Box<str>>, u64)>,
+    calls: Vec<(Option<Box<str>>, u64)>,
+}
+
+/// A tool definition's share of a request: its category, its tokens and, for
+/// a tool rather than a namespace header, the row listed under the category.
+#[derive(Clone)]
+pub(crate) struct ToolPart {
+    id: &'static str,
+    tokens: u64,
+    row: Option<Value>,
+}
+
+/// What one request input item adds to a breakdown. It is worked out once per
+/// item and keeps no text, so a trace that repeats the conversation in every
+/// request is counted once per item.
+#[derive(Clone, Default)]
+pub(crate) struct ItemSummary {
+    /// Categories with the tokens counted from the item.
+    adds: Vec<(&'static str, u64)>,
+    /// Tool definitions an `additional_tools` item carries.
+    tools: Vec<ToolPart>,
+    /// Media or an encrypted summary: tokens the item's text does not show.
+    uncounted: bool,
+    /// An item a response wrote: its id, and the category in which what that
+    /// response reported for it replaces the estimate.
+    produced: Option<(Box<str>, &'static str)>,
+}
+
+impl ItemSummary {
+    fn add(&mut self, id: &'static str, tokens: u64) {
+        if tokens == 0 {
+            return;
+        }
+        match self.adds.iter_mut().find(|(known, _)| *known == id) {
+            Some((_, sum)) => *sum += tokens,
+            None => self.adds.push((id, tokens)),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct CodexAnalyzer {
     cache: HashMap<[u8; 32], u64>,
@@ -433,46 +489,67 @@ impl CodexAnalyzer {
     /// reasoning item, because later requests carry those items encrypted, and
     /// the rest of its output is split between text and tool calls by their
     /// readable size.
+    #[cfg(test)]
     fn learn(&mut self, response: &Value) -> ResponseOutput {
+        let summary = self.summarize_response(response);
+        self.learn_summary(&summary)
+    }
+
+    /// What `learn_summary` needs from a response; counts text but keeps none.
+    pub(crate) fn summarize_response(&mut self, response: &Value) -> ResponseSummary {
         let usage = &response["token_usage"];
         let output = usage["output_tokens"].as_u64().unwrap_or(0);
-        let reasoning = usage["reasoning_output_tokens"]
-            .as_u64()
-            .unwrap_or(0)
-            .min(output);
         let items = response["output_items"]
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let mut result = ResponseOutput {
-            reasoning,
+        let mut summary = ResponseSummary {
+            input: usage["input_tokens"].as_u64(),
+            total: usage["total_tokens"].as_u64(),
+            output,
+            reasoning: usage["reasoning_output_tokens"]
+                .as_u64()
+                .unwrap_or(0)
+                .min(output),
+            items: items.len(),
             ..Default::default()
         };
-        // (id, readable size) of what the response wrote, by kind.
-        let mut blobs: Vec<(&str, u64)> = Vec::new();
-        let mut texts: Vec<(Option<&str>, u64)> = Vec::new();
-        let mut calls: Vec<(Option<&str>, u64)> = Vec::new();
+        let id = |item: &Value| item["id"].as_str().map(Box::from);
         for item in items {
             match item["type"].as_str().unwrap_or("") {
                 "reasoning" => {
-                    result.reasoning_items += 1;
-                    if let Some(id) = item["id"].as_str() {
+                    summary.reasoning_items += 1;
+                    if let Some(id) = id(item) {
                         let size = item["encrypted_content"].as_str().map_or(0, str::len) as u64;
-                        blobs.push((id, size.saturating_sub(REASONING_BLOB_BASE).max(1)));
+                        summary
+                            .blobs
+                            .push((id, size.saturating_sub(REASONING_BLOB_BASE).max(1)));
                     }
                 }
                 "message" | "agent_message" => {
-                    result.message_items += 1;
-                    texts.push((item["id"].as_str(), self.content_tokens(&item["content"])));
+                    let size = self.content_tokens(&item["content"]);
+                    summary.texts.push((id(item), size));
                 }
                 "custom_tool_call" | "function_call" => {
-                    result.tool_call_items += 1;
-                    calls.push((item["id"].as_str(), self.call_tokens(item)));
+                    let size = self.call_tokens(item);
+                    summary.calls.push((id(item), size));
                 }
                 _ => {}
             }
         }
-        if self.produced.len() + items.len() > 16384 {
+        summary
+    }
+
+    fn learn_summary(&mut self, response: &ResponseSummary) -> ResponseOutput {
+        let (output, reasoning) = (response.output, response.reasoning);
+        let mut result = ResponseOutput {
+            reasoning,
+            reasoning_items: response.reasoning_items,
+            message_items: response.texts.len() as u64,
+            tool_call_items: response.calls.len() as u64,
+            ..Default::default()
+        };
+        if self.produced.len() + response.items > 16384 {
             self.produced.clear();
         }
         // Each item gets its share of the provider's count, the last one the rest.
@@ -491,33 +568,32 @@ impl CodexAnalyzer {
                 }
             }
         };
-        let blobs: Vec<(Option<&str>, u64)> = blobs
-            .into_iter()
-            .map(|(id, size)| (Some(id), size))
+        fn borrow(parts: &[(Option<Box<str>>, u64)]) -> Vec<(Option<&str>, u64)> {
+            parts
+                .iter()
+                .map(|(id, size)| (id.as_deref(), *size))
+                .collect()
+        }
+        let blobs: Vec<(Option<&str>, u64)> = response
+            .blobs
+            .iter()
+            .map(|(id, size)| (Some(&**id), *size))
             .collect();
         share(&blobs, reasoning);
         let visible = output - reasoning;
-        let text: u64 = texts.iter().map(|(_, size)| size).sum();
-        let call: u64 = calls.iter().map(|(_, size)| size).sum();
-        result.tool_calls = if calls.is_empty() {
+        let text: u64 = response.texts.iter().map(|(_, size)| size).sum();
+        let call: u64 = response.calls.iter().map(|(_, size)| size).sum();
+        result.tool_calls = if response.calls.is_empty() {
             0
-        } else if texts.is_empty() {
+        } else if response.texts.is_empty() {
             visible
         } else {
             (visible as u128 * call.max(1) as u128 / (text.max(1) + call.max(1)) as u128) as u64
         };
         result.messages = visible - result.tool_calls;
-        share(&texts, result.messages);
-        share(&calls, result.tool_calls);
+        share(&borrow(&response.texts), result.messages);
+        share(&borrow(&response.calls), result.tool_calls);
         result
-    }
-
-    /// What the provider counted for an item of an observed response.
-    fn known(&self, item: &Value) -> Option<u64> {
-        item["id"]
-            .as_str()
-            .and_then(|id| self.produced.get(id))
-            .copied()
     }
 
     /// A tool call as the model wrote it: the tool's name and its input.
@@ -554,13 +630,7 @@ impl CodexAnalyzer {
         }
     }
 
-    fn tool(
-        &mut self,
-        tool: &Value,
-        mcp: bool,
-        totals: &mut BTreeMap<String, u64>,
-        groups: &mut BTreeMap<String, Vec<Value>>,
-    ) {
+    fn tool(&mut self, tool: &Value, mcp: bool, parts: &mut Vec<ToolPart>) {
         let name = tool["name"]
             .as_str()
             .or(tool["type"].as_str())
@@ -570,9 +640,14 @@ impl CodexAnalyzer {
             let mut header = tool.clone();
             header.as_object_mut().unwrap().remove("tools");
             let id = if mcp { "mcp_tools" } else { "system_tools" };
-            *totals.entry(id.into()).or_default() += self.count(&header.to_string());
+            let tokens = self.count(&header.to_string());
+            parts.push(ToolPart {
+                id,
+                tokens,
+                row: None,
+            });
             for child in children {
-                self.tool(child, mcp, totals, groups);
+                self.tool(child, mcp, parts);
             }
             return;
         }
@@ -584,12 +659,22 @@ impl CodexAnalyzer {
             (false, false) => "system_tools",
         };
         let tokens = self.count(&tool.to_string());
-        *totals.entry(id.into()).or_default() += tokens;
-        groups
-            .entry(id.into())
-            .or_default()
-            .push(json!({"name":name,"tokens":tokens,"loaded":!deferred}));
+        parts.push(ToolPart {
+            id,
+            tokens,
+            row: Some(json!({"name":name,"tokens":tokens,"loaded":!deferred})),
+        });
     }
+
+    /// The tool definitions a request (or a prepared prompt) lists itself.
+    pub(crate) fn request_tools(&mut self, request: &Value) -> Vec<ToolPart> {
+        let mut parts = Vec::new();
+        for tool in request["tools"].as_array().into_iter().flatten() {
+            self.tool(tool, false, &mut parts);
+        }
+        parts
+    }
+
     fn count(&mut self, text: &str) -> u64 {
         let key: [u8; 32] = Sha256::digest(text.as_bytes()).into();
         if let Some(v) = self.cache.get(&key) {
@@ -603,130 +688,161 @@ impl CodexAnalyzer {
         self.cache.insert(key, tokens);
         tokens
     }
+
+    /// What one request input item adds, before what any response reported.
+    pub(crate) fn summarize(&mut self, item: &Value) -> ItemSummary {
+        let mut summary = ItemSummary::default();
+        let produced = |category| item["id"].as_str().map(|id| (Box::from(id), category));
+        match item["type"].as_str().unwrap_or("") {
+            "additional_tools" => {
+                for tool in item["tools"].as_array().into_iter().flatten() {
+                    self.tool(tool, false, &mut summary.tools);
+                }
+            }
+            "message" => {
+                if item["role"] == "assistant" {
+                    summary.produced = produced("assistant_messages");
+                }
+                let parts = item["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                summary.uncounted = has_media(&item["content"]);
+                // Once per message the client wrote, on its first counted part.
+                let mut framing = if item["role"] == "assistant" {
+                    0
+                } else {
+                    MESSAGE_FRAMING
+                };
+                for part in parts {
+                    let cat = match part["text"].as_str() {
+                        Some(t) if t.starts_with("<skills_instructions>") => "skills",
+                        Some(t) if t.contains("<INSTRUCTIONS>") && t.len() < 64000 => {
+                            "memory_files"
+                        }
+                        _ if matches!(item["role"].as_str(), Some("developer" | "system")) => {
+                            "system_prompt"
+                        }
+                        // What the harness puts in the user's voice: environment
+                        // context, reminders, aborted-turn notes.
+                        Some(t) if item["role"] == "user" && injected_block(t) => "injected",
+                        _ => match item["role"].as_str() {
+                            Some("user") => "user_messages",
+                            Some("assistant") => "assistant_messages",
+                            _ => "messages",
+                        },
+                    };
+                    let tokens = self.content_tokens(part);
+                    if tokens > 0 {
+                        summary.add(cat, tokens + std::mem::take(&mut framing));
+                    }
+                }
+            }
+            "reasoning" if item["encrypted_content"].is_string() => {
+                // The model reads its reasoning back, not the summary shown
+                // to people: use what the response reported for this item,
+                // or the size of the encrypted text when that was not seen.
+                summary.produced = produced("reasoning");
+                let size = item["encrypted_content"].as_str().map_or(0, str::len) as u64;
+                summary.add(
+                    "reasoning",
+                    size.saturating_sub(REASONING_BLOB_BASE) / REASONING_BLOB_CHARS_PER_TOKEN,
+                );
+            }
+            kind @ ("reasoning" | "compaction" | "context_compaction") => {
+                // Only visible summaries/content count; content_tokens skips
+                // encrypted_content and raw media recursively.
+                let tokens = item
+                    .get("summary")
+                    .map(|value| self.content_tokens(value))
+                    .unwrap_or_default()
+                    .saturating_add(
+                        item.get("content")
+                            .map(|value| self.content_tokens(value))
+                            .unwrap_or_default(),
+                    );
+                summary.uncounted = item["encrypted_content"].is_string();
+                // A compaction summary stands in for the history it replaced.
+                summary.add(
+                    if kind == "reasoning" {
+                        "reasoning"
+                    } else {
+                        "injected"
+                    },
+                    tokens,
+                );
+            }
+            "custom_tool_call" | "function_call" => {
+                summary.produced = produced("tool_calls");
+                let tokens = self.call_tokens(item);
+                summary.add("tool_calls", tokens);
+            }
+            "custom_tool_call_output" | "function_call_output" => {
+                summary.uncounted = has_media(&item["output"]);
+                let tokens = item
+                    .get("output")
+                    .map(|value| self.content_tokens(value))
+                    .unwrap_or_default();
+                summary.add("tool_results", tokens + TOOL_OUTPUT_FRAMING);
+            }
+            "agent_message" => {
+                let tokens = self.content_tokens(&item["content"]);
+                summary.add("assistant_messages", tokens);
+            }
+            _ => {}
+        }
+        summary
+    }
+
     pub(crate) fn analyze(&mut self, request: &Value, window: u64, model: &str) -> Option<Value> {
         // Incremental transport requires a logical-window reconstruction. Never display a delta as the full window.
         if request["previous_response_id"].is_string() {
             return None;
         }
-        let mut totals: BTreeMap<String, u64> = BTreeMap::new();
-        let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        let tools = self.request_tools(request);
+        let items: Vec<ItemSummary> = request["input"]
+            .as_array()?
+            .iter()
+            .map(|item| self.summarize(item))
+            .collect();
+        Some(self.compose(&tools, &items, window, model))
+    }
+
+    /// A request's breakdown from its tool definitions and its items' summaries.
+    pub(crate) fn compose<'a>(
+        &self,
+        tools: &[ToolPart],
+        items: impl IntoIterator<Item = &'a ItemSummary>,
+        window: u64,
+        model: &str,
+    ) -> Value {
+        let mut totals: BTreeMap<&'static str, u64> = BTreeMap::new();
+        let mut groups: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
         // How many request items each conversation category holds.
         let mut counts: BTreeMap<&'static str, u64> = BTreeMap::new();
         // Media and encrypted summaries hold tokens no request text shows.
         let mut uncounted = false;
-        for tool in request["tools"].as_array().into_iter().flatten() {
-            self.tool(tool, false, &mut totals, &mut groups);
-        }
-        for item in request["input"].as_array()? {
-            let mut seen: Vec<&'static str> = Vec::new();
-            let mut add = |totals: &mut BTreeMap<String, u64>, id: &'static str, tokens: u64| {
-                if tokens > 0 {
-                    *totals.entry(id.into()).or_default() += tokens;
-                    if !seen.contains(&id) {
-                        seen.push(id);
-                    }
+        let mut add_tools = |parts: &[ToolPart], totals: &mut BTreeMap<&'static str, u64>| {
+            for part in parts {
+                *totals.entry(part.id).or_default() += part.tokens;
+                if let Some(row) = &part.row {
+                    groups.entry(part.id).or_default().push(row.clone());
+                }
+            }
+        };
+        add_tools(tools, &mut totals);
+        for item in items {
+            add_tools(&item.tools, &mut totals);
+            // What the provider reported for an item it wrote replaces the estimate.
+            let known = item.produced.as_ref().and_then(|(id, category)| {
+                self.produced.get(&**id).map(|tokens| (*category, *tokens))
+            });
+            let adds = match &known {
+                Some(known) => std::slice::from_ref(known),
+                None => {
+                    uncounted |= item.uncounted;
+                    item.adds.as_slice()
                 }
             };
-            match item["type"].as_str().unwrap_or("") {
-                "additional_tools" => {
-                    for tool in item["tools"].as_array().into_iter().flatten() {
-                        self.tool(tool, false, &mut totals, &mut groups);
-                    }
-                }
-                "message" if item["role"] == "assistant" && self.known(item).is_some() => {
-                    let tokens = self.known(item).unwrap_or(0);
-                    add(&mut totals, "assistant_messages", tokens);
-                }
-                "message" => {
-                    let parts = item["content"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-                    uncounted |= has_media(&item["content"]);
-                    // Once per message the client wrote, on its first counted part.
-                    let mut framing = if item["role"] == "assistant" {
-                        0
-                    } else {
-                        MESSAGE_FRAMING
-                    };
-                    for part in parts {
-                        let cat = match part["text"].as_str() {
-                            Some(t) if t.starts_with("<skills_instructions>") => "skills",
-                            Some(t) if t.contains("<INSTRUCTIONS>") && t.len() < 64000 => {
-                                "memory_files"
-                            }
-                            _ if matches!(item["role"].as_str(), Some("developer" | "system")) => {
-                                "system_prompt"
-                            }
-                            // What the harness puts in the user's voice: environment
-                            // context, reminders, aborted-turn notes.
-                            Some(t) if item["role"] == "user" && injected_block(t) => "injected",
-                            _ => match item["role"].as_str() {
-                                Some("user") => "user_messages",
-                                Some("assistant") => "assistant_messages",
-                                _ => "messages",
-                            },
-                        };
-                        let tokens = self.content_tokens(part);
-                        if tokens > 0 {
-                            add(&mut totals, cat, tokens + std::mem::take(&mut framing));
-                        }
-                    }
-                }
-                "reasoning" if item["encrypted_content"].is_string() => {
-                    // The model reads its reasoning back, not the summary shown
-                    // to people: use what the response reported for this item,
-                    // or the size of the encrypted text when that was not seen.
-                    let known = self.known(item);
-                    let tokens = known.unwrap_or_else(|| {
-                        let size = item["encrypted_content"].as_str().map_or(0, str::len) as u64;
-                        size.saturating_sub(REASONING_BLOB_BASE) / REASONING_BLOB_CHARS_PER_TOKEN
-                    });
-                    add(&mut totals, "reasoning", tokens);
-                }
-                kind @ ("reasoning" | "compaction" | "context_compaction") => {
-                    // Only visible summaries/content count; content_tokens skips
-                    // encrypted_content and raw media recursively.
-                    let tokens = item
-                        .get("summary")
-                        .map(|value| self.content_tokens(value))
-                        .unwrap_or_default()
-                        .saturating_add(
-                            item.get("content")
-                                .map(|value| self.content_tokens(value))
-                                .unwrap_or_default(),
-                        );
-                    uncounted |= item["encrypted_content"].is_string();
-                    // A compaction summary stands in for the history it replaced.
-                    add(
-                        &mut totals,
-                        if kind == "reasoning" {
-                            "reasoning"
-                        } else {
-                            "injected"
-                        },
-                        tokens,
-                    );
-                }
-                "custom_tool_call" | "function_call" => {
-                    let tokens = match self.known(item) {
-                        Some(tokens) => tokens,
-                        None => self.call_tokens(item),
-                    };
-                    add(&mut totals, "tool_calls", tokens);
-                }
-                "custom_tool_call_output" | "function_call_output" => {
-                    uncounted |= has_media(&item["output"]);
-                    let tokens = item
-                        .get("output")
-                        .map(|value| self.content_tokens(value))
-                        .unwrap_or_default();
-                    add(&mut totals, "tool_results", tokens + TOOL_OUTPUT_FRAMING);
-                }
-                "agent_message" => {
-                    let tokens = self.content_tokens(&item["content"]);
-                    add(&mut totals, "assistant_messages", tokens);
-                }
-                _ => {}
-            }
-            for id in seen {
+            for (id, tokens) in adds.iter().filter(|(_, tokens)| *tokens > 0) {
+                *totals.entry(id).or_default() += tokens;
                 *counts.entry(id).or_default() += 1;
             }
         }
@@ -740,7 +856,7 @@ impl CodexAnalyzer {
             .into_iter()
             .map(|(id, tokens)| {
                 let mut category = json!({"kind":if id.ends_with("_deferred"){"deferred"}else{"used"},"id":id,"tokens":tokens,"precision":"estimated"});
-                if let Some(count) = counts.get(id.as_str()) {
+                if let Some(count) = counts.get(id) {
                     category["count"] = json!(count);
                 }
                 category
@@ -748,11 +864,9 @@ impl CodexAnalyzer {
             .collect();
         categories
             .push(json!({"id":"free_space","kind":"free","tokens":window.saturating_sub(used)}));
-        Some(
-            json!({"provider":"codex","model":model,"source":"codexTrace","precision":"estimated","usedTokens":used,
+        json!({"provider":"codex","model":model,"source":"codexTrace","precision":"estimated","usedTokens":used,
             "windowTokens":window,"updatedAt":now_rfc3339(),"categories":categories,"groups":groups.into_iter().map(|(id,items)|json!({"id":id,"items":items})).collect::<Vec<_>>(),
-            "estimatedInputTokens":estimated,"uncountedContent":uncounted}),
-        )
+            "estimatedInputTokens":estimated,"uncountedContent":uncounted})
     }
 }
 
@@ -768,6 +882,49 @@ const TRACE_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 struct TraceFile {
     path: PathBuf,
     offset: u64,
+    format: TraceFormat,
+}
+
+/// How a bundle stores its payloads, from its manifest's `schema_version`.
+enum TraceFormat {
+    /// Not yet read.
+    Unknown,
+    /// No version, or 1-2: one JSON file per payload, named by `path`.
+    Files,
+    /// 3: numbered Zstandard shards of records.
+    Shards(Box<trace_v3::Bundle>),
+    /// A later version this build cannot read; logged once and skipped.
+    Unsupported,
+}
+
+/// The payload layout of the bundle holding `trace`, from its manifest or,
+/// without one, from its first event.
+fn trace_format(trace: &Path) -> TraceFormat {
+    use std::io::BufRead;
+    let dir = trace.parent().unwrap_or(Path::new("."));
+    let version = std::fs::read(dir.join("manifest.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .or_else(|| {
+            let mut line = String::new();
+            std::io::BufReader::new(std::fs::File::open(trace).ok()?)
+                .read_line(&mut line)
+                .ok()?;
+            serde_json::from_str::<Value>(&line).ok()
+        })
+        .and_then(|value| value["schema_version"].as_u64());
+    match version {
+        None | Some(0..=2) => TraceFormat::Files,
+        Some(3) => TraceFormat::Shards(Box::new(trace_v3::Bundle::new(dir))),
+        Some(version) => {
+            tracing::warn!(
+                version,
+                bundle = %dir.display(),
+                "Codex trace schema is not supported by this Supervisor; context inspection is unavailable for this Codex session until Pockymoe is updated"
+            );
+            TraceFormat::Unsupported
+        }
+    }
 }
 
 /// The directories a `trace.jsonl` can appear in (the root and the bundle
@@ -818,6 +975,7 @@ fn shared_overhead() -> &'static std::sync::Mutex<HashMap<String, u64>> {
 }
 impl CodexTraceReader {
     pub fn new(root: PathBuf, session: String) -> Self {
+        trace_cleanup::register(&root);
         Self {
             root,
             session,
@@ -890,12 +1048,13 @@ impl CodexTraceReader {
         let mut known = std::mem::take(&mut self.traces);
         self.traces = found
             .into_iter()
-            .map(|path| {
-                let offset = known
-                    .iter()
-                    .position(|t| t.path == path)
-                    .map_or(0, |i| known.swap_remove(i).offset);
-                TraceFile { path, offset }
+            .map(|path| match known.iter().position(|t| t.path == path) {
+                Some(i) => known.swap_remove(i),
+                None => TraceFile {
+                    path,
+                    offset: 0,
+                    format: TraceFormat::Unknown,
+                },
             })
             .collect();
         let now = std::time::SystemTime::now();
@@ -910,178 +1069,268 @@ impl CodexTraceReader {
         });
     }
     pub fn poll(&mut self) -> Vec<Value> {
-        use std::io::{BufRead, BufReader, Seek, SeekFrom};
         let mut out = Vec::new();
         self.refresh_traces();
+        // Shards are deleted only while no other reader shares this root.
+        let sole = trace_cleanup::readers(&self.root) <= 1;
         let mut traces = std::mem::take(&mut self.traces);
         for trace in &mut traces {
-            let path = trace.path.as_path();
             let offset = trace.offset;
+            if let TraceFormat::Shards(bundle) = &mut trace.format {
+                if bundle.has_finished() {
+                    bundle.remove_finished(sole);
+                }
+            }
             // Nothing was appended since the last read: do not open the file.
-            if !std::fs::metadata(path).is_ok_and(|m| m.len() > offset) {
+            if !std::fs::metadata(&trace.path).is_ok_and(|m| m.len() > offset) {
                 continue;
             }
-            #[cfg(test)]
-            {
-                self.opened += 1;
+            if matches!(trace.format, TraceFormat::Unknown) {
+                trace.format = trace_format(&trace.path);
             }
-            let Ok(mut file) = std::fs::File::open(path) else {
+            let position = match &mut trace.format {
+                TraceFormat::Unsupported | TraceFormat::Unknown => continue,
+                TraceFormat::Files => {
+                    let dir = trace.path.parent().unwrap().to_path_buf();
+                    self.read_lines(&trace.path, offset, |reader, event| {
+                        reader.file_event(&dir, &event, &mut out)
+                    })
+                }
+                TraceFormat::Shards(bundle) => {
+                    let mut actions = Vec::new();
+                    let session = self.session.clone();
+                    let position = self.read_lines(&trace.path, offset, |_, event| {
+                        bundle.note(&event, &session, &mut actions)
+                    });
+                    bundle.advance(&mut self.analyzer, sole);
+                    for action in actions {
+                        self.shard_action(bundle, action, &mut out);
+                    }
+                    bundle.settle();
+                    position
+                }
+            };
+            let Some(position) = position else {
                 continue;
             };
-            if file.seek(SeekFrom::Start(offset)).is_err() {
-                continue;
-            }
-            let mut reader = BufReader::new(file);
-            let mut position = offset;
-            loop {
-                let mut line = String::new();
-                let Ok(n) = reader.read_line(&mut line) else {
-                    break;
-                };
-                if n == 0 || !line.ends_with('\n') {
-                    break;
-                }
-                position += n as u64;
-                let Ok(event) = serde_json::from_str::<Value>(&line) else {
-                    continue;
-                };
-                let payload = &event["payload"];
-                if payload["type"] == "inference_started" {
-                    tracing::debug!(session=%self.session,native=?payload["thread_id"],"Context request observed");
-                }
-                if payload["type"] == "compaction_installed"
-                    && event["thread_id"].as_str() == Some(self.session.as_str())
-                {
-                    self.latest = None;
-                    self.reported = None;
-                }
-                if payload["type"] == "inference_completed"
-                    && event["thread_id"].as_str() == Some(self.session.as_str())
-                {
-                    if let (Some(call), Some(relative)) = (
-                        payload["inference_call_id"].as_str(),
-                        payload
-                            .pointer("/response_payload/path")
-                            .and_then(Value::as_str),
-                    ) {
-                        let relative = Path::new(relative);
-                        if relative
-                            .components()
-                            .all(|c| matches!(c, std::path::Component::Normal(_)))
-                        {
-                            let response_path = path.parent().unwrap().join(relative);
-                            if let Some(response) = std::fs::metadata(&response_path)
-                                .ok()
-                                .filter(|m| m.len() <= 16 * 1024 * 1024)
-                                .and_then(|_| std::fs::read(&response_path).ok())
-                                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                            {
-                                if !self.latest.as_ref().is_some_and(|s| s["requestId"] == call) {
-                                    // Its request was not readable as a whole window; the
-                                    // reasoning it produced still returns in later requests.
-                                    self.analyzer.learn(&response);
-                                }
-                                if self.latest.as_ref().is_some_and(|s| s["requestId"] == call) {
-                                    if let (Some(input), Some(total)) = (
-                                        response
-                                            .pointer("/token_usage/input_tokens")
-                                            .and_then(Value::as_u64),
-                                        response
-                                            .pointer("/token_usage/total_tokens")
-                                            .and_then(Value::as_u64),
-                                    ) {
-                                        let output = self.analyzer.learn(&response);
-                                        self.reported = Some(Reported {
-                                            call: call.into(),
-                                            input,
-                                            total,
-                                            output,
-                                        });
-                                        if let Some(snapshot) = self.latest.as_mut() {
-                                            snapshot["updatedAt"] = json!(now_rfc3339());
-                                        }
-                                        if let Some(snapshot) = self.calibrated_snapshot() {
-                                            out.push(snapshot);
-                                        }
-                                    }
-                                }
-                            }
-                            let _ = std::fs::remove_file(response_path);
-                        }
-                    }
-                }
-                if payload["type"] != "inference_started"
-                    || payload["thread_id"].as_str() != Some(self.session.as_str())
-                {
-                    // Discard diagnostic tool/output payloads after their event becomes durable.
-                    for value in payload.as_object().into_iter().flat_map(|m| m.values()) {
-                        if value["raw_payload_id"].is_string() {
-                            if let Some(relative) =
-                                value["path"].as_str().map(Path::new).filter(|p| {
-                                    p.starts_with("payloads")
-                                        && p.components()
-                                            .all(|c| matches!(c, std::path::Component::Normal(_)))
-                                })
-                            {
-                                let _ = std::fs::remove_file(path.parent().unwrap().join(relative));
-                            }
-                        }
-                    }
-                    continue;
-                }
-                // Every request invalidates correlation with the preceding
-                // response, including deltas, unreadable/oversized payloads
-                // and failed calls. None may revive an old calibrated reading.
-                self.latest = None;
-                self.reported = None;
-                let Some(relative) = payload
-                    .pointer("/request_payload/path")
-                    .and_then(Value::as_str)
-                else {
-                    continue;
-                };
-                let relative = Path::new(relative);
-                if relative
-                    .components()
-                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
-                {
-                    continue;
-                }
-                let request_path = path.parent().unwrap().join(relative);
-                let request = std::fs::metadata(&request_path)
-                    .ok()
-                    .filter(|m| m.len() <= 16 * 1024 * 1024)
-                    .and_then(|_| std::fs::read(&request_path).ok())
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-                if let Some(request) = request {
-                    let window = self
-                        .context
-                        .as_ref()
-                        .and_then(|v| v["modelContextWindow"].as_u64())
-                        .unwrap_or(0);
-                    if let Some(mut snapshot) = self.analyzer.analyze(
-                        &request,
-                        window,
-                        payload["model"].as_str().unwrap_or(""),
-                    ) {
-                        snapshot["turnId"] = payload["codex_turn_id"].clone();
-                        snapshot["requestId"] = payload["inference_call_id"].clone();
-                        self.latest = Some(snapshot);
-                        // Do not publish this pre-response estimate. Codex can
-                        // report a very different native input total after the
-                        // request completes; publishing both values makes the
-                        // UI oscillate between two context readings. The
-                        // calibrated snapshot below is the first visible one.
-                    }
-                }
-                // Requests contain private context and are unnecessary after aggregation.
-                let _ = std::fs::remove_file(request_path);
-            }
             self.progress += position - offset;
             trace.offset = position;
         }
         self.traces = traces;
         out
+    }
+
+    /// Hands each complete line appended after `offset` to `event`; returns
+    /// where the complete lines end.
+    fn read_lines(
+        &mut self,
+        path: &Path,
+        offset: u64,
+        mut event: impl FnMut(&mut Self, Value),
+    ) -> Option<u64> {
+        use std::io::{BufRead, BufReader, Seek, SeekFrom};
+        #[cfg(test)]
+        {
+            self.opened += 1;
+        }
+        let mut file = std::fs::File::open(path).ok()?;
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut reader = BufReader::new(file);
+        let mut position = offset;
+        loop {
+            let mut line = String::new();
+            let Ok(n) = reader.read_line(&mut line) else {
+                break;
+            };
+            if n == 0 || !line.ends_with('\n') {
+                break;
+            }
+            position += n as u64;
+            if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if value["payload"]["type"] == "inference_started" {
+                    tracing::debug!(session=%self.session,native=?value["payload"]["thread_id"],"Context request observed");
+                }
+                event(self, value);
+            }
+        }
+        Some(position)
+    }
+
+    /// An event of a trace whose payloads are files (schema 2 and earlier).
+    fn file_event(&mut self, dir: &Path, event: &Value, out: &mut Vec<Value>) {
+        let payload = &event["payload"];
+        if payload["type"] == "compaction_installed"
+            && event["thread_id"].as_str() == Some(self.session.as_str())
+        {
+            self.latest = None;
+            self.reported = None;
+        }
+        if payload["type"] == "inference_completed"
+            && event["thread_id"].as_str() == Some(self.session.as_str())
+        {
+            if let (Some(call), Some(relative)) = (
+                payload["inference_call_id"].as_str(),
+                payload
+                    .pointer("/response_payload/path")
+                    .and_then(Value::as_str),
+            ) {
+                let relative = Path::new(relative);
+                if relative
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                {
+                    let response_path = dir.join(relative);
+                    if let Some(response) = std::fs::metadata(&response_path)
+                        .ok()
+                        .filter(|m| m.len() <= 16 * 1024 * 1024)
+                        .and_then(|_| std::fs::read(&response_path).ok())
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    {
+                        let summary = self.analyzer.summarize_response(&response);
+                        self.complete(call, summary, out);
+                    }
+                    let _ = std::fs::remove_file(response_path);
+                }
+            }
+        }
+        if payload["type"] != "inference_started"
+            || payload["thread_id"].as_str() != Some(self.session.as_str())
+        {
+            // Discard diagnostic tool/output payloads after their event becomes durable.
+            for value in payload.as_object().into_iter().flat_map(|m| m.values()) {
+                if value["raw_payload_id"].is_string() {
+                    if let Some(relative) = value["path"].as_str().map(Path::new).filter(|p| {
+                        p.starts_with("payloads")
+                            && p.components()
+                                .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    }) {
+                        let _ = std::fs::remove_file(dir.join(relative));
+                    }
+                }
+            }
+            return;
+        }
+        // Every request invalidates correlation with the preceding
+        // response, including deltas, unreadable/oversized payloads
+        // and failed calls. None may revive an old calibrated reading.
+        self.latest = None;
+        self.reported = None;
+        let Some(relative) = payload
+            .pointer("/request_payload/path")
+            .and_then(Value::as_str)
+        else {
+            return;
+        };
+        let relative = Path::new(relative);
+        if relative
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return;
+        }
+        let request_path = dir.join(relative);
+        let request = std::fs::metadata(&request_path)
+            .ok()
+            .filter(|m| m.len() <= 16 * 1024 * 1024)
+            .and_then(|_| std::fs::read(&request_path).ok())
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        if let Some(request) = request {
+            let window = self.window();
+            if let Some(snapshot) =
+                self.analyzer
+                    .analyze(&request, window, payload["model"].as_str().unwrap_or(""))
+            {
+                self.started(snapshot, payload);
+            }
+        }
+        // Requests contain private context and are unnecessary after aggregation.
+        let _ = std::fs::remove_file(request_path);
+    }
+
+    /// An event of a sharded trace (schema 3), its records already decoded.
+    fn shard_action(
+        &mut self,
+        bundle: &mut trace_v3::Bundle,
+        action: trace_v3::Action,
+        out: &mut Vec<Value>,
+    ) {
+        match action {
+            trace_v3::Action::Reset => {
+                self.latest = None;
+                self.reported = None;
+            }
+            trace_v3::Action::Started {
+                call,
+                turn,
+                model,
+                prompt,
+                parts,
+            } => {
+                // As with file payloads: every request ends the correlation
+                // with the response before it, readable or not.
+                self.latest = None;
+                self.reported = None;
+                // The prepared prompt is the whole window even when the
+                // transport sends a delta after `previous_response_id`.
+                if let Some((tools, items)) = bundle.request(prompt, &parts) {
+                    let window = self.window();
+                    let snapshot = self.analyzer.compose(&tools, items, window, &model);
+                    self.started(
+                        snapshot,
+                        &json!({"codex_turn_id":turn,"inference_call_id":call}),
+                    );
+                }
+            }
+            trace_v3::Action::Completed { call, response } => {
+                if let Some(summary) = bundle.response(response) {
+                    self.complete(&call, summary, out);
+                }
+            }
+        }
+    }
+
+    fn window(&self) -> u64 {
+        self.context
+            .as_ref()
+            .and_then(|v| v["modelContextWindow"].as_u64())
+            .unwrap_or(0)
+    }
+
+    /// Keeps a request's breakdown until its response is correlated.
+    fn started(&mut self, mut snapshot: Value, payload: &Value) {
+        snapshot["turnId"] = payload["codex_turn_id"].clone();
+        snapshot["requestId"] = payload["inference_call_id"].clone();
+        self.latest = Some(snapshot);
+        // Do not publish this pre-response estimate. Codex can
+        // report a very different native input total after the
+        // request completes; publishing both values makes the
+        // UI oscillate between two context readings. The
+        // calibrated snapshot below is the first visible one.
+    }
+
+    /// A response: learned in any case, and calibrating the request it answers.
+    fn complete(&mut self, call: &str, response: ResponseSummary, out: &mut Vec<Value>) {
+        if !self.latest.as_ref().is_some_and(|s| s["requestId"] == call) {
+            // Its request was not readable as a whole window; the
+            // reasoning it produced still returns in later requests.
+            self.analyzer.learn_summary(&response);
+            return;
+        }
+        if let (Some(input), Some(total)) = (response.input, response.total) {
+            let output = self.analyzer.learn_summary(&response);
+            self.reported = Some(Reported {
+                call: call.into(),
+                input,
+                total,
+                output,
+            });
+            if let Some(snapshot) = self.latest.as_mut() {
+                snapshot["updatedAt"] = json!(now_rfc3339());
+            }
+            if let Some(snapshot) = self.calibrated_snapshot() {
+                out.push(snapshot);
+            }
+        }
     }
     /// The analysed request with the provider's totals: the response's output is
     /// added by kind, and the part of the input no request text accounts for is
@@ -1177,6 +1426,12 @@ impl CodexTraceReader {
             return None;
         }
         self.calibrated_snapshot()
+    }
+}
+
+impl Drop for CodexTraceReader {
+    fn drop(&mut self) {
+        trace_cleanup::unregister(&self.root);
     }
 }
 

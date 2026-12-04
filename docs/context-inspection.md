@@ -136,8 +136,10 @@ instead of being left unattributed:
   files and encrypted compaction summaries, whose tokens cannot be counted
   locally. It is never distributed across categories.
 
-The collector accepts complete request inputs. Incremental WebSocket requests
-that reference `previous_response_id` are not treated as complete windows;
+The collector accepts complete request inputs. In a schema 3 trace (below) each
+request is read from Codex's prepared prompt, which is the whole input even when
+the transport sends only a delta after `previous_response_id`. In older traces
+such incremental WebSocket requests are not treated as complete windows, and
 ordinary native occupancy remains the fallback. A new session may wait for its
 first native window reading before detailed counts become available. Compaction
 and model transitions may require a new observation before classifications are
@@ -173,10 +175,51 @@ The automatic-compaction marker follows the native configuration, including an
 exact provider/model threshold override when present.
 
 Only counts, names and provider-supplied metadata are exposed through HTTP and
-WebSocket events. Raw Codex payloads stay in a private local trace directory,
-are removed after aggregation, and the owned trace directory is removed when
-its process is released. Request payloads above 16MiB are not parsed. Inspection
-is diagnostic: inability to obtain it does not fail a prompt.
+WebSocket events. Raw Codex payloads stay in a private local trace directory
+(`<database>.context-inspection/traces/<uuid>`, one per Codex process), are
+removed after aggregation, and the owned trace directory is removed when its
+process is released. A payload above 16 MiB is not parsed; a request that
+holds one gets no composition. Inspection is diagnostic: inability to obtain it
+does not fail a prompt.
+
+### Codex trace formats and disk use
+
+The trace's `manifest.json` (or, without one, its first event) gives its
+`schema_version`:
+
+- **2 and earlier**: one JSON file per payload. Request and response files are
+  deleted once read, other payload files once their event is read.
+- **3** (codex-cli 0.172 and later): numbered Zstandard shards,
+  `payloads/000001.zst` and on, of records named `raw_payload:N`. Codex writes a
+  request as its prepared prompt plus its input items; an item is written once
+  and named again by every later request. The reader decodes each shard as it
+  grows and reads a record only after an event names it. It counts each input
+  item when it decodes it and keeps only that count (category, tokens, the id of
+  a response item), never its text, so a later request whose items sit in an
+  already deleted shard is still counted. Records no breakdown needs (tool
+  output, code cells, protocol events, the transport copy of each request) are
+  skipped as they stream past. Codex keeps one shard open for large shared
+  values (inline images, long tool strings) and one for everything else, and
+  seals a shard before it starts the next of that kind. A sealed shard that has
+  been read to its end is deleted, so a running Codex trace holds its event log
+  and at most two open shards. Deletion waits while a second reader in the
+  Supervisor shares the same process trace.
+- **A later version** is not read: the Supervisor logs once that inspection is
+  unavailable for that Codex session and leaves the trace alone; the ordinary
+  context meter remains.
+
+Codex 0.172 limits a trace to 256 MiB written (`rollout_trace.max_bytes`) and a
+payload to 64 MiB (`rollout_trace.max_payload_bytes`). Deleted shards still
+count against that budget, so after 256 MiB of writes in one process Codex stops
+recording and the details stop updating until that conversation's Codex process
+starts again. The Supervisor does not change these settings.
+
+A trace directory whose process ended without removing it is removed by the
+hourly storage pass (first a few minutes after start) once nothing in it changed
+for 10 minutes, unless a reader in this Supervisor uses it or a running process
+was started with it as `CODEX_ROLLOUT_TRACE_ROOT`. Only Linux lets every
+process's environment be read; on macOS and Windows a directory that no reader
+uses waits 24 hours instead. Only `traces/<uuid>` directories are considered.
 
 ## Steps
 
