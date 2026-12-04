@@ -8,7 +8,7 @@ import { DeviceCard, type DeviceCardProps } from './DeviceCard';
 import { HourlyActivityChart } from './Charts';
 import { age, compact, duration, money, turns, type StatsSummary } from './model';
 
-vi.mock('../../components/DeviceMonitor', () => ({ DeviceMonitor: () => <button>CPU</button> }));
+vi.mock('../../components/DeviceMonitor', () => ({ CARD_POLL_MS: 60_000, DeviceMonitor: () => <button>CPU</button> }));
 afterEach(() => setLocale('en', false));
 const summary: StatsSummary = { range: 'today', generatedAt: new Date().toISOString(), totals: { turns: 1, completed: 1, failed: 0, interrupted: 0, avgDurationMs: 90000, p50DurationMs: 90000, inputTokens: 20, outputTokens: 10, cachedTokens: 5, costUsd: .01 }, daily: [{ date: '2026-11-01', turns: 1, failed: 0, tokens: 30, costUsd: .01 }], byModel: [], byWorkspace: [], longestThreads: [], activeThreads: 0, runningTurns: 0 };
 it('formats durations, relative time, plural counts and numbers in the current shared locale', () => {

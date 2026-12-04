@@ -229,13 +229,15 @@ it('maps the shell index without device polling and releases only its visibility
     workspaces: workspaces.map(workspace => ({ ...workspace, deviceId: 'owned' })),
     threads: [{ ...thread('indexed'), deviceId: 'owned' }], activity: {},
   } as unknown as DesktopIndex;
-  const visibility = vi.fn(), refreshDevice = vi.fn();
+  const visibility = vi.fn(), refreshDevice = vi.fn(), probeDevice = vi.fn(async () => true);
   const unsubscribe = vi.fn();
-  const store = { getSnapshot: () => index, subscribe: () => unsubscribe, setMapVisible: visibility, refreshDevice } as unknown as DesktopIndexStore;
+  const store = { getSnapshot: () => index, subscribe: () => unsubscribe, setMapVisible: visibility, refreshDevice, probeDevice } as unknown as DesktopIndexStore;
   vi.mocked(request).mockClear();
   const { result, unmount } = renderHook(() => useThreadMapDevices(true), { wrapper: ({ children }) => <DesktopStoreContext.Provider value={store}>{children}</DesktopStoreContext.Provider> });
   await waitFor(() => expect(result.current.devices[0]?.workspaces[0]?.threads[0]?.key).toBe('owned:indexed'));
-  act(() => result.current.retry('owned'));
+  // Retry is an explicit visit: the device is checked for real, then read again.
+  await act(async () => { result.current.retry('owned'); });
+  expect(probeDevice).toHaveBeenCalledWith('owned');
   expect(refreshDevice).toHaveBeenCalledWith('owned');
   expect(request).not.toHaveBeenCalled();
   unmount();

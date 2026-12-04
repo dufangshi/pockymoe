@@ -51,7 +51,7 @@ it('stops late responses and clears account metrics on the upstream logout event
   await act(async () => { window.dispatchEvent(new Event('pockymoe-account-logout')); resolve({ capabilities: { statsSummary: true } }); });
   expect(clearMetrics).toHaveBeenCalledWith('owner'); expect(hook.result.current.metrics).toEqual({}); hook.unmount();
 });
-it('pauses hidden probes, uses 60s stats and 30s latency, and debounces completions without an extra initial read', async () => {
+it('pauses hidden probes, reads stats and their latency every 60s, and debounces completions without an extra initial read', async () => {
   vi.useFakeTimers();
   const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
   const hook = renderHook(({ completed }) => useDeviceStats('owner', devices, 'today', completed, vi.fn()), { initialProps: { completed: '' } });
@@ -60,15 +60,33 @@ it('pauses hidden probes, uses 60s stats and 30s latency, and debounces completi
   try {
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(statReads()).toBe(3); expect(healthReads()).toBe(1);
+    // No separate latency poll: the device is not asked between rounds.
     await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
-    expect(statReads()).toBe(3); expect(healthReads()).toBe(2);
+    expect(statReads()).toBe(3); expect(healthReads()).toBe(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+    expect(statReads()).toBe(6); expect(healthReads()).toBe(2);
     hidden.mockReturnValue(true);
     await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
-    expect(statReads()).toBe(3); expect(healthReads()).toBe(2);
+    expect(statReads()).toBe(6); expect(healthReads()).toBe(2);
     hidden.mockReturnValue(false);
     hook.rerender({ completed: '2026-11-01T00:00:00Z' });
     await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
-    expect(statReads()).toBe(6);
+    expect(statReads()).toBe(9);
+  } finally { hook.unmount(); hidden.mockRestore(); vi.useRealTimers(); }
+});
+it('reads every device first, then refreshes only the device whose page is open', async () => {
+  vi.useFakeTimers();
+  const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+  const two = [...devices, { id: 'nas', name: 'NAS', connected: true, lastHeartbeatAt: null }];
+  const hook = renderHook(() => useDeviceStats('owner', two, 'today', '', vi.fn(), '', 'nas'));
+  const reads = (device: string) => vi.mocked(request).mock.calls.filter(([path]: Parameters<typeof request>) => String(path).startsWith(`relay/devices/${device}/`)).length;
+  try {
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    const mac = reads('mac'), nas = reads('nas');
+    expect(mac).toBeGreaterThan(0); expect(nas).toBeGreaterThan(0);
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(reads('mac')).toBe(mac);
+    expect(reads('nas')).toBeGreaterThan(nas);
   } finally { hook.unmount(); hidden.mockRestore(); vi.useRealTimers(); }
 });
 it('keeps All time unsupported separate from finite summaries and requests the lifetime fallback', async () => {

@@ -4,6 +4,7 @@ import { DesktopIndexStore } from './store';
 export * from './types';
 export * from './store';
 export * from './merge';
+export * from './focus';
 export { DesktopStoreContext } from './context';
 import { DesktopStoreContext } from './context';
 export function useDesktopStore() {

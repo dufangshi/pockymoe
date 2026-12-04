@@ -510,6 +510,7 @@ fn app_state(path: PathBuf) -> Arc<AppState> {
         preview: preview::Hub::default(),
         admin: AdminState::default(),
         metrics: metrics::Metrics::default(),
+        presence: Default::default(),
     })
 }
 

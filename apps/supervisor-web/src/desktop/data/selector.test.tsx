@@ -8,7 +8,7 @@ it('re-renders only a selector whose thread identity changes', async () => {
   const thread = { id: 't', title: 'Thread', workspaceId: 'w', provider: 'acp', status: 'idle', updatedAt: '2026-10-01T00:00:00Z', createdAt: '', isPinned: false, lastTurnStartedAt: null, lastTurnCompletedAt: null, activeTurnId: null } as ThreadDto;
   const io = { portal: async () => ({ devices: ['a', 'b'].map(id => ({ id, name: id, connected: true, ownerUserId: 'owner', lastHeartbeatAt: null })) }) as RelayPortalSummaryDto,
     get: async (_id: string, path: string) => path === 'api/workspaces' ? [] : path.startsWith('api/threads?') ? [thread] : { thread, turns: [], pendingRequests: [] },
-    socket: () => Object.assign(new EventTarget(), { close: vi.fn() }) as unknown as WebSocket, presence: async () => ({ connected: true }),
+    socket: () => Object.assign(new EventTarget(), { close: vi.fn() }) as unknown as WebSocket, probe: async () => ({ connected: true }),
   } as unknown as DesktopDataAdapter;
   const store = new DesktopIndexStore('owner', io); await store.refresh();
   const counts = { a: 0, b: 0 };

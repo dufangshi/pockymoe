@@ -371,6 +371,21 @@ Tunnel liveness and queues:
 - the supervisor pings every 3 seconds and reconnects after 15 seconds without a
   frame from the relay, or when a write takes longer than 15 seconds. On giving
   up it sends a Close frame, so the relay drops the connection at once.
+- the relay counts a device as online while its tunnel is connected and a frame
+  (a ping included) arrived on it within the last 15 seconds. `/relay/portal`,
+  `GET /relay/devices` and `GET /relay/devices/:id/presence` answer from that
+  view and never reach the device; a sleeping device reads offline after 15
+  seconds, not when the 90-second tunnel timeout drops it.
+- `GET /relay/devices/:id/presence?probe=1` (sent when the reader goes to a
+  device) forwards `/healthz` once, with a 5-second timeout, and answers
+  `{connected, probed: true}`. Concurrent callers share the check; the relay runs
+  at most one per device every 10 seconds and answers the others from its view
+  (`probed: false`). Any answer, even the device's "busy", counts as reachable.
+  A timeout or a dropped connection marks that connection offline in the view
+  for 60 seconds, until a later check succeeds, or until the device reconnects.
+  The route keeps its authorization: the owner and anyone with access to the
+  device, a workspace or a thread on it (also while a share waits for its safety
+  code).
 - the supervisor writes queued frames in batches with one flush.
 - each socket queue (supervisor outbound, relay per device, relay per browser
   client) holds 8192 messages. A burst waits in the queue; only a peer that has
