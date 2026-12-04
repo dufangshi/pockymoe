@@ -252,6 +252,31 @@ impl Supervisor {
             }
             tokio::time::sleep(PRUNE_PAUSE).await;
         }
+        // Context steps of threads that are gone (an older version, or a
+        // deletion that missed them). A file changed in the last hour stays.
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let exists = |thread: &str| {
+                state
+                    .db
+                    .with(|c| {
+                        Ok(
+                            c.query_row("SELECT 1 FROM threads WHERE id=?1", [thread], |_| Ok(()))
+                                .optional()?
+                                .is_some(),
+                        )
+                    })
+                    // Keep what cannot be checked.
+                    .unwrap_or(true)
+            };
+            let removed = state
+                .context_steps
+                .prune_orphans(exists, Duration::from_secs(3600));
+            if removed > 0 {
+                tracing::info!(removed, "removed context steps of deleted threads");
+            }
+        })
+        .await?;
         let path = self.database_path()?;
         tokio::task::spawn_blocking(move || side_checkpoint(&path)).await??;
         // Admission uses this gate too. Recheck idle under the database lock;

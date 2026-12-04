@@ -59,7 +59,7 @@ async fn run(state: &Supervisor) -> bool {
             &service::definition_files(),
         );
         if let Some(updates) = updates {
-            clean_staging(&updates, &job, now);
+            clean_staging(&updates, &job, live.as_ref(), now);
         }
         if let Some(live) = &live {
             clean_legacy_binaries(&home().join(".remote-codex/bin"), live, now);
@@ -199,7 +199,25 @@ fn select_staging(entries: &[(String, bool)], in_use: Option<&str>) -> Vec<Strin
         .collect()
 }
 
-fn clean_staging(updates: &Path, job: &Value, now: SystemTime) {
+/// `supervisor-XXXXXX` directories the retired npm launcher's updater made
+/// (`mkdtemp`: six random letters and digits) for its worker, its log and the
+/// previous package. Nothing in the native runtime reads them; one a running
+/// process still names is kept.
+fn select_legacy_staging(entries: &[(String, bool)], in_use: impl Fn(&str) -> bool) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|(name, stale)| {
+            *stale
+                && name.strip_prefix("supervisor-").is_some_and(|id| {
+                    id.len() == 6 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+                && !in_use(name)
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+fn clean_staging(updates: &Path, job: &Value, live: Option<&LiveProcesses>, now: SystemTime) {
     disk_cleanup::sweep_trash(updates);
     let in_use = job["logPath"]
         .as_str()
@@ -214,10 +232,18 @@ fn clean_staging(updates: &Path, job: &Value, now: SystemTime) {
             Some((name, disk_cleanup::older_than(&path, STAGE_AGE, now)))
         })
         .collect();
-    let remove: Vec<PathBuf> = select_staging(&entries, in_use.as_deref())
+    let mut remove: Vec<PathBuf> = select_staging(&entries, in_use.as_deref())
         .into_iter()
         .map(|name| updates.join(name))
         .collect();
+    // Without the process table a legacy directory cannot be proven unused.
+    if let Some(live) = live {
+        remove.extend(
+            select_legacy_staging(&entries, |name| live.uses(&updates.join(name)))
+                .into_iter()
+                .map(|name| updates.join(name)),
+        );
+    }
     disk_cleanup::remove_all(updates, &remove, "update staging directory");
 }
 
@@ -373,12 +399,61 @@ mod tests {
         std::fs::create_dir(updates.path().join("supervisor-update.lock")).unwrap();
         let job =
             json!({"phase":"completed","logPath":updates.path().join(&last).join("update.log")});
-        clean_staging(updates.path(), &job, SystemTime::now());
+        clean_staging(updates.path(), &job, None, SystemTime::now());
         assert!(updates.path().join(&old).is_dir());
-        clean_staging(updates.path(), &job, SystemTime::now() + STAGE_AGE * 2);
+        clean_staging(
+            updates.path(),
+            &job,
+            None,
+            SystemTime::now() + STAGE_AGE * 2,
+        );
         assert!(!updates.path().join(&old).exists());
         assert!(updates.path().join(&last).is_dir());
         assert!(updates.path().join("supervisor-update.lock").is_dir());
+    }
+
+    #[test]
+    fn legacy_staging_keeps_young_running_and_other_names() {
+        let mut entries = names(
+            &[
+                "supervisor-9iUhuI",
+                "supervisor-JpMJqn",
+                "supervisor-update.lock",
+                "supervisor-abc",
+                "supervisor-a.b-cd",
+                "other",
+            ],
+            true,
+        );
+        entries.push(("supervisor-young1".into(), false));
+        entries.push((format!("supervisor-{}", uuid::Uuid::new_v4()), true));
+        assert_eq!(
+            select_legacy_staging(&entries, |name| name == "supervisor-JpMJqn"),
+            ["supervisor-9iUhuI"]
+        );
+    }
+
+    #[test]
+    fn legacy_staging_on_disk_is_removed_only_when_processes_are_known() {
+        let updates = tempfile::tempdir().unwrap();
+        let (old, running) = ("supervisor-9iUhuI", "supervisor-JpMJqn");
+        for name in [old, running] {
+            std::fs::create_dir_all(updates.path().join(name)).unwrap();
+            std::fs::write(updates.path().join(name).join("worker.mjs"), "x").unwrap();
+        }
+        let later = SystemTime::now() + STAGE_AGE * 2;
+        let job = json!({"phase":"completed"});
+        clean_staging(updates.path(), &job, None, later);
+        assert!(updates.path().join(old).is_dir());
+        let live = LiveProcesses::from_texts([updates
+            .path()
+            .join(running)
+            .join("worker.mjs")
+            .to_string_lossy()
+            .into_owned()]);
+        clean_staging(updates.path(), &job, Some(&live), later);
+        assert!(!updates.path().join(old).exists());
+        assert!(updates.path().join(running).is_dir());
     }
 
     #[test]

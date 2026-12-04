@@ -84,6 +84,8 @@ pub(crate) struct ClaudeUsageReader {
     background: super::claude_background::ClaudeBackgroundAgents,
     complete_tail: bool,
     tasks: super::claude_tasks::ClaudeNativeTasks,
+    /// Whether a usage record of this turn has been read from the file.
+    reported: bool,
 }
 
 impl ClaudeUsageReader {
@@ -129,6 +131,7 @@ impl ClaudeUsageReader {
             background: Default::default(),
             complete_tail: false,
             tasks: Default::default(),
+            reported: false,
         }
     }
 
@@ -192,9 +195,18 @@ impl ClaudeUsageReader {
         reports
     }
 
-    /// The session's JSONL was found: its reports are the billing record.
-    pub fn found(&self) -> bool {
-        self.path.is_some()
+    /// The session's JSONL has given this turn a usage report: from then on
+    /// its reports are the billing record. Until then the caller bills what
+    /// it sees itself, so a file whose records this build cannot read (Claude
+    /// changed its format) costs exact per-file accounting, not the turn's
+    /// usage; the first file report replaces the turn's earlier total.
+    pub fn bills(&self) -> bool {
+        self.path.is_some() && self.reported
+    }
+
+    /// The session's JSONL exists but gave this turn no usage report.
+    pub fn found_without_usage(&self) -> bool {
+        self.path.is_some() && !self.reported
     }
 
     pub fn poll_final(&mut self) -> Vec<Value> {
@@ -346,6 +358,7 @@ impl ClaudeUsageReader {
         } else {
             self.child_total = self.child_total.add(&tokens);
         }
+        self.reported = true;
         self.messages.insert(
             id.clone(),
             json!({"messageId":id,"total":tokens,"last":tokens,
@@ -700,6 +713,38 @@ mod tests {
         assert!(reader.poll().is_empty());
         writeln!(out).unwrap();
         assert_eq!(reader.poll_final()[0]["total"]["outputTokens"], 200);
+    }
+
+    #[test]
+    fn the_file_bills_only_once_it_gave_the_turn_a_usage_record() {
+        let home = tempfile::tempdir().unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let project = home.path().join("projects/project");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{session}.jsonl"));
+        std::fs::write(&path, "").unwrap();
+        let mut reader = ClaudeUsageReader::with_home(home.path().into(), &session);
+        assert!(!reader.bills() && reader.found_without_usage());
+        // A record whose usage moved elsewhere (a format this build does not know).
+        let mut out = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let entry = |usage: Value| {
+            json!({"type":"assistant","sessionId":session,"timestamp":"2099-01-01T00:00:00Z",
+                "message":{"id":"m","usage":usage}})
+        };
+        writeln!(out, "{}", entry(json!({"tokens":{"in":1,"out":2}}))).unwrap();
+        assert!(reader.poll().is_empty());
+        assert!(!reader.bills() && reader.found_without_usage());
+        writeln!(
+            out,
+            "{}",
+            entry(json!({"input_tokens":1,"output_tokens":2}))
+        )
+        .unwrap();
+        assert_eq!(reader.poll().len(), 1);
+        assert!(reader.bills() && !reader.found_without_usage());
     }
 
     #[test]

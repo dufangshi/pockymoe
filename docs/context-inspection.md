@@ -178,6 +178,11 @@ are removed after aggregation, and the owned trace directory is removed when
 its process is released. Request payloads above 16MiB are not parsed. Inspection
 is diagnostic: inability to obtain it does not fail a prompt.
 
+Trace directories that outlived their process (a killed or crashed Supervisor,
+or an older version) are removed when the Supervisor starts, before it starts
+any harness: `<database>.context-inspection/traces` is moved aside in one rename
+and deleted in the background.
+
 ## Steps
 
 The Supervisor records one step for every model request it can tell apart: each
@@ -197,7 +202,9 @@ Other harnesses, and any harness with inspection off, record steps without one.
 
 Steps are diagnostic data. They live in `<database>.context-steps/<thread>.jsonl`
 beside the database, not in it, so an older Supervisor ignores them. A thread
-keeps its newest 1,500 steps, and deleting the thread deletes its file. Requests
+keeps its newest 1,500 steps, and deleting the thread (or its workspace) deletes
+its file. The hourly database maintenance removes a file whose thread no longer
+exists once it has not changed for an hour. Requests
 made before this was recorded have no steps, and against a Supervisor too old
 to have the route the Trend and Statistics views say it needs an update; the thread's statistics still come
 from the turns' recorded usage.

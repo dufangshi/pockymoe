@@ -786,6 +786,41 @@ fn remove_context_trace(root: &std::path::Path) {
     }
 }
 
+/// Removes every per-process trace directory under `<inspection>/traces` when
+/// the Supervisor starts. A trace outlives its process when the Supervisor is
+/// killed or crashes, and earlier versions left many behind (one for every
+/// failed harness start and every native Codex process). At this point the
+/// Supervisor owns its database, so no other Supervisor reads these traces,
+/// and it has started no harness; nothing reads a trace after its process
+/// ends. The folder is moved aside in one rename, so a harness started next
+/// gets a fresh one, and deleted on a background thread: an old device may
+/// hold tens of thousands of them.
+pub(crate) fn discard_context_traces(root: &std::path::Path) {
+    let traces = root.join("traces");
+    let moved = std::fs::symlink_metadata(&traces).is_ok_and(|meta| meta.is_dir())
+        && std::fs::rename(
+            &traces,
+            root.join(format!(".trash-traces-{}", uuid::Uuid::new_v4())),
+        )
+        .is_ok();
+    let leftover = crate::disk_cleanup::child_dirs(root).iter().any(|path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".trash-"))
+    });
+    if !leftover {
+        return;
+    }
+    if moved {
+        tracing::info!(path = %traces.display(), "removing context traces of earlier harness processes");
+    }
+    let root = root.to_path_buf();
+    // A failed removal leaves a `.trash-*` folder that the next start retries.
+    let _ = std::thread::Builder::new()
+        .name("context-trace-cleanup".into())
+        .spawn(move || crate::disk_cleanup::sweep_trash(&root));
+}
+
 /// How a harness root process ended, as the task that owns it saw it.
 #[derive(Clone, Debug)]
 enum Exit {
@@ -979,6 +1014,36 @@ mod tests {
         }
         assert!(!owned.exists());
         assert!(other.exists() && outside.exists());
+    }
+
+    #[test]
+    fn traces_left_by_earlier_processes_are_discarded_at_startup() {
+        let root = tempfile::tempdir().unwrap();
+        let traces = root.path().join("traces");
+        for _ in 0..3 {
+            std::fs::create_dir_all(
+                traces
+                    .join(uuid::Uuid::new_v4().to_string())
+                    .join("rollout"),
+            )
+            .unwrap();
+        }
+        let bridge = root.path().join("bridge");
+        std::fs::create_dir_all(&bridge).unwrap();
+        // A removal an earlier start did not finish.
+        std::fs::create_dir_all(root.path().join(".trash-traces-old/x")).unwrap();
+        discard_context_traces(root.path());
+        // Moved aside at once: a harness started now gets an empty folder.
+        assert!(!traces.exists());
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::fs::read_dir(root.path()).unwrap().count() > 1 {
+            assert!(std::time::Instant::now() < deadline, "trash not removed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(bridge.is_dir());
+        // Nothing to do on a clean start, and no folder is created.
+        discard_context_traces(root.path());
+        assert!(!traces.exists() && bridge.is_dir());
     }
 
     #[tokio::test]
@@ -1250,8 +1315,8 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_request_times_out_and_clears_pending() {
-        let dir = std::env::temp_dir().join(format!("acp-rpc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let script = dir.join("hang.py");
         std::fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
         let (process, _updates, _requests) =
@@ -1270,8 +1335,8 @@ mod tests {
 
     #[tokio::test]
     async fn reader_eof_fails_all_pending_requests_and_closes_the_connection() {
-        let dir = std::env::temp_dir().join(format!("acp-rpc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let script = dir.join("exit_after_request.py");
         std::fs::write(
             &script,
@@ -1316,8 +1381,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_adapter_that_cannot_start_reports_its_exit_and_stderr() {
-        let dir = std::env::temp_dir().join(format!("acp-rpc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let script = dir.join("no_node.py");
         std::fs::write(
             &script,
@@ -1465,8 +1530,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_stalled_stdin_write_times_out_and_closes_the_connection() {
-        let dir = std::env::temp_dir().join(format!("acp-rpc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let script = dir.join("never_reads.py");
         std::fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
         let (mut process, _updates, _requests) =
@@ -1509,8 +1574,8 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_a_request_future_removes_its_pending_entry() {
-        let dir = std::env::temp_dir().join(format!("acp-rpc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
         let script = dir.join("hang.py");
         std::fs::write(&script, "import time\ntime.sleep(30)\n").unwrap();
         let (process, _updates, _requests) =

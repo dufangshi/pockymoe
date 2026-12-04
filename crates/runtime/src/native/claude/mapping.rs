@@ -47,7 +47,8 @@ pub(super) struct Mapper {
     last_parent: Option<String>,
     parent_model: Option<String>,
     window: Option<u64>,
-    /// Stream usage is the billing record: no JSONL reader (environments).
+    /// Stream usage is the billing record: no JSONL reader (environments), or
+    /// one that has not read a usage record of this turn yet.
     bills: bool,
     tasks: BTreeMap<String, Value>,
     background: BTreeMap<String, ThreadSubagentDto>,
@@ -100,9 +101,17 @@ impl Mapper {
         self.stopping = true;
     }
 
-    /// Whether stream usage is billed (no JSONL reader found the session).
+    /// Whether stream usage is billed (no JSONL reader gave this turn usage).
     pub fn set_bills(&mut self, bills: bool) {
         self.bills = bills;
+    }
+
+    /// Model requests of this turn the stream reported usage for.
+    pub fn billed_requests(&self) -> usize {
+        self.requests
+            .values()
+            .filter(|request| request.usage.as_object().is_some_and(|u| !u.is_empty()))
+            .count()
     }
 
     pub fn window(&self) -> Option<u64> {

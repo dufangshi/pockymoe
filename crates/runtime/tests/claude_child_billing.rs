@@ -67,12 +67,27 @@ async fn child_request_prices_survive_updates_final_fallback_and_database_reload
         "total":{"inputTokens":1000,"outputTokens":100},"last":{"inputTokens":1000,"outputTokens":100}});
     let mut child = json!({"messageId":"child","model":"claude-haiku-4-5",
         "total":{"inputTokens":1000,"outputTokens":100},"last":{"inputTokens":1000,"outputTokens":100}});
+    // Native Claude bills from its stream until the session file has given the
+    // turn a usage record; the file's first report replaces that total.
+    let streamed = json!({"messageId":"parent","model":"claude-opus-5-5",
+        "total":{"inputTokens":3000,"outputTokens":300},"last":{"inputTokens":3000,"outputTokens":300}});
+    emit(
+        json!({"source":"claude-native","model":"claude-opus-5-5","total":streamed["total"],"last":streamed["last"],"requests":[streamed]}),
+    );
+    assert_eq!(stored()["source"], "claude-native");
     emit(
         json!({"source":"claudeRollout","model":"claude-opus-5-5","total":parent["total"],"last":parent["last"],"requests":[parent]}),
     );
+    assert_eq!(stored()["total"]["inputTokens"], 1000);
+    assert_eq!(stored()["total"]["outputTokens"], 100);
     let parent_cost = stored()["priceEstimate"]["totalUsd"].as_f64().unwrap();
     let catalog: Value =
         serde_json::from_str(include_str!("../../../config/codex-model-pricing.json")).unwrap();
+    let opus = &catalog["models"]["claude-opus-5-5"];
+    let only_file = (1000.0 * opus["inputUsdPerMillion"].as_f64().unwrap()
+        + 100.0 * opus["outputUsdPerMillion"].as_f64().unwrap())
+        / 1e6;
+    assert!((parent_cost - only_file).abs() < 1e-12, "{parent_cost}");
     let rates = &catalog["models"]["claude-haiku-4-5"];
     let expected_child = (1000.0 * rates["inputUsdPerMillion"].as_f64().unwrap()
         + 100.0 * rates["outputUsdPerMillion"].as_f64().unwrap())
