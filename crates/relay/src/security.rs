@@ -456,22 +456,20 @@ async fn browser_security_response(
         super::extract_session_token(headers, &query)
     };
     if let Some(token) = &resolved_token {
-        let conn = state.store.conn.lock().await;
-        if let Some(user) = super::load_user_by_session(&conn, &state.store.session_secret, &token)
-        {
-            let mode = super::account::session_mode(&conn, &token);
+        // Every request with a session: from the access cache, not the store
+        // lock (`authz`).
+        if let Some(session) = state.store.session(token).await {
             if !preview_entry
                 && !super::account::request_allowed(
-                    &conn,
-                    &user,
-                    &mode,
+                    &session.user,
+                    &session.mode,
                     request.method(),
                     request.uri(),
                 )
             {
                 return (StatusCode::FORBIDDEN, axum::Json(serde_json::json!({
                     "code":"forbidden",
-                    "message":if mode == super::account::RECOVERY { "Complete account recovery first" } else { "Secure your account first" }
+                    "message":if session.mode == super::account::RECOVERY { "Complete account recovery first" } else { "Secure your account first" }
                 }))).into_response();
             }
         }

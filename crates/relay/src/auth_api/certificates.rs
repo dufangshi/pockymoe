@@ -14,9 +14,14 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 
 // A certificate is needed even for a browser with only a thread/workspace grant.
 // Resolve those contexts through the same access rules as the device API.
-pub(crate) fn can_read(conn: &Connection, user: &str, device: &str) -> Result<bool, Failure> {
+pub(crate) fn can_read(
+    conn: &Connection,
+    lineage: &crate::thread_groups::Lineage,
+    user: &str,
+    device: &str,
+) -> Result<bool, Failure> {
     use crate::effective_access;
-    if effective_access(conn, user, device, None, None).is_some()
+    if effective_access(conn, lineage, user, device, None, None).is_some()
         || crate::sandboxes::provisioner_reader(conn, user, device)
     {
         return Ok(true);
@@ -38,9 +43,9 @@ pub(crate) fn can_read(conn: &Connection, user: &str, device: &str) -> Result<bo
     for context in contexts {
         let (thread, workspace) = context.map_err(internal)?;
         if thread.as_deref().is_some_and(|thread| {
-            effective_access(conn, user, device, Some(thread), None).is_some()
+            effective_access(conn, lineage, user, device, Some(thread), None).is_some()
         }) || workspace.as_deref().is_some_and(|workspace| {
-            effective_access(conn, user, device, None, Some(workspace)).is_some()
+            effective_access(conn, lineage, user, device, None, Some(workspace)).is_some()
         }) {
             return Ok(true);
         }
@@ -74,7 +79,7 @@ async fn read(
 ) -> Result<Response, Failure> {
     let conn = state.store.conn.lock().await;
     let (user, _) = auth(&conn, &state, &headers)?;
-    if !can_read(&conn, &user.id, &id)? {
+    if !can_read(&conn, &state.store.lineage, &user.id, &id)? {
         return Err(not_found());
     }
     let raw = conn

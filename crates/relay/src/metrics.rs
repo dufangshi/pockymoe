@@ -295,9 +295,25 @@ pub(crate) struct RelayLoad {
     pub(crate) tunnel_queue_max: usize,
     pub(crate) browser_queue: usize,
     pub(crate) queue_capacity: usize,
-    /// The store lock over the last minute.
+    /// The store lock (the writer) over the last minute.
     pub(crate) store: crate::store::LockSample,
+    /// The read pool over the last minute, and how many connections it has.
+    pub(crate) reads: crate::store::LockSample,
+    pub(crate) read_connections: usize,
+    /// Access decisions and sessions reused from the cache, and computed.
+    pub(crate) access_reused: u64,
+    pub(crate) access_computed: u64,
     pub(crate) loop_lag_ms: f64,
+}
+
+impl RelayLoad {
+    /// The share of the minute the read pool's connections were held, over
+    /// all of them.
+    pub(crate) fn read_busy(&self) -> Option<f64> {
+        (self.read_connections > 0).then(|| {
+            (self.reads.hold_ms / (MINUTE_MS as f64 * self.read_connections as f64)).min(1.0)
+        })
+    }
 }
 
 fn take(counter: &AtomicU64) -> u64 {
@@ -468,19 +484,26 @@ async fn collect(state: &AppState, minute: i64) -> Sample {
         .len();
     let (_, preview_sessions, preview_streams) = state.preview.usage();
     let store = state.store.conn.take_sample();
+    let reads = state.store.reads.take_sample();
+    let (access_reused, access_computed) = state.store.access.take_counts();
     let loop_lag_ms = metrics.loop_lag_us.swap(0, Ordering::Relaxed) as f64 / 1000.0;
-    *metrics
-        .latest_load
-        .lock()
-        .unwrap_or_else(|e| e.into_inner()) = Some(RelayLoad {
+    let load = RelayLoad {
         preview_streams,
         tunnel_queue,
         tunnel_queue_max,
         browser_queue,
         queue_capacity,
         store,
+        reads,
+        read_connections: state.store.reads.size(),
+        access_reused,
+        access_computed,
         loop_lag_ms,
-    });
+    };
+    *metrics
+        .latest_load
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(load);
     let mut gauges = vec![
         ("up", String::new(), 1.0),
         ("online_devices", String::new(), online.len() as f64),
@@ -498,6 +521,13 @@ async fn collect(state: &AppState, minute: i64) -> Sample {
             "store_busy",
             String::new(),
             (store.hold_ms / MINUTE_MS as f64).min(1.0),
+        ),
+        ("read_wait_max_ms", String::new(), reads.max_wait_ms),
+        ("read_hold_max_ms", String::new(), reads.max_hold_ms),
+        (
+            "read_busy",
+            String::new(),
+            load.read_busy().unwrap_or(f64::NAN),
         ),
         ("loop_lag_ms", String::new(), loop_lag_ms),
     ];
@@ -550,6 +580,13 @@ async fn collect(state: &AppState, minute: i64) -> Sample {
     counters.push(("store_wait_ms", String::new(), store.wait_ms));
     counters.push(("store_hold_ms", String::new(), store.hold_ms));
     counters.push(("store_locks", String::new(), store.acquired as f64));
+    // The same for the read pool, and how often authorization was answered
+    // from the cache instead of the store.
+    counters.push(("read_wait_ms", String::new(), reads.wait_ms));
+    counters.push(("read_hold_ms", String::new(), reads.hold_ms));
+    counters.push(("read_locks", String::new(), reads.acquired as f64));
+    counters.push(("access_reused", String::new(), access_reused as f64));
+    counters.push(("access_computed", String::new(), access_computed as f64));
     for (index, counter) in metrics.latency.iter().enumerate() {
         let value = take(counter);
         if value > 0 {
@@ -1002,39 +1039,53 @@ type ActivityMap = HashMap<(String, String), (i64, String)>;
 static ACTIVITY: StdMutex<Option<ActivityMap>> = StdMutex::new(None);
 
 pub(crate) fn note_user_activity(conn: &Connection, user_id: &str) {
+    let due = activity_due(conn.path().unwrap_or_default(), user_id);
+    write_activity(conn, user_id, due);
+}
+
+/// [`note_user_activity`] for a caller without the writer: it takes the writer
+/// only when a write is due (once a minute per account).
+pub(crate) async fn note_activity(store: &crate::RelayStore, user_id: &str) {
+    let due = activity_due(&store.database, user_id);
+    if due.0 || due.1.is_some() {
+        write_activity(&*store.conn.lock().await, user_id, due);
+    }
+}
+
+/// Whether `last_seen_at` is due, and the day whose active row is, marking
+/// them written.
+fn activity_due(database: &str, user_id: &str) -> (bool, Option<String>) {
     let now = now_ms();
     let today = day_of(now);
-    let key = (
-        conn.path().unwrap_or_default().to_string(),
-        user_id.to_string(),
-    );
-    let (write_seen, write_day) = {
-        let mut guard = ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
-        let map = guard.get_or_insert_with(HashMap::new);
-        if map.len() > 100_000 {
-            map.clear();
-        }
-        let entry = map.entry(key).or_insert((i64::MIN, String::new()));
-        let write_seen = now.saturating_sub(entry.0) >= MINUTE_MS;
-        let write_day = entry.1 != today;
-        if write_seen {
-            entry.0 = now;
-        }
-        if write_day {
-            entry.1 = today.clone();
-        }
-        (write_seen, write_day)
-    };
+    let key = (database.to_string(), user_id.to_string());
+    let mut guard = ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if map.len() > 100_000 {
+        map.clear();
+    }
+    let entry = map.entry(key).or_insert((i64::MIN, String::new()));
+    let write_seen = now.saturating_sub(entry.0) >= MINUTE_MS;
+    let write_day = entry.1 != today;
+    if write_seen {
+        entry.0 = now;
+    }
+    if write_day {
+        entry.1 = today.clone();
+    }
+    (write_seen, write_day.then_some(today))
+}
+
+fn write_activity(conn: &Connection, user_id: &str, (write_seen, day): (bool, Option<String>)) {
     if write_seen {
         let _ = conn.execute(
             "UPDATE relay_users SET last_seen_at=?1 WHERE id=?2",
             params![now_rfc3339(), user_id],
         );
     }
-    if write_day {
+    if let Some(day) = day {
         let _ = conn.execute(
             "INSERT OR IGNORE INTO relay_daily_active(day,kind,subject_id) VALUES (?1,'user',?2)",
-            params![today, user_id],
+            params![day, user_id],
         );
     }
 }

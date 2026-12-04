@@ -551,6 +551,7 @@ async fn shares_list_every_scope_and_admin_revocation_stops_relay_access() {
     assert_eq!(list["usage"]["days"].as_array().unwrap().len(), 7);
     assert!(effective_access(
         &*console.state.store.conn.lock().await,
+        &console.state.store.lineage,
         "bob",
         "d-alice-1",
         None,

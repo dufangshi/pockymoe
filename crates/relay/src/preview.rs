@@ -720,8 +720,10 @@ async fn config(
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
 ) -> Response {
-    let conn = state.store.conn.lock().await;
-    if authenticated_user(&conn, &state.store.session_secret, &headers, &query).is_none() {
+    if crate::authenticate(&state, &headers, &query)
+        .await
+        .is_none()
+    {
         return unauthorized();
     }
     Json(json!({"available":state.preview.base.is_some(),"baseUrl":state.preview.base.as_ref().map(url::Url::as_str)})).into_response()
@@ -807,10 +809,13 @@ async fn browser_open(
         if let Some(cookie) = request.headers().get(header::COOKIE) {
             cookie_headers.insert(header::COOKIE, cookie.clone());
         }
-        let full_session = {
-            let conn = state.store.conn.lock().await;
-            relay_cookie(&cookie_headers)
-                .is_some_and(|token| account::session_mode(&conn, &token) == account::FULL)
+        let full_session = match relay_cookie(&cookie_headers) {
+            Some(token) => state
+                .store
+                .session(&token)
+                .await
+                .is_some_and(|session| session.mode == account::FULL),
+            None => false,
         };
         if full_session {
             if let Ok(url) = issue_launch(
@@ -872,24 +877,23 @@ async fn issue_launch(
         .get(&id)
         .filter(|m| m.device == device)
         .cloned();
-    let conn = state.store.conn.lock().await;
-    let Some(user) = authenticated_user(&conn, &state.store.session_secret, &headers, &query.token)
-    else {
+    let Some(user) = crate::authenticate(state, headers, &query.token).await else {
         return Err(unauthorized());
     };
     // Refuse before revealing whether the mapping exists.
     if !may_open(
-        &conn,
+        &state.store,
         &user.id,
         &device,
         mapping.as_ref().and_then(|m| m.thread.as_deref()),
-    ) {
+    )
+    .await
+    {
         return Err(StatusCode::FORBIDDEN.into_response());
     }
-    let Some(session) = extract_session_token(&headers, &query.token) else {
+    let Some(session) = extract_session_token(headers, &query.token) else {
         return Err(unauthorized());
     };
-    drop(conn);
     let Some(mut url) = state.preview.origin(&id) else {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -987,19 +991,23 @@ async fn issue_launch(
     Ok(url)
 }
 
-fn owns(conn: &Connection, user: &str, device: &str) -> bool {
-    crate::owns_device(conn, device, user)
-}
-
 /// The device owner opens every mapping. A mapping an agent created from a
 /// thread also opens for anyone with live access to that thread: a share or a
 /// thread grant on it or an ancestor, a grant on the workspace the device
-/// reports it in, or a device grant, at any access level.
-fn may_open(conn: &Connection, user: &str, device: &str, thread: Option<&str>) -> bool {
-    owns(conn, user, device)
-        || thread.is_some_and(|thread| {
-            effective_access(conn, user, device, Some(thread), None).is_some()
-        })
+/// reports it in, or a device grant, at any access level. From cached
+/// decisions (`authz`); `user` is an enabled account (a live session's).
+async fn may_open(store: &RelayStore, user: &str, device: &str, thread: Option<&str>) -> bool {
+    match thread {
+        // The owner's access answers for every thread.
+        Some(thread) => store
+            .access(user, device, Some(thread), None)
+            .await
+            .is_some(),
+        None => store
+            .access(user, device, None, None)
+            .await
+            .is_some_and(|access| access.kind == "owner"),
+    }
 }
 
 fn valid_thread_id(id: &str) -> bool {
@@ -1523,10 +1531,17 @@ async fn valid_grant(state: &AppState, grant: &Grant) -> bool {
         .get(&grant.mapping)
         .filter(|m| m.device == grant.device)
         .and_then(|m| m.thread.clone());
-    let conn = state.store.conn.lock().await;
-    load_user_by_session(&conn, &state.store.session_secret, &grant.session).is_some_and(|u| {
-        u.role != "admin" && may_open(&conn, &u.id, &grant.device, thread.as_deref())
-    })
+    let Some(session) = state.store.session(&grant.session).await else {
+        return false;
+    };
+    session.user.role != "admin"
+        && may_open(
+            &state.store,
+            &session.user.id,
+            &grant.device,
+            thread.as_deref(),
+        )
+        .await
 }
 
 /// The application sees a loopback Host and the public authority in
@@ -1834,10 +1849,12 @@ async fn device_stream(
     let Some(token) = bearer_token(&headers) else {
         return unauthorized();
     };
-    let device = {
-        let conn = state.store.conn.lock().await;
-        device_id_for_supervisor_token(&conn, &token, state.legacy_supervisor_token.as_deref())
-    };
+    // Every preview stream: on the read pool.
+    let device = device_id_for_supervisor_token(
+        &*state.store.read().await,
+        &token,
+        state.legacy_supervisor_token.as_deref(),
+    );
     let Some(device) = device else {
         return unauthorized();
     };
@@ -3016,12 +3033,13 @@ mod tests {
                 "owner",
                 create_session(&conn, &state.store.session_secret, "owner").unwrap(),
             );
-            crate::thread_groups::replace(
-                &conn,
-                "device",
-                &json!([{"id":root,"workspaceId":"project"},{"id":child,"parentThreadId":root,"workspaceId":"project"},{"id":other,"workspaceId":"elsewhere"}]),
-            )
-            .unwrap();
+            let lineage = json!([{"id":root,"workspaceId":"project"},{"id":child,"parentThreadId":root,"workspaceId":"project"},{"id":other,"workspaceId":"elsewhere"}]);
+            crate::thread_groups::replace(&conn, "device", &lineage).unwrap();
+            state
+                .store
+                .lineage
+                .replace_json("device", &lineage)
+                .unwrap();
             // A read-only share of the parent, a share of another thread, a
             // whole-device grant, a grant on the thread's workspace and one on
             // another workspace.

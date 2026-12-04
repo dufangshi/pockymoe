@@ -149,7 +149,12 @@ memory, CPU in cores, threads, open files, the cgroup and its limits), the host
 swap, network throughput on every interface but loopback), the disk (size,
 used, free, the database and its WAL), and the relay's own load (device
 tunnels, browser connections, requests in flight, messages waiting in tunnel
-and browser send queues, uses of the store lock per minute).
+and browser send queues, uses of the store lock per minute). The Server
+response also carries the read pool next to the writer (`readConnections`, uses
+per minute, the share of the minute its connections were held, the longest wait
+and hold) and how many authorization and session checks per minute were
+answered from the cache (`accessReusedPerMinute`) or read from the store
+(`accessComputedPerMinute`); see [reads off the writer](#reads-off-the-writer).
 
 How it is measured: once a minute the sampler reads `/proc/self/status`,
 `/proc/self/stat`, `/proc/self/fd`, `/proc/self/limits`, `/proc/stat`,
@@ -167,7 +172,7 @@ their content.
 ## Load and reads at scale
 
 Admin reports never hold the store lock that tunnels, heartbeats and sign-ins
-need: they read on a second, read-only SQLite connection (WAL lets it read
+need: they read on their own read-only SQLite connection (WAL lets it read
 while the main one writes) and run off the async worker threads. The integrity
 check and table sizes run on their own connection in a blocking thread and are
 cached. Lists filter, sort, count and page in SQL; per-device figures (threads,
@@ -176,6 +181,56 @@ rows, and every read seeks an index. An ignored test
 (`admin_endpoints_on_a_large_relay` in `crates/relay/src/admin/load_tests.rs`)
 seeds 10,000 people, 50,000 devices, 15,000 online and months of statistics and
 checks every endpoint against a 400 ms budget in release mode.
+
+### Reads off the writer
+
+Code: `crates/relay/src/store.rs` (`ReadPool`), `crates/relay/src/authz.rs`,
+`crates/relay/src/thread_groups.rs` (`Lineage`).
+
+The store has one writing connection behind the store lock and a pool of
+read-only WAL connections, 4 unless `POCKYMOE_RELAY_READ_CONNECTIONS` says
+otherwise (0 reads on the writer; a store without a file, as in tests, always
+does). Writes, and reads that must see their own operation's writes, take the
+writer; request and message paths that only read take a pool connection:
+authorization and session checks, `/relay/auth/session`, the portal, device,
+share and grant lists, `/relay/access`, the workbench list, preview streams, and
+device-to-device (`peer`, `project-peer`) routing. Each holder of either is
+timed, so the Server response shows the writer and the pool apart.
+
+**Authorization is cached and invalidated exactly.** A browser socket checks its
+caller's access on every message and every event, and every HTTP request checks
+its session; these answers are reused until something they depend on changes:
+
+- **Rows.** The writer carries temporary triggers on every table except those
+  `authz::UNRELATED` lists (statistics, logs, notification queues, pricing,
+  public link snapshots, lineage, navigation) and except columns that only
+  record activity or status (`relay_users.last_seen_at`,
+  `relay_org_sandboxes.status_json`). Any insert, update
+  or delete there (a share or grant created, revoked, narrowed or deleted, a
+  share accepted or verified, a session created or signed out, a password
+  change, an account disabled or deleted, a device created, moved, removed or
+  re-keyed, an org membership, role, project, attachment, roster, revocation,
+  org device, policy or sandbox change, and the rows foreign keys and triggers
+  delete with them) advances the access epoch at once and again when the writer
+  is released, after the commit. An answer is reused only at the epoch it was
+  computed at, and the epoch is read before the answer's first read, so no
+  answer computed from older rows survives a change. A table added later counts
+  until it is listed as unrelated.
+- **Lineage.** Thread ancestry and workspaces come from an in-memory copy of
+  `relay_thread_lineage` (device, thread, parent, workspace), loaded at start
+  and changed only by a full lineage snapshot and by `threadLineageChanges`
+  after their transaction commits. Each change raises the device's lineage
+  version, which an answer for that device also has to match; access checks
+  never walk lineage in SQLite.
+- **Time.** An answer is kept until the earliest expiry of a session, share,
+  grant, project attachment or org device row it read, or a certificate or
+  policy dated ahead starting to count, and never longer than 60 seconds.
+
+So a revocation takes effect on the caller's next message, event or request,
+as it did when every check read the store. A browser socket checks again every
+5 seconds as well, from the same cache, so an idle socket closes once its access
+ends. With nothing changing, a socket's messages and events and repeated device
+API requests read nothing and never take the store lock.
 
 ## Recorded statistics
 
@@ -197,7 +252,7 @@ created when missing and never change existing ones.
 
 | Table | What it holds | Kept |
 | --- | --- | --- |
-| `relay_metrics` | Per minute, hour and day: online devices, browser sockets, requests in flight, preview sessions and streams (means and peaks); forwarded requests, request and response bytes, failures (device offline, timeout, busy), device 5xx answers, a latency histogram, WebSocket messages and bytes, tunnel connections, failed sign-ins, rate-limit refusals by kind (`login`, `auth-ip`, `factor`, …), push results, database, main file and WAL size; for the Server section the relay process (`proc_rss`, `proc_vm`, `proc_threads`, `proc_fds`, `proc_cpu`), the host (`host_cpu`, `host_load1`, `host_load5`, `host_mem_used`, `host_mem_total`, `host_swap_used`, `net_rx`, `net_tx`), the cgroup (`cgroup_mem`, `cgroup_mem_max`), the disk (`disk_used`, `disk_available`) and the relay's load (`tunnel_queue`, `tunnel_queue_max`, `browser_queue`, `store_busy`, `store_wait_ms`, `store_hold_ms`, `store_locks`, `store_wait_max_ms`, `store_hold_max_ms`, `loop_lag_ms`). Per day also online devices per reported version. An `up` row marks every minute the relay sampled | Minutes 48 hours; hours and days the metrics retention: 30, 90 (default) or 365 days |
+| `relay_metrics` | Per minute, hour and day: online devices, browser sockets, requests in flight, preview sessions and streams (means and peaks); forwarded requests, request and response bytes, failures (device offline, timeout, busy), device 5xx answers, a latency histogram, WebSocket messages and bytes, tunnel connections, failed sign-ins, rate-limit refusals by kind (`login`, `auth-ip`, `factor`, …), push results, database, main file and WAL size; for the Server section the relay process (`proc_rss`, `proc_vm`, `proc_threads`, `proc_fds`, `proc_cpu`), the host (`host_cpu`, `host_load1`, `host_load5`, `host_mem_used`, `host_mem_total`, `host_swap_used`, `net_rx`, `net_tx`), the cgroup (`cgroup_mem`, `cgroup_mem_max`), the disk (`disk_used`, `disk_available`) and the relay's load (`tunnel_queue`, `tunnel_queue_max`, `browser_queue`, `store_busy`, `store_wait_ms`, `store_hold_ms`, `store_locks`, `store_wait_max_ms`, `store_hold_max_ms`, the read pool's `read_busy`, `read_wait_ms`, `read_hold_ms`, `read_locks`, `read_wait_max_ms`, `read_hold_max_ms`, authorization answers `access_reused` and `access_computed`, `loop_lag_ms`). Per day also online devices per reported version. An `up` row marks every minute the relay sampled | Minutes 48 hours; hours and days the metrics retention: 30, 90 (default) or 365 days |
 | `relay_device_traffic` | Per device and hour: requests, request and response bytes, errors | 30 days (less with a shorter metrics retention); deleted with the device |
 | `relay_device_traffic_daily` | The same per device and day | Metrics retention; deleted with the device |
 | `relay_device_lineage_counts` | Threads, agent threads and workspaces per device, written with each lineage snapshot or change so sorting by threads never counts the lineage table | Latest only; deleted with the device |

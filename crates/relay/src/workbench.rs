@@ -69,7 +69,9 @@ async fn reorder(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    match set_shortcut_order(&conn, &user.id, &body.order).and_then(|_| snapshot(&conn, &user.id)) {
+    match set_shortcut_order(&conn, &user.id, &body.order)
+        .and_then(|_| snapshot(&conn, &state.store.lineage, &user.id))
+    {
         Ok(value) => Json(value).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -108,7 +110,9 @@ async fn remove(
     };
     // Removing an account's own bookmark does not mutate the remote thread or
     // another user's navigation, even when access to that device was revoked.
-    match remove_reference(&conn, &user.id, &reference).and_then(|_| snapshot(&conn, &user.id)) {
+    match remove_reference(&conn, &user.id, &reference)
+        .and_then(|_| snapshot(&conn, &state.store.lineage, &user.id))
+    {
         Ok(value) => Json(value).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -153,11 +157,17 @@ fn upsert(conn: &Connection, user: &str, visit: &Visit) -> Result<()> {
 
 /// A workspace grant reaches a thread through the workspace its device reports
 /// (`thread_groups::workspaces`), never through the browser's visit record.
-fn accessible(conn: &Connection, user: &str, device: &str, thread: &str) -> bool {
-    effective_access(conn, user, device, Some(thread), None).is_some()
+fn accessible(
+    conn: &Connection,
+    lineage: &thread_groups::Lineage,
+    user: &str,
+    device: &str,
+    thread: &str,
+) -> bool {
+    effective_access(conn, lineage, user, device, Some(thread), None).is_some()
 }
 
-fn snapshot(conn: &Connection, user: &str) -> Result<Value> {
+fn snapshot(conn: &Connection, lineage: &thread_groups::Lineage, user: &str) -> Result<Value> {
     let mut stmt = conn.prepare("SELECT n.device_id,n.thread_id,n.title,n.workspace_label,n.favorite,n.visited_at,d.name,n.workspace_id,n.read_completed_at,n.favorite_order
         FROM relay_thread_navigation n JOIN relay_devices d ON d.id=n.device_id WHERE n.user_id=?1 ORDER BY n.visited_at DESC LIMIT 300")?;
     let rows = stmt.query_map([user], |r| Ok(json!({
@@ -170,6 +180,7 @@ fn snapshot(conn: &Connection, user: &str) -> Result<Value> {
         .filter(|r| {
             accessible(
                 conn,
+                lineage,
                 user,
                 r["deviceId"].as_str().unwrap_or(""),
                 r["threadId"].as_str().unwrap_or(""),
@@ -218,7 +229,7 @@ fn snapshot(conn: &Connection, user: &str) -> Result<Value> {
             // Navigation workspace IDs are supplied by the browser, not proof that an
             // event's thread belongs to that workspace. Require an independently
             // verifiable device/thread grant before exposing server-side events.
-            if !accessible(conn, user, &device, thread) {
+            if !accessible(conn, lineage, user, &device, thread) {
                 return None;
             }
             let title = reference
@@ -244,12 +255,11 @@ async fn load(
     headers: HeaderMap,
     Query(query): Query<TokenQuery>,
 ) -> Response {
-    let conn = state.store.conn.lock().await;
-    let Some(user) = authenticated_user(&conn, &state.store.session_secret, &headers, &query)
-    else {
+    let Some(user) = authenticate(&state, &headers, &query).await else {
         return unauthorized();
     };
-    match snapshot(&conn, &user.id) {
+    // Up to 300 threads and their events, each checked: on the read pool.
+    match snapshot(&*state.store.read().await, &state.store.lineage, &user.id) {
         Ok(value) => Json(value).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -280,14 +290,22 @@ async fn save(
     {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if !accessible(&conn, &user.id, &visit.device_id, &visit.thread_id) {
+    if !accessible(
+        &conn,
+        &state.store.lineage,
+        &user.id,
+        &visit.device_id,
+        &visit.thread_id,
+    ) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let count: i64 = conn.query_row("SELECT count(*) FROM relay_thread_navigation WHERE user_id=?1 AND favorite=1 AND NOT(device_id=?2 AND thread_id=?3)",params![user.id,visit.device_id,visit.thread_id],|r|r.get(0)).unwrap_or(300);
     if visit.favorite == Some(true) && count >= 200 {
         return StatusCode::CONFLICT.into_response();
     }
-    match upsert(&conn, &user.id, &visit).and_then(|_| snapshot(&conn, &user.id)) {
+    match upsert(&conn, &user.id, &visit)
+        .and_then(|_| snapshot(&conn, &state.store.lineage, &user.id))
+    {
         Ok(value) => Json(value).into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
@@ -330,6 +348,8 @@ mod tests {
     fn navigation_and_notifications_disappear_when_thread_sharing_is_revoked() {
         let store = RelayStore::open(PathBuf::from(":memory:"), "workbench-test".into()).unwrap();
         let conn = store.conn.try_lock().unwrap();
+        // Lineage below is written straight to the table, so read it again.
+        let lineage = || thread_groups::Lineage::load(&conn).unwrap();
         conn.execute_batch("INSERT INTO relay_users VALUES ('owner','o@test','owner','user',1,NULL,'now','salt','hash'),('reader','r@test','reader','user',1,NULL,'now','salt','hash'),('stranger','s@test','stranger','user',1,NULL,'now','salt','hash');
             INSERT INTO relay_devices VALUES ('mac','owner','Mac',NULL,'hash','preview','now');
             INSERT INTO relay_shares(id,owner_user_id,target_user_id,device_id,thread_id,created_at) VALUES ('share','owner','reader','mac','thread','now');").unwrap();
@@ -356,10 +376,10 @@ mod tests {
             ],
         )
         .unwrap();
-        let allowed = snapshot(&conn, "reader").unwrap();
+        let allowed = snapshot(&conn, &lineage(), "reader").unwrap();
         assert_eq!(allowed["threads"].as_array().unwrap().len(), 1);
         assert_eq!(allowed["notifications"].as_array().unwrap().len(), 1);
-        assert!(snapshot(&conn, "stranger").unwrap()["threads"]
+        assert!(snapshot(&conn, &lineage(), "stranger").unwrap()["threads"]
             .as_array()
             .unwrap()
             .is_empty());
@@ -368,13 +388,13 @@ mod tests {
             [],
         )
         .unwrap();
-        let revoked = snapshot(&conn, "reader").unwrap();
+        let revoked = snapshot(&conn, &lineage(), "reader").unwrap();
         assert!(revoked["threads"].as_array().unwrap().is_empty());
         assert!(revoked["notifications"].as_array().unwrap().is_empty());
         conn.execute_batch("INSERT INTO relay_access_grants(id,owner_user_id,target_user_id,device_id,scope,workspace_id,workspace_access,created_at) VALUES ('workspace-grant','owner','reader','mac','workspace','project','read','now');").unwrap();
         // The visit's own workspace ID proves nothing; only the device's report does.
-        assert!(!accessible(&conn, "reader", "mac", "thread"));
-        let empty = snapshot(&conn, "reader").unwrap();
+        assert!(!accessible(&conn, &lineage(), "reader", "mac", "thread"));
+        let empty = snapshot(&conn, &lineage(), "reader").unwrap();
         assert!(empty["threads"].as_array().unwrap().is_empty());
         assert!(empty["notifications"].as_array().unwrap().is_empty());
         conn.execute(
@@ -382,19 +402,19 @@ mod tests {
             [],
         )
         .unwrap();
-        assert!(!accessible(&conn, "reader", "mac", "thread"));
+        assert!(!accessible(&conn, &lineage(), "reader", "mac", "thread"));
         conn.execute(
             "UPDATE relay_thread_lineage SET workspace_id='project' WHERE thread_id='thread'",
             [],
         )
         .unwrap();
-        assert!(accessible(&conn, "reader", "mac", "thread"));
-        let shared = snapshot(&conn, "reader").unwrap();
+        assert!(accessible(&conn, &lineage(), "reader", "mac", "thread"));
+        let shared = snapshot(&conn, &lineage(), "reader").unwrap();
         assert_eq!(shared["threads"].as_array().unwrap().len(), 1);
         assert_eq!(shared["notifications"].as_array().unwrap().len(), 1);
         conn.execute("UPDATE relay_users SET enabled=0 WHERE id='reader'", [])
             .unwrap();
-        assert!(snapshot(&conn, "reader").unwrap()["threads"]
+        assert!(snapshot(&conn, &lineage(), "reader").unwrap()["threads"]
             .as_array()
             .unwrap()
             .is_empty());

@@ -414,8 +414,8 @@ The relay keeps a copy of some device state, which the device reports in
 | --- | --- | --- |
 | `capabilities` | `projects`, `sandbox` or `sandbox-provisioner` | Records it from the first frame of a connection ([orgs and projects](orgs-and-projects.md)) |
 | `threadActivity` | Per root conversation: state and since when, for conversations running, waiting for input, or ended within the last hour | Stores it for the iOS Live Activity, which shows ended conversations for 15 minutes ([thread notifications](thread-notifications.md)) |
-| `threadLineage` | Every thread: `id`, `parentThreadId`, `workspaceId` | Stores it in `relay_thread_lineage`; shares reach a thread's agents through it, workspace grants reach a workspace's threads, and previews, notification scope and the admin counts use it |
-| `threadLineageChanges` | Lineage rows added or changed (`upsert`) and thread IDs removed (`remove`) | Applies them to `relay_thread_lineage` |
+| `threadLineage` | Every thread: `id`, `parentThreadId`, `workspaceId` | Stores it in `relay_thread_lineage` and in memory; shares reach a thread's agents through it, workspace grants reach a workspace's threads, and previews, notification scope and the admin counts use it |
+| `threadLineageChanges` | Lineage rows added or changed (`upsert`) and thread IDs removed (`remove`) | Applies them to `relay_thread_lineage` and to the copy in memory |
 | `portMappings`, `previewStreamLimit` | Enabled port mappings, and the streams each accepts | Rebuilds its in-memory preview catalog ([port previews](port-previews.md)) |
 | `upstreamConnections` | Saved connection metadata (no credentials) | Stores it for the owner's other devices ([upstream connections](upstream-connections.md)) |
 | `sandboxStatus` | A sandbox's coarse status | Stores it as the sandbox's `status` ([sandboxes](sandboxes.md)) |
@@ -457,10 +457,13 @@ The relay keeps a copy of some device state, which the device reports in
   `threadLineageChanges` is checked like a snapshot (thread and parent IDs are
   UUIDs, workspace IDs are plain, an ID appears once) and applied in one
   transaction; the device's thread count stays within 100,000 and
-  `relay_device_lineage_counts` is recounted. Unchanged activity, upstream and
-  lineage snapshots take no SQLite lock (they are compared in memory, across
-  reconnects); unchanged mappings do not rebuild the preview catalog and an
-  unchanged sandbox status is not written again (both compared per connection;
+  `relay_device_lineage_counts` is recounted. Once either commits, the relay's
+  in-memory lineage changes the same way; access checks read only that copy
+  ([reads off the writer](relay-admin.md#reads-off-the-writer)). Unchanged
+  activity, upstream and lineage snapshots take no SQLite lock (they are
+  compared in memory, across reconnects); unchanged mappings do not rebuild the
+  preview catalog and an unchanged sandbox status is not written again (both
+  compared per connection;
   reassigning a sandbox clears its status and closes its tunnel, so the new
   connection writes it again).
 - **When the relay cannot apply a field** (a check fails, or SQLite does), it

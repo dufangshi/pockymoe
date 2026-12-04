@@ -380,6 +380,8 @@ impl Signers {
         c: &MembershipCertificate,
     ) -> bool {
         if c.issued_at > now_ms() + orgs::CLOCK_SKEW_MS {
+            // It starts to count then: a cached decision is computed again.
+            crate::authz::note_change_at(c.issued_at - orgs::CLOCK_SKEW_MS);
             return false;
         }
         let Some((head, fork, forks)) = self.org(conn, &c.org_id) else {
@@ -449,6 +451,7 @@ impl Signers {
         p: &pockymoe_protocol::org::OrgDevicePolicyRecord,
     ) -> bool {
         if p.issued_at > now_ms() + orgs::CLOCK_SKEW_MS {
+            crate::authz::note_change_at(p.issued_at - orgs::CLOCK_SKEW_MS);
             return false;
         }
         let Some((head, fork, forks)) = self.org(conn, &p.org_id) else {
@@ -551,7 +554,8 @@ pub(crate) fn project_rows(conn: &Connection, user: &str, device: Option<&str>) 
     let Ok(mut stmt) = conn.prepare(
         "SELECT a.id,a.org_id,o.name,a.project_id,p.name,a.device_id,d.name,a.owner_user_id,ou.username,
                 a.scope,a.workspace_id,a.workspace_label,a.thread_access,a.workspace_access,
-                a.can_create_threads,a.require_approval,pm.role,pm.certificate_json,sa.sandbox_id
+                a.can_create_threads,a.require_approval,pm.role,pm.certificate_json,sa.sandbox_id,
+                a.expires_at
          FROM relay_project_attachments a
          LEFT JOIN relay_org_sandbox_attachments sa ON sa.attachment_id=a.id
          JOIN relay_devices d ON d.id=a.device_id AND d.owner_user_id=a.owner_user_id
@@ -578,6 +582,9 @@ pub(crate) fn project_rows(conn: &Connection, user: &str, device: Option<&str>) 
         return Vec::new();
     };
     let rows = stmt.query_map(params![user, device, now_ms()], |row| {
+        if let Some(expires) = row.get::<_, Option<i64>>(19)? {
+            crate::authz::note_change_at(expires);
+        }
         Ok((
             [
                 row.get::<_, String>(0)?,
