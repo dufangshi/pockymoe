@@ -208,8 +208,12 @@ Codex and DSH do, so the next turn does not plan again.
 
 Usage: on the host, billing comes from the same Claude JSONL reader as ACP
 (every request once, subagents included), so token counts and cost match ACP.
-Inside an environment, and when no JSONL is found, the stream bills: each API
-message counted once, with its final `message_delta` counts. Context occupancy
+Inside an environment, and while the JSONL has given the turn no usage record
+(none found yet, or records this version cannot read because Claude changed its
+format), the stream bills: each API message counted once, with its final
+`message_delta` counts. The JSONL's first report replaces that turn total, and a
+turn billed from the stream although its JSONL exists logs a warning once per
+Supervisor run. Context occupancy
 streams from the main agent's latest request, against the window Claude reports
 (`get_context_usage` at load, then the result's `modelUsage`).
 
