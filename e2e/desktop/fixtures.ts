@@ -26,7 +26,7 @@ export function summary(range: StatsRange, device = 0): StatsSummary {
 }
 
 export async function seed(page: Page, pack = 'classic', dark = false, unsupported = false, realShape = false, host = true, usageShape = false, portalExtras: Record<string, unknown> = {}) {
-  const devices = (usageShape ? ['MacBook Pro', 'Windows Studio', 'Linux Server', ...Array.from({ length: 9 }, (_, i) => `Usage device ${i + 3}`)] : realShape ? ['MacBook Pro', 'Windows Studio', 'Linux Server', 'wsl', 'LuisMini2', 'Build Box', 'Studio Linux', 'Mac mini', 'Office Windows', 'Archive', 'Empty device'] : ['MacBook Pro', 'Windows Studio', 'Linux Server']).map((name, i) => ({ id: `device-${i}`, ownerUserId: account.id, name, connected: i !== 2 && i !== 9, lastHeartbeatAt: new Date(Date.now() - (i === 2 ? 3 * 3600000 : 0)).toISOString() }));
+  const devices = (usageShape ? ['MacBook Pro', 'Windows Studio', 'Linux Server', ...Array.from({ length: 9 }, (_, i) => `Usage device ${i + 3}`)] : realShape ? ['MacBook Pro', 'Windows Studio', 'Linux Server', 'wsl', 'LuisMini2', 'Build Box', 'Studio Linux', 'Mac mini', 'Office Windows', 'Archive', 'Empty device'] : ['MacBook Pro', 'Windows Studio', 'Linux Server']).map((name, i) => ({ id: `device-${i}`, ownerUserId: account.id, name, connected: i !== 2 && i !== 9, lastSeenAt: new Date(Date.now() - (i === 2 ? 3 * 3600000 : 0)).toISOString() }));
   await page.addInitScript(({ pack, dark, host }) => {
     localStorage.setItem('remote-codex-theme-mode', dark ? 'dark' : 'light'); localStorage.setItem('pockymoe-theme-preset', pack); localStorage.setItem('remote-codex.locale', 'zh-CN');
     if (host) { const url = new URL(location.href); url.searchParams.set('desktopMockHost', '1'); history.replaceState(null, '', url); }

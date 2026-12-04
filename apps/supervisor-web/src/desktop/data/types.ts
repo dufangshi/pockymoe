@@ -1,6 +1,6 @@
 import type { DeviceMetricsDto, RelayOrgDeviceDto, RelayProjectDeviceDto, ThreadActionRequestDto, ThreadActivityResponseDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
 export interface DesktopDevice {
-  id: string; name: string; connected: boolean; lastHeartbeatAt: string | null; cachedAt?: string;
+  id: string; name: string; connected: boolean; lastSeenAt: string | null; cachedAt?: string;
   unavailableSince?: string; activityStale?: boolean; missingFromPortal?: boolean;
   /** An org sandbox assigned to me: labelled "Sandbox · Acme" (docs/ui-principles.md §15). */
   sandbox?: { sandboxId: string; orgId: string; orgName: string } | null;

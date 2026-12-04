@@ -13,7 +13,7 @@ async function host(page: Page, relay = false, relayOrigin?: string) {
     const state = { snapshots: [] as any[], appearances: [] as any[], results: {} as Record<string, any>, haptics: [] as string[], auth: [] as string[] };
     Object.assign(window, { mobileEvidence: state, mobileCommand: (command: any) => listeners.forEach(listener => listener(command)) });
     window.pockymoeHost = {
-      capabilities: async () => ({ surface: 'mobile', platform: 'ios', liveActivity: true, nativePush: true, haptics: true }),
+      capabilities: async () => ({ surface: 'mobile', platform: 'ios', nativePush: true, haptics: true }),
       activity: { sync: snapshot => state.snapshots.push(snapshot) }, appearance: { sync: appearance => state.appearances.push(appearance) },
       onCommand: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
       commandResult: (id, result) => { state.results[id] = result; },
@@ -87,18 +87,19 @@ test('mobile account activity, native registration and token rotation run withou
   await page.routeWebSocket(/\/relay\/devices\/.*\/ws/, socket => socket.onMessage(() => socket.send(JSON.stringify({ type: 'supervisor.pong' }))));
   await page.route('**/relay/account/notifications', route => route.fulfill({ json: { publicKey: '', scope: 'all', nativePushAvailable: true, subscriptionIds: ['mobile-registration'] } }));
   await page.addInitScript(() => localStorage.setItem(`pockymoe.mobile-push:${location.origin}:mobile-test`, 'mobile-registration'));
-  const registrations: any[] = [], rotations: any[] = [];
+  const registrations: any[] = [];
   await page.route('**/relay/account/notifications/native', route => { registrations.push(route.request().postDataJSON()); return route.fulfill({ json: { id: 'mobile-registration' } }); });
-  await page.route('**/relay/account/notifications/native/live-activity', route => { rotations.push(route.request().postDataJSON()); return route.fulfill({ json: { ok: true } }); });
   await page.goto('/relay-devices');
   await expect.poll(() => page.evaluate(() => (window as any).mobileEvidence.snapshots.at(-1)?.items.length)).toBe(1);
   const snapshot = await page.evaluate(() => (window as any).mobileEvidence.snapshots.at(-1));
   expect(snapshot.items[0]).toMatchObject({ threadId: thread.id, state: 'running', deviceName: 'Fixture Mac' });
   await expect(page.locator('.desktop-window-frame, .desktop-shell, .desktop-rail')).toHaveCount(0);
   await expect.poll(() => registrations.length).toBe(1);
+  expect(registrations[0]).not.toHaveProperty('liveActivityToken');
+  // An older iOS shell's Live Activity token is answered and goes nowhere.
   await command(page, { id: 'token', type: 'liveActivityToken', token: 'cd'.repeat(32) });
-  await expect.poll(() => rotations.length).toBe(1); expect(rotations[0]).toEqual({ id: 'mobile-registration', token: 'cd'.repeat(32) });
   await expect.poll(() => page.evaluate(() => (window as any).mobileEvidence.results.token)).toEqual({ ok: true });
+  expect(registrations).toHaveLength(1);
 });
 
 test('Google and GitHub open system auth and redeem only the matching one-use callback', async ({ page }) => {

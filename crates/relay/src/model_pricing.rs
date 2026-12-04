@@ -640,7 +640,8 @@ mod tests {
                     tx,
                     connection_id: connection,
                     connected_at: "now".into(),
-                    last_heartbeat_at: "now".into(),
+                    last_seen_at: "now".into(),
+                    clock_skew_ms: None,
                 },
             );
             channels.push((connection, rx));

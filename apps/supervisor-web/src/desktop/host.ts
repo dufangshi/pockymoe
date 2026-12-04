@@ -34,7 +34,6 @@ export interface DesktopCapabilities {
 export interface MobileCapabilities {
   surface: 'mobile';
   platform: 'ios' | 'android';
-  liveActivity: boolean;
   nativePush: boolean;
   haptics: boolean;
 }
@@ -103,6 +102,7 @@ export interface ActivityRecent {
 export type HostCommand =
   | { id: string; type: 'prepareUpdate'; cancel?: boolean }
   | { id: string; type: 'back' }
+  /** Sent by older iOS shells; answered and ignored (the Live Activity was removed). */
   | { id: string; type: 'liveActivityToken'; token: string }
   | { id: string; type: 'navigate'; path: string }
   | { id: string; type: 'markRead'; key: string }

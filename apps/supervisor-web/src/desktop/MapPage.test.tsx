@@ -12,7 +12,7 @@ vi.mock('../components/ConversationSearch', () => ({ ConversationSearch: () => n
 vi.mock('../components/RelayUserMenu', () => ({ RelayUserMenu: () => null }));
 import { DesktopMapPage } from './MapPage';
 it('keeps waiting, failed and unread tiles and opens the selected thread without map decisions', () => {
-  fixture.index = { accountId: 'test', devices: [{ id: 'd', name: 'Mac', connected: true, lastHeartbeatAt: null, cachedAt: '2026-11-01' }], workspaces: [{ id: 'w', key: 'd:w', deviceId: 'd', label: 'Project', absPath: '/project' }],
+  fixture.index = { accountId: 'test', devices: [{ id: 'd', name: 'Mac', connected: true, lastSeenAt: null, cachedAt: '2026-11-01' }], workspaces: [{ id: 'w', key: 'd:w', deviceId: 'd', label: 'Project', absPath: '/project' }],
     threads: ['waiting', 'failed', 'unread'].map((state, i) => ({ id: String(i), key: `d:${i}`, deviceId: 'd', workspaceId: 'w', title: state, status: state === 'failed' ? 'failed' : 'idle', requests: state === 'waiting' ? [{ id: 'r', kind: 'approval', summary: 'Review', createdAt: '2026-11-01' }] : [], lastViewedAt: null, lastTurnCompletedAt: '2026-11-01', updatedAt: '2026-11-01' })), activity: {}, extras: {}, pulseKeys: [], hydrated: true, refreshing: false, error: null } as unknown as DesktopIndex;
   performance.mark('pockymoe-desktop-shell-mount');
   const open = vi.fn();

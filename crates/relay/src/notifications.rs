@@ -1,6 +1,7 @@
 //! Account-owned Web Push subscriptions and a durable, bounded delivery outbox.
 use super::*;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use device_clock::DeviceClock;
 use url::Url;
 use web_push::{ContentEncoding, SubscriptionInfo, VapidSignatureBuilder, WebPushMessageBuilder};
 const DAY: i64 = 86_400_000;
@@ -21,7 +22,7 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
       attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(event_id,subscription_id));",
     )?;
-    live_activity::ensure_schema(conn)?;
+    drop_retired_live_activity_tables(conn)?;
     let existing: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM relay_settings WHERE key='webPushVapidPem')",
         [],
@@ -48,12 +49,22 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+// The iOS Live Activity was removed. Its tables referenced push
+// subscriptions and devices, so drop them (children first) rather than leave
+// rows behind that nothing reads or deletes.
+fn drop_retired_live_activity_tables(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "
+        DROP TABLE IF EXISTS relay_live_activity_outbox;
+        DROP TABLE IF EXISTS relay_live_activity_tokens;
+        DROP TABLE IF EXISTS relay_live_activity_devices;
+        ",
+    )?;
+    Ok(())
+}
+
 pub(super) fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route(
-            "/relay/account/notifications/native/live-activity",
-            axum::routing::put(register_live_activity),
-        )
         .route("/relay/account/notifications", get(settings))
         .route(
             "/relay/account/notifications/subscription",
@@ -63,44 +74,6 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
             "/relay/account/notifications/native",
             post(subscribe_native).delete(unsubscribe),
         )
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LiveActivityRegistration {
-    id: String,
-    token: String,
-}
-async fn register_live_activity(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(query): Query<TokenQuery>,
-    Json(body): Json<LiveActivityRegistration>,
-) -> Response {
-    let conn = state.store.conn.lock().await;
-    let Some(user) = authenticated_user(&conn, &state.store.session_secret, &headers, &query)
-    else {
-        return unauthorized();
-    };
-    let session = security::token_hash(&extract_session_token(&headers, &query).unwrap());
-    let raw: Option<String> = conn.query_row("SELECT subscription FROM relay_push_subscriptions WHERE id=?1 AND user_id=?2 AND session_hash=?3",params![body.id,user.id,session],|r|r.get(0)).optional().ok().flatten();
-    let ios = raw
-        .and_then(|raw| serde_json::from_str::<apns::Subscription>(&raw).ok())
-        .is_some_and(|sub| sub.native_platform == "apns" && sub.app_kind == apns::AppKind::Ios);
-    let saved = ios
-        && (|| -> Result<()> {
-            let tx = conn.unchecked_transaction()?;
-            live_activity::register(&tx, &body.id, &body.token)?;
-            tx.commit()?;
-            Ok(())
-        })()
-        .is_ok();
-    if !saved {
-        return failure(
-            StatusCode::BAD_REQUEST,
-            "Invalid Live Activity registration.",
-        );
-    }
-    Json(json!({"ok":true})).into_response()
 }
 fn failure(status: StatusCode, message: &str) -> Response {
     (status, Json(ApiError::new("notifications", message))).into_response()
@@ -234,15 +207,10 @@ async fn subscribe_native(
     else {
         return unauthorized();
     };
-    let Ok(sub) = serde_json::from_value::<apns::Subscription>(input.clone()) else {
+    // An older iOS app may still send `liveActivityToken`: it is ignored.
+    let Ok(sub) = serde_json::from_value::<apns::Subscription>(input) else {
         return failure(StatusCode::BAD_REQUEST, "Invalid native push subscription.");
     };
-    let live_token = input["liveActivityToken"].as_str();
-    if live_token
-        .is_some_and(|token| sub.app_kind != apns::AppKind::Ios || !apns::valid_token(token))
-    {
-        return failure(StatusCode::BAD_REQUEST, "Invalid Live Activity token.");
-    }
     if !apns::configured_for(sub.app_kind) {
         return failure(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -281,9 +249,6 @@ async fn subscribe_native(
                 chrono::Utc::now().timestamp_millis()
             ],
         )?;
-        if let Some(token) = live_token {
-            live_activity::register(&tx, &id, token)?;
-        }
         tx.commit()?;
         Ok(())
     })();
@@ -319,7 +284,14 @@ async fn unsubscribe(
 }
 
 // The device identity comes only from the authenticated tunnel, never the payload.
-pub(super) fn accept(conn: &Connection, device: &str, event: &Value) -> Result<String> {
+// `occurredAt` is on the device's clock: `clock` moves it onto the relay's, and
+// a time still ahead of the relay is taken as now (docs/thread-notifications.md).
+pub(super) fn accept(
+    conn: &Connection,
+    device: &str,
+    event: &Value,
+    clock: &DeviceClock,
+) -> Result<String> {
     let thread = event["threadId"]
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("Missing thread"))?;
@@ -349,10 +321,11 @@ pub(super) fn accept(conn: &Connection, device: &str, event: &Value) -> Result<S
     } else {
         turn
     };
-    let at = chrono::DateTime::parse_from_rfc3339(event["occurredAt"].as_str().unwrap_or(""))?
-        .timestamp_millis();
+    let at = clock.correct(
+        chrono::DateTime::parse_from_rfc3339(event["occurredAt"].as_str().unwrap_or(""))?
+            .timestamp_millis(),
+    );
     let now = chrono::Utc::now().timestamp_millis();
-    anyhow::ensure!(at <= now + 60_000, "Future notification");
     if at < now - DAY {
         return Ok(event_key.into());
     } // Expired events are acknowledged, not replayed.
@@ -408,9 +381,6 @@ pub(super) fn start(state: &Arc<AppState>) -> Result<()> {
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let Some(state) = weak.upgrade() else { break };
-            if live_activity::deliver_batch(&state, &http).await.is_err() {
-                tracing::warn!("Live Activity delivery deferred");
-            }
             if let Err(error) = deliver_batch(&state, &http).await {
                 tracing::warn!(%error,"Push delivery batch deferred");
             }
@@ -537,8 +507,11 @@ mod tests {
                 event["turnId"].as_str().unwrap()
             ],
         )?;
-        assert_eq!(accept(&conn, "device", &event)?, "perm-request-1");
-        accept(&conn, "device", &event)?;
+        assert_eq!(
+            accept(&conn, "device", &event, &DeviceClock::default())?,
+            "perm-request-1"
+        );
+        accept(&conn, "device", &event, &DeviceClock::default())?;
         assert_eq!(
             conn.query_row("SELECT count(*) FROM relay_push_deliveries", [], |r| r
                 .get::<_, i64>(0))?,
@@ -559,7 +532,7 @@ mod tests {
             |r| r.get::<_, bool>(0)
         )?);
         event["status"] = json!("completed");
-        accept(&conn, "device", &event)?;
+        accept(&conn, "device", &event, &DeviceClock::default())?;
         assert_eq!(
             conn.query_row("SELECT count(*) FROM relay_push_events", [], |r| r
                 .get::<_, i64>(0))?,
@@ -575,7 +548,7 @@ mod tests {
         )?);
         event["status"] = json!("awaiting_input");
         event["requestId"] = Value::Null;
-        assert!(accept(&conn, "device", &event).is_err());
+        assert!(accept(&conn, "device", &event, &DeviceClock::default()).is_err());
         drop(conn);
         drop(store);
         std::fs::remove_dir_all(dir)?;
@@ -622,8 +595,8 @@ mod tests {
             .unwrap();
             conn.execute("INSERT INTO relay_access_grants(id,owner_user_id,target_user_id,device_id,scope,created_at) VALUES (?1,'owner','guest',?1,'device','now')",[device]).unwrap();
             let event = json!({"threadId":thread,"turnId":Uuid::new_v4().to_string(),"status":"completed","occurredAt":now_rfc3339()});
-            accept(&conn, device, &event).unwrap();
-            accept(&conn, device, &event).unwrap();
+            accept(&conn, device, &event, &DeviceClock::default()).unwrap();
+            accept(&conn, device, &event, &DeviceClock::default()).unwrap();
         }
         let count = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
         assert_eq!(count("SELECT count(*) FROM relay_push_deliveries"), 4);
@@ -635,12 +608,101 @@ mod tests {
             .unwrap();
         assert_eq!(count("SELECT count(*) FROM relay_push_deliveries"), 0);
         let old = json!({"threadId":thread,"turnId":Uuid::new_v4().to_string(),"status":"completed","occurredAt":(chrono::Utc::now()-chrono::Duration::days(2)).to_rfc3339()});
-        accept(&conn, "device-a", &old).unwrap();
+        accept(&conn, "device-a", &old, &DeviceClock::default()).unwrap();
         assert_eq!(count("SELECT count(*) FROM relay_push_events"), 2);
         drop(conn);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
+    #[test]
+    fn expiry_and_the_future_are_judged_on_the_relay_clock() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("push-clock-{}", Uuid::new_v4()));
+        let store = RelayStore::open(dir.join("db"), "secret".into())?;
+        let conn = store.conn.try_lock().unwrap();
+        conn.execute("INSERT INTO relay_users VALUES ('owner','owner','owner','user',1,NULL,'now','salt','hash')", [])?;
+        conn.execute("INSERT INTO relay_devices VALUES ('device','owner','device',NULL,'device','device','now')", [])?;
+        let notice = |at: chrono::DateTime<chrono::Utc>| json!({"threadId":Uuid::new_v4(),"turnId":Uuid::new_v4(),"status":"completed","occurredAt":at.to_rfc3339()});
+        let stamped = |at: chrono::DateTime<chrono::Utc>| json!({"timestamp":at.to_rfc3339()});
+        let events = || -> Result<Vec<i64>> {
+            let mut stmt =
+                conn.prepare("SELECT created_at FROM relay_push_events ORDER BY created_at")?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            conn.execute("DELETE FROM relay_push_events", [])?;
+            Ok(rows)
+        };
+        let now = chrono::Utc::now();
+        // A device two days behind: its notice of now is not expired.
+        let mut behind = DeviceClock::default();
+        behind.sample(&stamped(now - chrono::Duration::days(2)));
+        accept(
+            &conn,
+            "device",
+            &notice(now - chrono::Duration::days(2)),
+            &behind,
+        )?;
+        let stored = events()?;
+        assert_eq!(stored.len(), 1);
+        assert!((stored[0] - now.timestamp_millis()).abs() < 1000);
+        // A device five minutes ahead: a notice two days old on its clock
+        // is acknowledged and dropped; one of now is now, not the future.
+        let mut ahead = DeviceClock::default();
+        ahead.sample(&stamped(now + chrono::Duration::minutes(5)));
+        let old = notice(now - chrono::Duration::days(2) + chrono::Duration::minutes(5));
+        assert!(accept(&conn, "device", &old, &ahead).is_ok());
+        assert!(events()?.is_empty());
+        accept(
+            &conn,
+            "device",
+            &notice(now + chrono::Duration::minutes(5)),
+            &ahead,
+        )?;
+        let stored = events()?;
+        assert!(stored[0] <= chrono::Utc::now().timestamp_millis());
+        assert!((stored[0] - now.timestamp_millis()).abs() < 1000);
+        // Without a sample (an older device), the future is clamped to now.
+        let year_ahead = notice(now + chrono::Duration::days(365));
+        accept(&conn, "device", &year_ahead, &DeviceClock::default())?;
+        assert!(events()?[0] <= chrono::Utc::now().timestamp_millis());
+        drop(conn);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_drops_the_retired_live_activity_tables() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("push-live-activity-{}", Uuid::new_v4()));
+        {
+            let store = RelayStore::open(dir.join("db"), "secret".into())?;
+            let conn = store.conn.try_lock().unwrap();
+            conn.execute_batch("CREATE TABLE relay_live_activity_tokens (
+              subscription_id TEXT PRIMARY KEY REFERENCES relay_push_subscriptions(id) ON DELETE CASCADE,
+              token TEXT NOT NULL, updated_at INTEGER NOT NULL);
+            CREATE TABLE relay_live_activity_devices (
+              device_id TEXT PRIMARY KEY REFERENCES relay_devices(id) ON DELETE CASCADE,
+              snapshot TEXT NOT NULL, updated_at INTEGER NOT NULL);
+            CREATE TABLE relay_live_activity_outbox (
+              subscription_id TEXT PRIMARY KEY REFERENCES relay_live_activity_tokens(subscription_id) ON DELETE CASCADE,
+              payload TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0);")?;
+        }
+        let store = RelayStore::open(dir.join("db"), "secret".into())?;
+        let conn = store.conn.try_lock().unwrap();
+        for table in [
+            "relay_live_activity_tokens",
+            "relay_live_activity_devices",
+            "relay_live_activity_outbox",
+        ] {
+            assert!(!table_exists(&conn, table), "{table}");
+        }
+        assert!(table_exists(&conn, "relay_push_subscriptions"));
+        drop(conn);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn encrypted_payload_roundtrips_and_endpoint_is_not_an_http_proxy() {
         let dir = std::env::temp_dir().join(format!("push-crypto-{}", Uuid::new_v4()));
@@ -683,59 +745,5 @@ mod tests {
         drop(conn);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
-    }
-}
-
-#[cfg(test)]
-mod mobile_tests {
-    use super::*;
-    #[tokio::test]
-    async fn live_activity_registration_requires_matching_owner_session_and_ios() -> Result<()> {
-        let (state, dir) = crate::tests::test_app_state("live-registration");
-        let owner;
-        let other;
-        let second_session;
-        {
-            let conn = state.store.conn.lock().await;
-            for user in ["owner", "other"] {
-                conn.execute(
-                    "INSERT INTO relay_users VALUES (?1,?1,?1,'user',1,NULL,'now','salt','hash')",
-                    [user],
-                )?;
-            }
-            owner = create_session(&conn, &state.store.session_secret, "owner")?;
-            other = create_session(&conn, &state.store.session_secret, "other")?;
-            second_session = create_session(&conn, &state.store.session_secret, "owner")?;
-            for (id, kind) in [("ios", "ios"), ("desktop", "macos-desktop")] {
-                conn.execute("INSERT INTO relay_push_subscriptions VALUES (?1,'owner',?2,?3,?4)",params![id,security::token_hash(&owner),json!({"nativePlatform":"apns","appKind":kind,"deviceToken":"ab".repeat(32),"relayOrigin":"https://relay.test"}).to_string(),chrono::Utc::now().timestamp_millis()])?;
-            }
-        }
-        for (session, id, expected) in [
-            (&owner, "ios", StatusCode::OK),
-            (&other, "ios", StatusCode::BAD_REQUEST),
-            (&second_session, "ios", StatusCode::BAD_REQUEST),
-            (&owner, "desktop", StatusCode::BAD_REQUEST),
-        ] {
-            let mut headers = HeaderMap::new();
-            headers.insert(header::AUTHORIZATION, format!("Bearer {session}").parse()?);
-            let response = register_live_activity(
-                State(state.clone()),
-                headers,
-                Query(TokenQuery {
-                    token: None,
-                    device_token: None,
-                    relay_session: None,
-                }),
-                Json(LiveActivityRegistration {
-                    id: id.into(),
-                    token: "cd".repeat(32),
-                }),
-            )
-            .await;
-            assert_eq!(response.status(), expected);
-        }
-        drop(state);
-        std::fs::remove_dir_all(dir)?;
-        Ok(())
     }
 }

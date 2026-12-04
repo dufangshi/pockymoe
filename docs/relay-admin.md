@@ -183,16 +183,14 @@ Code: `crates/relay/src/metrics.rs`. Counters live in memory; a sampler writes
 them once a minute in one transaction; heartbeats and forwarded requests do not
 write statistics themselves. Devices send state only when it changes
 ([device state frames](auth-and-connectivity-modes.md#device-state-frames)); a
-heartbeat with unchanged activity, upstream and lineage snapshots (an older
-device sends them every 3 seconds) takes no SQLite lock or write transaction.
+heartbeat with unchanged upstream and lineage snapshots (an older device sends
+them every 3 seconds, with an activity snapshot the relay ignores) takes no SQLite lock or write transaction.
 Successful snapshots are compared in memory per device, including across tunnel
 reconnects. A cold cache (relay restart, or eviction of an inactive device under
 cache pressure) persists the first snapshot. Changed snapshots are validated and
 committed before the cache advances; a snapshot or change the relay cannot apply
 is asked for again (`relay.heartbeat.resync`). Lineage adds, updates and removes
-only differing rows, from a full snapshot or from a device's lineage changes. The Live Activity delivery worker renews online
-activity timestamps every 12 hours so the existing one-day expiry remains valid;
-this maintenance runs independently of heartbeats. The statistics tables are
+only differing rows, from a full snapshot or from a device's lineage changes. The statistics tables are
 created when missing and never change existing ones.
 
 | Table | What it holds | Kept |
@@ -285,7 +283,7 @@ device carry `deviceId`, `name` (and `deviceName`), `ownerUserId`,
 | `DELETE /relay/admin/users/{id}/sessions` | End all sessions of a non-admin user |
 | `GET /relay/admin/registrations?status=pending\|reviewed` | Requests with `summary`; the review history sorts by `reviewed`, `requested`, `user`, `result` |
 | `POST /relay/admin/registrations/{id}/approve` · `/reject` | Approve (creates the user) · reject (keeps the request, deletes its encrypted vault) |
-| `GET /relay/admin/devices` · `GET /relay/admin/devices/{id}` | Devices (`filter`: `online`, `offline`, `unstable`, `unprotected`, `outdated`; `owner` (user ID); `state`: `online`, `connected`, `offline`, `unstable`; `protection`: `protected`, `unprotected`; `version`: `outdated`, `current`, `unknown` or `v:<version>`; `seen…` (a connected device is seen now), `created…`; `sort`: `name`, `owner`, `state`, `protection`, `version`, `threads`, `ports`, `created`, `lastSeen`, `reconnects`, `traffic`) with `version`, `outdated`, `lastSeenAt`, `reconnects1h`, `unstable`, `traffic7d`, and `versions` (each reported version with its device count); search also matches the owner's email · details with `connections` and `traffic` over `range` `24h` (hours), `7d` or `30d` (days) |
+| `GET /relay/admin/devices` · `GET /relay/admin/devices/{id}` | Devices (`filter`: `online`, `offline`, `unstable`, `unprotected`, `outdated`; `owner` (user ID); `state`: `online`, `connected`, `offline`, `unstable`; `protection`: `protected`, `unprotected`; `version`: `outdated`, `current`, `unknown` or `v:<version>`; `seen…` (a connected device is seen now), `created…`; `sort`: `name`, `owner`, `state`, `protection`, `version`, `threads`, `ports`, `created`, `lastSeen`, `reconnects`, `traffic`) with `version`, `outdated`, `lastSeenAt` (online: the tunnel's last frame of any kind; offline: when its last tunnel ended), `clockSkewMs` (online and over a minute off; [device clocks](auth-and-connectivity-modes.md#device-clocks)), `reconnects1h`, `unstable`, `traffic7d`, and `versions` (each reported version with its device count); search also matches the owner's email · details with `connections` and `traffic` over `range` `24h` (hours), `7d` or `30d` (days) |
 | `POST /relay/admin/devices/{id}/disconnect` | Drop the device's tunnel and browser sockets |
 | `GET /relay/admin/shares` | Shares and grants (`filter`: `device`, `workspace`, `thread`, `expiring` within 7 days, `unused`; `scope`; `owner` and `recipient` (user IDs); `access`: `control`, `read`, `filesWrite`, `filesRead`, `createThreads`; `expiry`: `expiring`, `set`, `none`; `seen…` (last use), `created…`; `sort`: `scope`, `owner`, `recipient`, `device`, `access`, `lastUsed`, `expires`, `created`) with `summary` and `usage` over the window (7 days by default), rows with `ownerEmail` and `targetEmail` |
 | `DELETE /relay/admin/shares/{share\|grant}/{id}` | Revoke at the relay |

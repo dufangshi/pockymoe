@@ -527,9 +527,9 @@ async function seedRichFleet(
 ) {
   await page.clock.setFixedTime(new Date(FIXED_NOW_ISO));
   const devices = [
-    { id: 'dev-0', ownerUserId: richAccount.id, name: 'Ubuntu Workstation', connected: true, lastHeartbeatAt: FIXED_NOW_ISO },
-    { id: 'dev-1', ownerUserId: richAccount.id, name: 'MacBook Pro', connected: true, lastHeartbeatAt: FIXED_NOW_ISO },
-    { id: 'dev-2', ownerUserId: richAccount.id, name: 'Legacy Box', connected: true, lastHeartbeatAt: FIXED_NOW_ISO },
+    { id: 'dev-0', ownerUserId: richAccount.id, name: 'Ubuntu Workstation', connected: true, lastSeenAt: FIXED_NOW_ISO },
+    { id: 'dev-1', ownerUserId: richAccount.id, name: 'MacBook Pro', connected: true, lastSeenAt: FIXED_NOW_ISO },
+    { id: 'dev-2', ownerUserId: richAccount.id, name: 'Legacy Box', connected: true, lastSeenAt: FIXED_NOW_ISO },
   ];
   const pendingResolvers: { deviceId: string; range: StatsRange; release: () => void }[] = [];
   const releasedDevices = new Set<string>();

@@ -840,7 +840,8 @@ async fn revocations_broadcast_only_to_owners_devices_and_on_every_connect() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     let revocation = vectors()["revocations"]["browser"].clone();

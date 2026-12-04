@@ -5,10 +5,10 @@ mod admin;
 mod apns;
 mod auth_api;
 mod auth_factors;
+mod device_clock;
 mod device_tokens;
 mod heartbeat;
 mod host;
-mod live_activity;
 mod metrics;
 mod mobile_auth;
 mod model_pricing;
@@ -87,7 +87,12 @@ struct DeviceSocket {
     tx: tokio::sync::mpsc::Sender<String>,
     connection_id: Uuid,
     connected_at: String,
-    last_heartbeat_at: String,
+    /// When the relay last received a frame of any kind on this connection
+    /// (refreshed at most every few seconds; `heartbeat::LIVENESS_REFRESH`).
+    last_seen_at: String,
+    /// How far the device's clock is ahead of the relay's (negative: behind),
+    /// when more than a minute (`device_clock`).
+    clock_skew_ms: Option<i64>,
 }
 
 struct PendingDeviceRequest {
@@ -771,7 +776,8 @@ struct DeviceJsonInput<'a> {
     created_at: &'a str,
     connected: bool,
     connected_at: Option<&'a str>,
-    last_heartbeat_at: Option<&'a str>,
+    last_seen_at: Option<&'a str>,
+    clock_skew_ms: Option<i64>,
     token: Option<&'a str>,
     token_preview: Option<&'a str>,
     shared_control: bool,
@@ -790,7 +796,8 @@ fn device_json(input: DeviceJsonInput<'_>) -> Value {
             .unwrap_or_else(|| "••••".into()),
         "connected": input.connected,
         "connectedAt": input.connected_at,
-        "lastHeartbeatAt": input.last_heartbeat_at,
+        "lastSeenAt": input.last_seen_at,
+        "clockSkewMs": input.clock_skew_ms,
         "createdAt": input.created_at,
         "sharedControl": input.shared_control
     })
@@ -806,7 +813,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
         "connectedSupervisors": connected,
         "supervisorConnected": connected > 0,
         "supervisorConnectedAt": primary.map(|socket| socket.connected_at.as_str()),
-        "lastSupervisorHeartbeatAt": primary.map(|socket| socket.last_heartbeat_at.as_str()),
+        "lastSupervisorSeenAt": primary.map(|socket| socket.last_seen_at.as_str()),
         "supervisorCount": connected
     }))
 }
@@ -2153,9 +2160,10 @@ async fn list_user_devices(state: &AppState, user_id: &str) -> Vec<Value> {
             connected_at: connected
                 .get(&id)
                 .map(|socket| socket.connected_at.as_str()),
-            last_heartbeat_at: connected
+            last_seen_at: connected
                 .get(&id)
-                .map(|socket| socket.last_heartbeat_at.as_str()),
+                .map(|socket| socket.last_seen_at.as_str()),
+            clock_skew_ms: connected.get(&id).and_then(|socket| socket.clock_skew_ms),
             token: None,
             token_preview: token_preview.as_deref(),
             shared_control: peer::device_shared_for_control(&conn, &id),
@@ -3179,7 +3187,8 @@ async fn create_device(
             created_at: &created_at,
             connected: false,
             connected_at: None,
-            last_heartbeat_at: None,
+            last_seen_at: None,
+            clock_skew_ms: None,
             token: Some(&token),
             token_preview: Some(&token_preview),
             shared_control: false,
@@ -4845,7 +4854,8 @@ async fn handle_supervisor_with_timeout(
             tx,
             connection_id,
             connected_at: connected_at.clone(),
-            last_heartbeat_at: connected_at.clone(),
+            last_seen_at: connected_at.clone(),
+            clock_skew_ms: None,
         },
     );
     if let Some(previous) = replaced {
@@ -5034,7 +5044,9 @@ async fn handle_supervisor_with_timeout(
                                     preview::refused(&state, &device_id, connection_id, &msg);
                                 }
                                 Some("relay.notification") => {
-                                    let result = notifications::accept(&*state.store.conn.lock().await, &device_id, &msg["payload"]);
+                                    // The frame's own time first: the notice's time is corrected with it.
+                                    device_state.observe_clock(&state, &device_id, connection_id, &msg).await;
+                                    let result = notifications::accept(&*state.store.conn.lock().await, &device_id, &msg["payload"], device_state.clock());
                                     if let (Ok(turn_id), Some(tx)) = (result, ack.upgrade()) {
                                         let _ = tx.try_send(json!({"type":"relay.notification.ack","turnId":turn_id}).to_string());
                                     }
@@ -5853,7 +5865,8 @@ mod tests {
                     tx,
                     connection_id: Uuid::new_v4(),
                     connected_at: "now".into(),
-                    last_heartbeat_at: "now".into(),
+                    last_seen_at: "now".into(),
+                    clock_skew_ms: None,
                 },
             );
             let request_state = state.clone();
@@ -5958,7 +5971,8 @@ mod tests {
                 tx,
                 connection_id,
                 connected_at: "2026-01-01T00:00:00Z".to_string(),
-                last_heartbeat_at: "2026-01-01T00:00:00Z".to_string(),
+                last_seen_at: "2026-01-01T00:00:00Z".to_string(),
+                clock_skew_ms: None,
             },
             rx,
         )
@@ -6045,7 +6059,7 @@ mod tests {
         let (connection_id, tx) = {
             let sockets = state.sockets.read().await;
             let device = sockets.get("device").unwrap();
-            assert!(!device.last_heartbeat_at.starts_with("2999"));
+            assert!(!device.last_seen_at.starts_with("2999"));
             (device.connection_id, device.tx.clone())
         };
         state

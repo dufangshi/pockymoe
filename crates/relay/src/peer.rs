@@ -591,7 +591,8 @@ mod tests {
                     tx,
                     connection_id,
                     connected_at: now_rfc3339(),
-                    last_heartbeat_at: now_rfc3339(),
+                    last_seen_at: now_rfc3339(),
+                    clock_skew_ms: None,
                 },
             );
             (connection_id, rx)

@@ -280,7 +280,8 @@ async fn browser_device_and_compat_routes_forward_owner_session_headers() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for path in [
@@ -332,7 +333,8 @@ async fn a_plain_secret_request_is_refused_before_it_is_forwarded() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for (path, body) in [
@@ -764,7 +766,8 @@ async fn grantee_registration_routes_any_live_scope_without_resource_ids() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for prefix in ["/relay/devices/device/api", "/relay/api"] {
@@ -862,7 +865,8 @@ async fn registration_exception_does_not_open_other_transport_routes_or_plaintex
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for prefix in ["/relay/devices/device/api", "/relay/api"] {
@@ -952,7 +956,8 @@ async fn revoked_expired_disabled_and_other_device_rows_cannot_register() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for mutation in ["revoked", "expired", "other-device", "disabled"] {
@@ -1211,7 +1216,8 @@ async fn forwarded_requests_carry_the_authorized_account_and_whether_it_owns_the
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for (user, owner) in [("owner", "1"), ("device-guest", "0")] {
@@ -1283,7 +1289,8 @@ async fn lineage_increments_extend_and_end_workspace_grant_access() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     let [root, child] = [(); 2].map(|_| Uuid::new_v4().to_string());
@@ -1327,7 +1334,8 @@ async fn workspace_grants_reach_threads_the_device_reports_in_that_workspace() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     let [inside, child, outside, unreported] = [(); 4].map(|_| Uuid::new_v4().to_string());
