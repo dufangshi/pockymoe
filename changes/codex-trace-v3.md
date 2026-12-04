@@ -1,3 +1,0 @@
-Summary: Codex context details work with current Codex versions again
-Fixed: **Context details for current Codex.** With detailed context inspection on, Codex 0.172 and later showed no breakdown in the context panel, and each open conversation's private trace kept growing on disk (17 MB in 90 minutes). The Supervisor now reads Codex's new trace format, deletes each part of it once read, and removes trace folders that a Codex process which already ended left behind.
-Known limits: Codex stops writing its trace after 256 MB in one process, about a day of steady work; the context details of that conversation then stop updating until its Codex process starts again.
