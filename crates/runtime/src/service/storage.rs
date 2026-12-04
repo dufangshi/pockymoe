@@ -188,8 +188,9 @@ impl Supervisor {
         Ok(saved)
     }
 
-    /// Hourly pass: first the one-time input deduplication, then the saved
-    /// automatic cleanup. The first one runs a few minutes after start.
+    /// Hourly pass: first the one-time input deduplication, then database
+    /// maintenance, abandoned Codex trace folders and the saved automatic
+    /// cleanup. The first one runs a few minutes after start.
     pub fn spawn_storage_retention(self: &Arc<Self>) {
         if self.storage.started.swap(true, Ordering::SeqCst) {
             return;
@@ -209,6 +210,13 @@ impl Supervisor {
                 if let Err(error) = state.maintain_database().await {
                     tracing::warn!(%error, "database maintenance failed");
                 }
+                // Codex trace folders whose process ended without removing
+                // them (docs/context-inspection.md).
+                let traces = state.context_inspection.root.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::context_inspection::sweep_traces(&traces)
+                })
+                .await;
                 state.start_saved_cleanup();
                 drop(state);
                 tokio::time::sleep(RETENTION_INTERVAL).await;
