@@ -65,7 +65,12 @@ impl RelayStore {
                 continue;
             }
             let conn = self.conn.lock().await;
-            match persist(&conn, device, value) {
+            // The in-memory lineage follows the committed snapshot.
+            let applied = persist(&conn, device, value).and_then(|()| match key {
+                "threadLineage" => self.lineage.replace_json(device, value),
+                _ => Ok(()),
+            });
+            match applied {
                 Ok(()) => *previous = Some(value.clone()),
                 Err(error) => {
                     tracing::warn!(%error, snapshot=key, "invalid device snapshot");
@@ -78,7 +83,7 @@ impl RelayStore {
         let changes = &frame["threadLineageChanges"];
         if changes.is_object() {
             let conn = self.conn.lock().await;
-            match thread_groups::apply_changes(&conn, device, changes) {
+            match thread_groups::apply_changes(&conn, &self.lineage, device, changes) {
                 Ok(()) => snapshots.lineage = None,
                 Err(error) => {
                     tracing::warn!(%error, "invalid device lineage change");

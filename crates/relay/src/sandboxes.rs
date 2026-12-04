@@ -924,6 +924,12 @@ fn sandbox_access() -> EffectiveAccess {
 /// live member assigned one of its live sandboxes, and the path is one the
 /// docs list for them. Admins reach every sandbox path; an assignee lists and
 /// reaches only their own sandboxes.
+/// Whether `provisioner_access` can apply to this request at all (it names a
+/// provisioner's sandbox route).
+pub(crate) fn provisioner_route(method: &str, path: &str) -> bool {
+    target(method, path).is_some()
+}
+
 pub(crate) fn provisioner_access(
     conn: &Connection,
     user: &str,

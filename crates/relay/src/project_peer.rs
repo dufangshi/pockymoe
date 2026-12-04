@@ -659,7 +659,7 @@ async fn request_with_timeout(
         let target = frame["targetDeviceId"].as_str().unwrap_or("");
         let from = frame["fromProjectId"].as_str().unwrap_or("");
         let identity = {
-            let conn = state.store.conn.lock().await;
+            let conn = state.store.read().await;
             if !source_enabled(&conn, &device_id) || target.is_empty() || target == device_id {
                 return Err(forbidden());
             }
@@ -750,7 +750,7 @@ pub(super) async fn directory(
                "payload": failure(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many directory requests; retry in a minute")})
     } else {
         let listed = {
-            let conn = state.store.conn.lock().await;
+            let conn = state.store.read().await;
             source_enabled(&conn, device_id).then(|| {
                 let shared = crate::peer::shared_outside_projects(&conn, device_id);
                 (routes_from(&conn, device_id), shared)

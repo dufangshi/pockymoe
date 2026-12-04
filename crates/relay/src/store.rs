@@ -7,15 +7,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub(crate) struct RelayStore {
     pub(super) heartbeats: Mutex<HashMap<String, heartbeat::Snapshots>>,
     /// The one writing connection. Tunnels, heartbeats, sign-ins and every
-    /// change take it, so nothing slow may hold it.
+    /// change take it, so nothing slow may hold it, and nothing that only
+    /// reads should: reads go to [`RelayStore::read`].
     pub(crate) conn: Arc<StoreLock>,
     /// A read-only connection for the admin console's reads, so a long report
     /// never makes a tunnel or a heartbeat wait (SQLite in WAL mode lets it
     /// read while the main connection writes). None for in-memory stores.
     pub(crate) read: Option<Mutex<Connection>>,
+    /// Read-only connections for request and message paths (authorization,
+    /// listings), so reads neither wait for the writer nor make it wait.
+    pub(crate) reads: ReadPool,
+    /// Every device's thread lineage, in memory (`thread_groups::Lineage`).
+    pub(crate) lineage: thread_groups::Lineage,
+    /// Cached authorization and session lookups (`authz`).
+    pub(crate) access: authz::AccessCache,
     pub(crate) session_secret: String,
     /// The database file.
     pub(crate) path: PathBuf,
+    /// The writer's name for its file (`Connection::path`), which keys
+    /// per-store state such as activity notes.
+    pub(crate) database: String,
 }
 
 impl RelayStore {
@@ -26,14 +37,46 @@ impl RelayStore {
             .and(self.path.parent())
             .filter(|dir| !dir.as_os_str().is_empty())
     }
+
+    /// A read-only connection from the pool, or the writer for a store
+    /// without a file (tests). Only for reads that need not see an open
+    /// transaction of the writer; never ask for one while holding the writer.
+    pub(crate) async fn read(&self) -> ReadGuard<'_> {
+        if self.reads.size == 0 {
+            return ReadGuard::Writer(self.conn.lock().await);
+        }
+        let asked = std::time::Instant::now();
+        let permit = self
+            .reads
+            .permits
+            .acquire()
+            .await
+            .expect("the read pool is never closed");
+        let conn = self
+            .reads
+            .idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .expect("a permit always has an idle connection");
+        self.reads.stats.acquired(asked.elapsed());
+        ReadGuard::Pool(PoolGuard {
+            conn: Some(conn),
+            pool: &self.reads,
+            _permit: permit,
+            since: std::time::Instant::now(),
+        })
+    }
 }
 
 /// The store's connection behind an async mutex that also measures how long
 /// callers wait for it and how long they hold it (the Server section's
-/// "store lock" figures).
+/// "store lock" figures). Releasing it after a change that can alter access
+/// advances the access epoch (`authz::Epoch`).
 pub(crate) struct StoreLock {
     inner: Mutex<Connection>,
     stats: LockStats,
+    epoch: Arc<authz::Epoch>,
 }
 
 #[derive(Default)]
@@ -45,7 +88,34 @@ struct LockStats {
     max_hold_ns: AtomicU64,
 }
 
-/// What the store lock did since the last sample.
+impl LockStats {
+    fn acquired(&self, waited: Duration) {
+        let waited = waited.as_nanos() as u64;
+        self.acquired.fetch_add(1, Ordering::Relaxed);
+        self.wait_ns.fetch_add(waited, Ordering::Relaxed);
+        self.max_wait_ns.fetch_max(waited, Ordering::Relaxed);
+    }
+
+    fn released(&self, since: std::time::Instant) {
+        let held = since.elapsed().as_nanos() as u64;
+        self.hold_ns.fetch_add(held, Ordering::Relaxed);
+        self.max_hold_ns.fetch_max(held, Ordering::Relaxed);
+    }
+
+    /// Takes the figures gathered since the last call.
+    fn take(&self) -> LockSample {
+        let ms = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed) as f64 / 1e6;
+        LockSample {
+            acquired: self.acquired.swap(0, Ordering::Relaxed),
+            wait_ms: ms(&self.wait_ns),
+            hold_ms: ms(&self.hold_ns),
+            max_wait_ms: ms(&self.max_wait_ns),
+            max_hold_ms: ms(&self.max_hold_ns),
+        }
+    }
+}
+
+/// What the store lock (or the read pool) did since the last sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct LockSample {
     pub(crate) acquired: u64,
@@ -59,6 +129,7 @@ pub(crate) struct StoreGuard<'a> {
     guard: tokio::sync::MutexGuard<'a, Connection>,
     since: std::time::Instant,
     stats: &'a LockStats,
+    epoch: &'a authz::Epoch,
 }
 
 impl std::ops::Deref for StoreGuard<'_> {
@@ -76,58 +147,133 @@ impl std::ops::DerefMut for StoreGuard<'_> {
 
 impl Drop for StoreGuard<'_> {
     fn drop(&mut self) {
-        let held = self.since.elapsed().as_nanos() as u64;
-        self.stats.hold_ns.fetch_add(held, Ordering::Relaxed);
-        self.stats.max_hold_ns.fetch_max(held, Ordering::Relaxed);
+        // Every statement of this holder has committed (a transaction still
+        // open leaves the epoch to the holder that ends it).
+        if self.guard.is_autocommit() {
+            self.epoch.settle();
+        }
+        self.stats.released(self.since);
     }
 }
 
 impl StoreLock {
-    pub(crate) fn new(conn: Connection) -> Self {
+    pub(crate) fn new(conn: Connection, epoch: Arc<authz::Epoch>) -> Self {
         Self {
             inner: Mutex::new(conn),
             stats: LockStats::default(),
+            epoch,
         }
     }
 
     pub(crate) async fn lock(&self) -> StoreGuard<'_> {
         let asked = std::time::Instant::now();
         let guard = self.inner.lock().await;
-        let waited = asked.elapsed().as_nanos() as u64;
-        self.stats.acquired.fetch_add(1, Ordering::Relaxed);
-        self.stats.wait_ns.fetch_add(waited, Ordering::Relaxed);
-        self.stats.max_wait_ns.fetch_max(waited, Ordering::Relaxed);
+        self.stats.acquired(asked.elapsed());
         StoreGuard {
             guard,
             since: std::time::Instant::now(),
             stats: &self.stats,
+            epoch: &self.epoch,
         }
     }
 
     pub(crate) fn try_lock(&self) -> Result<StoreGuard<'_>, tokio::sync::TryLockError> {
         let guard = self.inner.try_lock()?;
-        self.stats.acquired.fetch_add(1, Ordering::Relaxed);
+        self.stats.acquired(Duration::ZERO);
         Ok(StoreGuard {
             guard,
             since: std::time::Instant::now(),
             stats: &self.stats,
+            epoch: &self.epoch,
         })
     }
 
     /// Takes the figures gathered since the last call.
     pub(crate) fn take_sample(&self) -> LockSample {
-        let ms = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed) as f64 / 1e6;
-        LockSample {
-            acquired: self.stats.acquired.swap(0, Ordering::Relaxed),
-            wait_ms: ms(&self.stats.wait_ns),
-            hold_ms: ms(&self.stats.hold_ns),
-            max_wait_ms: ms(&self.stats.max_wait_ns),
-            max_hold_ms: ms(&self.stats.max_hold_ns),
+        self.stats.take()
+    }
+}
+
+/// Read-only WAL connections next to the writer, handed out one caller at a
+/// time; empty for a store without a file, where reads take the writer.
+pub(crate) struct ReadPool {
+    idle: StdMutex<Vec<Connection>>,
+    permits: tokio::sync::Semaphore,
+    size: usize,
+    stats: LockStats,
+}
+
+impl ReadPool {
+    fn open(path: &FsPath, size: usize) -> Self {
+        let idle: Vec<Connection> = (0..size).map_while(|_| open_reader(path)).collect();
+        Self {
+            permits: tokio::sync::Semaphore::new(idle.len()),
+            size: idle.len(),
+            idle: StdMutex::new(idle),
+            stats: LockStats::default(),
+        }
+    }
+
+    /// How many connections the pool has (0: reads take the writer).
+    pub(crate) fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Takes the figures gathered since the last call.
+    pub(crate) fn take_sample(&self) -> LockSample {
+        self.stats.take()
+    }
+}
+
+/// How many read-only connections the pool opens:
+/// `POCKYMOE_RELAY_READ_CONNECTIONS`, 4 by default, 0 to read on the writer.
+fn read_connections() -> usize {
+    std::env::var("POCKYMOE_RELAY_READ_CONNECTIONS")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(4)
+        .min(64)
+}
+
+pub(crate) struct PoolGuard<'a> {
+    conn: Option<Connection>,
+    pool: &'a ReadPool,
+    _permit: tokio::sync::SemaphorePermit<'a>,
+    since: std::time::Instant,
+}
+
+impl Drop for PoolGuard<'_> {
+    fn drop(&mut self) {
+        // Back to the idle list before the permit is released.
+        if let Some(conn) = self.conn.take() {
+            self.pool
+                .idle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(conn);
+        }
+        self.pool.stats.released(self.since);
+    }
+}
+
+/// A connection for reading: one of the pool's, or the writer.
+pub(crate) enum ReadGuard<'a> {
+    Pool(PoolGuard<'a>),
+    Writer(StoreGuard<'a>),
+}
+
+impl std::ops::Deref for ReadGuard<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Pool(guard) => guard.conn.as_ref().expect("held until dropped"),
+            Self::Writer(guard) => guard,
         }
     }
 }
 
-/// Opens the admin console's read-only connection next to the main one.
+/// Opens a read-only connection next to the main one (the admin console's,
+/// and the read pool's).
 fn open_reader(path: &FsPath) -> Option<Connection> {
     let name = path.to_string_lossy();
     if name.is_empty() || name == ":memory:" || name.starts_with("file::memory:") {
@@ -149,7 +295,7 @@ fn open_reader(path: &FsPath) -> Option<Connection> {
     match opened {
         Ok(conn) => Some(conn),
         Err(error) => {
-            tracing::warn!(%error, "admin reads share the main relay connection");
+            tracing::warn!(%error, "relay reads share the main relay connection");
             None
         }
     }
@@ -624,13 +770,23 @@ impl RelayStore {
         thread_groups::ensure_schema(&conn)?;
         upstream_catalog::ensure_schema(&conn)?;
         crate::metrics::ensure_schema(&conn)?;
+        // Loaded before the triggers exist, and before any reader opens.
+        let lineage = thread_groups::Lineage::load(&conn)?;
+        let access = authz::AccessCache::default();
+        authz::install(&conn, access.epoch.clone())?;
         let read = open_reader(&path).map(Mutex::new);
+        let reads = ReadPool::open(&path, read_connections());
+        let database = conn.path().unwrap_or_default().to_string();
         Ok(Self {
             heartbeats: Default::default(),
-            conn: Arc::new(StoreLock::new(conn)),
+            conn: Arc::new(StoreLock::new(conn, access.epoch.clone())),
             read,
+            reads,
+            lineage,
+            access,
             session_secret,
             path,
+            database,
         })
     }
 }

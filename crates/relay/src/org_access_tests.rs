@@ -540,6 +540,7 @@ async fn project_access_is_the_role_clamped_to_the_ceiling_and_a_union_with_shar
             [DEVICE],
         )
         .unwrap();
+        f.state.store.lineage.reload(&conn);
     }
     let body = w.access("member", "&workspaceId=ws-api").await.1;
     assert_eq!(

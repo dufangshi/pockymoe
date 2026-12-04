@@ -1645,13 +1645,7 @@ async fn setup_sessions_allow_device_and_auth_routes_but_refuse_sharing_and_regi
         (Method::GET, "/relay/ws?deviceId=protected"),
     ] {
         assert!(
-            account::request_allowed(
-                &conn,
-                &user,
-                account::SETUP,
-                &method,
-                &path.parse().unwrap()
-            ),
+            account::request_allowed(&user, account::SETUP, &method, &path.parse().unwrap()),
             "{path}"
         );
     }
@@ -1663,13 +1657,7 @@ async fn setup_sessions_allow_device_and_auth_routes_but_refuse_sharing_and_regi
         "/relay/account/security",
     ] {
         assert!(
-            !account::request_allowed(
-                &conn,
-                &user,
-                account::SETUP,
-                &Method::POST,
-                &path.parse().unwrap()
-            ),
+            !account::request_allowed(&user, account::SETUP, &Method::POST, &path.parse().unwrap()),
             "{path}"
         );
     }

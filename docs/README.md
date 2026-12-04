@@ -32,7 +32,7 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [Execution state, delivery and Supervisor ownership](execution-reliability.md)
 - [Auth and connectivity modes](auth-and-connectivity-modes.md)
 - [Relay account security and encrypted transport](relay-security-operations.zh.md)
-- [Relay admin console](relay-admin.md): sections, server health and thresholds, admin actions, recorded statistics, retention and privacy, reads at scale, the admin API
+- [Relay admin console](relay-admin.md): sections, server health and thresholds, admin actions, recorded statistics, retention and privacy, reads at scale, the read pool and cached authorization, the admin API
 - [Account key trust](account-key-trust.md): device binding, strict mode, signed sharing, static Web hosting, migration
 - [Personal profiles on a shared device](device-profiles.md): a recipient's own sign-ins and keys, thread pinning, who may drive, disabled profiles, the owner's list and delete, and the Web (share option, My setup, Personal setups, thread chip)
 - [Orgs and projects](orgs-and-projects.md): signed admin roster chain, attachments, memberships, revocations, channels and project access; project messaging between people's threads; the relay's orgs, invitations and projects; how a bound device verifies and enforces them; the Web's org pages, invitations and admin signing
