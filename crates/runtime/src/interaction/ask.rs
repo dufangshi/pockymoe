@@ -13,7 +13,7 @@ use anyhow::{ensure, Context, Result};
 use pockymoe_protocol::{now_rfc3339, ThreadEventEnvelope};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use uuid::Uuid;
 
 /// Questions per asker that may wait for prompt delivery at once.
@@ -241,7 +241,9 @@ impl Supervisor {
     /// Delivers `ask` questions to idle recipients as one queued turn each.
     /// A busy recipient gets it at its next idle moment; one that reads or
     /// answers it first, or a wake that reports the asker, makes it unneeded.
-    pub(super) async fn deliver_asks(&self) -> Result<()> {
+    /// Returns the recipients and askers of the questions it read, whose
+    /// updates can make one deliverable or unneeded.
+    pub(super) async fn deliver_asks(&self) -> Result<HashSet<String>> {
         let records: Vec<(String, String)> = self.db.with(|c| {
             let mut stmt = c.prepare("SELECT key,value FROM kv WHERE key GLOB 'cli:ask:*'")?;
             let rows = stmt
@@ -249,12 +251,18 @@ impl Supervisor {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         })?;
+        let mut watched = HashSet::new();
+        for (key, raw) in &records {
+            watched.extend(key.split(':').nth(2).map(str::to_owned));
+            let record: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+            watched.extend(record["from"].as_str().map(str::to_owned));
+        }
         if records.is_empty()
             || self
                 .update_draining
                 .load(std::sync::atomic::Ordering::SeqCst)
         {
-            return Ok(());
+            return Ok(watched);
         }
         // Serialize with turn admission, like the inbox reminder.
         let live = self.live.lock().await;
@@ -339,6 +347,7 @@ impl Supervisor {
                 Ok(true)
             })?;
             if delivered {
+                self.notify_interaction();
                 self.bus.emit(ThreadEventEnvelope {
                     event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
                     thread_id: recipient.into(),
@@ -347,6 +356,6 @@ impl Supervisor {
                 });
             }
         }
-        Ok(())
+        Ok(watched)
     }
 }

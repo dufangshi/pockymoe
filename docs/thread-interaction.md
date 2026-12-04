@@ -303,6 +303,40 @@ still does not acknowledge or remove messages: counts and the default list retai
 unhandled messages until explicit `ack`. Use blocking wait or an explicit delegate
 wake for required handoffs; the delayed reminder is a fallback, not a replacement.
 
+## The interaction worker
+
+One background worker per Supervisor (`crates/runtime/src/interaction/worker.rs`)
+starts queued continuations, fires wakes, delivers `thread ask` questions, runs
+due automations and plugin schedules, and does the periodic upkeep above.
+
+- **When it runs.** A pass runs as soon as something announces work: every site
+  that queues a continuation (sends, wakes, asks, reminders, automations, Treer
+  and host mail, Web prompts), registers or cancels a wake, stores mail, changes
+  an automation, records a command's end or resumes a paused integration thread
+  calls `Supervisor::notify_interaction`, and thread events that can make
+  something ready (`thread.updated`, a turn completed or failed, a request on a
+  watched thread) wake it too. Otherwise it sleeps until the earliest known
+  deadline (a time rule's `nextRunAt`, a mail wake's `expiresAt`, a failing
+  queue's backoff, a member about to count as stalled) and at most 500 ms. A
+  burst of events is one pass. So a queued message starts at once; the 500 ms
+  bound only matters for state changed without an event.
+- **What a pass reads.** It begins with one combined read (a single statement):
+  whether automations have work, the earliest time rule, whether wakes and asks
+  exist, the earliest mail-wake expiry, and the threads whose continuations can
+  start. An idle device's pass is that one read. Automations run only when they
+  have work (or the availability sweep is due); queues are read only for the
+  threads the read named; a queue whose failure record said "not yet" is not
+  read again before its backoff ends or new work is announced.
+- **Wakes and asks** are read only after something that can make one ready:
+  an announcement, an event on a thread a pending wake or ask involves (its
+  caller, members, mail senders, asker or recipient), any turn's end (it can
+  leave mail), an expiry or stall deadline, and every 30 seconds as recovery.
+  Each member's state is read in one read transaction.
+- **Every 30 seconds** (and at start): completion notifications left by a crash
+  between a turn's end and their delivery, the Plane plugin's background task
+  (turning a plugin on or off starts or stops it directly), the unread-mail
+  reminder and held command cleanup. Every 10 minutes: Host guardian receipts.
+
 ## Peer communication policy and inbox snapshots
 
 The runtime enforces peer delivery rules at acceptance, including calls from older

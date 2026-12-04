@@ -90,6 +90,7 @@ impl Supervisor {
                 Ok(true)
             })?;
             if queued {
+                self.notify_interaction();
                 self.bus.emit(ThreadEventEnvelope {
                     event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
                     thread_id: thread,
