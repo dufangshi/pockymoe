@@ -22,6 +22,7 @@ use crate::Supervisor;
 
 pub mod api;
 pub mod bridge;
+pub mod create;
 pub mod index;
 pub mod message;
 pub mod poll;
@@ -39,10 +40,81 @@ use source::{ErrorKind, EventSource, SourceError, StartFrom};
 use store::Store;
 
 pub const PLANE_PLUGIN_ID: &str = "pockymoe.plane";
+/// The `slack.report` a `--slack-ref` names, as this device received it
+/// (docs/plane.md#creating-work-items). A thread caller (`callerLineage`: the
+/// thread and its ancestors, from the credential) may name only a report this
+/// device received; when the report was delivered to threads, one of them must
+/// be in the caller's lineage. The owner may pass `allowUnknownRef`. Returns the
+/// event when the recent events still have it.
+fn known_report(
+    store: &store::Store,
+    reference: &str,
+    lineage: Option<&Value>,
+    allow_unknown: bool,
+) -> Result<Option<Value>> {
+    let event = store
+        .recent()
+        .into_iter()
+        .rev()
+        .find(|e| e["type"] == SLACK_REPORT_TYPE && e["ref"].as_str() == Some(reference));
+    let Some(lineage) = lineage.and_then(Value::as_array) else {
+        // The owner: any well-formed ref, unknown ones only when asked.
+        let journal_has = !delivered_to(store, reference).is_empty();
+        ensure!(
+            event.is_some() || journal_has || allow_unknown,
+            "not_found: this device has not received the Slack report {reference}; check the ref, or pass --allow-unknown-ref"
+        );
+        return Ok(event);
+    };
+    let threads = delivered_to(store, reference);
+    ensure!(
+        event.is_some() || !threads.is_empty(),
+        "not_found: this device has not received the Slack report {reference}; use the ref line of a Slack report in your inbox"
+    );
+    let named: Vec<&String> = threads.iter().flatten().collect();
+    if !named.is_empty() {
+        let mine = named
+            .iter()
+            .any(|t| lineage.iter().any(|l| l.as_str() == Some(t.as_str())));
+        ensure!(
+            mine,
+            "forbidden: the Slack report {reference} was delivered to another thread, not to this one or its parents"
+        );
+    }
+    Ok(event)
+}
+
+/// The threads a `slack.report` was delivered to (`None` for older journal
+/// records that did not keep the thread).
+fn delivered_to(store: &store::Store, reference: &str) -> Vec<Option<String>> {
+    let bare = reference.strip_prefix("slack:").unwrap_or(reference);
+    let keys = [
+        format!("{SLACK_REPORT_TYPE}:{bare}"),
+        format!("{SLACK_REPORT_TYPE}:{reference}"),
+    ];
+    store
+        .journal()
+        .into_values()
+        .filter(|r| {
+            r["t"] == "delivered"
+                && r["eventKey"]
+                    .as_str()
+                    .is_some_and(|k| keys.iter().any(|x| x == k))
+        })
+        .map(|r| r["thread"].as_str().map(str::to_string))
+        .collect()
+}
+
+const SLACK_REPORT_TYPE: &str = "slack.report";
+
+/// What `create --slack-ref` says about the bridge linking the item back.
+pub const SLACK_LINK_NOTE: &str = "note: the Plane-Slack bridge links this work item to the Slack message only if the plugin's Plane key belongs to the bridge's Plane bot or to a member in the bridge's TRIAGE_LINK_CREATORS; otherwise it ignores it";
 /// The external plugin this one replaces (docs/plane.md#migration).
 pub const LEGACY_PLUGIN_ID: &str = "matterlab.plane-issues";
-const SETTINGS_KEYS: [&str; 11] = [
+const SETTINGS_KEYS: [&str; 13] = [
     "agentQuery",
+    "agentCreate",
+    "writeConnectionId",
     "indexReconcileMinutes",
     "source",
     "connectionId",
@@ -66,6 +138,8 @@ pub fn default_settings() -> Value {
         "pollWaitSeconds": poll::DEFAULT_WAIT,
         "maxAttempts": poll::DEFAULT_MAX_ATTEMPTS,
         "agentQuery": false,
+        "agentCreate": false,
+        "writeConnectionId": "",
         "indexReconcileMinutes": api::DEFAULT_RECONCILE_MINUTES,
         "rules": [],
     })
@@ -97,12 +171,16 @@ pub fn validate_settings(values: &Value) -> Result<()> {
             "source must be \"api\" or \"bridge\""
         );
     }
-    if let Some(id) = values.get("connectionId") {
-        let id = id.as_str().context("connectionId must be a string")?;
-        ensure!(
-            id.is_empty() || uuid::Uuid::parse_str(id).is_ok(),
-            "connectionId must be a saved connection id"
-        );
+    for key in ["connectionId", "writeConnectionId"] {
+        if let Some(id) = values.get(key) {
+            let id = id
+                .as_str()
+                .with_context(|| format!("{key} must be a string"))?;
+            ensure!(
+                id.is_empty() || uuid::Uuid::parse_str(id).is_ok(),
+                "{key} must be a saved connection id"
+            );
+        }
     }
     if let Some(ws) = values.get("workspace") {
         let ws = ws.as_str().context("workspace must be a string")?;
@@ -129,8 +207,10 @@ pub fn validate_settings(values: &Value) -> Result<()> {
     int_in(values, "pollWaitSeconds", 0, 50)?;
     int_in(values, "maxAttempts", 1, 20)?;
     int_in(values, "indexReconcileMinutes", 5, 1440)?;
-    if let Some(v) = values.get("agentQuery") {
-        ensure!(v.is_boolean(), "agentQuery must be true or false");
+    for key in ["agentQuery", "agentCreate"] {
+        if let Some(v) = values.get(key) {
+            ensure!(v.is_boolean(), "{key} must be true or false");
+        }
     }
     if let Some(list) = values.get("rules") {
         ensure!(list.is_array(), "rules must be a list");
@@ -384,6 +464,31 @@ struct Inner {
     store: Mutex<Option<Arc<Store>>>,
     /// The work-item index of the data directory.
     index: Mutex<Option<Arc<Index>>>,
+    /// Times of recent `create` and `comment` attempts (the hourly limits).
+    creates: Mutex<std::collections::VecDeque<f64>>,
+    comments: Mutex<std::collections::VecDeque<f64>>,
+}
+
+/// Take one of `limit` attempts an hour from `log`, or say when the next is free.
+fn take_hourly(
+    log: &Mutex<std::collections::VecDeque<f64>>,
+    limit: usize,
+    what: &str,
+) -> Result<()> {
+    let now = now();
+    let mut log = log.lock().unwrap();
+    while log.front().is_some_and(|t| now - t >= 3600.0) {
+        log.pop_front();
+    }
+    if log.len() >= limit {
+        let wait = (3600.0 - (now - log.front().copied().unwrap_or(now))).ceil() as u64;
+        bail!(
+            "rate_limited: at most {limit} {what} an hour on this device; the next is possible in {} min",
+            wait.div_ceil(60).max(1)
+        );
+    }
+    log.push_back(now);
+    Ok(())
 }
 
 /// What a query reads: the index, its status, the browse URL prefix and the
@@ -663,6 +768,12 @@ impl PlanePlugin {
             index["error"] = json!(error);
         }
         index["agentQuery"] = json!(settings["agentQuery"] == true);
+        let writes = match self.write_target(s, &settings) {
+            Ok((c, _)) => json!({"agentCreate": settings["agentCreate"] == true, "available": true,
+                "connection": {"id": c.id, "name": c.name}}),
+            Err(e) => json!({"agentCreate": settings["agentCreate"] == true, "available": false,
+                "error": format!("{e:#}")}),
+        };
         index["available"] = json!(settings["source"].as_str().unwrap_or("api") == "api");
         let legacy = s.plugin_module(LEGACY_PLUGIN_ID).is_ok();
         let legacy_data = super::external::data_dir(&s.config.database_url, LEGACY_PLUGIN_ID);
@@ -684,6 +795,7 @@ impl PlanePlugin {
             },
             "sourceStatus": source_status,
             "index": index,
+            "writes": writes,
             "pending": pending.len(),
             "rules": rule_rows,
             "invalidRules": set.invalid,
@@ -850,6 +962,153 @@ impl PlanePlugin {
         }))
     }
 
+    /// The Plane API connection and workspace writes use: the source's own
+    /// connection with the API source, `writeConnectionId` with the bridge.
+    fn write_target(
+        &self,
+        s: &Supervisor,
+        settings: &Value,
+    ) -> Result<(crate::upstreams::connections::Connection, String)> {
+        let bridge = settings["source"].as_str() == Some("bridge");
+        let key = if bridge {
+            "writeConnectionId"
+        } else {
+            "connectionId"
+        };
+        let id = settings[key].as_str().unwrap_or("");
+        let c = (!id.is_empty())
+            .then(|| connection(s, id).ok())
+            .flatten()
+            .filter(|c| c.protocol == "plane_api")
+            .with_context(|| {
+                if bridge {
+                    "creating Plane work items needs a Plane API connection: the owner chooses one under Settings > Plugins > Plane > Agent writes (the bridge feed cannot write)"
+                } else {
+                    "creating Plane work items needs a Plane API connection; the owner has not connected the Plane plugin yet"
+                }
+            })?;
+        let workspace = settings["workspace"].as_str().unwrap_or("").to_string();
+        ensure!(
+            !workspace.is_empty(),
+            "creating Plane work items needs the Plane workspace slug (Settings > Plugins > Plane)"
+        );
+        Ok((c, workspace))
+    }
+
+    fn writer(&self, s: &Supervisor) -> Result<(create::Writer, Value, Vec<String>)> {
+        ensure!(
+            s.plugin_enabled(PLANE_PLUGIN_ID, false),
+            "the Plane plugin is off on this device; the owner turns it on in Settings > Plugins > Plane"
+        );
+        let settings = s.plugin_settings(PLANE_PLUGIN_ID)?.values;
+        let (c, workspace) = self.write_target(s, &settings)?;
+        let writer = create::Writer::new(&c.base_url, &workspace, &c.api_key)?;
+        let allowed: Vec<String> = settings["projects"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect();
+        let source = api::source_key_for(&c.base_url, &workspace).ok();
+        Ok((writer, json!({"source": source}), allowed))
+    }
+
+    /// `create`: a new work item through the plugin's Plane API connection
+    /// (docs/plane.md#creating-work-items). One Slack message gets one work
+    /// item unless `allowDuplicate`; the new item goes into the index.
+    async fn create(&self, s: &Supervisor, input: &Value) -> Result<Value> {
+        create::check_input_size(input)?;
+        let request = create::CreateRequest::parse(input)?;
+        let (writer, scope, allowed) = self.writer(s)?;
+        let store = self.inner.store(s)?;
+        let report = match &request.slack_ref {
+            Some(reference) => known_report(
+                &store,
+                reference,
+                input.get("callerLineage"),
+                input["allowUnknownRef"] == true,
+            )?,
+            None => None,
+        };
+        if let (Some(reference), false) = (&request.slack_ref, request.allow_duplicate) {
+            if let Some(done) = store.created_for(reference) {
+                bail!(
+                    "conflict: {} was already created for this Slack message ({}); pass --allow-duplicate to create another",
+                    done["identifier"].as_str().unwrap_or("?"),
+                    done["url"].as_str().unwrap_or("")
+                );
+            }
+        }
+        take_hourly(&self.inner.creates, create::CREATES_PER_HOUR, "work items")?;
+        let created = writer.create(&request, &allowed).await?;
+        if let Some(reference) = &request.slack_ref {
+            let _ = store
+                .record_created(&json!({"ref": reference, "identifier": created.identifier,
+                "url": created.url, "id": created.id, "at": pockymoe_protocol::now_rfc3339()}));
+        }
+        // Into the index when it is a copy of this Plane and workspace.
+        let mut indexed = false;
+        if let (Some(raw), Ok(index)) = (&created.expanded, self.inner.index(s)) {
+            let current = index.source().ok().flatten();
+            if current.is_some() && current.as_deref() == scope["source"].as_str() {
+                if let Some(item) = index::Item::from_plane(raw) {
+                    indexed = index
+                        .upsert(std::slice::from_ref(&item))
+                        .is_ok_and(|n| n > 0);
+                }
+            }
+        }
+        // A report from a private channel: the work item may reach more people.
+        let private = report.is_some_and(|e| e["slack"]["isPrivate"] == true);
+        let warning = private.then(|| {
+            "warning: this Slack report comes from a private channel; the work item may be visible to people who cannot read that channel".to_string()
+        });
+        let note = request.slack_ref.as_ref().map(|_| SLACK_LINK_NOTE);
+        let mut text = format!("Created {}: {}", created.identifier, created.url);
+        if let Some(note) = note {
+            text.push('\n');
+            text.push_str(note);
+        }
+        Ok(json!({
+            "identifier": created.identifier, "url": created.url, "id": created.id,
+            "projectId": created.project_id, "slackRef": request.slack_ref,
+            "externalSource": request.external_id.as_ref().map(|_| "slack"),
+            "externalId": request.external_id, "indexed": indexed, "text": text,
+            "privateChannel": private, "warning": warning, "note": note,
+        }))
+    }
+
+    /// `comment`: a comment on a work item, with the same footer.
+    async fn comment(&self, s: &Supervisor, input: &Value) -> Result<Value> {
+        create::check_input_size(input)?;
+        let identifier = input["identifier"]
+            .as_str()
+            .map(|i| i.trim().to_uppercase())
+            .filter(|i| {
+                i.split_once('-').is_some_and(|(p, n)| {
+                    (1..=12).contains(&p.len())
+                        && p.bytes().all(|b| b.is_ascii_alphanumeric())
+                        && (1..=9).contains(&n.len())
+                        && n.bytes().all(|b| b.is_ascii_digit())
+                })
+            })
+            .context("identifier must look like PROJ-12")?;
+        let body = input["body"]
+            .as_str()
+            .filter(|b| !b.trim().is_empty())
+            .context("the comment is empty")?;
+        let mut html = create::body_html(body, input["bodyFormat"].as_str())?;
+        html.push_str(&create::Footer::from_value(&input["footer"]).html("Commented"));
+        let (writer, _, allowed) = self.writer(s)?;
+        take_hourly(&self.inner.comments, create::COMMENTS_PER_HOUR, "comments")?;
+        let id = writer.comment(&identifier, &html, &allowed).await?;
+        let url = writer.browse_url(&identifier);
+        Ok(
+            json!({"identifier": identifier, "url": url, "commentId": id,
+            "text": format!("Commented on {identifier}: {url}")}),
+        )
+    }
+
     async fn connect(&self, s: &Arc<Supervisor>, input: &Value) -> Result<Value> {
         let start = StartFrom::parse(input["startFrom"].as_str())
             .context("startFrom must be \"now\", \"oldest\" or \"keep\"")?;
@@ -927,6 +1186,29 @@ impl PlanePlugin {
                 .filter(|i| !i.trim().is_empty())
             {
                 let ident = ident.trim().to_uppercase();
+                if ident.starts_with("SLACK:") {
+                    // A Slack report, by its ref (only from recent events).
+                    let wanted = ident.to_lowercase();
+                    let found = store.recent().into_iter().rev().find(|e| {
+                        e["ref"].as_str().map(str::to_lowercase).as_deref() == Some(wanted.as_str())
+                    });
+                    let Some(found) = found else {
+                        bail!(
+                            "no recent Slack report has the ref {}",
+                            input["identifier"].as_str().unwrap_or("").trim()
+                        );
+                    };
+                    event = Some(found);
+                    source_name = "cache";
+                }
+            }
+        }
+        if event.is_none() {
+            if let Some(ident) = input["identifier"]
+                .as_str()
+                .filter(|i| !i.trim().is_empty())
+            {
+                let ident = ident.trim().to_uppercase();
                 event = store.recent().into_iter().rev().find(|e| {
                     e["workItem"]["identifier"]
                         .as_str()
@@ -951,7 +1233,7 @@ impl PlanePlugin {
             }
         }
         let Some(mut event) = event.filter(Value::is_object) else {
-            bail!("input must be {{\"event\": {{...}}}} or {{\"identifier\": \"PROJ-12\"}} (optionally with \"rules\": [...])");
+            bail!("input must be {{\"event\": {{...}}}}, {{\"identifier\": \"PROJ-12\"}} or {{\"identifier\": \"slack:T:C:ts\"}} (optionally with \"rules\": [...])");
         };
         if event["key"].as_str().is_none_or(str::is_empty) {
             use sha2::Digest;
@@ -993,7 +1275,8 @@ impl PlanePlugin {
             .collect();
         Ok(json!({
             "source": source_name,
-            "event": {"id": event["id"], "key": event["key"], "type": event["type"], "identifier": event["workItem"]["identifier"]},
+            "event": {"id": event["id"], "key": event["key"], "type": event["type"],
+                "identifier": if event["type"] == rules::SLACK_REPORT { event["ref"].clone() } else { event["workItem"]["identifier"].clone() }},
             "invalidRules": set.invalid,
             "results": results,
             "sent": false,
@@ -1315,6 +1598,18 @@ impl BuiltinPlugin for PlanePlugin {
         validate_settings(values)
     }
     fn check_references(&self, s: &Supervisor, values: &Value) -> Result<()> {
+        if let Some(id) = values["writeConnectionId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        {
+            if let Ok(c) = connection(s, id) {
+                ensure!(
+                    c.protocol == "plane_api",
+                    "writeConnectionId needs a plane_api connection, not {}",
+                    c.protocol
+                );
+            }
+        }
         let Some(id) = values["connectionId"].as_str().filter(|id| !id.is_empty()) else {
             return Ok(());
         };
@@ -1335,7 +1630,7 @@ impl BuiltinPlugin for PlanePlugin {
     }
     fn device_actions(&self) -> &'static [&'static str] {
         &[
-            "status", "connect", "test", "projects", "import", "query", "show",
+            "status", "connect", "test", "projects", "import", "query", "show", "create", "comment",
         ]
     }
     async fn device_action(
@@ -1352,6 +1647,8 @@ impl BuiltinPlugin for PlanePlugin {
             "import" => self.import(s, &input).await,
             "query" => self.query(s, &input),
             "show" => self.show(s, &input).await,
+            "create" => self.create(s, &input).await,
+            "comment" => self.comment(s, &input).await,
             _ => bail!("plugin action not found"),
         }
     }

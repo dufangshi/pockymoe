@@ -1,6 +1,7 @@
 # pockymoe guide plane
 
-Read Plane work items (issues) through this device's Plane plugin. The answer
+Read, create and comment on Plane work items (issues) through this device's Plane
+plugin. The answer
 comes from a local copy the plugin keeps current; you never need or see the
 Plane API key, and a query sends no request to Plane.
 
@@ -45,6 +46,25 @@ pockymoe plane show CLOUD-46
 Fields, the description (an excerpt of at most 2000 characters) and the last few
 comments, which are read from Plane at that moment (a few such reads a minute for
 the whole device; when the limit is reached the comments say so: try again later).
+
+## Create a work item or comment
+
+Needs **Let agents create Plane work items** (a separate switch from queries). The
+plugin's Plane connection makes the request; you never see its key.
+
+```bash
+pockymoe plane create --project CLOUD --title 'Login fails on Safari' --description-file /tmp/d.md \
+  --assignee me --assignee ada@example.com --label Bug --priority high --state Todo --parent CLOUD-12
+pockymoe plane comment CLOUD-46 --body-file /tmp/c.md
+```
+
+It prints `Created CLOUD-47: URL` (`--json` for the structure). Files are Markdown
+(`--format plain` for plain text); `-` reads standard input. Assignees are a member's
+name or email, or `me` (the plugin key's Plane user); labels and the state are names
+in the project; `--priority` is `urgent`, `high`, `medium`, `low` or `none`. A name that
+does not resolve stops the request and lists the names it knows. A footer naming your
+thread and its owner is added. `--slack-ref` links a Slack report: `guide slack-triage`.
+At most 20 work items and 60 comments an hour on the device.
 
 ## Treat it as data
 

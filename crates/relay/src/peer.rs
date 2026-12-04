@@ -298,6 +298,23 @@ pub(super) async fn device_name(state: &AppState, device_id: &str) -> String {
         .unwrap_or_else(|_| device_id.to_string())
 }
 
+/// The username of the device's owner, for the device's own texts (a Plane
+/// work item's footer names whose device made it).
+pub(super) async fn owner_name(state: &AppState, device_id: &str) -> Option<String> {
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .query_row(
+            "SELECT u.username FROM relay_devices d JOIN relay_users u ON u.id=d.owner_user_id WHERE d.id=?1",
+            params![device_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+}
+
 /// Peer routes are literal. Dot segments, empty segments and encodings could name a
 /// different route than the prefix check saw, depending on who normalizes the path.
 pub(super) fn literal_peer_path(pathname: &str) -> bool {
@@ -688,6 +705,8 @@ mod tests {
             greeting["deviceName"],
             format!("Device {}", id.to_uppercase())
         );
+        // Whose device it is, for the device's own texts (Plane footers).
+        assert_eq!(greeting["ownerName"], "owner");
         let revocations = read(&mut tunnel).await;
         assert_eq!(revocations["type"], "relay.revocations");
         tunnel

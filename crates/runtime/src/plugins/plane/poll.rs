@@ -37,7 +37,12 @@ pub fn once_key(rule: &str, work_item: &str, thread: &str) -> String {
 pub fn request_id(dkey: &str) -> String {
     format!("{REQUEST_PREFIX}{}", &dkey[..40])
 }
+/// What `once` remembers an event by: its work item, or for a `slack.report`
+/// (which has none) the report's stable key, one per Slack message.
 pub fn work_item_id(event: &Value) -> String {
+    if event["type"].as_str() == Some(rules::SLACK_REPORT) {
+        return format!("key:{}", event["key"].as_str().unwrap_or(""));
+    }
     let wi = &event["workItem"];
     match (wi.get("id"), wi.get("identifier")) {
         (Some(Value::String(id)), _) if !id.is_empty() => id.clone(),
@@ -627,8 +632,9 @@ impl<'a> Poller<'a> {
                     continue;
                 }
             };
+            // The thread, so `create --slack-ref` can tell whose lineage got the report.
             let mut record = json!({"k": dkey, "t": "delivered", "rule": name, "eventId": event_id,
-                "eventKey": event_key, "ts": now});
+                "eventKey": event_key, "thread": thread, "ts": now});
             for (k, v) in note.as_object().unwrap() {
                 record[k] = v.clone();
             }

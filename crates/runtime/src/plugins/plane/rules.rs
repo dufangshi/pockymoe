@@ -7,12 +7,33 @@ use serde_json::{json, Value};
 
 use super::message;
 
-pub const EVENT_TYPES: [(&str, &str); 4] = [
+pub const EVENT_TYPES: [(&str, &str); 5] = [
     ("created", "work_item.created"),
     ("updated", "work_item.updated"),
     ("commented", "comment.created"),
     ("commentEdited", "comment.updated"),
+    (SLACK_REPORT, SLACK_REPORT),
 ];
+/// A bug report the bridge saw in a Slack channel (FEED.md revision 4). Its
+/// rules name it as is and use only the Slack conditions.
+pub const SLACK_REPORT: &str = "slack.report";
+/// How a Slack message became a report: a `[bug]` tag or a mention of the bot.
+pub const TRIGGERS: [&str; 2] = ["bug_tag", "mention"];
+/// Conditions about a work item, which a `slack.report` rule cannot use.
+const WORK_ITEM_MATCH_KEYS: [&str; 11] = [
+    "projects",
+    "labels",
+    "priorities",
+    "stateGroups",
+    "assignees",
+    "creators",
+    "excludeActors",
+    "origins",
+    "title",
+    "description",
+    "comment",
+];
+const SLACK_MATCH_KEYS: [&str; 3] = ["slackChannels", "triggers", "slackPrivate"];
 pub const PRIORITIES: [&str; 5] = ["urgent", "high", "medium", "low", "none"];
 pub const STATE_GROUPS: [&str; 6] = [
     "backlog",
@@ -34,7 +55,10 @@ pub const MAX_RULES: usize = 50;
 
 const RULE_KEYS: [&str; 6] = ["name", "enabled", "events", "updated", "match", "deliver"];
 const UPDATED_KEYS: [&str; 3] = ["fields", "labelsAdded", "assigneesAdded"];
-const MATCH_KEYS: [&str; 11] = [
+const MATCH_KEYS: [&str; 14] = [
+    "slackChannels",
+    "triggers",
+    "slackPrivate",
     "projects",
     "labels",
     "priorities",
@@ -104,6 +128,13 @@ pub struct Rule {
     pub creators: BTreeSet<String>,
     pub exclude_actors: BTreeSet<String>,
     pub origins: BTreeSet<String>,
+    /// A `slack.report` rule (its only event).
+    pub slack: bool,
+    /// Channel ids or names, lowercased, without a leading `#`.
+    pub slack_channels: BTreeSet<String>,
+    pub triggers: BTreeSet<String>,
+    /// Only reports from private (`true`) or public (`false`) channels.
+    pub slack_private: Option<bool>,
     pub title: Option<fancy_regex::Regex>,
     pub description: Option<fancy_regex::Regex>,
     pub comment: Option<fancy_regex::Regex>,
@@ -190,6 +221,48 @@ fn origins(value: Option<&Value>, errors: &mut Vec<String>) -> BTreeSet<String> 
         ));
     }
     out
+}
+
+/// A Slack channel id as written: `C` or `G`, then upper-case letters and digits.
+pub fn channel_id_shaped(entry: &str) -> bool {
+    let mut chars = entry.chars();
+    matches!(chars.next(), Some('C' | 'G'))
+        && entry.len() > 1
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+/// `match.slackChannels`: an id-shaped entry (`C034`, original case) matches
+/// only the channel id; anything else (`bugs`, `#bugs`) only the channel
+/// name, case-insensitively, so a name can never pass for an id. Names are
+/// kept lowercased without the `#`.
+fn slack_channels(value: Option<&Value>, errors: &mut Vec<String>) -> BTreeSet<String> {
+    let out: BTreeSet<String> = strings(value, "match.slackChannels", errors, false, None)
+        .into_iter()
+        .map(|c| c.trim().to_string())
+        .map(|c| {
+            if channel_id_shaped(&c) {
+                c
+            } else {
+                c.trim_start_matches('#').to_lowercase()
+            }
+        })
+        .collect();
+    let bad: Vec<&String> = out.iter().filter(|c| !valid_channel(c)).collect();
+    if !bad.is_empty() {
+        errors.push(format!(
+            "match.slackChannels has invalid values {}; use a channel id such as C0123ABCD or a name such as bugs",
+            list(bad)
+        ));
+    }
+    out
+}
+
+/// A Slack channel id or name: letters, digits, `_` or `-`, at most 80.
+pub fn valid_channel(channel: &str) -> bool {
+    let mut chars = channel.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && channel.len() <= 80
+        && chars.all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
 }
 
 /// Case-insensitive search semantics, like Python's `re.search(..., re.I)`.
@@ -315,6 +388,13 @@ pub fn parse_rule(raw: &Value) -> (Option<Rule>, Vec<String>) {
         )),
     }
 
+    let slack = events.contains(SLACK_REPORT);
+    if slack && events.len() > 1 {
+        errors.push(format!(
+            "\"{SLACK_REPORT}\" cannot be combined with work item events; use a separate rule"
+        ));
+    }
+
     let upd = object(raw.get("updated"), "updated", &UPDATED_KEYS, &mut errors);
     if !upd.is_empty() && !events.contains("work_item.updated") {
         errors.push("\"updated\" filters need \"updated\" in events".into());
@@ -336,6 +416,18 @@ pub fn parse_rule(raw: &Value) -> (Option<Rule>, Vec<String>) {
     );
 
     let m = object(raw.get("match"), "match", &MATCH_KEYS, &mut errors);
+    let present = |key: &str| m.get(key).is_some_and(|v| !v.is_null());
+    if slack {
+        for key in WORK_ITEM_MATCH_KEYS.iter().filter(|k| present(k)) {
+            errors.push(format!(
+                "match.{key} is about work items; a \"{SLACK_REPORT}\" rule uses only match.slackChannels, match.triggers and match.slackPrivate"
+            ));
+        }
+    } else {
+        for key in SLACK_MATCH_KEYS.iter().filter(|k| present(k)) {
+            errors.push(format!("match.{key} needs \"{SLACK_REPORT}\" in events"));
+        }
+    }
     let labels_value = match m.get("labels") {
         // Shorthand: a list means "any of".
         Some(Value::Array(items)) => json!({ "any": items }),
@@ -388,9 +480,14 @@ pub fn parse_rule(raw: &Value) -> (Option<Rule>, Vec<String>) {
             false
         }
     };
+    let (default_subject, default_body) = if slack {
+        (message::DEFAULT_SLACK_SUBJECT, message::DEFAULT_SLACK_BODY)
+    } else {
+        (message::DEFAULT_SUBJECT, message::DEFAULT_BODY)
+    };
     let mut templates = [
-        ("subject", message::DEFAULT_SUBJECT.to_string(), true),
-        ("body", message::DEFAULT_BODY.to_string(), false),
+        ("subject", default_subject.to_string(), true),
+        ("body", default_body.to_string(), false),
     ];
     for (key, template, subject) in &mut templates {
         match d.get(*key) {
@@ -403,7 +500,7 @@ pub fn parse_rule(raw: &Value) -> (Option<Rule>, Vec<String>) {
             }
         }
         errors.extend(
-            message::check_template(template, *subject)
+            message::check_template(template, *subject, slack)
                 .into_iter()
                 .map(|e| format!("deliver.{key}: {e}")),
         );
@@ -469,6 +566,23 @@ pub fn parse_rule(raw: &Value) -> (Option<Rule>, Vec<String>) {
             None,
         ),
         origins: origins(m.get("origins"), &mut errors),
+        slack,
+        slack_channels: slack_channels(m.get("slackChannels"), &mut errors),
+        triggers: strings(
+            m.get("triggers"),
+            "match.triggers",
+            &mut errors,
+            true,
+            Some(&TRIGGERS),
+        ),
+        slack_private: match m.get("slackPrivate") {
+            None | Some(Value::Null) => None,
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => {
+                errors.push("match.slackPrivate must be true or false".into());
+                None
+            }
+        },
         title: regex(m.get("title"), "match.title", &mut errors),
         description: regex(m.get("description"), "match.description", &mut errors),
         comment: regex(m.get("comment"), "match.comment", &mut errors),
@@ -582,6 +696,9 @@ pub fn explain(rule: &Rule, event: &Value) -> (bool, String) {
             false,
             format!("event type {} not in rule events", repr(event.get("type"))),
         );
+    }
+    if etype == Some(SLACK_REPORT) {
+        return explain_slack(rule, event);
     }
     let empty = json!({});
     let wi = event
@@ -769,6 +886,69 @@ pub fn explain(rule: &Rule, event: &Value) -> (bool, String) {
             .unwrap_or(&empty);
         if !searches(re, text(comment.get("text"))) {
             return (false, "comment does not match".into());
+        }
+    }
+    (true, "matched".into())
+}
+
+/// A `slack.report` against a rule's Slack conditions.
+fn explain_slack(rule: &Rule, event: &Value) -> (bool, String) {
+    let slack = event.get("slack").unwrap_or(&Value::Null);
+    if !rule.slack_channels.is_empty() {
+        let id = text(slack.get("channelId")).trim().to_string();
+        let name = text(slack.get("channelName"))
+            .trim()
+            .trim_start_matches('#')
+            .to_lowercase();
+        let hit = rule.slack_channels.iter().any(|entry| {
+            if channel_id_shaped(entry) {
+                *entry == id
+            } else {
+                !name.is_empty() && *entry == name
+            }
+        });
+        if !hit {
+            return (
+                false,
+                format!(
+                    "channel {} ({}) not in {}",
+                    repr(slack.get("channelId")),
+                    repr(slack.get("channelName")),
+                    list(&rule.slack_channels)
+                ),
+            );
+        }
+    }
+    if !rule.triggers.is_empty()
+        && !rule
+            .triggers
+            .contains(&text(slack.get("trigger")).trim().to_lowercase())
+    {
+        return (
+            false,
+            format!(
+                "trigger {} not in {}",
+                repr(slack.get("trigger")),
+                list(&rule.triggers)
+            ),
+        );
+    }
+    // An older bridge does not say; such a report matches neither choice.
+    if let Some(wanted) = rule.slack_private {
+        let private = slack.get("isPrivate").and_then(Value::as_bool);
+        if private != Some(wanted) {
+            return (
+                false,
+                format!(
+                    "channel is {}, the rule wants {}",
+                    match private {
+                        Some(true) => "private",
+                        Some(false) => "public",
+                        None => "of unknown visibility",
+                    },
+                    if wanted { "private" } else { "public" }
+                ),
+            );
         }
     }
     (true, "matched".into())

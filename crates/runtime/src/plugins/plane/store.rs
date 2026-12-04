@@ -294,6 +294,21 @@ impl Store {
     }
 }
 
+impl Store {
+    /// The work item `create` made for a Slack reference, if any
+    /// (`created.jsonl`: `{ref, identifier, url, id, at}`).
+    pub fn created_for(&self, reference: &str) -> Option<Value> {
+        read_lines(&self.path("created.jsonl"))
+            .into_iter()
+            .rev()
+            .find(|r| r["ref"].as_str() == Some(reference))
+    }
+
+    pub fn record_created(&self, record: &Value) -> Result<()> {
+        append_lines(&self.path("created.jsonl"), std::slice::from_ref(record))
+    }
+}
+
 pub fn now_iso(ts: f64) -> String {
     chrono::DateTime::from_timestamp(ts as i64, 0)
         .unwrap_or_default()
