@@ -1,7 +1,7 @@
 # Built-in feature plugins
 
 Built-in feature plugins are trusted modules compiled into the Rust runtime and
-the shared Web UI. They ship with the application. Terminal, DeepSeek Harness,
+the shared Web UI. They ship with the application. Terminal,
 [Content Quality](content-quality.md), [VS Code](vscode.md) and [Plane](plane.md)
 use this registry. Third-party
 plugins installed from git share the same registry, settings and enablement;
@@ -36,6 +36,25 @@ Settings reads and writes return `{revision, values}` with `Cache-Control:
 no-store`. A write replaces the object, validates it and increments the revision.
 An outdated revision returns HTTP 409; reload before saving again. Both settings
 routes use existing device owner authorization, not shared-thread access.
+
+## Retired plugins
+
+A built-in plugin that is removed leaves its device switches and settings
+(`plugin:<id>:*`) and conversation overrides (`thread:<thread>:plugin:<id>:settings`)
+in the device database. `RETIRED_PLUGINS` in `crates/runtime/src/db/maintenance.rs`
+lists its id; the database maintenance pass (a few minutes after start, then hourly)
+deletes those keys once, by primary-key range, and records
+`storage.retiredPlugins.v1`. A newly retired id needs a new marker version.
+
+The public Web updates before devices do, so it drops retired ids from what a
+device still reports (`RETIRED_PLUGIN_IDS` in the shared UI's
+`plugins/plugin-context.ts`): no switch is shown for a plugin that no longer
+exists. A device that has updated answers "not found" (HTTP 404) for a retired id.
+
+Retired: DeepSeek Harness (`remote-codex.deepseek-harness`). Every
+conversation listed its switch, which did nothing outside DSH threads, and
+every turn checked whether `dsh` was installed. A DeepSeek Harness thread now
+shows its panel because it is one ([DSH adapter](dsh-adapter.md)).
 
 ## Thread scope convention
 

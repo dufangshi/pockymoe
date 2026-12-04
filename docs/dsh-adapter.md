@@ -6,16 +6,15 @@
 
 DSH 本身是 Cordis 全插件平台，但它**刻意把 ACP 定为“仅自动化”协议**（[设计记录](https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.2.0-rc.2/.agents/notes/implemented/simplification/2026-07-23-acp-automation-only-protocol.md)）：只有 model/reasoning 两个 config option、按步提交的整段消息、`kind:"other"` 的通用工具卡。没有流式输出、modes、commands、plan，也没有问答、插件管理或 fork/load。只靠 ACP 永远拿不到 DSH 的主要能力，不能指望上游在 ACP 里补。
 
-可行方案是把“DSH 插件”做成 **adapter 级扩展 + Pockymoe 内置插件**，分四层：
+可行方案是 **adapter 级扩展 + Web 的 DSH 线程面板**，分四层：
 
 1. DSH 侧 `deepseek-bridge.mjs`：用 DSH 官方 `--patch` 插入 ACP 所在的同一进程。
 2. **原生组合（`web` profile 对齐）**：启动 `dsh --profile web --patch <dsh-acp-app>`，即以用户的 `web` profile 为基座再叠加同版本 `@deepseek-ai/dsh-acp-app` 的 patch（启用 ACP、保持 `hmr` 关闭以保护 stdio）与 bridge 覆盖层。这样用户在 DSH 自带应用里安装的插件（如 `dsh-purge-community`、`@liustack/modlens`）直接加载，会话支持运行模式，且同进程带着 DSH 自己的 Web 控制台且所有设置可写。
 3. Rust `acp/deepseek.rs`：负责 bridge 通道、`web` profile 组合发现、`acp → web` 托管上游平滑迁移和语义映射。
-4. Pockymoe 内置插件 **DeepSeek Harness**（`remote-codex.deepseek-harness`）与嵌入式控制台：
-   - 在插件系统里注册一个 thread panel（kind `harness:deepseek`）。
-   - DSH 线程的工作台侧栏（手机为工具菜单/更多面板）出现插件按钮，在工具抽屉里打开 `DshPluginPanel`。
+4. Web 的 DSH 线程面板与嵌入式控制台：
+   - DSH 线程（`agentId` 为 `deepseek`）的工作台侧栏（手机为工具菜单/更多面板）出现「DeepSeek Harness」按钮，在工具抽屉里打开 `DshPluginPanel`。分屏时由工具抽屉所对应那一栏的线程决定。它不是插件，没有开关：每个 DSH 线程都有，其他线程没有。
    - 同一面板也出现在 `/harness` 对话框里；在线程面板、`/harness` 和「设置 → Harnesses → DeepSeek Harness」中均可直接在 Pockymoe 内打开嵌入式 DSH 控制台。
-   - 设置 → 插件 可以关闭它；本机没装 `dsh` 时显示为不可用。
+   - 以前这里是内置插件 **DeepSeek Harness**（`remote-codex.deepseek-harness`）。它的按对话开关出现在每个对话的插件列表里，在非 DSH 线程上什么也不做，而且每一轮都要检查 `dsh` 是否在 PATH 上，所以已移除。设备会清理它留下的设置，Web 会忽略未更新设备仍上报的这个插件（见[内置插件](builtin-plugins.md#retired-plugins)）。
 
 bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调用 DSH 自己 Web 客户端使用的 `@Remote` 方法（`commands`、`goals`、`permissionPresets`、`pluginManager`、`llm`），通过 `agentPresets` 绑定运行模式，并订阅 DSH 自己的 session projection。它不改 DSH 内核。
 
@@ -27,12 +26,7 @@ bridge 是 DSH 的又一个 carrier：它通过 `ctx.typertGateway.invoke()` 调
 - `snapshot` 与 `session` 不再静默吞掉失败的 `@Remote` 调用，而是按模块把失败记录在 `errors` 中：面板用通俗说明 + `ErrorMark`（含 DSH 原始错误详情与重试）展示不可用项，Supervisor 对每个会话的每一类错误只记一次日志（不随轮询刷屏）。
 - bridge 启动时把已安装的 DSH 版本与已验证范围（`0.2.0-rc.2 – 0.2.2-rc.5`）和网关契约一并写入 `hello.compatibility`；若高于已验证范围，Supervisor 记一次警告日志，面板给出升级提示，而不是静默退化。
 
-插件系统是 Supervisor 的扩展点：
-
-- Supervisor 有内置插件注册表（终端 + DeepSeek Harness），`/api/plugins` 的读取、启停和卸载保护都走这张表。
-- thread-ui 的内置模块为每个插件贡献 thread panel。
-- `MatterWorkbench` 新增 `toolPanels` 选项，把插件面板放进侧栏和工具抽屉。
-- 插件合并时保留设备上报的可用性（例如未安装 harness）。
+面板入口：`MatterWorkbench` 的 `toolPanels` 选项把 DSH 面板放进侧栏和工具抽屉（`ThreadDetailPage` 的 `dshPanelAvailable`），只看工具抽屉所对应线程的 `agentId`，不看插件状态。
 
 ## DSH 与 Codex / Claude Code 的差异
 
@@ -126,7 +120,7 @@ relay ACL（`crates/protocol/src/access.rs`）显式拒绝所有非设备主人�
 - 应用级 bundle（base、acp-app、web-app、headless、sdk-app、sdk-minimal）锁定，防止 profile 无法启动。
 - 每次写入前把 `cordis.patch.yml` 和 `package.json` 备份到 `profiles/<profile>/.remote-codex/backups/`，保留最近 10 份。
 
-**面板：** `HarnessSettingsFields`（`/harness`）和插件的 `DshPluginPanel`（工作台抽屉）都渲染 `DshHarnessPanel`。插件面板在会话未运行时先发 `refresh` 启动会话；只读查看者不会触发启动。面板保留线程相关的实时能力：
+**面板：** `HarnessSettingsFields`（`/harness`）和 DSH 线程的 `DshPluginPanel`（工作台抽屉）都渲染 `DshHarnessPanel`。工作台面板在会话未运行时先发 `refresh` 启动会话；只读查看者不会触发启动。面板保留线程相关的实时能力：
 
 - 会话状态：plan、goal 轮次、todos；回合外自治运行时显示 Stop。
 - 运行模式：第一轮前可切换，之后锁定并说明原因。名称和说明与 DSH 一致：标准 / PTC / 极简 / 创造模式；自定义模式显示它自己的名字。

@@ -1466,7 +1466,7 @@ export interface PluginDto extends PluginManifestDto {
   enabled: boolean;
   source?: 'builtin' | 'imported' | 'external' | null;
   available?: boolean;
-  unavailableReasonCode?: 'unsupported_platform' | 'harness_missing' | string | null;
+  unavailableReasonCode?: 'unsupported_platform' | string | null;
   unavailableReason?: string | null;
   /** Whether a conversation that follows the device has it on (absent from older Supervisors). */
   defaultEnabled?: boolean;

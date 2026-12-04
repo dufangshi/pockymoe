@@ -825,7 +825,7 @@ export function DshHarnessPanel({
 }
 
 /**
- * The DeepSeek Harness plugin's workbench panel: the thread's live DSH
+ * A DeepSeek Harness thread's tools-drawer panel: the thread's live DSH
  * controls without the generic harness fields. Owners load the live session
  * (starting it if needed); viewers get the capability snapshot.
  */
