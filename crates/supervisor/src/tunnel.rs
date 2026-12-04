@@ -30,6 +30,12 @@ const RELAY_WRITE_BATCH: usize = 256;
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_RECONNECT_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const RELAY_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(3);
+// A removed device's token stays refused: retry, but not every few seconds forever.
+const RELAY_REFUSED_MAX_DELAY: Duration = Duration::from_secs(60);
+// A connection that ends sooner than this counts as flapping (another Supervisor
+// using the same token replaces it, or the relay closes right after the greeting).
+const RELAY_STABLE_CONNECTION: Duration = Duration::from_secs(30);
+const RELAY_FLAP_MAX_DELAY: Duration = Duration::from_secs(30);
 const TUNNEL_MESSAGE_LIMIT: usize = 128 * 1024 * 1024;
 
 pub(crate) struct RelayClientSession {
@@ -97,6 +103,8 @@ pub(crate) async fn run_relay_tunnel_with(
     let tunnel_url = relay_tunnel_url(server_url)?;
     let mut reconnect_delay = timers.retry_delay;
     let mut mismatch_delay = timers.retry_delay;
+    // Zero until connections start ending early; one early end reconnects at once.
+    let mut flap_delay = Duration::ZERO;
 
     loop {
         let mut handshake = tunnel_url.as_str().into_client_request()?;
@@ -106,6 +114,7 @@ pub(crate) async fn run_relay_tunnel_with(
         let socket_config = WebSocketConfig::default()
             .max_message_size(Some(TUNNEL_MESSAGE_LIMIT))
             .max_frame_size(Some(TUNNEL_MESSAGE_LIMIT));
+        let mut refused = false;
         match tokio::time::timeout(
             RELAY_CONNECT_TIMEOUT,
             connect_async_with_config(handshake, Some(socket_config), false),
@@ -115,6 +124,7 @@ pub(crate) async fn run_relay_tunnel_with(
             Ok(Ok((socket, _))) => {
                 tracing::info!(relay_origin = %tunnel_url.origin().ascii_serialization(), "relay tunnel connected");
                 reconnect_delay = timers.retry_delay;
+                let connected_at = tokio::time::Instant::now();
                 if let Err(error) = run_connected_tunnel_with_deadline(
                     state.clone(),
                     socket,
@@ -135,14 +145,24 @@ pub(crate) async fn run_relay_tunnel_with(
                     }
                 }
                 mismatch_delay = timers.retry_delay;
-                // Reconnect an established tunnel immediately. Only failed
-                // connection attempts back off; the runtime remains alive.
+                // Reconnect an established tunnel immediately. Connections that
+                // keep ending early back off instead of becoming a tight loop.
+                if connected_at.elapsed() >= RELAY_STABLE_CONNECTION {
+                    flap_delay = Duration::ZERO;
+                    continue;
+                }
+                tokio::time::sleep(flap_delay).await;
+                flap_delay = if flap_delay.is_zero() {
+                    timers.retry_delay
+                } else {
+                    flap_delay.saturating_mul(2).min(RELAY_FLAP_MAX_DELAY)
+                };
                 continue;
             }
             Ok(Err(error)) => {
                 // Do not log the websocket error verbatim: some implementations
                 // include the credential-bearing URL in connection errors.
-                let refused = matches!(
+                refused = matches!(
                     &error,
                     tokio_tungstenite::tungstenite::Error::Http(response)
                         if matches!(response.status().as_u16(), 401 | 403)
@@ -162,10 +182,12 @@ pub(crate) async fn run_relay_tunnel_with(
             }
         }
         tokio::time::sleep(reconnect_delay).await;
-        reconnect_delay = reconnect_delay
-            .checked_mul(2)
-            .unwrap_or(RELAY_RECONNECT_MAX_DELAY)
-            .min(RELAY_RECONNECT_MAX_DELAY);
+        let max = if refused {
+            RELAY_REFUSED_MAX_DELAY
+        } else {
+            RELAY_RECONNECT_MAX_DELAY
+        };
+        reconnect_delay = reconnect_delay.checked_mul(2).unwrap_or(max).min(max);
     }
 }
 

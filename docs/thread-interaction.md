@@ -349,9 +349,14 @@ stored in the KV table; there is no migration.
 - **Stalled.** When the worker cannot start a thread's queued continuation (the
   harness or provider is missing, a session cannot load; not `conflict:` errors,
   which only mean "not now"), it stores `lastError` as before and records the
-  failure in `cli:stall:THREAD` (`since`, `lastAt`, `failures`, `error`). A failure
-  that does not follow the previous one directly (within the 5 s retry pause plus
-  5 s) starts a new period, and a record whose last failure is older than the
+  failure in `cli:stall:THREAD` (`since`, `lastAt`, `failures`, `error`). Failed
+  starts back off: 5 s after the first, doubling up to 15 min. After 12 failures
+  in one period (about 1.5 h) the queue is parked: the worker no longer starts it
+  on its own, even after a restart, because a missing session or harness would
+  otherwise start a harness every few seconds indefinitely. Work queued after the
+  last failure is tried at once (and the whole queue with it), so sending again
+  retries. A failure that does not follow the previous one directly (within that
+  failure's backoff pause plus 5 s) starts a new period, and a record whose last failure is older than the
   oldest queued continuation is ignored, so failures of withdrawn work cannot make
   a fresh queue look stalled. A thread whose state would be `queued` is `stalled` once the period has
   at least 3 failures and is at least 30 s old; a started turn deletes the record.

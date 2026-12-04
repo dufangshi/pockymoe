@@ -18,16 +18,34 @@ pub struct CoordinationTimers {
     pub stall_after: Duration,
     /// Failed starts needed as well, so one slow failure is not yet a stall.
     pub stall_failures: u32,
-    /// Pause after a failed start before the worker tries the queue again.
+    /// Pause after the first failed start before the worker tries the queue
+    /// again; each further failure in the same period doubles it.
     pub start_retry: Duration,
+    /// Longest pause between two failed starts.
+    pub retry_max: Duration,
+    /// Failures in one period after which the worker stops trying the queue
+    /// on its own (`parked`): only new queued work starts another period.
+    pub give_up_failures: u32,
 }
 
 impl CoordinationTimers {
+    /// 5 s, 10 s, … 15 min: twelve failures span about 1.5 h, then the queue waits
+    /// for new work instead of starting a harness every few seconds forever.
     pub const PRODUCTION: Self = Self {
         stall_after: Duration::from_secs(30),
         stall_failures: 3,
         start_retry: Duration::from_secs(5),
+        retry_max: Duration::from_secs(15 * 60),
+        give_up_failures: 12,
     };
+
+    /// The pause after the `failures`-th failure of a period.
+    pub fn retry_delay(&self, failures: u64) -> Duration {
+        let doublings = failures.saturating_sub(1).min(20) as u32;
+        self.start_retry
+            .saturating_mul(1u32 << doublings)
+            .min(self.retry_max.max(self.start_retry))
+    }
 }
 
 impl Default for CoordinationTimers {
@@ -75,8 +93,10 @@ pub(crate) fn record_start_failure(
         )
         .optional()?
         .and_then(|raw| serde_json::from_str(&raw).ok());
-    let slack = (timers.start_retry + Duration::from_secs(5)).as_secs_f64();
     let continues = previous.as_ref().is_some_and(|record| {
+        let slack = (timers.retry_delay(record["failures"].as_u64().unwrap_or(0))
+            + Duration::from_secs(5))
+        .as_secs_f64();
         record["lastAt"]
             .as_str()
             .and_then(|last| seconds_between(last, attempt_started))
@@ -97,6 +117,49 @@ pub(crate) fn record_start_failure(
         params![stall_key(thread), record.to_string()],
     )?;
     Ok(())
+}
+
+/// Whether the worker should leave `thread`'s queue alone now: its last start
+/// failed less than the backoff pause ago, or its period reached
+/// `give_up_failures` (parked). Work queued after the last failure is tried at
+/// once, so a person or coordinator can always retry by sending again.
+pub(crate) fn start_deferred(
+    conn: &Connection,
+    thread: &str,
+    timers: CoordinationTimers,
+) -> Result<bool> {
+    let Some(record) = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key=?1",
+            [stall_key(thread)],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return Ok(false);
+    };
+    let Some(last) = record["lastAt"].as_str() else {
+        return Ok(false);
+    };
+    let newest: Option<String> = conn.query_row(
+        "SELECT MAX(created_at) FROM thread_pending_steers WHERE thread_id=?1 AND delivery='continuation'",
+        [thread],
+        |r| r.get(0),
+    )?;
+    if newest
+        .as_deref()
+        .and_then(|newest| seconds_between(last, newest))
+        .is_some_and(|gap| gap > 0.0)
+    {
+        return Ok(false);
+    }
+    let failures = record["failures"].as_u64().unwrap_or(0);
+    if failures >= u64::from(timers.give_up_failures) {
+        return Ok(true);
+    }
+    Ok(seconds_between(last, &now_rfc3339())
+        .is_some_and(|age| age < timers.retry_delay(failures).as_secs_f64()))
 }
 
 /// A turn started: the queue is no longer failing.

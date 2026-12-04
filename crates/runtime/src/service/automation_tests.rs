@@ -1065,11 +1065,17 @@ async fn unconfirmed_command_cleanup_holds_its_slot_until_reconciled() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&guardian, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let receipt = guardian.join("broken.json");
-    std::fs::write(&receipt, b"not a receipt").unwrap();
+    let receipts = (0..4)
+        .map(|n| guardian.join(format!("process-{n}.json")))
+        .collect::<Vec<_>>();
+    for receipt in &receipts {
+        std::fs::write(receipt, b"not a receipt").unwrap();
+    }
     s.reconcile_command_cleanup().await.unwrap();
     assert_eq!(active_commands(&s), 4);
-    std::fs::remove_file(&receipt).unwrap();
+    for receipt in &receipts {
+        std::fs::remove_file(receipt).unwrap();
+    }
     s.reconcile_command_cleanup().await.unwrap();
     assert_eq!(active_commands(&s), 0);
     assert_eq!(

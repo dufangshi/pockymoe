@@ -847,6 +847,7 @@ impl Supervisor {
             let mut next_inbox_reminder = std::time::Instant::now();
             let mut next_plugin_background = std::time::Instant::now();
             let mut next_command_cleanup = std::time::Instant::now();
+            let mut next_receipt_prune = std::time::Instant::now();
             let cleanup_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -896,6 +897,22 @@ impl Supervisor {
                         cleanup_running.store(false, Ordering::SeqCst);
                     });
                 }
+                // Stopped guardian receipts are deleted when their stop is observed;
+                // this catches the rest (exits nobody waited for, failed launches).
+                if std::time::Instant::now() >= next_receipt_prune {
+                    next_receipt_prune =
+                        std::time::Instant::now() + std::time::Duration::from_secs(600);
+                    let state = state.clone();
+                    tokio::task::spawn_blocking(move || {
+                        match state.environments.prune_host_receipts() {
+                            Ok(0) => {}
+                            Ok(removed) => tracing::info!(removed, "pruned Host guardian receipts"),
+                            Err(error) => {
+                                tracing::warn!(%error, "Host guardian receipt prune failed")
+                            }
+                        }
+                    });
+                }
                 let ids = state.db.with(|c| {
                     let mut stmt = c.prepare("SELECT DISTINCT p.thread_id FROM thread_pending_steers p JOIN threads t ON t.id=p.thread_id WHERE p.delivery='continuation' AND t.status!='running'")?;
                     let ids=stmt.query_map([],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
@@ -908,6 +925,17 @@ impl Supervisor {
                     if state.integration_thread_paused(&id)
                         && !(state.thread_host.get().is_some()
                             && state.get_thread(&id).is_ok_and(|t| t.closed_at.is_some()))
+                    {
+                        continue;
+                    }
+                    // A queue that keeps failing to start backs off, then parks
+                    // until new work arrives, instead of starting a harness (and
+                    // its guardian) every few seconds for as long as it fails.
+                    let timers = state.interaction.timers();
+                    if state
+                        .db
+                        .with(|c| coordination::start_deferred(c, &id, timers))
+                        .unwrap_or(true)
                     {
                         continue;
                     }

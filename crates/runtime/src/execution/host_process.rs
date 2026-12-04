@@ -1,7 +1,9 @@
 //! A Host process guardian is not an isolation environment. It is a Linux
 //! subreaper with a durable, metadata-only exit receipt, so stopping a host
 //! process (an automation command, a terminal) can prove that it and every
-//! descendant ended, even after a Supervisor crash.
+//! descendant ended, even after a Supervisor crash. A receipt lives only until
+//! that proof is used: it is deleted once a stop is observed, and the
+//! interaction worker sweeps stopped and never-registered ones every 10 min.
 use super::RunRequest;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -123,10 +125,99 @@ pub(super) fn process_start(pid: u32) -> Result<String> {
         .into())
 }
 
+/// A receipt is named by its process ID, so one process is found without
+/// reading the others (the directory holds every thread's receipts).
+fn receipt_file(directory: &Path, id: &str) -> Result<PathBuf> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 128
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "invalid Host process identity"
+    );
+    Ok(directory.join(format!("{id}.json")))
+}
+
+/// `None` when the receipt is gone: a stopped receipt is deleted once its stop
+/// has been observed, so absence after a stop means stopped.
+fn read_receipt(path: &Path) -> Result<Option<Receipt>> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(bytes.len() < 16384, "invalid Host guardian receipt");
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("invalid Host guardian receipt"))
+}
+
+fn discard(path: &Path) {
+    if let Err(error) = std::fs::remove_file(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, path=%path.display(), "Host guardian receipt could not be removed");
+        }
+    }
+}
+
+/// Removes a prepared receipt whose guardian was never registered, unless
+/// disarmed once registration succeeded. A failed launch leaves nothing behind.
+struct Unregistered(Option<PathBuf>);
+impl Unregistered {
+    fn registered(mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for Unregistered {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            discard(&path);
+        }
+    }
+}
+
+/// An unregistered receipt older than this cannot belong to a launch still in
+/// progress: a guardian waits at most 3 s for its registration.
+const UNREGISTERED_GRACE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Deletes receipts that prove nothing any more: stopped ones, and old ones whose
+/// guardian was never registered. A registered, unstopped receipt is kept even
+/// when its guardian died, because nothing proved its descendants stopped.
+pub fn prune_receipts(directory: &Path) -> Result<usize> {
+    if !directory.exists() {
+        return Ok(0);
+    }
+    private_directory(directory)?;
+    let mut removed = 0;
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_none_or(|s| s != "json") {
+            continue;
+        }
+        let Ok(Some(receipt)) = read_receipt(&path) else {
+            continue;
+        };
+        let stale = receipt.pid.is_none()
+            && entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= UNREGISTERED_GRACE);
+        if receipt.stopped || stale {
+            discard(&path);
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 impl HostProcessContext {
     fn prepare(&self, id: &str) -> Result<PathBuf> {
         private_directory(&self.directory)?;
-        let path = self.directory.join(format!("{id}.json"));
+        let path = receipt_file(&self.directory, id)?;
         persist(
             &path,
             &Receipt {
@@ -153,27 +244,42 @@ impl HostProcessContext {
             return Ok(0);
         }
         private_directory(&self.directory)?;
+        // One process is looked up by name: scanning would make every harness
+        // stop cost as much as all receipts on the device.
+        let paths = match id {
+            Some(id) => vec![receipt_file(&self.directory, id)?],
+            None => std::fs::read_dir(&self.directory)?
+                .map(|entry| Ok(entry?.path()))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|path| path.extension().is_some_and(|s| s == "json"))
+                .collect(),
+        };
         let mut count = 0;
-        for entry in std::fs::read_dir(&self.directory)? {
-            let path = entry?.path();
-            if path.extension().is_none_or(|s| s != "json") {
+        for path in paths {
+            let Some(receipt) = read_receipt(&path)? else {
                 continue;
-            }
-            let bytes = std::fs::read(&path)?;
-            ensure!(bytes.len() < 16384, "invalid Host guardian receipt");
-            let mut receipt: Receipt = serde_json::from_slice(&bytes)
-                .map_err(|_| anyhow::anyhow!("invalid Host guardian receipt"))?;
+            };
             if receipt.thread_id != self.thread_id || id.is_some_and(|id| receipt.id != id) {
                 continue;
             }
             count += 1;
+            self.quiesce_receipt(&path, receipt).await?;
+            // Stopped is proven; the receipt has nothing left to prove.
+            discard(&path);
+        }
+        Ok(count)
+    }
+
+    /// Signals a registered guardian and waits for its stopped receipt. An
+    /// unregistered receipt has no process to stop.
+    async fn quiesce_receipt(&self, path: &Path, receipt: Receipt) -> Result<()> {
+        {
             if receipt.stopped {
-                continue;
+                return Ok(());
             }
             let Some(pid) = receipt.pid else {
-                receipt.stopped = true;
-                persist(&path, &receipt)?;
-                continue;
+                return Ok(());
             };
             if process_start(pid).ok() == receipt.start {
                 let command = std::fs::read(format!("/proc/{pid}/cmdline"))?;
@@ -202,17 +308,15 @@ impl HostProcessContext {
             }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
-                let bytes = std::fs::read(&path)?;
-                let current: Receipt = serde_json::from_slice(&bytes)
-                    .map_err(|_| anyhow::anyhow!("invalid Host guardian receipt"))?;
-                if current.stopped {
+                // Gone means another stopper already observed the stop.
+                if read_receipt(path)?.is_none_or(|current| current.stopped) {
                     break;
                 }
                 ensure!(tokio::time::Instant::now()<deadline,"Host guardian did not prove all writers stopped; owner process recovery is required");
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
         }
-        Ok(count)
+        Ok(())
     }
 }
 
@@ -264,6 +368,7 @@ pub async fn spawn(
         return Ok(command.spawn()?);
     };
     let path = context.prepare(id)?;
+    let unregistered = Unregistered(Some(path.clone()));
     let original = command.as_std();
     let argv = std::iter::once(original.get_program())
         .chain(original.get_args())
@@ -311,6 +416,7 @@ pub async fn spawn(
             stopped: false,
         },
     )?;
+    unregistered.registered();
     let request = RunRequest {
         id: id.into(),
         argv,
@@ -356,6 +462,7 @@ pub fn spawn_sync(
         return Ok(command.spawn()?);
     };
     let path = context.prepare(id)?;
+    let unregistered = Unregistered(Some(path.clone()));
     let argv = std::iter::once(command.get_program())
         .chain(command.get_args())
         .map(|s| s.to_string_lossy().into_owned())
@@ -387,6 +494,7 @@ pub fn spawn_sync(
     guardian.env("POCKYMOE_HOST_PROCESS_RECEIPT", &path);
     let mut child = guardian.spawn()?;
     register_terminal(&path, child.id())?;
+    unregistered.registered();
     let request = RunRequest {
         id: id.into(),
         argv,
@@ -404,11 +512,18 @@ pub fn spawn_sync(
 }
 impl HostProcessContext {
     pub fn stop_process_sync(&self, id: &str) -> Result<()> {
-        stop_terminal(&self.directory.join(format!("{id}.json")))
+        stop_terminal(&receipt_file(&self.directory, id)?)
     }
 }
 pub fn stop_terminal(path: &Path) -> Result<()> {
-    let receipt: Receipt = serde_json::from_slice(&std::fs::read(path)?)?;
+    stop_terminal_receipt(path)?;
+    discard(path);
+    Ok(())
+}
+fn stop_terminal_receipt(path: &Path) -> Result<()> {
+    let Some(receipt) = read_receipt(path)? else {
+        return Ok(());
+    };
     if receipt.stopped {
         return Ok(());
     }
@@ -425,8 +540,7 @@ pub fn stop_terminal(path: &Path) -> Result<()> {
     )?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        let receipt: Receipt = serde_json::from_slice(&std::fs::read(path)?)?;
-        if receipt.stopped {
+        if read_receipt(path)?.is_none_or(|receipt| receipt.stopped) {
             return Ok(());
         }
         ensure!(
@@ -475,4 +589,94 @@ pub(super) fn stopped(path: &Path) -> Result<()> {
     );
     receipt.stopped = true;
     persist(path, &receipt)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    fn directory() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().canonicalize().unwrap().join("host-processes");
+        private_directory(&directory).unwrap();
+        (root, directory)
+    }
+
+    fn write(directory: &Path, id: &str, thread: &str, pid: Option<u32>, stopped: bool) -> PathBuf {
+        let path = receipt_file(directory, id).unwrap();
+        persist(
+            &path,
+            &Receipt {
+                thread_id: thread.into(),
+                id: id.into(),
+                pid,
+                start: pid.map(|_| "1".into()),
+                stopped,
+            },
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn quiescing_one_process_reads_only_its_receipt_and_removes_it_once_stopped() {
+        let (_root, directory) = directory();
+        let context = HostProcessContext {
+            directory: directory.clone(),
+            thread_id: "thread".into(),
+        };
+        let done = write(&directory, "done", "thread", Some(1), true);
+        let unregistered = write(&directory, "unregistered", "thread", None, false);
+        let other = write(&directory, "other", "elsewhere", Some(1), true);
+        // Another process's unreadable receipt no longer blocks this one.
+        std::fs::write(directory.join("broken.json"), b"not a receipt").unwrap();
+
+        assert_eq!(context.quiesce_process("done").await.unwrap(), 1);
+        assert!(!done.exists(), "a proven stop leaves no receipt");
+        assert_eq!(
+            context.quiesce_process("done").await.unwrap(),
+            0,
+            "an absent receipt means it already stopped"
+        );
+        assert_eq!(context.quiesce_process("unregistered").await.unwrap(), 1);
+        assert!(!unregistered.exists());
+        assert_eq!(context.quiesce_process("other").await.unwrap(), 0);
+        assert!(other.exists(), "another thread's receipt is left alone");
+        assert!(context.quiesce_process("../escape").await.is_err());
+        assert!(context.quiesce_process("broken").await.is_err());
+    }
+
+    #[test]
+    fn pruning_keeps_only_receipts_that_may_still_prove_something() {
+        let (_root, directory) = directory();
+        let stopped = write(&directory, "stopped", "thread", Some(1), true);
+        let fresh = write(&directory, "fresh", "thread", None, false);
+        let stale = write(&directory, "stale", "thread", None, false);
+        File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - UNREGISTERED_GRACE * 2)
+            .unwrap();
+        // A registered guardian that never recorded its stop proves nothing yet.
+        let registered = write(&directory, "registered", "thread", Some(1), false);
+        let broken = directory.join("broken.json");
+        std::fs::write(&broken, b"not a receipt").unwrap();
+
+        assert_eq!(prune_receipts(&directory).unwrap(), 2);
+        assert!(!stopped.exists() && !stale.exists());
+        assert!(fresh.exists() && registered.exists() && broken.exists());
+        assert_eq!(prune_receipts(&directory.join("missing")).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_failed_launch_removes_its_unregistered_receipt() {
+        let (_root, directory) = directory();
+        let path = write(&directory, "launch", "thread", None, false);
+        drop(Unregistered(Some(path.clone())));
+        assert!(!path.exists());
+        let kept = write(&directory, "kept", "thread", Some(1), false);
+        Unregistered(Some(kept.clone())).registered();
+        assert!(kept.exists());
+    }
 }
