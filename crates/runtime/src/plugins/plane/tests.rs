@@ -1639,7 +1639,7 @@ fn slack_reports_match_channels_by_id_or_name_and_triggers() {
         "it broke",
     );
     assert!(check(&parse(json!({"events": ["slack.report"]})), &ev));
-    let by_id = parse(json!({"events": ["slack.report"], "match": {"slackChannels": ["c034"]}}));
+    let by_id = parse(json!({"events": ["slack.report"], "match": {"slackChannels": ["C034"]}}));
     let by_name = parse(
         json!({"events": ["slack.report"], "match": {"slackChannels": ["#El-Agente-Benchmark"]}}),
     );
@@ -1849,4 +1849,23 @@ fn private_channel_reports_are_marked_and_can_be_matched() {
     assert!(
         errors(rule(json!({"match": {"slackPrivate": true}}))).contains("needs \"slack.report\"")
     );
+}
+
+/// Id-shaped entries (`C…`/`G…`, as written) match only the channel id;
+/// anything else only the name, so a channel named like an id cannot pass.
+#[test]
+fn channel_ids_and_names_never_stand_in_for_each_other() {
+    let mut ev = slack_report(1, "1764800004.000004", ("C034", "bugs"), "bug_tag", "x");
+    let by_id = parse(json!({"events": ["slack.report"], "match": {"slackChannels": ["C034"]}}));
+    let lower = parse(json!({"events": ["slack.report"], "match": {"slackChannels": ["c034"]}}));
+    let name = parse(json!({"events": ["slack.report"], "match": {"slackChannels": ["#BUGS"]}}));
+    assert!(check(&by_id, &ev) && check(&name, &ev));
+    assert!(!check(&lower, &ev), "lower case is a name, not the id");
+    // A channel whose name looks like another channel's id.
+    ev["slack"]["channelId"] = json!("C999");
+    ev["slack"]["channelName"] = json!("c034");
+    assert!(!check(&by_id, &ev), "an id entry never matches a name");
+    assert!(check(&lower, &ev));
+    ev["slack"]["channelName"] = json!("C034");
+    assert!(!check(&by_id, &ev));
 }

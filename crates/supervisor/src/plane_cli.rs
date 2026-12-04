@@ -101,6 +101,19 @@ fn caller(state: &Supervisor, requester: AgentRequester<'_>) -> Result<Caller> {
     })
 }
 
+/// The thread and its ancestors, nearest first.
+fn thread_lineage(state: &Supervisor, thread: &str) -> Result<Vec<String>> {
+    state.db.with(|c| {
+        let mut out = vec![thread.to_string()];
+        out.extend(
+            c.prepare("WITH RECURSIVE ancestors(id,depth) AS (SELECT parent_thread_id,1 FROM threads WHERE id=?1 UNION ALL SELECT t.parent_thread_id,a.depth+1 FROM threads t JOIN ancestors a ON t.id=a.id WHERE a.depth<16) SELECT id FROM ancestors WHERE id IS NOT NULL ORDER BY depth")?
+                .query_map([thread], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        );
+        Ok(out)
+    })
+}
+
 /// The footer's facts, from the credential: the calling thread, a link to its
 /// page when a Web origin is known, the owner's relay name and the device.
 fn footer(state: &Supervisor, requester: AgentRequester<'_>) -> Value {
@@ -154,19 +167,45 @@ pub(crate) async fn cli(
     } else {
         decide(who)?;
     }
+    let query = action_input(state, input, who, requester, write)?;
+    state
+        .run_builtin_device_action(PLANE_PLUGIN_ID, action, query)
+        .await
+}
+
+/// The device action's input: the caller's, without what only the credential
+/// may say, plus the footer and (for a thread) its lineage.
+fn action_input(
+    state: &Supervisor,
+    input: &Value,
+    who: Caller,
+    requester: AgentRequester<'_>,
+    write: bool,
+) -> Result<Value> {
     let mut query = input.clone();
     if let Some(object) = query.as_object_mut() {
-        for key in ["operation", "threadId", "fromThreadId", "footer"] {
+        for key in [
+            "operation",
+            "threadId",
+            "fromThreadId",
+            "footer",
+            "callerLineage",
+        ] {
             object.remove(key);
+        }
+        if !who.owner {
+            object.remove("allowUnknownRef");
         }
     }
     if write {
         // Only the credential says who asked, never the input.
         query["footer"] = footer(state, requester);
+        if let AgentRequester::Thread(thread) = requester {
+            // A thread may name only Slack reports its lineage received.
+            query["callerLineage"] = serde_json::json!(thread_lineage(state, thread)?);
+        }
     }
-    state
-        .run_builtin_device_action(PLANE_PLUGIN_ID, action, query)
-        .await
+    Ok(query)
 }
 
 #[cfg(test)]
@@ -379,6 +418,23 @@ mod tests {
             shared.starts_with("forbidden: Plane writes are not available to shared"),
             "{shared}"
         );
+    }
+
+    #[tokio::test]
+    async fn only_the_credential_names_the_lineage_and_only_the_owner_skips_the_ref_check() {
+        let f = setup().await;
+        let s = &f.state;
+        let own = thread(s, &f.open).await;
+        let input = json!({"operation": "planeCreate", "slackRef": "slack:T1:C2:1764800000.000001",
+            "allowUnknownRef": true, "callerLineage": ["forged"]});
+        let t = AgentRequester::Thread(&own);
+        let shaped = action_input(s, &input, caller(s, t).unwrap(), t, true).unwrap();
+        assert_eq!(shaped["callerLineage"], json!([own]));
+        assert!(shaped.get("allowUnknownRef").is_none(), "{shaped}");
+        let o = AgentRequester::Owner;
+        let shaped = action_input(s, &input, caller(s, o).unwrap(), o, true).unwrap();
+        assert!(shaped.get("callerLineage").is_none(), "{shaped}");
+        assert_eq!(shaped["allowUnknownRef"], true);
     }
 
     #[tokio::test]

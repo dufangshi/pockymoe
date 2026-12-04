@@ -184,7 +184,7 @@ a version with different checks) is skipped and reported; the others keep runnin
 | `match.creators` | Creator emails. |
 | `match.excludeActors` | Ignore events caused by these emails (your agent's Plane account, to avoid loops). |
 | `match.origins` | `plane`, `slack`, `github`, or any other origin token (a lowercase word of letters, digits, `_` or `-`, at most 32 characters). Only the listed origins match. Without it every origin matches, including ones the bridge adds later. Bridge source only; events without `origin` count as `plane`. |
-| `match.slackChannels` | `slack.report` only: channel ids (`C0123ABCD`) or names (`bugs`, `#bugs`), case-insensitive. A name matches only when the bridge sent one (it needs the `channels:read` / `groups:read` scopes); prefer ids. |
+| `match.slackChannels` | `slack.report` only: an entry shaped like a channel id (`C` or `G`, then upper-case letters and digits, as written: `C0123ABCD`) matches only the channel id; any other entry (`bugs`, `#bugs`) matches only the channel name, case-insensitively. A name matches only when the bridge sent one (it needs the `channels:read` / `groups:read` scopes); prefer ids. |
 | `match.slackPrivate` | `slack.report` only: `true` only reports from private channels, `false` only from public ones. A report whose bridge does not say (`slack.isPrivate` absent, older bridges) matches neither. |
 | `match.triggers` | `slack.report` only: `bug_tag` (`[bug]` in the message), `mention` (the bot was mentioned). |
 | `match.title`, `match.description`, `match.comment` | Regular expressions, case-insensitive, matching anywhere (Python `re.search` semantics, including lookaround), at most 500 characters. |
@@ -530,8 +530,13 @@ thread on an org [sandbox](sandboxes.md), or another device. Refusals start with
 `forbidden:`. Writes also need the plugin on, a Plane API connection and the
 workspace slug, and only reach the projects in `projects` when that list is set.
 
+`agentCreate` is device-wide: once on, every thread on this device that passes these
+checks may write, not only the triage thread.
+
 **Limits.** At most 20 `create` and 60 `comment` attempts an hour on the device,
-whoever asks (`rate_limited:`), counted in memory. Each create costs up to 7 Plane
+one budget shared by every thread and the owner (`rate_limited:`), counted in memory.
+A description or comment is at most 48 KiB (49 152 UTF-8 bytes) and the whole
+action input at most 64 KiB; the CLI refuses a larger file before sending. Each create costs up to 7 Plane
 requests (projects, members, `users/me`, labels, states, the parent, the write, and a
 read of the new item), outside the poll's request budget.
 
@@ -546,21 +551,28 @@ the error lists the names the project has). Then
 control and format characters removed), `description_html`, `assignees`, `labels`,
 `state`, `priority`, `parent`.
 
-**Description and comments.** A file of at most 50 000 characters. Markdown (the
+**Description and comments.** A file of at most 50 000 characters and 48 KiB. Markdown (the
 default) is converted by a small converter that escapes everything first and then
 makes only headings, lists, fenced code, quotes, paragraphs, `code`, **bold**,
-*emphasis* and http(s) links; `plain` makes paragraphs and line breaks. A footer is
+*emphasis* and http(s) links (links are set aside before emphasis, so `*` in a URL
+stays literal); `plain` makes paragraphs and line breaks. A footer is
 appended: *Created by the Pockymoe thread [title](link) (owner: NAME, device: NAME).*
 (*Commented by …* on comments). The Supervisor fills it from the credential, never
 from the input: the thread's agent name or title; a link to its page when a Web
 origin is known (`POCKYMOE_WEB_ORIGIN` or the one saved when the device was bound),
 `{origin}/devices/{relay device id}/threads/{id}`; the owner's relay username (the
 relay sends `ownerName` with `relay.connected`) and the device name. Every value is
-escaped; a link that is not http(s) is left out.
+escaped; a link that is not http(s) is left out. The footer is visible to everyone
+who can read the work item, so it shows the owner's relay username to them.
 
 **Slack reports.** `--slack-ref` takes a report's `ref` exactly:
 `slack:` + team id (`T…`) + `:` + channel id (`C…` or `G…`) + `:` + message ts
-(`1764800000.123456`); anything else is refused. The work item gets
+(`1764800000.123456`); anything else is refused. A thread may name only a
+`slack.report` this device received (in the recent events or the delivery journal),
+and when the journal records the threads it went to, one of them must be the caller
+or an ancestor (`forbidden:` otherwise); the Supervisor fills the caller's lineage
+from the credential. The owner may pass `--allow-unknown-ref` for a ref the device
+has not seen; for threads it is ignored. The work item gets
 `external_source: "slack"` and `external_id: "T…:C…:ts"`, which the bridge uses to
 link it back ([what the bridge does](#slack-bug-triage)). The plugin remembers the
 work item it made for each ref (`created.jsonl`) and refuses a second one
@@ -651,10 +663,13 @@ Every 30 minutes an automation asks you to "Process new Slack reports". Then:
    existing item with `pockymoe plane comment` instead of creating one.
 4. Otherwise open one child thread per report (`pockymoe thread create --name report-<ts>
    --kind task`) to investigate: cause, steps to reproduce, affected area, a proposed title.
-   Wait for it, then close it.
-5. Create the work item with `pockymoe plane create ... --slack-ref <the report's ref>`, using
-   the rule's project, assignee and labels and a Markdown description you write from the
-   findings.
+   Its task file holds the mail's preface and the whole PLANE-DATA block exactly as you
+   received them (copy them unchanged, never retype or summarise the Slack text), then your
+   request. Tell the child it must never run `pockymoe plane create` or `pockymoe plane
+   comment`: only you write to Plane. Wait for it, then close it.
+5. Create the work item yourself with `pockymoe plane create ... --slack-ref <the report's ref>`,
+   using the rule's project, assignee and labels and a Markdown description you write from the
+   findings. Use only the ref from the mail; refs your thread did not receive are refused.
 6. Acknowledge the mail. End with a short list: report -> work item (or why skipped).
 When I correct a routing, update ./triage-rules.md so it holds next time.
 ```

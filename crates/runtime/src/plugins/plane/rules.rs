@@ -223,12 +223,29 @@ fn origins(value: Option<&Value>, errors: &mut Vec<String>) -> BTreeSet<String> 
     out
 }
 
-/// `match.slackChannels`: a channel id (`C034`) or name (`bugs`, `#bugs`),
+/// A Slack channel id as written: `C` or `G`, then upper-case letters and digits.
+pub fn channel_id_shaped(entry: &str) -> bool {
+    let mut chars = entry.chars();
+    matches!(chars.next(), Some('C' | 'G'))
+        && entry.len() > 1
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+/// `match.slackChannels`: an id-shaped entry (`C034`, original case) matches
+/// only the channel id; anything else (`bugs`, `#bugs`) only the channel
+/// name, case-insensitively, so a name can never pass for an id. Names are
 /// kept lowercased without the `#`.
 fn slack_channels(value: Option<&Value>, errors: &mut Vec<String>) -> BTreeSet<String> {
-    let out: BTreeSet<String> = strings(value, "match.slackChannels", errors, true, None)
+    let out: BTreeSet<String> = strings(value, "match.slackChannels", errors, false, None)
         .into_iter()
-        .map(|c| c.trim_start_matches('#').to_string())
+        .map(|c| c.trim().to_string())
+        .map(|c| {
+            if channel_id_shaped(&c) {
+                c
+            } else {
+                c.trim_start_matches('#').to_lowercase()
+            }
+        })
         .collect();
     let bad: Vec<&String> = out.iter().filter(|c| !valid_channel(c)).collect();
     if !bad.is_empty() {
@@ -878,14 +895,18 @@ pub fn explain(rule: &Rule, event: &Value) -> (bool, String) {
 fn explain_slack(rule: &Rule, event: &Value) -> (bool, String) {
     let slack = event.get("slack").unwrap_or(&Value::Null);
     if !rule.slack_channels.is_empty() {
-        let id = text(slack.get("channelId")).trim().to_lowercase();
+        let id = text(slack.get("channelId")).trim().to_string();
         let name = text(slack.get("channelName"))
             .trim()
             .trim_start_matches('#')
             .to_lowercase();
-        let hit = [&id, &name]
-            .into_iter()
-            .any(|c| !c.is_empty() && rule.slack_channels.contains(c));
+        let hit = rule.slack_channels.iter().any(|entry| {
+            if channel_id_shaped(entry) {
+                *entry == id
+            } else {
+                !name.is_empty() && *entry == name
+            }
+        });
         if !hit {
             return (
                 false,

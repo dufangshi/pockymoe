@@ -632,8 +632,9 @@ impl<'a> Poller<'a> {
                     continue;
                 }
             };
+            // The thread, so `create --slack-ref` can tell whose lineage got the report.
             let mut record = json!({"k": dkey, "t": "delivered", "rule": name, "eventId": event_id,
-                "eventKey": event_key, "ts": now});
+                "eventKey": event_key, "thread": thread, "ts": now});
             for (k, v) in note.as_object().unwrap() {
                 record[k] = v.clone();
             }

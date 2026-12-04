@@ -26,6 +26,22 @@ pub const COMMENTS_PER_HOUR: usize = 60;
 pub const TITLE_MAX: usize = 255;
 /// Characters of a description or comment as given.
 pub const TEXT_MAX: usize = 50_000;
+/// A description or comment, in UTF-8 bytes: leaves room in the action input.
+pub const TEXT_MAX_BYTES: usize = 48 * 1024;
+/// The whole `create`/`comment` input as JSON, in bytes.
+pub const INPUT_MAX_BYTES: usize = 64 * 1024;
+
+/// Refuses an action input over [`INPUT_MAX_BYTES`].
+pub fn check_input_size(input: &Value) -> Result<()> {
+    let size = serde_json::to_vec(input)
+        .map(|v| v.len())
+        .unwrap_or(usize::MAX);
+    ensure!(
+        size <= INPUT_MAX_BYTES,
+        "the request is {size} bytes; at most {INPUT_MAX_BYTES} (64 KiB) fit: shorten the description or comment"
+    );
+    Ok(())
+}
 pub const LIST_MAX: usize = 20;
 const PRIORITIES: [&str; 5] = ["urgent", "high", "medium", "low", "none"];
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -153,6 +169,11 @@ pub fn parse_slack_ref(value: &str) -> Result<String> {
 
 /// The description or comment body as HTML: `markdown` (default) or `plain`.
 pub fn body_html(text: &str, format: Option<&str>) -> Result<String> {
+    ensure!(
+        text.len() <= TEXT_MAX_BYTES,
+        "the text is {} bytes; at most {TEXT_MAX_BYTES} bytes (48 KiB): shorten it",
+        text.len()
+    );
     ensure!(
         text.chars().count() <= TEXT_MAX,
         "the text is longer than {TEXT_MAX} characters"
@@ -661,14 +682,23 @@ fn inline(text: &str) -> String {
         spans.push(format!("<code>{}</code>", escape(&c[1])));
         format!("\u{0}{}\u{0}", spans.len() - 1)
     });
-    let mut out = escape(&held);
-    out = LINK
-        .replace_all(&out, |c: &regex::Captures| {
-            format!("<a href=\"{}\">{}</a>", &c[2], &c[1])
+    let emphasis = |text: &str| {
+        let out = BOLD.replace_all(text, "<strong>$1</strong>");
+        EM.replace_all(&out, "<em>$1</em>").into_owned()
+    };
+    // Links are held out too, so emphasis never reaches into an href; their
+    // text gets emphasis on its own.
+    let mut links = Vec::new();
+    let out = LINK
+        .replace_all(&escape(&held), |c: &regex::Captures| {
+            links.push(format!("<a href=\"{}\">{}</a>", &c[2], emphasis(&c[1])));
+            format!("\u{1}{}\u{1}", links.len() - 1)
         })
         .into_owned();
-    out = BOLD.replace_all(&out, "<strong>$1</strong>").into_owned();
-    out = EM.replace_all(&out, "<em>$1</em>").into_owned();
+    let mut out = emphasis(&out);
+    for (i, link) in links.iter().enumerate() {
+        out = out.replace(&format!("\u{1}{i}\u{1}"), link);
+    }
     for (i, span) in spans.iter().enumerate() {
         out = out.replace(&format!("\u{0}{i}\u{0}"), span);
     }
@@ -833,6 +863,35 @@ mod tests {
             let error = CreateRequest::parse(&input).unwrap_err().to_string();
             assert!(error.contains(why), "{why}: {error}");
         }
+    }
+
+    #[test]
+    fn emphasis_never_reaches_into_a_link() {
+        assert_eq!(
+            inline("[a](https://x.com/*) b*"),
+            "<a href=\"https://x.com/*\">a</a> b*"
+        );
+        assert_eq!(
+            inline("*see [**docs**](https://x.com/a_b) now*"),
+            "<em>see <a href=\"https://x.com/a_b\"><strong>docs</strong></a> now</em>"
+        );
+        assert_eq!(
+            inline("[x](https://a.b/**y**)"),
+            "<a href=\"https://a.b/**y**\">x</a>"
+        );
+    }
+
+    #[test]
+    fn text_and_requests_are_capped_in_bytes() {
+        let big = "é".repeat(TEXT_MAX_BYTES / 2 + 1);
+        let error = body_html(&big, None).unwrap_err().to_string();
+        assert!(error.contains("at most 49152 bytes"), "{error}");
+        assert!(body_html(&"é".repeat(TEXT_MAX_BYTES / 2), None).is_ok());
+        let error = check_input_size(&serde_json::json!({"description": "\n".repeat(40_000)}))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at most 65536 (64 KiB)"), "{error}");
+        assert!(check_input_size(&serde_json::json!({"description": "x".repeat(40_000)})).is_ok());
     }
 
     #[test]

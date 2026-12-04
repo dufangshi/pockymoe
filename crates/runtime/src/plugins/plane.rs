@@ -40,6 +40,73 @@ use source::{ErrorKind, EventSource, SourceError, StartFrom};
 use store::Store;
 
 pub const PLANE_PLUGIN_ID: &str = "pockymoe.plane";
+/// The `slack.report` a `--slack-ref` names, as this device received it
+/// (docs/plane.md#creating-work-items). A thread caller (`callerLineage`: the
+/// thread and its ancestors, from the credential) may name only a report this
+/// device received; when the report was delivered to threads, one of them must
+/// be in the caller's lineage. The owner may pass `allowUnknownRef`. Returns the
+/// event when the recent events still have it.
+fn known_report(
+    store: &store::Store,
+    reference: &str,
+    lineage: Option<&Value>,
+    allow_unknown: bool,
+) -> Result<Option<Value>> {
+    let event = store
+        .recent()
+        .into_iter()
+        .rev()
+        .find(|e| e["type"] == SLACK_REPORT_TYPE && e["ref"].as_str() == Some(reference));
+    let Some(lineage) = lineage.and_then(Value::as_array) else {
+        // The owner: any well-formed ref, unknown ones only when asked.
+        let journal_has = !delivered_to(store, reference).is_empty();
+        ensure!(
+            event.is_some() || journal_has || allow_unknown,
+            "not_found: this device has not received the Slack report {reference}; check the ref, or pass --allow-unknown-ref"
+        );
+        return Ok(event);
+    };
+    let threads = delivered_to(store, reference);
+    ensure!(
+        event.is_some() || !threads.is_empty(),
+        "not_found: this device has not received the Slack report {reference}; use the ref line of a Slack report in your inbox"
+    );
+    let named: Vec<&String> = threads.iter().flatten().collect();
+    if !named.is_empty() {
+        let mine = named
+            .iter()
+            .any(|t| lineage.iter().any(|l| l.as_str() == Some(t.as_str())));
+        ensure!(
+            mine,
+            "forbidden: the Slack report {reference} was delivered to another thread, not to this one or its parents"
+        );
+    }
+    Ok(event)
+}
+
+/// The threads a `slack.report` was delivered to (`None` for older journal
+/// records that did not keep the thread).
+fn delivered_to(store: &store::Store, reference: &str) -> Vec<Option<String>> {
+    let bare = reference.strip_prefix("slack:").unwrap_or(reference);
+    let keys = [
+        format!("{SLACK_REPORT_TYPE}:{bare}"),
+        format!("{SLACK_REPORT_TYPE}:{reference}"),
+    ];
+    store
+        .journal()
+        .into_values()
+        .filter(|r| {
+            r["t"] == "delivered"
+                && r["eventKey"]
+                    .as_str()
+                    .is_some_and(|k| keys.iter().any(|x| x == k))
+        })
+        .map(|r| r["thread"].as_str().map(str::to_string))
+        .collect()
+}
+
+const SLACK_REPORT_TYPE: &str = "slack.report";
+
 /// What `create --slack-ref` says about the bridge linking the item back.
 pub const SLACK_LINK_NOTE: &str = "note: the Plane-Slack bridge links this work item to the Slack message only if the plugin's Plane key belongs to the bridge's Plane bot or to a member in the bridge's TRIAGE_LINK_CREATORS; otherwise it ignores it";
 /// The external plugin this one replaces (docs/plane.md#migration).
@@ -950,9 +1017,19 @@ impl PlanePlugin {
     /// (docs/plane.md#creating-work-items). One Slack message gets one work
     /// item unless `allowDuplicate`; the new item goes into the index.
     async fn create(&self, s: &Supervisor, input: &Value) -> Result<Value> {
+        create::check_input_size(input)?;
         let request = create::CreateRequest::parse(input)?;
         let (writer, scope, allowed) = self.writer(s)?;
         let store = self.inner.store(s)?;
+        let report = match &request.slack_ref {
+            Some(reference) => known_report(
+                &store,
+                reference,
+                input.get("callerLineage"),
+                input["allowUnknownRef"] == true,
+            )?,
+            None => None,
+        };
         if let (Some(reference), false) = (&request.slack_ref, request.allow_duplicate) {
             if let Some(done) = store.created_for(reference) {
                 bail!(
@@ -982,12 +1059,7 @@ impl PlanePlugin {
             }
         }
         // A report from a private channel: the work item may reach more people.
-        let private =
-            request.slack_ref.as_deref().is_some_and(|reference| {
-                store.recent().iter().rev().any(|e| {
-                    e["ref"].as_str() == Some(reference) && e["slack"]["isPrivate"] == true
-                })
-            });
+        let private = report.is_some_and(|e| e["slack"]["isPrivate"] == true);
         let warning = private.then(|| {
             "warning: this Slack report comes from a private channel; the work item may be visible to people who cannot read that channel".to_string()
         });
@@ -1008,6 +1080,7 @@ impl PlanePlugin {
 
     /// `comment`: a comment on a work item, with the same footer.
     async fn comment(&self, s: &Supervisor, input: &Value) -> Result<Value> {
+        create::check_input_size(input)?;
         let identifier = input["identifier"]
             .as_str()
             .map(|i| i.trim().to_uppercase())

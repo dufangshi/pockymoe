@@ -1894,7 +1894,7 @@ async fn create_resolves_names_links_slack_and_updates_the_index() {
     let input = json!({"project": "proj", "title": "Login fails on Safari",
         "description": "## Steps\n1. open <script>\n2. **crash**", "assignees": ["me", "ADA@example.com"],
         "labels": ["bug"], "state": "in progress", "priority": "High", "parent": "PROJ-1",
-        "slackRef": "slack:T012:C034:1764800000.123456",
+        "slackRef": "slack:T012:C034:1764800000.123456", "allowUnknownRef": true,
         "footer": {"threadTitle": "Triage", "threadUrl": "https://web.example/devices/d1/threads/t1", "owner": "aiwei", "device": "mac"}});
     let off = action(&s, "create", input.clone())
         .await
@@ -2107,7 +2107,29 @@ async fn the_bridge_source_writes_with_its_own_plane_connection() {
         &s,
         json!({"source": "bridge", "connectionId": feed_id, "workspace": "acme", "writeConnectionId": api_id}),
     );
-    let out = action(&s, "create", json!({"project": "PROJ", "title": "From Slack", "slackRef": "slack:T1:C2:1764800000.000001"})).await.unwrap();
+    let unknown = json!({"project": "PROJ", "title": "From Slack", "slackRef": "slack:T1:C2:1764800000.000001"});
+    let error = action(&s, "create", unknown.clone())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.starts_with("not_found: this device has not received the Slack report"),
+        "{error}"
+    );
+    let mut thread_asks = unknown.clone();
+    thread_asks["callerLineage"] = json!(["t-x"]);
+    thread_asks["allowUnknownRef"] = json!(true);
+    let error = action(&s, "create", thread_asks)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("use the ref line of a Slack report in your inbox"),
+        "{error}"
+    );
+    let mut owner_asks = unknown.clone();
+    owner_asks["allowUnknownRef"] = json!(true);
+    let out = action(&s, "create", owner_asks).await.unwrap();
     assert_eq!(out["identifier"], "PROJ-101");
     assert_eq!(
         out["indexed"], false,
@@ -2135,6 +2157,31 @@ async fn the_bridge_source_writes_with_its_own_plane_connection() {
         out["warning"].as_str().unwrap().contains("private channel"),
         "{out}"
     );
+    // Delivered to the triage thread: its lineage may use it, another thread not.
+    let reference = "slack:T1:C2:1764800000.000003";
+    let store = plane::store::Store::open(&plane::data_dir(&s)).unwrap();
+    store
+        .remember(&[
+            json!({"id": 10, "key": "slack.report:T1:C2:1764800000.000003", "type": "slack.report",
+        "ref": reference, "slack": {"channelId": "C2", "isPrivate": false}}),
+        ])
+        .unwrap();
+    store
+        .append_journal(&[
+            json!({"k": "d-1", "t": "delivered", "rule": "slack bugs", "eventId": 10,
+        "eventKey": "slack.report:T1:C2:1764800000.000003", "thread": "t-triage", "ts": 1.0}),
+        ])
+        .unwrap();
+    let ask = |lineage: Value| json!({"project": "PROJ", "title": "Lineage", "slackRef": reference, "callerLineage": lineage});
+    let other = action(&s, "create", ask(json!(["t-other", "t-root"])))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(other.starts_with("forbidden: the Slack report slack:T1:C2:1764800000.000003 was delivered to another thread"), "{other}");
+    let out = action(&s, "create", ask(json!(["t-child", "t-triage"])))
+        .await
+        .unwrap();
+    assert_eq!(out["privateChannel"], false);
     assert_eq!(
         data.lock().unwrap().posted[0].1["external_id"],
         "T1:C2:1764800000.000001"

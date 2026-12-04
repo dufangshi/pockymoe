@@ -6,7 +6,8 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 
 /// Characters of a description or comment file.
-const TEXT_LIMIT: u64 = 50_000 * 4;
+/// Read at most this much; the device refuses more than 48 KiB of text.
+const TEXT_LIMIT: u64 = 48 * 1024 + 1;
 
 #[derive(Subcommand)]
 pub enum PlaneCommand {
@@ -93,6 +94,9 @@ pub struct PlaneCreate {
     /// Create one even when this device already made one for the --slack-ref.
     #[arg(long, requires = "slack_ref")]
     pub allow_duplicate: bool,
+    /// Owner only: accept a --slack-ref this device has not received.
+    #[arg(long, requires = "slack_ref")]
+    pub allow_unknown_ref: bool,
     /// Print the structured answer as JSON.
     #[arg(long)]
     pub json: bool,
@@ -108,6 +112,12 @@ fn read_file(path: &Path) -> Result<String> {
         text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read {}", path.display()))?;
     }
+    anyhow::ensure!(
+        text.len() < TEXT_LIMIT as usize,
+        "{} is {} bytes or more; Plane descriptions and comments sent this way are at most 49152 bytes (48 KiB)",
+        path.display(),
+        text.len()
+    );
     Ok(text)
 }
 
@@ -134,6 +144,9 @@ impl PlaneCreate {
         }
         if self.allow_duplicate {
             input["allowDuplicate"] = json!(true);
+        }
+        if self.allow_unknown_ref {
+            input["allowUnknownRef"] = json!(true);
         }
         Ok(input)
     }
