@@ -358,7 +358,7 @@ pub(crate) fn member_rows(
 ) -> Vec<OrgDeviceRow> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT od.id,od.org_id,o.name,od.device_id,d.name,od.owner_user_id,ou.username,
-                od.workspace_label,od.record_json,p.policy_json
+                od.workspace_label,od.record_json,p.policy_json,od.expires_at
          FROM relay_org_devices od
          JOIN relay_devices d ON d.id=od.device_id AND d.owner_user_id=od.owner_user_id
          JOIN relay_users ou ON ou.id=od.owner_user_id
@@ -381,6 +381,9 @@ pub(crate) fn member_rows(
         return Vec::new();
     };
     let rows = stmt.query_map(params![user, device, now_ms()], |row| {
+        if let Some(expires) = row.get::<_, Option<i64>>(10)? {
+            crate::authz::note_change_at(expires);
+        }
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?,
@@ -1714,6 +1717,7 @@ mod tests {
             let conn = f.state.store.conn.lock().await;
             let eff = crate::effective_access(
                 &conn,
+                &f.state.store.lineage,
                 &account("member").user_id,
                 "dev-org-1",
                 Some("t1"),
@@ -2177,6 +2181,7 @@ mod tests {
                 let conn = f.state.store.conn.lock().await;
                 let eff = crate::effective_access(
                     &conn,
+                    &f.state.store.lineage,
                     &account("member").user_id,
                     "dev-t",
                     Some("t1"),
@@ -2314,6 +2319,7 @@ mod tests {
             let conn = f.state.store.conn.lock().await;
             assert!(crate::effective_access(
                 &conn,
+                &f.state.store.lineage,
                 &account("member").user_id,
                 "dev-t",
                 Some("t1"),

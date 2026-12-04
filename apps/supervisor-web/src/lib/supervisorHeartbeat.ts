@@ -6,13 +6,17 @@ export class SupervisorHeartbeat {
   private lastCheck: number | null = null;
   private receivedResponse = false;
 
+  /** `timeoutMs` covers a few ping intervals: the thread page pings every 2 s,
+   *  the account index every 15 s (docs/web-live-updates.md). */
+  constructor(private readonly timeoutMs = SUPERVISOR_HEARTBEAT_TIMEOUT_MS) {}
+
   reset() {
     this.deadline = this.lastCheck = null;
     this.receivedResponse = false;
   }
 
   probe(now: number) {
-    this.deadline = now + SUPERVISOR_HEARTBEAT_TIMEOUT_MS;
+    this.deadline = now + this.timeoutMs;
     this.lastCheck = now;
   }
 
@@ -23,7 +27,7 @@ export class SupervisorHeartbeat {
 
   timedOut(now: number) {
     // Mobile browsers can freeze timers without delivering visibilitychange.
-    if (this.deadline === null || (this.lastCheck !== null && now - this.lastCheck > SUPERVISOR_HEARTBEAT_TIMEOUT_MS)) {
+    if (this.deadline === null || (this.lastCheck !== null && now - this.lastCheck > this.timeoutMs)) {
       this.probe(now);
     }
     this.lastCheck = now;

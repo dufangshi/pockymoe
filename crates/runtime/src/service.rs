@@ -498,14 +498,16 @@ impl Supervisor {
             None
         });
         let antigravity_auth = Arc::new(crate::antigravity_auth::AntigravityAuthState::new(&db));
+        let context_inspection = Arc::new(crate::context_inspection::InspectionState::new(
+            &db,
+            &config.database_url,
+        ));
+        crate::acp::rpc::discard_context_traces(&context_inspection.root);
         let supervisor = Self {
             environments: Arc::new(crate::environment::EnvironmentManager::new(
                 &config.database_url,
             )),
-            context_inspection: Arc::new(crate::context_inspection::InspectionState::new(
-                &db,
-                &config.database_url,
-            )),
+            context_inspection,
             antigravity_auth: antigravity_auth.clone(),
             context_steps: crate::context_steps::ContextSteps::new(&config.database_url),
             local_access: std::sync::RwLock::new(local_access),
@@ -1232,7 +1234,10 @@ impl Supervisor {
             self.plugins.sync_plugin_automations(&tx, plugin_id, &now_rfc3339(), &available)?;
             tx.commit()?;
             Ok(())
-        })
+        })?;
+        // An installed plugin's schedules start at the next tick.
+        self.external_runs.forget(plugin_id);
+        Ok(())
     }
 
     pub fn list_workspaces(&self) -> Result<Vec<WorkspaceDto>> {
@@ -1389,11 +1394,20 @@ impl Supervisor {
                 host.before_delete(&thread)?;
             }
         }
-        self.db.with(|conn| {
+        let threads = self.db.with(|conn| {
+            let threads = conn
+                .prepare("SELECT id FROM threads WHERE workspace_id=?1")?
+                .query_map(params![id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             conn.execute("DELETE FROM threads WHERE workspace_id=?1", params![id])?;
             conn.execute("DELETE FROM workspaces WHERE id=?1", params![id])?;
-            Ok(())
-        })
+            Ok(threads)
+        })?;
+        // Diagnostic records go with their threads, as when one is deleted.
+        for thread in threads {
+            self.context_steps.remove(&thread);
+        }
+        Ok(())
     }
 
     pub fn workspace_tree(&self, id: &str, rel: &str) -> Result<Vec<ThreadWorkspaceTreeNodeDto>> {
@@ -1712,40 +1726,52 @@ impl Supervisor {
     }
 
     pub fn get_thread(&self, id: &str) -> Result<ThreadDto> {
-        // One row, not the whole table: this is called on nearly every request
-        // and by every periodic observer. A thread host decides visibility and
-        // counts descendants over its own listing, so that case keeps the list.
-        let mut thread = if self.thread_host.get().is_some() {
-            self.list_threads(None, true)?
+        // One row, not the whole table, in one statement: this is called on
+        // nearly every request and by every periodic observer. A thread host
+        // decides visibility and counts descendants over its own listing, so
+        // that case keeps the list.
+        let (mut thread, active, usage) = if self.thread_host.get().is_some() {
+            let thread = self
+                .list_threads(None, true)?
                 .into_iter()
                 .find(|t| t.id == id)
+                .ok_or_else(|| anyhow!("thread not found"))?;
+            (thread, self.active_turn_id(id)?, None)
         } else {
-            let mut row = self.db.with(|conn| {
-                Ok(conn
-                    .query_row(
-                        &format!("{THREAD_SELECT} WHERE t.id=?1"),
-                        params![id],
-                        |row| Ok(thread_from_row(row)),
-                    )
-                    .optional()?)
-            })?;
-            if let Some(thread) = &mut row {
-                self.apply_loaded_flag(thread);
-            }
-            row
-        }
-        .ok_or_else(|| anyhow!("thread not found"))?;
+            let (mut thread, active, usage, usage_read) = self
+                .db
+                .with(|conn| {
+                    Ok(conn
+                        .query_row(THREAD_ONE, params![id], |row| {
+                            Ok((
+                                thread_from_row(row),
+                                row.get::<_, Option<String>>(34)?,
+                                row.get::<_, Option<String>>(35)?,
+                                row.get::<_, bool>(36)?,
+                            ))
+                        })
+                        .optional()?)
+                })?
+                .ok_or_else(|| anyhow!("thread not found"))?;
+            self.apply_loaded_flag(&mut thread);
+            (thread, active, usage_read.then_some(usage))
+        };
         if thread.context_usage.is_none() || thread.source == "local_codex_import" {
-            let historical_context = self.db.with(|conn| {
-                let raw: Option<String> = conn.query_row(
-                    "SELECT token_usage_json FROM thread_turns WHERE thread_id=?1 AND token_usage_json IS NOT NULL ORDER BY ordinal DESC LIMIT 1",
-                    params![id], |row| row.get(0)).optional()?;
-                Ok(raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                    .and_then(|usage| crate::usage::context_usage(&usage, &thread.updated_at)))
-            })?;
+            // Read with the row, unless the stored snapshot exists but does not parse.
+            let raw = match usage {
+                Some(raw) => raw,
+                None => self.db.with(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT token_usage_json FROM thread_turns WHERE thread_id=?1 AND token_usage_json IS NOT NULL ORDER BY ordinal DESC LIMIT 1",
+                        params![id], |row| row.get(0)).optional()?)
+                })?,
+            };
+            let historical_context = raw
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|usage| crate::usage::context_usage(&usage, &thread.updated_at));
             thread.context_usage = historical_context.or(thread.context_usage);
         }
-        thread.active_turn_id = self.active_turn_id(id)?;
+        thread.active_turn_id = active;
         if thread.active_turn_id.is_some() {
             thread.status = pockymoe_protocol::ThreadStatus::Running;
         }
@@ -5532,11 +5558,117 @@ mod fork_reply_tests {
 mod accounting_tests;
 
 /// The columns `thread_from_row` reads, in its order.
-const THREAD_SELECT: &str = "SELECT t.id, t.workspace_id, t.provider, t.agent_id, t.provider_session_id, t.source, t.title, t.model,
+/// The columns `thread_from_row` reads, in its order.
+macro_rules! thread_columns {
+    () => {
+        "t.id, t.workspace_id, t.provider, t.agent_id, t.provider_session_id, t.source, t.title, t.model,
                         t.reasoning_effort, t.fast_mode, t.collaboration_mode, t.approval_mode, t.sandbox_mode, t.status,
                         t.summary_text, t.last_error, t.created_at, t.updated_at, t.last_turn_started_at, t.last_turn_completed_at,
                         t.is_pinned, t.context_usage_json, t.parent_thread_id, t.root_thread_id, t.lineage_depth,
                         (SELECT COUNT(*) FROM threads d WHERE d.root_thread_id = t.id),
                         t.agent_name, t.agent_role, t.worktree_path, t.closed_at, t.created_by_thread_id, t.harness_protocol,
-                        t.profile_user_id, t.profile_generation
-                 FROM threads t";
+                        t.profile_user_id, t.profile_generation"
+    };
+}
+const THREAD_SELECT: &str = concat!("SELECT ", thread_columns!(), " FROM threads t");
+/// One thread in one statement, for `get_thread`: its columns, then its turn in
+/// progress, then (when the thread stores no context snapshot, or is a Codex
+/// import) the token usage of its newest turn that recorded any, then whether
+/// that usage was read.
+const THREAD_ONE: &str = concat!(
+    "SELECT ",
+    thread_columns!(),
+    ", (SELECT id FROM thread_turns WHERE thread_id=t.id AND status='inProgress' ORDER BY ordinal DESC LIMIT 1),
+       CASE WHEN t.context_usage_json IS NULL OR ifnull(t.source,'')='local_codex_import' THEN
+         (SELECT token_usage_json FROM thread_turns WHERE thread_id=t.id AND token_usage_json IS NOT NULL ORDER BY ordinal DESC LIMIT 1)
+       END,
+       t.context_usage_json IS NULL OR ifnull(t.source,'')='local_codex_import'
+     FROM threads t WHERE t.id=?1"
+);
+
+#[cfg(test)]
+mod get_thread_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn one_statement_with_the_same_usage_fallback_and_turn_in_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = automation::tests::supervisor(dir.path());
+        let workspace = s
+            .create_workspace(CreateWorkspaceInput {
+                abs_path: Some(dir.path().to_string_lossy().into()),
+                git_url: None,
+                label: None,
+            })
+            .unwrap();
+        let id = s
+            .create_thread(CreateThreadInput {
+                workspace_id: workspace.id,
+                title: None,
+                provider: Some(Provider::Codex),
+                agent_id: None,
+                model: "ios-e2e-stream".into(),
+                reasoning_effort: None,
+                approval_mode: "yolo".into(),
+                parent_thread_id: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let sql = |statement: &str| {
+            s.db.with(|c| {
+                c.execute(statement, [&id])?;
+                Ok(())
+            })
+            .unwrap()
+        };
+        let used = |thread: &ThreadDto| {
+            thread
+                .context_usage
+                .as_ref()
+                .map(|u| u["tokensInContextWindow"].clone())
+        };
+        sql(
+            r#"INSERT INTO thread_turns(id,thread_id,status,ordinal,token_usage_json) VALUES('old',?1,'completed',1,'{"size":1000,"used":250}'),('newer',?1,'completed',2,NULL)"#,
+        );
+        sql("UPDATE threads SET context_usage_json=NULL WHERE id=?1");
+
+        // No snapshot: the newest turn's usage, read in the same statement.
+        let statements = s.db.count_statements();
+        let thread = s.get_thread(&id).unwrap();
+        assert_eq!(statements.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(used(&thread), Some(json!(250)));
+        assert_eq!(thread.active_turn_id, None);
+        assert_eq!(thread.status, "idle");
+
+        // A stored snapshot wins; a Codex import's turn usage wins over it.
+        sql(r#"UPDATE threads SET context_usage_json='{"tokensInContextWindow":9}' WHERE id=?1"#);
+        assert_eq!(used(&s.get_thread(&id).unwrap()), Some(json!(9)));
+        sql("UPDATE threads SET source='local_codex_import' WHERE id=?1");
+        assert_eq!(used(&s.get_thread(&id).unwrap()), Some(json!(250)));
+        sql("UPDATE threads SET source='supervisor' WHERE id=?1");
+
+        // A snapshot that does not parse falls back as before.
+        sql("UPDATE threads SET context_usage_json='not json' WHERE id=?1");
+        assert_eq!(used(&s.get_thread(&id).unwrap()), Some(json!(250)));
+
+        // A turn in progress is the active turn and makes the thread running.
+        sql(
+            "INSERT INTO thread_turns(id,thread_id,status,ordinal) VALUES('now',?1,'inProgress',3)",
+        );
+        let statements = s.db.count_statements();
+        let thread = s.get_thread(&id).unwrap();
+        assert_eq!(
+            statements.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "the unparsable snapshot's fallback"
+        );
+        assert_eq!(thread.active_turn_id.as_deref(), Some("now"));
+        assert_eq!(thread.status, "running");
+        assert!(s
+            .get_thread("missing")
+            .unwrap_err()
+            .to_string()
+            .contains("thread not found"));
+    }
+}

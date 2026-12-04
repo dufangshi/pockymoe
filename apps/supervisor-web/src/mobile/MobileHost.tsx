@@ -6,11 +6,11 @@ import { useI18n } from '@pockymoe/thread-ui/i18n';
 import { useThemeRegistry } from '../lib/themePacks';
 import { useFontSize } from '../lib/fontSize';
 import { fetchRelaySession, relayModeActive } from '../lib/api';
-import { DesktopIndexStore } from '../desktop/data';
+import { DesktopIndexStore, useRouteDevice } from '../desktop/data';
 import { focusedKeyFromPath, handleHostCommand, syncActivity } from '../desktop/integration';
 import { mobileHost, playHaptic, useHostSurface } from '../desktop/surface';
 import { handleMobileBack } from './back';
-import { setLiveActivityToken, restoreMobilePush, registerMobilePush, clearMobilePush } from './push';
+import { restoreMobilePush, registerMobilePush, clearMobilePush } from './push';
 import { loadPushSettings } from '../lib/relayPush';
 
 export function MobileHostBoundary({ children, effectiveTheme }: { children: ReactNode; effectiveTheme: 'light' | 'dark' }) {
@@ -19,7 +19,8 @@ export function MobileHostBoundary({ children, effectiveTheme }: { children: Rea
     const host = mobileHost(); if (!host) return;
     return host.onCommand(command => {
       if (command.type === 'back') host.commandResult(command.id, { ok: true, data: { handled: handleMobileBack(navigate) } });
-      else if (command.type === 'liveActivityToken') void setLiveActivityToken(command.token).then(() => host.commandResult(command.id, { ok: true }), () => host.commandResult(command.id, { ok: false }));
+      // An older iOS shell still reports its Live Activity token; the relay no longer has a Live Activity.
+      else if (command.type === 'liveActivityToken') host.commandResult(command.id, { ok: true });
     });
   }, [navigate]);
   useEffect(() => {
@@ -74,5 +75,6 @@ export function MobileActivity({ children }: { children: ReactNode }) {
     })().catch(() => { /* Device/index retries are owned by the shared store. */ });
     return () => { cancelled = true; stop(); commands(); store?.stop(); setIndex(null); };
   }, [surface]);
+  useRouteDevice(index, location.pathname);
   return <MobileIndexContext.Provider value={index}>{children}</MobileIndexContext.Provider>;
 }

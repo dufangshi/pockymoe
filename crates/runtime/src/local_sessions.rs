@@ -1123,9 +1123,12 @@ fn list_grok_sessions(home: &Path) -> Vec<ImportSessionMeta> {
 }
 
 fn find_grok_session(home: &Path, session_id: &str) -> Option<ImportSessionMeta> {
+    // Only the matching session's chat history is read, not every one before it.
     grok_summary_paths(home).into_iter().find_map(|path| {
-        let parsed = parse_grok_summary(&path, true)?;
-        session_ids_match(&parsed.session_id, session_id).then_some(parsed)
+        let summary = parse_grok_summary(&path, false)?;
+        session_ids_match(&summary.session_id, session_id)
+            .then(|| parse_grok_summary(&path, true))
+            .flatten()
     })
 }
 
@@ -1704,6 +1707,29 @@ fn int_to_rfc3339(value: Option<i64>) -> Option<String> {
 #[cfg(test)]
 mod accounting_import_tests {
     use super::*;
+
+    #[test]
+    fn grok_import_reads_the_history_of_the_matching_session_only() {
+        let home = tempfile::tempdir().unwrap();
+        for (id, text) in [("01a0-one", "first"), ("01a0-two", "second")] {
+            let dir = home.path().join("sessions/%2Fwork").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("summary.json"),
+                json!({"info":{"id":id,"cwd":"/work"}}).to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                dir.join("chat_history.jsonl"),
+                format!("{}\n", json!({"type":"user","content":text})),
+            )
+            .unwrap();
+        }
+        let found = find_grok_session(home.path(), "01a0-two").unwrap();
+        assert_eq!(found.session_id, "01a0-two");
+        assert_eq!(found.turns[0].items[0].text, "second");
+        assert!(find_grok_session(home.path(), "01a0-three").is_none());
+    }
 
     #[test]
     fn accounting_claude_import_keeps_models_requests_times_and_avoids_sidechain_turns() {

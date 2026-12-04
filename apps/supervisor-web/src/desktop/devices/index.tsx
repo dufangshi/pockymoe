@@ -7,7 +7,7 @@ import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'reac
 import { ArrowLeft, ArrowRight, CheckCircle2, Monitor, RefreshCw, Timer } from 'lucide-react';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { Select, SettingsPanels, useVisibleClock } from '@pockymoe/thread-ui';
-import { useDesktopSelector, useDesktopStore, type DesktopDevice } from '../data';
+import { useDesktopSelector, useDesktopStore, useVisitedDevice, type DesktopDevice } from '../data';
 import { DeviceManagement, DeviceStatusLine } from '../../components/DeviceManagement';
 import { DeviceStateMark } from '../../components/DeviceStateMark';
 import { deviceSettingsSections } from '../../components/AppShellSettingsDialog';
@@ -69,6 +69,8 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   const location = useLocation();
   const narrow = useMediaQuery('(max-width: 639px)');
   const selected = route.id ?? route.deviceId ?? location.pathname.match(/^\/desktop\/devices\/([^/]+)/)?.[1] ?? params.get('device') ?? '';
+  // A device's own page is a visit: its presence is checked for real once, and it stays live.
+  useVisitedDevice(store, selected);
   const windowSpec = useMemo(() => resolveStatsWindow(params), [params]);
   const range = windowSpec.range;
   const rangeKey = windowStorageKey(windowSpec);
@@ -76,7 +78,8 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   const origin = (['owner', 'guest', 'agent', 'automation', 'unknown'].includes(params.get('origin') ?? '') ? params.get('origin') : '') as TurnOrigin | '';
   const targets = index.devices; // Colour inventory spans the full account, including a filtered-out device.
   const completion = index.threads.filter(thread => !selected || thread.deviceId === selected).map(t => t.lastTurnCompletedAt ?? '').sort().at(-1) ?? '';
-  const stats = useDeviceStats(index.accountId, targets, windowSpec, completion, id => store.refreshActivity(id, true), origin);
+  // A device's own page refreshes only that device's statistics after the first read.
+  const stats = useDeviceStats(index.accountId, targets, windowSpec, completion, id => store.refreshActivity(id, true), origin, selected || undefined);
   const { metrics, timeZone } = stats;
   const nowMs = useVisibleClock(true, 60_000);
   const now = useMemo(() => new Date(nowMs), [nowMs]);
@@ -235,7 +238,8 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
     manage(current, linkedAction as DeviceManageAction);
     setParams(value => { const next = new URLSearchParams(value); next.delete('action'); return next; }, { replace: true });
   }, [current, linkedAction, manage, setParams]);
-  const refresh = () => { void store.refresh(); stats.refresh(); if (!selected) void batch.recheckAll(); };
+  // An explicit refresh also checks the shown devices for real (the relay limits it to one check per device every 10 s).
+  const refresh = () => { (selected ? scoped : devices).forEach(device => { void store.probeDevice(device.id); }); void store.refresh(); stats.refresh(); if (!selected) void batch.recheckAll(); };
   const reveal = (id: string) => onRevealDevice ? onRevealDevice(id) : navigate(`/?revealDevice=${encodeURIComponent(id)}`);
   const chooseWindow = (nextSpec: StatsWindowSpec, replace = false) => {
     writeSavedWindow(nextSpec);
@@ -251,13 +255,13 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   const rangeControls = <WindowRangeControl value={windowSpec} onChange={nextSpec => chooseWindow(nextSpec)} />;
   // Which devices the statistics count: every device, or one (its own page's Overview).
   const scopeControl = <Select className="pd-select" aria-label={t('desktopDevices.statsScope')} value={selected} options={[{ value: '', label: t('desktopDevices.allDevices') }, ...devices.map(device => ({ value: device.id, label: device.name }))]} onValueChange={value => navigate(value ? `/desktop/devices/${encodeURIComponent(value)}${statsQuery}` : `/desktop/devices${statsQuery}`)} />;
-  const statusInfo = partial || cached.length ? <Info label={t('desktopDevices.partialRecent')} message={`${partial ? t('desktopDevices.partialNote') : ''} ${cached.map(d => t('desktopDevices.deviceCachedAge', { device: d.name, age: age(saved(d.id, rangeKey)?.generatedAt ?? d.lastHeartbeatAt, +now) })).join(t('desktopDevices.listSeparator'))}`} /> : null;
+  const statusInfo = partial || cached.length ? <Info label={t('desktopDevices.partialRecent')} message={`${partial ? t('desktopDevices.partialNote') : ''} ${cached.map(d => t('desktopDevices.deviceCachedAge', { device: d.name, age: age(saved(d.id, rangeKey)?.generatedAt ?? d.lastSeenAt, +now) })).join(t('desktopDevices.listSeparator'))}`} /> : null;
   const refreshButton = <button className="pd-icon-button" disabled={index.refreshing} onClick={refresh} aria-label={t('desktopDevices.refresh')} title={t('desktopDevices.refresh')}><RefreshCw size={14} data-icon="refresh" className={index.refreshing ? 'pd-spin' : ''} /></button>;
   const windowLabelFull = rangeDisplayLabel(windowSpec, t, true);
   const card = (d: DesktopDevice, bare = false) => {
     const metric = metrics[d.id];
     const activeCardSummary = saved(d.id, rangeKey);
-    const cacheLabel = !d.connected || metric?.unavailable || (metric?.partial && activeCardSummary) ? t('desktopDevices.cachedAge', { age: age(activeCardSummary?.generatedAt ?? metric?.checkedAt ?? d.lastHeartbeatAt, +now) }) : '';
+    const cacheLabel = !d.connected || metric?.unavailable || (metric?.partial && activeCardSummary) ? t('desktopDevices.cachedAge', { age: age(activeCardSummary?.generatedAt ?? metric?.checkedAt ?? d.lastSeenAt, +now) }) : '';
     const deviceBatchProgress = bare ? undefined : batch.progressByDevice[d.id];
     return <DeviceCard key={d.id} bare={bare} device={d} metric={metric} today={summary(d.id, rangeKey)} rangeLabel={windowLabelFull} history={(metric?.summaries['30d'] ?? partialSummary(index, d.id, '30d', timeZone, now)).daily.slice(-14)} counts={deviceCounts(index, d.id)} cacheLabel={cacheLabel} partial={!activeCardSummary} loading={Boolean(d.connected && !activeCardSummary && !metric?.partial && !metric?.unavailable)} skeleton={stats.skeleton} onUpdate={() => navigate(deviceSettingsHref(d.id, 'device'))} menuItems={deviceActions(d, { navigate, manage: action => management.manage(d, action), renameSupported: management.renameSupported, reveal: () => reveal(d.id), addToProject: management.addToProject && (() => management.addToProject!(d)) })} isolationRevision={isolationRevision} protectionPending={pendingProtection.has(d.id)} checkedStatus={batch.checks[d.id]?.status} batchProgress={deviceBatchProgress} onRetryBatch={deviceBatchProgress?.phase === 'failed' && !batch.run?.active ? () => batch.retryDevices([d.id]) : undefined} />;
   };

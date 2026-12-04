@@ -35,6 +35,13 @@ function isRollingOrCustom(range: StatsRange): boolean {
   return range === '1h' || range === '24h' || range === 'custom';
 }
 
+/**
+ * Statistics, version and latency of the account's devices. The first round reads
+ * every online device; the 60 s refresh, a completion and a return to the tab read
+ * only `pollOnly` when it is set (a device's own page), so a device the reader is
+ * not looking at is not polled. Each round reads `/healthz` once per device, which
+ * gives the latency; there is no separate latency poll.
+ */
 export function useDeviceStats(
   accountId: string,
   devices: readonly DesktopDevice[],
@@ -42,6 +49,7 @@ export function useDeviceStats(
   completedAt: string,
   refreshActivity: (deviceId: string) => Promise<void>,
   origin: TurnOrigin | '' = '',
+  pollOnly?: string,
 ) {
   const spec = useMemo(() => normalizeWindowSpec(rangeInput), [rangeInput]);
   const activeKey = windowStorageKey(spec);
@@ -54,6 +62,7 @@ export function useDeviceStats(
   const refresh = useCallback(() => setEpoch(value => value + 1), []);
   const refreshRef = useRef<() => void>(() => {});
   const activityRef = useRef(refreshActivity); activityRef.current = refreshActivity;
+  const pollOnlyRef = useRef(pollOnly); pollOnlyRef.current = pollOnly;
   const previousCompletion = useRef(completedAt);
   const signature = devices.map(d => `${d.id}:${d.connected}`).join('|');
   const roundKey = `${accountId}|${timeZone}|${activeKey}|${origin}|${epoch}|${signature}`;
@@ -105,7 +114,7 @@ export function useDeviceStats(
       const timeout = setTimeout(() => controller.abort(), 12_000);
       try {
         let capability = health.get(device.id);
-        if (!stats || !capability) {
+        if (stats || !capability) {
           const start = performance.now();
           const result = await read<{ version?: string; capabilities?: { statsSummary?: boolean } }>(device.id, 'healthz', controller.signal);
           capability = result; health.set(device.id, result);
@@ -231,8 +240,10 @@ export function useDeviceStats(
         for (const device of devices) if (device.connected) activePending.add(device.id);
         syncProgress();
       }
+      const only = foreground ? undefined : pollOnlyRef.current;
+      const roundDevices = devices.filter(d => d.connected && (!only || d.id === only));
       const roundNow = new Date();
-      await Promise.allSettled(devices.filter(d => d.connected).map(d => probe(d, true, foreground, roundNow)));
+      await Promise.allSettled(roundDevices.map(d => probe(d, true, foreground, roundNow)));
       if (stopped || document.hidden) return;
       const today = dateKey(new Date(), timeZone);
       const runtimeFallback = (spec.range === 'today' || spec.range === '24h' || spec.range === '1h') && devices.some(d => {
@@ -241,8 +252,8 @@ export function useDeviceStats(
         return !supportsHourly(activeSummary) || activeSummary.daily[0]?.date !== today;
       });
       await Promise.allSettled(
-        devices
-          .filter(d => d.connected && (runtimeFallback || latest.current[d.id]?.partial || spec.range === 'all' && latest.current[d.id]?.allUnsupported))
+        roundDevices
+          .filter(d => runtimeFallback || latest.current[d.id]?.partial || spec.range === 'all' && latest.current[d.id]?.allUnsupported)
           .map(d => activityRef.current(d.id)),
       );
     };
@@ -250,9 +261,8 @@ export function useDeviceStats(
     refreshRef.current = () => { void all(false); };
     void all(true);
     const statsTimer = setInterval(() => { void all(false); }, 60_000);
-    const latencyTimer = setInterval(() => { devices.forEach(d => { void probe(d, false, false); }); }, 30_000);
     const visible = () => { if (!document.hidden) void all(!hasFetchedForeground); };
-    const stop = () => { stopped = true; clearInterval(statsTimer); clearInterval(latencyTimer); controllers.forEach(c => c.abort()); };
+    const stop = () => { stopped = true; clearInterval(statsTimer); controllers.forEach(c => c.abort()); };
     document.addEventListener('visibilitychange', visible); window.addEventListener('pockymoe-account-logout', stop);
     return () => { stop(); refreshRef.current = () => {}; document.removeEventListener('visibilitychange', visible); window.removeEventListener('pockymoe-account-logout', stop); };
     // Only identity/presence changes should restart transport, never a name-only update.

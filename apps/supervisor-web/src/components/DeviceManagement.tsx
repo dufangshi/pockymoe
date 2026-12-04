@@ -48,6 +48,7 @@ import { FormDialog } from './FormDialog';
 import { RenameDialog } from './RenameDialog';
 import { DeviceStateMark } from './DeviceStateMark';
 import { IsolationMark } from './managed/IsolationMark';
+import { ClockSkewMark } from './ClockSkewMark';
 import type { DeviceManageAction } from './managed/deviceActions';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
@@ -81,10 +82,11 @@ import { threadHref, threadsHref, workspacesHref } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
 import { hasPreparedThread } from '../pages/threadCaches';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { useDevicePresence } from '../lib/useDevicePresence';
 import { SHARING_CHANGED_EVENT, sharePendingHref } from '../lib/sharePending';
 import { controlShares, SharedControlReasons, type ControlShare } from '../components/SharedControlReasons';
 
+/** The shown lists' refresh. The portal is the relay's own data, presence
+    included (its cached view of each tunnel), so it never reaches a device. */
 const RELAY_PORTAL_REFRESH_INTERVAL_MS = 3000;
 
 function errorMessage(caught: unknown, fallback: string) {
@@ -229,16 +231,16 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
   const { locale: i18nLocale } = useI18n();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [rawPortal, setPortal] = useState<RelayPortalSummaryDto | null>(null);
-  const presentPortal = useDevicePresence(rawPortal);
+  // Presence is the portal's: the relay's cached view of each device's tunnel.
+  const [presentPortal, setPortal] = useState<RelayPortalSummaryDto | null>(null);
   const portal = useMemo(() => !deviceId || !presentPortal ? presentPortal : {
     ...presentPortal,
     devices: presentPortal.devices.filter(device => device.id === deviceId),
     sharedWithMe: presentPortal.sharedWithMe.filter(row => row.deviceId === deviceId),
     sharedByMe: presentPortal.sharedByMe.filter(row => row.deviceId === deviceId),
-    grantsByMe: presentPortal.grantsByMe?.filter(row => row.deviceId === deviceId),
-    sharedDevicesWithMe: presentPortal.sharedDevicesWithMe?.filter(row => row.deviceId === deviceId),
-    sharedThreadsWithMe: presentPortal.sharedThreadsWithMe?.filter(row => row.deviceId === deviceId),
+    grantsByMe: (presentPortal.grantsByMe ?? []).filter(row => row.deviceId === deviceId),
+    sharedDevicesWithMe: (presentPortal.sharedDevicesWithMe ?? []).filter(row => row.deviceId === deviceId),
+    sharedThreadsWithMe: (presentPortal.sharedThreadsWithMe ?? []).filter(row => row.deviceId === deviceId),
   }, [deviceId, presentPortal]);
   const [rotatingDevice, setRotatingDevice] = useState<RelayDeviceDto | null>(null);
   const [rotationVerification,setRotationVerification] = useState<SecurityStatus | null>(null);
@@ -388,7 +390,7 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
   }
   // Until the account answers, the window shows what its page already knows of the device.
   const knownDevice = useMemo<RelayDeviceDto | null>(() => known && known.id === deviceId && action && action !== 'add'
-    ? { id: known.id, ownerUserId: '', name: known.name, token: null, tokenPreview: '', connected: known.connected, connectedAt: null, lastHeartbeatAt: null, createdAt: '' }
+    ? { id: known.id, ownerUserId: '', name: known.name, token: null, tokenPreview: '', connected: known.connected, connectedAt: null, lastSeenAt: null, createdAt: '' }
     : null, [action, deviceId, known?.id, known?.name, known?.connected]);
   /** The device as the account last answered it, for a window opened from an earlier answer. */
   const current = (device: RelayDeviceDto) => portal?.devices.find(entry => entry.id === device.id) ?? device;
@@ -487,6 +489,13 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
       }
     }
 
+    // Only windows, nothing listed: one read on opening (and on a sharing
+    // change, above) is enough; the page around it keeps its own lists.
+    if (dialogsOnly) {
+      void load();
+      return () => { cancelled = true; };
+    }
+
     function handleVisibilityChange() {
       if (timeoutId !== null) {
         window.clearTimeout(timeoutId);
@@ -510,7 +519,7 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
         handleVisibilityChange,
       );
     };
-  }, [load]);
+  }, [load, dialogsOnly]);
 
   useEffect(() => () => {
     if (copiedResetTimeoutRef.current !== null) {
@@ -1635,8 +1644,8 @@ export function DeviceStatusLine({ device, portal, isolated }: {
     ? device.connectedAt
       ? translate('devices.onlineSince', { value1: formatRelayTimestamp(device.connectedAt) })
       : translate("devices.onlineConnectedTimeUnavailable")
-    : device.lastHeartbeatAt
-      ? translate('devices.lastSeen', { value1: formatRelayTimestamp(device.lastHeartbeatAt) })
+    : device.lastSeenAt
+      ? translate('devices.lastSeen', { value1: formatRelayTimestamp(device.lastSeenAt) })
       : translate("devices.noHeartbeatRecorded");
   return (
     <div className="device-meta device-status-line flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--theme-fg-muted)]">
@@ -1645,6 +1654,7 @@ export function DeviceStatusLine({ device, portal, isolated }: {
       <span>{activityText}</span>
       <DeviceEncryptionStatus deviceId={device.id} online={device.connected} />
       <DeviceProtectionBadge device={device} protection={protection} />
+      {device.connected ? <ClockSkewMark skewMs={device.clockSkewMs} /> : null}
       {isolated ? <IsolationMark kind="device" /> : null}
       {device.sharedControl ? <SharedControlMark shares={controlShares(portal, device.id)} /> : null}
     </div>

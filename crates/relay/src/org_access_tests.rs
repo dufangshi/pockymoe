@@ -201,7 +201,8 @@ impl World {
                 tx,
                 connection_id: Uuid::new_v4(),
                 connected_at: now_rfc3339(),
-                last_heartbeat_at: now_rfc3339(),
+                last_seen_at: now_rfc3339(),
+                clock_skew_ms: None,
             },
         );
         let state = self.f.state.clone();
@@ -539,6 +540,7 @@ async fn project_access_is_the_role_clamped_to_the_ceiling_and_a_union_with_shar
             [DEVICE],
         )
         .unwrap();
+        f.state.store.lineage.reload(&conn);
     }
     let body = w.access("member", "&workspaceId=ws-api").await.1;
     assert_eq!(

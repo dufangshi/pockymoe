@@ -17,7 +17,21 @@ use tokio_tungstenite::tungstenite::{
 use tower::ServiceExt;
 use url::Url;
 
-const RELAY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
+mod mirror;
+
+use mirror::{may_write_notice, stamp, Fields, Mirror, Outbox};
+
+// Local duties: port and client authorization, the notification outbox, the
+// pricing check and the wake-from-sleep check. Nothing here reads the thread
+// list or sends device state.
+const RELAY_TICK_INTERVAL: Duration = Duration::from_secs(3);
+// Liveness both ways: the relay answers with a pong, and any device frame
+// keeps the device online at the relay. Three per receive timeout.
+const RELAY_PING_INTERVAL: Duration = Duration::from_secs(5);
+// Device state goes out when an event marks it changed, a moment later so a
+// burst of events makes one frame; this rescan catches changes no event marks.
+const RELAY_STATE_DEBOUNCE: Duration = Duration::from_millis(250);
+const RELAY_STATE_RESCAN: Duration = Duration::from_secs(60);
 // Retry quickly when no Relay price catalog has been cached or the snapshot is
 // older than 24 h; once fresh, re-check periodically in case a push was dropped.
 const RELAY_PRICING_RETRY_INTERVAL: Duration = Duration::from_secs(30);
@@ -30,6 +44,12 @@ const RELAY_WRITE_BATCH: usize = 256;
 const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_RECONNECT_INITIAL_DELAY: Duration = Duration::from_secs(1);
 const RELAY_RECONNECT_MAX_DELAY: Duration = Duration::from_secs(3);
+// A removed device's token stays refused: retry, but not every few seconds forever.
+const RELAY_REFUSED_MAX_DELAY: Duration = Duration::from_secs(60);
+// A connection that ends sooner than this counts as flapping (another Supervisor
+// using the same token replaces it, or the relay closes right after the greeting).
+const RELAY_STABLE_CONNECTION: Duration = Duration::from_secs(30);
+const RELAY_FLAP_MAX_DELAY: Duration = Duration::from_secs(30);
 const TUNNEL_MESSAGE_LIMIT: usize = 128 * 1024 * 1024;
 
 pub(crate) struct RelayClientSession {
@@ -60,18 +80,20 @@ impl Drop for RelayClientSession {
     }
 }
 
-/// The tunnel's silence limit and first retry delay. Tests run the same
-/// reconnect and back-off paths with shorter values.
+/// The tunnel's silence limit, first retry delay and device state rescan.
+/// Tests run the same reconnect, back-off and rescan paths with shorter values.
 #[derive(Clone, Copy)]
 pub(crate) struct RelayTimers {
     pub(crate) receive_timeout: Duration,
     pub(crate) retry_delay: Duration,
+    pub(crate) state_rescan: Duration,
 }
 
 impl RelayTimers {
     pub(crate) const PRODUCTION: Self = Self {
         receive_timeout: RELAY_RECEIVE_TIMEOUT,
         retry_delay: RELAY_RECONNECT_INITIAL_DELAY,
+        state_rescan: RELAY_STATE_RESCAN,
     };
 }
 
@@ -97,6 +119,8 @@ pub(crate) async fn run_relay_tunnel_with(
     let tunnel_url = relay_tunnel_url(server_url)?;
     let mut reconnect_delay = timers.retry_delay;
     let mut mismatch_delay = timers.retry_delay;
+    // Zero until connections start ending early; one early end reconnects at once.
+    let mut flap_delay = Duration::ZERO;
 
     loop {
         let mut handshake = tunnel_url.as_str().into_client_request()?;
@@ -106,6 +130,7 @@ pub(crate) async fn run_relay_tunnel_with(
         let socket_config = WebSocketConfig::default()
             .max_message_size(Some(TUNNEL_MESSAGE_LIMIT))
             .max_frame_size(Some(TUNNEL_MESSAGE_LIMIT));
+        let mut refused = false;
         match tokio::time::timeout(
             RELAY_CONNECT_TIMEOUT,
             connect_async_with_config(handshake, Some(socket_config), false),
@@ -115,12 +140,9 @@ pub(crate) async fn run_relay_tunnel_with(
             Ok(Ok((socket, _))) => {
                 tracing::info!(relay_origin = %tunnel_url.origin().ascii_serialization(), "relay tunnel connected");
                 reconnect_delay = timers.retry_delay;
-                if let Err(error) = run_connected_tunnel_with_deadline(
-                    state.clone(),
-                    socket,
-                    timers.receive_timeout,
-                )
-                .await
+                let connected_at = tokio::time::Instant::now();
+                if let Err(error) =
+                    run_connected_tunnel_with_deadline(state.clone(), socket, timers).await
                 {
                     tracing::warn!(%error, "relay tunnel connection ended");
                     if error.is::<crate::owner_trust::DeviceIdMismatch>() {
@@ -135,14 +157,24 @@ pub(crate) async fn run_relay_tunnel_with(
                     }
                 }
                 mismatch_delay = timers.retry_delay;
-                // Reconnect an established tunnel immediately. Only failed
-                // connection attempts back off; the runtime remains alive.
+                // Reconnect an established tunnel immediately. Connections that
+                // keep ending early back off instead of becoming a tight loop.
+                if connected_at.elapsed() >= RELAY_STABLE_CONNECTION {
+                    flap_delay = Duration::ZERO;
+                    continue;
+                }
+                tokio::time::sleep(flap_delay).await;
+                flap_delay = if flap_delay.is_zero() {
+                    timers.retry_delay
+                } else {
+                    flap_delay.saturating_mul(2).min(RELAY_FLAP_MAX_DELAY)
+                };
                 continue;
             }
             Ok(Err(error)) => {
                 // Do not log the websocket error verbatim: some implementations
                 // include the credential-bearing URL in connection errors.
-                let refused = matches!(
+                refused = matches!(
                     &error,
                     tokio_tungstenite::tungstenite::Error::Http(response)
                         if matches!(response.status().as_u16(), 401 | 403)
@@ -162,10 +194,12 @@ pub(crate) async fn run_relay_tunnel_with(
             }
         }
         tokio::time::sleep(reconnect_delay).await;
-        reconnect_delay = reconnect_delay
-            .checked_mul(2)
-            .unwrap_or(RELAY_RECONNECT_MAX_DELAY)
-            .min(RELAY_RECONNECT_MAX_DELAY);
+        let max = if refused {
+            RELAY_REFUSED_MAX_DELAY
+        } else {
+            RELAY_RECONNECT_MAX_DELAY
+        };
+        reconnect_delay = reconnect_delay.checked_mul(2).unwrap_or(max).min(max);
     }
 }
 
@@ -191,8 +225,9 @@ async fn run_connected_tunnel_with_deadline(
     socket: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
-    receive_timeout: Duration,
+    timers: RelayTimers,
 ) -> Result<()> {
+    let receive_timeout = timers.receive_timeout;
     let (mut sink, mut stream) = socket.split();
     let _readiness = RelayReadiness(state.clone());
     let mut last_received = tokio::time::Instant::now();
@@ -202,23 +237,29 @@ async fn run_connected_tunnel_with_deadline(
     let (outgoing, mut outbound) = mpsc::channel::<Value>();
     let peer_connection = crate::peer_link::TunnelConnection::new(&state, outgoing.clone());
     let mut clients = HashMap::<String, RelayClientSession>::new();
-    let mut heartbeat = tokio::time::interval(RELAY_HEARTBEAT_INTERVAL);
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick = tokio::time::interval(RELAY_TICK_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut ping = tokio::time::interval(RELAY_PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut rescan = tokio::time::interval(timers.state_rescan);
+    rescan.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut activity = state.bus.subscribe();
+    // The device state this connection sent; empty, so the first frame is a
+    // full snapshot (docs/auth-and-connectivity-modes.md, "Device state frames").
+    let mut mirror = Mirror::default();
+    // Fields an event marked changed, collected at `flush_at`.
+    let mut dirty = Fields::NONE;
+    let mut flush_at: Option<tokio::time::Instant> = None;
+    let mut outbox = Outbox::new();
 
-    // `capabilities` tells the relay this device verifies project records
-    // itself and accepts `relay.org-state` (docs/orgs-and-projects.md), and
-    // whether it can provision sandboxes or is one (docs/sandboxes.md).
-    let mut first = json!({ "type": "relay.heartbeat", "timestamp": now_rfc3339(), "capabilities":crate::sandboxes::capabilities(&state), "threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state), "portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state) });
-    if let Some(status) = crate::sandboxes::heartbeat_status(&state).await {
-        first["sandboxStatus"] = status;
-    }
+    let first = mirror.collect(&state, Fields::ALL, true).await;
     outgoing
         .send(first)
         .map_err(|_| anyhow!("relay tunnel writer closed"))?;
-    // Consume the interval's immediate first tick because the initial heartbeat
-    // was queued explicitly above.
-    heartbeat.tick().await;
+    // Consume the intervals' immediate first ticks: the snapshot went above.
+    tick.tick().await;
+    ping.tick().await;
+    rescan.tick().await;
 
     let ended: Result<()> = async { loop {
         tokio::select! {
@@ -227,10 +268,14 @@ async fn run_connected_tunnel_with_deadline(
                     return Err(writer_closed(&outbound));
                 };
                 tokio::time::timeout(RELAY_RECEIVE_TIMEOUT, async {
-                    sink.feed(Message::Text(message.to_string().into())).await?;
-                    for _ in 1..RELAY_WRITE_BATCH {
-                        let Some(next) = outbound.try_recv() else { break };
-                        sink.feed(Message::Text(next.to_string().into())).await?;
+                    let mut next = Some(message);
+                    for _ in 0..RELAY_WRITE_BATCH {
+                        let Some(mut message) = next.take().or_else(|| outbound.try_recv()) else { break };
+                        // Device state already sent on this connection stays home.
+                        if mirror.filter(&mut message) {
+                            stamp(&mut message);
+                            sink.feed(Message::Text(message.to_string().into())).await?;
+                        }
                     }
                     sink.flush().await
                 }).await??;
@@ -268,6 +313,14 @@ async fn run_connected_tunnel_with_deadline(
                         }
                         if message["type"] == "relay.notification.ack" {
                             if let Some(turn) = message["turnId"].as_str() { let _ = state.acknowledge_relay_notification(turn); }
+                            continue;
+                        }
+                        // The relay could not apply what it names: send it whole.
+                        if message["type"] == "relay.heartbeat.resync" {
+                            let fields = Fields::named(&message["fields"]);
+                            mirror.forget(fields);
+                            dirty |= fields;
+                            flush_at = Some(tokio::time::Instant::now());
                             continue;
                         }
                         if message["type"] == "relay.connected" {
@@ -327,7 +380,7 @@ async fn run_connected_tunnel_with_deadline(
                     _ => {}
                 }
             }
-            _ = heartbeat.tick() => {
+            _ = tick.tick() => {
                 if relay_ready {
                     let stale = state.model_pricing_is_stale();
                     let interval = if stale {
@@ -354,26 +407,32 @@ async fn run_connected_tunnel_with_deadline(
                         false
                     }
                 });
-                if let Ok(notices) = state.pending_relay_notifications() {
-                    for payload in notices { let _ = outgoing.send(json!({"type":"relay.notification","payload":payload})); }
+                for payload in outbox.poll(&state) {
+                    let _ = outgoing.send(json!({"type":"relay.notification","payload":payload}));
                 }
                 let now = SystemTime::now();
                 if resumed_after_pause(last_tick, now) {
                     return Err(anyhow!("supervisor resumed after a pause; reconnecting relay"));
                 }
                 last_tick = now;
+            }
+            _ = ping.tick() => {
                 // TCP writes can succeed after a network change even though the
                 // peer is unreachable. A WebSocket ping requires a return path.
                 tokio::time::timeout(RELAY_RECEIVE_TIMEOUT, sink.send(Message::Ping(Vec::new().into()))).await??;
-                let mut beat = json!({
-                    "type": "relay.heartbeat",
-                    "timestamp": now_rfc3339(),
-                    "threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state), "portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state)
-                });
-                if let Some(status) = crate::sandboxes::heartbeat_status(&state).await {
-                    beat["sandboxStatus"] = status;
-                }
-                if outgoing.send(beat).is_err() {
+            }
+            _ = rescan.tick() => {
+                // Heals changes no event marked (another process, a hidden
+                // thread, a lagged event bus): only differences go out.
+                dirty = Fields::ALL;
+                flush_at = Some(tokio::time::Instant::now());
+                outbox.wake();
+            }
+            _ = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
+                flush_at = None;
+                let fields = std::mem::take(&mut dirty);
+                let frame = mirror.collect(&state, fields, false).await;
+                if outgoing.send(frame).is_err() {
                     return Err(writer_closed(&outbound));
                 }
             }
@@ -391,23 +450,28 @@ async fn run_connected_tunnel_with_deadline(
                                 }
                             });
                         }
-                        if event.payload["reason"] == "port_mappings_changed" {
-                            let _ = outgoing.send(json!({"type":"relay.heartbeat","portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state)}));
+                        let fields = Fields::changed_by(&event);
+                        if !fields.is_empty() {
+                            dirty |= fields;
+                            flush_at.get_or_insert_with(|| tokio::time::Instant::now() + RELAY_STATE_DEBOUNCE);
+                        }
+                        // A turn's end or a request writes a notice before the
+                        // event is broadcast; a waiting request goes out at once.
+                        if may_write_notice(&event) {
+                            outbox.wake();
                         }
                         if event.event_type.as_str() == "thread.request.created" {
-                            if let Ok(notices) = state.pending_relay_notifications() {
-                                for payload in notices { let _ = outgoing.send(json!({"type":"relay.notification","payload":payload})); }
+                            for payload in outbox.poll(&state) {
+                                let _ = outgoing.send(json!({"type":"relay.notification","payload":payload}));
                             }
-                        }
-                        if event.payload["reason"] == "thread_created" || event.payload["reason"] == "child_deleted" {
-                            let _ = outgoing.send(json!({"type":"relay.heartbeat","timestamp":now_rfc3339(),"threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state)}));
-                        }
-                        if matches!(event.event_type.as_str(), "thread.turn.started" | "thread.turn.completed" | "thread.turn.failed" | "thread.request.created" | "thread.request.resolved") {
-                            let _ = outgoing.send(json!({"type":"relay.heartbeat","timestamp":now_rfc3339(),"threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state)}));
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        // Missed events may have changed anything: compare all.
                         tracing::warn!(skipped, "relay tunnel lagged turn lifecycle activity");
+                        dirty = Fields::ALL;
+                        flush_at = Some(tokio::time::Instant::now());
+                        outbox.wake();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
                 }
@@ -432,88 +496,11 @@ fn writer_closed(outbound: &mpsc::Receiver<Value>) -> anyhow::Error {
     }
 }
 
-/// Explicitly allowlisted metadata; never serialize ThreadDto onto this channel.
-async fn thread_activity(state: &Supervisor) -> Value {
-    let Ok(threads) = state.list_threads(None, true) else {
-        return Value::Null;
-    };
-    let mut conversations =
-        std::collections::BTreeMap::<String, (u8, &'static str, String, Option<String>)>::new();
-    for thread in threads {
-        let status = serde_json::to_value(thread.status).unwrap_or(Value::Null);
-        let requests = if let Ok(runtime) = state.runtime(thread.provider) {
-            runtime.pending_requests(&thread.id).await
-        } else {
-            Vec::new()
-        };
-        let (priority, activity_state) = if !requests.is_empty() {
-            (0, "needsInput")
-        } else {
-            match status.as_str().unwrap_or("") {
-                "running" | "recovering" => (2, "running"),
-                "failed" | "system_error" => (1, "failed"),
-                "interrupted" => (3, "interrupted"),
-                _ if thread.last_turn_completed_at.is_some() => (4, "completed"),
-                _ => continue,
-            }
-        };
-        let since = if activity_state == "needsInput" {
-            requests.first().map(|r| r.created_at.as_str())
-        } else if activity_state == "running" {
-            thread.last_turn_started_at.as_deref()
-        } else {
-            thread.last_turn_completed_at.as_deref()
-        }
-        .unwrap_or(&thread.updated_at)
-        .to_owned();
-        let key = thread.root_thread_id.unwrap_or(thread.id);
-        let running_since = (activity_state == "running").then(|| since.clone());
-        let value = (priority, activity_state, since, running_since);
-        conversations
-            .entry(key)
-            .and_modify(|old| {
-                let running_since = match (&old.3, &value.3) {
-                    (Some(a), Some(b)) => Some(a.min(b).clone()),
-                    (a, b) => a.clone().or_else(|| b.clone()),
-                };
-                if value.0 < old.0 || (value.0 == old.0 && value.2 < old.2) {
-                    *old = value.clone();
-                }
-                old.3 = running_since;
-            })
-            .or_insert(value);
-    }
-    let rows = conversations
-        .into_iter()
-        .map(|(id, (_, state, since, running_since))| {
-            let mut row = json!({"threadId":id,"state":state,"since":since});
-            if let Some(since) = running_since {
-                row["runningSince"] = json!(since);
-            }
-            row
-        })
-        .collect::<Vec<_>>();
-    json!(rows)
-}
-
-fn thread_lineage(state: &Supervisor) -> Value {
-    state
-        .list_threads(None, true)
-        .map(|threads| {
-            json!(threads
-                .iter()
-                // The workspace lets the relay apply workspace grants to threads.
-                .map(|t| json!({"id":t.id,"parentThreadId":t.parent_thread_id,"workspaceId":t.workspace_id}))
-                .collect::<Vec<_>>())
-        })
-        .unwrap_or(Value::Null)
-}
-
 fn resumed_after_pause(previous: SystemTime, now: SystemTime) -> bool {
     // macOS's monotonic timer can exclude time asleep. A wall-clock gap forces
-    // a fresh socket on the first heartbeat after wake instead of trusting TCP.
+    // a fresh socket on the first tick after wake instead of trusting TCP.
     now.duration_since(previous)
-        .is_ok_and(|gap| gap > RELAY_HEARTBEAT_INTERVAL + RELAY_RECEIVE_TIMEOUT)
+        .is_ok_and(|gap| gap > RELAY_TICK_INTERVAL + RELAY_RECEIVE_TIMEOUT)
 }
 
 pub(crate) fn handle_relay_message(
@@ -766,7 +753,9 @@ fn connect_relay_client(
     }
     let output_crypto = crypto.as_ref().map(|(_, session)| session.clone());
     let (session_output, mut output) = mpsc::channel::<Value>();
-    let socket = crate::socket::SocketSession::spawn_authorized(
+    // Checked here for every message from the client (`relay.client.message`)
+    // and every 5 seconds below; the session checks it for every event.
+    let socket = crate::socket::SocketSession::spawn_relayed(
         state.clone(),
         session_output,
         output_crypto.as_ref().and_then(|s| s.principal.clone()),
@@ -790,7 +779,14 @@ fn connect_relay_client(
                     break;
                 }; payload }
             };
-            if !channel_authorized(&state, output_crypto.as_deref()) {
+            // A signed channel's browser was checked for this payload already:
+            // by the session for an event, here for the message it answers. An
+            // unsigned channel has no browser, only the device's strict mode.
+            let authorized = match output_crypto.as_deref() {
+                Some(channel) if channel.principal.is_some() => channel.alive(),
+                channel => channel_authorized(&state, channel),
+            };
+            if !authorized {
                 let _ = relay_output
                     .send(json!({"type":"relay.client.close","clientId":output_client_id}));
                 break;
@@ -845,6 +841,10 @@ fn close_unauthorized_clients(
     });
     let _ = outgoing.send(json!({"type":"relay.heartbeat","portMappings":crate::ports::snapshot(state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(state)}));
 }
+
+#[cfg(test)]
+#[path = "tunnel_ping_tests.rs"]
+mod ping_tests;
 
 fn channel_authorized(
     state: &Supervisor,
@@ -1438,47 +1438,6 @@ pub(crate) mod tests {
         )
     }
 
-    #[tokio::test]
-    async fn thread_activity_groups_agents_and_exposes_only_content_free_metadata() {
-        let (_dir, state) = state_with_relay_url("http://localhost:8788");
-        let workspace = state
-            .create_workspace(pockymoe_protocol::CreateWorkspaceInput {
-                abs_path: Some(state.config.workspace_root.to_string_lossy().into()),
-                git_url: None,
-                label: Some("PRIVATE workspace".into()),
-            })
-            .unwrap();
-        let root = uuid::Uuid::new_v4().to_string();
-        let child = uuid::Uuid::new_v4().to_string();
-        let failed = uuid::Uuid::new_v4().to_string();
-        let since = now_rfc3339();
-        state.db.with(|conn| {
-            conn.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at) VALUES (?1,?2,'codex','PRIVATE root','web','idle',?3,?3)",rusqlite::params![root,workspace.id,since])?;
-            for (id,status) in [(&child,"running"),(&failed,"failed")] {
-                conn.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at,parent_thread_id,root_thread_id,lineage_depth,last_turn_started_at) VALUES (?1,?2,'codex','PRIVATE agent','web',?3,?4,?4,?5,?5,1,?4)",rusqlite::params![id,workspace.id,status,since,root])?;
-            }
-            Ok(())
-        }).unwrap();
-        let rows = thread_activity(&state).await;
-        assert_eq!(rows.as_array().unwrap().len(), 1);
-        assert_eq!(
-            rows[0],
-            json!({"threadId":root,"state":"failed","since":since,"runningSince":since})
-        );
-        assert!(!rows.to_string().contains("PRIVATE"));
-        state
-            .db
-            .with(|conn| {
-                conn.execute("UPDATE threads SET status='idle' WHERE id=?1", [failed])?;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            thread_activity(&state).await,
-            json!([{"threadId":root,"state":"running","since":since,"runningSince":since}])
-        );
-    }
-
     fn peer() -> PeerCaller {
         PeerCaller {
             device_id: "source".into(),
@@ -1507,6 +1466,145 @@ pub(crate) mod tests {
         })
         .await
         .unwrap()
+    }
+
+    /// The `relay.heartbeat` frames that arrive within `wait`, answering pings.
+    async fn heartbeats_within(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        wait: Duration,
+    ) -> Vec<Value> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut frames = Vec::new();
+        loop {
+            match tokio::time::timeout_at(deadline, socket.next()).await {
+                Err(_) => return frames,
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    let value: Value = serde_json::from_str(&text).unwrap();
+                    if value["type"] == "relay.heartbeat" {
+                        frames.push(value);
+                    }
+                }
+                Ok(Some(Ok(Message::Ping(data)))) => {
+                    socket.send(Message::Pong(data)).await.unwrap()
+                }
+                Ok(Some(Ok(_))) => {}
+                other => panic!("tunnel ended: {other:?}"),
+            }
+        }
+    }
+
+    fn keys(frame: &Value) -> Vec<&str> {
+        frame
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn device_state_goes_whole_on_connect_then_only_what_changed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_dir, state) =
+            state_with_relay_url(&format!("ws://{}", listener.local_addr().unwrap()));
+        let workspace = state
+            .create_workspace(pockymoe_protocol::CreateWorkspaceInput {
+                abs_path: Some(state.config.workspace_root.to_string_lossy().into()),
+                git_url: None,
+                label: Some("w".into()),
+            })
+            .unwrap();
+        // The production rescan is a minute; the same path runs faster here.
+        let timers = RelayTimers {
+            retry_delay: Duration::from_millis(50),
+            state_rescan: Duration::from_millis(200),
+            ..RelayTimers::PRODUCTION
+        };
+        let tunnel = tokio::spawn(run_relay_tunnel_with(state.clone(), timers));
+        let connected =
+            json!({"type":"relay.connected","deviceId":"local-device","deviceName":"Local"});
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut relay = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        relay
+            .send(Message::Text(connected.to_string().into()))
+            .await
+            .unwrap();
+        let first = relay_frame(&mut relay, "relay.heartbeat").await;
+        for key in [
+            "capabilities",
+            "timestamp",
+            "threadLineage",
+            "portMappings",
+            "previewStreamLimit",
+            "upstreamConnections",
+        ] {
+            assert!(first.get(key).is_some(), "the connect snapshot has {key}");
+        }
+        assert!(first.get("threadActivity").is_none());
+        // Nothing changed across several rescans: nothing is sent.
+        let window = Duration::from_millis(700);
+        assert_eq!(
+            heartbeats_within(&mut relay, window).await,
+            Vec::<Value>::new()
+        );
+        // A thread written without any event: the rescan sends its row only.
+        let thread = uuid::Uuid::new_v4().to_string();
+        state
+            .db
+            .with(|c| {
+                c.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at) VALUES (?1,?2,'codex','t','web','idle',?3,?3)", rusqlite::params![thread, workspace.id, now_rfc3339()])?;
+                Ok(())
+            })
+            .unwrap();
+        let frames = heartbeats_within(&mut relay, window).await;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(
+            keys(&frames[0]),
+            ["threadLineageChanges", "timestamp", "type"]
+        );
+        assert_eq!(
+            frames[0]["threadLineageChanges"],
+            json!({"upsert":[{"id":thread,"parentThreadId":null,"workspaceId":workspace.id}],"remove":[]})
+        );
+        // An event sends only the field it changed.
+        crate::ports::create_local_mapping(&state, 3009, "web", None).unwrap();
+        let frames = heartbeats_within(&mut relay, window).await;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(
+            keys(&frames[0]),
+            ["portMappings", "previewStreamLimit", "timestamp", "type"]
+        );
+        // The relay asks for the lineage again: it goes out whole.
+        relay
+            .send(Message::Text(
+                json!({"type":"relay.heartbeat.resync","fields":["threadLineage"]})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let frames = heartbeats_within(&mut relay, window).await;
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert_eq!(keys(&frames[0]), ["threadLineage", "timestamp", "type"]);
+        assert_eq!(frames[0]["threadLineage"][0]["id"], thread);
+        // A new connection starts over with a full snapshot.
+        relay.close(None).await.unwrap();
+        drop(relay);
+        let (tcp, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut relay = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        relay
+            .send(Message::Text(connected.to_string().into()))
+            .await
+            .unwrap();
+        let again = relay_frame(&mut relay, "relay.heartbeat").await;
+        assert!(again["capabilities"].is_array());
+        assert_eq!(again["threadLineage"][0]["id"], thread);
+        assert_eq!(again["portMappings"].as_array().unwrap().len(), 1);
+        tunnel.abort();
+        let _ = tunnel.await;
     }
 
     #[tokio::test]
@@ -1670,6 +1768,7 @@ pub(crate) mod tests {
             RelayTimers {
                 receive_timeout: Duration::from_secs(5),
                 retry_delay: Duration::from_millis(50),
+                ..RelayTimers::PRODUCTION
             },
         ));
 

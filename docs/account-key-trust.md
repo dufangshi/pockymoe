@@ -609,8 +609,8 @@ provisioner, a sandbox principal: an admin of the head of its org or the
 assignee of the verified head of one of its open sandboxes. A sandbox principal
 reaches only `/api/transport/sandboxes` and below, and each operation there
 checks the role it needs ([sandboxes](sandboxes.md#the-provisioner)). WebSocket clients must use a secure channel
-created by a signed request; others are closed. The device rechecks channels at
-every relay heartbeat (3 seconds) and immediately after revocations, org-state changes and grant
+created by a signed request; others are closed. The device rechecks channels
+every 3 seconds and immediately after revocations, org-state changes and grant
 changes, and closes those whose browser, grant, project access or peer registration is no longer
 valid. File saves are attributed to `owner:<browserId>` or `grantee:<userId>`,
 never to the relay's `x-rcd-file-actor` header.
@@ -698,6 +698,12 @@ browser forgets its stored certificate; the device keeps its local binding until
 computer. A registration the relay no longer has (removed in another browser)
 counts as removed. The device leaves the devices page at once in the browser
 that removed it, and within two list refreshes (about a minute) in others.
+
+An open channel checks its browser's registration once for each message it
+receives (a `supervisor.ping` costs one check), every 5 seconds, and before each
+event the device sends; a reply to a message is covered by that message's check.
+A revocation that does not close the channel itself (one stored by another
+path) therefore still ends it at the next message.
 
 Removing one of your browsers cuts it off from your own bound devices through the
 relay frame. On devices that other accounts share with you, it takes effect when

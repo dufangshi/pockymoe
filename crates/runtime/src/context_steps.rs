@@ -10,6 +10,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Mutex,
+    time::{Duration, SystemTime},
 };
 
 /// Steps kept per thread; the oldest go when a file is rewritten.
@@ -226,6 +227,45 @@ impl ContextSteps {
         }
         self.threads.lock().unwrap().remove(thread);
         let _ = std::fs::remove_file(self.path(thread));
+    }
+
+    /// Removes the files of threads that no longer exist, which a deletion
+    /// that did not remove them (or an older version) left behind, and
+    /// rewrites a crash interrupted. A file changed within `age` is kept: its
+    /// thread may have been created a moment ago. Returns how many went.
+    pub fn prune_orphans(&self, exists: impl Fn(&str) -> bool, age: Duration) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return 0;
+        };
+        let now = SystemTime::now();
+        let mut removed = 0;
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let orphan = match name.strip_suffix(".jsonl.tmp") {
+                Some(_) => true,
+                None => name
+                    .strip_suffix(".jsonl")
+                    .is_some_and(|thread| valid_thread(thread) && !exists(thread)),
+            };
+            let old = entry
+                .metadata()
+                .ok()
+                .filter(|meta| meta.is_file())
+                .and_then(|meta| meta.modified().ok())
+                .and_then(|at| now.duration_since(at).ok())
+                .is_some_and(|elapsed| elapsed >= age);
+            if orphan && old && std::fs::remove_file(&path).is_ok() {
+                if let Some(thread) = name.strip_suffix(".jsonl") {
+                    self.threads.lock().unwrap().remove(thread);
+                }
+                removed += 1;
+            }
+        }
+        removed
     }
 }
 
@@ -489,5 +529,35 @@ mod tests {
             .lines()
             .count();
         assert!(lines <= MAX_STEPS + 11, "{lines}");
+    }
+
+    #[test]
+    fn files_of_threads_that_no_longer_exist_are_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let steps = ContextSteps::new(&dir.path().join("db.sqlite"));
+        for thread in ["kept", "gone"] {
+            steps
+                .record_step(
+                    thread,
+                    "turn",
+                    &format!("{T}1Z"),
+                    None,
+                    usage(1, 0, 1),
+                    0,
+                    0,
+                )
+                .unwrap();
+        }
+        let root = dir.path().join("db.context-steps");
+        std::fs::write(root.join("kept.jsonl.tmp"), "").unwrap();
+        std::fs::write(root.join("notes.txt"), "").unwrap();
+        let exists = |thread: &str| thread == "kept";
+        // A file changed just now may belong to a thread created a moment ago.
+        assert_eq!(steps.prune_orphans(exists, Duration::from_secs(3600)), 0);
+        assert_eq!(steps.prune_orphans(exists, Duration::ZERO), 2);
+        assert!(root.join("kept.jsonl").is_file() && root.join("notes.txt").is_file());
+        assert!(!root.join("gone.jsonl").exists() && !root.join("kept.jsonl.tmp").exists());
+        assert!(steps.list("gone").is_empty());
+        assert_eq!(steps.list("kept").len(), 1);
     }
 }

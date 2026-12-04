@@ -565,4 +565,42 @@ mod tests {
             assert_eq!(row_counts(&s, &standalone), (0, 0, 0));
         }
     }
+
+    #[tokio::test]
+    async fn deleting_a_workspace_removes_its_threads_context_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let db = Database::open(&config.database_url).unwrap();
+        let s = Arc::new(Supervisor::new(config, db, vec![]));
+        let workspace = |label: &str| {
+            let path = dir.path().join(label);
+            std::fs::create_dir_all(&path).unwrap();
+            s.create_workspace(CreateWorkspaceInput {
+                abs_path: Some(path.to_string_lossy().into()),
+                git_url: None,
+                label: Some(label.into()),
+            })
+            .unwrap()
+        };
+        let (gone, kept) = (workspace("gone"), workspace("kept"));
+        let threads = [
+            insert_thread(&s, &gone.id, "codex", None, "codex::a", "idle"),
+            insert_thread(&s, &kept.id, "codex", None, "codex::b", "idle"),
+        ];
+        for thread in &threads {
+            let usage = crate::context_steps::StepUsage {
+                input: 1,
+                cached: 0,
+                cache_write: 0,
+                output: 1,
+                reasoning: 0,
+            };
+            s.context_steps
+                .record_step(thread, "turn", &now_rfc3339(), None, usage, 0, 0)
+                .unwrap();
+        }
+        s.delete_workspace(&gone.id).unwrap();
+        assert!(s.context_steps.list(&threads[0]).is_empty());
+        assert_eq!(s.context_steps.list(&threads[1]).len(), 1);
+    }
 }

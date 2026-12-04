@@ -87,6 +87,7 @@ failures without failing anything.
 | --- | --- | --- |
 | `native/releases/` | the `current.json` version and the `current` link's target, the newest version below it (the rollback target), every newer version, the release of the running executable, the job's `targetVersion`/`runningVersion`, any release a systemd or launchd definition (relay or local) names, any release a running process of this user runs from or names, and names that are not versions | older versions; `stage-*` directories (interrupted installs) after 24 hours. Without a readable `current.json` nothing is removed. |
 | `updates/supervisor-<uuid>/` beside the database | the directory of the last job's log, and anything changed in the last 24 hours | finished staging directories (worker executable, log) |
+| `updates/supervisor-XXXXXX/` (six letters and digits) beside the database | anything changed in the last 24 hours, and any a running process names | staging directories of the retired npm launcher's updater (`worker.mjs`, its log, the previous package). Without a readable process table nothing is removed. |
 | `~/.remote-codex/bin/<version>/` | the newest version, versions changed in the last 7 days, and any a running process uses | older binaries of the retired npm launcher. Nothing in the native runtime reads this directory; that launcher downloads a missing binary again. A different `REMOTE_CODEX_NATIVE_CACHE_DIR` is never touched. |
 | ACP adapter installations | see [managed ACP adapters](managed-acp-adapters.md#installations-and-cleanup) | |
 

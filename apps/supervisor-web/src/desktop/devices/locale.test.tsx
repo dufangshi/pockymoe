@@ -8,7 +8,7 @@ import { DeviceCard, type DeviceCardProps } from './DeviceCard';
 import { HourlyActivityChart } from './Charts';
 import { age, compact, duration, money, turns, type StatsSummary } from './model';
 
-vi.mock('../../components/DeviceMonitor', () => ({ DeviceMonitor: () => <button>CPU</button> }));
+vi.mock('../../components/DeviceMonitor', () => ({ CARD_POLL_MS: 60_000, DeviceMonitor: () => <button>CPU</button> }));
 afterEach(() => setLocale('en', false));
 const summary: StatsSummary = { range: 'today', generatedAt: new Date().toISOString(), totals: { turns: 1, completed: 1, failed: 0, interrupted: 0, avgDurationMs: 90000, p50DurationMs: 90000, inputTokens: 20, outputTokens: 10, cachedTokens: 5, costUsd: .01 }, daily: [{ date: '2026-11-01', turns: 1, failed: 0, tokens: 30, costUsd: .01 }], byModel: [], byWorkspace: [], longestThreads: [], activeThreads: 0, runningTurns: 0 };
 it('formats durations, relative time, plural counts and numbers in the current shared locale', () => {
@@ -22,7 +22,7 @@ it('formats durations, relative time, plural counts and numbers in the current s
 });
 it('updates open card menus and accessible labels without remounting user/device content', async () => {
   setLocale('en', false);
-  const props: DeviceCardProps = { device: { id: 'd', name: '用户设备', connected: true, lastHeartbeatAt: null }, metric: { summaries: { today: summary }, version: '0.13.41', latestVersion: '0.13.42' }, today: summary, history: summary.daily, counts: { running: 0, attention: 0, workspaces: 1, threads: 1 }, cacheLabel: '', partial: false, loading: false, skeleton: false, onUpdate: vi.fn(), menuItems: [] };
+  const props: DeviceCardProps = { device: { id: 'd', name: '用户设备', connected: true, lastSeenAt: null }, metric: { summaries: { today: summary }, version: '0.13.41', latestVersion: '0.13.42' }, today: summary, history: summary.daily, counts: { running: 0, attention: 0, workspaces: 1, threads: 1 }, cacheLabel: '', partial: false, loading: false, skeleton: false, onUpdate: vi.fn(), menuItems: [] };
   function Card() { useI18n(); return <DeviceCard {...props} menuItems={deviceActions(props.device, { navigate: vi.fn(), manage: vi.fn(), reveal: vi.fn() })} />; }
   render(<MemoryRouter><Card /></MemoryRouter>);
   const card = screen.getByRole('article', { name: '用户设备' });

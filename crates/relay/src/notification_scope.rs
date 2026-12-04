@@ -78,9 +78,15 @@ async fn save(
     response(json!(value))
 }
 
-fn accessible(conn: &Connection, user: &str, device: &str, thread: &str) -> bool {
+fn accessible(
+    conn: &Connection,
+    lineage: &thread_groups::Lineage,
+    user: &str,
+    device: &str,
+    thread: &str,
+) -> bool {
     // Like existing workbench events, a browser-supplied workspace cannot prove access.
-    effective_access(conn, user, device, Some(thread), None).is_some()
+    effective_access(conn, lineage, user, device, Some(thread), None).is_some()
 }
 async fn subscription(
     State(state): State<Arc<AppState>>,
@@ -88,14 +94,19 @@ async fn subscription(
     Query(query): Query<TokenQuery>,
     Path((device, thread, turn)): Path<(String, String, String)>,
 ) -> Response {
-    let conn = state.store.conn.lock().await;
-    let Some(user) = authenticated_user(&conn, &state.store.session_secret, &headers, &query)
-    else {
+    let Some(user) = authenticate(&state, &headers, &query).await else {
         return unauthorized();
     };
-    if !accessible(&conn, &user.id, &device, &thread) {
+    // Like `accessible`, from the cached decision; then a read on the pool.
+    if state
+        .store
+        .access(&user.id, &device, Some(&thread), None)
+        .await
+        .is_none()
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let conn = state.store.read().await;
     match conn.query_row("SELECT EXISTS(SELECT 1 FROM relay_turn_subscriptions WHERE user_id=?1 AND device_id=?2 AND thread_id=?3 AND turn_id=?4 AND ended_at IS NULL)",params![user.id,device,thread,turn],|r|r.get::<_,bool>(0)) {
         Ok(subscribed) => response(json!({"subscribed":subscribed})),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
@@ -121,7 +132,7 @@ async fn subscribe(
     if Uuid::parse_str(&thread).is_err() || Uuid::parse_str(&turn).is_err() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    if !accessible(&conn, &user.id, &device, &thread) {
+    if !accessible(&conn, &state.store.lineage, &user.id, &device, &thread) {
         return StatusCode::FORBIDDEN.into_response();
     }
     // The same lock serializes this write with event acceptance. A late click
@@ -333,8 +344,20 @@ mod tests {
                 ("a", turn.clone(), "failed", Some("w")),
             ] {
                 let event = json!({"threadId":thread,"turnId":turn_id,"status":status,"occurredAt":now_rfc3339(),"workspaceId":workspace});
-                notifications::accept(&conn, device, &event).unwrap();
-                notifications::accept(&conn, device, &event).unwrap();
+                notifications::accept(
+                    &conn,
+                    device,
+                    &event,
+                    &crate::device_clock::DeviceClock::default(),
+                )
+                .unwrap();
+                notifications::accept(
+                    &conn,
+                    device,
+                    &event,
+                    &crate::device_clock::DeviceClock::default(),
+                )
+                .unwrap();
             }
             assert_eq!(
                 conn.query_row("SELECT count(*) FROM relay_push_deliveries", [], |r| r
@@ -370,7 +393,7 @@ mod tests {
             let conn = state.store.conn.lock().await;
             // A busy unselected workspace cannot evict an eligible older notice.
             for _ in 0..105 {
-                notifications::accept(&conn, "a", &json!({"threadId":thread,"turnId":Uuid::new_v4().to_string(),"status":"completed","occurredAt":now_rfc3339(),"workspaceId":"other"})).unwrap();
+                notifications::accept(&conn, "a", &json!({"threadId":thread,"turnId":Uuid::new_v4().to_string(),"status":"completed","occurredAt":now_rfc3339(),"workspaceId":"other"}), &crate::device_clock::DeviceClock::default()).unwrap();
             }
         }
         let snapshot = client
@@ -421,7 +444,7 @@ mod tests {
         {
             let conn = state.store.conn.lock().await;
             for workspace in [None, Some("other"), Some("w")] {
-                notifications::accept(&conn,"b",&json!({"threadId":thread,"turnId":Uuid::new_v4().to_string(),"status":"completed","occurredAt":now_rfc3339(),"workspaceId":workspace})).unwrap();
+                notifications::accept(&conn,"b",&json!({"threadId":thread,"turnId":Uuid::new_v4().to_string(),"status":"completed","occurredAt":now_rfc3339(),"workspaceId":workspace}), &crate::device_clock::DeviceClock::default()).unwrap();
             }
             assert_eq!(
                 conn.query_row("SELECT count(*) FROM relay_push_deliveries", [], |r| r
@@ -443,7 +466,7 @@ mod tests {
                 params![thread, interrupted],
             )
             .unwrap();
-            notifications::accept(&conn,"b",&json!({"threadId":thread,"turnId":interrupted,"status":"interrupted","occurredAt":now_rfc3339(),"workspaceId":"w"})).unwrap();
+            notifications::accept(&conn,"b",&json!({"threadId":thread,"turnId":interrupted,"status":"interrupted","occurredAt":now_rfc3339(),"workspaceId":"w"}), &crate::device_clock::DeviceClock::default()).unwrap();
             assert!(!conn
                 .query_row(
                     "SELECT ended_at IS NULL FROM relay_turn_subscriptions WHERE turn_id=?1",

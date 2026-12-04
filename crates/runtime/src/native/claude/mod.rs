@@ -1028,7 +1028,8 @@ impl AgentRuntime for ClaudeRuntime {
         }
         crate::native::turn_events::started(&bus, &input);
         // On the host the JSONL reader bills every request (subagents included)
-        // exactly as the ACP path does; in an environment the stream bills.
+        // exactly as the ACP path does, once it has read one of this turn; in an
+        // environment, and until then, the stream bills.
         let host = !input.provider_session_id.contains("::env/");
         let mut reader =
             host.then(|| crate::acp::ClaudeUsageReader::new(&input.provider_session_id));
@@ -1125,7 +1126,7 @@ impl AgentRuntime for ClaudeRuntime {
                     for id in ids { if let Some(p)=pending.remove(&id) { p.bus.emit(ThreadEventEnvelope { event_type:"thread.request.resolved".into(), thread_id:p.thread,timestamp:now_rfc3339(),payload:json!({"requestId":id}) }); } }
                     continue;
                 }
-                mapper.set_bills(reader.as_ref().is_none_or(|r| !r.found()));
+                mapper.set_bills(reader.as_ref().is_none_or(|r| !r.bills()));
                 if s.interrupting.load(Ordering::SeqCst) { mapper.set_stopping(); }
                 for mapped in mapper.apply(&message) { if let Some(agents)=&mapped.active_subagents { *s.subagents.lock().await=agents.clone(); } crate::acp::runtime::emit_mapped(&bus,&input.thread_id,&input.turn_id,mapped,input.hidden); }
                 let (complete, waiting, error) = {
@@ -1190,6 +1191,14 @@ impl AgentRuntime for ClaudeRuntime {
                     mapping::usage(usage),
                     input.hidden,
                 );
+            }
+            if reader.found_without_usage() && mapper.billed_requests() > 0 {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        "Claude's session file has no usage records this version can read; turns are billed from the stream"
+                    )
+                });
             }
         }
         if let Some(window) = mapper.window() {

@@ -605,7 +605,13 @@ async fn release_when_the_viewer_leaves_a_view_load() {
     let s = supervisor(dir.path());
     s.harness.view_delay_ms.store(100, Ordering::Relaxed);
     let id = thread(&s, dir.path(), None).await;
+    let mut turns = s.bus.subscribe();
     prompt(&s, &id, "hello").await;
+    // `prompt` returns once the turn is accepted. Under load the turn can still
+    // be running when the viewer leaves, and a busy harness is (by design) not
+    // released for a view, so wait for it before testing the view rule.
+    next_runtime_event(&mut turns, "thread.turn.completed").await;
+    drop(turns);
     s.release_thread_harness(&id, false, None).await.unwrap();
     s.spawn_harness_release();
     let mut events = s.bus.subscribe();

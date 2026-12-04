@@ -840,7 +840,8 @@ async fn revocations_broadcast_only_to_owners_devices_and_on_every_connect() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     let revocation = vectors()["revocations"]["browser"].clone();
@@ -1644,13 +1645,7 @@ async fn setup_sessions_allow_device_and_auth_routes_but_refuse_sharing_and_regi
         (Method::GET, "/relay/ws?deviceId=protected"),
     ] {
         assert!(
-            account::request_allowed(
-                &conn,
-                &user,
-                account::SETUP,
-                &method,
-                &path.parse().unwrap()
-            ),
+            account::request_allowed(&user, account::SETUP, &method, &path.parse().unwrap()),
             "{path}"
         );
     }
@@ -1662,13 +1657,7 @@ async fn setup_sessions_allow_device_and_auth_routes_but_refuse_sharing_and_regi
         "/relay/account/security",
     ] {
         assert!(
-            !account::request_allowed(
-                &conn,
-                &user,
-                account::SETUP,
-                &Method::POST,
-                &path.parse().unwrap()
-            ),
+            !account::request_allowed(&user, account::SETUP, &Method::POST, &path.parse().unwrap()),
             "{path}"
         );
     }

@@ -75,17 +75,25 @@ async fn shared_encrypted_socket_events_keep_thread_terminal_and_revocation_boun
 async fn a_profile_holder_reaches_only_the_terminal_they_attached_to_through_a_strict_device() {
     let f = Fixture::new("profile-sign-in-terminal").await;
     {
-        let conn = f.state.store.conn.lock().await;
         // The workspace guest's grant gives them their own profile.
-        conn.execute(
-            "UPDATE relay_access_grants SET thread_access='control',can_create_threads=1,own_profile=1
-             WHERE id='workspace-guest'",
-            [],
-        )
-        .unwrap();
+        f.state
+            .store
+            .conn
+            .lock()
+            .await
+            .execute(
+                "UPDATE relay_access_grants SET thread_access='control',can_create_threads=1,own_profile=1
+                 WHERE id='workspace-guest'",
+                [],
+            )
+            .unwrap();
+        let store = &f.state.store;
+        let socket_access = |user: &'static str, terminal: bool| {
+            store.socket_access(user, "device", None, terminal)
+        };
         // A terminal message names no thread: only the profile grant allows it,
         // and only as a profile-only terminal the device must check.
-        let holder = socket_access(&conn, "workspace-guest", "device", None, true).unwrap();
+        let holder = socket_access("workspace-guest", true).await.unwrap();
         assert!(holder.own_profile);
         assert!(profile_only_terminal(&holder));
         for kind in [
@@ -100,16 +108,16 @@ async fn a_profile_holder_reaches_only_the_terminal_they_attached_to_through_a_s
             );
         }
         // Without a terminal, nothing changes: no thread, no access.
-        assert!(socket_access(&conn, "workspace-guest", "device", None, false).is_none());
+        assert!(socket_access("workspace-guest", false).await.is_none());
         // A grant without the profile still sends no terminal message.
-        let other = socket_access(&conn, "device-guest", "device", None, true).unwrap();
+        let other = socket_access("device-guest", true).await.unwrap();
         assert!(!other.own_profile);
         assert!(!pockymoe_protocol::access::client_message_allowed(
             &other,
             "shell.attach"
         ));
         // The owner is never a profile-only terminal.
-        let owner = socket_access(&conn, "owner", "device", None, true).unwrap();
+        let owner = socket_access("owner", true).await.unwrap();
         assert!(!profile_only_terminal(&owner));
     }
     let connection_id = Uuid::new_v4();
@@ -280,7 +288,8 @@ async fn browser_device_and_compat_routes_forward_owner_session_headers() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for path in [
@@ -332,7 +341,8 @@ async fn a_plain_secret_request_is_refused_before_it_is_forwarded() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for (path, body) in [
@@ -764,7 +774,8 @@ async fn grantee_registration_routes_any_live_scope_without_resource_ids() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for prefix in ["/relay/devices/device/api", "/relay/api"] {
@@ -862,7 +873,8 @@ async fn registration_exception_does_not_open_other_transport_routes_or_plaintex
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for prefix in ["/relay/devices/device/api", "/relay/api"] {
@@ -952,7 +964,8 @@ async fn revoked_expired_disabled_and_other_device_rows_cannot_register() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for mutation in ["revoked", "expired", "other-device", "disabled"] {
@@ -1211,7 +1224,8 @@ async fn forwarded_requests_carry_the_authorized_account_and_whether_it_owns_the
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     for (user, owner) in [("owner", "1"), ("device-guest", "0")] {
@@ -1274,6 +1288,51 @@ async fn forwarded(
 }
 
 #[tokio::test]
+async fn lineage_increments_extend_and_end_workspace_grant_access() {
+    let fixture = Fixture::new("lineage-increments").await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    fixture.state.sockets.write().await.insert(
+        "device".into(),
+        DeviceSocket {
+            tx,
+            connection_id: Uuid::new_v4(),
+            connected_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
+        },
+    );
+    let [root, child] = [(); 2].map(|_| Uuid::new_v4().to_string());
+    let store = &fixture.state.store;
+    // The connect snapshot names only the root; a new agent thread arrives as
+    // an increment, in another workspace, inheriting the root's.
+    let snapshot = json!({"threadLineage":[{"id":root,"workspaceId":"workspace"}]});
+    assert!(store
+        .persist_heartbeat("device", &snapshot)
+        .await
+        .is_empty());
+    let path = format!("/relay/devices/device/api/threads/{child}");
+    assert!(
+        forwarded(&fixture, &mut rx, Method::GET, &path, "workspace-guest")
+            .await
+            .is_err()
+    );
+    let added = json!({"threadLineageChanges":{"upsert":[{"id":child,"parentThreadId":root,"workspaceId":"elsewhere"}]}});
+    assert!(store.persist_heartbeat("device", &added).await.is_empty());
+    assert_eq!(
+        forwarded(&fixture, &mut rx, Method::GET, &path, "workspace-guest").await,
+        Ok(format!("/api/threads/{child}"))
+    );
+    // Removing the root cuts the inherited workspace: the child is outside.
+    let removed = json!({"threadLineageChanges":{"remove":[root]}});
+    assert!(store.persist_heartbeat("device", &removed).await.is_empty());
+    assert!(
+        forwarded(&fixture, &mut rx, Method::GET, &path, "workspace-guest")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn workspace_grants_reach_threads_the_device_reports_in_that_workspace() {
     let fixture = Fixture::new("workspace-grant-threads").await;
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
@@ -1283,23 +1342,26 @@ async fn workspace_grants_reach_threads_the_device_reports_in_that_workspace() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: now_rfc3339(),
-            last_heartbeat_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
         },
     );
     let [inside, child, outside, unreported] = [(); 4].map(|_| Uuid::new_v4().to_string());
     {
         let conn = fixture.state.store.conn.lock().await;
-        thread_groups::replace(
-            &conn,
-            "device",
-            &json!([
-                {"id": inside, "workspaceId": "workspace"},
-                {"id": child, "parentThreadId": inside, "workspaceId": "elsewhere"},
-                {"id": outside, "workspaceId": "private"},
-                {"id": unreported}
-            ]),
-        )
-        .unwrap();
+        let lineage = json!([
+            {"id": inside, "workspaceId": "workspace"},
+            {"id": child, "parentThreadId": inside, "workspaceId": "elsewhere"},
+            {"id": outside, "workspaceId": "private"},
+            {"id": unreported}
+        ]);
+        thread_groups::replace(&conn, "device", &lineage).unwrap();
+        fixture
+            .state
+            .store
+            .lineage
+            .replace_json("device", &lineage)
+            .unwrap();
         conn.execute(
             "UPDATE relay_access_grants SET thread_access='control',can_create_threads=1 WHERE id='workspace-guest'",
             [],
@@ -1412,4 +1474,180 @@ async fn workspace_grants_reach_threads_the_device_reports_in_that_workspace() {
         .await
         .is_err());
     }
+}
+
+/// Socket checks read cached decisions (`authz`): with nothing changing a
+/// message takes no store lock, and a grant ended through its route closes the
+/// socket at the very next message.
+#[tokio::test]
+async fn a_socket_closes_at_its_next_message_after_its_grant_ends() {
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as ClientMessage};
+    let fixture = Fixture::new("socket-revocation").await;
+    // Recipients hold account keys, as leaving requires.
+    account::store_vault(
+        &*fixture.state.store.conn.lock().await,
+        "device-guest",
+        &json!({"revision":1,"accountKeyId":"device-guest-key","accountPublicKey":"test-public"}),
+    )
+    .unwrap();
+    let (tx, mut device) = tokio::sync::mpsc::channel(16);
+    fixture.state.sockets.write().await.insert(
+        "device".into(),
+        DeviceSocket {
+            tx,
+            connection_id: Uuid::new_v4(),
+            connected_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
+        },
+    );
+    let app = Router::new()
+        .route("/relay/devices/{device_id}/ws", get(client_ws))
+        .with_state(fixture.state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut request = format!("ws://{address}/relay/devices/device/ws")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", fixture.tokens["device-guest"])
+            .parse()
+            .unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    async fn next_frame(device: &mut tokio::sync::mpsc::Receiver<String>) -> Value {
+        let raw = tokio::time::timeout(Duration::from_secs(5), device.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<Value>(&raw).unwrap()["type"].clone()
+    }
+    assert_eq!(next_frame(&mut device).await, "relay.client.connected");
+    let ping = || ClientMessage::Text(json!({"type":"supervisor.ping"}).to_string().into());
+    socket.send(ping()).await.unwrap();
+    assert_eq!(next_frame(&mut device).await, "relay.client.message");
+    fixture.state.store.conn.take_sample();
+    for _ in 0..3 {
+        socket.send(ping()).await.unwrap();
+        assert_eq!(next_frame(&mut device).await, "relay.client.message");
+    }
+    assert_eq!(
+        fixture.state.store.conn.take_sample().acquired,
+        0,
+        "messages read cached decisions"
+    );
+    let left = fixture
+        .request(
+            Method::POST,
+            "/relay/grants/device-guest/leave",
+            Some("device-guest"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(left.status(), StatusCode::OK);
+    socket.send(ping()).await.unwrap();
+    assert_eq!(
+        next_frame(&mut device).await,
+        "relay.client.disconnected",
+        "the message after the grant ended is not forwarded"
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn device_requests_are_refused_right_after_access_ends() {
+    let fixture = Fixture::new("request-revocation").await;
+    // Recipients hold account keys, as leaving requires.
+    account::store_vault(
+        &*fixture.state.store.conn.lock().await,
+        "device-guest",
+        &json!({"revision":1,"accountKeyId":"device-guest-key","accountPublicKey":"test-public"}),
+    )
+    .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    fixture.state.sockets.write().await.insert(
+        "device".into(),
+        DeviceSocket {
+            tx,
+            connection_id: Uuid::new_v4(),
+            connected_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
+        },
+    );
+    let path = "/relay/devices/device/api/threads";
+    for _ in 0..2 {
+        assert_eq!(
+            forwarded(&fixture, &mut rx, Method::GET, path, "device-guest").await,
+            Ok("/api/threads".into())
+        );
+    }
+    let left = fixture
+        .request(
+            Method::POST,
+            "/relay/grants/device-guest/leave",
+            Some("device-guest"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(left.status(), StatusCode::OK);
+    assert!(
+        forwarded(&fixture, &mut rx, Method::GET, path, "device-guest")
+            .await
+            .is_err()
+    );
+    // The owner, until the device is deleted.
+    assert_eq!(
+        forwarded(&fixture, &mut rx, Method::GET, path, "owner").await,
+        Ok("/api/threads".into())
+    );
+    let deleted = fixture
+        .request(Method::DELETE, "/relay/devices/device", Some("owner"))
+        .send()
+        .await
+        .unwrap();
+    assert!(deleted.status().is_success(), "{}", deleted.status());
+    // Deleting the device also dropped its tunnel; the refusal comes first.
+    let status = |user: &'static str, path: &'static str| {
+        let request = fixture.request(Method::GET, path, Some(user));
+        async move { request.send().await.unwrap().status() }
+    };
+    assert_eq!(status("owner", path).await, StatusCode::UNAUTHORIZED);
+    // A signed-out session is refused at once too.
+    let thread = "/relay/devices/device/api/threads/thread";
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    fixture.state.sockets.write().await.insert(
+        "device".into(),
+        DeviceSocket {
+            tx,
+            connection_id: Uuid::new_v4(),
+            connected_at: now_rfc3339(),
+            last_seen_at: now_rfc3339(),
+            clock_skew_ms: None,
+        },
+    );
+    fixture.state.store.conn.lock().await.execute_batch(
+        "INSERT INTO relay_devices (id,owner_user_id,name,token_hash,token_preview,created_at)
+           VALUES ('device','owner','Test device','hash','test','now');
+         INSERT INTO relay_access_grants (id,owner_user_id,target_user_id,device_id,scope,thread_id,created_at)
+           VALUES ('again','owner','thread-guest','device','thread','thread','now');",
+    )
+    .unwrap();
+    assert_eq!(
+        forwarded(&fixture, &mut rx, Method::GET, thread, "thread-guest").await,
+        Ok("/api/threads/thread".into())
+    );
+    security::revoke_session(
+        &*fixture.state.store.conn.lock().await,
+        &fixture.tokens["thread-guest"],
+    )
+    .unwrap();
+    assert_eq!(
+        status("thread-guest", thread).await,
+        StatusCode::UNAUTHORIZED
+    );
 }

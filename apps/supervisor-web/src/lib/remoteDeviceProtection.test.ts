@@ -82,7 +82,7 @@ function device(
     token: null,
     tokenPreview: '',
     connectedAt: null,
-    lastHeartbeatAt: null,
+    lastSeenAt: null,
     createdAt: '',
   };
 }

@@ -60,6 +60,7 @@ Optional settings:
 | `POCKYMOE_GITHUB_OAUTH_CLIENT_ID`, `POCKYMOE_GITHUB_OAUTH_CLIENT_SECRET` | Sign in with GitHub; callback `…/relay/auth/oauth/github/callback`. |
 | `POCKYMOE_RELAY_REGISTRATION_ENABLED=false` | Close public sign-up. It is open by default. |
 | `POCKYMOE_RELAY_REGISTRATION_PASSWORD` | Require an invite code to sign up, with a password or with Google/GitHub. Accounts already linked to Google/GitHub sign in without it. |
+| `POCKYMOE_RELAY_READ_CONNECTIONS` | Read-only database connections for requests and messages, 4 by default; `0` reads on the writing connection ([reads off the writer](relay-admin.md#reads-off-the-writer)). |
 
 Registration, approval and sign-in providers can also be changed later by the
 administrator at `https://relay.example.com/relay-admin`, the

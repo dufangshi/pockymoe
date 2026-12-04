@@ -60,11 +60,14 @@ more uses the theme's danger color; missing or stale readings show a dash. On a
 classic phone top bar narrower than 400px only the CPU reading stays, so the
 icon buttons keep their size.
 
-The compact readout refreshes every fifteen seconds; opening the monitor uses a
+The compact readout refreshes every fifteen seconds (a card on the Devices
+overview every sixty), and only while it is on screen: a card scrolled away or
+the readout in a collapsed sidebar does not read. Opening the monitor uses a
 five-second cadence. Sample age and stale-state checks share those reads without
 a separate per-second clock. Hidden pages stop
-their monitoring timers and abort outstanding reads; visibility restores an
-immediate sample. The expanded harness breakdown keeps its three-second cadence
+their monitoring timers and abort outstanding reads; visibility, or the readout
+coming back into view, restores a sample at once when the last one is a full
+interval old. The expanded harness breakdown keeps its three-second cadence
 and runtime-event refresh only while the monitor is visible.
 
 ## Linux sensor access
@@ -123,7 +126,7 @@ green to red by load, with temperature and power as small chips. The CPU row
 expands into a usage chart with a 0–100% scale and the current reading, and a
 per-core chart grid, drawn from about the last 30 samples the page has polled. A failed or stale sample replaces button
 percentages with dashes; the details retain the last sample with its age. The
-topbar meter samples every 15 seconds and the open dialog every 2 seconds; hidden
+topbar meter samples every 15 seconds and the open dialog every 5 seconds; hidden
 browser tabs pause polling and sample again on return. Older Supervisors display
 an update instruction instead of fabricated zeroes.
 

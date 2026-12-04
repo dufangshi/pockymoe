@@ -18,7 +18,13 @@ missing usage are backfilled on the next scan, without duplicating history or
 changing the thread's execution state. Missing native usage remains unavailable.
 
 The existing background execution observer keeps checking sessions registered by
-history readers. New recovered turns emit `thread.updated` after the transaction
+history readers. It looks at each session's native file first (size, modification
+time and identity) and reads the database only when the file changed or a
+completed turn is still waiting to be saved, so idle registered threads cost no
+queries. A thread nobody has read for 30 minutes whose file did not change in
+that time either is no longer observed; its next history read (the Web, the CLI
+or the harness idle check) registers it again and imports what finished
+meanwhile. New recovered turns emit `thread.updated` after the transaction
 commits, so an already-open idle page refreshes without a manual reload. Repeated
 checks of the same completed turn emit no duplicate update.
 

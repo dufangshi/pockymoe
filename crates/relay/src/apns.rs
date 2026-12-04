@@ -127,24 +127,6 @@ pub(super) async fn deliver(
     sub: &Subscription,
     payload: &str,
 ) -> Result<StatusCode> {
-    deliver_inner(http, sub, payload, false).await
-}
-
-pub(super) async fn deliver_live_activity(
-    http: &reqwest::Client,
-    sub: &Subscription,
-    payload: &str,
-) -> Result<StatusCode> {
-    anyhow::ensure!(sub.app_kind == AppKind::Ios, "Live Activity requires iOS");
-    deliver_inner(http, sub, payload, true).await
-}
-
-async fn deliver_inner(
-    http: &reqwest::Client,
-    sub: &Subscription,
-    payload: &str,
-    live: bool,
-) -> Result<StatusCode> {
     validate(sub)?;
     let pem = std::fs::read(std::env::var("POCKYMOE_APNS_KEY_PATH")?)?;
     let token = jwt(
@@ -154,17 +136,10 @@ async fn deliver_inner(
         chrono::Utc::now().timestamp(),
     )?;
     let event: Value = serde_json::from_str(payload)?;
-    let body = if live {
-        event.clone()
-    } else {
-        native_payload(&event, sub)?
-    };
-    let tag = if live {
-        Some("account-activity")
-    } else {
-        event["tag"].as_str()
-    }
-    .ok_or_else(|| anyhow::anyhow!("Missing event tag"))?;
+    let body = native_payload(&event, sub)?;
+    let tag = event["tag"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("Missing event tag"))?;
 
     let host = if sub.sandbox {
         "api.sandbox.push.apple.com"
@@ -175,22 +150,9 @@ async fn deliver_inner(
         .post(format!("https://{host}/3/device/{}", sub.device_token))
         .version(reqwest::Version::HTTP_2)
         .bearer_auth(token)
-        .header(
-            "apns-topic",
-            if live {
-                format!(
-                    "{}.push-type.liveactivity",
-                    std::env::var("POCKYMOE_APNS_TOPIC")?
-                )
-            } else {
-                std::env::var(sub.app_kind.topic_env())?
-            },
-        )
+        .header("apns-topic", std::env::var(sub.app_kind.topic_env())?)
         .header("apns-collapse-id", collapse_id(tag))
-        .header(
-            "apns-push-type",
-            if live { "liveactivity" } else { "alert" },
-        )
+        .header("apns-push-type", "alert")
         .header("apns-priority", "10")
         .header(
             "apns-expiration",

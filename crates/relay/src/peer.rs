@@ -413,7 +413,7 @@ async fn request_with_timeout(
     let result = async {
         let target = frame["targetDeviceId"].as_str().unwrap_or("");
         let caller = {
-            let conn = state.store.conn.lock().await;
+            let conn = state.store.read().await;
             let caller = caller(&conn, &device_id, connection_id)?;
             if target == device_id {
                 return Err(Failure::forbidden());
@@ -447,7 +447,7 @@ async fn request_with_timeout(
                 path.split('?').next().unwrap_or(path),
             )
         {
-            let shares = control_shares(&*state.store.conn.lock().await, &device_id);
+            let shares = control_shares(&*state.store.read().await, &device_id);
             return Err(Failure::source_shared(shares));
         }
         forward_device_payload_with_timeout(
@@ -481,7 +481,7 @@ pub(super) async fn directory(
         return;
     };
     let devices = {
-        let conn = state.store.conn.lock().await;
+        let conn = state.store.read().await;
         (|| {
             let caller = caller(&conn, device_id, connection_id)?;
             let mut stmt = conn
@@ -608,7 +608,8 @@ mod tests {
                     tx,
                     connection_id,
                     connected_at: now_rfc3339(),
-                    last_heartbeat_at: now_rfc3339(),
+                    last_seen_at: now_rfc3339(),
+                    clock_skew_ms: None,
                 },
             );
             (connection_id, rx)

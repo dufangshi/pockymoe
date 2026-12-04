@@ -42,6 +42,9 @@ const FAST: CoordinationTimers = CoordinationTimers {
     stall_after: Duration::from_millis(300),
     stall_failures: 3,
     start_retry: Duration::from_millis(50),
+    retry_max: Duration::from_millis(200),
+    give_up_failures: u32::MAX,
+    deferred_recheck: Duration::from_millis(50),
 };
 
 fn open(dir: &Path, fake: Arc<FakeRuntime>) -> Arc<Supervisor> {
@@ -299,6 +302,69 @@ async fn a_withdrawn_stalled_queue_does_not_mark_new_work_stalled() {
     s.send_to_thread(&a, mail(&lead, "queue", "task", "build it again"))
         .unwrap();
     assert_eq!(s.interaction_status(&a).await.unwrap()["state"], "queued");
+}
+
+/// The incident this guards against: a queue whose harness session was gone
+/// retried every 5 s for weeks, starting a harness (and a guardian receipt) each
+/// time. Failed starts must back off and then stop until new work arrives.
+#[tokio::test]
+async fn a_queue_that_keeps_failing_backs_off_then_parks_until_new_work() {
+    let (_dir, s, _) = setup();
+    s.interaction.set_timers(CoordinationTimers {
+        stall_after: Duration::from_millis(0),
+        stall_failures: 1,
+        start_retry: Duration::from_millis(40),
+        retry_max: Duration::from_millis(80),
+        give_up_failures: 4,
+        deferred_recheck: Duration::from_millis(50),
+    });
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let a = named(&s, &ws, &lead, "builder").await;
+    s.db.with(|c| {
+        c.execute("UPDATE threads SET provider='claude' WHERE id=?1", [&a])?;
+        Ok(())
+    })
+    .unwrap();
+    let failures = |s: &Supervisor| -> u64 {
+        s.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT coalesce((SELECT json_extract(value,'$.failures') FROM kv WHERE key=?1),0)",
+                [format!("cli:stall:{a}")],
+                |r| r.get::<_, i64>(0),
+            )? as u64)
+        })
+        .unwrap()
+    };
+    s.send_to_thread(&a, mail(&lead, "queue", "task", "build it"))
+        .unwrap();
+    s.start_interaction_worker();
+    until(|| failures(&s) >= 4).await;
+    // Parked: the worker leaves the queue alone however long it waits.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(failures(&s), 4, "a parked queue is not retried");
+    assert_eq!(s.interaction_status(&a).await.unwrap()["state"], "stalled");
+
+    // New work is tried at once; failing again, it parks after that one try.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    s.send_to_thread(&a, mail(&lead, "queue", "task", "build it again"))
+        .unwrap();
+    until(|| failures(&s) == 5).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(failures(&s), 5);
+    // Parked again. A harness fixed meanwhile is not noticed on its own...
+    s.db.with(|c| {
+        c.execute("UPDATE threads SET provider='codex' WHERE id=?1", [&a])?;
+        Ok(())
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(settled_turns(&s, &a), 0);
+    // ...but the next queued message starts the whole queue.
+    s.send_to_thread(&a, mail(&lead, "queue", "task", "now it works"))
+        .unwrap();
+    until(|| settled_turns(&s, &a) >= 1).await;
+    assert_eq!(failures(&s), 0, "a started turn clears the stall");
 }
 
 #[tokio::test]

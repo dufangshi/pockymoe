@@ -924,6 +924,12 @@ fn sandbox_access() -> EffectiveAccess {
 /// live member assigned one of its live sandboxes, and the path is one the
 /// docs list for them. Admins reach every sandbox path; an assignee lists and
 /// reaches only their own sandboxes.
+/// Whether `provisioner_access` can apply to this request at all (it names a
+/// provisioner's sandbox route).
+pub(crate) fn provisioner_route(method: &str, path: &str) -> bool {
+    target(method, path).is_some()
+}
+
 pub(crate) fn provisioner_access(
     conn: &Connection,
     user: &str,
@@ -2474,9 +2480,9 @@ pub(crate) async fn state_frame(state: &Arc<AppState>, device: &str, msg: &Value
 
 /// Keep the coarse `sandboxStatus` of a sandbox device's heartbeat, with only
 /// the documented keys.
-pub(crate) async fn record_status(state: &AppState, device: &str, value: &Value) {
+pub(crate) async fn record_status(state: &AppState, device: &str, value: &Value) -> bool {
     let Some(object) = value.as_object() else {
-        return;
+        return true;
     };
     let harnesses: Vec<Value> = object
         .get("harnesses")
@@ -2517,10 +2523,11 @@ pub(crate) async fn record_status(state: &AppState, device: &str, value: &Value)
         },
     });
     let conn = state.store.conn.lock().await;
-    let _ = conn.execute(
+    conn.execute(
         "UPDATE relay_org_sandboxes SET status_json=?2 WHERE device_id=?1 AND deleted_at IS NULL",
         params![device, status.to_string()],
-    );
+    )
+    .is_ok()
 }
 
 /// After P answered a lifecycle request with a 2xx, note who asked in the org

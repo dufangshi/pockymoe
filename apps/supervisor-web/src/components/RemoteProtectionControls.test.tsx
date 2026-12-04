@@ -20,7 +20,7 @@ const device: RelayDeviceDto = {
   token: null,
   tokenPreview: '',
   connectedAt: null,
-  lastHeartbeatAt: null,
+  lastSeenAt: null,
   createdAt: '',
 };
 beforeEach(() => {

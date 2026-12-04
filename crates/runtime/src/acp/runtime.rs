@@ -81,6 +81,8 @@ mod effort_tests;
 /// completed queued commands). Every loop wake re-arms the turn's 250 ms
 /// settle and 500 ms process checks, so this must stay well above both.
 const NATIVE_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a turn waits after its process exits before it ends on the exit.
+const PROCESS_EXIT_SETTLE: Duration = Duration::from_millis(250);
 
 /// How long a Claude command must stay proven complete in an autonomous SDK
 /// cycle before its stranded ACP prompt is drained. Shortened for unit tests only.
@@ -2952,7 +2954,7 @@ impl AgentRuntime for AcpRuntime {
             context_reader
                 .as_ref()
                 .zip(inspection.as_ref())
-                .map(|(reader, state)| {
+                .and_then(|(reader, state)| {
                     super::context::observer(
                         reader.clone(),
                         state.clone(),
@@ -3441,13 +3443,20 @@ impl AgentRuntime for AcpRuntime {
                     continuation_rx.close();
                     break if cancel.is_cancelled() { TurnOutcome::Interrupted } else { TurnOutcome::Completed };
                 }
-                _ = tokio::time::sleep(Duration::from_millis(500)), if !prompt_done || claude_background_pending => {
-                    match process.exited().await {
-                        Ok(true) => {
+                // The exit is reported as it happens. The reader closes the
+                // connection with the exit status and stderr about 50 ms later;
+                // waiting a little longer lets a pending prompt fail with that
+                // reason, and a response sent just before the exit arrive.
+                exited = async {
+                    let exited = process.wait_exit().await;
+                    tokio::time::sleep(PROCESS_EXIT_SETTLE).await;
+                    exited
+                }, if !prompt_done || claude_background_pending => {
+                    match exited {
+                        Ok(()) => {
                             if cancel_sent { discard_session = true; break TurnOutcome::Interrupted; }
                             break TurnOutcome::Failed(crate::actor::ExecutionUncertain("ACP process exited".into()).into());
                         }
-                        Ok(false) => {}
                         Err(err) => {
                             break TurnOutcome::Failed(anyhow!("failed to inspect ACP process: {err}"));
                         }
@@ -3523,8 +3532,8 @@ impl AgentRuntime for AcpRuntime {
                 emit_usage(&bus, &input.thread_id, &input.turn_id, usage, input.hidden);
             }
         }
-        if let Some(stop) = context_observer {
-            stop.cancel();
+        if let Some(observer) = context_observer {
+            observer.finish();
         }
         if matches!(adapter_id.as_str(), "claude" | "deepseek")
             && !input.hidden

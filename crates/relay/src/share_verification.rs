@@ -133,12 +133,14 @@ pub(super) fn normalize_code(code: &str) -> String {
 /// access to it but a share or grant there waits for the check.
 pub(super) fn path_refusal(
     conn: &Connection,
+    lineage: &crate::thread_groups::Lineage,
     user_id: &str,
     device_id: &str,
     path: &str,
 ) -> Option<Response> {
     refusal(
         conn,
+        lineage,
         user_id,
         device_id,
         resource_id_from_path(path, "threads").as_deref(),
@@ -148,6 +150,7 @@ pub(super) fn path_refusal(
 
 pub(super) fn refusal(
     conn: &Connection,
+    lineage: &crate::thread_groups::Lineage,
     user_id: &str,
     device_id: &str,
     thread_id: Option<&str>,
@@ -163,18 +166,19 @@ pub(super) fn refusal(
     // has nothing live there. A row past acceptance that waits for the
     // safety-code check comes before one the recipient has not accepted yet.
     let unnamed = thread_id.is_none() && workspace_id.is_none();
-    let checking = crate::pending_access(conn, user_id, device_id, thread_id, workspace_id)
-        .and_then(row_of)
-        .or_else(|| {
-            unnamed
-                .then(|| newest_waiting(conn, user_id, device_id, false))
-                .flatten()
-        });
+    let checking =
+        crate::pending_access(conn, lineage, user_id, device_id, thread_id, workspace_id)
+            .and_then(row_of)
+            .or_else(|| {
+                unnamed
+                    .then(|| newest_waiting(conn, user_id, device_id, false))
+                    .flatten()
+            });
     let (invitation, (grant, id)) = match checking {
         Some(found) => (false, found),
         None => (
             true,
-            crate::invitation_access(conn, user_id, device_id, thread_id, workspace_id)
+            crate::invitation_access(conn, lineage, user_id, device_id, thread_id, workspace_id)
                 .and_then(row_of)
                 .or_else(|| {
                     unnamed

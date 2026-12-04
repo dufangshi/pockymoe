@@ -15,7 +15,6 @@ import { SettingsSkeleton } from './SettingsSkeleton';
 const PLUGIN_IMPORT_SUPPORTED = false;
 
 const UNAVAILABLE_REASONS: Record<string, TranslationKey> = {
-  harness_missing: 'files.pluginHarnessMissing',
   unsupported_platform: 'files.pluginUnsupportedPlatform',
 };
 
@@ -44,10 +43,9 @@ function pluginName(plugin: { id: string; name: string }) {
   return plugin.id === 'remote-codex.terminal' ? translate('files.terminalMenu') : plugin.name;
 }
 
-/** What a plugin adds, in words: a terminal panel, a Harness mode; other types keep their id. */
+/** What a plugin adds, in words: a terminal panel; other types keep their id. */
 function pluginCapabilityLabel(kind: string) {
   if (kind === 'terminal') return translate('files.terminalMenu');
-  if (kind.startsWith('harness:')) return 'Harness';
   return kind;
 }
 

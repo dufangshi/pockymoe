@@ -2,7 +2,7 @@
 
 The iOS and Android clients load the deployed Web UI in a full-screen WebView.
 `window.pockymoeHost.capabilities()` identifies `surface: "mobile"`, a platform
-(`ios` or `android`), and `liveActivity`, `nativePush`, `haptics` booleans. Host
+(`ios` or `android`), and `nativePush`, `haptics` booleans. Host
 presence alone never selects desktop navigation or window chrome. The bridge is
 available only to the configured Web origin's top frame; the shell enforces this.
 Browsers retain their normal layout, and `surface: "desktop"` selects the existing
@@ -26,10 +26,9 @@ capability discovery gate and clear on logout.
   endpoint. Only its registration ID is persisted in page storage, scoped by Relay
   origin and account, and checked against the current session's settings. Android
   keeps its native background service; there is no Web Push/FCM substitution.
-- The shell's `liveActivityToken` command updates the current registration through
-  `PUT /relay/account/notifications/native/live-activity` with `{ id, token }`.
-  Tokens received before notification registration are held in memory. A token
-  command never requests permission or re-enables disabled notifications.
+- An older iOS shell's `liveActivityToken` command is answered `{ ok: true }` and
+  goes nowhere: the relay has no Live Activity
+  ([thread notifications](thread-notifications.md#no-live-activity)).
 - Haptics occur only on successful message submission (`sent`), a newly arriving
   foreground input/approval request (`attention`), and activating a dangerous
   confirmation button (`warning`). Ordinary clicks and scrolling do not vibrate.
@@ -174,8 +173,8 @@ One activity summarizes the account. It starts only in the foreground, never via
 push-to-start. Native titles come only from local `activity.sync`; unknown titles
 use the shell's generic thread-running text. Running uses a static ring plus the
 system timer, the documented [status-language exception](ui-principles.md#6-状态语言).
-See [thread notifications](thread-notifications.md#live-activity-updates) for the
-content-free APNs schema, retention and delivery rules. The native client owns
+The relay pushes no activity updates
+([thread notifications](thread-notifications.md#no-live-activity)). The native client owns
 safe areas, keyboard viewport handling, launch fade, gestures and background
 service/activity rendering; Web tests with a mocked bridge cannot certify those.
 

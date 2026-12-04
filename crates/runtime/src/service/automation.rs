@@ -637,6 +637,9 @@ impl Supervisor {
             if d.enabled {if let Some(e)=source {create_run(&tx,&id,&d,"existing",&now,&now,&e,0)?;}}
             tx.commit()?;auto_value(c,&id,thread)
         })?;
+        // Its first occurrence may be due now; the worker otherwise sleeps
+        // until the earliest rule it knew of.
+        self.notify_interaction();
         self.automation_show(thread, &id)
     }
     pub fn automation_list(&self, thread: &str) -> Result<Value> {
@@ -704,6 +707,7 @@ impl Supervisor {
             let cursor:i64=tx.query_row("SELECT coalesce(max(sequence),0) FROM automation_events",[],|r|r.get(0))?;
             tx.execute("UPDATE automations SET state=?2,next_run_at=?3,updated_at=?4,event_cursor=?5,error=NULL WHERE id=?1",params![id,state,next,now,cursor])?;tx.commit()?;auto_value(c,id,thread)
         })?;
+        self.notify_interaction();
         self.automation_show(thread, id)
     }
     /// Cancel automations by ID regardless of target thread state (live, closed,
@@ -968,6 +972,7 @@ impl Supervisor {
             tx.commit()?;
             Ok(results)
         })?;
+        self.notify_interaction();
         Ok(json!({"results": results}))
     }
     /// Run a time rule's action now as one extra occurrence of the ledger. A
@@ -1043,6 +1048,7 @@ impl Supervisor {
             tx.commit()?;
             Ok((run, false))
         })?;
+        self.notify_interaction();
         Ok(
             json!({"automation":self.automation_show(thread, id)?,"run":run,"alreadyPending":pending}),
         )
@@ -1137,13 +1143,9 @@ impl Supervisor {
         // An idle device answers with one indexed probe: no rule is read,
         // deserialized or checked, and neither the live lock nor a write
         // transaction is taken until something is due.
-        let now_key = stamp(date(now)?);
+        let now_key = now_key(now)?;
         let (work, epoch) = self.db.with(|c| probe(c, &now_key))?;
-        let sweep = self
-            .automation_sweep
-            .lock()
-            .unwrap()
-            .is_none_or(|(seen, at)| seen != epoch || at.elapsed() >= SWEEP_FALLBACK);
+        let sweep = self.automation_sweep_due(epoch);
         if !work && !sweep {
             return Ok(());
         }
@@ -1170,8 +1172,16 @@ impl Supervisor {
             // The epoch read before the sweep: a close during it sweeps again.
             *self.automation_sweep.lock().unwrap() = Some((epoch, std::time::Instant::now()));
         }
+        // Queued prompts and stored mail are the interaction worker's to act on.
+        if jobs
+            .iter()
+            .any(|job| matches!(job, BackgroundJob::Delivered))
+        {
+            self.notify_interaction();
+        }
         for job in jobs {
             match job {
+                BackgroundJob::Delivered => {}
                 BackgroundJob::Command(id) => {
                     self.spawn_command(id);
                 }
@@ -1187,11 +1197,25 @@ impl Supervisor {
         }
         Ok(())
     }
+
+    /// Whether the availability sweep is due: the wake epoch changed (a thread
+    /// closed or was deleted) or the slow fallback period passed.
+    pub(crate) fn automation_sweep_due(&self, epoch: i64) -> bool {
+        self.automation_sweep
+            .lock()
+            .unwrap()
+            .is_none_or(|(seen, at)| seen != epoch || at.elapsed() >= SWEEP_FALLBACK)
+    }
+}
+
+/// `now` in the form `next_run_at` is stored and compared in.
+pub(crate) fn now_key(now: &str) -> Result<String> {
+    Ok(stamp(date(now)?))
 }
 
 /// Trigger kinds by queue. Time rules wait on `next_run_at`; event rules wait
 /// for the event log to pass their cursor (indexes in automation_queues.sql).
-const TIME_KINDS: &str = "('at','interval','cron')";
+pub(crate) const TIME_KINDS: &str = "('at','interval','cron')";
 const EVENT_KINDS: &str = "('threadEnded','turnEnded','taskEnded','commandEnded')";
 /// Thread close/delete wakes the availability sweep through `automation_wake`;
 /// this slow fallback also covers a change made outside those triggers.
@@ -1200,16 +1224,24 @@ const SWEEP_FALLBACK: std::time::Duration = std::time::Duration::from_secs(60);
 /// guardian has not yet proven every process stopped.
 const ACTIVE_COMMANDS: &str = "SELECT count(*) FROM command_executions WHERE state IN ('starting','running') OR cleanup_json IS NOT NULL";
 
+/// SQL that is true when any scheduler work exists at `?1` (`now_key`). The
+/// interaction worker folds it into its one combined read.
+pub(crate) fn work_sql() -> String {
+    format!(
+        "(EXISTS(SELECT 1 FROM automations WHERE state='enabled' AND trigger_kind IN {TIME_KINDS} AND next_run_at<=?1)
+          OR EXISTS(SELECT 1 FROM automations WHERE state='enabled' AND trigger_kind IN {EVENT_KINDS} AND event_cursor<(SELECT coalesce(max(sequence),0) FROM automation_events))
+          OR EXISTS(SELECT 1 FROM automation_runs WHERE state='due')
+          OR EXISTS(SELECT 1 FROM automation_runs WHERE state='queued' AND pending_id NOT IN (SELECT id FROM thread_pending_steers)))"
+    )
+}
+
+/// SQL for the current availability wake epoch.
+pub(crate) const EPOCH_SQL: &str = "coalesce((SELECT epoch FROM automation_wake WHERE id=1),0)";
+
 /// Whether any scheduler work exists, and the current availability wake epoch.
 fn probe(c: &Connection, now_key: &str) -> Result<(bool, i64)> {
     Ok(c.query_row(
-        &format!(
-            "SELECT EXISTS(SELECT 1 FROM automations WHERE state='enabled' AND trigger_kind IN {TIME_KINDS} AND next_run_at<=?1)
-              OR EXISTS(SELECT 1 FROM automations WHERE state='enabled' AND trigger_kind IN {EVENT_KINDS} AND event_cursor<(SELECT coalesce(max(sequence),0) FROM automation_events))
-              OR EXISTS(SELECT 1 FROM automation_runs WHERE state='due')
-              OR EXISTS(SELECT 1 FROM automation_runs WHERE state='queued' AND pending_id NOT IN (SELECT id FROM thread_pending_steers)),
-             coalesce((SELECT epoch FROM automation_wake WHERE id=1),0)"
-        ),
+        &format!("SELECT {}, {EPOCH_SQL}", work_sql()),
         [now_key],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?)
@@ -1528,6 +1560,8 @@ fn prepare_runs(
 enum BackgroundJob {
     Command(String),
     Plugin(String),
+    /// A prompt was queued or mail stored.
+    Delivered,
 }
 fn dispatch_runs(
     c: &Connection,
@@ -1624,6 +1658,7 @@ fn dispatch_runs(
                     },
                 )?;
                 c.execute("UPDATE automation_runs SET state='completed',completed_at=?2,attempt_count=attempt_count+1,receipt_json=?3 WHERE id=?1",params![run,now,json!({"delivery":"inbox","messageId":request,"acceptedAt":now}).to_string()])?;
+                jobs.push(BackgroundJob::Delivered);
             }
             Action::Prompt { text } => {
                 let active:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM automation_runs WHERE automation_id=?1 AND state='running')",[&id],|r|r.get(0))?;
@@ -1632,6 +1667,7 @@ fn dispatch_runs(
                 }
                 crate::interaction::enqueue(c, &request, &thread, text, Some(&request), now)?;
                 c.execute("UPDATE automation_runs SET state='queued',pending_id=?2,attempt_count=attempt_count+1,receipt_json=?3 WHERE id=?1",params![run,request,json!({"requestedDelivery":"queue","delivery":"queued","pendingSteerId":request,"clientRequestId":request,"acceptedAt":now}).to_string()])?;
+                jobs.push(BackgroundJob::Delivered);
             }
             Action::RunScript { command } => {
                 let busy:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM thread_turns WHERE thread_id=?1 AND status IN ('inProgress','recovering')) OR EXISTS(SELECT 1 FROM thread_pending_steers WHERE thread_id=?1 AND delivery='continuation') OR EXISTS(SELECT 1 FROM automation_runs WHERE automation_id=?2 AND state='running')",params![thread,id],|r|r.get(0))?;
@@ -1967,7 +2003,10 @@ impl Supervisor {
             }
             tx.commit()?;
             Ok(())
-        })
+        })?;
+        // Its `commandEnded` event and result mail are the worker's to act on.
+        self.notify_interaction();
+        Ok(())
     }
 }
 async fn read_bounded(input: Option<impl tokio::io::AsyncRead + Unpin>) -> String {

@@ -343,7 +343,7 @@ async fn run_harness(
 /// Claude Code makes a project folder for every working directory, even with
 /// `--no-session-persistence`. The checkout is temporary, so its folder (empty
 /// apart from directories) goes too; anything with files in it stays.
-fn forget_claude_project(cwd: &Path) {
+pub(crate) fn forget_claude_project(cwd: &Path) {
     let config = std::env::var_os("CLAUDE_CONFIG_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".claude")));

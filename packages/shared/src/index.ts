@@ -127,7 +127,7 @@ export interface RelayHealthDto {
   status: 'ok';
   supervisorConnected: boolean;
   supervisorConnectedAt: string | null;
-  lastSupervisorHeartbeatAt: string | null;
+  lastSupervisorSeenAt: string | null;
   supervisorCount?: number;
 }
 
@@ -151,7 +151,10 @@ export interface RelayDeviceDto {
   tokenPreview: string;
   connected: boolean;
   connectedAt: string | null;
-  lastHeartbeatAt: string | null;
+  /** When the relay last received a frame of any kind from it while connected. */
+  lastSeenAt: string | null;
+  /** How far its clock is ahead of the relay's (negative: behind), in ms, when more than a minute; null or absent otherwise. */
+  clockSkewMs?: number | null;
   createdAt: string;
   /** Someone else can control its agents, so it cannot reach the owner's other devices. Absent from older relays. */
   sharedControl?: boolean;
@@ -1466,7 +1469,7 @@ export interface PluginDto extends PluginManifestDto {
   enabled: boolean;
   source?: 'builtin' | 'imported' | 'external' | null;
   available?: boolean;
-  unavailableReasonCode?: 'unsupported_platform' | 'harness_missing' | string | null;
+  unavailableReasonCode?: 'unsupported_platform' | string | null;
   unavailableReason?: string | null;
   /** Whether a conversation that follows the device has it on (absent from older Supervisors). */
   defaultEnabled?: boolean;

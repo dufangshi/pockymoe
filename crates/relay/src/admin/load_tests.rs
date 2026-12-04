@@ -510,6 +510,7 @@ fn app_state(path: PathBuf) -> Arc<AppState> {
         preview: preview::Hub::default(),
         admin: AdminState::default(),
         metrics: metrics::Metrics::default(),
+        presence: Default::default(),
     })
 }
 
@@ -566,7 +567,8 @@ async fn admin_endpoints_on_a_large_relay() {
                     tx,
                     connection_id: Uuid::new_v4(),
                     connected_at: common::rfc3339_ago(HOUR_MS),
-                    last_heartbeat_at: common::rfc3339_ago(0),
+                    last_seen_at: common::rfc3339_ago(0),
+                    clock_skew_ms: None,
                 },
             );
         }

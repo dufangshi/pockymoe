@@ -5,10 +5,11 @@ mod admin;
 mod apns;
 mod auth_api;
 mod auth_factors;
+mod authz;
+mod device_clock;
 mod device_tokens;
 mod heartbeat;
 mod host;
-mod live_activity;
 mod metrics;
 mod mobile_auth;
 mod model_pricing;
@@ -22,6 +23,7 @@ mod org_devices;
 mod orgs;
 mod peer;
 mod preferences;
+mod presence;
 mod preview;
 mod project_peer;
 mod public_links;
@@ -86,7 +88,12 @@ struct DeviceSocket {
     tx: tokio::sync::mpsc::Sender<String>,
     connection_id: Uuid,
     connected_at: String,
-    last_heartbeat_at: String,
+    /// When the relay last received a frame of any kind on this connection
+    /// (refreshed at most every few seconds; `heartbeat::LIVENESS_REFRESH`).
+    last_seen_at: String,
+    /// How far the device's clock is ahead of the relay's (negative: behind),
+    /// when more than a minute (`device_clock`).
+    clock_skew_ms: Option<i64>,
 }
 
 struct PendingDeviceRequest {
@@ -120,6 +127,7 @@ struct AppState {
     preview: preview::Hub,
     admin: admin::AdminState,
     metrics: metrics::Metrics,
+    presence: presence::Presence,
 }
 
 pub async fn serve() -> Result<()> {
@@ -250,6 +258,7 @@ pub async fn serve() -> Result<()> {
         preview: preview::Hub::from_env()?,
         admin: admin::AdminState::default(),
         metrics: metrics::Metrics::default(),
+        presence: presence::Presence::default(),
     });
     notifications::start(&state)?;
     metrics::start(&state)?;
@@ -654,21 +663,20 @@ fn extract_session_token(headers: &HeaderMap, query: &TokenQuery) -> Option<Stri
 }
 
 fn load_user_by_id(conn: &Connection, user_id: &str) -> Option<UserRow> {
-    conn.query_row(
+    let mut stmt = conn.prepare_cached(
         "SELECT id, email, username, role, enabled, created_at, (SELECT avatar_data_url FROM relay_user_profiles WHERE user_id=relay_users.id) FROM relay_users WHERE id=?1",
-        params![user_id],
-        |row| {
-            Ok(UserRow {
-                id: row.get(0)?,
-                email: row.get(1)?,
-                username: row.get(2)?,
-                role: row.get(3)?,
-                enabled: row.get(4)?,
-                created_at: row.get(5)?,
-                avatar_url: row.get(6)?,
-            })
-        },
-    )
+    ).ok()?;
+    stmt.query_row(params![user_id], |row| {
+        Ok(UserRow {
+            id: row.get(0)?,
+            email: row.get(1)?,
+            username: row.get(2)?,
+            role: row.get(3)?,
+            enabled: row.get(4)?,
+            created_at: row.get(5)?,
+            avatar_url: row.get(6)?,
+        })
+    })
     .optional()
     .ok()
     .flatten()
@@ -676,14 +684,25 @@ fn load_user_by_id(conn: &Connection, user_id: &str) -> Option<UserRow> {
 
 fn load_user_by_session(conn: &Connection, session_secret: &str, token: &str) -> Option<UserRow> {
     let payload = verify_session(session_secret, token)?;
-    let live: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM relay_auth_sessions WHERE token_hash=?1 AND user_id=?2 AND expires_at>?3)",
-        params![security::token_hash(token), payload.user_id, chrono::Utc::now().timestamp_millis()],
-        |row| row.get(0),
-    ).ok()?;
-    live.then(|| load_user_by_id(conn, &payload.user_id))
-        .flatten()
-        .filter(|user| user.enabled == 1)
+    authz::note_change_at(i64::try_from(payload.expires_at).unwrap_or(i64::MAX));
+    let expires: Option<i64> = conn
+        .prepare_cached(
+            "SELECT expires_at FROM relay_auth_sessions WHERE token_hash=?1 AND user_id=?2 AND expires_at>?3",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_row(
+                params![
+                    security::token_hash(token),
+                    payload.user_id,
+                    chrono::Utc::now().timestamp_millis()
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+        })
+        .ok()?;
+    authz::note_change_at(expires?);
+    load_user_by_id(conn, &payload.user_id).filter(|user| user.enabled == 1)
 }
 
 fn authenticated_user(
@@ -699,6 +718,25 @@ fn authenticated_user(
         metrics::note_user_activity(conn, &user.id);
     }
     user
+}
+
+/// [`authenticated_user`] without the store lock: the session comes from the
+/// access cache (or the read pool), and the writer is taken only when the
+/// account's activity note is due. Never call it while holding the writer.
+async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+    query: &TokenQuery,
+) -> Option<UserRow> {
+    let token = extract_session_token(headers, query)?;
+    let user = state
+        .store
+        .session(&token)
+        .await
+        .map(|session| session.user)
+        .filter(|user| user.role != "admin")?;
+    metrics::note_activity(&state.store, &user.id).await;
+    Some(user)
 }
 
 fn authenticated_admin_user(
@@ -768,7 +806,8 @@ struct DeviceJsonInput<'a> {
     created_at: &'a str,
     connected: bool,
     connected_at: Option<&'a str>,
-    last_heartbeat_at: Option<&'a str>,
+    last_seen_at: Option<&'a str>,
+    clock_skew_ms: Option<i64>,
     token: Option<&'a str>,
     token_preview: Option<&'a str>,
     shared_control: bool,
@@ -787,7 +826,8 @@ fn device_json(input: DeviceJsonInput<'_>) -> Value {
             .unwrap_or_else(|| "••••".into()),
         "connected": input.connected,
         "connectedAt": input.connected_at,
-        "lastHeartbeatAt": input.last_heartbeat_at,
+        "lastSeenAt": input.last_seen_at,
+        "clockSkewMs": input.clock_skew_ms,
         "createdAt": input.created_at,
         "sharedControl": input.shared_control
     })
@@ -803,7 +843,7 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Json<Value> {
         "connectedSupervisors": connected,
         "supervisorConnected": connected > 0,
         "supervisorConnectedAt": primary.map(|socket| socket.connected_at.as_str()),
-        "lastSupervisorHeartbeatAt": primary.map(|socket| socket.last_heartbeat_at.as_str()),
+        "lastSupervisorSeenAt": primary.map(|socket| socket.last_seen_at.as_str()),
         "supervisorCount": connected
     }))
 }
@@ -1355,11 +1395,13 @@ async fn session(
     Query(query): Query<TokenQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Json<Value> {
-    let conn = state.store.conn.lock().await;
     let token = extract_session_token(&headers, &query);
-    let user = token
-        .as_deref()
-        .and_then(|token| load_user_by_session(&conn, &state.store.session_secret, token));
+    let user = match token.as_deref() {
+        Some(token) => state.store.session(token).await.map(|session| session.user),
+        None => None,
+    };
+    // Read-only: on the read pool.
+    let conn = state.store.read().await;
     Json(match (user, token) {
         (Some(user), Some(token)) => account::session_json(&conn, &user, &state.oauth, &token),
         _ => session_json(&conn, None, &state.oauth),
@@ -2124,7 +2166,7 @@ async fn update_account_password(
 
 async fn list_user_devices(state: &AppState, user_id: &str) -> Vec<Value> {
     let connected = state.sockets.read().await;
-    let conn = state.store.conn.lock().await;
+    let conn = state.store.read().await;
     let mut stmt = conn
         .prepare(
             "SELECT id,owner_user_id,name,created_at,token,token_preview
@@ -2146,13 +2188,14 @@ async fn list_user_devices(state: &AppState, user_id: &str) -> Vec<Value> {
             owner_user_id: &owner,
             name: &name,
             created_at: &created_at,
-            connected: connected.contains_key(&id),
+            connected: state.presence.online(&connected, &id),
             connected_at: connected
                 .get(&id)
                 .map(|socket| socket.connected_at.as_str()),
-            last_heartbeat_at: connected
+            last_seen_at: connected
                 .get(&id)
-                .map(|socket| socket.last_heartbeat_at.as_str()),
+                .map(|socket| socket.last_seen_at.as_str()),
+            clock_skew_ms: connected.get(&id).and_then(|socket| socket.clock_skew_ms),
             token: None,
             token_preview: token_preview.as_deref(),
             shared_control: peer::device_shared_for_control(&conn, &id),
@@ -2169,17 +2212,17 @@ async fn list_user_devices(state: &AppState, user_id: &str) -> Vec<Value> {
 
 /// Devices the user reaches through projects, with whether each is online.
 async fn project_devices(state: &AppState, user_id: &str) -> Vec<Value> {
-    let mut rows = org_access::project_devices(&*state.store.conn.lock().await, user_id);
+    let mut rows = org_access::project_devices(&*state.store.read().await, user_id);
     let sockets = state.sockets.read().await;
-    share_presence::mark_connected(|device| sockets.contains_key(device), &mut rows);
+    share_presence::mark_connected(|device| state.presence.online(&sockets, device), &mut rows);
     rows
 }
 
 /// Devices the user reaches directly through an organization, with whether each is online.
 async fn accessible_org_devices(state: &AppState, user_id: &str) -> Vec<Value> {
-    let mut rows = org_devices::accessible_devices_json(&*state.store.conn.lock().await, user_id);
+    let mut rows = org_devices::accessible_devices_json(&*state.store.read().await, user_id);
     let sockets = state.sockets.read().await;
-    share_presence::mark_connected(|device| sockets.contains_key(device), &mut rows);
+    share_presence::mark_connected(|device| state.presence.online(&sockets, device), &mut rows);
     rows
 }
 
@@ -2188,11 +2231,7 @@ async fn list_devices(
     Query(query): Query<TokenQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let user = {
-        let conn = state.store.conn.lock().await;
-        authenticated_user(&conn, &state.store.session_secret, &headers, &query)
-    };
-    let Some(user) = user else {
+    let Some(user) = authenticate(&state, &headers, &query).await else {
         return unauthorized();
     };
     let devices = list_user_devices(&state, &user.id).await;
@@ -2248,6 +2287,7 @@ fn access_json(access: &EffectiveAccess) -> Value {
 
 fn effective_access(
     conn: &Connection,
+    lineage: &thread_groups::Lineage,
     user_id: &str,
     device_id: &str,
     thread_id: Option<&str>,
@@ -2255,6 +2295,7 @@ fn effective_access(
 ) -> Option<EffectiveAccess> {
     access_rows(
         conn,
+        lineage,
         user_id,
         device_id,
         thread_id,
@@ -2279,6 +2320,7 @@ enum RowState {
 /// check; they give no access, only the reason for a refusal.
 fn pending_access(
     conn: &Connection,
+    lineage: &thread_groups::Lineage,
     user_id: &str,
     device_id: &str,
     thread_id: Option<&str>,
@@ -2286,6 +2328,7 @@ fn pending_access(
 ) -> Option<EffectiveAccess> {
     access_rows(
         conn,
+        lineage,
         user_id,
         device_id,
         thread_id,
@@ -2298,6 +2341,7 @@ fn pending_access(
 /// (docs/account-key-trust.md#invitation-acceptance); only for a refusal.
 fn invitation_access(
     conn: &Connection,
+    lineage: &thread_groups::Lineage,
     user_id: &str,
     device_id: &str,
     thread_id: Option<&str>,
@@ -2305,6 +2349,7 @@ fn invitation_access(
 ) -> Option<EffectiveAccess> {
     access_rows(
         conn,
+        lineage,
         user_id,
         device_id,
         thread_id,
@@ -2315,14 +2360,23 @@ fn invitation_access(
 
 fn access_rows(
     conn: &Connection,
+    lineage: &thread_groups::Lineage,
     user_id: &str,
     device_id: &str,
     thread_id: Option<&str>,
     workspace_id: Option<&str>,
     state: RowState,
 ) -> Option<EffectiveAccess> {
-    access_detail(conn, user_id, device_id, thread_id, workspace_id, state)
-        .map(|(access, _)| access)
+    access_detail(
+        conn,
+        lineage,
+        user_id,
+        device_id,
+        thread_id,
+        workspace_id,
+        state,
+    )
+    .map(|(access, _)| access)
 }
 
 #[derive(Clone, Debug)]
@@ -2353,9 +2407,12 @@ impl AccessVia {
 /// (`org_access::project_rows`); project and org-device rows never wait for a
 /// safety code or an acceptance, so only `Live` lookups read them. The second
 /// value is the project or org-device row the answer's representative came
-/// from, if any, else the first such row that matched.
+/// from, if any, else the first such row that matched. Thread ancestry and
+/// workspaces come from the in-memory `lineage`; each live row's expiry is
+/// noted for a cached answer (`authz`).
 fn access_detail(
     conn: &Connection,
+    lineage: &thread_groups::Lineage,
     user_id: &str,
     device_id: &str,
     thread_id: Option<&str>,
@@ -2377,44 +2434,59 @@ fn access_detail(
     let share = if sandbox {
         None
     } else if let Some(thread_id) = thread_id {
-        conn.query_row(
-            "SELECT id,thread_id,thread_access,workspace_access,workspace_id
+        // A share of the thread or of one of its three nearest ancestors.
+        let mut ancestors = lineage.ancestors(device_id, thread_id).into_iter();
+        let [first, second, third] = [(); 3].map(|_| ancestors.next());
+        conn.prepare_cached(
+            "SELECT id,thread_id,thread_access,workspace_access,workspace_id,expires_at
              FROM relay_shares
-             WHERE target_user_id=?1 AND device_id=?2 AND (thread_id=?3 OR thread_id IN (
-               WITH RECURSIVE ancestors(id,depth) AS (
-                 SELECT parent_thread_id,1 FROM relay_thread_lineage WHERE device_id=?2 AND thread_id=?3
-                 UNION ALL SELECT t.parent_thread_id,a.depth+1 FROM relay_thread_lineage t JOIN ancestors a ON t.thread_id=a.id AND t.device_id=?2 WHERE a.depth<3
-               ) SELECT id FROM ancestors))
+             WHERE target_user_id=?1 AND device_id=?2 AND thread_id IN (?3,?6,?7,?8)
                AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?4)
                AND (CASE WHEN ?5=2 THEN acceptance_state='pending'
                          ELSE pending=?5 AND acceptance_state='accepted' END)
              ORDER BY created_at DESC LIMIT 1",
-            params![user_id, device_id, thread_id, now, state as i64],
-            |row| {
-                Ok(EffectiveAccess {
-                    kind: "shared",
-                    grant_id: None,
-                    share_id: Some(row.get(0)?),
-                    scope: "thread".to_string(),
-                    thread_id: Some(thread_id.to_string()),
-                    thread_access: row.get(2)?,
-                    workspace_access: row.get(3)?,
-                    workspace_id: row.get(4)?,
-                    workspace_scope: Some("selected".to_string()),
-                    workspace_ids: Vec::new(),
-                    can_create_threads: false,
-                    project_id: None,
-                    allow_terminal: false,
-                    own_profile: false,
-                })
-            },
         )
+        .and_then(|mut stmt| {
+            stmt.query_row(
+                params![
+                    user_id,
+                    device_id,
+                    thread_id,
+                    now,
+                    state as i64,
+                    first,
+                    second,
+                    third
+                ],
+                |row| {
+                    if let Some(expires) = row.get::<_, Option<String>>(5)? {
+                        authz::note_expiry_text(&expires);
+                    }
+                    Ok(EffectiveAccess {
+                        kind: "shared",
+                        grant_id: None,
+                        share_id: Some(row.get(0)?),
+                        scope: "thread".to_string(),
+                        thread_id: Some(thread_id.to_string()),
+                        thread_access: row.get(2)?,
+                        workspace_access: row.get(3)?,
+                        workspace_id: row.get(4)?,
+                        workspace_scope: Some("selected".to_string()),
+                        workspace_ids: Vec::new(),
+                        can_create_threads: false,
+                        project_id: None,
+                        allow_terminal: false,
+                        own_profile: false,
+                    })
+                },
+            )
+        })
         .optional()
         .ok()
         .flatten()
     } else if let Some(workspace_id) = workspace_id {
         conn.query_row(
-            "SELECT id,thread_id,thread_access,workspace_access,workspace_id
+            "SELECT id,thread_id,thread_access,workspace_access,workspace_id,expires_at
              FROM relay_shares
              WHERE target_user_id=?1 AND device_id=?2 AND workspace_id=?3
                AND workspace_access<>'none' AND revoked_at IS NULL
@@ -2424,6 +2496,9 @@ fn access_detail(
              ORDER BY created_at DESC LIMIT 1",
             params![user_id, device_id, workspace_id, now, state as i64],
             |row| {
+                if let Some(expires) = row.get::<_, Option<String>>(5)? {
+                    authz::note_expiry_text(&expires);
+                }
                 Ok(EffectiveAccess {
                     kind: "shared",
                     grant_id: None,
@@ -2449,9 +2524,9 @@ fn access_detail(
         None
     };
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT id,scope,thread_id,workspace_id,workspace_scope,workspace_ids,
-                    thread_access,workspace_access,can_create_threads,own_profile
+                    thread_access,workspace_access,can_create_threads,own_profile,expires_at
              FROM relay_access_grants
              WHERE target_user_id=?1 AND device_id=?2 AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at>?3)
@@ -2463,6 +2538,9 @@ fn access_detail(
         .ok()?;
     let rows = stmt
         .query_map(params![user_id, device_id, now, state as i64], |row| {
+            if let Some(expires) = row.get::<_, Option<String>>(10)? {
+                authz::note_expiry_text(&expires);
+            }
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -2480,7 +2558,7 @@ fn access_detail(
     // The device reports which workspace each thread is in; a workspace grant
     // reaches a thread only through that report.
     let thread_workspaces = thread_id
-        .map(|thread| thread_groups::workspaces(conn, device_id, thread))
+        .map(|thread| lineage.workspaces(device_id, thread))
         .unwrap_or_default();
     let mut matching: Vec<(EffectiveAccess, Option<AccessVia>)> = Vec::new();
     for row in rows.flatten().filter(|_| !sandbox) {
@@ -2525,8 +2603,7 @@ fn access_detail(
             .thread_id
             .as_deref()
             .filter(|parent| {
-                thread_id
-                    .is_some_and(|target| thread_groups::contains(conn, device_id, parent, target))
+                thread_id.is_some_and(|target| lineage.contains(device_id, parent, target))
             })
             .map(|parent| vec![parent.to_owned()])
             .unwrap_or_default();
@@ -2729,21 +2806,55 @@ fn org_state_push_request(method: &Method, path: &str, headers: &HeaderMap) -> b
         && grantee_registration_request(method, path, headers)
 }
 
-fn device_request_access(
-    conn: &Connection,
+/// The access a device API request runs with. Only the first steps of
+/// [`device_request_access_with`] apply to most requests, so they read cached
+/// decisions; the rest reads on the read pool.
+async fn device_request_access(
+    store: &RelayStore,
     user: &str,
     device: &str,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
 ) -> Option<EffectiveAccess> {
-    let access = effective_access(
-        conn,
+    let access = store
+        .access(
+            user,
+            device,
+            resource_id_from_path(path, "threads").as_deref(),
+            resource_id_from_path(path, "workspaces").as_deref(),
+        )
+        .await;
+    if access.as_ref().is_some_and(|access| access.kind == "owner") {
+        return access;
+    }
+    if pockymoe_protocol::access::profile_route(path) {
+        return store.profile_access(user, device).await.or(access);
+    }
+    if access.is_some() && !sandboxes::provisioner_route(method.as_str(), path) {
+        return access;
+    }
+    device_request_access_with(
+        &*store.read().await,
         user,
         device,
-        resource_id_from_path(path, "threads").as_deref(),
-        resource_id_from_path(path, "workspaces").as_deref(),
-    );
+        method,
+        path,
+        headers,
+        access,
+    )
+}
+
+/// The rules of [`device_request_access`] after the caller's effective access.
+fn device_request_access_with(
+    conn: &Connection,
+    user: &str,
+    device: &str,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    access: Option<EffectiveAccess>,
+) -> Option<EffectiveAccess> {
     if access.as_ref().is_some_and(|access| access.kind == "owner") {
         return access;
     }
@@ -2836,16 +2947,7 @@ async fn relay_access(
     Query(query): Query<AccessQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let user = {
-        let conn = state.store.conn.lock().await;
-        authenticated_user(
-            &conn,
-            &state.store.session_secret,
-            &headers,
-            &query.token_query(),
-        )
-    };
-    let Some(user) = user else {
+    let Some(user) = authenticate(&state, &headers, &query.token_query()).await else {
         return unauthorized();
     };
     let Some(device_id) = query.device_id.filter(|value| !value.is_empty()) else {
@@ -2855,9 +2957,10 @@ async fn relay_access(
         )
             .into_response();
     };
-    let conn = state.store.conn.lock().await;
+    let conn = state.store.read().await;
     if let Some((access, via)) = access_detail(
         &conn,
+        &state.store.lineage,
         &user.id,
         &device_id,
         query.thread_id.as_deref(),
@@ -2885,6 +2988,7 @@ async fn relay_access(
     }
     if let Some(refusal) = share_verification::refusal(
         &conn,
+        &state.store.lineage,
         &user.id,
         &device_id,
         query.thread_id.as_deref(),
@@ -3031,16 +3135,12 @@ async fn portal(
     Query(query): Query<TokenQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let user = {
-        let conn = state.store.conn.lock().await;
-        authenticated_user(&conn, &state.store.session_secret, &headers, &query)
-    };
-    let Some(user) = user else {
+    let Some(user) = authenticate(&state, &headers, &query).await else {
         return unauthorized();
     };
     let (shared_with_me, shared_by_me, grants_with_me, grants_by_me) = {
         let mut lists = {
-            let conn = state.store.conn.lock().await;
+            let conn = state.store.read().await;
             [
                 relay_shares_for(&conn, "target_user_id", &user.id),
                 relay_shares_for(&conn, "owner_user_id", &user.id),
@@ -3048,11 +3148,12 @@ async fn portal(
                 relay_grants_for(&conn, "owner_user_id", &user.id),
             ]
         };
-        // Presence comes from the live sockets, read after the database lock is
-        // released and only as long as it takes to look up the listed devices.
+        // Presence comes from the live sockets and their last frames (see
+        // `presence`), read after the database lock is released and only as
+        // long as it takes to look up the listed devices.
         let sockets = state.sockets.read().await;
         for list in &mut lists {
-            share_presence::mark_connected(|device| sockets.contains_key(device), list);
+            share_presence::mark_connected(|device| state.presence.online(&sockets, device), list);
         }
         drop(sockets);
         let [incoming, outgoing, incoming_grants, outgoing_grants] = lists;
@@ -3175,7 +3276,8 @@ async fn create_device(
             created_at: &created_at,
             connected: false,
             connected_at: None,
-            last_heartbeat_at: None,
+            last_seen_at: None,
+            clock_skew_ms: None,
             token: Some(&token),
             token_preview: Some(&token_preview),
             shared_control: false,
@@ -3906,11 +4008,10 @@ async fn list_grants(
     Query(query): Query<TokenQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let conn = state.store.conn.lock().await;
-    let Some(owner) = authenticated_user(&conn, &state.store.session_secret, &headers, &query)
-    else {
+    let Some(owner) = authenticate(&state, &headers, &query).await else {
         return unauthorized();
     };
+    let conn = state.store.read().await;
     let mut stmt = conn
         .prepare(
             "SELECT id,target_username,device_id,scope,thread_id,thread_access,created_at
@@ -4099,6 +4200,9 @@ struct PresenceQuery {
     auth: TokenQuery,
     thread_id: Option<String>,
     workspace_id: Option<String>,
+    /// `1` or `true`: the browser went to this device; check it once (shared
+    /// and rate limited, see `presence`) instead of answering from the cache.
+    probe: Option<String>,
 }
 
 async fn device_presence(
@@ -4107,40 +4211,48 @@ async fn device_presence(
     Query(query): Query<PresenceQuery>,
     State(state): State<Arc<AppState>>,
 ) -> Response {
-    let allowed = {
-        let conn = state.store.conn.lock().await;
-        // A share that waits for the safety-code check still shows whether its
-        // device is online.
-        authenticated_user(&conn, &state.store.session_secret, &headers, &query.auth)
-            .and_then(|user| {
-                let (thread, workspace) =
-                    (query.thread_id.as_deref(), query.workspace_id.as_deref());
-                effective_access(&conn, &user.id, &device_id, thread, workspace)
-                    .or_else(|| pending_access(&conn, &user.id, &device_id, thread, workspace))
-            })
-            .is_some()
+    let allowed = match authenticate(&state, &headers, &query.auth).await {
+        None => false,
+        Some(user) => {
+            let (thread, workspace) = (query.thread_id.as_deref(), query.workspace_id.as_deref());
+            state
+                .store
+                .access(&user.id, &device_id, thread, workspace)
+                .await
+                .is_some()
+                // A share that waits for the safety-code check still shows
+                // whether its device is online.
+                || pending_access(
+                    &*state.store.read().await,
+                    &state.store.lineage,
+                    &user.id,
+                    &device_id,
+                    thread,
+                    workspace,
+                )
+                .is_some()
+        }
     };
     if !allowed {
         return unauthorized();
     }
-    // A presence probe never drops the tunnel. Only return reachability,
-    // including to thread-only guests.
-    let response = forward_device_with_timeout(
-        state,
-        device_id,
-        "GET".into(),
-        "/healthz".into(),
-        None,
-        None,
-        json!({}),
-        Duration::from_secs(5),
-    )
-    .await;
+    // Only reachability, including to thread-only guests; reading it never
+    // reaches the device, and a probe never drops the tunnel.
+    let force = matches!(query.probe.as_deref(), Some("1" | "true"));
+    let probed = if force {
+        presence::probe(&state, &device_id).await
+    } else {
+        None
+    };
+    let connected = match probed {
+        Some(connected) => connected,
+        None => state
+            .presence
+            .online(&*state.sockets.read().await, &device_id),
+    };
     (
         [("cache-control", "no-store")],
-        Json(json!({
-            "connected": response.status().is_success()
-        })),
+        Json(json!({ "connected": connected, "probed": probed.is_some() })),
     )
         .into_response()
 }
@@ -4151,11 +4263,13 @@ async fn device_healthz(
     Query(query): Query<TokenQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let allowed = {
-        let conn = state.store.conn.lock().await;
-        authenticated_user(&conn, &state.store.session_secret, &headers, &query)
-            .and_then(|user| effective_access(&conn, &user.id, &device_id, None, None))
-            .is_some()
+    let allowed = match authenticate(&state, &headers, &query).await {
+        Some(user) => state
+            .store
+            .access(&user.id, &device_id, None, None)
+            .await
+            .is_some(),
+        None => false,
     };
     if !allowed {
         return unauthorized();
@@ -4200,17 +4314,23 @@ async fn device_api(
 ) -> impl IntoResponse {
     let path = relay_api_target_path(&rest, &uri);
     let (user_id, username, access) = {
-        let conn = state.store.conn.lock().await;
-        let Some(user) = authenticated_user(&conn, &state.store.session_secret, &headers, &query)
-        else {
+        let Some(user) = authenticate(&state, &headers, &query).await else {
             return unauthorized();
         };
-        match device_request_access(&conn, &user.id, &device_id, &method, &path, &headers) {
+        match device_request_access(&state.store, &user.id, &device_id, &method, &path, &headers)
+            .await
+        {
             Some(access) => (user.id, user.username, access),
             // Shared access that waits for the owner's safety-code check says so.
             None => {
-                return share_verification::path_refusal(&conn, &user.id, &device_id, &path)
-                    .unwrap_or_else(unauthorized)
+                return share_verification::path_refusal(
+                    &*state.store.read().await,
+                    &state.store.lineage,
+                    &user.id,
+                    &device_id,
+                    &path,
+                )
+                .unwrap_or_else(unauthorized)
             }
         }
     };
@@ -4286,8 +4406,11 @@ async fn relay_api_compat(
     let path = relay_api_target_path(&rest, &uri);
     let mut connected_device_ids: Vec<String> =
         state.sockets.read().await.keys().cloned().collect();
-    {
-        let conn = state.store.conn.lock().await;
+    let Some(user) = authenticate(&state, &headers, &query).await else {
+        return unauthorized();
+    };
+    let resolved = {
+        let conn = state.store.read().await;
         if let Ok(mut stmt) = conn.prepare("SELECT id FROM relay_devices ORDER BY created_at") {
             if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
                 for id in rows.flatten() {
@@ -4297,24 +4420,25 @@ async fn relay_api_compat(
                 }
             }
         };
-    }
-    let resolved = {
-        let conn = state.store.conn.lock().await;
-        let Some(user) = authenticated_user(&conn, &state.store.session_secret, &headers, &query)
-        else {
-            return unauthorized();
-        };
+        // Every device, so not through the cache.
         connected_device_ids.iter().find_map(|device_id| {
-            device_request_access(&conn, &user.id, device_id, &method, &path, &headers).map(
-                |access| {
+            let access = effective_access(
+                &conn,
+                &state.store.lineage,
+                &user.id,
+                device_id,
+                resource_id_from_path(&path, "threads").as_deref(),
+                resource_id_from_path(&path, "workspaces").as_deref(),
+            );
+            device_request_access_with(&conn, &user.id, device_id, &method, &path, &headers, access)
+                .map(|access| {
                     (
                         device_id.clone(),
                         user.id.clone(),
                         user.username.clone(),
                         access,
                     )
-                },
-            )
+                })
         })
     };
     let Some((device_id, user_id, username, access)) = resolved else {
@@ -4725,11 +4849,10 @@ async fn list_shares(
     Query(query): Query<TokenQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let conn = state.store.conn.lock().await;
-    let Some(owner) = authenticated_user(&conn, &state.store.session_secret, &headers, &query)
-    else {
+    let Some(owner) = authenticate(&state, &headers, &query).await else {
         return unauthorized();
     };
+    let conn = state.store.read().await;
     let mut stmt = conn
         .prepare(
             "SELECT id,target_username,device_id,thread_id,thread_access,created_at
@@ -4839,7 +4962,8 @@ async fn handle_supervisor_with_timeout(
             tx,
             connection_id,
             connected_at: connected_at.clone(),
-            last_heartbeat_at: connected_at.clone(),
+            last_seen_at: connected_at.clone(),
+            clock_skew_ms: None,
         },
     );
     if let Some(previous) = replaced {
@@ -4847,6 +4971,8 @@ async fn handle_supervisor_with_timeout(
             .metrics
             .disconnected(previous.connection_id, metrics::EndReason::Replaced);
     }
+    // Presence reads this connection's last frame; see `presence`.
+    let last_frame = state.presence.connected(&device_id, connection_id);
     state.metrics.connected(&device_id, connection_id);
     let device_name = peer::device_name(&state, &device_id).await;
     let owner_name = peer::owner_name(&state, &device_id).await;
@@ -4925,8 +5051,10 @@ async fn handle_supervisor_with_timeout(
     // and the stand-down of an org it stopped provisioning for meanwhile.
     sandboxes::schedule_device_tokens(&state, &device_id);
     sandboxes::resend_stand_down(&state, &*state.store.conn.lock().await, &device_id);
-    // A device reports `capabilities` in the first heartbeat of a connection.
-    let mut capabilities_recorded = false;
+    // What this connection applied of the device's state frames; a device
+    // reports `capabilities` in the first heartbeat of a connection.
+    let mut device_state =
+        heartbeat::TunnelState::new(heartbeat::LIVENESS_REFRESH.min(receive_timeout / 4));
     let mut last_received = tokio::time::Instant::now();
     // Why the connection ended. Removal by someone else (replaced, deleted,
     // token changed, admin) is recorded where it happens; recording another
@@ -4942,6 +5070,16 @@ async fn handle_supervisor_with_timeout(
             }
             incoming = stream.next() => {
                 last_received = tokio::time::Instant::now();
+                // Any frame, a ping included, shows the device is alive; a
+                // device sends state frames only when something changed. The
+                // presence clock is read for online state; `seen` refreshes the
+                // stored last-seen time at most every few seconds.
+                if matches!(incoming, Some(Ok(_))) {
+                    last_frame.touch();
+                    if let (Some(frame), Some(tx)) = (device_state.seen(&state, &device_id, connection_id).await, ack.upgrade()) {
+                        let _ = tx.try_send(frame);
+                    }
+                }
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if !state.sockets.read().await.get(&device_id).is_some_and(|socket|socket.connection_id==connection_id) {break;}
@@ -4998,24 +5136,7 @@ async fn handle_supervisor_with_timeout(
                                     upstream_catalog::directory(&state,&device_id,connection_id,msg).await;
                                 }
                                 Some("relay.heartbeat") => {
-                                    if !capabilities_recorded {
-                                        capabilities_recorded = true;
-                                        org_access::record_capabilities(&state, &device_id, &msg["capabilities"]).await;
-                                    }
-                                    state.store.persist_heartbeat(&device_id, &msg).await;
-                                    if msg.get("sandboxStatus").is_some_and(Value::is_object) {
-                                        sandboxes::record_status(&state, &device_id, &msg["sandboxStatus"]).await;
-                                    }
-                                    preview::update(&state, &device_id, connection_id, &msg["portMappings"], msg["previewStreamLimit"].as_u64());
-                                    // Display relay receipt time; a sleeping or clock-skewed
-                                    // device cannot extend its own online lease.
-                                    let timestamp = now_rfc3339();
-                                    let mut sockets = state.sockets.write().await;
-                                    if let Some(socket) = sockets.get_mut(&device_id) {
-                                        if socket.connection_id == connection_id {
-                                            socket.last_heartbeat_at = timestamp;
-                                        }
-                                    }
+                                    device_state.apply(&state, &device_id, connection_id, &msg).await;
                                 }
                                 Some("relay.org-state.request") => {
                                     // A device that installed an attachment asks for its org's state.
@@ -5033,7 +5154,9 @@ async fn handle_supervisor_with_timeout(
                                     preview::refused(&state, &device_id, connection_id, &msg);
                                 }
                                 Some("relay.notification") => {
-                                    let result = notifications::accept(&*state.store.conn.lock().await, &device_id, &msg["payload"]);
+                                    // The frame's own time first: the notice's time is corrected with it.
+                                    device_state.observe_clock(&state, &device_id, connection_id, &msg).await;
+                                    let result = notifications::accept(&*state.store.conn.lock().await, &device_id, &msg["payload"], device_state.clock());
                                     if let (Ok(turn_id), Some(tx)) = (result, ack.upgrade()) {
                                         let _ = tx.try_send(json!({"type":"relay.notification.ack","turnId":turn_id}).to_string());
                                     }
@@ -5087,6 +5210,8 @@ async fn remove_supervisor_connection(state: &AppState, device_id: &str, connect
         sockets.remove(device_id);
     }
     drop(sockets);
+    // After the socket: a socket without a clock would read as fresh.
+    state.presence.disconnected(device_id, connection_id);
     state.clients.write().await.retain(|_, client| {
         client.device_id != device_id || client.supervisor_connection_id != connection_id
     });
@@ -5126,35 +5251,19 @@ async fn client_ws(
     Query(query): Query<ClientWsQuery>,
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
-    let user_and_access = {
-        let conn = state.store.conn.lock().await;
-        authenticated_user(
-            &conn,
-            &state.store.session_secret,
-            &headers,
-            &query.token_query(),
-        )
-        .and_then(|user| {
-            let access = effective_access(
-                &conn,
-                &user.id,
-                &device_id,
-                query.thread_id.as_deref(),
-                None,
-            )
-            // A device-wide socket for the sign-in terminal of the caller's
-            // own profile (docs/device-profiles.md#sign-in-terminal).
-            .or_else(|| {
-                query
-                    .thread_id
-                    .is_none()
-                    .then(|| profile_access(&conn, &user.id, &device_id))
-                    .flatten()
-            })?;
-            Some((user, access))
-        })
+    let Some(user) = authenticate(&state, &headers, &query.token_query()).await else {
+        return unauthorized();
     };
-    let Some((user, access)) = user_and_access else {
+    let mut access = state
+        .store
+        .access(&user.id, &device_id, query.thread_id.as_deref(), None)
+        .await;
+    // A device-wide socket for the sign-in terminal of the caller's own
+    // profile (docs/device-profiles.md#sign-in-terminal).
+    if access.is_none() && query.thread_id.is_none() {
+        access = state.store.profile_access(&user.id, &device_id).await;
+    }
+    let Some(access) = access else {
         return unauthorized();
     };
     if !state.sockets.read().await.contains_key(&device_id) {
@@ -5190,33 +5299,32 @@ async fn client_ws_compat(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let mut device_ids: Vec<String> = state.sockets.read().await.keys().cloned().collect();
-    {
-        let conn = state.store.conn.lock().await;
-        if let Ok(mut stmt) = conn.prepare("SELECT id FROM relay_devices ORDER BY created_at") {
-            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
-                for id in rows.flatten() {
-                    if !device_ids.contains(&id) {
-                        device_ids.push(id);
+    let resolved = match authenticate(&state, &headers, &query.token_query()).await {
+        None => None,
+        Some(user) => {
+            let conn = state.store.read().await;
+            if let Ok(mut stmt) = conn.prepare("SELECT id FROM relay_devices ORDER BY created_at") {
+                if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                    for id in rows.flatten() {
+                        if !device_ids.contains(&id) {
+                            device_ids.push(id);
+                        }
                     }
                 }
-            }
-        };
-    }
-    let resolved = {
-        let conn = state.store.conn.lock().await;
-        authenticated_user(
-            &conn,
-            &state.store.session_secret,
-            &headers,
-            &query.token_query(),
-        )
-        .and_then(|user| {
+            };
+            // Every device, so not through the cache.
             device_ids.iter().find_map(|device_id| {
-                let access =
-                    effective_access(&conn, &user.id, device_id, query.thread_id.as_deref(), None)?;
+                let access = effective_access(
+                    &conn,
+                    &state.store.lineage,
+                    &user.id,
+                    device_id,
+                    query.thread_id.as_deref(),
+                    None,
+                )?;
                 Some((device_id.clone(), user.clone(), access))
             })
-        })
+        }
     };
     let Some((device_id, user, access)) = resolved else {
         return unauthorized();
@@ -5235,33 +5343,6 @@ async fn client_ws_compat(
         )
     })
     .into_response()
-}
-
-/// The access a client socket's message or event is checked with: the
-/// caller's effective access, or for a terminal message or event it does not
-/// allow, the grant that gives the caller their own profile. That reaches
-/// only the profile's sign-in terminal, which the device checks per terminal
-/// (`profile_shell_allowed`).
-fn socket_access(
-    conn: &Connection,
-    user: &str,
-    device: &str,
-    thread: Option<&str>,
-    terminal: bool,
-) -> Option<EffectiveAccess> {
-    let access = effective_access(conn, user, device, thread, None);
-    if !terminal {
-        return access;
-    }
-    match access {
-        Some(access)
-            if access.kind == "owner"
-                || (access.allow_terminal && access.thread_access == "control") =>
-        {
-            Some(access)
-        }
-        other => profile_access(conn, user, device).or(other),
-    }
 }
 
 /// Terminal messages that reach a socket only through `ownProfile` (not the
@@ -5372,10 +5453,12 @@ async fn handle_client_socket(
         tokio::select! {
             _ = auth_tick.tick() => {
                 device_filters = None;
-                let conn = state.store.conn.lock().await;
-                if load_user_by_session(&conn, &state.store.session_secret, &session_token).is_none()
-                    || (effective_access(&conn, &user_id, &device_id, thread_id.as_deref(), None).is_none()
-                        && (thread_id.is_some() || profile_access(&conn, &user_id, &device_id).is_none())) { break; }
+                // Cached decisions: this reads the store only after a change
+                // that can alter them (`authz`), and closes an idle socket
+                // whose access ended.
+                if state.store.session(&session_token).await.is_none()
+                    || (state.store.access(&user_id, &device_id, thread_id.as_deref(), None).await.is_none()
+                        && (thread_id.is_some() || state.store.profile_access(&user_id, &device_id).await.is_none())) { break; }
             }
             incoming = stream.next() => {
                 match incoming {
@@ -5385,17 +5468,18 @@ async fn handle_client_socket(
                         if thread_id.as_deref().zip(message_thread).is_some_and(|(a,b)| a != b) { break; }
                         let kind = payload.get("type").and_then(Value::as_str).unwrap_or_default();
                         if !pockymoe_protocol::access::client_message_allowed(&owner_access(), kind) { break; }
-                        let fresh_access = {
-                            let conn = state.store.conn.lock().await;
-                            if load_user_by_session(&conn, &state.store.session_secret, &session_token).is_none() { break; }
-                            socket_access(
-                                &conn,
+                        // Checked on every message, from cached decisions
+                        // that a revocation invalidates at once (`authz`).
+                        if state.store.session(&session_token).await.is_none() { break; }
+                        let fresh_access = state
+                            .store
+                            .socket_access(
                                 &user_id,
                                 &device_id,
                                 thread_id.as_deref().or(message_thread),
                                 kind.starts_with("shell."),
                             )
-                        };
+                            .await;
                         let Some(fresh_access) = fresh_access else {
                             break;
                         };
@@ -5466,8 +5550,7 @@ async fn handle_client_socket(
             outgoing = rx.recv() => {
                 match outgoing {
                     Some(text) => {
-                        let valid = { let conn = state.store.conn.lock().await;
-                            load_user_by_session(&conn, &state.store.session_secret, &session_token).is_some() };
+                        let valid = state.store.session(&session_token).await.is_some();
                         if !valid || !matches!(tokio::time::timeout(Duration::from_secs(10),sink.send(Message::Text(text.into()))).await,Ok(Ok(()))) {
                             break;
                         }
@@ -5566,19 +5649,19 @@ async fn forward_server_message_to_client(
     let attached = attached_shell
         .as_deref()
         .is_some_and(|shell| payload.get("shellId").and_then(Value::as_str) == Some(shell));
+    // Every event, from cached decisions (`authz`).
     let (authorized, terminal_ok) = {
-        let conn = state.store.conn.lock().await;
-        let access = socket_access(
-            &conn,
-            &user_id,
-            device_id,
-            configured_thread.as_deref().or(event_thread),
-            terminal,
-        );
+        let access = state
+            .store
+            .socket_access(
+                &user_id,
+                device_id,
+                configured_thread.as_deref().or(event_thread),
+                terminal,
+            )
+            .await;
         (
-            access.is_some()
-                && load_user_by_session(&conn, &state.store.session_secret, &session_token)
-                    .is_some(),
+            access.is_some() && state.store.session(&session_token).await.is_some(),
             access.is_some_and(|access| {
                 access.kind == "owner"
                     || (access.allow_terminal && access.thread_access == "control")
@@ -5850,7 +5933,8 @@ mod tests {
                     tx,
                     connection_id: Uuid::new_v4(),
                     connected_at: "now".into(),
-                    last_heartbeat_at: "now".into(),
+                    last_seen_at: "now".into(),
+                    clock_skew_ms: None,
                 },
             );
             let request_state = state.clone();
@@ -5925,6 +6009,7 @@ mod tests {
                 preview: preview::Hub::default(),
                 admin: admin::AdminState::default(),
                 metrics: metrics::Metrics::default(),
+                presence: presence::Presence::default(),
             }),
             data_dir,
         )
@@ -5954,7 +6039,8 @@ mod tests {
                 tx,
                 connection_id,
                 connected_at: "2026-01-01T00:00:00Z".to_string(),
-                last_heartbeat_at: "2026-01-01T00:00:00Z".to_string(),
+                last_seen_at: "2026-01-01T00:00:00Z".to_string(),
+                clock_skew_ms: None,
             },
             rx,
         )
@@ -6041,7 +6127,7 @@ mod tests {
         let (connection_id, tx) = {
             let sockets = state.sockets.read().await;
             let device = sockets.get("device").unwrap();
-            assert!(!device.last_heartbeat_at.starts_with("2999"));
+            assert!(!device.last_seen_at.starts_with("2999"));
             (device.connection_id, device.tx.clone())
         };
         state

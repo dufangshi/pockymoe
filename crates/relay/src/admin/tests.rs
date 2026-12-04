@@ -42,7 +42,8 @@ async fn legacy_summary_reports_tunnel_times_lineage_and_no_thread_titles() {
             tx,
             connection_id: Uuid::new_v4(),
             connected_at: "2026-01-04T00:00:00Z".into(),
-            last_heartbeat_at: "2026-01-04T00:01:00Z".into(),
+            last_seen_at: "2026-01-04T00:01:00Z".into(),
+            clock_skew_ms: None,
         },
     );
     let value = body(
@@ -57,7 +58,7 @@ async fn legacy_summary_reports_tunnel_times_lineage_and_no_thread_titles() {
     .await;
     let device = &value["devices"][0];
     assert_eq!(device["connectedAt"], "2026-01-04T00:00:00Z");
-    assert_eq!(device["lastHeartbeatAt"], "2026-01-04T00:01:00Z");
+    assert_eq!(device["lastSeenAt"], "2026-01-04T00:01:00Z");
     assert_eq!(device["threadCount"], 3);
     assert_eq!(device["agentThreadCount"], 1);
     assert_eq!(device["workspaceCount"], 2);
@@ -322,7 +323,8 @@ impl Console {
                 tx,
                 connection_id: Uuid::new_v4(),
                 connected_at: ago(3),
-                last_heartbeat_at: ago(0),
+                last_seen_at: ago(0),
+                clock_skew_ms: None,
             },
         );
     }
@@ -551,6 +553,7 @@ async fn shares_list_every_scope_and_admin_revocation_stops_relay_access() {
     assert_eq!(list["usage"]["days"].as_array().unwrap().len(), 7);
     assert!(effective_access(
         &*console.state.store.conn.lock().await,
+        &console.state.store.lineage,
         "bob",
         "d-alice-1",
         None,
@@ -1088,7 +1091,8 @@ async fn replaced_and_flapping_tunnels_are_recorded_and_flagged() {
                 tx,
                 connection_id: connection,
                 connected_at: ago(0),
-                last_heartbeat_at: ago(0),
+                last_seen_at: ago(0),
+                clock_skew_ms: None,
             },
         ) {
             state

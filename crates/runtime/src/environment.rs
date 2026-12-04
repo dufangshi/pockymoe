@@ -89,6 +89,12 @@ impl EnvironmentManager {
         }
     }
 
+    /// Deletes Host guardian receipts that no longer prove anything (see
+    /// `host_process::prune_receipts`). Returns how many were removed.
+    pub fn prune_host_receipts(&self) -> anyhow::Result<usize> {
+        crate::execution::host_process::prune_receipts(&self.directory.join("host-processes"))
+    }
+
     pub fn new(database_path: &Path) -> Self {
         let mut name = database_path.as_os_str().to_os_string();
         name.push(".environments");

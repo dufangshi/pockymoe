@@ -58,6 +58,8 @@ impl Supervisor {
 
     /// Call only after the inbound transaction commits; wakes existing inbox waits.
     pub fn host_inbox_committed(&self, thread: &str) {
+        // The mail may fire a mail wake.
+        self.notify_interaction();
         self.bus.emit(ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
             thread_id: thread.into(),

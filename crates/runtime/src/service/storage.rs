@@ -188,8 +188,9 @@ impl Supervisor {
         Ok(saved)
     }
 
-    /// Hourly pass: first the one-time input deduplication, then the saved
-    /// automatic cleanup. The first one runs a few minutes after start.
+    /// Hourly pass: first the one-time input deduplication, then database
+    /// maintenance, abandoned Codex trace folders and the saved automatic
+    /// cleanup. The first one runs a few minutes after start.
     pub fn spawn_storage_retention(self: &Arc<Self>) {
         if self.storage.started.swap(true, Ordering::SeqCst) {
             return;
@@ -209,6 +210,13 @@ impl Supervisor {
                 if let Err(error) = state.maintain_database().await {
                     tracing::warn!(%error, "database maintenance failed");
                 }
+                // Codex trace folders whose process ended without removing
+                // them (docs/context-inspection.md).
+                let traces = state.context_inspection.root.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::context_inspection::sweep_traces(&traces)
+                })
+                .await;
                 state.start_saved_cleanup();
                 drop(state);
                 tokio::time::sleep(RETENTION_INTERVAL).await;
@@ -221,6 +229,11 @@ impl Supervisor {
         let state = self.clone();
         tokio::task::spawn_blocking(move || state.db.with(maintenance::migrate_history_index))
             .await??;
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            state.db.with(maintenance::purge_retired_plugin_settings)
+        })
+        .await??;
         loop {
             let state = self.clone();
             let done = tokio::task::spawn_blocking(move || {
@@ -247,6 +260,31 @@ impl Supervisor {
             }
             tokio::time::sleep(PRUNE_PAUSE).await;
         }
+        // Context steps of threads that are gone (an older version, or a
+        // deletion that missed them). A file changed in the last hour stays.
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let exists = |thread: &str| {
+                state
+                    .db
+                    .with(|c| {
+                        Ok(
+                            c.query_row("SELECT 1 FROM threads WHERE id=?1", [thread], |_| Ok(()))
+                                .optional()?
+                                .is_some(),
+                        )
+                    })
+                    // Keep what cannot be checked.
+                    .unwrap_or(true)
+            };
+            let removed = state
+                .context_steps
+                .prune_orphans(exists, Duration::from_secs(3600));
+            if removed > 0 {
+                tracing::info!(removed, "removed context steps of deleted threads");
+            }
+        })
+        .await?;
         let path = self.database_path()?;
         tokio::task::spawn_blocking(move || side_checkpoint(&path)).await??;
         // Admission uses this gate too. Recheck idle under the database lock;

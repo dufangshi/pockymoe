@@ -6,8 +6,10 @@ import { plainSummary, summarizeThread, unread } from './types';
 import { buildActivityItems, buildActivitySnapshot } from './activity';
 vi.mock('../../lib/api', () => ({ connectSupervisorEvents: vi.fn(), deviceRequest: vi.fn(), fetchRelayPortal: vi.fn(), request: vi.fn() }));
 const thread = (id: string, patch: Partial<ThreadDto> = {}): ThreadDto => ({ id, workspaceId: 'w', title: id, provider: 'codex', model: 'gpt', status: 'idle', isPinned: false, createdAt: '2026-10-01T00:00:00Z', updatedAt: '2026-10-30T00:00:00Z', lastTurnStartedAt: null, lastTurnCompletedAt: null, activeTurnId: null, summaryText: null, lastError: null, ...patch } as ThreadDto);
-function setup(listed: { ids: string[] } = { ids: ['a', 'b'] }) {
+function setup(listed: { ids: string[] } = { ids: ['a', 'b'] }, options: ConstructorParameters<typeof DesktopIndexStore>[2] = {}) {
   const sockets: WebSocket[] = [];
+  const socketDevices: string[] = [];
+  const online = new Map<string, boolean>();
   const get = vi.fn(async (_device: string, path: string) => {
     if (path === 'api/workspaces') return [{ id: 'w', label: 'Project', createdAt: '', lastOpenedAt: null, isFavorite: false, hostId: 'h', absPath: '/project' } satisfies WorkspaceDto];
     if (path.startsWith('api/threads?')) return [thread('same')];
@@ -15,12 +17,16 @@ function setup(listed: { ids: string[] } = { ids: ['a', 'b'] }) {
     if (path.startsWith('api/threads/')) return { thread: thread('same'), turns: [], pendingRequests: [{ id: 'input', kind: 'requestUserInput', title: 'Choose a path', createdAt: '2026-11-01T00:00:00Z' }] } as unknown as ThreadDetailDto;
     return {};
   });
+  const probe = vi.fn(async (id: string) => ({ connected: online.get(id) ?? true }));
+  const portal = vi.fn(async () => ({ devices: listed.ids.map(id => ({ id, ownerUserId: 'account', name: id, connected: online.get(id) ?? true, lastSeenAt: null })) }) as RelayPortalSummaryDto);
   const io = {
-    portal: async () => ({ devices: listed.ids.map(id => ({ id, ownerUserId: 'account', name: id, connected: true, lastHeartbeatAt: null })) }) as RelayPortalSummaryDto,
-    get, presence: async () => ({ connected: true }), socket: () => { const socket = Object.assign(new EventTarget(), { close: vi.fn(), readyState: WebSocket.CONNECTING }) as unknown as WebSocket; sockets.push(socket); return socket; },
-  } as unknown as DesktopDataAdapter;
-  return { store: new DesktopIndexStore('account', io), get, sockets };
+    portal, get, probe,
+    socket: (deviceId: string) => { const socket = Object.assign(new EventTarget(), { close: vi.fn(), send: vi.fn(), readyState: WebSocket.CONNECTING }) as unknown as WebSocket; sockets.push(socket); socketDevices.push(deviceId); return socket; },
+  };
+  return { store: new DesktopIndexStore('account', io as unknown as DesktopDataAdapter, options), get, sockets, socketDevices, probe, portal, online };
 }
+const closed = (socket: WebSocket) => vi.mocked(socket.close).mock.calls.length > 0;
+const open = (sockets: WebSocket[], devices: string[]) => devices.filter((_, index) => !closed(sockets[index]!)).sort();
 afterEach(() => vi.useRealTimers());
 describe('desktop cached index', () => {
   it('keeps native summaries plain, bounded and free of recognizable credentials', () => {
@@ -134,4 +140,89 @@ it('keeps snapshot durations in milliseconds even beyond an hour', () => {
   const row = summarizeThread('a', thread('long', { status: 'idle', lastTurnStartedAt: started, lastTurnCompletedAt: completed }));
   const index = { accountId: 'account', devices: [], workspaces: [], threads: [{ ...row, firstIndexedCompletedAt: null }] } as unknown as import('./types').DesktopIndex;
   expect(buildActivitySnapshot(index, null, false).items[0]?.durationMs).toBe(5_170_000);
+});
+
+describe('presence and live sockets', () => {
+  it('reads presence from the portal without asking any device', async () => {
+    const { store, probe, online } = setup();
+    online.set('b', false);
+    await store.refresh();
+    expect(probe).not.toHaveBeenCalled();
+    expect(store.getSnapshot().devices.map(row => `${row.id}:${row.connected}`)).toEqual(['a:true', 'b:false']);
+    store.stop();
+  });
+  it('checks a device for real only when asked, and follows the answer', async () => {
+    const { store, probe, online, sockets, socketDevices } = setup();
+    await store.refresh();
+    online.set('b', false);
+    expect(await store.probeDevice('b')).toBe(false);
+    expect(probe).toHaveBeenCalledTimes(1);
+    expect(store.getSnapshot().devices.find(row => row.id === 'b')?.connected).toBe(false);
+    expect(open(sockets, socketDevices)).toEqual(['a']);
+    online.set('b', true);
+    expect(await store.probeDevice('b')).toBe(true);
+    expect(open(sockets, socketDevices)).toEqual(['a', 'b']);
+    // A device the account does not list is not asked.
+    expect(await store.probeDevice('unknown')).toBe(false);
+    expect(probe).toHaveBeenCalledTimes(2);
+    store.stop();
+  });
+  it('keeps sockets only for focused devices in a browser, and for all of them while the map shows', async () => {
+    vi.useFakeTimers();
+    const { store, sockets, socketDevices } = setup({ ids: ['a', 'b', 'c'] }, { liveDevices: 'focused' });
+    await store.refresh();
+    expect(sockets).toHaveLength(0);
+    const release = store.focusDevices(['b']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(open(sockets, socketDevices)).toEqual(['b']);
+    // A release followed by the same focus in one render keeps the socket.
+    release(); const again = store.focusDevices(['b']);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(1); expect(open(sockets, socketDevices)).toEqual(['b']);
+    store.setMapVisible(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(open(sockets, socketDevices)).toEqual(['a', 'b', 'c']);
+    store.setMapVisible(false); again();
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(open(sockets, socketDevices)).toEqual(['a', 'b', 'c']);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(open(sockets, socketDevices)).toEqual([]);
+    // Nothing reopens them, not even the list refresh.
+    sockets.forEach(socket => socket.dispatchEvent(new Event('close')));
+    await store.refresh(); await vi.advanceTimersByTimeAsync(20_000);
+    expect(sockets).toHaveLength(3);
+    // A focused device whose socket drops reconnects.
+    store.focusDevices(['a']); await vi.advanceTimersByTimeAsync(0);
+    expect(sockets).toHaveLength(4);
+    sockets[3]!.close(); sockets[3]!.dispatchEvent(new Event('close'));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(open(sockets, socketDevices)).toEqual(['a']); expect(sockets).toHaveLength(5);
+    store.stop();
+  });
+  it('keeps every online device live for the desktop and mobile hosts', async () => {
+    const { store, sockets, socketDevices } = setup({ ids: ['a', 'b'] });
+    await store.refresh();
+    expect(open(sockets, socketDevices)).toEqual(['a', 'b']);
+    store.stop();
+  });
+  it('pings open sockets every 15 s, not every 2 s', async () => {
+    vi.useFakeTimers();
+    const { store, sockets } = setup({ ids: ['a'] });
+    store.start(); await vi.advanceTimersByTimeAsync(0);
+    const socket = sockets[0]!;
+    Object.assign(socket, { readyState: WebSocket.OPEN });
+    socket.dispatchEvent(new Event('open'));
+    const pings = () => vi.mocked(socket.send).mock.calls.filter(([data]) => String(data).includes('supervisor.ping')).length;
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(pings()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(pings()).toBe(1);
+    // Answered pings keep the socket; it is replaced only after three unanswered ones.
+    socket.dispatchEvent(new MessageEvent('message', { data: '{}' }));
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(closed(socket)).toBe(false);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(closed(socket)).toBe(true);
+    store.stop();
+  });
 });

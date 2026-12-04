@@ -13,6 +13,7 @@ import { useDeviceProtection } from '../lib/useDeviceProtection';
 import { DeviceManagement, DeviceStatusLine } from './DeviceManagement';
 import { UnprotectedDevicesButton } from '../desktop/devices/DevicesNavigation';
 import { protectDevices, deviceProtectionProgress } from '../lib/remoteDeviceProtection';
+import { SHARING_CHANGED_EVENT } from '../lib/sharePending';
 
 vi.mock('../lib/api', () => ({
   ApiError: class extends Error {
@@ -32,7 +33,6 @@ vi.mock('../lib/signedSharing', () => ({ sharingEditInput: vi.fn() }));
 vi.mock('../lib/relaySecurity', async (original) => ({ ...await original<object>(), securityRequest: vi.fn() }));
 vi.mock('../lib/relayTransport', () => ({ getTransportStatus: vi.fn() }));
 vi.mock('../lib/relayOrigin', () => ({ relayOrigin: () => 'https://relay.test' }));
-vi.mock('../lib/useDevicePresence', () => ({ useDevicePresence: (portal: unknown) => portal }));
 vi.mock('../lib/useDeviceProtection', () => ({ useDeviceProtection: vi.fn(() => 'not-protected'), protectionLabel: () => 'devices.notProtected' }));
 vi.mock('./DeviceBindingPanel', () => ({ DeviceBindingPanel: () => null }));
 // The Supervisor block of a device's settings has its own test (RuntimeManagement.test.tsx).
@@ -50,7 +50,7 @@ vi.mock('./SignedShareDetails', () => ({ SignedShareDetails: () => null, OrphanD
 const device: RelayDeviceDto = {
   id: 'test-device', ownerUserId: 'test-user', name: 'Test laptop', token: null,
   tokenPreview: 'preview', connected: false, connectedAt: null,
-  lastHeartbeatAt: null, createdAt: '2026-01-01T00:00:00Z',
+  lastSeenAt: null, createdAt: '2026-01-01T00:00:00Z',
 };
 const binding = {
   deviceId: device.id, userId: 'test-user', accountKeyId: 'test-account-key-id',
@@ -223,6 +223,24 @@ it('keeps the local command accessible for a pending enrollment on the device pa
   expect(screen.getByRole('dialog', {name:'Protect this device'})).toBeVisible();
 });
 
+it('says on the device page that its clock is off, ahead or behind, only while it is online', async () => {
+  const online = { ...device, connected: true, clockSkewMs: 5 * 60_000 };
+  const view = render(<MemoryRouter><DeviceStatusLine device={online} portal={null} isolated={false} /></MemoryRouter>);
+  fireEvent.click(screen.getByRole('button', { name: 'Clock off by 5 minutes' }));
+  expect(screen.getByRole('dialog', { name: 'Clock off by 5 minutes' })).toHaveTextContent('It is 5 minutes ahead of the relay.');
+  // The window is open: the mark closes it.
+  view.rerender(<MemoryRouter><DeviceStatusLine device={{ ...online, clockSkewMs: -3 * 3600_000 }} portal={null} isolated={false} /></MemoryRouter>);
+  fireEvent.click(screen.getByRole('button', { name: 'Clock off by 3 hours' }));
+  expect(screen.queryByRole('dialog')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Clock off by 3 hours' }));
+  expect(screen.getByRole('dialog', { name: 'Clock off by 3 hours' })).toHaveTextContent('It is 3 hours behind the relay.');
+  const { clockSkewMs: _, ...withoutSkew } = online;
+  for (const quiet of [{ ...online, clockSkewMs: null }, withoutSkew, { ...online, connected: false }]) {
+    view.rerender(<MemoryRouter><DeviceStatusLine device={quiet} portal={null} isolated={false} /></MemoryRouter>);
+    expect(screen.queryByTestId('clock-skew-mark')).toBeNull();
+  }
+});
+
 describe('agent isolation', () => {
   it('reads and changes isolation on the device, in its settings and in its window', async () => {
     const online = { ...device, connected: true };
@@ -363,4 +381,24 @@ describe('the device page settings: name, connection, isolation', () => {
     fireEvent.keyDown(dialog, { key: 'Escape' });
     await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
   });
+});
+
+// The devices page keeps a window-only instance for `?shareDevice=`: it reads the
+// portal when it opens and on a sharing change, and asks no device anything.
+it('reads the portal once for its windows only and asks no device for presence', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  try {
+    const view = render(<MemoryRouter initialEntries={['/desktop/devices']}><DeviceManagement sharingOnly dialogsOnly /></MemoryRouter>);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetchRelayPortal).toHaveBeenCalledTimes(1);
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(fetchRelayPortal).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(request).mock.calls.some(([path]) => String(path).includes('/presence'))).toBe(false);
+    act(() => { window.dispatchEvent(new Event(SHARING_CHANGED_EVENT)); });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetchRelayPortal).toHaveBeenCalledTimes(2);
+    view.unmount();
+  } finally {
+    vi.useRealTimers();
+  }
 });

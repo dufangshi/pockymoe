@@ -1301,7 +1301,9 @@ async fn owner_account(
             .any(|row| row.approved)
             || !crate::org_devices::member_rows(&conn, &user.id, Some(&id)).is_empty()
     };
-    if !crate::auth_api::certificates::can_read(&conn, &user.id, &id)? && !project() {
+    if !crate::auth_api::certificates::can_read(&conn, &state.store.lineage, &user.id, &id)?
+        && !project()
+    {
         return Err(failure(
             StatusCode::NOT_FOUND,
             "not_found",
@@ -1356,7 +1358,6 @@ async fn recipient_account(
 /// Check every restricted request before dispatch, including compatibility and WS paths.
 /// Devices enforce binding themselves; setup sessions cannot manage sharing or browsers.
 pub(crate) fn request_allowed(
-    _conn: &Connection,
     _user: &crate::UserRow,
     mode: &str,
     method: &axum::http::Method,

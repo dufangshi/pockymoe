@@ -18,16 +18,38 @@ pub struct CoordinationTimers {
     pub stall_after: Duration,
     /// Failed starts needed as well, so one slow failure is not yet a stall.
     pub stall_failures: u32,
-    /// Pause after a failed start before the worker tries the queue again.
+    /// Pause after the first failed start before the worker tries the queue
+    /// again; each further failure in the same period doubles it.
     pub start_retry: Duration,
+    /// Longest pause between two failed starts.
+    pub retry_max: Duration,
+    /// Failures in one period after which the worker stops trying the queue
+    /// on its own (`parked`): only new queued work starts another period.
+    pub give_up_failures: u32,
+    /// How often the worker re-reads a deferred queue's record: the longest a
+    /// newly queued message waits before a parked or backing-off queue is tried.
+    pub deferred_recheck: Duration,
 }
 
 impl CoordinationTimers {
+    /// 5 s, 10 s, … 15 min: twelve failures span about 1.5 h, then the queue waits
+    /// for new work instead of starting a harness every few seconds forever.
     pub const PRODUCTION: Self = Self {
         stall_after: Duration::from_secs(30),
         stall_failures: 3,
         start_retry: Duration::from_secs(5),
+        retry_max: Duration::from_secs(15 * 60),
+        give_up_failures: 12,
+        deferred_recheck: Duration::from_secs(5),
     };
+
+    /// The pause after the `failures`-th failure of a period.
+    pub fn retry_delay(&self, failures: u64) -> Duration {
+        let doublings = failures.saturating_sub(1).min(20) as u32;
+        self.start_retry
+            .saturating_mul(1u32 << doublings)
+            .min(self.retry_max.max(self.start_retry))
+    }
 }
 
 impl Default for CoordinationTimers {
@@ -75,8 +97,10 @@ pub(crate) fn record_start_failure(
         )
         .optional()?
         .and_then(|raw| serde_json::from_str(&raw).ok());
-    let slack = (timers.start_retry + Duration::from_secs(5)).as_secs_f64();
     let continues = previous.as_ref().is_some_and(|record| {
+        let slack = (timers.retry_delay(record["failures"].as_u64().unwrap_or(0))
+            + Duration::from_secs(5))
+        .as_secs_f64();
         record["lastAt"]
             .as_str()
             .and_then(|last| seconds_between(last, attempt_started))
@@ -99,19 +123,16 @@ pub(crate) fn record_start_failure(
     Ok(())
 }
 
-/// A turn started: the queue is no longer failing.
-pub(crate) fn clear_stall(conn: &Connection, thread: &str) -> Result<()> {
-    conn.execute("DELETE FROM kv WHERE key=?1", [stall_key(thread)])?;
-    Ok(())
-}
-
-/// The stall record of a thread whose queue has failed to start often and long
-/// enough to need a person or coordinator.
-pub(crate) fn stall(
+/// How long the worker should leave `thread`'s queue alone before reading this
+/// again (`None`: try it now). It is deferred while its last start failed less
+/// than the backoff pause ago, or once its period reached `give_up_failures`
+/// (parked). Work queued after the last failure is tried at the next check, so
+/// a person or coordinator can always retry by sending again.
+pub(crate) fn start_deferred(
     conn: &Connection,
     thread: &str,
     timers: CoordinationTimers,
-) -> Result<Option<Value>> {
+) -> Result<Option<Duration>> {
     let Some(record) = conn
         .query_row(
             "SELECT value FROM kv WHERE key=?1",
@@ -122,6 +143,66 @@ pub(crate) fn stall(
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
     else {
         return Ok(None);
+    };
+    let Some(last) = record["lastAt"].as_str() else {
+        return Ok(None);
+    };
+    let newest: Option<String> = conn.query_row(
+        "SELECT MAX(created_at) FROM thread_pending_steers WHERE thread_id=?1 AND delivery='continuation'",
+        [thread],
+        |r| r.get(0),
+    )?;
+    if newest
+        .as_deref()
+        .and_then(|newest| seconds_between(last, newest))
+        .is_some_and(|gap| gap > 0.0)
+    {
+        return Ok(None);
+    }
+    let failures = record["failures"].as_u64().unwrap_or(0);
+    if failures >= u64::from(timers.give_up_failures) {
+        return Ok(Some(timers.deferred_recheck));
+    }
+    let age = seconds_between(last, &now_rfc3339())
+        .unwrap_or(0.0)
+        .max(0.0);
+    let remaining = timers.retry_delay(failures).as_secs_f64() - age;
+    Ok((remaining > 0.0).then(|| Duration::from_secs_f64(remaining).min(timers.deferred_recheck)))
+}
+
+/// A turn started: the queue is no longer failing.
+pub(crate) fn clear_stall(conn: &Connection, thread: &str) -> Result<()> {
+    conn.execute("DELETE FROM kv WHERE key=?1", [stall_key(thread)])?;
+    Ok(())
+}
+
+/// Where a thread's failing queue stands.
+pub(crate) enum StallCheck {
+    None,
+    /// It has failed often enough, and counts as stalled once this much more
+    /// time passes without a start. Nothing announces that moment, so a wake
+    /// waiting on it reads the thread again then.
+    Pending(Duration),
+    /// The stall record of a thread whose queue has failed to start often and
+    /// long enough to need a person or coordinator.
+    Stalled(Value),
+}
+
+pub(crate) fn stall_check(
+    conn: &Connection,
+    thread: &str,
+    timers: CoordinationTimers,
+) -> Result<StallCheck> {
+    let Some(record) = conn
+        .query_row(
+            "SELECT value FROM kv WHERE key=?1",
+            [stall_key(thread)],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+    else {
+        return Ok(StallCheck::None);
     };
     // Only failures while the work now queued was waiting count: an old record
     // left after the queue was withdrawn must not mark new work stalled.
@@ -135,14 +216,25 @@ pub(crate) fn stall(
         _ => false,
     };
     if !current {
-        return Ok(None);
+        return Ok(StallCheck::None);
     }
-    let long_enough = record["since"]
+    let often_enough = record["failures"].as_u64().unwrap_or(0) >= timers.stall_failures as u64;
+    if !often_enough {
+        // The next failure is recorded, and announced, by the worker.
+        return Ok(StallCheck::None);
+    }
+    let Some(age) = record["since"]
         .as_str()
         .and_then(|since| seconds_between(since, &now_rfc3339()))
-        .is_some_and(|age| age >= timers.stall_after.as_secs_f64());
-    let often_enough = record["failures"].as_u64().unwrap_or(0) >= timers.stall_failures as u64;
-    Ok((long_enough && often_enough).then_some(record))
+    else {
+        return Ok(StallCheck::None);
+    };
+    let remaining = timers.stall_after.as_secs_f64() - age;
+    Ok(if remaining <= 0.0 {
+        StallCheck::Stalled(record)
+    } else {
+        StallCheck::Pending(Duration::from_secs_f64(remaining))
+    })
 }
 
 /// Notes that `caller`'s wake reported this stall, so a wake registered again

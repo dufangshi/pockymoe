@@ -175,3 +175,7 @@ at most 128, with a 10 ms work target and 15 ms pauses between commits; one SQLi
 operation and disk sync can exceed that target. A durable cursor resumes the scan
 after restart. These metadata retention rules run independently of the optional
 history-output cleanup settings and never delete transcript items.
+
+The same pass removes [context steps](context-inspection.md#steps) files
+(`<database>.context-steps/<thread>.jsonl`) whose thread no longer exists, and
+interrupted rewrites of them, once they have not changed for an hour.

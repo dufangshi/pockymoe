@@ -201,8 +201,17 @@ pub(crate) struct AdminQuery {
     days: Option<u32>,
 }
 
+/// What the relay holds in memory about one online device's tunnel.
+#[derive(Clone)]
+pub(crate) struct TunnelTimes {
+    pub(crate) connected_at: String,
+    /// The last frame of any kind (`DeviceSocket::last_seen_at`).
+    pub(crate) last_seen_at: String,
+    pub(crate) clock_skew_ms: Option<i64>,
+}
+
 /// The tunnel times the relay holds in memory for each online device.
-pub(crate) async fn tunnel_times(state: &AppState) -> HashMap<String, (String, String)> {
+pub(crate) async fn tunnel_times(state: &AppState) -> HashMap<String, TunnelTimes> {
     state
         .sockets
         .read()
@@ -211,10 +220,11 @@ pub(crate) async fn tunnel_times(state: &AppState) -> HashMap<String, (String, S
         .map(|(id, socket)| {
             (
                 id.clone(),
-                (
-                    socket.connected_at.clone(),
-                    socket.last_heartbeat_at.clone(),
-                ),
+                TunnelTimes {
+                    connected_at: socket.connected_at.clone(),
+                    last_seen_at: socket.last_seen_at.clone(),
+                    clock_skew_ms: socket.clock_skew_ms,
+                },
             )
         })
         .collect()
@@ -299,8 +309,9 @@ pub(crate) async fn relay_admin(
                     "token": row.get::<_, Option<String>>(3)?,
                     "tokenPreview": row.get::<_, String>(4)?,
                     "connected": tunnel.is_some(),
-                    "connectedAt": tunnel.map(|(connected, _)| connected),
-                    "lastHeartbeatAt": tunnel.map(|(_, heartbeat)| heartbeat),
+                    "connectedAt": tunnel.map(|tunnel| &tunnel.connected_at),
+                    "lastSeenAt": tunnel.map(|tunnel| &tunnel.last_seen_at),
+                    "clockSkewMs": tunnel.and_then(|tunnel| tunnel.clock_skew_ms),
                     "createdAt": row.get::<_, String>(5)?,
                     "ownerUsername": row.get::<_, String>(6)?,
                     "ownerEmail": row.get::<_, String>(7)?,
