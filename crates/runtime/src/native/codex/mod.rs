@@ -472,7 +472,7 @@ impl AgentRuntime for CodexRuntime {
             .context_reader
             .as_ref()
             .zip(inspection.as_ref())
-            .map(|(reader, state)| {
+            .and_then(|(reader, state)| {
                 crate::acp::context::observer(
                     reader.clone(),
                     state.clone(),
@@ -616,8 +616,8 @@ impl AgentRuntime for CodexRuntime {
                 );
             }
         }
-        if let Some(stop) = context_observer {
-            stop.cancel();
+        if let Some(observer) = context_observer {
+            observer.finish();
         }
         *session.active.write().unwrap() = None;
         session.loaded.write().unwrap().last_activity_at = chrono::Utc::now();

@@ -84,8 +84,15 @@ diagnostics are not populated by current native producers. The panel only
 expands details the producer actually supplies.
 
 Codex enables its local rollout trace in the owned ACP process when inspection
-is enabled. A background worker checks new inference events every 25ms while a
-visible prompt is active. It counts request fragments with a bundled
+is enabled. The trace is read when Codex reports token usage, so a request's
+snapshot usually arrives with its report, and once more when the prompt ends. While a
+visible prompt runs, a timer reads it as well, for a request no report follows:
+250 ms after the trace last grew, doubling to at most every 2 s while it is
+quiet (an approval wait, a plan review, a long tool run). No timer runs while
+inspection is off, and it stops if inspection is turned off during the prompt.
+A read checks the size of each trace file it knows and opens only one that
+grew; it lists the trace folders again only when one of them changed, or after
+30 s. The trace analyzer counts request fragments with a bundled
 `o200k_base` tokenizer and reuses hashes/counts across requests. This is an
 estimate, not a promise that the tokenizer matches every upstream model.
 Media bytes, encrypted state, item IDs and transport metadata are never
