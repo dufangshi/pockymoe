@@ -457,6 +457,16 @@ pub(crate) fn remove_browser_mappings(c: &rusqlite::Connection, browser: &str) -
 }
 
 pub(crate) fn close_unauthorized(state: &Supervisor) {
+    // The relay tunnel checks every 3 seconds; with no open preview connection
+    // there is nothing to read the database for.
+    let open = active()
+        .lock()
+        .unwrap()
+        .keys()
+        .any(|(database, _)| database == &state.config.database_url);
+    if !open {
+        return;
+    }
     let allowed = snapshot(state);
     active().lock().unwrap().retain(|(database, id), handles| {
         if database != &state.config.database_url {

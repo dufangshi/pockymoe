@@ -4923,8 +4923,10 @@ async fn handle_supervisor_with_timeout(
     // and the stand-down of an org it stopped provisioning for meanwhile.
     sandboxes::schedule_device_tokens(&state, &device_id);
     sandboxes::resend_stand_down(&state, &*state.store.conn.lock().await, &device_id);
-    // A device reports `capabilities` in the first heartbeat of a connection.
-    let mut capabilities_recorded = false;
+    // What this connection applied of the device's state frames; a device
+    // reports `capabilities` in the first heartbeat of a connection.
+    let mut device_state =
+        heartbeat::TunnelState::new(heartbeat::LIVENESS_REFRESH.min(receive_timeout / 4));
     let mut last_received = tokio::time::Instant::now();
     // Why the connection ended. Removal by someone else (replaced, deleted,
     // token changed, admin) is recorded where it happens; recording another
@@ -4940,6 +4942,13 @@ async fn handle_supervisor_with_timeout(
             }
             incoming = stream.next() => {
                 last_received = tokio::time::Instant::now();
+                // Any frame, a ping included, shows the device is alive; a
+                // device sends state frames only when something changed.
+                if matches!(incoming, Some(Ok(_))) {
+                    if let (Some(frame), Some(tx)) = (device_state.seen(&state, &device_id, connection_id).await, ack.upgrade()) {
+                        let _ = tx.try_send(frame);
+                    }
+                }
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if !state.sockets.read().await.get(&device_id).is_some_and(|socket|socket.connection_id==connection_id) {break;}
@@ -4996,24 +5005,7 @@ async fn handle_supervisor_with_timeout(
                                     upstream_catalog::directory(&state,&device_id,connection_id,msg).await;
                                 }
                                 Some("relay.heartbeat") => {
-                                    if !capabilities_recorded {
-                                        capabilities_recorded = true;
-                                        org_access::record_capabilities(&state, &device_id, &msg["capabilities"]).await;
-                                    }
-                                    state.store.persist_heartbeat(&device_id, &msg).await;
-                                    if msg.get("sandboxStatus").is_some_and(Value::is_object) {
-                                        sandboxes::record_status(&state, &device_id, &msg["sandboxStatus"]).await;
-                                    }
-                                    preview::update(&state, &device_id, connection_id, &msg["portMappings"], msg["previewStreamLimit"].as_u64());
-                                    // Display relay receipt time; a sleeping or clock-skewed
-                                    // device cannot extend its own online lease.
-                                    let timestamp = now_rfc3339();
-                                    let mut sockets = state.sockets.write().await;
-                                    if let Some(socket) = sockets.get_mut(&device_id) {
-                                        if socket.connection_id == connection_id {
-                                            socket.last_heartbeat_at = timestamp;
-                                        }
-                                    }
+                                    device_state.apply(&state, &device_id, connection_id, &msg).await;
                                 }
                                 Some("relay.org-state.request") => {
                                     // A device that installed an attachment asks for its org's state.

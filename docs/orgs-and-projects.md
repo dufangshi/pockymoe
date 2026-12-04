@@ -915,7 +915,7 @@ channel recheck this. When pushed state, a detach or a new attachment record
 takes a member's last access away, the device deletes their browser
 registrations in the same transaction, invalidates their secure channels, and
 the tunnel closes their relay clients at once (the `relay.org-state` frame,
-like `relay.revocations`) or at the next heartbeat (the endpoint).
+like `relay.revocations`) or within 3 seconds (the endpoint).
 
 ### Command line
 

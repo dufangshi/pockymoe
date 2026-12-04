@@ -1483,6 +1483,18 @@ async fn gateway(
 
 /// Whether a preview session of `mapping` still passes the recheck long
 /// connections run every 15 seconds.
+/// The stream limit of a mapping in the catalog, if it is there.
+#[cfg(test)]
+pub(crate) fn mapping_stream_limit(state: &AppState, id: &str) -> Option<usize> {
+    state
+        .preview
+        .mappings
+        .lock()
+        .unwrap()
+        .get(id)
+        .map(|m| m.stream_limit)
+}
+
 #[cfg(test)]
 pub(crate) async fn session_keeps_mapping(
     state: &AppState,
