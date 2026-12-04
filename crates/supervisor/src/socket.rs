@@ -18,6 +18,8 @@ impl SocketSession {
     pub(crate) fn spawn(state: Arc<Supervisor>, output: mpsc::Sender<Value>) -> Self {
         Self::spawn_authorized(state, output, None, None)
     }
+    /// A session that checks its browser itself for every message.
+    #[cfg(test)]
     pub(crate) fn spawn_authorized(
         state: Arc<Supervisor>,
         output: mpsc::Sender<Value>,
@@ -26,7 +28,36 @@ impl SocketSession {
     ) -> Self {
         let (input, incoming) = mpsc::channel();
         let task = tokio::spawn(run_socket_session(
-            state, incoming, output, principal, thread, None,
+            state,
+            incoming,
+            output,
+            principal,
+            thread,
+            None,
+            InputCheck::Here,
+        ));
+        Self { input, task }
+    }
+
+    /// A relay client's session: the tunnel checks the channel's browser for
+    /// each message before passing it on and every 5 seconds
+    /// (`tunnel::channel_authorized`), so the session does not check it again
+    /// for input. It still checks it for every event it sends.
+    pub(crate) fn spawn_relayed(
+        state: Arc<Supervisor>,
+        output: mpsc::Sender<Value>,
+        principal: Option<crate::owner_trust::BrowserPrincipal>,
+        thread: Option<String>,
+    ) -> Self {
+        let (input, incoming) = mpsc::channel();
+        let task = tokio::spawn(run_socket_session(
+            state,
+            incoming,
+            output,
+            principal,
+            thread,
+            None,
+            InputCheck::Caller,
         ));
         Self { input, task }
     }
@@ -50,7 +81,13 @@ pub(crate) async fn websocket_loop_scoped(
     let (output, mut outgoing) = mpsc::channel();
     let (input, incoming) = mpsc::channel();
     let task = tokio::spawn(run_socket_session(
-        state, incoming, output, None, None, scope,
+        state,
+        incoming,
+        output,
+        None,
+        None,
+        scope,
+        InputCheck::Here,
     ));
     let session = SocketSession { input, task };
     let (mut sink, mut stream) = socket.split();
@@ -92,6 +129,16 @@ async fn recv_shell(
     }
 }
 
+/// Who checks the browser behind the connection before its input is handled.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputCheck {
+    /// This session, for every message and every 5 seconds.
+    Here,
+    /// The caller, for every message it passes on and every 5 seconds; the
+    /// session does not check again what was just checked.
+    Caller,
+}
+
 async fn run_socket_session(
     state: Arc<Supervisor>,
     mut incoming: mpsc::Receiver<Value>,
@@ -99,7 +146,12 @@ async fn run_socket_session(
     principal: Option<crate::owner_trust::BrowserPrincipal>,
     thread: Option<String>,
     scope: Option<crate::treer::Scope>,
+    input_check: InputCheck,
 ) {
+    // The browser behind input that this session must check itself.
+    let input_principal = principal
+        .as_ref()
+        .filter(|_| input_check == InputCheck::Here);
     let mut client_state = SocketClientState::default();
     // Dropped with this task, also when a relay client or the tunnel goes away.
     let viewer = state.harness_viewer();
@@ -123,18 +175,19 @@ async fn run_socket_session(
         tokio::select! {
             _ = auth_tick.tick() => {
                 if scope.as_ref().is_some_and(|s|!s.valid()) { break; }
-                if principal.as_ref().is_some_and(|p| !p.valid(&state)) { break; }
+                if input_principal.is_some_and(|p| !p.valid(&state)) { break; }
             }
             message = incoming.recv() => {
                 let Some(message) = message else {
                     break;
                 };
                 if message["type"] == "thread.view" {
-                    if principal.as_ref().is_some_and(|p| !p.valid(&state)) { break; }
+                    if input_principal.is_some_and(|p| !p.valid(&state)) { break; }
                     viewer.set(viewed_threads(&state, principal.as_ref(), thread.as_deref(), &message).into_iter().filter(|id| scope.as_ref().is_none_or(|s|s.allows(id))));
                     continue;
                 }
-                if principal.as_ref().is_some_and(|p| !p.valid(&state) || !crate::grants::websocket_message_allowed(&state,p,thread.as_deref(),&message)) { break; }
+                if input_principal.is_some_and(|p| !p.valid(&state)) { break; }
+                if principal.as_ref().is_some_and(|p| !crate::grants::websocket_message_allowed(&state,p,thread.as_deref(),&message)) { break; }
                 if scope.as_ref().is_some_and(|s| !s.valid() || message["type"] != "supervisor.ping") { continue; }
                 for response in handle_client_message(&message, &mut client_state) {
                     if principal.as_ref().is_some_and(|p| !crate::grants::websocket_event_allowed(&state,p,thread.as_deref(),&response)) { continue; }

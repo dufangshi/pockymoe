@@ -176,13 +176,23 @@ pub(crate) fn clear_stall(conn: &Connection, thread: &str) -> Result<()> {
     Ok(())
 }
 
-/// The stall record of a thread whose queue has failed to start often and long
-/// enough to need a person or coordinator.
-pub(crate) fn stall(
+/// Where a thread's failing queue stands.
+pub(crate) enum StallCheck {
+    None,
+    /// It has failed often enough, and counts as stalled once this much more
+    /// time passes without a start. Nothing announces that moment, so a wake
+    /// waiting on it reads the thread again then.
+    Pending(Duration),
+    /// The stall record of a thread whose queue has failed to start often and
+    /// long enough to need a person or coordinator.
+    Stalled(Value),
+}
+
+pub(crate) fn stall_check(
     conn: &Connection,
     thread: &str,
     timers: CoordinationTimers,
-) -> Result<Option<Value>> {
+) -> Result<StallCheck> {
     let Some(record) = conn
         .query_row(
             "SELECT value FROM kv WHERE key=?1",
@@ -192,7 +202,7 @@ pub(crate) fn stall(
         .optional()?
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
     else {
-        return Ok(None);
+        return Ok(StallCheck::None);
     };
     // Only failures while the work now queued was waiting count: an old record
     // left after the queue was withdrawn must not mark new work stalled.
@@ -206,14 +216,25 @@ pub(crate) fn stall(
         _ => false,
     };
     if !current {
-        return Ok(None);
+        return Ok(StallCheck::None);
     }
-    let long_enough = record["since"]
+    let often_enough = record["failures"].as_u64().unwrap_or(0) >= timers.stall_failures as u64;
+    if !often_enough {
+        // The next failure is recorded, and announced, by the worker.
+        return Ok(StallCheck::None);
+    }
+    let Some(age) = record["since"]
         .as_str()
         .and_then(|since| seconds_between(since, &now_rfc3339()))
-        .is_some_and(|age| age >= timers.stall_after.as_secs_f64());
-    let often_enough = record["failures"].as_u64().unwrap_or(0) >= timers.stall_failures as u64;
-    Ok((long_enough && often_enough).then_some(record))
+    else {
+        return Ok(StallCheck::None);
+    };
+    let remaining = timers.stall_after.as_secs_f64() - age;
+    Ok(if remaining <= 0.0 {
+        StallCheck::Stalled(record)
+    } else {
+        StallCheck::Pending(Duration::from_secs_f64(remaining))
+    })
 }
 
 /// Notes that `caller`'s wake reported this stall, so a wake registered again

@@ -9,6 +9,7 @@ mod peer;
 mod tasks;
 mod transcript;
 mod wakes;
+mod worker;
 pub use agents::{
     clamp_wait, create_worktree, create_worktree_from, list_roles, load_role, remove_worktree,
     AgentOptions, RoleTemplate,
@@ -30,10 +31,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     future::Future,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::{atomic::AtomicBool, Arc},
 };
 use uuid::Uuid;
 
@@ -118,6 +116,12 @@ pub struct InteractionState {
     /// Profiles of threads being created, before their row exists.
     pending_profiles: std::sync::RwLock<std::collections::HashMap<String, String>>,
     timers: std::sync::RwLock<CoordinationTimers>,
+    /// Wakes the interaction worker (`Supervisor::notify_interaction`).
+    wake: Arc<tokio::sync::Notify>,
+    /// Replaces `worker::BASE_PASS`, so a test can tell an announced start
+    /// from one the periodic pass made.
+    #[cfg(test)]
+    base_pass: std::sync::Mutex<Option<std::time::Duration>>,
 }
 
 impl InteractionState {
@@ -327,6 +331,8 @@ impl Supervisor {
     }
     pub fn resume_integration_thread(&self, id: &str) {
         self.interaction.paused_threads.write().unwrap().remove(id);
+        // Its queue may start now.
+        self.notify_interaction();
     }
     pub fn integration_thread_paused(&self, id: &str) -> bool {
         self.interaction.paused_threads.read().unwrap().contains(id)
@@ -803,6 +809,9 @@ impl Supervisor {
             tx.commit()?;
             Ok(receipt)
         })?;
+        // A queued prompt, new mail or a question to deliver: the worker acts
+        // on each at once instead of at its next pass.
+        self.notify_interaction();
         self.bus.emit(ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
             thread_id: id.into(),
@@ -837,166 +846,8 @@ impl Supervisor {
         Ok(status)
     }
 
-    pub fn start_interaction_worker(self: &Arc<Self>) {
-        if self.interaction.started.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
-            let running = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
-            let mut next_inbox_reminder = std::time::Instant::now();
-            let mut next_plugin_background = std::time::Instant::now();
-            let mut next_command_cleanup = std::time::Instant::now();
-            let mut next_receipt_prune = std::time::Instant::now();
-            // Queues whose record said "not yet", so the 250 ms pass does not
-            // re-read a parked queue's record forever.
-            let mut deferred = std::collections::HashMap::<String, std::time::Instant>::new();
-            let cleanup_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                let Some(state) = weak.upgrade() else {
-                    break;
-                };
-                if let Err(error) = state.automation_tick(&now_rfc3339()).await {
-                    tracing::warn!(%error, "automation tick failed");
-                }
-                if let Err(error) = state.external_plugin_tick() {
-                    tracing::warn!(%error, "plugin schedule tick failed");
-                }
-                if std::time::Instant::now() >= next_plugin_background {
-                    state.builtin_plugin_background_tick();
-                    next_plugin_background =
-                        std::time::Instant::now() + std::time::Duration::from_secs(1);
-                }
-                if let Err(error) = state.recover_cli_notifications() {
-                    tracing::warn!(%error,"CLI notification recovery failed");
-                }
-                if let Err(error) = state.fire_wakes().await {
-                    tracing::warn!(%error,"delegate wake failed");
-                }
-                if let Err(error) = state.deliver_asks().await {
-                    tracing::warn!(%error, "thread ask delivery failed");
-                }
-                if std::time::Instant::now() >= next_inbox_reminder {
-                    if let Err(error) = state.inbox_reminder_tick(&now_rfc3339()).await {
-                        tracing::warn!(%error, "unread inbox reminder failed");
-                    }
-                    next_inbox_reminder =
-                        std::time::Instant::now() + std::time::Duration::from_secs(30);
-                }
-                // Proving a held command stopped can wait on its guardian, so it
-                // runs beside the loop rather than delaying the next tick.
-                if std::time::Instant::now() >= next_command_cleanup
-                    && !cleanup_running.swap(true, Ordering::SeqCst)
-                {
-                    next_command_cleanup =
-                        std::time::Instant::now() + std::time::Duration::from_secs(30);
-                    let state = state.clone();
-                    let cleanup_running = cleanup_running.clone();
-                    tokio::spawn(async move {
-                        if let Err(error) = state.reconcile_command_cleanup().await {
-                            tracing::warn!(%error, "command cleanup check failed");
-                        }
-                        cleanup_running.store(false, Ordering::SeqCst);
-                    });
-                }
-                // Stopped guardian receipts are deleted when their stop is observed;
-                // this catches the rest (exits nobody waited for, failed launches).
-                if std::time::Instant::now() >= next_receipt_prune {
-                    next_receipt_prune =
-                        std::time::Instant::now() + std::time::Duration::from_secs(600);
-                    let state = state.clone();
-                    tokio::task::spawn_blocking(move || {
-                        match state.environments.prune_host_receipts() {
-                            Ok(0) => {}
-                            Ok(removed) => tracing::info!(removed, "pruned Host guardian receipts"),
-                            Err(error) => {
-                                tracing::warn!(%error, "Host guardian receipt prune failed")
-                            }
-                        }
-                    });
-                }
-                let ids = state.db.with(|c| {
-                    let mut stmt = c.prepare("SELECT DISTINCT p.thread_id FROM thread_pending_steers p JOIN threads t ON t.id=p.thread_id WHERE p.delivery='continuation' AND t.status!='running'")?;
-                    let ids=stmt.query_map([],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;
-                    Ok(ids)
-                });
-                let Ok(ids) = ids else {
-                    continue;
-                };
-                deferred.retain(|id, _| ids.contains(id));
-                for id in ids {
-                    if state.integration_thread_paused(&id)
-                        && !(state.thread_host.get().is_some()
-                            && state.get_thread(&id).is_ok_and(|t| t.closed_at.is_some()))
-                    {
-                        continue;
-                    }
-                    // A queue that keeps failing to start backs off, then parks
-                    // until new work arrives, instead of starting a harness (and
-                    // its guardian) every few seconds for as long as it fails.
-                    let timers = state.interaction.timers();
-                    if deferred
-                        .get(&id)
-                        .is_some_and(|until| std::time::Instant::now() < *until)
-                    {
-                        continue;
-                    }
-                    match state
-                        .db
-                        .with(|c| coordination::start_deferred(c, &id, timers))
-                    {
-                        Ok(None) => {
-                            deferred.remove(&id);
-                        }
-                        Ok(Some(wait)) => {
-                            deferred.insert(id, std::time::Instant::now() + wait);
-                            continue;
-                        }
-                        Err(_) => {
-                            deferred
-                                .insert(id, std::time::Instant::now() + timers.deferred_recheck);
-                            continue;
-                        }
-                    }
-                    if !running.lock().unwrap().insert(id.clone()) {
-                        continue;
-                    }
-                    let state = state.clone();
-                    let running = running.clone();
-                    tokio::spawn(async move {
-                        let attempt_started = now_rfc3339();
-                        if let Err(error) = state.drain_steers(&id).await {
-                            tracing::warn!(%error,thread_id=%id,"queued prompt deferred");
-                            if !error.to_string().starts_with("conflict:") {
-                                let timers = state.interaction.timers();
-                                let _ = state.db.with(|c| {
-                                    c.execute(
-                                        "UPDATE threads SET last_error=?1 WHERE id=?2",
-                                        params![format!("{error:#}"), id],
-                                    )?;
-                                    // Durable, so a waiting coordinator learns the
-                                    // queue cannot start (`stalled`) instead of
-                                    // waiting for a turn that never comes.
-                                    coordination::record_start_failure(
-                                        c,
-                                        &id,
-                                        &attempt_started,
-                                        &format!("{error:#}"),
-                                        timers,
-                                    )
-                                });
-                                // A missing/unavailable harness should not be restarted four times per second.
-                                tokio::time::sleep(timers.start_retry).await;
-                            }
-                        }
-                        running.lock().unwrap().remove(&id);
-                    });
-                }
-            }
-        });
-    }
-
+    /// Delivers completion notifications of turns that ended while nothing
+    /// delivered them (a crash between the turn's end and its notification).
     fn recover_cli_notifications(&self) -> Result<()> {
         self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;

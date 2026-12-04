@@ -751,7 +751,9 @@ fn connect_relay_client(
     }
     let output_crypto = crypto.as_ref().map(|(_, session)| session.clone());
     let (session_output, mut output) = mpsc::channel::<Value>();
-    let socket = crate::socket::SocketSession::spawn_authorized(
+    // Checked here for every message from the client (`relay.client.message`)
+    // and every 5 seconds below; the session checks it for every event.
+    let socket = crate::socket::SocketSession::spawn_relayed(
         state.clone(),
         session_output,
         output_crypto.as_ref().and_then(|s| s.principal.clone()),
@@ -775,7 +777,14 @@ fn connect_relay_client(
                     break;
                 }; payload }
             };
-            if !channel_authorized(&state, output_crypto.as_deref()) {
+            // A signed channel's browser was checked for this payload already:
+            // by the session for an event, here for the message it answers. An
+            // unsigned channel has no browser, only the device's strict mode.
+            let authorized = match output_crypto.as_deref() {
+                Some(channel) if channel.principal.is_some() => channel.alive(),
+                channel => channel_authorized(&state, channel),
+            };
+            if !authorized {
                 let _ = relay_output
                     .send(json!({"type":"relay.client.close","clientId":output_client_id}));
                 break;
@@ -830,6 +839,10 @@ fn close_unauthorized_clients(
     });
     let _ = outgoing.send(json!({"type":"relay.heartbeat","portMappings":crate::ports::snapshot(state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(state)}));
 }
+
+#[cfg(test)]
+#[path = "tunnel_ping_tests.rs"]
+mod ping_tests;
 
 fn channel_authorized(
     state: &Supervisor,

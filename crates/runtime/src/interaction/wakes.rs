@@ -16,7 +16,7 @@ use pockymoe_protocol::{
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use uuid::Uuid;
 
 /// Pending wakes of either kind per caller.
@@ -371,6 +371,8 @@ impl Supervisor {
     }
 
     fn emit_wake_registered(&self, caller: &str) {
+        // A wake registered on delegates that already settled fires at once.
+        self.notify_interaction();
         self.bus.emit(ThreadEventEnvelope {
             event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
             thread_id: caller.into(),
@@ -448,31 +450,35 @@ impl Supervisor {
     }
 
     /// The report of a delegate wake that is ready to fire, the members whose
-    /// stall it reports and the questions to the caller it quotes.
+    /// stall it reports and the questions to the caller it quotes; or, for one
+    /// that is not ready, when it becomes ready with no event to say so.
     async fn delegate_wake_report(
         &self,
         caller: &str,
         registered: &Value,
-    ) -> Result<Option<(String, Vec<String>, Vec<String>)>> {
+    ) -> Result<WakeCheck<(String, Vec<String>, Vec<String>)>> {
         let members: Vec<String> =
             serde_json::from_value(registered["members"].clone()).unwrap_or_default();
-        let timers = self.interaction.timers();
         let mut states = Vec::new();
         let mut fresh_stalls = Vec::new();
+        let mut recheck: Option<Duration> = None;
         for member in &members {
-            let Ok(state) = self.member_state(member).await else {
+            let Ok((state, stall)) = self.member_state_detail(member).await else {
                 continue;
             };
             if state["state"] == "stalled" {
                 // A stall fires each caller's wake once; a wake registered again
                 // after hearing about it waits for the delegate to change.
-                let told = self.db.with(|c| {
-                    Ok(coordination::stall(c, member, timers)?
-                        .is_some_and(|record| coordination::stall_reported_to(&record, caller)))
-                })?;
+                let told = stall
+                    .record
+                    .as_ref()
+                    .is_some_and(|record| coordination::stall_reported_to(record, caller));
                 if !told {
                     fresh_stalls.push(member.clone());
                 }
+            }
+            if let Some(due) = stall.due {
+                recheck = Some(recheck.map_or(due, |at| at.min(due)));
             }
             states.push(state);
         }
@@ -480,7 +486,7 @@ impl Supervisor {
         let ready =
             states.iter().all(|s| s["settled"] == true) || blocked || !fresh_stalls.is_empty();
         if !ready {
-            return Ok(None);
+            return Ok(WakeCheck::Waiting(recheck));
         }
         // A blocked member's questions to the caller are quoted in full, with the
         // command that answers them, so the wake turn can reply at once.
@@ -567,7 +573,7 @@ impl Supervisor {
         } else {
             format!("\n\n{}", coordination::STALLED_NEXT)
         };
-        Ok(Some((
+        Ok(WakeCheck::Ready((
             format!(
                 "{header}{WAKE_NOTE}{lines}{hint}\n\nVerify results before acting on them. Full transcripts: pockymoe transcript ID --limit 1"
             ),
@@ -651,8 +657,13 @@ impl Supervisor {
         })
     }
 
-    pub(super) async fn fire_wakes(&self) -> Result<()> {
-        self.expire_mail_wakes()?;
+    /// Fires the pending wakes that are ready; with `expire`, first drops mail
+    /// wakes past their `expiresAt`. The interaction worker calls it when
+    /// something that can make a wake ready changed (`WakeScan`).
+    pub(super) async fn fire_wakes(&self, expire: bool) -> Result<WakeScan> {
+        if expire {
+            self.expire_mail_wakes()?;
+        }
         let wakes: Vec<(String, String)> = self.db.with(|c| {
             let mut stmt = c.prepare("SELECT key,value FROM kv WHERE key GLOB 'cli:wake:*'")?;
             let rows = stmt
@@ -660,20 +671,33 @@ impl Supervisor {
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         })?;
+        let mut scan = WakeScan::default();
         for (key, raw) in wakes {
             let caller = key.split(':').nth(2).unwrap_or_default().to_string();
             let Ok(registered) = serde_json::from_str::<Value>(&raw) else {
                 continue;
             };
+            scan.watched.insert(caller.clone());
             let (text, stalls, asked) = if registered["kind"] == "mail" {
+                let filter: MailFilter =
+                    serde_json::from_value(registered["filter"].clone()).unwrap_or_default();
+                scan.watched.extend(filter.from_thread_ids);
                 match self.mail_wake_report(&caller, &registered)? {
                     Some(text) => (text, Vec::new(), Vec::new()),
                     None => continue,
                 }
             } else {
+                let members: Vec<String> =
+                    serde_json::from_value(registered["members"].clone()).unwrap_or_default();
+                scan.watched.extend(members);
                 match self.delegate_wake_report(&caller, &registered).await? {
-                    Some(report) => report,
-                    None => continue,
+                    WakeCheck::Ready(report) => report,
+                    WakeCheck::Waiting(recheck) => {
+                        if let Some(due) = recheck {
+                            scan.recheck = Some(scan.recheck.map_or(due, |at| at.min(due)));
+                        }
+                        continue;
+                    }
                 }
             };
             // A running turn that takes steers hears the report now, e.g. Claude
@@ -768,6 +792,8 @@ impl Supervisor {
                     })?;
                 }
             }
+            // The report is a queued continuation, or may have become one.
+            self.notify_interaction();
             self.bus.emit(ThreadEventEnvelope {
                 event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
                 thread_id: caller,
@@ -775,6 +801,24 @@ impl Supervisor {
                 payload: json!({"reason":"pending_steer_updated"}),
             });
         }
-        Ok(())
+        Ok(scan)
     }
+}
+
+/// What a pass over the pending wakes learned, for the interaction worker.
+#[derive(Default)]
+pub(super) struct WakeScan {
+    /// Threads whose updates can make a pending wake ready: its callers, the
+    /// members of delegate wakes and the senders mail wakes filter on.
+    pub watched: HashSet<String>,
+    /// When a waiting wake becomes ready with no event to announce it: a
+    /// member's failing queue that is about to count as stalled.
+    pub recheck: Option<Duration>,
+}
+
+/// A delegate wake's readiness.
+enum WakeCheck<T> {
+    Ready(T),
+    /// Not ready; it may become ready, unannounced, after this long.
+    Waiting(Option<Duration>),
 }

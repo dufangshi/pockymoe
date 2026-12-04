@@ -343,6 +343,15 @@ pub(crate) async fn pause(
     true
 }
 
+/// A member's failing queue, as `member_state` judged it.
+pub(super) struct MemberStall {
+    /// The stall record when the member is `stalled`.
+    pub record: Option<Value>,
+    /// For a queued member whose queue keeps failing: how long until it
+    /// counts as stalled.
+    pub due: Option<Duration>,
+}
+
 pub fn clamp_wait(seconds: Option<u64>) -> Duration {
     Duration::from_secs(seconds.unwrap_or(300)).min(MAX_WAIT)
 }
@@ -455,12 +464,21 @@ impl Supervisor {
     /// `stalled` means its queue keeps failing to start. `outcome` says how the
     /// last turn ended (or why the thread needs attention now).
     pub(crate) async fn member_state(&self, id: &str) -> Result<Value> {
+        Ok(self.member_state_detail(id).await?.0)
+    }
+
+    /// `member_state`, with what the worker needs to judge a wake on it.
+    pub(super) async fn member_state_detail(&self, id: &str) -> Result<(Value, MemberStall)> {
         ensure!(
             self.thread_host.get().is_none_or(|h| h.visible(id)),
             "thread not found"
         );
         let timers = self.interaction.timers();
         let (row, last, questions, stall, failures) = self.db.with(|c| {
+            // One read transaction for all of it: a pending wake reads every
+            // member each time one of them changes.
+            let tx = c.unchecked_transaction()?;
+            let c: &Connection = &tx;
             let row: (String, Option<String>, Option<String>, String, i64, i64, String) = c.query_row(
                 "SELECT COALESCE(t.status,'idle'), t.agent_name, t.closed_at, t.title,
                         (SELECT COUNT(*) FROM thread_turns WHERE thread_id=t.id AND status='inProgress'),
@@ -489,21 +507,25 @@ impl Supervisor {
                 }
                 None => None,
             };
-            let stall = super::coordination::stall(c, id, timers)?;
+            let stall = super::coordination::stall_check(c, id, timers)?;
             let failures = super::coordination::consecutive_failures(c, id)?.0;
             // A passive question is invisible to the harness, but it is exactly the
             // moment a waiting parent must act, so surface it as blocking.
-            let mut stmt = c.prepare(super::inbox::OPEN_QUESTIONS)?;
-            let questions = stmt
-                .query_map([id], |r| {
-                    Ok(format!(
-                        "question {} to {}: {}",
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(1)?
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let questions = {
+                let mut stmt = c.prepare(super::inbox::OPEN_QUESTIONS)?;
+                let questions = stmt
+                    .query_map([id], |r| {
+                        Ok(format!(
+                            "question {} to {}: {}",
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(1)?
+                        ))
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                questions
+            };
+            tx.commit()?;
             Ok((row, last, questions, stall, failures))
         })?;
         let (status, name, closed, title, active, queued, provider) = row;
@@ -517,7 +539,13 @@ impl Supervisor {
             status
         };
         // Queued work that cannot start needs attention like a blocked turn.
-        let stall = stall.filter(|_| state == "queued");
+        let (stall, stall_due) = match stall {
+            super::coordination::StallCheck::Stalled(record) if state == "queued" => {
+                (Some(record), None)
+            }
+            super::coordination::StallCheck::Pending(due) if state == "queued" => (None, Some(due)),
+            _ => (None, None),
+        };
         if stall.is_some() {
             state = "stalled".into();
         }
@@ -551,7 +579,7 @@ impl Supervisor {
             // Running: the last turn has not ended, so there is no outcome yet.
             _ => last_outcome.clone().unwrap_or(Value::Null),
         };
-        Ok(json!({
+        let member = json!({
             "threadId": id,
             "name": name,
             "title": title,
@@ -565,7 +593,14 @@ impl Supervisor {
                 "outcome": outcome,
                 "closingMessage": message.map(|m| clip(&m, 4000)),
             })),
-        }))
+        });
+        Ok((
+            member,
+            MemberStall {
+                record: stall,
+                due: stall_due,
+            },
+        ))
     }
 
     /// Blocks until the threads settle (all, or any), one blocks on approval, or the

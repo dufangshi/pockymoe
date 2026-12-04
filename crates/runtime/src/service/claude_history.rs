@@ -13,8 +13,22 @@ impl HistoryCache {
 }
 struct CacheEntry {
     checked: Instant,
+    /// The last history read of the thread (Web, CLI, the harness idle check).
+    read: Instant,
+    /// When the observer last found its native file changed (or it registered).
+    changed: Instant,
+    /// The native session the last read found; the observer looks at its
+    /// file without reading the thread's row.
+    session: String,
     reader: Arc<Mutex<ScheduledReader>>,
 }
+
+/// How often one thread's native file is looked at.
+const RECHECK: Duration = Duration::from_secs(5);
+/// A thread nobody read for this long, whose native file did not change in
+/// that time either, is no longer observed; its next history read registers
+/// it again (and imports what finished meanwhile).
+const UNREAD_DROP: Duration = Duration::from_secs(30 * 60);
 
 struct ScheduledTurn {
     id: String,
@@ -56,6 +70,8 @@ struct ScheduledReader {
     /// found. Claude deletes old transcripts, and searching every thread's
     /// missing file every few seconds forever is the cost of an idle device.
     searched: Option<Instant>,
+    /// A file the last search found that has not been read yet.
+    found: Option<PathBuf>,
     #[cfg(test)]
     bytes_read: u64,
 }
@@ -92,6 +108,55 @@ impl FileIdentity {
 }
 
 impl ScheduledReader {
+    /// The session's native file: the one being read, else one found earlier,
+    /// else a search of `projects` (at most every `MISSING_SESSION_RESEARCH`).
+    fn locate(&mut self, home: &Path, name: &str) -> Option<PathBuf> {
+        let named =
+            |path: &Path| path.is_file() && path.file_name().is_some_and(|file| file == name);
+        if named(&self.path) {
+            return Some(self.path.clone());
+        }
+        if let Some(found) = self.found.clone().filter(|path| named(path)) {
+            return Some(found);
+        }
+        if self
+            .searched
+            .is_some_and(|at| at.elapsed() < MISSING_SESSION_RESEARCH)
+        {
+            return None;
+        }
+        self.searched = Some(Instant::now());
+        self.found = walkdir::WalkDir::new(home)
+            .max_depth(2)
+            .into_iter()
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_type().is_file() && e.file_name() == name)
+            .map(|e| e.into_path());
+        self.found.clone()
+    }
+
+    /// Whether there is anything to import: completed turns a failed save
+    /// kept, or a native file that differs from the one last read. Looks only
+    /// at the file system, never at the database.
+    fn has_news(&mut self, home: &Path, session: &str) -> bool {
+        if !self.turns.is_empty() {
+            return true;
+        }
+        let Some(path) = self.locate(home, &format!("{session}.jsonl")) else {
+            return false;
+        };
+        if path != self.path || self.session != session {
+            return true;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return false;
+        };
+        let stamp = meta.modified().ok().map(|modified| (meta.len(), modified));
+        stamp.is_none()
+            || self.stamp != stamp
+            || self.identity.as_ref() != Some(&FileIdentity::new(&meta))
+    }
+
     fn poll(
         &mut self,
         path: PathBuf,
@@ -536,17 +601,57 @@ fn attach_scheduled_subagent_usage(path: &Path, session: &str, turns: &mut [Sche
 impl Supervisor {
     // History readers register sessions here. Checking their native files also
     // catches completions while an idle Web page has stopped history polling.
+    // The check looks at the file first and reads the database only when the
+    // file changed, so an idle device's registered threads cost no queries.
     pub(super) async fn observe_claude_scheduled_history(&self) {
-        let ids: Vec<_> = self
-            .claude_history
-            .0
-            .lock()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect();
-        for id in ids {
-            if let Err(error) = self.sync_claude_scheduled_history(&id).await {
+        let due: Vec<(String, String, Arc<Mutex<ScheduledReader>>)> = {
+            let mut cache = self.claude_history.0.lock().unwrap();
+            cache.retain(|_, entry| {
+                entry.read.elapsed() < UNREAD_DROP || entry.changed.elapsed() < UNREAD_DROP
+            });
+            cache
+                .iter()
+                .filter(|(_, entry)| entry.checked.elapsed() >= RECHECK)
+                .map(|(id, entry)| (id.clone(), entry.session.clone(), entry.reader.clone()))
+                .collect()
+        };
+        if due.is_empty() {
+            return;
+        }
+        let home = self.local_session_homes.claude_home.join("projects");
+        let (unchanged, changed) = tokio::task::spawn_blocking(move || {
+            let mut unchanged = Vec::new();
+            let mut changed = Vec::new();
+            for (id, session, reader) in due {
+                // A history read holds it and imports what it finds itself.
+                let Ok(mut reader) = reader.try_lock_owned() else {
+                    continue;
+                };
+                if reader.has_news(&home, &session) {
+                    changed.push(id);
+                } else {
+                    unchanged.push(id);
+                }
+            }
+            (unchanged, changed)
+        })
+        .await
+        .unwrap_or_default();
+        {
+            let mut cache = self.claude_history.0.lock().unwrap();
+            for id in &unchanged {
+                if let Some(entry) = cache.get_mut(id) {
+                    entry.checked = Instant::now();
+                }
+            }
+            for id in &changed {
+                if let Some(entry) = cache.get_mut(id) {
+                    entry.changed = Instant::now();
+                }
+            }
+        }
+        for id in changed {
+            if let Err(error) = self.sync_scheduled_history(&id, false).await {
                 if error.to_string().contains("thread not found") {
                     self.claude_history.forget(&id);
                 } else {
@@ -558,18 +663,23 @@ impl Supervisor {
 
     /// Recover finished native scheduler turns before UI/CLI history reads.
     pub async fn sync_claude_scheduled_history(&self, id: &str) -> Result<()> {
-        // The observer calls this every two seconds for every thread ever
-        // opened. Decide from memory whether it is this thread's turn before
-        // reading anything: the checks below read the database.
-        if self
-            .claude_history
-            .0
-            .lock()
-            .unwrap()
-            .get(id)
-            .is_some_and(|entry| entry.checked.elapsed() < Duration::from_secs(5))
+        self.sync_scheduled_history(id, true).await
+    }
+
+    /// `read`: a history read, which keeps the thread observed.
+    async fn sync_scheduled_history(&self, id: &str, read: bool) -> Result<()> {
+        // Decide from memory whether it is this thread's turn before reading
+        // anything: the checks below read the database.
         {
-            return Ok(());
+            let mut cache = self.claude_history.0.lock().unwrap();
+            if let Some(entry) = cache.get_mut(id) {
+                if read {
+                    entry.read = Instant::now();
+                }
+                if entry.checked.elapsed() < RECHECK {
+                    return Ok(());
+                }
+            }
         }
         // Never import an in-flight user turn or race its admission/settlement.
         let live = self.live.lock().await;
@@ -594,15 +704,22 @@ impl Supervisor {
             let mut cache = self.claude_history.0.lock().unwrap();
             if cache
                 .get(id)
-                .is_some_and(|entry| entry.checked.elapsed() < Duration::from_secs(5))
+                .is_some_and(|entry| entry.checked.elapsed() < RECHECK)
             {
                 return Ok(());
             }
+            let now = Instant::now();
             cache
                 .entry(id.into())
-                .and_modify(|entry| entry.checked = Instant::now())
+                .and_modify(|entry| {
+                    entry.checked = now;
+                    entry.session = session.clone();
+                })
                 .or_insert(CacheEntry {
-                    checked: Instant::now(),
+                    checked: now,
+                    read: now,
+                    changed: now,
+                    session: session.clone(),
                     reader: Arc::new(Mutex::new(ScheduledReader::default())),
                 });
         }
@@ -620,26 +737,7 @@ impl Supervisor {
         let since = thread.created_at.clone();
         let mut reader = reader.lock_owned().await;
         reader = tokio::task::spawn_blocking(move || {
-            let path = Some(reader.path.clone())
-                .filter(|path| {
-                    path.is_file() && path.file_name().is_some_and(|file| file == name.as_str())
-                })
-                .or_else(|| {
-                    if reader
-                        .searched
-                        .is_some_and(|at| at.elapsed() < MISSING_SESSION_RESEARCH)
-                    {
-                        return None;
-                    }
-                    reader.searched = Some(Instant::now());
-                    walkdir::WalkDir::new(home)
-                        .max_depth(2)
-                        .into_iter()
-                        .filter_map(|e| e.ok())
-                        .find(|e| e.file_type().is_file() && e.file_name() == name.as_str())
-                        .map(|e| e.into_path())
-                });
-            if let Some(path) = path {
+            if let Some(path) = reader.locate(&home, &name) {
                 if let Err(error) = reader.poll(path, &thread_id, &session, &since) {
                     // Retry from scratch after I/O failure; never checkpoint a
                     // partially consumed line or lose a completed import.
@@ -1176,6 +1274,140 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(imported(&supervisor), 1, "found once the pause has passed");
+    }
+
+    #[tokio::test]
+    async fn the_observer_reads_the_database_only_when_a_session_file_changed() {
+        use crate::fake::FakeRuntime;
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = RuntimeConfig::from_env().unwrap();
+        config.database_url = dir.path().join("isolated.sqlite");
+        config.workspace_root = dir.path().join("workspaces");
+        config.fake_runtime = true;
+        config.relay_server_url = None;
+        config.relay_agent_token = None;
+        let homes = LocalSessionHomes {
+            claude_home: dir.path().join("claude"),
+            codex_home: dir.path().join("codex"),
+            grok_home: dir.path().join("grok"),
+        };
+        let supervisor = Supervisor::new(
+            config.clone(),
+            Database::open(&dir.path().join("isolated.sqlite")).unwrap(),
+            vec![Arc::new(FakeRuntime::new(Provider::Claude))],
+        )
+        .with_local_session_homes(homes.clone());
+        let workspace = supervisor
+            .create_workspace(CreateWorkspaceInput {
+                abs_path: Some(dir.path().to_string_lossy().into_owned()),
+                git_url: None,
+                label: Some("test".into()),
+            })
+            .unwrap();
+        let thread = supervisor
+            .create_thread(CreateThreadInput {
+                workspace_id: workspace.id,
+                title: Some("timer".into()),
+                provider: Some(Provider::Claude),
+                agent_id: None,
+                model: "default".into(),
+                reasoning_effort: None,
+                approval_mode: "yolo".into(),
+                parent_thread_id: None,
+            })
+            .await
+            .unwrap();
+        let session = "0d8a6c1e-3f4b-4c2a-9e5d-7b6a5c4d3e2f";
+        supervisor
+            .db
+            .with(|conn| {
+                conn.execute(
+                    "UPDATE threads SET provider_session_id=?1 WHERE id=?2",
+                    params![format!("claude::{session}"), thread.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let project = homes.claude_home.join("projects/test");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{session}.jsonl"));
+        std::fs::write(
+            &path,
+            records(true).replace("\"session\"", &format!("\"{session}\"")),
+        )
+        .unwrap();
+        let age = |checked: Duration, unread: Duration| {
+            let mut cache = supervisor.claude_history.0.lock().unwrap();
+            let entry = cache.get_mut(&thread.id).unwrap();
+            entry.checked = Instant::now() - checked;
+            entry.read = Instant::now() - unread;
+            entry.changed = Instant::now() - unread;
+        };
+        let turns = |supervisor: &Supervisor| {
+            supervisor
+                .db
+                .with(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM thread_turns WHERE thread_id=?1",
+                        [&thread.id],
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        // A history read registers the thread and imports the finished timer.
+        supervisor
+            .sync_claude_scheduled_history(&thread.id)
+            .await
+            .unwrap();
+        assert_eq!(turns(&supervisor), 1);
+
+        // Unchanged file: the observer looks at it and reads nothing else.
+        age(RECHECK, Duration::ZERO);
+        let statements = supervisor.db.count_statements();
+        supervisor.observe_claude_scheduled_history().await;
+        assert_eq!(statements.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let checked = supervisor.claude_history.0.lock().unwrap()[&thread.id].checked;
+        assert!(
+            checked.elapsed() < Duration::from_secs(1),
+            "it was looked at"
+        );
+
+        // The file grew: now it reads the thread, and imports the new timer.
+        let mut second = records(true)
+            .replace("\"session\"", &format!("\"{session}\""))
+            .replace("timer-1", "timer-2")
+            .replace("2030-01-01T00:00:", "2030-01-01T01:00:");
+        second.insert(0, '\n');
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(second.as_bytes())
+            .unwrap();
+        age(RECHECK, Duration::ZERO);
+        supervisor.observe_claude_scheduled_history().await;
+        assert!(statements.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(turns(&supervisor), 2);
+
+        // Nobody read it for a long time and its file did not change: dropped,
+        // without a query, until the next history read registers it again.
+        age(RECHECK, UNREAD_DROP + Duration::from_secs(1));
+        let statements = supervisor.db.count_statements();
+        supervisor.observe_claude_scheduled_history().await;
+        assert_eq!(statements.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(supervisor.claude_history.0.lock().unwrap().is_empty());
+        supervisor
+            .sync_claude_scheduled_history(&thread.id)
+            .await
+            .unwrap();
+        assert!(supervisor
+            .claude_history
+            .0
+            .lock()
+            .unwrap()
+            .contains_key(&thread.id));
     }
 
     #[tokio::test]

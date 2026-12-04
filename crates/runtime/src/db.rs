@@ -735,6 +735,39 @@ impl Database {
             Ok(())
         })
     }
+
+    /// Counts every statement the connection runs from now on (`BEGIN` and
+    /// `COMMIT` included), so a test can bound what a background pass reads.
+    /// A later call replaces the counter.
+    #[cfg(test)]
+    pub(crate) fn count_statements(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> {
+        use std::os::raw::{c_int, c_uint, c_void};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        unsafe extern "C" fn counted(
+            _: c_uint,
+            context: *mut c_void,
+            _: *mut c_void,
+            _: *mut c_void,
+        ) -> c_int {
+            (*(context as *const AtomicU64)).fetch_add(1, Ordering::SeqCst);
+            0
+        }
+        let counter = std::sync::Arc::new(AtomicU64::new(0));
+        // Leaked on purpose: the connection may call back for as long as it lives.
+        let context = std::sync::Arc::into_raw(counter.clone()) as *mut c_void;
+        let conn = self.conn.lock().expect("db mutex");
+        // SAFETY: the handle belongs to this open connection, and `context`
+        // points to an `AtomicU64` that is never freed.
+        unsafe {
+            rusqlite::ffi::sqlite3_trace_v2(
+                conn.handle(),
+                rusqlite::ffi::SQLITE_TRACE_STMT as c_uint,
+                Some(counted),
+                context,
+            );
+        }
+        counter
+    }
 }
 
 fn create_pre_rust_backup(path: &Path, conn: &Connection) -> Result<()> {
