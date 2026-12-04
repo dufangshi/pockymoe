@@ -48,6 +48,7 @@ import { FormDialog } from './FormDialog';
 import { RenameDialog } from './RenameDialog';
 import { DeviceStateMark } from './DeviceStateMark';
 import { IsolationMark } from './managed/IsolationMark';
+import { ClockSkewMark } from './ClockSkewMark';
 import type { DeviceManageAction } from './managed/deviceActions';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 
@@ -389,7 +390,7 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
   }
   // Until the account answers, the window shows what its page already knows of the device.
   const knownDevice = useMemo<RelayDeviceDto | null>(() => known && known.id === deviceId && action && action !== 'add'
-    ? { id: known.id, ownerUserId: '', name: known.name, token: null, tokenPreview: '', connected: known.connected, connectedAt: null, lastHeartbeatAt: null, createdAt: '' }
+    ? { id: known.id, ownerUserId: '', name: known.name, token: null, tokenPreview: '', connected: known.connected, connectedAt: null, lastSeenAt: null, createdAt: '' }
     : null, [action, deviceId, known?.id, known?.name, known?.connected]);
   /** The device as the account last answered it, for a window opened from an earlier answer. */
   const current = (device: RelayDeviceDto) => portal?.devices.find(entry => entry.id === device.id) ?? device;
@@ -1643,8 +1644,8 @@ export function DeviceStatusLine({ device, portal, isolated }: {
     ? device.connectedAt
       ? translate('devices.onlineSince', { value1: formatRelayTimestamp(device.connectedAt) })
       : translate("devices.onlineConnectedTimeUnavailable")
-    : device.lastHeartbeatAt
-      ? translate('devices.lastSeen', { value1: formatRelayTimestamp(device.lastHeartbeatAt) })
+    : device.lastSeenAt
+      ? translate('devices.lastSeen', { value1: formatRelayTimestamp(device.lastSeenAt) })
       : translate("devices.noHeartbeatRecorded");
   return (
     <div className="device-meta device-status-line flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--theme-fg-muted)]">
@@ -1653,6 +1654,7 @@ export function DeviceStatusLine({ device, portal, isolated }: {
       <span>{activityText}</span>
       <DeviceEncryptionStatus deviceId={device.id} online={device.connected} />
       <DeviceProtectionBadge device={device} protection={protection} />
+      {device.connected ? <ClockSkewMark skewMs={device.clockSkewMs} /> : null}
       {isolated ? <IsolationMark kind="device" /> : null}
       {device.sharedControl ? <SharedControlMark shares={controlShares(portal, device.id)} /> : null}
     </div>

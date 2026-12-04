@@ -136,7 +136,7 @@ async function setupFleet(
           ownerUserId: account.id,
           name: d.name,
           connected: d.connected,
-          lastHeartbeatAt: new Date().toISOString(),
+          lastSeenAt: new Date().toISOString(),
         })),
         sharedWithMe: [],
         sharedDevicesWithMe: options.sharedDevicesWithMe ?? [],

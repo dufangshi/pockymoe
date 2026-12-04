@@ -333,8 +333,20 @@ mod tests {
                 ("a", turn.clone(), "failed", Some("w")),
             ] {
                 let event = json!({"threadId":thread,"turnId":turn_id,"status":status,"occurredAt":now_rfc3339(),"workspaceId":workspace});
-                notifications::accept(&conn, device, &event).unwrap();
-                notifications::accept(&conn, device, &event).unwrap();
+                notifications::accept(
+                    &conn,
+                    device,
+                    &event,
+                    &crate::device_clock::DeviceClock::default(),
+                )
+                .unwrap();
+                notifications::accept(
+                    &conn,
+                    device,
+                    &event,
+                    &crate::device_clock::DeviceClock::default(),
+                )
+                .unwrap();
             }
             assert_eq!(
                 conn.query_row("SELECT count(*) FROM relay_push_deliveries", [], |r| r
@@ -370,7 +382,7 @@ mod tests {
             let conn = state.store.conn.lock().await;
             // A busy unselected workspace cannot evict an eligible older notice.
             for _ in 0..105 {
-                notifications::accept(&conn, "a", &json!({"threadId":thread,"turnId":Uuid::new_v4().to_string(),"status":"completed","occurredAt":now_rfc3339(),"workspaceId":"other"})).unwrap();
+                notifications::accept(&conn, "a", &json!({"threadId":thread,"turnId":Uuid::new_v4().to_string(),"status":"completed","occurredAt":now_rfc3339(),"workspaceId":"other"}), &crate::device_clock::DeviceClock::default()).unwrap();
             }
         }
         let snapshot = client
@@ -421,7 +433,7 @@ mod tests {
         {
             let conn = state.store.conn.lock().await;
             for workspace in [None, Some("other"), Some("w")] {
-                notifications::accept(&conn,"b",&json!({"threadId":thread,"turnId":Uuid::new_v4().to_string(),"status":"completed","occurredAt":now_rfc3339(),"workspaceId":workspace})).unwrap();
+                notifications::accept(&conn,"b",&json!({"threadId":thread,"turnId":Uuid::new_v4().to_string(),"status":"completed","occurredAt":now_rfc3339(),"workspaceId":workspace}), &crate::device_clock::DeviceClock::default()).unwrap();
             }
             assert_eq!(
                 conn.query_row("SELECT count(*) FROM relay_push_deliveries", [], |r| r
@@ -443,7 +455,7 @@ mod tests {
                 params![thread, interrupted],
             )
             .unwrap();
-            notifications::accept(&conn,"b",&json!({"threadId":thread,"turnId":interrupted,"status":"interrupted","occurredAt":now_rfc3339(),"workspaceId":"w"})).unwrap();
+            notifications::accept(&conn,"b",&json!({"threadId":thread,"turnId":interrupted,"status":"interrupted","occurredAt":now_rfc3339(),"workspaceId":"w"}), &crate::device_clock::DeviceClock::default()).unwrap();
             assert!(!conn
                 .query_row(
                     "SELECT ended_at IS NULL FROM relay_turn_subscriptions WHERE turn_id=?1",

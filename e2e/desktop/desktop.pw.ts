@@ -8,7 +8,7 @@ const now = Date.now();
 const iso = (age: number) => new Date(now - age).toISOString();
 const requestFor = (deviceId: string): ThreadActionRequestDto => ({ id: `${deviceId}-approval`, kind: 'permissionRequest', title: '运行验证', description: '运行定向测试并检查结果', createdAt: iso(60000), turnId: 'live', itemId: null, questions: [{ id: 'permission', header: '审批', question: '允许执行定向测试？', isOther: false, isSecret: false, options: [{ label: 'Allow once', description: 'allow once' }, { label: 'Reject', description: 'reject once' }] }] });
 function seeded(count: number): DesktopIndex {
-  const devices = ['MacBook Pro', 'Windows Studio', 'Build Box'].map((name, i) => ({ id: `device-${i}`, name, connected: true, lastHeartbeatAt: iso(1000), cachedAt: iso(60000) }));
+  const devices = ['MacBook Pro', 'Windows Studio', 'Build Box'].map((name, i) => ({ id: `device-${i}`, name, connected: true, lastSeenAt: iso(1000), cachedAt: iso(60000) }));
   const workspaces = devices.flatMap(device => ['Pockymoe', 'Desktop', 'Research'].map((label, i) => ({ id: `w-${i}`, deviceId: device.id, key: `${device.id}:w-${i}`, hostId: 'fixture', absPath: `/workspace/${label}`, label, createdAt: iso(86400000 * 60), lastOpenedAt: iso(60000), isFavorite: i === 0 })));
   const threads = Array.from({ length: count }, (_, i) => {
     const deviceId = `device-${Math.floor(i / (count / 3))}`, ordinal = i % (count / 3), id = `t-${ordinal}`;

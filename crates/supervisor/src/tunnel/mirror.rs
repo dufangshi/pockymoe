@@ -3,7 +3,8 @@
 //! The first `relay.heartbeat` of a connection is a full snapshot; later ones
 //! carry only what changed. Every `relay.heartbeat` leaves through
 //! [`Mirror::filter`], so a field equal to what the connection already sent
-//! never goes out again, whichever task queued it.
+//! never goes out again, whichever task queued it, and through [`stamp`],
+//! which gives it the device's time as it leaves.
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::ops::{BitOr, BitOrAssign};
@@ -20,12 +21,11 @@ pub(super) struct Fields(u8);
 
 impl Fields {
     pub(super) const NONE: Self = Self(0);
-    pub(super) const ACTIVITY: Self = Self(1);
-    pub(super) const LINEAGE: Self = Self(1 << 1);
-    pub(super) const PORTS: Self = Self(1 << 2);
-    pub(super) const UPSTREAMS: Self = Self(1 << 3);
-    pub(super) const SANDBOX: Self = Self(1 << 4);
-    pub(super) const ALL: Self = Self(0b1_1111);
+    pub(super) const LINEAGE: Self = Self(1);
+    pub(super) const PORTS: Self = Self(1 << 1);
+    pub(super) const UPSTREAMS: Self = Self(1 << 2);
+    pub(super) const SANDBOX: Self = Self(1 << 3);
+    pub(super) const ALL: Self = Self(0b1111);
 
     pub(super) fn has(self, field: Self) -> bool {
         self.0 & field.0 != 0
@@ -36,7 +36,8 @@ impl Fields {
     }
 
     /// The fields a relay's `relay.heartbeat.resync` names; all of them when
-    /// it names none. Names this device does not know are ignored.
+    /// it names none. Names this device does not know (`threadActivity`, from
+    /// an older relay) are ignored.
     pub(super) fn named(names: &Value) -> Self {
         let Some(names) = names.as_array().filter(|names| !names.is_empty()) else {
             return Self::ALL;
@@ -46,7 +47,6 @@ impl Fields {
             .filter_map(Value::as_str)
             .fold(Self::NONE, |set, name| {
                 set | match name {
-                    "threadActivity" => Self::ACTIVITY,
                     "threadLineage" => Self::LINEAGE,
                     "portMappings" => Self::PORTS,
                     "upstreamConnections" => Self::UPSTREAMS,
@@ -70,7 +70,7 @@ impl Fields {
             | "thread.request.resolved"
             | "thread.updated"
             | "thread.subagents.updated"
-            | "thread.harness.ready" => Self::ACTIVITY | Self::LINEAGE,
+            | "thread.harness.ready" => Self::LINEAGE,
             _ => Self::NONE,
         }
     }
@@ -92,7 +92,7 @@ impl BitOrAssign for Fields {
 /// Fields sent whole whenever they change, with a key that travels with them:
 /// a relay that gets mappings without `previewStreamLimit` assumes the legacy
 /// limit. All are small (at most 32 mappings, the saved connections, a few
-/// status keys). `threadActivity` is sent whole too, compared on its own.
+/// status keys).
 const WHOLE: [(&str, Option<&str>, Fields); 3] = [
     ("portMappings", Some("previewStreamLimit"), Fields::PORTS),
     ("upstreamConnections", None, Fields::UPSTREAMS),
@@ -108,8 +108,6 @@ type Lineage = BTreeMap<String, (Option<String>, String)>;
 pub(super) struct Mirror {
     /// Content hashes of the whole fields sent, in `WHOLE`'s order.
     sent: [Option<u64>; 3],
-    /// The activity rows sent.
-    activity: Option<Vec<Value>>,
     /// The lineage sent, as the relay holds it.
     lineage: Option<Lineage>,
 }
@@ -121,9 +119,6 @@ impl Mirror {
             if fields.has(field) {
                 *sent = None;
             }
-        }
-        if fields.has(Fields::ACTIVITY) {
-            self.activity = None;
         }
         if fields.has(Fields::LINEAGE) {
             self.lineage = None;
@@ -140,22 +135,6 @@ impl Mirror {
         let Some(object) = frame.as_object_mut() else {
             return true;
         };
-        if let Some(rows) = object.get("threadActivity") {
-            // Rows that only aged out are no change: the relay no longer
-            // shows them either, and an update would push to phones for nothing.
-            let cutoff = activity_cutoff();
-            let unchanged = self.activity.as_ref().is_some_and(|sent| {
-                sent.iter()
-                    .filter(|row| activity_kept(row, cutoff))
-                    .eq(rows.as_array().into_iter().flatten())
-            });
-            match rows.as_array() {
-                Some(rows) if !unchanged => self.activity = Some(rows.clone()),
-                _ => {
-                    object.remove("threadActivity");
-                }
-            }
-        }
         for (sent, (key, companion, _)) in self.sent.iter_mut().zip(WHOLE) {
             let Some(value) = object.get(key) else {
                 continue;
@@ -186,24 +165,18 @@ impl Mirror {
         fields: Fields,
         first: bool,
     ) -> Value {
-        let mut frame = json!({"type":"relay.heartbeat","timestamp":now_rfc3339()});
+        let mut frame = json!({"type":"relay.heartbeat"});
         // `capabilities` tells the relay this device verifies project records
         // itself and accepts `relay.org-state` (docs/orgs-and-projects.md), and
         // whether it can provision sandboxes or is one (docs/sandboxes.md).
         if first {
             frame["capabilities"] = crate::sandboxes::capabilities(state);
         }
-        if fields.has(Fields::ACTIVITY | Fields::LINEAGE) {
-            // One listing for both: activity and lineage come from the same rows.
+        if fields.has(Fields::LINEAGE) {
             match state.list_threads(None, true) {
                 Ok(threads) => {
-                    if fields.has(Fields::ACTIVITY) {
-                        frame["threadActivity"] = thread_activity(state, &threads).await;
-                    }
-                    if fields.has(Fields::LINEAGE) {
-                        if let Some((key, value)) = self.lineage(&threads) {
-                            frame[key] = value;
-                        }
+                    if let Some((key, value)) = self.lineage(&threads) {
+                        frame[key] = value;
                     }
                 }
                 Err(error) => tracing::warn!(%error, "could not list threads for the relay"),
@@ -271,91 +244,34 @@ fn content_hash(value: &Value) -> u64 {
     hasher.finish()
 }
 
-/// How long an ended conversation stays in `threadActivity`. Its only reader,
-/// the relay's Live Activity, shows ended conversations for 15 minutes; with
-/// older ones left out the field stays a handful of rows, however many
-/// conversations the device has, and is sent whole when it changes.
-const ACTIVITY_HORIZON: chrono::TimeDelta = chrono::TimeDelta::hours(1);
-
-fn activity_cutoff() -> chrono::DateTime<chrono::Utc> {
-    chrono::Utc::now() - ACTIVITY_HORIZON
-}
-
-/// Whether an activity row is still reported: a conversation running or
-/// waiting, or one that ended after `cutoff`.
-fn activity_kept(row: &Value, cutoff: chrono::DateTime<chrono::Utc>) -> bool {
-    matches!(row["state"].as_str(), Some("running" | "needsInput"))
-        || row.get("runningSince").is_some()
-        || row["since"]
-            .as_str()
-            .and_then(|since| chrono::DateTime::parse_from_rfc3339(since).ok())
-            .is_none_or(|at| at >= cutoff)
-}
-
-/// Explicitly allowlisted metadata; never serialize ThreadDto onto this channel.
-pub(super) async fn thread_activity(state: &Supervisor, threads: &[ThreadDto]) -> Value {
-    let cutoff = activity_cutoff();
-    let mut conversations =
-        std::collections::BTreeMap::<String, (u8, &'static str, String, Option<String>)>::new();
-    for thread in threads {
-        let status = serde_json::to_value(&thread.status).unwrap_or(Value::Null);
-        let requests = if let Ok(runtime) = state.runtime(thread.provider) {
-            runtime.pending_requests(&thread.id).await
-        } else {
-            Vec::new()
-        };
-        let (priority, activity_state) = if !requests.is_empty() {
-            (0, "needsInput")
-        } else {
-            match status.as_str().unwrap_or("") {
-                "running" | "recovering" => (2, "running"),
-                "failed" | "system_error" => (1, "failed"),
-                "interrupted" => (3, "interrupted"),
-                _ if thread.last_turn_completed_at.is_some() => (4, "completed"),
-                _ => continue,
-            }
-        };
-        let since = if activity_state == "needsInput" {
-            requests.first().map(|r| r.created_at.as_str())
-        } else if activity_state == "running" {
-            thread.last_turn_started_at.as_deref()
-        } else {
-            thread.last_turn_completed_at.as_deref()
-        }
-        .unwrap_or(&thread.updated_at)
-        .to_owned();
-        let key = thread
-            .root_thread_id
-            .clone()
-            .unwrap_or_else(|| thread.id.clone());
-        let running_since = (activity_state == "running").then(|| since.clone());
-        let value = (priority, activity_state, since, running_since);
-        conversations
-            .entry(key)
-            .and_modify(|old| {
-                let running_since = match (&old.3, &value.3) {
-                    (Some(a), Some(b)) => Some(a.min(b).clone()),
-                    (a, b) => a.clone().or_else(|| b.clone()),
-                };
-                if value.0 < old.0 || (value.0 == old.0 && value.2 < old.2) {
-                    *old = value.clone();
-                }
-                old.3 = running_since;
-            })
-            .or_insert(value);
+/// Gives a frame whose times the relay reads the device's time as it leaves:
+/// the relay estimates the device's clock offset from it and corrects the
+/// times the device reports (docs/auth-and-connectivity-modes.md, "Device
+/// clocks"). Stamped here rather than when built, so time spent queued does
+/// not count against the estimate.
+pub(super) fn stamp(frame: &mut Value) {
+    if matches!(
+        frame["type"].as_str(),
+        Some("relay.heartbeat" | "relay.notification")
+    ) {
+        frame["timestamp"] = json!(now_rfc3339());
     }
-    let rows = conversations
-        .into_iter()
-        .map(|(id, (_, state, since, running_since))| {
-            let mut row = json!({"threadId":id,"state":state,"since":since});
-            if let Some(since) = running_since {
-                row["runningSince"] = json!(since);
-            }
-            row
-        })
-        .filter(|row| activity_kept(row, cutoff))
-        .collect::<Vec<_>>();
-    json!(rows)
+}
+
+/// Whether an event may have written a notice to the relay notification
+/// outbox: a turn's end or a request is written before it is broadcast.
+pub(super) fn may_write_notice(event: &ThreadEventEnvelope) -> bool {
+    matches!(
+        event.event_type.as_str(),
+        "thread.turn.started"
+            | "thread.turn.completed"
+            | "thread.turn.failed"
+            | "thread.request.created"
+            | "thread.request.resolved"
+            | "thread.updated"
+            | "thread.subagents.updated"
+            | "thread.harness.ready"
+    )
 }
 
 /// The first wait before reading the notification outbox again while sent
@@ -429,7 +345,7 @@ mod tests {
     fn unchanged_fields_are_never_sent_twice_and_a_change_sends_only_that_field() {
         let mut mirror = Mirror::default();
         let full = json!({"type":"relay.heartbeat","timestamp":"t","capabilities":["projects"],
-            "threadActivity":[],"portMappings":[],"previewStreamLimit":128,"upstreamConnections":[],"sandboxStatus":{"enrolled":true}});
+            "portMappings":[],"previewStreamLimit":128,"upstreamConnections":[],"sandboxStatus":{"enrolled":true}});
         let mut first = full.clone();
         assert!(mirror.filter(&mut first));
         assert_eq!(first, full, "the first frame goes out whole");
@@ -462,20 +378,22 @@ mod tests {
         let mut resync = later.clone();
         assert!(mirror.filter(&mut resync));
         assert_eq!(resync["sandboxStatus"], json!({"enrolled":true}));
-        assert!(resync.get("threadActivity").is_none());
-        // Activity rows that only aged out are no change; a new row is.
-        let old = (chrono::Utc::now() - chrono::TimeDelta::hours(2)).to_rfc3339();
-        let now = now_rfc3339();
-        let aged = json!({"threadId":"a","state":"completed","since":old});
-        let running = json!({"threadId":"b","state":"running","since":old,"runningSince":old});
-        let mut sent = json!({"type":"relay.heartbeat","threadActivity":[aged, running]});
-        assert!(mirror.filter(&mut sent));
-        let mut aged_out = json!({"type":"relay.heartbeat","threadActivity":[running]});
-        assert!(!mirror.filter(&mut aged_out));
-        let fresh = json!({"threadId":"c","state":"completed","since":now});
-        let mut changed = json!({"type":"relay.heartbeat","threadActivity":[running, fresh]});
-        assert!(mirror.filter(&mut changed));
-        assert_eq!(changed["threadActivity"].as_array().unwrap().len(), 2);
+        assert!(resync.get("upstreamConnections").is_none());
+    }
+
+    #[test]
+    fn frames_the_relay_reads_times_from_carry_the_device_time_as_they_leave() {
+        let before = chrono::Utc::now();
+        for kind in ["relay.heartbeat", "relay.notification"] {
+            let mut frame = json!({"type":kind,"timestamp":"2000-01-01T00:00:00Z"});
+            stamp(&mut frame);
+            let at =
+                chrono::DateTime::parse_from_rfc3339(frame["timestamp"].as_str().unwrap()).unwrap();
+            assert!(at >= before - chrono::TimeDelta::milliseconds(1), "{kind}");
+        }
+        let mut other = json!({"type":"relay.response","payload":{}});
+        stamp(&mut other);
+        assert!(other.get("timestamp").is_none());
     }
 
     #[test]
@@ -510,7 +428,12 @@ mod tests {
         assert_eq!(Fields::named(&Value::Null), Fields::ALL);
         assert_eq!(Fields::named(&json!([])), Fields::ALL);
         assert_eq!(
-            Fields::named(&json!(["threadLineage", "portMappings", "future"])),
+            Fields::named(&json!([
+                "threadLineage",
+                "portMappings",
+                "threadActivity",
+                "future"
+            ])),
             Fields::LINEAGE | Fields::PORTS
         );
         let event = |kind: &str, payload: Value| ThreadEventEnvelope {
@@ -526,67 +449,12 @@ mod tests {
             )),
             Fields::PORTS
         );
-        assert_eq!(
-            Fields::changed_by(&event("thread.updated", json!({"status":"interrupted"}))),
-            Fields::ACTIVITY | Fields::LINEAGE
-        );
-        assert!(Fields::changed_by(&event("thread.output.delta", json!({}))).is_empty());
-    }
-
-    #[tokio::test]
-    async fn thread_activity_groups_agents_and_exposes_only_content_free_metadata() {
-        let (_dir, state) = state_with_relay_url("http://localhost:8788");
-        let workspace = state
-            .create_workspace(pockymoe_protocol::CreateWorkspaceInput {
-                abs_path: Some(state.config.workspace_root.to_string_lossy().into()),
-                git_url: None,
-                label: Some("PRIVATE workspace".into()),
-            })
-            .unwrap();
-        let root = uuid::Uuid::new_v4().to_string();
-        let child = uuid::Uuid::new_v4().to_string();
-        let failed = uuid::Uuid::new_v4().to_string();
-        let since = now_rfc3339();
-        state.db.with(|conn| {
-            conn.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at) VALUES (?1,?2,'codex','PRIVATE root','web','idle',?3,?3)",rusqlite::params![root,workspace.id,since])?;
-            for (id,status) in [(&child,"running"),(&failed,"failed")] {
-                conn.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at,parent_thread_id,root_thread_id,lineage_depth,last_turn_started_at) VALUES (?1,?2,'codex','PRIVATE agent','web',?3,?4,?4,?5,?5,1,?4)",rusqlite::params![id,workspace.id,status,since,root])?;
-            }
-            Ok(())
-        }).unwrap();
-        let activity =
-            || async { thread_activity(&state, &state.list_threads(None, true).unwrap()).await };
-        let rows = activity().await;
-        assert_eq!(rows.as_array().unwrap().len(), 1);
-        assert_eq!(
-            rows[0],
-            json!({"threadId":root,"state":"failed","since":since,"runningSince":since})
-        );
-        assert!(!rows.to_string().contains("PRIVATE"));
-        state
-            .db
-            .with(|conn| {
-                conn.execute("UPDATE threads SET status='idle' WHERE id=?1", [failed])?;
-                Ok(())
-            })
-            .unwrap();
-        assert_eq!(
-            activity().await,
-            json!([{"threadId":root,"state":"running","since":since,"runningSince":since}])
-        );
-        // Conversations that ended over an hour ago are left out; one still
-        // running is not, however long ago it started.
-        let old = (chrono::Utc::now() - chrono::TimeDelta::hours(2)).to_rfc3339();
-        let ended = uuid::Uuid::new_v4().to_string();
-        state.db.with(|conn| {
-            conn.execute("INSERT INTO threads(id,workspace_id,provider,title,source,status,created_at,updated_at,last_turn_completed_at) VALUES (?1,?2,'codex','t','web','idle',?3,?3,?3)",rusqlite::params![ended,workspace.id,old])?;
-            conn.execute("UPDATE threads SET last_turn_started_at=?1 WHERE id=?2", rusqlite::params![old, child])?;
-            Ok(())
-        }).unwrap();
-        assert_eq!(
-            activity().await,
-            json!([{"threadId":root,"state":"running","since":old,"runningSince":old}])
-        );
+        let updated = event("thread.updated", json!({"status":"interrupted"}));
+        assert_eq!(Fields::changed_by(&updated), Fields::LINEAGE);
+        assert!(may_write_notice(&updated));
+        let delta = event("thread.output.delta", json!({}));
+        assert!(Fields::changed_by(&delta).is_empty());
+        assert!(!may_write_notice(&delta));
     }
 
     #[tokio::test]

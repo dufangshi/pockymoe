@@ -19,7 +19,7 @@ use url::Url;
 
 mod mirror;
 
-use mirror::{Fields, Mirror, Outbox};
+use mirror::{may_write_notice, stamp, Fields, Mirror, Outbox};
 
 // Local duties: port and client authorization, the notification outbox, the
 // pricing check and the wake-from-sleep check. Nothing here reads the thread
@@ -273,6 +273,7 @@ async fn run_connected_tunnel_with_deadline(
                         let Some(mut message) = next.take().or_else(|| outbound.try_recv()) else { break };
                         // Device state already sent on this connection stays home.
                         if mirror.filter(&mut message) {
+                            stamp(&mut message);
                             sink.feed(Message::Text(message.to_string().into())).await?;
                         }
                     }
@@ -455,7 +456,7 @@ async fn run_connected_tunnel_with_deadline(
                         }
                         // A turn's end or a request writes a notice before the
                         // event is broadcast; a waiting request goes out at once.
-                        if fields.has(Fields::ACTIVITY) {
+                        if may_write_notice(&event) {
                             outbox.wake();
                         }
                         if event.event_type.as_str() == "thread.request.created" {
@@ -1530,7 +1531,7 @@ pub(crate) mod tests {
         let first = relay_frame(&mut relay, "relay.heartbeat").await;
         for key in [
             "capabilities",
-            "threadActivity",
+            "timestamp",
             "threadLineage",
             "portMappings",
             "previewStreamLimit",
@@ -1538,6 +1539,7 @@ pub(crate) mod tests {
         ] {
             assert!(first.get(key).is_some(), "the connect snapshot has {key}");
         }
+        assert!(first.get("threadActivity").is_none());
         // Nothing changed across several rescans: nothing is sent.
         let window = Duration::from_millis(700);
         assert_eq!(

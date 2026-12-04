@@ -22,7 +22,7 @@ it('formats durations, relative time, plural counts and numbers in the current s
 });
 it('updates open card menus and accessible labels without remounting user/device content', async () => {
   setLocale('en', false);
-  const props: DeviceCardProps = { device: { id: 'd', name: '用户设备', connected: true, lastHeartbeatAt: null }, metric: { summaries: { today: summary }, version: '0.13.41', latestVersion: '0.13.42' }, today: summary, history: summary.daily, counts: { running: 0, attention: 0, workspaces: 1, threads: 1 }, cacheLabel: '', partial: false, loading: false, skeleton: false, onUpdate: vi.fn(), menuItems: [] };
+  const props: DeviceCardProps = { device: { id: 'd', name: '用户设备', connected: true, lastSeenAt: null }, metric: { summaries: { today: summary }, version: '0.13.41', latestVersion: '0.13.42' }, today: summary, history: summary.daily, counts: { running: 0, attention: 0, workspaces: 1, threads: 1 }, cacheLabel: '', partial: false, loading: false, skeleton: false, onUpdate: vi.fn(), menuItems: [] };
   function Card() { useI18n(); return <DeviceCard {...props} menuItems={deviceActions(props.device, { navigate: vi.fn(), manage: vi.fn(), reveal: vi.fn() })} />; }
   render(<MemoryRouter><Card /></MemoryRouter>);
   const card = screen.getByRole('article', { name: '用户设备' });

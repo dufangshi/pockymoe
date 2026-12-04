@@ -372,9 +372,10 @@ Tunnel liveness and queues:
   frame from the relay, or when a write takes longer than 15 seconds. On giving
   up it sends a Close frame, so the relay drops the connection at once.
 - the relay drops a device after 90 seconds without a frame of any kind. Any
-  frame, a ping included, keeps it online and refreshes its `lastHeartbeatAt`
-  (relay receipt time, at most every 5 seconds); a device sends state frames
-  only when its state changes (below).
+  frame, a ping included, keeps it online and refreshes its `lastSeenAt` in
+  `/relay/portal`, `GET /relay/devices` and the admin device list (relay receipt
+  time, at most every 5 seconds); a device sends state frames only when its
+  state changes (below).
 - the relay counts a device as online while its tunnel is connected and a frame
   (a ping included) arrived on it within the last 15 seconds. `/relay/portal`,
   `GET /relay/devices` and `GET /relay/devices/:id/presence` answer from that
@@ -412,8 +413,8 @@ The relay keeps a copy of some device state, which the device reports in
 
 | Field | What it is | What the relay does with it |
 | --- | --- | --- |
+| `timestamp` | The device's time as the frame left it | Estimates the device's clock offset ([device clocks](#device-clocks)) |
 | `capabilities` | `projects`, `sandbox` or `sandbox-provisioner` | Records it from the first frame of a connection ([orgs and projects](orgs-and-projects.md)) |
-| `threadActivity` | Per root conversation: state and since when, for conversations running, waiting for input, or ended within the last hour | Stores it for the iOS Live Activity, which shows ended conversations for 15 minutes ([thread notifications](thread-notifications.md)) |
 | `threadLineage` | Every thread: `id`, `parentThreadId`, `workspaceId` | Stores it in `relay_thread_lineage`; shares reach a thread's agents through it, workspace grants reach a workspace's threads, and previews, notification scope and the admin counts use it |
 | `threadLineageChanges` | Lineage rows added or changed (`upsert`) and thread IDs removed (`remove`) | Applies them to `relay_thread_lineage` |
 | `portMappings`, `previewStreamLimit` | Enabled port mappings, and the streams each accepts | Rebuilds its in-memory preview catalog ([port previews](port-previews.md)) |
@@ -422,7 +423,6 @@ The relay keeps a copy of some device state, which the device reports in
 
 ```json
 {"type":"relay.heartbeat","timestamp":"…","capabilities":["projects","sandbox-provisioner"],
- "threadActivity":[{"threadId":"…","state":"running","since":"…","runningSince":"…"}],
  "threadLineage":[{"id":"…","parentThreadId":null,"workspaceId":"…"}],
  "portMappings":[],"previewStreamLimit":128,"upstreamConnections":[]}
 {"type":"relay.heartbeat","timestamp":"…",
@@ -431,16 +431,15 @@ The relay keeps a copy of some device state, which the device reports in
 
 - **On connect** the device sends every field: a full snapshot.
 - **Afterwards** a frame carries only fields that changed since this connection
-  last sent them. Activity, mappings, upstream connections and sandbox status go
-  whole (each is a handful of rows); lineage goes as `threadLineageChanges`,
-  never as a partial `threadLineage`. A field left out keeps the relay's value;
-  an empty list clears it. An activity row that only aged out of the hour is no
-  change. With nothing changed the device sends no state frame at all.
+  last sent them. Mappings, upstream connections and sandbox status go whole
+  (each is a handful of rows); lineage goes as `threadLineageChanges`, never as
+  a partial `threadLineage`. A field left out keeps the relay's value; an empty
+  list clears it. With nothing changed the device sends no state frame at all.
 - **What marks a change.** Bus events mark fields changed and one frame follows
   250 ms later: a port mapping change marks the mappings; turn start and end,
   requests created and resolved, `thread.updated` (thread created, children
   changed, status changes), subagent updates and a harness becoming ready mark
-  activity and lineage. Every 60 seconds, and after the event bus lagged, the
+  lineage. Every 60 seconds, and after the event bus lagged, the
   device compares every field with what the connection sent. That rescan is what
   sends changes no event marks: a top-level thread or workspace deleted, a thread
   imported or forked before its first turn, a thread a host hides, a change by
@@ -451,14 +450,15 @@ The relay keeps a copy of some device state, which the device reports in
   those a port mapping request or an upstream connection change queues itself,
   passes the same comparison as it is written, so an unchanged field never goes
   out twice.
-- **The relay applies** fields in this order: activity, upstream connections,
-  full lineage, lineage changes. A full lineage replaces the device's rows
+- **The relay applies** fields in this order: upstream connections, full
+  lineage, lineage changes. It ignores `threadActivity`, which older devices
+  still send (its only reader, the iOS Live Activity, was removed). A full lineage replaces the device's rows
   (adding, updating and removing only rows that differ).
   `threadLineageChanges` is checked like a snapshot (thread and parent IDs are
   UUIDs, workspace IDs are plain, an ID appears once) and applied in one
   transaction; the device's thread count stays within 100,000 and
-  `relay_device_lineage_counts` is recounted. Unchanged activity, upstream and
-  lineage snapshots take no SQLite lock (they are compared in memory, across
+  `relay_device_lineage_counts` is recounted. Unchanged upstream and lineage
+  snapshots take no SQLite lock (they are compared in memory, across
   reconnects); unchanged mappings do not rebuild the preview catalog and an
   unchanged sandbox status is not written again (both compared per connection;
   reassigning a sandbox clears its status and closes its tunnel, so the new
@@ -469,8 +469,7 @@ The relay keeps a copy of some device state, which the device reports in
   minutes. The device forgets having sent those fields and sends them whole: a
   full `threadLineage` for lineage. A resync without `fields` means all of them.
 - **Liveness needs no state frame.** The device's 5-second ping keeps the
-  tunnel and the Live Activity renewal (which needs a frame within 90 seconds)
-  alive.
+  tunnel alive.
 
 Compatibility: the relay is deployed before devices update, so a device sends
 `threadLineageChanges` and expects `relay.heartbeat.resync` only from a relay
@@ -491,6 +490,40 @@ its state once a minute, sending nothing when nothing changed; a new agent
 thread costs one lineage row of about 120 bytes. The relay writes nothing for an
 idle device, and the device reads its threads only after an event or at the
 rescan.
+
+#### Device clocks
+
+Code: `crates/relay/src/device_clock.rs` (relay), `stamp` in
+`crates/supervisor/src/tunnel/mirror.rs` (device).
+
+A device's clock can be minutes or hours off; the relay never refuses a device
+for it. The device stamps every `relay.heartbeat` and `relay.notification` with
+its own time (`timestamp`) as the frame leaves its queue. For each one the relay
+takes `relay receipt time − timestamp`: the clock offset plus that frame's
+delay, which is never negative. The smallest of the connection's recent samples
+(up to 8, each counting for 10 minutes, the newest always) is the estimate, so
+a slow frame does not move it, a clock set forward counts at once and one set
+back counts once the older samples expire. A new connection starts over.
+
+- **Every time a device reports** (today a notification's `occurredAt`) is
+  moved onto the relay's clock with the estimate before it is checked or
+  stored, and a time still ahead of the relay is taken as now. Expiry (a notice
+  older than a day) and which browser subscriptions predate a notice are judged
+  on the corrected time ([thread notifications](thread-notifications.md)).
+- **Older devices** stamp their state frames but not their notifications; the
+  estimate from their state frames applies. A device that stamps nothing is
+  only kept out of the future.
+- **Shown when over a minute.** `clockSkewMs` on a device in `/relay/portal`,
+  `GET /relay/devices` and the admin device list and detail is how far the
+  device's clock is ahead of the relay's (negative: behind), in milliseconds
+  rounded to whole seconds, while it is online and the difference is over a
+  minute; otherwise `null`. The device page shows it beside the device's other
+  states ("Clock off by 5 minutes", tapped for ahead or behind and how to fix
+  it); the admin device detail shows it beside "Last seen".
+- **Not covered:** signed org and project records (certificates, attachments,
+  approvals, revocations) carry times their signer chose; the relay cannot
+  change them and keeps accepting those up to 5 minutes ahead of its clock
+  ([orgs and projects](orgs-and-projects.md)).
 
 ## Relay Users, Devices, And Sharing
 

@@ -316,7 +316,7 @@ pub(crate) fn day_of(ms: i64) -> String {
 
 /// What the relay holds in memory about online devices and previews.
 pub(super) struct Live {
-    pub(super) tunnels: HashMap<String, (String, String)>,
+    pub(super) tunnels: HashMap<String, TunnelTimes>,
     pub(super) previews: HashMap<String, usize>,
 }
 

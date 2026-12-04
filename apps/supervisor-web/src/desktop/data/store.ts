@@ -232,7 +232,7 @@ export class DesktopIndexStore {
     const portal = await this.io.portal();
     if (this.stopped || generation !== this.generation) return;
     const old = new Map(this.state.devices.map(device => [device.id, device]));
-    const devices = portal.devices.filter(device => device.ownerUserId === this.accountId).map(({ id, name, connected, lastHeartbeatAt, sandbox }): DesktopDevice => ({ ...old.get(id), id, name, connected, lastHeartbeatAt, sandbox: sandbox ?? null, missingFromPortal: false }));
+    const devices = portal.devices.filter(device => device.ownerUserId === this.accountId).map(({ id, name, connected, lastSeenAt, sandbox }): DesktopDevice => ({ ...old.get(id), id, name, connected, lastSeenAt, sandbox: sandbox ?? null, missingFromPortal: false }));
     const present = new Set(devices.map(device => device.id));
     // The account no longer lists a device: it was removed, here or in another
     // browser. One poll may still be a list read during a reconnect, so the

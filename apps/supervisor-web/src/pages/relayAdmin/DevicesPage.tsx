@@ -8,6 +8,7 @@ import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ArrowLeftRight, Cpu, Info, Network, Unplug, User } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { adminApi } from './adminApi';
+import { ClockSkewMark } from '../../components/ClockSkewMark';
 import { ColumnChart, HistoryNote, Sparkline, TimelineStrip, type TimelineSpan } from './charts';
 import { formatCount, formatDate, formatDateTime, formatDay, formatDuration, formatRatio, formatRelative, formatTime, parseTime, since } from './format';
 import { protocolLabel, reasonLabel, scopeLabel } from './labels';
@@ -119,7 +120,7 @@ export function DevicesPage(props: AdminPageProps) {
     },
     { key: 'owner', label: translate('admin.owner'), sortable: true, defaultHidden: true, width: 150, render: (device) => <OwnerLink email={device.ownerEmail} onOpenUser={(id) => props.go('users', { id })} userId={device.ownerUserId} username={device.ownerUsername} /> },
     { key: 'state', label: translate('admin.connection'), sortable: true, width: 190, render: (device) => <ConnectionCell device={device} /> },
-    { key: 'lastSeen', label: translate('admin.lastSeenColumn'), sortable: true, firstDir: 'desc', defaultHidden: true, width: 150, render: (device) => <time dateTime={(device.connected ? device.lastHeartbeatAt : device.lastSeenAt) ?? undefined} title={formatDateTime(device.connected ? device.lastHeartbeatAt : device.lastSeenAt)}>{device.connected ? translate('admin.now') : formatRelative(device.lastSeenAt ?? null)}</time> },
+    { key: 'lastSeen', label: translate('admin.lastSeenColumn'), sortable: true, firstDir: 'desc', defaultHidden: true, width: 150, render: (device) => <time dateTime={device.lastSeenAt ?? undefined} title={formatDateTime(device.lastSeenAt)}>{device.connected ? translate('admin.now') : formatRelative(device.lastSeenAt ?? null)}</time> },
     { key: 'protection', label: translate('admin.protection'), sortable: true, width: 140, render: (device) => <ProtectionMark protectedDevice={device.protected} /> },
     ...(showVersion ? [{ key: 'version', label: translate('admin.version'), sortable: true, firstDir: 'desc' as const, width: 130, render: (device: AdminDevice) => <VersionCell device={device} /> }] : []),
     {
@@ -374,7 +375,15 @@ export function DeviceDetail({ id, onClose, onDisconnect, props }: { id: string 
                     </span>
                   ) : translate('admin.unknown'),
                 },
-                { label: translate('admin.lastHeartbeat'), value: device.connected ? formatRelative(device.lastHeartbeatAt) : device.lastSeenAt ? formatRelative(device.lastSeenAt) : '—' },
+                {
+                  label: translate('admin.lastSeenColumn'),
+                  value: device.lastSeenAt ? (
+                    <span className="admin-inline">
+                      {formatRelative(device.lastSeenAt)}
+                      <ClockSkewMark skewMs={device.clockSkewMs} />
+                    </span>
+                  ) : '—',
+                },
                 { label: translate('admin.threads'), value: translate('admin.threadsDetail', { threads: formatCount(device.threadCount), agents: formatCount(device.agentThreadCount), workspaces: formatCount(device.workspaceCount) }) },
                 { label: translate('admin.portMappings'), value: translate('admin.portMappingsDetail', { mappings: formatCount(detail.previews.mappings), sessions: formatCount(detail.previews.sessions) }) },
                 { label: translate('admin.upstreams'), value: detail.upstreamProtocols.length ? detail.upstreamProtocols.map(protocolLabel).join(' · ') : '—' },

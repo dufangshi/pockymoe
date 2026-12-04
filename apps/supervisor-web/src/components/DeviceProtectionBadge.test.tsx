@@ -31,7 +31,7 @@ vi.mock('./DeviceBindingPanel', () => ({
 
 const device: RelayDeviceDto = {
   id: 'test-device', name: 'Laptop', ownerUserId: 'owner', connected: true, token: null,
-  tokenPreview: '', connectedAt: null, lastHeartbeatAt: null, createdAt: '',
+  tokenPreview: '', connectedAt: null, lastSeenAt: null, createdAt: '',
 };
 beforeEach(() => {
   vi.resetAllMocks();

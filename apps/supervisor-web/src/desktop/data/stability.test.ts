@@ -9,7 +9,7 @@ afterEach(() => vi.useRealTimers());
 
 function realAccountShape() {
   const now = Date.parse('2026-11-01T12:00:00Z');
-  const devices = Array.from({ length: 11 }, (_, i) => ({ id: `device-${i}`, name: `Device ${i}`, ownerUserId: 'account', connected: true, lastHeartbeatAt: new Date(now).toISOString() }));
+  const devices = Array.from({ length: 11 }, (_, i) => ({ id: `device-${i}`, name: `Device ${i}`, ownerUserId: 'account', connected: true, lastSeenAt: new Date(now).toISOString() }));
   const threads: ThreadDto[] = Array.from({ length: 250 }, (_, i) => ({ id: `history-${i}`, workspaceId: `w-${i % 21}`, title: `Historical task ${i}`, provider: 'acp', model: 'fixture', status: i % 3 === 0 ? 'failed' : 'idle', isPinned: false, createdAt: '2026-01-01T00:00:00Z', updatedAt: new Date(now - 3_600_000).toISOString(), lastTurnStartedAt: new Date(now - 3_700_000).toISOString(), lastTurnCompletedAt: new Date(now - 3_600_000).toISOString(), activeTurnId: null, summaryText: null, lastError: i % 3 === 0 ? 'Old failure' : null } as ThreadDto));
   const active = (device: string): ThreadDto => ({ ...threads[0]!, id: `active-${device}`, title: 'Current activity', status: 'running', lastTurnCompletedAt: null, activeTurnId: 'turn', updatedAt: new Date(now).toISOString() });
   let omit = false, fail = false;

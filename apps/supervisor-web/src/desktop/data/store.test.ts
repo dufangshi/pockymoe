@@ -18,7 +18,7 @@ function setup(listed: { ids: string[] } = { ids: ['a', 'b'] }, options: Constru
     return {};
   });
   const probe = vi.fn(async (id: string) => ({ connected: online.get(id) ?? true }));
-  const portal = vi.fn(async () => ({ devices: listed.ids.map(id => ({ id, ownerUserId: 'account', name: id, connected: online.get(id) ?? true, lastHeartbeatAt: null })) }) as RelayPortalSummaryDto);
+  const portal = vi.fn(async () => ({ devices: listed.ids.map(id => ({ id, ownerUserId: 'account', name: id, connected: online.get(id) ?? true, lastSeenAt: null })) }) as RelayPortalSummaryDto);
   const io = {
     portal, get, probe,
     socket: (deviceId: string) => { const socket = Object.assign(new EventTarget(), { close: vi.fn(), send: vi.fn(), readyState: WebSocket.CONNECTING }) as unknown as WebSocket; sockets.push(socket); socketDevices.push(deviceId); return socket; },

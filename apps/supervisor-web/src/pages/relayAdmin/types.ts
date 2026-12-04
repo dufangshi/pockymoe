@@ -225,7 +225,6 @@ export interface AdminDevice {
   createdAt: string;
   connected: boolean;
   connectedAt: string | null;
-  lastHeartbeatAt: string | null;
   protected: boolean;
   protectedAt: string | null;
   threadCount: number;
@@ -236,7 +235,10 @@ export interface AdminDevice {
   version?: string | null;
   versionCheckedAt?: string | null;
   outdated?: boolean | null;
+  /** Online: the tunnel's last frame of any kind; offline: when its last tunnel ended (when recorded). */
   lastSeenAt?: string | null;
+  /** How far its clock is ahead of the relay's (negative: behind), in ms, when online and more than a minute off. */
+  clockSkewMs?: number | null;
   reconnects1h?: number | null;
   unstable?: boolean | null;
   /** Forwarded requests per day for the last 7 days, oldest first; null before recording started. */

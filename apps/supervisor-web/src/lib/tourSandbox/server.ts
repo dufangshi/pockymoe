@@ -463,7 +463,7 @@ const DEVICE_NAME = () => say('样例设备', 'Sample device');
 
 function device(): RelayDeviceDto {
   const at = now();
-  return { id: TOUR_DEVICE_ID, ownerUserId: SAMPLE_USER.id, name: DEVICE_NAME(), token: null, tokenPreview: 'tour', connected: true, connectedAt: at, lastHeartbeatAt: at, createdAt: at };
+  return { id: TOUR_DEVICE_ID, ownerUserId: SAMPLE_USER.id, name: DEVICE_NAME(), token: null, tokenPreview: 'tour', connected: true, connectedAt: at, lastSeenAt: at, createdAt: at };
 }
 
 function portal() {

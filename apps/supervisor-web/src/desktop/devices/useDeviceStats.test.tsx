@@ -7,7 +7,7 @@ import type { StatsSummary } from './model';
 
 vi.mock('../../lib/api', () => ({ request: vi.fn() }));
 vi.mock('./cache', () => ({ clearMetrics: vi.fn(), readMetrics: vi.fn(), warmMetrics: vi.fn(), writeMetrics: vi.fn() }));
-const devices = [{ id: 'mac', name: 'Mac', connected: true, lastHeartbeatAt: null }];
+const devices = [{ id: 'mac', name: 'Mac', connected: true, lastSeenAt: null }];
 const summary = { range: 'today', generatedAt: new Date().toISOString(), totals: { turns: 10 }, daily: [] } as unknown as StatsSummary;
 beforeEach(() => {
   vi.resetAllMocks();
@@ -77,7 +77,7 @@ it('pauses hidden probes, reads stats and their latency every 60s, and debounces
 it('reads every device first, then refreshes only the device whose page is open', async () => {
   vi.useFakeTimers();
   const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
-  const two = [...devices, { id: 'nas', name: 'NAS', connected: true, lastHeartbeatAt: null }];
+  const two = [...devices, { id: 'nas', name: 'NAS', connected: true, lastSeenAt: null }];
   const hook = renderHook(() => useDeviceStats('owner', two, 'today', '', vi.fn(), '', 'nas'));
   const reads = (device: string) => vi.mocked(request).mock.calls.filter(([path]: Parameters<typeof request>) => String(path).startsWith(`relay/devices/${device}/`)).length;
   try {
@@ -119,8 +119,8 @@ it('caches origins separately and rejects legacy responses that silently ignore 
 });
 it('tracks per-device pending and settled progress as devices answer incrementally', async () => {
   const two = [
-    { id: 'fast', name: 'Fast', connected: true, lastHeartbeatAt: null },
-    { id: 'slow', name: 'Slow', connected: true, lastHeartbeatAt: null },
+    { id: 'fast', name: 'Fast', connected: true, lastSeenAt: null },
+    { id: 'slow', name: 'Slow', connected: true, lastSeenAt: null },
   ];
   let resolveSlow!: (value: unknown) => void;
   vi.mocked(request).mockImplementation(async (path: RequestInfo) => {
