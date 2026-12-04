@@ -1578,6 +1578,55 @@ async fn org_state_and_frames_reach_the_provisioner_and_the_sandbox_only() {
 }
 
 #[tokio::test]
+async fn sandbox_status_is_written_when_it_changes_and_again_after_reassignment() {
+    let w = World::new("sbx-status-dedupe").await;
+    let (device, _, _) = w.sandbox(1, "member").await;
+    let state = &w.f.state;
+    let stored = || async {
+        state
+            .store
+            .conn
+            .lock()
+            .await
+            .query_row(
+                "SELECT status_json FROM relay_org_sandboxes WHERE device_id=?1",
+                [&device],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .unwrap()
+    };
+    let frame = json!({"type":"relay.heartbeat","sandboxStatus":{"enrolled":true}});
+    let connection = Uuid::new_v4();
+    let mut tunnel = crate::heartbeat::TunnelState::new(Duration::from_secs(3600));
+    tunnel.apply(state, &device, connection, &frame).await;
+    assert!(stored().await.unwrap().contains("\"enrolled\":true"));
+    state.store.conn.take_sample();
+    tunnel.apply(state, &device, connection, &frame).await;
+    assert_eq!(
+        state.store.conn.take_sample().acquired,
+        0,
+        "unchanged status"
+    );
+    // Reassignment clears the status and closes the tunnel; the device's next
+    // connection opens with a full snapshot, which writes it again.
+    state
+        .store
+        .conn
+        .lock()
+        .await
+        .execute(
+            "UPDATE relay_org_sandboxes SET status_json=NULL WHERE device_id=?1",
+            [&device],
+        )
+        .unwrap();
+    let mut reconnected = crate::heartbeat::TunnelState::new(Duration::from_secs(3600));
+    reconnected
+        .apply(state, &device, Uuid::new_v4(), &frame)
+        .await;
+    assert!(stored().await.is_some());
+}
+
+#[tokio::test]
 async fn sandboxes_are_left_out_of_the_assignees_peer_mesh() {
     let w = World::new("sbx-peer").await;
     let (device, _, _) = w.sandbox(1, "member").await;

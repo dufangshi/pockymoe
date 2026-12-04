@@ -317,7 +317,7 @@ GitHub CLI sign-in terminal, so they act on the account gh saved;
 - **Admin summary.** `GitStateSummary` (`git_state_summary`) reduces that to
   `{identity, credentials: ["githubCli","ssh","credentialHelper","savedToken"], repositories}`:
   kinds and a count, no names, accounts, paths or branches. It is what an org
-  admin may see of a sandbox. It is cheap enough for every heartbeat: it uses the
+  admin may see of a sandbox. It is cheap enough to report every minute: it uses the
   last scan when that is under ten minutes old, otherwise only local reads (git
   config, `~/.ssh`, gh's `hosts.yml`, a count of candidate repositories), with
   no network call and no repository status.

@@ -181,13 +181,16 @@ checks every endpoint against a 400 ms budget in release mode.
 
 Code: `crates/relay/src/metrics.rs`. Counters live in memory; a sampler writes
 them once a minute in one transaction; heartbeats and forwarded requests do not
-write statistics themselves. A heartbeat with unchanged activity, upstream and
-lineage snapshots takes no SQLite lock or write transaction. Successful snapshots
-are compared in memory per device, including across tunnel reconnects. A cold
-cache (relay restart, or eviction of an inactive device under cache pressure)
-persists the first snapshot. Changed snapshots are validated and committed before
-the cache advances; invalid snapshots remain retryable. Lineage adds, updates and
-removes only differing rows. The Live Activity delivery worker renews online
+write statistics themselves. Devices send state only when it changes
+([device state frames](auth-and-connectivity-modes.md#device-state-frames)); a
+heartbeat with unchanged activity, upstream and lineage snapshots (an older
+device sends them every 3 seconds) takes no SQLite lock or write transaction.
+Successful snapshots are compared in memory per device, including across tunnel
+reconnects. A cold cache (relay restart, or eviction of an inactive device under
+cache pressure) persists the first snapshot. Changed snapshots are validated and
+committed before the cache advances; a snapshot or change the relay cannot apply
+is asked for again (`relay.heartbeat.resync`). Lineage adds, updates and removes
+only differing rows, from a full snapshot or from a device's lineage changes. The Live Activity delivery worker renews online
 activity timestamps every 12 hours so the existing one-day expiry remains valid;
 this maintenance runs independently of heartbeats. The statistics tables are
 created when missing and never change existing ones.
@@ -197,7 +200,7 @@ created when missing and never change existing ones.
 | `relay_metrics` | Per minute, hour and day: online devices, browser sockets, requests in flight, preview sessions and streams (means and peaks); forwarded requests, request and response bytes, failures (device offline, timeout, busy), device 5xx answers, a latency histogram, WebSocket messages and bytes, tunnel connections, failed sign-ins, rate-limit refusals by kind (`login`, `auth-ip`, `factor`, …), push results, database, main file and WAL size; for the Server section the relay process (`proc_rss`, `proc_vm`, `proc_threads`, `proc_fds`, `proc_cpu`), the host (`host_cpu`, `host_load1`, `host_load5`, `host_mem_used`, `host_mem_total`, `host_swap_used`, `net_rx`, `net_tx`), the cgroup (`cgroup_mem`, `cgroup_mem_max`), the disk (`disk_used`, `disk_available`) and the relay's load (`tunnel_queue`, `tunnel_queue_max`, `browser_queue`, `store_busy`, `store_wait_ms`, `store_hold_ms`, `store_locks`, `store_wait_max_ms`, `store_hold_max_ms`, `loop_lag_ms`). Per day also online devices per reported version. An `up` row marks every minute the relay sampled | Minutes 48 hours; hours and days the metrics retention: 30, 90 (default) or 365 days |
 | `relay_device_traffic` | Per device and hour: requests, request and response bytes, errors | 30 days (less with a shorter metrics retention); deleted with the device |
 | `relay_device_traffic_daily` | The same per device and day | Metrics retention; deleted with the device |
-| `relay_device_lineage_counts` | Threads, agent threads and workspaces per device, written with each lineage snapshot so sorting by threads never counts the lineage table | Latest only; deleted with the device |
+| `relay_device_lineage_counts` | Threads, agent threads and workspaces per device, written with each lineage snapshot or change so sorting by threads never counts the lineage table | Latest only; deleted with the device |
 | `relay_public_link_stats` | Each public link's size and whether it is encrypted, kept by triggers so the console never parses a snapshot | Deleted with the link |
 | `relay_device_connections` | Each tunnel connection: device, connect and end time, why it ended (`closed`, `timeout` after 90 s without frames, `replaced`, `queue_full`, `deleted`, `token_rotated`, `admin`, `send_failed`, `error`, `relay_stopped`) | 30 days, at most 200,000 rows; deleted with the device |
 | `relay_device_versions` | The version a device's `/healthz` reports, read within a minute of each connection and every 6 hours | Latest only; deleted with the device |

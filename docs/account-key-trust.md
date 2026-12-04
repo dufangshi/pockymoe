@@ -609,8 +609,8 @@ provisioner, a sandbox principal: an admin of the head of its org or the
 assignee of the verified head of one of its open sandboxes. A sandbox principal
 reaches only `/api/transport/sandboxes` and below, and each operation there
 checks the role it needs ([sandboxes](sandboxes.md#the-provisioner)). WebSocket clients must use a secure channel
-created by a signed request; others are closed. The device rechecks channels at
-every relay heartbeat (3 seconds) and immediately after revocations, org-state changes and grant
+created by a signed request; others are closed. The device rechecks channels
+every 3 seconds and immediately after revocations, org-state changes and grant
 changes, and closes those whose browser, grant, project access or peer registration is no longer
 valid. File saves are attributed to `owner:<browserId>` or `grantee:<userId>`,
 never to the relay's `x-rcd-file-actor` header.

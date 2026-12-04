@@ -118,8 +118,11 @@ Tab status works for local Supervisor pages too and needs no push permission.
 ## Delivery and retention
 
 1. Supervisor persists a terminal notice (including workspace identity) in its existing `kv` store, in the
-   same transaction as the completed turn. Connected Supervisors retry pending
-   notices over their authenticated Relay tunnel every heartbeat.
+   same transaction as the completed turn. Connected Supervisors send pending
+   notices over their authenticated Relay tunnel on connect, when a turn ends or
+   a request waits (a waiting request at once), and once a minute. A notice the
+   relay has not acknowledged goes again after 3 seconds, then after twice as
+   long, up to a minute. An empty outbox is not read in between.
 2. Relay determines the device owner from its authenticated device record. It
    atomically records the event, ends subscriptions and applies the account policy
    before fan-out to that owner's active browser subscriptions, then acknowledges
@@ -229,15 +232,19 @@ registration to another account/session drops its old activity and queued update
 Logout, revocation and deletion cascade through both outboxes.
 
 Supervisor heartbeats carry an explicit allowlist `threadActivity`: root
-conversation IDs, state and state-entry timestamps. Agent threads are grouped with
+conversation IDs, state and state-entry timestamps, for conversations running,
+waiting for input or ended within the last hour (older ones would not be shown). Agent threads are grouped with
 their root; waiting wins over failure, running, interrupted and completed.
 An optional `runningSince` records the earliest still-running member even when
 a waiting/failed member takes display priority; that conversation also counts
 as running, so priority cannot end an active conversation. The
 Relay resolves ownership from the authenticated tunnel, never from these rows.
 It persists no titles, device/workspace names, requests, commands or message text
-in this channel. Updating state also sends a heartbeat, so requests and completed
-turns need not wait for the periodic heartbeat. Older devices can omit the field.
+in this channel. A device sends the field when it changes
+([device state frames](auth-and-connectivity-modes.md#device-state-frames)), a
+moment after a request or a turn's start or end; any frame from the device,
+a ping included, keeps the relay renewing the stored activity. Older devices can
+omit the field.
 
 Delivery uses `apns-push-type: liveactivity`, topic
 `<POCKYMOE_APNS_TOPIC>.push-type.liveactivity`, the registration's sandbox setting,

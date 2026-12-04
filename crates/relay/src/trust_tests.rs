@@ -1274,6 +1274,50 @@ async fn forwarded(
 }
 
 #[tokio::test]
+async fn lineage_increments_extend_and_end_workspace_grant_access() {
+    let fixture = Fixture::new("lineage-increments").await;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    fixture.state.sockets.write().await.insert(
+        "device".into(),
+        DeviceSocket {
+            tx,
+            connection_id: Uuid::new_v4(),
+            connected_at: now_rfc3339(),
+            last_heartbeat_at: now_rfc3339(),
+        },
+    );
+    let [root, child] = [(); 2].map(|_| Uuid::new_v4().to_string());
+    let store = &fixture.state.store;
+    // The connect snapshot names only the root; a new agent thread arrives as
+    // an increment, in another workspace, inheriting the root's.
+    let snapshot = json!({"threadLineage":[{"id":root,"workspaceId":"workspace"}]});
+    assert!(store
+        .persist_heartbeat("device", &snapshot)
+        .await
+        .is_empty());
+    let path = format!("/relay/devices/device/api/threads/{child}");
+    assert!(
+        forwarded(&fixture, &mut rx, Method::GET, &path, "workspace-guest")
+            .await
+            .is_err()
+    );
+    let added = json!({"threadLineageChanges":{"upsert":[{"id":child,"parentThreadId":root,"workspaceId":"elsewhere"}]}});
+    assert!(store.persist_heartbeat("device", &added).await.is_empty());
+    assert_eq!(
+        forwarded(&fixture, &mut rx, Method::GET, &path, "workspace-guest").await,
+        Ok(format!("/api/threads/{child}"))
+    );
+    // Removing the root cuts the inherited workspace: the child is outside.
+    let removed = json!({"threadLineageChanges":{"remove":[root]}});
+    assert!(store.persist_heartbeat("device", &removed).await.is_empty());
+    assert!(
+        forwarded(&fixture, &mut rx, Method::GET, &path, "workspace-guest")
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn workspace_grants_reach_threads_the_device_reports_in_that_workspace() {
     let fixture = Fixture::new("workspace-grant-threads").await;
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);

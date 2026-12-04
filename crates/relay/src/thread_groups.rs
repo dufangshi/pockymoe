@@ -44,37 +44,41 @@ pub(super) fn ensure_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The most threads a device reports, in one snapshot or in total.
+const LIMIT: usize = 100_000;
+
+/// One reported row, checked: a thread UUID, its parent's UUID and its
+/// workspace ID. A full snapshot and an increment check rows alike.
+fn row(value: &Value) -> Result<(&str, Option<&str>, Option<&str>)> {
+    let id = value["id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid thread id"))?;
+    Uuid::parse_str(id)?;
+    let parent = value["parentThreadId"].as_str();
+    if let Some(parent) = parent {
+        Uuid::parse_str(parent)?;
+    }
+    let workspace = value["workspaceId"].as_str();
+    if let Some(workspace) = workspace {
+        anyhow::ensure!(
+            !workspace.is_empty()
+                && workspace.len() <= 256
+                && !workspace.contains(['/', '?', '#', '%', '\\', '\n', '\r']),
+            "invalid workspace id"
+        );
+    }
+    Ok((id, parent, workspace))
+}
+
 pub(super) fn replace(conn: &Connection, device: &str, rows: &Value) -> Result<()> {
     let rows = rows
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("invalid lineage snapshot"))?;
-    anyhow::ensure!(rows.len() <= 100_000, "lineage snapshot is too large");
-    for row in rows {
-        Uuid::parse_str(
-            row["id"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("invalid thread id"))?,
-        )?;
-        if let Some(parent) = row["parentThreadId"].as_str() {
-            Uuid::parse_str(parent)?;
-        }
-        if let Some(workspace) = row["workspaceId"].as_str() {
-            anyhow::ensure!(
-                !workspace.is_empty()
-                    && workspace.len() <= 256
-                    && !workspace.contains(['/', '?', '#', '%', '\\', '\n', '\r']),
-                "invalid workspace id"
-            );
-        }
-    }
+    anyhow::ensure!(rows.len() <= LIMIT, "lineage snapshot is too large");
+    let rows = rows.iter().map(row).collect::<Result<Vec<_>>>()?;
     let desired: std::collections::BTreeMap<_, _> = rows
         .iter()
-        .map(|row| {
-            (
-                row["id"].as_str().unwrap(),
-                (row["parentThreadId"].as_str(), row["workspaceId"].as_str()),
-            )
-        })
+        .map(|(id, parent, workspace)| (*id, (*parent, *workspace)))
         .collect();
     anyhow::ensure!(desired.len() == rows.len(), "duplicate thread id");
     let tx = conn.unchecked_transaction()?;
@@ -109,22 +113,105 @@ pub(super) fn replace(conn: &Connection, device: &str, rows: &Value) -> Result<(
     }
     let agents = rows
         .iter()
-        .filter(|row| row["parentThreadId"].as_str().is_some())
+        .filter(|(_, parent, _)| parent.is_some())
         .count();
     let workspaces = rows
         .iter()
-        .filter_map(|row| row["workspaceId"].as_str())
+        .filter_map(|(_, _, workspace)| *workspace)
         .collect::<std::collections::HashSet<_>>()
         .len();
-    if table_exists(&tx, "relay_device_lineage_counts") {
+    store_counts(&tx, device, rows.len(), agents, workspaces)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Applies a device's lineage increment (`threadLineageChanges`): rows to add
+/// or replace (`upsert`, checked like a snapshot's) and thread IDs to remove
+/// (`remove`). An ID appears once; the device's total stays within the
+/// snapshot limit. All or nothing, like a snapshot.
+pub(super) fn apply_changes(conn: &Connection, device: &str, changes: &Value) -> Result<()> {
+    let list = |key: &str| -> Result<&[Value]> {
+        match changes.get(key) {
+            None | Some(Value::Null) => Ok(&[]),
+            Some(value) => value
+                .as_array()
+                .map(Vec::as_slice)
+                .ok_or_else(|| anyhow::anyhow!("invalid lineage change")),
+        }
+    };
+    let (upsert, remove) = (list("upsert")?, list("remove")?);
+    anyhow::ensure!(
+        upsert.len() + remove.len() <= LIMIT,
+        "lineage change is too large"
+    );
+    let rows = upsert.iter().map(row).collect::<Result<Vec<_>>>()?;
+    let removed = remove
+        .iter()
+        .map(|id| {
+            let id = id
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid thread id"))?;
+            Uuid::parse_str(id)?;
+            Ok(id)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut seen = std::collections::HashSet::new();
+    anyhow::ensure!(
+        rows.iter()
+            .map(|(id, _, _)| *id)
+            .chain(removed.iter().copied())
+            .all(|id| seen.insert(id)),
+        "duplicate thread id"
+    );
+    if seen.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for id in removed {
+        tx.prepare_cached("DELETE FROM relay_thread_lineage WHERE device_id=?1 AND thread_id=?2")?
+            .execute(params![device, id])?;
+    }
+    for (id, parent, workspace) in rows {
+        tx.prepare_cached(
+            "INSERT INTO relay_thread_lineage(device_id,thread_id,parent_thread_id,workspace_id) VALUES(?1,?2,?3,?4)
+             ON CONFLICT(device_id,thread_id) DO UPDATE SET parent_thread_id=excluded.parent_thread_id,workspace_id=excluded.workspace_id
+             WHERE parent_thread_id IS NOT excluded.parent_thread_id OR workspace_id IS NOT excluded.workspace_id",
+        )?
+        .execute(params![device, id, parent, workspace])?;
+    }
+    let (threads, agents, workspaces): (i64, i64, i64) = tx.query_row(
+        "SELECT COUNT(*),COUNT(parent_thread_id),COUNT(DISTINCT workspace_id) FROM relay_thread_lineage WHERE device_id=?1",
+        [device],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    anyhow::ensure!(threads as usize <= LIMIT, "lineage is too large");
+    store_counts(
+        &tx,
+        device,
+        threads as usize,
+        agents as usize,
+        workspaces as usize,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The admin console's per-device totals, written with the lineage they count.
+fn store_counts(
+    tx: &Connection,
+    device: &str,
+    threads: usize,
+    agents: usize,
+    workspaces: usize,
+) -> Result<()> {
+    if table_exists(tx, "relay_device_lineage_counts") {
         tx.execute(
         "INSERT INTO relay_device_lineage_counts(device_id,threads,agents,workspaces)
          SELECT ?1,?2,?3,?4 WHERE EXISTS(SELECT 1 FROM relay_devices WHERE id=?1)
          ON CONFLICT(device_id) DO UPDATE SET threads=excluded.threads,agents=excluded.agents,workspaces=excluded.workspaces WHERE threads<>excluded.threads OR agents<>excluded.agents OR workspaces<>excluded.workspaces",
-        params![device, rows.len() as i64, agents as i64, workspaces as i64],
+        params![device, threads as i64, agents as i64, workspaces as i64],
     )?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -196,6 +283,83 @@ mod tests {
         assert!(contains(&conn, "device", &root, &child));
         replace(&conn, "device", &json!([{"id":root}])).unwrap();
         assert!(!contains(&conn, "device", &root, &child));
+    }
+
+    fn counts(conn: &Connection) -> (i64, i64, i64) {
+        conn.query_row(
+            "SELECT threads,agents,workspaces FROM relay_device_lineage_counts WHERE device_id='device'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn increments_add_and_remove_rows_and_keep_the_counts() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE relay_devices(id TEXT PRIMARY KEY);
+             CREATE TABLE relay_settings(key TEXT PRIMARY KEY,value TEXT);
+             INSERT INTO relay_devices VALUES ('device');",
+        )
+        .unwrap();
+        ensure_schema(&conn).unwrap();
+        let [root, child, other, late] = [(); 4].map(|_| Uuid::new_v4().to_string());
+        replace(
+            &conn,
+            "device",
+            &json!([{"id":root,"workspaceId":"w1"},{"id":other,"workspaceId":"w2"}]),
+        )
+        .unwrap();
+        assert_eq!(counts(&conn), (2, 0, 2));
+        // A new agent thread under the root, and the other thread deleted.
+        let before = conn.total_changes();
+        apply_changes(
+            &conn,
+            "device",
+            &json!({"upsert":[{"id":child,"parentThreadId":root,"workspaceId":"w1"}],"remove":[other]}),
+        )
+        .unwrap();
+        assert_eq!(counts(&conn), (2, 1, 1));
+        assert!(contains(&conn, "device", &root, &child));
+        assert_eq!(workspaces(&conn, "device", &child), ["w1", "w1"]);
+        assert!(workspaces(&conn, "device", &other).is_empty());
+        assert_eq!(
+            conn.total_changes() - before,
+            3,
+            "one insert, one delete, one count update"
+        );
+        // An unchanged row and an unknown removal write nothing.
+        let before = conn.total_changes();
+        apply_changes(
+            &conn,
+            "device",
+            &json!({"upsert":[{"id":root,"workspaceId":"w1"}],"remove":[late]}),
+        )
+        .unwrap();
+        assert_eq!(conn.total_changes(), before);
+        apply_changes(&conn, "device", &json!({})).unwrap();
+        // A bad row, a repeated ID or an ID both added and removed changes nothing.
+        for bad in [
+            json!({"upsert":[{"id":late},{"id":"not-a-uuid"}]}),
+            json!({"upsert":[{"id":late,"workspaceId":"a/b"}]}),
+            json!({"upsert":[{"id":late},{"id":late}]}),
+            json!({"upsert":[{"id":late}],"remove":[late]}),
+            json!({"remove":[root, 7]}),
+            json!({"upsert":{"id":late}}),
+        ] {
+            assert!(apply_changes(&conn, "device", &bad).is_err(), "{bad}");
+        }
+        assert!(contains(&conn, "device", &root, &child));
+        assert!(workspaces(&conn, "device", &late).is_empty());
+        assert_eq!(counts(&conn), (2, 1, 1));
+        // A later full snapshot still replaces whatever increments left.
+        replace(&conn, "device", &json!([{"id":late}])).unwrap();
+        assert!(!contains(&conn, "device", &root, &child));
+        assert_eq!(counts(&conn), (1, 0, 0));
+        // Increments are device-scoped.
+        apply_changes(&conn, "another", &json!({"remove":[late]})).unwrap();
+        assert_eq!(counts(&conn), (1, 0, 0));
     }
 
     #[test]

@@ -368,9 +368,13 @@ The current implementation establishes the supervisor-initiated outbound tunnel,
 
 Tunnel liveness and queues:
 
-- the supervisor pings every 3 seconds and reconnects after 15 seconds without a
+- the supervisor pings every 5 seconds and reconnects after 15 seconds without a
   frame from the relay, or when a write takes longer than 15 seconds. On giving
   up it sends a Close frame, so the relay drops the connection at once.
+- the relay drops a device after 90 seconds without a frame of any kind. Any
+  frame, a ping included, keeps it online and refreshes its `lastHeartbeatAt`
+  (relay receipt time, at most every 5 seconds); a device sends state frames
+  only when its state changes (below).
 - the relay counts a device as online while its tunnel is connected and a frame
   (a ping included) arrived on it within the last 15 seconds. `/relay/portal`,
   `GET /relay/devices` and `GET /relay/devices/:id/presence` answer from that
@@ -397,6 +401,96 @@ Tunnel liveness and queues:
   `503`, but never repeats a write.
 - a connection error shown on a thread clears itself once the thread loads
   again.
+
+#### Device state frames
+
+Code: `crates/supervisor/src/tunnel/mirror.rs` (device),
+`crates/relay/src/heartbeat.rs` and `thread_groups.rs` (relay).
+
+The relay keeps a copy of some device state, which the device reports in
+`relay.heartbeat` frames:
+
+| Field | What it is | What the relay does with it |
+| --- | --- | --- |
+| `capabilities` | `projects`, `sandbox` or `sandbox-provisioner` | Records it from the first frame of a connection ([orgs and projects](orgs-and-projects.md)) |
+| `threadActivity` | Per root conversation: state and since when, for conversations running, waiting for input, or ended within the last hour | Stores it for the iOS Live Activity, which shows ended conversations for 15 minutes ([thread notifications](thread-notifications.md)) |
+| `threadLineage` | Every thread: `id`, `parentThreadId`, `workspaceId` | Stores it in `relay_thread_lineage`; shares reach a thread's agents through it, workspace grants reach a workspace's threads, and previews, notification scope and the admin counts use it |
+| `threadLineageChanges` | Lineage rows added or changed (`upsert`) and thread IDs removed (`remove`) | Applies them to `relay_thread_lineage` |
+| `portMappings`, `previewStreamLimit` | Enabled port mappings, and the streams each accepts | Rebuilds its in-memory preview catalog ([port previews](port-previews.md)) |
+| `upstreamConnections` | Saved connection metadata (no credentials) | Stores it for the owner's other devices ([upstream connections](upstream-connections.md)) |
+| `sandboxStatus` | A sandbox's coarse status | Stores it as the sandbox's `status` ([sandboxes](sandboxes.md)) |
+
+```json
+{"type":"relay.heartbeat","timestamp":"…","capabilities":["projects","sandbox-provisioner"],
+ "threadActivity":[{"threadId":"…","state":"running","since":"…","runningSince":"…"}],
+ "threadLineage":[{"id":"…","parentThreadId":null,"workspaceId":"…"}],
+ "portMappings":[],"previewStreamLimit":128,"upstreamConnections":[]}
+{"type":"relay.heartbeat","timestamp":"…",
+ "threadLineageChanges":{"upsert":[{"id":"…","parentThreadId":"…","workspaceId":"…"}],"remove":["…"]}}
+```
+
+- **On connect** the device sends every field: a full snapshot.
+- **Afterwards** a frame carries only fields that changed since this connection
+  last sent them. Activity, mappings, upstream connections and sandbox status go
+  whole (each is a handful of rows); lineage goes as `threadLineageChanges`,
+  never as a partial `threadLineage`. A field left out keeps the relay's value;
+  an empty list clears it. An activity row that only aged out of the hour is no
+  change. With nothing changed the device sends no state frame at all.
+- **What marks a change.** Bus events mark fields changed and one frame follows
+  250 ms later: a port mapping change marks the mappings; turn start and end,
+  requests created and resolved, `thread.updated` (thread created, children
+  changed, status changes), subagent updates and a harness becoming ready mark
+  activity and lineage. Every 60 seconds, and after the event bus lagged, the
+  device compares every field with what the connection sent. That rescan is what
+  sends changes no event marks: a top-level thread or workspace deleted, a thread
+  imported or forked before its first turn, a thread a host hides, a change by
+  another process. Until then such a thread is outside the relay's shares and
+  grants (the device enforces access itself) or, when deleted, keeps a lineage
+  row that leads nowhere.
+- **One place compares.** Every `relay.heartbeat` the device queues, including
+  those a port mapping request or an upstream connection change queues itself,
+  passes the same comparison as it is written, so an unchanged field never goes
+  out twice.
+- **The relay applies** fields in this order: activity, upstream connections,
+  full lineage, lineage changes. A full lineage replaces the device's rows
+  (adding, updating and removing only rows that differ).
+  `threadLineageChanges` is checked like a snapshot (thread and parent IDs are
+  UUIDs, workspace IDs are plain, an ID appears once) and applied in one
+  transaction; the device's thread count stays within 100,000 and
+  `relay_device_lineage_counts` is recounted. Unchanged activity, upstream and
+  lineage snapshots take no SQLite lock (they are compared in memory, across
+  reconnects); unchanged mappings do not rebuild the preview catalog and an
+  unchanged sandbox status is not written again (both compared per connection;
+  reassigning a sandbox clears its status and closes its tunnel, so the new
+  connection writes it again).
+- **When the relay cannot apply a field** (a check fails, or SQLite does), it
+  asks for it again with `{"type":"relay.heartbeat.resync","fields":["threadLineage"]}`
+  10 seconds later, then after twice as long while it keeps failing, up to 30
+  minutes. The device forgets having sent those fields and sends them whole: a
+  full `threadLineage` for lineage. A resync without `fields` means all of them.
+- **Liveness needs no state frame.** The device's 5-second ping keeps the
+  tunnel and the Live Activity renewal (which needs a frame within 90 seconds)
+  alive.
+
+Compatibility: the relay is deployed before devices update, so a device sends
+`threadLineageChanges` and expects `relay.heartbeat.resync` only from a relay
+that knows them. The relay still accepts a full snapshot every 3 seconds from
+older devices, applies it as before and skips the unchanged parts; such a
+device ignores resync requests and repeats its snapshot anyway.
+
+**Why only changes.** A full snapshot every 3 seconds, as older devices still
+send, is about 44.5 KB on a device with 213 threads (lineage about 60 %,
+activity for every conversation that ever finished a turn most of the rest):
+1.28 GB a day per idle device. Building each one lists every thread, looks up
+pending requests per thread, reads the saved upstream connections from disk and
+runs a delete and a select on the notification outbox; the relay parses each
+one. Its one advantage, that a missed change heals within 3 seconds, the rescan
+keeps at a minute. With changes only, an idle device sends a ping every 5
+seconds (about 3 MB a day with TLS and TCP framing, ping and pong) and compares
+its state once a minute, sending nothing when nothing changed; a new agent
+thread costs one lineage row of about 120 bytes. The relay writes nothing for an
+idle device, and the device reads its threads only after an event or at the
+rescan.
 
 ## Relay Users, Devices, And Sharing
 

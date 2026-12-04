@@ -420,7 +420,7 @@ catalog). Project messaging is separate.
 repositories}}`. `signIn` is `signedIn` or `needed` from the last sign-in check
 (or a harness's sign-in error), otherwise `unknown`; `git` is the cheap summary
 of [source control](source-control.md) (`GitStateSummary`). It is computed at
-most once a minute.
+most once a minute and sent when it changes.
 
 **`GET /api/sandbox`** (owner only) answers `{sandboxId, orgId, record,
 history, handOffsFrozen, revoked, chainHeld, enrolled, orgManagedAttachments}`.
@@ -686,7 +686,9 @@ repositories: number}}`, the credential kinds being those of
 `GitStateSummary` (`crates/runtime/src/source_control/git_state.rs`). The
 relay keeps only these keys and kinds (at most 32 harnesses, IDs up to 64
 characters; credential kinds in that order, each once) as the view's `status`; it ignores the
-field from any other device.
+field from any other device. It writes the status only when it differs from the
+last one on the tunnel connection; reassignment clears it and closes the tunnel,
+and the sandbox's next connection reports it again.
 
 **`relay.org-state`** (relay → device) and `GET /relay/orgs/{orgId}/state`
 gain five keys in each org's state:
