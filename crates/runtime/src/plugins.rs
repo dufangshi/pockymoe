@@ -17,7 +17,6 @@ pub mod plane;
 pub mod vscode;
 
 pub const TERMINAL_PLUGIN_ID: &str = "remote-codex.terminal";
-pub const DSH_PLUGIN_ID: &str = "remote-codex.deepseek-harness";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -238,7 +237,6 @@ impl Default for PluginHost {
         Self {
             entries: std::sync::RwLock::new(vec![
                 Arc::new(TerminalPlugin),
-                Arc::new(DeepSeekPlugin),
                 Arc::new(content_quality::ContentQualityPlugin),
                 Arc::new(vscode::VsCodePlugin::default()),
                 Arc::new(plane::PlanePlugin::default()),
@@ -782,22 +780,10 @@ fn descriptor(
         source: Some("builtin".into()),
         available: Some(available),
         default_enabled: None,
-        unavailable_reason_code: (!available).then(|| {
-            if id == TERMINAL_PLUGIN_ID {
-                "unsupported_platform"
-            } else {
-                "harness_missing"
-            }
-            .into()
-        }),
-        unavailable_reason: (!available).then(|| {
-            if id == TERMINAL_PLUGIN_ID {
-                "Terminal is unavailable on this platform."
-            } else {
-                "Install DeepSeek Harness (dsh) on this device to use this plugin."
-            }
-            .into()
-        }),
+        // The only reason a linked module is missing is the platform it runs on.
+        unavailable_reason_code: (!available).then(|| "unsupported_platform".into()),
+        unavailable_reason: (!available)
+            .then(|| format!("{name} is unavailable on this platform.")),
     }
 }
 
@@ -816,20 +802,5 @@ impl BuiltinPlugin for TerminalPlugin {
             json!({"id":"terminal","label":"Terminal","kind":"terminal","artifactTypes":[]}),
             cfg!(unix),
         )
-    }
-}
-
-struct DeepSeekPlugin;
-#[async_trait]
-impl BuiltinPlugin for DeepSeekPlugin {
-    fn id(&self) -> &'static str {
-        DSH_PLUGIN_ID
-    }
-    fn descriptor(&self, s: &Supervisor) -> PluginDto {
-        let available = crate::acp::builtin_agents(None)
-            .iter()
-            .find(|a| a.id == "deepseek")
-            .is_some_and(|a| crate::acp::command_available(&a.base_command));
-        descriptor(s, self.id(), "DeepSeek Harness", "Run modes, DSH plugins, profile settings, commands and the native DSH console for DeepSeek Harness threads.", json!({"id":"deepseek-harness","label":"DeepSeek Harness","kind":"harness:deepseek","artifactTypes":[]}), available)
     }
 }

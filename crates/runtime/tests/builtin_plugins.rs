@@ -522,6 +522,38 @@ async fn thread_plugin_overrides_are_removed_with_the_thread_only() {
     );
 }
 
+/// The DeepSeek Harness plugin was removed: DSH threads show their panel on
+/// their own. An older Web that still asks for it gets "not found".
+#[tokio::test]
+async fn retired_deepseek_harness_plugin_is_not_listed_or_addressable() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = setup(dir.path(), Arc::new(AtomicUsize::new(0)));
+    let id = "remote-codex.deepseek-harness";
+    let t = thread(&s, dir.path()).await;
+    assert!(s.list_plugins().iter().all(|p| p.id != id));
+    assert!(s
+        .list_plugins()
+        .iter()
+        .all(|p| !p.capabilities["threadPanels"]
+            .to_string()
+            .contains("harness:")));
+    assert!(s
+        .list_thread_plugins(&t)
+        .unwrap()
+        .iter()
+        .all(|p| p.plugin.id != id));
+    for error in [
+        s.get_plugin(id).map(|_| ()),
+        s.plugin_settings(id).map(|_| ()),
+        s.set_plugin_enabled(id, false),
+        s.thread_plugin_settings(&t, id).map(|_| ()),
+        s.save_thread_plugin_settings(&t, id, overlay(0, Some(false), None))
+            .map(|_| ()),
+    ] {
+        assert!(error.unwrap_err().to_string().contains("not found"));
+    }
+}
+
 #[tokio::test]
 async fn thread_plugin_scope_inheritance_master_switch_cas_and_reset_are_persistent() {
     let dir = tempfile::tempdir().unwrap();

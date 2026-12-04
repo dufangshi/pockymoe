@@ -31,7 +31,6 @@ import { DeviceMonitor } from '../components/DeviceMonitor';
 import { TourLauncherButton } from '../components/onboarding/TourProvider';
 import { HarnessSettingsDialog, HarnessSettingsFields } from '../components/HarnessSettingsDialog';
 import { DshPluginPanel, type DshConsoleTarget, type DshPanelAction, type DshPanelResult } from '../components/DshHarnessPanel';
-import { DEEPSEEK_HARNESS_PANEL_KIND } from '@pockymoe/thread-ui/builtin-plugins';
 import { ConversationSearch } from '../components/ConversationSearch';
 import { useSearchMessages } from '../components/searchMessages';
 import { useWorkbenchNavigation, workbenchThreadStatus } from './useWorkbenchNavigation';
@@ -1012,7 +1011,7 @@ export function ThreadDetailPage() {
   const [focusedPane, setFocusedPane] = useScopedState<'primary' | 'reference'>(`${routeKey}:${referenceDevice}:${referenceId ?? ''}`, 'primary');
   const [storedTerminalOpen, setTerminalOpenState] = useScopedState(routeKey, readTerminalOpen(routeKey));
   const terminalOpen = !hostScope && storedTerminalOpen;
-  // One tools drawer: the terminal or a plugin panel (DeepSeek Harness).
+  // One tools drawer: the terminal or the DeepSeek Harness panel.
   const [dshOpen, setDshOpen] = useScopedState(routeKey, false);
   // Restored after a reload; an explicit open also focuses and may create a terminal.
   const setTerminalOpen = useCallback((action: SetStateAction<boolean>) => {
@@ -1265,8 +1264,9 @@ export function ThreadDetailPage() {
     setTerminalOpen(!terminalOpen);
   }, [setTerminalOpen, setDshOpen, terminalOpen, toolsTargetKey]);
   const loadToolsCapabilities = useCallback(() => fetchThreadCapabilitySnapshot(toolsDetail!.thread.id, toolsDevice), [toolsDetail?.thread.id, toolsDevice]);
-  const dshPanelAvailable = !hostScope && toolsDetail?.thread.agentId === 'deepseek'
-    && plugins.getThreadPanels().some(panel => panel.kind === DEEPSEEK_HARNESS_PANEL_KIND);
+  // The thread the tools pane shows decides: every DeepSeek Harness thread has
+  // its panel, in either pane of a split, with no plugin switch.
+  const dshPanelAvailable = !hostScope && toolsDetail?.thread.agentId === 'deepseek';
   const dshPanelOpen = dshOpen && dshPanelAvailable;
   const toggleDshPanel = useCallback(() => {
     if (!dshPanelOpen) setTerminalOpen(false);

@@ -209,7 +209,7 @@ test('New Chat starts a DSH thread in the chosen run mode', async ({ page, reque
   expect(caps.effectiveCapabilities.turns.compact).toBe(false);
 });
 
-test('the DeepSeek Harness plugin panel switches modes, runs plugin commands and opens the native console', async ({ page, request, context }, testInfo) => {
+test('the DeepSeek Harness panel switches modes, runs plugin commands and opens the native console', async ({ page, request, context }, testInfo) => {
   const id = await startThread(request, 'DSH plugin panel');
   await page.goto(`/threads/${id}`);
   await page.getByRole('button', { name: 'DeepSeek Harness', exact: true }).click();

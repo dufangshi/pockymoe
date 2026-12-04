@@ -221,6 +221,11 @@ impl Supervisor {
         let state = self.clone();
         tokio::task::spawn_blocking(move || state.db.with(maintenance::migrate_history_index))
             .await??;
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            state.db.with(maintenance::purge_retired_plugin_settings)
+        })
+        .await??;
         loop {
             let state = self.clone();
             let done = tokio::task::spawn_blocking(move || {

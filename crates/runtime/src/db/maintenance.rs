@@ -54,6 +54,54 @@ pub(crate) fn migrate_history_index(c: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Built-in plugins that are no longer linked. Their device switches
+/// (`plugin:<id>:*`) and conversation overrides (`thread:<t>:plugin:<id>:settings`)
+/// would otherwise stay forever. Ids keep their `remote-codex.` prefix, which
+/// installed plugins cannot use, so no other plugin can own these keys. Adding
+/// an id needs a new marker version so devices that ran this once run it again.
+const RETIRED_PLUGINS: &[&str] = &[
+    // DSH threads show their panel without it (docs/dsh-adapter.md).
+    "remote-codex.deepseek-harness",
+];
+const RETIRED_PLUGINS_DONE: &str = "storage.retiredPlugins.v1";
+// `;` is the byte after `:`, so each range is exactly its prefix. A plugin id
+// holds no `*`, `?` or `[`, so the pattern matches it literally.
+const PURGE_DEVICE_KEYS: &str = "DELETE FROM kv WHERE key>=?1 AND key<?2";
+const PURGE_THREAD_KEYS: &str =
+    "DELETE FROM kv WHERE key>='thread:' AND key<'thread;' AND key GLOB ?1";
+
+/// Deferred migration: drop retired plugins' settings once. Each id costs two
+/// primary-key range deletes; neither reads keys outside `plugin:<id>:` and `thread:`.
+pub(crate) fn purge_retired_plugin_settings(c: &Connection) -> Result<()> {
+    if c.query_row(
+        "SELECT 1 FROM kv WHERE key=?1",
+        [RETIRED_PLUGINS_DONE],
+        |_| Ok(()),
+    )
+    .optional()?
+    .is_some()
+    {
+        return Ok(());
+    }
+    let tx = c.unchecked_transaction()?;
+    for id in RETIRED_PLUGINS {
+        tx.execute(
+            PURGE_DEVICE_KEYS,
+            params![format!("plugin:{id}:"), format!("plugin:{id};")],
+        )?;
+        tx.execute(
+            PURGE_THREAD_KEYS,
+            [format!("thread:*:plugin:{id}:settings")],
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO kv VALUES(?1,'done')",
+        [RETIRED_PLUGINS_DONE],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn tracked(key: &str) -> bool {
     [
         "turn-process:",
@@ -287,6 +335,56 @@ mod tests {
             c.execute("DELETE FROM thread_pending_steers", [])?;
             while !retain_slice(c, now)? {}
             assert!(db_key(c, "cli:request:pending:r")?);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn retired_plugin_settings_are_purged_once_by_key_range() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = Database::open(&dir.path().join("test.sqlite"))?;
+        db.with(|c| {
+            let dsh = "remote-codex.deepseek-harness";
+            let removed = [
+                format!("plugin:{dsh}:enabled"),
+                format!("plugin:{dsh}:defaultEnabled"),
+                format!("plugin:{dsh}:settings"),
+                format!("thread:t1:plugin:{dsh}:settings"),
+                format!("thread:gone:plugin:{dsh}:settings"),
+            ];
+            let kept = [
+                "plugin:remote-codex.terminal:enabled",
+                "plugin:remote-codex.deepseek-harness-next:enabled",
+                "thread:t1:plugin:remote-codex.terminal:settings",
+                "thread:t1:plugin:remote-codex.deepseek-harness-next:settings",
+                "threads:t1:plugin:remote-codex.deepseek-harness:settings",
+            ];
+            for key in removed.iter().map(String::as_str).chain(kept) {
+                c.execute("INSERT INTO kv VALUES(?1,'{}')", [key])?;
+            }
+            // Both deletes walk the primary-key index, never the whole table.
+            for (sql, args) in [
+                (PURGE_DEVICE_KEYS, &["a", "b"][..]),
+                (PURGE_THREAD_KEYS, &["a"][..]),
+            ] {
+                let plan: String = c.query_row(
+                    &format!("EXPLAIN QUERY PLAN {sql}"),
+                    rusqlite::params_from_iter(args),
+                    |r| r.get(3),
+                )?;
+                assert!(plan.starts_with("SEARCH"), "{sql}: {plan}");
+            }
+            purge_retired_plugin_settings(c)?;
+            for key in &removed {
+                assert!(!db_key(c, key)?, "{key}");
+            }
+            for key in kept {
+                assert!(db_key(c, key)?, "{key}");
+            }
+            // Done once: a later write (an older build after a downgrade) stays.
+            c.execute("INSERT INTO kv VALUES(?1,'true')", [&removed[0]])?;
+            purge_retired_plugin_settings(c)?;
+            assert!(db_key(c, &removed[0])?);
             Ok(())
         })
     }

@@ -11,7 +11,7 @@ test.use({ actionTimeout: 15_000 });
 
 const base = () => `http://127.0.0.1:${process.env.E2E_API_PORT ?? 8787}`;
 
-async function startThread(request: APIRequestContext) {
+async function startThread(request: APIRequestContext, agentId = 'codex') {
   const absPath = path.resolve(process.env.E2E_WORKSPACE_ROOT!, randomUUID());
   await mkdir(absPath, { recursive: true });
   const workspace = await (
@@ -23,7 +23,7 @@ async function startThread(request: APIRequestContext) {
     data: {
       workspaceId: workspace.id,
       provider: 'acp',
-      agentId: 'codex',
+      agentId,
       model: 'ios-e2e-stream',
       approvalMode: 'yolo',
     },
@@ -102,6 +102,27 @@ test('a conversation turns a plugin off for itself only and edits its own settin
     .check();
   await page.keyboard.press('Escape');
   await expect(page.getByRole('button', { name: 'Terminal', exact: true })).toBeVisible();
+});
+
+test('a DeepSeek Harness conversation has its panel with no plugin switch', async ({
+  page,
+  request,
+}, testInfo) => {
+  const dsh = await startThread(request, 'deepseek');
+  const other = await startThread(request);
+  const dshPanel = page.getByRole('button', { name: 'DeepSeek Harness', exact: true });
+  await openThread(page, other.id);
+  await expect(page.getByRole('button', { name: 'Terminal', exact: true })).toBeVisible();
+  await expect(dshPanel).toHaveCount(0);
+  await openThread(page, dsh.id);
+  await expect(dshPanel).toBeVisible();
+  // Desktop keeps conversation controls in the Thread tools row.
+  await page.getByRole('button', { name: 'Thread tools', exact: true }).click();
+  await panelButton(page).click();
+  const panel = page.getByRole('dialog', { name: 'Plugins in this thread' });
+  await expect(panel.getByRole('listitem', { name: 'Terminal' })).toBeVisible();
+  await expect(panel.getByRole('listitem', { name: 'DeepSeek Harness' })).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath('dsh-thread-plugins-desktop.png') });
 });
 
 test('the conversation plugin panel is a reachable bottom sheet on phones', async ({
