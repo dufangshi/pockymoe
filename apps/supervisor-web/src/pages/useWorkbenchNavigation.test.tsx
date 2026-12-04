@@ -570,7 +570,8 @@ it('uses the shell index for owned sidebar threads without another device read',
   const thread = { id: 'indexed-thread', workspaceId: 'app', title: 'Live indexed thread', status: 'running', deviceId: 'indexed-device', key: 'indexed-device:indexed-thread' } as DesktopIndex['threads'][number];
   let index = { devices: [{ id: 'indexed-device', connected: true }], threads: [thread], syncedDeviceIds: ['indexed-device'] } as unknown as DesktopIndex;
   let notify = () => {};
-  const store = { getSnapshot: () => index, subscribe: (listener: () => void) => { notify = listener; return () => {}; } } as DesktopIndexStore;
+  const focusDevices = vi.fn((_ids: Iterable<string>) => () => {});
+  const store = { getSnapshot: () => index, subscribe: (listener: () => void) => { notify = listener; return () => {}; }, focusDevices } as unknown as DesktopIndexStore;
   vi.mocked(request).mockClear();
   vi.mocked(request).mockImplementation(async url => {
     if (url === 'relay/account/workbench') return { threads: [{ deviceId: 'indexed-device', threadId: thread.id, title: thread.title, workspaceLabel: 'App', favorite: true }], notifications: [] };
@@ -594,6 +595,21 @@ describe('open tabs of deleted threads', () => {
   const answer = (summary: (url: string) => unknown) => vi.mocked(request).mockImplementation(async url => {
     if (url === 'relay/account/workbench') return { threads: [], notifications: [] };
     return summary(String(url));
+  });
+
+  it('keeps the devices of open tabs live in the account index, and only those', async () => {
+    localStorage.setItem(OPEN_TABS, JSON.stringify([tab('wsl', 'f1'), tab('mac', 'f2'), tab('wsl', 'f3'), tab('local', 'f4')]));
+    answer(() => { throw new Error('no device reads'); });
+    const release = vi.fn();
+    const focusDevices = vi.fn((_ids: Iterable<string>) => release);
+    const index = { devices: [], threads: [], syncedDeviceIds: [] } as unknown as DesktopIndex;
+    const store = { getSnapshot: () => index, subscribe: () => () => {}, focusDevices } as unknown as DesktopIndexStore;
+    const page = renderHook(() => useWorkbenchNavigation(null, [], 'wsl', 'f1'), {
+      wrapper: ({ children }) => <DesktopStoreContext.Provider value={store}>{children}</DesktopStoreContext.Provider>,
+    });
+    await waitFor(() => expect(focusDevices).toHaveBeenLastCalledWith(['mac', 'wsl']));
+    page.unmount();
+    expect(release).toHaveBeenCalled();
   });
 
   it('closes a deleted thread\'s tab at once, also when its page unmounts right after (it left the deleted thread)', async () => {

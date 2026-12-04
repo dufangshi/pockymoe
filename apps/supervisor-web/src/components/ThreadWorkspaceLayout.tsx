@@ -67,7 +67,7 @@ export function ThreadWorkspaceLayout({
       } : {})}
       {...(relayModeActive() && !hostScope ? { renderRailSettings: (open: () => void) => <RelayUserMenu rail onSettings={open} /> } : {})}
       restrictedNavigation={Boolean(hostScope)}
-      deviceMonitor={hostScope ? null : <><DeviceMonitor key={deviceId} /><TourLauncherButton /></>}
+      deviceMonitor={hostScope ? null : <><DeviceMonitor key={deviceId} deviceId={deviceId === 'local' ? undefined : deviceId} /><TourLauncherButton /></>}
       workspaceReturnHref={appUrl(props.workspaceReturnHref ?? (relayModeActive() ? devicesHref() : '/workspaces'))}
       settingsSections={props.settingsSections ?? appSettingsSections()}
       settingsTitle={props.settingsTitle ?? settingsChrome.title}

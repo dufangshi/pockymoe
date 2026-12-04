@@ -9,7 +9,7 @@ import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
 import { hasPreparedThread } from '../pages/threadCaches';
 import { appPathname } from '../lib/webBase';
 import { useAppShellNav } from '../components/AppShellNavContext';
-import { DesktopIndexStore, DesktopStoreContext } from './data';
+import { DesktopIndexStore, DesktopStoreContext, useRouteDevice } from './data';
 import { DesktopSurfaceContext, hasWorkspaceContext } from './context';
 import { ActivitySection } from './ActivitySection';
 import { ShellRail } from './ShellRail';
@@ -27,7 +27,8 @@ export default function WebEntry({ children }: { children: ReactNode }) {
     void (async () => {
       const session = await fetchRelaySession();
       if (!session.authenticated || !session.user || session.user.role === 'admin') throw new Error('signed out');
-      created = new DesktopIndexStore(session.user.id); await created.hydrate();
+      // A browser keeps live sockets only for the devices its page shows.
+      created = new DesktopIndexStore(session.user.id, undefined, { liveDevices: 'focused' }); await created.hydrate();
       if (cancelled) return;
       setStore(created); created.start();
     })().catch(() => { if (!cancelled) setSignedOut(true); });
@@ -57,6 +58,7 @@ function WebNavigation({ children, store }: { children: ReactNode; store: Deskto
     renderActivity: (navigation: import('./context').NavigationActions) => <ActivitySection navigation={navigation} onOpen={open} />,
   }), [openMap, open, workspaceControlsEnabled]);
   useThreadReadState(store, location.pathname);
+  useRouteDevice(store, location.pathname);
   return <DesktopSurfaceContext.Provider value={surface}>
     <div className="web-navigation-shell thread-ui-shell thread-ui-viewport-constrained" data-navigation-shell data-theme-effective={shell?.effectiveTheme} data-theme-mode={shell?.themeMode}>
       <PersistentWorkbenchNavigation><div className="web-navigation-route">{children}</div></PersistentWorkbenchNavigation>

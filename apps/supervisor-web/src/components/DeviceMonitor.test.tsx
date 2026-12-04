@@ -259,3 +259,71 @@ it('keeps a malformed metrics answer from crashing the page', async () => {
   fireEvent.click(screen.getByRole('button', { name: 'Device monitor' }));
   expect(await screen.findByText('Device metrics unavailable; showing the last sample')).toBeTruthy();
 });
+
+/** An IntersectionObserver the test moves: `show(false)` scrolls the readout away
+    or collapses the sidebar around it. */
+function observeScreen() {
+  const observers: Array<{ callback: IntersectionObserverCallback; target: Element | null }> = [];
+  class FakeObserver {
+    entry: { callback: IntersectionObserverCallback; target: Element | null };
+    constructor(callback: IntersectionObserverCallback) { this.entry = { callback, target: null }; observers.push(this.entry); }
+    observe(target: Element) { this.entry.target = target; }
+    disconnect() { this.entry.target = null; }
+    unobserve() {}
+    takeRecords() { return []; }
+  }
+  vi.stubGlobal('IntersectionObserver', FakeObserver);
+  return (shown: boolean) => act(() => {
+    for (const { callback, target } of observers) if (target) {
+      callback([{ target, isIntersecting: shown, intersectionRatio: shown ? 1 : 0 } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
+    }
+  });
+}
+
+it('reads a closed readout only while it shows, and keeps its clock when shown again soon', async () => {
+  const show = observeScreen();
+  try {
+    render(<DeviceMonitor deviceId="mac" />);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    // Not yet observed: nothing is read for a readout that may be off screen.
+    expect(request).not.toHaveBeenCalled();
+    show(true);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenLastCalledWith('api/device/metrics', expect.anything(), { deviceId: 'mac' });
+    show(false);
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    // Shown again after a full interval: one read at once.
+    show(true);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(request).toHaveBeenCalledTimes(2);
+    // Hidden and shown within the interval: the clock continues.
+    show(false); show(true);
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(request).toHaveBeenCalledTimes(2);
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(request).toHaveBeenCalledTimes(3);
+    // The open dialog reads even when its button is clipped away.
+    show(false);
+    fireEvent.click(screen.getByRole('button', { name: 'Device monitor' }));
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(request).toHaveBeenCalledTimes(4);
+    await act(() => vi.advanceTimersByTimeAsync(5_000));
+    expect(request).toHaveBeenCalledTimes(5);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it('reads a device card at its slower cadence without marking the sample stale', async () => {
+  render(<DeviceMonitor deviceId="mac" idlePollMs={60_000} />);
+  await act(() => vi.advanceTimersByTimeAsync(0));
+  expect(request).toHaveBeenCalledTimes(1);
+  await act(() => vi.advanceTimersByTimeAsync(59_000));
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(screen.getByRole('button', { name: 'Device monitor' })).not.toHaveAttribute('data-stale');
+  await act(() => vi.advanceTimersByTimeAsync(1_000));
+  expect(request).toHaveBeenCalledTimes(2);
+});

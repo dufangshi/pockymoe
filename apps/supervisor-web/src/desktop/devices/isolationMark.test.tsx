@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { fetchAgentIsolation } from '../../lib/api';
 import { DeviceCard, type DeviceCardProps } from './DeviceCard';
 
-vi.mock('../../components/DeviceMonitor', () => ({ DeviceMonitor: () => null }));
+vi.mock('../../components/DeviceMonitor', () => ({ CARD_POLL_MS: 60_000, DeviceMonitor: () => null }));
 vi.mock('../../lib/api', () => ({ fetchAgentIsolation: vi.fn() }));
 
 const today = { range: 'today', generatedAt: '', totals: { turns: 0, completed: 0, failed: 0, interrupted: 0, avgDurationMs: 0, p50DurationMs: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 }, daily: [], byModel: [], byWorkspace: [], longestThreads: [], activeThreads: 0, runningTurns: 0 } as DeviceCardProps['today'];

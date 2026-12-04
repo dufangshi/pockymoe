@@ -227,7 +227,7 @@ export function useThreadMapDevices(open: boolean) {
     flush();
   }, [settle]);
   const retry = useCallback((id: string) => {
-    if (sharedIndex) { void sharedIndex.refreshDevice(id); return; }
+    if (sharedIndex) { void sharedIndex.probeDevice(id).then(online => { if (online) void sharedIndex.refreshDevice(id); }); return; }
     const entry = entries.current.find(item => (item.id ?? LOCAL) === id);
     if (!entry) return;
     const run = generation.current;

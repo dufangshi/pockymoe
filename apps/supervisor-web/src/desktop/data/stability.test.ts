@@ -27,7 +27,7 @@ function realAccountShape() {
     return {};
   });
   const adapter = { portal: async () => ({ devices: devices.filter(device => !(omit && device.id === 'device-1')) }) as RelayPortalSummaryDto,
-    get, presence: async (id: string) => ({ connected: !(fail && id === 'device-1') }),
+    get, probe: async (id: string) => ({ connected: !(fail && id === 'device-1') }),
     socket: () => Object.assign(new EventTarget(), { close: vi.fn(), readyState: WebSocket.CONNECTING }),
   } as unknown as DesktopDataAdapter;
   return { store: new DesktopIndexStore('account', adapter), get, flap: (value: boolean) => { omit = value; fail = value; } };

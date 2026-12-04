@@ -7,6 +7,7 @@ import { ApiError, fetchHarnessProcesses, releaseThread, request } from '../lib/
 import { onHarnessRuntimeChange } from '../lib/harnessRuntimeEvents';
 import { chooseSettingsDevice } from '../lib/settingsDevice';
 import { useDocumentVisible } from '../lib/useDocumentVisible';
+import { useOnScreen } from '../lib/useOnScreen';
 import { useAppShellNav } from './AppShellNavContext';
 import { ConfirmDialog } from './ConfirmDialog';
 import { FormDialog } from './FormDialog';
@@ -27,8 +28,10 @@ const HISTORY = 30;
 /** Readings and their freshness share one clock, only while visible. */
 const OPEN_POLL_MS = 5_000;
 const CLOSED_POLL_MS = 15_000;
+/** A device card's readout: the overview lists every device, so it reads slowly. */
+export const CARD_POLL_MS = 60_000;
 /** A sample older than about two intervals is shown as stale. */
-const staleAfterSeconds = (open: boolean) => (open ? 15 : 35);
+const staleAfterSeconds = (intervalMs: number) => Math.ceil((2 * intervalMs) / 1000) + 5;
 type CpuSample = { at: string; total: number | null; cores: Array<number | null> };
 /** The expanded memory row refreshes loaded harnesses this often. */
 const PROCESS_POLL_MS = 3_000;
@@ -127,9 +130,17 @@ function Sensors({ reading }: { reading: TemperatureReadingDto | undefined }) {
   );
 }
 
-export function DeviceMonitor({ deviceId }: { deviceId?: string }) {
+/**
+ * `deviceId` names the device to read (absent: the page's device). `idlePollMs`
+ * is the closed readout's cadence. A closed readout reads only while it shows
+ * (in view, not in a collapsed sidebar); the open dialog always does.
+ */
+export function DeviceMonitor({ deviceId, idlePollMs = CLOSED_POLL_MS }: { deviceId?: string | undefined; idlePollMs?: number }) {
   const { locale: i18nLocale } = useI18n();
   const visible = useDocumentVisible();
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const onScreen = useOnScreen(buttonRef);
+  const lastRead = useRef(0);
   const [open, setOpen] = useState(false);
   const [data, setData] = useState<DeviceMetricsDto | null>(null);
   // Failed polls keep the last sample (shown as stale); a reason is offered
@@ -226,8 +237,10 @@ export function DeviceMonitor({ deviceId }: { deviceId?: string }) {
       setEnding(null);
     }
   };
+  const sampling = visible && (open || onScreen);
+  const interval = open ? OPEN_POLL_MS : idlePollMs;
   useEffect(() => {
-    if (!visible || forbidden) return;
+    if (!sampling || forbidden) return;
     let disposed = false;
     let busy = false;
     let stopped = false;
@@ -242,6 +255,7 @@ export function DeviceMonitor({ deviceId }: { deviceId?: string }) {
         return;
       }
       busy = true;
+      lastRead.current = Date.now();
       controller = new AbortController();
       deadline = setTimeout(() => controller?.abort(), 10_000);
       try {
@@ -274,11 +288,15 @@ export function DeviceMonitor({ deviceId }: { deviceId?: string }) {
         clearTimeout(deadline);
         busy = false;
         if (!disposed) setNow(Date.now());
-        if (!disposed && !stopped && !document.hidden && navigator.onLine) timer = setTimeout(poll, open ? OPEN_POLL_MS : CLOSED_POLL_MS);
+        if (!disposed && !stopped && !document.hidden && navigator.onLine) timer = setTimeout(poll, interval);
       }
     };
     retryMetrics.current = () => void poll();
-    void poll();
+    // Opening the dialog, or showing again after a full interval, reads at once;
+    // a readout scrolled back into view sooner keeps its clock.
+    const due = open ? 0 : lastRead.current + interval - Date.now();
+    if (due <= 0) void poll();
+    else timer = setTimeout(poll, due);
     const wake = () => {
       clearTimeout(timer);
       if (!document.hidden) void poll();
@@ -294,12 +312,12 @@ export function DeviceMonitor({ deviceId }: { deviceId?: string }) {
       window.removeEventListener('offline', wake);
       retryMetrics.current = () => {};
     };
-  }, [deviceId, forbidden, visible, open]);
+  }, [deviceId, forbidden, sampling, open, interval]);
   if (forbidden) return null;
   const age = data
     ? Math.max(0, Math.floor((now - Date.parse(data.sampledAt)) / 1000))
     : null;
-  const stale = Boolean(error) || (age != null && age > staleAfterSeconds(open));
+  const stale = Boolean(error) || (age != null && age > staleAfterSeconds(interval));
   const gpu = data?.gpus.find(gpu => gpu.usagePercent != null ||
     (gpu.usedMemoryBytes != null && gpu.totalMemoryBytes != null && gpu.totalMemoryBytes > 0));
   const vram = gpu?.usedMemoryBytes != null && gpu.totalMemoryBytes != null && gpu.totalMemoryBytes > 0
@@ -317,6 +335,7 @@ export function DeviceMonitor({ deviceId }: { deviceId?: string }) {
   return (
     <>
       <button
+        ref={buttonRef}
         type="button"
         className="device-monitor-button"
         aria-label={translate("devices.deviceMonitor")}

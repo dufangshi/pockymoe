@@ -81,10 +81,11 @@ import { threadHref, threadsHref, workspacesHref } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
 import { hasPreparedThread } from '../pages/threadCaches';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { useDevicePresence } from '../lib/useDevicePresence';
 import { SHARING_CHANGED_EVENT, sharePendingHref } from '../lib/sharePending';
 import { controlShares, SharedControlReasons, type ControlShare } from '../components/SharedControlReasons';
 
+/** The shown lists' refresh. The portal is the relay's own data, presence
+    included (its cached view of each tunnel), so it never reaches a device. */
 const RELAY_PORTAL_REFRESH_INTERVAL_MS = 3000;
 
 function errorMessage(caught: unknown, fallback: string) {
@@ -229,16 +230,16 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
   const { locale: i18nLocale } = useI18n();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const [rawPortal, setPortal] = useState<RelayPortalSummaryDto | null>(null);
-  const presentPortal = useDevicePresence(rawPortal);
+  // Presence is the portal's: the relay's cached view of each device's tunnel.
+  const [presentPortal, setPortal] = useState<RelayPortalSummaryDto | null>(null);
   const portal = useMemo(() => !deviceId || !presentPortal ? presentPortal : {
     ...presentPortal,
     devices: presentPortal.devices.filter(device => device.id === deviceId),
     sharedWithMe: presentPortal.sharedWithMe.filter(row => row.deviceId === deviceId),
     sharedByMe: presentPortal.sharedByMe.filter(row => row.deviceId === deviceId),
-    grantsByMe: presentPortal.grantsByMe?.filter(row => row.deviceId === deviceId),
-    sharedDevicesWithMe: presentPortal.sharedDevicesWithMe?.filter(row => row.deviceId === deviceId),
-    sharedThreadsWithMe: presentPortal.sharedThreadsWithMe?.filter(row => row.deviceId === deviceId),
+    grantsByMe: (presentPortal.grantsByMe ?? []).filter(row => row.deviceId === deviceId),
+    sharedDevicesWithMe: (presentPortal.sharedDevicesWithMe ?? []).filter(row => row.deviceId === deviceId),
+    sharedThreadsWithMe: (presentPortal.sharedThreadsWithMe ?? []).filter(row => row.deviceId === deviceId),
   }, [deviceId, presentPortal]);
   const [rotatingDevice, setRotatingDevice] = useState<RelayDeviceDto | null>(null);
   const [rotationVerification,setRotationVerification] = useState<SecurityStatus | null>(null);
@@ -487,6 +488,13 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
       }
     }
 
+    // Only windows, nothing listed: one read on opening (and on a sharing
+    // change, above) is enough; the page around it keeps its own lists.
+    if (dialogsOnly) {
+      void load();
+      return () => { cancelled = true; };
+    }
+
     function handleVisibilityChange() {
       if (timeoutId !== null) {
         window.clearTimeout(timeoutId);
@@ -510,7 +518,7 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
         handleVisibilityChange,
       );
     };
-  }, [load]);
+  }, [load, dialogsOnly]);
 
   useEffect(() => () => {
     if (copiedResetTimeoutRef.current !== null) {

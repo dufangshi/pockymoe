@@ -1,5 +1,6 @@
 import type { DeviceMetricsDto, RelayPortalSummaryDto, ThreadActivityResponseDto, ThreadDetailDto, ThreadDto, ThreadEventEnvelope, WorkspaceDto } from '@pockymoe/shared';
-import { connectSupervisorEvents, deviceRequest, fetchRelayPortal, request } from '../../lib/api';
+import { connectSupervisorEvents, deviceRequest, fetchRelayPortal } from '../../lib/api';
+import { fetchDevicePresence } from '../../lib/devicePresence';
 import { SupervisorHeartbeat } from '../../lib/supervisorHeartbeat';
 import { clearIndex, readIndex, writeIndex } from './cache';
 import { mergeRows } from './merge';
@@ -13,14 +14,31 @@ const visible = () => document.visibilityState !== 'hidden' && document.document
 export interface DesktopDataAdapter {
   portal(): Promise<RelayPortalSummaryDto>;
   get<T>(deviceId: string, path: string, init?: RequestInit): Promise<T>;
-  presence(deviceId: string, signal: AbortSignal): Promise<{ connected: boolean }>;
+  /** One real check of a device the reader went to (the relay shares and rate-limits it). */
+  probe(deviceId: string, signal: AbortSignal): Promise<{ connected: boolean }>;
   socket(deviceId: string, receive: (event: ThreadEventEnvelope) => void): WebSocket;
 }
 const adapter: DesktopDataAdapter = {
   portal: fetchRelayPortal, get: deviceRequest,
-  presence: (id, signal) => request(`relay/devices/${encodeURIComponent(id)}/presence`, { signal, cache: 'no-store' }),
+  probe: (id, signal) => fetchDevicePresence(id, { probe: true, signal }),
   socket: (deviceId, receive) => connectSupervisorEvents(receive, { deviceId, threadId: null }),
 };
+/** Socket pings of the account index; the thread page's own socket keeps its 2 s. */
+export const INDEX_PING_MS = 15_000;
+/** Three unanswered pings before a socket is replaced. */
+const INDEX_HEARTBEAT_TIMEOUT_MS = 3 * INDEX_PING_MS;
+/** A socket no page needs any more stays this long, so going back and forth does not reconnect. */
+const SOCKET_LINGER_MS = 30_000;
+/** Device metrics and versions on the thread map. */
+const EXTRAS_MS = 60_000;
+/**
+ * Which devices keep a live event socket. `account`: every online device (the
+ * desktop and mobile hosts, whose badge and activity follow the whole account).
+ * `focused`: the devices a page declared with `focusDevices` (the routed device,
+ * devices with open tabs, a device's own page), and all of them while the map is
+ * shown; the others follow the 60 s list refresh and the portal's presence.
+ */
+export type LiveDevices = 'account' | 'focused';
 
 /** What others shared with this account, one row per device: a device, workspace or
  * thread share. Listed for choosing (the device switcher); the store does not index
@@ -38,7 +56,9 @@ export function sharedDevices(portal: RelayPortalSummaryDto, accountId: string, 
 }
 
 /** Account-wide summaries, not another thread-page polling loop. Budgets follow
- * docs/web-live-updates.md: lists 60s, event reads >=2s apart; activity is map-only. */
+ * docs/web-live-updates.md: lists 60s, event reads >=2s apart; activity is map-only.
+ * Presence is the portal's (the relay's cached view); a device is checked for real
+ * only when the reader goes to it (`probeDevice`). */
 export class DesktopIndexStore {
   private state: DesktopIndex;
   private listeners = new Set<() => void>();
@@ -66,7 +86,12 @@ export class DesktopIndexStore {
   private generation = 0;
   private stopped = false;
   private mapVisible = false;
-  constructor(readonly accountId: string, private io: DesktopDataAdapter = adapter) {
+  private focused = new Map<symbol, ReadonlySet<string>>();
+  private lingers = new Map<string, ReturnType<typeof setTimeout>>();
+  private syncTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly liveDevices: LiveDevices;
+  constructor(readonly accountId: string, private io: DesktopDataAdapter = adapter, options: { liveDevices?: LiveDevices } = {}) {
+    this.liveDevices = options.liveDevices ?? 'account';
     this.state = { accountId, devices: [], workspaces: [], threads: [], activity: {}, extras: {}, hydrated: false, refreshing: false, error: null, pulseKeys: [], syncedDeviceIds: [], recentThreadKeys: [] };
   }
   getSnapshot = () => this.state;
@@ -78,6 +103,46 @@ export class DesktopIndexStore {
     this.persistTimer = setTimeout(() => { const snapshot = this.state; this.persistence = this.persistence.then(() => writeIndex(snapshot)); }, 150);
   }
   private online(id: string) { return this.state.devices.some(device => device.id === id && device.connected); }
+  /** Whether a page needs this device's events now (see `LiveDevices`). */
+  private live(id: string) { return this.liveDevices === 'account' || this.mapVisible || [...this.focused.values()].some(ids => ids.has(id)); }
+  /** Declares devices a page shows live; returns its release. Sockets open for them
+   *  at once; a socket no page needs closes after a short linger. */
+  focusDevices = (ids: Iterable<string>): (() => void) => {
+    const key = Symbol('focus'); this.focused.set(key, new Set(ids)); this.scheduleSync();
+    return () => { if (this.focused.delete(key)) this.scheduleSync(); };
+  };
+  /** Batches the focus changes of one render (a release and the next declaration). */
+  private scheduleSync() { if (!this.stopped) this.syncTimer ??= setTimeout(() => { this.syncTimer = undefined; this.syncSockets(); }, 0); }
+  private syncSockets() {
+    if (this.stopped) return;
+    for (const id of this.sockets.keys()) {
+      if (this.live(id)) { clearTimeout(this.lingers.get(id)); this.lingers.delete(id); continue; }
+      if (!this.lingers.has(id)) this.lingers.set(id, setTimeout(() => {
+        this.lingers.delete(id);
+        if (this.live(id)) return;
+        const entry = this.sockets.get(id); this.sockets.delete(id); entry?.socket.close();
+      }, SOCKET_LINGER_MS));
+    }
+    for (const device of this.state.devices) if (device.connected && this.live(device.id)) this.connect(device.id);
+  }
+  /**
+   * One real check of a device the reader went to (selected, opened, refreshed);
+   * everything else reads the relay's cached presence from the portal. The relay
+   * runs at most one check per device every 10 s and answers others from its cache.
+   */
+  probeDevice = (deviceId: string): Promise<boolean> => {
+    const device = this.state.devices.find(row => row.id === deviceId);
+    if (this.stopped || !device || device.missingFromPortal) return Promise.resolve(Boolean(device?.connected));
+    const generation = this.generation;
+    return this.withSignal(signal => this.io.probe(deviceId, signal)).then(result => {
+      if (this.stopped || generation !== this.generation) return result.connected;
+      const wasOnline = this.online(deviceId);
+      this.publish({ devices: mergeRows(this.state.devices, this.state.devices.map(row => row.id === deviceId ? { ...row, connected: result.connected } : row), row => row.id) });
+      if (result.connected && !wasOnline) { this.connect(deviceId); void this.refreshDevice(deviceId); }
+      if (!result.connected) { this.markUnavailable(deviceId); const entry = this.sockets.get(deviceId); this.sockets.delete(deviceId); entry?.socket.close(); }
+      return result.connected;
+    }, () => this.online(deviceId));
+  };
   async hydrate() {
     const cached = await readIndex(this.accountId);
     if (this.stopped) return;
@@ -96,16 +161,18 @@ export class DesktopIndexStore {
       if (!visible() || !this.mapVisible) return;
       for (const device of this.state.devices.filter(device => device.connected)) {
         if (Date.now() - (this.lastActivity.get(device.id) ?? 0) >= 60_000) void this.refreshActivity(device.id);
-        if (Date.now() - (this.lastExtra.get(device.id) ?? 0) >= 15_000) void this.refreshExtras(device.id);
+        if (Date.now() - (this.lastExtra.get(device.id) ?? 0) >= EXTRAS_MS) void this.refreshExtras(device.id);
       }
     }, 5000));
+    // Each ping costs the device a few database reads; a socket's events, not
+    // its pings, carry the updates, so a slow keepalive is enough.
     this.timers.push(setInterval(() => {
       if (!visible()) return;
       for (const { socket, heartbeat } of this.sockets.values()) if (socket.readyState === WebSocket.OPEN) {
         if (heartbeat.timedOut(Date.now())) socket.close();
         else { try { socket.send(JSON.stringify({ type: 'supervisor.ping', nonce: String(Date.now()) })); } catch { socket.close(); } }
       }
-    }, 2000));
+    }, INDEX_PING_MS));
     document.addEventListener('visibilitychange', this.visibilityChanged);
     window.addEventListener('pockymoe-rendering-change', this.visibilityChanged);
     window.addEventListener('pockymoe-account-logout', this.logout);
@@ -118,7 +185,8 @@ export class DesktopIndexStore {
     this.activityTimers.forEach(clearTimeout); this.activityTimers.clear();
     this.unavailableTimers.forEach(clearTimeout); this.unavailableTimers.clear();
     this.detailTimers.forEach(clearTimeout); this.detailTimers.clear();
-    clearTimeout(this.persistTimer); clearTimeout(this.pulseTimer);
+    this.lingers.forEach(clearTimeout); this.lingers.clear();
+    clearTimeout(this.persistTimer); clearTimeout(this.pulseTimer); clearTimeout(this.syncTimer); this.syncTimer = undefined;
     this.sockets.forEach(({ socket }) => socket.close()); this.sockets.clear();
     this.controllers.forEach(controller => controller.abort()); this.controllers.clear();
     document.removeEventListener('visibilitychange', this.visibilityChanged);
@@ -139,14 +207,14 @@ export class DesktopIndexStore {
   };
   setMapVisible = (value: boolean) => {
     if (this.mapVisible === value) return;
-    this.mapVisible = value;
+    this.mapVisible = value; this.scheduleSync();
     if (value && visible()) this.refreshVisibleActivity();
     if (!value) { this.publish({ pulseKeys: [] }); this.activityTimers.forEach(clearTimeout); this.activityTimers.clear(); }
   };
   private refreshVisibleActivity() {
     for (const device of this.state.devices.filter(device => device.connected)) {
       if (this.dirtyActivity.has(device.id) || Date.now() - (this.lastActivity.get(device.id) ?? 0) >= 60_000) void this.refreshActivity(device.id);
-      if (Date.now() - (this.lastExtra.get(device.id) ?? 0) >= 15_000) void this.refreshExtras(device.id);
+      if (Date.now() - (this.lastExtra.get(device.id) ?? 0) >= EXTRAS_MS) void this.refreshExtras(device.id);
     }
   }
   async refresh(interactive = true) {
@@ -177,6 +245,9 @@ export class DesktopIndexStore {
       projectDevices: mergeRows(this.state.projectDevices ?? [], portal.projectDevices ?? [], row => row.attachmentId),
       orgDevices: mergeRows(this.state.orgDevices ?? [], portal.orgDevices ?? [], row => row.orgDeviceId),
       workspaces: this.state.workspaces.filter(row => ids.has(row.deviceId)), threads: this.state.threads.filter(row => ids.has(row.deviceId)) });
+    // `connected` is the relay's cached presence (a connected tunnel that sent a
+    // frame within 15 s): no device is asked here. Offline entries keep their
+    // cached summaries.
     for (const [id, { socket }] of this.sockets) if (!this.online(id)) { this.sockets.delete(id); socket.close(); }
     for (const device of devices) {
       if (!device.connected) this.markUnavailable(device.id);
@@ -184,25 +255,13 @@ export class DesktopIndexStore {
         this.connect(device.id);
         if (!old.has(device.id) || !old.get(device.id)?.connected) void this.refreshDevice(device.id);
       }
-      // The relay answers 401 for a device the account does not list.
-      if (device.missingFromPortal) continue;
-      // Same presence protocol as useDevicePresence; a portal lease alone does
-      // not prove a device responds. Offline entries keep their cached summaries.
-      const controller = new AbortController(); this.controllers.add(controller);
-      const timeout = setTimeout(() => controller.abort(), 5000);
-      void this.io.presence(device.id, controller.signal).then(result => {
-        if (this.stopped || controller.signal.aborted || generation !== this.generation) return;
-        const wasOnline = this.online(device.id);
-        this.publish({ devices: mergeRows(this.state.devices, this.state.devices.map(row => row.id === device.id ? { ...row, connected: result.connected } : row), row => row.id) });
-        if (result.connected && !wasOnline) { this.connect(device.id); void this.refreshDevice(device.id); }
-        if (!result.connected) { this.markUnavailable(device.id); const entry = this.sockets.get(device.id); this.sockets.delete(device.id); entry?.socket.close(); }
-      }).catch(() => undefined).finally(() => { clearTimeout(timeout); this.controllers.delete(controller); });
     }
     if (this.mapVisible) this.refreshVisibleActivity();
   }
   /** Stops what the store keeps running for a device that left the account. */
   private releaseDevice(deviceId: string) {
     clearTimeout(this.unavailableTimers.get(deviceId)); this.unavailableTimers.delete(deviceId);
+    clearTimeout(this.lingers.get(deviceId)); this.lingers.delete(deviceId);
     const entry = this.sockets.get(deviceId); this.sockets.delete(deviceId); entry?.socket.close();
   }
   /** The reader removed this device from the account: it leaves every list now,
@@ -404,14 +463,14 @@ export class DesktopIndexStore {
     }
   }
   private connect(deviceId: string, attempt = 0) {
-    if (this.stopped || this.sockets.has(deviceId) || !this.online(deviceId)) return;
+    if (this.stopped || this.sockets.has(deviceId) || !this.online(deviceId) || !this.live(deviceId)) return;
     const socket = this.io.socket(deviceId, event => { if (isIndexEvent(event.type)) this.applyEvent(deviceId, event); });
-    const heartbeat = new SupervisorHeartbeat(); heartbeat.probe(Date.now()); this.sockets.set(deviceId, { socket, heartbeat });
+    const heartbeat = new SupervisorHeartbeat(INDEX_HEARTBEAT_TIMEOUT_MS); heartbeat.probe(Date.now()); this.sockets.set(deviceId, { socket, heartbeat });
     socket.addEventListener('message', () => heartbeat.receive(Date.now()));
     socket.addEventListener('open', () => { attempt = 0; heartbeat.probe(Date.now()); this.scheduleList(deviceId); });
     socket.addEventListener('close', () => {
       if (this.sockets.get(deviceId)?.socket !== socket) return;
-      this.sockets.delete(deviceId); if (this.stopped || !this.online(deviceId)) return;
+      this.sockets.delete(deviceId); if (this.stopped || !this.online(deviceId) || !this.live(deviceId)) return;
       const delay = [1000, 2000, 5000, 15000][Math.min(attempt, 3)]!;
       this.retries.set(deviceId, setTimeout(() => { this.retries.delete(deviceId); this.connect(deviceId, attempt + 1); }, delay));
     });

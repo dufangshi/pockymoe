@@ -45,7 +45,7 @@ function StandaloneWebDevicesRoute() {
     void (async () => {
       const session = await fetchRelaySession();
       if (!session.authenticated || !session.user || session.user.role === 'admin') throw new Error('signed out');
-      created = new DesktopIndexStore(session.user.id); await created.hydrate();
+      created = new DesktopIndexStore(session.user.id, undefined, { liveDevices: 'focused' }); await created.hydrate();
       if (cancelled) return;
       setStore(created); created.start();
     })().catch(() => { if (!cancelled) setSignedOut(true); });

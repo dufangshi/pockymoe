@@ -8,7 +8,7 @@ import { appPathname, appUrl } from '../lib/webBase';
 import { relayDeviceIdFromPath, threadHref, threadIdFromPath } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread } from '../lib/openingThread';
 import { hasPreparedThread } from '../pages/threadCaches';
-import { useDesktopSelector, useDesktopStore } from './data';
+import { useDesktopSelector, useDesktopStore, useRouteDevice } from './data';
 import { ActivitySection } from './ActivitySection';
 import { ClientUpdateButton } from './ClientUpdateButton';
 import { chromeInsets, insetStyle, useChromeInsets } from './windowControls';
@@ -71,6 +71,7 @@ export function DesktopShell({ children, capabilities }: { children: ReactNode; 
     host.window?.setTitle(thread?.title ?? (mapVisible ? translate('desktopShell.mapWindowTitle') : 'Pockymoe'));
   }, [host, location.pathname, mapVisible, store, locale]);
   useThreadReadState(store, location.pathname);
+  useRouteDevice(store, location.pathname);
   useEffect(() => syncActivity(store, host, () => focusedKeyFromPath(route.current), capabilities.features.badge), [capabilities.features.badge, host, store]);
   useEffect(() => {
     if (typeof host.onCommand !== 'function') return;

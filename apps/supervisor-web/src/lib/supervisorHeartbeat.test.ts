@@ -32,3 +32,18 @@ describe('foreground Supervisor heartbeat', () => {
     expect(heartbeat.responsive(40_000)).toBe(false);
   });
 });
+
+describe('slower heartbeats', () => {
+  it('give a 15 s ping cadence three intervals before replacing the socket', () => {
+    const heartbeat = new SupervisorHeartbeat(45_000);
+    heartbeat.receive(0);
+    // Two unanswered pings are a slow reply, not a dead socket.
+    for (let now = 15_000; now < 45_000; now += 15_000) expect(heartbeat.timedOut(now)).toBe(false);
+    expect(heartbeat.timedOut(45_000)).toBe(true);
+    // A 15 s gap between checks is the cadence, not a suspended tab.
+    heartbeat.receive(50_000);
+    expect(heartbeat.timedOut(65_000)).toBe(false);
+    expect(heartbeat.timedOut(80_000)).toBe(false);
+    expect(heartbeat.timedOut(95_000)).toBe(true);
+  });
+});

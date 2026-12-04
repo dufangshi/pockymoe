@@ -6,7 +6,7 @@ import { useI18n } from '@pockymoe/thread-ui/i18n';
 import { useThemeRegistry } from '../lib/themePacks';
 import { useFontSize } from '../lib/fontSize';
 import { fetchRelaySession, relayModeActive } from '../lib/api';
-import { DesktopIndexStore } from '../desktop/data';
+import { DesktopIndexStore, useRouteDevice } from '../desktop/data';
 import { focusedKeyFromPath, handleHostCommand, syncActivity } from '../desktop/integration';
 import { mobileHost, playHaptic, useHostSurface } from '../desktop/surface';
 import { handleMobileBack } from './back';
@@ -74,5 +74,6 @@ export function MobileActivity({ children }: { children: ReactNode }) {
     })().catch(() => { /* Device/index retries are owned by the shared store. */ });
     return () => { cancelled = true; stop(); commands(); store?.stop(); setIndex(null); };
   }, [surface]);
+  useRouteDevice(index, location.pathname);
   return <MobileIndexContext.Provider value={index}>{children}</MobileIndexContext.Provider>;
 }

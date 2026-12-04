@@ -22,6 +22,7 @@ mod org_devices;
 mod orgs;
 mod peer;
 mod preferences;
+mod presence;
 mod preview;
 mod project_peer;
 mod public_links;
@@ -120,6 +121,7 @@ struct AppState {
     preview: preview::Hub,
     admin: admin::AdminState,
     metrics: metrics::Metrics,
+    presence: presence::Presence,
 }
 
 pub async fn serve() -> Result<()> {
@@ -250,6 +252,7 @@ pub async fn serve() -> Result<()> {
         preview: preview::Hub::from_env()?,
         admin: admin::AdminState::default(),
         metrics: metrics::Metrics::default(),
+        presence: presence::Presence::default(),
     });
     notifications::start(&state)?;
     metrics::start(&state)?;
@@ -2146,7 +2149,7 @@ async fn list_user_devices(state: &AppState, user_id: &str) -> Vec<Value> {
             owner_user_id: &owner,
             name: &name,
             created_at: &created_at,
-            connected: connected.contains_key(&id),
+            connected: state.presence.online(&connected, &id),
             connected_at: connected
                 .get(&id)
                 .map(|socket| socket.connected_at.as_str()),
@@ -2171,7 +2174,7 @@ async fn list_user_devices(state: &AppState, user_id: &str) -> Vec<Value> {
 async fn project_devices(state: &AppState, user_id: &str) -> Vec<Value> {
     let mut rows = org_access::project_devices(&*state.store.conn.lock().await, user_id);
     let sockets = state.sockets.read().await;
-    share_presence::mark_connected(|device| sockets.contains_key(device), &mut rows);
+    share_presence::mark_connected(|device| state.presence.online(&sockets, device), &mut rows);
     rows
 }
 
@@ -2179,7 +2182,7 @@ async fn project_devices(state: &AppState, user_id: &str) -> Vec<Value> {
 async fn accessible_org_devices(state: &AppState, user_id: &str) -> Vec<Value> {
     let mut rows = org_devices::accessible_devices_json(&*state.store.conn.lock().await, user_id);
     let sockets = state.sockets.read().await;
-    share_presence::mark_connected(|device| sockets.contains_key(device), &mut rows);
+    share_presence::mark_connected(|device| state.presence.online(&sockets, device), &mut rows);
     rows
 }
 
@@ -3048,11 +3051,12 @@ async fn portal(
                 relay_grants_for(&conn, "owner_user_id", &user.id),
             ]
         };
-        // Presence comes from the live sockets, read after the database lock is
-        // released and only as long as it takes to look up the listed devices.
+        // Presence comes from the live sockets and their last frames (see
+        // `presence`), read after the database lock is released and only as
+        // long as it takes to look up the listed devices.
         let sockets = state.sockets.read().await;
         for list in &mut lists {
-            share_presence::mark_connected(|device| sockets.contains_key(device), list);
+            share_presence::mark_connected(|device| state.presence.online(&sockets, device), list);
         }
         drop(sockets);
         let [incoming, outgoing, incoming_grants, outgoing_grants] = lists;
@@ -4099,6 +4103,9 @@ struct PresenceQuery {
     auth: TokenQuery,
     thread_id: Option<String>,
     workspace_id: Option<String>,
+    /// `1` or `true`: the browser went to this device; check it once (shared
+    /// and rate limited, see `presence`) instead of answering from the cache.
+    probe: Option<String>,
 }
 
 async fn device_presence(
@@ -4123,24 +4130,23 @@ async fn device_presence(
     if !allowed {
         return unauthorized();
     }
-    // A presence probe never drops the tunnel. Only return reachability,
-    // including to thread-only guests.
-    let response = forward_device_with_timeout(
-        state,
-        device_id,
-        "GET".into(),
-        "/healthz".into(),
-        None,
-        None,
-        json!({}),
-        Duration::from_secs(5),
-    )
-    .await;
+    // Only reachability, including to thread-only guests; reading it never
+    // reaches the device, and a probe never drops the tunnel.
+    let force = matches!(query.probe.as_deref(), Some("1" | "true"));
+    let probed = if force {
+        presence::probe(&state, &device_id).await
+    } else {
+        None
+    };
+    let connected = match probed {
+        Some(connected) => connected,
+        None => state
+            .presence
+            .online(&*state.sockets.read().await, &device_id),
+    };
     (
         [("cache-control", "no-store")],
-        Json(json!({
-            "connected": response.status().is_success()
-        })),
+        Json(json!({ "connected": connected, "probed": probed.is_some() })),
     )
         .into_response()
 }
@@ -4847,6 +4853,8 @@ async fn handle_supervisor_with_timeout(
             .metrics
             .disconnected(previous.connection_id, metrics::EndReason::Replaced);
     }
+    // Presence reads this connection's last frame; see `presence`.
+    let last_frame = state.presence.connected(&device_id, connection_id);
     state.metrics.connected(&device_id, connection_id);
     let device_name = peer::device_name(&state, &device_id).await;
     let (mut sink, mut stream) = socket.split();
@@ -4940,6 +4948,7 @@ async fn handle_supervisor_with_timeout(
             }
             incoming = stream.next() => {
                 last_received = tokio::time::Instant::now();
+                last_frame.touch();
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if !state.sockets.read().await.get(&device_id).is_some_and(|socket|socket.connection_id==connection_id) {break;}
@@ -5085,6 +5094,8 @@ async fn remove_supervisor_connection(state: &AppState, device_id: &str, connect
         sockets.remove(device_id);
     }
     drop(sockets);
+    // After the socket: a socket without a clock would read as fresh.
+    state.presence.disconnected(device_id, connection_id);
     state.clients.write().await.retain(|_, client| {
         client.device_id != device_id || client.supervisor_connection_id != connection_id
     });
@@ -5923,6 +5934,7 @@ mod tests {
                 preview: preview::Hub::default(),
                 admin: admin::AdminState::default(),
                 metrics: metrics::Metrics::default(),
+                presence: presence::Presence::default(),
             }),
             data_dir,
         )

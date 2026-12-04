@@ -16,7 +16,7 @@ idle, while a turn runs and while hidden, and fails when a change exceeds them.
 | Thread list (`/api/threads?includeAgentThreads=true`) | Other threads' `thread.turn.*` and `thread.updated` events, at most every 2 s; a reconnect | 60 s (10 s while the socket is down) |
 | Capability snapshot (`/api/threads/<id>/capabilities`) | Current-thread turn, `thread.updated`, `thread.harness.ready` and collaboration events; 1.5 s and 6 s after the thread connects while the page is open, because ACP agents announce commands after a session opens; a reconnect | 60 s |
 | `/healthz` | Every 2 s, only while the socket is not open | none |
-| Device metrics (`/api/device/metrics`) | Opening the monitor dialog | 15 s for the topbar meter, 2 s while the dialog is open |
+| Device metrics (`/api/device/metrics`) | Opening the monitor dialog; the readout coming into view after a full interval | 15 s for the topbar and sidebar readout and a device's own page, 60 s for a card on the Devices overview, only while the readout is on screen (not scrolled away, not in a collapsed sidebar); 5 s while the dialog is open |
 | Harness processes (`/api/device/processes`) | Expanding the monitor's memory row; `thread.runtime.loaded` / `thread.runtime.released` events | 3 s while the row is expanded |
 | Thread Git context, status, diff and commits | Opening the Git panel; the thread's `updatedAt` changes; returning to the visible tab; manual refresh. Reads run only while the panel and tab are visible | none |
 
@@ -79,7 +79,8 @@ longer names is read once (`?view=summary&limit=1`, at most every 5 min each,
 never the open tab); a `thread not found` answer removes it.
 
 Socket pings run every 2 s while visible; an unanswered foreground probe gets
-30 s before the socket is replaced. Returning from a hidden or suspended tab
+30 s before the socket is replaced. The account index (below) pings its sockets
+every 15 s and replaces one after 45 s without an answer. Returning from a hidden or suspended tab
 first sends a fresh probe instead of rejecting the connection for an old pong.
 Close/error events from an already replaced socket cannot restart the new one.
 The topbar reserves a fixed connection-status slot even when healthy status is
@@ -111,6 +112,44 @@ The Relay accepts `thread.view` as a connection control message, alongside
 each reported thread's control permission before retaining its harness. A viewer
 report must not close the socket: HTTP chat requests can succeed even while a
 rejected report makes the separate realtime connection repeatedly reconnect.
+
+## Device presence and account-wide reads
+
+Whether a device is online is the relay's cached view of its tunnel: connected,
+with a frame (the device's 3-second ping included) received within 15 s.
+`/relay/portal`, `/relay/devices` and `/relay/devices/<id>/presence` answer from
+it without reaching the device, so reading presence costs the device nothing. A
+real check (`presence?probe=1`, one `/healthz`) runs only when the reader goes to
+a device: the address names it (its workspaces, threads or a thread on it), its
+own Devices page opens, the map's Retry, or the Devices page's refresh. The relay
+shares a check among concurrent callers and runs at most one per device every
+10 s; a failed check keeps the device offline in the cached view for 60 s, or
+until a later check succeeds or it reconnects
+([details](auth-and-connectivity-modes.md#relay)).
+
+The account index (sidebar, activity, map, Devices; one per signed-in shell)
+reads:
+
+| Data | Refreshed by | Fallback |
+| --- | --- | --- |
+| Portal (devices, presence, shares) | Opening; return to the tab | 30 s while visible |
+| Each online owned device's workspaces and threads | Index events on a live socket, at most every 2 s; a socket that opens | 60 s |
+| Map activity, today's cost, metrics and Supervisor version | Opening the map; a turn ending | 60 s while the map shows |
+
+In a browser the index keeps an event socket only for the devices the page shows:
+the one the address names, the devices of open tabs, a device's own Devices page,
+and every online device while the map shows. A socket no page needs closes after
+30 s; the other devices follow the 60 s list refresh. The desktop and mobile
+hosts keep a socket for every online device, since their badge and activity
+cover the whole account.
+
+The Devices page reads each online device's statistics and `/healthz` (its
+latency and version) once, then every 60 s and after a turn ends; on a device's
+own page only that device. Its account sharing checks read the portal every 30 s
+while the page is visible. The sharing lists (the Sharing tab, a device's Access
+and Settings tabs) read the portal every 3 s while visible; the window-only
+instance the device list keeps for `?shareDevice=` reads it once and on a
+sharing change.
 
 ## First-paint bundle
 

@@ -1,5 +1,6 @@
 import { getThreadDraftPreview } from './useThreadDrafts';
 import { DesktopStoreContext } from '../desktop/data/context';
+import { useFocusedDevices } from '../desktop/data/focus';
 import { NOTIFICATION_CHANGE } from '../lib/notificationSettings';
 import { useBrowserStateKey } from '../lib/browserStateScope';
 import { narrationQuery } from '../lib/transcriptPreferences';
@@ -198,6 +199,9 @@ export function useWorkbenchNavigation(
   }, [openTabsKey]);
   const openTabs = useSyncExternalStore(subscribeOpenTabs, () => openTabList(openTabsKey).tabs);
   useEffect(() => { if (enabled) reloadOpenTabList(openTabsKey); }, [openTabsKey, enabled]);
+  // The account index keeps live sockets for the devices of open tabs, whose
+  // states the tabs show; other devices follow its slower list refresh.
+  useFocusedDevices(sharedIndex, enabled && !tour ? openTabs.map(tab => tab.key.slice(0, tab.key.indexOf(':'))) : []);
   const firstSeenKey = scopedKey(useBrowserStateKey(FIRST_SEEN_KEY));
   const [firstSeen, setFirstSeen] = useState<Record<string, string>>(() => loadFirstSeen(firstSeenKey));
   useEffect(() => { setFirstSeen(loadFirstSeen(firstSeenKey)); }, [firstSeenKey]);
