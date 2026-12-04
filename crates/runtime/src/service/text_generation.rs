@@ -186,11 +186,17 @@ impl Supervisor {
                     &prompt,
                 ]);
             }
-            let (status, bytes, truncated) = crate::child_process::run_bounded(
+            let result = crate::child_process::run_bounded(
                 &mut command,
                 64 * 1024,
                 Instant::now() + Duration::from_secs(60),
-            )?;
+            );
+            if source == "claude" {
+                // Otherwise every call leaves a folder in ~/.claude/projects,
+                // which session lookups and imports then walk.
+                crate::source_control::review::guide::forget_claude_project(dir.path());
+            }
+            let (status, bytes, truncated) = result?;
             ensure!(
                 status.success() && !truncated,
                 "one-shot text generation failed"

@@ -498,14 +498,16 @@ impl Supervisor {
             None
         });
         let antigravity_auth = Arc::new(crate::antigravity_auth::AntigravityAuthState::new(&db));
+        let context_inspection = Arc::new(crate::context_inspection::InspectionState::new(
+            &db,
+            &config.database_url,
+        ));
+        crate::acp::rpc::discard_context_traces(&context_inspection.root);
         let supervisor = Self {
             environments: Arc::new(crate::environment::EnvironmentManager::new(
                 &config.database_url,
             )),
-            context_inspection: Arc::new(crate::context_inspection::InspectionState::new(
-                &db,
-                &config.database_url,
-            )),
+            context_inspection,
             antigravity_auth: antigravity_auth.clone(),
             context_steps: crate::context_steps::ContextSteps::new(&config.database_url),
             local_access: std::sync::RwLock::new(local_access),
@@ -1392,11 +1394,20 @@ impl Supervisor {
                 host.before_delete(&thread)?;
             }
         }
-        self.db.with(|conn| {
+        let threads = self.db.with(|conn| {
+            let threads = conn
+                .prepare("SELECT id FROM threads WHERE workspace_id=?1")?
+                .query_map(params![id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
             conn.execute("DELETE FROM threads WHERE workspace_id=?1", params![id])?;
             conn.execute("DELETE FROM workspaces WHERE id=?1", params![id])?;
-            Ok(())
-        })
+            Ok(threads)
+        })?;
+        // Diagnostic records go with their threads, as when one is deleted.
+        for thread in threads {
+            self.context_steps.remove(&thread);
+        }
+        Ok(())
     }
 
     pub fn workspace_tree(&self, id: &str, rel: &str) -> Result<Vec<ThreadWorkspaceTreeNodeDto>> {
