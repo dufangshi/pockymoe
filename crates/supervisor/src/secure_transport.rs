@@ -502,6 +502,23 @@ fn nonce(sequence: u64) -> [u8; 12] {
     iv
 }
 impl Session {
+    /// The browser's side of this channel: it opens what the device seals and
+    /// seals what the device opens.
+    #[cfg(test)]
+    pub(crate) fn client_view(&self) -> Self {
+        Self {
+            revoked: AtomicBool::new(false),
+            id: self.id.clone(),
+            expires: self.expires,
+            receive_key: self.send_key,
+            send_key: self.receive_key,
+            send_sequence: Mutex::new(0),
+            receive_sequence: Mutex::new(0),
+            gzip: false,
+            principal: None,
+            thread_id: None,
+        }
+    }
     pub fn alive(&self) -> bool {
         !self.revoked.load(Ordering::Acquire) && self.expires > now()
     }

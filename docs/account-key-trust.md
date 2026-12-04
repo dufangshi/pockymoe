@@ -699,6 +699,12 @@ computer. A registration the relay no longer has (removed in another browser)
 counts as removed. The device leaves the devices page at once in the browser
 that removed it, and within two list refreshes (about a minute) in others.
 
+An open channel checks its browser's registration once for each message it
+receives (a `supervisor.ping` costs one check), every 5 seconds, and before each
+event the device sends; a reply to a message is covered by that message's check.
+A revocation that does not close the channel itself (one stored by another
+path) therefore still ends it at the next message.
+
 Removing one of your browsers cuts it off from your own bound devices through the
 relay frame. On devices that other accounts share with you, it takes effect when
 one of your browsers delivers the revocation: at once from the browser that

@@ -299,6 +299,8 @@ impl BrowserPrincipal {
         self.grantee_user_id.is_none()
     }
     pub fn valid(&self, state: &Supervisor) -> bool {
+        #[cfg(test)]
+        VALID_CHECKS.with(|checks| checks.set(checks.get() + 1));
         state
             .db
             .with(|c| {
@@ -309,6 +311,12 @@ impl BrowserPrincipal {
             })
             .unwrap_or(false)
     }
+}
+#[cfg(test)]
+thread_local! {
+    /// `BrowserPrincipal::valid` calls on this thread, for tests that count
+    /// how often a live channel checks its browser.
+    pub(crate) static VALID_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 #[derive(Clone)]
 pub(crate) struct EncryptedOwnerRequest;
@@ -359,16 +367,40 @@ pub(crate) fn verify_request(
         signature,
     )
 }
+/// A registered browser that is still valid: not revoked, and the owner's
+/// browser under the pinned key or a grantee's with live access. An owner's
+/// is checked in one statement, because a live channel checks its browser for
+/// every message.
 fn browser(c: &Connection, id: &str) -> Result<Option<(String, BrowserPrincipal)>> {
-    let row=c.query_row("SELECT public_key,account_key_id,user_id,role FROM browser_registrations WHERE browser_id=?1",[id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<String>>(2)?,r.get::<_,String>(3)?))).optional()?;
-    let Some((key, account, user, role)) = row else {
+    let row = c
+        .query_row(
+            "SELECT r.public_key, r.account_key_id, r.user_id, r.role,
+                    EXISTS(SELECT 1 FROM account_revocations v WHERE v.account_key_id=r.account_key_id
+                           AND v.kind='browser' AND v.subject_id=r.browser_id),
+                    (SELECT o.account_key_id FROM device_owner_trust o
+                      WHERE o.singleton=1 AND o.account_key_id IS NOT NULL)
+             FROM browser_registrations r WHERE r.browser_id=?1",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, bool>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((key, account, user, role, revoked, pinned)) = row else {
         return Ok(None);
     };
-    if revoked(c, &account, "browser", id)? {
+    if revoked {
         return Ok(None);
     }
     let valid = if role == "owner" {
-        pinned_in(c)?.is_some_and(|p| p.account_key_id == account) && user.is_none()
+        pinned.is_some_and(|pinned| pinned == account) && user.is_none()
     } else {
         crate::grants::live_account(c, &account, now())?
             .is_some_and(|(_, live_user)| Some(live_user) == user)
