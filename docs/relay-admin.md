@@ -193,8 +193,9 @@ otherwise (0 reads on the writer; a store without a file, as in tests, always
 does). Writes, and reads that must see their own operation's writes, take the
 writer; request and message paths that only read take a pool connection:
 authorization and session checks, `/relay/auth/session`, the portal, device,
-share and grant lists, `/relay/access`, the workbench list, preview streams, and
-device-to-device (`peer`, `project-peer`) routing. Each holder of either is
+share and grant lists, `/relay/access`, the workbench list, a turn's
+notification subscription, preview streams, and device-to-device (`peer`,
+`project-peer`) routing. Each holder of either is
 timed, so the Server response shows the writer and the pool apart.
 
 **Authorization is cached and invalidated exactly.** A browser socket checks its
