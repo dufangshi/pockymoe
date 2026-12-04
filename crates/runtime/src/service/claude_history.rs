@@ -52,9 +52,16 @@ struct ScheduledReader {
     current: Option<PendingScheduledTurn>,
     // Clear only after the import transaction commits (or has no work).
     turns: Vec<ScheduledTurn>,
+    /// When `projects` was last searched for a session file that was not
+    /// found. Claude deletes old transcripts, and searching every thread's
+    /// missing file every few seconds forever is the cost of an idle device.
+    searched: Option<Instant>,
     #[cfg(test)]
     bytes_read: u64,
 }
+
+/// How long a session file that could not be found is not searched for again.
+const MISSING_SESSION_RESEARCH: Duration = Duration::from_secs(300);
 
 #[derive(PartialEq, Eq)]
 struct FileIdentity {
@@ -618,6 +625,13 @@ impl Supervisor {
                     path.is_file() && path.file_name().is_some_and(|file| file == name.as_str())
                 })
                 .or_else(|| {
+                    if reader
+                        .searched
+                        .is_some_and(|at| at.elapsed() < MISSING_SESSION_RESEARCH)
+                    {
+                        return None;
+                    }
+                    reader.searched = Some(Instant::now());
                     walkdir::WalkDir::new(home)
                         .max_depth(2)
                         .into_iter()
@@ -1052,6 +1066,116 @@ mod tests {
             scheduled_turns(&(records(true) + "\n{\"partial\":"), "t", "session", "2026").len(),
             1
         );
+    }
+
+    /// A deleted transcript is searched for once per `MISSING_SESSION_RESEARCH`,
+    /// not on every observer pass for as long as the thread is registered.
+    #[tokio::test]
+    async fn a_missing_session_file_is_not_searched_for_on_every_pass() {
+        use crate::fake::FakeRuntime;
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = RuntimeConfig::from_env().unwrap();
+        config.database_url = dir.path().join("isolated.sqlite");
+        config.workspace_root = dir.path().join("workspaces");
+        config.fake_runtime = true;
+        config.relay_server_url = None;
+        config.relay_agent_token = None;
+        let homes = LocalSessionHomes {
+            claude_home: dir.path().join("claude"),
+            codex_home: dir.path().join("codex"),
+            grok_home: dir.path().join("grok"),
+        };
+        let supervisor = Supervisor::new(
+            config.clone(),
+            Database::open(&dir.path().join("isolated.sqlite")).unwrap(),
+            vec![Arc::new(FakeRuntime::new(Provider::Claude))],
+        )
+        .with_local_session_homes(homes.clone());
+        let workspace = supervisor
+            .create_workspace(CreateWorkspaceInput {
+                abs_path: Some(dir.path().to_string_lossy().into_owned()),
+                git_url: None,
+                label: Some("test".into()),
+            })
+            .unwrap();
+        let thread = supervisor
+            .create_thread(CreateThreadInput {
+                workspace_id: workspace.id,
+                title: Some("timer".into()),
+                provider: Some(Provider::Claude),
+                agent_id: None,
+                model: "default".into(),
+                reasoning_effort: None,
+                approval_mode: "yolo".into(),
+                parent_thread_id: None,
+            })
+            .await
+            .unwrap();
+        let session = "6b1f3a52-0c55-4d36-9a2e-6c4f0e4b7d11";
+        supervisor
+            .db
+            .with(|conn| {
+                conn.execute(
+                    "UPDATE threads SET provider_session_id=?1 WHERE id=?2",
+                    params![format!("claude::{session}"), thread.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let project = homes.claude_home.join("projects/test");
+        std::fs::create_dir_all(&project).unwrap();
+        let recheck = |supervisor: &Supervisor| {
+            supervisor
+                .claude_history
+                .0
+                .lock()
+                .unwrap()
+                .get_mut(&thread.id)
+                .unwrap()
+                .checked = Instant::now() - Duration::from_secs(6);
+        };
+        let imported = |supervisor: &Supervisor| {
+            supervisor
+                .db
+                .with(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT COUNT(*) FROM thread_turns WHERE thread_id=?1",
+                        [&thread.id],
+                        |r| r.get::<_, i64>(0),
+                    )?)
+                })
+                .unwrap()
+        };
+        // Not there: searched once.
+        supervisor
+            .sync_claude_scheduled_history(&thread.id)
+            .await
+            .unwrap();
+        let raw = records(true).replace("\"session\"", &format!("\"{session}\""));
+        std::fs::write(project.join(format!("{session}.jsonl")), &raw).unwrap();
+        recheck(&supervisor);
+        supervisor
+            .sync_claude_scheduled_history(&thread.id)
+            .await
+            .unwrap();
+        assert_eq!(imported(&supervisor), 0, "not searched again this soon");
+        let reader = supervisor
+            .claude_history
+            .0
+            .lock()
+            .unwrap()
+            .get(&thread.id)
+            .unwrap()
+            .reader
+            .clone();
+        reader.lock().await.searched =
+            Some(Instant::now() - MISSING_SESSION_RESEARCH - Duration::from_secs(1));
+        recheck(&supervisor);
+        supervisor
+            .sync_claude_scheduled_history(&thread.id)
+            .await
+            .unwrap();
+        assert_eq!(imported(&supervisor), 1, "found once the pause has passed");
     }
 
     #[tokio::test]

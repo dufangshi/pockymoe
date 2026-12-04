@@ -95,6 +95,9 @@ impl Drop for PendingGuard {
 pub struct AcpProcess {
     pub(crate) host_guard: Option<crate::execution::host_process::HostProcessContext>,
     pub(crate) context_inspection: bool,
+    /// The Codex rollout-trace directory made for this process alone; it is
+    /// removed when the process ends (native Codex and ACP Codex alike, whether
+    /// or not the adapter was told about inspection).
     pub(crate) context_trace_root: Option<std::path::PathBuf>,
     pub(crate) cli_env: Vec<(String, String)>,
     /// The person's profile it runs in (holder's user ID and environment),
@@ -228,21 +231,8 @@ impl AcpProcess {
     }
 
     fn cleanup_context_trace(&self) {
-        if !self.context_inspection {
-            return;
-        }
         if let Some(root) = &self.context_trace_root {
-            if root
-                .file_name()
-                .and_then(|v| v.to_str())
-                .is_some_and(|v| uuid::Uuid::parse_str(v).is_ok())
-                && root
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .is_some_and(|v| v == "traces")
-            {
-                let _ = std::fs::remove_dir_all(root);
-            }
+            remove_context_trace(root);
         }
     }
 
@@ -380,17 +370,23 @@ impl AcpProcess {
             close_rpc_state(&reader_state, reason).await;
             stop_transport(reader_child, reader_guard, reader_process_id).await;
         });
-        spawn_exit_monitor(child.clone(), state.clone(), stderr_tail);
+        let context_trace_root: Option<std::path::PathBuf> = extra_env
+            .iter()
+            .find(|(k, _)| *k == "CODEX_ROLLOUT_TRACE_ROOT")
+            .map(|(_, v)| v.into());
+        spawn_exit_monitor(
+            child.clone(),
+            state.clone(),
+            stderr_tail,
+            context_trace_root.clone(),
+        );
         Ok((
             Self {
                 host_guard,
                 context_inspection: extra_env
                     .iter()
                     .any(|(k, v)| *k == "POCKYMOE_CONTEXT_INSPECTION" && v == "1"),
-                context_trace_root: extra_env
-                    .iter()
-                    .find(|(k, _)| *k == "CODEX_ROLLOUT_TRACE_ROOT")
-                    .map(|(_, v)| v.into()),
+                context_trace_root,
                 cli_env,
                 profile,
                 id: process_id,
@@ -768,10 +764,28 @@ fn exit_reason(
     reason
 }
 
+/// Removes a per-process trace directory: only `<inspection>/traces/<uuid>`.
+/// Nothing reads a trace after its process ends, and a harness that keeps
+/// failing to start would otherwise leave one directory per attempt.
+fn remove_context_trace(root: &std::path::Path) {
+    if root
+        .file_name()
+        .and_then(|v| v.to_str())
+        .is_some_and(|v| uuid::Uuid::parse_str(v).is_ok())
+        && root
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|v| v == "traces")
+    {
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 fn spawn_exit_monitor(
     child: Arc<Mutex<Child>>,
     state: Arc<Mutex<RpcState>>,
     stderr_tail: Arc<std::sync::Mutex<StderrTail>>,
+    context_trace_root: Option<std::path::PathBuf>,
 ) {
     tokio::spawn(async move {
         loop {
@@ -785,6 +799,10 @@ fn spawn_exit_monitor(
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     let head = format!("ACP process exited ({status})");
                     close_rpc_state(&state, exit_reason(&head, None, &stderr_tail)).await;
+                    // An exit nobody asked for leaves no shutdown to clean up after it.
+                    if let Some(root) = &context_trace_root {
+                        remove_context_trace(root);
+                    }
                     break;
                 }
                 Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -852,6 +870,23 @@ pub(crate) fn timeout_for_method(method: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_per_process_trace_directory_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let traces = root.path().join("traces");
+        let owned = traces.join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(owned.join("rollout")).unwrap();
+        let other = traces.join("keep");
+        std::fs::create_dir_all(&other).unwrap();
+        let outside = root.path().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&outside).unwrap();
+        for path in [&owned, &other, &outside] {
+            remove_context_trace(path);
+        }
+        assert!(!owned.exists());
+        assert!(other.exists() && outside.exists());
+    }
 
     #[tokio::test]
     async fn transport_rejects_oversized_lengths_and_lines_before_dispatch() {

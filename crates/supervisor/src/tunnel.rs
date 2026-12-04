@@ -231,7 +231,8 @@ async fn run_connected_tunnel_with_deadline(
     // `capabilities` tells the relay this device verifies project records
     // itself and accepts `relay.org-state` (docs/orgs-and-projects.md), and
     // whether it can provision sandboxes or is one (docs/sandboxes.md).
-    let mut first = json!({ "type": "relay.heartbeat", "timestamp": now_rfc3339(), "capabilities":crate::sandboxes::capabilities(&state), "threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state), "portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state) });
+    let (summary_activity, summary_lineage) = thread_summaries(&state).await;
+    let mut first = json!({ "type": "relay.heartbeat", "timestamp": now_rfc3339(), "capabilities":crate::sandboxes::capabilities(&state), "threadActivity":summary_activity, "threadLineage":summary_lineage, "portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state) });
     if let Some(status) = crate::sandboxes::heartbeat_status(&state).await {
         first["sandboxStatus"] = status;
     }
@@ -386,10 +387,11 @@ async fn run_connected_tunnel_with_deadline(
                 // TCP writes can succeed after a network change even though the
                 // peer is unreachable. A WebSocket ping requires a return path.
                 tokio::time::timeout(RELAY_RECEIVE_TIMEOUT, sink.send(Message::Ping(Vec::new().into()))).await??;
+                let (summary_activity, summary_lineage) = thread_summaries(&state).await;
                 let mut beat = json!({
                     "type": "relay.heartbeat",
                     "timestamp": now_rfc3339(),
-                    "threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state), "portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state)
+                    "threadActivity":summary_activity, "threadLineage":summary_lineage, "portMappings":crate::ports::snapshot(&state), "previewStreamLimit":crate::ports::PREVIEW_STREAMS_PER_MAPPING, "upstreamConnections":crate::connections::snapshot(&state)
                 });
                 if let Some(status) = crate::sandboxes::heartbeat_status(&state).await {
                     beat["sandboxStatus"] = status;
@@ -421,10 +423,12 @@ async fn run_connected_tunnel_with_deadline(
                             }
                         }
                         if event.payload["reason"] == "thread_created" || event.payload["reason"] == "child_deleted" {
-                            let _ = outgoing.send(json!({"type":"relay.heartbeat","timestamp":now_rfc3339(),"threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state)}));
+                            let (summary_activity, summary_lineage) = thread_summaries(&state).await;
+                            let _ = outgoing.send(json!({"type":"relay.heartbeat","timestamp":now_rfc3339(),"threadActivity":summary_activity, "threadLineage":summary_lineage}));
                         }
                         if matches!(event.event_type.as_str(), "thread.turn.started" | "thread.turn.completed" | "thread.turn.failed" | "thread.request.created" | "thread.request.resolved") {
-                            let _ = outgoing.send(json!({"type":"relay.heartbeat","timestamp":now_rfc3339(),"threadActivity":thread_activity(&state).await, "threadLineage":thread_lineage(&state)}));
+                            let (summary_activity, summary_lineage) = thread_summaries(&state).await;
+                            let _ = outgoing.send(json!({"type":"relay.heartbeat","timestamp":now_rfc3339(),"threadActivity":summary_activity, "threadLineage":summary_lineage}));
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
@@ -453,15 +457,24 @@ fn writer_closed(outbound: &mpsc::Receiver<Value>) -> anyhow::Error {
     }
 }
 
+/// Activity and lineage from one thread listing: the heartbeat runs every few
+/// seconds on an idle device, so it must not list every thread twice.
+async fn thread_summaries(state: &Supervisor) -> (Value, Value) {
+    match state.list_threads(None, true) {
+        Ok(threads) => (
+            thread_activity(state, &threads).await,
+            thread_lineage(&threads),
+        ),
+        Err(_) => (Value::Null, Value::Null),
+    }
+}
+
 /// Explicitly allowlisted metadata; never serialize ThreadDto onto this channel.
-async fn thread_activity(state: &Supervisor) -> Value {
-    let Ok(threads) = state.list_threads(None, true) else {
-        return Value::Null;
-    };
+async fn thread_activity(state: &Supervisor, threads: &[pockymoe_protocol::ThreadDto]) -> Value {
     let mut conversations =
         std::collections::BTreeMap::<String, (u8, &'static str, String, Option<String>)>::new();
     for thread in threads {
-        let status = serde_json::to_value(thread.status).unwrap_or(Value::Null);
+        let status = serde_json::to_value(&thread.status).unwrap_or(Value::Null);
         let requests = if let Ok(runtime) = state.runtime(thread.provider) {
             runtime.pending_requests(&thread.id).await
         } else {
@@ -487,7 +500,10 @@ async fn thread_activity(state: &Supervisor) -> Value {
         }
         .unwrap_or(&thread.updated_at)
         .to_owned();
-        let key = thread.root_thread_id.unwrap_or(thread.id);
+        let key = thread
+            .root_thread_id
+            .clone()
+            .unwrap_or_else(|| thread.id.clone());
         let running_since = (activity_state == "running").then(|| since.clone());
         let value = (priority, activity_state, since, running_since);
         conversations
@@ -517,17 +533,14 @@ async fn thread_activity(state: &Supervisor) -> Value {
     json!(rows)
 }
 
-fn thread_lineage(state: &Supervisor) -> Value {
-    state
-        .list_threads(None, true)
-        .map(|threads| {
-            json!(threads
-                .iter()
-                // The workspace lets the relay apply workspace grants to threads.
-                .map(|t| json!({"id":t.id,"parentThreadId":t.parent_thread_id,"workspaceId":t.workspace_id}))
-                .collect::<Vec<_>>())
-        })
-        .unwrap_or(Value::Null)
+fn thread_lineage(threads: &[pockymoe_protocol::ThreadDto]) -> Value {
+    json!(threads
+        .iter()
+        // The workspace lets the relay apply workspace grants to threads.
+        .map(
+            |t| json!({"id":t.id,"parentThreadId":t.parent_thread_id,"workspaceId":t.workspace_id})
+        )
+        .collect::<Vec<_>>())
 }
 
 fn resumed_after_pause(previous: SystemTime, now: SystemTime) -> bool {
@@ -1480,7 +1493,7 @@ pub(crate) mod tests {
             }
             Ok(())
         }).unwrap();
-        let rows = thread_activity(&state).await;
+        let rows = thread_summaries(&state).await.0;
         assert_eq!(rows.as_array().unwrap().len(), 1);
         assert_eq!(
             rows[0],
@@ -1495,7 +1508,7 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert_eq!(
-            thread_activity(&state).await,
+            thread_summaries(&state).await.0,
             json!([{"threadId":root,"state":"running","since":since,"runningSince":since}])
         );
     }
