@@ -102,6 +102,18 @@ test('native SH bootstrap runs under bash and forwards --reset-database to nativ
     assert.match(result.stdout, /Configuring Pockymoe 9\.1\.0\.\.\./);
   }
 });
+test('Windows bootstrap falls back to the newest release with a Windows build and verifies that one', () => {
+  const source = fs.readFileSync(new URL('./setup.ps1', import.meta.url), 'utf8');
+  // A runtime release may have no Windows build; the GitHub release list names the newest that has.
+  assert(source.includes('https://api.github.com/repos/dufangshi/pockymoe/releases?per_page=20&page=$page'));
+  assert(source.includes('$candidate -le $ceiling -and $names -contains $asset'));
+  const fallback = source.indexOf('$version = Find-WindowsRelease $latest');
+  assert(fallback > 0);
+  // Checksum and version checks follow the fallback, so they verify the release actually installed.
+  for (const check of ['$entries = @(Get-ChecksumEntries $version)', 'Get-FileHash -Algorithm SHA256', "$actual.Trim() -ne $version"]) {
+    assert(source.lastIndexOf(check) > fallback, check);
+  }
+});
 test('Windows bootstrap forwards -ResetDatabase', () => {
   const source = fs.readFileSync(new URL('./setup.ps1', import.meta.url), 'utf8');
   assert(source.includes('[switch]$ResetDatabase'));

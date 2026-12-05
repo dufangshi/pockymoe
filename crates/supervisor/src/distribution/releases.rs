@@ -9,7 +9,10 @@ use std::{
 };
 
 pub const REPO: &str = "https://github.com/dufangshi/pockymoe";
+/// GitHub's REST listing of the same releases, newest first.
+const RELEASES_API: &str = "https://api.github.com/repos/dufangshi/pockymoe/releases";
 pub const WEB: &str = "remote-codex-web.zip";
+const SUMS: &str = "SHA256SUMS";
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Installed {
@@ -37,6 +40,22 @@ pub fn platform() -> Result<&'static str> {
         _ => bail!("Unsupported runtime platform"),
     }
 }
+/// The operating system's name in messages about a missing build.
+pub fn platform_label() -> &'static str {
+    match std::env::consts::OS {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        _ => "Linux",
+    }
+}
+pub fn version_parts(version: &str) -> Result<(u32, u32, u32)> {
+    let normalized = stable_version(version)?;
+    let parts = normalized
+        .split('.')
+        .map(str::parse::<u32>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok((parts[0], parts[1], parts[2]))
+}
 fn client() -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent("pockymoe-native-updater")
@@ -44,7 +63,7 @@ fn client() -> Result<reqwest::Client> {
         .timeout(Duration::from_secs(300))
         .build()?)
 }
-pub async fn latest() -> Result<String> {
+async fn latest() -> Result<String> {
     let response = client()?
         .get(format!(
             "{REPO}/releases/latest/download/runtime-version.txt"
@@ -80,27 +99,161 @@ pub fn checksums(text: &str) -> Result<BTreeMap<String, String>> {
     }
     Ok(result)
 }
-async fn sums(repo: &str, version: &str) -> Result<BTreeMap<String, String>> {
+async fn release_sums(repo: &str, version: &str) -> Result<BTreeMap<String, String>> {
     let response = client()?
-        .get(format!("{repo}/releases/download/v{version}/SHA256SUMS"))
+        .get(format!("{repo}/releases/download/v{version}/{SUMS}"))
         .send()
         .await?
         .error_for_status()?;
     let bytes = pockymoe_runtime::http_body::limited(response, 64 * 1024 - 1).await?;
-    let sums = checksums(std::str::from_utf8(&bytes)?)?;
-    for name in [
-        "remote-codex-linux-x64-gnu",
-        "remote-codex-linux-arm64-gnu",
-        "remote-codex-darwin-arm64",
-        "remote-codex-win32-x64-msvc-cli.exe",
-        WEB,
-    ] {
+    checksums(std::str::from_utf8(&bytes)?)
+}
+/// The checksums of a release this device can install. A release need not
+/// carry every platform (the Windows build is optional), only this one's.
+async fn sums(repo: &str, version: &str) -> Result<BTreeMap<String, String>> {
+    let sums = release_sums(repo, version).await?;
+    for name in [platform()?, WEB] {
         ensure!(
             sums.contains_key(name),
-            "Incomplete runtime release: missing {name}"
+            "Runtime release {version} has no {name}"
         );
     }
     Ok(sums)
+}
+/// GitHub latest and the newest release that has this platform's build.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Available {
+    pub latest: String,
+    /// Latest itself when it has this platform's build; `None` when no
+    /// searched release has one.
+    pub version: Option<String>,
+}
+/// A runtime release builds Windows only when the owner asks for it, so
+/// GitHub latest may have no Windows build. A device then gets the newest
+/// release that has its build.
+pub async fn available() -> Result<Available> {
+    let latest = latest().await?;
+    let asset = platform()?;
+    if release_sums(REPO, &latest).await?.contains_key(asset) {
+        return Ok(Available {
+            version: Some(latest.clone()),
+            latest,
+        });
+    }
+    // Releases are immutable, so the answer for one latest never changes;
+    // remembering it keeps Check within GitHub's unauthenticated API limit.
+    type Newest = Option<(String, Option<String>)>;
+    static NEWEST: std::sync::Mutex<Newest> = std::sync::Mutex::new(None);
+    let cached = NEWEST.lock().ok().and_then(|cache| cache.clone());
+    let version = match cached {
+        Some((cached_latest, version)) if cached_latest == latest => version,
+        _ => {
+            let version = newest_with_build(RELEASES_API, &latest, asset).await?;
+            if let Ok(mut cache) = NEWEST.lock() {
+                *cache = Some((latest.clone(), version.clone()));
+            }
+            version
+        }
+    };
+    Ok(Available { latest, version })
+}
+/// What Check offers this device: the version to report as its latest and,
+/// when that is not GitHub latest, a note saying why. An older build is
+/// never offered; without a newer one the device is up to date.
+pub fn offer(
+    available: &Available,
+    running: &str,
+    label: &str,
+) -> Result<(String, Option<String>)> {
+    let latest = &available.latest;
+    Ok(match &available.version {
+        Some(version) if version == latest => (version.clone(), None),
+        Some(version) if version_parts(version)? > version_parts(running)? => (
+            version.clone(),
+            Some(format!(
+                "Pockymoe {latest} has no {label} build; {version} is the newest release with one."
+            )),
+        ),
+        _ => (
+            running.into(),
+            Some(format!(
+                "Pockymoe {latest} has no {label} build, and no {label} build is newer than {running}."
+            )),
+        ),
+    })
+}
+#[derive(Deserialize)]
+struct ListedRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<ListedAsset>,
+}
+#[derive(Deserialize)]
+struct ListedAsset {
+    name: String,
+}
+/// The newest stable runtime release, not newer than `latest`, that carries
+/// `asset` with the Web bundle and checksums. Other tags (the Windows Device
+/// Manager's) are not runtime versions.
+fn newest_build(releases: &[ListedRelease], latest: &str, asset: &str) -> Option<String> {
+    let ceiling = version_parts(latest).ok()?;
+    releases
+        .iter()
+        .filter(|release| !release.draft && !release.prerelease)
+        .filter(|release| {
+            [asset, WEB, SUMS]
+                .iter()
+                .all(|name| release.assets.iter().any(|a| a.name == *name))
+        })
+        .filter_map(|release| {
+            let version = stable_version(release.tag_name.strip_prefix('v')?).ok()?;
+            let parts = version_parts(&version).ok()?;
+            (release.tag_name == format!("v{version}") && parts <= ceiling)
+                .then_some((parts, version))
+        })
+        .max_by_key(|(parts, _)| *parts)
+        .map(|(_, version)| version)
+}
+/// A Windows build is rarely more than a few dozen releases back; each page
+/// is one request of the 60 an address may make per hour without a token.
+const RELEASES_PER_PAGE: usize = 20;
+const RELEASE_PAGES: usize = 5;
+async fn newest_with_build(api: &str, latest: &str, asset: &str) -> Result<Option<String>> {
+    let client = client()?;
+    for page in 1..=RELEASE_PAGES {
+        let response = client
+            .get(format!("{api}?per_page={RELEASES_PER_PAGE}&page={page}"))
+            .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+            .context("Could not list GitHub releases to find the newest build for this device")?;
+        let status = response.status();
+        ensure!(
+            status != reqwest::StatusCode::FORBIDDEN
+                && status != reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "GitHub refused to list releases (HTTP {}), usually its hourly limit for this network. Pockymoe {latest} has no {} build; check again later.",
+            status.as_u16(),
+            platform_label()
+        );
+        let response = response
+            .error_for_status()
+            .context("Could not list GitHub releases to find the newest build for this device")?;
+        let bytes = pockymoe_runtime::http_body::limited(response, 8 * 1024 * 1024).await?;
+        let releases: Vec<ListedRelease> =
+            serde_json::from_slice(&bytes).context("GitHub returned an unreadable release list")?;
+        if let Some(version) = newest_build(&releases, latest, asset) {
+            return Ok(Some(version));
+        }
+        if releases.len() < RELEASES_PER_PAGE {
+            break;
+        }
+    }
+    Ok(None)
 }
 async fn download(
     repo: &str,
@@ -348,6 +501,16 @@ mod tests {
     }
     #[cfg(unix)]
     async fn fixture(corrupt: bool, binary_version: &str) -> (String, tokio::task::JoinHandle<()>) {
+        fixture_with(corrupt, binary_version, true).await
+    }
+    /// A release with this platform's build only when `own_build`; it never
+    /// carries the other platforms, like a release built without Windows.
+    #[cfg(unix)]
+    async fn fixture_with(
+        corrupt: bool,
+        binary_version: &str,
+        own_build: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
         let binary = format!("#!/bin/sh\nprintf '%s\\n' '{binary_version}'\n").into_bytes();
         let web = web_zip("index.html", b"<html>fixture</html>");
         let hash = if corrupt {
@@ -355,15 +518,10 @@ mod tests {
         } else {
             hex::encode(Sha256::digest(&binary))
         };
-        let mut sums = [
-            "remote-codex-linux-x64-gnu",
-            "remote-codex-linux-arm64-gnu",
-            "remote-codex-darwin-arm64",
-            "remote-codex-win32-x64-msvc-cli.exe",
-        ]
-        .iter()
-        .map(|name| format!("{hash}  {name}\n"))
-        .collect::<String>();
+        let mut sums = String::new();
+        if own_build {
+            sums.push_str(&format!("{hash}  {}\n", platform().unwrap()));
+        }
         sums.push_str(&format!("{}  {WEB}\n", hex::encode(Sha256::digest(&web))));
         let files = BTreeMap::from([
             (
@@ -424,5 +582,168 @@ mod tests {
             assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
             server.abort();
         }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_release_without_this_platform_s_build_is_refused_before_download() {
+        let root = tempfile::tempdir().unwrap();
+        let (repo, server) = fixture_with(false, "9.1.0", false).await;
+        let error = install_from(root.path(), &repo, "9.1.0", None)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(platform().unwrap()), "{error:#}");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+        server.abort();
+    }
+
+    fn listed(tag: &str, assets: &[&str]) -> ListedRelease {
+        ListedRelease {
+            tag_name: tag.into(),
+            draft: false,
+            prerelease: false,
+            assets: assets
+                .iter()
+                .map(|name| ListedAsset {
+                    name: (*name).into(),
+                })
+                .collect(),
+        }
+    }
+    const WINDOWS: &str = "remote-codex-win32-x64-msvc-cli.exe";
+    #[test]
+    fn the_newest_complete_build_for_a_platform_is_chosen_from_the_listing() {
+        let full = [WINDOWS, WEB, SUMS];
+        let mut draft = listed("v0.15.2", &full);
+        draft.draft = true;
+        let mut prerelease = listed("v0.15.1", &full);
+        prerelease.prerelease = true;
+        let releases = [
+            listed("v0.16.0", &full),
+            listed("v0.15.4", &[WEB, SUMS]),
+            draft,
+            prerelease,
+            listed("windows-device-manager-v0.3.0", &full),
+            listed("v0.15.0", &[WINDOWS, SUMS]),
+            listed("v0.14.30", &full),
+            listed("v0.14.9", &full),
+        ];
+        // Not newer than latest, stable, complete, a runtime tag.
+        assert_eq!(
+            newest_build(&releases, "0.15.4", WINDOWS).as_deref(),
+            Some("0.14.30")
+        );
+        assert_eq!(newest_build(&releases[..2], "0.15.4", WINDOWS), None);
+        assert_eq!(newest_build(&releases, "invalid", WINDOWS), None);
+    }
+    #[test]
+    fn check_offers_an_older_release_only_when_it_is_newer_than_the_running_one() {
+        let offered = |latest: &str, version: Option<&str>, running: &str| {
+            let available = Available {
+                latest: latest.into(),
+                version: version.map(Into::into),
+            };
+            offer(&available, running, "Windows").unwrap()
+        };
+        assert_eq!(
+            offered("0.15.0", Some("0.15.0"), "0.14.9"),
+            ("0.15.0".into(), None)
+        );
+        let (version, note) = offered("0.15.4", Some("0.15.1"), "0.15.0");
+        assert_eq!(version, "0.15.1");
+        assert_eq!(
+            note.unwrap(),
+            "Pockymoe 0.15.4 has no Windows build; 0.15.1 is the newest release with one."
+        );
+        // The running version, never a downgrade, when nothing newer exists.
+        for (version, running) in [
+            (Some("0.15.1"), "0.15.1"),
+            (Some("0.15.0"), "0.15.1"),
+            (None, "0.15.1"),
+        ] {
+            let (offered_version, note) = offered("0.15.4", version, running);
+            assert_eq!(offered_version, "0.15.1");
+            assert_eq!(
+                note.unwrap(),
+                "Pockymoe 0.15.4 has no Windows build, and no Windows build is newer than 0.15.1."
+            );
+        }
+    }
+    /// Serves `pages` of a GitHub release listing, or `status` for every page.
+    async fn listing(
+        pages: Vec<Vec<serde_json::Value>>,
+        status: u16,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        type Pages = std::sync::Arc<(Vec<Vec<serde_json::Value>>, u16)>;
+        async fn serve(
+            axum::extract::State(state): axum::extract::State<Pages>,
+            axum::extract::Query(query): axum::extract::Query<BTreeMap<String, String>>,
+        ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+            let (pages, status) = &*state;
+            assert_eq!(query["per_page"], RELEASES_PER_PAGE.to_string());
+            let page: usize = query["page"].parse().unwrap();
+            let body = pages.get(page - 1).cloned().unwrap_or_default();
+            (
+                axum::http::StatusCode::from_u16(*status).unwrap(),
+                axum::Json(serde_json::Value::Array(body)),
+            )
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/releases", listener.local_addr().unwrap());
+        let router = axum::Router::new()
+            .route("/releases", axum::routing::get(serve))
+            .with_state(std::sync::Arc::new((pages, status)));
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        (address, task)
+    }
+    #[tokio::test]
+    async fn the_release_listing_is_paged_until_a_build_is_found_and_rate_limits_are_explained() {
+        let release = |tag: &str, assets: &[&str]| {
+            serde_json::json!({
+                "tag_name": tag, "draft": false, "prerelease": false,
+                "assets": assets.iter().map(|name| serde_json::json!({"name": name})).collect::<Vec<_>>(),
+            })
+        };
+        let without = |n: usize| {
+            (0..RELEASES_PER_PAGE)
+                .map(|i| {
+                    release(
+                        &format!("v0.15.{}", 99 - n * RELEASES_PER_PAGE - i),
+                        &[WEB, SUMS],
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let (api, server) = listing(
+            vec![
+                without(0),
+                without(1),
+                vec![release("v0.14.30", &[WINDOWS, WEB, SUMS])],
+            ],
+            200,
+        )
+        .await;
+        assert_eq!(
+            newest_with_build(&api, "0.15.99", WINDOWS)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("0.14.30")
+        );
+        server.abort();
+        // A short page ends the search.
+        let (api, server) = listing(vec![vec![release("v0.15.0", &[WEB, SUMS])]], 200).await;
+        assert_eq!(
+            newest_with_build(&api, "0.15.0", WINDOWS).await.unwrap(),
+            None
+        );
+        server.abort();
+        let (api, server) = listing(Vec::new(), 403).await;
+        let error = newest_with_build(&api, "0.15.0", WINDOWS)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("HTTP 403"), "{error:#}");
+        server.abort();
     }
 }

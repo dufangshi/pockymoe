@@ -3,6 +3,8 @@ import importlib.util
 import json
 import pathlib
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("ship", pathlib.Path(__file__).with_name("ship.py"))
 ship = importlib.util.module_from_spec(spec)
@@ -80,6 +82,40 @@ class VersionDiffTests(unittest.TestCase):
         self.assertTrue(ship.only_version_lines(bump))
         self.assertFalse(ship.only_version_lines(bump + '+checksum = "abc"\n'))
         self.assertFalse(ship.only_version_lines(""))
+
+
+class WindowsTests(unittest.TestCase):
+    def test_windows_is_built_only_when_asked_once_devices_tolerate_a_release_without_it(self):
+        self.assertTrue(ship.build_windows("0.14.28", True))
+        self.assertFalse(ship.build_windows("0.14.28", False))
+        self.assertFalse(ship.build_windows("0.15.0", False))
+        # Devices on an older latest refuse a release without every platform.
+        for latest in ("0.14.27", "0.9.99"):
+            self.assertTrue(ship.build_windows(latest, True))
+            with self.assertRaisesRegex(ship.Stop, "--windows"):
+                ship.build_windows(latest, False)
+
+    def test_the_published_assets_include_windows_only_when_it_was_built(self):
+        self.assertNotIn(ship.WINDOWS_ASSET, ship.expected_assets(False))
+        self.assertEqual(ship.expected_assets(True) - ship.expected_assets(False), {ship.WINDOWS_ASSET})
+        self.assertIn("remote-codex-linux-x64-gnu", ship.expected_assets(False))
+        self.assertEqual(ship.ASSETS, ship.expected_assets(False))
+
+    def test_skipping_windows_needs_the_first_tolerant_release_to_have_the_tolerant_updater(self):
+        tag = f"v{ship.FIRST_WINDOWS_OPTIONAL}"
+        shown = {}
+        def run(*command, check=True, cwd=None):
+            if command[:2] == ("git", "show"):
+                shown["command"] = command
+            return SimpleNamespace(stdout=shown["source"] if command[1] == "show" else "", returncode=0)
+        with mock.patch.object(ship, "run", run):
+            shown["source"] = f'FIRST_WINDOWS_OPTIONAL = "{ship.FIRST_WINDOWS_OPTIONAL}"\n'
+            ship.require_tolerant_updater()
+            self.assertEqual(shown["command"], ("git", "show", f"{tag}:scripts/ship.py"))
+            # Another release took that version first.
+            shown["source"] = "ASSETS = {}\n"
+            with self.assertRaisesRegex(ship.Stop, "FIRST_WINDOWS_OPTIONAL"):
+                ship.require_tolerant_updater()
 
 
 class CheckTests(unittest.TestCase):

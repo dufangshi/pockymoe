@@ -9,7 +9,9 @@ installation mechanism for third-party Agent/ACP dependencies, not for this runt
 Copy the device's setup command from the Devices page. SH (macOS/Linux) or PowerShell
 (Windows x64) resolves `releases/latest/download/runtime-version.txt`, downloads the
 matching versioned Rust executable, verifies SHA256 and its `version`, then runs native
-`setup`. Native setup downloads and verifies the same release's Web bundle. Linux
+`setup`. When that release has no Windows build ([Windows builds](#windows-builds)),
+PowerShell installs the newest release that has one instead, verified the same way.
+Native setup downloads and verifies the same release's Web bundle. Linux
 requires glibc 2.28 or newer; supported targets are Linux x64/ARM64, Apple Silicon,
 and Windows x64. Downloads report progress; failures identify the failed stage.
 Without relay arguments the same scripts run `setup --local`
@@ -54,7 +56,9 @@ legacy migration and its independent release boundary.
 ## Update contract
 
 Web Settings uses the same device-scoped management API. Check reads the stable
-GitHub version; Update copies a Rust worker outside the running Supervisor, stages
+GitHub version (`githubLatestVersion`) and reports as `latestVersion` the newest
+release with this device's build, which differs only on Windows
+([Windows builds](#windows-builds)); Update copies a Rust worker outside the running Supervisor, stages
 and verifies the native/Web release, drains active turns, verifies ownership of the
 old PID/service, switches the versioned installation, and verifies HTTP health plus
 Relay reconnection. Durable recovery markers resume only turns interrupted by this
@@ -104,8 +108,9 @@ Push the shared UI and pin it in `thread-ui.sha`, describe the change in a
 `changes/<name>.md` fragment, run the relevant checks, then:
 
 ```sh
-python3 scripts/ship.py check      # preflight only
-python3 scripts/ship.py release    # version, notes, merge, release, verification
+python3 scripts/ship.py check                # preflight only
+python3 scripts/ship.py release              # version, notes, merge, release, verification
+python3 scripts/ship.py release --windows    # the same, with a Windows build (owner's request)
 ```
 
 `ship.py` picks the next free version, writes it and the release notes, merges
@@ -116,15 +121,16 @@ workflow can still be dispatched by hand:
 
 ```sh
 gh workflow run runtime-release.yml --ref main \
-  -f channel=latest -f relay=auto -f thread_ui_sha=FULL_PUBLISHED_UI_SHA
+  -f channel=latest -f relay=auto -f thread_ui_sha=FULL_PUBLISHED_UI_SHA [-f windows=true]
 ```
 
-The release workflow tests the workspace as its release gate, builds all four native
-platforms and the pinned Web concurrently, then assembles all assets. It rejects a
+The release workflow tests the workspace as its release gate, builds the native
+platforms (Linux x64 and ARM64, Apple Silicon, and Windows x64 when asked) and the
+pinned Web concurrently, then assembles all assets. It rejects a
 candidate missing already-published runtime ancestry. Every version is immutable;
 existing assets may only be verified, never overwritten with another build. `dry-run`
-assembles artifacts without publishing. Verify the resulting version, all four native
-assets, Web ZIP, `setup.sh`/`setup.ps1`, version file and SHA256SUMS. Then make sure `thread-ui.sha` on `main`
+assembles artifacts without publishing. Verify the resulting version, the native
+assets of the release's platforms, Web ZIP, `setup.sh`/`setup.ps1`, version file and SHA256SUMS. Then make sure `thread-ui.sha` on `main`
 holds the same full shared UI SHA. The public Web UI and its `setup.sh`/`setup.ps1`
 are a static GitHub Pages site that `pages-deploy.yml` builds from `main` whenever the
 Web, the setup scripts or `thread-ui.sha` change. The setup scripts install the latest
@@ -134,6 +140,43 @@ public site until that release is published. Each release also carries the
 `releases/latest/download/setup.sh` always matches the latest runtime and needs
 no Web origin. `relay-deploy.yml` deploys only the
 API-only relay; dispatch it from `main` when the relay changed.
+
+### Windows builds
+
+A runtime release builds Windows x64 only when the owner asks for it
+(`ship.py release --windows`, or the workflow input `windows=true`): the Windows build
+takes far longer than the others and few devices run Windows. Without it the release
+carries every other platform and no Windows asset, and its notes say so. Windows
+devices then stay on the newest release that has a Windows build, even if it is
+older or broken by later changes elsewhere; that is accepted. A published version
+never gains a Windows asset later: to bring Windows up to date, release a new version
+with `--windows` (and `--force` if nothing device-side changed since the last one).
+
+- **Check/Update.** A device needs only its own platform's asset and the Web ZIP in a
+  release's `SHA256SUMS`. When GitHub latest has no build for it, the Supervisor lists
+  releases through the unauthenticated GitHub API (20 per page, up to 5 pages, the
+  result remembered per latest version) and offers the newest one with its build if
+  that is newer than the running version. Otherwise it reports the running version as
+  `latestVersion`, so the device is up to date, and `reason` names the latest version
+  without a Windows build. A refused listing (GitHub's hourly limit) fails Check with
+  that explanation; nothing is installed.
+- **`setup.ps1`** does the same before downloading, and keeps the checksum and
+  version verification.
+- **Windows Device Manager** (released separately) still reads
+  `releases/latest/download/runtime-version.txt` and downloads that version's Windows
+  asset, so connecting a new device or the offline migration of an old one fails
+  while the latest release has no Windows build. Use the PowerShell setup command
+  until a Manager release handles it. Its Check/Update uses the device's management
+  API and is not affected. `windows-manager-release.yml` validates the Manager
+  against the newest release with a Windows build.
+- **Transition.** Up to 0.14.27 the updater refused any release without every
+  platform's asset. The first release with this change (`FIRST_WINDOWS_OPTIONAL` in
+  `scripts/ship.py`, 0.14.28) must therefore include Windows: `ship.py` requires
+  `--windows` while the published latest is older, and before skipping Windows it
+  checks that this version's tag really has the change. A device still on 0.14.27
+  or older fails to update while the latest release has no Windows build. It updates
+  again once a release with a Windows build is the latest; a Linux or macOS device
+  can also rerun its setup command.
 
 The runtime release is marked GitHub latest. Independent Device Manager/tool releases
 must use `--latest=false` so they cannot replace the runtime's latest download alias.

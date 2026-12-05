@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Assemble one immutable, complete GitHub runtime release; no npm packages."""
+"""Assemble one immutable, complete GitHub runtime release; no npm packages.
+
+Windows is built only when the owner asks for it (`--windows true`); without
+it the release has every other platform and no Windows asset.
+"""
 import argparse
 import hashlib
 import json
@@ -14,17 +18,27 @@ PLATFORMS = {
     'linux-x64-gnu': ('pockymoe', 'remote-codex-linux-x64-gnu'),
     'win32-x64-msvc': ('pockymoe.exe', 'remote-codex-win32-x64-msvc-cli.exe'),
 }
+WINDOWS = 'win32-x64-msvc'
 # The install scripts ship with the release so README commands can fetch them
 # from releases/latest/download instead of a Web origin.
 SCRIPTS = pathlib.Path(__file__).resolve().parent
 SETUP_SCRIPTS = ('setup.sh', 'setup.ps1')
 
-def prepare(artifacts, web, out, version):
+def platforms(windows):
+    """The platform keys a release carries: all of them, or all but Windows."""
+    return [key for key in PLATFORMS if windows or key != WINDOWS]
+
+def prepare(artifacts, web, out, version, windows):
     if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version):
         raise ValueError('A stable runtime version is required')
     if not (web / 'index.html').is_file():
         raise ValueError('Web build is incomplete: no index.html')
-    binaries = [(artifacts / key / source, target) for key, (source, target) in PLATFORMS.items()]
+    keys = platforms(windows)
+    # An artifact the plan did not ask for means the build and the plan disagree.
+    unexpected = sorted(path.name for path in artifacts.iterdir() if path.name not in keys) if artifacts.is_dir() else []
+    if unexpected:
+        raise ValueError(f'Unexpected native release artifacts: {", ".join(unexpected)}')
+    binaries = [(artifacts / key / PLATFORMS[key][0], PLATFORMS[key][1]) for key in keys]
     for source, _ in binaries:
         if not source.is_file() or source.stat().st_size == 0:
             raise ValueError(f'Missing native release artifact: {source}')
@@ -48,13 +62,15 @@ def prepare(artifacts, web, out, version):
     for asset in sorted(out.iterdir()):
         sums.append(f'{hashlib.sha256(asset.read_bytes()).hexdigest()}  {asset.name}\n')
     (out / 'SHA256SUMS').write_text(''.join(sums))
-    print(f'Assembled complete GitHub runtime {version}: {len(sums)} checked assets')
+    print(f'Assembled GitHub runtime {version} for {", ".join(keys)}: {len(sums)} checked assets')
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--artifacts-dir', type=pathlib.Path, required=True)
     parser.add_argument('--web-dir', type=pathlib.Path, required=True)
     parser.add_argument('--out', type=pathlib.Path, required=True)
+    parser.add_argument('--windows', choices=['true', 'false'], required=True,
+                        help='whether this release includes the Windows build')
     args = parser.parse_args()
     version = json.loads((pathlib.Path(__file__).resolve().parent.parent / 'package.json').read_text())['version']
-    prepare(args.artifacts_dir, args.web_dir, args.out, version)
+    prepare(args.artifacts_dir, args.web_dir, args.out, version, args.windows == 'true')

@@ -90,8 +90,8 @@ version. Installing or updating Pockymoe needs no Node.js or npm; Node.js is onl
 prepared on demand for agent and ACP dependencies that require it.
 
 GitHub Releases are the authoritative runtime versions. Each immutable release
-contains all four supported binaries, the pinned Web bundle,
-`runtime-version.txt` and `SHA256SUMS`. See
+contains the Linux and macOS binaries, the Windows binary when the owner asked for
+it, the pinned Web bundle, `runtime-version.txt` and `SHA256SUMS`. See
 [native installation and releases](github-runtime.md) and the
 [release skill](../.agents/skills/release-runtime/SKILL.md).
 

@@ -117,8 +117,14 @@ verify original fallback. Image traces and video stay off for private local inpu
 visual captures refuse private inputs and remain in ignored `.scratch/`.
 
 Runtime publication uses the manual `runtime-release.yml` workflow: `validation=auto` by default: tests for affected packages and their workspace
-consumers, four native platforms and the published Web pin, complete asset assembly
-and scanning, then immutable GitHub publication. The diff is computed from the
+consumers, the native platforms and the published Web pin, complete asset assembly
+and scanning, then immutable GitHub publication. A small `platforms` job builds the
+native matrix: Linux x64 and ARM64 and Apple Silicon always, Windows x64 only with
+`windows=true` (`ship.py release --windows`), which the owner asks for; without it
+the Windows build, its worker smoke and its asset are skipped
+([Windows builds](github-runtime.md#windows-builds)). The package job checks that the
+artifacts match that plan and parses `setup.ps1` with PowerShell on Linux, since every
+release carries it, and the published notes say whether the version has a Windows build. The diff is computed from the
 latest trusted runtime release SHA to the final SHA, including changes before the
 version bump. Database, migration, authentication and update paths select their
 affected packages like every other change; none forces a workspace run.
@@ -134,10 +140,10 @@ units for the two largest crates (`Cargo.toml` has the measurements); the
 native build caches carry a `-profileN` key suffix that must be bumped whenever
 that profile changes, because a fixed cache key is never saved again.
 `validation=full` explicitly selects the full workspace. `channel=dry-run` builds
-and verifies the complete artifacts without publishing. The Windows worker smoke
+and verifies the complete artifacts without publishing, with or without Windows. The Windows worker smoke
 compiles a tiny harness with rustc using the exact production launcher source;
 it does not relink the full Supervisor test binary in release mode. Ancestor,
-four-platform, hash/version, bootstrap, address and immutability gates remain
+planned-platform, hash/version, bootstrap, address and immutability gates remain
 mandatory. No npm publication job remains.
 
 A release that changes relay code deploys the relay itself, before publishing.

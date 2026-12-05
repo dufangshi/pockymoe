@@ -30,6 +30,8 @@ jobs:
         run: ./scripts/windows/build-device-manager.ps1 -SkipPreview
       - name: Validate current native Windows runtime and Manager lifecycle
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $base = 'https://github.com/dufangshi/pockymoe/releases'
@@ -38,9 +40,13 @@ jobs:
             if ($content -is [byte[]]) { return [Text.Encoding]::UTF8.GetString($content) }
             return [string]$content
           }
-          $version = (Read-Text "$base/latest/download/runtime-version.txt").Trim()
-          if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid runtime version.' }
           $asset = 'remote-codex-win32-x64-msvc-cli.exe'
+          # A runtime release builds Windows only on request, so GitHub latest
+          # may have none: Windows devices run the newest release that has one.
+          $releases = Invoke-RestMethod -Uri 'https://api.github.com/repos/dufangshi/pockymoe/releases?per_page=100' -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $version = $releases | Where-Object { -not $_.draft -and -not $_.prerelease -and $_.tag_name -match '^v\d+\.\d+\.\d+$' -and @($_.assets.name) -contains $asset } |
+            ForEach-Object { $_.tag_name.Substring(1) } | Sort-Object { [version]$_ } -Descending | Select-Object -First 1
+          if (-not $version) { throw 'No runtime release has a Windows build.' }
           $sums = Read-Text "$base/download/v$version/SHA256SUMS"
           $matches = @($sums -split "`n" | Where-Object { $_ -match "^([0-9a-fA-F]{64})\s+\*?$([regex]::Escape($asset))\s*$" })
           if ($matches.Count -ne 1) { throw 'Missing or ambiguous checksum.' }
