@@ -248,10 +248,25 @@ def preflight(own_pr=None):
         raise Stop("another release is in flight: " + "; ".join(blocking) + ". Wait for it, then run again.")
     latest = latest_release()
     ui = (ROOT / "thread-ui.sha").read_text().strip()
+    require_published_ui(ui)
+    return latest, ui
+
+
+def require_published_ui(ui):
     compare = gh_json("api", f"repos/{UI_REPOSITORY}/compare/{ui}...main")
     if compare.get("status") not in ("identical", "ahead"):
         raise Stop(f"thread-ui.sha {ui[:8]} is not on the shared UI's main; push the shared UI first")
-    return latest, ui
+
+
+def released_ui(sha):
+    """The shared UI pinned by the commit being released. Merging main (here or
+    when the PR merges) can bring a newer pin than the one read at the start."""
+    git("fetch", "-q", "origin", sha)
+    ui = git("show", f"{sha}:thread-ui.sha").strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", ui):
+        raise Stop(f"thread-ui.sha at {sha[:8]} is not a full commit SHA")
+    require_published_ui(ui)
+    return ui
 
 
 def open_pull_request(branch):
@@ -435,7 +450,10 @@ def release(args):
     sha = wait_for_merge(number)
     say(f"merged as {sha[:8]}")
     wait_for_gate(sha)
-    run_id = dispatch_release(sha, ui, args.relay, windows)
+    final_ui = released_ui(sha)
+    if final_ui != ui:
+        say(f"shared UI pin changed while merging main: {ui[:8]} -> {final_ui[:8]}")
+    run_id = dispatch_release(sha, final_ui, args.relay, windows)
     follow_run(run_id)
     verify_release(version, sha, windows)
     say(f"released {version} in {(time.time() - started) / 60:.1f} min. Devices update from Settings → Check/Update.")

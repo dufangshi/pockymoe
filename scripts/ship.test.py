@@ -127,5 +127,29 @@ class CheckTests(unittest.TestCase):
         self.assertEqual(ship.failed_checks(None), [])
 
 
+class ReleasedUiTests(unittest.TestCase):
+    """The release must build the shared UI pinned by the commit it releases."""
+
+    def test_reads_the_pin_of_the_merged_commit_and_checks_it_is_published(self):
+        pin = "2661a2d3883bc7ab379ccbf6a23e9047cfb77371"
+        calls = []
+
+        def git(*args):
+            calls.append(args)
+            return pin + "\n" if args[0] == "show" else ""
+
+        with mock.patch.object(ship, "git", git), \
+                mock.patch.object(ship, "gh_json", return_value={"status": "ahead"}) as compare:
+            self.assertEqual(ship.released_ui("c4c27fb0"), pin)
+        self.assertIn(("show", "c4c27fb0:thread-ui.sha"), calls)
+        self.assertIn(pin, compare.call_args.args[1])
+
+    def test_refuses_a_pin_that_is_not_on_the_shared_ui_main(self):
+        with mock.patch.object(ship, "git", lambda *a: "a" * 40), \
+                mock.patch.object(ship, "gh_json", return_value={"status": "diverged"}):
+            with self.assertRaises(ship.Stop):
+                ship.released_ui("c4c27fb0")
+
+
 if __name__ == "__main__":
     unittest.main()
