@@ -4,6 +4,7 @@ mod commands;
 mod mapping;
 mod notifications;
 mod plan_review;
+mod quick_ask;
 mod wire;
 use crate::{
     acp::{rpc::AcpProcess, ProductSessionPolicy, TurnMapper},
@@ -251,6 +252,16 @@ fn event(bus: &EventBus, input: &StartTurnInput, kind: &str, mut payload: Value)
 }
 #[async_trait]
 impl AgentRuntime for CodexRuntime {
+    async fn quick_ask(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        settings: SessionSettings,
+        question: &str,
+    ) -> Result<crate::actor::QuickAnswer> {
+        self.quick_ask_fork(session_id, cwd, settings, question)
+            .await
+    }
     fn configure_context_inspection(&self, state: Arc<crate::context_inspection::InspectionState>) {
         *self.inspection.write().unwrap() = Some(state);
     }

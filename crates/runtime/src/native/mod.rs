@@ -467,6 +467,17 @@ impl AgentRuntime for ProtocolRouter {
         self.remember(&result.session.provider_session_id, backend, protocol);
         Ok(result)
     }
+    async fn quick_ask(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        settings: SessionSettings,
+        question: &str,
+    ) -> Result<crate::actor::QuickAnswer> {
+        self.session(session_id)
+            .quick_ask(session_id, cwd, settings, question)
+            .await
+    }
     async fn send_input(&self, session_id: &str, turn_id: &str, prompt: &str) -> Result<()> {
         self.session(session_id)
             .send_input(session_id, turn_id, prompt)

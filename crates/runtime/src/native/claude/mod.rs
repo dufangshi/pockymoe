@@ -3,6 +3,7 @@ mod completion;
 mod mapping;
 mod permissions;
 mod pump;
+mod quick_ask;
 #[cfg(test)]
 mod replay_tests;
 #[cfg(test)]
@@ -150,18 +151,16 @@ impl ClaudeRuntime {
             .cloned()
             .context("Native Claude session is not loaded")
     }
-    async fn load(
+    /// The command line of a session's process. A quick ask reuses it so its
+    /// requests carry the same system prompt, tools and settings (the cached
+    /// prefix) as the session's own.
+    fn launch_args(
         &self,
         id: &str,
-        cwd: &str,
-        settings: SessionSettings,
+        settings: &SessionSettings,
         resume: Option<&str>,
         fork_at: Option<Option<&str>>,
-    ) -> Result<StartSessionResult> {
-        ensure!(
-            !self.sessions.lock().await.contains_key(id),
-            "conflict: Claude session already loaded"
-        );
+    ) -> Result<(Vec<String>, Vec<String>, bool)> {
         let clean = self
             .upstream_directory
             .as_ref()
@@ -188,10 +187,7 @@ impl ClaudeRuntime {
         if can_bypass {
             args.push("--allow-dangerously-skip-permissions".into());
         }
-        args.extend([
-            "--permission-mode".into(),
-            permission_mode(&settings).into(),
-        ]);
+        args.extend(["--permission-mode".into(), permission_mode(settings).into()]);
         if let Some(model) = settings
             .model
             .as_ref()
@@ -242,6 +238,21 @@ impl ClaudeRuntime {
         if !mcp.is_empty() {
             args.extend(["--mcp-config".into(), json!({"mcpServers":mcp}).to_string()]);
         }
+        Ok((args, configured_mcp, clean))
+    }
+    async fn load(
+        &self,
+        id: &str,
+        cwd: &str,
+        settings: SessionSettings,
+        resume: Option<&str>,
+        fork_at: Option<Option<&str>>,
+    ) -> Result<StartSessionResult> {
+        ensure!(
+            !self.sessions.lock().await.contains_key(id),
+            "conflict: Claude session already loaded"
+        );
+        let (args, configured_mcp, clean) = self.launch_args(id, &settings, resume, fork_at)?;
         let process = Process::spawn(&self.command, cwd, &args, clean).await?;
         let init = match process.request(json!({"subtype":"initialize","hooks":{},"sdkMcpServers":[],"agents":{},"forwardSubagentText":false})).await {
             Ok(init) => init,
@@ -737,6 +748,16 @@ fn parse_models(value: &Value) -> Vec<ModelOptionDto> {
 
 #[async_trait]
 impl AgentRuntime for ClaudeRuntime {
+    async fn quick_ask(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        settings: SessionSettings,
+        question: &str,
+    ) -> Result<QuickAnswer> {
+        self.quick_ask_fork(session_id, cwd, settings, question)
+            .await
+    }
     fn session_loaded(&self, id: &str) -> bool {
         self.sessions.try_lock().ok().is_some_and(|sessions| {
             sessions

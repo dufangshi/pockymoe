@@ -578,6 +578,8 @@ pub(crate) fn owner_only(path: &str) -> bool {
         || (path.starts_with("/api/threads/") && path.ends_with("/project-mail"))
         // Side chats are the owner's own asides (docs/side-chats.md).
         || (path.starts_with("/api/threads/") && path.ends_with("/side-chats"))
+        // Experimental quick ask (docs/quick-ask.md): the owner's own aside too.
+        || (path.starts_with("/api/threads/") && path.ends_with("/quick-ask"))
         || path.starts_with("/api/environments")
         || path.starts_with("/api/environment-requests")
         || path.starts_with("/api/transport/trust")

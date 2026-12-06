@@ -413,6 +413,31 @@ pub struct SessionSettings {
     pub performance_mode: Option<bool>,
 }
 
+/// One answer of an experimental quick ask (`Supervisor::quick_ask`): what the
+/// harness answered from a session's context and what its requests cost.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickAnswer {
+    pub answer: String,
+    /// How the harness was asked, e.g. `claude-fork-no-persistence`.
+    pub method: String,
+    pub usage: QuickUsage,
+    /// Tool calls the harness tried and was refused.
+    pub refused_tools: u32,
+}
+
+/// Token usage summed over the quick ask's model requests. `input_tokens`
+/// counts every prompt token, cached or not.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickUsage {
+    pub requests: u32,
+    pub input_tokens: u64,
+    pub cached_input_tokens: u64,
+    pub cache_write_input_tokens: u64,
+    pub output_tokens: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct PromptImage {
     pub mime_type: String,
@@ -611,6 +636,18 @@ pub trait AgentRuntime: Send + Sync {
             session: self.fork_session(session_id).await?,
             release_source: false,
         })
+    }
+    /// Experimental: answers `question` once from the session's current
+    /// context, without tools and without changing the session, while the
+    /// session may be running a turn (`Supervisor::quick_ask`).
+    async fn quick_ask(
+        &self,
+        _session_id: &str,
+        _cwd: &str,
+        _settings: SessionSettings,
+        _question: &str,
+    ) -> Result<QuickAnswer> {
+        anyhow::bail!("unsupported_quick_ask")
     }
     async fn send_input(&self, _session_id: &str, _turn_id: &str, _prompt: &str) -> Result<()> {
         anyhow::bail!("steering is not supported by this harness");

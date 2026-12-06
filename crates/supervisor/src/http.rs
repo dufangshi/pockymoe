@@ -575,6 +575,7 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             "/api/threads/{id}/side-chats",
             get(thread_side_chats).post(create_thread_side_chat),
         )
+        .route("/api/threads/{id}/quick-ask", post(thread_quick_ask))
         .route("/api/threads/{id}/compact", post(thread_compact))
         .route(
             "/api/threads/{id}/goal",
@@ -2838,6 +2839,16 @@ async fn create_thread_side_chat(
     let input = body.map(|Json(input)| input).unwrap_or_default();
     let created = state.create_side_chat(&id, input).await.map_err(map_err)?;
     Ok(Json(serde_json::to_value(created).unwrap()))
+}
+
+/// Experimental quick ask (docs/quick-ask.md). Owner only (`grants::owner_only`).
+async fn thread_quick_ask(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    Json(input): Json<pockymoe_runtime::service::QuickAskInput>,
+) -> Result<Json<Value>, ApiErr> {
+    let answer = state.quick_ask(&id, input).await.map_err(map_err)?;
+    Ok(Json(serde_json::to_value(answer).unwrap()))
 }
 
 async fn thread_fork_turns(
