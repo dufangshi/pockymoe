@@ -4539,11 +4539,22 @@ export function ThreadDetailPage() {
     const path = relativeWorkspaceLinkPath(input.path, referenceController.detail.workspace.absPath) ?? input.path;
     setWorkspaceFocusPathRequest(current => ({ path, ...(input.line !== undefined ? {line:input.line} : {}), requestId: (current?.requestId ?? 0)+1 }));
   }, [referenceController.detail, toolsUseReference, setFocusedPane]);
+  // A quote from older history: its turn is loaded into the conversation, as a
+  // search hit's is, so the quote can be shown where it was.
+  const revealQuoteTurn = useCallback(async (turnId: string) => {
+    if (!id) return;
+    const turn = await fetchThreadTurnDetail(id, turnId, relayRouteDeviceId);
+    setDetail(current => current?.thread.id === id ? {
+      ...current,
+      turns: prependTurns(current.turns.map(existing => existing.id === turnId ? turn : existing), [turn]),
+    } : current);
+  }, [id, relayRouteDeviceId]);
   const surfaceAdapter = useMemo(
     () => ({
       openThread,
       onQuoteScope: registerGitQuoteScope,
       ...(relayThreadIsOwner && !hostScope && !detail?.thread.sideOfThreadId ? { askInSideChat: sideChat.ask } : {}),
+      revealTurn: revealQuoteTurn,
       ...(relayThreadIsOwner && !['running', 'recovering'].includes(detail?.thread.status ?? '') ? { editTurn: setRewindTurnId } : {}),
       turnChanges: (turnId: string) => {
         if (!detail) return null;
@@ -4583,7 +4594,7 @@ export function ThreadDetailPage() {
       ...(terminalAvailable ? { shell: localShellAdapter } : {}),
     }),
     [
-      registerGitQuoteScope, gitCheckpoints, threadInspector.openTurn, detail, hostScope, relayRouteDeviceId, relayThreadReadsLinkedFiles,
+      registerGitQuoteScope, revealQuoteTurn, gitCheckpoints, threadInspector.openTurn, detail, hostScope, relayRouteDeviceId, relayThreadReadsLinkedFiles,
       canForkAtTurn,
       onForkTurn,
       getCurrentThreadImageAssetUrl,

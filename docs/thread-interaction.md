@@ -707,17 +707,42 @@ the files view, or remove it from a prompt being written. A prompt folded to one
 line shows each tile as a one-line chip.
 
 Selecting text inside one message of the conversation (a reply or a prompt)
-offers **Quote**: on a phone just above the composer, where the system's own
-selection menu never is (browsers give pages no way into that menu), with a mouse
-under the end of the selection. It shows only while something is selected. The
-quote joins the end of the draft as a small numbered tile (❝1), whether the
-composer is folded or focused; with a keyboard the caret follows it, a phone keeps
-its keyboard down so more passages can be picked first. The prompt's quotes also
-stand as small marks above it. A tile or mark opens the quote's card: who said it
-and in which turn, the passage, **Show where it was** and Remove. Show where it
-was opens a window over the pane with the source message between its neighbours
-and the passage marked, without moving the conversation; closing it leaves the
-reader where they were.
+offers a small two-part pill, **Add to chat** | **Ask in side chat** (the second
+part only where the pane offers side chat, through the quote scope's
+`onAskInSideChat`). With a mouse it floats just above the selection (below it when
+there is no room), follows it as the conversation scrolls and goes when it leaves
+the view; Tab from the selection reaches it, ←/→ move between its parts and Esc
+puts it away until the selection changes. On a phone it docks just above the
+composer: the system's own selection menu takes the space by the selection, and
+browsers give pages no way into that menu. It shows only while something is
+selected.
+
+**Add to chat** puts the quote where the caret last was in the prompt (the
+composer remembers it while the selection takes focus away), or at the end when
+the prompt never had the caret, as a small numbered tile (❝1) with a space on
+either side; a caret inside another tile's text goes after that tile. With a
+keyboard the caret follows the quote; a phone keeps its keyboard down so more
+passages can be picked first.
+
+The prompt's quotes stand as one chip at the composer's top, **2 annotations**,
+with ⓧ to remove them all (asked first only when one has a comment). Pressing
+the chip, or resting a mouse on it, opens the list above the composer: each quote
+numbered with its first words on one line (a code quote shows `file:line`), its
+comment under it, ✏️ to write or change the comment in place and 🗑 to remove the
+quote.
+
+Pressing a quote, in that list, as its tile in the prompt or as its mark in a
+sent prompt, goes to the passage: the conversation brings the message into view
+(opening its folded turn, and first loading the turn when it is older than the
+loaded history), marks the passage with the quote's number and keeps it in view.
+A quote still in the prompt offers its comment there (**Add an optional
+comment…**, 🗑, **Cancel** / **Save**; Enter saves, Esc cancels); a sent quote
+shows its comment, if any. On a phone that card sits on top of the composer and
+rides above the keyboard. The mark goes with Esc, a press elsewhere, or when the
+passage scrolls out of view. A quote whose message cannot be shown (a code quote
+from the Git panel, or history that could not be loaded) opens its card instead:
+who said it and in which turn (or the file and lines), the passage, and the
+comment editor while it is still in the prompt.
 
 Sent, the passages go first and the prompt keeps a reference where it quotes
 them, so order and position survive and the model cannot take a quote for the
@@ -725,7 +750,7 @@ person's own words:
 
 ```
 <pockymoe-quotes>
-<quote id="1" from="assistant" turn="12" ref="TURN_ID/ITEM_ID">
+<quote id="1" from="assistant" turn="12" comment="why twice?" ref="TURN_ID/ITEM_ID">
 the passage (at most 2,000 characters; a longer one keeps its start and end)
 </quote>
 </pockymoe-quotes>
@@ -733,11 +758,13 @@ the passage (at most 2,000 characters; a longer one keeps its start and end)
 About [QUOTE 1]: …
 ```
 
-Quotes are numbered in the order the prompt refers to them; one removed from the
-text is not sent. The text is all there is, so history read back from a harness,
-forks, exports and another agent reading the thread see the same quotes. The
-conversation shows the prompt's own words with a numbered mark where each quote
-is, opening the same card; queued prompts show ❝1 in their place.
+A quote's comment is the optional `comment` attribute (`&`, `"`, `<`, `>`
+escaped as entities, a new line as `&#10;`); a code quote adds `path`, `start`
+and `end`. Quotes are numbered in the order the prompt refers to them; one removed
+from the text is not sent. The text is all there is, so history read back from a
+harness, forks, exports and another agent reading the thread see the same quotes
+and comments. The conversation shows the prompt's own words with a numbered mark
+where each quote is; queued prompts show ❝1 in their place.
 
 Entering a thread always shows its conversation: the files view opens only when
 asked for (the Files button or a file link), and is not restored from the last
