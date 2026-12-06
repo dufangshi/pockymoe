@@ -43,6 +43,7 @@ mod profile_routes;
 mod profiles;
 mod project_peer;
 mod projects;
+mod sandbox_friends;
 mod sandboxes;
 mod secure_transport;
 mod shells;

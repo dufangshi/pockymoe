@@ -76,7 +76,8 @@ sandbox; with `start` it deploys at once. Every field is optional:
 | `allowTun` | `NET_ADMIN` and `/dev/net/tun`; `standard` only |
 | `extraMounts` | Host directories, see below |
 | `signInPicks` | Host harness sign-ins, see below |
-| `relayServerUrl`, `relayAgentToken`, `webOrigin`, `accountKey`, `enrollSecret` | Relay registration, see below |
+| `relayServerUrl`, `relayAgentToken`, `webOrigin`, `accountKey`, `enrollSecret` | Relay registration, see [Joining an account](#joining-an-account) |
+| `friend` | Offer it to another account instead; see [Offering a sandbox to a friend](#offering-a-sandbox-to-a-friend) |
 | `image` | Defaults to `ghcr.io/dufangshi/pockymoe-sandbox:<runtime version>`; a tag other than `latest`, or a digest |
 
 The ID is `sbx-<16 hex>`; the container, Compose app and volumes are named
@@ -207,20 +208,98 @@ inside the container for `ssh` to use it, so any agent or command there can read
 it, copy it or use it directly. Mount a dedicated deploy key limited to the
 repositories the sandbox needs, not a personal key with wide access.
 
-## Relay registration
+## Joining an account
 
-Without Relay values a standalone sandbox runs in Dokploy only (its Supervisor
-listens on `127.0.0.1` inside the container). To make it a device, the owner
-pastes the command that **Devices → Add device** shows, from their own account
-or a friend's; the Web reads `--relay`, `--token`, `--web-origin`,
-`--account-key` and `POCKYMOE_ENROLL_SECRET` from it. On first boot
-`container-run` registers with that token and binds the device to the account
-key with the secret (strict mode from the first connection), exactly as a
-setup command does; the browser that generated the command finishes the
-enrolment when the device comes online. After the first successful start the
+A standalone sandbox reaches nobody until it joins an account: without Relay
+values its Supervisor listens only on `127.0.0.1` inside the container. The
+**New persistent sandbox** window asks **Joins account** (a segmented choice
+shown in Relay mode on a device of the account):
+
+- **My account** (default). The browser makes the device and its account-key
+  enrolment exactly as **Devices → Add device** does (unlock, then
+  `POST /relay/devices`, a pending enrolment in this browser) and sends the
+  token, Web origin, account key and enrolment secret to the host inside the
+  encrypted device channel (`POST /api/sandboxes`). If the host refuses, the
+  device and the pending enrolment are removed again. On first boot the
+  sandbox registers and binds; this browser finishes the enrolment when it
+  comes online (quietly while unlocked, otherwise **Finish protection**).
+- **A friend's account** ([below](#offering-a-sandbox-to-a-friend)).
+- **None.** Local only, with a one-line note. **Paste an Add device command
+  instead** (folded) accepts the command **Devices → Add device** shows, from
+  any account; the Web reads `--relay`, `--token`, `--web-origin`,
+  `--account-key` and `POCKYMOE_ENROLL_SECRET` from it. In local mode this is
+  the only path.
+
+On first boot `container-run` registers with the token and binds the device to
+the account key with the secret (strict mode from the first connection),
+exactly as a setup command does. After the first successful start the
 enrolment secret is dropped from the record and from the Dokploy spec. A token
 without an account key registers an unbound device. The token and secret are
 write-only: responses only say `relayConfigured` and `enrollmentPending`.
+
+### Offering a sandbox to a friend
+
+The owner types the friend's username; the Web looks it up
+(`GET /relay/accounts/lookup?username=` → `{userId, username, avatarUrl,
+accountKeyId, accountPublicKey}`; `404 account_not_found`, `400
+account_is_self`, `409 account_key_missing` for an account without an account
+key) and shows whose device it becomes. The window says that the sandbox runs
+on this computer and that the owner starts, stops and deletes it. Choosing a
+friend clears the host sign-ins and directories and shows a warning in both
+sections: the friend's agents could read any that are added back.
+
+1. The host records the sandbox stopped with `friend: {userId, username,
+   accountKeyId, accountPublicKey}` (`POST /api/sandboxes`, no Relay fields and
+   no `start`; the key ID must be the key's hash). The offer lives in the
+   device database (`sandbox_friend_offers`, migration 37) and appears in
+   responses as `friend: {userId, username, accountKeyId, state, deviceId,
+   updatedAt}`, `state` `waiting`, `accepted` or `cancelled`. While it waits,
+   start and rebuild answer `409 sandbox_waiting_for_friend` (also
+   `pockymoe sandbox start`): a first boot without the friend's registration
+   would make a local device that can never bind to them.
+2. The owner's browser creates the offer on the relay (`POST
+   /relay/sandbox-offers` `{hostDeviceId, sandboxId, name, friendUserId, cpu,
+   memoryBytes, profile, hostMounts}`; the caller must own the host device). If
+   the relay refuses, the sandbox is deleted again.
+3. The friend's Site Inbox has an actionable `sandbox_offer` item: who made it,
+   whose computer runs it, its size, whether it reads some of the owner's files
+   or sign-ins, and **Accept** / **Decline**. **Accept** waits while the host is
+   offline.
+4. On **Accept** the friend's browser pins the owner's account key for the host
+   device (as for an invitation), makes a device of the friend's account and its
+   enrolment (as Add device does), and sends them in an encrypted, signed
+   request to the host: `POST /api/transport/sandbox-offers/{sandboxId}/accept`
+   `{deviceId, relayServerUrl, relayAgentToken, webOrigin, accountKey,
+   enrollSecret}`. The relay forwards it only for the friend of a pending offer
+   on that host device; the host verifies the host certificate chain as for any
+   grantee, then the request: the signer's account must be the offer's, and the
+   enrolment key must be the key the owner named (`409
+   sandbox_offer_account_mismatch`). A sandbox that ever ran is refused (`409
+   sandbox_offer_unavailable`). The host stores the registration, marks the
+   offer `accepted` and starts the sandbox. Only then does the browser record
+   the answer (`POST /relay/sandbox-offers/{id}/accept` `{deviceId}`, a device
+   of the caller); if the host refuses, the new device and its pending
+   enrolment are removed. The secrets never pass through the relay in the
+   clear and are never stored there.
+5. The sandbox boots as the friend's device; the friend's browser finishes the
+   enrolment. The owner's card says "bob's device"; the owner cannot open it.
+
+While an offer waits, its friend is a principal of the host (as a grantee,
+`grants::live_account`) that reaches only `/api/transport/sandbox-offers/{id}`
+(`GET` shows `{sandboxId, name, limits, profile, allowTun, hostDirectories,
+hostSignIns, state, deviceId}`) and the accept route; the relay forwards their
+`GET /api/transport/key`, `POST /api/transport/browser`, `PUT
+/api/transport/revocations` and those offer routes, and lets them read the host's
+certificate and owner key. The registration ends with the offer.
+
+**Decline** (`POST /relay/sandbox-offers/{id}/decline`) tells the owner in
+their inbox; the owner's browser then clears the waiting offer on the host
+(`DELETE /api/sandboxes/{id}/friend`), so the card says "bob declined" and the
+sandbox can run here, local only. **Withdraw** on a waiting card (`POST
+/relay/sandbox-offers/{id}/cancel`, then the same host call) does the same from
+the owner's side; deleting a waiting sandbox withdraws its offer first. `GET
+/relay/sandbox-offers?deviceId=` lists the owner's offers of one host.
+Offering to a friend needs a signed-in browser; the CLI has no friend option.
 
 ## Code
 
@@ -230,13 +309,17 @@ write-only: responses only say `relayConfigured` and `enrollmentPending`.
 - `crates/runtime/src/sandbox.rs` and `sandbox/compose.rs`: records, lifecycle,
   budget and the Compose renderer for both kinds.
 - `crates/supervisor/src/environments.rs`: HTTP routes and the CLI operations;
+  `crates/supervisor/src/sandbox_friends.rs`: offers to a friend on the host;
   `crates/supervisor/src/sandboxes.rs`: org sandboxes.
+- `crates/relay/src/sandbox_offers.rs`: account lookup, offers, their inbox items
+  and the friend's forwarding to the host.
 - `crates/supervisor/src/distribution/container.rs`: `container-run`, including
   standalone first boot (`POCKYMOE_SANDBOX_MODE=standalone`).
 - Web: `components/DokploySettings.tsx`, `components/environments/`
   (`CreateSandboxDialog`, `EnvironmentCard`, `ConnectionEditor`,
   `BudgetEditor`, `DokployStatusCard`, `OneClickConnectDialog`),
-  `lib/environmentApi.ts`, `lib/sandboxSetupCommand.ts`.
+  `lib/environmentApi.ts`, `lib/sandboxSetupCommand.ts`, `lib/sandboxFriend.ts`
+  (joining an account, offers, accepting).
 - CLI: `crates/cli/src/environments.rs` (`pockymoe sandbox`, aliases `env` and
   `environment`); agent guide `skills/thread-interaction/guides/sandboxes.md`.
 

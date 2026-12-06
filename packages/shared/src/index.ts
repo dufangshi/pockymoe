@@ -515,6 +515,7 @@ export type SiteInboxItemKind =
   | 'org_genesis'
   | 'org_admin_invite'
   | 'sandbox_invite'
+  | 'sandbox_offer'
   | 'project_approval';
 
 export interface SiteInboxItemDto {

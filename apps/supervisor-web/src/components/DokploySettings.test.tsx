@@ -178,6 +178,11 @@ it('creates a sandbox with a profile, TUN, an allowed directory, a sign-in and a
   await waitFor(() => expect(dialog.getByText('Directory exists and is allowed.')).toBeVisible());
   fireEvent.click(within(dialog.getByText('Codex').closest('li')!).getByRole('checkbox'));
 
+  // Local mode: the sandbox joins no account unless an Add device command is pasted (collapsed).
+  expect(dialog.queryByRole('radio', { name: 'My account' })).toBeNull();
+  expect(dialog.getByText('Nobody can open it until it joins an account.')).toBeVisible();
+  expect(dialog.queryByPlaceholderText(/Paste the command/)).toBeNull();
+  fireEvent.click(dialog.getByRole('button', { name: 'Paste an Add device command instead' }));
   const command = dialog.getByPlaceholderText(/Paste the command/);
   fireEvent.change(command, { target: { value: 'echo nothing' } });
   expect(dialog.getByRole('button', { name: 'Create' })).toBeDisabled();

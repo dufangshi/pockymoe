@@ -1,8 +1,10 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { ChevronRight, Download, Plus, RefreshCw } from 'lucide-react';
 import { ErrorMark } from '@pockymoe/thread-ui';
 import { formatNumber, translate, useI18n } from '@pockymoe/thread-ui/i18n';
-import { relayModeActive } from '../lib/api';
+import { fetchRelayPortal, relayModeActive } from '../lib/api';
+import { createSandboxForMe, offerApi, offerSandbox, withdrawOnHost, type SandboxOffer } from '../lib/sandboxFriend';
+import { useReverification } from './sandboxes/parts';
 import type { OrgSummary } from '../lib/orgApi';
 import { DesignateProvisionerDialog, useAdminOrgs } from './sandboxes/SandboxDialogs';
 import { useSettingsDevice } from '../lib/settingsDevice';
@@ -20,7 +22,7 @@ import { ConnectionEditor } from './environments/ConnectionEditor';
 import { BudgetEditor } from './environments/BudgetEditor';
 import { EnvironmentCard } from './environments/EnvironmentCard';
 import { EnvironmentConfirmation } from './environments/EnvironmentConfirmation';
-import { CreateSandboxDialog } from './environments/CreateSandboxDialog';
+import { CreateSandboxDialog, type SandboxJoin } from './environments/CreateSandboxDialog';
 import { DokployStatusCard, useDokployStatus } from './environments/DokployStatusCard';
 import { OneClickConnectDialog } from './environments/OneClickConnectDialog';
 import { environmentError, gibValue, useEnvironmentSnapshot } from './environments/model';
@@ -85,8 +87,45 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
       },
     );
 
-  const handleCreate = async (input: CreateStandaloneSandboxInput) => {
-    replaceSandbox(await createStandaloneSandbox(input, deviceId));
+  // Joining an account needs Relay and a device of this account to run it on.
+  const canJoin = !!deviceId && relayModeActive();
+  const reverification = useReverification();
+  const [hostName, setHostName] = useState('');
+  const [offers, setOffers] = useState<SandboxOffer[]>([]);
+  const loadOffers = useCallback(async () => {
+    if (!canJoin || !deviceId) return;
+    const listed = await offerApi.list(deviceId).catch(() => null);
+    if (listed) setOffers(listed.offers);
+  }, [canJoin, deviceId]);
+  useEffect(() => {
+    if (!canJoin || !deviceId) return;
+    void loadOffers();
+    void fetchRelayPortal().then(portal => setHostName(portal.devices?.find(d => d.id === deviceId)?.name ?? ''), () => {});
+  }, [canJoin, deviceId, loadOffers]);
+  // The friend declined (or the offer was withdrawn elsewhere): the host stops
+  // waiting, so the sandbox can run here, local only.
+  useEffect(() => {
+    if (!deviceId) return;
+    for (const sandbox of snapshot?.sandboxes ?? []) {
+      const offer = offers.find(o => o.sandboxId === sandbox.id && o.friendUserId === sandbox.friend?.userId);
+      if (sandbox.friend?.state !== 'waiting' || !offer || (offer.status !== 'declined' && offer.status !== 'cancelled')) continue;
+      void withdrawOnHost(deviceId, sandbox.id).then(
+        ({ friend }) => replaceSandbox({ ...sandbox, friend }),
+        () => {},
+      );
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [offers, snapshot?.sandboxes, deviceId]);
+
+  const handleCreate = async (input: CreateStandaloneSandboxInput, join: SandboxJoin) => {
+    if (join.mode !== 'none' && deviceId) {
+      replaceSandbox(join.mode === 'mine'
+        ? await createSandboxForMe(deviceId, input, reverification.run)
+        : await offerSandbox(deviceId, input, join.account));
+      if (join.mode === 'friend') void loadOffers();
+    } else {
+      replaceSandbox(await createStandaloneSandbox(input, deviceId));
+    }
     setCreateOpen(false);
     setSaved(true);
   };
@@ -192,7 +231,8 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
                     sandbox={sandbox}
                     deviceId={deviceId}
                     connection={snapshot.connections.find(c => c.id === sandbox.connectionId)}
-                    onUpdate={replaceSandbox}
+                    offer={offers.find(o => o.sandboxId === sandbox.id && o.friendUserId === sandbox.friend?.userId) ?? null}
+                    onUpdate={next => { replaceSandbox(next); if (next.friend) void loadOffers(); }}
                   />
                 ))}
               </div>
@@ -359,6 +399,7 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
         <CreateSandboxDialog
           connections={configuredConnections}
           deviceId={deviceId}
+          accountJoin={canJoin ? { hostName } : null}
           onClose={() => setCreateOpen(false)}
           onConnectionUpdated={updated =>
             setSnapshot(
@@ -444,6 +485,7 @@ function DeviceEnvironmentSettings({ deviceId }: { deviceId: string | null }) {
         }}
         onConfirm={() => void handlePullImage()}
       />
+      {reverification.window}
     </div>
   );
 }

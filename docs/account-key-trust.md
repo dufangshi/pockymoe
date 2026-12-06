@@ -1100,13 +1100,16 @@ Newly created shares and access grants never activate silently for the recipient
    actionableCount, items}` sorted newest-first across all account-scoped
    invitations and approvals (`share_invite`, `grant_invite`, `share_confirm`,
    `org_invite`, `org_invite_approve`, `org_genesis`, `org_admin_invite`,
-   `sandbox_invite`, `project_approval`). Every `actionable: true` item stays
+   `sandbox_invite`, `sandbox_offer`, `project_approval`). Every `actionable: true` item stays
    counted in `unreadCount` until explicitly accepted, declined, or resolved;
    `POST /relay/inbox/read` clears only non-actionable informational items:
    the owner's view of a recipient accepting or declining, the
    recipient's view of the owner finishing the safety-code check, and a
    project member's view of the device owner declining their approval
-   (`project_approval` with `payload.direction: "incoming"`).
+   (`project_approval` with `payload.direction: "incoming"`), and the
+   sandbox owner's view of a friend accepting or declining a standalone
+   sandbox (`sandbox_offer` with `payload.direction: "outgoing"`,
+   [environments](environments.md#offering-a-sandbox-to-a-friend)).
    An `org_invite` carries the invited role; an invitation to join as admin
    says so on the card before the invitee accepts, because accepting it is
    their consent to become an admin: the approving admin commits the roster
