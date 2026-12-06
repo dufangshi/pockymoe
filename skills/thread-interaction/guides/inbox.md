@@ -64,7 +64,10 @@ matching mail that arrives after you register it (mail already waiting is yours 
 read now). Its report previews up to 5 messages; read, ack and reply as usual. Both
 kinds of wake are receiver-owned and one-shot, share a limit of 3 pending, and are
 not subscriptions to arbitrary sibling artifacts. Only register one when you need the
-continuation.
+continuation. Each message reaches you in one prompt: mail a wake or question prompt
+already showed you does not fire another wake, and a queued report whose mail you
+acknowledged or answered before it starts is trimmed or dropped. Registering a wake
+on the same delegates again keeps the one you have.
 `pockymoe thread wakes` lists them; `--cancel WAKE_ID` or `--cancel-all` drops ones
 you no longer need. A mail wake expires after 24 hours (`--expires-in SECONDS`, up to
 7 days) and then leaves a "Mail wake expired" status note in your inbox.

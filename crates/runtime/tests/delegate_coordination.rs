@@ -1090,3 +1090,293 @@ async fn a_thread_redirects_its_own_delegate_without_a_reason_but_not_anyone_els
         .to_string();
     assert!(error.contains("--interrupt-reason"), "{error}");
 }
+
+// One delivery per message (docs/thread-interaction.md): a message one
+// Supervisor prompt carried to its recipient is not delivered again by another
+// wake, a `thread ask` delivery or the unread-mail notice.
+
+const BLOCKED: &str = "[Pockymoe wake: a delegate you registered a wake for is blocked]";
+const SETTLED: &str = "[Pockymoe wake: the delegates you registered a wake for have settled]";
+const MAIL_WAKE: &str = "[Pockymoe wake: mail you registered a wake for has arrived]";
+
+fn set_running(s: &Supervisor, thread: &str, ordinal: i64) {
+    add_turn(s, thread, ordinal, "inProgress", None);
+    s.db.with(|c| {
+        c.execute("UPDATE threads SET status='running' WHERE id=?1", [thread])?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A running caller whose harness session is gone cannot take a steer, so a
+/// wake report waits in its queue until the turn ends.
+fn set_running_without_steer(s: &Supervisor, thread: &str, ordinal: i64) {
+    set_running(s, thread, ordinal);
+    s.db.with(|c| {
+        c.execute(
+            "UPDATE threads SET provider_session_id=NULL WHERE id=?1",
+            [thread],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// Ends the turn `set_running` opened, as the harness would, and tells the worker.
+fn set_idle(s: &Supervisor, thread: &str) {
+    s.db.with(|c| {
+        c.execute(
+            "UPDATE thread_turns SET status='completed' WHERE thread_id=?1 AND status='inProgress'",
+            [thread],
+        )?;
+        c.execute("UPDATE threads SET status='idle' WHERE id=?1", [thread])?;
+        Ok(())
+    })
+    .unwrap();
+    s.notify_interaction();
+}
+
+fn spawn_ask(
+    s: &Arc<Supervisor>,
+    to: &str,
+    asker: &str,
+    text: &str,
+) -> tokio::task::JoinHandle<serde_json::Value> {
+    let (s, to, asker, text) = (s.clone(), to.to_owned(), asker.to_owned(), text.to_owned());
+    tokio::spawn(async move {
+        s.ask_thread(
+            &to,
+            &asker,
+            "Quit flow?",
+            text,
+            None,
+            Duration::from_secs(20),
+            true,
+        )
+        .await
+        .unwrap()
+    })
+}
+
+fn open_question(s: &Supervisor, thread: &str) -> String {
+    let inbox = s
+        .inbox_list(thread, &json!({"kinds": ["question"]}))
+        .unwrap();
+    inbox["messages"][0]["id"].as_str().unwrap().to_owned()
+}
+
+fn answer(s: &Supervisor, from: &str, to: &str, question: &str) {
+    let mut reply = mail(from, "inbox", "result", "Quit from the tray");
+    reply.in_reply_to = Some(question.into());
+    s.send_to_thread(to, reply).unwrap();
+}
+
+fn queued(s: &Supervisor, thread: &str) -> i64 {
+    s.db.with(|c| {
+        Ok(c.query_row(
+            "SELECT COUNT(*) FROM thread_pending_steers WHERE thread_id=?1",
+            [thread],
+            |r| r.get(0),
+        )?)
+    })
+    .unwrap()
+}
+
+fn questions_and_results() -> MailFilter {
+    MailFilter {
+        from_thread_ids: vec![],
+        kinds: vec!["question".into(), "result".into()],
+        in_reply_to: None,
+    }
+}
+
+/// The coordinator incident of 2026-12-06: a delegate wake and a mail wake both
+/// pending, the delegate asks, the coordinator answers, acknowledges and
+/// registers both wakes again. Before the fix the mail wake fired on the same
+/// question in the same scan and its report became a second, stale turn.
+#[tokio::test]
+async fn a_question_reported_by_a_delegate_wake_does_not_fire_the_mail_wake_too() {
+    let (_dir, s, _) = setup();
+    s.configure_cli("http://127.0.0.1:1".into());
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let q = named(&s, &ws, &lead, "desktop-quit").await;
+    s.register_wake(&lead, std::slice::from_ref(&q)).unwrap();
+    s.register_mail_wake(&lead, &questions_and_results(), None)
+        .unwrap();
+    set_running(&s, &q, 1);
+    s.start_interaction_worker();
+
+    let asking = spawn_ask(&s, &lead, &q, "Quit from the tray or the window?");
+    until(|| settled_turns(&s, &lead) == 1).await;
+    let question = open_question(&s, &lead);
+    let (_, _, prompt) = turns(&s, &lead)[0].clone();
+    assert!(prompt.starts_with(BLOCKED), "{prompt}");
+    assert!(
+        prompt.contains(&format!("question {question} | Quit flow?")),
+        "{prompt}"
+    );
+    // The harness prompt has no unread-mail notice repeating the quoted question.
+    let sent = model_prompts(&lead);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(!sent[0].contains("unread peer message"), "{}", sent[0]);
+
+    answer(&s, &lead, &q, &question);
+    s.inbox_ack(&lead, &json!({"messageIds": [question]}))
+        .unwrap();
+    assert_eq!(asking.await.unwrap()["answered"], true);
+    let again = s.register_wake(&lead, std::slice::from_ref(&q)).unwrap();
+    assert_eq!(again["registered"], true);
+    s.register_mail_wake(&lead, &questions_and_results(), None)
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let all = turns(&s, &lead);
+    assert_eq!(all.len(), 1, "the question came back: {all:?}");
+    assert_eq!(queued(&s, &lead), 0);
+}
+
+/// The reverse order: the mail wake delivers the question first. Neither the
+/// `thread ask` prompt delivery nor a delegate wake registered afterwards
+/// delivers it again; the delegate wake waits for the delegate to settle.
+#[tokio::test]
+async fn a_question_a_mail_wake_delivered_is_not_delivered_again_by_ask_or_a_delegate_wake() {
+    let (_dir, s, _) = setup();
+    s.configure_cli("http://127.0.0.1:1".into());
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let q = named(&s, &ws, &lead, "desktop-quit").await;
+    s.register_mail_wake(&lead, &questions_and_results(), None)
+        .unwrap();
+    set_running(&s, &q, 1);
+    s.start_interaction_worker();
+
+    let asking = spawn_ask(&s, &lead, &q, "Quit from the tray or the window?");
+    until(|| settled_turns(&s, &lead) == 1).await;
+    let question = open_question(&s, &lead);
+    let (_, _, prompt) = turns(&s, &lead)[0].clone();
+    assert!(prompt.starts_with(MAIL_WAKE), "{prompt}");
+    assert!(prompt.contains(&question), "{prompt}");
+    let sent = model_prompts(&lead);
+    assert!(!sent[0].contains("unread peer message"), "{}", sent[0]);
+
+    // Still unanswered, the coordinator registers a wake on the asker.
+    s.register_wake(&lead, std::slice::from_ref(&q)).unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let all = turns(&s, &lead);
+    assert_eq!(all.len(), 1, "the question was delivered twice: {all:?}");
+    assert_eq!(wake_count(&s), 1, "the delegate wake still waits");
+
+    answer(&s, &lead, &q, &question);
+    assert_eq!(asking.await.unwrap()["answered"], true);
+    set_idle(&s, &q);
+    until(|| settled_turns(&s, &lead) == 2).await;
+    let (_, _, prompt) = turns(&s, &lead)[1].clone();
+    assert!(prompt.starts_with(SETTLED), "{prompt}");
+    assert!(
+        !prompt.contains(&format!("question {question}")),
+        "{prompt}"
+    );
+}
+
+/// A mail wake report queued behind a running turn is reconsidered when it
+/// would start: mail acknowledged meanwhile is cut out, and with none left the
+/// report is dropped.
+#[tokio::test]
+async fn a_queued_mail_wake_report_leaves_out_mail_handled_before_it_starts() {
+    let (_dir, s, _) = setup();
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let a = named(&s, &ws, &lead, "producer").await;
+    let busy = root(&s, &ws).await;
+    s.start_interaction_worker();
+
+    for (thread, ack_all) in [(&lead, false), (&busy, true)] {
+        let filter = MailFilter {
+            kinds: vec!["result".into()],
+            ..Default::default()
+        };
+        s.register_mail_wake(thread, &filter, None).unwrap();
+        set_running_without_steer(&s, thread, 1);
+        let first = s
+            .send_to_thread(thread, mail(&a, "inbox", "result", "first result"))
+            .unwrap()["messageId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let second = s
+            .send_to_thread(thread, mail(&a, "inbox", "result", "second result"))
+            .unwrap()["messageId"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        s.notify_interaction();
+        until(|| queued(&s, thread) == 1).await;
+        let acked = if ack_all {
+            json!([first, second])
+        } else {
+            json!([first])
+        };
+        s.inbox_ack(thread, &json!({"messageIds": acked})).unwrap();
+        set_idle(&s, thread);
+        if ack_all {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert_eq!(turns(&s, thread).len(), 1, "{:?}", turns(&s, thread));
+            assert_eq!(queued(&s, thread), 0, "the report was dropped");
+        } else {
+            until(|| settled_turns(&s, thread) == 2).await;
+            let (_, _, prompt) = turns(&s, thread)[1].clone();
+            assert!(prompt.starts_with(MAIL_WAKE), "{prompt}");
+            assert!(prompt.contains(&second), "{prompt}");
+            assert!(!prompt.contains(&first), "{prompt}");
+        }
+    }
+}
+
+/// A blocked report queued behind a running turn, whose question the caller
+/// answered before it started, is dropped, and its wake is registered again so
+/// the caller still hears when the delegate settles.
+#[tokio::test]
+async fn a_queued_blocked_report_answered_before_it_starts_is_dropped_and_rearmed() {
+    let (_dir, s, _) = setup();
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let q = named(&s, &ws, &lead, "desktop-quit").await;
+    s.register_wake(&lead, std::slice::from_ref(&q)).unwrap();
+    set_running_without_steer(&s, &lead, 1);
+    set_running(&s, &q, 1);
+    s.start_interaction_worker();
+
+    let asking = spawn_ask(&s, &lead, &q, "Quit from the tray or the window?");
+    until(|| queued(&s, &lead) == 1).await;
+    assert_eq!(wake_count(&s), 0, "the wake fired");
+    let question = open_question(&s, &lead);
+    answer(&s, &lead, &q, &question);
+    assert_eq!(asking.await.unwrap()["answered"], true);
+    set_idle(&s, &lead);
+    until(|| queued(&s, &lead) == 0).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(turns(&s, &lead).len(), 1, "{:?}", turns(&s, &lead));
+    assert_eq!(wake_count(&s), 1, "the wake was registered again");
+
+    set_idle(&s, &q);
+    until(|| settled_turns(&s, &lead) == 2).await;
+    let (_, _, prompt) = turns(&s, &lead)[1].clone();
+    assert!(prompt.starts_with(SETTLED), "{prompt}");
+}
+
+/// Registering a wake on the same delegates again keeps one wake.
+#[tokio::test]
+async fn a_wake_on_the_same_delegates_is_registered_once() {
+    let (_dir, s, _) = setup();
+    let ws = workspace(&s);
+    let lead = root(&s, &ws).await;
+    let a = named(&s, &ws, &lead, "a").await;
+    let b = named(&s, &ws, &lead, "b").await;
+    let first = s.register_wake(&lead, &[a.clone(), b.clone()]).unwrap();
+    let again = s.register_wake(&lead, &[b.clone(), a.clone()]).unwrap();
+    assert_eq!(again["wakeId"], first["wakeId"]);
+    assert_eq!(again["alreadyRegistered"], true);
+    assert_eq!(wake_count(&s), 1);
+    s.register_wake(&lead, std::slice::from_ref(&a)).unwrap();
+    assert_eq!(wake_count(&s), 2);
+}

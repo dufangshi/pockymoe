@@ -21,6 +21,7 @@ pub use inbox::MailFilter;
 pub use isolation::{AgentIsolation, AgentRequester};
 pub use peer::{display_name, ProjectOrigin, RemoteSender, PROJECT_MAIL_DAYS};
 pub use transcript::TranscriptQuery;
+pub(crate) use wakes::{forget_prompt_mail, recheck_prompt_mail, take_prompt_mail, PromptRecheck};
 
 use crate::Supervisor;
 use anyhow::{ensure, Result};
