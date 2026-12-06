@@ -3311,6 +3311,9 @@ impl Supervisor {
         }
         // A share recipient's queued prompt: the model also reads a guardrail.
         let mut recipient: Option<Value> = None;
+        // Mail the prompt itself carries (a wake report, a question), which the
+        // unread-mail notice must not list a second time.
+        let mut carried: Vec<String> = Vec::new();
         self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
             let conn = &tx;
@@ -3326,6 +3329,7 @@ impl Supervisor {
                 if conn.execute("DELETE FROM thread_pending_steers WHERE id=?1 AND thread_id=?2", params![id, thread.id])? != 1 {
                     bail!("conflict: Queued prompt was already consumed or cancelled");
                 }
+                carried = crate::interaction::take_prompt_mail(conn, id)?;
             }
             let ordinal: i64 = conn
                 .query_row(
@@ -3466,7 +3470,7 @@ impl Supervisor {
             Some(contract) => format!("{contract}\n\n{prompt}"),
             None => prompt,
         };
-        let prompt = match self.pending_mail_notice(&thread.id) {
+        let prompt = match self.pending_mail_notice_except(&thread.id, &carried) {
             Some(notice) => format!("{notice}\n\n{prompt}"),
             None => prompt,
         };
@@ -3753,6 +3757,41 @@ impl Supervisor {
             if !allowed {
                 continue;
             }
+            // A wake report or `thread ask` delivery whose mail was handled
+            // while it waited is dropped or trimmed, never delivered twice.
+            let recheck = self.db.with(|c| {
+                let tx = c.unchecked_transaction()?;
+                let recheck = crate::interaction::recheck_prompt_mail(&tx, &id)?;
+                if matches!(recheck, crate::interaction::PromptRecheck::Drop) {
+                    tx.execute("DELETE FROM thread_pending_steers WHERE id=?1", [&id])?;
+                    tx.execute(
+                        "DELETE FROM kv WHERE key IN (?1,?2,?3,?4,?5)",
+                        params![
+                            format!("cli:prompt-origin:{id}"),
+                            format!("cli:notify:pending:{id}"),
+                            format!("cli:peer-work:pending:{id}"),
+                            thread_summary::prompt_sender_key(&id),
+                            crate::interaction::control::sender_key(&id)
+                        ],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(recheck)
+            })?;
+            let prompt = match recheck {
+                crate::interaction::PromptRecheck::Keep => prompt,
+                crate::interaction::PromptRecheck::Rewrite(text) => text,
+                crate::interaction::PromptRecheck::Drop => {
+                    tracing::info!(thread_id, pending = %id, "queued prompt dropped: its mail was handled");
+                    self.bus.emit(pockymoe_protocol::ThreadEventEnvelope {
+                        event_type: pockymoe_protocol::ThreadEventType::ThreadUpdated,
+                        thread_id: thread_id.to_string(),
+                        timestamp: now_rfc3339(),
+                        payload: json!({"reason":"pending_steer_updated"}),
+                    });
+                    continue;
+                }
+            };
             let input = payload
                 .map(|raw| serde_json::from_str::<SendThreadPromptInput>(&raw))
                 .transpose()?;
@@ -3825,6 +3864,7 @@ impl Supervisor {
                         crate::interaction::control::sender_key(pending_steer_id)
                     ],
                 )?;
+                crate::interaction::forget_prompt_mail(&tx, pending_steer_id)?;
             }
             tx.commit()?;
             Ok(removed)
@@ -5260,16 +5300,25 @@ impl Supervisor {
     /// nudged every turn about work it is reasonably deferring might otherwise
     /// acknowledge messages just to silence the reminder, which loses them.
     pub fn pending_mail_notice(&self, thread: &str) -> Option<String> {
+        self.pending_mail_notice_except(thread, &[])
+    }
+
+    /// `pending_mail_notice` for a turn whose prompt already carries the mail
+    /// `except` names (a wake report, a delivered question): it is not
+    /// announced a second time beside that prompt.
+    pub fn pending_mail_notice_except(&self, thread: &str, except: &[String]) -> Option<String> {
         if self.interaction.context.read().ok()?.is_none() {
             return None;
         }
-        let count = self.inbox_unread_count(thread).ok()?;
+        let count = self.inbox_unread_count_except(thread, except).ok()?;
         if count == 0 {
             return None;
         }
         // Name what is waiting. A bare count cannot tell an agent whether looking now
         // is worth interrupting itself; "1 question: missing API key" can.
-        let digest = self.inbox_unread_digest(thread, 5).unwrap_or_default();
+        let digest = self
+            .inbox_unread_digest_except(thread, 5, except)
+            .unwrap_or_default();
         let listed = digest
             .iter()
             .map(|(kind, subject)| format!("  - {kind}: {subject}"))
