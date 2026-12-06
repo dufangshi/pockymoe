@@ -306,6 +306,8 @@ async fn run_as(
                 threads.retain(|t| t.root_thread_id.as_deref() == Some(group.as_str()));
             }
             threads.retain(|t| state.agent_reaches_workspace(requester, &t.workspace_id));
+            // A side chat belongs to its thread's page, not to listings.
+            threads.retain(|t| t.side_of_thread_id.is_none());
             let limit = input["limit"].as_u64().unwrap_or(20).clamp(1, 100) as usize;
             Ok(
                 json!({"threads":threads.iter().take(limit).map(|t|json!({"id":t.id,"name":t.agent_name,"title":t.title,"workspaceId":t.workspace_id,"provider":t.provider,"agentId":t.agent_id,"harnessProtocol":t.harness_protocol,"model":t.model,"status":t.status,"updatedAt":t.updated_at,"parentThreadId":t.parent_thread_id,"rootThreadId":t.root_thread_id,"createdByThreadId":t.created_by_thread_id,"agentThreadCount":t.descendant_count,"closedAt":t.closed_at})).collect::<Vec<_>>(),"totalCount":threads.len()}),

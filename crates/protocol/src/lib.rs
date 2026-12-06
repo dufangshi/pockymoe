@@ -364,6 +364,13 @@ pub struct ThreadDto {
     /// a thread of a deleted and re-created profile stays read-only.
     #[serde(skip)]
     pub profile_generation: Option<i64>,
+    /// Set on a side chat: the thread it was forked beside. A side chat is
+    /// listed under that thread, not on its own (docs/side-chats.md).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_of_thread_id: Option<String>,
+    /// How many side chats this thread has; absent when none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_chat_count: Option<i64>,
 }
 
 impl ThreadDto {

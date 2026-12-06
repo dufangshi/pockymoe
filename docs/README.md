@@ -66,6 +66,7 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [Message shortcuts](account-composer-shortcuts.md)
 - [The prompt editor and keyboards](prompt-editor.md): what may touch the prompt while a keyboard edits it, and how to record a keyboard's events
 - [ACP slash commands, forks and Grok usage](acp-slash-fork-and-usage.md)
+- [Side chats](side-chats.md): a fork beside a thread to ask about it, from a selection or the thread bar; saved and listed under the thread
 
 **Harnesses**
 

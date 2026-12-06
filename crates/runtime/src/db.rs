@@ -417,6 +417,21 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
         // profile, so every existing thread and turn keeps its behaviour.
         apply: crate::profiles::migrate,
     },
+    Migration {
+        version: 37,
+        name: "side_chats",
+        // Additive only: a side chat is a fork that names the thread it was
+        // asked beside (docs/side-chats.md). NULL on every other thread.
+        apply: |conn| {
+            if !table_columns(conn, "threads")?.contains("side_of_thread_id") {
+                conn.execute_batch("ALTER TABLE threads ADD COLUMN side_of_thread_id TEXT;")?;
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS threads_side_of_idx ON threads(side_of_thread_id);",
+            )?;
+            Ok(())
+        },
+    },
 ];
 
 /// The Node Supervisor's migrations, in the order its migrator applied them

@@ -571,6 +571,8 @@ pub(crate) fn owner_only(path: &str) -> bool {
     (path.starts_with("/api/threads/") && path.ends_with("/environment"))
         // Another account's mail in the owner's thread (docs/orgs-and-projects.md#in-the-inbox).
         || (path.starts_with("/api/threads/") && path.ends_with("/project-mail"))
+        // Side chats are the owner's own asides (docs/side-chats.md).
+        || (path.starts_with("/api/threads/") && path.ends_with("/side-chats"))
         || path.starts_with("/api/environments")
         || path.starts_with("/api/environment-requests")
         || path.starts_with("/api/transport/trust")

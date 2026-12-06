@@ -86,6 +86,8 @@ import type {
   ThreadDto,
   ThreadEventEnvelope,
   ThreadForkResultDto,
+  SideChatCreatedDto,
+  SideChatInput,
   ThreadForkTurnOptionDto,
   WorkspaceFileDto,
   ThreadShellStateDto,
@@ -2123,6 +2125,18 @@ export function fetchThreadForkTurns(id: string) {
 
 export function forkThread(id: string, input: ForkThreadInput) {
   return request<ThreadForkResultDto>(`api/threads/${id}/fork`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+/** A thread's side chats, newest first (docs/side-chats.md). */
+export function fetchSideChats(id: string, deviceId?: string | null) {
+  return deviceRequest<ThreadDto[]>(deviceId, `api/threads/${id}/side-chats`, { cache: 'no-store' });
+}
+
+export function createSideChat(id: string, input: SideChatInput = {}, deviceId?: string | null) {
+  return deviceRequest<SideChatCreatedDto>(deviceId, `api/threads/${id}/side-chats`, {
     method: 'POST',
     body: JSON.stringify(input),
   });
