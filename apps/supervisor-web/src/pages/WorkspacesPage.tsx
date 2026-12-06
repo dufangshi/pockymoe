@@ -52,12 +52,12 @@ import {
 } from '../lib/api';
 import { fetchCachedRuntimeConfig } from '../lib/hostCapabilities';
 import {
-  currentNewThreadHref,
   currentRelayScopedPath,
   currentThreadsHref,
   relayDeviceIdFromPath,
 } from '../lib/relayRoutes';
 import { isTourDevice, onTourRoute } from '../lib/tourSandbox/tourDevice';
+import { useCreateWindows } from '../components/create/CreateWindows';
 import { useVsCodeTunnelName, vsCodeTunnelUrl } from '../lib/vscodeTunnel';
 
 function sortWorkspaces(left: WorkspaceDto, right: WorkspaceDto) {
@@ -94,6 +94,7 @@ export function WorkspacesPage() {
   const { locale: i18nLocale } = useI18n();
   const location = useLocation();
   const navigate = useNavigate();
+  const { openNewThread, openNewWorkspace } = useCreateWindows();
   const relayDeviceId = relayDeviceIdFromPath(location.pathname);
   const deviceId = relayDeviceId ?? (relayModeActive() ? readSelectedRelayDeviceId() : null);
   const shellNav = useAppShellNav();
@@ -338,7 +339,7 @@ export function WorkspacesPage() {
         {shellNav?.openThreadMap && <button type="button" onClick={shellNav.openThreadMap} aria-label={translate('workbench.threadMap')} title={translate('workbench.threadMap')} className="product-icon-button"><LayoutDashboard data-icon="thread-map" size={19} /></button>}
         {!sharedOnly && <Link to={currentRelayScopedPath('/pull-requests')} aria-label={prText('title')} title={prText('title')} className="product-icon-button"><GitPullRequest data-icon="pull-requests" size={19} /></Link>}
         {!sharedOnly && <Link to={currentRelayScopedPath('/threads/import')} aria-label={translate("files.importSession")} title={translate("files.importSession")} className="product-icon-button"><FileInput data-icon="import" size={19} /></Link>}
-        {!sharedOnly && <Link to={currentRelayScopedPath('/workspaces/new')} aria-label={translate("files.addWorkspace")} title={translate("files.addWorkspace")} className="product-icon-button"><Plus data-icon="add" size={20} /></Link>}
+        {!sharedOnly && <button type="button" aria-haspopup="dialog" onClick={() => openNewWorkspace({ deviceId })} aria-label={translate("files.addWorkspace")} title={translate("files.addWorkspace")} className="product-icon-button"><Plus data-icon="add" size={20} /></button>}
       </>} />}
 
       {/* An offline device opens like any other and says so here, with the device connection mark (§6). */}
@@ -392,12 +393,14 @@ export function WorkspacesPage() {
               <h2 className="text-lg font-semibold text-[var(--theme-fg)]">{translate("files.noWorkspacesYet")}</h2>
               <p className="mx-auto mt-2 max-w-md text-sm leading-6">
                 {translate("files.addAFolderOnThisDeviceConnect")}</p>
-              <Link
-                to={currentRelayScopedPath('/workspaces/new')}
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                onClick={() => openNewWorkspace({ deviceId })}
                 className="ui-action-primary mt-5 inline-flex h-11 items-center gap-2 rounded-md px-4 text-sm font-medium transition"
               >
                 <Plus data-icon="add" aria-hidden="true" className="h-4 w-4" />
-                {translate("files.addWorkspace")}</Link>
+                {translate("files.addWorkspace")}</button>
             </div>
           </div>
         </section>
@@ -418,7 +421,7 @@ export function WorkspacesPage() {
                 menuItems={workspaceActions(workspace, {
                   navigate,
                   openHref: currentThreadsHref(workspace.id),
-                  newThreadHref: currentNewThreadHref(workspace.id),
+                  newThread: () => openNewThread({ deviceId, workspaceId: workspace.id }),
                   canShare: Boolean(shareDeviceId),
                   vsCodeHref: vsCodeName ? vsCodeTunnelUrl(vsCodeName, workspace.absPath) : null,
                   manage: (action) => {

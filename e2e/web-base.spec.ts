@@ -83,10 +83,12 @@ test('built UI keeps assets, HTTP, WebSocket and deep-link navigation under a st
     await page.reload();
     expect(await page.evaluate(() => document.baseURI)).toBe(`${origin}${prefix}`);
     await expect(page.getByText('Web base fixture', { exact: true }).first()).toBeVisible();
-    await page.getByRole('link', { name: 'Add workspace', exact: true }).click();
-    await expect(page).toHaveURL(`${origin}${prefix}workspaces/new`);
-    await page.reload();
-    await expect(page.getByRole('button', { name: 'Existing path', exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'Add workspace', exact: true }).first().click();
+    await expect(page.getByTestId('workspace-window')).toBeVisible();
+    // A prefixed link to the window opens it over the prefixed workspaces page.
+    await page.goto(`${origin}${prefix}workspaces/new`);
+    await expect(page).toHaveURL(`${origin}${prefix}workspaces`);
+    await expect(page.getByTestId('workspace-window').getByText('Existing path', { exact: true })).toBeVisible();
     expect(await page.evaluate(() => document.baseURI)).toBe(`${origin}${prefix}`);
     expect(requests.every(path => path.startsWith(prefix)), requests.join('\n')).toBe(true);
     expect(failures).toEqual([]);

@@ -74,15 +74,6 @@ export function currentThreadsHref(workspaceId?: string | null) {
   return threadsHref(workspaceId, currentRelayDeviceIdFromPath());
 }
 
-export function newThreadHref(workspaceId?: string | null, deviceId?: string | null) {
-  const query = workspaceId ? `?workspaceId=${encodeURIComponent(workspaceId)}` : '';
-  return relayScopedPath(`/threads/new${query}`, deviceId);
-}
-
-export function currentNewThreadHref(workspaceId?: string | null) {
-  return newThreadHref(workspaceId, currentRelayDeviceIdFromPath());
-}
-
 export function workspacesHref(deviceId?: string | null) {
   return relayScopedPath('/workspaces', deviceId);
 }

@@ -9,6 +9,8 @@ export type DeviceActionId = 'open' | 'new' | 'details' | 'reveal' | 'settings' 
 
 export interface DeviceActionOptions {
   navigate(path: string): void;
+  /** Opens the new-thread window on this device. */
+  newThread(): void;
   /** Open this action's window where the reader is; the page does not change. */
   manage(action: DeviceManageAction): void;
   /** False once the relay refused a rename (an older relay): the item stays, greyed, with the reason. */
@@ -43,7 +45,7 @@ export function deviceActions(device: { id: string; name: string; connected: boo
   return [
     // An offline device still opens: its workspaces page says it is offline.
     { id: 'open', label: translate('devices.manageOpen'), icon: <ArrowRight />, onSelect: options.open ?? (() => options.navigate(`/devices/${id}/workspaces`)) },
-    { id: 'new', label: translate('devices.manageNewThread'), icon: <Plus />, onSelect: () => options.navigate(`/devices/${id}/threads/new`), ...unavailable(offline) },
+    { id: 'new', label: translate('devices.manageNewThread'), icon: <Plus />, onSelect: options.newThread, ...unavailable(offline) },
     ...(options.details === false ? [] : [{ id: 'details', label: translate('desktopDevices.deviceDetails'), icon: <ChartColumn />, onSelect: () => options.navigate(devicePageHref(device.id)) }]),
     ...(options.reveal ? [{ id: 'reveal', label: translate('desktopDevices.revealInMap'), icon: <LayoutDashboard />, onSelect: options.reveal }] : []),
     { id: 'rename', label: translate('devices.manageRename'), icon: <Pencil />, onSelect: () => options.manage('rename'), ...unavailable(options.renameSupported === false ? translate('desktopDevices.renameUnsupported') : undefined) },

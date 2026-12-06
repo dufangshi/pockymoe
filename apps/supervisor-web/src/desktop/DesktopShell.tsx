@@ -17,6 +17,7 @@ import { DesktopMapPage } from './MapPage';
 import { focusedKeyFromPath, handleHostCommand, syncActivity } from './integration';
 import type { DesktopCapabilities } from './host';
 import { matchesModKey } from '@pockymoe/thread-ui';
+import { useCreateWindows } from '../components/create/CreateWindows';
 import './desktop.css';
 
 export function DesktopShell({ children, capabilities }: { children: ReactNode; capabilities: DesktopCapabilities }) {
@@ -58,11 +59,12 @@ export function DesktopShell({ children, capabilities }: { children: ReactNode; 
     }
     navigate(path);
   }, [capabilities.features.multiWindow, host, navigate, store]);
+  const { openNewThread } = useCreateWindows();
+  // On the page's device; elsewhere (the map, devices) the window picks the first online one.
   const newThread = useCallback(() => {
     const currentDevice = route.current.match(/^\/devices\/([^/]+)/)?.[1];
-    const device = currentDevice ? decodeURIComponent(currentDevice) : store.getSnapshot().devices.find(device => device.connected)?.id;
-    navigate(device ? `/devices/${encodeURIComponent(device)}/threads/new` : '/desktop/devices');
-  }, [navigate, store]);
+    openNewThread({ deviceId: currentDevice ? decodeURIComponent(currentDevice) : null });
+  }, [openNewThread]);
   useEffect(() => { store.setMapVisible(mapVisible); return () => store.setMapVisible(false); }, [mapVisible, store]);
   useEffect(() => {
     window.dispatchEvent(new Event('pockymoe-desktop-route'));

@@ -6,6 +6,7 @@ import { useNavigate } from 'react-router-dom';
 import { FormDialog } from '../../../FormDialog';
 import { threadHref } from '../../../../lib/relayRoutes';
 import { seedThreadDraft } from '../../../../pages/useThreadDrafts';
+import { useCreateWindows } from '../../../create/CreateWindows';
 import { HorizontalScrollStrip } from '../../HorizontalScrollStrip';
 import '../../git-graph.css';
 import { sourceAction } from '../api';
@@ -60,6 +61,7 @@ export interface PullRequestReviewProps {
 export function PullRequestReview({ url, deviceId, threadId, workingCopyId, inDock, tab: controlledTab, onTab, onBack, onChanged, onDetailLoaded, onOpenPull }: PullRequestReviewProps) {
   useI18n();
   const navigate = useNavigate();
+  const { openNewThread } = useCreateWindows();
   const tabsId = useId();
   const [data, setData] = useState<DetailResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -359,9 +361,8 @@ export function PullRequestReview({ url, deviceId, threadId, workingCopyId, inDo
       setDialog(null);
       const key = `${deviceId ?? 'local'}:${target}`;
       if (target !== 'new') { seedThreadDraft(key, prompt, false); navigate(threadHref(target, deviceId ?? undefined)); return; }
-      const params = new URLSearchParams({ prompt, title: `PR #${detail.number}` });
-      if (data.workspace?.id) params.set('workspaceId', data.workspace.id);
-      navigate(`${deviceId ? `/devices/${encodeURIComponent(deviceId)}` : ''}/threads/new?${params}`);
+      // The question is the new thread's first prompt, in the new-thread window over this review.
+      openNewThread({ deviceId, workspaceId: data.workspace?.id ?? null, title: `PR #${detail.number}`, prompt });
     }} />}
   </div>;
 }

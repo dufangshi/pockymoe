@@ -13,15 +13,16 @@ describe('device management stays in the client', () => {
     }
   });
   it('opens, starts work and reaches settings by navigating locally, and manages the rest in place', () => {
-    const navigate = vi.fn(), manage = vi.fn(), reveal = vi.fn(), external = vi.fn();
+    const navigate = vi.fn(), manage = vi.fn(), reveal = vi.fn(), external = vi.fn(), newThread = vi.fn();
     window.pockymoeHost = { shell: { openExternal: external } } as never;
-    const items = deviceActions({ id: 'offline', name: 'Offline', connected: false }, { navigate, manage, reveal, renameSupported: false });
+    const items = deviceActions({ id: 'offline', name: 'Offline', connected: false }, { navigate, newThread, manage, reveal, renameSupported: false });
     expect(items.map(item => item.id)).toEqual(['open', 'new', 'details', 'reveal', 'rename', 'share', 'isolate', 'settings', 'remove']);
     for (const item of items) item.onSelect();
     expect(external).not.toHaveBeenCalled();
-    // Opening, a new thread, the device's page and its settings (the Settings tab of
-    // that page, issue #115) change the address; none carries ?action=.
-    expect(navigate.mock.calls.map(([path]) => path)).toEqual(['/devices/offline/workspaces', '/devices/offline/threads/new', '/desktop/devices/offline', '/desktop/devices/offline?tab=settings']);
+    // Opening, the device's page and its settings (the Settings tab of that page,
+    // issue #115) change the address; none carries ?action=. A new thread opens its window.
+    expect(navigate.mock.calls.map(([path]) => path)).toEqual(['/devices/offline/workspaces', '/desktop/devices/offline', '/desktop/devices/offline?tab=settings']);
+    expect(newThread).toHaveBeenCalledOnce();
     expect(manage.mock.calls.map(([action]) => action)).toEqual(['rename', 'share', 'isolate', 'remove']);
     expect(reveal).toHaveBeenCalledOnce();
     expect(items.filter(item => item.disabled).map(item => item.id)).toEqual(['new', 'rename']);
@@ -32,7 +33,7 @@ describe('device management stays in the client', () => {
     delete window.pockymoeHost;
   });
   it('leaves out what a surface has no place for, keeping the order', () => {
-    const items = deviceActions({ id: 'd', name: 'D', connected: true }, { navigate: vi.fn(), manage: vi.fn(), details: false });
+    const items = deviceActions({ id: 'd', name: 'D', connected: true }, { navigate: vi.fn(), newThread: vi.fn(), manage: vi.fn(), details: false });
     expect(items.map(item => item.id)).toEqual(['open', 'new', 'rename', 'share', 'isolate', 'settings', 'remove']);
     expect(items.some(item => item.disabled)).toBe(false);
   });
@@ -42,8 +43,8 @@ describe('devices and workspaces are managed alike', () => {
   const skeleton = (ids: string[]) => ids.filter(id => !['details', 'reveal'].includes(id)).map(id => id === 'settings' || id === 'path' ? 'own' : id);
   it('lists the same actions in the same order, with the same words', () => {
     setLocale('zh-CN', false);
-    const device = deviceActions({ id: 'd', name: 'D', connected: true }, { navigate: vi.fn(), manage: vi.fn() });
-    const workspace = workspaceActions({ agentIsolated: false }, { navigate: vi.fn(), manage: vi.fn(), openHref: '/threads?workspaceId=w', newThreadHref: '/threads/new?workspaceId=w', canShare: true });
+    const device = deviceActions({ id: 'd', name: 'D', connected: true }, { navigate: vi.fn(), newThread: vi.fn(), manage: vi.fn() });
+    const workspace = workspaceActions({ agentIsolated: false }, { navigate: vi.fn(), manage: vi.fn(), openHref: '/threads?workspaceId=w', newThread: vi.fn(), canShare: true });
     // Open / new thread, rename / share / isolate, the object's own entry (settings, or the path), then removal.
     expect(skeleton(workspace.map(item => item.id))).toEqual(skeleton(device.map(item => item.id)));
     expect(workspace.map(item => item.label)).toEqual(['打开', '新建线程', '重命名', '共享…', '隔离', '查看路径', '移除…']);
@@ -57,15 +58,16 @@ describe('devices and workspaces are managed alike', () => {
   });
   it('switches a workspace\'s isolation in place and offers none on a runtime without it', () => {
     setLocale('en', false);
-    const navigate = vi.fn(), manage = vi.fn();
-    const options = { navigate, manage, openHref: '/devices/d/threads?workspaceId=w', newThreadHref: '/devices/d/threads/new?workspaceId=w' };
+    const navigate = vi.fn(), manage = vi.fn(), newThread = vi.fn();
+    const options = { navigate, manage, openHref: '/devices/d/threads?workspaceId=w', newThread };
     const isolated = workspaceActions({ agentIsolated: true }, options);
     expect(isolated.find(item => item.id === 'isolate')?.label).toBe('Stop isolating');
     // Not the owner through the relay: no sharing; an older runtime: no isolation.
     expect(isolated.some(item => item.id === 'share')).toBe(false);
     expect(workspaceActions({}, options).map(item => item.id)).toEqual(['open', 'new', 'rename', 'path', 'remove']);
     for (const item of isolated) item.onSelect();
-    expect(navigate.mock.calls.map(([path]) => path)).toEqual(['/devices/d/threads?workspaceId=w', '/devices/d/threads/new?workspaceId=w']);
+    expect(navigate.mock.calls.map(([path]) => path)).toEqual(['/devices/d/threads?workspaceId=w']);
+    expect(newThread).toHaveBeenCalledOnce();
     expect(manage.mock.calls.map(([action]) => action)).toEqual(['rename', 'isolate', 'path', 'remove']);
   });
 });

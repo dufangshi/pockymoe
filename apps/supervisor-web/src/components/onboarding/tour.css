@@ -17,6 +17,8 @@
 .pm-tour-card {
   position: fixed;
   z-index: 301;
+  /* Usable over a window the tour explains, which turns off the page's pointer events. */
+  pointer-events: auto;
   width: min(360px, calc(100vw - 16px));
   max-height: min(70vh, 460px);
   overflow-y: auto;

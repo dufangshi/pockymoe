@@ -44,14 +44,15 @@ test('workspace opens chat directly and deleting its last thread preserves an em
   await removeCurrent('First workspace conversation');
   await expect(page).toHaveURL(new RegExp(`/threads\\?workspaceId=${workspace.id}$`));
   await expect(page.locator('.matter-workbench')).toBeVisible();
-  const createLink = page.getByRole('link', { name: 'New thread', exact: true });
+  const createLink = page.locator('.matter-workspace-intro').getByRole('button', { name: 'New thread', exact: true });
   await expect(createLink).toBeVisible();
-  await expect(createLink).toHaveAttribute('href', `/threads/new?workspaceId=${workspace.id}`);
   await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Thread tools', exact: true })).toHaveCount(0);
   await page.reload();
   await expect(createLink).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath('empty-workspace.png') });
+  // The new-thread window opens over the workspace; the address stays.
   await createLink.click();
-  await expect(page).toHaveURL(new RegExp(`/threads/new\\?workspaceId=${workspace.id}$`));
+  await expect(page.getByTestId('create-thread-dialog')).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`/threads\\?workspaceId=${workspace.id}$`));
 });

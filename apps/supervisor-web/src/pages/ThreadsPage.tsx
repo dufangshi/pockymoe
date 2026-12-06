@@ -5,16 +5,17 @@ import { devicesHref } from '../lib/devicesRoute';
 import { useHostScope } from '../lib/hostCapabilities';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { Link, Navigate, useNavigate, useSearchParams } from 'react-router-dom';
+import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import { MessageSquarePlus, Plus, Settings } from 'lucide-react';
 import { ErrorMark, MatterWorkbench } from '@pockymoe/thread-ui';
 import type { RelayEffectiveAccessDto, ThreadDto, WorkspaceDto } from '@pockymoe/shared';
 import { fetchRelayAccess, fetchThreads, fetchWorkspace, fetchWorkspaces, fetchWorkspaceThreads, relayModeActive } from '../lib/api';
 import { newThreadScope, workspaceShare } from '../lib/shareRules';
-import { currentNewThreadHref, currentRelayDeviceIdFromPath, currentWorkspacesHref, relayDeviceIdFromPath, threadIdFromPath } from '../lib/relayRoutes';
+import { currentRelayDeviceIdFromPath, currentWorkspacesHref, relayDeviceIdFromPath, threadIdFromPath } from '../lib/relayRoutes';
 import { beginOpeningThread, isOpeningThread, threadKeyFromHref } from '../lib/openingThread';
 import { hasPreparedThread } from './threadCaches';
 import { useAppShellNav } from '../components/AppShellNavContext';
+import { useCreateWindows } from '../components/create/CreateWindows';
 import { RecentThreadMenu } from '../components/RecentThreadMenu';
 import { TourLauncherButton } from '../components/onboarding/TourProvider';
 import { useWorkbenchNavigation } from './useWorkbenchNavigation';
@@ -74,7 +75,8 @@ export function ThreadsPage() {
     return () => { active = false; };
   }, [workspaceId, deviceId, retry, hostScope, relayRoute]);
   if (!workspaceId && !hostScope) return <Navigate to={currentWorkspacesHref()} replace />;
-  const createHref = currentNewThreadHref(workspaceId ?? workspace?.id);
+  const { openNewThread } = useCreateWindows();
+  const createThread = () => openNewThread({ deviceId, workspaceId: workspaceId ?? workspace?.id ?? null });
   const navigateThread = (href: string) => {
     const targetKey = threadKeyFromHref(href);
     if (targetKey && isOpeningThread(targetKey)) return;
@@ -93,7 +95,7 @@ export function ThreadsPage() {
         renderThreadMenu: (thread, context) => <RecentThreadMenu thread={thread} context={context} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigateThread} /> })}
       deviceMonitor={hostScope ? null : <TourLauncherButton />}
       settings={!hostScope && (relayModeActive() && showAccountRail ? <RelayUserMenu rail /> : <button aria-label={translate("workbench.openSettings")} onClick={shell?.openSettings}><Settings data-icon="settings" /></button>)}
-      newThread={!loading && !error && canCreate && (!hostScope || workspace) && <Link to={createHref} aria-label={translate("workbench.newThread_02057e")}><Plus data-icon="new-thread" /></Link>}
+      newThread={!loading && !error && canCreate && (!hostScope || workspace) && <button type="button" aria-haspopup="dialog" onClick={createThread} aria-label={translate("workbench.newThread_02057e")}><Plus data-icon="new-thread" /></button>}
       actions={null} threadMenu={null} connection={null} explorer={null} revealExplorer={0}
     >
       {/* On a phone the workbench lists the workspace's threads under this intro,
@@ -103,7 +105,7 @@ export function ThreadsPage() {
           <MessageSquarePlus size={32} className="text-[var(--theme-fg-muted)]" />
           <h1 className="text-xl font-semibold">{workspace?.label ?? translate("workbench.workspace")}</h1>
           <p className="text-sm text-[var(--theme-fg-muted)]">{translate("workbench.yourConversationsInThisWorkspaceWillAppear")}</p>
-          {canCreate && <Link to={createHref} className="relay-button-primary inline-flex items-center gap-2 rounded-lg px-5 py-3 text-sm font-semibold"><Plus size={18} />{translate("workbench.createThread")}</Link>}
+          {canCreate && <button type="button" aria-haspopup="dialog" onClick={createThread} className="relay-button-primary inline-flex items-center gap-2 rounded-lg px-5 py-3 text-sm font-semibold"><Plus size={18} aria-hidden="true" />{translate("workbench.createThread")}</button>}
         </>}
       </div>
     </MatterWorkbench>

@@ -20,6 +20,7 @@ import { prText } from '../components/git/pr/text';
 import { useAppShellNav } from '../components/AppShellNavContext';
 import { RecentThreadMenu } from '../components/RecentThreadMenu';
 import { IndexedDeviceSwitcher } from '../components/DeviceSwitcher';
+import { useCreateWindows } from '../components/create/CreateWindows';
 
 const desktopWidth = () => window.matchMedia('(min-width: 640px)').matches;
 const subscribeWidth = (changed: () => void) => { const media = window.matchMedia('(min-width: 640px)'); media.addEventListener('change', changed); return () => media.removeEventListener('change', changed); };
@@ -39,6 +40,7 @@ export function WorkspacesFrame({ deviceId, children, sharedOnly }: { deviceId: 
   const desktop = useDesktopWorkbench(navigation);
   const surface = useDesktopSurface();
   const shell = useAppShellNav(); const navigate = useNavigate(); const location = useLocation();
+  const { openNewWorkspace } = useCreateWindows();
   const showAccountHub = relayModeActive() && location.pathname.replace(/\/+$/, '') === '/desktop/orgs';
   const navigateThread = (href: string) => {
     const targetKey = threadKeyFromHref(href);
@@ -51,7 +53,7 @@ export function WorkspacesFrame({ deviceId, children, sharedOnly }: { deviceId: 
     navigate(href);
   };
   const actions = <div className="desktop-workspace-actions">
-    {!sharedOnly && <Link to={currentRelayScopedPath('/workspaces/new')}><Plus size={16} aria-hidden />{translate('files.addWorkspace')}</Link>}
+    {!sharedOnly && <button type="button" aria-haspopup="dialog" onClick={() => openNewWorkspace({ deviceId })}><Plus size={16} aria-hidden />{translate('files.addWorkspace')}</button>}
     {!sharedOnly && <Link to={currentRelayScopedPath('/threads/import')}><FileInput size={16} aria-hidden />{translate('files.importSession')}</Link>}
     {!sharedOnly && <Link to={relayScopedPath('/pull-requests', deviceId)}><GitPullRequest size={16} aria-hidden />{prText('title')}</Link>}
     <button onClick={surface?.openMap}><LayoutDashboard size={16} aria-hidden />{translate('workbench.threadMap')}</button>

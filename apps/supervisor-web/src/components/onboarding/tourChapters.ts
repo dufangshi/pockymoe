@@ -139,7 +139,7 @@ const workspaceSteps: TourStep[] = [
     page: 'workspaces',
     title: 'tour.devices.add.title',
     body: 'tour.devices.add.body',
-    targets: [{ selector: labelled('a', 'files.addWorkspace') }],
+    targets: [{ selector: labelled('button', 'files.addWorkspace') }],
     advanceOnClick: true,
   },
   {

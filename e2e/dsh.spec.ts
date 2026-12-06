@@ -39,7 +39,7 @@ test('DSH New Chat, native catalog, toolbox, tools and resume', async ({page, re
   await dialog.getByLabel('Title',{exact:true}).fill('DSH verified creation');
   const submit = dialog.getByRole('button',{name:'New thread',exact:true});
   await expect(submit).toBeInViewport();
-  await expect(dialog.getByRole('heading',{name:'Create New Chat'})).toBeInViewport();
+  await expect(dialog.getByRole('heading',{name:/^new thread$/i})).toBeInViewport();
   // The dialog itself must never scroll out its header or retain a blank bottom.
   expect(await dialog.evaluate(el => el.scrollTop)).toBe(0);
   const box = await dialog.boundingBox();

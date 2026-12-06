@@ -15,11 +15,8 @@ import { relayDeviceIdFromPath } from '../lib/relayRoutes';
 
 import { useAppShellNav } from './AppShellNavContext';
 import { appSettingsSections, useAppSettingsChrome } from './AppShellSettingsDialog';
-import {
-  currentNewThreadHref,
-  currentThreadHref,
-} from '../lib/relayRoutes';
-import { ThreadCreateForm } from '../pages/thread-create/ThreadCreateForm';
+import { currentThreadHref } from '../lib/relayRoutes';
+import { useCreateWindows } from './create/CreateWindows';
 import { appUrl } from '../lib/webBase';
 import { workbenchUrls } from '../lib/workbenchUrls';
 
@@ -27,16 +24,11 @@ type ThreadWorkspaceLayoutProps = ComponentProps<
   typeof SharedThreadWorkspaceLayout
 >;
 
-function buildNewThreadHref(workspaceId?: string | null) {
-  return currentNewThreadHref(workspaceId);
-}
-
 export { ThreadCards };
 
 export function ThreadWorkspaceLayout({
   getThreadHref,
   onOpenThread,
-  getNewThreadHref,
   renderThreadLink,
   onCloseAppNavigation,
   ...props
@@ -51,6 +43,7 @@ export function ThreadWorkspaceLayout({
   const themeMode = props.themeMode ?? shellNav?.themeMode;
   const onThemeModeChange = props.onThemeModeChange ?? shellNav?.setThemeMode;
   const settingsChrome = useAppSettingsChrome();
+  const { openNewThread } = useCreateWindows();
 
   return (
     <SharedThreadWorkspaceLayout
@@ -80,22 +73,8 @@ export function ThreadWorkspaceLayout({
       onOpenThread={
         onOpenThread ?? ((threadId) => navigate(currentThreadHref(threadId)))
       }
-      getNewThreadHref={(workspaceId) => appUrl((getNewThreadHref ?? buildNewThreadHref)(workspaceId))}
-      renderNewThreadDialogContent={
-        props.renderNewThreadDialogContent ??
-        (({ close, closeNavigation, currentWorkspaceId }) => (
-          <ThreadCreateForm
-            variant="dialog"
-            initialWorkspaceId={currentWorkspaceId}
-            onCancel={close}
-            onCreated={(thread) => {
-              close();
-              closeNavigation();
-              navigate(currentThreadHref(thread.id));
-            }}
-          />
-        ))
-      }
+      // The app's one new-thread window, on this page's device (docs/ui-principles.md §1).
+      onOpenNewThread={props.onOpenNewThread ?? (({ workspaceId }) => openNewThread({ workspaceId: workspaceId ?? null }))}
       renderThreadLink={
         renderThreadLink ??
         (({ thread, children, className, onClick }) => (
