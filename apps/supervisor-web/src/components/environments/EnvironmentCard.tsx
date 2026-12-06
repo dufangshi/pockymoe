@@ -11,6 +11,7 @@ import {
   type StandaloneSandboxAction,
 } from '../../lib/environmentApi';
 import { environmentText as t } from '../../lib/environmentI18n';
+import { cancelOffer, offerApi, sandboxFriendErrorText, type SandboxOffer } from '../../lib/sandboxFriend';
 import { environmentError, sandboxResourceActions } from './model';
 import { EnvironmentConfirmation } from './EnvironmentConfirmation';
 import { EnvironmentStateMark, Fact, Tag, limitsText } from './ui';
@@ -46,16 +47,20 @@ export function signInBadgeMounts(mounts: readonly EnvironmentSignInMountDto[]):
 export function SandboxResourceLifecycle({
   sandbox,
   deviceId,
+  offer,
   onUpdate,
   disabledReason,
 }: {
   sandbox: SandboxResourceDto;
   deviceId?: string | null | undefined;
+  offer?: SandboxOffer | null | undefined;
   onUpdate(next: SandboxResourceDto): void;
   disabledReason?: string | undefined;
 }) {
   const { t: tr } = useI18n();
   const [busy, setBusy] = useState<StandaloneSandboxAction | 'delete' | null>(null);
+  // A sandbox waiting for a friend starts when they accept, never before.
+  const waiting = sandbox.friend?.state === 'waiting';
   const [error, setError] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<'rebuild' | 'delete' | null>(null);
   if (sandbox.kind === 'org') return null;
@@ -65,6 +70,8 @@ export function SandboxResourceLifecycle({
     setBusy(action);
     setError(null);
     try {
+      // Deleting a sandbox a friend could still accept withdraws the offer first.
+      if (action === 'delete' && waiting && offer?.status === 'pending') await offerApi.cancel(offer.id).catch(() => {});
       const next = action === 'delete'
         ? await deleteStandaloneSandbox(sandbox.id, deviceId)
         : await actOnStandaloneSandbox(sandbox.id, action, deviceId);
@@ -77,7 +84,7 @@ export function SandboxResourceLifecycle({
     }
   };
 
-  const actions = sandboxResourceActions(sandbox.state);
+  const actions = sandboxResourceActions(sandbox.state).filter(action => !waiting || action === 'delete');
   if (!actions.length) return null;
   return (
     <div className="env-lifecycle">
@@ -177,12 +184,15 @@ export function EnvironmentCard({
   sandbox,
   connection,
   deviceId,
+  offer,
   onUpdate,
   disabledReason,
 }: {
   sandbox: SandboxResourceDto;
   connection?: EnvironmentConnectionDto | undefined;
   deviceId?: string | null | undefined;
+  /** The relay's offer of this sandbox to a friend, when there is one. */
+  offer?: SandboxOffer | null | undefined;
   onUpdate(next: SandboxResourceDto): void;
   disabledReason?: string | undefined;
 }) {
@@ -210,9 +220,13 @@ export function EnvironmentCard({
                 {tr(sandbox.profile === 'locked' ? 'environments.sandbox.badgeLocked' : 'environments.sandbox.badgeStandard')}
               </Tag>
               {sandbox.allowTun && <Tag tone="warning">{tr('environments.sandbox.badgeTun')}</Tag>}
-              <Tag tone={sandbox.relayConfigured ? 'success' : 'neutral'}>
-                {tr(sandbox.relayConfigured ? 'environments.sandbox.badgeRelay' : 'environments.sandbox.badgeLocal')}
-              </Tag>
+              {sandbox.friend ? (
+                <FriendTag sandbox={sandbox} offer={offer} />
+              ) : (
+                <Tag tone={sandbox.relayConfigured ? 'success' : 'neutral'}>
+                  {tr(sandbox.relayConfigured ? 'environments.sandbox.badgeRelay' : 'environments.sandbox.badgeLocal')}
+                </Tag>
+              )}
               {signInBadgeMounts(signIns).map(mount => (
                 <Tag key={`${mount.harness}:${mount.source}`} tone={mount.readOnly ? 'neutral' : 'warning'}>
                   {tr('environments.card.signInBadge', { value1: signInDisplayName(mount.harness) })}
@@ -227,9 +241,13 @@ export function EnvironmentCard({
         </button>
         <EnvironmentStateMark state={sandbox.state} />
         {sandbox.lastError && <ErrorMark message={t('safeError')} detail={sandbox.lastError} announce={false} />}
+        {sandbox.friend?.state === 'waiting' && deviceId && (
+          <WithdrawOffer sandbox={sandbox} deviceId={deviceId} offer={offer} onUpdate={onUpdate} />
+        )}
         <SandboxResourceLifecycle
           sandbox={sandbox}
           deviceId={deviceId}
+          offer={offer}
           onUpdate={onUpdate}
           disabledReason={disabledReason}
         />
@@ -240,5 +258,65 @@ export function EnvironmentCard({
         </div>
       )}
     </article>
+  );
+}
+
+/** Whose device the sandbox becomes: waiting for, declined by, or given to a friend. */
+function FriendTag({ sandbox, offer }: { sandbox: SandboxResourceDto; offer?: SandboxOffer | null | undefined }) {
+  const { t: tr } = useI18n();
+  const friend = sandbox.friend;
+  if (!friend) return null;
+  const name = friend.username;
+  if (friend.state === 'accepted') return <Tag tone="success">{tr('environments.friend.accepted', { value1: name })}</Tag>;
+  if (friend.state === 'waiting' && offer?.status !== 'declined') return <Tag tone="warning">{tr('environments.friend.waiting', { value1: name })}</Tag>;
+  return <Tag tone="neutral">{tr(offer?.status === 'declined' ? 'environments.friend.declined' : 'environments.friend.cancelled', { value1: name })}</Tag>;
+}
+
+/** The owner withdraws a waiting offer; the sandbox stays, local only. */
+function WithdrawOffer({
+  sandbox,
+  deviceId,
+  offer,
+  onUpdate,
+}: {
+  sandbox: SandboxResourceDto;
+  deviceId: string;
+  offer?: SandboxOffer | null | undefined;
+  onUpdate(next: SandboxResourceDto): void;
+}) {
+  const { t: tr } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const withdraw = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const { friend } = await cancelOffer(deviceId, sandbox.id, offer?.status === 'pending' ? offer.id : null);
+      onUpdate({ ...sandbox, friend });
+      setOpen(false);
+    } catch (cause) {
+      setError(sandboxFriendErrorText(cause, environmentError(cause)));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      <button type="button" className="env-button" disabled={busy} onClick={() => { setError(null); setOpen(true); }}>
+        {tr('environments.friend.withdraw')}
+      </button>
+      <EnvironmentConfirmation
+        open={open}
+        title={tr('environments.friend.withdrawTitle', { value1: sandbox.friend?.username ?? '' })}
+        description={tr('environments.friend.withdrawBody')}
+        confirmLabel={tr('environments.friend.withdraw')}
+        busy={busy}
+        busyLabel={t('working')}
+        error={error}
+        onCancel={() => { if (!busy) setOpen(false); }}
+        onConfirm={() => void withdraw()}
+      />
+    </>
   );
 }

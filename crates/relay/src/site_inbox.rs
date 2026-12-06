@@ -158,6 +158,7 @@ fn collect_items(conn: &Connection, user_id: &str) -> Vec<SiteInboxItemDto> {
     collect_org_genesis(conn, user_id, &mut items);
     collect_org_admin_invites(conn, user_id, &now, &read_ids, &mut items);
     collect_sandbox_invites(conn, user_id, &mut items);
+    items.extend(sandbox_offers::inbox_items(conn, user_id));
     collect_project_approvals(conn, user_id, &decisions, &mut items);
     collect_project_approval_declines(conn, user_id, &read_ids, &mut items);
 
@@ -1703,6 +1704,8 @@ async fn mark_device_presence(state: &AppState, items: &mut [SiteInboxItemDto]) 
                     row.insert("deviceConnected".to_string(), json!(connected));
                 }
             }
+        } else if item.kind == "sandbox_offer" {
+            sandbox_offers::mark_presence(&sockets, item);
         } else if item.kind == "sandbox_invite" {
             let online = item
                 .device_id

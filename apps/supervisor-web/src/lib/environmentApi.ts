@@ -102,6 +102,18 @@ export interface SandboxResourceDto {
   diskQuotaSupported: boolean;
   createdAt: string;
   updatedAt: string;
+  /** The account this standalone sandbox was offered to (docs/environments.md, "Joining an account"). */
+  friend?: SandboxFriendDto | null;
+}
+
+export type SandboxFriendState = 'waiting' | 'accepted' | 'cancelled';
+export interface SandboxFriendDto {
+  userId: string;
+  username: string;
+  accountKeyId: string;
+  state: SandboxFriendState;
+  deviceId?: string | null;
+  updatedAt: number;
 }
 
 export interface EnvironmentsDto {
@@ -208,6 +220,8 @@ export interface CreateStandaloneSandboxInput {
   accountKey?: string;
   enrollSecret?: string;
   start?: boolean;
+  /** Offer it to this account; it starts when they accept. */
+  friend?: { userId: string; username: string; accountKeyId: string; accountPublicKey: string };
 }
 
 export type StandaloneSandboxAction = 'start' | 'stop' | 'rebuild';

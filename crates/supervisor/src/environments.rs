@@ -1,5 +1,6 @@
 //! Owner-managed Dokploy connections, budgets, and standalone persistent sandboxes.
 use crate::http::{map_err, ApiErr};
+use crate::sandbox_friends as friends;
 use anyhow::{bail, ensure, Context, Result};
 use axum::{
     extract::{Path, Request, State},
@@ -198,7 +199,13 @@ pub(crate) fn routes() -> Router<Arc<Supervisor>> {
 }
 
 async fn list(State(state): State<Arc<Supervisor>>) -> Result<Json<EnvironmentsDto>, ApiErr> {
-    Ok(Json(state.environments.snapshot().await.map_err(map_err)?))
+    let mut snapshot = state.environments.snapshot().await.map_err(map_err)?;
+    snapshot.sandboxes = snapshot
+        .sandboxes
+        .into_iter()
+        .map(|dto| friends::decorate(&state, dto))
+        .collect();
+    Ok(Json(snapshot))
 }
 
 async fn dokploy_status(
@@ -439,9 +446,10 @@ async fn budget(
 async fn list_sandboxes(
     State(state): State<Arc<Supervisor>>,
 ) -> Result<Json<SandboxResourcesDto>, ApiErr> {
-    Ok(Json(
+    Ok(Json(friends::decorate_all(
+        &state,
         state.environments.sandboxes().snapshot().map_err(map_err)?,
-    ))
+    )))
 }
 
 async fn create_standalone_sandbox(
@@ -453,13 +461,27 @@ async fn create_standalone_sandbox(
         "unsupported_host_environment: Treer host does not provision Dokploy sandboxes",
     )
     .map_err(map_err)?;
-    let created = state
-        .environments
-        .sandboxes()
-        .create_standalone(&input)
-        .await
-        .map_err(map_err)?;
-    Ok(Json(created))
+    Ok(Json(create(&state, &input).await.map_err(map_err)?))
+}
+
+/// Create a standalone sandbox; one offered to a friend records the offer
+/// too, or is removed again so no sandbox waits for an offer that is not kept.
+pub(crate) async fn create(
+    state: &Supervisor,
+    input: &CreateStandaloneSandboxRequest,
+) -> Result<SandboxResourceDto> {
+    if let Some(friend) = &input.friend {
+        friends::validate(friend)?;
+    }
+    let sandboxes = state.environments.sandboxes();
+    let created = sandboxes.create_standalone(input).await?;
+    if let Some(friend) = &input.friend {
+        if let Err(error) = friends::insert(state, &created.id, friend) {
+            let _ = sandboxes.delete(&created.id).await;
+            return Err(error);
+        }
+    }
+    Ok(friends::decorate(state, created))
 }
 
 async fn start_standalone_sandbox(
@@ -468,7 +490,21 @@ async fn start_standalone_sandbox(
 ) -> Result<Json<SandboxResourceDto>, ApiErr> {
     let sandboxes = state.environments.sandboxes();
     sandboxes.standalone(&id).map_err(map_err)?;
-    Ok(Json(sandboxes.start(&id).await.map_err(map_err)?))
+    friends::ensure_startable(&state, &id).map_err(friend_err)?;
+    let started = sandboxes.start(&id).await.map_err(map_err)?;
+    Ok(Json(friends::decorate(&state, started)))
+}
+
+/// `sandbox_waiting_for_friend` keeps its status and code.
+fn friend_err(error: anyhow::Error) -> ApiErr {
+    if error.to_string() != "sandbox_waiting_for_friend" {
+        return map_err(error);
+    }
+    crate::http::err(
+        StatusCode::CONFLICT,
+        "sandbox_waiting_for_friend",
+        "This sandbox starts when the friend accepts it.",
+    )
 }
 
 async fn stop_standalone_sandbox(
@@ -477,7 +513,8 @@ async fn stop_standalone_sandbox(
 ) -> Result<Json<SandboxResourceDto>, ApiErr> {
     let sandboxes = state.environments.sandboxes();
     sandboxes.standalone(&id).map_err(map_err)?;
-    Ok(Json(sandboxes.stop(&id).await.map_err(map_err)?))
+    let stopped = sandboxes.stop(&id).await.map_err(map_err)?;
+    Ok(Json(friends::decorate(&state, stopped)))
 }
 
 async fn rebuild_standalone_sandbox(
@@ -488,7 +525,9 @@ async fn rebuild_standalone_sandbox(
     let req = input.map(|Json(v)| v).unwrap_or_default();
     let sandboxes = state.environments.sandboxes();
     sandboxes.standalone(&id).map_err(map_err)?;
-    Ok(Json(sandboxes.rebuild(&id, &req).await.map_err(map_err)?))
+    friends::ensure_startable(&state, &id).map_err(friend_err)?;
+    let rebuilt = sandboxes.rebuild(&id, &req).await.map_err(map_err)?;
+    Ok(Json(friends::decorate(&state, rebuilt)))
 }
 
 async fn delete_standalone_sandbox(
@@ -497,7 +536,9 @@ async fn delete_standalone_sandbox(
 ) -> Result<Json<SandboxResourceDto>, ApiErr> {
     let sandboxes = state.environments.sandboxes();
     sandboxes.standalone(&id).map_err(map_err)?;
-    Ok(Json(sandboxes.delete(&id).await.map_err(map_err)?))
+    let deleted = sandboxes.delete(&id).await.map_err(map_err)?;
+    friends::forget(&state, &id).map_err(map_err)?;
+    Ok(Json(deleted))
 }
 
 fn decode_route_id(raw: &str) -> Result<String> {
@@ -612,11 +653,11 @@ pub(crate) async fn cli(
             if let Some(start) = input["start"].as_bool() {
                 spec.start = start;
             }
-            let created = sandboxes.create_standalone(&spec).await?;
+            let created = create(state, &spec).await?;
             Ok(json!({ "sandbox": created }))
         }
         "sandboxList" => {
-            let snapshot = sandboxes.snapshot()?;
+            let snapshot = friends::decorate_all(state, sandboxes.snapshot()?);
             Ok(serde_json::to_value(snapshot)?)
         }
         "sandboxStatus" => {
@@ -625,7 +666,7 @@ pub(crate) async fn cli(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(id) = id {
-                let sandbox = sandboxes.get(id)?;
+                let sandbox = friends::decorate(state, sandboxes.get(id)?);
                 Ok(json!({ "sandbox": sandbox }))
             } else {
                 let snapshot = state.environments.snapshot().await?;
@@ -637,12 +678,14 @@ pub(crate) async fn cli(
                 .as_str()
                 .or_else(|| input["sandboxId"].as_str())
                 .context("sandbox id required")?;
-            let sandbox = sandboxes.get(id)?;
+            let sandbox = friends::decorate(state, sandboxes.get(id)?);
             Ok(json!({ "sandbox": sandbox }))
         }
         "sandboxStart" => {
             let id = input["sandboxId"].as_str().context("sandbox id required")?;
             sandboxes.standalone(id)?;
+            friends::ensure_startable(state, id)
+                .context("this sandbox starts when the friend accepts it")?;
             let sandbox = sandboxes.start(id).await?;
             Ok(json!({ "sandbox": sandbox }))
         }
@@ -660,6 +703,8 @@ pub(crate) async fn cli(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             sandboxes.standalone(id)?;
+            friends::ensure_startable(state, id)
+                .context("this sandbox starts when the friend accepts it")?;
             let sandbox = sandboxes
                 .rebuild(id, &RebuildSandboxResourceRequest { image })
                 .await?;
@@ -669,6 +714,7 @@ pub(crate) async fn cli(
             let id = input["sandboxId"].as_str().context("sandbox id required")?;
             sandboxes.standalone(id)?;
             let sandbox = sandboxes.delete(id).await?;
+            friends::forget(state, id)?;
             Ok(json!({ "sandbox": sandbox }))
         }
         other => bail!("unsupported sandbox operation: {other}"),

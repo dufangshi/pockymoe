@@ -269,6 +269,8 @@ impl EnvironmentCommand {
                     account_key,
                     enroll_secret: None,
                     start,
+                    // Offering to a friend needs a signed-in browser (the Web).
+                    friend: None,
                 })?;
                 if let Some(token) = relay_token {
                     spec["relayAgentToken"] = json!(token);

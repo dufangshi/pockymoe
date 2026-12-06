@@ -410,3 +410,16 @@ body:has(.environment-confirmation-focus) > div:has(> [role='dialog'][aria-label
 @media (max-width: 639px) {
   .env-size-toggle { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+/* Whose account a new sandbox joins (CreateSandboxDialog). */
+.env-join-modes { justify-self: start; width: fit-content; max-width: 100%; }
+.env-join .env-mount-status svg { flex: none; }
+.env-disclosure { display: inline-flex; align-items: center; gap: 4px; align-self: flex-start; min-height: 32px; padding: 0; border: 0; background: none; color: var(--theme-fg-muted); font-size: 12px; cursor: pointer; }
+@media (hover: hover) { .env-disclosure:hover { color: var(--theme-fg); } }
+.env-disclosure:focus-visible { outline: 2px solid var(--theme-accent-solid); outline-offset: 2px; border-radius: 4px; }
+.env-disclosure > svg { transition: transform 0.15s ease; }
+.env-disclosure[aria-expanded='true'] > svg { transform: rotate(90deg); }
+@media (prefers-reduced-motion: reduce) { .env-disclosure > svg { transition: none; } }
+.env-join-warning { display: flex; align-items: flex-start; gap: 6px; margin: 4px 0 0; padding: 7px 9px; border: 1px solid color-mix(in oklab, var(--status-warning-fg) 45%, var(--theme-border)); border-radius: 8px; background: color-mix(in oklab, var(--status-warning-fg) 7%, var(--theme-panel)); color: var(--theme-fg-soft); font-size: 12px; line-height: 1.45; }
+.env-join-warning > svg { flex: none; margin-top: 1px; color: var(--status-warning-fg); }
+:root[data-theme-preset='terminal'] .env-join-warning { border-radius: 0; }

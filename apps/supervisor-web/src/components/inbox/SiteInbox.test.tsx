@@ -47,6 +47,14 @@ const mocks = vi.hoisted(() => ({
   approveRelayShare: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ id: 's2', pending: false })),
   safetyCode: vi.fn<(...args: unknown[]) => Promise<string>>(async () => 'VDNZ DB8Z 3HKC'),
   isProtectedSharingDevice: vi.fn<(...args: unknown[]) => Promise<boolean>>(async () => false),
+  acceptOffer: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => 'dev-new'),
+  declineOffer: vi.fn<(...args: unknown[]) => Promise<unknown>>(async () => ({ offer: { status: 'declined' } })),
+}));
+
+vi.mock('../../lib/sandboxFriend', () => ({
+  acceptOffer: (...args: unknown[]) => mocks.acceptOffer(...args),
+  offerApi: { decline: (...args: unknown[]) => mocks.declineOffer(...args) },
+  sandboxFriendErrorText: (_e: unknown, fallback?: string) => fallback ?? 'failed',
 }));
 
 vi.mock('../../lib/api', () => ({
@@ -407,5 +415,55 @@ describe('SiteInboxTrigger & SiteInboxPanel', () => {
     fireEvent.click(await screen.findByTestId('site-inbox-permanent-trigger'));
     const panel = await screen.findByTestId('site-inbox-panel');
     expect(panel.classList.contains('is-sheet')).toBe(true);
+  });
+
+  it('offers a friend\'s sandbox with whose computer runs it, accepts it and declines another', async () => {
+    const offer = (id: string, extra: Record<string, unknown> = {}) => item({
+      id: `sandbox_offer:${id}`,
+      kind: 'sandbox_offer',
+      title: 'Sandbox',
+      actorUsername: 'alice',
+      deviceId: 'host-1',
+      deviceName: 'Studio',
+      resourceLabel: 'dev-box',
+      payload: {
+        offerId: id, direction: 'incoming', sandboxId: 'sbx-1', name: 'dev-box', hostDeviceId: 'host-1', hostDeviceName: 'Studio',
+        creatorUsername: 'alice', creatorAccountKeyId: 'k-alice', cpu: 2, memoryBytes: 4 * 2 ** 30, hostMounts: true, hostOnline: true,
+        ...extra,
+      },
+    });
+    mocks.inbox = {
+      unreadCount: 3,
+      actionableCount: 2,
+      items: [
+        offer('o1'),
+        offer('o2', { hostOnline: false }),
+        item({ id: 'sandbox_offer:o3', kind: 'sandbox_offer', title: 'Sandbox', status: 'declined', actionable: false, unread: false, actorUsername: 'carol', resourceLabel: 'ci-box', payload: { offerId: 'o3', direction: 'outgoing' } }),
+      ],
+    };
+    render(
+      <MemoryRouter>
+        <SiteInboxTrigger mode="permanent" />
+      </MemoryRouter>,
+    );
+    fireEvent.click(await screen.findByTestId('site-inbox-permanent-trigger'));
+    const card = await screen.findByTestId('inbox-item-sandbox_offer:o1');
+    expect(within(card).getByText('alice made sandbox dev-box for you')).toBeInTheDocument();
+    expect(within(card).getByTestId('inbox-sandbox-offer-host')).toHaveTextContent("It runs on alice's computer (Studio), 2 CPU / 4 GiB.");
+    expect(within(card).getByText("It can read some of alice's files or sign-ins.")).toBeInTheDocument();
+    fireEvent.click(within(card).getByRole('button', { name: 'Accept' }));
+    await waitFor(() => expect(mocks.acceptOffer).toHaveBeenCalled());
+    expect(mocks.acceptOffer.mock.calls[0]![0]).toEqual({ offerId: 'o1', name: 'dev-box', sandboxId: 'sbx-1', hostDeviceId: 'host-1', creatorAccountKeyId: 'k-alice' });
+
+    // The owner's computer is offline: nothing can be delivered, so Accept waits.
+    const offline = screen.getByTestId('inbox-item-sandbox_offer:o2');
+    expect(within(offline).getByText("alice's computer is offline. Accept when it is back.")).toBeInTheDocument();
+    expect(within(offline).getByRole('button', { name: 'Accept' })).toBeDisabled();
+    fireEvent.click(within(offline).getByRole('button', { name: 'Decline' }));
+    await waitFor(() => expect(mocks.declineOffer).toHaveBeenCalledWith('o2'));
+
+    // The owner's notice of an answer.
+    fireEvent.click(screen.getByRole('tab', { name: /History/ }));
+    expect(await screen.findByText('carol declined sandbox ci-box')).toBeInTheDocument();
   });
 });

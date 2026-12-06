@@ -88,7 +88,9 @@ fn live_rows(c: &Connection, time: i64) -> Result<Vec<StoredGrant>> {
 /// A recipient account with live access here: a grant recipient (the owner
 /// signed it), else a project member whose access the device verified
 /// (`projects::live_member`), else a sandbox principal of this provisioner
-/// (`sandboxes::live_principal`), which reaches only the sandbox routes.
+/// (`sandboxes::live_principal`), which reaches only the sandbox routes, else
+/// the friend of a waiting sandbox offer (`sandbox_friends::live_principal`),
+/// which reaches only the offer routes.
 /// Registration, principals and revocation pushes all use this union.
 pub(crate) fn live_account(
     c: &Connection,
@@ -101,7 +103,10 @@ pub(crate) fn live_account(
     if let Some(found) = crate::projects::live_member(c, id, time)? {
         return Ok(Some(found));
     }
-    crate::sandboxes::live_principal(c, id, time)
+    if let Some(found) = crate::sandboxes::live_principal(c, id, time)? {
+        return Ok(Some(found));
+    }
+    crate::sandbox_friends::live_principal(c, id, time)
 }
 fn live_grantee(c: &Connection, id: &str, time: i64) -> Result<Option<(PinnedAccount, String)>> {
     for row in live_rows(c, time)? {
@@ -616,6 +621,10 @@ pub(crate) fn authorize_path(
     // needs (docs/sandboxes.md, "On a device").
     if crate::sandboxes::route(path) {
         return crate::sandboxes::authorize(state, p);
+    }
+    // A standalone sandbox offered to this caller (docs/environments.md).
+    if crate::sandbox_friends::route(path) {
+        return crate::sandbox_friends::authorize(state, p);
     }
     // A shell route is authorized through the thread the shell belongs to; a
     // shell of no thread (a harness sign-in) or an unknown one is the owner's.

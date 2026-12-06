@@ -23,6 +23,7 @@ pub(crate) fn can_read(
     use crate::effective_access;
     if effective_access(conn, lineage, user, device, None, None).is_some()
         || crate::sandboxes::provisioner_reader(conn, user, device)
+        || crate::sandbox_offers::reader(conn, user, device)
     {
         return Ok(true);
     }
