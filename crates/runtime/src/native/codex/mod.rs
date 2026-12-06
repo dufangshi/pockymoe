@@ -255,12 +255,11 @@ impl AgentRuntime for CodexRuntime {
     async fn quick_ask(
         &self,
         session_id: &str,
-        cwd: &str,
-        settings: SessionSettings,
-        question: &str,
+        _cwd: &str,
+        _settings: SessionSettings,
+        prompt: &str,
     ) -> Result<crate::actor::QuickAnswer> {
-        self.quick_ask_fork(session_id, cwd, settings, question)
-            .await
+        self.quick_ask_sample(session_id, prompt).await
     }
     fn configure_context_inspection(&self, state: Arc<crate::context_inspection::InspectionState>) {
         *self.inspection.write().unwrap() = Some(state);
@@ -293,7 +292,8 @@ impl AgentRuntime for CodexRuntime {
             .or_else(|| std::env::var("CODEX_COMMAND").ok())
             .unwrap_or_else(|| "codex".into());
         let available = crate::acp::command_available(&command);
-        let caps = self.negotiated_caps(Some("codex"));
+        let mut caps = self.negotiated_caps(Some("codex"));
+        caps.controls.quick_ask = available && self.sample_supported(&command).await;
         Ok(AgentCapabilitySnapshotDto {
             provider: self.provider,
             agent_id: "codex".into(),

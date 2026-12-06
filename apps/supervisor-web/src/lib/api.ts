@@ -88,6 +88,8 @@ import type {
   ThreadForkResultDto,
   SideChatCreatedDto,
   SideChatInput,
+  QuickAskInput,
+  QuickAskResultDto,
   ThreadForkTurnOptionDto,
   WorkspaceFileDto,
   ThreadShellStateDto,
@@ -2137,6 +2139,14 @@ export function fetchSideChats(id: string, deviceId?: string | null) {
 
 export function createSideChat(id: string, input: SideChatInput = {}, deviceId?: string | null) {
   return deviceRequest<SideChatCreatedDto>(deviceId, `api/threads/${id}/side-chats`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+/** One side question answered from the thread's context, outside it (docs/quick-ask.md). */
+export function quickAsk(id: string, input: QuickAskInput, deviceId?: string | null) {
+  return deviceRequest<QuickAskResultDto>(deviceId, `api/threads/${id}/quick-ask`, {
     method: 'POST',
     body: JSON.stringify(input),
   });

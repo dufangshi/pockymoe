@@ -753,6 +753,10 @@ pub struct ControlCaps {
     /// model call; otherwise from the next turn.
     #[serde(default)]
     pub live_model_switch: bool,
+    /// A side question can be answered once from the thread's context without
+    /// entering it (`POST /api/threads/{id}/quick-ask`, docs/quick-ask.md).
+    #[serde(default)]
+    pub quick_ask: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -819,6 +823,7 @@ impl AgentProviderCapabilitiesDto {
                 performance_mode: false,
                 goals: false,
                 live_model_switch: false,
+                quick_ask: false,
             },
             management: ManagementCaps {
                 models: true,

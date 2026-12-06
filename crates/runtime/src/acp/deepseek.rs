@@ -1063,6 +1063,8 @@ pub(super) fn patch_capabilities(
     if features["fork"].as_bool().unwrap_or(false) {
         caps.branching.fork = true;
         caps.branching.fork_at = true;
+        // A quick ask is that fork plus one hidden prompt (`acp/quick_ask.rs`).
+        caps.controls.quick_ask = true;
     }
 }
 
@@ -1481,6 +1483,7 @@ mod tests {
         assert!(!caps.branching.fork && !caps.branching.fork_at);
         patch_capabilities(&mut caps, &json!({"features":{"fork":true}}), &Value::Null);
         assert!(caps.branching.fork && caps.branching.fork_at);
+        assert!(caps.controls.quick_ask);
     }
 
     use super::*;

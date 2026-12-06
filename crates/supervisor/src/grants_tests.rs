@@ -1994,6 +1994,8 @@ async fn side_chats_are_the_owners_and_stay_out_of_thread_listings() {
     for method in ["GET", "POST"] {
         assert!(authorize_path(&state, &grantee, method, "/api/threads/root/side-chats").is_err());
     }
+    // A quick ask is the owner's aside too (docs/quick-ask.md).
+    assert!(authorize_path(&state, &grantee, "POST", "/api/threads/root/quick-ask").is_err());
     let workspace = state
         .create_workspace(pockymoe_protocol::CreateWorkspaceInput {
             abs_path: Some(dir.path().to_string_lossy().into()),

@@ -753,10 +753,9 @@ impl AgentRuntime for ClaudeRuntime {
         session_id: &str,
         cwd: &str,
         settings: SessionSettings,
-        question: &str,
+        prompt: &str,
     ) -> Result<QuickAnswer> {
-        self.quick_ask_fork(session_id, cwd, settings, question)
-            .await
+        self.quick_ask_fork(session_id, cwd, settings, prompt).await
     }
     fn session_loaded(&self, id: &str) -> bool {
         self.sessions.try_lock().ok().is_some_and(|sessions| {
@@ -1518,6 +1517,8 @@ fn caps(commands: &[crate::acp::NegotiatedCommand], fast: bool) -> AgentProvider
     caps.sessions.import_local = true;
     // Live MCP server state from Claude itself (`mcp_status`); ACP has none.
     caps.management.mcp_status = true;
+    // A one-shot unsaved fork beside the session (`quick_ask.rs`).
+    caps.controls.quick_ask = true;
     caps
 }
 

@@ -413,7 +413,7 @@ pub struct SessionSettings {
     pub performance_mode: Option<bool>,
 }
 
-/// One answer of an experimental quick ask (`Supervisor::quick_ask`): what the
+/// One answer of a quick ask (`Supervisor::quick_ask`): what the
 /// harness answered from a session's context and what its requests cost.
 #[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -637,17 +637,23 @@ pub trait AgentRuntime: Send + Sync {
             release_source: false,
         })
     }
-    /// Experimental: answers `question` once from the session's current
-    /// context, without tools and without changing the session, while the
-    /// session may be running a turn (`Supervisor::quick_ask`).
+    /// Answers `prompt` (the wrapped question, `crate::quick_ask::prompt`)
+    /// once from the session's current context, without tools and without
+    /// changing the session, while it may be running a turn
+    /// (docs/quick-ask.md). Offered where `controls.quickAsk` says so.
     async fn quick_ask(
         &self,
         _session_id: &str,
         _cwd: &str,
         _settings: SessionSettings,
-        _question: &str,
+        _prompt: &str,
     ) -> Result<QuickAnswer> {
         anyhow::bail!("unsupported_quick_ask")
+    }
+    /// Removes what the harness stores on disk for a session that belonged
+    /// to one thread alone (a side chat's fork) when that thread is deleted.
+    async fn discard_session_store(&self, _session_id: &str) -> Result<()> {
+        Ok(())
     }
     async fn send_input(&self, _session_id: &str, _turn_id: &str, _prompt: &str) -> Result<()> {
         anyhow::bail!("steering is not supported by this harness");

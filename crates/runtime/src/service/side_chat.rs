@@ -19,6 +19,10 @@ pub struct SideChatInput {
     pub agent_id: Option<String>,
     pub model: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// A quick ask turned into this side chat (docs/quick-ask.md): its
+    /// exchanges, oldest first, become the side chat's first turns.
+    #[serde(default)]
+    pub quick_asks: Vec<crate::quick_ask::QuickExchange>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,7 +95,18 @@ impl Supervisor {
                 }
             }
         };
-        let instruction = side_instruction(&parent);
+        let mut quick_asks: Vec<_> = input
+            .quick_asks
+            .iter()
+            .filter(|e| !e.question.trim().is_empty())
+            .cloned()
+            .collect();
+        quick_asks.drain(
+            ..quick_asks
+                .len()
+                .saturating_sub(crate::quick_ask::MAX_HISTORY),
+        );
+        let instruction = side_instruction(&parent, &quick_asks);
         let title = SIDE_TITLE;
         self.db.with(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -105,6 +120,7 @@ impl Supervisor {
                 "INSERT OR REPLACE INTO kv(key,value) VALUES(?1,?2)",
                 params![format!("cli:role:{}", thread.id), instruction],
             )?;
+            record_quick_asks(&tx, &thread, &quick_asks)?;
             tx.commit()?;
             Ok(())
         })?;
@@ -154,6 +170,27 @@ impl Supervisor {
             self.apply_loaded_flag(thread);
         }
         Ok(rows)
+    }
+
+    /// A deleted side chat's session belonged to it alone: remove what the
+    /// harness keeps of it on disk (DSH keeps every fork until removed).
+    pub(crate) async fn discard_side_chat_store(&self, thread: &ThreadDto) {
+        if thread.side_of_thread_id.is_none() {
+            return;
+        }
+        let Some(session) = thread
+            .provider_session_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Ok(runtime) = self.runtime(thread.provider) else {
+            return;
+        };
+        if let Err(error) = runtime.discard_session_store(session).await {
+            tracing::warn!(%error, thread = thread.id, "side chat's harness session was not removed");
+        }
     }
 
     /// The ids of a thread's side chats, for deleting them with it.
@@ -261,7 +298,64 @@ pub(super) fn question_title(prompt: &str) -> String {
 /// What the side chat's harness reads before its first prompt, like Codex's
 /// side-conversation instruction: answer, explore lightly, leave the work to
 /// the thread it came from. Never shown as the person's words.
-fn side_instruction(parent: &ThreadDto) -> String {
+/// The quick-ask exchanges as finished turns of the side chat, after the
+/// turns it knows from its thread.
+fn record_quick_asks(
+    conn: &Connection,
+    thread: &ThreadDto,
+    exchanges: &[crate::quick_ask::QuickExchange],
+) -> Result<()> {
+    let now = now_rfc3339();
+    let mut ordinal: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(ordinal),0) FROM thread_turns WHERE thread_id=?1",
+        [&thread.id],
+        |row| row.get(0),
+    )?;
+    for exchange in exchanges {
+        ordinal += 1;
+        let turn = Uuid::new_v4().to_string();
+        conn.execute(
+            "INSERT INTO thread_turns(id, thread_id, status, model, reasoning_effort, display_prompt, started_at, completed_at, ordinal)
+             VALUES (?1,?2,'completed',?3,?4,?5,?6,?6,?7)",
+            params![turn, thread.id, thread.model, thread.reasoning_effort, exchange.question.trim(), now, ordinal],
+        )?;
+        conn.execute(
+            "UPDATE thread_turns SET provider=?2,agent_id=?3 WHERE id=?1",
+            params![turn, thread.provider.as_str(), thread.agent_id],
+        )?;
+        upsert_legacy_turn_metadata(
+            conn,
+            &thread.id,
+            &turn,
+            thread.model.as_deref(),
+            thread.reasoning_effort.as_deref(),
+            Some(exchange.question.trim()),
+            Some(&now),
+            &now,
+        )?;
+        for (kind, text) in [
+            ("userMessage", &exchange.question),
+            ("agentMessage", &exchange.answer),
+        ] {
+            let item = Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO thread_history_items(id, thread_id, turn_id, item_id, item_json, created_at, updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?6)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    thread.id,
+                    turn,
+                    item,
+                    json!({"id":item,"kind":kind,"text":text.trim(),"status":"completed","sourceTurnId":turn}).to_string(),
+                    now
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn side_instruction(parent: &ThreadDto, quick_asks: &[crate::quick_ask::QuickExchange]) -> String {
     let title: String = parent
         .title
         .chars()
@@ -272,7 +366,26 @@ fn side_instruction(parent: &ThreadDto) -> String {
         "{SIDE_INSTRUCTION_START}\nThis is a side conversation forked from the thread \"{title}\" ({id}) so the person can ask about it. You are not that thread: its work continues there without you. Answer, and explore only lightly (read files, search, run short read-only commands). Do not change files, commit, push, or start long-running work unless the person explicitly asks for it here.",
         title = title.trim(),
         id = parent.id,
-    )
+    ) + &carried(quick_asks)
+}
+
+/// The quick-ask exchanges the side chat continues, for the harness: its
+/// session holds only the thread's turns.
+fn carried(quick_asks: &[crate::quick_ask::QuickExchange]) -> String {
+    if quick_asks.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from(
+        "\n\nBefore this side chat the person asked these quick side questions about the thread (shown as its first turns here):",
+    );
+    for exchange in quick_asks {
+        text.push_str(&format!(
+            "\n\n<side-question>\n{}\n</side-question>\n<side-answer>\n{}\n</side-answer>",
+            exchange.question.trim(),
+            exchange.answer.trim()
+        ));
+    }
+    text
 }
 
 #[cfg(test)]
@@ -398,6 +511,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_quick_ask_becomes_a_side_chat_that_shows_and_knows_its_exchanges() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = supervisor_for(dir.path(), Provider::Claude);
+        let id = parent(&s, dir.path()).await;
+        ask(&s, &id, "first").await;
+        let exchange = |q: &str, a: &str| crate::quick_ask::QuickExchange {
+            question: q.into(),
+            answer: a.into(),
+        };
+        let created = s
+            .create_side_chat(
+                &id,
+                SideChatInput {
+                    quick_asks: vec![exchange("Which codeword?", "MAPLE38"), exchange("  ", "")],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let side = created.thread.id;
+        let detail = s.get_thread_detail(&side, None).await.unwrap();
+        assert_eq!(detail.turns.len(), 2);
+        let texts: Vec<_> = detail.turns[1]
+            .items
+            .iter()
+            .map(|item| (item.kind.to_string(), item.text.clone()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("userMessage".to_string(), "Which codeword?".to_string()),
+                ("agentMessage".to_string(), "MAPLE38".to_string())
+            ]
+        );
+        ask(&s, &side, "and why?").await;
+        let prompts = crate::fake::model_prompts(&side);
+        assert!(prompts[0].contains("<side-question>\nWhich codeword?\n</side-question>"));
+        assert!(prompts[0].ends_with("and why?"));
+        assert_eq!(s.get_thread_detail(&id, None).await.unwrap().turns.len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_running_thread_is_forked_at_its_finished_turns() {
         let dir = tempfile::tempdir().unwrap();
         let s = supervisor_for(dir.path(), Provider::Claude);
@@ -452,11 +607,11 @@ mod tests {
             "lastTurnCompletedAt": null
         }))
         .unwrap();
-        let text = side_instruction(&parent);
+        let text = side_instruction(&parent, &[]);
         assert!(text.starts_with(SIDE_INSTRUCTION_START));
         assert!(text.contains("\"Fixlogin\" (p-1)"));
         assert!(!text.contains("\n\n"));
         parent.title = "x".repeat(500);
-        assert!(side_instruction(&parent).len() < 600);
+        assert!(side_instruction(&parent, &[]).len() < 600);
     }
 }

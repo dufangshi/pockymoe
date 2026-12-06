@@ -472,10 +472,15 @@ impl AgentRuntime for ProtocolRouter {
         session_id: &str,
         cwd: &str,
         settings: SessionSettings,
-        question: &str,
+        prompt: &str,
     ) -> Result<crate::actor::QuickAnswer> {
         self.session(session_id)
-            .quick_ask(session_id, cwd, settings, question)
+            .quick_ask(session_id, cwd, settings, prompt)
+            .await
+    }
+    async fn discard_session_store(&self, session_id: &str) -> Result<()> {
+        self.session(session_id)
+            .discard_session_store(session_id)
             .await
     }
     async fn send_input(&self, session_id: &str, turn_id: &str, prompt: &str) -> Result<()> {

@@ -1,0 +1,315 @@
+/* Quick ask (docs/quick-ask.md): a compact panel beside the conversation on a
+   desktop, a bottom sheet on a phone (ui-principles §4). Theme tokens only. */
+.quick-ask-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 109;
+  background: rgb(0 0 0 / 38%);
+  backdrop-filter: blur(3px);
+}
+
+.quick-ask-panel {
+  position: fixed;
+  z-index: 110;
+  display: flex;
+  flex-direction: column;
+  width: min(400px, calc(100vw - 24px));
+  max-height: min(560px, calc(100vh - 24px));
+  border: 1px solid var(--theme-border-strong);
+  border-radius: 12px;
+  background: var(--theme-panel);
+  color: var(--theme-fg);
+  box-shadow: var(--theme-shadow, 0 18px 44px rgb(0 0 0 / 24%));
+  overflow: hidden;
+}
+
+.quick-ask-panel.is-sheet {
+  left: 0;
+  right: 0;
+  bottom: var(--sheet-bottom, 0px);
+  width: 100%;
+  max-width: 100%;
+  max-height: min(84dvh, calc(var(--sheet-height, 100dvh) - 24px));
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  border-radius: 16px 16px 0 0;
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.quick-ask-grabber {
+  flex: none;
+  width: 36px;
+  height: 4px;
+  margin: 8px auto 2px;
+  border-radius: 999px;
+  background: var(--theme-border-strong);
+}
+
+.quick-ask-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 10px 8px 14px;
+  border-bottom: 1px solid var(--theme-border);
+  flex: none;
+  color: var(--theme-fg-soft);
+}
+
+.quick-ask-heading {
+  flex: 1;
+  min-width: 0;
+}
+
+.quick-ask-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--theme-fg);
+}
+
+.quick-ask-note {
+  margin: 1px 0 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--theme-fg-muted);
+}
+
+.quick-ask-icon-btn {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--theme-fg-soft);
+  cursor: pointer;
+}
+
+.quick-ask-icon-btn.is-small {
+  width: 26px;
+  height: 26px;
+}
+
+/* The touch target reaches 40px without growing the button (§10). */
+.quick-ask-icon-btn::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+}
+
+.quick-ask-icon-btn:active {
+  background: var(--theme-hover);
+  color: var(--theme-fg);
+}
+
+@media (hover: hover) {
+  .quick-ask-icon-btn:hover {
+    background: var(--theme-hover);
+    color: var(--theme-fg);
+  }
+}
+
+.quick-ask-icon-btn:focus-visible,
+.quick-ask-send:focus-visible,
+.quick-ask-secondary:focus-visible {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: 2px;
+}
+
+.quick-ask-log {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-height: 0;
+  padding: 12px 14px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.quick-ask-exchange {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.quick-ask-question {
+  align-self: flex-end;
+  max-width: 88%;
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(--theme-accent-soft, var(--theme-hover));
+  color: var(--theme-fg);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.quick-ask-question p {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.quick-ask-quoted,
+.quick-ask-quote-chip blockquote {
+  margin: 0 0 4px;
+  padding-left: 8px;
+  border-left: 2px solid var(--theme-border-strong);
+  color: var(--theme-fg-muted);
+  font-size: 12px;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
+.quick-ask-answer {
+  position: relative;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--theme-fg);
+  overflow-wrap: anywhere;
+}
+
+.quick-ask-answer .pr-body > :first-child {
+  margin-top: 0;
+}
+
+.quick-ask-answer .pr-body > :last-child {
+  margin-bottom: 0;
+}
+
+.quick-ask-copy {
+  margin-top: 2px;
+}
+
+.quick-ask-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--theme-fg-muted);
+}
+
+.quick-ask-form {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--theme-border);
+}
+
+.quick-ask-quote-chip {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.quick-ask-quote-chip blockquote {
+  flex: 1;
+  min-width: 0;
+  margin: 3px 0 0;
+}
+
+.quick-ask-input {
+  width: 100%;
+  min-height: 44px;
+  max-height: 140px;
+  padding: 8px 10px;
+  border: 1px solid var(--theme-border-strong);
+  border-radius: 8px;
+  background: var(--theme-input, var(--theme-bg));
+  color: var(--theme-fg);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.quick-ask-input:focus {
+  outline: 2px solid var(--theme-accent-solid);
+  outline-offset: -1px;
+}
+
+.quick-ask-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.quick-ask-send,
+.quick-ask-secondary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.quick-ask-send {
+  border: 0;
+  background: var(--theme-accent-solid);
+  color: var(--theme-accent-fg, #fff);
+}
+
+.quick-ask-secondary {
+  margin-right: auto;
+  border: 1px solid var(--theme-border-strong);
+  background: transparent;
+  color: var(--theme-fg);
+}
+
+.quick-ask-send:disabled,
+.quick-ask-secondary:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.quick-ask-send:not(:disabled):active,
+.quick-ask-secondary:not(:disabled):active {
+  filter: brightness(0.94);
+}
+
+@media (hover: hover) {
+  .quick-ask-secondary:not(:disabled):hover {
+    background: var(--theme-hover);
+  }
+}
+
+@media (max-width: 639px) {
+  .quick-ask-icon-btn {
+    width: 40px;
+    height: 40px;
+  }
+
+  .quick-ask-icon-btn::after {
+    inset: 0;
+  }
+
+  .quick-ask-send,
+  .quick-ask-secondary {
+    min-height: 44px;
+  }
+
+  .quick-ask-input {
+    font-size: 16px; /* iOS zooms into smaller fields */
+  }
+}
+
+/* Terminal draws square edges (theme packs change appearance only). */
+:root[data-theme-preset='terminal'] :is(.quick-ask-panel, .quick-ask-question, .quick-ask-input, .quick-ask-send, .quick-ask-secondary, .quick-ask-icon-btn) {
+  border-radius: 0;
+}

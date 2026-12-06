@@ -1,5 +1,5 @@
-//! Experimental quick ask (Claude Code's `/btw`): one answer from a session's
-//! context in a short-lived process beside it.
+//! Quick ask (docs/quick-ask.md, Claude Code's `/btw`): one answer from a
+//! session's context in a short-lived process beside it.
 //!
 //! The process is the session's own command line (`launch_args`) resumed as an
 //! unsaved fork (`--fork-session --no-session-persistence`), so its request has
@@ -19,7 +19,7 @@ impl ClaudeRuntime {
         session_id: &str,
         cwd: &str,
         settings: SessionSettings,
-        question: &str,
+        prompt: &str,
     ) -> Result<QuickAnswer> {
         let parent = raw_id(session_id)?;
         let fork = uuid::Uuid::new_v4().to_string();
@@ -27,7 +27,7 @@ impl ClaudeRuntime {
         args.extend(["--no-session-persistence", "--max-turns", "1"].map(String::from));
         let process = Process::spawn(&self.command, cwd, &args, clean).await?;
         let answer =
-            tokio::time::timeout(std::time::Duration::from_secs(300), ask(&process, question))
+            tokio::time::timeout(std::time::Duration::from_secs(300), ask(&process, prompt))
                 .await
                 .unwrap_or_else(|_| {
                     Err(anyhow::anyhow!(
@@ -39,16 +39,18 @@ impl ClaudeRuntime {
     }
 }
 
-async fn ask(process: &Process, question: &str) -> Result<QuickAnswer> {
+async fn ask(process: &Process, prompt: &str) -> Result<QuickAnswer> {
     process
         .request(json!({"subtype":"initialize",
             "hooks":{"PreToolUse":[{"matcher":"*","hookCallbackIds":[DENY_HOOK]}]},
             "sdkMcpServers":[],"agents":{},"forwardSubagentText":false}))
         .await?;
     process
-        .write(json!({"type":"user","uuid":uuid::Uuid::new_v4().to_string(),"session_id":"",
+        .write(
+            json!({"type":"user","uuid":uuid::Uuid::new_v4().to_string(),"session_id":"",
             "parent_tool_use_id":null,
-            "message":{"role":"user","content":[{"type":"text","text":crate::quick_ask::wrap(question)}]}}))
+            "message":{"role":"user","content":[{"type":"text","text":prompt}]}}),
+        )
         .await?;
     let mut events = process.events.lock().await;
     let mut answer = QuickAnswer {

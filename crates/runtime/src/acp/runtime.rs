@@ -123,6 +123,9 @@ enum TurnOutcome {
     Failed(anyhow::Error),
 }
 
+#[path = "runtime_quick_ask.rs"]
+mod quick_ask;
+
 struct LiveSession {
     process: Arc<AcpProcess>,
     codex_bridge: Option<Arc<super::codex_bridge::CodexBridge>>,
@@ -1859,6 +1862,41 @@ impl AcpRuntime {
 
 #[async_trait]
 impl AgentRuntime for AcpRuntime {
+    async fn quick_ask(
+        &self,
+        session_id: &str,
+        cwd: &str,
+        settings: SessionSettings,
+        prompt: &str,
+    ) -> Result<crate::actor::QuickAnswer> {
+        ensure!(
+            session_id.starts_with("deepseek::"),
+            "unsupported_quick_ask: this harness has no quick ask"
+        );
+        self.dsh_quick_ask(session_id, cwd, settings, prompt).await
+    }
+    async fn discard_session_store(&self, session_id: &str) -> Result<()> {
+        // DSH keeps every session, forks included, until something removes it.
+        let Some(raw) = session_id.strip_prefix("deepseek::") else {
+            return Ok(());
+        };
+        ensure!(
+            !self
+                .inner
+                .sessions
+                .lock()
+                .await
+                .iter()
+                .any(|(key, live)| session_ids_match(key, session_id)
+                    || session_ids_match(&live.session_id, raw)),
+            "conflict: the DSH session is still loaded"
+        );
+        for dir in quick_ask::dsh_session_dirs(raw) {
+            std::fs::remove_dir_all(&dir)
+                .with_context(|| format!("remove DSH session {}", dir.display()))?;
+        }
+        Ok(())
+    }
     /// ACP adapters run in a person's profile on Linux. Elsewhere harness
     /// credentials may live in the OS keychain, which profiles share (macOS
     /// Claude Code), so profile threads stay `profile_launch_unavailable`.

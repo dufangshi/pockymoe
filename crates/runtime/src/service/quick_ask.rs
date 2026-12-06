@@ -1,10 +1,10 @@
-//! Experimental quick ask (`POST /api/threads/{id}/quick-ask`): a side question
-//! answered once from a thread's current context, without tools, while the
-//! thread may be running. Nothing is written to the thread, its turns or its
-//! harness session; the answer and its token usage are returned
-//! (`crate::quick_ask`, docs/quick-ask.md).
+//! Quick ask (`POST /api/threads/{id}/quick-ask`, docs/quick-ask.md): a side
+//! question answered once from a thread's current context, without tools,
+//! while the thread may be running. Nothing is written to the thread, its
+//! turns or its harness session; the answer and its token usage are returned.
 
 use super::*;
+use crate::quick_ask::QuickExchange;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub struct QuickAskInput {
     pub question: String,
+    /// This aside's earlier exchanges, oldest first; the latest
+    /// `quick_ask::MAX_HISTORY` are replayed after the thread's context.
+    #[serde(default)]
+    pub history: Vec<QuickExchange>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -42,9 +46,11 @@ impl Supervisor {
             .context("unsupported_quick_ask: the thread has no working directory")?;
         let runtime = self.runtime(thread.provider)?.clone();
         let started = std::time::Instant::now();
-        // Codex samples the loaded session itself, so its prompt (tools
-        // included) is the session's own; load it as a turn would.
-        let session = if thread.agent_key().as_deref() == Some("codex")
+        let agent = thread.agent_key();
+        // Codex samples its loaded session and DSH forks through the loaded
+        // session's bridge: load them as a turn would. Claude reads the
+        // session's file in a process of its own.
+        let session = if matches!(agent.as_deref(), Some("codex" | "deepseek"))
             && !runtime.session_loaded(&session)
         {
             self.resume_thread_session(&thread, &session, Some(&cwd), HarnessLoadReason::Turn)
@@ -52,15 +58,25 @@ impl Supervisor {
         } else {
             session
         };
+        let offered = runtime
+            .session_capabilities(thread.agent_id.as_deref(), &session)
+            .await?
+            .effective_capabilities
+            .is_some_and(|caps| caps.controls.quick_ask);
+        ensure!(
+            offered,
+            "unsupported_quick_ask: this thread's harness has no quick ask"
+        );
+        let prompt = crate::quick_ask::prompt(question, &input.history);
         let answer = self
             .with_thread_profile(
                 Some(&thread.id),
-                runtime.quick_ask(&session, &cwd, thread_session_settings(&thread), question),
+                runtime.quick_ask(&session, &cwd, thread_session_settings(&thread), &prompt),
             )
             .await?;
         Ok(QuickAskResult {
             answer,
-            agent_id: thread.agent_key(),
+            agent_id: agent,
             model: thread.model.clone(),
             parent_running: thread.status == "running",
             seconds: (started.elapsed().as_secs_f64() * 100.0).round() / 100.0,
