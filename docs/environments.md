@@ -251,7 +251,7 @@ sections: the friend's agents could read any that are added back.
 1. The host records the sandbox stopped with `friend: {userId, username,
    accountKeyId, accountPublicKey}` (`POST /api/sandboxes`, no Relay fields and
    no `start`; the key ID must be the key's hash). The offer lives in the
-   device database (`sandbox_friend_offers`, migration 37) and appears in
+   device database (`sandbox_friend_offers`, migration 38) and appears in
    responses as `friend: {userId, username, accountKeyId, state, deviceId,
    updatedAt}`, `state` `waiting`, `accepted` or `cancelled`. While it waits,
    start and rebuild answer `409 sandbox_waiting_for_friend` (also
