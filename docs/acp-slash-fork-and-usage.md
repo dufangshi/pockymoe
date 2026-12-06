@@ -97,6 +97,17 @@ icon is hidden while the thread runs, for shared users who cannot control the
 thread, and in host-scoped views. These forks share the workspace directory, as native conversation
 forks do; they do not create a Git worktree.
 
+## Side chats
+
+A [side chat](side-chats.md) is a fork made beside a thread, also while it runs.
+`Supervisor::fork_thread_snapshot` with `while_running` forks a running thread
+at its last finished turn without stopping it: native Codex forks through its
+app-server and rolls the copy back past the turn in progress; native Claude
+forks at that turn's last reply in a new process (`--fork-session
+--resume-session-at`), which reads a finished prefix of the session file, so it
+does not wait for the turn's operation lock. An ACP session refuses while a turn
+runs, and the side chat then hands the conversation over as text.
+
 ## Grok token costs
 
 Grok reports live response usage through `_x.ai/session_notification`; saved

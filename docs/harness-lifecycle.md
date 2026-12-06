@@ -108,7 +108,9 @@ shared caller gets 409 when the process also serves a thread it could not
 release itself.
 Deleting a top-level thread stops its running turn and releases it (`deleted`);
 closing an agent thread releases it (`closed`); deleting a child thread
-releases it as before. Delete and close end only that thread's session when it
+releases it as before. Deleting a thread also deletes and releases its
+[side chats](side-chats.md) (`deleted`); a side chat is otherwise an ordinary
+thread and is released when idle like one. Delete and close end only that thread's session when it
 shares a process. The CLI's `thread close` and `thread delete` first refuse a
 thread whose process tree serves an enabled web preview, unless told to end it
 ([port previews](port-previews.md#the-service-behind-a-mapping)); the Web's

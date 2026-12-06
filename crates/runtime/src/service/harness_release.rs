@@ -1312,6 +1312,15 @@ impl Supervisor {
     /// Delete a top-level thread and end its harness.
     pub async fn delete_thread_releasing(&self, id: &str) -> Result<()> {
         self.host_before_delete(id)?;
+        // Its side chats go with it (docs/side-chats.md).
+        for side in self.side_chat_ids(id)? {
+            self.host_before_delete(&side)?;
+            if let Ok(thread) = self.get_thread(&side) {
+                self.release_for_removal(&thread, ReleaseReason::Deleted)
+                    .await;
+            }
+            self.delete_thread_record(&side)?;
+        }
         if let Ok(thread) = self.get_thread(id) {
             self.release_for_removal(&thread, ReleaseReason::Deleted)
                 .await;

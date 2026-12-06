@@ -1986,3 +1986,84 @@ async fn own_profile_grants_are_version_two_with_the_profile_shape() {
             .own_profile
     );
 }
+
+#[tokio::test]
+async fn side_chats_are_the_owners_and_stay_out_of_thread_listings() {
+    let (dir, state, owner, _grant, _cert, _key, grantee) = fixture().await;
+    assert!(authorize_path(&state, &grantee, "GET", "/api/threads/root").is_ok());
+    for method in ["GET", "POST"] {
+        assert!(authorize_path(&state, &grantee, method, "/api/threads/root/side-chats").is_err());
+    }
+    let workspace = state
+        .create_workspace(pockymoe_protocol::CreateWorkspaceInput {
+            abs_path: Some(dir.path().to_string_lossy().into()),
+            git_url: None,
+            label: None,
+        })
+        .unwrap();
+    let thread = state
+        .create_thread(pockymoe_protocol::CreateThreadInput {
+            workspace_id: workspace.id.clone(),
+            title: Some("Main".into()),
+            provider: None,
+            agent_id: None,
+            model: "ios-e2e-stream".into(),
+            reasoning_effort: None,
+            approval_mode: "yolo".into(),
+            parent_thread_id: None,
+        })
+        .await
+        .unwrap();
+    let owner_get = |path: String| {
+        let state = state.clone();
+        let owner = owner.clone();
+        async move {
+            request(
+                &state,
+                Some(&owner),
+                &crate::owner_trust::tests::session_key(),
+                "GET",
+                &path,
+                Value::Null,
+            )
+            .await
+        }
+    };
+    let (status, created) = request(
+        &state,
+        Some(&owner),
+        &crate::owner_trust::tests::session_key(),
+        "POST",
+        &format!("/api/threads/{}/side-chats", thread.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let side = created["thread"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(created["thread"]["sideOfThreadId"], thread.id.as_str());
+    for path in [
+        "/api/threads?includeAgentThreads=true".to_string(),
+        "/api/threads".to_string(),
+        format!(
+            "/api/workspaces/{}/threads?includeAgentThreads=true",
+            workspace.id
+        ),
+    ] {
+        let (status, listed) = owner_get(path.clone()).await;
+        assert_eq!(status, 200, "{path}: {listed}");
+        let ids: Vec<&str> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["id"].as_str())
+            .collect();
+        assert!(
+            ids.contains(&thread.id.as_str()) && !ids.contains(&side.as_str()),
+            "{path}"
+        );
+    }
+    let (_, listed) = owner_get(format!("/api/threads/{}/side-chats", thread.id)).await;
+    assert_eq!(listed[0]["id"], side.as_str());
+    let (_, main) = owner_get(format!("/api/threads/{}", thread.id)).await;
+    assert_eq!(main["thread"]["sideChatCount"], 1, "{main}");
+}

@@ -1,0 +1,19 @@
+/* Side chats (docs/side-chats.md): the thread bar's menu reuses the split
+   picker's popover and rows; the split shows a side chat like any reference. */
+.side-chats-trigger { position: relative; gap: 3px; width: auto; min-width: 30px; padding: 0 6px; }
+.side-chats-count { font-size: 11px; font-variant-numeric: tabular-nums; line-height: 1; }
+.side-chats-menu .side-chats-row { display: flex; align-items: center; gap: 2px; }
+.side-chats-menu .side-chats-row > .workbench-thread-picker-row { flex: 1; min-width: 0; }
+.side-chats-menu .side-chats-delete { display: flex; flex: 0 0 auto; align-items: center; justify-content: center; width: 32px; height: 32px; border-radius: 7px; color: var(--theme-fg-muted); }
+.side-chats-menu .side-chats-delete:disabled { opacity: .4; cursor: default; }
+.side-chats-menu .side-chats-delete:not(:disabled):active { background: var(--theme-hover); color: var(--theme-danger, #d1555f); }
+@media (hover: hover) {
+  .side-chats-menu .side-chats-delete:not(:disabled):hover { background: var(--theme-hover); color: var(--theme-danger, #d1555f); }
+}
+.side-chats-menu > .workbench-thread-picker-row { margin: 5px 6px 0; width: auto; }
+.side-chat-opening { display: flex; flex: 1; align-items: center; justify-content: center; gap: 7px; min-height: 120px; padding: 24px; color: var(--theme-fg-muted); font-size: 12px; }
+.workbench-reference-note { flex-shrink: 0; margin: 0; padding: 6px 14px; border-bottom: 1px solid var(--theme-border); color: var(--theme-fg-muted); font-size: 11px; line-height: 1.5; }
+@media (max-width: 639px) {
+  .side-chats-trigger { min-width: 34px; }
+  .side-chats-menu .side-chats-delete { width: 40px; height: 40px; }
+}

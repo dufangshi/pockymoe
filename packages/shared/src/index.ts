@@ -1203,6 +1203,10 @@ export interface ThreadDto {
   createdByThreadId?: string | null;
   /** The person whose own profile (sign-ins, git identity, keys) the thread runs with; absent for the owner's. */
   profileUserId?: string | null;
+  /** On a side chat: the thread it was forked beside. Listed under that thread, never on its own. */
+  sideOfThreadId?: string | null;
+  /** How many side chats this thread has; absent when none. */
+  sideChatCount?: number | null;
 }
 
 /** A thread's turns (all time), the time they ran in all and since `since`, and its latest prompt. */
@@ -2030,6 +2034,21 @@ export interface ThreadForkTurnOptionDto {
 export interface ForkThreadInput {
   mode: 'latest' | 'turn';
   turnId?: string;
+}
+
+/** `POST /api/threads/:id/side-chats`; every field defaults to the parent's harness and model. */
+export interface SideChatInput {
+  agentId?: string;
+  model?: string;
+  reasoningEffort?: string;
+}
+
+export interface SideChatCreatedDto {
+  thread: ThreadDto;
+  /** `fork`: the harness forked its own session; `handoff`: the saved conversation, as text. */
+  context: 'fork' | 'handoff';
+  /** The parent's turns it knows: those finished when it was asked. */
+  turns: number;
 }
 
 export interface ThreadForkResultDto {

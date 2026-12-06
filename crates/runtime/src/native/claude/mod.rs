@@ -1426,7 +1426,6 @@ impl AgentRuntime for ClaudeRuntime {
     }
     async fn fork_session_at(&self, id: &str, point: &ForkPoint) -> Result<ForkResult> {
         let s = self.session(id).await?;
-        let _op = s.operation.try_lock().map_err(|_| TurnRunning)?;
         let original_at = point.reply.as_ref().and_then(|r| r.message_id.as_deref());
         let resolved_at =
             original_at.map(|at| resolve_fork_uuid(id, at).unwrap_or_else(|| at.into()));
@@ -1435,6 +1434,14 @@ impl AgentRuntime for ClaudeRuntime {
             point.rollback_count == 0 || at.is_some(),
             "Claude fork at a prior turn requires the native message UUID"
         );
+        // A fork at an earlier reply reads a finished prefix of the session's
+        // file in a new process, so it may run beside a turn (a side chat of a
+        // running thread); a fork of the latest state waits for none.
+        let _op = if point.rollback_count > 0 {
+            None
+        } else {
+            Some(s.operation.try_lock().map_err(|_| TurnRunning)?)
+        };
         let new = format!("claude::{}", uuid::Uuid::new_v4());
         let settings = s.settings.lock().await.clone();
         let session = self
