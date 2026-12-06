@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { ErrorMark, PathChip } from '@pockymoe/thread-ui';
 import { useI18n } from '@pockymoe/thread-ui/i18n';
@@ -50,12 +50,15 @@ export function SandboxResourceLifecycle({
   offer,
   onUpdate,
   disabledReason,
+  leading,
 }: {
   sandbox: SandboxResourceDto;
   deviceId?: string | null | undefined;
   offer?: SandboxOffer | null | undefined;
   onUpdate(next: SandboxResourceDto): void;
   disabledReason?: string | undefined;
+  /** An action shown first in the same group (Withdraw for a waiting offer). */
+  leading?: ReactNode;
 }) {
   const { t: tr } = useI18n();
   const [busy, setBusy] = useState<StandaloneSandboxAction | 'delete' | null>(null);
@@ -88,6 +91,7 @@ export function SandboxResourceLifecycle({
   if (!actions.length) return null;
   return (
     <div className="env-lifecycle">
+      {leading}
       {actions.map(action => (
         <button
           key={action}
@@ -241,15 +245,15 @@ export function EnvironmentCard({
         </button>
         <EnvironmentStateMark state={sandbox.state} />
         {sandbox.lastError && <ErrorMark message={t('safeError')} detail={sandbox.lastError} announce={false} />}
-        {sandbox.friend?.state === 'waiting' && deviceId && (
-          <WithdrawOffer sandbox={sandbox} deviceId={deviceId} offer={offer} onUpdate={onUpdate} />
-        )}
         <SandboxResourceLifecycle
           sandbox={sandbox}
           deviceId={deviceId}
           offer={offer}
           onUpdate={onUpdate}
           disabledReason={disabledReason}
+          leading={sandbox.friend?.state === 'waiting' && deviceId
+            ? <WithdrawOffer sandbox={sandbox} deviceId={deviceId} offer={offer} onUpdate={onUpdate} />
+            : null}
         />
       </div>
       {expanded && (
