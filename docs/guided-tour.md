@@ -58,6 +58,10 @@ because the tour runs on a **sample device** answered inside the page.
   needs (`thread: 'main' | 'helper'`).
 - The open chapter and step are kept in session storage, so a reload or a
   remount continues the tour.
+- The devices chapter's workspace steps point into the workspace window
+  (`/workspaces/new` opens it over the workspaces page). That window carries
+  `data-tour-host`: the tour stays shown over it, and using the tour's card does
+  not close it. While it is open, the workspaces page counts as the steps' page.
 - Closing the tour on a sample page returns to the remembered page.
 - In Relay mode the devices chapter starts on the account's own device list
   (add a device, the token form, the list). A computer's device page adds a

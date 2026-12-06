@@ -8,9 +8,10 @@ export type WorkspaceActionId = 'open' | 'new' | 'vscode' | WorkspaceManageActio
 
 export interface WorkspaceActionOptions {
   navigate(path: string): void;
-  /** The workspace's threads and its new-thread page, on the device the page shows. */
+  /** The workspace's threads, on the device the page shows. */
   openHref: string;
-  newThreadHref: string;
+  /** Opens the new-thread window on this workspace. */
+  newThread(): void;
   /** Rename, share, the path and removal open their window in place; isolation switches at once. */
   manage(action: WorkspaceManageAction): void;
   /** Only the device's owner shares its workspaces, through the relay. */
@@ -30,7 +31,7 @@ export interface WorkspaceActionOptions {
 export function workspaceActions(workspace: { agentIsolated?: boolean | undefined }, options: WorkspaceActionOptions): ManagedAction[] {
   return [
     { id: 'open', label: translate('devices.manageOpen'), icon: <ArrowRight />, onSelect: () => options.navigate(options.openHref) },
-    { id: 'new', label: translate('devices.manageNewThread'), icon: <Plus />, onSelect: () => options.navigate(options.newThreadHref) },
+    { id: 'new', label: translate('devices.manageNewThread'), icon: <Plus />, onSelect: options.newThread },
     // The one destination outside Pockymoe a workspace has: vscode.dev, in a new tab.
     // Absent, not greyed, unless the owner's tunnel runs (docs/ui-principles.md §3).
     ...(options.vsCodeHref ? [{ id: 'vscode', label: translate('vscode.openInVsCode'), icon: <Code2 />, onSelect: () => openVsCodeTunnel(options.vsCodeHref!) }] : []),

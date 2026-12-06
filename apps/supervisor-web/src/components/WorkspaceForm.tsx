@@ -1,7 +1,7 @@
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { ErrorMark } from '@pockymoe/thread-ui';
 import { FormEvent, useEffect, useRef, useState } from 'react';
-import { FolderOpen, FolderPlus, GitBranch } from 'lucide-react';
+import { FolderOpen, FolderPlus, GitBranch, Loader2 } from 'lucide-react';
 
 export type WorkspaceFormMode = 'folder' | 'path' | 'git';
 
@@ -89,7 +89,6 @@ interface WorkspaceFormProps {
   submitLabel?: string;
   error?: string | null;
   busy?: boolean;
-  surface?: boolean;
   onCancel?: () => void;
   onInputChange?: () => void;
   onSubmit: (input: WorkspaceFormInput) => Promise<void> | void;
@@ -103,7 +102,6 @@ export function WorkspaceForm({
   submitLabel,
   error,
   busy = false,
-  surface = true,
   onCancel,
   onInputChange,
   onSubmit,
@@ -123,18 +121,13 @@ export function WorkspaceForm({
   const targetInputRef = useRef<HTMLInputElement | null>(null);
   const activeTarget = targets[mode];
   const field = modeFields[mode];
-  const fieldError = localError ?? error ?? null;
 
   useEffect(() => {
     const nextAutoLabel = inferWorkspaceLabel(activeTarget);
-    setLabel((current) => {
-      if (!current.trim() || current === previousAutoLabelRef.current) {
-        return nextAutoLabel;
-      }
-
-      return current;
-    });
+    // Read before it moves on: the updater may run after this effect returns.
+    const previousAutoLabel = previousAutoLabelRef.current;
     previousAutoLabelRef.current = nextAutoLabel;
+    setLabel((current) => (!current.trim() || current === previousAutoLabel ? nextAutoLabel : current));
   }, [activeTarget]);
 
   useEffect(() => {
@@ -172,6 +165,12 @@ export function WorkspaceForm({
     return null;
   }
 
+  // A value typed and left is checked then, not on every key (§12); a fix clears it at once.
+  function checkTarget() {
+    const rawTarget = activeTarget.trim();
+    if (rawTarget) setLocalError(validateTarget(rawTarget));
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
@@ -193,36 +192,43 @@ export function WorkspaceForm({
     await onSubmit(payload);
   }
 
-  const formClassName = surface
-    ? 'product-panel space-y-6 p-5 sm:p-6'
-    : 'space-y-6';
   const hintText =
     mode === 'folder' && newFolderRoot
       ? translate('workbench.createsFolderUnder', { value1: newFolderRoot })
       : field.hint;
+  const controlClass = 'host-form-control mt-1.5 h-10 w-full rounded-lg border px-3 text-sm outline-none transition disabled:cursor-not-allowed disabled:opacity-60';
 
+  // The body of the one workspace window (components/create/CreateWindows.tsx):
+  // it scrolls between the title and the actions, which stay at the bottom (§4).
   return (
-    <form onSubmit={handleSubmit} className={formClassName} noValidate>
-      <fieldset disabled={busy}>
-        <legend className="host-form-label text-sm font-medium">{translate("files.workspaceSource")}</legend>
-        <div className="product-segmented mt-2 !grid w-full grid-cols-3 !overflow-visible" aria-label={translate("files.workspaceSource")}>
+    <form onSubmit={handleSubmit} className="workspace-form space-y-3 text-sm" noValidate>
+      <div>
+        <span id="workspace-source-label" className="host-form-label text-xs font-medium">{translate("files.workspaceSource")}</span>
+        <div
+          role="radiogroup"
+          aria-label={translate("files.workspaceSource")}
+          className="product-segmented workspace-source mt-1.5 !grid w-full grid-cols-3"
+        >
           {modeOptions.map(({ value, label: optionLabel, Icon }) => (
-            <button
-              key={value}
-              type="button"
-              aria-pressed={mode === value}
-              onClick={() => changeMode(value)}
-              className="product-segment flex !min-h-14 min-w-0 items-center justify-center gap-1.5 !whitespace-normal px-1.5 text-center leading-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--theme-accent-ring)] sm:!min-h-11 sm:px-3"
-            >
+            <label key={value} className="product-segment relative flex min-w-0 items-center justify-center gap-1.5 px-1.5 text-center leading-4">
+              <input
+                type="radio"
+                className="sr-only"
+                name="workspace-source"
+                value={value}
+                checked={mode === value}
+                disabled={busy}
+                onChange={() => changeMode(value)}
+              />
               <Icon aria-hidden="true" className="hidden h-4 w-4 shrink-0 sm:block" />
-              <span>{optionLabel}</span>
-            </button>
+              <span className="min-w-0">{optionLabel}</span>
+            </label>
           ))}
         </div>
-      </fieldset>
+      </div>
 
       <div>
-        <label htmlFor="workspace-target" className="host-form-label text-sm font-medium">
+        <label htmlFor="workspace-target" className="host-form-label text-xs font-medium">
           {field.label}
         </label>
         <input
@@ -234,34 +240,32 @@ export function WorkspaceForm({
             setTargets((current) => ({ ...current, [mode]: event.target.value }));
             clearErrors();
           }}
+          onBlur={checkTarget}
           placeholder={field.placeholder}
           autoFocus
-          autoCapitalize={"none"}
+          autoCapitalize="none"
           autoCorrect="off"
           spellCheck={false}
           disabled={busy}
-          aria-invalid={fieldError ? true : undefined}
-          aria-describedby={`workspace-target-hint${fieldError ? ' workspace-target-error' : ''}`}
-          aria-errormessage={fieldError ? 'workspace-target-error' : undefined}
-          className="host-form-control mt-2 min-h-11 w-full rounded-lg border px-4 py-2.5 outline-none transition disabled:cursor-not-allowed disabled:opacity-60"
+          aria-invalid={localError ? true : undefined}
+          aria-describedby={localError ? 'workspace-target-error' : `workspace-target-hint${error ? ' workspace-target-error' : ''}`}
+          aria-errormessage={localError ? 'workspace-target-error' : undefined}
+          className={`${controlClass} font-mono`}
         />
-        <p id="workspace-target-hint" className="host-muted mt-2 break-words text-xs leading-5">
-          {hintText}
-        </p>
         {/* A validation hint of the field stays a short line; a failed save is a mark after the button. */}
         {localError ? (
-          <p
-            id="workspace-target-error"
-            role="alert"
-            className="mt-2 text-sm leading-5 text-[var(--status-danger-fg)]"
-          >
+          <p id="workspace-target-error" role="alert" className="mt-1.5 text-xs leading-5 text-[var(--status-danger-fg)]">
             {localError}
           </p>
-        ) : null}
+        ) : (
+          <p id="workspace-target-hint" className="host-muted mt-1.5 break-words text-xs leading-5">
+            {hintText}
+          </p>
+        )}
       </div>
 
       <div>
-        <label htmlFor="workspace-label" className="host-form-label text-sm font-medium">
+        <label htmlFor="workspace-label" className="host-form-label text-xs font-medium">
           {translate("files.displayLabel")} <span className="host-muted font-normal">{translate("files.optional")}</span>
         </label>
         <input
@@ -274,24 +278,33 @@ export function WorkspaceForm({
           }}
           placeholder={translate("files.usesTheFolderOrRepositoryName")}
           disabled={busy}
-          className="host-form-control mt-2 min-h-11 w-full rounded-lg border px-4 py-2.5 outline-none transition disabled:cursor-not-allowed disabled:opacity-60"
+          className={controlClass}
         />
       </div>
 
-      <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--theme-border)] pt-5">
+      {/* Cloning can take minutes: say so while it runs. */}
+      {busy && mode === 'git' ? (
+        <p role="status" className="workspace-form-progress host-muted flex items-center gap-2 text-xs leading-5">
+          <Loader2 size={14} aria-hidden="true" className="request-spin shrink-0" />
+          {translate("files.cloningStatus")}
+        </p>
+      ) : null}
+
+      <div className="form-dialog-actions">
         {onCancel ? (
           <button
             type="button"
             onClick={onCancel}
             disabled={busy}
-            className="host-secondary-button inline-flex h-11 items-center justify-center rounded-md border px-4 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-60"
+            data-dialog-cancel
+            className="host-secondary-button min-h-11 rounded-md border px-4 text-sm font-medium transition disabled:cursor-not-allowed disabled:opacity-60"
           >
             {translate("files.cancel")}</button>
         ) : null}
         <button
           type="submit"
           disabled={busy || !activeTarget.trim()}
-          className="ui-action-primary inline-flex h-11 items-center justify-center rounded-md px-4 text-sm font-medium transition disabled:cursor-not-allowed"
+          className="ui-action-primary min-h-11 rounded-md px-4 text-sm font-semibold transition disabled:cursor-not-allowed"
         >
           {busy ? field.busyLabel : submitLabel ?? field.submitLabel}
         </button>

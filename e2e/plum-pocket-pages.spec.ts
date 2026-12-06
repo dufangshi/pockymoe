@@ -51,7 +51,8 @@ test('Plum Pocket outer pages show one title, no help paragraphs and unwrapped b
   const title = page.locator('.product-navigation h1');
   await expect(title).toHaveText('Workspaces');
   expect(await title.evaluate(element => getComputedStyle(element, '::before').backgroundImage)).toContain('pockymoe-icon.png');
-  for (const url of ['/workspaces/new', '/threads/import']) {
+  // Adding a workspace is a window, not a page.
+  for (const url of ['/threads/import']) {
     await page.goto(url);
     await expect(page.locator('.product-page')).toBeVisible();
     for (const help of await page.locator('.product-page :is(.product-description, .product-eyebrow)').all()) await expect(help).toBeHidden();

@@ -8,6 +8,8 @@ import {
 } from '@pockymoe/thread-ui';
 import { useSheetViewport } from '../lib/useSheetViewport';
 
+const fromTour = (target: EventTarget | null) => target instanceof Element && Boolean(target.closest('#pockymoe-tour-root'));
+
 export function FormDialog({
   title,
   description,
@@ -20,6 +22,9 @@ export function FormDialog({
   onRestoreFocus,
   secondary = false,
   fullScreenOnPhone = false,
+  tourHost = false,
+  stacked = false,
+  testId,
 }: {
   title: string;
   description?: string;
@@ -33,6 +38,11 @@ export function FormDialog({
   secondary?: boolean;
   /** Fill the full visual viewport on phones instead of leaving a top sheet gap. */
   fullScreenOnPhone?: boolean;
+  /** The onboarding tour points at controls in this window and stays shown over it. */
+  tourHost?: boolean;
+  /** Opened from another form window: drawn, and dimmed, above it. */
+  stacked?: boolean;
+  testId?: string;
   children: ReactNode;
   onClose: () => void;
   busy?: boolean;
@@ -52,13 +62,17 @@ export function FormDialog({
         onOpenAutoFocus={event => {
           if (focusCancel) { event.preventDefault(); content.current?.querySelector<HTMLButtonElement>('[data-dialog-cancel]')?.focus(); }
         }}
-        className={`host-dialog ${secondary ? 'host-secondary-window' : ''} ${className ?? ''} !z-[130] ${fullScreenOnPhone ? 'max-sm:!h-[var(--sheet-height,100dvh)] max-sm:!max-h-[var(--sheet-height,100dvh)] sm:!max-h-[calc(var(--sheet-height,100dvh)-2rem)]' : '!max-h-[calc(var(--sheet-height,100dvh)-2rem)]'} !overflow-y-auto !overscroll-contain`}
+        className={`host-dialog ${secondary ? 'host-secondary-window' : ''} ${className ?? ''} ${stacked ? '!z-[140]' : '!z-[130]'} ${fullScreenOnPhone ? 'max-sm:!h-[var(--sheet-height,100dvh)] max-sm:!max-h-[var(--sheet-height,100dvh)] sm:!max-h-[calc(var(--sheet-height,100dvh)-2rem)]' : '!max-h-[calc(var(--sheet-height,100dvh)-2rem)]'} !overflow-y-auto !overscroll-contain`}
         {...(sheet ? { style: sheet } : {})}
-        overlayClassName={`!z-[129] ${secondary ? 'host-secondary-window-overlay' : ''}`}
+        overlayClassName={`${stacked ? '!z-[139]' : '!z-[129]'} ${secondary ? 'host-secondary-window-overlay' : ''}`}
         {...(!description ? { 'aria-describedby': undefined } : {})}
+        {...(tourHost ? { 'data-tour-host': '' } : {})}
+        {...(testId ? { 'data-testid': testId } : {})}
         onPointerDownOutside={(event) => {
-          if (busy) event.preventDefault();
+          if (busy || fromTour(event.target)) event.preventDefault();
         }}
+        // The tour's card explains this window; using it does not close the window.
+        onFocusOutside={(event) => { if (fromTour(event.target)) event.preventDefault(); }}
         onEscapeKeyDown={(event) => {
           // A terminal in the window owns its keys (ui-principles §19): Esc
           // goes to the program running there, not to the window.

@@ -83,7 +83,7 @@ it('nothing to open while the tunnel is stopped, or when the device refuses or p
 });
 
 it('the workspace menu offers VS Code right after New thread, only with an address', () => {
-  const options = { navigate: vi.fn(), openHref: '/w', newThreadHref: '/w/new', manage: vi.fn() };
+  const options = { navigate: vi.fn(), openHref: '/w', newThread: vi.fn(), manage: vi.fn() };
   expect(workspaceActions({}, options).map(action => action.id)).not.toContain('vscode');
   const items = workspaceActions({}, { ...options, vsCodeHref: 'https://vscode.dev/tunnel/mac/home/a' });
   expect(items.map(action => action.id).slice(0, 3)).toEqual(['open', 'new', 'vscode']);

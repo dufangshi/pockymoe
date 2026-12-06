@@ -115,10 +115,11 @@ test('desktop guided tour walks every chapter on the sample device', async ({ pa
   await next(page);
   await showStep(page, 'workspace-list', shot('devices-list'), page.locator('article.product-row').first());
   await next(page);
-  const addWorkspace = page.getByRole('link', { name: '添加工作区' });
+  const addWorkspace = page.locator('button[aria-label="添加工作区"]');
   await showStep(page, 'add-workspace', shot('devices-add'), addWorkspace);
-  await addWorkspace.click(); // the real link; the tour follows
-  await expect(page).toHaveURL(new RegExp(`${SAMPLE}/workspaces/new$`));
+  await addWorkspace.click(); // the real button; the tour follows into the window
+  await expect(page.getByTestId('workspace-window')).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`${SAMPLE}/workspaces$`));
   await showStep(page, 'workspace-source', shot('devices-source'), page.locator('[aria-label="工作区来源"]'));
   await next(page);
   await showStep(page, 'workspace-form', shot('devices-submit'), page.locator('form:has(#workspace-target) button[type="submit"]'));

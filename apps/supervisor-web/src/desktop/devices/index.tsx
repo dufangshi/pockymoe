@@ -44,6 +44,7 @@ import { age, aggregate, aggregateHourly, calendarDays, dateKey, deviceCounts, d
 import { formatCustomParam, nearestCalendarRange, rangeDisplayLabel, resolveStatsWindow, windowDurationMs, windowQueryParams, windowStorageKey, writeSavedWindow } from './windowing';
 import { useDeviceStats } from './useDeviceStats';
 import './devices.css';
+import { useCreateWindows } from '../../components/create/CreateWindows';
 import { UsageColors } from './UsageColors';
 
 const DEVICE_TABS: readonly DevicePageTab[] = ['overview', 'settings', 'access'];
@@ -64,6 +65,7 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
   const index = useDesktopSelector(index => index);
   const store = useDesktopStore();
   const navigate = useNavigate();
+  const { openNewThread } = useCreateWindows();
   const route = useParams<{ id: string; deviceId: string }>();
   const [params, setParams] = useSearchParams();
   const location = useLocation();
@@ -263,7 +265,7 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
     const activeCardSummary = saved(d.id, rangeKey);
     const cacheLabel = !d.connected || metric?.unavailable || (metric?.partial && activeCardSummary) ? t('desktopDevices.cachedAge', { age: age(activeCardSummary?.generatedAt ?? metric?.checkedAt ?? d.lastSeenAt, +now) }) : '';
     const deviceBatchProgress = bare ? undefined : batch.progressByDevice[d.id];
-    return <DeviceCard key={d.id} bare={bare} device={d} metric={metric} today={summary(d.id, rangeKey)} rangeLabel={windowLabelFull} history={(metric?.summaries['30d'] ?? partialSummary(index, d.id, '30d', timeZone, now)).daily.slice(-14)} counts={deviceCounts(index, d.id)} cacheLabel={cacheLabel} partial={!activeCardSummary} loading={Boolean(d.connected && !activeCardSummary && !metric?.partial && !metric?.unavailable)} skeleton={stats.skeleton} onUpdate={() => navigate(deviceSettingsHref(d.id, 'device'))} menuItems={deviceActions(d, { navigate, manage: action => management.manage(d, action), renameSupported: management.renameSupported, reveal: () => reveal(d.id), addToProject: management.addToProject && (() => management.addToProject!(d)) })} isolationRevision={isolationRevision} protectionPending={pendingProtection.has(d.id)} checkedStatus={batch.checks[d.id]?.status} batchProgress={deviceBatchProgress} onRetryBatch={deviceBatchProgress?.phase === 'failed' && !batch.run?.active ? () => batch.retryDevices([d.id]) : undefined} />;
+    return <DeviceCard key={d.id} bare={bare} device={d} metric={metric} today={summary(d.id, rangeKey)} rangeLabel={windowLabelFull} history={(metric?.summaries['30d'] ?? partialSummary(index, d.id, '30d', timeZone, now)).daily.slice(-14)} counts={deviceCounts(index, d.id)} cacheLabel={cacheLabel} partial={!activeCardSummary} loading={Boolean(d.connected && !activeCardSummary && !metric?.partial && !metric?.unavailable)} skeleton={stats.skeleton} onUpdate={() => navigate(deviceSettingsHref(d.id, 'device'))} menuItems={deviceActions(d, { navigate, newThread: () => openNewThread({ deviceId: d.id }), manage: action => management.manage(d, action), renameSupported: management.renameSupported, reveal: () => reveal(d.id), addToProject: management.addToProject && (() => management.addToProject!(d)) })} isolationRevision={isolationRevision} protectionPending={pendingProtection.has(d.id)} checkedStatus={batch.checks[d.id]?.status} batchProgress={deviceBatchProgress} onRetryBatch={deviceBatchProgress?.phase === 'failed' && !batch.run?.active ? () => batch.retryDevices([d.id]) : undefined} />;
   };
   // The statistics' own controls: in their own row, except on a computer's overview,
   // where they sit in the page header as before (no row pushes the statistics down).
@@ -301,7 +303,7 @@ export default function DevicesPage({ onRevealDevice }: DevicesPageProps) {
           {tab === 'overview' ? <>{statusInfo}{refreshButton}</> : null}
           <Link className="relay-button-primary pd-open-device" to={workspacesHref(current.id)}><ArrowRight size={14} aria-hidden />{t('devices.manageOpen')}</Link>
           {/* The device's one menu on its own page (§3); its page is "Device details" already. */}
-          <ManagedObjectMenu name={current.name} items={deviceActions(current, { navigate, manage: action => management.manage(current, action), renameSupported: management.renameSupported, reveal: () => reveal(current.id), details: false, addToProject: management.addToProject && (() => management.addToProject!(current)) })} className="pd-icon-button pd-device-menu" />
+          <ManagedObjectMenu name={current.name} items={deviceActions(current, { navigate, newThread: () => openNewThread({ deviceId: current.id }), manage: action => management.manage(current, action), renameSupported: management.renameSupported, reveal: () => reveal(current.id), details: false, addToProject: management.addToProject && (() => management.addToProject!(current)) })} className="pd-icon-button pd-device-menu" />
         </div>
       </header>
       {portalDevice ? <DeviceStatusLine device={portalDevice} portal={portal} isolated={isolated} /> : <div className="device-status-line"><DeviceStateMark state={current.connected ? 'online' : 'offline'} /></div>}

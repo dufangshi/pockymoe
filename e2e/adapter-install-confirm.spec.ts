@@ -25,7 +25,8 @@ test('missing ACP adapter asks for confirmation before installation and continue
   expect(installs).toBe(0);
   expect(modelLoads).toBe(0);
   await create.click();
-  const prompt = page.getByRole('dialog');
+  // The install question is stacked on the new-thread window.
+  const prompt = page.getByRole('dialog').filter({ hasText: 'OpenAI Codex is installed' });
   await expect(prompt).toContainText('OpenAI Codex is installed');
   await prompt.getByRole('button', { name: 'Cancel', exact: true }).click();
   expect(installs).toBe(0);

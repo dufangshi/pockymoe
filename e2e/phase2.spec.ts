@@ -24,11 +24,13 @@ test.describe('Phase 2 acceptance', () => {
     const workspaceName = makeWorkspaceName('phase2-e2e');
     const workspacePath = await ensureWorkspaceDir(workspaceName);
 
+    // The link opens the workspace window over the workspaces page.
     await page.goto('/workspaces/new');
-    await page.getByRole('button', { name: 'Existing path' }).click();
-    await page.getByLabel('Absolute path').fill(workspacePath);
-    await page.getByLabel('Display label').fill(workspaceName);
-    await page.getByRole('button', { name: 'Add workspace' }).click();
+    const workspaceWindow = page.getByTestId('workspace-window');
+    await workspaceWindow.getByText('Existing path', { exact: true }).click();
+    await workspaceWindow.getByLabel('Absolute path').fill(workspacePath);
+    await workspaceWindow.getByLabel('Display label').fill(workspaceName);
+    await workspaceWindow.getByRole('button', { name: 'Add workspace' }).click();
 
     await expect(page).toHaveURL(/\/threads\?workspaceId=.+/);
     await expect(
@@ -38,9 +40,10 @@ test.describe('Phase 2 acceptance', () => {
       page.locator('.matter-workbench'),
     ).toBeVisible();
 
-    await page.getByRole('link', { name: 'New thread', exact: true }).click();
-    await page.getByLabel('Title').fill(`${workspaceName} thread`);
-    await page.getByRole('button', { name: 'New thread' }).click();
+    await page.locator('.matter-workspace-intro').getByRole('button', { name: 'New thread', exact: true }).click();
+    const threadWindow = page.getByTestId('create-thread-dialog');
+    await threadWindow.getByLabel('Title').fill(`${workspaceName} thread`);
+    await threadWindow.getByRole('button', { name: 'New thread' }).click();
 
     await expect(page).toHaveURL(/\/threads\/.+/);
     await expect(page.getByRole('textbox', { name: 'Prompt' })).toBeVisible();

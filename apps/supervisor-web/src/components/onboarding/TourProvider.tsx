@@ -33,6 +33,7 @@ import {
 import { placeCard, sameRect, unionRect, type TourRect } from './tourPlacement';
 import './tour.css';
 import { EMPTY_PROGRESS, progressStorageKey, readProgress, writeProgress, type TourProgress } from './tourStorage';
+import { useCreateWindows } from '../create/CreateWindows';
 
 type TourView = { kind: 'closed' } | { kind: 'hub' } | { kind: 'step'; chapter: TourChapterId; index: number };
 
@@ -52,9 +53,10 @@ const TARGET_GRACE_MS = 700;
 const MOBILE_QUERY = '(max-width: 639px)';
 const ROOT_ID = 'pockymoe-tour-root';
 
-export function pageFromPath(pathname: string): TourPage | null {
+/** `workspaceWindow`: the workspace window is open over the page (its steps are there). */
+export function pageFromPath(pathname: string, workspaceWindow = false): TourPage | null {
   const path = pathname.replace(/^\/devices\/[^/]+(?=\/)/, '');
-  if (path === '/workspaces') return 'workspaces';
+  if (path === '/workspaces') return workspaceWindow ? 'workspaceNew' : 'workspaces';
   if (path === '/workspaces/new') return 'workspaceNew';
   if (path === '/threads/import') return 'threadImport';
   if (path === '/relay-devices' || path === '/desktop/devices' || path.startsWith('/desktop/devices/')) return 'relayDevices';
@@ -66,10 +68,10 @@ const TOUR_THREADS: Record<TourThread, string> = { main: TOUR_MAIN_THREAD, helpe
 const TOUR_BASE = `/devices/${TOUR_DEVICE_ID}`;
 
 /** Where a step is: the sample device's pages, or the account's device list. */
-export function tourPageFromPath(pathname: string): { page: TourPage; threadId: string | null } | null {
+export function tourPageFromPath(pathname: string, workspaceWindow = false): { page: TourPage; threadId: string | null } | null {
   if (pageFromPath(pathname) === 'relayDevices') return { page: 'relayDevices', threadId: null };
   if (!pathname.startsWith(`${TOUR_BASE}/`)) return null;
-  const page = pageFromPath(pathname);
+  const page = pageFromPath(pathname, workspaceWindow);
   return page ? { page, threadId: page === 'thread' ? decodeURIComponent(pathname.split('/').pop() ?? '') : null } : null;
 }
 
@@ -148,7 +150,8 @@ function firstVisible(selector: string) {
 
 /** Radix modals disable pointer events on <body>; the tour steps aside until they close. */
 function foreignModalOpen() {
-  return document.body.style.pointerEvents === 'none';
+  // A window the tour explains (the workspace window) keeps the tour shown over it.
+  return document.body.style.pointerEvents === 'none' && !document.querySelector('[data-tour-host]');
 }
 
 function toRect(element: Element): TourRect {
@@ -238,8 +241,9 @@ export function TourProvider({ children }: { children: ReactNode }) {
   }, []);
   const root = useTourRoot();
   const pathname = location.pathname;
-  const page = pageFromPath(pathname);
-  const here = tourPageFromPath(pathname);
+  const { workspaceWindowOpen, closeWorkspaceWindow } = useCreateWindows();
+  const page = pageFromPath(pathname, workspaceWindowOpen);
+  const here = tourPageFromPath(pathname, workspaceWindowOpen);
 
   useEffect(() => {
     setProgress(storageKey ? readProgress(storageKey) : EMPTY_PROGRESS);
@@ -297,6 +301,15 @@ export function TourProvider({ children }: { children: ReactNode }) {
     && (target.page !== 'thread' || here.threadId === TOUR_THREADS[target.thread ?? 'main']));
   const stepHref = step?.page ? tourHref(step.page, step.thread) : null;
   const stepMismatch = Boolean(step && !onStepPage(step));
+
+  // Moving from the workspace window's steps to a step elsewhere closes the
+  // window they left open (not a click that opens it from the step before).
+  const previousPage = useRef(step?.page);
+  useEffect(() => {
+    const left = previousPage.current === 'workspaceNew' && step?.page !== 'workspaceNew';
+    previousPage.current = step?.page;
+    if (left && workspaceWindowOpen) closeWorkspaceWindow();
+  }, [closeWorkspaceWindow, step?.page, workspaceWindowOpen]);
 
   // Each step opens its page once; the reader can still navigate away.
   const navigatedFor = useRef<string | null>(null);
@@ -393,9 +406,17 @@ export function TourProvider({ children }: { children: ReactNode }) {
 function ModalAware({ children }: { children: ReactNode }) {
   const [blocked, setBlocked] = useState(() => foreignModalOpen());
   useEffect(() => {
-    const observer = new MutationObserver(() => setBlocked(foreignModalOpen()));
+    const root = document.getElementById(ROOT_ID);
+    const check = () => {
+      setBlocked(foreignModalOpen());
+      // A window the tour explains hides the rest of the page from assistive
+      // technology; the tour's card, which explains it, stays readable.
+      if (root && root.hasAttribute('aria-hidden') && document.querySelector('[data-tour-host]')) root.removeAttribute('aria-hidden');
+    };
+    const observer = new MutationObserver(check);
     observer.observe(document.body, { attributes: true, attributeFilter: ['style'] });
-    setBlocked(foreignModalOpen()); // the modal may have closed before the observer started
+    if (root) observer.observe(root, { attributes: true, attributeFilter: ['aria-hidden'] });
+    check(); // the modal may have closed before the observer started
     return () => observer.disconnect();
   }, []);
   return blocked ? null : <>{children}</>;

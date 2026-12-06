@@ -202,7 +202,6 @@ import {
   turnHasUserMessage,
 } from './threadDetailModel';
 import {
-  currentNewThreadHref,
   currentRelayDeviceIdFromPath,
   currentThreadHref,
   threadHref,
@@ -220,7 +219,7 @@ import { useAttachmentUploads } from '../lib/threadUploads';
 import { useThreadView } from '../lib/threadView';
 import { announceHarnessRuntimeEvent } from '../lib/harnessRuntimeEvents';
 import { useThreadWorkspaceAdapter } from './useThreadWorkspaceAdapter';
-import { ThreadCreateForm } from './thread-create/ThreadCreateForm';
+import { useCreateWindows } from '../components/create/CreateWindows';
 
 const INITIAL_DETAIL_TURN_PAGE_SIZE = 3;
 // Paging back: ten turns a step, so a long thread does not take fifty clicks.
@@ -791,36 +790,14 @@ export function ThreadDetailPage() {
     },
     [navigate, relayRouteDeviceId],
   );
-  const getNewThreadHref = useCallback(
-    (workspaceId?: string | null) => appUrl(currentNewThreadHref(workspaceId)),
-    [],
+  const { openNewThread: openCreateWindow } = useCreateWindows();
+  const openNewThread = useCallback(
+    ({ workspaceId }: { workspaceId?: string | null }) => openCreateWindow({ workspaceId: workspaceId ?? null }),
+    [openCreateWindow],
   );
   const [harnessSettingsTarget, setHarnessSettingsTarget] = useState<{
     pane: 'primary' | 'reference'; deviceId: string; threadId: string; composerFocusOwner?: string;
   } | null>(null);
-  const renderNewThreadDialogContent = useCallback(
-    ({
-      close,
-      closeNavigation,
-      currentWorkspaceId,
-    }: {
-      close: () => void;
-      closeNavigation: () => void;
-      currentWorkspaceId?: string | null;
-    }) => (
-      <ThreadCreateForm
-        variant="dialog"
-        initialWorkspaceId={currentWorkspaceId}
-        onCancel={close}
-        onCreated={(thread) => {
-          close();
-          closeNavigation();
-          navigate(currentThreadHref(thread.id));
-        }}
-      />
-    ),
-    [navigate],
-  );
   const getThreadImageAssetUrl = useCallback(
     ({ threadId, path, variant }: { threadId: string; path: string; variant?: 'thumbnail' }) =>
       buildThreadImageAssetUrl(threadId, { path, variant }),
@@ -4584,7 +4561,7 @@ export function ThreadDetailPage() {
       getThreadHref,
       describeThread,
       // Only people who may start threads see the way to (a share's own workspace).
-      ...(newThreadsAllowed ? { getNewThreadHref, renderNewThreadDialogContent } : {}),
+      ...(newThreadsAllowed ? { openNewThread } : {}),
       ...(relayThreadIsOwner || hostScope ? { renameThread: handleRenameThread } : {}),
       ...(relayThreadIsOwner || hostScope ? { deleteThread: setDeletingThread } : {}),
       ...(relayThreadCanControl ? { cancelPendingSteer: handleCancelPendingSteer } : {}),
@@ -4611,10 +4588,9 @@ export function ThreadDetailPage() {
       canForkAtTurn,
       onForkTurn,
       getCurrentThreadImageAssetUrl,
-      getNewThreadHref,
+      openNewThread,
       getThreadHref,
       describeThread,
-      renderNewThreadDialogContent,
       handleCompactThread,
       handleCancelPendingSteer,
       handleSteerPendingPrompt,

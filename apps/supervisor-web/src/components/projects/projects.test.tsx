@@ -148,7 +148,7 @@ describe('the attach dialog', () => {
 describe('device menus and the switcher', () => {
   it('offers "Add to project…" after Share… only when it can lead somewhere', () => {
     const device = { id: 'd1', name: 'mac', connected: true };
-    const ids = (extra = {}) => deviceActions(device, { navigate: vi.fn(), manage: vi.fn(), ...extra }).map((a) => a.id);
+    const ids = (extra = {}) => deviceActions(device, { navigate: vi.fn(), newThread: vi.fn(), manage: vi.fn(), ...extra }).map((a) => a.id);
     expect(ids()).not.toContain('project');
     const withProjects = ids({ addToProject: vi.fn() });
     expect(withProjects.slice(withProjects.indexOf('share'), withProjects.indexOf('share') + 3)).toEqual(['share', 'project', 'isolate']);
@@ -181,7 +181,7 @@ describe('device menus and the switcher', () => {
 
   it('a sandbox device offers no share, project or removal from the account, each with its reason', () => {
     setLocale('en', false);
-    const items = deviceActions({ id: 'sbx', name: 'api-bob', connected: true, sandbox: { sandboxId: 's', orgId: 'o', orgName: 'Acme' } }, { navigate: vi.fn(), manage: vi.fn(), addToProject: vi.fn() });
+    const items = deviceActions({ id: 'sbx', name: 'api-bob', connected: true, sandbox: { sandboxId: 's', orgId: 'o', orgName: 'Acme' } }, { navigate: vi.fn(), newThread: vi.fn(), manage: vi.fn(), addToProject: vi.fn() });
     expect(items.map((i) => i.id)).not.toContain('project');
     expect(items.find((i) => i.id === 'share')).toMatchObject({ disabled: true, disabledReason: expect.stringContaining('cannot be shared') });
     expect(items.find((i) => i.id === 'remove')).toMatchObject({ disabled: true, disabledReason: expect.stringContaining('Close…') });

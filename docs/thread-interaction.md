@@ -1039,7 +1039,8 @@ Moving around keeps the screen steady:
 - Opening a workspace from its list, navigation or map uses
   `/threads?workspaceId=…` (under `/devices/:id` in relay mode). It shows an
   unselected workspace with its conversations and their agent threads in the
-  sidebar. The main area offers a new thread. A phone has no sidebar, so there
+  sidebar. The main area offers a new thread (the new-thread window, see
+  [UI principles §4](ui-principles.md#4-二级窗口)). A phone has no sidebar, so there
   the page itself lists the workspace's conversations (the same rows as the
   thread sheet) under a one-row header with the workspace's name and New
   thread, and the dock shows the workspace's name without a status mark.

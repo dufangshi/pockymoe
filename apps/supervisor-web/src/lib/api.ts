@@ -1076,10 +1076,10 @@ export function updateWorkspaceSettings(input: UpdateWorkspaceSettingsInput, dev
   }, { deviceId });
 }
 
-export function fetchAgentBackends() {
+export function fetchAgentBackends(deviceId?: string | null) {
   return request<AgentBackendDto[]>('api/agent-runtimes', {
     cache: 'no-store',
-  });
+  }, { deviceId });
 }
 
 export function fetchAgentBackendStatus(provider: AgentBackendIdDto) {
@@ -1102,6 +1102,7 @@ export function installOrUpdateAgentBackend(
   provider: AgentBackendIdDto,
   action: 'install' | 'update',
   modelId?: string,
+  deviceId?: string | null,
 ) {
   return request<AgentBackendDto>(
     `api/agent-runtimes/${encodeURIComponent(provider)}/install${modelId ? `?agentId=${encodeURIComponent(modelId)}` : ''}`,
@@ -1112,16 +1113,17 @@ export function installOrUpdateAgentBackend(
         ...(modelId ? { modelId } : {}),
       }),
     },
+    { deviceId },
   );
 }
 
-export function fetchAgentBackendModels(provider: AgentBackendIdDto) {
-  return fetchAgentBackendModelsFor(provider);
+export function fetchAgentBackendModels(provider: AgentBackendIdDto, deviceId?: string | null) {
+  return fetchAgentBackendModelsFor(provider, deviceId === undefined ? {} : { deviceId });
 }
 
 export function fetchAgentBackendModelsFor(
   provider: AgentBackendIdDto,
-  options: { agentId?: string | null; cwd?: string | null; signal?: AbortSignal } = {},
+  options: { agentId?: string | null; cwd?: string | null; signal?: AbortSignal; deviceId?: string | null } = {},
 ) {
   const query = new URLSearchParams();
   if (options.agentId) {
@@ -1137,13 +1139,15 @@ export function fetchAgentBackendModelsFor(
       cache: 'no-store',
       ...(options.signal ? { signal: options.signal } : {}),
     },
+    { deviceId: options.deviceId },
   );
 }
 
-export function fetchAgentBackendAgents(provider: AgentBackendIdDto, signal?: AbortSignal) {
+export function fetchAgentBackendAgents(provider: AgentBackendIdDto, signal?: AbortSignal, deviceId?: string | null) {
   return request<ModelOptionDto[]>(
     `api/agent-runtimes/${encodeURIComponent(provider)}/agents`,
     { cache: 'no-store', ...(signal ? { signal } : {}) },
+    { deviceId },
   );
 }
 
@@ -1274,7 +1278,7 @@ export function openThreadWebPanel(threadId: string, pluginId: string, panelId: 
 /** Harness-specific creation options (DSH run modes); null for other harnesses. */
 export function fetchAgentHarnessCatalog<T>(
   provider: AgentBackendIdDto,
-  options: { agentId?: string | null; cwd?: string | null; signal?: AbortSignal } = {},
+  options: { agentId?: string | null; cwd?: string | null; signal?: AbortSignal; deviceId?: string | null } = {},
 ) {
   const query = new URLSearchParams();
   if (options.agentId) query.set('agentId', options.agentId);
@@ -1283,6 +1287,7 @@ export function fetchAgentHarnessCatalog<T>(
   return request<T | null>(
     `api/agent-runtimes/${encodeURIComponent(provider)}/harness${suffix}`,
     { cache: 'no-store', ...(options.signal ? { signal: options.signal } : {}) },
+    { deviceId: options.deviceId },
   );
 }
 
@@ -1368,8 +1373,9 @@ export function fetchSupervisorHealth(deviceId?: string | null) {
   });
 }
 
-export function fetchWorkspaces() {
-  return request<WorkspaceDto[]>('api/workspaces');
+/** `deviceId`: a device other than the page's (the new-thread window's device picker). */
+export function fetchWorkspaces(deviceId?: string | null) {
+  return request<WorkspaceDto[]>('api/workspaces', undefined, { deviceId });
 }
 
 /** Mirrors `access::linked_files_allowed`: the owner, or a whole device shared with workspace write access. */
@@ -1577,15 +1583,15 @@ export function fetchWorkspaceThreads(workspaceId: string, includeAgentThreads =
   return request<ThreadDto[]>(`api/workspaces/${encodeURIComponent(workspaceId)}/threads${includeAgentThreads ? '?includeAgentThreads=true' : ''}`);
 }
 
-export function fetchWorkspace(workspaceId: string) {
-  return request<WorkspaceDto>(`api/workspaces/${encodeURIComponent(workspaceId)}`);
+export function fetchWorkspace(workspaceId: string, deviceId?: string | null) {
+  return request<WorkspaceDto>(`api/workspaces/${encodeURIComponent(workspaceId)}`, undefined, { deviceId });
 }
 
-export function createWorkspaceThread(workspaceId: string, input: CreateThreadInput) {
+export function createWorkspaceThread(workspaceId: string, input: CreateThreadInput, deviceId?: string | null) {
   return request<ThreadDto>(`api/workspaces/${encodeURIComponent(workspaceId)}/threads`, {
     method: 'POST',
     body: JSON.stringify({ ...input, workspaceId }),
-  });
+  }, { deviceId });
 }
 
 export function renameWorkspaceNode(workspaceId: string, input: {fromPath: string; toPath: string},
@@ -1798,11 +1804,11 @@ export function fetchThreadShellState(id: string,
   return deviceRequest<ThreadShellStateDto>(deviceId, `api/threads/${id}/shell`);
 }
 
-export function createThread(input: CreateThreadInput) {
+export function createThread(input: CreateThreadInput, deviceId?: string | null) {
   return request<ThreadDto>('api/threads/start', {
     method: 'POST',
     body: JSON.stringify(input),
-  });
+  }, { deviceId });
 }
 
 /** A new thread's own worktree (`POST /api/threads/start-worktree`, docs/worktrees.md). */
@@ -1829,11 +1835,11 @@ export interface StartedWorktreeThreadDto {
   /** False when a retried request id returned the first outcome. */
   created: boolean;
 }
-export function createThreadInWorktree(input: CreateThreadInput, worktree: ThreadWorktreeOptions) {
+export function createThreadInWorktree(input: CreateThreadInput, worktree: ThreadWorktreeOptions, deviceId?: string | null) {
   return request<StartedWorktreeThreadDto>('api/threads/start-worktree', {
     method: 'POST',
     body: JSON.stringify({ ...input, worktree }),
-  });
+  }, { deviceId });
 }
 
 export function importThread(
@@ -2213,11 +2219,11 @@ export function respondToThreadRequest(
   );
 }
 
-export function createWorkspace(input: CreateWorkspaceInput) {
+export function createWorkspace(input: CreateWorkspaceInput, deviceId?: string | null) {
   return request<WorkspaceDto>('api/workspaces', {
     method: 'POST',
     body: JSON.stringify(input),
-  });
+  }, { deviceId });
 }
 
 export function updateWorkspace(id: string, input: UpdateWorkspaceInput) {

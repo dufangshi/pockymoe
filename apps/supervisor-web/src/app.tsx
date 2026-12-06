@@ -68,9 +68,9 @@ import { RelayPortalPage } from './pages/RelayPortalPage';
 import { RelaySettingsPage } from './pages/RelaySettingsPage';
 import { ThreadDetailPage } from './pages/ThreadDetailPage';
 import { ThreadImportPage } from './pages/ThreadImportPage';
-import { ThreadNewPage } from './pages/ThreadNewPage';
+import { CreateWindowsProvider } from './components/create/CreateWindows';
+import { NewThreadRoute, NewWorkspaceRoute } from './components/create/CreateRoutes';
 import { ThreadsPage } from './pages/ThreadsPage';
-import { WorkspaceNewPage } from './pages/WorkspaceNewPage';
 import { WorkspacesPage } from './pages/WorkspacesPage';
 import {
   ApiError,
@@ -346,7 +346,10 @@ function AppShell({
     media.addEventListener('change', update);
     return () => media.removeEventListener('change', update);
   }, []);
-  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (layoutPathname.startsWith('/desktop/devices') || layoutPathname === '/relay-account' || layoutPathname === '/schedules' || layoutPathname.startsWith('/desktop/orgs') || layoutPathname.startsWith('/desktop/projects') || isThreadWorkspaceRoute || isWorkspacesRoute || isPullRequestsRoute);
+  // `/threads/new` and `/workspaces/new` only open a window over a workspace page:
+  // they keep that page's shell, so following one does not rebuild the navigation.
+  const isCreateLinkRoute = /^(?:\/devices\/[^/]+)?\/(?:threads|workspaces)\/new$/.test(layoutPathname);
+  const webNavigation = surface === 'browser' && wideBrowser && relayModeActive() && (isCreateLinkRoute || layoutPathname.startsWith('/desktop/devices') || layoutPathname === '/relay-account' || layoutPathname === '/schedules' || layoutPathname.startsWith('/desktop/orgs') || layoutPathname.startsWith('/desktop/projects') || isThreadWorkspaceRoute || isWorkspacesRoute || isPullRequestsRoute);
   const isNativeApp =
     new URLSearchParams(location.search).get('nativeApp') === '1';
 
@@ -459,7 +462,11 @@ function AppShell({
 
   // The account-wide desktop map must outlive a device scope's discovery gate;
   // only routed device content waits for that Supervisor's capabilities.
-  if (surface === 'desktop') return (
+  // The create windows sit above every shell, so a window opened on one stays
+  // open when the page under it is drawn by another (a phone page to the wide browser's).
+  const withCreateWindows = (shell: ReactNode) => <CreateWindowsProvider shellNav={shellNavValue}>{shell}</CreateWindowsProvider>;
+
+  if (surface === 'desktop') return withCreateWindows(
     <AppShellNavContext.Provider value={shellNavValue}>
       <Suspense fallback={<DesktopOpening />}><DesktopEntry>
         <RetainedDesktopRoute />
@@ -468,18 +475,18 @@ function AppShell({
   );
 
   if (surface !== 'pending' && location.pathname === '/') {
-    return <Navigate to={relayModeActive() ? devicesHref() : '/workspaces'} replace />;
+    return withCreateWindows(<Navigate to={relayModeActive() ? devicesHref() : '/workspaces'} replace />);
   }
 
-  if (webNavigation) return <AppShellNavContext.Provider value={shellNavValue}><ScopedTourProvider>
+  if (webNavigation) return withCreateWindows(<AppShellNavContext.Provider value={shellNavValue}><ScopedTourProvider>
     <Suspense fallback={<DesktopOpening />}><WebEntry>
       <BoundedThreadOutlet />
       <AppShellSettingsDialog />
       <DeviceSettingsDialog />
     </WebEntry></Suspense>
-  </ScopedTourProvider></AppShellNavContext.Provider>;
+  </ScopedTourProvider></AppShellNavContext.Provider>);
 
-  return (
+  return withCreateWindows(
     <MobileActivity>
     <HostCapabilitiesProvider scope={relayDeviceIdFromPath(layoutPathname) ?? 'local'}>
     <AppShellNavContext.Provider value={shellNavValue}>
@@ -760,7 +767,7 @@ function SupervisorRoutes({
         {/* A recipient's own setup on a device shared with them (docs/device-profiles.md#web). */}
         <Route path="/desktop/devices/:id/setup" element={<Suspense fallback={<DesktopOpening />}>{surface === 'desktop' ? <DesktopDevicesRoute /> : <WebDevicesRoute />}</Suspense>} />
         <Route path="/workspaces" element={<WorkspacesPage />} />
-        <Route path="/workspaces/new" element={<WorkspaceNewPage />} />
+        <Route path="/workspaces/new" element={<NewWorkspaceRoute />} />
         <Route path="/pull-requests" element={<Suspense fallback={null}><PullRequestsPage /></Suspense>} />
         <Route path="/relay-account" element={<RelayAccountPage />} />
         <Route path="/schedules" element={<SchedulesPage />} />
@@ -773,14 +780,14 @@ function SupervisorRoutes({
         <Route path="/relay-settings" element={<RelaySettingsPage />} />
         <Route path="/threads" element={<ThreadsPage />} />
         <Route path="/threads/import" element={<ThreadImportPage />} />
-        <Route path="/threads/new" element={<ThreadNewPage />} />
+        <Route path="/threads/new" element={<NewThreadRoute />} />
         <Route path="/threads/:id" element={<ThreadRoutePluginScope><ThreadDetailPage /></ThreadRoutePluginScope>} />
         <Route path="/devices/:relayDeviceId/workspaces" element={<WorkspacesPage />} />
-        <Route path="/devices/:relayDeviceId/workspaces/new" element={<WorkspaceNewPage />} />
+        <Route path="/devices/:relayDeviceId/workspaces/new" element={<NewWorkspaceRoute />} />
         <Route path="/devices/:relayDeviceId/pull-requests" element={<Suspense fallback={null}><PullRequestsPage /></Suspense>} />
         <Route path="/devices/:relayDeviceId/threads" element={<ThreadsPage />} />
         <Route path="/devices/:relayDeviceId/threads/import" element={<ThreadImportPage />} />
-        <Route path="/devices/:relayDeviceId/threads/new" element={<ThreadNewPage />} />
+        <Route path="/devices/:relayDeviceId/threads/new" element={<NewThreadRoute />} />
         <Route path="/devices/:relayDeviceId/threads/:id" element={<ThreadRoutePluginScope><ThreadDetailPage /></ThreadRoutePluginScope>} />
         <Route
           path="*"

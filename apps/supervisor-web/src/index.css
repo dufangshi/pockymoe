@@ -2855,13 +2855,13 @@ main:has(.product-navigation) { padding-top: 0 !important; }
 
 
 
-/* Let the host form shrink so its body scrolls between its header and actions.
-   A grid auto min-size must not push the dialog beyond its viewport cap. */
-.thread-graph-create-thread-dialog:has(.thread-create-form) {
-  display: flex;
-  flex-direction: column;
-  max-height: min(calc(100dvh - 2rem), 48rem);
-}
+/* The new-thread window's device picker (components/create/CreateWindows.tsx):
+   state mark, name, then who shares it, on one line that truncates. */
+.new-thread-device-option { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; vertical-align: middle; }
+.new-thread-device-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.new-thread-device-detail { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--theme-fg-muted); font-size: 12px; }
+/* The workspace window names the device it adds to beside its title. */
+.workspace-window-device { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--theme-fg-muted); font-size: 12px; font-weight: 400; }
 
 /* Account sign-in pages: the language picker keeps its accessible name but shows only the select. */
 .auth-topbar .auth-language > span {
@@ -3107,3 +3107,4 @@ main:has(.product-navigation) { padding-top: 0 !important; }
 .local-passcode-settings + * { padding-top: 1.25rem; }
 /* Workspace paths on the workspaces page: muted path chips, one line, middle-truncated. */
 .workspace-path-chip { display: flex; width: fit-content; font-size: 12.5px; line-height: 20px; color: var(--theme-fg-muted); }
+.workspace-window .form-dialog-title-row { display: flex; flex-wrap: wrap; align-items: baseline; column-gap: 10px; row-gap: 2px; min-width: 0; }
