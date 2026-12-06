@@ -297,6 +297,7 @@ impl SandboxManager {
             disk_quota_supported: false,
             created_at: now.clone(),
             updated_at: now,
+            friend: None,
         };
         let created = self.environments.write(|store| {
             ensure!(
@@ -330,6 +331,56 @@ impl SandboxManager {
         } else {
             Ok(created)
         }
+    }
+
+    /// Give a standalone sandbox that was never deployed its Relay registration
+    /// (a friend's device token and account-key enrolment, delivered when they
+    /// accepted the offer). A sandbox that has run already keeps its state
+    /// volume's binding, so it is refused; the same token again is a no-op.
+    pub async fn configure_standalone_relay(
+        &self,
+        id: &str,
+        input: &StandaloneRelayInput,
+    ) -> Result<SandboxResourceDto> {
+        let (standalone, enroll_secret) = standalone_relay_fields(
+            Some(&input.relay_server_url),
+            Some(&input.relay_agent_token),
+            input.web_origin.as_deref(),
+            Some(&input.account_key),
+            Some(&input.enroll_secret),
+        )?;
+        let _operation = self.lock(id).await?;
+        let record = self.record(id)?;
+        ensure!(
+            record.dto.kind == SandboxKind::Standalone,
+            "sandbox not found"
+        );
+        let current = record.standalone.clone().unwrap_or_default();
+        if record.dto.relay_configured {
+            ensure!(
+                current.relay_agent_token == standalone.relay_agent_token
+                    && current.account_key == standalone.account_key,
+                "this sandbox already has a Relay registration"
+            );
+            return Ok(record.dto);
+        }
+        ensure!(
+            record.dto.state != SandboxResourceState::Deleted
+                && record.dto.compose_id.is_none()
+                && !record.create_pending,
+            "this sandbox has already run; its state cannot join another account"
+        );
+        let account_key = standalone.account_key.clone().unwrap_or_default();
+        self.update(id, |record| {
+            record.standalone = Some(standalone);
+            record.enroll_secret = enroll_secret;
+            record.dto.account_key = account_key;
+            record.dto.relay_configured = true;
+            record.dto.enrollment_pending = true;
+            record.dto.updated_at = now();
+            Ok(())
+        })?;
+        self.get(id)
     }
 
     /// Record a stopped org sandbox and escrow a fresh enrolment secret. Nothing is
@@ -398,6 +449,7 @@ impl SandboxManager {
             disk_quota_supported: false,
             created_at: now.clone(),
             updated_at: now,
+            friend: None,
         };
         // Re-check under the store lock: a concurrent connection save may
         // have removed the purpose since it was read above.
@@ -1296,33 +1348,53 @@ fn validate_deployment(input: &SandboxDeploymentInput) -> Result<()> {
 fn validate_standalone_deployment(
     input: &CreateStandaloneSandboxRequest,
 ) -> Result<(StandaloneDeployment, Option<String>)> {
-    let relay_url = input
-        .relay_server_url
-        .as_deref()
+    if input.friend.is_some() {
+        ensure!(
+            input.relay_server_url.is_none()
+                && input.relay_agent_token.is_none()
+                && input.web_origin.is_none()
+                && input.account_key.is_none()
+                && input.enroll_secret.is_none(),
+            "a sandbox offered to another account gets its Relay registration when they accept"
+        );
+        ensure!(
+            !input.start,
+            "a sandbox offered to another account starts when they accept"
+        );
+    }
+    standalone_relay_fields(
+        input.relay_server_url.as_deref(),
+        input.relay_agent_token.as_deref(),
+        input.web_origin.as_deref(),
+        input.account_key.as_deref(),
+        input.enroll_secret.as_deref(),
+    )
+}
+
+fn standalone_relay_fields(
+    relay_server_url: Option<&str>,
+    relay_agent_token: Option<&str>,
+    web_origin: Option<&str>,
+    account_key: Option<&str>,
+    enroll_secret: Option<&str>,
+) -> Result<(StandaloneDeployment, Option<String>)> {
+    let relay_url = relay_server_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let relay_token = input
-        .relay_agent_token
-        .as_deref()
+    let relay_token = relay_agent_token
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let web_origin = input
-        .web_origin
-        .as_deref()
+    let web_origin = web_origin
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let account_key = input
-        .account_key
-        .as_deref()
+    let account_key = account_key
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let enroll_secret = input
-        .enroll_secret
-        .as_deref()
+    let enroll_secret = enroll_secret
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);

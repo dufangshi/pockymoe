@@ -319,6 +319,7 @@ async fn standalone_persistent_sandbox_supports_sudo_tun_host_mounts_and_survive
                 account_key: None,
                 enroll_secret: None,
                 start: false,
+                friend: None,
             })
             .await
             .is_err());
@@ -343,6 +344,7 @@ async fn standalone_persistent_sandbox_supports_sudo_tun_host_mounts_and_survive
                 account_key: None,
                 enroll_secret: None,
                 start: true,
+                friend: None,
             })
             .await
             .unwrap();
@@ -414,6 +416,7 @@ async fn remote_server_sandboxes_refuse_host_mounts() {
             account_key: None,
             enroll_secret: None,
             start: false,
+            friend: None,
         })
         .await
         .unwrap_err()
@@ -789,6 +792,7 @@ fn deployment_env_matches_the_image_contract() {
             disk_quota_supported: false,
             created_at: String::new(),
             updated_at: String::new(),
+            friend: None,
         },
         app_name: compose::app_name("sbx-e"),
         dokploy_app_name: None,
@@ -1095,6 +1099,7 @@ async fn standalone_ssh_sign_in_renders_read_only_key_known_hosts_and_git_ssh_co
             account_key: None,
             enroll_secret: None,
             start: true,
+            friend: None,
         };
     let pick = |key_path: Option<String>| SignInPickSpec {
         harness: "ssh".into(),

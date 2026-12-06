@@ -222,9 +222,10 @@ contain their own horizontal scrolling without left/right overlap or page
 scroll. Hover or focus a line gutter's `+` button (click for one line, drag or
 Shift+click for a range, long-press on phones, or drag-select code text) to open
 the **Quote in thread** dialog (`file:N` or `file:N–M`) and **Add to message**
-into the normal composer (`<pockymoe-quotes>`), confirming arrival in both the
-diff panel (with a **View message** jump on phones) and the highlighted
-`file:line` composer chip.
+into the normal composer (`<pockymoe-quotes>`, the dialog's note as the quote's
+comment), confirming arrival in both the diff panel (with a **View message** jump
+on phones) and the composer's highlighted annotations chip, whose list shows the
+quote as `file:line`.
 
 **History** renders the multi-branch commit graph (`GitGraph`): a collapsible
 worktree overview (**Working directories (worktrees) · N**, persisted in

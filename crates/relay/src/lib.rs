@@ -28,6 +28,7 @@ mod preview;
 mod project_peer;
 mod public_links;
 mod route_acl;
+mod sandbox_offers;
 mod sandboxes;
 mod security;
 mod share_activity;
@@ -319,6 +320,7 @@ pub async fn serve() -> Result<()> {
         .merge(org_devices::routes())
         .merge(project_peer::routes())
         .merge(sandboxes::routes())
+        .merge(sandbox_offers::routes())
         .route("/relay/devices/{device_id}/api/{*rest}", any(device_api))
         .route("/relay/api/{*rest}", any(relay_api_compat))
         .route("/relay/devices/{device_id}/healthz", get(device_healthz))
@@ -2831,7 +2833,10 @@ async fn device_request_access(
     if pockymoe_protocol::access::profile_route(path) {
         return store.profile_access(user, device).await.or(access);
     }
-    if access.is_some() && !sandboxes::provisioner_route(method.as_str(), path) {
+    if access.is_some()
+        && !sandboxes::provisioner_route(method.as_str(), path)
+        && !sandbox_offers::offer_route(method.as_str(), path)
+    {
         return access;
     }
     device_request_access_with(
@@ -2869,6 +2874,15 @@ fn device_request_access_with(
     // (docs/sandboxes.md, Forwarding to P), whatever else they hold there.
     if let Some(access) = sandboxes::provisioner_access(conn, user, device, method.as_str(), path) {
         return Some(access);
+    }
+    // The friend of a sandbox offer on this host device (docs/environments.md,
+    // "Joining an account"), for the offer routes only.
+    if access.is_none() || sandbox_offers::offer_route(method.as_str(), path) {
+        if let Some(access) =
+            sandbox_offers::offer_access(conn, user, device, method.as_str(), path)
+        {
+            return Some(access);
+        }
     }
     access
         .or_else(|| {

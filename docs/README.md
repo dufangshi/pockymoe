@@ -47,7 +47,7 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [VS Code through Remote Tunnels](vscode.md): the owner's official VS Code on vscode.dev, install, sign-in, running, privacy
 - [Worktree management](worktrees.md): thread working copies, actual cwd and controlled execution
 - [Agent isolation](agent-isolation.md): keep agents outside a device or workspace out of it
-- [Dokploy connections and persistent sandboxes](environments.md): standalone sandboxes, sudo/locked/TUN profiles, host sign-in and directory mounts, Relay registration
+- [Dokploy connections and persistent sandboxes](environments.md): standalone sandboxes, sudo/locked/TUN profiles, host sign-in and directory mounts, joining an account (yours or a friend's)
 - [Org sandboxes](sandboxes.md): org-owned devices assigned to one member; provisioner delegations, sandbox records, hand-offs and revocations; the provisioner's Dokploy provider, compose shape, volumes, reassignment and enrolment escrow; the sandbox image and its `container-run` keeper (not available in the product yet)
 - [Thread event and item schema](thread-event-schema.md)
 - [Thread text summary API](thread-summary.md): compact chronological public prose and context filters
@@ -66,6 +66,7 @@ Maintained documentation for Pockymoe. For the product overview, start with the
 - [Message shortcuts](account-composer-shortcuts.md)
 - [The prompt editor and keyboards](prompt-editor.md): what may touch the prompt while a keyboard edits it, and how to record a keyboard's events
 - [ACP slash commands, forks and Grok usage](acp-slash-fork-and-usage.md)
+- [Side chats](side-chats.md): a fork beside a thread to ask about it, from a selection or the thread bar; saved and listed under the thread
 
 **Harnesses**
 

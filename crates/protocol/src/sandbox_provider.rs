@@ -203,6 +203,72 @@ pub struct CreateStandaloneSandboxRequest {
     /// Start immediately after creation.
     #[serde(default)]
     pub start: bool,
+    /// Another account the sandbox will join once that person accepts in
+    /// their Site Inbox. Excludes the Relay fields and `start`: the sandbox
+    /// stays stopped until the friend's browser delivers its registration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friend: Option<SandboxFriendInput>,
+}
+
+/// The account a standalone sandbox is offered to, as the owner's browser
+/// read it from the relay (`GET /relay/accounts/lookup`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SandboxFriendInput {
+    pub user_id: String,
+    pub username: String,
+    pub account_key_id: String,
+    pub account_public_key: String,
+}
+
+/// Whether the friend an offer names has answered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SandboxFriendState {
+    /// Stopped and unregistered until the friend accepts.
+    Waiting,
+    /// The friend's browser delivered its device token and enrolment.
+    Accepted,
+    /// The owner withdrew the offer; the sandbox is local only.
+    Cancelled,
+}
+
+/// The friend a standalone sandbox was offered to (never secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxFriendDto {
+    pub user_id: String,
+    pub username: String,
+    pub account_key_id: String,
+    pub state: SandboxFriendState,
+    /// The friend's Relay device, once accepted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    pub updated_at: i64,
+}
+
+/// Relay registration delivered to a standalone sandbox that has not been
+/// deployed yet: the friend's device token and account-key enrolment.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StandaloneRelayInput {
+    pub relay_server_url: String,
+    #[serde(skip_serializing)]
+    pub relay_agent_token: String,
+    #[serde(default)]
+    pub web_origin: Option<String>,
+    pub account_key: String,
+    #[serde(skip_serializing)]
+    pub enroll_secret: String,
+}
+
+impl std::fmt::Debug for StandaloneRelayInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandaloneRelayInput")
+            .field("relay_server_url", &self.relay_server_url)
+            .field("web_origin", &self.web_origin)
+            .finish_non_exhaustive()
+    }
 }
 
 impl std::fmt::Debug for CreateStandaloneSandboxRequest {
@@ -304,6 +370,10 @@ pub struct SandboxResourceDto {
     pub disk_quota_supported: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// The account this standalone sandbox was offered to; filled by the
+    /// Supervisor from its database, never stored in the sidecar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub friend: Option<SandboxFriendDto>,
 }
 
 /// Resource budget across Dokploy sandboxes hosted by this device.

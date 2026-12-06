@@ -256,7 +256,7 @@ const threadSteps: TourStep[] = [
     title: 'tour.threads.quote.title',
     body: 'tour.threads.quote.body',
     targets: [
-      { selector: 'button.quote-selection-pill', body: 'tour.threads.quotePill.body' },
+      { selector: '.quote-selection-pill', body: 'tour.threads.quotePill.body' },
       { selector: `${PRIMARY} .thread-timeline-surface [data-testid="chat-message"][data-role="assistant"]:last-of-type` },
       { selector: `${PRIMARY} [data-testid="chat-message"][data-role="assistant"]` },
     ],

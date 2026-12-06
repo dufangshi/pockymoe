@@ -11,12 +11,14 @@ mod thread_worktree;
 pub use thread_worktree::NewThreadWorktree;
 mod harness_release;
 pub use handoff::{HandoffPreview, HarnessSwitchInput};
+pub use side_chat::{SideChatCreated, SideChatInput};
 mod inbox_reminder;
 pub(crate) mod peer_work;
 mod reliability;
 mod rewind;
 mod search;
 mod session_resume;
+mod side_chat;
 mod storage;
 pub mod text_generation;
 pub(crate) mod thread_summary;
@@ -1745,9 +1747,9 @@ impl Supervisor {
                         .query_row(THREAD_ONE, params![id], |row| {
                             Ok((
                                 thread_from_row(row),
-                                row.get::<_, Option<String>>(34)?,
-                                row.get::<_, Option<String>>(35)?,
-                                row.get::<_, bool>(36)?,
+                                row.get::<_, Option<String>>(36)?,
+                                row.get::<_, Option<String>>(37)?,
+                                row.get::<_, bool>(38)?,
                             ))
                         })
                         .optional()?)
@@ -3294,6 +3296,8 @@ impl Supervisor {
         let turn_reasoning_effort = effort.clone().or_else(|| thread.reasoning_effort.clone());
         let title = if thread.title == "New thread" {
             Some(truncate_title(&prompt))
+        } else if thread.side_of_thread_id.is_some() && thread.title == side_chat::SIDE_TITLE {
+            Some(side_chat::question_title(&prompt))
         } else {
             None
         };
@@ -4203,11 +4207,25 @@ impl Supervisor {
         mode: &str,
         requested_turn_id: Option<&str>,
     ) -> Result<(ThreadDto, Option<String>, Option<u32>)> {
+        self.fork_thread_snapshot(id, mode, requested_turn_id, false)
+            .await
+    }
+
+    /// `while_running`: a side chat forks a running thread at a completed turn
+    /// without stopping it (docs/side-chats.md); a harness that cannot read its
+    /// session during a turn refuses, and the caller hands history over instead.
+    pub(crate) async fn fork_thread_snapshot(
+        &self,
+        id: &str,
+        mode: &str,
+        requested_turn_id: Option<&str>,
+        while_running: bool,
+    ) -> Result<(ThreadDto, Option<String>, Option<u32>)> {
         if !matches!(mode, "latest" | "turn") {
             bail!("mode must be latest or turn");
         }
         let detail = self.get_thread_detail(id, None).await?;
-        if detail.thread.status == "running" {
+        if detail.thread.status == "running" && !(while_running && mode == "turn") {
             bail!("conflict: Cannot fork a thread while it is still running.");
         }
         let turn_options = self.list_fork_turn_options(id)?;
@@ -5356,6 +5374,8 @@ fn thread_from_row(row: &rusqlite::Row<'_>) -> ThreadDto {
         harness_protocol: None,
         profile_user_id: row.get(32).unwrap_or(None),
         profile_generation: row.get(33).unwrap_or(None),
+        side_of_thread_id: row.get(34).unwrap_or(None),
+        side_chat_count: row.get::<_, i64>(35).ok().filter(|count| *count > 0),
     };
     thread.harness_protocol = harness_protocol(&thread, row.get(31).unwrap_or(None));
     thread
@@ -5567,7 +5587,8 @@ macro_rules! thread_columns {
                         t.is_pinned, t.context_usage_json, t.parent_thread_id, t.root_thread_id, t.lineage_depth,
                         (SELECT COUNT(*) FROM threads d WHERE d.root_thread_id = t.id),
                         t.agent_name, t.agent_role, t.worktree_path, t.closed_at, t.created_by_thread_id, t.harness_protocol,
-                        t.profile_user_id, t.profile_generation"
+                        t.profile_user_id, t.profile_generation, t.side_of_thread_id,
+                        (SELECT COUNT(*) FROM threads s WHERE s.side_of_thread_id = t.id)"
     };
 }
 const THREAD_SELECT: &str = concat!("SELECT ", thread_columns!(), " FROM threads t");

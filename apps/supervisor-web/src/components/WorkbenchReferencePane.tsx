@@ -1,7 +1,7 @@
 import { useHandoffModelNames } from '../pages/useHandoffModelNames';
 import { TurnNotification } from './TurnNotification';
 import { useMemo } from 'react';
-import { GraphChatThreadChatPanel, ThreadLoadingIndicator, createWorkspacePathResolver, localFileHref, relativeWorkspacePath, type ThreadComposerProps, type ThreadContextInspector } from '@pockymoe/thread-ui';
+import { GraphChatThreadChatPanel, ThreadLoadingIndicator, type QuoteScope, createWorkspacePathResolver, localFileHref, relativeWorkspacePath, type ThreadComposerProps, type ThreadContextInspector } from '@pockymoe/thread-ui';
 import { composerAgentLabel } from '../pages/threadAgentLabel';
 import { translate as t, useI18n } from '@pockymoe/thread-ui/i18n';
 import {
@@ -23,7 +23,7 @@ import { resolveThreadContextUsage } from '../pages/threadDetailModel';
 export function WorkbenchReferencePane({
   controller,
   onOpenThread,
-  draft, onDraftChange, sendShortcut, onOpenWorkspaceFile, onOpenHarness, modelPicker,
+  draft, onDraftChange, sendShortcut, onOpenWorkspaceFile, onOpenHarness, modelPicker, onQuoteScope, note,
 }: {
   controller: ReturnType<typeof useWorkbenchReference>;
   onOpenThread: (id: string) => void;
@@ -34,6 +34,10 @@ export function WorkbenchReferencePane({
   /** The pane's own model picker source: facts and, for its owner, switching agents. */
   modelPicker?: ThreadComposerProps['modelPicker'];
   onOpenWorkspaceFile?: (input: {path: string; line?: number}) => void;
+  /** The pane's quoting, once its composer is ready (a side chat's first quote). */
+  onQuoteScope?: (scope: QuoteScope | null) => void;
+  /** One quiet line above the conversation, e.g. how a side chat knows its thread. */
+  note?: string | null;
 }) {
   useI18n();
   const { detail, error, loadEarlier, loadingEarlier, retry } = controller;
@@ -108,7 +112,9 @@ export function WorkbenchReferencePane({
             key={`${controller.deviceId}:${detail.thread.id}`}
             detail={detail}
             floatingDesktopComposer
+            {...(note ? { beforeTimelineContent: <p className="workbench-reference-note" role="note">{note}</p> } : {})}
             adapter={{
+              ...(onQuoteScope ? { onQuoteScope } : {}),
               openThread: onOpenThread,
               sendPrompt: controller.send,
               ...(controller.canControl ? {

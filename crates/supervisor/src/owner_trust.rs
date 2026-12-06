@@ -646,6 +646,7 @@ pub(crate) fn owner_endpoint(path: &str) -> bool {
         || path == "/api/transport/org-devices"
         || path.starts_with("/api/transport/org-devices/")
         || crate::sandboxes::transport_endpoint(path)
+        || crate::sandbox_friends::route(path)
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Check, FolderPlus, KeyRound, Plus, Trash2 } from 'lucide-react';
+import { Check, ChevronRight, FolderPlus, KeyRound, Plus, Trash2, TriangleAlert, UserCheck } from 'lucide-react';
 import { ErrorMark, PathChip, Select } from '@pockymoe/thread-ui';
 import { formatNumber, useI18n } from '@pockymoe/thread-ui/i18n';
 import {
@@ -16,6 +16,7 @@ import {
 import { environmentText as et } from '../../lib/environmentI18n';
 import type { SandboxPreset, SandboxPrivilegeProfile } from '../../lib/orgProtocol';
 import { parseSandboxSetupCommand } from '../../lib/sandboxSetupCommand';
+import { lookupAccount, sandboxFriendErrorText, type FriendAccount } from '../../lib/sandboxFriend';
 import { EnvironmentConfirmation } from './EnvironmentConfirmation';
 import { EnvironmentWindow } from './EnvironmentWindow';
 import { GIB, environmentError, gibValue, positive } from './model';
@@ -136,20 +137,59 @@ function SshSignInRow({
 
 let nextMountId = 1;
 
+/** Whose account the sandbox joins (docs/environments.md, "Joining an account"). */
+export type SandboxJoin =
+  | { mode: 'mine' }
+  | { mode: 'friend'; account: FriendAccount }
+  | { mode: 'none' };
+type JoinMode = SandboxJoin['mode'];
+
+type FriendLookup =
+  | { state: 'idle' }
+  | { state: 'checking' }
+  | { state: 'found'; account: FriendAccount }
+  | { state: 'error'; message: string };
+
+/** Looks the typed username up on the relay, a moment after typing stops. */
+function useFriendLookup(username: string, enabled: boolean): FriendLookup {
+  const [lookup, setLookup] = useState<FriendLookup>({ state: 'idle' });
+  useEffect(() => {
+    const name = username.trim().replace(/^@/, '');
+    if (!enabled || !name) {
+      setLookup({ state: 'idle' });
+      return;
+    }
+    setLookup({ state: 'checking' });
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void lookupAccount(name, controller.signal).then(
+        account => { if (!controller.signal.aborted) setLookup({ state: 'found', account }); },
+        cause => { if (!controller.signal.aborted) setLookup({ state: 'error', message: sandboxFriendErrorText(cause) }); },
+      );
+    }, 350);
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [username, enabled]);
+  return lookup;
+}
+
 /** "New persistent sandbox" window (Settings → Persistent sandboxes). Every
  *  field is optional: Create works with a small standard sandbox. */
 export function CreateSandboxDialog({
   connections,
   deviceId,
+  accountJoin,
   onClose,
   onConnectionUpdated,
   onSubmit,
 }: {
   connections: EnvironmentConnectionDto[];
   deviceId?: string | null | undefined;
+  /** In Relay mode, on a device of the account: the sandbox can join an
+   *  account from here. `hostName` names the computer that runs it. */
+  accountJoin?: { hostName: string } | null | undefined;
   onClose(): void;
   onConnectionUpdated?(connection: EnvironmentConnectionDto): void;
-  onSubmit(input: CreateStandaloneSandboxInput): Promise<void> | void;
+  onSubmit(input: CreateStandaloneSandboxInput, join: SandboxJoin): Promise<void> | void;
 }) {
   const { t } = useI18n();
   const formId = useId();
@@ -161,6 +201,10 @@ export function CreateSandboxDialog({
   const [profile, setProfile] = useState<SandboxPrivilegeProfile>('standard');
   const [allowTun, setAllowTun] = useState(false);
   const [relayCommand, setRelayCommand] = useState('');
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [joinMode, setJoinMode] = useState<JoinMode>(accountJoin ? 'mine' : 'none');
+  const [friendName, setFriendName] = useState('');
+  const friend = useFriendLookup(friendName, joinMode === 'friend');
   const [startNow, setStartNow] = useState(true);
   const [mounts, setMounts] = useState<ExtraMountDraft[]>([]);
   const [signInOptions, setSignInOptions] = useState<HarnessSignInOptionDto[]>([]);
@@ -180,8 +224,23 @@ export function CreateSandboxDialog({
   // Host directories and sign-ins exist only on this device: a sandbox on a
   // remote Dokploy server cannot mount them (the runtime refuses it too).
   const hostMounts = !activeConnection?.dokployServerId;
-  const relaySetup = relayCommand.trim() ? parseSandboxSetupCommand(relayCommand) : null;
-  const relayInvalid = relayCommand.trim().length > 0 && !relaySetup;
+  // A pasted command counts only on the "none" path, where it is offered.
+  const pasted = joinMode === 'none' && pasteOpen ? relayCommand.trim() : '';
+  const relaySetup = pasted ? parseSandboxSetupCommand(pasted) : null;
+  const relayInvalid = pasted.length > 0 && !relaySetup;
+  const friendMissing = joinMode === 'friend' && friend.state !== 'found';
+
+  // Mounting this computer's sign-ins or directories into a friend's sandbox
+  // hands them to the friend's agents: switching to a friend clears them, and
+  // a warning stays while any is added again.
+  const chooseJoin = (mode: JoinMode) => {
+    setJoinMode(mode);
+    setLocalError(null);
+    if (mode === 'friend') {
+      setMounts([]);
+      setSignInDrafts(current => Object.fromEntries(Object.entries(current).map(([id, draft]) => [id, { ...draft, selected: false }])));
+    }
+  };
 
   useEffect(() => {
     const controller = new AbortController();
@@ -353,6 +412,7 @@ export function CreateSandboxDialog({
     profile !== 'standard' ||
     allowTun ||
     relayCommand.trim().length > 0 ||
+    friendName.trim().length > 0 ||
     nonEmptyMounts.length > 0 ||
     Object.values(signInDrafts).some(item => item.selected);
 
@@ -362,7 +422,7 @@ export function CreateSandboxDialog({
       setLocalError(t('environments.create.limitsInvalid'));
       return;
     }
-    if (hasInvalidMount || relayInvalid) {
+    if (hasInvalidMount || relayInvalid || friendMissing) {
       return;
     }
     const extraMounts: ExtraMountSpec[] = nonEmptyMounts.map(item => ({
@@ -397,14 +457,17 @@ export function CreateSandboxDialog({
       ...(hostMounts && extraMounts.length > 0 ? { extraMounts } : {}),
       ...(hostMounts && signInPicks.length > 0 ? { signInPicks } : {}),
       ...(relaySetup ?? {}),
-      start: startNow,
+      start: joinMode === 'friend' ? false : startNow,
     };
+    const join: SandboxJoin = joinMode === 'friend' && friend.state === 'found'
+      ? { mode: 'friend', account: friend.account }
+      : joinMode === 'mine' ? { mode: 'mine' } : { mode: 'none' };
     setSubmitting(true);
     setLocalError(null);
     try {
-      await onSubmit(payload);
+      await onSubmit(payload, join);
     } catch (cause) {
-      setLocalError(environmentError(cause));
+      setLocalError(sandboxFriendErrorText(cause, environmentError(cause)));
     } finally {
       setSubmitting(false);
     }
@@ -441,10 +504,10 @@ export function CreateSandboxDialog({
             type="submit"
             form={formId}
             className="relay-button-primary"
-            disabled={isBusy || !activeConnection || !limitsValid || hasInvalidMount || relayInvalid}
+            disabled={isBusy || !activeConnection || !limitsValid || hasInvalidMount || relayInvalid || friendMissing}
           >
             {isBusy
-              ? t('environments.create.creating')
+              ? t(joinMode === 'friend' ? 'environments.join.offering' : 'environments.create.creating')
               : t('environments.create.submit')}
           </button>
         </div>
@@ -492,6 +555,103 @@ export function CreateSandboxDialog({
             }}
           />
         </label>
+
+        <fieldset className="env-simple-section env-join" disabled={isBusy} data-testid="sandbox-join">
+          <legend>{t('environments.join.label')}</legend>
+          {accountJoin && (
+            <div className="product-segmented is-compact env-join-modes" role="radiogroup" aria-label={t('environments.join.label')}>
+              {(['mine', 'friend', 'none'] as const).map(mode => (
+                <button
+                  key={mode}
+                  type="button"
+                  role="radio"
+                  className="product-segment"
+                  aria-checked={joinMode === mode}
+                  onClick={() => chooseJoin(mode)}
+                >
+                  {t(`environments.join.${mode}`)}
+                </button>
+              ))}
+            </div>
+          )}
+          {joinMode === 'mine' && <p className="env-note">{t('environments.join.mineNote')}</p>}
+          {joinMode === 'friend' && (
+            <>
+              <label className="env-simple-field">
+                <span className="sr-only">{t('environments.join.friendLabel')}</span>
+                <input
+                  className="relay-input"
+                  type="text"
+                  autoComplete="off"
+                  autoCapitalize="none"
+                  spellCheck={false}
+                  maxLength={120}
+                  value={friendName}
+                  aria-label={t('environments.join.friendLabel')}
+                  aria-invalid={friend.state === 'error' || undefined}
+                  placeholder={t('environments.join.friendPlaceholder')}
+                  onChange={event => { setFriendName(event.target.value); setLocalError(null); }}
+                />
+              </label>
+              {friend.state === 'checking' ? (
+                <p className="env-mount-status env-dim" role="status">{t('environments.join.friendChecking')}</p>
+              ) : friend.state === 'found' ? (
+                <p className="env-mount-status env-ok" role="status" data-testid="sandbox-friend-found">
+                  <UserCheck size={13} aria-hidden="true" />
+                  <span>{t('environments.join.friendFound', { value1: friend.account.username })}</span>
+                </p>
+              ) : friend.state === 'error' ? (
+                <p className="env-mount-status is-invalid" role="status">{friend.message}</p>
+              ) : null}
+              <p className="env-note" data-testid="sandbox-friend-host">
+                {t('environments.join.friendHost', {
+                  value1: accountJoin?.hostName ?? '',
+                  value2: friend.state === 'found' ? friend.account.username : t('environments.join.someone'),
+                })}
+              </p>
+            </>
+          )}
+          {joinMode === 'none' && (
+            <>
+              <p className="env-note">{t('environments.join.noneNote')}</p>
+              <button
+                type="button"
+                className="env-disclosure"
+                aria-expanded={pasteOpen}
+                onClick={() => { setPasteOpen(value => !value); setLocalError(null); }}
+              >
+                <ChevronRight size={13} aria-hidden="true" />
+                {t('environments.join.pasteToggle')}
+              </button>
+              {pasteOpen && (
+                <>
+                  <p className="env-note">{t('environments.sandbox.relaySectionHint')}</p>
+                  <label className="env-simple-field">
+                    <span className="sr-only">{t('environments.sandbox.relayCommandLabel')}</span>
+                    <textarea
+                      className="relay-input env-relay-command"
+                      rows={3}
+                      spellCheck={false}
+                      autoComplete="off"
+                      value={relayCommand}
+                      aria-invalid={relayInvalid || undefined}
+                      placeholder={t('environments.sandbox.relayCommandPlaceholder')}
+                      onChange={event => { setRelayCommand(event.target.value); setLocalError(null); }}
+                    />
+                  </label>
+                  {relaySetup ? (
+                    <p className="env-mount-status env-ok" role="status">
+                      <Check size={13} aria-hidden="true" />
+                      <span>{t(relaySetup.accountKey ? 'environments.sandbox.relayParsedBound' : 'environments.sandbox.relayParsed', { value1: new URL(relaySetup.relayServerUrl).host })}</span>
+                    </p>
+                  ) : relayInvalid ? (
+                    <p className="env-mount-status is-invalid" role="status">{t('environments.sandbox.relayCommandInvalid')}</p>
+                  ) : null}
+                </>
+              )}
+            </>
+          )}
+        </fieldset>
 
         <fieldset className="env-simple-section" disabled={isBusy}>
           <legend>{t('environments.sandbox.sizeLabel')}</legend>
@@ -582,6 +742,7 @@ export function CreateSandboxDialog({
         {hostMounts && <fieldset className="env-simple-section" disabled={isBusy}>
           <legend>{t('environments.create.mountsLabel')}</legend>
           <p className="env-note">{t('environments.sandbox.mountsHint')}</p>
+          {joinMode === 'friend' && <FriendMountWarning />}
           {mounts.length > 0 && (
             <ul className="env-mount-list">
               {mounts.map(item => (
@@ -674,6 +835,7 @@ export function CreateSandboxDialog({
             {t('environments.create.signInLabel')}
           </legend>
           <p className="env-note">{t('environments.create.signInHint')}</p>
+          {joinMode === 'friend' && <FriendMountWarning />}
           {signInLoading ? (
             <p className="env-empty">{et('loading')}</p>
           ) : signInOptions.length === 0 ? (
@@ -811,36 +973,14 @@ export function CreateSandboxDialog({
           )}
         </fieldset>}
 
-        <fieldset className="env-simple-section" disabled={isBusy}>
-          <legend>{t('environments.sandbox.relaySectionLabel')}</legend>
-          <p className="env-note">{t('environments.sandbox.relaySectionHint')}</p>
-          <label className="env-simple-field">
-            <span className="sr-only">{t('environments.sandbox.relayCommandLabel')}</span>
-            <textarea
-              className="relay-input env-relay-command"
-              rows={3}
-              spellCheck={false}
-              autoComplete="off"
-              value={relayCommand}
-              aria-invalid={relayInvalid || undefined}
-              placeholder={t('environments.sandbox.relayCommandPlaceholder')}
-              onChange={event => { setRelayCommand(event.target.value); setLocalError(null); }}
-            />
+        {joinMode === 'friend' ? (
+          <p className="env-note">{t('environments.join.startsOnAccept')}</p>
+        ) : (
+          <label className="env-signin-check">
+            <input type="checkbox" checked={startNow} disabled={isBusy} onChange={event => setStartNow(event.target.checked)} />
+            <span className="env-signin-main"><strong>{t('environments.sandbox.startImmediately')}</strong></span>
           </label>
-          {relaySetup ? (
-            <p className="env-mount-status env-ok" role="status">
-              <Check size={13} aria-hidden="true" />
-              <span>{t(relaySetup.accountKey ? 'environments.sandbox.relayParsedBound' : 'environments.sandbox.relayParsed', { value1: new URL(relaySetup.relayServerUrl).host })}</span>
-            </p>
-          ) : relayInvalid ? (
-            <p className="env-mount-status is-invalid" role="status">{t('environments.sandbox.relayCommandInvalid')}</p>
-          ) : null}
-        </fieldset>
-
-        <label className="env-signin-check">
-          <input type="checkbox" checked={startNow} disabled={isBusy} onChange={event => setStartNow(event.target.checked)} />
-          <span className="env-signin-main"><strong>{t('environments.sandbox.startImmediately')}</strong></span>
-        </label>
+        )}
       </form>
       <EnvironmentConfirmation
         open={allowTarget !== null}
@@ -862,6 +1002,17 @@ export function CreateSandboxDialog({
         onConfirm={() => void confirmAllowRoot()}
       />
     </EnvironmentWindow>
+  );
+}
+
+/** Host sign-ins and directories in a friend's sandbox are readable by their agents. */
+function FriendMountWarning() {
+  const { t } = useI18n();
+  return (
+    <p className="env-join-warning" role="note" data-testid="sandbox-friend-mounts">
+      <TriangleAlert size={14} aria-hidden="true" />
+      <span>{t('environments.join.friendMounts')}</span>
+    </p>
   );
 }
 

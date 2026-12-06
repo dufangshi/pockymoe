@@ -77,6 +77,7 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
     }
     let router = Router::new()
         .merge(crate::sandboxes::routes())
+        .merge(crate::sandbox_friends::routes())
         .merge(crate::source_control::routes())
         .merge(crate::source_control_review::routes())
         .merge(crate::git_state::routes())
@@ -570,6 +571,10 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             post(thread_harness_preview),
         )
         .route("/api/threads/{id}/fork", post(thread_fork))
+        .route(
+            "/api/threads/{id}/side-chats",
+            get(thread_side_chats).post(create_thread_side_chat),
+        )
         .route("/api/threads/{id}/compact", post(thread_compact))
         .route(
             "/api/threads/{id}/goal",
@@ -1918,13 +1923,21 @@ async fn list_threads(
     State(state): State<AppState>,
 ) -> Result<Json<Value>, ApiErr> {
     Ok(Json(
-        serde_json::to_value(
+        serde_json::to_value(without_side_chats(
             state
                 .list_threads(query.workspace_id.as_deref(), query.include_agent_threads)
                 .map_err(map_err)?,
-        )
+        ))
         .unwrap(),
     ))
+}
+
+/// A side chat is listed under its thread (`/side-chats`), never on its own.
+fn without_side_chats(
+    mut threads: Vec<pockymoe_protocol::ThreadDto>,
+) -> Vec<pockymoe_protocol::ThreadDto> {
+    threads.retain(|thread| thread.side_of_thread_id.is_none());
+    threads
 }
 
 #[derive(Deserialize)]
@@ -1972,11 +1985,11 @@ async fn list_workspace_threads(
 ) -> Result<Json<Value>, ApiErr> {
     state.get_workspace(&id).map_err(map_err)?;
     Ok(Json(
-        serde_json::to_value(
+        serde_json::to_value(without_side_chats(
             state
                 .list_threads(Some(&id), query.include_agent_threads)
                 .map_err(map_err)?,
-        )
+        ))
         .unwrap(),
     ))
 }
@@ -2805,6 +2818,26 @@ async fn thread_fork(
         "sourceTurnId": source_turn_id,
         "sourceTurnIndex": source_turn_index
     })))
+}
+
+/// A thread's side chats (docs/side-chats.md). Owner only (`grants::owner_only`).
+async fn thread_side_chats(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiErr> {
+    Ok(Json(
+        serde_json::to_value(state.list_side_chats(&id).map_err(map_err)?).unwrap(),
+    ))
+}
+
+async fn create_thread_side_chat(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    body: Option<Json<pockymoe_runtime::service::SideChatInput>>,
+) -> Result<Json<Value>, ApiErr> {
+    let input = body.map(|Json(input)| input).unwrap_or_default();
+    let created = state.create_side_chat(&id, input).await.map_err(map_err)?;
+    Ok(Json(serde_json::to_value(created).unwrap()))
 }
 
 async fn thread_fork_turns(

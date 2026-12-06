@@ -12,6 +12,7 @@ import { App } from './app';
 import { SharingApprovalDialog } from './components/SharingApprovalDialog';
 import './index.css';
 import './native-subagents.css';
+import './side-chats.css';
 import { initializeFontSize } from './lib/fontSize';
 import { initializeThemePacks } from './lib/themePacks';
 

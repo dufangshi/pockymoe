@@ -15,7 +15,7 @@ import {
 } from 'lucide-react';
 import type { SiteInboxItemDto, SiteInboxItemKind } from '@pockymoe/shared';
 import { confirmAsync, ErrorMark, useModalFocus } from '@pockymoe/thread-ui';
-import { formatDate, translate, useI18n, type TranslationKey } from '@pockymoe/thread-ui/i18n';
+import { formatDate, formatNumber, translate, useI18n, type TranslationKey } from '@pockymoe/thread-ui/i18n';
 import {
   acceptRelayGrant,
   acceptRelayShare,
@@ -60,6 +60,8 @@ import { approveMembers } from '../../lib/projectActions';
 import { projectApi } from '../../lib/projectApi';
 import { finishSandboxSetup, revokeSandbox } from '../../lib/sandboxActions';
 import { sandboxApi } from '../../lib/sandboxApi';
+import { acceptOffer, offerApi, sandboxFriendErrorText } from '../../lib/sandboxFriend';
+import { useReverification } from '../sandboxes/parts';
 import { popoverPosition } from '../../lib/popoverPosition';
 import { AccountSafetyCode, SafetyCodeEntry } from '../SignedShareDetails';
 import { announceSiteInboxChanged, useSiteInbox } from './useSiteInbox';
@@ -76,6 +78,7 @@ const KIND_ICON: Record<SiteInboxItemKind, typeof Mail> = {
   org_genesis: Building2,
   org_admin_invite: ShieldCheck,
   sandbox_invite: Box,
+  sandbox_offer: Box,
   project_approval: FolderKanban,
 };
 
@@ -163,6 +166,11 @@ function itemTitle(item: SiteInboxItemDto): string {
         : translate('inbox.orgAdminInviteNoActor', { org });
     case 'sandbox_invite':
       return translate('inbox.sandboxInviteTitle', { name: resource });
+    case 'sandbox_offer':
+      if (item.payload.direction === 'outgoing') {
+        return translate(item.status === 'accepted' ? 'inbox.sandboxOfferAcceptedBy' : 'inbox.sandboxOfferDeclinedBy', { actor, name: resource });
+      }
+      return translate(item.actionable ? 'inbox.sandboxOfferTitle' : 'inbox.sandboxOfferFrom', { actor, name: resource });
     case 'project_approval':
       // The member's side of an approval the device owner declined.
       if (item.payload.direction === 'incoming') {
@@ -551,6 +559,7 @@ function SiteInboxCard({
           {translate('inbox.sandboxInviteFrom', { actor: item.actorUsername, org: item.orgName ?? '' })}
         </p>
       ) : null}
+      {item.kind === 'sandbox_offer' && item.actionable ? <SandboxOfferSummary item={item} /> : null}
       {/* Accepting an invitation to join as admin is the consent to become one (no second step). */}
       {item.kind === 'org_invite' && item.actionable && item.payload.role === 'admin' ? (
         <p className="site-inbox-card-summary" data-testid="inbox-admin-consent">{translate('orgs.adminInviteConsent')}</p>
@@ -558,7 +567,7 @@ function SiteInboxCard({
 
       <div className="site-inbox-meta">
         {item.orgName && item.kind !== 'sandbox_invite' ? <span className="site-inbox-pill">{item.orgName}</span> : null}
-        {item.deviceName && item.kind !== 'sandbox_invite' ? <span className="site-inbox-pill">{item.deviceName}</span> : null}
+        {item.deviceName && item.kind !== 'sandbox_invite' && item.kind !== 'sandbox_offer' ? <span className="site-inbox-pill">{item.deviceName}</span> : null}
         {access ? <span className="site-inbox-pill">{access}</span> : null}
       </div>
 
@@ -597,6 +606,8 @@ function ActionableControls({
       return <OrgAdminInviteControls item={item} />;
     case 'sandbox_invite':
       return <SandboxInviteControls item={item} />;
+    case 'sandbox_offer':
+      return <SandboxOfferControls item={item} />;
     case 'project_approval':
       return <ProjectApprovalControls item={item} />;
   }
@@ -1296,6 +1307,109 @@ function SandboxInviteControls({ item }: { item: SiteInboxItemDto }) {
   );
 }
 
+const GIB = 2 ** 30;
+
+/** Whose computer runs the offered sandbox, its size, and what of the owner's it can read. */
+function SandboxOfferSummary({ item }: { item: SiteInboxItemDto }) {
+  const actor = item.actorUsername ?? asString(item.payload.creatorUsername) ?? '';
+  const size = translate('inbox.sandboxOfferSize', {
+    cpu: formatNumber(asNumber(item.payload.cpu)),
+    memory: formatNumber(Math.round((asNumber(item.payload.memoryBytes) / GIB) * 10) / 10),
+  });
+  return (
+    <>
+      <p className="site-inbox-card-summary" data-testid="inbox-sandbox-offer-host">
+        {translate('inbox.sandboxOfferBody', { actor, host: asString(item.payload.hostDeviceName) ?? item.deviceName ?? '', size })}
+      </p>
+      {asBool(item.payload.hostMounts) ? (
+        <p className="site-inbox-card-summary">{translate('inbox.sandboxOfferMounts', { actor })}</p>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * Accept: this browser makes a device of my account and its enrolment (as Add
+ * device does) and sends them to the owner's computer, verified as theirs,
+ * over the encrypted device channel. Decline tells the owner.
+ */
+function SandboxOfferControls({ item }: { item: SiteInboxItemDto }) {
+  const [busy, setBusy] = useState<'accept' | 'decline' | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const reverification = useReverification();
+  const offerId = asString(item.payload.offerId) ?? '';
+  const name = asString(item.payload.name) ?? item.resourceLabel ?? '';
+  const actor = item.actorUsername ?? asString(item.payload.creatorUsername) ?? '';
+  const hostOnline = item.payload.hostOnline !== false;
+  const ready = !!offerId && !!asString(item.payload.sandboxId) && !!asString(item.payload.hostDeviceId) && !!asString(item.payload.creatorAccountKeyId);
+
+  async function accept() {
+    if (!ready) return;
+    setBusy('accept');
+    setError(null);
+    try {
+      await acceptOffer({
+        offerId,
+        name,
+        sandboxId: asString(item.payload.sandboxId) ?? '',
+        hostDeviceId: asString(item.payload.hostDeviceId) ?? '',
+        creatorAccountKeyId: asString(item.payload.creatorAccountKeyId) ?? '',
+      }, reverification.run);
+      announceSiteInboxChanged();
+    } catch (caught) {
+      if (!(caught instanceof DOMException && caught.name === 'AbortError')) setError(sandboxFriendErrorText(caught, actionError(caught)));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function decline() {
+    const confirmed = await confirmAsync({
+      title: translate('inbox.sandboxOfferDeclineTitle', { name }),
+      description: translate('inbox.sandboxOfferDeclineBody', { actor }),
+      confirmLabel: translate('inbox.decline'),
+      tone: 'danger',
+    });
+    if (!confirmed) return;
+    setBusy('decline');
+    setError(null);
+    try {
+      await offerApi.decline(offerId);
+      announceSiteInboxChanged();
+    } catch (caught) {
+      setError(sandboxFriendErrorText(caught, actionError(caught)));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <>
+      {!hostOnline ? <p className="site-inbox-card-summary">{translate('inbox.sandboxOfferHostOffline', { actor })}</p> : null}
+      <div className="site-inbox-actions">
+        <button
+          type="button"
+          className="relay-button-primary min-h-9 px-3 py-1.5 text-xs"
+          disabled={busy !== null || !ready || !hostOnline}
+          onClick={() => void accept()}
+        >
+          {busy === 'accept' ? translate('inbox.accepting') : translate('inbox.accept')}
+        </button>
+        <button
+          type="button"
+          className="relay-button-secondary min-h-9 px-3 py-1.5 text-xs"
+          disabled={busy !== null || !offerId}
+          onClick={() => void decline()}
+        >
+          {busy === 'decline' ? translate('inbox.declining') : translate('inbox.decline')}
+        </button>
+        {error ? <ErrorMark message={error} /> : null}
+      </div>
+      {reverification.window}
+    </>
+  );
+}
+
 function ProjectApprovalControls({ item }: { item: SiteInboxItemDto }) {
   const [busy, setBusy] = useState<'approve' | 'decline' | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -1417,6 +1531,20 @@ function HistoryFooter({
           onClick={onClosePanel}
         >
           {translate('inbox.openSandbox')}
+        </Link>
+      </div>
+    );
+  }
+  // The friend's new device, once accepted.
+  if (item.kind === 'sandbox_offer' && item.payload.direction === 'incoming' && item.status === 'accepted' && asString(item.payload.deviceId)) {
+    return (
+      <div className="site-inbox-actions">
+        <Link
+          className="site-inbox-link"
+          to={`/desktop/devices/${encodeURIComponent(asString(item.payload.deviceId) ?? '')}`}
+          onClick={onClosePanel}
+        >
+          {translate('inbox.openDevice')}
         </Link>
       </div>
     );

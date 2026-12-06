@@ -417,6 +417,46 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
         // profile, so every existing thread and turn keeps its behaviour.
         apply: crate::profiles::migrate,
     },
+    Migration {
+        version: 37,
+        name: "side_chats",
+        // Additive only: a side chat is a fork that names the thread it was
+        // asked beside (docs/side-chats.md). NULL on every other thread.
+        apply: |conn| {
+            if !table_columns(conn, "threads")?.contains("side_of_thread_id") {
+                conn.execute_batch("ALTER TABLE threads ADD COLUMN side_of_thread_id TEXT;")?;
+            }
+            conn.execute_batch(
+                "CREATE INDEX IF NOT EXISTS threads_side_of_idx ON threads(side_of_thread_id);",
+            )?;
+            Ok(())
+        },
+    },
+    Migration {
+        version: 38,
+        name: "sandbox_friend_offers",
+        // Additive only (docs/environments.md, "Joining an account"): the
+        // account a standalone sandbox waits for. While `waiting`, that
+        // account may register a browser that reaches only the offer routes.
+        apply: |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS sandbox_friend_offers (
+                   sandbox_id TEXT PRIMARY KEY,
+                   friend_user_id TEXT NOT NULL,
+                   friend_username TEXT NOT NULL,
+                   friend_account_key_id TEXT NOT NULL,
+                   friend_account_public_key TEXT NOT NULL,
+                   state TEXT NOT NULL CHECK (state IN ('waiting', 'accepted', 'cancelled')),
+                   device_id TEXT,
+                   created_at INTEGER NOT NULL,
+                   updated_at INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS sandbox_friend_offers_key_idx
+                   ON sandbox_friend_offers(friend_account_key_id, state);",
+            )?;
+            Ok(())
+        },
+    },
 ];
 
 /// The Node Supervisor's migrations, in the order its migrator applied them

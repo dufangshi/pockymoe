@@ -92,3 +92,13 @@
 :theme .thread-ui-shell .model-picker-effort-blocks > i[data-on] { background: var(--block-color, var(--effort-accent)); }
 :theme .thread-ui-shell .model-picker-effort-thumb { box-shadow: 0 0 0 2px var(--effort-thumb-ring); }
 :theme .thread-ui-shell .model-picker-effort-thumb:focus-visible { box-shadow: 0 0 0 2px var(--effort-thumb-ring), 0 0 0 4px var(--theme-fg); }
+
+/* The annotations chip takes the region's first row: the ❯ stays on the prompt's first line. */
+:theme .thread-ui-shell [data-composer-layout] .thread-graph-composer-prompt-region:has(> .composer-quote-stack)::before { top: 37px; }
+:theme .thread-ui-shell [data-composer-layout] .thread-graph-composer-prompt-region > .composer-quote-stack { margin-left: 0; }
+
+/* Quotes: the selection pill, the annotations chip and list, the comment editor
+   and the mark on a passage keep the pack's square geometry. */
+:theme .thread-ui-shell :is(.quote-tile, .quote-selection-pill, .quote-selection-action, .composer-quote-stack, .composer-quote-stack > button, .quote-stack-item, .quote-stack-go, .quote-icon-button, .quote-text-button, .quote-comment-editor textarea, .quote-mark-card, .quote-stack-n, .quote-mark-badge) {
+  border-radius: 0;
+}

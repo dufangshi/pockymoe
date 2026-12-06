@@ -12,6 +12,10 @@ pub(crate) fn access_allows(access: &EffectiveAccess, method: &Method, path: &st
     if access.kind == "sandbox" {
         return crate::sandboxes::path_allowed(method.as_str(), path);
     }
+    // A sandbox offer's friend reaches only that offer on the host device.
+    if access.kind == "sandbox_offer" {
+        return crate::sandbox_offers::path_allowed(method.as_str(), path);
+    }
     // Profile routes act on the caller's own profile: the owner's, or the one
     // an `ownProfile` grant gives (docs/account-key-trust.md#grant-values).
     if pockymoe_protocol::access::profile_route(path) {
