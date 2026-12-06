@@ -27,6 +27,8 @@ import { WorkbenchReferencePane } from '../components/WorkbenchReferencePane';
 import { SideChatsControl } from '../components/SideChatsControl';
 import { SideChatOpeningPane } from '../components/SideChatOpeningPane';
 import { sideChatParent, useSideChat } from './useSideChat';
+import { useQuickAsk } from './useQuickAsk';
+import { QuickAskPanel } from '../components/QuickAskPanel';
 import { WorkbenchCollaboration } from '../components/WorkbenchCollaboration';
 import { FileAskBar } from '../components/FileAskBar';
 import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
@@ -1220,6 +1222,16 @@ export function ThreadDetailPage() {
     focusReference: () => setFocusedPane('reference'),
     onCreated: () => setDetail(current => current && current.thread.id === id ? { ...current, thread: { ...current.thread, sideChatCount: (current.thread.sideChatCount ?? 0) + 1 } } : current),
   });
+  // Quick ask (docs/quick-ask.md): only where the thread's harness offers it,
+  // for the device's owner, in the thread itself (not a side chat or host view).
+  const quickAskOffered = Boolean(backendCapabilities?.controls.quickAsk) && relayThreadIsOwner && !hostScope && !detail?.thread.sideOfThreadId;
+  const quickAsk = useQuickAsk({
+    threadId: id,
+    detail: detail && detail.thread.id === id ? detail : null,
+    deviceId: relayRouteDeviceId,
+    enabled: quickAskOffered,
+  });
+  const quickAskColumn = useCallback(() => Array.from(document.querySelectorAll<HTMLElement>('.thread-timeline-surface')).find(node => !node.closest('[data-testid="reference-pane"]') && node.getClientRects().length > 0) ?? null, []);
   const referenceIsSide = Boolean(sideChatParent(referenceDevice, referenceId) ?? (referenceController.detail?.thread.id === referenceId ? referenceController.detail?.thread.sideOfThreadId : null));
   const gitQuoteScope = useRef<QuoteScope | null>(null);
   const registerGitQuoteScope = useCallback((scope: QuoteScope | null) => { gitQuoteScope.current = scope; }, []);
@@ -4553,7 +4565,8 @@ export function ThreadDetailPage() {
     () => ({
       openThread,
       onQuoteScope: registerGitQuoteScope,
-      ...(relayThreadIsOwner && !hostScope && !detail?.thread.sideOfThreadId ? { askInSideChat: sideChat.ask } : {}),
+      // The selection's second segment is the quick ask; side chats stay in the thread tools.
+      ...(quickAskOffered ? { quickAsk: quickAsk.begin } : {}),
       revealTurn: revealQuoteTurn,
       ...(relayThreadIsOwner && !['running', 'recovering'].includes(detail?.thread.status ?? '') ? { editTurn: setRewindTurnId } : {}),
       turnChanges: (turnId: string) => {
@@ -4621,7 +4634,8 @@ export function ThreadDetailPage() {
       relayAccessPending,
       newThreadsAllowed,
       terminalAvailable,
-      sideChat.ask,
+      quickAskOffered,
+      quickAsk.begin,
     ],
   );
   const loadingComposerProps = useMemo<Omit<ThreadComposerProps, 'activeView' | 'onSubmit'>>(
@@ -4874,7 +4888,7 @@ export function ThreadDetailPage() {
         <div className="host-muted flex flex-1 items-center justify-center px-6 py-12 text-center">
           {translate("workbench.unableToResolveThisThread")}</div>
       )}
-      dialogs={<>{dialogs}{rewindUndo && <RestoreNotice {...rewindUndo} onClose={() => setRewindUndo(null)} />}{rewindTurnId && detail && <RewindDialog hasDraft={!!chatDraft.prompt || !!chatDraft.attachments.length} hasQueuedPrompts={!!detail.pendingSteers?.length} threadId={detail.thread.id} turnId={rewindTurnId} deviceId={relayRouteDeviceId} onUndoAvailable={undoId => setRewindUndo({ threadId: detail.thread.id, undoId, deviceId: relayRouteDeviceId })} onClose={() => setRewindTurnId(null)} onRestored={prompt => {
+      dialogs={<>{dialogs}{quickAsk.open && detail && <QuickAskPanel entries={quickAsk.entries} quote={quickAsk.quote} conversation={quickAskColumn} sendShortcut={shellNav?.sendShortcut ?? 'ctrlEnter'} onAsk={quickAsk.ask} onRetry={quickAsk.retry} onRemoveQuote={quickAsk.removeQuote} onClose={quickAsk.close} onToSideChat={() => { const exchanges = quickAsk.exchanges(); quickAsk.handOff(); sideChat.ask(undefined, exchanges); }} />}{rewindUndo && <RestoreNotice {...rewindUndo} onClose={() => setRewindUndo(null)} />}{rewindTurnId && detail && <RewindDialog hasDraft={!!chatDraft.prompt || !!chatDraft.attachments.length} hasQueuedPrompts={!!detail.pendingSteers?.length} threadId={detail.thread.id} turnId={rewindTurnId} deviceId={relayRouteDeviceId} onUndoAvailable={undoId => setRewindUndo({ threadId: detail.thread.id, undoId, deviceId: relayRouteDeviceId })} onClose={() => setRewindTurnId(null)} onRestored={prompt => {
         setChatDraft({ prompt: prompt.text, attachments: prompt.attachments });
         void fetchThreadDetail(detail.thread.id, { limit: INITIAL_DETAIL_TURN_PAGE_SIZE }, relayRouteDeviceId).then(setDetail);
       }} />}{settingsDialogVisible && dialogDetail && <HarnessSettingsDialog

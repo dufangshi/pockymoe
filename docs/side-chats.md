@@ -7,11 +7,15 @@ untouched. It is saved with its thread and listed under it, never on its own.
 
 ## Asking
 
-- **From a selection.** Selecting text in a reply offers "Ask in side chat" (the
-  selection popover reads `QuoteScope.onAskInSideChat`, which the host fills in
-  through `ThreadDetailUiAdapter.askInSideChat`). The side chat opens with the
-  selection quoted in its composer as a `<pockymoe-quotes>` tile, the cursor
-  after it. Nothing is sent until the person asks.
+- **From a quick ask.** Selecting text in a reply offers Ask aside, a
+  [quick ask](quick-ask.md), where the thread's harness has one. Its "Continue
+  in side chat" opens a side chat that continues the questions and answers
+  (`quickAsks`, below). The Web no longer offers a side chat from the
+  selection. The shared UI keeps that contract for other hosts: a host that
+  fills in `ThreadDetailUiAdapter.askInSideChat` and no quick ask gets "Ask in
+  side chat" as the selection pill's second part. That opens the side chat with
+  the selection quoted in its composer as a `<pockymoe-quotes>` tile, and
+  nothing is sent until the person asks.
 - **From the thread bar.** The side chats control (a speech-bubbles icon with the
   count, in the thread tools and the phone's More actions) lists the thread's
   side chats and starts a new one without a quote.
@@ -45,7 +49,12 @@ recipients and in host-scoped views. A side chat cannot have side chats.
    history, search and exports keep only what the person typed, and a later
    harness switch carries it in the handoff.
 
-The request body is optional: `{agentId?, provider?, model?, reasoningEffort?}`.
+The request body is optional: `{agentId?, provider?, model?, reasoningEffort?,
+quickAsks?}`. `quickAsks` (`[{question, answer}]`, oldest first, the latest 20)
+are the exchanges of a quick ask the side chat continues. They become its
+first turns, after the turns it knows from its thread, and the side-conversation
+instruction lists them, so the harness, whose session holds only the thread's
+turns, knows them too.
 By default the side chat uses the thread's harness, model and effort. In the
 Web, the side chat's composer has the usual model and harness picker; switching
 its harness there is a [harness switch](harness-switching.md) of the side chat
@@ -68,7 +77,11 @@ nothing else was typed.
   tabs, thread map, running sheet or split picker. Usage statistics count their
   turns as the owner's own, like any thread the person started.
 - **Deleted with its thread.** Deleting a thread deletes its side chats and
-  releases their harnesses. A side chat can be deleted alone from the list
+  releases their harnesses. A side chat's harness session belonged to it alone,
+  so deleting it also removes what the harness keeps of it on disk. DeepSeek
+  Harness keeps every fork until something removes it, so the fork's
+  `$DSH_HOME/sessions/<project>/<id>` directory is removed
+  (`AgentRuntime::discard_session_store`). A side chat can be deleted alone from the list
   (confirmed; not while it runs).
 
 ## In the Web
@@ -94,7 +107,8 @@ The CLI has no command to start a side chat; `pockymoe transcript` and
 ## Verification
 
 Runtime tests (`cargo test -p pockymoe-runtime side_chat`) cover the fork and
-handoff paths, a running thread, the instruction and the title; the supervisor
+handoff paths, a running thread, the instruction, the title and a quick ask
+turned into a side chat; the supervisor
 test `side_chats_are_the_owners_and_stay_out_of_thread_listings` covers the
 routes and listings. Web unit tests: `useSideChat.test.ts`,
 `SideChatsControl.test.tsx`; shared UI: `QuoteScopeSideChat.test.tsx`.

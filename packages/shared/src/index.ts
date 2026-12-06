@@ -678,6 +678,8 @@ export interface AgentProviderCapabilitiesDto {
     goals: boolean;
     /** A model or effort changed during a turn applies from its next model call; otherwise from the next turn. */
     liveModelSwitch?: boolean;
+    /** A side question is answered once from the thread's context, outside it (`POST /api/threads/:id/quick-ask`, docs/quick-ask.md). */
+    quickAsk?: boolean;
   };
   management: {
     models: boolean;
@@ -2042,6 +2044,33 @@ export interface SideChatInput {
   agentId?: string;
   model?: string;
   reasoningEffort?: string;
+  /** A quick ask turned into the side chat: its exchanges, oldest first, become its first turns. */
+  quickAsks?: QuickExchange[];
+}
+
+/** One side question and its answer (docs/quick-ask.md). */
+export interface QuickExchange {
+  question: string;
+  answer: string;
+}
+
+/** `POST /api/threads/:id/quick-ask`: earlier exchanges of the aside are replayed after the thread's context. */
+export interface QuickAskInput {
+  question: string;
+  history?: QuickExchange[];
+}
+
+export interface QuickAskResultDto {
+  answer: string;
+  /** How the harness was asked: `claude-fork-no-persistence`, `codex-thread-sample`, `dsh-fork`. */
+  method: string;
+  agentId?: string | null;
+  model?: string | null;
+  parentRunning: boolean;
+  /** Tool calls the model tried and was refused. */
+  refusedTools: number;
+  seconds: number;
+  usage: { requests: number; inputTokens: number; cachedInputTokens: number; cacheWriteInputTokens: number; outputTokens: number };
 }
 
 export interface SideChatCreatedDto {

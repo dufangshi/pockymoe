@@ -34,6 +34,7 @@ pub mod plugins;
 pub mod profile_launch;
 pub mod profiles;
 pub mod publications;
+pub mod quick_ask;
 pub mod restart;
 pub mod sandbox;
 pub mod service;

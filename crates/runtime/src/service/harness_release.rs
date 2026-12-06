@@ -1315,17 +1315,27 @@ impl Supervisor {
         // Its side chats go with it (docs/side-chats.md).
         for side in self.side_chat_ids(id)? {
             self.host_before_delete(&side)?;
-            if let Ok(thread) = self.get_thread(&side) {
-                self.release_for_removal(&thread, ReleaseReason::Deleted)
+            let thread = self.get_thread(&side).ok();
+            if let Some(thread) = &thread {
+                self.release_for_removal(thread, ReleaseReason::Deleted)
                     .await;
             }
             self.delete_thread_record(&side)?;
+            if let Some(thread) = &thread {
+                self.discard_side_chat_store(thread).await;
+            }
         }
-        if let Ok(thread) = self.get_thread(id) {
-            self.release_for_removal(&thread, ReleaseReason::Deleted)
+        let thread = self.get_thread(id).ok();
+        if let Some(thread) = &thread {
+            self.release_for_removal(thread, ReleaseReason::Deleted)
                 .await;
         }
-        self.delete_thread_record(id)
+        self.delete_thread_record(id)?;
+        // A side chat deleted alone (docs/side-chats.md).
+        if let Some(thread) = &thread {
+            self.discard_side_chat_store(thread).await;
+        }
+        Ok(())
     }
 
     /// Close a delegate and end its harness.

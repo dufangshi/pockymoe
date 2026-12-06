@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { ThreadDetailDto, ThreadDto } from '@pockymoe/shared';
+import type { QuickExchange, ThreadDetailDto, ThreadDto } from '@pockymoe/shared';
 import { clipQuote, closeSecondaries, type PromptQuote, type QuoteScope, type SideChatQuote } from '@pockymoe/thread-ui';
 import { createSideChat, deviceRequest, fetchSideChats } from '../lib/api';
 
@@ -61,7 +61,7 @@ export function useSideChat({
   const [handoffs, setHandoffs] = useState<ReadonlySet<string>>(new Set());
   const pendingQuote = useRef<{ threadId: string; quote: PromptQuote | null } | null>(null);
   const attempt = useRef(0);
-  const lastAsk = useRef<SideChatQuote | undefined>(undefined);
+  const lastAsk = useRef<{ selected: SideChatQuote | undefined; quickAsks: QuickExchange[] | undefined }>({ selected: undefined, quickAsks: undefined });
   const detailRef = useRef(detail);
   detailRef.current = detail;
   const latest = useRef({ showReference, hideReference, focusReference, onCreated });
@@ -84,17 +84,18 @@ export function useSideChat({
     setOpening(null);
   }, [key]);
 
-  const ask = useCallback((selected?: SideChatQuote) => {
+  /** A new side chat; `quickAsks` are a quick ask it continues (docs/quick-ask.md). */
+  const ask = useCallback((selected?: SideChatQuote, quickAsks?: QuickExchange[]) => {
     const current = detailRef.current;
     if (!enabled || !threadId || !current || current.thread.id !== threadId) return;
-    lastAsk.current = selected;
+    lastAsk.current = { selected, quickAsks };
     const quote = selected ? toPromptQuote(selected, current) : null;
     const token = ++attempt.current;
     // The split opens in the page: a menu or phone sheet that led here steps aside.
     closeSecondaries();
     setOpening({ key, error: null });
     setReveal(value => value + 1);
-    createSideChat(threadId, {}, deviceId)
+    createSideChat(threadId, quickAsks?.length ? { quickAsks } : {}, deviceId)
       .then(created => {
         const side = created.thread;
         sideParents.set(`${device}:${side.id}`, threadId);
@@ -115,7 +116,7 @@ export function useSideChat({
       });
   }, [enabled, threadId, key, device, deviceId]);
 
-  const retry = useCallback(() => ask(lastAsk.current), [ask]);
+  const retry = useCallback(() => ask(lastAsk.current.selected, lastAsk.current.quickAsks), [ask]);
   const cancel = useCallback(() => {
     attempt.current += 1;
     setOpening(null);
