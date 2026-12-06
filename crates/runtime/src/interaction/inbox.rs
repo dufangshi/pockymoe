@@ -12,6 +12,7 @@ pub(crate) const REMINDER_CANDIDATES: &str = "SELECT DISTINCT json_extract(value
       AND json_extract(value,'$.readAt') IS NULL
       AND json_extract(value,'$.remindedAt') IS NULL
       AND json_extract(value,'$.supersededBy') IS NULL
+      AND json_extract(value,'$.promptedAt') IS NULL
       AND julianday(json_extract(value,'$.remindAfter')) <= julianday(?1)";
 
 pub(super) const OPEN_QUESTIONS: &str = "SELECT json_extract(q.value,'$.id'),
@@ -338,6 +339,65 @@ pub(super) fn mark_read(
     }
     Ok(())
 }
+/// Marks messages a Supervisor-written prompt carried to `thread` (a wake
+/// report, a `thread ask` delivery) with `promptedAt`. Such a message is not
+/// delivered by another wake or the delayed reminder again: one prompt per
+/// message (docs/thread-interaction.md, "One delivery per message").
+pub(crate) fn mark_prompted(
+    conn: &Connection,
+    thread: &str,
+    ids: &[String],
+    now: &str,
+) -> Result<()> {
+    for id in ids {
+        conn.execute(
+            "UPDATE kv SET value=json_set(value,'$.promptedAt',?2)
+             WHERE key=?1 AND json_extract(value,'$.promptedAt') IS NULL",
+            params![key(thread, id), now],
+        )?;
+    }
+    Ok(())
+}
+
+/// Ids of `thread`'s open mail that a Supervisor prompt already carried.
+pub(super) fn prompted_ids(conn: &Connection, thread: &str) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT json_extract(value,'$.id') FROM kv WHERE key GLOB ?1
+           AND json_extract(value,'$.acknowledgedAt') IS NULL
+           AND json_extract(value,'$.promptedAt') IS NOT NULL",
+    )?;
+    let ids = stmt
+        .query_map([format!("{}*", prefix(thread))], |r| r.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(ids)
+}
+
+/// Whether `thread` is done with message `id`: acknowledged, superseded,
+/// cleaned up, or answered with a local `--in-reply-to` reply. A reply to
+/// another device's mail leaves no local trace; acknowledging it counts.
+pub(crate) fn handled(conn: &Connection, thread: &str, id: &str) -> Result<bool> {
+    let Ok(message) = get(conn, thread, id) else {
+        return Ok(true);
+    };
+    if !message["acknowledgedAt"].is_null() || !message["supersededBy"].is_null() {
+        return Ok(true);
+    }
+    // A local reply lands in the sender's own inbox.
+    let Some(sender) = message["fromThreadId"].as_str() else {
+        return Ok(false);
+    };
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM kv INDEXED BY mailbox_reply_idx WHERE key GLOB 'cli:inbox:*'
+           AND json_extract(value,'$.threadId')=?3
+           AND json_extract(value,'$.inReplyTo') IS NOT NULL
+           AND json_extract(value,'$.inReplyTo')=?1
+           AND json_extract(value,'$.fromThreadId')=?2
+           AND json_extract(value,'$.fromProject') IS NULL)",
+        params![id, thread, sender],
+        |r| r.get(0),
+    )?)
+}
+
 pub(super) fn get(conn: &Connection, thread: &str, id: &str) -> Result<Value> {
     let raw: Option<String> = conn
         .query_row(
@@ -388,19 +448,35 @@ impl Supervisor {
     /// Showing what is waiting is what makes a passive inbox workable: a bare count
     /// tells an agent nothing about whether looking now is worth interrupting itself.
     pub fn inbox_unread_digest(&self, thread: &str, limit: usize) -> Result<Vec<(String, String)>> {
+        self.inbox_unread_digest_except(thread, limit, &[])
+    }
+    /// `inbox_unread_digest` without the messages `except` names: those the
+    /// prompt it introduces already carries.
+    pub(crate) fn inbox_unread_digest_except(
+        &self,
+        thread: &str,
+        limit: usize,
+        except: &[String],
+    ) -> Result<Vec<(String, String)>> {
         self.db.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT value FROM kv WHERE key GLOB ?1
                    AND json_extract(value,'$.acknowledgedAt') IS NULL
                    AND json_extract(value,'$.supersededBy') IS NULL
+                   AND json_extract(value,'$.id') NOT IN (SELECT value FROM json_each(?3))
                  ORDER BY CASE json_extract(value,'$.kind')
                    WHEN 'question' THEN 0 WHEN 'task' THEN 1 WHEN 'result' THEN 2 ELSE 3 END,
                    json_extract(value,'$.createdAt') DESC, json_extract(value,'$.id') DESC LIMIT ?2",
             )?;
             let rows = stmt
-                .query_map(params![format!("{}*", prefix(thread)), limit as i64], |r| {
-                    r.get::<_, String>(0)
-                })?
+                .query_map(
+                    params![
+                        format!("{}*", prefix(thread)),
+                        limit as i64,
+                        serde_json::to_string(except)?
+                    ],
+                    |r| r.get::<_, String>(0),
+                )?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows
                 .iter()
@@ -504,7 +580,10 @@ impl Supervisor {
     }
 
     pub fn inbox_unread_count(&self, thread: &str) -> Result<i64> {
-        self.db.with(|c| Ok(c.query_row("SELECT count(*) FROM kv WHERE key GLOB ?1 AND json_extract(value,'$.acknowledgedAt') IS NULL AND json_extract(value,'$.supersededBy') IS NULL",[format!("{}*",prefix(thread))],|r|r.get(0))?))
+        self.inbox_unread_count_except(thread, &[])
+    }
+    pub(crate) fn inbox_unread_count_except(&self, thread: &str, except: &[String]) -> Result<i64> {
+        self.db.with(|c| Ok(c.query_row("SELECT count(*) FROM kv WHERE key GLOB ?1 AND json_extract(value,'$.acknowledgedAt') IS NULL AND json_extract(value,'$.supersededBy') IS NULL AND json_extract(value,'$.id') NOT IN (SELECT value FROM json_each(?2))",params![format!("{}*",prefix(thread)),serde_json::to_string(except)?],|r|r.get(0))?))
     }
     pub fn inbox_list(&self, thread: &str, query: &Value) -> Result<Value> {
         self.get_thread(thread)?;

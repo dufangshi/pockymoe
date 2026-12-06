@@ -10,6 +10,7 @@ const UNSEEN: &str = "key GLOB 'cli:inbox:*' AND key GLOB ?1
     AND json_extract(value,'$.supersededBy') IS NULL
     AND json_extract(value,'$.readAt') IS NULL
     AND json_extract(value,'$.remindedAt') IS NULL
+    AND json_extract(value,'$.promptedAt') IS NULL
     AND json_extract(value,'$.remindAfter') IS NOT NULL";
 
 impl Supervisor {

@@ -124,7 +124,11 @@ fn settled(tx: &Connection, recipient: &str, asker: &str, message: &str) -> Resu
     let Ok(question) = inbox::get(tx, recipient, message) else {
         return Ok(true);
     };
-    if !question["acknowledgedAt"].is_null() || !question["readAt"].is_null() {
+    // Read, or carried by another Supervisor prompt (a mail wake's preview).
+    if !question["acknowledgedAt"].is_null()
+        || !question["readAt"].is_null()
+        || !question["promptedAt"].is_null()
+    {
         return Ok(true);
     }
     let answered: bool = tx.query_row(
@@ -340,8 +344,20 @@ impl Supervisor {
                     "INSERT OR REPLACE INTO kv(key,value) VALUES(?1,?2)",
                     params![super::control::sender_key(&pending), asker],
                 )?;
-                // Its text is in the prompt; the reminder need not repeat it.
+                // Its text is in the prompt; the reminder need not repeat it,
+                // nor may a mail wake. Answered or acknowledged before the
+                // prompt starts, the prompt is dropped (`recheck_prompt_mail`).
                 inbox::mark_read(&tx, recipient, &mut question, &now)?;
+                inbox::mark_prompted(&tx, recipient, &[message.to_string()], &now)?;
+                super::wakes::record_prompt_mail(
+                    &tx,
+                    &pending,
+                    recipient,
+                    &[(message.to_string(), prompt.clone())],
+                    true,
+                    None,
+                    None,
+                )?;
                 tx.execute("DELETE FROM kv WHERE key=?1", [&key])?;
                 tx.commit()?;
                 Ok(true)
