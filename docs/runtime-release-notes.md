@@ -1,19 +1,17 @@
-Deleting a large thread no longer takes the device offline; New thread and Add workspace are always a window, with a device picker.
-
-**New**
-
-- **Choose the device in the New thread window.** A Device picker above Workspace starts on the current device and lists your devices and those shared with you; an offline device, or a share that does not allow new threads, stays listed but greyed, with the reason on its mark. Switching device reloads that device's workspaces, agents and models and keeps your prompt and title. The new thread opens on the chosen device.
-- **Add a workspace without leaving New thread.** The `+` beside Workspace opens the Add workspace window on top for the chosen device; once added, the new workspace is selected.
+Automatic turn checkpoints are gone; "Edit from here" rewinds the conversation; Prompt actions on the whole row, readable agent-thread counts in Terminal, lists that no longer shift, clearer working-directory cards.
 
 **Changed**
 
-- **New thread is always a window.** Every New thread button (the empty workspace, the workspace and thread sidebars, the map and devices bar, device and workspace menus, a pull request review's question) opens the same floating window over the page you are on. Links to `/threads/new` open that window over the workspace's threads page. In the desktop app the form no longer gets cut off: the window scrolls in the middle and keeps Cancel and New thread visible.
-- **Add workspace is a window too.** New folder, Existing path and Git repository are one segmented choice, a wrong path or URL is pointed out under the field when you leave it, cloning says that it is still running, and the window names the device it adds to. Links to `/workspaces/new` open it over the workspaces page.
+- **Edit from here rewinds the conversation.** The pencil under a message asks once (pushes, messages and delegates are not undone; a draft is replaced and queued messages are discarded when there are any), then removes that message and everything after it and puts it back in the composer. Files are never touched; there is no "conversation and files" choice any more.
+- **No more automatic turn checkpoints.** Pockymoe no longer snapshots every working copy at the start and end of each turn. The Git panel's "Latest turn" / "Turn N" views, the restore and undo buttons, "View in Git" on a turn, `pockymoe checkpoint` and the MCP turn-diff tool are removed. A turn still lists the files it changed in the conversation.
+- After updating, the hidden `refs/pockymoe/checkpoints/` refs are deleted once in the background, a batch per repository, without slowing startup.
+- **Your prompt's actions follow the whole row.** Edit from here, fork and copy beside your own prompt now appear while the pointer is anywhere on that prompt's row, not only over its narrow bubble; a tap on the row shows them on touch screens. A reply's actions still belong to the reply.
+- **Working-directory cards say whose directory it is.** In the Git panel the thread's own checkout is badged "This thread's directory" (also in the working-directory menu) and lists the other threads there as "Also working here: setup and 16 more"; "and 16 more" opens the full list. Every other card reads "Working here:", and they follow under a toggle, "Other working directories · N".
 
 **Fixed**
 
-- **Deleting a large thread is immediate.** The thread disappears at once and its history and checkpoints are cleaned up in the background. Before, deleting a long thread with many checkpoints could keep the device busy for minutes, show the delete as failed and take the device offline until it reconnected.
-- A device that was busy but awake no longer drops its relay connection as if it had been asleep.
-- The display label of a new workspace stopped following the path or URL after the first one was typed.
+- A few labels, the tour's sample conversation and list separators showed hard-coded Chinese or English instead of following the chosen language.
+- In the Terminal theme the agent-thread count on the current (inverted) sidebar row disappeared while hovered or pressed, and its running robot was hard to read on the light row in dark mode.
+- Opening a conversation's agent threads (or anything else that makes a list long enough to scroll) no longer shifts the sidebar, Git file and history lists, the working-directory sheet, the inbox or settings sideways when the scrollbar appears.
 
 Update a device from Settings → Check/Update.
