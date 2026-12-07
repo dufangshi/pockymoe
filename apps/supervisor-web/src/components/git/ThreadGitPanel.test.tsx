@@ -21,7 +21,6 @@ vi.mock('../../lib/gitApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../lib/gitApi')>();
   return {
     ...actual,
-    fetchCheckpoints: vi.fn().mockResolvedValue({ turns: [] }),
     fetchGitBranches: vi.fn(),
     fetchGitStashes: vi.fn().mockResolvedValue({ workingCopyId: 'a', stashes: [], truncated: false }),
     gitWrite: vi.fn(),
@@ -62,7 +61,6 @@ beforeEach(() => {
     writingInstructions: '',
     generation: { source: 'auto', resolved: { kind: 'codex' } },
   });
-  vi.mocked(git.fetchCheckpoints).mockResolvedValue({ turns: [] });
   vi.mocked(git.fetchThreadWorkingContext).mockResolvedValue(context);
   vi.mocked(git.fetchThreadGitStatus).mockImplementation(async (_id, copy) => ({
     workingCopyId: copy,
@@ -371,16 +369,9 @@ describe('thread Git inspection', () => {
   });
 });
 
-describe('owner write controls, branch picker, split action, commit box, and turns', () => {
-  it('stages a file via row button or Space, switches to Turn scope, and opens the Restore dialog', async () => {
-    vi.mocked(git.fetchCheckpoints).mockResolvedValue({
-      turns: [
-        { turnId: 'turn-1', turnIndex: 1, startedAt: '2026-11-01T12:00:00Z', status: 'completed', workingCopies: [{ workingCopyId: 'a', available: true, files: 1, additions: 2, deletions: 1 }] },
-        { turnId: 'turn-2', turnIndex: 2, startedAt: '2026-11-01T12:05:00Z', status: 'completed', workingCopies: [{ workingCopyId: 'a', available: false, files: 0, additions: 0, deletions: 0, reason: 'Turn statistics unavailable' }] },
-      ],
-    });
+describe('owner write controls, branch picker, split action and commit box', () => {
+  it('stages a file via row button or Space; the scope menu has no turns', async () => {
     vi.mocked(git.gitWrite).mockImplementation(async (_tid, action) => {
-      if (action === 'checkpoints/preview') return { files: ['src/app.rs'] };
       if (action === 'git/stage') {
         return {
           status: {
@@ -392,7 +383,7 @@ describe('owner write controls, branch picker, split action, commit box, and tur
           },
         };
       }
-      return { status: { workingCopyId: 'a', branch: 'feature/a', head: 'abc', files: [], truncated: false }, undoId: 'undo-1' };
+      return { status: { workingCopyId: 'a', branch: 'feature/a', head: 'abc', files: [], truncated: false } };
     });
 
     render(<ThreadGitPanel threadId="thread" canWrite />);
@@ -407,21 +398,11 @@ describe('owner write controls, branch picker, split action, commit box, and tur
     fireEvent.keyDown(stagedRow, { key: ' ' });
     await waitFor(() => expect(git.gitWrite).toHaveBeenCalledWith('thread', 'git/unstage', { workingCopyId: 'a', paths: ['src/app.rs'], confirmRunning: false }, undefined));
 
-    // Switch scope to Latest turn (unavailable snapshot -> translated message, never raw English)
+    // Uncommitted changes and a base-branch comparison; turns are not a scope.
     fireEvent.click(screen.getByRole('button', { name: /^Changes scope:/ }));
-    fireEvent.click(await screen.findByRole('menuitemradio', { name: /Latest turn/ }));
-    expect(await screen.findByText('No working-directory snapshot was recorded for this turn.')).toBeVisible();
-    expect(screen.queryByText('Turn statistics unavailable')).toBeNull();
-
-    // Switch scope to Turn 1 (available snapshot -> Restore… dialog with both choices)
-    fireEvent.click(screen.getByRole('button', { name: /^Changes scope:/ }));
-    fireEvent.click(await screen.findByRole('menuitemradio', { name: /Turn 1/ }));
-    await waitFor(() => expect(git.fetchThreadGitDiff).toHaveBeenLastCalledWith('thread', 'a', { area: 'turn', turnId: 'turn-1' }, undefined, expect.any(AbortSignal)));
-    fireEvent.click(screen.getByRole('button', { name: 'Restore…' }));
-    const dialog = await screen.findByRole('dialog', { name: 'Restore working directory' });
-    expect(within(dialog).getByText('Restore before this turn')).toBeVisible();
-    expect(within(dialog).getByText('Restore after this turn')).toBeVisible();
-    expect(await within(dialog).findByText('Affected files (1)')).toBeVisible();
+    const scopes = await screen.findAllByRole('menuitemradio');
+    expect(scopes.map(item => item.textContent)).toEqual([expect.stringContaining('Uncommitted changes'), expect.stringContaining('Compare with base')]);
+    expect(screen.queryByRole('menuitemradio', { name: /turn/i })).toBeNull();
   });
 
   it('opens the searchable BranchPicker and creates + switches to a new branch inline', async () => {

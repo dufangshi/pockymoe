@@ -220,8 +220,9 @@ streams from the main agent's latest request, against the window Claude reports
 SDK-hosted MCP servers and SDK callback hooks are not registered; other control
 callbacks fail closed. Claude's own configured subprocess MCP servers, hooks,
 agents and project instructions continue to load normally, and the device MCP
-registry is passed at launch. `rewind_files` is deliberately not exposed: the
-product's Git checkpoints own file restore and its undo boundary.
+registry is passed at launch. `rewind_files` is deliberately not exposed:
+rewinding a thread is the conversation only, and files are left as they are
+([Git](git.md#rewind)).
 
 Capabilities and the toolbox are computed as the ACP Claude adapter computes
 them, with Claude's slash commands and skills from initialize and
@@ -260,7 +261,7 @@ and keep the evidence with the release notes. Status as of 2026-11-26:
 | --- | --- | --- |
 | Shared session store: ACP → native → ACP on one thread, same session ID, history recalled | pass | pass |
 | Tool use, file edit with diff, guarded approval, interrupt, steering, resume after a Supervisor restart | pass | pass |
-| Rewind (native rollback or fork-swap) and Git turn checkpoints | pass | pass |
+| Rewind (native rollback or fork-swap) | pass | pass |
 | Turn lifecycle events identical to ACP (`thread.turn.started` / `completed`) | pass | pass |
 | Token usage, context, cost and plan allowance identical to ACP for the same prompts; allowance live during a turn | pass (scripted upstream, real CLI) | pass (same JSONL billing reader as ACP; output counts equal in the side-by-side lab; allowance live from `rate_limit_event`) |
 | Plan and performance modes reach the model | pass (Codex Plan Mode instructions, fast service tier) | pass (plan) |

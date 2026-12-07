@@ -40,8 +40,6 @@ vi.mock('../components/ThreadInspector', () => ({
     panel: null,
     openPanel: vi.fn(),
     closePanel: vi.fn(),
-    turnChanges: () => null,
-    openTurnInGit: undefined,
   }),
 }));
 vi.mock('../components/WorkbenchCollaboration', () => ({ WorkbenchCollaboration: () => null }));

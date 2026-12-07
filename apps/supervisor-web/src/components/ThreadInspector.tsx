@@ -98,12 +98,10 @@ export function useThreadInspector({
 }): {
   toolPanels: WorkbenchToolPanel[];
   inspector: WorkbenchInspector | null;
-  openTurn(id: string): void;
   openDshConsole(): void;
 } {
   useI18n();
   const navigate = useNavigate();
-  const [turnId, setTurnId] = useState<string>();
   const [dshConsoleReload, setDshConsoleReload] = useState(0);
   // `?pr=URL` (from the Pull requests page's "Open beside thread") opens the
   // Git dock on that PR's review once; the URL keeps no other dock state.
@@ -258,7 +256,7 @@ export function useThreadInspector({
     // Keyed by device and thread: switching threads never shows the previous
     // thread's diff, request, schedules scope or decision target.
     content: shown === 'git'
-      ? <ThreadGitPanel key={`git:${scope}:${turnId ?? ''}:${pullRequest ?? ''}`} initialTurnId={turnId} initialPullRequest={pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onViewThread={() => setView(null)} onAskAgent={onAskAgent} onOpenFile={onOpenFile} onOpenThread={targetId => navigate(deviceId ? `/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(targetId)}` : `/threads/${encodeURIComponent(targetId)}`)} threadId={thread.id} deviceId={deviceId} deviceOffline={deviceOffline} deviceLabel={deviceLabel} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} />
+      ? <ThreadGitPanel key={`git:${scope}:${pullRequest ?? ''}`} initialPullRequest={pullRequest} canWrite={canManage} running={thread.status === 'running' || thread.status === 'recovering'} onReviewQuote={onReviewQuote} onViewThread={() => setView(null)} onAskAgent={onAskAgent} onOpenFile={onOpenFile} onOpenThread={targetId => navigate(deviceId ? `/devices/${encodeURIComponent(deviceId)}/threads/${encodeURIComponent(targetId)}` : `/threads/${encodeURIComponent(targetId)}`)} threadId={thread.id} deviceId={deviceId} deviceOffline={deviceOffline} deviceLabel={deviceLabel} refreshKey={thread.updatedAt} renderPullRequests={canManage ? props => <PullRequestsPanel {...props} deviceId={deviceId} /> : undefined} />
       : shown === 'schedules'
         ? <SchedulesContent key={`schedules:${scope}`} dock contextDeviceId={deviceId} contextThreadId={thread.id} />
         : shown === 'dsh-console' && openDshConsoleAction
@@ -281,11 +279,6 @@ export function useThreadInspector({
   return {
     toolPanels,
     inspector,
-    openTurn: (id: string) => {
-      if (filesOpen && closeFiles() === false) return;
-      setTurnId(id);
-      setView('git');
-    },
     openDshConsole: () => {
       if (!dshConsoleAvailable || !openDshConsoleAction) return;
       if (filesOpen && closeFiles() === false) return;

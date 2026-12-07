@@ -87,15 +87,10 @@ separate from removing a checkout.
 an isolated checkout. It creates the checkout before the new harness starts;
 see `guide delegate`.
 
-## Turn changes
+## Rewind
 
-`pockymoe checkpoint list` lists turn snapshots; `checkpoint diff TURN_ID` reads
-what changed. `checkpoint restore TURN_ID --phase start --preview` previews a
-restore; omit `--preview` to apply it and keep the returned undo ID.
-`checkpoint undo UNDO_ID` restores the safety snapshot. Restores require an idle
-checkout and refuse other running or loaded threads using it.
-
-`pockymoe thread rewind self --turn-id TURN_ID --restore-files` removes that
-message and later turns, restores its start checkpoint and returns the prompt.
-Omit `--restore-files` to keep files. Queued prompts require `--drop-queued`.
-External actions (pushes, messages, delegates) remain. See `docs/git.md`.
+`pockymoe thread rewind self --turn-id TURN_ID` removes that message and later
+turns of an idle thread and returns the prompt. Files are not touched; use Git
+(`git diff`, `git stash`, `git restore`) for them. Queued prompts require
+`--drop-queued`. External actions (pushes, messages, delegates) remain. See
+`docs/git.md`.

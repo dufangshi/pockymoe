@@ -497,36 +497,19 @@ impl Supervisor {
         let copy = self.selected_copy(thread, input["workingCopyId"].as_str())?;
         let root = Path::new(&copy.path);
         let staged = git_text(root, &["diff", "--cached", "--name-status"])?;
-        let mut args = vec![
+        let args = [
             "diff",
             "--cached",
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
         ];
-        let temp;
-        let oid;
-        if staged.is_empty() && input["all"] == true {
-            temp = uuid::Uuid::new_v4().to_string();
-            let reference = format!("refs/pockymoe/commit-context/{temp}");
-            let result = super::checkpoints::snapshot(root, &reference)?;
-            oid = result["commit"]
-                .as_str()
-                .context("snapshot missing")?
-                .to_owned();
-            git(root, &["update-ref", "-d", &reference])?;
-            args = vec![
-                "show",
-                "--format=",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-color",
-                &oid,
-            ];
+        let patch = if staged.is_empty() && input["all"] == true {
+            all_changes_patch(root)?
         } else {
             ensure!(!staged.is_empty(), "no staged changes");
-        }
-        let patch = git(root, &args)?;
+            git(root, &args)?
+        };
         let subjects = git_text(root, &["log", "-10", "--format=%s"]).unwrap_or_default();
         let patch = String::from_utf8_lossy(&patch.bytes);
         let end = patch
@@ -844,4 +827,47 @@ mod abort_tests {
         assert!(aborted_pick["status"]["operation"].is_null());
         assert_eq!(aborted_pick["status"]["conflicted"], json!([]));
     }
+}
+
+/// The patch `commit --all` would record: every change added to a throwaway
+/// copy of the index and diffed against HEAD. The real index, the branch and
+/// the refs are never written.
+fn all_changes_patch(root: &Path) -> Result<GitOutput> {
+    let timeout = Duration::from_secs(5);
+    let temp = tempfile::tempdir()?;
+    let index = temp.path().join("index");
+    let original = root.join(git_text(root, &["rev-parse", "--git-path", "index"])?);
+    let env = [(
+        "GIT_INDEX_FILE",
+        index.to_str().context("non UTF-8 index path")?,
+    )];
+    if original.exists() {
+        // Keep Git's stat cache valid so `add` does not rehash every file.
+        let modified = original.metadata()?.modified()?;
+        std::fs::copy(&original, &index)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&index)?
+            .set_times(std::fs::FileTimes::new().set_modified(modified))?;
+    } else {
+        git_options(root, &["read-tree", "--empty"], timeout, &env)?;
+    }
+    git_options(
+        root,
+        &["-c", "core.splitIndex=false", "add", "-A", "--", "."],
+        timeout,
+        &env,
+    )?;
+    git_options(
+        root,
+        &[
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+        ],
+        timeout,
+        &env,
+    )
 }

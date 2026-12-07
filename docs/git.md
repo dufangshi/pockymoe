@@ -122,8 +122,7 @@ The header uses two lines:
 Below the header, a three-way segmented control (`product-segmented`) picks
 between **Changes** (default), **History** and **PR** (only when the PR slot is
 provided). Inside **Changes**, a scope dropdown chooses **Uncommitted
-changes (working copy)**, **Latest turn**, earlier turns (**Turn N**, each with 24-hour time
-and `+a −b`), or **Compare with \<base\>** (defaulting to the repository's default branch — or its upstream when already on it — with a searchable branch/ref picker reusing `/git/branches` and `useMenuKeyboard` that also accepts tags or commit SHAs, and notes that tracked uncommitted changes are included while untracked files are excluded). Arriving from a turn's **View in Git** selects that turn.
+changes (working copy)** or **Compare with \<base\>** (defaulting to the repository's default branch — or its upstream when already on it — with a searchable branch/ref picker reusing `/git/branches` and `useMenuKeyboard` that also accepts tags or commit SHAs, and notes that tracked uncommitted changes are included while untracked files are excluded).
 
 In **Uncommitted changes (working copy)**, one file list separates conflicted
 files (`U*`, `*U`, `AA`, `DD`) into a dedicated top **Merge conflicts · resolve
@@ -263,24 +262,19 @@ serve `/git/graph`, **History** falls back cleanly to the flat paginated commit
 list without an error mark. Committing, pushing, pulling, syncing or switching
 branches refreshes the graph.
 
-In a **Turn** scope, a **Restore…** button opens a modal dialog explaining both
-restore points (**Restore before this turn** and **Restore after this turn**)
-with a live preview of affected files, per-file **Restore file** buttons, and
-Undo. When a single file is selected in the turn view, a **Restore this file…**
-button restores just that file without overwriting the rest of the working
-directory. Whole-directory restore is styled as a dangerous action (warning
-banner, destructive primary button, cancel focused by default) and lists any
-files modified after the turn (`laterEdits`) that restoring would overwrite. A
-turn without a recorded snapshot shows a translated explanation without a load
-error. A turn's file changes are shown in one place — the turn's work line in
-the conversation — with a disclosure chevron and a quiet **View in Git** button
-right on the summary line (moving to the first expanded file row once unfolded)
-to jump to that turn here. **Edit from here** under a
-user message rewinds the conversation, optionally restoring files, then returns
-the prompt and downloadable attachments to the composer. Replacing an existing
-draft asks first; queued messages require an explicit discard choice. A file
-rewind returns an Undo notice. External effects remain. A restore refusal
-disables the file option and explains why.
+A turn's file changes are shown in the conversation, on the turn's work line,
+from the harness's file-change items; the line opens the list of files and their
+diffs in place. There is no per-turn view in the Git panel.
+
+### Edit from here
+
+**Edit from here** (the pencil under a user message) rewinds the conversation:
+it removes that user turn and every later one and puts the prompt and its
+downloadable attachments back into the composer. One confirmation window
+(`ConfirmDialog`, red action, focus on Cancel) says that pushes, messages and
+delegates are not undone, that an existing draft is replaced and that queued
+messages are discarded when there are any. Files are never touched. A failure
+keeps the window open with the reason.
 
 The panel refreshes when opened, on thread updates and on request; it does not
 poll.
@@ -295,7 +289,7 @@ live working-directory observation — never pointing at a missing directory),
 so they can be forgotten), `workspaceRepositories` (cached, bounded depth 1–2
 discovery of additional Git repositories directly inside `workspacePath`,
 skipping hidden directories, `node_modules`, and symlinks, capped at 32
-repositories without polluting `thread_working_copies` or turn checkpoints), and
+repositories without polluting `thread_working_copies`), and
 `observations`. `diff` takes `area`
 (`worktree`, `index`, `branch` with `base`, or `commit` with `base` set to the
 commit). Git reads and writes accept a `workingCopyId` matching either an
@@ -311,7 +305,7 @@ for the repository of the selected working copy. Query parameters are
 `1`, default `0`), `limit` (default `200`, max `500`), and `cursor` (an opaque
 token for incremental paging). Commits (`oid`, `parents`, `subject`, `author`,
 `authoredAt`) are returned newest-first in `--date-order` (parents always follow
-their children, excluding hidden `refs/pockymoe/` checkpoint refs). `refs`
+their children, excluding hidden `refs/pockymoe/` refs). `refs`
 lists `HEAD`, local branches, relevant remote-tracking refs, and peeled tags
 with `oid`, `current`, `upstream`, `ahead`/`behind`, `isDefault`, and distance
 from the default branch. `workingCopies` lists the repository's live worktrees on the device with `id`,
@@ -331,51 +325,34 @@ in total, including the closing of its output pipes, and keeps at most 512 KiB o
 output. A command whose descendant keeps a pipe open after Git exits fails at
 that deadline; the command is stopped rather than awaited.
 
-## Turn checkpoints and restore
+## Rewind
 
-The runtime captures a turn's start before sending its prompt and its end when
-the harness settles, including failed and interrupted turns. Snapshots copy the
-index to a disposable index, add tracked and untracked changes, write a tree and
-create hidden refs under `refs/pockymoe/checkpoints/THREAD/TURN/COPY/PHASE`.
-Ignored files are excluded. The user's index, HEAD, branch and stash stay intact.
-An unavailable checkpoint records its reason without failing the turn. The newest
-200 checkpointed turns per thread are retained, pruned with one `update-ref --stdin`
-per repository; deleting a thread removes its refs in the background
-([deleting a thread](harness-lifecycle.md#deleting-a-thread)).
-
-`GET /api/threads/{id}/checkpoints` lists availability and file/line counts.
-`GET .../git/diff?area=turn&turnId=...` compares start and end. When HEAD moves,
-dirty files at either boundary and locally authored commits count; clean imported
-merge changes do not. Merge conflict resolutions use Git's remerge diff.
-Every diff area accepts `ignoreWhitespace=1`.
-
-`POST .../checkpoints/preview` accepts `{turnId, phase: "start" | "end",
-workingCopyId?}` and returns a file list, a patch, and `laterEdits` (paths
-modified in the working tree after the turn's `end` snapshot that a restore
-would overwrite). Preview hashes the current files with a disposable index; it
-takes no thread claims and creates no commit, undo ref or safety snapshot. It
-remains available while harnesses are loaded or busy. `restore` accepts the same
-body plus an optional `paths: string[]` to restore only selected files instead
-of the whole working directory, captures a safety snapshot first, then restores
-tracked and untracked nonignored files (or only the requested `paths`). It
-returns `undoId`; `undo` accepts `{undoId}`. Undo itself
-creates another safety snapshot. Restoring never changes the user's index.
-Restores refuse an active thread or another running/loaded thread using the copy.
-If a harness operation still holds the current thread, restore and undo return
-`409 checkpoint_busy` before writing; the Web UI retries that refusal once after
-750 milliseconds, then shows the reason if the operation is still busy.
-
-`POST .../rewind` accepts `{turnId, restoreFiles, dropQueued?}`. It removes the
+`POST /api/threads/{id}/rewind` accepts `{turnId, dropQueued?}`. It removes the
 selected user turn and later journal turns, returning the prompt and attachment
 paths to the composer. Queued prompts require explicit `dropQueued: true`.
 Rewound turns retain spent usage in device and automation accounting. Automation
 receipts, activity notes and fork lineage survive; conversation search drops the
-removed turns. Restore writes only changed paths, preserving other file mtimes.
-Checkpoint file/line totals are stored at capture for inexpensive listing.
-History uses native rollback when supported, then a session fork; an unsupported
-backend returns `unsupported_rewind`. With files, the start checkpoint is restored
-and `undoId` is returned. External effects such as pushes, messages and delegates
-are retained.
+removed turns. History uses native rollback when supported, then a session fork;
+an unsupported backend returns `unsupported_rewind`. External effects such as
+pushes, messages and delegates are retained, and so are the files. A request
+with `restoreFiles: true` (from an older client) is refused with
+`unsupported_restore_files` rather than rewinding only the conversation.
+
+### Removed: automatic turn checkpoints
+
+Until 0.14.33 the runtime snapshotted every associated working copy at the start
+and end of every turn into hidden refs under `refs/pockymoe/checkpoints/`, with
+`GET .../checkpoints`, `.../checkpoints/{preview,restore,undo}`,
+`git/diff?area=turn` and `pockymoe checkpoint`. All of that is gone. Runtime
+migration 39 drops the `turn_checkpoints` table and records, in one `kv` row
+(`legacy-checkpoint-refs`), the repositories that may still hold such refs (every
+registered working copy, plus the workspaces of copies without a row and of
+deletions queued before the upgrade). The background thread-deletion job then
+deletes those refs once, off the async workers: per repository one
+`for-each-ref` and one `update-ref --stdin` per 2,000 refs, saving its progress
+after each repository and giving up on a repository that still fails after five
+runs. It never deletes files under `.git` by hand and runs no `git gc`; Git
+prunes the unreachable snapshot objects in its own time.
 
 ## Git writes, hooks, and generated messages
 
@@ -397,10 +374,10 @@ a 120-second deadline; other local commands use 15 seconds and cap output at
 (including the commit step of `amend`) and `push` — run the repository's own Git
 hooks (with stdout and stderr combined and returned on rejection so the UI can
 display the hook output beside the commit box). Every other Git command run by
-the Supervisor (`status`, `diff`, `log`, checkpoints, `worktree add`,
+the Supervisor (`status`, `diff`, `log`, `worktree add`,
 `checkout`/`switch`, `stash`, `fetch`, `pull`, `merge`, `rebase`, `add`,
 `restore`, `clean`, `branch`) keeps hooks disabled via an isolated empty
-`core.hooksPath` so background reads, checkpoints, and branch switches never run
+`core.hooksPath` so background reads and branch switches never run
 arbitrary repository hooks silently.
 
 Status includes upstream, ahead/behind, `headSubject`/`headMessage`, conflicted
@@ -417,21 +394,16 @@ staged, plus recent subjects as conventions. It never prompts the thread's sessi
 Generation requests may override those fields. Automatic selection uses a saved
 connection, then an installed one-shot harness. Generation has a 60-second deadline.
 
-Writes, checkpoints, rewind and generation settings require owner access.
+Writes, rewind and generation settings require owner access.
 Conversation, workspace and device shares cannot invoke these operations.
 Existing Git reads retain linked-file access rules.
 
 ## CLI
 
 ```sh
-pockymoe checkpoint list
-pockymoe checkpoint diff TURN_ID
-pockymoe checkpoint restore TURN_ID --phase start --preview
-pockymoe checkpoint restore TURN_ID --phase end
-pockymoe checkpoint undo UNDO_ID
-pockymoe thread rewind self --turn-id TURN_ID --restore-files
+pockymoe thread rewind self --turn-id TURN_ID [--drop-queued]
 ```
 
-Checkpoint commands accept `--thread` and `--working-copy-id`. CLI operations bind
-to the authenticated local thread, like worktree management; a peer credential
-cannot acquire another thread's file-write rights.
+Rewind removes that user turn and later turns of an idle thread; files and
+external effects stay. It binds to the authenticated local thread, like worktree
+management; a peer credential cannot rewind another thread.

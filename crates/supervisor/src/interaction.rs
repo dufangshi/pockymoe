@@ -210,9 +210,8 @@ async fn run_as(
             }
             state.source_control_action(id, action, scoped).await
         }
-        "checkpointList" | "checkpointDiff" | "checkpointRestore" | "checkpointUndo"
-        | "threadRewind" | "worktreeCreate" | "worktreeList" | "worktreeCurrent"
-        | "worktreeShow" | "worktreeAdopt" | "worktreeUse" | "worktreeRemove" => {
+        "threadRewind" | "worktreeCreate" | "worktreeList" | "worktreeCurrent" | "worktreeShow"
+        | "worktreeAdopt" | "worktreeUse" | "worktreeRemove" => {
             anyhow::ensure!(
                 !peer,
                 "forbidden: worktree management requires a local credential"
@@ -220,11 +219,7 @@ async fn run_as(
             reach(id)?;
             if let Some(caller) = caller.as_deref() {
                 anyhow::ensure!(
-                    (matches!(
-                        input["operation"].as_str(),
-                        Some("checkpointList" | "checkpointDiff")
-                    ) || caller == id)
-                        && from.is_none_or(|from| from == caller),
+                    caller == id && from.is_none_or(|from| from == caller),
                     "forbidden: worktree operation must use the authenticated thread"
                 );
             }

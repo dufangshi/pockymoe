@@ -396,7 +396,7 @@ pub struct Supervisor {
     pub subscription_usage: crate::subscription::SubscriptionUsage,
     pub device_monitor: crate::device_metrics::DeviceMonitor,
     pub(crate) harness: harness_release::HarnessState,
-    /// Deleted threads whose history or checkpoint refs remain (`thread_delete`).
+    /// Deleted threads whose history remains (`thread_delete`).
     pub(crate) thread_deletions: thread_delete::ThreadDeletions,
     /// The optional local-mode passcode, cached from `kv`.
     pub local_access: std::sync::RwLock<Option<crate::local_access::LocalAccess>>,
@@ -570,9 +570,6 @@ impl Supervisor {
             .configure_antigravity_auth(antigravity_auth);
         if let Err(error) = supervisor.reconcile_stale_turns(None, false) {
             tracing::warn!(%error, "failed to reconcile stale turns at startup");
-        }
-        if let Err(error) = supervisor.capture_recovery_checkpoints() {
-            tracing::warn!(%error,"checkpoint recovery unavailable");
         }
         if let Err(error) = supervisor.recover_automation_commands() {
             tracing::warn!(%error, "automation command recovery failed");
@@ -3487,8 +3484,6 @@ impl Supervisor {
         };
         let context_delivered = self.harness_context_delivered(&thread.id, &session_id);
         let bus = self.bus.for_turn(&thread.id, &turn_id);
-        self.capture_turn_checkpoints_async(&thread.id, &turn_id, "start")
-            .await;
         let result = runtime
             .start_turn(
                 StartTurnInput {
@@ -3511,12 +3506,10 @@ impl Supervisor {
                 cancel.clone(),
             )
             .await;
-        // The runtime has settled. A detach/stop while checkpoint I/O finishes
-        // must not turn its completed result into an interruption (and change
-        // durable notification outcomes that observers already saw).
+        // The runtime has settled; a later detach/stop must not turn its
+        // completed result into an interruption (and change durable
+        // notification outcomes that observers already saw).
         let interrupted = cancel.is_cancelled();
-        self.capture_turn_checkpoints_async(&thread.id, &turn_id, "end")
-            .await;
         bus.close_turn();
         let mut live = self.live.lock().await;
         let completed_at = now_rfc3339();
@@ -4102,8 +4095,7 @@ impl Supervisor {
         }
         Ok(())
     }
-    /// Removes the thread at once and leaves its history and checkpoint refs
-    /// to the deletion job (`thread_delete`).
+    /// Removes the thread at once and leaves its history to the deletion job (`thread_delete`).
     pub(crate) fn delete_thread_record(&self, id: &str) -> Result<()> {
         self.begin_thread_deletion(id)?;
         self.continue_thread_deletion(id);

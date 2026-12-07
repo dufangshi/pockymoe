@@ -17,7 +17,6 @@ pub(crate) struct GitQuery {
     original_path: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
-    turn_id: Option<String>,
     ignore_whitespace: Option<String>,
     refs: Option<String>,
     remotes: Option<String>,
@@ -47,13 +46,6 @@ pub(crate) async fn read_git(
         "stashes" => state.worktree_git_stashes(&id, query.working_copy_id.as_deref()),
         "textSettings" => state.text_generation_settings(),
         "branches" => state.worktree_git_branches(&id, query.working_copy_id.as_deref()),
-        "diff" if query.area.as_deref() == Some("turn") => state.checkpoint_diff(
-            &id,
-            query.working_copy_id.as_deref(),
-            query.turn_id.as_deref().unwrap_or(""),
-            query.path.as_deref(),
-            query.ignore_whitespace.as_deref() == Some("1"),
-        ),
         "diff" => state.worktree_git_diff_options(
             &id,
             query.working_copy_id.as_deref(),
@@ -150,45 +142,6 @@ pub(crate) async fn write_git(
     .map(Json)
     .map_err(map_err)
 }
-pub(crate) async fn checkpoints(
-    State(state): State<Arc<Supervisor>>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, ApiErr> {
-    pockymoe_runtime::execution::spawn_blocking(move || state.checkpoints_list(&id))
-        .await
-        .map_err(|e| map_err(e.into()))?
-        .map(Json)
-        .map_err(map_err)
-}
-pub(crate) async fn checkpoint_action(
-    State(state): State<Arc<Supervisor>>,
-    Path((id, action)): Path<(String, String)>,
-    Json(input): Json<Value>,
-) -> Result<Json<Value>, ApiErr> {
-    let result = match action.as_str() {
-        "preview" => {
-            return pockymoe_runtime::execution::spawn_blocking(move || {
-                state.checkpoint_preview(&id, &input)
-            })
-            .await
-            .map_err(|e| map_err(e.into()))?
-            .map(Json)
-            .map_err(map_err);
-        }
-        "restore" => {
-            state
-                .checkpoint_restore(&id, &input, action == "preview")
-                .await
-        }
-        "undo" => {
-            state
-                .checkpoint_undo(&id, input["undoId"].as_str().unwrap_or(""))
-                .await
-        }
-        _ => Err(anyhow::anyhow!("unknown checkpoint action")),
-    };
-    result.map(Json).map_err(map_err)
-}
 #[derive(Deserialize)]
 pub(crate) struct StartInWorktree {
     #[serde(flatten)]
@@ -220,23 +173,6 @@ pub(crate) async fn cli(state: &Arc<Supervisor>, input: Value) -> anyhow::Result
     if input["operation"] == "threadRewind" {
         return state.rewind_thread(&thread, &input).await;
     }
-    if input["operation"] == "checkpointRestore" && input["preview"] == true {
-        let state = state.clone();
-        return pockymoe_runtime::execution::spawn_blocking(move || {
-            state.checkpoint_preview(&thread, &input)
-        })
-        .await?;
-    }
-    if input["operation"] == "checkpointRestore" {
-        return state
-            .checkpoint_restore(&thread, &input, input["preview"] == true)
-            .await;
-    }
-    if input["operation"] == "checkpointUndo" {
-        return state
-            .checkpoint_undo(&thread, input["undoId"].as_str().unwrap_or(""))
-            .await;
-    }
     if input["operation"] == "worktreeUse" {
         return state
             .worktree_use(&thread, input["workingCopyId"].as_str().unwrap_or(""))
@@ -247,8 +183,6 @@ pub(crate) async fn cli(state: &Arc<Supervisor>, input: Value) -> anyhow::Result
         let id=input["workingCopyId"].as_str().unwrap_or("");
         let cwd=input["cwd"].as_str().unwrap_or("");
         Ok(match input["operation"].as_str().unwrap_or("") {
-            "checkpointList"=>state.checkpoints_list(&thread)?,
-            "checkpointDiff"=>state.checkpoint_diff(&thread,input["workingCopyId"].as_str(),input["turnId"].as_str().unwrap_or(""),None,false)?,
             "worktreeCreate"=>state.worktree_create(&thread,&input)?,
             "worktreeList"=>state.worktree_context(&thread)?,
             "worktreeCurrent"=>state.worktree_current(&thread,cwd)?,

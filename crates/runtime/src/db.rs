@@ -336,12 +336,12 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
     Migration {
         version: 27,
         name: "turn_checkpoints",
-        apply: crate::worktrees::checkpoints::migrate,
+        apply: crate::worktrees::legacy_checkpoints::migrate,
     },
     Migration {
         version: 28,
         name: "checkpoint_statistics_and_rewound_accounting",
-        apply: crate::worktrees::checkpoints::migrate_review,
+        apply: crate::worktrees::legacy_checkpoints::migrate_review,
     },
     Migration {
         version: 29,
@@ -456,6 +456,13 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
             )?;
             Ok(())
         },
+    },
+    Migration {
+        version: 39,
+        name: "drop_turn_checkpoints",
+        // Automatic turn checkpoints were removed (docs/git.md). Drops their
+        // table and queues the one-time background cleanup of their refs.
+        apply: crate::worktrees::legacy_checkpoints::migrate_drop,
     },
 ];
 

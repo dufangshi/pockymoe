@@ -1,7 +1,6 @@
 mod allocator;
 mod attach;
 mod automations;
-mod checkpoints;
 mod environments;
 mod legacy_env;
 mod mcp;
@@ -740,8 +739,6 @@ enum Commands {
     Pr(source_control::SourceControlArgs),
     /// Browse, create, comment on and link issues.
     Issue(source_control::SourceControlArgs),
-    /// Inspect and restore turn snapshots; restores require an idle checkout.
-    Checkpoint(checkpoints::CheckpointArgs),
     /// Create, contact, and inspect local threads or same-owner device peers.
     #[command(
         after_long_help = r#"Rules for delivery and collaboration: pockymoe skill
@@ -1202,12 +1199,6 @@ async fn run() -> Result<()> {
         Commands::Issue(args) => {
             let value = threads::Client::new(cli.connection)?
                 .source_control(args, true)
-                .await?;
-            println!("{}", serde_json::to_string_pretty(&value)?);
-        }
-        Commands::Checkpoint(args) => {
-            let value = threads::Client::new(cli.connection)?
-                .checkpoint(args)
                 .await?;
             println!("{}", serde_json::to_string_pretty(&value)?);
         }

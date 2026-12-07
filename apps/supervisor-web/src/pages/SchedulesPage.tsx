@@ -465,7 +465,7 @@ function ScheduleRowView({
 
   const nextTooltip = a.nextRunAt
     ? upcoming.length > 1
-      ? `${translate('schedules.next', { value1: at(a.nextRunAt) })} · ${translate('schedules.then', { value1: upcoming.slice(1, 3).map(at).join(locale === 'zh-CN' ? '、' : ', ') })}`
+      ? `${translate('schedules.next', { value1: at(a.nextRunAt) })} · ${translate('schedules.then', { value1: upcoming.slice(1, 3).map(at).join(translate('common.listSeparator')) })}`
       : at(a.nextRunAt)
     : undefined;
 

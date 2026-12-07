@@ -1,10 +1,7 @@
 import { useHandoffModelNames } from './useHandoffModelNames';
-import { RestoreNotice } from '../components/git/RestoreNotice';
 import { getLocale } from '@pockymoe/thread-ui/i18n';
 import type { QuoteScope } from '@pockymoe/thread-ui';
 import type { RespondThreadActionRequestInput } from '@pockymoe/shared';
-import { fetchCheckpoints, fetchThreadGitDiff, type TurnCheckpoint } from '../lib/gitApi';
-import { buildTurnChangesSource } from '../components/git/turnChanges';
 import { RewindDialog } from '../components/git/RewindDialog';
 import { RelayUserMenu } from '../components/RelayUserMenu';
 import { SiteInboxTrigger } from '../components/inbox/SiteInboxTrigger';
@@ -1212,17 +1209,7 @@ export function ThreadDetailPage() {
   const referenceIsSide = Boolean(sideChatParent(referenceDevice, referenceId) ?? (referenceController.detail?.thread.id === referenceId ? referenceController.detail?.thread.sideOfThreadId : null));
   const gitQuoteScope = useRef<QuoteScope | null>(null);
   const registerGitQuoteScope = useCallback((scope: QuoteScope | null) => { gitQuoteScope.current = scope; }, []);
-  const [gitCheckpoints, setGitCheckpoints] = useState<TurnCheckpoint[]>([]);
-  const turnChangesCacheRef = useRef(new Map<string, Promise<import('@pockymoe/thread-ui').TurnChangedFileEntry[]>>());
-  const [rewindUndo, setRewindUndo] = useState<{ threadId: string; undoId: string; deviceId?: string | null } | null>(null);
   const [rewindTurnId, setRewindTurnId] = useState<string | null>(null);
-  useEffect(() => {
-    turnChangesCacheRef.current.clear();
-    if (!detail || !relayThreadReadsLinkedFiles) return;
-    const controller = new AbortController();
-    void fetchCheckpoints(detail.thread.id, relayRouteDeviceId, controller.signal).then(value => setGitCheckpoints(value.turns)).catch(() => setGitCheckpoints([]));
-    return () => controller.abort();
-  }, [detail?.thread.id, detail?.thread.updatedAt, relayRouteDeviceId, relayThreadReadsLinkedFiles]);
   const gitOpenFileRef = useRef<((path: string) => void) | null>(null);
   // Git, schedules and DSH console dock at the right of the conversation (ThreadInspector).
   const gitDeviceOffline = Boolean((indexedDevice && !indexedDevice.connected) || realtimeConnection.status === 'offline');
@@ -4546,18 +4533,6 @@ export function ThreadDetailPage() {
       ...(quickAskOffered ? { quickAsk: quickAsk.begin } : {}),
       revealTurn: revealQuoteTurn,
       ...(relayThreadIsOwner && !['running', 'recovering'].includes(detail?.thread.status ?? '') ? { editTurn: setRewindTurnId } : {}),
-      turnChanges: (turnId: string) => {
-        if (!detail) return null;
-        const checkpoint = gitCheckpoints.find(value => value.turnId === turnId);
-        return buildTurnChangesSource({
-          checkpoint,
-          loadCopyPatch: (workingCopyId) =>
-            fetchThreadGitDiff(detail.thread.id, workingCopyId, { area: 'turn', turnId }, relayRouteDeviceId).then(diff => diff.patch),
-          openInGit: !hostScope && relayThreadReadsLinkedFiles ? () => threadInspector.openTurn(turnId) : undefined,
-          cache: turnChangesCacheRef.current,
-        });
-      },
-      ...(!hostScope && relayThreadReadsLinkedFiles ? { openTurnInGit: (turnId: string) => threadInspector.openTurn(turnId) } : {}),
       getThreadHref,
       describeThread,
       // Only people who may start threads see the way to (a share's own workspace).
@@ -4584,7 +4559,7 @@ export function ThreadDetailPage() {
       ...(terminalAvailable ? { shell: localShellAdapter } : {}),
     }),
     [
-      registerGitQuoteScope, revealQuoteTurn, gitCheckpoints, threadInspector.openTurn, detail, hostScope, relayRouteDeviceId, relayThreadReadsLinkedFiles,
+      registerGitQuoteScope, revealQuoteTurn, detail, hostScope, relayRouteDeviceId, relayThreadReadsLinkedFiles,
       canForkAtTurn,
       onForkTurn,
       getCurrentThreadImageAssetUrl,
@@ -4864,7 +4839,7 @@ export function ThreadDetailPage() {
         <div className="host-muted flex flex-1 items-center justify-center px-6 py-12 text-center">
           {translate("workbench.unableToResolveThisThread")}</div>
       )}
-      dialogs={<>{dialogs}{quickAsk.open && detail && <QuickAskPanel entries={quickAsk.entries} quote={quickAsk.quote} conversation={quickAskColumn} sendShortcut={shellNav?.sendShortcut ?? 'ctrlEnter'} onAsk={quickAsk.ask} onRetry={quickAsk.retry} onRemoveQuote={quickAsk.removeQuote} onClose={quickAsk.close} onToSideChat={() => { const exchanges = quickAsk.exchanges(); quickAsk.handOff(); sideChat.ask(undefined, exchanges); }} />}{rewindUndo && <RestoreNotice {...rewindUndo} onClose={() => setRewindUndo(null)} />}{rewindTurnId && detail && <RewindDialog hasDraft={!!chatDraft.prompt || !!chatDraft.attachments.length} hasQueuedPrompts={!!detail.pendingSteers?.length} threadId={detail.thread.id} turnId={rewindTurnId} deviceId={relayRouteDeviceId} onUndoAvailable={undoId => setRewindUndo({ threadId: detail.thread.id, undoId, deviceId: relayRouteDeviceId })} onClose={() => setRewindTurnId(null)} onRestored={prompt => {
+      dialogs={<>{dialogs}{quickAsk.open && detail && <QuickAskPanel entries={quickAsk.entries} quote={quickAsk.quote} conversation={quickAskColumn} sendShortcut={shellNav?.sendShortcut ?? 'ctrlEnter'} onAsk={quickAsk.ask} onRetry={quickAsk.retry} onRemoveQuote={quickAsk.removeQuote} onClose={quickAsk.close} onToSideChat={() => { const exchanges = quickAsk.exchanges(); quickAsk.handOff(); sideChat.ask(undefined, exchanges); }} />}{rewindTurnId && detail && <RewindDialog hasDraft={!!chatDraft.prompt || !!chatDraft.attachments.length} hasQueuedPrompts={!!detail.pendingSteers?.length} threadId={detail.thread.id} turnId={rewindTurnId} deviceId={relayRouteDeviceId} onClose={() => setRewindTurnId(null)} onRestored={prompt => {
         setChatDraft({ prompt: prompt.text, attachments: prompt.attachments });
         void fetchThreadDetail(detail.thread.id, { limit: INITIAL_DETAIL_TURN_PAGE_SIZE }, relayRouteDeviceId).then(setDetail);
       }} />}{settingsDialogVisible && dialogDetail && <HarnessSettingsDialog

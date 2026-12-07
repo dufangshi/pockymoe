@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { setLocale } from '@pockymoe/thread-ui/i18n';
-import type { GitStatus, ThreadWorkingContext, TurnCheckpoint } from '../../lib/gitApi';
+import type { GitStatus, ThreadWorkingContext } from '../../lib/gitApi';
 import {
   allContextWorkingCopies,
   branchRowBadge,
@@ -8,11 +8,10 @@ import {
   buildWorkingCopyGroups,
   conflictedPathsFromStatus,
   detectDefaultBranch,
-  formatCheckpointUnavailableReason,
   formatCopyBranchLabel,
   formatGenerationSourceLabel,
+  formatGitRelative,
   formatGitTime,
-  formatTurnScopeLabel,
   groupWorkingTreeFiles,
   isConflictedStatus,
   isWorkspaceGitRepo,
@@ -325,7 +324,7 @@ describe('groupWorkingTreeFiles', () => {
   });
 });
 
-describe('branch badges, checkpoint reasons, and scope formatting', () => {
+describe('branch badges and time formatting', () => {
   it('picks at most one badge per branch row with current > remote > default priority', () => {
     const branches = [
       { name: 'main', remote: false, ahead: 0, behind: 0 },
@@ -341,34 +340,19 @@ describe('branch badges, checkpoint reasons, and scope formatting', () => {
     expect(branchRowBadge(branches[3]!, 'main', def)).toBeNull();
   });
 
-  it('translates runtime English checkpoint-unavailable reasons', () => {
-    setLocale('zh-CN');
-    expect(formatCheckpointUnavailableReason('Turn statistics unavailable')).toBe('这一轮没有记录工作目录快照。');
-    expect(formatCheckpointUnavailableReason('Working copy first observed after the turn started')).toContain('本轮开始后');
-    setLocale('en');
-    expect(formatCheckpointUnavailableReason('Turn statistics unavailable')).toContain('No working-directory snapshot');
-  });
-
-  it('formats turn scope labels with 24-hour time and stats', () => {
-    setLocale('zh-CN');
+  it('formats Git times with a 24-hour clock and compact relative times in the reader\'s language', () => {
     const now = Date.parse('2026-11-29T18:00:00');
-    const turn: TurnCheckpoint = {
-      turnId: 't-2',
-      turnIndex: 2,
-      startedAt: '2026-11-29T17:43:00',
-      status: 'completed',
-      workingCopies: [{ workingCopyId: 'wc-1', available: true, files: 3, additions: 40, deletions: 7 }],
-    };
-    const formatted = formatTurnScopeLabel(turn, 'wc-1', true, now);
-    expect(formatted.primary).toBe('最近一轮');
-    expect(formatted.meta).toBe('17:43');
-    expect(formatted.meta).not.toMatch(/AM|PM/i);
-    expect(formatted.additions).toBe(40);
-    expect(formatted.deletions).toBe(7);
-
-    const older = formatTurnScopeLabel(turn, 'wc-1', false, now);
-    expect(older.primary).toBe('第 2 轮');
+    setLocale('zh-CN');
     expect(formatGitTime('2026-11-29T09:05:00', now)).toBe('09:05');
+    expect(formatGitRelative('2026-11-29T17:59:30', now)).toBe('刚刚');
+    expect(formatGitRelative('2026-11-29T17:43:00', now)).toBe('17 分钟前');
+    expect(formatGitRelative('2026-11-29T15:00:00', now)).toBe('3 小时前');
+    expect(formatGitRelative('2026-11-27T18:00:00', now)).toBe('2 天前');
+    setLocale('en');
+    expect(formatGitRelative('2026-11-29T17:59:30', now)).toBe('just now');
+    expect(formatGitRelative('2026-11-29T17:43:00', now)).toBe('17m ago');
+    expect(formatGitRelative('2026-11-29T15:00:00', now)).toBe('3h ago');
+    expect(formatGitRelative('2026-11-27T18:00:00', now)).toBe('2d ago');
   });
 
   it('formats resolved text generation sources for Codex, Claude, upstream connections, and fallback', () => {

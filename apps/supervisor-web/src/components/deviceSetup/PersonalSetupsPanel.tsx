@@ -91,7 +91,7 @@ export function PersonalSetupsPanel({ deviceId, connected }: { deviceId: string;
         {p.keyMismatch ? <p className="settings-note" data-testid="personal-setup-key-mismatch">{translate('profiles.keyMismatchHint', { name: p.label })}</p> : null}
         {/* One list, so the values line up. */}
         <GitSummaryFacts git={p.git ?? { identity: false, credentials: [], repositories: 0 }} before={
-          <div className="sandbox-fact"><dt>{translate('profiles.signIns')}</dt><dd>{p.harnessHomes.length ? p.harnessHomes.map(homeName).join(translate('sandboxes.listSeparator')) : translate('profiles.signInsNone')}</dd></div>} />
+          <div className="sandbox-fact"><dt>{translate('profiles.signIns')}</dt><dd>{p.harnessHomes.length ? p.harnessHomes.map(homeName).join(translate('common.listSeparator')) : translate('profiles.signInsNone')}</dd></div>} />
         <div className="sandbox-actions">
           <span className="sandbox-actions-gap" />
           <button type="button" className="sandbox-danger-button min-h-10 px-4 text-sm" disabled={busy !== null} onClick={() => void remove(p)} data-testid="personal-setup-delete">
