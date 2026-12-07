@@ -23,6 +23,7 @@ mod session_resume;
 mod side_chat;
 mod storage;
 pub mod text_generation;
+pub(crate) mod thread_delete;
 pub(crate) mod thread_summary;
 mod turn_selection;
 mod update;
@@ -395,6 +396,8 @@ pub struct Supervisor {
     pub subscription_usage: crate::subscription::SubscriptionUsage,
     pub device_monitor: crate::device_metrics::DeviceMonitor,
     pub(crate) harness: harness_release::HarnessState,
+    /// Deleted threads whose history or checkpoint refs remain (`thread_delete`).
+    pub(crate) thread_deletions: thread_delete::ThreadDeletions,
     /// The optional local-mode passcode, cached from `kv`.
     pub local_access: std::sync::RwLock<Option<crate::local_access::LocalAccess>>,
 }
@@ -556,6 +559,7 @@ impl Supervisor {
             subscription_usage: Default::default(),
             device_monitor: Default::default(),
             harness: Default::default(),
+            thread_deletions: Default::default(),
         };
         for runtime in supervisor.runtimes.values() {
             runtime.configure_context_inspection(supervisor.context_inspection.clone());
@@ -4098,32 +4102,11 @@ impl Supervisor {
         }
         Ok(())
     }
+    /// Removes the thread at once and leaves its history and checkpoint refs
+    /// to the deletion job (`thread_delete`).
     pub(crate) fn delete_thread_record(&self, id: &str) -> Result<()> {
-        self.prune_checkpoints(id, true)?;
-        self.db.with(|conn| {
-            conn.execute(
-                "DELETE FROM kv WHERE substr(key,1,length(?1))=?1",
-                [format!("thread:{id}:plugin:")],
-            )?;
-            conn.execute(
-                "DELETE FROM thread_history_items WHERE thread_id=?1",
-                params![id],
-            )?;
-            conn.execute("DELETE FROM thread_turns WHERE thread_id=?1", params![id])?;
-            conn.execute(
-                "DELETE FROM thread_pending_steers WHERE thread_id=?1",
-                params![id],
-            )?;
-            for kind in ["contract", "role", "pending"] {
-                conn.execute(
-                    "DELETE FROM kv WHERE key=?1",
-                    [format!("handoff:{kind}:{id}")],
-                )?;
-            }
-            conn.execute("DELETE FROM threads WHERE id=?1", params![id])?;
-            Ok(())
-        })?;
-        self.context_steps.remove(id);
+        self.begin_thread_deletion(id)?;
+        self.continue_thread_deletion(id);
         Ok(())
     }
 

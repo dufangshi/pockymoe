@@ -233,7 +233,7 @@ async fn run_connected_tunnel_with_deadline(
     let mut last_received = tokio::time::Instant::now();
     let mut last_pricing_sync = tokio::time::Instant::now();
     let mut relay_ready = false;
-    let mut last_tick = SystemTime::now();
+    let mut last_tick = (SystemTime::now(), std::time::Instant::now());
     let (outgoing, mut outbound) = mpsc::channel::<Value>();
     let peer_connection = crate::peer_link::TunnelConnection::new(&state, outgoing.clone());
     let mut clients = HashMap::<String, RelayClientSession>::new();
@@ -410,7 +410,7 @@ async fn run_connected_tunnel_with_deadline(
                 for payload in outbox.poll(&state) {
                     let _ = outgoing.send(json!({"type":"relay.notification","payload":payload}));
                 }
-                let now = SystemTime::now();
+                let now = (SystemTime::now(), std::time::Instant::now());
                 if resumed_after_pause(last_tick, now) {
                     return Err(anyhow!("supervisor resumed after a pause; reconnecting relay"));
                 }
@@ -496,11 +496,20 @@ fn writer_closed(outbound: &mpsc::Receiver<Value>) -> anyhow::Error {
     }
 }
 
-fn resumed_after_pause(previous: SystemTime, now: SystemTime) -> bool {
-    // macOS's monotonic timer can exclude time asleep. A wall-clock gap forces
-    // a fresh socket on the first tick after wake instead of trusting TCP.
-    now.duration_since(previous)
-        .is_ok_and(|gap| gap > RELAY_TICK_INTERVAL + RELAY_RECEIVE_TIMEOUT)
+/// A tick that follows a suspend: the wall clock moved further than the
+/// monotonic clock, which stops while the machine sleeps (Linux, and macOS
+/// where it may otherwise hide the sleep from the receive timeout). A busy but
+/// awake process advances both alike and keeps its connection; a sleep the
+/// monotonic clock counts (Windows) trips the receive timeout instead.
+fn resumed_after_pause(
+    (wall_before, mono_before): (SystemTime, std::time::Instant),
+    (wall_now, mono_now): (SystemTime, std::time::Instant),
+) -> bool {
+    let Ok(wall) = wall_now.duration_since(wall_before) else {
+        return false;
+    };
+    let awake = mono_now.saturating_duration_since(mono_before);
+    wall.saturating_sub(awake) > RELAY_TICK_INTERVAL + RELAY_RECEIVE_TIMEOUT
 }
 
 pub(crate) fn handle_relay_message(
@@ -2515,5 +2524,42 @@ mod owner_channel_tests {
         for id in ["plain", "unsigned", "legacy", "signed"] {
             assert!(closes.iter().any(|closed| closed == id));
         }
+    }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn a_busy_process_is_not_a_suspend() {
+        // Three minutes without a tick, both clocks moving: busy, not asleep.
+        let wall = SystemTime::now();
+        let mono = Instant::now();
+        let later = Duration::from_secs(185);
+        assert!(!resumed_after_pause(
+            (wall, mono),
+            (wall + later, mono + later)
+        ));
+    }
+
+    #[test]
+    fn a_sleep_the_monotonic_clock_skipped_is_a_suspend() {
+        let wall = SystemTime::now();
+        let mono = Instant::now();
+        assert!(resumed_after_pause(
+            (wall, mono),
+            (wall + Duration::from_secs(600), mono + RELAY_TICK_INTERVAL)
+        ));
+        // A short gap or a wall clock set back is not.
+        assert!(!resumed_after_pause(
+            (wall, mono),
+            (wall + Duration::from_secs(10), mono + RELAY_TICK_INTERVAL)
+        ));
+        assert!(!resumed_after_pause(
+            (wall, mono),
+            (wall - Duration::from_secs(600), mono + RELAY_TICK_INTERVAL)
+        ));
     }
 }

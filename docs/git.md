@@ -339,7 +339,9 @@ index to a disposable index, add tracked and untracked changes, write a tree and
 create hidden refs under `refs/pockymoe/checkpoints/THREAD/TURN/COPY/PHASE`.
 Ignored files are excluded. The user's index, HEAD, branch and stash stay intact.
 An unavailable checkpoint records its reason without failing the turn. The newest
-200 checkpointed turns per thread are retained; deleting a thread removes its refs.
+200 checkpointed turns per thread are retained, pruned with one `update-ref --stdin`
+per repository; deleting a thread removes its refs in the background
+([deleting a thread](harness-lifecycle.md#deleting-a-thread)).
 
 `GET /api/threads/{id}/checkpoints` lists availability and file/line counts.
 `GET .../git/diff?area=turn&turnId=...` compares start and end. When HEAD moves,

@@ -120,6 +120,21 @@ settled and a minute old. Restarting a harness from Settings and DSH Restart
 report `explicit`. `POST /api/threads/{id}/disconnect` keeps its old behavior and
 does not release anything.
 
+### Deleting a thread
+
+A delete answers as soon as the thread is gone from every list and route: one
+short transaction removes the thread row, its turns, pending steers, search
+documents, plugin and handoff settings and checkpoint rows, and leaves a job
+(`kv` key `thread-deletion:THREAD`). A background job then deletes the history
+in transactions of 500 rows, so other requests and the relay tunnel interleave,
+and the checkpoint refs with at most two Git processes per repository: a
+`for-each-ref` of `refs/pockymoe/checkpoints/THREAD/` fed to one
+`update-ref --stdin`. Nothing under `.git` is removed by hand, and unreferenced
+snapshot objects are left to Git's own `gc`. A job that a restart interrupted
+resumes when the Supervisor starts; one that fails (Git unavailable, a locked
+ref) records its error in the job and is retried every 10 minutes. A child
+deleted with `thread delete` uses the same job.
+
 ## Release action
 
 1. When the adapter advertises `session/close`, send it for each session

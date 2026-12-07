@@ -1309,7 +1309,9 @@ impl Supervisor {
             .unwrap_or_default()
     }
 
-    /// Delete a top-level thread and end its harness.
+    /// Delete a top-level thread and end its harness. Answers once the thread
+    /// is gone from every list; its history and checkpoint refs are deleted in
+    /// the background (`thread_delete`).
     pub async fn delete_thread_releasing(&self, id: &str) -> Result<()> {
         self.host_before_delete(id)?;
         // Its side chats go with it (docs/side-chats.md).

@@ -29,50 +29,51 @@ impl Supervisor {
                 self.emit_released(id, crate::actor::ReleaseReason::Deleted);
             }
         }
-        self.prune_checkpoints(id, true)?;
+        let workspace = self
+            .get_workspace(&thread.workspace_id)
+            .ok()
+            .map(|workspace| workspace.abs_path);
         let now = now_rfc3339();
-        let root = self.db.with(|conn| {
-            let tx = conn.unchecked_transaction()?;
-            // A send may have queued work while the harness was shutting down.
-            // Recheck inside the delete transaction and preserve that work.
-            let root = validate(&tx, parent, id)?;
-            // Deliver any already-terminal completion before deleting its transcript.
-            // Parent mailbox results remain available after helper cleanup.
-            let turns = {
-                let mut stmt =
-                    tx.prepare("SELECT id,status FROM thread_turns WHERE thread_id=?1")?;
-                let rows = stmt
-                    .query_map([id], |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })?
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                rows
-            };
-            for (turn, status) in turns {
-                finish_notification(&tx, id, &turn, &status, &now)?;
+        let root = super::thread_delete::off_worker(|| {
+            self.db.with(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                // A send may have queued work while the harness was shutting down.
+                // Recheck inside the delete transaction and preserve that work.
+                let root = validate(&tx, parent, id)?;
+                // Deliver any already-terminal completion before deleting its transcript.
+                // Parent mailbox results remain available after helper cleanup.
+                let turns = {
+                    let mut stmt =
+                        tx.prepare("SELECT id,status FROM thread_turns WHERE thread_id=?1")?;
+                    let rows = stmt
+                        .query_map([id], |r| {
+                            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                        })?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    rows
+                };
+                for (turn, status) in turns {
+                    finish_notification(&tx, id, &turn, &status, &now)?;
+                    tx.execute(
+                        "DELETE FROM kv WHERE key=?1",
+                        [format!("turn-process:{turn}")],
+                    )?;
+                }
                 tx.execute(
-                    "DELETE FROM kv WHERE key=?1",
-                    [format!("turn-process:{turn}")],
+                    "DELETE FROM kv WHERE key GLOB ?1 OR key GLOB ?2 OR key GLOB ?3",
+                    params![
+                        format!("cli:inbox:{id}:*"),
+                        format!("cli:request:{id}:*"),
+                        format!("prompt-receipt:{id}:*")
+                    ],
                 )?;
-            }
-            tx.execute(
-                "DELETE FROM kv WHERE key GLOB ?1 OR key GLOB ?2 OR key GLOB ?3",
-                params![
-                    format!("cli:inbox:{id}:*"),
-                    format!("cli:request:{id}:*"),
-                    format!("prompt-receipt:{id}:*")
-                ],
-            )?;
-            tx.execute("DELETE FROM thread_history_items WHERE thread_id=?1", [id])?;
-            tx.execute("DELETE FROM thread_turns WHERE thread_id=?1", [id])?;
-            tx.execute(
-                "DELETE FROM kv WHERE substr(key,1,length(?1))=?1",
-                [format!("thread:{id}:plugin:")],
-            )?;
-            tx.execute("DELETE FROM threads WHERE id=?1", [id])?;
-            tx.commit()?;
-            Ok(root)
+                // History and checkpoint refs go to the deletion job.
+                super::thread_delete::queue_thread_deletion(&tx, id, workspace.as_deref())?;
+                tx.commit()?;
+                Ok(root)
+            })
         })?;
+        self.continue_thread_deletion(id);
         self.revoke_cli_thread_token(id);
         self.claude_history.forget(id);
         self.context_steps.remove(id);
