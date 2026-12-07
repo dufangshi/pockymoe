@@ -10,6 +10,7 @@ import type {
   ThreadTurnDto,
   WorkspaceDto,
 } from '@pockymoe/shared';
+import { translate } from '@pockymoe/thread-ui/i18n';
 import { TOUR_DEVICE_ID } from './tourDevice';
 import {
   DEMO_WORKSPACE,
@@ -21,7 +22,6 @@ import {
   sampleWorkspaces,
   SAMPLE_ROOT,
   SAMPLE_USER,
-  say,
   scriptedReply,
 } from './sample';
 import { TourShell } from './shell';
@@ -89,7 +89,7 @@ function fail(status: number, message: string, code = status === 404 ? 'not_foun
   return json({ code, message }, status);
 }
 
-const unsupported = () => fail(501, say('教程的样例设备不支持这个操作；在你自己的设备上可以正常使用。', 'The tour\'s sample device does not do this; your own devices do.'), 'service_unavailable');
+const unsupported = () => fail(501, translate('tour.sample.unsupported'), 'service_unavailable');
 
 function hash(text: string) {
   let value = 0x811c9dc5;
@@ -187,7 +187,7 @@ function files(workspaceId: string, rest: string[], url: URL, init: RequestInit,
   if (action === 'operations' && extra) return data().saves[extra] ? json(data().saves[extra]) : fail(404, 'operation not found');
   if (!action && method === 'POST') {
     const target = body<{ path: string }>(init).path.replace(/^\/+/, '');
-    if (!target || store[target] !== undefined) return fail(409, say('文件已存在', 'That file already exists'), 'conflict');
+    if (!target || store[target] !== undefined) return fail(409, translate('tour.sample.thatFileAlreadyExists'), 'conflict');
     store[target] = '';
     return json({ path: target });
   }
@@ -231,7 +231,7 @@ function createThread(input: { workspaceId: string; title?: string; provider?: s
   if (!workspace(input.workspaceId)) return null;
   const at = now();
   const created = {
-    id: uid(), workspaceId: input.workspaceId, title: input.title?.trim() || say('新对话', 'New conversation'), provider: input.provider ?? 'codex',
+    id: uid(), workspaceId: input.workspaceId, title: input.title?.trim() || 'New thread', provider: input.provider ?? 'codex',
     providerSessionId: null, source: 'supervisor', model: input.model ?? 'gpt-5.4', reasoningEffort: input.reasoningEffort ?? 'medium',
     collaborationMode: 'default', approvalMode: 'yolo', status: 'idle', summaryText: null, lastError: null, activeTurnId: null,
     isLoaded: true, isPinned: false, createdAt: at, updatedAt: at, lastTurnStartedAt: null, lastTurnCompletedAt: null, lineageDepth: 0,
@@ -330,8 +330,8 @@ function threadRoutes(id: string, rest: string[], url: URL, init: RequestInit, m
       return json([]);
     case 'prompt': {
       if (method !== 'POST') break;
-      if (running.has(id)) return fail(409, say('样例 Agent 还在回复，请等它说完或先停止。', 'The sample agent is still replying; wait or stop it first.'), 'conflict');
-      const prompt = typeof init.body === 'string' ? body<{ prompt: string }>(init).prompt : say('（带附件的消息）', '(a message with attachments)');
+      if (running.has(id)) return fail(409, translate('tour.sample.agentBusy'), 'conflict');
+      const prompt = typeof init.body === 'string' ? body<{ prompt: string }>(init).prompt : translate('tour.sample.attachmentsOnly');
       return json(startTurn(id, prompt || '…'));
     }
     case 'interrupt':
@@ -416,8 +416,8 @@ function shellRoutes(id: string, action: string | undefined, init: RequestInit, 
 function models() {
   const efforts = ['low', 'medium', 'high'].map((reasoningEffort) => ({ reasoningEffort, description: reasoningEffort }));
   return [
-    { id: 'gpt-5.4', model: 'gpt-5.4', displayName: 'GPT-5.4', description: say('样例模型', 'Sample model'), hidden: false, isDefault: true, selectionKind: 'model', defaultReasoningEffort: 'medium', supportedReasoningEfforts: efforts },
-    { id: 'gpt-5.4-mini', model: 'gpt-5.4-mini', displayName: 'GPT-5.4 mini', description: say('更快的样例模型', 'A faster sample model'), hidden: false, isDefault: false, selectionKind: 'model', defaultReasoningEffort: 'low', supportedReasoningEfforts: efforts },
+    { id: 'gpt-5.4', model: 'gpt-5.4', displayName: 'GPT-5.4', description: translate('tour.sample.sampleModel'), hidden: false, isDefault: true, selectionKind: 'model', defaultReasoningEffort: 'medium', supportedReasoningEfforts: efforts },
+    { id: 'gpt-5.4-mini', model: 'gpt-5.4-mini', displayName: 'GPT-5.4 mini', description: translate('tour.sample.fasterModel'), hidden: false, isDefault: false, selectionKind: 'model', defaultReasoningEffort: 'low', supportedReasoningEfforts: efforts },
   ];
 }
 
@@ -442,7 +442,7 @@ function plugins() {
 
 function backend(provider: 'codex' | 'claude') {
   return {
-    provider, displayName: provider === 'codex' ? 'Codex' : 'Claude Code', description: say('样例 Harness', 'Sample harness'), enabled: true, isDefault: provider === 'codex',
+    provider, displayName: provider === 'codex' ? 'Codex' : 'Claude Code', description: translate('tour.sample.sampleHarness'), enabled: true, isDefault: provider === 'codex',
     capabilities: capabilities(),
     installation: { busy: false, installCommand: null, installed: true, installedVersion: 'tour', lastError: null, latestVersion: null, packageName: provider, updateCommand: null },
     managementSchema: { buildRestart: false, configArchives: false, hookCommandTemplates: [], hostConfigFiles: [], mcpConfigFormat: 'none', providerConfigFormat: 'none', toolboxItems: [] },
@@ -459,7 +459,7 @@ function runtimeConfig() {
   };
 }
 
-const DEVICE_NAME = () => say('样例设备', 'Sample device');
+const DEVICE_NAME = () => translate('tour.sample.sampleDevice');
 
 function device(): RelayDeviceDto {
   const at = now();
@@ -580,7 +580,7 @@ function apiRoutes(parts: string[], url: URL, init: RequestInit, method: string)
       }
       if (second === 'import-candidates') return json(importCandidates());
       if (second === 'import' && method === 'POST') {
-        const created = createThread({ workspaceId: DEMO_WORKSPACE, title: say('导入的会话', 'Imported session') });
+        const created = createThread({ workspaceId: DEMO_WORKSPACE, title: translate('tour.sample.importedSession') });
         return detail(created!.id, url);
       }
       return threadRoutes(second, [third, ...rest].filter((part): part is string => part !== undefined), url, init, method);
@@ -598,7 +598,7 @@ function importCandidates() {
   const at = new Date(Date.now() - 3 * 3_600_000).toISOString();
   return [{
     provider: 'codex', agentId: null, sessionId: '019a6c2e-tour-4b1d-sample', cwd: `${SAMPLE_ROOT}/pockymoe-demo`,
-    title: say('在终端里和 Codex 聊过的会话', 'A session you had with Codex in a terminal'), preview: say('帮我看看为什么构建失败', 'Why does the build fail?'),
+    title: translate('tour.sample.importTitle'), preview: translate('tour.sample.importPreview'),
     createdAt: at, updatedAt: at, historyStatus: 'unknown',
   }];
 }

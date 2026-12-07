@@ -15,7 +15,6 @@ vi.mock('../../lib/gitApi', async importOriginal => {
   const actual = await importOriginal<typeof import('../../lib/gitApi')>();
   return {
     ...actual,
-    fetchCheckpoints: vi.fn().mockResolvedValue({ turns: [] }),
     fetchGitBranches: vi.fn(),
     gitWrite: vi.fn(),
     fetchThreadWorkingContext: vi.fn(),
@@ -50,7 +49,6 @@ beforeEach(() => {
     writingInstructions: '',
     generation: { source: 'auto', resolved: { kind: 'codex' } },
   });
-  vi.mocked(git.fetchCheckpoints).mockResolvedValue({ turns: [] });
   vi.mocked(git.fetchThreadWorkingContext).mockResolvedValue({
     configuredCwd: '/repo',
     primaryWorkingCopyId: 'wc-1',

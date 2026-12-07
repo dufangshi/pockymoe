@@ -48,7 +48,7 @@ export interface GitStatus {
   truncated: boolean;
 }
 /** `commit`: what the commit named by `base` changed against its first parent. */
-export type GitDiffArea = 'worktree' | 'index' | 'branch' | 'commit' | 'turn';
+export type GitDiffArea = 'worktree' | 'index' | 'branch' | 'commit';
 export interface GitDiff {
   workingCopyId: string;
   area: GitDiffArea;
@@ -128,12 +128,11 @@ export function fetchThreadWorkingContext(id: string, deviceId?: string | null, 
 export function fetchThreadGitStatus(id: string, workingCopyId: string, deviceId?: string | null, signal?: AbortSignal) {
   return deviceRequest<GitStatus>(deviceId, `${threadPath(id)}/git/status?${new URLSearchParams({ workingCopyId })}`, { cache: 'no-store', ...(signal ? { signal } : {}) }, id);
 }
-export function fetchThreadGitDiff(id: string, workingCopyId: string, input: { area: GitDiffArea; path?: string; originalPath?: string; base?: string; turnId?: string; ignoreWhitespace?: boolean }, deviceId?: string | null, signal?: AbortSignal) {
+export function fetchThreadGitDiff(id: string, workingCopyId: string, input: { area: GitDiffArea; path?: string; originalPath?: string; base?: string; ignoreWhitespace?: boolean }, deviceId?: string | null, signal?: AbortSignal) {
   const params = new URLSearchParams({ workingCopyId, area: input.area });
   if (input.path) params.set('path', input.path);
   if (input.originalPath) params.set('originalPath', input.originalPath);
   if (input.base) params.set('base', input.base);
-  if (input.turnId) params.set('turnId', input.turnId);
   if (input.ignoreWhitespace) params.set('ignoreWhitespace', '1');
   return deviceRequest<GitDiff>(deviceId, `${threadPath(id)}/git/diff?${params}`, { cache: 'no-store', ...(signal ? { signal } : {}) }, id);
 }
@@ -159,10 +158,6 @@ export function isGitGraphUnsupported(error: unknown) {
   );
 }
 
-export interface TurnCheckpoint {
-  turnId: string; turnIndex: number; status: string; startedAt: string; completedAt?: string;
-  workingCopies: { workingCopyId: string; available: boolean; reason?: string; files: number; additions: number; deletions: number }[];
-}
 export interface GitBranchWorktree {
   path: string;
   directoryName: string;
@@ -182,9 +177,6 @@ export interface GitBranchEntry {
 export interface GitBranches { current: string | null; detached: boolean; branches: GitBranchEntry[] }
 export interface GitStash { oid: string; name: string; subject: string; createdAt: string }
 export interface GitStashes { workingCopyId: string; stashes: GitStash[]; truncated: boolean }
-export function fetchCheckpoints(id: string, deviceId?: string | null, signal?: AbortSignal) {
-  return deviceRequest<{ turns: TurnCheckpoint[] }>(deviceId, `${threadPath(id)}/checkpoints`, { cache: 'no-store', ...(signal ? { signal } : {}) }, id);
-}
 export function fetchGitBranches(id: string, workingCopyId: string, deviceId?: string | null) {
   return deviceRequest<GitBranches>(deviceId, `${threadPath(id)}/git/branches?${new URLSearchParams({ workingCopyId })}`, { cache: 'no-store' }, id);
 }
@@ -199,14 +191,6 @@ export function forgetMissingWorkingCopy(id: string, workingCopyId: string, devi
     id,
   );
 }
-export async function gitWrite<T = { status: GitStatus }>(id: string, action: string, input: Record<string, unknown>, deviceId?: string | null) {
-  const send = () => deviceRequest<T>(deviceId, `${threadPath(id)}/${action}`, { method: 'POST', body: JSON.stringify(input) }, id);
-  try { return await send(); }
-  catch (error) {
-    // A definitive refusal before any write is safe to retry once while the
-    // thread finishes a capability load or its turn settlement.
-    if (!(error instanceof ApiError) || error.statusCode !== 409 || error.payload.code !== 'checkpoint_busy' || !['checkpoints/restore', 'checkpoints/undo'].includes(action)) throw error;
-    await new Promise(resolve => setTimeout(resolve, 750));
-    return send();
-  }
+export function gitWrite<T = { status: GitStatus }>(id: string, action: string, input: Record<string, unknown>, deviceId?: string | null) {
+  return deviceRequest<T>(deviceId, `${threadPath(id)}/${action}`, { method: 'POST', body: JSON.stringify(input) }, id);
 }

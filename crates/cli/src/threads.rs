@@ -136,14 +136,12 @@ More: pockymoe guide preview"#)]
 
 #[derive(Subcommand)]
 pub enum ThreadCommand {
-    /// Remove this user turn and later turns from an idle thread. External effects remain.
+    /// Remove this user turn and later turns from an idle thread. Files and external effects remain.
     Rewind {
         #[arg(default_value = "self")]
         id: String,
         #[arg(long)]
         turn_id: String,
-        #[arg(long)]
-        restore_files: bool,
         #[arg(long)]
         drop_queued: bool,
     },
@@ -869,7 +867,7 @@ impl Client {
     }
     pub async fn thread(&self, command: ThreadCommand) -> Result<Value> {
         match command {
-            ThreadCommand::Rewind{id,turn_id,restore_files,drop_queued}=>self.request(json!({"operation":"threadRewind","threadId":self.id(&id).await?,"turnId":turn_id,"restoreFiles":restore_files,"dropQueued":drop_queued,"fromThreadId":self.from})).await,
+            ThreadCommand::Rewind{id,turn_id,drop_queued}=>self.request(json!({"operation":"threadRewind","threadId":self.id(&id).await?,"turnId":turn_id,"dropQueued":drop_queued,"fromThreadId":self.from})).await,
             ThreadCommand::Switch { id,agent,provider,model,reasoning_effort,preview } => {
                 let id=self.id(&id).await?;
                 self.request(json!({"operation":if preview {"harnessPreview"} else {"harnessSwitch"},"threadId":id,"target":{"provider":provider,"agentId":agent,"model":model,"reasoningEffort":reasoning_effort}})).await

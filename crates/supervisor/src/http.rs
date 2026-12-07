@@ -512,14 +512,6 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
         )
         .route("/api/threads/{id}/rewind", post(crate::worktrees::rewind))
         .route(
-            "/api/threads/{id}/checkpoints",
-            get(crate::worktrees::checkpoints),
-        )
-        .route(
-            "/api/threads/{id}/checkpoints/{action}",
-            post(crate::worktrees::checkpoint_action),
-        )
-        .route(
             "/api/threads/{id}/git/{action}",
             get(crate::worktrees::read_git).post(crate::worktrees::write_git),
         )
@@ -944,8 +936,6 @@ pub(crate) fn map_err(e: anyhow::Error) -> ApiErr {
             refusal.code,
             refusal.message.clone(),
         )
-    } else if e.is::<pockymoe_runtime::worktrees::CheckpointBusy>() {
-        err(StatusCode::CONFLICT, "checkpoint_busy", message)
     } else if message.contains("database disk image is malformed")
         || message.contains("SQLITE_CORRUPT")
     {

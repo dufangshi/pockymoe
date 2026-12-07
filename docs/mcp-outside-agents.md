@@ -124,7 +124,7 @@ outstanding call in that same session; cancelling a wait does not stop the agent
 `tools/list` describes input/output schemas and read-only/destructive annotations.
 Tools cover device identity, workspaces, harnesses and models, thread search,
 thread/turn reading, bounded waits, launch, inbox/queue/steer, stop, approvals,
-Git status/diff, checkpoint turn diffs, harness switching with handoff preview and milestone polling. `thread_wait` waits at most ten minutes
+Git status/diff, harness switching with handoff preview and milestone polling. `thread_wait` waits at most ten minutes
 and returns status and the latest transcript, including the final reply.
 
 `thread_read` pages back with `beforeTurnId` set to the returned

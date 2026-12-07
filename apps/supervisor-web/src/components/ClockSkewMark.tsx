@@ -1,23 +1,20 @@
 import { useRef, useState } from 'react';
 import { ClockAlert } from 'lucide-react';
-import { getLocale, useI18n } from '@pockymoe/thread-ui/i18n';
+import { getLocale, translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { AnchoredPopover } from './AnchoredPopover';
 
-// Web-owned copy for a device whose clock is off by more than a minute
+// Copy for a device whose clock is off by more than a minute
 // (`clockSkewMs`, docs/auth-and-connectivity-modes.md "Device clocks").
 const messages = {
-  label: ['时钟偏差 {amount}', 'Clock off by {amount}'],
-  title: ['这台设备的时钟偏差 {amount}', 'This device’s clock is off by {amount}'],
-  ahead: ['它比 Relay 快 {amount}。', 'It is {amount} ahead of the relay. '],
-  behind: ['它比 Relay 慢 {amount}。', 'It is {amount} behind the relay. '],
-  detail: [
-    'Relay 会把它报告的时间换算到自己的时钟上，通知照常送达。在这台设备上打开自动设置日期和时间即可修正。',
-    'The relay moves the times it reports onto its own clock, so its notifications still arrive. Turn on automatic date and time on the device to fix it.',
-  ],
+  label: 'devices.clockSkew.label',
+  title: 'devices.clockSkew.title',
+  ahead: 'devices.clockSkew.ahead',
+  behind: 'devices.clockSkew.behind',
+  detail: 'devices.clockSkew.detail',
 } as const;
 
 function text(key: keyof typeof messages, amount: string) {
-  return messages[key][getLocale() === 'zh-CN' ? 0 : 1].replace('{amount}', amount);
+  return translate(messages[key], { amount });
 }
 
 /** "5 minutes", "3 hours", "2 days": how far off a clock is, in the reader's language. */

@@ -1,5 +1,5 @@
 import { formatNumber, getLocale } from '@pockymoe/thread-ui/i18n';
-import type { GitBranches, GitStatus, ThreadWorkingContext, TurnCheckpoint, WorkingCopy } from '../../lib/gitApi';
+import type { GitBranches, GitStatus, ThreadWorkingContext, WorkingCopy } from '../../lib/gitApi';
 import { gitText as gt } from '../../lib/gitI18n';
 import type { ResolvedGenerationSource, SourceSettings } from './pr/api';
 import { fileChange, type FileChange, type PatchFile } from './patch';
@@ -8,7 +8,6 @@ export type GitTopView = 'changes' | 'history' | 'pr';
 
 export type GitChangeScope =
   | { kind: 'uncommitted' }
-  | { kind: 'turn'; turnId: string }
   | { kind: 'compare'; base: string };
 
 export type GitPrimaryActionKind =
@@ -452,18 +451,6 @@ export function branchRowBadge(
   return null;
 }
 
-/** Translate known English checkpoint-unavailable reasons from the runtime. */
-export function formatCheckpointUnavailableReason(reason: string | undefined | null): string {
-  const trimmed = reason?.trim() ?? '';
-  if (!trimmed || trimmed === 'Turn statistics unavailable') {
-    return gt('turnNoSnapshot');
-  }
-  if (trimmed === 'Working copy first observed after the turn started') {
-    return gt('turnObservedAfterStart');
-  }
-  return gt('turnSnapshotReason', { reason: trimmed });
-}
-
 /** Short 24-hour timestamp following the shared locale (never bare `toLocaleString()`). */
 export function formatGitTime(iso: string, nowMs = Date.now()): string {
   const date = new Date(iso);
@@ -488,37 +475,14 @@ export function formatGitRelative(iso: string, nowMs = Date.now()): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
   const diffMs = Math.max(0, nowMs - date.getTime());
-  const zh = getLocale() === 'zh-CN';
-  if (diffMs < 60_000) return zh ? '刚刚' : 'just now';
+  if (diffMs < 60_000) return gt('relativeJustNow');
   const mins = Math.floor(diffMs / 60_000);
-  if (mins < 60) return zh ? `${formatNumber(mins)} 分钟前` : `${formatNumber(mins)}m ago`;
+  if (mins < 60) return gt('relativeMinutes', { n: formatNumber(mins) });
   const hours = Math.floor(mins / 60);
-  if (hours < 24) return zh ? `${formatNumber(hours)} 小时前` : `${formatNumber(hours)}h ago`;
+  if (hours < 24) return gt('relativeHours', { n: formatNumber(hours) });
   const days = Math.floor(hours / 24);
-  if (days < 7) return zh ? `${formatNumber(days)} 天前` : `${formatNumber(days)}d ago`;
+  if (days < 7) return gt('relativeDays', { n: formatNumber(days) });
   return formatGitTime(iso, nowMs);
-}
-
-/** Format a turn scope option label with short time and +a −d counts. */
-export function formatTurnScopeLabel(
-  turn: TurnCheckpoint,
-  workingCopyId: string,
-  latest: boolean,
-  nowMs = Date.now(),
-): { primary: string; meta: string; additions: number; deletions: number; files: number; available: boolean } {
-  const copy = turn.workingCopies.find(item => item.workingCopyId === workingCopyId)
-    ?? turn.workingCopies.find(item => item.available)
-    ?? turn.workingCopies[0];
-  const primary = latest ? gt('scopeLatestTurn') : gt('scopeTurnN', { n: formatNumber(turn.turnIndex) });
-  const time = formatGitTime(turn.startedAt, nowMs);
-  return {
-    primary,
-    meta: time,
-    additions: copy?.available ? copy.additions : 0,
-    deletions: copy?.available ? copy.deletions : 0,
-    files: copy?.available ? copy.files : 0,
-    available: Boolean(copy?.available),
-  };
 }
 
 /**

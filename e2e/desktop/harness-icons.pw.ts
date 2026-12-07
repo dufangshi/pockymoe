@@ -176,7 +176,6 @@ async function setupMixedWorkbench(
   }));
   await page.route('**/api/threads/*/models*', route => route.fulfill({ json: MOCK_MODELS }));
   await page.route('**/api/threads/*/environment*', route => route.fulfill({ json: { environment: null } }));
-  await page.route('**/api/threads/*/checkpoints*', route => route.fulfill({ json: { turns: [] } }));
   await page.route('**/api/threads/*/git/status*', route => route.fulfill({ json: { workingCopies: [] } }));
   await page.route('**/api/threads/*/pull-requests*', route => route.fulfill({ json: { links: [] } }));
   await page.route('**/api/threads/*/source-control/*', route => route.fulfill({ json: { state: {} } }));

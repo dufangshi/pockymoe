@@ -3,7 +3,7 @@
 //! Used by `worktree_context` and `worktree_copy` so threads opened in a plain
 //! folder containing several repositories (or a repo with nested sub-repos) can
 //! inspect any repository inside the workspace without polluting
-//! `thread_working_copies` or turn checkpoints.
+//! `thread_working_copies`.
 
 use super::{detect_repo_default_branch, probe, WorkingCopy};
 use anyhow::{bail, ensure, Result};

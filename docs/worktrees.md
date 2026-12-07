@@ -51,7 +51,7 @@ The database upgrade preserves the original ownership of delegate worktrees
 created by older Supervisors; selecting or adopting a checkout later does not
 grant that ownership.
 
-Git inspection, checkpoints, multi-branch commit graph and writes are described in [Git](git.md).
+Git inspection, multi-branch commit graph, rewind and writes are described in [Git](git.md).
 The UI uses consistent terms across the Git panel header and commit graph: **Repository** (`仓库`, the main checkout's directory), **Working directory** (`工作目录`, one checkout/worktree of that repository), and **Branch** (`分支`, the checked-out ref or detached HEAD).
 The Git panel's commit graph shows a collapsible worktree overview
 (**Working directories (worktrees) · N**) with the default branch shown once in

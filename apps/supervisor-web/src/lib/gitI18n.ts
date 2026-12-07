@@ -3,7 +3,6 @@ import { getLocale } from '@pockymoe/thread-ui/i18n';
 // Web-owned additions to the shared `workbench.git*` copy, following the shared locale.
 const messages = {
   closeNotice: ['关闭提示', 'Dismiss notice'],
-  turn: ['轮次', 'Turn'],
   changesView: ['改动', 'Changes'],
   historyView: ['历史', 'History'],
   prView: ['PR', 'PR'],
@@ -11,8 +10,6 @@ const messages = {
   // Scope dropdown inside Changes
   scopeLabel: ['查看范围', 'Changes scope'],
   scopeUncommitted: ['未提交的改动（工作目录）', 'Uncommitted changes (working directory)'],
-  scopeLatestTurn: ['最近一轮', 'Latest turn'],
-  scopeTurnN: ['第 {n} 轮', 'Turn {n}'],
   scopeCompare: ['与 {base} 比较', 'Compare with {base}'],
   scopeCompareOption: ['与基准分支比较…', 'Compare with base…'],
 
@@ -152,24 +149,6 @@ const messages = {
   enterCommitMessage: ['先写提交说明', 'Write a commit message first'],
   highlightSkippedLarge: ['此文件差异较大，已跳过语法高亮以保持流畅。', 'Syntax highlighting skipped for this large diff.'],
 
-  // Turn checkpoint restore
-  restoreEllipsis: ['恢复…', 'Restore…'],
-  restoreTitle: ['恢复工作目录', 'Restore working directory'],
-  restoreBefore: ['恢复到这一轮开始之前', 'Restore before this turn'],
-  restoreBeforeHint: ['撤销这一轮对工作目录所做的所有改动，回到本轮开始前的文件状态。', 'Undo every working-directory change from this turn and return to before it started.'],
-  restoreAfter: ['恢复到这一轮结束之后', 'Restore after this turn'],
-  restoreAfterHint: ['恢复到这一轮结束时的文件状态，舍弃之后产生的改动。', 'Restore the working directory to the end of this turn, discarding later changes.'],
-  restoreConfirm: ['恢复这些文件？', 'Restore these files?'],
-  restoreConfirmAction: ['恢复文件', 'Restore files'],
-  restorePreviewLoading: ['正在检查将受影响的文件…', 'Checking affected files…'],
-  restoreAffectedFiles: ['将改动的文件（{n}）', 'Affected files ({n})'],
-  restoreNoChanges: ['工作目录当前已与该快照一致。', 'Working directory already matches this snapshot.'],
-  undo: ['撤销恢复', 'Undo restore'],
-  restored: ['文件已恢复', 'Files restored'],
-  noCheckpoints: ['没有可用的轮次快照', 'No turn checkpoints available'],
-  turnNoSnapshot: ['这一轮没有记录工作目录快照。', 'No working-directory snapshot was recorded for this turn.'],
-  turnObservedAfterStart: ['工作目录在本轮开始后才被检测到，因此没有完整快照。', 'This working directory was first observed after the turn started, so no full snapshot was recorded.'],
-  turnSnapshotReason: ['这一轮没有记录工作目录快照：{reason}', 'No working-directory snapshot for this turn: {reason}'],
 
   runningConfirm: ['智能体正在编辑同一个工作目录，仍要执行 Git 操作吗？', 'The agent is editing this working directory. Continue with Git writes?'],
   continue: ['继续', 'Continue'],
@@ -333,7 +312,7 @@ const messages = {
   graphClearFocus: ['取消聚焦分支 {name}', 'Clear focus on branch {name}'],
   graphOpenChanges: ['打开 {name} 的未提交改动', 'Open uncommitted changes in {name}'],
 
-  // Round 2 — commit, sync, branches, stashes, discard, and turn restore (G1-02..G1-27)
+  // Round 2 — commit, sync, branches, stashes and discard (G1-02..G1-27)
   pullFfOnly: ['拉取（仅快进）', 'Pull (fast-forward)'],
   pullMerge: ['拉取（合并）', 'Pull (merge)'],
   pullRebase: ['拉取（变基）', 'Pull (rebase)'],
@@ -462,18 +441,6 @@ const messages = {
   runningStashDrop: ['正在删除储藏…', 'Dropping stash…'],
   stashDropTitle: ['永久删除储藏', 'Drop stash permanently'],
   stashDropConfirm: ['确定删除 “{name}”（{subject}）？此操作会永久丢弃该储藏里的改动，不可撤销。', 'Permanently drop “{name}” ({subject})? Its saved changes cannot be recovered.'],
-
-  // Turn single-file restore & dangerous whole-directory restore dialog (G1-07)
-  restoreOneFile: ['恢复此文件', 'Restore this file'],
-  restoreOneFileNamed: ['撤销本轮对 {name} 的改动', 'Restore {name} from this turn'],
-  restoreOneFileTitle: ['恢复单个文件', 'Restore single file'],
-  restoreOneFileConfirm: ['将把 “{path}” 恢复到本轮开始之前的内容（其他文件保持不变，恢复后可点“撤销恢复”撤回）。', 'Restore “{path}” to its state before this turn? Other files stay untouched and you can undo afterward.'],
-  restoreOneFileConfirmLater: ['将把 “{path}” 恢复到本轮开始之前的内容。注意：此文件在本轮结束后有后续编辑，这些后续编辑会被覆盖（恢复后可点“撤销恢复”撤回）。', 'Restore “{path}” to before this turn? Warning: this file has later edits after this turn that will be overwritten (you can undo afterward).'],
-  restoreDangerBanner: ['高风险操作：将覆盖整个工作目录中的文件，包括本轮之后你手动做的改动（恢复后可点击“撤销恢复”撤回）。', 'Dangerous: overwrites files across the working directory, including changes made after this turn (you can undo afterward).'],
-  restoreLaterEditsTitle: ['将覆盖以下在本轮之后的后续编辑（{n}）', 'Will overwrite these later edits made after this turn ({n})'],
-  restoreAllConfirmAction: ['覆盖恢复这 {n} 个文件', 'Overwrite & restore {n} files'],
-  restoreOnlyThisFile: ['仅恢复此文件', 'Restore file'],
-  restoredOneFile: ['已恢复 “{path}”', 'Restored “{path}”'],
 
   // Round 2 state, conflicts, notices, offline & all-changes sections
   noticeDetails: ['查看详情', 'Details'],
@@ -604,6 +571,12 @@ const messages = {
   stashPopConflictTitle: ['拉取已完成，但应用储藏的改动时发生冲突', 'Pull succeeded, but restoring stashed changes conflicted'],
   stashPopConflictBody: ['你的改动仍安全保留在储藏列表中，同时也已带冲突标记应用到当前工作目录。请解决下方冲突，或在储藏列表中查看备份。', 'Your changes are safely kept in the stash and are now also applied to the working directory with conflicts. Resolve the conflicts below or open Stashes to view the saved backup.'],
   openStashesAction: ['查看储藏列表', 'Open stashes'],
+
+  // Compact relative time (history rows, last fetched)
+  relativeJustNow: ['刚刚', 'just now'],
+  relativeMinutes: ['{n} 分钟前', '{n}m ago'],
+  relativeHours: ['{n} 小时前', '{n}h ago'],
+  relativeDays: ['{n} 天前', '{n}d ago'],
 } as const;
 
 export type GitMessage = keyof typeof messages;

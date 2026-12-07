@@ -798,45 +798,6 @@ fn git_returns_by_its_deadline_when_a_descendant_keeps_its_output_open() {
 }
 
 #[tokio::test]
-async fn checkpoints_preserve_index_head_include_untracked_and_restore_roundtrip() {
-    let f = Fixture::new().await;
-    let root = &f.repo;
-    std::fs::write(root.join("tracked.txt"), "staged\n").unwrap();
-    run_git(root, &["add", "tracked.txt"]);
-    std::fs::write(root.join("tracked.txt"), "unstaged\n").unwrap();
-    std::fs::write(root.join("new.txt"), "new\n").unwrap();
-    std::fs::write(root.join("ignored.env"), "private\n").unwrap();
-    let index = std::fs::read(root.join(".git/index")).unwrap();
-    let head = run_git(root, &["rev-parse", "HEAD"]);
-    let start = checkpoints::snapshot(root, "refs/pockymoe/checkpoints/test/start").unwrap();
-    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
-    assert_eq!(run_git(root, &["rev-parse", "HEAD"]), head);
-    let oid = start["commit"].as_str().unwrap();
-    let names = run_git(root, &["ls-tree", "-r", "--name-only", oid]);
-    assert!(names.contains("new.txt"));
-    assert!(!names.contains("ignored.env"));
-    std::fs::remove_file(root.join("new.txt")).unwrap();
-    std::fs::write(root.join("later.txt"), "later\n").unwrap();
-    std::fs::write(root.join("tracked.txt"), "after\n").unwrap();
-    let end = checkpoints::snapshot(root, "refs/pockymoe/checkpoints/test/end").unwrap();
-    checkpoints::restore(root, oid).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
-        "unstaged\n"
-    );
-    assert!(root.join("new.txt").exists());
-    assert!(!root.join("later.txt").exists());
-    assert!(root.join("ignored.env").exists());
-    checkpoints::restore(root, end["commit"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(root.join("tracked.txt")).unwrap(),
-        "after\n"
-    );
-    assert!(root.join("later.txt").exists());
-    assert!(!root.join("new.txt").exists());
-    assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
-}
-#[tokio::test]
 async fn git_writes_stage_unstage_hunks_and_reject_stale_patch() {
     let f = Fixture::new().await;
     std::fs::write(f.repo.join("tracked.txt"), "modified\n").unwrap();
@@ -913,85 +874,7 @@ async fn git_network_writes_use_local_bare_remote() {
         .any(|b| b["name"] == "main"));
 }
 #[tokio::test]
-async fn turn_diff_excludes_clean_merge_imports_but_keeps_local_edits() {
-    let f = Fixture::new().await;
-    run_git(&f.repo, &["checkout", "-qb", "upstream"]);
-    std::fs::write(f.repo.join("imported.txt"), "from upstream\n").unwrap();
-    run_git(&f.repo, &["add", "imported.txt"]);
-    run_git(&f.repo, &["commit", "-qm", "upstream change"]);
-    run_git(&f.repo, &["checkout", "-q", "main"]);
-    f.state
-        .capture_turn_checkpoints(&f.thread, "merge-turn", "start");
-    run_git(
-        &f.repo,
-        &["merge", "--no-ff", "upstream", "-m", "merge upstream"],
-    );
-    std::fs::write(f.repo.join("tracked.txt"), "local edit\n").unwrap();
-    f.state
-        .capture_turn_checkpoints(&f.thread, "merge-turn", "end");
-    let diff = f
-        .state
-        .checkpoint_diff(&f.thread, None, "merge-turn", None, false)
-        .unwrap();
-    assert!(diff["patch"].as_str().unwrap().contains("+local edit"));
-    assert!(!diff["patch"].as_str().unwrap().contains("imported.txt"));
-    assert_eq!(diff["files"], 1);
-}
-#[tokio::test]
-async fn restore_preview_undo_and_busy_refusal() {
-    let f = Fixture::new().await;
-    f.state
-        .capture_turn_checkpoints(&f.thread, "restore-turn", "start");
-    std::fs::write(f.repo.join("tracked.txt"), "restore me\n").unwrap();
-    let input = json!({"turnId":"restore-turn","phase":"start"});
-    let preview = f
-        .state
-        .checkpoint_restore(&f.thread, &input, true)
-        .await
-        .unwrap();
-    assert!(preview["patch"].as_str().unwrap().contains("restore me"));
-    assert!(std::fs::read_to_string(f.repo.join("tracked.txt"))
-        .unwrap()
-        .contains("restore me"));
-    let restored = f
-        .state
-        .checkpoint_restore(&f.thread, &input, false)
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(f.repo.join("tracked.txt")).unwrap(),
-        "initial\n"
-    );
-    f.state
-        .checkpoint_undo(&f.thread, restored["undoId"].as_str().unwrap())
-        .await
-        .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(f.repo.join("tracked.txt")).unwrap(),
-        "restore me\n"
-    );
-    f.state
-        .db
-        .with(|c| {
-            c.execute(
-                "UPDATE threads SET status='running' WHERE id=?1",
-                [&f.thread],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    assert!(f
-        .state
-        .checkpoint_restore(&f.thread, &input, false)
-        .await
-        .is_err());
-    assert!(f
-        .state
-        .worktree_git_write(&f.thread, "stage", &json!({"paths":["tracked.txt"]}))
-        .is_err());
-}
-#[tokio::test]
-async fn rewind_truncates_journal_emits_event_and_restores_files() {
+async fn rewind_truncates_journal_emits_event_and_keeps_files() {
     let f = Fixture::new().await;
     for text in ["first", "second"] {
         f.state
@@ -1018,19 +901,19 @@ async fn rewind_truncates_journal_emits_event_and_restores_files() {
     let mut events = f.state.bus.subscribe();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        f.state
-            .rewind_thread(&f.thread, &json!({"turnId":turn,"restoreFiles":true})),
+        f.state.rewind_thread(&f.thread, &json!({"turnId":turn})),
     )
     .await
     .unwrap()
     .unwrap();
     assert_eq!(result["removedTurns"], 1);
     assert_eq!(result["history"], "rollback");
-    assert!(result["undoId"].is_string());
+    assert!(result.get("undoId").is_none());
     assert_eq!(f.state.list_fork_turn_options(&f.thread).unwrap().len(), 1);
+    // Rewind is the conversation only: the files keep the later turn's work.
     assert_eq!(
         std::fs::read_to_string(f.repo.join("tracked.txt")).unwrap(),
-        "first\n"
+        "second\n"
     );
     let mut found = false;
     while let Ok(e) = events.try_recv() {
@@ -1039,14 +922,31 @@ async fn rewind_truncates_journal_emits_event_and_restores_files() {
         }
     }
     assert!(found);
+}
+#[tokio::test]
+async fn rewind_refuses_an_older_client_asking_for_files() {
+    let f = Fixture::new().await;
     f.state
-        .checkpoint_undo(&f.thread, result["undoId"].as_str().unwrap())
+        .fixture_event(crate::fake::FixtureEventInput {
+            r#type: "complete".into(),
+            thread_id: f.thread.clone(),
+            text: Some("done".into()),
+        })
         .await
         .unwrap();
-    assert_eq!(
-        std::fs::read_to_string(f.repo.join("tracked.txt")).unwrap(),
-        "second\n"
+    let turn = f.state.list_fork_turn_options(&f.thread).unwrap()[0]
+        .turn_id
+        .clone();
+    let error = f
+        .state
+        .rewind_thread(&f.thread, &json!({"turnId":turn,"restoreFiles":true}))
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().starts_with("unsupported_restore_files"),
+        "{error}"
     );
+    assert_eq!(f.state.list_fork_turn_options(&f.thread).unwrap().len(), 1);
 }
 #[tokio::test]
 async fn rewind_preserves_lineage_automation_and_spent_usage_but_removes_search() {
@@ -1081,7 +981,7 @@ async fn rewind_preserves_lineage_automation_and_spent_usage_but_removes_search(
     }).unwrap();
 }
 #[tokio::test]
-async fn rewind_failure_automatically_undoes_files_and_keeps_journal() {
+async fn rewind_failure_keeps_journal_and_files() {
     let f = Fixture::new().await;
     f.state
         .fixture_event(crate::fake::FixtureEventInput {
@@ -1106,7 +1006,7 @@ async fn rewind_failure_automatically_undoes_files_and_keeps_journal() {
     f.state.db.with(|c|{c.execute_batch("CREATE TRIGGER refuse_test_rewind BEFORE DELETE ON thread_turns BEGIN SELECT RAISE(ABORT,'injected journal failure'); END;")?;Ok(())}).unwrap();
     let error = f
         .state
-        .rewind_thread(&f.thread, &json!({"turnId":turn,"restoreFiles":true}))
+        .rewind_thread(&f.thread, &json!({"turnId":turn}))
         .await
         .unwrap_err();
     assert!(error.to_string().contains("injected journal failure"));
@@ -1115,40 +1015,6 @@ async fn rewind_failure_automatically_undoes_files_and_keeps_journal() {
         "keep after failure\n"
     );
     assert_eq!(f.state.list_fork_turn_options(&f.thread).unwrap().len(), 1);
-}
-#[tokio::test]
-async fn restore_keeps_unchanged_file_mtime_and_checkpoint_counts_are_cached() {
-    let f = Fixture::new().await;
-    let untouched = f.repo.join("src/file.rs");
-    let before = untouched.metadata().unwrap().modified().unwrap();
-    let start = checkpoints::snapshot(&f.repo, "refs/pockymoe/checkpoints/mtime/start").unwrap();
-    std::fs::write(f.repo.join("tracked.txt"), "changed\n").unwrap();
-    checkpoints::restore(&f.repo, start["commit"].as_str().unwrap()).unwrap();
-    assert_eq!(untouched.metadata().unwrap().modified().unwrap(), before);
-    f.state
-        .fixture_event(crate::fake::FixtureEventInput {
-            r#type: "complete".into(),
-            thread_id: f.thread.clone(),
-            text: Some("done".into()),
-        })
-        .await
-        .unwrap();
-    f.state
-        .db
-        .with(|c| {
-            let counts: Option<u64> = c.query_row(
-                "SELECT files FROM turn_checkpoints WHERE thread_id=?1 AND phase='start'",
-                [&f.thread],
-                |r| r.get(0),
-            )?;
-            assert_eq!(counts, Some(0));
-            Ok(())
-        })
-        .unwrap();
-    // Cached metadata remains available even when Git is temporarily unavailable.
-    std::fs::rename(f.repo.join(".git"), f.repo.join(".git-hidden")).unwrap();
-    let list = f.state.checkpoints_list(&f.thread).unwrap();
-    assert_eq!(list["turns"][0]["workingCopies"][0]["files"], 0);
 }
 #[tokio::test]
 async fn stash_write_list_and_pop_roundtrip() {
@@ -1277,7 +1143,7 @@ async fn portable_rewind_transaction_failure_keeps_files_journal_and_session_sta
     let session = f.state.get_thread(&f.thread).unwrap().provider_session_id;
     let error = f
         .state
-        .rewind_thread(&f.thread, &json!({"turnId":turn,"restoreFiles":true}))
+        .rewind_thread(&f.thread, &json!({"turnId":turn}))
         .await
         .unwrap_err();
     assert!(
@@ -1342,135 +1208,6 @@ fn guarded_git_command_reopens_finite_stdin_without_shell_interpolation() {
         "initial\n"
     );
     assert!(!repo.join("unexpected").exists());
-}
-
-#[tokio::test]
-async fn checkpoint_preview_ignores_claims_and_loaded_harnesses_without_creating_refs() {
-    let f = Fixture::new().await;
-    f.state
-        .capture_turn_checkpoints(&f.thread, "preview-turn", "start");
-    std::fs::write(f.repo.join("tracked.txt"), "preview current files\n").unwrap();
-    std::fs::write(f.repo.join("untracked.txt"), "include untracked\n").unwrap();
-    std::fs::write(f.repo.join("ignored.env"), "do not include\n").unwrap();
-    let other = new_thread(&f.state, &f.workspace).await;
-    assert!(f.state.runtime(Provider::Codex).unwrap().session_loaded(
-        f.state
-            .get_thread(&other)
-            .unwrap()
-            .provider_session_id
-            .as_deref()
-            .unwrap()
-    ));
-    let _other = f.state.hold_harness(&other).await;
-    let claim = f.state.try_claim(std::slice::from_ref(&f.thread)).unwrap();
-    f.state
-        .db
-        .with(|c| {
-            c.execute(
-                "UPDATE threads SET status='running' WHERE id=?1",
-                [&f.thread],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    let before = run_git(
-        &f.repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname) %(objectname)",
-            "refs/pockymoe/",
-        ],
-    );
-    let index = std::fs::read(f.repo.join(".git/index")).unwrap();
-    let commits_before = run_git(
-        &f.repo,
-        &[
-            "cat-file",
-            "--batch-all-objects",
-            "--batch-check=%(objecttype)",
-        ],
-    )
-    .lines()
-    .filter(|kind| *kind == "commit")
-    .count();
-    let db_changes: i64 = f
-        .state
-        .db
-        .with(|c| Ok(c.query_row("SELECT total_changes()", [], |r| r.get(0))?))
-        .unwrap();
-    let input = json!({"turnId":"preview-turn","phase":"start"});
-    for _ in 0..2 {
-        let preview = f
-            .state
-            .checkpoint_restore(&f.thread, &input, true)
-            .await
-            .unwrap();
-        let patch = preview["patch"].as_str().unwrap();
-        assert!(patch.contains("preview current files") && patch.contains("untracked.txt"));
-        assert!(!patch.contains("ignored.env"));
-        assert_eq!(preview["files"].as_array().unwrap().len(), 2);
-    }
-    assert_eq!(
-        run_git(
-            &f.repo,
-            &[
-                "for-each-ref",
-                "--format=%(refname) %(objectname)",
-                "refs/pockymoe/"
-            ]
-        ),
-        before
-    );
-    assert_eq!(std::fs::read(f.repo.join(".git/index")).unwrap(), index);
-    let commits_after = run_git(
-        &f.repo,
-        &[
-            "cat-file",
-            "--batch-all-objects",
-            "--batch-check=%(objecttype)",
-        ],
-    )
-    .lines()
-    .filter(|kind| *kind == "commit")
-    .count();
-    assert_eq!(
-        commits_after, commits_before,
-        "preview must not create even unreferenced commits"
-    );
-    let after_changes: i64 = f
-        .state
-        .db
-        .with(|c| Ok(c.query_row("SELECT total_changes()", [], |r| r.get(0))?))
-        .unwrap();
-    assert_eq!(
-        after_changes, db_changes,
-        "preview must not update working-copy metadata or checkpoint rows"
-    );
-    assert_eq!(
-        std::fs::read_to_string(f.repo.join("tracked.txt")).unwrap(),
-        "preview current files\n"
-    );
-    f.state
-        .db
-        .with(|c| {
-            c.execute("UPDATE threads SET status='idle' WHERE id=?1", [&f.thread])?;
-            Ok(())
-        })
-        .unwrap();
-    let error = f
-        .state
-        .checkpoint_restore(&f.thread, &input, false)
-        .await
-        .unwrap_err();
-    // Check this thread first, so its transient pre-write busy error remains
-    // identifiable even when another loaded thread shares the copy.
-    assert!(error.is::<CheckpointBusy>(), "{error}");
-    drop(claim);
-    assert!(f
-        .state
-        .checkpoint_restore(&f.thread, &input, false)
-        .await
-        .is_err());
 }
 
 #[tokio::test]
@@ -1758,95 +1495,6 @@ async fn branches_omit_origin_head_symref_and_mark_other_worktree_and_support_ba
         .worktree_git_write(&f.thread, "stashDrop", &json!({"index": 0}))
         .unwrap();
     assert_eq!(dropped["status"]["stashCount"], 0);
-}
-
-#[tokio::test]
-async fn checkpoint_restore_single_file_preserves_others_and_preview_lists_later_edits() {
-    let f = Fixture::new().await;
-    // Start of turn: tracked.txt="hello\n", keep.txt="keep-before\n"
-    std::fs::write(f.repo.join("keep.txt"), "keep-before\n").unwrap();
-    run_git(&f.repo, &["add", "keep.txt"]);
-    run_git(
-        &f.repo,
-        &[
-            "-c",
-            "user.name=Test",
-            "-c",
-            "user.email=test@example.invalid",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "-qm",
-            "add keep",
-        ],
-    );
-    f.state
-        .capture_turn_checkpoints(&f.thread, "turn-single", "start");
-
-    // Agent modifies tracked.txt, keep.txt, and creates created.txt during the turn.
-    std::fs::write(f.repo.join("tracked.txt"), "agent-edit\n").unwrap();
-    std::fs::write(f.repo.join("keep.txt"), "agent-keep-edit\n").unwrap();
-    std::fs::write(f.repo.join("created.txt"), "agent-created\n").unwrap();
-    f.state
-        .capture_turn_checkpoints(&f.thread, "turn-single", "end");
-
-    // User makes a later edit to keep.txt AFTER the turn finished.
-    std::fs::write(f.repo.join("keep.txt"), "user-later-edit\n").unwrap();
-
-    // Preview restoring before the turn must list keep.txt in laterEdits!
-    let preview = f
-        .state
-        .checkpoint_preview(
-            &f.thread,
-            &json!({"turnId": "turn-single", "phase": "start"}),
-        )
-        .unwrap();
-    let later = preview["laterEdits"].as_array().unwrap();
-    assert!(
-        later.iter().any(|item| item["path"] == "keep.txt"),
-        "laterEdits should include keep.txt: {later:?}"
-    );
-    assert!(
-        later.iter().all(|item| item["path"] != "tracked.txt"),
-        "tracked.txt had no edits after turn end: {later:?}"
-    );
-
-    // Restore ONLY tracked.txt and created.txt from before the turn; keep.txt must remain untouched!
-    let restored = f
-        .state
-        .checkpoint_restore(
-            &f.thread,
-            &json!({"turnId": "turn-single", "phase": "start", "paths": ["tracked.txt", "created.txt"]}),
-            false,
-        )
-        .await
-        .unwrap();
-    assert_eq!(restored["restored"], true);
-    let undo_id = restored["undoId"].as_str().unwrap().to_owned();
-    assert_eq!(
-        std::fs::read_to_string(f.repo.join("tracked.txt")).unwrap(),
-        "initial\n"
-    );
-    assert!(!f.repo.join("created.txt").exists());
-    assert_eq!(
-        std::fs::read_to_string(f.repo.join("keep.txt")).unwrap(),
-        "user-later-edit\n"
-    );
-
-    // Undo restores everything cleanly back to before the partial restore.
-    f.state.checkpoint_undo(&f.thread, &undo_id).await.unwrap();
-    assert_eq!(
-        std::fs::read_to_string(f.repo.join("tracked.txt")).unwrap(),
-        "agent-edit\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(f.repo.join("created.txt")).unwrap(),
-        "agent-created\n"
-    );
-    assert_eq!(
-        std::fs::read_to_string(f.repo.join("keep.txt")).unwrap(),
-        "user-later-edit\n"
-    );
 }
 
 #[tokio::test]
@@ -2283,9 +1931,8 @@ async fn primary_working_copy_follows_current_cwd_and_never_points_at_deleted_co
     assert!(f.state.get_thread(&thread).unwrap().worktree_path.is_none());
 }
 
-/// One finished turn (real checkpoints), then `refs` more checkpoint rows and
-/// refs (packed, like an old repository) and `items` history rows.
-async fn large_thread(f: &Fixture, thread: &str, refs: usize, items: usize) -> String {
+/// One finished turn and `items` more history rows.
+async fn large_thread(f: &Fixture, thread: &str, items: usize) -> String {
     for kind in ["start", "complete"] {
         f.state
             .fixture_event(crate::fake::FixtureEventInput {
@@ -2296,30 +1943,13 @@ async fn large_thread(f: &Fixture, thread: &str, refs: usize, items: usize) -> S
             .await
             .unwrap();
     }
-    let (turn, copy, oid): (String, String, String) = f
-        .state
-        .db
-        .with(|c| {
-            Ok(c.query_row(
-                "SELECT turn_id,copy_id,commit_oid FROM turn_checkpoints WHERE thread_id=?1 AND commit_oid IS NOT NULL LIMIT 1",
-                [thread],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?)
-        })
-        .unwrap();
-    let mut input = String::new();
+    let turn = f.state.list_fork_turn_options(thread).unwrap()[0]
+        .turn_id
+        .clone();
     f.state
         .db
         .with(|c| {
             let tx = c.unchecked_transaction()?;
-            for i in 0..refs {
-                let phase = format!("synthetic-{i}");
-                tx.execute("INSERT INTO turn_checkpoints(thread_id,turn_id,copy_id,phase,commit_oid,status,created_at) VALUES(?1,?2,?3,?4,?5,'available',?6)",
-                    params![thread, turn, copy, phase, oid, now_rfc3339()])?;
-                input.push_str(&format!(
-                    "create refs/pockymoe/checkpoints/{thread}/{turn}/{copy}/{phase} {oid}\n"
-                ));
-            }
             for i in 0..items {
                 tx.execute("INSERT INTO thread_history_items(id,thread_id,turn_id,item_id,item_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
                     params![format!("{thread}-item-{i}"), thread, turn, format!("item-{i}"),
@@ -2329,47 +1959,18 @@ async fn large_thread(f: &Fixture, thread: &str, refs: usize, items: usize) -> S
             Ok(())
         })
         .unwrap();
-    let mut child = Command::new("git")
-        .current_dir(&f.repo)
-        .args(["update-ref", "--stdin"])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    use std::io::Write;
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    assert!(child.wait().unwrap().success());
-    run_git(&f.repo, &["pack-refs", "--all"]);
     turn
 }
 
-fn thread_refs(f: &Fixture, thread: &str) -> usize {
-    run_git(
-        &f.repo,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            &format!("refs/pockymoe/checkpoints/{thread}/"),
-        ],
-    )
-    .lines()
-    .count()
-}
-
-fn thread_rows(f: &Fixture, thread: &str) -> (i64, i64, i64) {
+fn thread_rows(f: &Fixture, thread: &str) -> (i64, i64) {
     f.state
         .db
         .with(|c| {
             Ok(c.query_row(
                 "SELECT (SELECT count(*) FROM thread_history_items WHERE thread_id=?1),
-                        (SELECT count(*) FROM thread_turns WHERE thread_id=?1),
-                        (SELECT count(*) FROM turn_checkpoints WHERE thread_id=?1)",
+                        (SELECT count(*) FROM thread_turns WHERE thread_id=?1)",
                 [thread],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?)
         })
         .unwrap()
@@ -2388,9 +1989,8 @@ async fn deleting_a_large_thread_answers_at_once_and_keeps_the_runtime_responsiv
     let f = Fixture::new().await;
     f.state.spawn_thread_deletions();
     let other = new_thread(&f.state, &f.workspace).await;
-    large_thread(&f, &other, 3, 0).await;
-    large_thread(&f, &f.thread, 3000, 5000).await;
-    assert!(thread_refs(&f, &f.thread) >= 3000);
+    large_thread(&f, &other, 3).await;
+    large_thread(&f, &f.thread, 20_000).await;
 
     // A task like the relay tunnel's tick: it must keep running, with the
     // database, while the delete runs.
@@ -2435,17 +2035,16 @@ async fn deleting_a_large_thread_answers_at_once_and_keeps_the_runtime_responsiv
         "a tick waited {worst:?}"
     );
 
-    assert_eq!(thread_refs(&f, &f.thread), 0);
-    assert_eq!(thread_rows(&f, &f.thread), (0, 0, 0));
-    // Another thread's refs and rows stay.
-    assert!(thread_refs(&f, &other) >= 3);
-    assert!(thread_rows(&f, &other).2 >= 3);
+    assert_eq!(thread_rows(&f, &f.thread), (0, 0));
+    // Another thread's rows stay.
+    assert_eq!(thread_rows(&f, &other).1, 1);
+    assert!(thread_rows(&f, &other).0 >= 3);
 }
 
 #[tokio::test]
 async fn a_deletion_interrupted_by_a_restart_finishes_when_the_job_starts() {
     let f = Fixture::new().await;
-    large_thread(&f, &f.thread, 50, 1200).await;
+    large_thread(&f, &f.thread, 1200).await;
     // The first step committed, then the process ended.
     f.state.begin_thread_deletion(&f.thread).unwrap();
     assert!(f.state.get_thread(&f.thread).is_err());
@@ -2453,59 +2052,147 @@ async fn a_deletion_interrupted_by_a_restart_finishes_when_the_job_starts() {
         f.state.pending_thread_deletions().unwrap(),
         vec![f.thread.clone()]
     );
-    let (items, turns, checkpoints) = thread_rows(&f, &f.thread);
+    let (items, turns) = thread_rows(&f, &f.thread);
     assert!(items >= 1200);
-    assert_eq!((turns, checkpoints), (0, 0));
-    assert!(thread_refs(&f, &f.thread) >= 50);
+    assert_eq!(turns, 0);
 
     f.state.spawn_thread_deletions();
     wait_for_deletions(&f.state).await;
-    assert_eq!(thread_rows(&f, &f.thread), (0, 0, 0));
-    assert_eq!(thread_refs(&f, &f.thread), 0);
+    assert_eq!(thread_rows(&f, &f.thread), (0, 0));
 }
 
-#[tokio::test]
-async fn retention_prunes_old_checkpoints_and_their_refs_in_one_pass() {
+fn refs_under(repo: &Path, prefix: &str) -> usize {
+    run_git(repo, &["for-each-ref", "--format=%(refname)", prefix])
+        .lines()
+        .count()
+}
+
+/// Turn checkpoints were removed: migration 39 drops their table and the
+/// thread-deletion job deletes their refs once, in batches, in the background.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_checkpoint_refs_are_deleted_once_in_the_background() {
     let f = Fixture::new().await;
-    let turn = large_thread(&f, &f.thread, 0, 0).await;
-    let (copy, oid): (String, String) = f
-        .state
-        .db
-        .with(|c| Ok(c.query_row("SELECT copy_id,commit_oid FROM turn_checkpoints WHERE thread_id=?1 AND commit_oid IS NOT NULL LIMIT 1", [&f.thread], |r| Ok((r.get(0)?, r.get(1)?)))?))
-        .unwrap();
-    // 205 older turns beyond the newest one: five fall out of the 200 kept.
-    for i in 0..205 {
-        let old = format!("old-{i:03}");
-        let reference = format!("refs/pockymoe/checkpoints/{}/{old}/{copy}/start", f.thread);
-        run_git(&f.repo, &["update-ref", &reference, &oid]);
-        f.state.db.with(|c| {c.execute("INSERT INTO turn_checkpoints(thread_id,turn_id,copy_id,phase,commit_oid,status,created_at) VALUES(?1,?2,?3,'start',?4,'available',?5)",
-            params![f.thread, old, copy, oid, format!("2000-01-01T00:00:{:02}.{i:03}Z", i / 100)])?; Ok(())}).unwrap();
-    }
-    f.state.prune_checkpoints(&f.thread).unwrap();
-    let kept: i64 = f
+    // Registers the repository as a working copy of the thread.
+    f.state.worktree_context(&f.thread).unwrap();
+    let turn = large_thread(&f, &f.thread, 0).await;
+    let head = run_git(&f.repo, &["rev-parse", "HEAD"]);
+    // A database from before the removal: the table, its rows and 5,000 refs
+    // (packed, like an old repository), one loose, and a ref of a thread that
+    // was deleted already (its rows are gone).
+    let copy: String = f
         .state
         .db
         .with(|c| {
+            crate::worktrees::legacy_checkpoints::migrate(c)?;
+            crate::worktrees::legacy_checkpoints::migrate_review(c)?;
             Ok(c.query_row(
-                "SELECT count(DISTINCT turn_id) FROM turn_checkpoints WHERE thread_id=?1",
+                "SELECT copy_id FROM thread_working_copies WHERE thread_id=?1 LIMIT 1",
                 [&f.thread],
                 |r| r.get(0),
             )?)
         })
         .unwrap();
-    assert_eq!(kept, 200);
-    for i in 0..6 {
-        let reference = format!(
-            "refs/pockymoe/checkpoints/{}/old-{i:03}/{copy}/start",
+    f.state
+        .db
+        .with(|c| {
+            c.execute("INSERT INTO turn_checkpoints(thread_id,turn_id,copy_id,phase,commit_oid,status,created_at) VALUES(?1,?2,?3,'start',?4,'available',?5)",
+                params![f.thread, turn, copy, head, now_rfc3339()])?;
+            Ok(())
+        })
+        .unwrap();
+    let mut input = String::new();
+    for i in 0..5000 {
+        input.push_str(&format!(
+            "create refs/pockymoe/checkpoints/{}/turn-{i}/{copy}/start {head}\n",
             f.thread
-        );
-        let exists = Command::new("git")
-            .current_dir(&f.repo)
-            .args(["show-ref", "--verify", "--quiet", &reference])
-            .status()
-            .unwrap()
-            .success();
-        assert_eq!(exists, i >= 6, "{reference}");
+        ));
     }
-    assert!(!turn.is_empty());
+    input.push_str(&format!(
+        "create refs/pockymoe/checkpoints/{}/gone/{copy}/end {head}\n",
+        uuid::Uuid::new_v4()
+    ));
+    let mut child = Command::new("git")
+        .current_dir(&f.repo)
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    run_git(&f.repo, &["pack-refs", "--all"]);
+    run_git(
+        &f.repo,
+        &["update-ref", "refs/pockymoe/checkpoints/loose/start", &head],
+    );
+    run_git(&f.repo, &["update-ref", "refs/pockymoe/keep/me", &head]);
+    assert_eq!(refs_under(&f.repo, "refs/pockymoe/checkpoints/"), 5002);
+
+    f.state
+        .db
+        .with(|c| {
+            let tx = c.unchecked_transaction()?;
+            crate::worktrees::legacy_checkpoints::migrate_drop(&tx)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    let dropped: bool = f
+        .state
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE name='turn_checkpoints')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(dropped);
+    assert!(f
+        .state
+        .db
+        .get_kv("legacy-checkpoint-refs")
+        .unwrap()
+        .is_some());
+
+    f.state.spawn_thread_deletions();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while f
+        .state
+        .db
+        .get_kv("legacy-checkpoint-refs")
+        .unwrap()
+        .is_some()
+    {
+        assert!(Instant::now() < deadline, "cleanup did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(refs_under(&f.repo, "refs/pockymoe/checkpoints/"), 0);
+    assert_eq!(refs_under(&f.repo, "refs/pockymoe/keep/"), 1);
+    assert_eq!(run_git(&f.repo, &["rev-parse", "HEAD"]), head);
+}
+
+#[tokio::test]
+async fn dropping_checkpoints_on_an_unused_database_queues_no_cleanup() {
+    let f = Fixture::new().await;
+    f.state
+        .db
+        .with(|c| {
+            crate::worktrees::legacy_checkpoints::migrate(c)?;
+            crate::worktrees::legacy_checkpoints::migrate_drop(c)?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(f
+        .state
+        .db
+        .get_kv("legacy-checkpoint-refs")
+        .unwrap()
+        .is_none());
 }

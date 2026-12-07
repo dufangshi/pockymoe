@@ -43,7 +43,7 @@ function describe(options: StorageCleanupDto) {
     options.commandText === 'truncate' ? translate('settings.storageWhatTruncate', { chars: options.commandTextChars }) : null,
     options.commandText === 'remove' ? translate('settings.storageWhatRemove') : null,
     options.fileDiffs ? translate('settings.storageWhatDiffs') : null,
-  ].filter(Boolean).join(translate('settings.storageWhatJoin'));
+  ].filter(Boolean).join(translate('common.listSeparator'));
 }
 
 type ThreadAction = 'output' | 'diffs' | 'truncate' | 'remove';

@@ -1,21 +1,19 @@
 //! Deleting a thread in two steps (docs/harness-lifecycle.md, "Deleting a
 //! thread"). One short transaction removes the thread row, its turns, search
 //! documents and settings and leaves a durable job; the request answers then.
-//! The job deletes the history in bounded batches and the checkpoint refs with
-//! one Git transaction per repository, off the async workers, and survives a
-//! restart. A large thread used to take minutes on one async worker (one Git
-//! process per checkpoint row) and stalled the relay tunnel with it.
+//! The job deletes the history in bounded batches, off the async workers, and
+//! survives a restart. The same job removes the refs that the retired turn
+//! checkpoints left behind, once (`worktrees::legacy_checkpoints`).
 use super::*;
-use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// The job of a deleted thread whose history or refs may remain.
+/// The job of a deleted thread whose history may remain.
 const JOB_PREFIX: &str = "thread-deletion:";
 /// History rows per transaction: a few tens of milliseconds on a large
 /// database, so other requests and the relay tunnel interleave.
 const HISTORY_BATCH: usize = 500;
-/// A failed job (Git unavailable, a locked ref) is retried this often.
+/// A failed job (a busy database, Git unavailable) is retried this often.
 const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
 #[derive(Default)]
@@ -28,13 +26,6 @@ pub(crate) struct ThreadDeletions {
 #[serde(rename_all = "camelCase")]
 struct Job {
     requested_at: String,
-    /// Git directories that may hold `refs/pockymoe/checkpoints/THREAD/`.
-    #[serde(default)]
-    git_dirs: Vec<String>,
-    /// Set when a checkpointed copy had no stored row: its repository is found
-    /// by scanning this workspace.
-    #[serde(default)]
-    workspace: Option<String>,
     #[serde(default)]
     attempts: u32,
     #[serde(default)]
@@ -56,18 +47,10 @@ pub(crate) fn off_worker<T>(work: impl FnOnce() -> T) -> T {
 
 /// Removes everything that makes the thread visible, in the caller's
 /// transaction, and queues the rest. Bounded by the thread's turns and search
-/// documents, not its history or checkpoints.
-pub(crate) fn queue_thread_deletion(
-    conn: &Connection,
-    id: &str,
-    workspace: Option<&str>,
-) -> Result<()> {
-    let (git_dirs, unregistered) =
-        crate::worktrees::checkpoints::thread_ref_repositories(conn, id)?;
+/// documents, not its history.
+pub(crate) fn queue_thread_deletion(conn: &Connection, id: &str) -> Result<()> {
     let job = Job {
         requested_at: now_rfc3339(),
-        git_dirs,
-        workspace: unregistered.then(|| workspace.map(str::to_owned)).flatten(),
         attempts: 0,
         last_error: None,
     };
@@ -90,7 +73,7 @@ pub(crate) fn queue_thread_deletion(
         params![id],
     )?;
     conn.execute("DELETE FROM thread_turns WHERE thread_id=?1", params![id])?;
-    // Cascades to checkpoints and copy associations; triggers remove the
+    // Cascades to copy associations; triggers remove the
     // search documents. The history stays for the job.
     conn.execute("DELETE FROM threads WHERE id=?1", params![id])?;
     Ok(())
@@ -100,15 +83,10 @@ impl Supervisor {
     /// The first step: the thread is gone from every list and route when this
     /// returns.
     pub(crate) fn begin_thread_deletion(&self, id: &str) -> Result<()> {
-        let workspace = self
-            .get_thread(id)
-            .ok()
-            .and_then(|thread| self.get_workspace(&thread.workspace_id).ok())
-            .map(|workspace| workspace.abs_path);
         off_worker(|| {
             self.db.with(|conn| {
                 let tx = conn.unchecked_transaction()?;
-                queue_thread_deletion(&tx, id, workspace.as_deref())?;
+                queue_thread_deletion(&tx, id)?;
                 tx.commit()?;
                 Ok(())
             })
@@ -167,12 +145,17 @@ impl Supervisor {
         })
     }
 
-    /// Finishes every queued deletion. Blocking; true when one failed.
+    /// Finishes every queued deletion and the one-time checkpoint ref
+    /// cleanup. Blocking; true when one failed.
     fn finish_thread_deletions(&self) -> bool {
         let Ok(ids) = self.pending_thread_deletions() else {
             return true;
         };
         let mut failed = false;
+        if let Err(error) = self.finish_checkpoint_ref_cleanup() {
+            tracing::warn!(%error, "checkpoint ref cleanup will be retried");
+            failed = true;
+        }
         for id in ids {
             if let Err(error) = self.finish_thread_deletion(&id) {
                 tracing::warn!(%error, thread_id = id, "thread deletion will be retried");
@@ -182,14 +165,14 @@ impl Supervisor {
         failed
     }
 
-    /// Deletes a queued thread's history and checkpoint refs. Blocking.
+    /// Deletes a queued thread's history. Blocking.
     pub(crate) fn finish_thread_deletion(&self, id: &str) -> Result<()> {
         let key = job_key(id);
         let Some(raw) = self.db.get_kv(&key)? else {
             return Ok(());
         };
         let mut job: Job = serde_json::from_str(&raw).unwrap_or_default();
-        let result = self.finish_job(id, &job);
+        let result = self.finish_job(id);
         match &result {
             Ok(()) => {
                 self.db.with(|conn| {
@@ -210,7 +193,7 @@ impl Supervisor {
         result
     }
 
-    fn finish_job(&self, id: &str, job: &Job) -> Result<()> {
+    fn finish_job(&self, id: &str) -> Result<()> {
         // Thread ids are random; should one come back anyway, leave its rows.
         let back: bool = self.db.with(|conn| {
             Ok(conn.query_row(
@@ -239,21 +222,6 @@ impl Supervisor {
             })?;
             if deleted < HISTORY_BATCH {
                 break;
-            }
-        }
-        let mut dirs = job.git_dirs.clone();
-        if let Some(workspace) = &job.workspace {
-            dirs.extend(crate::worktrees::checkpoints::workspace_repositories(
-                Path::new(workspace),
-            ));
-            dirs.sort();
-            dirs.dedup();
-        }
-        for dir in dirs {
-            let dir = Path::new(&dir);
-            if dir.is_dir() {
-                crate::worktrees::checkpoints::delete_thread_refs(dir, id)
-                    .with_context(|| format!("delete checkpoint refs in {}", dir.display()))?;
             }
         }
         Ok(())

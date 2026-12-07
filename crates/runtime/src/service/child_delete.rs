@@ -29,10 +29,6 @@ impl Supervisor {
                 self.emit_released(id, crate::actor::ReleaseReason::Deleted);
             }
         }
-        let workspace = self
-            .get_workspace(&thread.workspace_id)
-            .ok()
-            .map(|workspace| workspace.abs_path);
         let now = now_rfc3339();
         let root = super::thread_delete::off_worker(|| {
             self.db.with(|conn| {
@@ -67,8 +63,8 @@ impl Supervisor {
                         format!("prompt-receipt:{id}:*")
                     ],
                 )?;
-                // History and checkpoint refs go to the deletion job.
-                super::thread_delete::queue_thread_deletion(&tx, id, workspace.as_deref())?;
+                // The history goes to the deletion job.
+                super::thread_delete::queue_thread_deletion(&tx, id)?;
                 tx.commit()?;
                 Ok(root)
             })
