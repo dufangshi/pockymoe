@@ -371,6 +371,10 @@ Tunnel liveness and queues:
 - the supervisor pings every 5 seconds and reconnects after 15 seconds without a
   frame from the relay, or when a write takes longer than 15 seconds. On giving
   up it sends a Close frame, so the relay drops the connection at once.
+  It also reconnects on the first tick after the machine slept: when the wall
+  clock moved more than 18 seconds further than the monotonic clock, which
+  stops during a suspend. A Supervisor that was only busy advances both clocks
+  alike and keeps its connection.
 - the relay drops a device after 90 seconds without a frame of any kind. Any
   frame, a ping included, keeps it online and refreshes its `lastSeenAt` in
   `/relay/portal`, `GET /relay/devices` and the admin device list (relay receipt

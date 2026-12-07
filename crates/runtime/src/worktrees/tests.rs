@@ -2282,3 +2282,230 @@ async fn primary_working_copy_follows_current_cwd_and_never_points_at_deleted_co
     assert_eq!(forgotten["removed"], true);
     assert!(f.state.get_thread(&thread).unwrap().worktree_path.is_none());
 }
+
+/// One finished turn (real checkpoints), then `refs` more checkpoint rows and
+/// refs (packed, like an old repository) and `items` history rows.
+async fn large_thread(f: &Fixture, thread: &str, refs: usize, items: usize) -> String {
+    for kind in ["start", "complete"] {
+        f.state
+            .fixture_event(crate::fake::FixtureEventInput {
+                r#type: kind.into(),
+                thread_id: thread.into(),
+                text: Some("done".into()),
+            })
+            .await
+            .unwrap();
+    }
+    let (turn, copy, oid): (String, String, String) = f
+        .state
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT turn_id,copy_id,commit_oid FROM turn_checkpoints WHERE thread_id=?1 AND commit_oid IS NOT NULL LIMIT 1",
+                [thread],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap();
+    let mut input = String::new();
+    f.state
+        .db
+        .with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for i in 0..refs {
+                let phase = format!("synthetic-{i}");
+                tx.execute("INSERT INTO turn_checkpoints(thread_id,turn_id,copy_id,phase,commit_oid,status,created_at) VALUES(?1,?2,?3,?4,?5,'available',?6)",
+                    params![thread, turn, copy, phase, oid, now_rfc3339()])?;
+                input.push_str(&format!(
+                    "create refs/pockymoe/checkpoints/{thread}/{turn}/{copy}/{phase} {oid}\n"
+                ));
+            }
+            for i in 0..items {
+                tx.execute("INSERT INTO thread_history_items(id,thread_id,turn_id,item_id,item_json,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?6)",
+                    params![format!("{thread}-item-{i}"), thread, turn, format!("item-{i}"),
+                        json!({"kind":"agentMessage","text":format!("answer number {i} about the delete")}).to_string(), now_rfc3339()])?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    let mut child = Command::new("git")
+        .current_dir(&f.repo)
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    run_git(&f.repo, &["pack-refs", "--all"]);
+    turn
+}
+
+fn thread_refs(f: &Fixture, thread: &str) -> usize {
+    run_git(
+        &f.repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            &format!("refs/pockymoe/checkpoints/{thread}/"),
+        ],
+    )
+    .lines()
+    .count()
+}
+
+fn thread_rows(f: &Fixture, thread: &str) -> (i64, i64, i64) {
+    f.state
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT (SELECT count(*) FROM thread_history_items WHERE thread_id=?1),
+                        (SELECT count(*) FROM thread_turns WHERE thread_id=?1),
+                        (SELECT count(*) FROM turn_checkpoints WHERE thread_id=?1)",
+                [thread],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?)
+        })
+        .unwrap()
+}
+
+async fn wait_for_deletions(state: &Supervisor) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !state.pending_thread_deletions().unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "deletion did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deleting_a_large_thread_answers_at_once_and_keeps_the_runtime_responsive() {
+    let f = Fixture::new().await;
+    f.state.spawn_thread_deletions();
+    let other = new_thread(&f.state, &f.workspace).await;
+    large_thread(&f, &other, 3, 0).await;
+    large_thread(&f, &f.thread, 3000, 5000).await;
+    assert!(thread_refs(&f, &f.thread) >= 3000);
+
+    // A task like the relay tunnel's tick: it must keep running, with the
+    // database, while the delete runs.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ticker =
+        {
+            let (state, stop) = (f.state.clone(), stop.clone());
+            tokio::spawn(async move {
+                let mut worst = Duration::ZERO;
+                let mut last = Instant::now();
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    state
+                        .db
+                        .with(|c| {
+                            Ok(c.query_row("SELECT count(*) FROM threads", [], |r| {
+                                r.get::<_, i64>(0)
+                            })?)
+                        })
+                        .unwrap();
+                    worst = worst.max(last.elapsed());
+                    last = Instant::now();
+                }
+                worst
+            })
+        };
+    let started = Instant::now();
+    f.state.delete_thread_releasing(&f.thread).await.unwrap();
+    let answered = started.elapsed();
+    assert!(f.state.get_thread(&f.thread).is_err());
+    wait_for_deletions(&f.state).await;
+    let finished = started.elapsed();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let worst = ticker.await.unwrap();
+    eprintln!("answered in {answered:?}, finished in {finished:?}, worst tick gap {worst:?}");
+    assert!(
+        answered < Duration::from_secs(2),
+        "answered in {answered:?}"
+    );
+    assert!(
+        worst < Duration::from_millis(500),
+        "a tick waited {worst:?}"
+    );
+
+    assert_eq!(thread_refs(&f, &f.thread), 0);
+    assert_eq!(thread_rows(&f, &f.thread), (0, 0, 0));
+    // Another thread's refs and rows stay.
+    assert!(thread_refs(&f, &other) >= 3);
+    assert!(thread_rows(&f, &other).2 >= 3);
+}
+
+#[tokio::test]
+async fn a_deletion_interrupted_by_a_restart_finishes_when_the_job_starts() {
+    let f = Fixture::new().await;
+    large_thread(&f, &f.thread, 50, 1200).await;
+    // The first step committed, then the process ended.
+    f.state.begin_thread_deletion(&f.thread).unwrap();
+    assert!(f.state.get_thread(&f.thread).is_err());
+    assert_eq!(
+        f.state.pending_thread_deletions().unwrap(),
+        vec![f.thread.clone()]
+    );
+    let (items, turns, checkpoints) = thread_rows(&f, &f.thread);
+    assert!(items >= 1200);
+    assert_eq!((turns, checkpoints), (0, 0));
+    assert!(thread_refs(&f, &f.thread) >= 50);
+
+    f.state.spawn_thread_deletions();
+    wait_for_deletions(&f.state).await;
+    assert_eq!(thread_rows(&f, &f.thread), (0, 0, 0));
+    assert_eq!(thread_refs(&f, &f.thread), 0);
+}
+
+#[tokio::test]
+async fn retention_prunes_old_checkpoints_and_their_refs_in_one_pass() {
+    let f = Fixture::new().await;
+    let turn = large_thread(&f, &f.thread, 0, 0).await;
+    let (copy, oid): (String, String) = f
+        .state
+        .db
+        .with(|c| Ok(c.query_row("SELECT copy_id,commit_oid FROM turn_checkpoints WHERE thread_id=?1 AND commit_oid IS NOT NULL LIMIT 1", [&f.thread], |r| Ok((r.get(0)?, r.get(1)?)))?))
+        .unwrap();
+    // 205 older turns beyond the newest one: five fall out of the 200 kept.
+    for i in 0..205 {
+        let old = format!("old-{i:03}");
+        let reference = format!("refs/pockymoe/checkpoints/{}/{old}/{copy}/start", f.thread);
+        run_git(&f.repo, &["update-ref", &reference, &oid]);
+        f.state.db.with(|c| {c.execute("INSERT INTO turn_checkpoints(thread_id,turn_id,copy_id,phase,commit_oid,status,created_at) VALUES(?1,?2,?3,'start',?4,'available',?5)",
+            params![f.thread, old, copy, oid, format!("2000-01-01T00:00:{:02}.{i:03}Z", i / 100)])?; Ok(())}).unwrap();
+    }
+    f.state.prune_checkpoints(&f.thread).unwrap();
+    let kept: i64 = f
+        .state
+        .db
+        .with(|c| {
+            Ok(c.query_row(
+                "SELECT count(DISTINCT turn_id) FROM turn_checkpoints WHERE thread_id=?1",
+                [&f.thread],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(kept, 200);
+    for i in 0..6 {
+        let reference = format!(
+            "refs/pockymoe/checkpoints/{}/old-{i:03}/{copy}/start",
+            f.thread
+        );
+        let exists = Command::new("git")
+            .current_dir(&f.repo)
+            .args(["show-ref", "--verify", "--quiet", &reference])
+            .status()
+            .unwrap()
+            .success();
+        assert_eq!(exists, i >= 6, "{reference}");
+    }
+    assert!(!turn.is_empty());
+}

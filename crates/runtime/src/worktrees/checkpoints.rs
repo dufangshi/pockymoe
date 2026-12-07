@@ -444,7 +444,7 @@ impl Supervisor {
                 }
             }
         }
-        self.prune_checkpoints(thread, false)?;
+        self.prune_checkpoints(thread)?;
         self.git_changed(thread, "checkpointsChanged");
         Ok(())
     }
@@ -773,20 +773,160 @@ impl Supervisor {
     }
 }
 impl Supervisor {
-    pub(crate) fn prune_checkpoints(&self, thread: &str, all: bool) -> Result<()> {
-        let rows=self.db.with(|c|{
-            let sql=if all {"SELECT turn_id,copy_id,phase FROM turn_checkpoints WHERE thread_id=?1"} else {"SELECT turn_id,copy_id,phase FROM turn_checkpoints WHERE thread_id=?1 AND turn_id NOT IN (SELECT turn_id FROM turn_checkpoints WHERE thread_id=?1 GROUP BY turn_id ORDER BY MAX(created_at) DESC LIMIT 200)"};
-            let mut s=c.prepare(sql)?;let rows=s.query_map([thread],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;Ok(rows)
+    /// Retention: drops checkpoints beyond the newest 200 turns. Refs go in one
+    /// `update-ref --stdin` per repository, located from the stored copy rows
+    /// (no per-row probe or process), and the rows in one transaction.
+    pub(crate) fn prune_checkpoints(&self, thread: &str) -> Result<()> {
+        let rows = self.db.with(|c| {
+            let mut s = c.prepare(
+                "SELECT t.turn_id,t.copy_id,t.phase,w.common_dir FROM turn_checkpoints t
+                 LEFT JOIN working_copies w ON w.id=t.copy_id
+                 WHERE t.thread_id=?1 AND t.turn_id NOT IN (SELECT turn_id FROM turn_checkpoints WHERE thread_id=?1 GROUP BY turn_id ORDER BY MAX(created_at) DESC LIMIT 200)",
+            )?;
+            let rows = s
+                .query_map([thread], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
         })?;
-        for (turn, id, phase) in rows {
-            if let Ok(copy) = self.worktree_copy(thread, &id) {
-                let reference = format!("refs/pockymoe/checkpoints/{thread}/{turn}/{id}/{phase}");
-                git(Path::new(&copy.path), &["update-ref", "-d", &reference])?;
-            }
-            self.db.with(|c|{c.execute("DELETE FROM turn_checkpoints WHERE thread_id=?1 AND turn_id=?2 AND copy_id=?3 AND phase=?4",params![thread,turn,id,phase])?;Ok(())})?;
+        if rows.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        let mut by_repo = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for (turn, copy, phase, common_dir) in &rows {
+            if let Some(dir) = common_dir {
+                by_repo.entry(dir.clone()).or_default().push(format!(
+                    "refs/pockymoe/checkpoints/{thread}/{turn}/{copy}/{phase}"
+                ));
+            }
+        }
+        for (dir, refs) in by_repo {
+            if Path::new(&dir).is_dir() {
+                delete_refs(Path::new(&dir), &refs)?;
+            }
+        }
+        self.db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            for (turn, copy, phase, _) in &rows {
+                tx.execute(
+                    "DELETE FROM turn_checkpoints WHERE thread_id=?1 AND turn_id=?2 AND copy_id=?3 AND phase=?4",
+                    params![thread, turn, copy, phase],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
     }
+}
+
+/// Refs per `update-ref --stdin` transaction: one Git process and one
+/// packed-refs rewrite per batch instead of per ref.
+const REF_BATCH: usize = 2000;
+
+/// Deletes `refs` from the repository whose Git directory is `git_dir`. A ref
+/// that is already gone is not an error.
+pub(crate) fn delete_refs(git_dir: &Path, refs: &[String]) -> Result<()> {
+    use std::io::{Seek, Write};
+    let dir = git_dir.to_string_lossy();
+    for chunk in refs.chunks(REF_BATCH) {
+        let mut input = tempfile::tempfile()?;
+        for reference in chunk {
+            ensure!(
+                !reference.contains(['\n', '\r', '\0']),
+                "invalid checkpoint ref"
+            );
+            writeln!(input, "delete {reference}")?;
+        }
+        input.rewind()?;
+        git_options_input(
+            git_dir,
+            &["--git-dir", &dir, "update-ref", "--stdin"],
+            Duration::from_secs(60),
+            &[],
+            Some(input),
+        )?;
+    }
+    Ok(())
+}
+
+/// Deletes every checkpoint ref of a deleted thread in the repository at
+/// `git_dir`, including undo refs and refs whose rows are already gone.
+pub(crate) fn delete_thread_refs(git_dir: &Path, thread: &str) -> Result<()> {
+    ensure!(
+        uuid::Uuid::parse_str(thread).is_ok(),
+        "invalid thread id for checkpoint refs"
+    );
+    let dir = git_dir.to_string_lossy();
+    let prefix = format!("refs/pockymoe/checkpoints/{thread}/");
+    let count = format!("--count={REF_BATCH}");
+    loop {
+        let out = git_text(
+            git_dir,
+            &[
+                "--git-dir",
+                &dir,
+                "for-each-ref",
+                &count,
+                "--format=%(refname)",
+                &prefix,
+            ],
+        )?;
+        let refs: Vec<String> = out
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .map(str::to_owned)
+            .collect();
+        if refs.is_empty() {
+            return Ok(());
+        }
+        delete_refs(git_dir, &refs)?;
+        if refs.len() < REF_BATCH {
+            return Ok(());
+        }
+    }
+}
+
+/// The Git directories that may hold a thread's checkpoint refs: those of its
+/// checkpointed and associated copies. `None` when a checkpointed copy has no
+/// stored row, so the caller must also look through the workspace.
+pub(crate) fn thread_ref_repositories(
+    conn: &Connection,
+    thread: &str,
+) -> Result<(Vec<String>, bool)> {
+    let dirs = conn
+        .prepare(
+            "SELECT DISTINCT w.common_dir FROM working_copies w WHERE w.id IN
+               (SELECT copy_id FROM turn_checkpoints WHERE thread_id=?1
+                UNION SELECT copy_id FROM thread_working_copies WHERE thread_id=?1)
+             ORDER BY 1",
+        )?
+        .query_map([thread], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let unregistered: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM turn_checkpoints t WHERE t.thread_id=?1
+           AND NOT EXISTS(SELECT 1 FROM working_copies w WHERE w.id=t.copy_id))",
+        [thread],
+        |r| r.get(0),
+    )?;
+    Ok((dirs, unregistered))
+}
+
+/// Git directories of the repositories found in a workspace (cached scan).
+pub(crate) fn workspace_repositories(workspace: &Path) -> Vec<String> {
+    let mut dirs: Vec<String> = super::workspace_scan::scan_workspace_repos(workspace)
+        .into_iter()
+        .map(|copy| copy.common_dir)
+        .filter(|dir| !dir.is_empty())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    dirs
 }
 impl Supervisor {
     pub(crate) fn capture_recovery_checkpoints(&self) -> Result<()> {
@@ -898,7 +1038,7 @@ impl Supervisor {
                 if let Some((files,additions,deletions))=counts {c.execute("UPDATE turn_checkpoints SET files=?4,additions=?5,deletions=?6 WHERE thread_id=?1 AND turn_id=?2 AND copy_id=?3 AND phase='start'",params![thread,turn,copy.id,files,additions,deletions])?;}Ok(())})?;
         }
         // Retention usually has no Git work; defer cleanup to its own bounded job.
-        self.prune_checkpoints(thread, false)?;
+        self.prune_checkpoints(thread)?;
         self.git_changed(thread, "checkpointsChanged");
         Ok(())
     }
