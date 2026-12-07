@@ -163,6 +163,9 @@
 :theme .thread-ui-shell .matter-workbench .matter-sidebar {
   margin: 0 var(--plum-shell-gap) var(--plum-shell-gap) 0;
   padding: 12px 10px 10px;
+  /* The 10px bar is pulled only 4px into the padding: it stays clear of the
+     dashed seam drawn 5px inside the pocket's edge. */
+  --sidebar-scroll-pull: 4px;
   border: 0;
   border-radius: var(--plum-shell-radius);
   outline: 1.5px dashed rgb(242 193 92 / 26%);

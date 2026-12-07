@@ -254,6 +254,9 @@
 .git-wt-dirty-link:focus-visible,
 .git-wt-menu-btn:focus-visible,
 .git-wt-more-btn:focus-visible,
+.git-wt-thread-more:focus-visible,
+.git-wt-threads-popover-item:focus-visible,
+.git-wt-group-toggle:focus-visible,
 .git-wt-sheet-close:focus-visible {
   outline: 2px solid var(--theme-accent-solid);
   outline-offset: -1px;
@@ -398,10 +401,166 @@
   font-size: 11.5px;
 }
 
-.git-wt-thread-extra {
+/* "Also working here:" / "Working here:" names what the threads after it are. */
+.git-wt-thread-label {
   flex: none;
   color: var(--theme-fg-muted);
-  font-size: 10.5px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* "and N more" opens the list of every thread working in the directory. */
+.git-wt-thread-more {
+  position: relative;
+  flex: none;
+  padding: 0 2px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--theme-fg-soft);
+  font: inherit;
+  font-size: 11px;
+  white-space: nowrap;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.git-wt-thread-more[aria-expanded='true'],
+.git-wt-thread-more:active {
+  color: var(--theme-fg);
+}
+
+@media (hover: hover) {
+  .git-wt-thread-more:hover {
+    color: var(--theme-fg);
+  }
+}
+
+@media (pointer: coarse) {
+  .git-wt-thread-more::after {
+    content: '';
+    position: absolute;
+    inset: -11px -4px;
+  }
+}
+
+.git-wt-threads-popover {
+  width: min(300px, calc(100vw - 16px));
+  padding: 8px 6px 6px;
+}
+
+.git-wt-threads-popover-title {
+  margin: 0 6px 6px;
+  color: var(--theme-fg-muted);
+  font-size: 11px;
+}
+
+.git-wt-threads-popover-list {
+  max-height: min(320px, 50vh);
+  margin: 0;
+  padding: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.git-wt-threads-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 30px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: calc(var(--git-graph-r, 8px) / 2);
+  background: transparent;
+  color: var(--theme-fg);
+  font: inherit;
+  text-align: left;
+}
+
+button.git-wt-threads-popover-item {
+  cursor: pointer;
+}
+
+button.git-wt-threads-popover-item:active {
+  background: var(--theme-hover);
+}
+
+@media (hover: hover) {
+  button.git-wt-threads-popover-item:hover {
+    background: var(--theme-hover);
+  }
+}
+
+@media (pointer: coarse) {
+  .git-wt-threads-popover-item {
+    min-height: 44px;
+  }
+}
+
+.git-wt-threads-popover-item .thread-map-agent {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  font-size: 8.5px;
+}
+
+.git-wt-threads-popover-item .git-wt-thread-title {
+  flex: 1;
+}
+
+/* "Other working directories · N": folds every directory but the thread's own. */
+.git-wt-group-item {
+  display: flex;
+  flex: none;
+}
+
+.git-wt-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 10px;
+  border: 1px dashed var(--theme-border-strong, var(--theme-border));
+  border-radius: var(--git-graph-r);
+  background: transparent;
+  color: var(--theme-fg-soft);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.git-wt-group-toggle:active,
+.git-wt-group-toggle[aria-expanded='true'] {
+  color: var(--theme-fg);
+}
+
+.git-wt-group-toggle:active {
+  background: var(--theme-hover);
+}
+
+@media (hover: hover) {
+  .git-wt-group-toggle:hover {
+    background: var(--theme-hover);
+    color: var(--theme-fg);
+  }
+}
+
+/* In the phone sheet it is a full-width row between the rows. */
+.git-wt-rows .git-wt-group-item {
+  border-bottom: 1px solid color-mix(in oklab, var(--theme-border) 55%, transparent);
+}
+
+.git-wt-rows .git-wt-group-toggle {
+  flex: 1;
+  min-height: 44px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 0;
 }
 
 .git-wt-muted {
@@ -515,6 +674,15 @@
   flex: 0 0 238px;
   min-width: 238px;
   max-width: 238px;
+}
+
+/* The thread's own card is wider: its directory name stays readable beside
+   the "This thread's directory" badge. */
+.git-wt-card[data-viewer],
+.git-wt-section[data-compact] .git-wt-card[data-viewer] {
+  flex-basis: 300px;
+  min-width: 300px;
+  max-width: 300px;
 }
 
 .git-wt-card[data-viewer] {
@@ -737,9 +905,9 @@
 }
 
 .git-wt-compact-thread {
-  flex: 0 1 46%;
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  min-height: 24px;
   min-width: 0;
 }
 
@@ -887,6 +1055,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   overflow-x: hidden;
   overscroll-behavior: contain;
 }

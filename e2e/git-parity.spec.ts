@@ -799,13 +799,16 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   const wtOverview = graph.getByRole('region', { name: 'Working directories (worktrees)' });
   await expect(wtOverview.getByText('Working directories (worktrees) · 3')).toBeVisible();
   await expect(wtOverview.getByRole('button', { name: /Base branch main/ })).toBeVisible();
-  const wtCards = wtOverview.getByRole('listitem');
+  // The cards (the list also holds the "Other working directories" toggle).
+  const wtCards = wtOverview.locator('[role=listitem][data-worktree]');
   await expect(wtCards).toHaveCount(3);
   await expect(wtCards.nth(0)).toHaveAttribute('data-branch', 'feature/parser');
-  await expect(wtCards.nth(0).getByText('This thread')).toBeVisible();
-  await expect(wtOverview.getByText('Parser thread')).toBeVisible();
+  await expect(wtCards.nth(0).getByText('This thread’s directory')).toBeVisible();
+  // The thread's own card names only other threads; this one is alone there.
+  await expect(wtCards.nth(0).getByText('No other thread works here')).toBeVisible();
+  await expect(wtOverview.getByRole('button', { name: 'Other working directories · 2' })).toHaveAttribute('aria-expanded', 'true');
   await expect(wtOverview.getByText('Delegate polish')).toBeVisible();
-  await expect(wtOverview.getByText('No thread').first()).toBeVisible();
+  await expect(wtOverview.getByText('No thread works here').first()).toBeVisible();
   await expect(wtOverview.getByText(/Uncommitted: files vs that directory/)).toBeVisible();
 
   // Open ⋯ menu on the delegate worktree card: Copy branch name + Open thread + View changes.
@@ -840,7 +843,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   const phoneSheet = page.getByRole('dialog', { name: 'Working directories (worktrees) · 3' });
   await expect(phoneSheet).toBeVisible();
   await expect(phoneSheet.getByRole('button', { name: /Base branch main/ })).toBeVisible();
-  await expect(phoneSheet.getByRole('listitem')).toHaveCount(3);
+  await expect(phoneSheet.locator('[role=listitem][data-worktree]')).toHaveCount(3);
   await phoneSheet.getByRole('button', { name: 'Close working directory list' }).click();
   await expect(phoneSheet).toHaveCount(0);
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -969,7 +972,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect(dock.getByRole('button', { name: 'Refresh Git status' })).toBeEnabled();
   await dock.getByTestId('git-working-dir-trigger').click();
   const dirMenu = page.getByRole('menu', { name: 'Switch working directory' });
-  await expect(dirMenu.getByText('This thread')).toBeVisible();
+  await expect(dirMenu.getByText('This thread’s directory')).toBeVisible();
   await expect(dirMenu.getByText('Default branch')).toBeVisible();
   await expect(dirMenu.getByText('Detached HEAD 9876543')).toBeVisible();
   await expect(dirMenu.getByText('Directory missing')).toBeVisible();

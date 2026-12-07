@@ -65,6 +65,11 @@ function makeFixtureResponse(overrides: Partial<GitGraphResponse> = {}): GitGrap
   };
 }
 
+// The list's items are the worktree cards (or phone rows) plus the "other directories" toggle.
+function worktreeCards(container: HTMLElement): HTMLElement[] {
+  return within(container).getAllByRole('listitem').filter(item => item.hasAttribute('data-worktree'));
+}
+
 beforeEach(() => {
   localStorage.clear();
   setLocale('zh-CN');
@@ -106,15 +111,17 @@ describe('GitGraph', () => {
     ).toBeInTheDocument();
 
     // Strictly the 3 live worktrees — neither `main` nor `agent/branch-only` is a card.
-    const cards = within(overview).getAllByRole('listitem');
+    const cards = worktreeCards(overview);
     expect(cards).toHaveLength(3);
 
-    // Card 0: viewer's own worktree (`repo`), highlighted and badged "本线程", with labelled metrics.
+    // Card 0: viewer's own worktree (`repo`), highlighted and badged "当前线程的目录", with labelled metrics.
     expect(cards[0]).toHaveAttribute('data-worktree', 'repo');
     expect(cards[0]).toHaveAttribute('data-branch', 'feat/settings-polish');
     expect(cards[0]).toHaveAttribute('data-viewer', 'true');
-    expect(within(cards[0]!).getByText('本线程')).toBeInTheDocument();
-    expect(within(cards[0]!).getByRole('button', { name: 'thread ui优化' })).toBeInTheDocument();
+    expect(within(cards[0]!).getByText('当前线程的目录')).toBeInTheDocument();
+    // Its thread line names only the other threads; this thread is the only one there.
+    expect(within(cards[0]!).getByText('没有其他线程在这里工作')).toBeInTheDocument();
+    expect(within(cards[0]!).queryByRole('button', { name: 'thread ui优化' })).toBeNull();
     expect(within(cards[0]!).getByText('相对 main')).toBeInTheDocument();
     expect(within(cards[0]!).getByText('+15 / −2')).toBeInTheDocument();
     expect(within(cards[0]!).getByText('上游')).toBeInTheDocument();
@@ -122,22 +129,26 @@ describe('GitGraph', () => {
     expect(within(cards[0]!).getByText('未提交')).toBeInTheDocument();
     expect(within(cards[0]!).getByText('7 个文件')).toBeInTheDocument();
 
-    // Card 1: delegate worktree (`token-stats`), NOT badged "本线程", shows its own running thread.
+    // The other directories follow under one labelled toggle.
+    expect(within(overview).getByRole('button', { name: '其他工作目录 · 2 个' })).toHaveAttribute('aria-expanded', 'true');
+
+    // Card 1: delegate worktree (`token-stats`), NOT badged, shows its own running thread under a label.
     expect(cards[1]).toHaveAttribute('data-worktree', 'token-stats');
     expect(cards[1]).toHaveAttribute('data-branch', 'agent/token-stats');
     expect(cards[1]).not.toHaveAttribute('data-viewer');
-    expect(within(cards[1]!).queryByText('本线程')).toBeNull();
+    expect(within(cards[1]!).queryByText('当前线程的目录')).toBeNull();
+    expect(within(cards[1]!).getByText('在这里工作：')).toBeInTheDocument();
     expect(within(cards[1]!).getByRole('button', { name: 'token-stats' })).toBeInTheDocument();
     expect(within(cards[1]!).getByText('+8')).toBeInTheDocument();
     expect(within(cards[1]!).getByText('未发布')).toBeInTheDocument();
     expect(within(cards[1]!).getByText('干净')).toBeInTheDocument();
 
-    // Card 2: orphan worktree (`manual-orphan`) shows "无线程".
+    // Card 2: orphan worktree (`manual-orphan`) says no thread works there.
     expect(cards[2]).toHaveAttribute('data-worktree', 'manual-orphan');
-    expect(within(cards[2]!).getByText('无线程')).toBeInTheDocument();
+    expect(within(cards[2]!).getByText('没有线程在这里工作')).toBeInTheDocument();
 
     // Shared AgentChip marks render inside cards.
-    expect(overview.querySelectorAll('.thread-map-agent').length).toBe(2);
+    expect(overview.querySelectorAll('.thread-map-agent').length).toBe(1);
 
     // Clicking a thread link opens that thread.
     fireEvent.click(within(cards[1]!).getByRole('button', { name: 'token-stats' }));
@@ -171,6 +182,40 @@ describe('GitGraph', () => {
     expect(onSelectCommit).toHaveBeenCalledWith(expect.objectContaining({ oid: '8cd7cce111111111111111111111111111111111' }));
   });
 
+  it('names the other threads in the thread\'s own directory under a label and folds the other directories', async () => {
+    const base = makeFixtureResponse();
+    const others = Array.from({ length: 16 }, (_, i) => ({ id: `th-o${i}`, title: `other ${i + 1}`, agentId: 'codex', provider: 'codex', status: 'idle' }));
+    const loadGraph = vi.fn(async () => makeFixtureResponse({
+      workingCopies: [
+        { ...base.workingCopies[0]!, threads: [base.workingCopies[0]!.threads[0]!, { id: 'th-setup', title: 'setup', agentId: 'codex', provider: 'codex', status: 'idle' }, ...others] },
+        ...base.workingCopies.slice(1),
+      ],
+    }));
+    const onOpenThread = vi.fn();
+    render(<GitGraph threadId="th-lead" loadGraph={loadGraph} onOpenThread={onOpenThread} />);
+    await screen.findByText('未提交的改动 · 7 个文件');
+
+    const overview = screen.getByRole('region', { name: '工作目录 (worktree)' });
+    const own = worktreeCards(overview)[0]!;
+    expect(within(own).getByText('也在这里工作：')).toBeInTheDocument();
+    expect(within(own).getByRole('button', { name: 'setup' })).toBeInTheDocument();
+    const more = within(own).getByRole('button', { name: '也在 repo 工作的线程：17 个' });
+    expect(more).toHaveTextContent('等 17 个线程');
+
+    fireEvent.click(more);
+    const list = await screen.findByRole('dialog', { name: '也在 repo 工作的线程：17 个' });
+    expect(within(list).getAllByRole('button')).toHaveLength(17);
+    expect(within(list).queryByRole('button', { name: 'thread ui优化' })).toBeNull();
+    fireEvent.click(within(list).getByRole('button', { name: 'other 16' }));
+    expect(onOpenThread).toHaveBeenCalledWith('th-o15');
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '也在 repo 工作的线程：17 个' })).toBeNull());
+
+    // Folding the other directories leaves the thread's own card and remembers it.
+    fireEvent.click(within(overview).getByRole('button', { name: '其他工作目录 · 2 个' }));
+    expect(worktreeCards(overview)).toHaveLength(1);
+    expect(localStorage.getItem('pockymoe.git.worktreeList.othersOpen')).toBe('0');
+  });
+
   it('persists collapsed state, opens full-name worktree card, and offers valid ⋯ menu actions', async () => {
     const loadGraph = vi.fn(async () => makeFixtureResponse());
     const onOpenThread = vi.fn();
@@ -187,7 +232,7 @@ describe('GitGraph', () => {
     await screen.findByText('未提交的改动 · 7 个文件');
 
     const overview = screen.getByRole('region', { name: '工作目录 (worktree)' });
-    const cards = within(overview).getAllByRole('listitem');
+    const cards = worktreeCards(overview);
 
     // Inspect button pins the detail card with full selectable/copyable branch name and absolute path.
     fireEvent.click(within(cards[0]!).getByRole('button', { name: '查看完整分支名与路径' }));
@@ -267,7 +312,8 @@ describe('GitGraph', () => {
     fireEvent.click(trigger);
 
     const sheet = await screen.findByRole('dialog', { name: '工作目录 (worktree) · 3 个' });
-    expect(within(sheet).getAllByRole('listitem')).toHaveLength(3);
+    expect(worktreeCards(sheet)).toHaveLength(3);
+    expect(within(sheet).getByRole('button', { name: '其他工作目录 · 2 个' })).toBeInTheDocument();
     expect(within(sheet).getByRole('button', { name: /基准分支 main/ })).toBeInTheDocument();
 
     fireEvent.click(within(sheet).getByRole('button', { name: '聚焦分支 agent/token-stats' }));

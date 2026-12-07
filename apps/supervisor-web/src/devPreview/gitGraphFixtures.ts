@@ -153,7 +153,26 @@ function wideBranchesScenario(): GitGraphResponse {
   };
 }
 
+/** The thread's checkout is shared with many other threads ("setup" and 16 more). */
+function sharedScenario(query: GitGraphQuery): GitGraphResponse {
+  const base = agentsScenario(query);
+  const others = Array.from({ length: 16 }, (_, i) => ({
+    id: `th-shared-${i}`, title: ['fix relay reconnect', 'docs pass', 'release 0.14.31', 'mobile dock polish'][i % 4]! + (i >= 4 ? ` ${i}` : ''),
+    agentId: i % 3 === 0 ? 'claude' : 'codex', provider: i % 3 === 0 ? 'claude' : 'codex', status: i === 2 ? 'running' : 'idle',
+  }));
+  const [own, ...rest] = base.workingCopies;
+  return {
+    ...base,
+    workingCopies: [
+      { ...own!, threads: [...own!.threads, { id: 'th-setup', title: 'setup', agentId: 'codex', provider: 'codex', status: 'idle' }, ...others] },
+      ...rest,
+      { id: 'wc-observed', path: '/home/ubuntu/dev/remoteCodex.worktrees/observed', branch: 'agent/observed', head: rest[0]!.head, dirty: null, threads: [] },
+    ],
+  };
+}
+
 export const gitGraphPreviewScenarios: GitGraphPreviewScenario[] = [
   { id: 'agents', title: 'Multi-agent branches & dirty worktrees', threadId: 'th-lead', load: agentsScenario },
+  { id: 'shared', title: 'Own checkout shared with 17 other threads', threadId: 'th-lead', load: sharedScenario },
   { id: 'wide', title: 'Six simultaneous lanes & octopus merge (narrow +n)', threadId: 'th-wide', load: wideBranchesScenario },
 ];
