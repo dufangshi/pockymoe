@@ -182,6 +182,11 @@ optional rail shown while the box is pointed at, `--scrollbar-rail-y` and
 `--scrollbar-rail-x` (a `background` value). Do not set `scrollbar-width` or
 `scrollbar-color` except `scrollbar-width: none`: Chromium then draws the system
 bar instead. Touch-only devices keep the platform's overlay indicator.
+Lists that grow in place (the sidebar, Git file lists, the inbox, settings) keep
+the bar's gutter reserved, so a bar appearing never moves them. The sidebar pulls
+that gutter into its own padding by `--sidebar-scroll-pull` (default
+`--scrollbar-size`); a pack whose sidebar padding is narrower than its bar sets
+a smaller value (Plum Pocket: 4px).
 
 **Document attributes.** `<html>` carries `data-theme-preset` (the pack id or
 `classic`), `data-theme-features` (the pack's flags, space separated) and

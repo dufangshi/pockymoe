@@ -616,7 +616,7 @@ describe('owner write controls, branch picker, split action and commit box', () 
     // Open Working directory menu: scoped strictly to remoteCodex (no t3code), with badges and missing entry last.
     fireEvent.click(screen.getByTestId('git-working-dir-trigger'));
     const dirMenu = await screen.findByRole('menu', { name: 'Switch working directory' });
-    expect(within(dirMenu).getByText('This thread')).toBeVisible();
+    expect(within(dirMenu).getByText('This thread’s directory')).toBeVisible();
     expect(within(dirMenu).getByText('1 uncommitted')).toBeVisible();
     expect(within(dirMenu).getByText('Detached HEAD abc1234')).toBeVisible();
     expect(within(dirMenu).getByText('Directory missing')).toBeVisible();

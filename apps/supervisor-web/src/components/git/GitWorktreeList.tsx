@@ -60,6 +60,8 @@ export interface GitWorktreeListProps {
   onFocusBaseBranch: (base: BaseBranchSummary) => void;
   onOpenChanges?: ((workingCopyId: string) => void) | undefined;
   onOpenThread?: ((threadId: string) => void) | undefined;
+  /** The thread whose Git panel this is; its own directory names only the other threads. */
+  viewingThreadId?: string | undefined;
 }
 
 interface WorktreeHoverState {
@@ -79,6 +81,25 @@ function readSavedOpen(): boolean {
     // Storage may be unavailable.
   }
   return true;
+}
+
+// The directories other than the viewing thread's own one fold under one toggle.
+const OTHERS_OPEN_STORAGE_KEY = 'pockymoe.git.worktreeList.othersOpen';
+
+function readOthersOpen(): boolean {
+  try {
+    return localStorage.getItem(OTHERS_OPEN_STORAGE_KEY) !== '0';
+  } catch {
+    return true;
+  }
+}
+
+function saveOthersOpen(open: boolean) {
+  try {
+    localStorage.setItem(OTHERS_OPEN_STORAGE_KEY, open ? '1' : '0');
+  } catch {
+    // Optional preference.
+  }
 }
 
 function saveOpenState(open: boolean) {
@@ -546,24 +567,43 @@ function useWorktreeMenu({
   return { menuTrigger, contextProps };
 }
 
-function WorktreeThreadDisplay({
-  threads,
+/**
+ * The threads working in a directory, behind a label that says so. On the
+ * viewing thread's own directory it names only the other threads ("also working
+ * here"), so the line never reads as if the card belonged to one of them. More
+ * than one thread: the first is named and "and N more" opens the full list
+ * (hover on desktop, tap or Enter everywhere; docs/ui-principles.md §8).
+ */
+function WorktreeThreadsLine({
+  item,
+  viewingThreadId,
   onOpenThread,
   onAfterNavigate,
 }: {
-  threads: readonly GitGraphThread[];
+  item: WorktreeListItem;
+  viewingThreadId?: string | undefined;
   onOpenThread?: ((threadId: string) => void) | undefined;
   onAfterNavigate?: (() => void) | undefined;
 }) {
+  useI18n();
+  const ownCopy = item.isViewingThreadCopy;
+  const threads = ownCopy && viewingThreadId
+    ? item.threads.filter(thread => thread.id !== viewingThreadId)
+    : item.threads;
   if (threads.length === 0) {
-    return <span className="git-wt-muted">{gt('graphNoThread')}</span>;
+    return <span className="git-wt-muted">{gt(ownCopy ? 'graphOnlyThisThread' : 'graphNoThreadHere')}</span>;
   }
   const primary = threads[0]!;
-  const extra = threads.length - 1;
   const mark = threadStatusToMark(primary.status);
+  const label = gt(ownCopy ? 'graphAlsoWorkingHere' : 'graphWorkingHere');
+  const listLabel = gt(ownCopy ? 'graphOtherThreadsHere' : 'graphThreadsHere', {
+    name: item.directoryName,
+    n: formatNumber(threads.length),
+  });
 
   return (
     <span className="git-wt-thread-wrap">
+      <span className="git-wt-thread-label">{label}</span>
       <AgentChip agent={agentKeyForThread(primary)} />
       {onOpenThread ? (
         <button
@@ -581,13 +621,187 @@ function WorktreeThreadDisplay({
       ) : (
         <span className="git-wt-thread-title" title={primary.title}>{primary.title}</span>
       )}
-      {extra > 0 && (
-        <span className="git-wt-thread-extra" title={threads.map(t => t.title).join(', ')}>
-          +{extra}
-        </span>
-      )}
       {mark && <StatusMark status={mark} />}
+      {threads.length > 1 && (
+        <WorktreeThreadsMore
+          threads={threads}
+          label={listLabel}
+          onOpenThread={onOpenThread}
+          onAfterNavigate={onAfterNavigate}
+        />
+      )}
     </span>
+  );
+}
+
+/** "and N more": a button whose list of every thread opens on hover or press. */
+function WorktreeThreadsMore({
+  threads,
+  label,
+  onOpenThread,
+  onAfterNavigate,
+}: {
+  threads: readonly GitGraphThread[];
+  label: string;
+  onOpenThread?: ((threadId: string) => void) | undefined;
+  onAfterNavigate?: (() => void) | undefined;
+}) {
+  useI18n();
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
+  const timerRef = useRef<number | null>(null);
+  const [state, setState] = useState<{ rect: DOMRect; pinned: boolean } | null>(null);
+  const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
+  useAgentArt(cardRef, [state]);
+
+  const clearTimer = useCallback(() => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  }, []);
+  useEffect(() => () => clearTimer(), [clearTimer]);
+
+  const close = useCallback((restore = false) => {
+    clearTimer();
+    setState(null);
+    setCoords(null);
+    if (restore) triggerRef.current?.focus();
+  }, [clearTimer]);
+
+  const openAt = (pinned: boolean) => {
+    const rect = triggerRef.current?.getBoundingClientRect();
+    if (rect) setState({ rect, pinned });
+  };
+
+  useLayoutEffect(() => {
+    const el = cardRef.current;
+    if (!state || !el) return;
+    const box = el.getBoundingClientRect();
+    const view = viewportBox();
+    const left = Math.max(
+      view.left + MENU_MARGIN,
+      Math.min(state.rect.left, view.left + view.width - box.width - MENU_MARGIN),
+    );
+    let top = state.rect.bottom + 6;
+    if (top + box.height > view.top + view.height - MENU_MARGIN) {
+      top = Math.max(view.top + MENU_MARGIN, state.rect.top - box.height - 6);
+    }
+    setCoords({ top, left });
+    if (state.pinned) el.querySelector<HTMLElement>('button')?.focus({ preventScroll: true });
+  }, [state]);
+
+  const open = Boolean(state);
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target as Node | null;
+      if (cardRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
+      close();
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        close(true);
+      }
+    };
+    // Anchored on a card that may scroll away: close rather than float off it.
+    const onScroll = (event: Event) => {
+      if (!cardRef.current?.contains(event.target as Node)) close();
+    };
+    const onResize = () => close();
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onResize);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('scroll', onScroll, true);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [open, close]);
+
+  const hoverOpen = () => {
+    clearTimer();
+    if (state) return;
+    timerRef.current = window.setTimeout(() => openAt(false), 240);
+  };
+  const hoverClose = () => {
+    clearTimer();
+    timerRef.current = window.setTimeout(() => {
+      setState(prev => (prev?.pinned ? prev : null));
+    }, 160);
+  };
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="git-wt-thread-more"
+        aria-label={label}
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        onClick={event => {
+          event.stopPropagation();
+          clearTimer();
+          if (state?.pinned) close();
+          else openAt(true);
+        }}
+        onPointerEnter={event => { if (event.pointerType === 'mouse') hoverOpen(); }}
+        onPointerLeave={event => { if (event.pointerType === 'mouse') hoverClose(); }}
+      >
+        {gt('graphMoreThreads', { n: formatNumber(threads.length), more: formatNumber(threads.length - 1) })}
+      </button>
+      {state && createPortal(
+        <div
+          ref={cardRef}
+          role="dialog"
+          aria-label={label}
+          className="git-graph-popover git-wt-threads-popover"
+          data-theme-effective={document.documentElement.dataset.themeEffective}
+          style={coords ?? { top: state.rect.bottom + 6, left: state.rect.left, visibility: 'hidden' }}
+          onPointerEnter={event => { if (event.pointerType === 'mouse') clearTimer(); }}
+          onPointerLeave={event => { if (event.pointerType === 'mouse') hoverClose(); }}
+        >
+          <p className="git-wt-threads-popover-title">{label}</p>
+          <ul className="git-wt-threads-popover-list" data-floating-scroll="">
+            {threads.map(thread => {
+              const mark = threadStatusToMark(thread.status);
+              const body = (
+                <>
+                  <AgentChip agent={agentKeyForThread(thread)} />
+                  <span className="git-wt-thread-title">{thread.title}</span>
+                  {mark && <StatusMark status={mark} />}
+                </>
+              );
+              return (
+                <li key={thread.id}>
+                  {onOpenThread ? (
+                    <button
+                      type="button"
+                      className="git-wt-threads-popover-item"
+                      title={thread.title}
+                      onClick={() => {
+                        close();
+                        onAfterNavigate?.();
+                        onOpenThread(thread.id);
+                      }}
+                    >
+                      {body}
+                    </button>
+                  ) : (
+                    <span className="git-wt-threads-popover-item" title={thread.title}>{body}</span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>,
+        document.body,
+      )}
+    </>
   );
 }
 
@@ -636,8 +850,10 @@ function WorktreeStripCard({
   onHoverItem,
   onLeaveItem,
   onPinItem,
+  viewingThreadId,
 }: {
   item: WorktreeListItem;
+  viewingThreadId?: string | undefined;
   baseBranchName: string | null;
   focused: boolean;
   onFocusWorktree: (item: WorktreeListItem) => void;
@@ -687,7 +903,7 @@ function WorktreeStripCard({
             <FolderGit2 size={13} className="git-wt-dir-icon" aria-hidden="true" />
             <span className="git-wt-dir-title" title={item.path}>{item.directoryName}</span>
             {item.isViewingThreadCopy ? (
-              <span className="git-wt-badge" data-kind="viewer">{gt('graphThisThread')}</span>
+              <span className="git-wt-badge" data-kind="viewer">{gt('thisThreadBadge')}</span>
             ) : item.isMainWorktree ? (
               <span className="git-wt-badge" data-kind="main">{gt('graphMainDirectory')}</span>
             ) : null}
@@ -723,7 +939,7 @@ function WorktreeStripCard({
       </div>
 
       <div className="git-wt-card-thread">
-        <WorktreeThreadDisplay threads={item.threads} onOpenThread={onOpenThread} />
+        <WorktreeThreadsLine item={item} viewingThreadId={viewingThreadId} onOpenThread={onOpenThread} />
       </div>
 
       <div className="git-wt-card-metrics">
@@ -760,8 +976,10 @@ function WorktreePhoneRow({
   onLeaveItem,
   onPinItem,
   onAfterAction,
+  viewingThreadId,
 }: {
   item: WorktreeListItem;
+  viewingThreadId?: string | undefined;
   baseBranchName: string | null;
   focused: boolean;
   onFocusWorktree: (item: WorktreeListItem) => void;
@@ -812,7 +1030,7 @@ function WorktreePhoneRow({
           <FolderGit2 size={14} className="git-wt-dir-icon" aria-hidden="true" />
           <span className="git-wt-dir-title">{item.directoryName}</span>
           {item.isViewingThreadCopy ? (
-            <span className="git-wt-badge" data-kind="viewer">{gt('graphThisThread')}</span>
+            <span className="git-wt-badge" data-kind="viewer">{gt('thisThreadBadge')}</span>
           ) : item.isMainWorktree ? (
             <span className="git-wt-badge" data-kind="main">{gt('graphMainDirectory')}</span>
           ) : null}
@@ -847,13 +1065,15 @@ function WorktreePhoneRow({
             <span className="git-wt-badge" data-kind="default">{gt('graphDefaultBranch')}</span>
           )}
         </span>
-        <div className="git-wt-compact-thread">
-          <WorktreeThreadDisplay
-            threads={item.threads}
-            onOpenThread={onOpenThread}
-            onAfterNavigate={onAfterAction}
-          />
-        </div>
+      </div>
+
+      <div className="git-wt-compact-thread">
+        <WorktreeThreadsLine
+          item={item}
+          viewingThreadId={viewingThreadId}
+          onOpenThread={onOpenThread}
+          onAfterNavigate={onAfterAction}
+        />
       </div>
 
       <div className="git-wt-card-metrics git-wt-compact-metrics">
@@ -912,9 +1132,26 @@ export function GitWorktreeList({
   onFocusBaseBranch,
   onOpenChanges,
   onOpenThread,
+  viewingThreadId,
 }: GitWorktreeListProps) {
   useI18n();
   const [open, setOpen] = useState<boolean>(readSavedOpen);
+  const [othersOpen, setOthersOpen] = useState<boolean>(readOthersOpen);
+  // The thread's own directory leads; the ones it made for delegates or only
+  // looked at follow under "Other working directories · N".
+  const viewerItem = items.find(item => item.isViewingThreadCopy) ?? null;
+  const otherItems = viewerItem ? items.filter(item => item !== viewerItem) : items;
+  const grouped = Boolean(viewerItem) && otherItems.length > 0;
+  const focusInOthers = grouped && otherItems.some(item => item.key === focusedKey);
+  useEffect(() => {
+    if (focusInOthers) setOthersOpen(true);
+  }, [focusInOthers]);
+  const toggleOthers = () => {
+    setOthersOpen(prev => {
+      saveOthersOpen(!prev);
+      return !prev;
+    });
+  };
   const [hoverCard, setHoverCard] = useState<WorktreeHoverState | null>(null);
   const hoverTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
@@ -984,6 +1221,28 @@ export function GitWorktreeList({
     : gt('graphLegendNoBase');
   const baseFocused = Boolean(baseBranch && focusedKey === baseBranch.key);
 
+  const groupedItems = (render: (item: WorktreeListItem) => ReactNode): ReactNode => {
+    if (!grouped || !viewerItem) return items.map(render);
+    const othersLabel = gt('graphOtherDirectories', { n: formatNumber(otherItems.length) });
+    return (
+      <>
+        {render(viewerItem)}
+        <div role="listitem" className="git-wt-group-item">
+          <button
+            type="button"
+            className="git-wt-group-toggle"
+            aria-expanded={othersOpen}
+            onClick={toggleOthers}
+          >
+            {othersOpen ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+            <span>{othersLabel}</span>
+          </button>
+        </div>
+        {othersOpen && otherItems.map(render)}
+      </>
+    );
+  };
+
   const basePill = baseBranch ? (
     <button
       type="button"
@@ -1041,10 +1300,11 @@ export function GitWorktreeList({
               {basePill && <div className="git-wt-sheet-base">{basePill}</div>}
               <div className="git-wt-sheet-body" data-floating-scroll="">
                 <div className="git-wt-rows" role="list" aria-label={gt('graphWorktreeOverview')}>
-                  {items.map(item => (
+                  {groupedItems(item => (
                     <WorktreePhoneRow
                       key={item.key}
                       item={item}
+                      viewingThreadId={viewingThreadId}
                       baseBranchName={baseName}
                       focused={focusedKey === item.key}
                       onFocusWorktree={picked => {
@@ -1108,12 +1368,13 @@ export function GitWorktreeList({
             trackClassName="git-wt-strip-track"
             role="list"
             ariaLabel={gt('graphWorktreeOverview')}
-            watchDeps={[items.length, narrow]}
+            watchDeps={[items.length, narrow, othersOpen]}
           >
-            {items.map(item => (
+            {groupedItems(item => (
               <WorktreeStripCard
                 key={item.key}
                 item={item}
+                viewingThreadId={viewingThreadId}
                 baseBranchName={baseName}
                 focused={focusedKey === item.key}
                 onFocusWorktree={onFocusWorktree}
