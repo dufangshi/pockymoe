@@ -15,10 +15,9 @@ use std::{
 };
 
 pub(crate) mod actions;
-pub(crate) mod checkpoints;
 pub(crate) mod graph;
+pub(crate) mod legacy_checkpoints;
 pub(crate) mod workspace_scan;
-pub use checkpoints::CheckpointBusy;
 pub use graph::GitGraphQuery;
 
 const OUTPUT_LIMIT: usize = 512 * 1024;
@@ -877,9 +876,6 @@ impl Supervisor {
         self.db.with(|c| {
             c.execute("INSERT OR REPLACE INTO working_copy_observations(thread_id,copy_id,cwd,source,tool_id,agent_id,observed_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![thread,copy.id,cwd,source,tool,agent,now_rfc3339()])?;
             c.execute("DELETE FROM working_copy_observations WHERE thread_id=?1 AND rowid NOT IN (SELECT rowid FROM working_copy_observations WHERE thread_id=?1 ORDER BY observed_at DESC LIMIT 256)",[thread])?; Ok(())
-        })?;
-        self.db.with(|c|{
-            c.execute("INSERT OR IGNORE INTO turn_checkpoints(thread_id,turn_id,copy_id,phase,status,error,created_at) SELECT ?1,id,?2,'start','unavailable','Working copy first observed after the turn started',?3 FROM thread_turns WHERE thread_id=?1 AND status IN ('inProgress','recovering')",params![thread,copy.id,now_rfc3339()])?;Ok(())
         })?;
         drop(_guard);
         if !associated {

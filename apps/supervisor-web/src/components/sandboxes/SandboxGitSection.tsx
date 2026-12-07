@@ -21,7 +21,7 @@ export function GitSummaryFacts({ git, before }: { git: { identity: boolean; cre
   return <dl className="sandbox-facts" data-testid="sandbox-git-summary">
     {before}
     <div className="sandbox-fact"><dt>{translate('sandboxes.gitIdentity')}</dt><dd>{translate(git.identity ? 'sandboxes.gitIdentitySet' : 'sandboxes.gitIdentityMissing')}</dd></div>
-    <div className="sandbox-fact"><dt>{translate('sandboxes.gitCredentials')}</dt><dd>{kinds.length ? kinds.map((k) => translate(KINDS[k])).join(translate('sandboxes.listSeparator')) : translate('sandboxes.gitNoCredentials')}</dd></div>
+    <div className="sandbox-fact"><dt>{translate('sandboxes.gitCredentials')}</dt><dd>{kinds.length ? kinds.map((k) => translate(KINDS[k])).join(translate('common.listSeparator')) : translate('sandboxes.gitNoCredentials')}</dd></div>
     <div className="sandbox-fact"><dt>{translate('sandboxes.gitRepositories')}</dt><dd>{translate('sandboxes.repositoryCount', { count: git.repositories })}</dd></div>
   </dl>;
 }

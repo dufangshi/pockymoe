@@ -361,14 +361,11 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
     return route.fulfill({ json: { data: [] } });
   });
 
-  await page.route(/\/api\/threads\/[^/]+\/(working-context|git\/|checkpoints)/, async route => {
+  await page.route(/\/api\/threads\/[^/]+\/(working-context|git\/)/, async route => {
     const url = new URL(route.request().url());
     if (route.request().method() === 'POST') {
       const body = (route.request().postDataJSON?.() ?? {}) as Record<string, unknown>;
       writes.push({ path: url.pathname, body });
-      if (url.pathname.endsWith('/preview')) {
-        return route.fulfill({ json: { files: [{ path: 'src/main.rs', change: 'modified' }], patch: worktreePatch } });
-      }
       if (url.pathname.endsWith('/git/commitMessage')) {
         return route.fulfill({ json: { message: 'Refactor parser module', source: { kind: 'codex' } } });
       }
@@ -376,7 +373,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
         if (body.workingCopyId === 'wt-missing') includeMissingCopy = false;
         return route.fulfill({ json: { removed: true, workingCopyId: body.workingCopyId } });
       }
-      return route.fulfill({ json: { status: statusFor(scenario), restored: true, undoId: 'undo-1' } });
+      return route.fulfill({ json: { status: statusFor(scenario) } });
     }
     if (url.pathname.endsWith('/working-context')) {
       const repoMainPath = '/home/ubuntu/dev/remoteCodex';
@@ -505,16 +502,6 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
             { name: 'feature/parser', remote: false, ahead: 2, behind: 1 },
             { name: 'main', remote: false, ahead: 0, behind: 0 },
             { name: 'origin/release', remote: true, ahead: 0, behind: 0 },
-          ],
-        },
-      });
-    }
-    if (url.pathname.endsWith('/checkpoints')) {
-      return route.fulfill({
-        json: {
-          turns: [
-            { turnId: 'turn-one', turnIndex: 1, status: 'completed', startedAt: '2026-11-26T04:00:00Z', workingCopies: [{ workingCopyId: 'main', available: true, files: 2, additions: 3, deletions: 1 }] },
-            { turnId: 'turn-two', turnIndex: 2, status: 'completed', startedAt: '2026-11-26T05:15:00Z', workingCopies: [{ workingCopyId: 'main', available: false, files: 0, additions: 0, deletions: 0, reason: 'Turn statistics unavailable' }] },
           ],
         },
       });
@@ -754,20 +741,11 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await dock.getByRole('button', { name: 'Commit 1 file' }).click();
   await expect.poll(() => writes.some(w => w.path.endsWith('/git/commit'))).toBe(true);
 
-  // 2. Scope dropdown: Latest turn (no snapshot -> translated message), then Turn 1 (Restore… dialog).
+  // 2. Scope dropdown: uncommitted changes and a base comparison; turns are not a scope.
   await dock.getByRole('button', { name: /^Changes scope:/ }).click();
-  await page.getByRole('menuitemradio', { name: /Latest turn/ }).click();
-  await expect(dock.getByText('No working-directory snapshot was recorded for this turn.')).toBeVisible();
-  await expect(dock.getByText('Turn statistics unavailable')).toHaveCount(0);
-
-  await dock.getByRole('button', { name: /^Changes scope:/ }).click();
-  await page.getByRole('menuitemradio', { name: /Turn 1/ }).click();
-  await dock.getByRole('button', { name: 'Restore…' }).click();
-  const restoreDialog = page.getByRole('dialog', { name: 'Restore working directory' });
-  await expect(restoreDialog.getByText('Restore before this turn')).toBeVisible();
-  await expect(restoreDialog.getByText('Restore after this turn')).toBeVisible();
-  await expect(restoreDialog.getByText('Affected files (1)')).toBeVisible();
-  await restoreDialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(page.getByRole('menuitemradio')).toHaveCount(2);
+  await expect(page.getByRole('menuitemradio', { name: /turn/i })).toHaveCount(0);
+  await page.keyboard.press('Escape');
 
   // 3. Review quote from diff lines -> composer quote mark (G1-18).
   const addedLine = dock.locator('[data-kind="add"]').first();
@@ -785,8 +763,11 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(dock.getByTestId('git-quote-notice')).toContainText('Added to message');
   await page.getByTestId('workbench-close-inspector').click();
-  await expect(page.locator('.composer-quote-mark')).toBeVisible();
-  await expect(page.locator('.composer-quote-mark')).toContainText('main.rs:');
+  // The quote joins the composer's annotation stack; its excerpt names the file and lines.
+  await expect(page.locator('.composer-quote-stack-open')).toBeVisible();
+  await page.locator('.composer-quote-stack-open').click();
+  await expect(page.locator('.quote-stack-text').first()).toContainText('main.rs:');
+  await page.keyboard.press('Escape');
 
   // Reopen Git inspector to test History commit graph: worktree-led horizontal strip with
   // comparison base pill, real thread attribution / No thread, row ⋯ menu, wheel horizontal
@@ -799,13 +780,16 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   const wtOverview = graph.getByRole('region', { name: 'Working directories (worktrees)' });
   await expect(wtOverview.getByText('Working directories (worktrees) · 3')).toBeVisible();
   await expect(wtOverview.getByRole('button', { name: /Base branch main/ })).toBeVisible();
-  const wtCards = wtOverview.getByRole('listitem');
+  // The cards (the list also holds the "Other working directories" toggle).
+  const wtCards = wtOverview.locator('[role=listitem][data-worktree]');
   await expect(wtCards).toHaveCount(3);
   await expect(wtCards.nth(0)).toHaveAttribute('data-branch', 'feature/parser');
-  await expect(wtCards.nth(0).getByText('This thread')).toBeVisible();
-  await expect(wtOverview.getByText('Parser thread')).toBeVisible();
+  await expect(wtCards.nth(0).getByText('This thread’s directory')).toBeVisible();
+  // The thread's own card names only other threads; this one is alone there.
+  await expect(wtCards.nth(0).getByText('No other thread works here')).toBeVisible();
+  await expect(wtOverview.getByRole('button', { name: 'Other working directories · 2' })).toHaveAttribute('aria-expanded', 'true');
   await expect(wtOverview.getByText('Delegate polish')).toBeVisible();
-  await expect(wtOverview.getByText('No thread').first()).toBeVisible();
+  await expect(wtOverview.getByText('No thread works here').first()).toBeVisible();
   await expect(wtOverview.getByText(/Uncommitted: files vs that directory/)).toBeVisible();
 
   // Open ⋯ menu on the delegate worktree card: Copy branch name + Open thread + View changes.
@@ -840,7 +824,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   const phoneSheet = page.getByRole('dialog', { name: 'Working directories (worktrees) · 3' });
   await expect(phoneSheet).toBeVisible();
   await expect(phoneSheet.getByRole('button', { name: /Base branch main/ })).toBeVisible();
-  await expect(phoneSheet.getByRole('listitem')).toHaveCount(3);
+  await expect(phoneSheet.locator('[role=listitem][data-worktree]')).toHaveCount(3);
   await phoneSheet.getByRole('button', { name: 'Close working directory list' }).click();
   await expect(phoneSheet).toHaveCount(0);
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -969,7 +953,7 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect(dock.getByRole('button', { name: 'Refresh Git status' })).toBeEnabled();
   await dock.getByTestId('git-working-dir-trigger').click();
   const dirMenu = page.getByRole('menu', { name: 'Switch working directory' });
-  await expect(dirMenu.getByText('This thread')).toBeVisible();
+  await expect(dirMenu.getByText('This thread’s directory')).toBeVisible();
   await expect(dirMenu.getByText('Default branch')).toBeVisible();
   await expect(dirMenu.getByText('Detached HEAD 9876543')).toBeVisible();
   await expect(dirMenu.getByText('Directory missing')).toBeVisible();
@@ -1123,7 +1107,7 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
     return route.fulfill({ json: {} });
   });
 
-  await page.route(/\/api\/threads\/[^/]+\/(working-context|git\/|checkpoints)/, async route => {
+  await page.route(/\/api\/threads\/[^/]+\/(working-context|git\/)/, async route => {
     const url = new URL(route.request().url());
     if (modeState === 'offline') {
       return route.fulfill({ status: 503, json: { code: 'service_unavailable', message: 'Device is offline' } });
@@ -1232,9 +1216,6 @@ test('Git Round 2: conflicts, staged+unstaged all-changes, offline, errors, and 
           ],
         },
       });
-    }
-    if (url.pathname.endsWith('/checkpoints')) {
-      return route.fulfill({ json: { turns: [] } });
     }
     if (url.pathname.endsWith('/git/status')) {
       if (modeState === 'conflicts') {
@@ -1532,7 +1513,7 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
   await page.route(/\/api\/source-control\/settings(\?|$)/, route => route.fulfill({
     json: { hosts: [], writingInstructions: '', generation: { source: 'auto', resolved: { kind: 'codex' } } },
   }));
-  await page.route(/\/api\/threads\/[^/]+\/(working-context|git\/|checkpoints)/, async route => {
+  await page.route(/\/api\/threads\/[^/]+\/(working-context|git\/)/, async route => {
     const url = new URL(route.request().url());
     if (panelMode === 'offline') {
       return route.fulfill({ status: 503, json: { code: 'service_unavailable', message: 'Device is offline' } });
@@ -1568,7 +1549,6 @@ test('Git round 3 state: header compaction geometry, details bar, conflict guard
       }
       return route.fulfill({ json: { ok: true } });
     }
-    if (url.pathname.endsWith('/checkpoints')) return route.fulfill({ json: { turns: [] } });
     if (url.pathname.endsWith('/working-context')) {
       const baseMain = {
         id: 'main',
@@ -2104,10 +2084,9 @@ test('Workspace repositories: repo workspace, non-repo folder with deleted sub-r
     '+echo ready',
   ].join('\n');
 
-  await page.route(new RegExp(`/api/threads/${scenarioThreadId}/(working-context|git/|checkpoints)`), async route => {
+  await page.route(new RegExp(`/api/threads/${scenarioThreadId}/(working-context|git/)`), async route => {
     const url = new URL(route.request().url());
     const copyId = url.searchParams.get('workingCopyId') ?? 'wc-vp';
-    if (url.pathname.endsWith('/checkpoints')) return route.fulfill({ json: { turns: [] } });
     if (url.pathname.endsWith('/working-context')) {
       if (scenario === 'repoWorkspace') {
         return route.fulfill({

@@ -930,6 +930,7 @@ export function GitGraph({
         onFocusBaseBranch={toggleFocusBaseBranch}
         onOpenChanges={onOpenChanges}
         onOpenThread={onOpenThread}
+        viewingThreadId={threadId}
       />
 
       {/* 2. Scope filters (horizontal wheel-scroll strip), phone worktree-sheet trigger & find */}

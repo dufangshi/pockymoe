@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { confirmAsync, CopyButton, ErrorMark } from '@pockymoe/thread-ui';
-import { getLocale, useI18n } from '@pockymoe/thread-ui/i18n';
+import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { request } from '../lib/api';
 import { useDeviceResource } from '../lib/useDeviceResource';
 import { FormDialog } from './FormDialog';
@@ -8,24 +8,36 @@ import { SettingsSkeleton } from './SettingsSkeleton';
 import { setupCommands, type SetupCommand } from '../lib/outsideAgentSetup';
 
 const words = {
-  title: ['外部智能体', 'Outside agents'], allow: ['允许', 'Allow'], deny: ['拒绝', 'Deny'],
-  read: ['只读', 'Read only'], supervised: ['需审批', 'Supervised'], full: ['完整访问', 'Full access'],
-  workspaces: ['工作区', 'Workspaces'], all: ['所有工作区', 'All workspaces'],
-  clients: ['已连接的客户端', 'Connected clients'], calls: ['最近调用', 'Recent calls'],
-  revoke: ['撤销', 'Revoke'], refresh: ['刷新', 'Refresh'],
-  lastUse: ['最后使用', 'Last used'], setup: ['连接设置', 'Setup'],
-  note: ['此设备保存授权。需审批访问只能操作受保护线程。', 'Grants are saved on this device. Supervised access operates guarded threads.'],
-  redirect: ['返回地址', 'Redirect URI'], access: ['访问级别', 'Access level'],
-  copy: ['复制设置', 'Copy setup'],
-  local: ['本机（stdio）', 'This computer (stdio)'], http: ['HTTP（OAuth 登录）', 'HTTP (OAuth sign-in)'],
-  flags: ['默认需审批。可加 --access read|full、--workspace 工作区ID。', 'Supervised by default. Add --access read|full or --workspace WORKSPACE_ID.'],
-  empty: ['暂无', 'None'], loading: ['加载中…', 'Loading…'],
-  revokeTitle: ['撤销 {name}？', 'Revoke {name}?'],
-  revokeBody: ['它的令牌立即失效；要再次使用，需要重新登录并获得你的同意。', 'Its tokens stop working now; to use Pockymoe again it must sign in and get your consent.'],
-  stdioClient: ['本机 stdio', 'Local stdio'], revokedClient: ['已撤销的客户端', 'Revoked client'],
-  signIn: ['请先在此设备登录，然后重试。', 'Sign in to this device, then retry.'],
+  title: 'settings.outsideAgents.title',
+  allow: 'settings.outsideAgents.allow',
+  deny: 'settings.outsideAgents.deny',
+  read: 'settings.outsideAgents.read',
+  supervised: 'settings.outsideAgents.supervised',
+  full: 'settings.outsideAgents.full',
+  workspaces: 'settings.outsideAgents.workspaces',
+  all: 'settings.outsideAgents.all',
+  clients: 'settings.outsideAgents.clients',
+  calls: 'settings.outsideAgents.calls',
+  revoke: 'settings.outsideAgents.revoke',
+  refresh: 'settings.outsideAgents.refresh',
+  lastUse: 'settings.outsideAgents.lastUse',
+  setup: 'settings.outsideAgents.setup',
+  note: 'settings.outsideAgents.note',
+  redirect: 'settings.outsideAgents.redirect',
+  access: 'settings.outsideAgents.access',
+  copy: 'settings.outsideAgents.copy',
+  local: 'settings.outsideAgents.local',
+  http: 'settings.outsideAgents.http',
+  flags: 'settings.outsideAgents.flags',
+  empty: 'settings.outsideAgents.empty',
+  loading: 'settings.outsideAgents.loading',
+  revokeTitle: 'settings.outsideAgents.revokeTitle',
+  revokeBody: 'settings.outsideAgents.revokeBody',
+  stdioClient: 'settings.outsideAgents.stdioClient',
+  revokedClient: 'settings.outsideAgents.revokedClient',
+  signIn: 'settings.outsideAgents.signIn',
 } as const;
-const text = (key: keyof typeof words) => words[key][getLocale() === 'zh-CN' ? 0 : 1];
+const text = (key: keyof typeof words, values?: Record<string, string>) => translate(words[key], values);
 type Access = 'read' | 'supervised' | 'full';
 type Client = { id: string; clientName: string; access: Access; workspaces: string[] | null; lastUsedAt: number };
 type Call = { client: string; clientName?: string; tool: string; target: string | null; result: string; time: number };
@@ -58,7 +70,7 @@ export function OutsideAgentsSettings({ deviceId = null }: { deviceId?: string |
     await resource.reload();
   }
   async function revoke(client: Client) {
-    const confirmed = await confirmAsync({ title: text('revokeTitle').replace('{name}', client.clientName), description: text('revokeBody'), confirmLabel: text('revoke') });
+    const confirmed = await confirmAsync({ title: text('revokeTitle', { name: client.clientName }), description: text('revokeBody'), confirmLabel: text('revoke') });
     if (!confirmed) return;
     try {
       await request(`${apiRoot}/mcp/clients/${encodeURIComponent(client.id)}`, { method: 'DELETE' });

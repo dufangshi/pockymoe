@@ -375,8 +375,6 @@ pub fn access_allows(access: &EffectiveAccess, method: &str, path: &str) -> bool
             return method == "GET" && linked_files_allowed(access);
         }
         if pathname.starts_with(&format!("/api/threads/{thread_id}/git/"))
-            || pathname == format!("/api/threads/{thread_id}/checkpoints")
-            || pathname.starts_with(&format!("/api/threads/{thread_id}/checkpoints/"))
             || pathname == format!("/api/threads/{thread_id}/rewind")
         {
             return false;
@@ -1439,7 +1437,7 @@ mod tests {
         ));
     }
     #[test]
-    fn git_writes_checkpoints_and_rewind_are_owner_only() {
+    fn git_writes_and_rewind_are_owner_only() {
         for action in [
             "stage",
             "unstage",
@@ -1466,10 +1464,6 @@ mod tests {
             }
         }
         for path in [
-            "/api/threads/root/checkpoints",
-            "/api/threads/root/checkpoints/preview",
-            "/api/threads/root/checkpoints/restore",
-            "/api/threads/root/checkpoints/undo",
             "/api/threads/root/rewind",
             "/api/threads/root/git/textSettings",
             "/api/threads/root/git/stashes",

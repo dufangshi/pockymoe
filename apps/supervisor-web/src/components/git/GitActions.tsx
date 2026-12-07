@@ -130,8 +130,6 @@ function actionDisplayName(action: string, input: Record<string, unknown>): stri
     case 'git/checkout': return gt('switchBranch');
     case 'git/branchCreate': return gt('createBranch');
     case 'git/abort': return gt('abortMerge');
-    case 'checkpoints/restore': return gt('restoreConfirmAction');
-    case 'checkpoints/undo': return gt('undo');
     default: return action;
   }
 }

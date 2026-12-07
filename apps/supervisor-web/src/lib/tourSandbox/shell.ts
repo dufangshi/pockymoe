@@ -1,5 +1,5 @@
 import type { ThreadDto } from '@pockymoe/shared';
-import { say } from './sample';
+import { translate } from '@pockymoe/thread-ui/i18n';
 
 /**
  * The sample device's terminal: a few everyday commands over the sample files,
@@ -16,7 +16,7 @@ export class TourShell {
     private readonly files: () => Record<string, string>,
     private readonly threads: () => ThreadDto[],
   ) {
-    this.history = `${say('这是教程的样例终端，输入 help 查看可用命令。', 'This is the tour\'s sample terminal; type help for its commands.')}\r\n${this.prompt()}`;
+    this.history = `${translate('tour.sample.terminalWelcome')}\r\n${this.prompt()}`;
   }
 
   private prompt() {
@@ -98,10 +98,7 @@ export class TourShell {
     const files = this.files();
     switch (name) {
       case 'help':
-        return say(
-          '可用命令：ls, cd, cat, pwd, echo, clear, git status, npm test, pockymoe thread list',
-          'Commands: ls, cd, cat, pwd, echo, clear, git status, npm test, pockymoe thread list',
-        );
+        return translate('tour.sample.terminalHelp');
       case 'ls': {
         const dir = this.resolve(args.find((arg) => !arg.startsWith('-')) ?? '');
         const entries = this.entries(dir);
@@ -122,16 +119,16 @@ export class TourShell {
       case 'clear':
         return '\f';
       case 'git':
-        return args[0] === 'status' ? 'On branch main\nnothing to commit, working tree clean' : `git ${args.join(' ')}: ${say('样例终端只支持 git status', 'the sample terminal only knows git status')}`;
+        return args[0] === 'status' ? 'On branch main\nnothing to commit, working tree clean' : `git ${args.join(' ')}: ${translate('tour.sample.terminalOnlyGitStatus')}`;
       case 'npm':
-        return args[0] === 'test' ? ' ✓ tests/login.test.ts (3 tests) 12ms\n\n Test Files  1 passed (1)\n      Tests  3 passed (3)' : `npm ${args.join(' ')}: ${say('样例终端只支持 npm test', 'the sample terminal only knows npm test')}`;
+        return args[0] === 'test' ? ' ✓ tests/login.test.ts (3 tests) 12ms\n\n Test Files  1 passed (1)\n      Tests  3 passed (3)' : `npm ${args.join(' ')}: ${translate('tour.sample.terminalOnlyNpmTest')}`;
       case 'pockymoe':
         if (args[0] === 'thread' && args[1] === 'list') {
           return this.threads().map((thread) => `${thread.id.slice(0, 8)}  ${thread.parentThreadId ? '  └ ' : ''}${thread.title}  (${thread.status})`).join('\n');
         }
-        return say('样例终端只支持 pockymoe thread list；Agent 在你的设备上用完整的 pockymoe CLI 互相发消息。', 'The sample terminal only knows pockymoe thread list; on your devices agents use the full pockymoe CLI to message each other.');
+        return translate('tour.sample.terminalOnlyThreadList');
       default:
-        return `${name}: ${say('样例终端里没有这个命令（输入 help 查看）', 'not in the sample terminal (type help)')}`;
+        return `${name}: ${translate('tour.sample.terminalUnknown')}`;
     }
   }
 }

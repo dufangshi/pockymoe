@@ -380,7 +380,7 @@ export function formatBulkCancelDescription(rows: ScheduleRow[]): string {
     const deviceName = entries[0]?.name ?? translate('schedules.thisDevice');
     return translate('schedules.bulkCancelBodyOneDevice', { count: rows.length, value1: deviceName });
   }
-  const sep = getLocale() === 'zh-CN' ? '、' : ', ';
+  const sep = translate('common.listSeparator');
   const summary = entries
     .map(entry => translate('schedules.bulkDeviceCount', { value1: entry.name, count: entry.count }))
     .join(sep);
@@ -500,7 +500,7 @@ export function describeCronParts(expression: string): CronDescription {
     if (!days) return raw;
     if (days.join() === '1,2,3,4,5') return { text: translate('schedules.cronWeekdaysAt', { value1: time }), isRawExpression: false };
     if (days.length === 7) return { text: translate('schedules.cronDailyAt', { value1: time }), isRawExpression: false };
-    const separator = getLocale() === 'zh-CN' ? '、' : ', ';
+    const separator = translate('common.listSeparator');
     return { text: translate('schedules.cronWeeklyAt', { value1: days.map(d => weekdayName(d)).join(separator), value2: time }), isRawExpression: false };
   }
   const d = number(dom, 31);

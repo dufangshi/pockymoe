@@ -28,7 +28,6 @@ import { ApiError, request } from '../../lib/api';
 import { useDeviceResource } from '../../lib/useDeviceResource';
 import { sourceRoot, type ResolvedGenerationSource, type SourceSettings } from './pr/api';
 import {
-  fetchCheckpoints,
   fetchThreadGitCommits,
   fetchThreadGitDiff,
   fetchThreadGitStatus,
@@ -43,7 +42,6 @@ import {
   type GitGraphWorkingCopy,
   type GitStatus,
   type ThreadWorkingContext,
-  type TurnCheckpoint,
   type WorkingCopy,
 } from '../../lib/gitApi';
 import { gitText as gt } from '../../lib/gitI18n';
@@ -71,7 +69,6 @@ import {
   conflictedPathsFromStatus,
   formatGenerationSourceLabel,
   formatGitRelative,
-  formatTurnScopeLabel,
   groupWorkingTreeFiles,
   isConflictedStatus,
   isMissingWorkingCopyError,
@@ -84,7 +81,6 @@ import {
 } from './gitModel';
 import { parsePatch, patchFileHasConflictMarkers, type PatchFile } from './patch';
 import { ReviewPatch } from './ReviewPatch';
-import { TurnControls } from './TurnControls';
 import { WorkingCopySelectors } from './WorkingCopySelectors';
 import './thread-git.css';
 import './git-notices.css';
@@ -95,7 +91,6 @@ export interface ThreadGitPanelProps {
   onAskAgent?: ((prompt: string) => void) | undefined;
   running?: boolean;
   canWrite?: boolean;
-  initialTurnId?: string | undefined;
   onReviewQuote?: ((quote: import('@pockymoe/thread-ui').PromptQuote) => boolean) | undefined;
   onViewThread?: (() => void) | undefined;
   onOpenFile?: ((path: string) => void) | undefined;
@@ -255,7 +250,6 @@ export function ThreadGitPanel({
   refreshKey,
   running = false,
   canWrite = false,
-  initialTurnId,
   renderPullRequests,
   onReviewQuote,
   onViewThread,
@@ -281,7 +275,6 @@ export function ThreadGitPanel({
 
   const [isWide, setIsWide] = useState(false);
   const [prDetailOpen, setPrDetailOpen] = useState(false);
-  const [turns, setTurns] = useState<TurnCheckpoint[]>([]);
   const [preferences, setPreferences] = useState<DiffPreferences>(readPreferences);
   const [fileViewMode, setFileViewMode] = useState<FileViewMode>(readFileViewMode);
   const [findOpen, setFindOpen] = useState(false);
@@ -295,11 +288,9 @@ export function ThreadGitPanel({
   const [context, setContext] = useState<ThreadWorkingContext | null>(null);
   const [selected, setSelected] = useState('');
   const [topView, setTopView] = useState<GitTopView>(
-    initialTurnId ? 'changes' : initialPullRequest && renderPullRequests ? 'pr' : 'changes',
+    initialPullRequest && renderPullRequests ? 'pr' : 'changes',
   );
-  const [scope, setScope] = useState<GitChangeScope>(
-    initialTurnId ? { kind: 'turn', turnId: initialTurnId } : { kind: 'uncommitted' },
-  );
+  const [scope, setScope] = useState<GitChangeScope>({ kind: 'uncommitted' });
   const [customCompareBase, setCustomCompareBase] = useState<string | null>(null);
   const [commit, setCommit] = useState<(GitCommit & { parents?: string[] | undefined }) | null>(null);
   const [lastCommitOid, setLastCommitOid] = useState<string | null>(null);
@@ -467,18 +458,6 @@ export function ThreadGitPanel({
     return () => observer.disconnect();
   }, []);
 
-  // Switch to the requested turn if "View in Git" is clicked while already open.
-  const prevInitialTurn = useRef(initialTurnId);
-  useEffect(() => {
-    if (initialTurnId && initialTurnId !== prevInitialTurn.current) {
-      prevInitialTurn.current = initialTurnId;
-      setTopView('changes');
-      setScope({ kind: 'turn', turnId: initialTurnId });
-      setCommit(null);
-      setSelectedFile(null);
-      setOpened(false);
-    }
-  }, [initialTurnId]);
 
   useEffect(() => {
     const update = () => {
@@ -621,22 +600,6 @@ export function ThreadGitPanel({
     }
   }, [gitWriteState]);
 
-  useEffect(() => {
-    if (isOffline) return;
-    const controller = new AbortController();
-    void fetchCheckpoints(threadId, deviceId, controller.signal)
-      .then(value => { setTurns(value.turns); })
-      .catch(() => {});
-    return () => controller.abort();
-  }, [threadId, deviceId, refreshKey, revision, isOffline]);
-
-  // Keep turn scope pointing at an existing turn if turns load later.
-  useEffect(() => {
-    if (scope.kind === 'turn' && !scope.turnId && turns.length > 0) {
-      setScope({ kind: 'turn', turnId: turns.at(-1)!.turnId });
-    }
-  }, [scope, turns]);
-
   const isUncommitted = topView === 'changes' && scope.kind === 'uncommitted';
   const showCommitBox = isUncommitted && canWrite;
   const sourceSettings = useDeviceResource<SourceSettings>(
@@ -651,18 +614,11 @@ export function ThreadGitPanel({
       ? null
       : topView === 'history'
         ? (commit ? 'commit' : null)
-        : scope.kind === 'turn'
-          ? 'turn'
-          : scope.kind === 'compare'
-            ? 'branch'
-            : null;
+        : scope.kind === 'compare'
+          ? 'branch'
+          : null;
   const readonlyBase = activeReadonlyArea === 'commit' ? commit?.oid ?? '' : scope.kind === 'compare' ? scope.base : '';
-  const readonlyTurnId = scope.kind === 'turn' ? scope.turnId : '';
-  const activeTurnCopy = activeReadonlyArea === 'turn'
-    ? turns.find(item => item.turnId === readonlyTurnId)?.workingCopies.find(copy => copy.workingCopyId === selected)
-    : undefined;
-  const turnSnapshotUnavailable = Boolean(activeReadonlyArea === 'turn' && activeTurnCopy && !activeTurnCopy.available);
-  const readonlyScopeKey = JSON.stringify([selected, activeReadonlyArea, activeReadonlyArea === 'turn' ? readonlyTurnId : readonlyBase]);
+  const readonlyScopeKey = JSON.stringify([selected, activeReadonlyArea, readonlyBase]);
 
   const effectiveContext = useMemo<ThreadWorkingContext | null>(() => {
     if (!context) return null;
@@ -720,10 +676,6 @@ export function ThreadGitPanel({
       setDiffRefreshing(false);
     };
     if (!visible || !contextReady || topView === 'pr' || isOffline) {
-      clearLoading();
-      return;
-    }
-    if (activeReadonlyArea === 'turn' && !readonlyTurnId) {
       clearLoading();
       return;
     }
@@ -906,32 +858,12 @@ export function ThreadGitPanel({
       }
 
       if (activeReadonlyArea) {
-        if (turnSnapshotUnavailable) {
-          const nextStatus = diffOnlyChange
-            ? statusRef.current!
-            : await takeStatus();
-          if (controller.signal.aborted) return;
-          if (!diffOnlyChange) {
-            loadedStatusKey.current = statusKey;
-            setDetectedOffline(false);
-            setStatus(nextStatus);
-            recordDirtyCount(nextStatus.workingCopyId, nextStatus.files.length);
-          }
-          setDiff(null);
-          setStagedDiff(null);
-          setUnstagedDiff(null);
-          setDiffTarget(diffTargetKey);
-          setDiffArea('turn');
-          setReadonlyScopeFiles({ key: readonlyScopeKey, files: [] });
-          return;
-        }
         const readonlyOriginalPath = selectedFile?.path && readonlyScopeFiles?.key === readonlyScopeKey
           ? readonlyScopeFiles.files.find(f => f.path === selectedFile.path)?.oldPath
           : undefined;
         const diffInput = {
           area: activeReadonlyArea,
           ...ignoreWs,
-          ...(activeReadonlyArea === 'turn' ? { turnId: readonlyTurnId } : {}),
           ...(selectedFile?.path ? { path: selectedFile.path } : {}),
           ...(readonlyOriginalPath && readonlyOriginalPath !== selectedFile?.path ? { originalPath: readonlyOriginalPath } : {}),
           ...(activeReadonlyArea === 'branch' || activeReadonlyArea === 'commit' ? { base: readonlyBase } : {}),
@@ -1009,7 +941,7 @@ export function ThreadGitPanel({
       controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [threadId, deviceId, selected, contextReady, selectedCopyMissing, isOffline, revision, dataRefreshToken, topView, scope, commit, selectedFile, offset, visible, preferences.whitespace, turnSnapshotUnavailable, graphUnsupported, requestTimeoutMs]);
+  }, [threadId, deviceId, selected, contextReady, selectedCopyMissing, isOffline, revision, dataRefreshToken, topView, scope, commit, selectedFile, offset, visible, preferences.whitespace, graphUnsupported, requestTimeoutMs]);
 
   const manyCopies = (effectiveContext?.workingCopies.length ?? 0) > 1;
   const latestObservation = effectiveContext?.observations.filter(item => !item.agentId).sort((a, b) => b.observedAt.localeCompare(a.observedAt))[0];
@@ -1527,9 +1459,6 @@ export function ThreadGitPanel({
   }, []);
   const diffMenuPos = useAnchoredMenu(diffMenuOpen, 'right', diffMenuTriggerRef, diffMenuRef, closeDiffMenu);
 
-  const turnsNewestFirst = useMemo(() => [...turns].reverse(), [turns]);
-  const latestTurnId = turns.at(-1)?.turnId ?? '';
-
   const activeScopeSummary = useMemo(() => {
     if (scope.kind === 'uncommitted') {
       const count = status?.files.length ?? 0;
@@ -1539,14 +1468,8 @@ export function ThreadGitPanel({
         ariaMeta: count > 0 ? gt(count === 1 ? 'oneFile' : 'files', { n: formatNumber(count) }) : null,
       };
     }
-    if (scope.kind === 'compare') {
-      return { label: gt('scopeCompare', { base: scope.base }), meta: null, ariaMeta: null };
-    }
-    const turn = turns.find(item => item.turnId === scope.turnId);
-    if (!turn) return { label: gt('turn'), meta: null, ariaMeta: null };
-    const formatted = formatTurnScopeLabel(turn, selected, turn.turnId === latestTurnId);
-    return { label: formatted.primary, meta: formatted.meta, ariaMeta: formatted.meta };
-  }, [scope, status, turns, selected, latestTurnId]);
+    return { label: gt('scopeCompare', { base: scope.base }), meta: null, ariaMeta: null };
+  }, [scope, status]);
 
   const scopeEmpty = isUncommitted
     ? gt('clean')
@@ -1854,7 +1777,6 @@ export function ThreadGitPanel({
     && !selectedCopyMissing
     && topView !== 'pr'
     && !(topView === 'history' && !commit)
-    && !(activeReadonlyArea === 'turn' && !readonlyTurnId)
     && !diffMatchesTarget;
   const showingDiffSkeleton = !activeDiff && !error && !isOffline && (contentLoading || diffPendingTarget);
 
@@ -2166,33 +2088,6 @@ export function ThreadGitPanel({
                 </button>
               </div>
 
-              {turnsNewestFirst.map((turn, idx) => {
-                const info = formatTurnScopeLabel(turn, selected, turn.turnId === latestTurnId);
-                const active = scope.kind === 'turn' && scope.turnId === turn.turnId;
-                return (
-                  <div key={turn.turnId} className="managed-menu-row" role="none" data-separated={idx === 0 || undefined}>
-                    {idx === 0 ? <span role="separator" className="sr-only" /> : null}
-                    <button
-                      type="button"
-                      role="menuitemradio"
-                      aria-checked={active}
-                      onClick={() => { closeScopeMenu(true); selectScope({ kind: 'turn', turnId: turn.turnId }); }}
-                    >
-                      <span className="managed-menu-icon" aria-hidden="true"><History size={13} /></span>
-                      <span className="managed-menu-label">{info.primary}</span>
-                      <span className="managed-menu-detail">{info.meta}</span>
-                      {info.available && (info.additions > 0 || info.deletions > 0) ? (
-                        <span className="thread-git-stat">
-                          {info.additions > 0 ? <ins>+{formatNumber(info.additions)}</ins> : null}
-                          {info.deletions > 0 ? <del>−{formatNumber(info.deletions)}</del> : null}
-                        </span>
-                      ) : null}
-                      {active ? <Check className="managed-menu-check" aria-hidden="true" /> : null}
-                    </button>
-                  </div>
-                );
-              })}
-
               <div className="managed-menu-row" role="none" data-separated="true">
                 <span role="separator" className="sr-only" />
                 <button
@@ -2213,21 +2108,6 @@ export function ThreadGitPanel({
               </div>
             </div>,
             document.body,
-          )}
-
-          {topView === 'changes' && scope.kind === 'turn' && (
-            <TurnControls
-              turns={turns}
-              turnId={scope.turnId}
-              workingCopyId={selected}
-              threadId={threadId}
-              deviceId={deviceId}
-              selectedFilePath={selectedFile?.path ?? null}
-              selectedOriginalPath={activeFileEntry?.stat?.oldPath ?? null}
-              write={write}
-              canWrite={canWriteNow}
-              busy={busy || running}
-            />
           )}
 
           {topView === 'changes' && scope.kind === 'compare' && (
@@ -2535,7 +2415,7 @@ export function ThreadGitPanel({
                       />
                     ) : null}
 
-                    {listReady && fileCount === 0 && !turnSnapshotUnavailable && (
+                    {listReady && fileCount === 0 && (
                       <p className="thread-git-empty">
                         {isUncommitted && !status?.files.length ? <Check aria-hidden="true" /> : null}
                         {scopeEmpty}

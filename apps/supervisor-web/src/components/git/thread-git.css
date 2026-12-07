@@ -987,125 +987,6 @@
   cursor: pointer;
 }
 
-/* Turn controls & restore dialog */
-.thread-git-turn-controls {
-  flex: none;
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--theme-border);
-  background: var(--theme-surface);
-  font-size: 12px;
-}
-
-.thread-git-turn-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-height: 28px;
-}
-
-.thread-git-turn-totals {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 8px;
-  color: var(--theme-fg-soft);
-  font-variant-numeric: tabular-nums;
-}
-
-.thread-git-turn-note {
-  margin: 0;
-  padding: 4px 0;
-  color: var(--theme-fg-muted);
-  font-size: 12px;
-  line-height: 1.45;
-}
-
-.thread-git-undo-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-top: 6px;
-  padding: 4px 8px;
-  border: 1px solid var(--theme-border);
-  border-radius: 6px;
-  background: var(--theme-panel);
-  color: var(--theme-fg);
-}
-
-.thread-git-restore-choices {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-
-.thread-git-restore-option {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--theme-border);
-  border-radius: 8px;
-  background: var(--theme-surface);
-  cursor: pointer;
-}
-
-.thread-git-restore-option[data-checked] {
-  border-color: var(--theme-accent-solid);
-  background: color-mix(in oklch, var(--theme-accent-solid) 8%, var(--theme-surface));
-}
-
-.thread-git-restore-option input {
-  margin-top: 3px;
-  flex: none;
-}
-
-.thread-git-restore-option > span {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.thread-git-restore-option strong {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--theme-fg);
-}
-
-.thread-git-restore-option small {
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--theme-fg-muted);
-}
-
-.thread-git-restore-preview {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--theme-border);
-  border-radius: 8px;
-  background: var(--theme-panel);
-  font-size: 12px;
-}
-
-.thread-git-restore-preview-head {
-  margin: 0;
-  font-weight: 600;
-  color: var(--theme-fg-soft);
-}
-
-.thread-git-restore-files {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  max-height: 160px;
-  overflow-y: auto;
-}
-
 /* Changes workspace: narrow stacked layout (< 720px) */
 .thread-git-changes {
   display: flex;
@@ -1204,6 +1085,7 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   overscroll-behavior: contain;
 }
 
@@ -2020,6 +1902,7 @@
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   overscroll-behavior: contain;
 }
 
@@ -2352,7 +2235,6 @@
   .thread-git-find-bar input,
   .thread-git-tag,
   .thread-git-group-count,
-  .thread-git-undo-bar,
   .thread-git-all,
   .thread-git-link
 ),
@@ -2363,47 +2245,8 @@
   .thread-git-rel-path,
   .thread-git-missing-remove,
   .thread-git-branch-option,
-  .thread-git-branch-badge,
-  .thread-git-restore-option,
-  .thread-git-restore-preview,
-  .thread-git-restore-notice
+  .thread-git-branch-badge
 ) {
   border-radius: 0;
 }
 
-/* Shared RewindDialog and floating RestoreNotice styles */
-.thread-git-restore-notice {
-  position: fixed;
-  z-index: 150;
-  bottom: calc(16px + env(safe-area-inset-bottom));
-  right: 16px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: calc(100vw - 32px);
-  padding: 6px 10px;
-  border: 1px solid var(--theme-border);
-  border-radius: 8px;
-  background: var(--theme-surface);
-  color: var(--theme-fg);
-  box-shadow: var(--theme-shadow);
-  font-size: 13px;
-}
-
-.thread-git-restore-notice button {
-  min-height: 30px;
-  padding: 2px 8px;
-  border: 1px solid var(--theme-border);
-  border-radius: 6px;
-  background: var(--theme-panel);
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-}
-
-.thread-git-rewind .host-secondary-window-body > label {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 40px;
-}

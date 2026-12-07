@@ -6,6 +6,8 @@
 :root:root:theme {
   --term-font: ui-monospace, 'SF Mono', 'Cascadia Mono', 'JetBrains Mono', Menlo, Consolas, 'Liberation Mono', 'Noto Sans Mono CJK SC', 'Sarasa Mono SC', 'PingFang SC', 'Microsoft YaHei UI', monospace;
   --term-ok: #4de3a2;
+  /* The other mode's ok colour, for marks on an inverted (current) row. */
+  --term-ok-inverse: #00692c;
   --term-danger: #f08880;
   --term-warn: #ffc247;
   --term-line: #2d3330;
@@ -52,6 +54,7 @@
 }
 :root:root:theme[data-theme-effective='light'] {
   --term-ok: #00692c;
+  --term-ok-inverse: #4de3a2;
   --term-danger: #a5302a;
   --term-warn: #7f4300;
   --term-line: #b9b9b4;

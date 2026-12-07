@@ -1,3 +1,5 @@
+//! Conversation rewind (docs/git.md, "Edit from here"): removes a user turn
+//! and every later one and hands the prompt back. Files are never touched.
 use super::*;
 use anyhow::Context;
 impl Supervisor {
@@ -20,6 +22,12 @@ impl Supervisor {
         ensure!(
             queued == 0 || input["dropQueued"] == true,
             "conflict: queued prompts exist; dropQueued is required"
+        );
+        // An older client may still ask for the files; say so instead of
+        // rewinding only the conversation behind its back.
+        ensure!(
+            input["restoreFiles"] != true,
+            "unsupported_restore_files: rewinding files was removed; rewind the conversation only"
         );
         let turn = input["turnId"].as_str().context("turnId required")?;
         let detail = self.get_thread_detail(id, None).await?;
@@ -147,19 +155,7 @@ impl Supervisor {
             }
             ("handoff", None)
         };
-        let restored =
-            if input["restoreFiles"] == true {
-                Some(self.checkpoint_restore_inner(
-                id,
-                &json!({"turnId":turn,"phase":"start","workingCopyId":input["workingCopyId"]}),
-                false,
-                true,
-            )
-            .await?)
-            } else {
-                None
-            };
-        let saved=self.db.with(|c|{
+        self.db.with(|c|{
             let tx=c.unchecked_transaction()?;
             let ordinal:i64=tx.query_row("SELECT ordinal FROM thread_turns WHERE id=?1 AND thread_id=?2",params![turn,id],|r|r.get(0))?;
             // Rewind owns conversation rows only. Automation receipts, activity
@@ -180,22 +176,11 @@ impl Supervisor {
                 handoff::stage_portable_session(&tx, id, selected)?;
             }
             tx.commit()?;Ok(())
-        });
-        if let Err(error) = saved {
-            if let Some(undo) = restored.as_ref().and_then(|v| v["undoId"].as_str()) {
-                let parts: Vec<_> = undo.split(':').collect();
-                if parts.len() == 3 {
-                    self.checkpoint_restore_inner(id,&json!({"turnId":parts[0],"workingCopyId":parts[1],"phase":format!("undo-{}",parts[2])}),false,true).await.context(format!("rewind failed ({error}); could not undo file restore"))?;
-                }
-            }
-            return Err(error);
-        }
+        })?;
         if replacement.is_some() {
             self.announce_fork_load(&self.get_thread(id)?).await;
         }
         self.git_changed(id, "historyRewound");
-        Ok(
-            json!({"removedTurns":count,"prompt":prompt,"history":history,"undoId":restored.as_ref().and_then(|v|v["undoId"].as_str())}),
-        )
+        Ok(json!({"removedTurns":count,"prompt":prompt,"history":history}))
     }
 }

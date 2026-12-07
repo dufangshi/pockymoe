@@ -51,15 +51,24 @@ The database upgrade preserves the original ownership of delegate worktrees
 created by older Supervisors; selecting or adopting a checkout later does not
 grant that ownership.
 
-Git inspection, checkpoints, multi-branch commit graph and writes are described in [Git](git.md).
+Git inspection, multi-branch commit graph, rewind and writes are described in [Git](git.md).
 The UI uses consistent terms across the Git panel header and commit graph: **Repository** (`仓库`, the main checkout's directory), **Working directory** (`工作目录`, one checkout/worktree of that repository), and **Branch** (`分支`, the checked-out ref or detached HEAD).
 The Git panel's commit graph shows a collapsible worktree overview
 (**Working directories (worktrees) · N**) with the default branch shown once in
 the header as the comparison base, and each live worktree led by its directory
-name, checked-out branch, active thread(s) or "No thread", and labelled
-default-branch / upstream / uncommitted figures; choosing to view a worktree's
+name, checked-out branch, a labelled thread line and labelled default-branch /
+upstream / uncommitted figures. The viewing thread's own checkout comes first,
+badged **This thread's directory**; its thread line reads **Also working here:
+setup and 16 more** and names only the other threads, so the card never reads as
+belonging to one of them (**No other thread works here** when there is none).
+The other checkouts (ones the thread created for delegates, or only observed)
+follow under a toggle, **Other working directories · N**, open by default and
+remembered per browser; their thread line reads **Working here:** (or **No thread
+works here**). "and N more" opens the full list of those threads on hover or
+press, each one opening its thread. Choosing to view a worktree's
 changes selects that same working directory in the panel header; thread visibility follows the
-caller's existing permission checks.
+caller's existing permission checks. Which threads count as working in a
+checkout is unchanged (see [Location observations](#location-observations)).
 
 `GET /api/threads/{id}/working-context` reports each associated checkout's `repositoryPath`, `repositoryName`, `defaultBranch`, and `exists` flag. Directories that no longer exist on disk are flagged `exists: false` and owners can remove stale DB associations (without touching disk) via `POST /api/threads/{id}/git/forgetWorkingCopy`.
 
