@@ -763,8 +763,11 @@ test('Git panel workflows, scopes, action states, and themes', async ({ page, re
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(dock.getByTestId('git-quote-notice')).toContainText('Added to message');
   await page.getByTestId('workbench-close-inspector').click();
-  await expect(page.locator('.composer-quote-mark')).toBeVisible();
-  await expect(page.locator('.composer-quote-mark')).toContainText('main.rs:');
+  // The quote joins the composer's annotation stack; its excerpt names the file and lines.
+  await expect(page.locator('.composer-quote-stack-open')).toBeVisible();
+  await page.locator('.composer-quote-stack-open').click();
+  await expect(page.locator('.quote-stack-text').first()).toContainText('main.rs:');
+  await page.keyboard.press('Escape');
 
   // Reopen Git inspector to test History commit graph: worktree-led horizontal strip with
   // comparison base pill, real thread attribution / No thread, row ⋯ menu, wheel horizontal
