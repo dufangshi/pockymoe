@@ -55,11 +55,14 @@ describe('Nested ConfirmDialog above FormDialog (G2-01)', () => {
     dropTrigger.focus();
     fireEvent.click(dropTrigger);
 
-    // ConfirmDialog mounts above FormDialog with higher z-index and pointer-events: auto.
+    // confirmAsync is awaited, so it mounts in the prompt layer above every
+    // window (docs/ui-principles.md §4), with pointer-events: auto.
     const confirmDialog = await screen.findByRole('dialog', { name: 'Drop stash permanently' });
     const confirmLayer = confirmDialog.closest<HTMLElement>('[data-confirm-dialog="true"]')!;
     expect(confirmLayer).not.toBeNull();
-    expect(Number(confirmLayer.style.zIndex)).toBeGreaterThan(130);
+    const promptLayer = confirmLayer.closest<HTMLElement>('[data-prompt-layer]')!;
+    expect(promptLayer).not.toBeNull();
+    expect(Number(promptLayer.style.zIndex)).toBeGreaterThan(130);
     expect(confirmLayer.style.pointerEvents).toBe('auto');
 
     // Initial focus lands on Cancel inside ConfirmDialog (not yanked back into FormDialog).

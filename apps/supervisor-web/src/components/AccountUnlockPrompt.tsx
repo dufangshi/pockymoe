@@ -16,6 +16,7 @@ import { OWNER_READ_BLOCKED_EVENT, OWNER_UNLOCKED_EVENT, notifyOwnerUnlocked,
 import { AuthField, AuthLink, RecoveryCodeBody } from './auth/AuthUi';
 import { UnlockCauseNote } from './UnlockCauseNote';
 import { unlockCause, type UnlockCause } from '../lib/unlockCause';
+import { useSheetViewport } from '../lib/useSheetViewport';
 
 interface UnlockRequest { reason: UnlockReason; cause?: UnlockCause; resolve: (a: UnlockedAccount) => void; reject: (e: unknown) => void }
 
@@ -43,6 +44,8 @@ export function AccountUnlockPrompt() {
   const [error, setError] = useState<string>(), [busy, setBusy] = useState(false);
   const previousFocus = useRef<HTMLElement | null>(null);
   const open = !!(devices.length || request || needsConnect) && !dismissed;
+  // On phones the visible viewport: an open keyboard never covers the password field.
+  const sheet = useSheetViewport(open);
   const reset = () => { setSecret(''); setRecovery(false); setError(undefined); };
   const dismiss = () => {
     setDismissed(true); reset();
@@ -132,12 +135,16 @@ export function AccountUnlockPrompt() {
 
   const title = revoked ? 'auth.ui.removedTitle' : request && request.reason !== 'connect' ? 'auth.ui.confirmTitle' : 'auth.ui.unlockTitle';
   const description = setupPending ? 'auth.ui.setupElsewhere' : revoked ? 'auth.ui.removedBody' : oauth ? 'auth.ui.unlockBodyOAuth' : 'auth.ui.unlockBody';
-  // Share Radix's focus-scope stack with the form that requested the unlock.
+  // An action is waiting for this window, often from a busy window of its own:
+  // it is a prompt, drawn above every other window (docs/ui-principles.md §4).
+  // It shares Radix's focus-scope stack with the form that requested the unlock.
   return <Dialog open onOpenChange={next => { if (!next && !busy) dismiss(); }}>
-    <DialogContent showCloseButton={false} overlayClassName="!z-[199]"
-      className="host-dialog auth-dialog !z-[200] !max-h-[calc(100dvh-32px)] !max-w-[min(25rem,calc(100%-2rem))] space-y-5 overflow-y-auto !rounded-2xl border-[var(--theme-border)] !bg-[var(--theme-panel)] !p-6"
-      onOpenAutoFocus={event => { previousFocus.current = document.activeElement as HTMLElement | null; if (setupPending) event.preventDefault(); }}
-      onCloseAutoFocus={event => { event.preventDefault(); if (previousFocus.current?.isConnected) previousFocus.current.focus(); }}
+    <DialogContent prompt showCloseButton={false} overlayClassName="host-secondary-window-overlay"
+      className="host-dialog auth-dialog space-y-5 overflow-y-auto border-[var(--theme-border)] !bg-[var(--theme-panel)] sm:!max-h-[calc(var(--sheet-height,100dvh)-32px)] sm:!max-w-[min(25rem,calc(100%-2rem))] sm:!rounded-2xl sm:!p-6"
+      {...(sheet ? { style: sheet } : {})}
+      // Mounted again above a window that opened later: keep the first place to return to.
+      onOpenAutoFocus={event => { previousFocus.current ??= document.activeElement as HTMLElement | null; if (setupPending) event.preventDefault(); }}
+      onCloseAutoFocus={event => { event.preventDefault(); const back = previousFocus.current; previousFocus.current = null; if (back?.isConnected) back.focus(); }}
       onPointerDownOutside={event => { if (busy) event.preventDefault(); }}
       onEscapeKeyDown={event => { if (busy) event.preventDefault(); }}>
       <div className="space-y-2">

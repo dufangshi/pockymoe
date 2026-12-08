@@ -24,6 +24,7 @@ export function FormDialog({
   fullScreenOnPhone = false,
   tourHost = false,
   stacked = false,
+  prompt = false,
   testId,
 }: {
   title: string;
@@ -42,6 +43,12 @@ export function FormDialog({
   tourHost?: boolean;
   /** Opened from another form window: drawn, and dimmed, above it. */
   stacked?: boolean;
+  /**
+   * An action already running waits for this window (re-verification, grant
+   * review): it goes in the prompt layer, above every other window, including
+   * a busy confirmation that started the action (docs/ui-principles.md §4).
+   */
+  prompt?: boolean;
   testId?: string;
   children: ReactNode;
   onClose: () => void;
@@ -58,6 +65,7 @@ export function FormDialog({
     >
       <DialogContent
         ref={content}
+        prompt={prompt}
         onCloseAutoFocus={onRestoreFocus ? event => { event.preventDefault(); onRestoreFocus(); } : undefined}
         onOpenAutoFocus={event => {
           if (focusCancel) { event.preventDefault(); content.current?.querySelector<HTMLButtonElement>('[data-dialog-cancel]')?.focus(); }
