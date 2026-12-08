@@ -103,6 +103,6 @@ WebSocket 一次握手后复用分方向 AES-GCM 密钥，以单调序号构造 
 
 设备所有者可在 Devices 菜单反复复制 macOS/Linux 或 Windows 安装命令。列表和共享响应不包含 token；点击时通过所有者专用 `POST /relay/devices/:id/setup-token` 获取永久 device token（要求 10 分钟内的强验证），响应禁止缓存。网页只接受符合 `^[A-Za-z0-9_-]{16,512}$` 的 token，命令中的值含非 ASCII 或控制字符时拒绝生成。不会为复制而轮换凭据或关闭设备连接。命令还带把设备绑定到账户密钥的参数（`--web-origin`、`--account-key`），一次性注册密钥只放在环境变量 `POCKYMOE_ENROLL_SECRET` 中，不作为进程参数；安装脚本只把它交给本机 setup，Supervisor 进程不会继承。这些值由浏览器生成，relay 看不到注册密钥；复制前浏览器需要在 10 分钟内解锁过账户密钥，否则会先要求输入密码。
 
-安装凭据存于 `relay_device_setup_tokens`，使用 session secret 派生的独立 AES-256-GCM 密钥加密，设备 ID 绑定为认证数据。备份需同时保留数据库和 session secret。认证仍校验 token 哈希。
+安装凭据存于 `relay_device_setup_tokens`，使用 session secret 派生的独立 AES-256-GCM 密钥加密，设备 ID 绑定为认证数据。备份需同时保留数据库和 session secret。认证仍校验 token 哈希。有效的注册链接同样把 token 加密存于 `relay_registration_links.encrypted_token`（session secret 派生的另一把密钥，链接 ID 为认证数据），只为管理员再次复制而保留；链接被使用、撤销或过期后即清除，注册仍只校验 token 哈希（[relay admin](relay-admin.md#registration-links)）。
 
 旧安全迁移错误清空过 `relay_devices.token`。残存明文会迁移到加密存储；原设备重连时可恢复已通过认证的原凭据。若已经只剩哈希且尚未恢复，首次复制会为原设备创建可重复使用的补充凭据，原哈希保持有效，设备 ID、工作区与历史不变。显式 Replace token 会同时撤销原凭据和补充凭据。删除设备也使两者失效。

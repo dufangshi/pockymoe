@@ -1,0 +1,13 @@
+{
+  "items": [
+    { "id": "7f3c2a91-4b0e-4d8a-9a51-2c6e8d1f0b37", "createdAt": 1796659200000, "expiresAt": 1796745600000, "revokedAt": null, "username": null, "status": "available", "copyable": true },
+    { "id": "c41e9b05-8d2f-47a3-b6e0-5f1a7c3d9e28", "createdAt": 1796612400000, "expiresAt": 1796698800000, "revokedAt": null, "username": null, "status": "available", "copyable": false },
+    { "id": "2b8d6f14-a07c-4e59-8c3b-91e2f4a6d05c", "createdAt": 1796518800000, "expiresAt": 1796605200000, "revokedAt": null, "username": "linyue", "status": "used", "copyable": false },
+    { "id": "e95a0c37-1f6b-4a28-bd74-03c8e5f1a962", "createdAt": 1796432400000, "expiresAt": 1796518800000, "revokedAt": 1796440000000, "username": null, "status": "revoked", "copyable": false },
+    { "id": "58f1d2e6-3c9a-4b07-a1e5-7d0b2c8f4a13", "createdAt": 1796256000000, "expiresAt": 1796342400000, "revokedAt": null, "username": null, "status": "expired", "copyable": false }
+  ],
+  "total": 31,
+  "page": 1,
+  "pageSize": 25,
+  "counts": { "all": 31, "available": 2, "used": 17, "revoked": 4, "expired": 8 }
+}

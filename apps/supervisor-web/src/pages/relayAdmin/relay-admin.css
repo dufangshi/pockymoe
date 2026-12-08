@@ -979,6 +979,26 @@
 .admin-timeline-strip > span.is-unknown { background: repeating-linear-gradient(135deg, transparent 0 4px, color-mix(in srgb, var(--theme-fg-muted) 22%, transparent) 4px 6px); }
 .admin-timeline-axis { display: flex; justify-content: space-between; margin-top: 4px; font-size: 11.5px; color: var(--theme-fg-muted); }
 
+/* Registration links: toolbar end (search + create), the short id with its
+   unavailable mark, and the link window (the link, then Copy at the bottom). */
+.admin-toolbar-end { display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; }
+.admin-toolbar-end .relay-button-primary { white-space: nowrap; }
+.admin-list-mark > .admin-status-ok { font-size: 13px; }
+.admin-link-name { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.admin-link-name > code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; color: var(--theme-fg); }
+.admin-link-box { margin-top: 4px; padding: 12px 14px; border: 1px solid var(--theme-border-strong); border-radius: 10px; background: var(--theme-input, var(--theme-panel)); }
+.admin-link-box > code { display: block; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; line-height: 1.5; color: var(--theme-fg); overflow-wrap: anywhere; user-select: all; }
+/* The shared CopyButton, drawn as the window's main action: its title (the
+   label, then "Copied" or "Copy failed") is the visible text, so the feedback
+   stays the component's own. */
+.admin-link-copy.copy-button { display: inline-flex; align-items: center; justify-content: center; width: auto; height: auto; min-height: 40px; gap: 8px; padding: 0 16px; border-radius: 10px; background: var(--theme-accent-solid); color: var(--theme-accent-solid-fg); font-size: 14px; font-weight: 600; }
+.admin-link-copy.copy-button::after { content: attr(title); position: static; inset: auto; }
+.admin-link-copy.copy-button > .copy-button-note { display: none; }
+.admin-link-copy.copy-button[data-state='copied'] { background: var(--status-success-bg); color: var(--status-success-fg); }
+.admin-link-copy.copy-button[data-state='failed'] { background: var(--theme-danger, #e5484d); color: #fff; }
+.admin-link-copy.copy-button:disabled { opacity: 0.5; cursor: not-allowed; }
+@media (hover: hover) { .admin-link-copy.copy-button:hover:not(:disabled) { background: var(--theme-accent-solid); color: var(--theme-accent-solid-fg); filter: brightness(1.08); } }
+
 /* ── Phones ──────────────────────────────────────────────────────────── */
 @media (max-width: 767px) {
   .admin-topbar { min-height: 56px; padding: 8px 12px; padding-top: calc(8px + env(safe-area-inset-top)); gap: 8px; }
@@ -997,6 +1017,8 @@
   .admin-attention-text > b { font-size: 20px; }
   .admin-toolbar { flex-direction: column; align-items: stretch; }
   .admin-toolbar > * { min-width: 0; max-width: 100%; }
+  .admin-toolbar-end { flex-direction: column; align-items: stretch; }
+  .admin-toolbar-end .relay-button-primary { width: 100%; min-height: 42px; justify-content: center; }
   .admin-filter-bar { flex: none; flex-wrap: nowrap; overflow-x: auto; margin-right: -12px; padding: 2px 12px 2px 0; scrollbar-width: none; }
   .admin-filter-pill { flex: none; min-height: 40px; }
   .admin-table-tools { justify-content: flex-start; }
