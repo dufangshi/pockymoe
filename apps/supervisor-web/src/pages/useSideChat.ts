@@ -61,7 +61,7 @@ export function useSideChat({
   const [handoffs, setHandoffs] = useState<ReadonlySet<string>>(new Set());
   const pendingQuote = useRef<{ threadId: string; quote: PromptQuote | null } | null>(null);
   const attempt = useRef(0);
-  const lastAsk = useRef<{ selected: SideChatQuote | undefined; quickAsks: QuickExchange[] | undefined }>({ selected: undefined, quickAsks: undefined });
+  const lastAsk = useRef<{ selected: SideChatQuote | undefined; quickAsks: QuickExchange[] | undefined; created: (() => void) | undefined }>({ selected: undefined, quickAsks: undefined, created: undefined });
   const detailRef = useRef(detail);
   detailRef.current = detail;
   const latest = useRef({ showReference, hideReference, focusReference, onCreated });
@@ -84,11 +84,11 @@ export function useSideChat({
     setOpening(null);
   }, [key]);
 
-  /** A new side chat; `quickAsks` are a quick ask it continues (docs/quick-ask.md). */
-  const ask = useCallback((selected?: SideChatQuote, quickAsks?: QuickExchange[]) => {
+  /** A new side chat; `quickAsks` are a quick ask it continues (docs/quick-ask.md), and `created` runs once it exists. */
+  const ask = useCallback((selected?: SideChatQuote, quickAsks?: QuickExchange[], onMade?: () => void) => {
     const current = detailRef.current;
     if (!enabled || !threadId || !current || current.thread.id !== threadId) return;
-    lastAsk.current = { selected, quickAsks };
+    lastAsk.current = { selected, quickAsks, created: onMade };
     const quote = selected ? toPromptQuote(selected, current) : null;
     const token = ++attempt.current;
     // The split opens in the page: a menu or phone sheet that led here steps aside.
@@ -107,6 +107,7 @@ export function useSideChat({
         pendingQuote.current = { threadId: side.id, quote };
         if (created.context === 'handoff' && created.turns > 0) setHandoffs(previous => new Set(previous).add(side.id));
         setOpening(null);
+        onMade?.();
         latest.current.onCreated?.(side);
         latest.current.showReference(side.id);
       })
@@ -116,7 +117,7 @@ export function useSideChat({
       });
   }, [enabled, threadId, key, device, deviceId]);
 
-  const retry = useCallback(() => ask(lastAsk.current.selected, lastAsk.current.quickAsks), [ask]);
+  const retry = useCallback(() => ask(lastAsk.current.selected, lastAsk.current.quickAsks, lastAsk.current.created), [ask]);
   const cancel = useCallback(() => {
     attempt.current += 1;
     setOpening(null);

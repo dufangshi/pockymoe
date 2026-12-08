@@ -88,8 +88,10 @@ import type {
   ThreadForkResultDto,
   SideChatCreatedDto,
   SideChatInput,
-  QuickAskInput,
-  QuickAskResultDto,
+  QuickAskConversationDto,
+  QuickAskExchangeDto,
+  QuickAskListDto,
+  QuickAskQuestionInput,
   ThreadForkTurnOptionDto,
   WorkspaceFileDto,
   ThreadShellStateDto,
@@ -2150,12 +2152,47 @@ export function createSideChat(id: string, input: SideChatInput = {}, deviceId?:
   });
 }
 
-/** One side question answered from the thread's context, outside it (docs/quick-ask.md). */
-export function quickAsk(id: string, input: QuickAskInput, deviceId?: string | null) {
-  return deviceRequest<QuickAskResultDto>(deviceId, `api/threads/${id}/quick-ask`, {
+/** The owner's Ask aside conversations beside a thread (docs/quick-ask.md). */
+export function fetchQuickAsks(id: string, deviceId?: string | null) {
+  return deviceRequest<QuickAskListDto>(deviceId, `api/threads/${id}/quick-asks`, { cache: 'no-store' });
+}
+
+/** A new conversation, asking its first question when given; the answer streams as `thread.quickAsk.*` events. */
+export function createQuickAskConversation(id: string, input: { title?: string; ask?: QuickAskQuestionInput }, deviceId?: string | null) {
+  return deviceRequest<QuickAskConversationDto>(deviceId, `api/threads/${id}/quick-asks`, {
     method: 'POST',
     body: JSON.stringify(input),
   });
+}
+
+export function askQuick(id: string, conversationId: string, input: QuickAskQuestionInput, deviceId?: string | null) {
+  return deviceRequest<QuickAskExchangeDto>(deviceId, `api/threads/${id}/quick-asks/${conversationId}/ask`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function renameQuickAskConversation(id: string, conversationId: string, title: string | null, deviceId?: string | null) {
+  return deviceRequest<QuickAskConversationDto>(deviceId, `api/threads/${id}/quick-asks/${conversationId}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ title }),
+  });
+}
+
+export function deleteQuickAskConversation(id: string, conversationId: string, deviceId?: string | null) {
+  return deviceRequest<void>(deviceId, `api/threads/${id}/quick-asks/${conversationId}`, { method: 'DELETE' });
+}
+
+export function clearQuickAsks(id: string, deviceId?: string | null) {
+  return deviceRequest<void>(deviceId, `api/threads/${id}/quick-asks`, { method: 'DELETE' });
+}
+
+export function stopQuickAsk(id: string, conversationId: string, exchangeId: string, deviceId?: string | null) {
+  return deviceRequest<void>(deviceId, `api/threads/${id}/quick-asks/${conversationId}/exchanges/${exchangeId}/stop`, { method: 'POST' });
+}
+
+export function retryQuickAsk(id: string, conversationId: string, exchangeId: string, deviceId?: string | null) {
+  return deviceRequest<QuickAskExchangeDto>(deviceId, `api/threads/${id}/quick-asks/${conversationId}/exchanges/${exchangeId}/retry`, { method: 'POST' });
 }
 
 export function fetchThreadSkills(id: string) {

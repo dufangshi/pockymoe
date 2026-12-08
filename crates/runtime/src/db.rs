@@ -464,6 +464,46 @@ const RUNTIME_MIGRATIONS: &[Migration] = &[
         // table and queues the one-time background cleanup of their refs.
         apply: crate::worktrees::legacy_checkpoints::migrate_drop,
     },
+    Migration {
+        version: 40,
+        name: "quick_ask_conversations",
+        // Additive only (docs/quick-ask.md): the owner's quick asks beside a
+        // thread, kept until cleared. Not part of the thread's history,
+        // search or context; deleting the thread deletes them.
+        apply: |conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS quick_ask_conversations (
+                   id TEXT PRIMARY KEY,
+                   thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+                   title TEXT,
+                   created_at TEXT NOT NULL,
+                   updated_at TEXT NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS quick_ask_conversations_thread_idx
+                   ON quick_ask_conversations(thread_id, created_at);
+                 CREATE TABLE IF NOT EXISTS quick_ask_exchanges (
+                   id TEXT PRIMARY KEY,
+                   conversation_id TEXT NOT NULL
+                     REFERENCES quick_ask_conversations(id) ON DELETE CASCADE,
+                   seq INTEGER NOT NULL,
+                   text TEXT NOT NULL,
+                   quote TEXT,
+                   question TEXT NOT NULL,
+                   answer TEXT NOT NULL DEFAULT '',
+                   status TEXT NOT NULL
+                     CHECK (status IN ('answering', 'answered', 'failed', 'stopped')),
+                   error TEXT,
+                   error_class TEXT,
+                   meta TEXT,
+                   created_at TEXT NOT NULL,
+                   finished_at TEXT
+                 );
+                 CREATE INDEX IF NOT EXISTS quick_ask_exchanges_conversation_idx
+                   ON quick_ask_exchanges(conversation_id, seq);",
+            )?;
+            Ok(())
+        },
+    },
 ];
 
 /// The Node Supervisor's migrations, in the order its migrator applied them

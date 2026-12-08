@@ -37,13 +37,15 @@ function viewportBox() {
  * the visible viewport, the shared menu keyboard, and the same menu from a right
  * click or a long press on the object's row (`useManagedObjectMenu`).
  */
-export function ManagedObjectMenu({ name, items, ref, className = '', trigger: custom }: {
+export function ManagedObjectMenu({ name, items, ref, className = '', menuClassName = '', trigger: custom }: {
   /** The object's name, for the trigger's and the menu's accessible names. */
   name: string;
   items: readonly ManagedAction[];
   ref?: Ref<ManagedObjectMenuHandle>;
   /** The trigger's look where it sits (a card's small key, a row's icon button). */
   className?: string;
+  /** The menu's own class where it opens over a floating window (the quick ask panel). */
+  menuClassName?: string;
   /** A trigger that shows what it switches (the device switcher) instead of ⋯; the menu opens under its start edge. */
   trigger?: { content: ReactNode; label: string; menuLabel: string } | undefined;
 }) {
@@ -107,7 +109,7 @@ export function ManagedObjectMenu({ name, items, ref, className = '', trigger: c
       onKeyDown={event => { if (!open && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) { event.preventDefault(); openFromTrigger(); } }}>
       {custom ? custom.content : <Ellipsis data-icon="more" aria-hidden="true" />}
     </button>
-    {position && createPortal(<div ref={menu} className="managed-menu" role="menu" aria-label={custom?.menuLabel ?? translate('devices.actionsFor', { value1: name })} data-theme-effective={document.documentElement.dataset.themeEffective} style={position}>
+    {position && createPortal(<div ref={menu} className={`managed-menu ${menuClassName}`.trim()} role="menu" aria-label={custom?.menuLabel ?? translate('devices.actionsFor', { value1: name })} data-theme-effective={document.documentElement.dataset.themeEffective} style={position}>
       {items.map(item => <div key={item.id} className="managed-menu-row" role="none" data-separated={item.separator || undefined}>
         {item.separator ? <span role="separator" className="sr-only" /> : null}
         <button type="button" role={item.checked === undefined ? 'menuitem' : 'menuitemradio'} aria-checked={item.checked} disabled={item.disabled} data-tone={item.tone} data-action={item.id} onClick={() => { close(true); item.onSelect(); }}>

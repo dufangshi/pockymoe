@@ -421,9 +421,66 @@ pub struct QuickAnswer {
     pub answer: String,
     /// How the harness was asked, e.g. `claude-fork-no-persistence`.
     pub method: String,
+    /// The model that answered, where the harness reports it (Claude names
+    /// the full model behind an alias such as `opus`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub usage: QuickUsage,
     /// Tool calls the harness tried and was refused.
     pub refused_tools: u32,
+}
+
+/// Where a quick ask stands while it runs (docs/quick-ask.md): the harness
+/// is being started, it has sent the question to the model, or the answer is
+/// being written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickPhase {
+    Starting,
+    Thinking,
+    Writing,
+}
+
+impl QuickPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Thinking => "thinking",
+            Self::Writing => "writing",
+        }
+    }
+}
+
+/// What a running quick ask reports as it goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickProgress {
+    Phase(QuickPhase),
+    /// A piece of the answer's text, in order. The final answer replaces
+    /// what was streamed.
+    Text(String),
+}
+
+/// The channel a harness streams a quick ask on, and the person's Stop.
+#[derive(Clone)]
+pub struct QuickStream {
+    progress: tokio::sync::mpsc::UnboundedSender<QuickProgress>,
+    pub cancel: tokio_util::sync::CancellationToken,
+}
+
+impl QuickStream {
+    pub fn new(
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> (Self, tokio::sync::mpsc::UnboundedReceiver<QuickProgress>) {
+        let (progress, receiver) = tokio::sync::mpsc::unbounded_channel();
+        (Self { progress, cancel }, receiver)
+    }
+    pub fn phase(&self, phase: QuickPhase) {
+        let _ = self.progress.send(QuickProgress::Phase(phase));
+    }
+    pub fn text(&self, text: &str) {
+        if !text.is_empty() {
+            let _ = self.progress.send(QuickProgress::Text(text.to_owned()));
+        }
+    }
 }
 
 /// Token usage summed over the quick ask's model requests. `input_tokens`
@@ -640,13 +697,16 @@ pub trait AgentRuntime: Send + Sync {
     /// Answers `prompt` (the wrapped question, `crate::quick_ask::prompt`)
     /// once from the session's current context, without tools and without
     /// changing the session, while it may be running a turn
-    /// (docs/quick-ask.md). Offered where `controls.quickAsk` says so.
+    /// (docs/quick-ask.md). Offered where `controls.quickAsk` says so. The
+    /// answer streams on `stream` where the harness can, and `stream.cancel`
+    /// stops it.
     async fn quick_ask(
         &self,
         _session_id: &str,
         _cwd: &str,
         _settings: SessionSettings,
         _prompt: &str,
+        _stream: QuickStream,
     ) -> Result<QuickAnswer> {
         anyhow::bail!("unsupported_quick_ask")
     }

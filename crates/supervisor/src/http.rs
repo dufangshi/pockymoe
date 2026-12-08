@@ -568,6 +568,28 @@ pub(crate) fn router_with_treer(state: AppState, hub: Option<Arc<crate::treer::H
             get(thread_side_chats).post(create_thread_side_chat),
         )
         .route("/api/threads/{id}/quick-ask", post(thread_quick_ask))
+        .route(
+            "/api/threads/{id}/quick-asks",
+            get(thread_quick_asks)
+                .post(thread_quick_ask_create)
+                .delete(thread_quick_asks_clear),
+        )
+        .route(
+            "/api/threads/{id}/quick-asks/{conversation}",
+            patch(thread_quick_ask_rename).delete(thread_quick_ask_delete),
+        )
+        .route(
+            "/api/threads/{id}/quick-asks/{conversation}/ask",
+            post(thread_quick_ask_ask),
+        )
+        .route(
+            "/api/threads/{id}/quick-asks/{conversation}/exchanges/{exchange}/stop",
+            post(thread_quick_ask_stop),
+        )
+        .route(
+            "/api/threads/{id}/quick-asks/{conversation}/exchanges/{exchange}/retry",
+            post(thread_quick_ask_retry),
+        )
         .route("/api/threads/{id}/compact", post(thread_compact))
         .route(
             "/api/threads/{id}/goal",
@@ -2839,6 +2861,93 @@ async fn thread_quick_ask(
 ) -> Result<Json<Value>, ApiErr> {
     let answer = state.quick_ask(&id, input).await.map_err(map_err)?;
     Ok(Json(serde_json::to_value(answer).unwrap()))
+}
+
+/// The owner's quick ask conversations beside a thread (docs/quick-ask.md).
+/// Owner only (`grants::owner_only`), like every route below.
+async fn thread_quick_asks(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiErr> {
+    let list = state.list_quick_asks(&id).map_err(map_err)?;
+    Ok(Json(serde_json::to_value(list).unwrap()))
+}
+
+async fn thread_quick_ask_create(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    body: Option<Json<pockymoe_runtime::service::QuickAskConversationInput>>,
+) -> Result<Json<Value>, ApiErr> {
+    let input = body.map(|Json(input)| input).unwrap_or_default();
+    let created = state
+        .create_quick_ask_conversation(&id, input)
+        .map_err(map_err)?;
+    Ok(Json(serde_json::to_value(created).unwrap()))
+}
+
+async fn thread_quick_asks_clear(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, ApiErr> {
+    state.delete_quick_asks(&id, None).map_err(map_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(serde::Deserialize)]
+struct QuickAskRename {
+    title: Option<String>,
+}
+
+async fn thread_quick_ask_rename(
+    Path((id, conversation)): Path<(String, String)>,
+    State(state): State<AppState>,
+    Json(input): Json<QuickAskRename>,
+) -> Result<Json<Value>, ApiErr> {
+    let renamed = state
+        .rename_quick_ask_conversation(&id, &conversation, input.title.as_deref())
+        .map_err(map_err)?;
+    Ok(Json(serde_json::to_value(renamed).unwrap()))
+}
+
+async fn thread_quick_ask_delete(
+    Path((id, conversation)): Path<(String, String)>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, ApiErr> {
+    state
+        .delete_quick_asks(&id, Some(&conversation))
+        .map_err(map_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn thread_quick_ask_ask(
+    Path((id, conversation)): Path<(String, String)>,
+    State(state): State<AppState>,
+    Json(input): Json<pockymoe_runtime::service::QuickAskQuestion>,
+) -> Result<Json<Value>, ApiErr> {
+    let exchange = state
+        .ask_quick(&id, &conversation, input)
+        .map_err(map_err)?;
+    Ok(Json(serde_json::to_value(exchange).unwrap()))
+}
+
+async fn thread_quick_ask_stop(
+    Path((id, conversation, exchange)): Path<(String, String, String)>,
+    State(state): State<AppState>,
+) -> Result<StatusCode, ApiErr> {
+    state
+        .stop_quick_ask(&id, &conversation, &exchange)
+        .map_err(map_err)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn thread_quick_ask_retry(
+    Path((id, conversation, exchange)): Path<(String, String, String)>,
+    State(state): State<AppState>,
+) -> Result<Json<Value>, ApiErr> {
+    let exchange = state
+        .retry_quick_ask(&id, &conversation, &exchange)
+        .map_err(map_err)?;
+    Ok(Json(serde_json::to_value(exchange).unwrap()))
 }
 
 async fn thread_fork_turns(

@@ -39,7 +39,14 @@ struct Session {
 }
 impl Session {
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        let response = self.process.request(method, params);
+        self.wait(method, self.process.request(method, params))
+            .await
+    }
+    async fn wait(
+        &self,
+        method: &str,
+        response: impl std::future::Future<Output = Result<Value>>,
+    ) -> Result<Value> {
         tokio::pin!(response);
         // A live turn can read notifications for us. If it ends before the
         // response arrives, take over the receiver when it releases the lock.
@@ -258,8 +265,9 @@ impl AgentRuntime for CodexRuntime {
         _cwd: &str,
         _settings: SessionSettings,
         prompt: &str,
+        stream: crate::actor::QuickStream,
     ) -> Result<crate::actor::QuickAnswer> {
-        self.quick_ask_sample(session_id, prompt).await
+        self.quick_ask_sample(session_id, prompt, stream).await
     }
     fn configure_context_inspection(&self, state: Arc<crate::context_inspection::InspectionState>) {
         *self.inspection.write().unwrap() = Some(state);
@@ -294,6 +302,7 @@ impl AgentRuntime for CodexRuntime {
         let available = crate::acp::command_available(&command);
         let mut caps = self.negotiated_caps(Some("codex"));
         caps.controls.quick_ask = available && self.sample_supported(&command).await;
+        caps.controls.quick_ask_conversations = caps.controls.quick_ask;
         Ok(AgentCapabilitySnapshotDto {
             provider: self.provider,
             agent_id: "codex".into(),

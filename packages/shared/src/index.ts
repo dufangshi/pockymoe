@@ -681,6 +681,8 @@ export interface AgentProviderCapabilitiesDto {
     liveModelSwitch?: boolean;
     /** A side question is answered once from the thread's context, outside it (`POST /api/threads/:id/quick-ask`, docs/quick-ask.md). */
     quickAsk?: boolean;
+    /** Quick asks are kept per thread in conversations and stream (`/api/threads/:id/quick-asks`); older Supervisors lack it. */
+    quickAskConversations?: boolean;
   };
   management: {
     models: boolean;
@@ -2061,6 +2063,72 @@ export interface QuickAskInput {
   history?: QuickExchange[];
 }
 
+/** What answered a quick ask and what it cost (docs/quick-ask.md), shown in each answer's footer. */
+export interface QuickAskMetaDto {
+  /** The harness: `claude`, `codex`, `deepseek`, `acp:claude`, ... */
+  harness?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  /** The saved upstream connection that served the model; none is the harness's own account. */
+  upstream?: string | null;
+  method?: string | null;
+  usage?: { requests: number; inputTokens: number; cachedInputTokens: number; cacheWriteInputTokens: number; outputTokens: number } | null;
+  refusedTools: number;
+  parentRunning: boolean;
+  seconds?: number | null;
+  readySeconds?: number | null;
+  firstTextSeconds?: number | null;
+}
+
+export type QuickAskStatusDto = 'answering' | 'answered' | 'failed' | 'stopped';
+export type QuickAskPhaseDto = 'starting' | 'thinking' | 'writing';
+
+/** One question and its answer in a quick ask conversation. */
+export interface QuickAskExchangeDto {
+  id: string;
+  conversationId: string;
+  seq: number;
+  /** What the person typed. */
+  text: string;
+  /** The passage asked about (a `PromptQuote`), for display. */
+  quote?: unknown;
+  /** The question as sent: the quote and the text. */
+  question: string;
+  /** The answer so far while answering, then the whole answer. */
+  answer: string;
+  status: QuickAskStatusDto;
+  /** While answering. */
+  phase?: QuickAskPhaseDto;
+  /** While answering: the last `thread.quickAsk.delta` sequence included in `answer`. */
+  streamSeq?: number;
+  error?: string;
+  /** `model`, `timeout`, `stopped`, `interrupted`, `unsupported`, `start`, `harness_exited`, `no_request`, `other`. */
+  errorClass?: string;
+  meta: QuickAskMetaDto;
+  createdAt: string;
+  finishedAt?: string;
+}
+
+export interface QuickAskConversationDto {
+  id: string;
+  title: string | null;
+  createdAt: string;
+  updatedAt: string;
+  exchanges: QuickAskExchangeDto[];
+}
+
+/** `GET /api/threads/:id/quick-asks`: the owner's quick ask conversations beside the thread, oldest first. */
+export interface QuickAskListDto {
+  conversations: QuickAskConversationDto[];
+}
+
+/** A question for `POST /api/threads/:id/quick-asks/:conversation/ask`. */
+export interface QuickAskQuestionInput {
+  text: string;
+  question?: string;
+  quote?: unknown;
+}
+
 export interface QuickAskResultDto {
   answer: string;
   /** How the harness was asked: `claude-fork-no-persistence`, `codex-thread-sample`, `dsh-fork`. */
@@ -2334,6 +2402,19 @@ export interface ThreadEventPayloadMap {
     error: string | null;
   };
   'thread.persistence.failed': { message: string };
+  'thread.quickAsk.updated': {
+    /** The owner's quick asks beside the thread changed (docs/quick-ask.md). `exchange` carries one exchange; other reasons mean read the list again. */
+    reason: 'exchange' | 'conversation' | 'removed' | 'cleared';
+    conversationId?: string | null;
+    exchange?: QuickAskExchangeDto;
+  };
+  'thread.quickAsk.delta': {
+    /** A piece of an answer being written, in `seq` order per exchange. */
+    conversationId: string;
+    exchangeId: string;
+    seq: number;
+    delta: string;
+  };
   'thread.turn.failed': {
     turnId: string;
     error: string | null;
