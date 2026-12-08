@@ -34,6 +34,7 @@ export type ApiErrorCode =
   | 'goal_feature_disabled'
   | 'internal_error'
   | 'invalid_invite_code'
+  | 'invalid_registration_link'
   | 'service_unavailable'
   | 'share_pending'
   | 'share_invitation_pending';

@@ -4408,3 +4408,42 @@ async fn legacy_oauth_identity_without_auth_profile_also_adds_a_login_key() {
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn password_registration_link_survives_conflict_and_cannot_be_reused() {
+    let f = Fixture::new("password-registration-link").await;
+    {
+        let conn = f.state.store.conn.lock().await;
+        set_relay_setting(&conn, "registrationEnabled", "false").unwrap();
+        set_relay_setting(&conn, "registrationApprovalRequired", "true").unwrap();
+        set_relay_setting(&conn, "registrationPassword", "configured-code").unwrap();
+        conn.execute(
+            "INSERT INTO relay_registration_links (id, token_hash, created_at, expires_at)
+             VALUES ('link', ?1, unixepoch(), unixepoch()+60)",
+            [security::token_hash("test-password-link")],
+        )
+        .unwrap();
+    }
+    let id = "b45aed3e-2f46-4b9c-93c1-e6f9d80c51e4";
+    let payload = |email: &str, username: &str, link: &str| {
+        json!({"userId":id,"username":username,"email":email,"authKey":auth_key(),
+            "recoveryAuthKey":recovery_key(),"vault":test_vault(id,1),"registrationLink":link})
+    };
+    let path = "/relay/auth/register";
+    let (status, _) = f
+        .json(
+            Method::POST,
+            path,
+            None,
+            payload("admin@example.test", "admin", "test-password-link"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let input = payload("invited@example.test", "invited", "test-password-link");
+    let (status, output) = f.json(Method::POST, path, None, input.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{output}");
+    assert_eq!(output["session"]["user"]["role"], "user");
+    let (status, output) = f.json(Method::POST, path, None, input).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(output["code"], "invalid_registration_link");
+}

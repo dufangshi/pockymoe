@@ -27,6 +27,7 @@ mod presence;
 mod preview;
 mod project_peer;
 mod public_links;
+mod registration_link;
 mod route_acl;
 mod sandbox_offers;
 mod sandboxes;
@@ -214,10 +215,7 @@ pub async fn serve() -> Result<()> {
             }],
         )?;
         if let Some(password) = registration_password.as_ref() {
-            conn.execute(
-                "INSERT OR IGNORE INTO relay_settings(key,value) VALUES ('registrationPassword',?1)",
-                params![password],
-            )?;
+            seed_registration_password(&conn, password)?;
         }
     }
     let oauth = OAuthConfig::from_env()?;
@@ -580,6 +578,28 @@ fn relay_setting(conn: &Connection, key: &str) -> Option<String> {
     .optional()
     .ok()
     .flatten()
+    .filter(|value: &String| key != "registrationPassword" || !value.is_empty())
+}
+
+fn seed_registration_password(conn: &Connection, password: &str) -> rusqlite::Result<()> {
+    // An empty stored value is an explicit opt-out which persists across restarts.
+    conn.execute(
+        "INSERT OR IGNORE INTO relay_settings(key,value) VALUES ('registrationPassword',?1)",
+        [password],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn registration_password_remains_disabled_after_environment_seed() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch("CREATE TABLE relay_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);")
+        .unwrap();
+    seed_registration_password(&conn, "invite-from-env").unwrap();
+    assert!(relay_setting(&conn, "registrationPassword").is_some());
+    set_relay_setting(&conn, "registrationPassword", "").unwrap();
+    seed_registration_password(&conn, "updated-env").unwrap();
+    assert_eq!(relay_setting(&conn, "registrationPassword"), None);
 }
 
 fn registration_settings(conn: &Connection, oauth: &OAuthConfig) -> Value {
@@ -860,6 +880,7 @@ struct RegisterInput {
     recovery_auth_key: String,
     vault: Value,
     registration_password: Option<String>,
+    registration_link: Option<String>,
 }
 
 async fn register(State(state): State<Arc<AppState>>, Json(body): Json<RegisterInput>) -> Response {
@@ -894,6 +915,15 @@ async fn register(State(state): State<Arc<AppState>>, Json(body): Json<RegisterI
         )
             .into_response();
     }
+    let link_hash = body.registration_link.as_deref().map(security::token_hash);
+    if let Some(hash) = &link_hash {
+        let conn = state.store.conn.lock().await;
+        match registration_link::available(&conn, hash) {
+            Ok(true) => {}
+            Ok(false) => return registration_link::invalid(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
     let Ok(password_work) = ANONYMOUS_PASSWORD_WORK.acquire().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
@@ -908,7 +938,9 @@ async fn register(State(state): State<Arc<AppState>>, Json(body): Json<RegisterI
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
     let conn = state.store.conn.lock().await;
-    if relay_setting(&conn, "registrationEnabled").as_deref() == Some("false") {
+    if link_hash.is_none()
+        && relay_setting(&conn, "registrationEnabled").as_deref() == Some("false")
+    {
         return (
             StatusCode::FORBIDDEN,
             Json(ApiError::new(
@@ -918,7 +950,9 @@ async fn register(State(state): State<Arc<AppState>>, Json(body): Json<RegisterI
         )
             .into_response();
     }
-    if let Some(expected) = relay_setting(&conn, "registrationPassword") {
+    if let Some(expected) =
+        relay_setting(&conn, "registrationPassword").filter(|_| link_hash.is_none())
+    {
         if body.registration_password.as_deref().unwrap_or_default() != expected {
             return (
                 StatusCode::FORBIDDEN,
@@ -942,7 +976,16 @@ async fn register(State(state): State<Arc<AppState>>, Json(body): Json<RegisterI
     let Ok(tx) = conn.unchecked_transaction() else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
-    if relay_setting(&tx, "registrationApprovalRequired").as_deref() == Some("true") {
+    if let Some(hash) = &link_hash {
+        match registration_link::consume(&tx, hash, &username) {
+            Ok(true) => {}
+            Ok(false) => return registration_link::invalid(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
+    if link_hash.is_none()
+        && relay_setting(&tx, "registrationApprovalRequired").as_deref() == Some("true")
+    {
         let result = (|| -> Result<Value> {
             let request = insert_pending_registration(
                 &tx,
@@ -1439,6 +1482,7 @@ async fn oauth_start(
 #[serde(rename_all = "camelCase")]
 struct OAuthStartInput {
     invite_code: Option<String>,
+    registration_link: Option<String>,
 }
 
 /// The Web's "Create account with Google/GitHub": the invite code stays on the
@@ -1464,6 +1508,21 @@ async fn oauth_start_with_invite(
             }
         }
     };
+    if let Some(token) = input.registration_link {
+        let hash = security::token_hash(&token);
+        {
+            let conn = state.store.conn.lock().await;
+            match registration_link::available(&conn, &hash) {
+                Ok(true) => {}
+                Ok(false) => return registration_link::invalid(),
+                Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            }
+        }
+        // Shared codes are hex digests. The prefix scopes this challenge to a
+        // single-use registration link without changing the OAuth state table.
+        let registered_link = format!("link:{hash}");
+        return oauth_start_json(&state, &headers, &provider, Some(&registered_link)).await;
+    }
     let code = input
         .invite_code
         .as_deref()
@@ -1483,7 +1542,16 @@ async fn oauth_start_with_invite(
         }
     }
     let invite = code.map(invite_hash);
-    match begin_oauth(&state, &headers, &provider, invite.as_deref()).await {
+    oauth_start_json(&state, &headers, &provider, invite.as_deref()).await
+}
+
+async fn oauth_start_json(
+    state: &AppState,
+    headers: &HeaderMap,
+    provider: &str,
+    invite: Option<&str>,
+) -> Response {
+    match begin_oauth(state, headers, provider, invite).await {
         Ok((url, cookie)) => {
             let mut response = Json(json!({ "url": url })).into_response();
             response.headers_mut().append(header::SET_COOKIE, cookie);
@@ -1785,7 +1853,9 @@ fn authenticate_external_identity(
         );
         return Ok(OAuthOutcome::Login(token));
     }
-    let approval = relay_setting(conn, "registrationApprovalRequired").as_deref() == Some("true");
+    let link_hash = invite_hash.and_then(|hash| hash.strip_prefix("link:"));
+    let approval = link_hash.is_none()
+        && relay_setting(conn, "registrationApprovalRequired").as_deref() == Some("true");
     // The newest request of this identity: a waiting one is told so whatever
     // the settings are now; a rejected one stands while approval is required.
     let requested: Option<String> = conn
@@ -1813,13 +1883,16 @@ fn authenticate_external_identity(
         }
         _ => {}
     }
-    if relay_setting(conn, "registrationEnabled").as_deref() == Some("false") {
+    if link_hash.is_none() && relay_setting(conn, "registrationEnabled").as_deref() == Some("false")
+    {
         return Err(OAuthRefusal::new(
             "registration_closed",
             "Registration is currently disabled.",
         ));
     }
-    if let Some(expected) = relay_setting(conn, "registrationPassword") {
+    if let Some(expected) =
+        relay_setting(conn, "registrationPassword").filter(|_| link_hash.is_none())
+    {
         if invite_hash.is_none() {
             return Err(OAuthRefusal::new("invite_required", OAUTH_INVITE_REQUIRED));
         }
@@ -1882,6 +1955,14 @@ fn authenticate_external_identity(
     let now = now_rfc3339();
     let creation = || OAuthRefusal::failed("OAuth account creation failed.");
     let tx = conn.unchecked_transaction().map_err(|_| creation())?;
+    if let Some(hash) = link_hash {
+        if !registration_link::consume(&tx, hash, &username).map_err(|_| creation())? {
+            return Err(OAuthRefusal::new(
+                "invalid_registration_link",
+                "This registration link has expired or already been used.",
+            ));
+        }
+    }
     tx.execute(
         "INSERT INTO relay_users
          (id,email,username,password_hash,password_salt,role,enabled,last_seen_at,created_at)

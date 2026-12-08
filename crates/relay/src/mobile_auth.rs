@@ -39,6 +39,7 @@ struct Prepare {
     provider: String,
     proof_hash: String,
     invite_code: Option<String>,
+    registration_link: Option<String>,
 }
 async fn prepare(
     State(state): State<Arc<AppState>>,
@@ -65,15 +66,24 @@ async fn prepare(
     let conn = state.store.conn.lock().await;
     let now = chrono::Utc::now().timestamp_millis();
     let id = Uuid::new_v4().to_string();
+    let link = input.registration_link.as_deref().map(security::token_hash);
+    let valid_link = match link.as_deref() {
+        Some(hash) => match registration_link::available(&conn, hash) {
+            Ok(valid) => valid,
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        },
+        None => false,
+    };
     let invite = input.invite_code.as_deref().map(invite_hash);
     let configured_invite = relay_setting(&conn, "registrationPassword");
     let invalid_invite = match (invite.as_deref(), configured_invite.as_deref()) {
         (Some(supplied), Some(expected)) => !invite_code_matches(Some(supplied), expected),
         _ => false,
     };
-    let protected = configured_invite
-        .as_deref()
-        .is_some_and(|expected| invite_code_matches(invite.as_deref(), expected))
+    let protected = valid_link
+        || configured_invite
+            .as_deref()
+            .is_some_and(|expected| invite_code_matches(invite.as_deref(), expected))
         || authenticated_user(
             &conn,
             &state.store.session_secret,
@@ -108,6 +118,10 @@ async fn prepare(
     if provider.is_none() || !valid_proof || invalid_invite {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    if link.is_some() && !valid_link {
+        return registration_link::invalid();
+    }
+    let invite = link.map(|hash| format!("link:{hash}")).or(invite);
     let result = (|| -> Result<()> {
         conn.execute("DELETE FROM relay_mobile_oauth WHERE expires_at<=?1", [now])?;
         let count: i64 =
@@ -350,6 +364,7 @@ mod tests {
             provider: "google".into(),
             proof_hash: security::token_hash(&"ab".repeat(32)),
             invite_code: None,
+            registration_link: None,
         }
     }
     #[tokio::test]

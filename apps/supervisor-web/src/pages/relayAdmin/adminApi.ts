@@ -52,7 +52,18 @@ function admin<T>(path: string, init?: RequestInit) {
 
 const id = encodeURIComponent;
 
+export type RegistrationLink = {
+  id: string;
+  createdAt: number;
+  expiresAt: number;
+  username: string | null;
+  status: 'available' | 'used' | 'expired' | 'revoked';
+};
+
 export const adminApi = {
+  registrationLinks: () => admin<{ items: RegistrationLink[] }>('registration-links'),
+  createRegistrationLink: () => admin<{ token: string; id: string }>('registration-links', { method: 'POST' }),
+  revokeRegistrationLink: (linkId: string) => admin<void>(`registration-links/${id(linkId)}`, { method: 'DELETE' }),
   overview: (window: WindowParams) => admin<AdminOverview>(`overview${query(window)}`),
   attention: () => admin<AdminAttention>('attention'),
   search: (q: string) => admin<AdminSearchResult>(`search${query({ q })}`),
