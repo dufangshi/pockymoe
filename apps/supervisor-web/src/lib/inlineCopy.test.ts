@@ -15,7 +15,7 @@ import { describe, expect, it } from 'vitest';
 const SRC = join(__dirname, '..');
 
 /** Web catalogue modules: `[zh-CN, en]` pairs looked up by key. */
-const CATALOGUES = ['lib/gitI18n.ts', 'lib/worktreeI18n.ts', 'lib/environmentI18n.ts', 'components/git/pr/text.ts', 'components/git/pr/review/reviewText.ts'];
+const CATALOGUES = ['lib/gitI18n.ts', 'lib/registrationLinkI18n.ts', 'lib/worktreeI18n.ts', 'lib/environmentI18n.ts', 'components/git/pr/text.ts', 'components/git/pr/review/reviewText.ts'];
 
 /** Files allowed to hold a Chinese literal, each with its reason. */
 const CHINESE_ALLOWED: Record<string, string> = {

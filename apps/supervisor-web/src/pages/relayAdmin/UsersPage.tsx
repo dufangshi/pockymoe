@@ -25,7 +25,8 @@ import {
   resetRelayAdminUserPassword,
   setRelayUserEnabled,
 } from '../../lib/api';
-import { RegistrationLinks, registrationLinksLabel } from './RegistrationLinks';
+import { registrationLinkText } from '../../lib/registrationLinkI18n';
+import { RegistrationLinks } from './RegistrationLinks';
 import { adminApi } from './adminApi';
 import { BarList, ChartCard } from './charts';
 import { formatCount, formatDate, formatDateTime, formatDuration, formatRelative } from './format';
@@ -82,7 +83,7 @@ export function UsersPage(props: AdminPageProps) {
               ? { count: props.attention.pendingRegistrations, attention: translate('admin.pendingRegistrationsShort') }
               : {}),
           },
-          { key: 'links', label: registrationLinksLabel(), icon: <UserPlus aria-hidden className="h-4 w-4" /> },
+          { key: 'links', label: registrationLinkText('title'), icon: <UserPlus aria-hidden className="h-4 w-4" /> },
           { key: 'methods', label: translate('admin.loginMethods'), icon: <Fingerprint aria-hidden className="h-4 w-4" /> },
         ]}
         value={tab}

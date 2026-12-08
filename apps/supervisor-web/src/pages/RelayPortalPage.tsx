@@ -1,6 +1,6 @@
 import { devicesHref } from '../lib/devicesRoute';
 import { openOAuth } from '../mobile/auth';
-import { getLocale, translate, useI18n } from '@pockymoe/thread-ui/i18n';
+import { translate, useI18n } from '@pockymoe/thread-ui/i18n';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 
@@ -20,6 +20,7 @@ import {
 } from '../lib/accountAuth';
 import { AccountTrustError, changeAccountPassword, createVault, openVault, registerBrowser } from '../lib/accountVaultState';
 import { ApiError, enableRelayMode, fetchRelaySession, relayLogin, relayLogout } from '../lib/api';
+import { registrationLinkText } from '../lib/registrationLinkI18n';
 import { accountRefusal, providerLabel, readOAuthReturn, withoutOAuthReturn, type OAuthReturn, type SignInNotice } from '../lib/signInOutcome';
 
 
@@ -32,7 +33,7 @@ function errorMessage(caught: unknown, fallback = translate('auth.unableToAuthen
   if (refusal) return refusal.text;
   if ((caught instanceof ApiError && caught.payload.code === 'invalid_registration_link')
     || (caught instanceof AccountTrustError && caught.code === 'invalid_registration_link')) {
-    return getLocale().startsWith('zh') ? '此注册链接已失效或已被使用。' : 'This registration link has expired or already been used.';
+    return registrationLinkText('invalid');
   }
   if (caught instanceof ApiError && caught.payload.code === 'invalid_invite_code') return translate('auth.invalid_invite_code');
   if (caught instanceof ApiError) return caught.payload.message;
