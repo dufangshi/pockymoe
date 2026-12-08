@@ -414,6 +414,17 @@ impl AcpProcess {
             .await
     }
 
+    /// `begin_request` that also returns the request's id, for a method the
+    /// harness can cancel by id (Codex `thread/sample/cancel`).
+    pub async fn begin_request_with_id(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(i64, futures_util::future::BoxFuture<'static, Result<Value>>)> {
+        self.begin_numbered_request(method, params, timeout_for_method(method))
+            .await
+    }
+
     pub async fn request_with_timeout(
         &self,
         method: &str,
@@ -431,6 +442,15 @@ impl AcpProcess {
         params: Value,
         wait: Option<Duration>,
     ) -> Result<futures_util::future::BoxFuture<'static, Result<Value>>> {
+        Ok(self.begin_numbered_request(method, params, wait).await?.1)
+    }
+
+    async fn begin_numbered_request(
+        &self,
+        method: &str,
+        params: Value,
+        wait: Option<Duration>,
+    ) -> Result<(i64, futures_util::future::BoxFuture<'static, Result<Value>>)> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         {
@@ -453,21 +473,24 @@ impl AcpProcess {
             return Err(err);
         }
         let method = method.to_owned();
-        Ok(Box::pin(async move {
-            let result = if let Some(wait) = wait {
-                match timeout(wait, rx).await {
-                    Ok(result) => result,
-                    Err(_) => {
-                        guard.remove().await;
-                        return Err(anyhow!("ACP request timeout ({method})"));
+        Ok((
+            id,
+            Box::pin(async move {
+                let result = if let Some(wait) = wait {
+                    match timeout(wait, rx).await {
+                        Ok(result) => result,
+                        Err(_) => {
+                            guard.remove().await;
+                            return Err(anyhow!("ACP request timeout ({method})"));
+                        }
                     }
-                }
-            } else {
-                rx.await
-            };
-            guard.disarm();
-            result.map_err(|_| anyhow!("ACP request dropped"))?
-        }))
+                } else {
+                    rx.await
+                };
+                guard.disarm();
+                result.map_err(|_| anyhow!("ACP request dropped"))?
+            }),
+        ))
     }
 
     pub async fn respond(&self, id: i64, result: Value) -> Result<()> {

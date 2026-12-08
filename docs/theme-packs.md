@@ -188,6 +188,17 @@ that gutter into its own padding by `--sidebar-scroll-pull` (default
 `--scrollbar-size`); a pack whose sidebar padding is narrower than its bar sets
 a smaller value (Plum Pocket: 4px).
 
+**Thread rows.** The workbench places a row's ⋯ and its agent-thread count;
+a pack only gives measures, on `.matter-thread-entry`: `--row-inset` (the
+link's end padding, default 10px, 8px in the desktop sidebar) and `--row-line2`
+(how far the second line's middle sits below the row's: half the title's line
+height plus the gap between the lines; 9.5px, 8px in the desktop sidebar,
+Plum Pocket 9px). `--row-controls` (room kept for always-shown controls) and
+whether the ⋯ shows at rest belong to the layout; a pack does not set them or
+the link's end padding. An invisible `matter-agent-ghost` in the second line
+keeps the count's room: a pack that restyles `matter-agent-toggle`'s font gives
+the ghost the same font.
+
 **Document attributes.** `<html>` carries `data-theme-preset` (the pack id or
 `classic`), `data-theme-features` (the pack's flags, space separated) and
 `data-theme-effective` (`light` or `dark`).

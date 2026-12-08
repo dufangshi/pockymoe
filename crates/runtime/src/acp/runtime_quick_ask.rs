@@ -5,7 +5,8 @@
 //! (same system prompt, tools and messages), so the provider's cache answers
 //! most of it. Other ACP agents have no quick ask.
 use super::*;
-use crate::actor::{QuickAnswer, QuickUsage};
+use crate::actor::{QuickAnswer, QuickPhase, QuickStream, QuickUsage};
+use std::collections::HashMap;
 
 /// Item kinds a side answer may produce; anything else is a tool call.
 const ANSWER_ITEMS: [&str; 4] = ["agentMessage", "reasoning", "userMessage", "plan"];
@@ -17,7 +18,9 @@ impl AcpRuntime {
         cwd: &str,
         settings: SessionSettings,
         prompt: &str,
+        stream: QuickStream,
     ) -> Result<QuickAnswer> {
+        let started = std::time::Instant::now();
         let (bridge, raw) = {
             let sessions = self.inner.sessions.lock().await;
             let live = sessions
@@ -46,12 +49,20 @@ impl AcpRuntime {
                 .as_str()
                 .ok_or_else(|| anyhow!("DSH fork returned no session id"))?,
         );
+        tracing::debug!(
+            fork_ms = started.elapsed().as_millis() as u64,
+            "quick ask: DSH session forked"
+        );
         let answer = tokio::time::timeout(
             Duration::from_secs(300),
-            self.ask_fork(&child, cwd, settings, prompt),
+            self.ask_fork(&child, cwd, settings, prompt, &stream, started),
         )
         .await
-        .unwrap_or_else(|_| Err(anyhow!("DSH did not answer the quick ask in time")));
+        .unwrap_or_else(|_| {
+            Err(anyhow!(
+                "timeout: DSH did not answer the quick ask within 5 minutes"
+            ))
+        });
         if let Err(error) = self.release_session(&child).await {
             tracing::warn!(%error, "quick ask could not release its DSH fork");
         }
@@ -67,19 +78,36 @@ impl AcpRuntime {
         cwd: &str,
         settings: SessionSettings,
         prompt: &str,
+        stream: &QuickStream,
+        started: std::time::Instant,
     ) -> Result<QuickAnswer> {
         self.resume_session(child, Some(cwd), settings.clone())
             .await?;
+        tracing::debug!(
+            ready_ms = started.elapsed().as_millis() as u64,
+            "quick ask: DSH fork loaded"
+        );
         let bus = EventBus::new();
         let mut events = bus.subscribe();
-        let cancel = CancellationToken::new();
+        // Stop ends the fork's turn; so does the first tool call.
+        let cancel = stream.cancel.child_token();
         let watcher = {
             let cancel = cancel.clone();
+            let stream = stream.clone();
             tokio::spawn(async move {
                 let mut usage = QuickUsage::default();
                 let mut refused = 0u32;
+                let mut text = AnswerText::default();
                 while let Ok(event) = events.recv().await {
                     match event.event_type {
+                        pockymoe_protocol::ThreadEventType::ThreadOutputDelta => {
+                            if let (Some(item), Some(delta)) = (
+                                event.payload["itemId"].as_str(),
+                                event.payload["delta"].as_str(),
+                            ) {
+                                text.delta(item, delta, &stream);
+                            }
+                        }
                         pockymoe_protocol::ThreadEventType::RuntimeUsageUpdated => {
                             if let Some(tokens) =
                                 crate::usage::normalize_usage(&event.payload["usage"])
@@ -101,6 +129,15 @@ impl AcpRuntime {
                             refused += 1;
                             cancel.cancel();
                         }
+                        pockymoe_protocol::ThreadEventType::ThreadItemStarted
+                        | pockymoe_protocol::ThreadEventType::ThreadItemCompleted => {
+                            if let (Some(item), Some(kind)) = (
+                                event.payload["item"]["id"].as_str(),
+                                event.payload["item"]["kind"].as_str(),
+                            ) {
+                                text.kind(item, kind, &stream);
+                            }
+                        }
                         pockymoe_protocol::ThreadEventType::ThreadRequestCreated => {
                             refused += 1;
                             cancel.cancel();
@@ -112,6 +149,7 @@ impl AcpRuntime {
             })
         };
         let id = uuid::Uuid::new_v4().to_string();
+        stream.phase(QuickPhase::Thinking);
         let items = self
             .start_turn(
                 StartTurnInput {
@@ -137,6 +175,9 @@ impl AcpRuntime {
             .await;
         drop(bus);
         let (usage, refused_tools) = watcher.await.unwrap_or_default();
+        if stream.cancel.is_cancelled() {
+            anyhow::bail!("stopped: the quick ask was stopped");
+        }
         let answer = items?
             .iter()
             .filter(|item| item.kind == "agentMessage")
@@ -147,9 +188,65 @@ impl AcpRuntime {
         Ok(QuickAnswer {
             answer,
             method: "dsh-fork".into(),
+            model: None,
             usage,
             refused_tools,
         })
+    }
+}
+
+/// Streams the fork's answer text: deltas of its agent messages, in order,
+/// separate messages as paragraphs. The ACP mapper streams a message's text
+/// before it emits the message item, under ids `<turn>:assistant:<n>`
+/// (reasoning is `<turn>:thought:<n>`); a delta of an item it cannot place
+/// yet waits for that item's event. Reasoning and anything else is dropped.
+#[derive(Default)]
+struct AnswerText {
+    kinds: HashMap<String, bool>,
+    waiting: HashMap<String, String>,
+    last: Option<String>,
+}
+
+impl AnswerText {
+    fn kind(&mut self, item: &str, kind: &str, stream: &QuickStream) {
+        let answer = kind == "agentMessage";
+        if self.kinds.insert(item.to_owned(), answer).is_none() {
+            if let Some(text) = self.waiting.remove(item).filter(|_| answer) {
+                self.send(item, &text, stream);
+            }
+        }
+    }
+    fn delta(&mut self, item: &str, delta: &str, stream: &QuickStream) {
+        let known = self.kinds.get(item).copied().or_else(|| {
+            if item.contains(":assistant:") {
+                Some(true)
+            } else if item.contains(":thought:") {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        match known {
+            Some(true) => self.send(item, delta, stream),
+            Some(false) => {}
+            None => self
+                .waiting
+                .entry(item.to_owned())
+                .or_default()
+                .push_str(delta),
+        }
+    }
+    fn send(&mut self, item: &str, text: &str, stream: &QuickStream) {
+        if text.is_empty() {
+            return;
+        }
+        match self.last.as_deref() {
+            None => stream.phase(QuickPhase::Writing),
+            Some(last) if last != item => stream.text("\n\n"),
+            Some(_) => {}
+        }
+        self.last = Some(item.to_owned());
+        stream.text(text);
     }
 }
 
@@ -175,6 +272,37 @@ pub(super) fn dsh_session_dirs(raw: &str) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use crate::actor::{QuickPhase, QuickProgress, QuickStream};
+
+    #[test]
+    fn only_answer_text_streams_as_it_comes() {
+        let (stream, mut progress) = QuickStream::new(Default::default());
+        let mut text = super::AnswerText::default();
+        text.delta("t1:thought:1", "hmm", &stream);
+        text.delta("t1:assistant:1", "Hel", &stream);
+        text.delta("t1:assistant:1", "lo", &stream);
+        // An item placed only by its event.
+        text.delta("other", "later", &stream);
+        text.kind("other", "agentMessage", &stream);
+        text.delta("tool-1", "output", &stream);
+        text.kind("tool-1", "commandExecution", &stream);
+        drop(stream);
+        let mut got = Vec::new();
+        while let Ok(item) = progress.try_recv() {
+            got.push(item);
+        }
+        assert_eq!(
+            got,
+            vec![
+                QuickProgress::Phase(QuickPhase::Writing),
+                QuickProgress::Text("Hel".into()),
+                QuickProgress::Text("lo".into()),
+                QuickProgress::Text("\n\n".into()),
+                QuickProgress::Text("later".into()),
+            ]
+        );
+    }
+
     #[test]
     fn only_a_plain_session_id_names_a_directory() {
         assert!(super::dsh_session_dirs("../x").is_empty());

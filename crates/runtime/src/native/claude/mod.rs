@@ -754,8 +754,10 @@ impl AgentRuntime for ClaudeRuntime {
         cwd: &str,
         settings: SessionSettings,
         prompt: &str,
+        stream: crate::actor::QuickStream,
     ) -> Result<QuickAnswer> {
-        self.quick_ask_fork(session_id, cwd, settings, prompt).await
+        self.quick_ask_fork(session_id, cwd, settings, prompt, stream)
+            .await
     }
     fn session_loaded(&self, id: &str) -> bool {
         self.sessions.try_lock().ok().is_some_and(|sessions| {
@@ -1519,6 +1521,7 @@ fn caps(commands: &[crate::acp::NegotiatedCommand], fast: bool) -> AgentProvider
     caps.management.mcp_status = true;
     // A one-shot unsaved fork beside the session (`quick_ask.rs`).
     caps.controls.quick_ask = true;
+    caps.controls.quick_ask_conversations = true;
     caps
 }
 

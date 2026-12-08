@@ -64,7 +64,7 @@ export function WorkspacesFrame({ deviceId, children, sharedOnly }: { deviceId: 
       // The one device switcher (issue #115): the account's devices and those shared with it.
       sidebarHeader: <div className="desktop-workspace-device"><IndexedDeviceSwitcher currentId={deviceId} hrefFor={workspacesHref} /></div>,
       sidebarLeading: <>{actions}{desktop.sidebarLeading}</>,
-      renderThreadMenu: (thread, context) => <RecentThreadMenu thread={thread} context={context} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigateThread} />,
+      renderThreadMenu: (thread, context, row) => <RecentThreadMenu thread={thread} context={context} row={row} currentKey={navigation.currentKey} onFavorite={navigation.onToggleThreadFavorite} onRenamed={navigation.onThreadRenamed} onRemoved={navigation.onThreadRemoved} hrefAfterRemoving={navigation.hrefAfterRemoving} onNavigate={navigateThread} />,
     })} settings={relayModeActive() ? <RelayUserMenu rail /> : <button aria-label={translate('desktopShell.settings')} onClick={shell?.openSettings}><Settings data-icon="settings" /></button>} newThread={null} actions={null} threadMenu={null} connection={null} explorer={null} revealExplorer={0}>
       <div className="desktop-workspaces-scroll">
         {showAccountHub ? <div className="account-hub-bar desktop-account-hub-bar"><AccountHubTabs /></div> : null}
