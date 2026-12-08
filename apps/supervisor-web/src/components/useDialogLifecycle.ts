@@ -1,3 +1,4 @@
+import { inPromptLayer, isPromptOpen } from '@pockymoe/thread-ui';
 import { useEffect, useRef, type RefObject } from 'react';
 
 const focusableSelector = [
@@ -36,7 +37,12 @@ export function useDialogLifecycle({
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
 
+    // A prompt open above (docs/ui-principles.md §4) keeps focus and keys:
+    // this window, often the busy one waiting for it, leaves them alone.
+    const underPrompt = () => !inPromptLayer(containerRef.current) && isPromptOpen();
+
     const focusTimer = window.setTimeout(() => {
+      if (underPrompt()) return;
       const target =
         initialFocusRef?.current ??
         containerRef.current?.querySelector<HTMLElement>(focusableSelector);
@@ -44,6 +50,7 @@ export function useDialogLifecycle({
     }, 0);
 
     function handleKeyDown(event: KeyboardEvent) {
+      if (underPrompt()) return;
       const focusedDialog = document.activeElement?.closest('[role="dialog"]');
       if (focusedDialog && focusedDialog !== containerRef.current && !containerRef.current?.contains(focusedDialog)) return;
 
@@ -91,6 +98,7 @@ export function useDialogLifecycle({
       window.removeEventListener('keydown', handleKeyDown, true);
       document.body.style.overflow = previousOverflow;
       window.setTimeout(() => {
+        if (underPrompt() && !inPromptLayer(previousFocus)) return;
         if (previousFocus instanceof HTMLElement && previousFocus.isConnected) {
           previousFocus.focus();
           return;

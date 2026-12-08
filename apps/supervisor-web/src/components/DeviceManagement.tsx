@@ -584,12 +584,24 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
     }
   }
 
+  /** Unlock the account for an action; a refusal or cancel is shown at `at`. */
+  async function unlockedFor(reason: 'bind-device' | 'revoke', at: 'create' | 'remove') {
+    try {
+      await requireUnlock(reason);
+      return true;
+    } catch (caught) {
+      setError({ at, message: errorMessage(caught, translate('auth.accountUnlockFailed')) });
+      return false;
+    }
+  }
+
   async function addDevice(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setBusy('create');
     setError(null);
+    // The password first, then the busy state (docs/ui-principles.md §4).
+    if (!await unlockedFor('bind-device', 'create')) return;
+    setBusy('create');
     try {
-      await requireUnlock('bind-device');
       const result = await withSetupReverification(() =>
         createRelayDevice({ name: deviceName }),
       );
@@ -613,8 +625,11 @@ export function DeviceManagement({ deviceId, action, known, pane, sharingOnly = 
     if (!device) {
       return;
     }
-    setBusy(device.id);
     setError(null);
+    // Ask for the password before the window turns busy (docs/ui-principles.md
+    // §4): cancelling it leaves the window as it was, with the reason.
+    if (!await unlockedFor('revoke', 'remove')) return;
+    setBusy(device.id);
     try {
       await removeDeviceFromAccount(device.id);
       if (createdDevice?.device.id === device.id) {

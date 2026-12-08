@@ -232,7 +232,8 @@ export function SecurityVerification({
     }
   }
   return (
-    <FormDialog title={translate("auth.verifyYourIdentity")} onClose={onCancel} busy={busy}>
+    // The change that asked for it is still running, often from a busy window: a prompt (UI §4).
+    <FormDialog prompt title={translate("auth.verifyYourIdentity")} onClose={onCancel} busy={busy}>
       <p className="text-sm text-[var(--theme-fg-muted)]">
         {translate("auth.confirmThisSecurityChangeWithYourAuthenticator")}</p>
       {status.passkeys.length > 0 && (

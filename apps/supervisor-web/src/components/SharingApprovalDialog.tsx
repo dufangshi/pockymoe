@@ -51,7 +51,8 @@ function GrantReviewDialog({ review }: {
   const cancel = () => finishGrantReview(review.id, false);
   const grant = review.summary;
   return (
-    <FormDialog title={translate('sharing.reviewGrantTitle')} onClose={cancel} className="grant-review">
+    // Signing a grant waits for this answer, often from a busy window: a prompt (UI §4).
+    <FormDialog prompt title={translate('sharing.reviewGrantTitle')} onClose={cancel} className="grant-review">
       {grant ? <>
         <p className="grant-review-lead">{translate('sharing.reviewLead', { recipient: grant.recipient.name, device: grant.device.name })}</p>
         <dl className="grant-review-rows">

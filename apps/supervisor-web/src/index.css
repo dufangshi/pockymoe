@@ -3085,7 +3085,7 @@ main:has(.product-navigation) { padding-top: 0 !important; }
 @media (max-width: 639px) { .form-dialog-actions > button:not(.error-mark):not(.form-dialog-actions-lead) { flex: 1; } }
 .host-secondary-window > [data-slot='dialog-close'] { display: flex; align-items: center; justify-content: center; width: 40px; height: 40px; top: 12px; right: 12px; }
 @media (max-width: 639px) {
-  .host-secondary-window[data-slot='dialog-content'] {
+  .host-secondary-window[data-slot='dialog-content'], .auth-dialog[data-slot='dialog-content'] {
     /* On the visible part of the page: a keyboard shrinks only the visual viewport (useSheetViewport). */
     left: 0 !important; right: 0; top: auto !important; bottom: var(--sheet-bottom, 0px);
     width: 100%; max-width: none !important; max-height: calc(var(--sheet-height, 100dvh) - 24px) !important;
@@ -3100,7 +3100,7 @@ main:has(.product-navigation) { padding-top: 0 !important; }
 /* Sign-in window styles live in components/harness-sign-in.css. */
 /* Rises 24px from wherever it sits, above a keyboard too. */
 @keyframes host-secondary-enter { from { opacity: 0; margin-bottom: -24px; } }
-@media (prefers-reduced-motion: reduce) { .host-secondary-window[data-slot='dialog-content'] { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .host-secondary-window[data-slot='dialog-content'], .auth-dialog[data-slot='dialog-content'] { animation: none; } }
 
 /* Settings › Device: the passcode card keeps the same gap above the divider and the Supervisor block below it as other groups. */
 .local-passcode-settings { margin-bottom: 1.25rem; }
